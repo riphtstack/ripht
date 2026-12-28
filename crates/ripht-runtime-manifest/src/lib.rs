@@ -59,6 +59,7 @@
 mod build_contract;
 mod build_selection;
 pub mod cargo_selection;
+mod digest;
 mod link_plan_gen;
 mod php_config;
 mod php_extension;
@@ -68,25 +69,24 @@ mod runtime_profile;
 
 pub use build_contract::{
     LINK_OWNER_ENV, LINK_PLAN, LINK_PLAN_SCHEMA_VERSION, LINUX_REQUIRED_LINK_DIRECTIVES,
-    LinkPlanArchive, LinkPlanInput, LinkPlanOutput, LinkPlanPlatformInputs, LinkPlanSchema,
-    LinkPlanSourceInputs, LinkPlanTarget, MACOS_REQUIRED_LINK_DIRECTIVES, PHP_8_5_VERSION_ID,
-    PHP_8_6_VERSION_ID, PHP_PREFIX_ENV, PHP_VERSION_ENV, PHP_VERSION_HEADER, PHP_VERSION_SELECTORS,
-    PhpPrefix, PhpVersionSelectionError, PrefixCandidates, PrefixSelectionError,
-    PrefixValidationError, REQUIRED_PHP_HEADERS, StagedLinkPlan, StaticPhpLinkOwner,
-    ValidatedLinkPlan, WINDOWS_EMBED_LIBRARY, WINDOWS_REQUIRED_LINK_DIRECTIVES,
-    WINDOWS_REQUIRED_PHP_HEADERS, cargo_plan, cargo_plan_from_bytes,
-    complete_generated_platform_directives, derive_link_plan, ensure_php_prefix,
-    ensure_windows_crt_static, fallback_prefixes, inspect_link_plan, inspect_link_plan_from_bytes,
-    invalid_prefix_message, is_docs_rs, libphp_contains_cli_sapi, link_plan_input,
-    link_plan_schema, missing_prefix_message, php_include_dir, php_static_library, php_version_id,
-    prefix_candidates, propagating_directive_for_target, sapi_shim_defines, select_php_prefix,
-    selected_prefix_message, staged_link_plan, staged_link_plan_entry,
+    LinkPlanInput, LinkPlanOutput, LinkPlanSchema, LinkPlanSourceInputs,
+    MACOS_REQUIRED_LINK_DIRECTIVES, PHP_8_5_VERSION_ID, PHP_8_6_VERSION_ID, PHP_PREFIX_ENV,
+    PHP_VERSION_ENV, PHP_VERSION_HEADER, PHP_VERSION_SELECTORS, PhpPrefix,
+    PhpVersionSelectionError, PrefixCandidates, PrefixSelectionError, PrefixValidationError,
+    REQUIRED_PHP_HEADERS, StagedLinkPlan, StaticPhpLinkOwner, ValidatedLinkPlan,
+    WINDOWS_EMBED_LIBRARY, WINDOWS_REQUIRED_LINK_DIRECTIVES, WINDOWS_REQUIRED_PHP_HEADERS,
+    cargo_plan_from_bytes, complete_generated_platform_directives, derive_link_plan,
+    ensure_php_prefix, ensure_windows_crt_static, fallback_prefixes, inspect_link_plan,
+    inspect_link_plan_from_bytes, is_docs_rs, libphp_contains_cli_sapi, link_plan_input,
+    link_plan_schema, php_include_dir, php_static_library, php_version_id, prefix_candidates,
+    propagating_directive_for_target, sapi_shim_defines, select_php_prefix, staged_link_plan_entry,
 };
 pub use build_selection::{
     BuildId, BuildIdError, BuildName, BuildNameError, BuildNames, BuildSelection, NAMES_FILE,
     RECORD_BYTE_LIMIT, SELECTION_FILE, format_build_names, format_build_selection,
     parse_build_names, parse_build_selection, resolve_build_name,
 };
+pub use digest::{directives_sha256, is_sha256};
 pub use link_plan_gen::{
     LinkPlanGenerateError, archive_name, generate as generate_link_plan,
     generate_windows as generate_windows_link_plan,
@@ -97,8 +97,8 @@ pub use php_extension::{
     PhpExtensionNameError,
 };
 pub use php_release::{
-    PHP_MIN_VERSION_ID, PHP_SECURITY_FLOOR, PHP_VERSION_ID_CEILING, PhpRelease, PhpReleaseError,
-    PrefixReleaseError, ensure_php_release, ensure_prefix_release, php_version, security_floor,
+    PHP_SECURITY_FLOOR, PhpRelease, PhpReleaseError, PrefixReleaseError, ensure_php_release,
+    ensure_prefix_release, php_version, security_floor,
 };
 pub use runtime_license::{
     LicenseManifestCreateError, LicenseManifestError, LicenseManifestJsonError,

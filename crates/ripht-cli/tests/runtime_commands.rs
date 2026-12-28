@@ -325,6 +325,39 @@ fn clean_keeps_named_builds_and_previews_collection() {
 }
 
 #[test]
+fn clean_says_why_a_php_link_stays() {
+    let fixture = Fixture::new();
+    let store_path = fixture.store();
+    let unused = install_unselected_build(&store_path, |tree| write_variant_bundle(tree, "unused"));
+    let link = store_path.join("php").join(unused.as_str());
+    fs::create_dir_all(&link).unwrap();
+    fs::write(link.join("php"), "").unwrap();
+    fs::set_permissions(&link, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let first = fixture.json(&["clean"], true);
+    let second = fixture.run(&["clean"]);
+    fs::set_permissions(&link, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let refused = "Permission denied (os error 13)";
+    assert_eq!(
+        first["data"]["removed"],
+        serde_json::json!([unused.as_str()])
+    );
+    assert_eq!(
+        first["data"]["leftovers"],
+        serde_json::json!([{
+            "name": format!("php/{unused}"),
+            "outcome": "not_removed",
+            "detail": refused,
+        }])
+    );
+    assert_eq!(
+        String::from_utf8(second.stdout).unwrap(),
+        format!("leftover php/{unused}: not removed: {refused}\n")
+    );
+}
+
+#[test]
 fn builds_uses_the_configured_store_and_a_flag_can_override_it() {
     let fixture = Fixture::new();
     let default = fixture.store();

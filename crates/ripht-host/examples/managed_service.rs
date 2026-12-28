@@ -1,3 +1,8 @@
+//! Launch a managed child service, report readiness and health, and drain it cleanly.
+//!
+//! Run from the workspace root:
+//! `cargo run -p ripht-host --example managed_service`
+
 #[cfg(unix)]
 use std::num::NonZeroU64;
 #[cfg(unix)]

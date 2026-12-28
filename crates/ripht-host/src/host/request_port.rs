@@ -448,7 +448,7 @@ mod tests {
         background_failures: u64,
     ) -> HostSnapshotPublication {
         HostSnapshotPublication::Snapshot(Arc::new(HostSnapshot::new(
-            HostSnapshotOrigin::test(std::process::id(), NonZeroU64::MIN).initial_cursor(),
+            HostSnapshotOrigin::allocate().initial_cursor(),
             phase,
             workers,
             queued,
@@ -1234,7 +1234,8 @@ mod tests {
         }
     }
 
-    fn calls() -> (HostCalls, Arc<std::sync::atomic::AtomicBool>) {
+    fn calls() -> Result<(HostCalls, Arc<std::sync::atomic::AtomicBool>), crate::HostCallNameError>
+    {
         let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut calls = HostCalls::default();
         let held = Arc::clone(&dropped);
@@ -1246,21 +1247,21 @@ mod tests {
             bytes.extend_from_slice(&call.request_id().to_be_bytes());
 
             Ok(Bytes::from(bytes))
-        });
-        calls.register("fails", |_| async { Err("bad input".to_string()) });
-        calls.register("panics", |_| async { panic!("the handler broke") });
+        })?;
+        calls.register("fails", |_| async { Err("bad input".to_string()) })?;
+        calls.register("panics", |_| async { panic!("the handler broke") })?;
         calls.register("panics-first", |call: HostCall| {
             assert_eq!(call.request_id(), 0, "the handler broke before its future");
 
             async { Ok(Bytes::new()) }
-        });
+        })?;
         calls.register("oversized", |_| async {
             Ok(Bytes::from(vec![
                 0;
                 ripht_php_protocol::HOST_CALL_PAYLOAD_LIMIT
                     + 1
             ]))
-        });
+        })?;
         calls.register("hold", move |_| {
             let flag = DropFlag(Arc::clone(&held));
 
@@ -1271,9 +1272,9 @@ mod tests {
 
                 Ok(Bytes::new())
             }
-        });
+        })?;
 
-        (calls, dropped)
+        Ok((calls, dropped))
     }
 
     /// A port over `calls()` whose host reports `phase`, the flag the `hold`
@@ -1289,7 +1290,7 @@ mod tests {
         let (control, _commands) = mpsc::channel(1);
         let listener_stop = Arc::new(Mutex::new(None));
         let (status_tx, status) = watch::channel(snapshot(phase, vec![], 0, 0));
-        let (calls, dropped) = calls();
+        let (calls, dropped) = calls().expect("callable names");
 
         (
             HostRequestPort::new(&control, &listener_stop, status, GRACE, calls),

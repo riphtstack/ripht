@@ -22,7 +22,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
-use crate::runtime_profile::SchemaJsonObject;
+use crate::digest::is_sha256;
+use crate::runtime_profile::{RuntimeTargetTripleWire, SchemaJsonObject};
 use crate::{
     ArtifactReference, ArtifactReferenceError, RuntimeProfile, RuntimeProfileJsonError,
     RuntimeTargetTriple,
@@ -46,7 +47,7 @@ pub struct ProviderPin {
 struct ProviderPinWire {
     provider: String,
     version: String,
-    execution_target: RuntimeTargetTriple,
+    execution_target: RuntimeTargetTripleWire,
     executable_sha256: String,
 }
 
@@ -56,17 +57,27 @@ impl<'de> Deserialize<'de> for ProviderPin {
         D: Deserializer<'de>,
     {
         let wire = ProviderPinWire::deserialize(deserializer)?;
-        Self::new(
-            wire.provider,
-            wire.version,
-            wire.execution_target,
-            wire.executable_sha256,
-        )
-        .map_err(de::Error::custom)
+        Self::from_wire(wire).map_err(de::Error::custom)
     }
 }
 
 impl ProviderPin {
+    fn from_wire(wire: ProviderPinWire) -> Result<Self, LicenseManifestError> {
+        let execution_target =
+            RuntimeTargetTriple::new(wire.execution_target.triple).map_err(|error| {
+                LicenseManifestError::InvalidTargetTriple {
+                    triple: error.triple,
+                }
+            })?;
+
+        Self::new(
+            wire.provider,
+            wire.version,
+            execution_target,
+            wire.executable_sha256,
+        )
+    }
+
     /// Creates a validated builder identity pinned to a version, the target
     /// triple the builder runs on, and the lowercase 64-character SHA-256 hex
     /// digest of its source archive.
@@ -134,7 +145,7 @@ pub struct RuntimeLicenseEntry {
 struct RuntimeLicenseEntryWire {
     artifact: String,
     license: String,
-    notice: ArtifactReference,
+    notice: String,
     notice_sha256: String,
 }
 
@@ -144,17 +155,22 @@ impl<'de> Deserialize<'de> for RuntimeLicenseEntry {
         D: Deserializer<'de>,
     {
         let wire = RuntimeLicenseEntryWire::deserialize(deserializer)?;
-        Self::new(
-            wire.artifact,
-            wire.license,
-            wire.notice.as_str(),
-            wire.notice_sha256,
-        )
-        .map_err(de::Error::custom)
+        Self::from_wire(wire).map_err(de::Error::custom)
     }
 }
 
 impl RuntimeLicenseEntry {
+    fn from_wire(wire: RuntimeLicenseEntryWire) -> Result<Self, LicenseManifestError> {
+        // `new` turns a backslash into a slash; a written manifest holds slashes.
+        if wire.notice.contains('\\') {
+            return Err(LicenseManifestError::InvalidNotice(
+                ArtifactReferenceError::NonCanonical,
+            ));
+        }
+
+        Self::new(wire.artifact, wire.license, wire.notice, wire.notice_sha256)
+    }
+
     /// Creates a validated license entry for one artifact and its notice file.
     ///
     /// # Errors
@@ -223,39 +239,8 @@ pub struct RuntimeLicenseManifest {
 struct RuntimeLicenseManifestWire {
     schema_version: u32,
     runtime_profile_sha256: String,
-    provider: ProviderPin,
-    artifacts: Vec<RuntimeLicenseEntry>,
-}
-
-struct RuntimeLicenseManifestJsonWire {
-    schema_version: u32,
-    runtime_profile_sha256: String,
-    provider: ProviderPinJsonWire,
-    artifacts: Vec<RuntimeLicenseEntryJsonWire>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ProviderPinJsonWire {
-    provider: String,
-    version: String,
-    execution_target: RuntimeTargetTripleJsonWire,
-    executable_sha256: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RuntimeTargetTripleJsonWire {
-    triple: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RuntimeLicenseEntryJsonWire {
-    artifact: String,
-    license: String,
-    notice: String,
-    notice_sha256: String,
+    provider: ProviderPinWire,
+    artifacts: Vec<RuntimeLicenseEntryWire>,
 }
 
 impl<'de> Deserialize<'de> for RuntimeLicenseManifest {
@@ -382,7 +367,7 @@ impl RuntimeLicenseManifest {
         envelope
             .reject_unknown(&["runtime_profile_sha256", "provider", "artifacts"])
             .map_err(LicenseManifestJsonError::Json)?;
-        let wire = RuntimeLicenseManifestJsonWire {
+        let wire = RuntimeLicenseManifestWire {
             schema_version: envelope.schema_version,
             runtime_profile_sha256: parse_required_license_json(
                 envelope.take("runtime_profile_sha256"),
@@ -391,18 +376,12 @@ impl RuntimeLicenseManifest {
             provider: parse_required_license_json(envelope.take("provider"), "provider")?,
             artifacts: parse_required_license_json(envelope.take("artifacts"), "artifacts")?,
         };
-        Self::from_json_wire(wire).map_err(LicenseManifestJsonError::Invalid)
+        Self::from_wire(wire).map_err(LicenseManifestJsonError::Invalid)
     }
 
     /// Returns the pinned builder identity.
     pub fn provider(&self) -> &ProviderPin {
         &self.provider
-    }
-
-    /// Returns the lowercase SHA-256 hex digest of the bound
-    /// [`RuntimeProfile`]'s canonical JSON.
-    pub fn runtime_profile_sha256(&self) -> &str {
-        &self.runtime_profile_sha256
     }
 
     /// Verifies that this manifest matches `runtime_profile` by comparing
@@ -492,47 +471,15 @@ impl RuntimeLicenseManifest {
         let manifest = Self {
             schema_version: wire.schema_version,
             runtime_profile_sha256: wire.runtime_profile_sha256,
-            provider: wire.provider,
-            artifacts: wire.artifacts,
+            provider: ProviderPin::from_wire(wire.provider)?,
+            artifacts: wire
+                .artifacts
+                .into_iter()
+                .map(RuntimeLicenseEntry::from_wire)
+                .collect::<Result<_, _>>()?,
         };
         manifest.ensure_valid()?;
         Ok(manifest)
-    }
-
-    fn from_json_wire(wire: RuntimeLicenseManifestJsonWire) -> Result<Self, LicenseManifestError> {
-        let provider = ProviderPin::new(
-            wire.provider.provider,
-            wire.provider.version,
-            RuntimeTargetTriple::new(wire.provider.execution_target.triple).map_err(|error| {
-                LicenseManifestError::InvalidTargetTriple {
-                    triple: error.triple,
-                }
-            })?,
-            wire.provider.executable_sha256,
-        )?;
-        let artifacts = wire
-            .artifacts
-            .into_iter()
-            .map(|entry| {
-                if entry.notice.contains('\\') {
-                    return Err(LicenseManifestError::InvalidNotice(
-                        ArtifactReferenceError::NonCanonical,
-                    ));
-                }
-                RuntimeLicenseEntry::new(
-                    entry.artifact,
-                    entry.license,
-                    entry.notice,
-                    entry.notice_sha256,
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Self::from_wire(RuntimeLicenseManifestWire {
-            schema_version: wire.schema_version,
-            runtime_profile_sha256: wire.runtime_profile_sha256,
-            provider,
-            artifacts,
-        })
     }
 }
 
@@ -821,11 +768,7 @@ fn validate_artifact_name(value: &str) -> Result<(), LicenseManifestError> {
 }
 
 fn validate_sha256(field: &'static str, value: &str) -> Result<(), LicenseManifestError> {
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-    {
+    if !is_sha256(value) {
         return Err(LicenseManifestError::InvalidDigest { field });
     }
     Ok(())

@@ -1,7 +1,8 @@
 <?php
 
-// More calls than a trace holds, all made while run() is open.
+declare(strict_types=1);
 
+// More calls than a trace holds, all made while run() is open.
 namespace Flood;
 
 class Runner

@@ -19,7 +19,7 @@
   `RIPHT_CHILD_HANDLE`; refusal codes are `child_entry_unwired`,
   `child_boot_unavailable`, `child_ini_unavailable`, `child_ini_too_large`, and
   `child_preamble_too_large`.
-- **Breaking:** `CLI_SCHEMA_VERSION` bumped from `2` to `3`.
+- **Breaking:** `schema_version` bumped from `2` to `3`.
 - **Breaking:** CLI flags renamed:
   - `--runtime-store` -> `--build-store`
   - `--document-root` -> `--public`
@@ -32,16 +32,13 @@
 - **Breaking:** `RIPHT_RUNTIME_STORE` -> `RIPHT_BUILD_STORE` and `[runtime]
   store` -> `[build] store`.
 - **Breaking:** CLI JSON report and log field renames:
-  - stored-build `generation` -> `build_id`
+  - stored-build `generation` -> `build_id` (`stored_builds[].id` -> `build_id`)
   - `ripht builds --json`: `generations` -> `stored_builds`
   - `ripht clean --json`: `retired` -> `removed`
   - `ripht doctor --json`: `runtime` -> `profile`
   - error `phase`: `"runtime"` -> `"build"`
-  - `ripht::server` log events: `elapsed_ms` -> `duration_ms`
-  - `request_trace` -> `request_traced`, `WorkerExit` `recycle` -> `recycled`,
-    `php_success` -> `succeeded`, log field `slot` -> `slot_id`, new
-    `trace_revision` field, and `"cancelling"` / `"cancelled"` -> `"canceling"`
-    / `"canceled"`.
+  - `ripht::server` log events: `elapsed_ms` -> `duration_ms`, `slot` -> `slot_id`,
+    and `"cancelling"` / `"cancelled"` -> `"canceling"` / `"canceled"`.
 - **Breaking:** CLI and library error codes renamed from `runtime_*` to
   `build_*`: `runtime_load_failed` -> `build_load_failed`,
   `runtime_store_unavailable` -> `build_store_unavailable`,
@@ -66,7 +63,6 @@
   to clean"`.
 - CLI help and diagnostics say `static-php-cli` instead of `StaticPHP`, and the
   invalid log-filter hint cites `--log-level or RUST_LOG`.
-- `BuildStoreError::BuildIsDefault` suggests `ripht use <name> --global`.
 
 ### Fixed
 
@@ -75,8 +71,9 @@
 
 ### Removed
 
-- The `provider_output_invalid` and `config_scripts_conflict` error codes.
-  `ripht build` reports a failed PHP build as `php_build_failed`.
+- The `provider_output_invalid`, `config_scripts_conflict`, and
+  `config_path_not_portable` error codes. `ripht build` reports a failed PHP
+  build as `php_build_failed`.
 
 ## [0.4.0-beta.13] - 2026-12-28
 

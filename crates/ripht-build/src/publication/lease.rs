@@ -35,8 +35,8 @@ use super::filesystem::{self, FilesystemKind};
 use super::reader::{self, classify_generation};
 use super::store::{BuildLease, BuildState, BuildStoreError};
 use super::{
-    BuildId, BuildPublicationStoreError, CurrentPointer, GENERATIONS_DIRECTORY, io_error,
-    open_child_directory, read_current_pointer, unsafe_path,
+    BuildId, BuildPublicationStoreError, CurrentPointer, GENERATIONS_DIRECTORY,
+    PHP_LINKS_DIRECTORY, io_error, open_child_directory, read_current_pointer, unsafe_path,
 };
 
 const LEASE_ATTEMPTS: usize = 64;
@@ -231,8 +231,8 @@ pub(super) fn php_entry(lease: &BuildLease) -> Result<PathBuf, BuildPublicationS
         .expect("a lease belongs to a store generation");
     let directory = reader::open_root(root)?
         .ok_or_else(|| io_error("open", root, io::ErrorKind::NotFound.into()))?;
-    let php_path = root.join("php");
-    let php = link_directory(&directory, OsStr::new("php"), &php_path)?;
+    let php_path = root.join(PHP_LINKS_DIRECTORY);
+    let php = link_directory(&directory, OsStr::new(PHP_LINKS_DIRECTORY), &php_path)?;
     let name = OsStr::new(lease.build_id().as_str());
     let generation_path = php_path.join(name);
     let generation = link_directory(&php, name, &generation_path)?;

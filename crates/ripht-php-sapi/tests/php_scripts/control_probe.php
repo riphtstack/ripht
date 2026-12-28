@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 register_shutdown_function(static function () {
     file_put_contents(getenv('RIPHT_CONTROL_SHUTDOWN_PATH'), 'shutdown');
 });

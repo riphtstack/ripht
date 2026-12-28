@@ -1,8 +1,10 @@
 <?php
 
-// A named class whose constructor calls exit(3) from inside the native's open
-// call, while another exception is pending: the exit must stand, with its
-// status, the pending exception is released once, and nothing after it runs.
+/**
+ * A named class whose constructor calls exit(3) from inside the native's open
+ * call, while another exception is pending: the exit must stand, with its
+ * status, the pending exception is released once, and nothing after it runs.
+ */
 
 declare(strict_types=1);
 

@@ -580,6 +580,7 @@ struct KeptBuildView<'a> {
 struct LeftoverView<'a> {
     name: &'a str,
     outcome: &'static str,
+    detail: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -617,6 +618,7 @@ impl<'a> CleanReport<'a> {
                 .map(|leftover| LeftoverView {
                     name: &leftover.name,
                     outcome: leftover.outcome.code(),
+                    detail: leftover.outcome.reason(),
                 })
                 .collect(),
             pending_transactions: report.pending_transactions,
@@ -703,11 +705,12 @@ fn clean_text(report: &BuildCleanReport) -> String {
     }
 
     for leftover in &report.leftovers {
-        lines.push(format!(
-            "leftover {}: {}",
-            leftover.name,
-            leftover.outcome.code().replace('_', " ")
-        ));
+        let outcome = leftover.outcome.code().replace('_', " ");
+
+        lines.push(match leftover.outcome.reason() {
+            Some(detail) => format!("leftover {}: {outcome}: {detail}", leftover.name),
+            None => format!("leftover {}: {outcome}", leftover.name),
+        });
     }
 
     if report.pending_transactions > 0 {

@@ -1,6 +1,11 @@
 <?php
 
+declare(strict_types=1);
+
 namespace LazyFiberTrace;
+
+use Fiber;
+use function ripht_trace_test_begin, ripht_trace_test_fail_ancestor, ripht_trace_test_fail_stack, ripht_trace_test_finish;
 
 function parent_call(): void
 {
@@ -24,11 +29,11 @@ function child_three(): void
 
 function run_failed_fiber(string $label, callable $fail): void
 {
-    $session = \ripht_trace_test_begin();
+    $session = ripht_trace_test_begin();
     parent_call();
     $fail();
 
-    $child = new \Fiber(static function (): void {
+    $child = new Fiber(static function (): void {
         child_one();
         child_two();
         child_three();
@@ -36,8 +41,8 @@ function run_failed_fiber(string $label, callable $fail): void
     $child->start();
     unset($child);
 
-    echo $label . '=' . \ripht_trace_test_finish($session) . "\n";
+    echo $label . '=' . ripht_trace_test_finish($session) . "\n";
 }
 
-run_failed_fiber('repeat-stack', \ripht_trace_test_fail_stack(...));
-run_failed_fiber('repeat-ancestor', \ripht_trace_test_fail_ancestor(...));
+run_failed_fiber('repeat-stack', ripht_trace_test_fail_stack(...));
+run_failed_fiber('repeat-ancestor', ripht_trace_test_fail_ancestor(...));

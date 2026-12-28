@@ -1,8 +1,9 @@
 <?php
 
+declare(strict_types=1);
+
 // The argument counts PHP reports for native functions, and what the functions
 // do with extra arguments.
-
 $results = [];
 
 $none = new ReflectionFunction('ripht_arity_none');

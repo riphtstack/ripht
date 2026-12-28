@@ -40,16 +40,25 @@ fn resolution_is_canonical_and_records_all_sources() {
     };
 
     let resolved = inputs.resolve().expect("valid extension inputs");
-    let names: Vec<_> = resolved.iter().map(|extension| extension.name()).collect();
+    let extensions: Vec<_> = resolved
+        .iter()
+        .map(|extension| (extension.name().as_str(), extension.sources()))
+        .collect();
 
-    assert_eq!(names, ["curl", "mbstring", "pdo_mysql", "redis"]);
     assert_eq!(
-        resolved.as_slice()[0].sources(),
-        &[ExtensionSource::Baseline, ExtensionSource::Explicit]
-    );
-    assert_eq!(
-        resolved.as_slice()[2].sources(),
-        &[ExtensionSource::Baseline, ExtensionSource::Composer]
+        extensions,
+        [
+            (
+                "curl",
+                &[ExtensionSource::Baseline, ExtensionSource::Explicit][..]
+            ),
+            ("mbstring", &[ExtensionSource::Composer]),
+            (
+                "pdo_mysql",
+                &[ExtensionSource::Baseline, ExtensionSource::Composer]
+            ),
+            ("redis", &[ExtensionSource::Explicit]),
+        ]
     );
 }
 
@@ -83,15 +92,33 @@ fn invalid_extension_names_are_typed() {
     .resolve()
     .expect_err("hyphenated names are not canonical");
 
-    assert!(matches!(
+    assert_eq!(
         error,
         ripht_runtime_manifest::ExtensionResolutionError::InvalidName(
             ripht_runtime_manifest::ExtensionNameError::InvalidCharacter {
                 source: ExtensionSource::Explicit,
+                name: "pdo-mysql".into(),
                 character: '-'
             }
         )
-    ));
+    );
+    assert_eq!(
+        error.to_string(),
+        "explicit extension name 'pdo-mysql' contains invalid character '-'"
+    );
+}
+
+#[test]
+fn the_composer_name_of_opcache_is_the_opcache_extension() {
+    let resolved = ExtensionInputs {
+        composer_required: vec!["ext-zend-opcache".into()],
+        ..ExtensionInputs::new()
+    }
+    .resolve()
+    .unwrap();
+
+    let names: Vec<_> = resolved.iter().map(|extension| extension.name()).collect();
+    assert_eq!(names, ["opcache"]);
 }
 
 #[test]
@@ -103,14 +130,19 @@ fn explicit_extensions_reject_composer_prefixes() {
     .resolve()
     .expect_err("explicit config uses bare extension names");
 
-    assert!(matches!(
+    assert_eq!(
         error,
         ripht_runtime_manifest::ExtensionResolutionError::InvalidName(
             ripht_runtime_manifest::ExtensionNameError::Prefixed {
-                source: ExtensionSource::Explicit
+                source: ExtensionSource::Explicit,
+                name: "ext-redis".into(),
             }
         )
-    ));
+    );
+    assert_eq!(
+        error.to_string(),
+        "explicit extension name 'ext-redis' must omit the 'ext-' prefix"
+    );
 }
 
 #[test]
@@ -413,10 +445,12 @@ fn direct_metadata_deserialization_validates_nested_invariants() {
         "provenance": {"provider": "test", "provider_version": null, "source_digest": null, "link_plan_digest": null}
     }"#;
 
-    let result = serde_json::from_str::<RuntimeProfile>(json);
+    let error = serde_json::from_str::<RuntimeProfile>(json).unwrap_err();
     assert!(
-        result.is_err(),
-        "direct deserialization must validate artifacts"
+        error
+            .to_string()
+            .contains("artifact reference must not be absolute"),
+        "{error}"
     );
 }
 
@@ -532,14 +566,24 @@ fn built_extensions_serialize_provenance_origin_version_and_artifact() {
             r#""version":"8.5.0","artifact":null}]"#,
         )
     );
+    let origins: Vec<_> = extensions
+        .iter()
+        .map(|extension| {
+            (
+                extension.origin(),
+                extension.artifact().map(ExtensionArtifact::location),
+            )
+        })
+        .collect();
     assert_eq!(
-        extensions.as_slice()[0].origin(),
-        ExtensionOrigin::ThirdParty
-    );
-    assert_eq!(extensions.as_slice()[1].origin(), ExtensionOrigin::Builtin);
-    assert_eq!(
-        extensions.as_slice()[0].artifact().unwrap().location(),
-        "https://example.com/igbinary-3.2.16.tgz"
+        origins,
+        [
+            (
+                ExtensionOrigin::ThirdParty,
+                Some("https://example.com/igbinary-3.2.16.tgz")
+            ),
+            (ExtensionOrigin::Builtin, None),
+        ]
     );
     assert_eq!(
         serde_json::from_str::<BuiltExtensions>(&serde_json::to_string(&extensions).unwrap())
@@ -557,8 +601,7 @@ fn built_extensions_are_sorted_and_reject_duplicates() {
         .collect::<Vec<_>>();
 
     assert_eq!(names, ["curl", "mbstring", "zlib"]);
-    assert_eq!(sorted.len(), 3);
-    let curl = built(&["curl"]).as_slice()[0].clone();
+    let curl = built(&["curl"]).iter().next().unwrap().clone();
     assert!(matches!(
         BuiltExtensions::new([curl.clone(), curl]),
         Err(RuntimeProfileError::DuplicateExtension { name }) if name == "curl"
@@ -568,7 +611,8 @@ fn built_extensions_are_sorted_and_reject_duplicates() {
         {"name":"zlib","sources":["baseline"],"origin":"builtin","version":null,"artifact":null},
         {"name":"curl","sources":["baseline"],"origin":"builtin","version":null,"artifact":null}
     ]"#;
-    assert!(serde_json::from_str::<BuiltExtensions>(unsorted).is_err());
+    let error = serde_json::from_str::<BuiltExtensions>(unsorted).unwrap_err();
+    assert!(error.to_string().contains("sorted"), "{error}");
 }
 
 #[test]
@@ -607,21 +651,37 @@ fn built_extension_invariants_are_refused() {
     }
 
     let mismatched = [
-        r#"{"name":"curl","sources":["baseline"],"origin":"third_party","version":null,"artifact":null}"#,
-        concat!(
-            r#"{"name":"curl","sources":["baseline"],"origin":"builtin","version":null,"#,
-            r#""artifact":{"sha256":"306c6ca7407560340797866e077e053627ad409277d1b9da58106fce4cf717cb","location":"x"}}"#
+        (
+            r#"{"name":"curl","sources":["baseline"],"origin":"third_party","version":null,"artifact":null}"#,
+            "origin that disagrees with its artifact",
         ),
-        r#"{"name":"curl","sources":["baseline","baseline"],"origin":"builtin","version":null,"artifact":null}"#,
-        r#"{"name":"curl","sources":["explicit","baseline"],"origin":"builtin","version":null,"artifact":null}"#,
-        r#"{"name":"curl","sources":[],"origin":"builtin","version":null,"artifact":null}"#,
-        r#"{"name":"curl","sources":["baseline"],"origin":"builtin","version":null,"artifact":null,"extra":1}"#,
+        (
+            concat!(
+                r#"{"name":"curl","sources":["baseline"],"origin":"builtin","version":null,"#,
+                r#""artifact":{"sha256":"306c6ca7407560340797866e077e053627ad409277d1b9da58106fce4cf717cb","location":"x"}}"#
+            ),
+            "origin that disagrees with its artifact",
+        ),
+        (
+            r#"{"name":"curl","sources":["baseline","baseline"],"origin":"builtin","version":null,"artifact":null}"#,
+            "unsorted or duplicate sources",
+        ),
+        (
+            r#"{"name":"curl","sources":["explicit","baseline"],"origin":"builtin","version":null,"artifact":null}"#,
+            "unsorted or duplicate sources",
+        ),
+        (
+            r#"{"name":"curl","sources":[],"origin":"builtin","version":null,"artifact":null}"#,
+            "has no sources",
+        ),
+        (
+            r#"{"name":"curl","sources":["baseline"],"origin":"builtin","version":null,"artifact":null,"extra":1}"#,
+            "unknown field",
+        ),
     ];
-    for json in mismatched {
-        assert!(
-            serde_json::from_str::<BuiltExtension>(json).is_err(),
-            "{json}"
-        );
+    for (json, refusal) in mismatched {
+        let error = serde_json::from_str::<BuiltExtension>(json).unwrap_err();
+        assert!(error.to_string().contains(refusal), "{json}: {error}");
     }
 }
 
@@ -629,7 +689,13 @@ fn built_extension_invariants_are_refused() {
 fn requested_extensions_refuse_the_provider_only_dependency_source() {
     let requested = r#"[{"name":"zlib","sources":["dependency"]}]"#;
 
-    assert!(serde_json::from_str::<ResolvedExtensions>(requested).is_err());
+    let error = serde_json::from_str::<ResolvedExtensions>(requested).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("provider-only dependency source"),
+        "{error}"
+    );
     assert!(
         serde_json::from_str::<ResolvedExtensions>(r#"[{"name":"zlib","sources":["baseline"]}]"#)
             .is_ok()

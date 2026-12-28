@@ -14,6 +14,7 @@
 //!   selection.toml                   default build name and generation id
 //!   generations/<id>/                frozen, read-only PHP runtime tree
 //!   generations/.retired-<id>-<n>/   generation being deleted by gc
+//!   php/<id>/php                     link to the generation's `worker` (Unix)
 //!   staging/  transactions/  .publication.lock
 //! ```
 //!
@@ -65,8 +66,7 @@ pub(crate) const IDENTITY_LIMITS: TreeLimits = TreeLimits {
 const SELECTOR_MINIMUM_LENGTH: usize = 12;
 
 /// A full 64-character [`BuildId`] or a unique prefix (at least 12 lowercase
-/// hex characters) used to pick a generation in [`BuildStore::show`] or
-/// [`BuildStore::select`].
+/// hex characters) used to pick a generation in [`BuildStore::select`].
 ///
 /// # Example
 ///
@@ -87,9 +87,6 @@ const SELECTOR_MINIMUM_LENGTH: usize = 12;
 pub struct BuildSelector(String);
 
 impl BuildSelector {
-    /// The fewest hex characters a selector may have.
-    pub const MINIMUM_LENGTH: usize = SELECTOR_MINIMUM_LENGTH;
-
     /// Parses 12 to 64 lowercase hex characters.
     pub fn parse(value: impl AsRef<str>) -> Result<Self, BuildSelectorError> {
         let value = value.as_ref();
@@ -110,11 +107,6 @@ impl BuildSelector {
         }
 
         Ok(Self(value.to_owned()))
-    }
-
-    /// Returns the selector text.
-    pub fn as_str(&self) -> &str {
-        &self.0
     }
 
     /// Whether `generation` starts with this selector.
@@ -194,11 +186,6 @@ impl BuildState {
             Self::Publishing => "publishing",
             Self::Damaged { .. } => "damaged",
         }
-    }
-
-    /// Whether the tree is well-formed and frozen.
-    pub fn is_ready(&self) -> bool {
-        matches!(self, Self::Ready)
     }
 
     /// What violates the tree contract, when the tree is damaged.
@@ -287,12 +274,13 @@ pub struct BuildStoreListing {
     /// The generations, ordered by id. `.retired-*` entries are not listed.
     pub builds: Vec<BuildEntry>,
 
-    /// `generations/` entries whose names are neither a generation id nor
-    /// `.retired-*`.
+    /// Entries of `generations/`, `staging/` and `transactions/` that the store
+    /// did not create, such as a `.DS_Store`, relative to its root. The store
+    /// leaves them alone.
     pub unrecognized: Vec<String>,
 
-    /// Entries in `transactions/`. A publisher or selection resumes each one the
-    /// next time it acquires the lock.
+    /// Transactions in `transactions/`. A publisher or selection resumes each one
+    /// the next time it acquires the lock.
     pub pending_transactions: usize,
 }
 
@@ -361,7 +349,7 @@ pub enum BuildKeepReason {
 
     /// A lease is held on it.
     ///
-    /// On Windows, another program holding its folder open without sharing
+    /// On Windows, another program holding its directory open without sharing
     /// delete, such as Explorer, also keeps it; a later collection retries.
     Leased,
 
@@ -402,8 +390,8 @@ pub struct KeptBuild {
     pub reason: BuildKeepReason,
 }
 
-/// What happened to a `.retired-*` entry that an earlier collection left behind.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// What happened to an entry whose build is gone.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CleanLeftoverOutcome {
     /// It was thawed and deleted.
     Removed,
@@ -414,26 +402,42 @@ pub enum CleanLeftoverOutcome {
     /// A lease still holds it, so it stays.
     ///
     /// On Windows, a file in it that is still in use, such as a running
-    /// `worker.exe`, or another program holding its folder open also keeps it;
+    /// `worker.exe`, or another program holding its directory open also keeps it;
     /// a later collection retries.
     Leased,
+
+    /// The operating system refused to remove it. A later collection retries.
+    NotRemoved {
+        /// What the operating system answered.
+        reason: String,
+    },
 }
 
 impl CleanLeftoverOutcome {
     /// The stable snake_case name `ripht` emits as a leftover's `outcome`.
-    pub fn code(self) -> &'static str {
+    pub fn code(&self) -> &'static str {
         match self {
             Self::Removed => "removed",
             Self::WouldRemove => "would_remove",
             Self::Leased => "leased",
+            Self::NotRemoved { .. } => "not_removed",
+        }
+    }
+
+    /// Why the entry could not be removed.
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Removed | Self::WouldRemove | Self::Leased => None,
+            Self::NotRemoved { reason } => Some(reason),
         }
     }
 }
 
-/// A `.retired-*` entry left by an interrupted collection.
+/// An entry whose build is gone: a `.retired-*` directory left by an
+/// interrupted collection, or a PHP link that could not be removed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CleanLeftover {
-    /// The directory name inside `generations/`.
+    /// The directory name inside `generations/`, or `php/<id>` for a PHP link.
     pub name: String,
 
     /// What the collection did with it.
@@ -455,10 +459,11 @@ pub struct BuildCleanReport {
     /// Generations kept, with the reason.
     pub kept: Vec<KeptBuild>,
 
-    /// `.retired-*` entries from an interrupted collection.
+    /// `.retired-*` entries from an interrupted collection, and PHP links that
+    /// could not be removed.
     pub leftovers: Vec<CleanLeftover>,
 
-    /// Entries in `transactions/` at the time of a dry run; always 0 after a real
+    /// Transactions in `transactions/` at the time of a dry run; always 0 after a real
     /// collection, which resumes them first.
     pub pending_transactions: usize,
 }
@@ -698,7 +703,7 @@ pub enum BuildStoreError<E> {
     /// changing.
     ///
     /// On Windows, [`BuildStore::remove_name`] also returns it while another
-    /// program holds the build's folder open.
+    /// program holds the build's directory open.
     #[cfg_attr(unix, error("the PHP build is busy"))]
     #[cfg_attr(not(unix), error("the PHP build is in use"))]
     LeaseContended,
@@ -814,6 +819,7 @@ impl<E> BuildStoreError<E> {
 ///   selection.toml                   default build name and generation id
 ///   generations/<id>/                frozen, read-only runtime tree
 ///   generations/.retired-<id>-<n>/   generation being deleted by gc
+///   php/<id>/php                     link to the generation's `worker` (Unix)
 ///   staging/  transactions/  .publication.lock
 /// ```
 ///
@@ -839,12 +845,14 @@ impl<E> BuildStoreError<E> {
 ///
 /// # Locking, reads, and leases
 ///
-/// - [`Self::list`] and [`Self::show`] never take the publisher lock or modify
-///   the store; they work even while another process is installing a build.
-/// - [`Self::install`] and [`Self::select`] retry a busy lock with bounded
-///   backoff so concurrent callers installing or selecting the same build
-///   converge cleanly. [`Self::clean`] fails fast when the lock is busy so
-///   cleanup never stalls behind a slow copy.
+/// - Listing, looking up and leasing builds never takes the publisher lock or
+///   modifies the store, so it works while another process installs a build.
+/// - Installing, selecting and naming a build waits, without a time limit, until
+///   no other process writes to the store. A second install of the same build
+///   then reuses the first one's. The validator runs under the lock, so it must
+///   not write to the same store.
+/// - [`Self::clean`] doesn't wait: it returns
+///   [`BuildPublicationStoreError::PublisherBusy`] while another process writes.
 /// - [`Self::lease_current`] holds a shared `flock` (on Unix) or non-delete
 ///   handle (on Windows) on the generation directory so [`Self::clean`] skips
 ///   builds that active workers are using. Leases and garbage collection
@@ -922,36 +930,18 @@ where
         }
     }
 
-    /// Shows the one generation `selector` names, without changing the store.
-    pub fn show(
-        &self,
-        selector: &BuildSelector,
-        verification: BuildVerificationMode,
-    ) -> Result<BuildEntry, BuildStoreError<E>> {
-        #[cfg(any(unix, windows))]
-        {
-            reader::show(&self.root, &self.validator, selector, verification)
-        }
-
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = (selector, verification);
-
-            Err(unsupported())
-        }
-    }
-
     /// Publishes the runtime tree at `source` as a generation named by its digest.
     ///
     /// The tree is copied into a store-owned stage under the publisher lock,
-    /// hashed, validated, frozen, and moved into `generations/`. `activation` is
-    /// `None` to leave `current` untouched, so a later [`BuildStore::select`]
-    /// decides. Publishing content that already exists reuses the generation.
-    /// The source must be a complete tree of regular files and directories; a
-    /// symbolic link, hard link, device, or non-ASCII name is refused before
-    /// anything is published.
+    /// hashed, validated, frozen, and moved into `generations/`. `current` stays
+    /// as it is until [`BuildStore::select`] changes it. Publishing content that
+    /// already exists reuses the generation, and makes it read-only again if it
+    /// is writable. The source must be a complete tree of regular files and
+    /// directories; a symbolic link, hard link, device, or non-ASCII name is
+    /// refused before anything is published.
     ///
     /// The lock is taken here, after the source exists, and released on return.
+    /// While another process writes to the store, this call waits for it.
     pub fn install(&self, source: &Path) -> Result<BuildPublicationOutcome, BuildStoreError<E>> {
         #[cfg(any(unix, windows))]
         {
@@ -1086,7 +1076,7 @@ where
 
     /// Removes a build name. Collection removes the generation when nothing uses it.
     ///
-    /// On Windows, another program holding the build's folder open without
+    /// On Windows, another program holding the build's directory open without
     /// sharing delete, such as Explorer, refuses the removal as in use.
     pub fn remove_name(&self, name: &BuildName) -> Result<BuildId, BuildStoreError<E>> {
         #[cfg(any(unix, windows))]
@@ -1211,14 +1201,15 @@ where
     /// A real collection takes the publisher lock, finishes pending transactions,
     /// then retires each candidate by renaming it to
     /// `generations/.retired-<id>-<n>`, thaws it, and deletes it. It also
-    /// finishes any `.retired-*` entry an interrupted collection left. It never
+    /// finishes any `.retired-*` entry an interrupted collection left, and
+    /// removes the `php/<id>` link of every generation that is gone. It never
     /// touches the generation `current` names, even when that generation is
     /// damaged, and never touches a generation whose lease is held. A pending
     /// transaction that cannot be resumed stops the collection with the storage
     /// error. A `current` that is not a pointer to any generation stops it with
     /// [`BuildStoreError::CurrentUnusable`]; [`BuildStore::select`] repairs it.
     ///
-    /// On Windows, another program holding a generation's folder open without
+    /// On Windows, another program holding a generation's directory open without
     /// sharing delete, such as Explorer, keeps it as
     /// [`BuildKeepReason::Leased`], and a retired directory whose files are
     /// still in use, such as a running `worker.exe`, stays for a later

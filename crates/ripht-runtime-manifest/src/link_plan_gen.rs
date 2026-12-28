@@ -63,9 +63,16 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::build_contract::complete_generated_platform_directives;
+use crate::digest::directives_sha256;
 
 /// File name of the Windows embed SAPI library inside the prefix's `lib/`.
 const EMBED_LIBRARY: &str = "php8embed.lib";
+
+/// What to do about a prefix no plan can be derived from.
+const REBUILD: &str = "Rebuild the prefix with this Ripht";
+
+const PHP_CONFIG_LIBS: &str = "php-config --libs";
+const SPC_CONFIG_LIBS: &str = "spc spc-config --libs";
 
 /// Error returned by [`generate`], [`generate_windows`], or [`archive_name`]
 /// when a schema-6 link plan cannot be derived from a prefix.
@@ -78,11 +85,20 @@ pub enum LinkPlanGenerateError {
         /// Cargo's `CARGO_CFG_TARGET_OS`.
         os: String,
     },
-    /// `php-config --libs` or `spc spc-config --libs` produced no library
-    /// tokens.
-    NoLibs(PathBuf),
+    /// The command that lists the prefix's libraries produced no tokens.
+    NoLibs {
+        /// The PHP prefix the plan is for.
+        prefix: PathBuf,
+        /// `php-config --libs` or `spc spc-config --libs`.
+        command: &'static str,
+    },
     /// A token in the library list has no known Cargo link-directive mapping.
-    UnknownToken(String),
+    UnknownToken {
+        /// The token as the command printed it.
+        token: String,
+        /// `php-config --libs` or `spc spc-config --libs`.
+        command: &'static str,
+    },
     /// `<prefix>/lib/` contains zero or more than one `libclang_rt*.a` file on
     /// macOS.
     CompilerRt {
@@ -111,35 +127,26 @@ impl std::fmt::Display for LinkPlanGenerateError {
                 "link-plan generation is verified on macOS only; target OS is {os}. \
                  Supply a staged plan in the prefix instead"
             ),
-            Self::NoLibs(prefix) => write!(
+            Self::NoLibs { prefix, command } => write!(
                 f,
-                "php-config --libs named no libraries for the prefix at {}, and \
-                 a static PHP links against several. A plan built from nothing \
-                 satisfies the contract and then fails the link with undefined \
-                 symbols",
+                "{command} names no libraries for the PHP prefix at {}. {REBUILD}",
                 prefix.display()
             ),
-            Self::UnknownToken(token) => write!(
+            Self::UnknownToken { token, command } => write!(
                 f,
-                "php-config emitted {token:?}, which has no mapping. Refusing rather \
-                 than dropping it: a silently missing linker input surfaces as an \
-                 undefined symbol with no trail back to here"
+                "{command} names '{token}', which Ripht can't link. {REBUILD}"
             ),
             Self::CompilerRt { found } => write!(
                 f,
-                "the prefix's lib/ holds {found} libclang_rt*.a archives and \
-                 exactly one is required: libphp.a resolves __chkstk_darwin, \
-                 __clear_cache and __isPlatformVersionAtLeast from it, and \
-                 neither a missing archive nor an ambiguous choice can be \
-                 guessed at"
+                "the prefix's lib/ holds {found} libclang_rt*.a archives, and libphp.a \
+                 needs exactly one. {REBUILD}"
             ),
             Self::Archives(why) => {
                 write!(f, "reading the prefix's lib/: {why}")
             }
             Self::NoEmbedLibrary => write!(
                 f,
-                "the library list names no {EMBED_LIBRARY} present in the prefix's lib/, and \
-                 the embed SAPI is the library the plan exists to link"
+                "{SPC_CONFIG_LIBS} names no {EMBED_LIBRARY} present in the prefix's lib/. {REBUILD}"
             ),
             Self::UnsupportedWindowsEnv { env } => write!(
                 f,
@@ -185,7 +192,7 @@ pub fn generate(
         "target": { "os": target_os, "arch": target_arch, "env": target_env },
         "archives": archives,
         "directives": directives,
-        "directives_sha256": directives_digest(&directives),
+        "directives_sha256": directives_sha256(&directives),
         // Both keys are required by the contract and empty is legal. Ripht
         // records no compiler or SDK identity because it did not build the
         // prefix and will not claim to know what did.
@@ -210,17 +217,22 @@ fn directives(libs: &str, prefix: &Path) -> Result<Vec<String>, LinkPlanGenerate
 
     let tokens: Vec<&str> = libs.split_whitespace().collect();
     if tokens.is_empty() {
-        return Err(LinkPlanGenerateError::NoLibs(prefix.to_path_buf()));
+        return Err(LinkPlanGenerateError::NoLibs {
+            prefix: prefix.to_path_buf(),
+            command: PHP_CONFIG_LIBS,
+        });
     }
 
+    let unknown = |token: &str| LinkPlanGenerateError::UnknownToken {
+        token: token.to_owned(),
+        command: PHP_CONFIG_LIBS,
+    };
     let mut index = 0;
     while index < tokens.len() {
         let token = tokens[index];
         match token {
             "-framework" => {
-                let name = tokens
-                    .get(index + 1)
-                    .ok_or_else(|| LinkPlanGenerateError::UnknownToken(token.to_string()))?;
+                let name = tokens.get(index + 1).ok_or_else(|| unknown(token))?;
                 out.push(format!("rustc-link-lib=framework={name}"));
                 index += 2;
             }
@@ -234,7 +246,7 @@ fn directives(libs: &str, prefix: &Path) -> Result<Vec<String>, LinkPlanGenerate
                 out.push(format!("rustc-link-lib=dylib={}", &token[2..]));
                 index += 1;
             }
-            _ => return Err(LinkPlanGenerateError::UnknownToken(token.to_string())),
+            _ => return Err(unknown(token)),
         }
     }
 
@@ -305,8 +317,7 @@ fn suffixed_archive_name(
         .map(|name| Some(name.to_string()))
         .ok_or_else(|| {
             LinkPlanGenerateError::Archives(format!(
-                "{} is not valid UTF-8, and an archive that cannot be named \
-                 cannot be declared in a plan",
+                "the archive name {} is not valid UTF-8",
                 entry.to_string_lossy()
             ))
         })
@@ -332,18 +343,6 @@ fn archive_record(prefix: &Path, name: &str) -> Result<serde_json::Value, LinkPl
         "path": format!("lib/{name}"),
         "sha256": format!("{:x}", Sha256::digest(&bytes)),
     }))
-}
-
-/// sha256 over each directive followed by a newline — the contract's own
-/// definition, restated here because the plan has to carry the seal it will be
-/// checked against.
-fn directives_digest(directives: &[String]) -> String {
-    let mut hasher = Sha256::new();
-    for directive in directives {
-        hasher.update(directive.as_bytes());
-        hasher.update(b"\n");
-    }
-    format!("{:x}", hasher.finalize())
 }
 
 /// Generates a schema-6 Windows MSVC link plan as JSON bytes from `prefix` and
@@ -373,7 +372,10 @@ pub fn generate_windows(
 
     let tokens = windows_tokens(spc_libs);
     if tokens.is_empty() {
-        return Err(LinkPlanGenerateError::NoLibs(prefix.to_path_buf()));
+        return Err(LinkPlanGenerateError::NoLibs {
+            prefix: prefix.to_path_buf(),
+            command: SPC_CONFIG_LIBS,
+        });
     }
 
     let libraries = read_windows_lib(prefix)?;
@@ -388,7 +390,10 @@ pub fn generate_windows(
             continue;
         }
         let Some(stem) = msvc_library_stem(&token) else {
-            return Err(LinkPlanGenerateError::UnknownToken(token));
+            return Err(LinkPlanGenerateError::UnknownToken {
+                token,
+                command: SPC_CONFIG_LIBS,
+            });
         };
 
         let static_first = [format!("{stem}_a.lib"), format!("{stem}.lib")];
@@ -423,7 +428,7 @@ pub fn generate_windows(
         "target": { "os": "windows", "arch": target_arch, "env": target_env },
         "archives": archives,
         "directives": directives,
-        "directives_sha256": directives_digest(&directives),
+        "directives_sha256": directives_sha256(&directives),
         // Ripht records no compiler or SDK identity; the prefix's provenance
         // lives beside it, not in the plan.
         "platform_inputs": { "compiler_sha256": "", "sdk_sha256": "" },

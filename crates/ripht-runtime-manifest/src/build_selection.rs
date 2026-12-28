@@ -17,6 +17,7 @@ use thiserror::Error;
 use toml_edit::{DocumentMut, Item, value};
 
 use crate::PhpRelease;
+use crate::digest::is_sha256;
 
 /// File inside a build store mapping [`BuildName`] labels to [`BuildId`]
 /// hashes (`names.toml`).
@@ -47,11 +48,7 @@ impl BuildId {
     pub fn parse(value: impl Into<String>) -> Result<Self, BuildIdError> {
         let value = value.into();
 
-        if value.len() != 64
-            || !value
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-        {
+        if !is_sha256(&value) {
             return Err(BuildIdError { value });
         }
 

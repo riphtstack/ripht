@@ -18,6 +18,9 @@ use axum::body::Body;
 use http_body::{Body as HttpBody, Frame, SizeHint};
 
 const MAX_LOG_PATH_BYTES: usize = 4096;
+/// The status nginx logs for a client that left before its answer. No client
+/// ever receives it.
+const CLIENT_CLOSED_REQUEST: u16 = 499;
 
 /// Allocates the next nonzero host request identifier.
 pub(crate) fn next_request_id(counter: &AtomicU64) -> Result<RequestId, RuntimeError> {
@@ -44,7 +47,6 @@ struct AccessState {
     php_terminal: AtomicBool,
     dispatch_terminal: AtomicBool,
     response_finalized: AtomicBool,
-    abandoned: AtomicBool,
     php: Mutex<Option<PhpExecutionReport>>,
     /// The request's call tree, when the worker recorded one. Held beside the
     /// PHP fields so it is emitted with the same correlation id as the access
@@ -53,6 +55,76 @@ struct AccessState {
     failure: Mutex<Option<RequestOutcome>>,
     facts: FactPublisher,
     emitted: AtomicBool,
+}
+
+impl AccessState {
+    fn record_failure(&self, failure: RequestOutcome) {
+        if failure == RequestOutcome::ClientClosed {
+            self.client_closed.store(true, Ordering::Release);
+        }
+        let mut current = lock(&self.failure);
+        if current.is_none_or(|existing| failure.rank() > existing.rank()) {
+            *current = Some(failure);
+        }
+    }
+
+    fn completion(&self) -> RequestCompletion {
+        let php = lock(&self.php).clone();
+        let client_closed = self.client_closed.load(Ordering::Acquire)
+            || php.as_ref().is_some_and(|report| report.client_closed);
+
+        RequestCompletion {
+            request_id: self.request_id,
+            method: self.method.clone(),
+            path: self.path.clone(),
+            route: *lock(&self.route),
+            status_code: self.status.load(Ordering::Acquire),
+            duration_ns: u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            response_bytes: self.response_bytes.load(Ordering::Relaxed),
+            client_closed,
+            outcome: (*lock(&self.failure)).unwrap_or(RequestOutcome::Completed),
+            php,
+        }
+    }
+
+    /// Publishes the request's facts, the first time only.
+    fn emit(&self) {
+        if self.emitted.swap(true, Ordering::AcqRel) {
+            return;
+        }
+
+        let completion = self.completion();
+
+        // Published before completion so one subscriber can correlate and
+        // render the tree without a second request-observation path.
+        if let Some(trace) = lock(&self.trace).take() {
+            let _outcome = self
+                .facts
+                .publish(HostFact::RequestTraced(RequestTrace::new(
+                    self.request_id,
+                    trace,
+                )));
+        }
+
+        let _outcome = self.facts.publish(HostFact::RequestCompleted(completion));
+    }
+}
+
+/// Records a request that never reached its end. One without an answer lost its
+/// client while it waited.
+impl Drop for AccessState {
+    fn drop(&mut self) {
+        if *self.emitted.get_mut() {
+            return;
+        }
+        if *self.response_finalized.get_mut() {
+            self.record_failure(RequestOutcome::Canceled);
+        } else {
+            *self.status.get_mut() = CLIENT_CLOSED_REQUEST;
+            self.record_failure(RequestOutcome::ClientClosed);
+        }
+        self.emit();
+    }
 }
 
 /// Cloneable handle carried by HTTP and worker completion paths.
@@ -79,7 +151,6 @@ impl AccessObserver {
             php_terminal: AtomicBool::new(true),
             dispatch_terminal: AtomicBool::new(false),
             response_finalized: AtomicBool::new(false),
-            abandoned: AtomicBool::new(false),
             php: Mutex::new(None),
             trace: Mutex::new(None),
             failure: Mutex::new(None),
@@ -111,6 +182,7 @@ impl AccessObserver {
         let failure = match error {
             RuntimeError::RequestTimeout => RequestOutcome::Timeout,
             RuntimeError::RequestCanceled => RequestOutcome::Canceled,
+            RuntimeError::ControlReceiverClosed => RequestOutcome::ClientClosed,
             RuntimeError::ResponseProjection(_) | RuntimeError::RequestFrame(_) => {
                 RequestOutcome::ProjectionError
             }
@@ -118,7 +190,9 @@ impl AccessObserver {
             RuntimeError::Cleanup { .. }
             | RuntimeError::StopFailures(_)
             | RuntimeError::SpawnCleanup(_) => RequestOutcome::CleanupError,
-            RuntimeError::Admission(_) => RequestOutcome::Rejected,
+            RuntimeError::Admission(_) | RuntimeError::RequestPayloadTooLarge { .. } => {
+                RequestOutcome::Rejected
+            }
             _ => RequestOutcome::WorkerError,
         };
         self.record_failure(failure);
@@ -170,13 +244,10 @@ impl AccessObserver {
         self.try_emit();
     }
 
-    fn mark_abandoned(&self) {
-        self.record_failure(RequestOutcome::Canceled);
-        self.0.abandoned.store(true, Ordering::Release);
-        self.0.body_terminal.store(true, Ordering::Release);
-        self.0.php_terminal.store(true, Ordering::Release);
-        self.0.dispatch_terminal.store(true, Ordering::Release);
-        self.try_emit();
+    /// No worker runs this PHP request, or none does any more.
+    pub(crate) fn mark_not_running(&self) {
+        self.mark_php_terminal();
+        self.mark_dispatch_terminal(None);
     }
 
     pub(crate) fn mark_response_finalized(&self) {
@@ -200,7 +271,6 @@ impl AccessObserver {
     }
 
     pub(crate) fn mark_body_dropped(&self) {
-        self.0.client_closed.store(true, Ordering::Release);
         self.record_failure(RequestOutcome::ClientClosed);
         self.0.body_terminal.store(true, Ordering::Release);
         self.try_emit();
@@ -212,79 +282,17 @@ impl AccessObserver {
         self.try_emit();
     }
 
-    fn record_failure(&self, failure: RequestOutcome) {
-        let mut current = lock(&self.0.failure);
-        if current.is_none_or(|existing| failure.rank() > existing.rank()) {
-            *current = Some(failure);
-        }
-    }
-
-    fn completion(&self) -> RequestCompletion {
-        let php = lock(&self.0.php).clone();
-        let client_closed = self.0.client_closed.load(Ordering::Acquire)
-            || php.as_ref().is_some_and(|report| report.client_closed);
-
-        RequestCompletion {
-            request_id: self.0.request_id,
-            method: self.0.method.clone(),
-            path: self.0.path.clone(),
-            route: *lock(&self.0.route),
-            status_code: match self.0.status.load(Ordering::Acquire) {
-                0 => 500,
-                status => status,
-            },
-            duration_ns: u64::try_from(self.0.started.elapsed().as_nanos()).unwrap_or(u64::MAX),
-            response_bytes: self.0.response_bytes.load(Ordering::Relaxed),
-            client_closed,
-            outcome: (*lock(&self.0.failure)).unwrap_or(RequestOutcome::Completed),
-            php,
-        }
+    pub(crate) fn record_failure(&self, failure: RequestOutcome) {
+        self.0.record_failure(failure);
     }
 
     fn try_emit(&self) {
-        if !self.0.body_terminal.load(Ordering::Acquire)
-            || !self.0.php_terminal.load(Ordering::Acquire)
-            || !self.0.dispatch_terminal.load(Ordering::Acquire)
-            || (!self.0.response_finalized.load(Ordering::Acquire)
-                && !self.0.abandoned.load(Ordering::Acquire))
-            || self.0.emitted.load(Ordering::Acquire)
-        {
-            return;
-        }
-        if self
-            .0
-            .emitted
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return;
-        }
-
-        let completion = self.completion();
-
-        // Published before completion so one subscriber can correlate and
-        // render the tree without a second request-observation path.
-        if let Some(trace) = lock(&self.0.trace).take() {
-            let _outcome = self
-                .0
-                .facts
-                .publish(HostFact::RequestTraced(RequestTrace::new(
-                    self.0.request_id,
-                    trace,
-                )));
-        }
-
-        let _outcome = self.0.facts.publish(HostFact::RequestCompleted(completion));
-    }
-}
-
-impl Drop for AccessObserver {
-    fn drop(&mut self) {
-        if Arc::strong_count(&self.0) == 1
+        if self.0.body_terminal.load(Ordering::Acquire)
+            && self.0.php_terminal.load(Ordering::Acquire)
             && self.0.dispatch_terminal.load(Ordering::Acquire)
-            && !self.0.emitted.load(Ordering::Acquire)
+            && self.0.response_finalized.load(Ordering::Acquire)
         {
-            self.mark_abandoned();
+            self.0.emit();
         }
     }
 }
@@ -315,14 +323,18 @@ impl Drop for ObserverLease {
 pub(crate) struct ObservedBody {
     inner: Body,
     observer: AccessObserver,
+    /// Bytes of the declared `Content-Length` not sent yet. Hyper stops reading
+    /// a body at that length, before the body itself reports its end.
+    unsent: Option<u64>,
     terminal: bool,
 }
 
 impl ObservedBody {
-    pub(crate) fn new(inner: Body, observer: AccessObserver) -> Self {
+    pub(crate) fn new(inner: Body, length: Option<u64>, observer: AccessObserver) -> Self {
         Self {
             inner,
             observer,
+            unsent: length,
             terminal: false,
         }
     }
@@ -340,6 +352,9 @@ impl HttpBody for ObservedBody {
             std::task::Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
                     self.observer.add_response_bytes(data.len());
+                    if let Some(unsent) = &mut self.unsent {
+                        *unsent = unsent.saturating_sub(data.len() as u64);
+                    }
                 }
                 std::task::Poll::Ready(Some(Ok(frame)))
             }
@@ -358,7 +373,7 @@ impl HttpBody for ObservedBody {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
+        self.unsent == Some(0) || self.inner.is_end_stream()
     }
 
     fn size_hint(&self) -> SizeHint {
@@ -369,7 +384,7 @@ impl HttpBody for ObservedBody {
 impl Drop for ObservedBody {
     fn drop(&mut self) {
         if !self.terminal {
-            if self.inner.is_end_stream() {
+            if self.is_end_stream() {
                 self.terminal = true;
                 self.observer.mark_body_complete();
             } else {
@@ -486,6 +501,18 @@ mod tests {
     }
 
     #[test]
+    fn a_request_too_large_for_a_worker_is_rejected() {
+        let (observer, _subscriber) = observer(request_id(15), "POST", "/upload");
+
+        observer.mark_runtime_error(&RuntimeError::RequestPayloadTooLarge {
+            length: 2,
+            limit: 1,
+        });
+
+        assert_eq!(*lock(&observer.0.failure), Some(RequestOutcome::Rejected));
+    }
+
+    #[test]
     fn static_completion_publishes_one_normalized_fact() {
         let (observer, mut subscriber) = observer(request_id(7), "GET", "/asset?token=secret");
         observer.set_route(RequestRoute::Static);
@@ -512,6 +539,59 @@ mod tests {
         assert!(matches!(
             subscriber.try_receive(),
             Ok(HostFact::RequestCompleted(_))
+        ));
+    }
+
+    #[test]
+    fn a_request_dropped_before_its_answer_is_recorded_once() {
+        let (observer, mut subscriber) = observer(request_id(14), "GET", "/page");
+        observer.set_route(RequestRoute::FrontController);
+        observer.observe_php_event(&PhpResponseEvent::Head {
+            status: 200,
+            headers: Vec::new(),
+        });
+        let clone = observer.clone();
+        drop(observer);
+        assert_eq!(subscriber.try_receive(), Err(FactReceiveError::Empty));
+        drop(clone);
+
+        assert!(matches!(
+            subscriber.try_receive(),
+            Ok(HostFact::RequestCompleted(completion))
+                if (completion.status_code, completion.client_closed, completion.outcome)
+                    == (499, true, RequestOutcome::ClientClosed)
+        ));
+        assert_eq!(subscriber.try_receive(), Err(FactReceiveError::Closed));
+    }
+
+    #[test]
+    fn a_client_that_leaves_as_its_script_starts_is_no_worker_error() {
+        let (observer, mut subscriber) = observer(request_id(17), "GET", "/page");
+        observer.set_route(RequestRoute::FrontController);
+        observer.mark_dispatch_terminal(Some(&RuntimeError::ControlReceiverClosed));
+        drop(observer);
+
+        assert!(matches!(
+            subscriber.try_receive(),
+            Ok(HostFact::RequestCompleted(completion))
+                if completion.outcome == RequestOutcome::ClientClosed
+        ));
+    }
+
+    #[test]
+    fn an_answered_request_dropped_before_its_cleanup_is_canceled() {
+        let (observer, mut subscriber) = observer(request_id(16), "GET", "/page");
+        observer.set_route(RequestRoute::FrontController);
+        observer.set_status(200);
+        observer.mark_response_finalized();
+        observer.mark_body_complete();
+        drop(observer);
+
+        assert!(matches!(
+            subscriber.try_receive(),
+            Ok(HostFact::RequestCompleted(completion))
+                if (completion.status_code, completion.client_closed, completion.outcome)
+                    == (200, false, RequestOutcome::Canceled)
         ));
     }
 
@@ -562,7 +642,7 @@ mod tests {
             },
         });
 
-        let completion = observer.completion();
+        let completion = observer.0.completion();
 
         assert!(completion.client_closed);
         assert_eq!(completion.outcome, RequestOutcome::ClientClosed);
@@ -576,7 +656,7 @@ mod tests {
         observer.set_status(200);
         observer.mark_response_finalized();
         observer.mark_dispatch_terminal(None);
-        let mut body = ObservedBody::new(Body::empty(), observer.clone());
+        let mut body = ObservedBody::new(Body::empty(), None, observer.clone());
         assert!(body.frame().await.is_none());
         drop(body);
 
@@ -589,7 +669,7 @@ mod tests {
     }
 
     #[test]
-    fn php_completion_preserves_report_without_message_text() {
+    fn a_completion_keeps_the_report_php_sent() {
         let (observer, mut subscriber) = observer(request_id(8), "GET", "/");
         observer.set_route(RequestRoute::FrontController);
         observer.observe_php_event(&PhpResponseEvent::Head {
@@ -609,7 +689,7 @@ mod tests {
                 abort_reason: None,
                 messages: vec![PhpExecutionMessage {
                     level: PhpMessageLevel::Warning,
-                    message: "secret=do-not-log".to_string(),
+                    message: "Undefined variable $name".to_string(),
                 }],
             },
         });
@@ -620,7 +700,7 @@ mod tests {
 
         assert!(php.succeeded);
         assert_eq!(php.post_finish_duration_ns, Some(2_500));
-        assert_eq!(php.messages.len(), 1);
+        assert_eq!(php.messages[0].message, "Undefined variable $name");
     }
 
     #[test]

@@ -1,7 +1,8 @@
 <?php
 
-// A recursion deeper than the tracer records.
+declare(strict_types=1);
 
+// A recursion deeper than the tracer records.
 namespace Deep;
 
 class Recur

@@ -13,6 +13,7 @@
 //!
 //! Run: `cargo run --example php_host`
 //!      `cargo run --example php_host -- --mode script-file`
+//!      `cargo run --example php_host -- --address 127.0.0.1:9088 --root crates/ripht-host/examples/fixtures --mode front-controller`
 //!
 //! ```text
 //! request                     front-controller            script-file

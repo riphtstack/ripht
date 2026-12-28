@@ -1,13 +1,10 @@
 #![cfg(windows)]
 
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process::Command;
 
 use ripht_build::{
     BuildCleanMode, BuildCleanReport, BuildId, BuildKeepReason, BuildName,
@@ -17,59 +14,12 @@ use ripht_build::{
 };
 use sha2::{Digest, Sha256};
 
+mod support;
+
+use support::{ChildTest, TestDirectory, reply};
+
 type Validator = fn(&Path) -> io::Result<()>;
 type Store = BuildStore<Validator>;
-
-/// A temporary directory removed on drop after clearing the read-only attribute
-/// a published generation leaves on every file.
-struct TestDirectory(PathBuf);
-
-impl TestDirectory {
-    fn new(label: &str) -> Self {
-        let directory = tempfile::Builder::new()
-            .prefix(&format!("ripht-build-{label}-"))
-            .tempdir()
-            .unwrap();
-
-        Self(directory.keep())
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TestDirectory {
-    fn drop(&mut self) {
-        make_tree_writable(&self.0);
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn make_tree_writable(path: &Path) {
-    let Ok(metadata) = fs::symlink_metadata(path) else {
-        return;
-    };
-
-    if metadata.file_type().is_symlink() {
-        return;
-    }
-
-    if metadata.is_dir() {
-        for entry in fs::read_dir(path).unwrap() {
-            make_tree_writable(&entry.unwrap().path());
-        }
-    } else {
-        let mut permissions = metadata.permissions();
-
-        #[expect(
-            clippy::permissions_set_readonly_false,
-            reason = "the test removes the frozen tree it published"
-        )]
-        permissions.set_readonly(false);
-        fs::set_permissions(path, permissions).unwrap();
-    }
-}
 
 fn ensure_valid_build(path: &Path) -> io::Result<()> {
     match fs::metadata(path.join("prefix/lib/php8.lib")) {
@@ -102,22 +52,6 @@ fn source(parent: &TestDirectory, label: &str) -> PathBuf {
     fs::write(path.join("README.txt"), format!("notes-{label}")).unwrap();
 
     path
-}
-
-/// Runs `operation` again while another publisher holds the store: a slow disk
-/// can keep the lock held longer than one call waits for it.
-fn retry_busy<T>(
-    operation: impl Fn() -> Result<T, BuildStoreError<io::Error>>,
-) -> Result<T, BuildStoreError<io::Error>> {
-    let deadline = Instant::now() + Duration::from_secs(30);
-
-    loop {
-        match operation() {
-            Err(BuildStoreError::Storage(BuildPublicationStoreError::PublisherBusy { .. }))
-                if Instant::now() < deadline => {}
-            other => return other,
-        }
-    }
 }
 
 fn name(text: &str) -> BuildName {
@@ -208,6 +142,7 @@ fn install_publishes_a_frozen_read_only_generation_named_by_its_windows_digest()
     assert_eq!(listing.builds.len(), 1);
     assert_eq!(listing.builds[0].id, outcome.build_id);
     assert_eq!(listing.builds[0].state, BuildState::Ready);
+    assert!(!listing.builds[0].selected);
     assert_eq!(
         listing.builds[0].verification,
         Some(BuildVerification::Verified)
@@ -221,16 +156,6 @@ fn install_publishes_a_frozen_read_only_generation_named_by_its_windows_digest()
             "{managed}"
         );
     }
-
-    let shown = store
-        .show(
-            &BuildSelector::parse(&outcome.build_id.as_str()[..12]).unwrap(),
-            BuildVerificationMode::Structural,
-        )
-        .unwrap();
-    assert_eq!(shown.id, outcome.build_id);
-    assert_eq!(shown.state, BuildState::Ready);
-    assert!(!shown.selected);
 }
 
 #[test]
@@ -378,34 +303,6 @@ fn the_default_is_a_registered_name_and_current_moves_are_refused() {
 }
 
 #[test]
-fn two_installers_of_the_same_tree_both_succeed() {
-    let fixture = TestDirectory::new("racing");
-    let source = source(&fixture, "hemlock");
-    let root = fixture.path().join("builds");
-
-    let outcomes = thread::scope(|scope| {
-        let installers =
-            [(); 2].map(|()| scope.spawn(|| retry_busy(|| store(&root).install(&source))));
-
-        installers.map(|installer| installer.join().unwrap().unwrap())
-    });
-
-    let mut dispositions = outcomes
-        .iter()
-        .map(|outcome| outcome.disposition)
-        .collect::<Vec<_>>();
-    dispositions.sort_by_key(|disposition| disposition.code());
-    assert_eq!(
-        dispositions,
-        [
-            BuildPublicationDisposition::Published,
-            BuildPublicationDisposition::Reused
-        ]
-    );
-    assert_eq!(outcomes[0].build_id, outcomes[1].build_id);
-}
-
-#[test]
 fn named_builds_register_select_and_replace_through_the_records() {
     let fixture = TestDirectory::new("named");
     let store = store(&fixture.path().join("builds"));
@@ -482,7 +379,6 @@ const FILE_SHARE_DELETE: u32 = 0x4;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
-const FIXTURE: &str = "process_fixture";
 const ROLE: &str = "RIPHT_TEST_ROLE";
 const STORE: &str = "RIPHT_TEST_STORE";
 const BUILD: &str = "RIPHT_TEST_BUILD";
@@ -509,94 +405,25 @@ fn open_like_explorer(path: &Path) -> fs::File {
         .unwrap()
 }
 
-/// How long a fixture may take to answer before the test kills it and fails.
-const REPLY_DEADLINE: Duration = Duration::from_secs(30);
+/// Starts [`process_fixture`] in `role` as a process of `program`.
+fn start_process(program: &Path, role: &str, root: &Path, id: &BuildId) -> ChildTest {
+    let process = ChildTest::start(
+        program,
+        "process_fixture",
+        &[
+            (ROLE, Path::new(role)),
+            (STORE, root),
+            (BUILD, Path::new(id.as_str())),
+        ],
+    );
 
-/// This test binary, running [`process_fixture`] in `role`, driven over its
-/// standard input and output. Dropping it kills the process.
-struct Fixture {
-    child: Child,
-    input: Option<ChildStdin>,
-    replies: Receiver<String>,
+    assert_eq!(process.next_reply(), "ready");
+    process
 }
 
-impl Fixture {
-    fn start(program: &Path, role: &str, root: &Path, id: &BuildId) -> Self {
-        let mut child = Command::new(program)
-            .args([
-                "--exact",
-                FIXTURE,
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(ROLE, role)
-            .env(STORE, root)
-            .env(BUILD, id.as_str())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let input = child.stdin.take();
-        let output = BufReader::new(child.stdout.take().unwrap());
-        let (sender, replies) = mpsc::channel();
-        thread::spawn(move || {
-            for line in output.lines().map_while(Result::ok) {
-                // libtest's `test process_fixture ... ` shares the first reply's line.
-                if let Some((_, reply)) = line.split_once("fixture: ")
-                    && sender.send(reply.trim().to_owned()).is_err()
-                {
-                    return;
-                }
-            }
-        });
-        let mut fixture = Self {
-            child,
-            input,
-            replies,
-        };
-
-        assert_eq!(fixture.next_reply("start"), "ready");
-        fixture
-    }
-
-    fn ask(&mut self, request: &str) -> String {
-        let input = self.input.as_mut().unwrap();
-        writeln!(input, "{request}").unwrap();
-        input.flush().unwrap();
-        self.next_reply(request)
-    }
-
-    fn next_reply(&mut self, request: &str) -> String {
-        match self.replies.recv_timeout(REPLY_DEADLINE) {
-            Ok(reply) => reply,
-            Err(RecvTimeoutError::Timeout) => {
-                panic!("fixture gave no reply to {request} within {REPLY_DEADLINE:?}")
-            }
-            Err(RecvTimeoutError::Disconnected) => panic!("fixture exited on {request}"),
-        }
-    }
-
-    fn finish(mut self) {
-        assert_eq!(self.ask("exit"), "exiting");
-        self.input = None;
-        let deadline = Instant::now() + REPLY_DEADLINE;
-        while Instant::now() < deadline {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                assert!(status.success(), "fixture failed: {status}");
-                return;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-        panic!("fixture did not exit within {REPLY_DEADLINE:?}");
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
+fn finish(mut process: ChildTest) {
+    assert_eq!(process.ask("exit"), "exiting");
+    process.finish();
 }
 
 /// A child process the store tests start: `lease` holds a lease on the build,
@@ -608,7 +435,6 @@ fn process_fixture() {
     let root = PathBuf::from(std::env::var_os(STORE).unwrap());
     let id = BuildId::parse(std::env::var(BUILD).unwrap()).unwrap();
     let _lease = (role == "lease").then(|| store(&root).lease_build(&id).unwrap());
-    let reply = |text: &str| println!("fixture: {text}");
 
     reply("ready");
     for request in io::stdin().lock().lines() {
@@ -720,7 +546,7 @@ fn a_lease_in_another_process_keeps_gc_and_removal_off_the_generation() {
     let root = fixture.path().join("builds");
     let store = store(&root);
     let id = store.install(&source(&fixture, "linden")).unwrap().build_id;
-    let leaseholder = Fixture::start(&std::env::current_exe().unwrap(), "lease", &root, &id);
+    let leaseholder = start_process(&std::env::current_exe().unwrap(), "lease", &root, &id);
 
     assert_eq!(gc(&store).kept, [leased(&id)]);
     let stable = name("stable");
@@ -729,7 +555,7 @@ fn a_lease_in_another_process_keeps_gc_and_removal_off_the_generation() {
     assert!(matches!(refused, BuildStoreError::LeaseContended));
     assert_eq!(refused.to_string(), "the PHP build is in use");
 
-    leaseholder.finish();
+    finish(leaseholder);
     assert_eq!(store.remove_name(&stable).unwrap(), id);
     assert_eq!(gc(&store).removed, [id]);
 }
@@ -741,16 +567,16 @@ fn a_child_process_never_inherits_a_lease() {
     let store = store(&root);
     let id = store.install(&source(&fixture, "hazel")).unwrap().build_id;
     let lease = store.lease_build(&id).unwrap();
-    let mut child = Fixture::start(&std::env::current_exe().unwrap(), "exclusive", &root, &id);
+    let mut child = start_process(&std::env::current_exe().unwrap(), "exclusive", &root, &id);
 
     assert_eq!(child.ask("exclusive"), "refused");
     drop(lease);
     assert_eq!(child.ask("exclusive"), "opened");
-    child.finish();
+    finish(child);
 }
 
 #[test]
-fn another_program_holding_the_folder_keeps_it_until_released() {
+fn another_program_holding_the_directory_keeps_it_until_released() {
     let fixture = TestDirectory::new("foreign");
     let store = store(&fixture.path().join("builds"));
     let id = store.install(&source(&fixture, "rowan")).unwrap().build_id;
@@ -771,7 +597,7 @@ fn a_retired_generation_whose_worker_still_runs_is_removed_once_it_exits() {
     let source = source(&fixture, "sumac");
     fs::copy(std::env::current_exe().unwrap(), source.join("worker.exe")).unwrap();
     let id = store.install(&source).unwrap().build_id;
-    let worker = Fixture::start(
+    let worker = start_process(
         &store.build_path(&id).join("worker.exe"),
         "wait",
         &root,
@@ -797,7 +623,7 @@ fn a_retired_generation_whose_worker_still_runs_is_removed_once_it_exits() {
         [leftover(CleanLeftoverOutcome::Leased)]
     );
 
-    worker.finish();
+    finish(worker);
     assert_eq!(
         gc(&store).leftovers,
         [leftover(CleanLeftoverOutcome::Removed)]

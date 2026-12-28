@@ -1,7 +1,15 @@
 #![cfg(any(unix, windows))]
 
 use std::fs;
+#[cfg(unix)]
+use std::fs::{File, FileTimes};
 use std::path::Path;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
+use std::sync::mpsc;
+#[cfg(unix)]
+use std::thread;
 
 use ripht_build::{
     BuildSapi, PackageSourcePolicy, ResolvedArtifactKind, RuntimeRecipe, static_php_cli,
@@ -11,35 +19,12 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 
+mod support;
+
+use support::{host, target_environment, with_source};
+
 const WINDOWS_TARGET: &str = "x86_64-pc-windows-msvc";
 const SPC_COMMIT: &str = "47643b0d7cb79e875d82b77706671ea1cdfcc3c4";
-
-fn target_environment() -> &'static str {
-    if cfg!(target_env = "musl") {
-        "musl"
-    } else if cfg!(target_env = "gnu") {
-        "gnu"
-    } else {
-        ""
-    }
-}
-
-fn host() -> (&'static str, &'static str) {
-    match (
-        std::env::consts::ARCH,
-        std::env::consts::OS,
-        target_environment(),
-    ) {
-        ("aarch64", "macos", _) => ("aarch64-apple-darwin", "macos-aarch64"),
-        ("x86_64", "macos", _) => ("x86_64-apple-darwin", "macos-x86_64"),
-        ("aarch64", "linux", "musl") => ("aarch64-unknown-linux-musl", "linux-aarch64"),
-        ("x86_64", "linux", "musl") => ("x86_64-unknown-linux-musl", "linux-x86_64"),
-        ("aarch64", "linux", _) => ("aarch64-unknown-linux-gnu", "linux-aarch64"),
-        ("x86_64", "linux", _) => ("x86_64-unknown-linux-gnu", "linux-x86_64"),
-        ("x86_64", "windows", _) => (WINDOWS_TARGET, "windows-x86_64"),
-        _ => panic!("unsupported test target"),
-    }
-}
 
 fn zlib_extensions() -> ripht_runtime_manifest::ResolvedExtensions {
     ExtensionInputs {
@@ -517,6 +502,45 @@ fn directory_backed_output_records_stable_tree_and_replay_archive_identities() {
     );
 }
 
+/// A backup that puts back the times of a directory it has read moves the change time.
+#[cfg(unix)]
+#[test]
+fn output_is_read_while_another_program_puts_back_directory_times() {
+    let workspace = tempdir().unwrap();
+    fixture(workspace.path(), false);
+    let recipe = recipe(PackageSourcePolicy::SourceOnly);
+    let directories = ["", "buildroot", "downloads"].map(|directory| {
+        let directory = File::open(workspace.path().join(directory)).unwrap();
+        let metadata = directory.metadata().unwrap();
+        let times = FileTimes::new()
+            .set_accessed(metadata.accessed().unwrap())
+            .set_modified(metadata.modified().unwrap());
+
+        (directory, times)
+    });
+    let (started, running) = mpsc::channel();
+    let finished = AtomicBool::new(false);
+
+    let refused = thread::scope(|scope| {
+        scope.spawn(|| {
+            while !finished.load(Ordering::Relaxed) {
+                for (directory, times) in &directories {
+                    directory.set_times(*times).unwrap();
+                }
+                let _ = started.send(());
+            }
+        });
+        running.recv().unwrap();
+        let refused =
+            (0..50).find_map(|_| static_php_cli::read_output(&recipe, workspace.path()).err());
+        finished.store(true, Ordering::Relaxed);
+
+        refused
+    });
+
+    assert!(refused.is_none(), "{refused:?}");
+}
+
 #[test]
 fn source_override_restores_declared_provenance_after_local_staging() {
     let workspace = tempdir().unwrap();
@@ -529,14 +553,14 @@ fn source_override_restores_declared_provenance_after_local_staging() {
     )
     .sapi(BuildSapi::Embed)
     .package_source_policy(PackageSourcePolicy::SourceOnly)
-    .source_override(
-        "zlib",
-        "https://example.com/reviewed-zlib.tar.gz",
-        format!("{:x}", Sha256::digest(source)),
-    )
-    .unwrap()
     .build()
     .unwrap();
+    let recipe = with_source(
+        &recipe,
+        "zlib",
+        "https://example.com/reviewed-zlib.tar.gz",
+        &format!("{:x}", Sha256::digest(source)),
+    );
 
     let output = static_php_cli::read_output(&recipe, workspace.path()).unwrap();
     let zlib = output
@@ -633,14 +657,18 @@ fn output_requires_the_static_php_target_contract() {
     let workspace = tempdir().unwrap();
     let manifest_path = workspace.path().join("buildroot/build-manifest.json");
 
-    for (pointer, replacement) in [
-        ("/targets/php/version", json!("8.5.9")),
-        ("/targets/php/thread-safety", json!("zts")),
-        ("/targets/php/sapis", json!(["cli"])),
-        ("/targets/php/extensions/static", json!([])),
-        ("/targets/php/extensions/shared", json!(["zlib"])),
-        ("/targets/php/extensions/all", json!(["zlib", "curl"])),
-        ("/packages/2/type", json!("library")),
+    for (pointer, replacement, refusal) in [
+        ("/targets/php/version", json!("8.5.9"), "8.5.9"),
+        ("/targets/php/thread-safety", json!("zts"), "zts"),
+        ("/targets/php/sapis", json!(["cli"]), "embed"),
+        ("/targets/php/extensions/static", json!([]), "zlib"),
+        ("/targets/php/extensions/shared", json!(["zlib"]), "shared"),
+        (
+            "/targets/php/extensions/all",
+            json!(["zlib", "curl"]),
+            "curl",
+        ),
+        ("/packages/2/type", json!("library"), "zlib"),
     ] {
         fixture(workspace.path(), false);
         let mut manifest: Value =
@@ -652,13 +680,12 @@ fn output_requires_the_static_php_target_contract() {
         )
         .unwrap();
 
-        assert!(
-            static_php_cli::read_output(
-                &recipe(PackageSourcePolicy::PreferBinary),
-                workspace.path()
-            )
-            .is_err()
-        );
+        let error = static_php_cli::read_output(
+            &recipe(PackageSourcePolicy::PreferBinary),
+            workspace.path(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains(refusal), "{pointer}: {error}");
     }
 }
 
@@ -892,10 +919,10 @@ fn output_normalizes_a_relative_in_tree_file_symlink() {
 fn output_rejects_symlink_escape_absolute_cycle_and_directory_targets() {
     use std::os::unix::fs::symlink;
 
-    for (name, target) in [
-        ("escape", "../outside"),
-        ("absolute", "/etc/passwd"),
-        ("directory", "subdirectory"),
+    for (target, refusal) in [
+        ("../outside", "output path"),
+        ("/etc/passwd", "a path led outside of the filesystem"),
+        ("subdirectory", "zlib-src/subdirectory"),
     ] {
         let workspace = tempdir().unwrap();
         fixture(workspace.path(), false);
@@ -903,11 +930,10 @@ fn output_rejects_symlink_escape_absolute_cycle_and_directory_targets() {
         fs::write(workspace.path().join("downloads/outside"), b"outside").unwrap();
         symlink(target, workspace.path().join("downloads/zlib-src/alias")).unwrap();
 
-        assert!(
-            static_php_cli::read_output(&recipe(PackageSourcePolicy::SourceOnly), workspace.path(),)
-                .is_err(),
-            "{name}"
-        );
+        let error =
+            static_php_cli::read_output(&recipe(PackageSourcePolicy::SourceOnly), workspace.path())
+                .unwrap_err();
+        assert!(error.to_string().contains(refusal), "{target}: {error}");
     }
 
     let workspace = tempdir().unwrap();
