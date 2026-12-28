@@ -191,8 +191,11 @@ impl Leader {
 
         match error.raw_os_error() {
             Some(libc::ESRCH) => Ok(ProcessSignalOutcome::Gone),
-            // macOS refuses to signal a group that has only exited members.
-            Some(libc::EPERM) if exited => Ok(ProcessSignalOutcome::Gone),
+            // macOS refuses to signal a group whose members have all exited or
+            // are exiting, and lists neither as a process.
+            Some(libc::EPERM) if exited || ProcessIdentity::read(self.id()) == Ok(None) => {
+                Ok(ProcessSignalOutcome::Gone)
+            }
             _ => Err(error),
         }
     }
@@ -445,3 +448,6 @@ extern "C" fn kill_groups_at_exit() {
         thread::sleep(Duration::from_millis(1));
     }
 }
+
+#[cfg(test)]
+mod tests;
