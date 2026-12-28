@@ -68,6 +68,42 @@ fn defaults_and_file_discovery_keep_path_bases_distinct() {
 }
 
 #[test]
+fn an_unset_public_folder_is_the_one_with_a_front_controller() {
+    let root = tempfile::tempdir().expect("root");
+    let paths = |set: fn(&mut ConfigOverrides)| {
+        let config = ConfigBuilder::new(root.path(), root.path())
+            .overrides(overrides(set))
+            .build()
+            .expect("config");
+        let public = config.public_root().to_path_buf();
+        (public, config.front_controller().to_path_buf(), config)
+    };
+
+    for folder in ["www", "htdocs", "web"] {
+        fs::create_dir(root.path().join(folder)).expect("public folder");
+        fs::write(root.path().join(folder).join("index.php"), "<?php").expect("script");
+        fs::write(root.path().join("ripht.toml"), "[serve]\nworkers = 4\n").expect("config");
+
+        let (public, front_controller, config) = paths(|_| {});
+        assert_eq!(public, Path::new(folder));
+        assert_eq!(front_controller, Path::new(folder).join("index.php"));
+        for key in [ConfigKey::PublicRoot, ConfigKey::FrontController] {
+            assert_eq!(config.origin(key).winner().source, ConfigSource::Default);
+        }
+    }
+
+    let (public, front_controller, _) =
+        paths(|set| set.front_controller = Some(PathBuf::from("public/app.php")));
+    assert_eq!(public, Path::new("public"));
+    assert_eq!(front_controller, Path::new("public/app.php"));
+
+    let (public, front_controller, _) =
+        paths(|set| set.public_root = Some(PathBuf::from("public")));
+    assert_eq!(public, Path::new("public"));
+    assert_eq!(front_controller, Path::new("public/index.php"));
+}
+
+#[test]
 fn trace_patterns_preserve_order_and_all_five_sources() {
     let root = tempfile::tempdir().expect("root");
     fs::write(

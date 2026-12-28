@@ -13,6 +13,9 @@ use std::time::Duration;
 use thiserror::Error;
 use toml_edit::{Document, Item, Key, Table, TableLike, Value};
 
+use crate::EntrypointPolicy;
+use crate::entrypoint::discover_from_root;
+
 mod selection;
 
 pub use selection::PhpSelection;
@@ -25,7 +28,8 @@ pub use selection::PhpSelection;
 #[non_exhaustive]
 pub enum ConfigKey {
     /// `[app] public` — public web directory relative to the app root
-    /// (default: `public`, env override: `RIPHT_APP_PUBLIC`).
+    /// (default: the first of `public`, `web`, `htdocs` and `www` that holds an
+    /// `index.php`, or `public`; env override: `RIPHT_APP_PUBLIC`).
     PublicRoot,
     /// `[app] front_controller` — PHP front controller inside the public
     /// directory (default: `<public>/index.php`, env override:
@@ -208,6 +212,10 @@ impl<T> Setting<T> {
             value,
             origin: ConfigOrigin::default(),
         }
+    }
+
+    fn is_default(&self) -> bool {
+        self.origin.winner.source == ConfigSource::Default
     }
 
     fn replace(&mut self, value: T, site: ConfigSourceSite) {
@@ -455,8 +463,8 @@ pub enum ConfigDirectory {
 ///
 /// | Key | Default | `RIPHT_*` env override | Purpose |
 /// |---|---|---|---|
-/// | `[app] public` | `public` | `RIPHT_APP_PUBLIC` | Directory HTTP requests are served from |
-/// | `[app] front_controller` | `public/index.php` | `RIPHT_APP_FRONT_CONTROLLER` | PHP script answering non-file requests (moves to `<public>/index.php` automatically if only `public` changes) |
+/// | `[app] public` | the first of `public`, `web`, `htdocs` and `www` that holds an `index.php`, or `public` | `RIPHT_APP_PUBLIC` | Directory HTTP requests are served from |
+/// | `[app] front_controller` | `<public>/index.php` | `RIPHT_APP_FRONT_CONTROLLER` | PHP script answering non-file requests |
 /// | `[php] build` | none | `RIPHT_PHP_BUILD` (via [`PhpSelection::resolve`]) | Pinned PHP build name or ID |
 /// | `[php.ini]` | none | — | Startup PHP INI directives (all values must be TOML strings) |
 /// | `[build] store` | none | `RIPHT_BUILD_STORE` | Directory holding project PHP runtime builds |
@@ -895,6 +903,16 @@ impl ConfigBuilder {
         settings.apply_php_ini(cli_php_ini, ConfigSource::Cli);
         settings.ensure_valid_paths()?;
 
+        if !php_selection_only
+            && settings.public.is_default()
+            && settings.front_controller.is_default()
+            && let Some(web) = discover_from_root(&app_root, &EntrypointPolicy::default()).web()
+        {
+            settings.public.value = web.public_root().declared().to_path_buf();
+            settings.front_controller.value =
+                normalized_relative_path(web.front_controller().declared());
+        }
+
         let build_store_path = settings.build_store.value.as_ref().map(|value| {
             if value.is_absolute() {
                 value.clone()
@@ -1082,7 +1100,7 @@ impl Settings {
             return Err(invalid(ConfigKey::PublicRoot, &site));
         }
         let value = normalized_relative_path(&value);
-        if self.front_controller.origin.winner.source == ConfigSource::Default {
+        if self.front_controller.is_default() {
             self.front_controller.value = normalized_relative_path(&value.join("index.php"));
         }
         self.public.replace(value, site);
