@@ -3,7 +3,9 @@ use std::sync::{Arc, Weak};
 
 use crate::managed_service::{CleanupError, FailureGuard};
 use crate::process::failure_conduit::{FailureListener, FailureReceiver};
-use crate::process::{ProcessLaunchSpec, ProcessSignal, ProcessTopology};
+use crate::process::{
+    FailedLaunch, ProcessLaunchSpec, ProcessRegistryError, ProcessSignal, ProcessTopology,
+};
 
 use super::*;
 
@@ -83,6 +85,27 @@ async fn successful_launch_rollback_releases_the_endpoint_before_acknowledgment(
     assert!(cleanup.wait().await.is_ok());
 
     assert!(endpoint.upgrade().is_none());
+}
+
+#[tokio::test]
+async fn a_launch_that_cannot_be_rolled_back_fails_every_cleanup_subscriber() {
+    let (configuration, guard, _endpoint) = guarded();
+    let mut children = Children::new(OwnedProcessRegistry::default(), configuration.failure);
+    let mut cleanup = guard.subscribe_cleanup();
+    let error = children.roll_back(FailedLaunch::from(ProcessRegistryError::Cleanup {
+        program: "sleep".into(),
+        pid: 1,
+        source: std::io::Error::other("a member of the group remains"),
+    }));
+
+    drop(children);
+
+    assert!(matches!(error, ProcessRegistryError::Cleanup { .. }));
+
+    assert!(matches!(
+        cleanup.wait().await,
+        Err(CleanupError::LaunchRollbackUnverified)
+    ));
 }
 
 /// A process outside the group holds the output pipe open, so cleanup waits

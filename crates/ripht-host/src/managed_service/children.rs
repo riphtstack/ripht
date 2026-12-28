@@ -59,13 +59,10 @@ impl Children {
     pub(super) fn roll_back(&mut self, launch: FailedLaunch) -> ProcessRegistryError {
         let error = launch.roll_back();
 
-        match &error {
-            ProcessRegistryError::Cleanup { .. } | ProcessRegistryError::Wait { .. } => {
-                self.report(&Err(CleanupError::LaunchRollbackUnverified));
-            }
-            _ => {
-                let _ = self.cleanup();
-            }
+        if matches!(error, ProcessRegistryError::Cleanup { .. }) {
+            self.report(&Err(CleanupError::LaunchRollbackUnverified));
+        } else {
+            let _ = self.cleanup();
         }
 
         error
