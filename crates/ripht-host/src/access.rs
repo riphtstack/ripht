@@ -182,6 +182,7 @@ impl AccessObserver {
         let failure = match error {
             RuntimeError::RequestTimeout => RequestOutcome::Timeout,
             RuntimeError::RequestCanceled => RequestOutcome::Canceled,
+            RuntimeError::ControlReceiverClosed => RequestOutcome::ClientClosed,
             RuntimeError::ResponseProjection(_) | RuntimeError::RequestFrame(_) => {
                 RequestOutcome::ProjectionError
             }
@@ -561,6 +562,20 @@ mod tests {
                     == (499, true, RequestOutcome::ClientClosed)
         ));
         assert_eq!(subscriber.try_receive(), Err(FactReceiveError::Closed));
+    }
+
+    #[test]
+    fn a_client_that_leaves_as_its_script_starts_is_no_worker_error() {
+        let (observer, mut subscriber) = observer(request_id(17), "GET", "/page");
+        observer.set_route(RequestRoute::FrontController);
+        observer.mark_dispatch_terminal(Some(&RuntimeError::ControlReceiverClosed));
+        drop(observer);
+
+        assert!(matches!(
+            subscriber.try_receive(),
+            Ok(HostFact::RequestCompleted(completion))
+                if completion.outcome == RequestOutcome::ClientClosed
+        ));
     }
 
     #[test]
