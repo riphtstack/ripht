@@ -112,12 +112,12 @@ fn profile_with_extensions(
 ) -> RuntimeProfile {
     RuntimeProfile::new(RuntimeProfileInput {
         runtime_fingerprint: "sha256:runtime".into(),
-        build_lock_sha256: build_lock_sha256.into(),
+        build_lock_sha256,
         php_version: recipe.php_version().into(),
         sapi: RuntimeSapi::Embed,
         thread_model: ThreadModel::Nts,
-        target: target,
-        extensions: extensions,
+        target,
+        extensions,
         artifacts: RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
         artifact_digests: RuntimeArtifactDigests::new("a".repeat(64), "b".repeat(64)).unwrap(),
         provenance: RuntimeProvenance::new(provider_name)

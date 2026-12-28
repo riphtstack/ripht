@@ -45,7 +45,7 @@ fn artifact(name: &str, digest: char) -> ResolvedArtifact {
 fn profile() -> RuntimeProfile {
     RuntimeProfile::new(RuntimeProfileInput {
         runtime_fingerprint: "sha256:runtime".into(),
-        build_lock_sha256: "4".repeat(64).into(),
+        build_lock_sha256: "4".repeat(64),
         php_version: "8.5.14".into(),
         sapi: RuntimeSapi::Embed,
         thread_model: ThreadModel::Nts,

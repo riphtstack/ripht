@@ -51,11 +51,11 @@ impl Fixture {
         .unwrap();
         let profile = RuntimeProfile::new(RuntimeProfileInput {
             runtime_fingerprint: "sha256:runtime".into(),
-            build_lock_sha256: build_lock.sha256().unwrap().into(),
+            build_lock_sha256: build_lock.sha256().unwrap(),
             php_version: "8.5.14".into(),
             sapi: RuntimeSapi::Embed,
             thread_model: ThreadModel::Nts,
-            target: target,
+            target,
             extensions: BuiltExtensions::default(),
             artifacts: RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
             artifact_digests: RuntimeArtifactDigests::new("4".repeat(64), "5".repeat(64)).unwrap(),
@@ -350,7 +350,7 @@ fn import_rejects_foreign_profile_and_existing_destination() {
     fixture.write_valid_export();
     let foreign_profile = RuntimeProfile::new(RuntimeProfileInput {
         runtime_fingerprint: "sha256:runtime".into(),
-        build_lock_sha256: "f".repeat(64).into(),
+        build_lock_sha256: "f".repeat(64),
         php_version: "8.5.14".into(),
         sapi: RuntimeSapi::Embed,
         thread_model: ThreadModel::Nts,

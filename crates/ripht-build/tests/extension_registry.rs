@@ -419,12 +419,12 @@ fn a_profile_must_record_exactly_the_locked_closure() {
     let profile = |extensions: BuiltExtensions| {
         RuntimeProfile::new(RuntimeProfileInput {
             runtime_fingerprint: "sha256:runtime".into(),
-            build_lock_sha256: lock.sha256().unwrap().into(),
+            build_lock_sha256: lock.sha256().unwrap(),
             php_version: PHP_VERSION.into(),
             sapi: RuntimeSapi::Embed,
             thread_model: ThreadModel::Nts,
             target: recipe.target().clone(),
-            extensions: extensions,
+            extensions,
             artifacts: RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
             artifact_digests: RuntimeArtifactDigests::new("a".repeat(64), "b".repeat(64)).unwrap(),
             provenance: RuntimeProvenance::new("static-php-cli")
