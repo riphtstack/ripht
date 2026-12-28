@@ -29,10 +29,12 @@ use crate::problem::{CliProblemCode, CommandName, Problem, ProblemPhase, is_env_
 use crate::{DoctorArgs, JsonAlreadyRendered, composer, emit_json_response, render_problem};
 
 const APPLICATION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Per-window deadline for retiring the probe's own scratch host.
+/// How long one wait for the test server to stop takes at most.
 const PROBE_CLEANUP_WATCHDOG: Duration = Duration::from_secs(5);
-/// Total cleanup windows allowed before reporting a probe cleanup failure.
+/// How often it is waited for: after the first forced stop and after a second one.
 const PROBE_CLEANUP_WINDOWS: u32 = 2;
+/// How long the test server has to stop. Messages name this limit, because a
+/// first wait that runs out ends nothing.
 const PROBE_CLEANUP_BUDGET: Duration =
     match PROBE_CLEANUP_WATCHDOG.checked_mul(PROBE_CLEANUP_WINDOWS) {
         Some(budget) => budget,
@@ -80,9 +82,8 @@ struct ApplicationProbeReport<'a> {
     observed_status: Option<u16>,
     report_status: Option<u16>,
     error: Option<&'a str>,
-    /// How the probe's own scratch host was retired. Reported beside the
-    /// verdict rather than folded into it: teardown latency is not a statement
-    /// about the application under test.
+    /// How the test server stopped. A slow stop says nothing about the
+    /// application, so it never changes `outcome`.
     cleanup: Option<ProbeCleanupKind>,
     cleanup_ms: Option<u64>,
 }
@@ -325,7 +326,7 @@ fn probe_application(request: ProbeRequest<'_>) -> Result<ProbeOutcome, ProbeFai
     let resolver = ServeResolver::new(app, resolver_config).map_err(|error| {
         ProbeFailure::new(
             ProbePhase::Resolver,
-            "Check the application's public directory and PHP entry script.",
+            "Check the application's public directory and front controller.",
         )
         .debug(error)
     })?;
@@ -336,7 +337,7 @@ fn probe_application(request: ProbeRequest<'_>) -> Result<ProbeOutcome, ProbeFai
     ) {
         return Err(ProbeFailure::new(
             ProbePhase::Resolver,
-            format!("GET {probe_path} did not select the configured PHP entry script"),
+            format!("GET {probe_path} does not run a PHP file."),
         ));
     }
 
@@ -387,13 +388,7 @@ fn probe_application(request: ProbeRequest<'_>) -> Result<ProbeOutcome, ProbeFai
         let mut facts = control.subscribe_facts();
         let operation = execute_probe_request(server.local_address(), probe_path, &mut facts).await;
 
-        // Descendant teardown is deliberately not attempted here. The host's
-        // worker lifecycle reads each worker's process tree while the worker is
-        // alive and kills what survives it, so the scratch server below inherits
-        // that for free. Repeating it here would be a second, divergent
-        // forced-stop path in this binary, and it would have to be wrong: a
-        // capture needs a live root, and by the time this cleanup runs the
-        // worker is already dying.
+        // This also ends the processes that the application's PHP started.
         let cleanup = cleanup_probe_server(&control).await;
 
         match (operation, cleanup) {
@@ -537,7 +532,7 @@ async fn probe_exchange(address: SocketAddr, probe_path: &str) -> Result<u16, Pr
 }
 
 /// Waits for the host's completion fact for the probe, the only request the
-/// scratch server receives.
+/// test server receives.
 async fn request_completion(facts: &mut FactSubscriber) -> Result<RequestCompletion, ProbeFailure> {
     loop {
         match facts.receive().await {
@@ -553,26 +548,19 @@ async fn request_completion(facts: &mut FactSubscriber) -> Result<RequestComplet
     }
 }
 
-/// What one watchdog window observed, with the host's own result types already
-/// collapsed so the verdict can be decided — and tested — on its own.
+/// How one wait for the test server to stop ended.
 enum CleanupWindow {
     Retired,
     Failed(String),
     Expired,
 }
 
-/// How the probe's own scratch host was retired.
-///
-/// Cleanup latency and application health are separate axes. `ripht doctor`
-/// answers whether the operator's PHP application is wired correctly; a scratch
-/// host that took longer than the first window but still retired every build
-/// leaked nothing and proves nothing about the application, so it is a reported
-/// fact rather than a verdict.
+/// How the test server stopped, with every worker ended.
 #[derive(Clone, Copy, Debug)]
 enum ProbeCleanup {
-    /// Retired inside the first watchdog window.
+    /// Inside the first wait.
     Prompt(Duration),
-    /// Retired only after the escalated re-request, inside the full budget.
+    /// After a second forced stop, inside [`PROBE_CLEANUP_BUDGET`].
     Delayed(Duration),
 }
 
@@ -593,7 +581,7 @@ impl ProbeCleanup {
 
 async fn cleanup_probe_server(control: &HostControl) -> Result<ProbeCleanup, String> {
     let started = tokio::time::Instant::now();
-    let forced = ShutdownRequest::forced(Some("runtime doctor probe".to_string()));
+    let forced = ShutdownRequest::forced(Some("ripht doctor is done".to_string()));
 
     match cleanup_window(PROBE_CLEANUP_WATCHDOG, control.shutdown(forced)).await {
         CleanupWindow::Retired => return Ok(ProbeCleanup::Prompt(started.elapsed())),
@@ -603,7 +591,7 @@ async fn cleanup_probe_server(control: &HostControl) -> Result<ProbeCleanup, Str
 
     let _ = control
         .request_shutdown(ShutdownRequest::forced(Some(
-            "runtime doctor probe watchdog".to_string(),
+            "ripht doctor waited too long".to_string(),
         )))
         .await;
     let escalated = cleanup_window(PROBE_CLEANUP_WATCHDOG, control.wait_stopped()).await;
@@ -622,11 +610,8 @@ async fn cleanup_window<E: Display>(
     }
 }
 
-/// Decides the verdict for the escalated second window.
-///
-/// `Retired` here means the host surrendered every worker inside the budget.
-/// That is slow, not broken, and reporting it as an application failure gives
-/// `ripht doctor` a nonzero exit for a healthy application.
+/// The result after the second wait. A server that stops in time is only slow, so
+/// `ripht doctor` still succeeds.
 fn escalated_cleanup_verdict(
     window: CleanupWindow,
     elapsed: Duration,

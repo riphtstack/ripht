@@ -234,7 +234,7 @@ impl Session {
     fn open(
         label: CommandName,
         json: bool,
-        runtime_store: Option<PathBuf>,
+        build_store: Option<PathBuf>,
         config_file: Option<&Path>,
         global: bool,
     ) -> Result<Self, Box<dyn Error>> {
@@ -248,7 +248,7 @@ impl Session {
             (None, store_path)
         } else {
             let mut overrides = ConfigOverrides::default();
-            overrides.build_store = runtime_store;
+            overrides.build_store = build_store;
             let config = resolve_php_config(Path::new("."), config_file, overrides)
                 .map_err(|error| failed(settings_problem(error.as_ref())))?;
             let store_path =

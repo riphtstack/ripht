@@ -43,7 +43,7 @@ fn help_surfaces_are_stable() {
 }
 
 #[test]
-fn runtime_store_flag_is_in_long_help_only() {
+fn build_store_flag_is_in_long_help_only() {
     for command in [
         &["serve"][..],
         &["doctor"][..],

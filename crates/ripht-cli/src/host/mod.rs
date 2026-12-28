@@ -206,6 +206,8 @@ fn slash_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
+/// The server that `ripht serve` runs and that `ripht doctor` tests. Its workers
+/// must announce `extensions`, so a worker built from other code is refused.
 pub(super) fn application_server(
     app: &Path,
     bundle: &PhpBuild,
@@ -356,7 +358,7 @@ pub(super) fn serve_problem(error: &ServeError, selected: &str) -> Problem {
     let (code, message) = match error.kind() {
         ServeErrorKind::Application => (
             CliProblemCode::ServeApplicationInvalid,
-            "Ripht couldn't open the PHP application. Check its public directory and entry script.",
+            "Ripht couldn't open the PHP application. Check its public directory and front controller.",
         ),
         ServeErrorKind::RuntimeIdentityMismatch => (
             CliProblemCode::ServeBuildMismatch,
@@ -364,7 +366,7 @@ pub(super) fn serve_problem(error: &ServeError, selected: &str) -> Problem {
         ),
         ServeErrorKind::Resolver => (
             CliProblemCode::ServeResolverInvalid,
-            "Check the public directory and the PHP entry script.",
+            "Check the public directory and the front controller.",
         ),
         ServeErrorKind::PhpBuild | ServeErrorKind::PhpBuildPathNotUtf8 => (
             CliProblemCode::ServeWorkerUnavailable,

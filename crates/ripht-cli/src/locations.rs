@@ -67,7 +67,7 @@ pub(crate) fn served_store_path(config: &Config) -> io::Result<PathBuf> {
 /// is available.
 ///
 /// On Windows only `RIPHT_HOME` relocates this directory; on macOS and Linux
-/// it follows the configured runtime store.
+/// it follows the configured build store.
 pub(crate) fn served_store_path_if_available(config: &Config) -> io::Result<Option<PathBuf>> {
     if cfg!(windows) {
         Ok(ripht_home()?.map(|home| home.join(SERVED_STORE_DIR)))
@@ -101,6 +101,7 @@ pub(crate) fn ripht_home() -> io::Result<Option<PathBuf>> {
     }
 }
 
+/// Whether `path` is a file somebody may run. On Windows, every file is.
 pub(crate) fn is_executable(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;

@@ -326,7 +326,7 @@ impl Session {
                 .display()
                 .to_string(),
             SelectionSource::Global => "your default".to_owned(),
-            _ => "this Ripht executable".to_owned(),
+            SelectionSource::Builtin => "this Ripht executable".to_owned(),
         };
         let text = format!(
             "PHP {version} (from {from})\nDefault: {}",

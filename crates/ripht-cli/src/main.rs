@@ -978,7 +978,7 @@ mod tests {
     }
 
     #[test]
-    fn a_command_without_a_runtime_generation_refuses_with_unsupported_platform() {
+    fn a_command_this_platform_lacks_says_what_to_use_instead() {
         let refusal = unsupported_platform(CommandName::ExtList);
 
         assert_eq!(refusal.code, CliProblemCode::UnsupportedPlatform.as_str());

@@ -239,8 +239,8 @@ fn run_serve(
             "ripht starting {} worker(s)",
             workers.get()
         );
-        let (cancel_start, cancelled) = tokio::sync::watch::channel(false);
-        let startup = server.start_with_cancellation(cancelled);
+        let (cancel_start, canceled) = tokio::sync::watch::channel(false);
+        let startup = server.start_with_cancellation(canceled);
         tokio::pin!(startup);
         let startup_error =
             |error: ServeError| Box::new(serve_problem(&error, bundle.metadata().php_version()));

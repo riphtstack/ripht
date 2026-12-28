@@ -551,7 +551,7 @@ fn doctor_rejects_a_php_status_projection_mismatch() {
 
 #[cfg(unix)]
 #[test]
-fn ext_check_runs_composer_through_the_runtime_php_artifact() {
+fn ext_check_runs_composer_with_the_php_of_the_build() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
     install_current_build(&store, write_bundle);

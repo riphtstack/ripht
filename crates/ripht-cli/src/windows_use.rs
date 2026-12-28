@@ -422,8 +422,10 @@ impl UseCommand {
                 format!("PHP {version} for Cargo (from {BUILD_ENV})")
             }
             (SelectionSource::Global, _) => format!("PHP {version} for Cargo (from your default)"),
-            _ => "No PHP build is selected for Cargo. Run ripht use <version> in your project."
-                .to_owned(),
+            (SelectionSource::Builtin, _) | (SelectionSource::Project, None) => {
+                "No PHP build is selected for Cargo. Run ripht use <version> in your project."
+                    .to_owned()
+            }
         };
         write_stdout(|stdout| {
             writeln!(
