@@ -28,7 +28,7 @@ use axum::{
 use tokio::sync::mpsc;
 use tower::{Service, ServiceExt};
 
-use crate::{FactSubscriber, RuntimeError, ServerControl, ShutdownOutcome, ShutdownRequest};
+use crate::{FactSubscriber, HostControl, RuntimeError, ShutdownOutcome, ShutdownRequest};
 
 /// Cloneable Tower [`Service`] that serves static files and dispatches PHP
 /// requests to a [`PhpPool`].
@@ -124,7 +124,7 @@ where
 /// workers and causes any remaining [`PhpService`] clones to answer `503`.
 #[must_use]
 pub struct PhpPool {
-    control: ServerControl,
+    control: HostControl,
     service: PhpService,
     startup_facts: Option<FactSubscriber>,
     dropped: Arc<AtomicBool>,
@@ -132,11 +132,7 @@ pub struct PhpPool {
 }
 
 impl PhpPool {
-    pub(crate) fn new(
-        control: ServerControl,
-        router: Router,
-        startup_facts: FactSubscriber,
-    ) -> Self {
+    pub(crate) fn new(control: HostControl, router: Router, startup_facts: FactSubscriber) -> Self {
         let dropped = Arc::new(AtomicBool::new(false));
         let dropped_in_service = Arc::clone(&dropped);
         let router = router.layer(from_fn(move |request: Request, next: Next| {
@@ -167,13 +163,13 @@ impl PhpPool {
         self.service.clone()
     }
 
-    /// Returns a [`ServerControl`] handle for snapshots, facts, rolling
+    /// Returns a [`HostControl`] handle for snapshots, facts, rolling
     /// reloads, live tracing, and shutdown.
     ///
     /// Call `control.request_shutdown(...)` inside your HTTP server's
     /// graceful-shutdown hook so connections and PHP requests drain together.
     #[must_use]
-    pub fn control(&self) -> ServerControl {
+    pub fn control(&self) -> HostControl {
         self.control.clone()
     }
 
@@ -230,7 +226,7 @@ impl Drop for PhpPool {
 }
 
 pub(crate) fn drop_shutdown(
-    control: &ServerControl,
+    control: &HostControl,
     reason: &'static str,
 ) -> mpsc::UnboundedSender<()> {
     let (trigger, mut requested) = mpsc::unbounded_channel();

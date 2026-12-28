@@ -1,6 +1,6 @@
 //! Live event stream published by a running host.
 //!
-//! Subscribe through [`ServerControl::subscribe_facts`](crate::ServerControl::subscribe_facts)
+//! Subscribe through [`HostControl::subscribe_facts`](crate::HostControl::subscribe_facts)
 //! to receive [`HostFact`] values as requests finish, PHP call trees arrive,
 //! workers change state or exit, and shutdown progresses.
 //!
@@ -62,18 +62,18 @@ impl std::error::Error for FactChannelError {}
 
 /// One event published on the host's live observation stream.
 ///
-/// Subscribe with [`ServerControl::subscribe_facts`](crate::ServerControl::subscribe_facts)
+/// Subscribe with [`HostControl::subscribe_facts`](crate::HostControl::subscribe_facts)
 /// to power structured access logs, metrics, or trace exporters without adding
 /// PHP extensions like Xdebug. When a request records a PHP function trace,
-/// [`HostFact::RequestTrace`] is published immediately before its matching
+/// [`HostFact::RequestTraced`] is published immediately before its matching
 /// [`HostFact::RequestCompleted`] with the same [`RequestId`](crate::RequestId).
 ///
 /// # Examples
 ///
 /// ```rust
-/// use ripht_host::{FactReceiveError, HostFact, ServerControl};
+/// use ripht_host::{FactReceiveError, HostFact, HostControl};
 ///
-/// async fn log_events(control: ServerControl) {
+/// async fn log_events(control: HostControl) {
 ///     let mut facts = control.subscribe_facts();
 ///     loop {
 ///         match facts.receive().await {
@@ -86,7 +86,7 @@ impl std::error::Error for FactChannelError {}
 ///                     req.duration_ns / 1_000,
 ///                 );
 ///             }
-///             Ok(HostFact::RequestTrace(traced)) => {
+///             Ok(HostFact::RequestTraced(traced)) => {
 ///                 let calls: Vec<&str> = traced
 ///                     .trace
 ///                     .nodes
@@ -110,7 +110,7 @@ impl std::error::Error for FactChannelError {}
 pub enum HostFact {
     /// PHP function call tree recorded for one request. Emitted immediately
     /// before the matching [`Self::RequestCompleted`].
-    RequestTrace(RequestTrace),
+    RequestTraced(RequestTrace),
     /// Final access-log summary for one HTTP request after response delivery
     /// and worker cleanup complete.
     RequestCompleted(RequestCompletion),
@@ -200,7 +200,7 @@ impl FactPublisher {
 
 /// Forward-only subscription to a host's [`HostFact`] stream.
 ///
-/// Created via [`ServerControl::subscribe_facts`](crate::ServerControl::subscribe_facts),
+/// Created via [`HostControl::subscribe_facts`](crate::HostControl::subscribe_facts),
 /// [`RunningServer::take_startup_facts`](crate::RunningServer::take_startup_facts),
 /// or [`fact_channel`].
 #[derive(Debug)]

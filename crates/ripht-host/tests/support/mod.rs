@@ -1,4 +1,4 @@
-//! The runtime generation fixture shared by the `ripht-host` runtime-bundle tests.
+//! The runtime generation fixture shared by the `ripht-host` php-build tests.
 
 #![allow(
     dead_code,
@@ -14,14 +14,14 @@ use std::path::{Path, PathBuf};
 use std::thread;
 
 use ripht_build::{
-    BuildId, BuildSapi, BuildStore, PackageSourcePolicy, ResolvedArtifact, ResolvedArtifactKind,
-    RuntimeActivationMode, RuntimeBuildLock, RuntimeRecipe,
+    BuildActivationMode, BuildId, BuildSapi, BuildStore, PackageSourcePolicy, ResolvedArtifact,
+    ResolvedArtifactKind, RuntimeBuildLock, RuntimeRecipe,
 };
 use ripht_runtime_manifest::{
     BuiltExtension, BuiltExtensions, ExtensionInputs, LINK_PLAN_SCHEMA_VERSION, ProviderPin,
     RuntimeArtifactDigests, RuntimeArtifacts, RuntimeLicenseEntry, RuntimeLicenseManifest,
-    RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
-    php_static_library,
+    RuntimeProfile, RuntimeProfileInput, RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple,
+    ThreadModel, php_static_library,
 };
 use sha2::{Digest, Sha256};
 
@@ -136,7 +136,7 @@ fn make_tree_writable(path: &Path) -> io::Result<()> {
 pub fn install_generation<E: Debug + Display>(
     store: &Path,
     validator: impl Fn(&Path) -> Result<(), E>,
-    activation: Option<RuntimeActivationMode>,
+    activation: Option<BuildActivationMode>,
     write: impl FnOnce(&Path),
 ) -> BuildId {
     let source = tempfile::tempdir().unwrap();
@@ -144,11 +144,18 @@ pub fn install_generation<E: Debug + Display>(
     write(source.path());
     fs::create_dir_all(store).unwrap();
 
-    BuildStore::open(store, validator)
-        .unwrap()
-        .install(source.path(), activation)
-        .unwrap()
-        .build_id
+    let store = BuildStore::open(store, validator).unwrap();
+    #[cfg(unix)]
+    let outcome = match activation {
+        Some(mode) => store.install_and_activate(source.path(), mode),
+        None => store.install(source.path()),
+    };
+    #[cfg(not(unix))]
+    let outcome = {
+        assert!(activation.is_none(), "activation is Unix-only");
+        store.install(source.path())
+    };
+    outcome.unwrap().build_id
 }
 
 /// A generation whose tree digest depends on `variant`.
@@ -164,24 +171,25 @@ fn metadata(
     provider: &ProviderPin,
     extensions: BuiltExtensions,
     worker_sha256: &str,
-) -> RuntimeProfileMetadata {
-    RuntimeProfileMetadata::new(
-        "sha256:runtime",
-        build_lock_sha256,
-        "8.5.14",
-        RuntimeSapi::Embed,
-        ThreadModel::Nts,
+) -> RuntimeProfile {
+    RuntimeProfile::new(RuntimeProfileInput {
+        runtime_fingerprint: "sha256:runtime".into(),
+        build_lock_sha256: build_lock_sha256.into(),
+        php_version: "8.5.14".into(),
+        sapi: RuntimeSapi::Embed,
+        thread_model: ThreadModel::Nts,
         target,
         extensions,
-        RuntimeArtifacts::new("prefix", WORKER, PHP).unwrap(),
-        RuntimeArtifactDigests::new(worker_sha256, php_sha256(worker_sha256)).unwrap(),
-        RuntimeProvenance::new(provider.provider())
+        artifacts: RuntimeArtifacts::new("prefix", WORKER, PHP).unwrap(),
+        artifact_digests: RuntimeArtifactDigests::new(worker_sha256, php_sha256(worker_sha256))
+            .unwrap(),
+        provenance: RuntimeProvenance::new(provider.provider())
             .unwrap()
             .with_provider_version(provider.version())
             .unwrap()
             .with_link_plan_digest(link_plan_digest)
             .unwrap(),
-    )
+    })
     .unwrap()
 }
 
@@ -368,7 +376,7 @@ fn write_generation(root: &Path, target: &str, worker: &[u8]) {
         .unwrap()
     }))
     .unwrap();
-    let build_lock = RuntimeBuildLock::new_with_resolved_extensions(
+    let build_lock = RuntimeBuildLock::new(
         &recipe,
         provider.clone(),
         closure.clone(),

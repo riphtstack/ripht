@@ -2,7 +2,7 @@
 //!
 //! To compile PHP with custom extensions, check out
 //! [`static-php-cli`](https://github.com/crazywhalecc/static-php-cli) at the
-//! commit returned by [`static_php_cli_source_commit`] and run
+//! commit returned by [`source_commit`](crate::static_php_cli::source_commit) and run
 //! `composer install --no-dev` inside it. [`StaticPhpCliSource::prepare`]
 //! verifies that `HEAD` matches the pinned commit, confirms the `git archive`
 //! SHA-256, checks `vendor/composer/installed.json` against `composer.lock`,
@@ -20,8 +20,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::static_php_cli::{HostTargetError, execution_target};
 use crate::tree_identity::{TreeIdentityError, TreeLimits, copy_tree};
-use crate::{ProviderExecutableError, static_php_cli_execution_target};
 
 const SOURCE_SHA256: &str = "18c953328f77e63813ac02147f851057079fa54febb0bdfcb65e4c136da6b3c1";
 const METADATA_LIMIT: u64 = 4 * 1024 * 1024;
@@ -38,9 +38,9 @@ const VENDOR_LIMITS: TreeLimits = TreeLimits {
 /// # Example
 ///
 /// ```rust
-/// use ripht_build::static_php_cli_source_commit;
+/// use ripht_build::static_php_cli::source_commit;
 ///
-/// let commit = static_php_cli_source_commit();
+/// let commit = source_commit();
 /// assert_eq!(commit.len(), 40);
 /// assert!(commit.bytes().all(|b| b.is_ascii_hexdigit()));
 /// ```
@@ -49,7 +49,7 @@ pub fn static_php_cli_source_commit() -> &'static str {
 }
 
 /// A verified `static-php-cli` source snapshot with locked Composer
-/// dependencies, ready for [`StaticPhpCliSourceBuild`](crate::StaticPhpCliSourceBuild).
+/// dependencies, ready for [`SourceBuild`](crate::static_php_cli::SourceBuild).
 pub struct StaticPhpCliSource {
     directory: PathBuf,
     lock_sha256: String,
@@ -106,10 +106,10 @@ impl StaticPhpCliSource {
         let vendor = checkout.join("vendor");
         let export_vendor = directory.join("vendor");
         let lock = bounded_read(&directory.join("composer.lock"))?;
-        verify_vendor(&lock, &vendor, checkout)?;
+        ensure_vendor(&lock, &vendor, checkout)?;
         fs::create_dir(&export_vendor)?;
         copy_tree(&vendor, &export_vendor, &VENDOR_LIMITS)?;
-        verify_vendor(&lock, &export_vendor, checkout)?;
+        ensure_vendor(&lock, &export_vendor, checkout)?;
 
         Ok(Self {
             directory,
@@ -134,7 +134,7 @@ impl StaticPhpCliSource {
                 static_php_cli_source_commit(),
                 self.lock_sha256
             ),
-            static_php_cli_execution_target()?,
+            execution_target()?,
             SOURCE_SHA256,
         )?)
     }
@@ -159,7 +159,7 @@ async fn git_output(
     Ok(result.stdout().clone())
 }
 
-fn verify_vendor(
+fn ensure_vendor(
     lock: &[u8],
     vendor: &Path,
     checkout: &Path,
@@ -227,19 +227,19 @@ fn hex_digest(bytes: &[u8]) -> String {
 #[derive(Debug, Error)]
 pub enum StaticPhpCliSourceError {
     /// The supplied path does not identify a Git checkout.
-    #[error("'{}' is not a StaticPHP source checkout.", .0.display())]
+    #[error("'{}' is not a static-php-cli source checkout.", .0.display())]
     Checkout(PathBuf),
     /// The checkout is at a different commit.
-    #[error("The StaticPHP checkout is at commit {0}.")]
+    #[error("The static-php-cli checkout is at commit {0}.")]
     Commit(String),
     /// The checkout export does not match the pinned Git archive.
-    #[error("The StaticPHP source archive differs from the one used by Ripht.")]
+    #[error("The static-php-cli source archive differs from the one used by Ripht.")]
     Digest,
     /// The checkout's Composer dependencies do not match its lock file.
     #[error("The installed dependencies at '{}' do not match composer.lock.", .0.display())]
     Vendor(PathBuf),
     /// The exported Composer lock is invalid.
-    #[error("Couldn't read the exported StaticPHP composer.lock.")]
+    #[error("Couldn't read the exported static-php-cli composer.lock.")]
     LockFormat(#[source] io::Error),
     /// The checkout could not be read or copied.
     #[error(transparent)]
@@ -252,7 +252,7 @@ pub enum StaticPhpCliSourceError {
     Copy(#[from] TreeIdentityError),
     /// The provider execution target is unsupported.
     #[error(transparent)]
-    Target(#[from] ProviderExecutableError),
+    Target(#[from] HostTargetError),
     /// The version or digest does not form a valid provider identity.
     #[error(transparent)]
     Pin(#[from] LicenseManifestError),
@@ -293,7 +293,7 @@ impl StaticPhpCliSourceError {
 mod tests {
     use super::*;
 
-    const LOCK: &[u8] = br#"{"packages":[{"name":"symfony/console","version":"v7.4.8","dist":{"reference":"abc"},"source":{"reference":"def"}}]}"#;
+    const LOCK: &[u8] = br#"{"packages":[{"name":"example/console","version":"v7.4.8","dist":{"reference":"abc"},"source":{"reference":"def"}}]}"#;
 
     #[test]
     fn verifies_the_locked_versions_package_set_and_references() {
@@ -303,7 +303,7 @@ mod tests {
         fs::write(vendor.join("autoload.php"), "").unwrap();
         let installed = vendor.join("composer/installed.json");
         fs::write(&installed, LOCK).unwrap();
-        verify_vendor(LOCK, &vendor, directory.path()).unwrap();
+        ensure_vendor(LOCK, &vendor, directory.path()).unwrap();
 
         let text = std::str::from_utf8(LOCK).unwrap();
         for mismatch in [
@@ -313,7 +313,7 @@ mod tests {
             "{\"packages\":[]}".to_owned(),
         ] {
             fs::write(&installed, mismatch).unwrap();
-            let error = verify_vendor(LOCK, &vendor, directory.path()).unwrap_err();
+            let error = ensure_vendor(LOCK, &vendor, directory.path()).unwrap_err();
             let recovery = error
                 .next_command("https://example.com/spc", "craft.yml")
                 .unwrap();

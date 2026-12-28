@@ -30,8 +30,8 @@ use crate::runtime::{
     RuntimeError, WorkerCommand, decode_frame, encode_frame, read_frame_bytes, write_frame_async,
 };
 use ripht_php_protocol::{
-    FORK_DESCRIPTORS, PROTOCOL_VERSION, ProtocolError, TemplateCommand, TemplateEvent,
-    TemplateInit, WORKER_TEMPLATE_ENV,
+    FORK_DESCRIPTORS, ProtocolError, TemplateCommand, TemplateEvent, TemplateInit,
+    WORKER_TEMPLATE_ENV,
 };
 
 /// The template one worker command's slots fork from, started on first use.
@@ -126,7 +126,7 @@ impl WorkerTemplate {
         payload: &T,
         epoch: u64,
     ) -> Result<PreparedTemplate, RuntimeError> {
-        command.check_executable()?;
+        command.ensure_executable_unchanged()?;
         TemplateProcess::start(command, payload, epoch, &self.losses)
             .await
             .map(PreparedTemplate)
@@ -202,14 +202,12 @@ impl TemplateProcess {
         let (mut events, mut writer) = tokio::net::UnixStream::from_std(host)?.into_split();
 
         write_frame_async(&mut writer, &TemplateInit::new(payload)).await?;
-        match decode_frame(&read_frame_bytes(&mut events).await?)? {
-            TemplateEvent::Ready { protocol, .. } if protocol == PROTOCOL_VERSION => {}
-            TemplateEvent::Ready { protocol, .. } => {
-                return Err(RuntimeError::from_wire_protocol(ProtocolError::Version {
-                    expected: PROTOCOL_VERSION,
-                    actual: protocol,
-                }));
-            }
+        match ripht_php_protocol::decode_versioned_frame::<TemplateEvent>(
+            &read_frame_bytes(&mut events).await?,
+        )
+        .map_err(RuntimeError::from_wire_protocol)?
+        {
+            TemplateEvent::Ready { .. } => {}
             TemplateEvent::StartupFailed {
                 startup_failure, ..
             } => {

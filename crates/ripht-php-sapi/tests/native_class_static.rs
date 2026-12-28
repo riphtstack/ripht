@@ -28,7 +28,7 @@ fn with_slots<T>(f: impl FnOnce(&mut HashMap<String, i64>) -> T) -> T {
     f(slots.get_or_insert_with(HashMap::new))
 }
 
-/// `Host::slot(string $key, int $limit): bool`: takes a slot if fewer than
+/// `Host\Registry::slot(string $key, int $limit): bool`: takes a slot if fewer than
 /// `$limit` are held.
 unsafe extern "C" fn zim_host_slot(
     execute_data: *mut c_void,
@@ -37,7 +37,7 @@ unsafe extern "C" fn zim_host_slot(
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
         native::invoke_throwing(execute_data, return_value, |call| {
-            call.expect_argc(2)?;
+            call.ensure_arg_count(2)?;
             let key = call.typed_arg(1, ZvalRef::string)?;
             let limit = call.typed_arg(2, ZvalRef::int)?;
             if limit < 1 {
@@ -59,7 +59,7 @@ unsafe extern "C" fn zim_host_slot(
     };
 }
 
-/// `Host::release(string $key): int`: gives a slot back; returns how many are
+/// `Host\Registry::release(string $key): int`: gives a slot back; returns how many are
 /// still held.
 unsafe extern "C" fn zim_host_release(
     execute_data: *mut c_void,
@@ -68,7 +68,7 @@ unsafe extern "C" fn zim_host_release(
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
         native::invoke_throwing(execute_data, return_value, |call| {
-            call.expect_argc(1)?;
+            call.ensure_arg_count(1)?;
             let key = call.typed_arg(1, ZvalRef::string)?;
 
             Ok(PhpValue::Int(with_slots(|slots| {
@@ -123,14 +123,16 @@ static CLASSES: [Class; 1] = [Class {
 
 #[test]
 fn php_calls_static_methods_on_a_class_the_host_registered() {
-    native::configure_classes(&CLASSES)
+    native::Registrations::new()
+        .classes(&CLASSES)
+        .configure(SapiConfig::new())
         .expect("classes configured before start");
     assert!(matches!(
-        native::configure_classes(&CLASSES),
+        native::Registrations::new()
+            .classes(&CLASSES)
+            .configure(SapiConfig::new()),
         Err(SapiError::AlreadyConfigured)
     ));
-    Engine::configure(SapiConfig::new())
-        .expect("configure before the first start");
 
     let script = php_script_path("native_class_static.php");
     let result = Engine::execute(
@@ -180,7 +182,9 @@ fn php_calls_static_methods_on_a_class_the_host_registered() {
     );
 
     assert!(matches!(
-        native::configure_classes(&CLASSES),
+        native::Registrations::new()
+            .classes(&CLASSES)
+            .configure(SapiConfig::new()),
         Err(SapiError::AlreadyInitialized)
     ));
 }

@@ -25,10 +25,9 @@ use super::lease::{self, is_not_found};
 use super::reader::{classify_generation, open_optional_child, open_root};
 use super::store::{BuildLease, BuildName, BuildSelection, BuildState, BuildStoreError};
 use super::{
-    BuildId, BuildPublisher, FileSnapshot, GENERATIONS_DIRECTORY, LOCK_FILE, LockWait,
-    PublicationAccess, RuntimePublicationStoreError, io_error, lock_publication,
-    open_child_directory, open_verified_file, sync_cap_directory, verify_new_file,
-    verify_opened_file,
+    BuildId, BuildPublicationStoreError, BuildPublisher, FileSnapshot, GENERATIONS_DIRECTORY,
+    LOCK_FILE, LockWait, PublicationAccess, io_error, lock_publication, open_child_directory,
+    open_verified_file, sync_cap_directory, verify_new_file, verify_opened_file,
 };
 #[cfg(unix)]
 use crate::directory_sync;
@@ -56,7 +55,7 @@ pub(super) fn default_build<E>(root: &Path) -> Result<Option<BuildSelection>, Bu
 pub(super) fn read_names(
     root: &Path,
     directory: &Dir,
-) -> Result<Names, RuntimePublicationStoreError> {
+) -> Result<Names, BuildPublicationStoreError> {
     let Some(doc) = read_record(root, directory, NAMES_FILE)? else {
         return Ok(Names::new());
     };
@@ -66,7 +65,7 @@ pub(super) fn read_names(
 pub(super) fn read_selection(
     root: &Path,
     directory: &Dir,
-) -> Result<Option<BuildSelection>, RuntimePublicationStoreError> {
+) -> Result<Option<BuildSelection>, BuildPublicationStoreError> {
     let Some(doc) = read_record(root, directory, SELECTION_FILE)? else {
         return Ok(None);
     };
@@ -80,7 +79,7 @@ pub(super) fn register<E>(
     name: &BuildName,
     id: &BuildId,
 ) -> Result<(), BuildStoreError<E>> {
-    require_concrete_name(name)?;
+    ensure_concrete_name(name)?;
     let Some(writer) = RecordWriter::open(root)? else {
         return Err(BuildStoreError::BuildMissing {
             build_id: id.clone(),
@@ -92,12 +91,12 @@ pub(super) fn register<E>(
     {
         return Err(BuildStoreError::BuildNameTaken { name: name.clone() });
     }
-    require_ready(root, &writer.directory, id)?;
+    ensure_ready(root, &writer.directory, id)?;
     let prefix = root
         .join(GENERATIONS_DIRECTORY)
         .join(id.as_str())
         .join("prefix");
-    require_name_version(name, &prefix)?;
+    ensure_name_matches_version(name, &prefix)?;
     if names.get(name) == Some(id) {
         return Ok(());
     }
@@ -112,7 +111,7 @@ pub(super) fn replace<E>(
     expected: &BuildId,
     replacement: &BuildId,
 ) -> Result<bool, BuildStoreError<E>> {
-    require_concrete_name(name)?;
+    ensure_concrete_name(name)?;
     let Some(writer) = RecordWriter::open(root)? else {
         return Err(build_not_found(name));
     };
@@ -122,12 +121,12 @@ pub(super) fn replace<E>(
         Some(_) => return Err(BuildStoreError::BuildChanged { name: name.clone() }),
         None => return Err(build_not_found(name)),
     }
-    require_ready(root, &writer.directory, replacement)?;
+    ensure_ready(root, &writer.directory, replacement)?;
     let prefix = root
         .join(GENERATIONS_DIRECTORY)
         .join(replacement.as_str())
         .join("prefix");
-    require_name_version(name, &prefix)?;
+    ensure_name_matches_version(name, &prefix)?;
     let selected =
         read_selection(root, &writer.directory)?.filter(|selection| &selection.name == name);
     let follows = match selected.as_ref().map(|selection| &selection.build_id) {
@@ -150,14 +149,14 @@ pub(super) fn replace<E>(
     Ok(follows)
 }
 
-pub(super) fn require_concrete_name<E>(name: &BuildName) -> Result<(), BuildStoreError<E>> {
+pub(super) fn ensure_concrete_name<E>(name: &BuildName) -> Result<(), BuildStoreError<E>> {
     if PhpRelease::parse(&format!("{name}.0")).is_some() {
         return Err(BuildStoreError::BuildNameReserved { name: name.clone() });
     }
     Ok(())
 }
 
-pub(super) fn require_name_version<E>(
+pub(super) fn ensure_name_matches_version<E>(
     name: &BuildName,
     prefix: &Path,
 ) -> Result<(), BuildStoreError<E>> {
@@ -176,7 +175,7 @@ pub(super) fn require_name_version<E>(
 pub(super) fn write_under_publisher<V>(
     publisher: &BuildPublisher<V>,
     names: &Names,
-) -> Result<(), RuntimePublicationStoreError> {
+) -> Result<(), BuildPublicationStoreError> {
     let root = &publisher.root;
     let writer = RecordWriter {
         root,
@@ -230,7 +229,7 @@ pub(super) fn select<E>(
     if id != expected {
         return Err(BuildStoreError::BuildChanged { name: name.clone() });
     }
-    require_ready(root, &writer.directory, id)?;
+    ensure_ready(root, &writer.directory, id)?;
 
     let selection = BuildSelection {
         name: concrete.clone(),
@@ -298,7 +297,7 @@ fn build_not_found<E>(name: &BuildName) -> BuildStoreError<E> {
     BuildStoreError::BuildNotFound { name: name.clone() }
 }
 
-fn require_ready<E>(root: &Path, directory: &Dir, id: &BuildId) -> Result<(), BuildStoreError<E>> {
+fn ensure_ready<E>(root: &Path, directory: &Dir, id: &BuildId) -> Result<(), BuildStoreError<E>> {
     let generations_path = root.join(GENERATIONS_DIRECTORY);
     let Some(generations) =
         open_optional_child(directory, GENERATIONS_DIRECTORY, &generations_path)?
@@ -343,7 +342,7 @@ fn lock_for_removal<E>(
     };
     let lock = directory_sync::readable_directory(&generation)
         .map_err(|source| io_error("open generation directory", &path, source))?;
-    lease::require_local(&lock, &path)?;
+    lease::ensure_local_filesystem(&lock, &path)?;
     match lock.try_lock() {
         Ok(()) => Ok(Some(lock)),
         Err(fs::TryLockError::WouldBlock) => Err(BuildStoreError::LeaseContended),
@@ -376,7 +375,7 @@ fn lock_for_removal<E>(
     }
     match lease::lock_exclusive(&generations, name, &path)? {
         lease::ExclusiveLock::Held(lock) => {
-            lease::require_local(&lock, &path)?;
+            lease::ensure_local_filesystem(&lock, &path)?;
             Ok(Some(lock))
         }
         lease::ExclusiveLock::InUse => Err(BuildStoreError::LeaseContended),
@@ -384,7 +383,7 @@ fn lock_for_removal<E>(
     }
 }
 
-fn read_lock(root: &Path, directory: &Dir) -> Result<Option<File>, RuntimePublicationStoreError> {
+fn read_lock(root: &Path, directory: &Dir) -> Result<Option<File>, BuildPublicationStoreError> {
     match lock_publication(root, directory, LockWait::Bounded, PublicationAccess::Read) {
         Ok((lock, _)) => Ok(Some(lock)),
         Err(error) if is_not_found(&error) => Ok(None),
@@ -396,7 +395,7 @@ fn read_record(
     root: &Path,
     directory: &Dir,
     name: &str,
-) -> Result<Option<DocumentMut>, RuntimePublicationStoreError> {
+) -> Result<Option<DocumentMut>, BuildPublicationStoreError> {
     let path = root.join(name);
     let file = match open_verified_file(directory, name.as_ref(), &path, "build record") {
         Ok((file, _)) => file,
@@ -418,7 +417,7 @@ fn read_record(
     Ok(Some(doc))
 }
 
-fn invalid_record(path: &Path, reason: impl ToString) -> RuntimePublicationStoreError {
+fn invalid_record(path: &Path, reason: impl ToString) -> BuildPublicationStoreError {
     io_error(
         "parse build record",
         path,
@@ -434,7 +433,7 @@ struct RecordWriter<'a> {
 }
 
 impl<'a> RecordWriter<'a> {
-    fn open(root: &'a Path) -> Result<Option<Self>, RuntimePublicationStoreError> {
+    fn open(root: &'a Path) -> Result<Option<Self>, BuildPublicationStoreError> {
         let Some(directory) = open_root(root)? else {
             return Ok(None);
         };
@@ -453,7 +452,7 @@ impl<'a> RecordWriter<'a> {
         }))
     }
 
-    fn write_names(&self, names: &Names) -> Result<(), RuntimePublicationStoreError> {
+    fn write_names(&self, names: &Names) -> Result<(), BuildPublicationStoreError> {
         self.replace(NAMES_FILE, &format_build_names(names), || Ok(()))
     }
 
@@ -462,7 +461,7 @@ impl<'a> RecordWriter<'a> {
         name: &str,
         contents: &str,
         before_rename: impl FnOnce() -> io::Result<()>,
-    ) -> Result<(), RuntimePublicationStoreError> {
+    ) -> Result<(), BuildPublicationStoreError> {
         let path = self.root.join(name);
         if contents.len() as u64 > RECORD_BYTE_LIMIT {
             return Err(invalid_record(&path, "build record exceeds the size limit"));

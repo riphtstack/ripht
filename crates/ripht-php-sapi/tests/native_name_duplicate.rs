@@ -5,7 +5,7 @@
 //! the first `start()`, and PHP boots once per process.
 //!
 //! This is the resolve-time raise site, reached through the public path
-//! `native::configure` then `start`. `SapiConfig::resolve` runs inside
+//! `native::Registrations::configure` then `start`. `SapiConfig::resolve` runs inside
 //! the first `start`, ahead of `sapi_startup`, so the refusal never
 //! depends on PHP's function table. PHP would key both names to one entry and
 //! drop the whole table, Ripht's own `fastcgi_finish_request` included.
@@ -60,7 +60,9 @@ fn native_functions() -> &'static [Function] {
 
 #[test]
 fn two_natives_differing_only_in_case_are_refused_at_resolve() {
-    native::configure(SapiConfig::new(), native_functions())
+    native::Registrations::new()
+        .functions(native_functions())
+        .configure(SapiConfig::new())
         .expect("configure must precede the first start() in this binary");
 
     let refused = Engine::start().err();

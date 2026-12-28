@@ -30,7 +30,7 @@ pub(super) async fn log_requests(mut facts: FactSubscriber, mut stopped: oneshot
 /// Returns `false` once there is no fact left to read.
 fn log_fact(fact: Result<HostFact, FactReceiveError>) -> bool {
     match fact {
-        Ok(HostFact::RequestTrace(request)) => log_call_tree(&request),
+        Ok(HostFact::RequestTraced(request)) => log_call_tree(&request),
         Ok(HostFact::RequestCompleted(request)) => log_completion(&request),
         Ok(_) => {}
         Err(FactReceiveError::Lagged { dropped }) => tracing::warn!(

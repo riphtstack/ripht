@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::{DiscoveryError, ProjectDescriptor};
+use crate::{DiscoveryError, Project};
 
 pub(crate) const COMPOSER_FILE: &str = "composer.json";
 
@@ -46,12 +46,12 @@ impl ComposerLocation {
 }
 
 /// Reads the Composer project at or above `directory`.
-pub(crate) fn read_project_from(directory: &Path) -> Result<ProjectDescriptor, DiscoveryError> {
+pub(crate) fn read_project_from(directory: &Path) -> Result<Project, DiscoveryError> {
     let directory = resolve_directory(directory)?;
     let location = locate_from_canonical(&directory)
         .ok_or(DiscoveryError::ProjectNotFound { path: directory })?;
 
-    ProjectDescriptor::read(location.root, location.path)
+    Project::read(location.root, location.path)
 }
 
 /// Walks upward from `directory` and returns the first `composer.json` file,

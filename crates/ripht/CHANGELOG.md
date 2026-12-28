@@ -4,8 +4,159 @@
 
 ### Changed
 
+- App, AST, console, and terminal renames:
+  - `ripht_app::App` and `ProjectDescriptor` merged into `ripht_app::Project`;
+    `RiphtConfig` -> `Config`; `ConfigOverrides::runtime_store` ->
+    `build_store` (removed `entry_script` and `ConfigError::ConflictingScripts`);
+    `Config::runtime_store_path` -> `build_store(&self) -> Option<&Path>`;
+    `PhpSelection::Builtin { explicit }` -> `ExplicitBuiltin` /
+    `FallbackBuiltin`; `SourceIdentity::generation` -> `revision`;
+    `PlanError::InvalidSourceGeneration` -> `InvalidSourceRevision`;
+    `ApplicationPlan::{require_console, require_web}` -> `{console_entrypoint,
+    web_entrypoint}`; `VarError::NotUnicode` -> `NotUtf8`;
+    `EnvVarIssueKind::code` uses `snake_case`;
+    `EnvVarsView::{replace_command, overlay_command}` -> `{replace_env,
+    overlay_env}`.
+  - `ripht::ast`: `SOURCE_SCHEMA_VERSION` bumped `1` -> `2`
+    (`SourceMetadata::generation` -> `revision`, `relative_file` -> `file`);
+    `ProjectIndex::{all_declarations -> declarations, declarations ->
+    declarations_of_kind, generation -> revision}`;
+    `SourceError::GenerationOverflow` -> `RevisionOverflow`;
+    `SourceEngine::index_project` -> `project_summary`; closed `VendorScope`
+    replaces `include_vendor: bool`; closed enums (`DeclarationKind`, `TypeKind`,
+    `CodeNodeKind`, `ReferenceKind`, `SourceFactKind`, `TargetKind`,
+    `TypeQueryFilter`, `Visibility`, `WriteVisibility`, `PropertyShape`) replace
+    closed string fields.
+  - `ripht_console`: `mod facts` -> `mod profile` (`Facts` ->
+    `TerminalProfile`, `Viewport::from_facts` -> `from_profile`);
+    `session::{console_session -> serve, session -> serve_with, SessionTerminal
+    -> Terminal, SessionWaker -> Waker, SessionSocket -> Socket}`; implemented
+    `std::error::Error` for `session::Refusal`; `Element::facts` and
+    `Element::listing` methods; `Element::hinting` split into `with_hint` and
+    `with_detail`; `Element::input` split into `input` and `password`.
+  - `ripht::terminal`: `measure_color` -> `resolve_color`;
+    `RawMode::{restore -> suspend, reenter -> resume}`; `DRAIN_BOUND` ->
+    `TerminalOutput::DRAIN_TIMEOUT` (Unix); `ReceiveError::Timeout` ->
+    `TimedOut`; plain-word `TerminalInputError::InvalidState` Display.
 - `App::discover` takes a path of only spaces as a directory with that name, not
   as the current directory. An empty path is still the current directory.
+- Host, control, resolver, service, endpoint, and watch renames (keeping
+  `ripht::ServerControl` for `RunningServer::control()`):
+  - Cargo feature `runtime-bundle` -> `php-build`.
+  - `TraceSelection` -> `TracePatterns` (`new()` builder plus `from_lists()`);
+    `set_trace_selection` -> `set_trace_patterns`; `trace_selection` ->
+    `trace_patterns`.
+  - `ControlSnapshot` -> `ShutdownSnapshot` (`generation` -> `revision`);
+    `ControlError` -> `ShutdownError`; `ShutdownPhase::Cancelling` ->
+    `Canceling` (`"canceling"`); removed `HostSnapshotState` in favor of
+    `ShutdownPhase`.
+  - `RequestOutcome::Cancelled` -> `Canceled` (`"canceled"`);
+    `HostFact::RequestTrace` -> `RequestTraced` (`request_trace` ->
+    `request_traced`); `PhpExecutionReport::php_success` -> `succeeded`;
+    `WorkerExit::Recycle` -> `Recycled` (`recycle` -> `recycled`);
+    `PoolConfigError::InvalidIdleTimeout` -> `IdleTimeoutRequired`; log field
+    `slot` -> `slot_id`; new field `trace_revision`.
+  - `ResolverConfig::{entry -> front_controller, router -> router_script,
+    try_files: Vec<TryFile>}` (exported `TryFile`);
+    `ResolverBuildError::{Entry* -> FrontController*, RouterNotAFile ->
+    RouterScriptNotAFile, UnsupportedTryFile removed}` and fields `entry` ->
+    `front_controller`, `router` -> `router_script`;
+    `HostRouterConfig::status_route` -> `with_status_path`; `Connection::tls` ->
+    `is_tls`; `HostCalls::handler` -> `register`.
+  - Dropped `ManagedService*` prefix in `ripht::host` and
+    `ripht::advanced::serve::managed_service`; `service_endpoint` v3 renames
+    (`ENDPOINT_RUN_ID_ENV`, public `ErrorCode`, `Client::request_stop(Stop)`);
+    `child_output::{CancelSignal, OutputWait}`.
+  - `watch` renames: `FilesystemKind` -> `FilesystemEventKind`,
+    `FilesystemEvent::rescan` -> `needs_rescan`, `WatchError` -> `Error`,
+    `WatchMode` -> `Mode`, `FilesystemWatcher::recommended` -> `native`,
+    `WatchChangeKind` -> `ChangeKind`, `WatchChange` -> `Change`, `WatchBatch`
+    -> `Batch` (`events` -> `changes`, `rescan` -> `needs_rescan`),
+    `WatchBatcher` -> `Batcher`.
+  - `PhpBuildError` codes renamed from `runtime_*` to `build_*`:
+    `runtime_file_unavailable` -> `build_file_unavailable`,
+    `runtime_manifest_invalid` -> `build_manifest_invalid`,
+    `runtime_identity_mismatch` -> `build_identity_mismatch`,
+    `runtime_licenses_invalid` -> `build_licenses_invalid`,
+    `runtime_link_plan_invalid` -> `build_link_plan_invalid`,
+    `runtime_built_by_older_ripht` -> `build_from_older_ripht`,
+    `runtime_built_by_newer_ripht` -> `build_from_newer_ripht`,
+    `runtime_artifact_invalid` -> `build_artifact_invalid`,
+    `runtime_lease_failed` -> `build_lease_failed`, `runtime_changed` ->
+    `build_changed`, `runtime_target_mismatch` -> `build_target_mismatch`,
+    `runtime_host_unsupported` -> `build_host_unsupported`,
+    `runtime_php_unsupported` -> `build_php_unsupported`,
+    `runtime_worker_failed` -> `build_worker_failed`.
+- Runtime manifest and build store renames:
+  - `RIPHT_RUNTIME_STORE` / `[runtime] store` -> `RIPHT_BUILD_STORE` /
+    `[build] store`.
+  - `RuntimeProfileMetadata` -> `RuntimeProfile`;
+    `RUNTIME_PROFILE_METADATA_SCHEMA_VERSION` ->
+    `RUNTIME_PROFILE_SCHEMA_VERSION`; `RuntimeProfile::new` takes
+    `RuntimeProfileInput`; `RuntimeProfileMetadata::validate` ->
+    `ensure_valid`; `RuntimeTargetTriple::triple` -> `as_str` (plus `Display`
+    and `AsRef<str>`).
+  - `RuntimeLicenseManifest::{validate, validate_runtime_profile,
+    validate_bundle}` -> `{ensure_valid, ensure_runtime_profile,
+    ensure_notices}`; `LicenseBundleError` -> `LicenseNoticesError`.
+  - `check_php_release` -> `ensure_php_release`; `check_prefix_release` ->
+    `ensure_prefix_release`; `windows_crt_static_required` ->
+    `ensure_windows_crt_static`; `libphp_archives_cli_sapi` ->
+    `libphp_contains_cli_sapi`; `docs_rs_enabled` -> `is_docs_rs`;
+    `validate_runtime_prefix` -> `ensure_php_prefix`; `GenerateError` ->
+    `LinkPlanGenerateError`.
+  - `RESOLVED_BUILD_LOCK_SCHEMA_VERSION` -> `RUNTIME_BUILD_LOCK_SCHEMA_VERSION`;
+    unified `RuntimeBuildLock::new(recipe, provider, built_extensions,
+    artifacts)`; `RuntimeBuildLock::resolved_extensions` -> `built_extensions`;
+    `RuntimeBuildLock::{validate, validate_recipe, validate_runtime_profile}` ->
+    `{ensure_valid, ensure_recipe, ensure_runtime_profile}`;
+    `RuntimeRecipe::validate` -> `ensure_valid`; `ApplicationCache::verify` ->
+    `ensure_valid`.
+  - `BuildStore::gc` -> `clean(BuildCleanMode::{Apply, DryRun})`;
+    `RuntimeGcReport` -> `BuildCleanReport` (`retired` -> `removed`, `dry_run`
+    -> `mode`); `RuntimeGc*` -> `BuildClean*` / `BuildKeepReason` /
+    `KeptBuild` / `CleanLeftover` / `CleanLeftoverOutcome`.
+  - `BuildStore::install(source, Option<mode>)` -> `install(source)` plus
+    `#[cfg(unix)] install_and_activate(source, mode)`.
+  - `BuildStore::{acquire_lease, acquire_named, acquire_build, acquire_default,
+    lease_worker, generation_path}` -> `{lease_current, lease_named,
+    lease_build, lease_default, lease_build_worker, build_path}`.
+  - `Runtime*` publication/selection/verification types -> `Build*`
+    (`BuildActivationMode`, `BuildPublicationOutcome`,
+    `BuildPublicationDisposition`, `BuildPublicationInputsError`,
+    `BuildPublicationStoreError`, `BuildVerificationMode`,
+    `BuildSelectDisposition`, `BuildSelectOutcome`, `BuildTreeError`,
+    `ensure_build_publication_inputs`), and error codes `runtime_*` ->
+    `build_*` (`build_not_found`, `build_identity_mismatch`, `build_invalid`,
+    `build_not_ready`, `build_tree_invalid`, `build_failed`).
+  - Surviving `static-php-cli` APIs re-exported under
+    `ripht::advanced::build::static_php_cli` (with the repeated `StaticPhpCli`
+    prefix dropped), including `ProviderPlanError` -> `CraftRenderError`,
+    `ProviderExecutableError` -> `HostTargetError`, and `ProviderOutputError`
+    -> `OutputError`.
+- Engine and worker renames:
+  - `ripht-php-sapi` feature `serde` -> `serde-json`.
+  - `ExecutionControl::{is_cancelled, deadline_exceeded}` -> `{is_canceled,
+    expire_if_past}`; `ExecutionReport::php_success` -> `succeeded`;
+    `ExecutionResult::router_declined` -> `is_router_declined`.
+  - `TracePatterns::validate` -> `ensure_valid`; `TypeSet::overflowed` ->
+    `is_overflowed`; `Engine::trace_capability` -> `can_trace_functions`;
+    `validate_ini_directive` -> `ensure_valid_ini_directive`;
+    `Compiled::Reject` -> `Compiled::Rejected`.
+  - `native::Handler` -> `Callback`; `Function::required_num_args` ->
+    `num_args`; `Call::expect_argc` -> `ensure_arg_count`;
+    `class_declared` -> `is_class_declared`;
+    `PhpException::{raised, fell_back}` -> `{is_raised, is_fallback}`.
+  - Replaced `native::{configure, configure_owned, configure_classes,
+    configure_owned_classes}` with `native::Registrations`. A static
+    `native::Class` table can no longer be combined with `ripht::App` because
+    `Registrations::configure` configures the engine and `App` does that
+    itself; register classes with `App`'s `PhpClass` instead.
+  - Removed `Default` for `WebRequest` and `WebRequestError::MissingMethod`.
+  - `ConnectionMetadata::tls` -> `is_tls`; `WorkerError::AfterRequest` ->
+    `AfterRequestPanic`; `WorkerProtocolError::TraceSelectionGeneration` ->
+    `TraceSelectionRevision`; PHP receives shutdown phase `"canceling"`;
+    `trace_observer_requested` -> `is_trace_observer_requested`.
 
 ### Removed
 
@@ -41,7 +192,7 @@
 - Custom limits for running a prefix's PHP, from `ripht::advanced::build`:
   `StaticPhpCliProbeExecution`, `StaticPhpCliPrefix::open_with_execution` and
   `materialize_static_php_cli_prefix_with_execution`. Use
-  `StaticPhpCliPrefix::open` and `materialize_static_php_cli_prefix`.
+  `static_php_cli::Prefix::open` and `static_php_cli::materialize_prefix`.
 - Extension presets, from `ripht::runtime`: `ExtensionPreset` and
   `ExtensionInputs::from_preset`. List the extensions in
   `ExtensionInputs::baseline`.

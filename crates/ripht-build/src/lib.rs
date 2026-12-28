@@ -10,15 +10,15 @@
 //!    pin every resolved source and binary input in a [`RuntimeBuildLock`], and
 //!    drive [`static-php-cli`](https://github.com/crazywhalecc/static-php-cli)
 //!    to compile a non-thread-safe static PHP prefix. With the `custom-build`
-//!    feature enabled, `import_static_php_cli_craft` reads an existing
-//!    `craft.yml` file and `StaticPhpCliSourceBuild` builds it from a pinned
+//!    feature enabled, [`static_php_cli::import_craft`] reads an existing
+//!    `craft.yml` file and [`static_php_cli::SourceBuild`] builds it from a pinned
 //!    `static-php-cli` checkout.
-//! 2. **Manage local PHP build generations** — Store immutable PHP runtimes in a
+//! 2. **Manage installed PHP builds** — Store immutable PHP builds in a
 //!    content-addressed [`BuildStore`], register human-readable names with
 //!    [`BuildName`], switch defaults or roll back during PHP security updates,
 //!    take [`BuildLease`] locks so running workers stay safe, and remove unused
-//!    builds with [`BuildStore::gc`].
-//! 3. **Pack PHP apps into single-file bundles** — Pack an application directory
+//!    builds with [`BuildStore::clean`].
+//! 3. **Pack PHP apps into app bundles** — Pack an application directory
 //!    (`public/`, source code, and `vendor/` after `composer install --no-dev`)
 //!    into a deterministic uncompressed tar archive with
 //!    [`ApplicationBundleBuilder`] and [`ApplicationBundle`], then unpack it
@@ -55,7 +55,7 @@
 
 mod application_bundle;
 mod build_lock;
-#[cfg(feature = "custom-build")]
+#[cfg(any(unix, feature = "custom-build"))]
 mod craft;
 #[cfg_attr(
     not(unix),
@@ -66,8 +66,6 @@ mod directory_sync;
 mod exec_descriptor;
 #[cfg(unix)]
 mod platform;
-#[cfg(unix)]
-mod provider;
 #[cfg(any(unix, windows))]
 mod provider_output;
 // Windows has no `current` link, so the code that selects through it is
@@ -115,32 +113,18 @@ pub use application_bundle::{
     ExtractedApplication, ExtractionDisposition,
 };
 pub use build_lock::{
-    RESOLVED_BUILD_LOCK_SCHEMA_VERSION, ResolvedArtifact, ResolvedArtifactKind, RuntimeBuildLock,
+    RUNTIME_BUILD_LOCK_SCHEMA_VERSION, ResolvedArtifact, ResolvedArtifactKind, RuntimeBuildLock,
     RuntimeBuildLockCreateError, RuntimeBuildLockError, RuntimeBuildLockJsonError,
     RuntimeBuildLockProfileError, RuntimeBuildLockRecipeError,
 };
-#[cfg(feature = "custom-build")]
-pub use craft::{CraftImportError, ImportedCraft, import_static_php_cli_craft};
-#[cfg(unix)]
-pub use platform::{
-    StaticPhpCliPlatformCommandFailure, StaticPhpCliPlatformError, StaticPhpCliPlatformExecution,
-    StaticPhpCliPlatformTools, collect_static_php_cli_platform_inputs,
-};
-#[cfg(unix)]
-pub use provider::{
-    ProviderExecutableError, ProviderPlanError, render_static_php_cli_craft,
-    static_php_cli_execution_target,
-};
-#[cfg(any(unix, windows))]
-pub use provider_output::{ProviderOutputError, StaticPhpCliOutput, source_build_lock};
 pub use publication::{
-    BuildEntry, BuildId, BuildIdError, BuildLease, BuildName, BuildNameError, BuildSelection,
-    BuildSelector, BuildSelectorError, BuildState, BuildStore, BuildStoreError, BuildStoreListing,
-    BuildVerification, CurrentBuild, RuntimeActivationMode, RuntimeGcKeepReason, RuntimeGcKept,
-    RuntimeGcLeftover, RuntimeGcLeftoverOutcome, RuntimeGcOptions, RuntimeGcReport,
-    RuntimePublicationDisposition, RuntimePublicationInputsError, RuntimePublicationOutcome,
-    RuntimePublicationStoreError, RuntimeSelectDisposition, RuntimeSelectOutcome,
-    RuntimeVerification, validate_runtime_publication_inputs,
+    BuildActivationMode, BuildCleanMode, BuildCleanReport, BuildEntry, BuildId, BuildIdError,
+    BuildKeepReason, BuildLease, BuildName, BuildNameError, BuildPublicationDisposition,
+    BuildPublicationInputsError, BuildPublicationOutcome, BuildPublicationStoreError,
+    BuildSelectDisposition, BuildSelectOutcome, BuildSelection, BuildSelector, BuildSelectorError,
+    BuildState, BuildStore, BuildStoreError, BuildStoreListing, BuildVerification,
+    BuildVerificationMode, CleanLeftover, CleanLeftoverOutcome, CurrentBuild, KeptBuild,
+    ensure_build_publication_inputs,
 };
 pub use recipe::{
     BuildSapi, PackageSourcePolicy, PhpConfigurationLayout, RUNTIME_RECIPE_SCHEMA_VERSION,
@@ -148,31 +132,63 @@ pub use recipe::{
     SourceOverride,
 };
 #[cfg(any(unix, windows))]
-pub use runtime_build::{BuildTree, RuntimeAssemblyError};
+pub use runtime_build::{BuildTree, BuildTreeError};
 #[cfg(windows)]
 pub use runtime_probe::RuntimeProbeError;
-#[cfg(all(unix, feature = "custom-build"))]
-pub use spc_build::{StaticPhpCliSourceBuild, StaticPhpCliSourceBuildError};
-#[cfg(any(unix, windows))]
-pub use spc_license::{StaticPhpCliLicenseError, ingest_static_php_cli_licenses};
-#[cfg(any(unix, windows))]
-pub use spc_output::{StaticPhpCliOutputReadError, read_static_php_cli_output};
-#[cfg(unix)]
-pub use spc_prefix::{
-    StaticPhpCliPlatformInputs, StaticPhpCliPrefix, StaticPhpCliPrefixError,
-    StaticPhpCliPrefixIdentity, materialize_static_php_cli_prefix,
-};
-#[cfg(all(unix, feature = "custom-build"))]
-pub use spc_source::{StaticPhpCliSource, StaticPhpCliSourceError, static_php_cli_source_commit};
-#[cfg(unix)]
-pub use spc_stage::{
-    StagedStaticPhpCliPrefix, StaticPhpCliStageError, stage_static_php_cli_prefix,
-};
-#[cfg(windows)]
-pub use spc_windows::{
-    StaticPhpCliWindowsProvenanceError, record_static_php_cli_windows_provenance,
-};
 #[cfg(any(unix, windows))]
 pub use tree_identity::{
     PathRefusal, TreeIdentityError, TreeLimit, UnarchivableReason, UnsupportedKind,
 };
+
+/// `static-php-cli` source builds, craft manifests, prefix staging, and license ingestion.
+pub mod static_php_cli {
+    #[cfg(feature = "custom-build")]
+    pub use crate::craft::{CraftImportError, ImportedCraft, import_craft};
+    #[cfg(unix)]
+    pub use crate::craft::{CraftRenderError, render_craft};
+    #[cfg(unix)]
+    pub use crate::platform::{
+        HostTargetError, StaticPhpCliPlatformCommandFailure as PlatformCommandFailure,
+        StaticPhpCliPlatformError as PlatformError,
+        StaticPhpCliPlatformExecution as PlatformExecution,
+        StaticPhpCliPlatformTools as PlatformTools,
+        collect_static_php_cli_platform_inputs as collect_platform_inputs, execution_target,
+    };
+    #[cfg(any(unix, windows))]
+    pub use crate::provider_output::{
+        ProviderOutputError as OutputError, StaticPhpCliOutput as Output, source_build_lock,
+    };
+    #[cfg(all(unix, feature = "custom-build"))]
+    pub use crate::spc_build::{
+        StaticPhpCliSourceBuild as SourceBuild, StaticPhpCliSourceBuildError as SourceBuildError,
+    };
+    #[cfg(any(unix, windows))]
+    pub use crate::spc_license::{
+        StaticPhpCliLicenseError as LicenseError, ingest_static_php_cli_licenses as ingest_licenses,
+    };
+    #[cfg(any(unix, windows))]
+    pub use crate::spc_output::{
+        StaticPhpCliOutputReadError as OutputReadError, read_static_php_cli_output as read_output,
+    };
+    #[cfg(unix)]
+    pub use crate::spc_prefix::{
+        StaticPhpCliPlatformInputs as PlatformInputs, StaticPhpCliPrefix as Prefix,
+        StaticPhpCliPrefixError as PrefixError, StaticPhpCliPrefixIdentity as PrefixIdentity,
+        materialize_static_php_cli_prefix as materialize_prefix,
+    };
+    #[cfg(all(unix, feature = "custom-build"))]
+    pub use crate::spc_source::{
+        StaticPhpCliSource as Source, StaticPhpCliSourceError as SourceError,
+        static_php_cli_source_commit as source_commit,
+    };
+    #[cfg(unix)]
+    pub use crate::spc_stage::{
+        StagedStaticPhpCliPrefix as StagedPrefix, StaticPhpCliStageError as StageError,
+        stage_static_php_cli_prefix as stage_prefix,
+    };
+    #[cfg(windows)]
+    pub use crate::spc_windows::{
+        StaticPhpCliWindowsProvenanceError as WindowsProvenanceError,
+        record_static_php_cli_windows_provenance as record_windows_provenance,
+    };
+}

@@ -11,9 +11,7 @@ use super::request::{
 
 impl DeclarationQuery {
     pub(crate) fn matches(&self, declaration: &DeclarationRecord) -> bool {
-        self.kind
-            .as_deref()
-            .is_none_or(|kind| declaration.kind == kind)
+        self.kind.is_none_or(|kind| declaration.kind == kind)
             && self
                 .name
                 .as_deref()
@@ -34,16 +32,16 @@ impl TypeQuery {
         record: &TypeRecord,
         types_by_fqn: &BTreeMap<&str, &TypeRecord>,
     ) -> bool {
-        self.kind.as_deref().is_none_or(|kind| record.kind == kind)
+        self.kind.is_none_or(|kind| record.kind == kind)
             && self.name.as_deref().is_none_or(|name| record.name == name)
             && self.fqn.as_deref().is_none_or(|fqn| record.fqn == fqn)
             && self
                 .namespace
                 .as_deref()
                 .is_none_or(|namespace| record.namespace.as_deref() == Some(namespace))
-            && self.relative_file.as_deref().is_none_or(|file| {
+            && self.file.as_deref().is_none_or(|file| {
                 record
-                    .relative_file
+                    .file
                     .as_deref()
                     .is_some_and(|record_file| record_file == file)
             })
@@ -153,7 +151,7 @@ impl TokenQuery {
 
 impl NodeQuery {
     pub(crate) fn matches(&self, node: &CodeNodeRecord) -> bool {
-        self.kind.as_deref().is_none_or(|kind| node.kind == kind)
+        self.kind.is_none_or(|kind| node.kind == kind)
             && self.name.as_deref().is_none_or(|name| {
                 node.name
                     .as_deref()
@@ -174,9 +172,7 @@ impl NodeQuery {
 
 impl ReferenceQuery {
     pub(crate) fn matches(&self, reference: &ReferenceRecord) -> bool {
-        self.kind
-            .as_deref()
-            .is_none_or(|kind| reference.kind == kind)
+        self.kind.is_none_or(|kind| reference.kind == kind)
             && self
                 .name
                 .as_deref()
@@ -204,11 +200,10 @@ impl ReferenceQuery {
 
 impl SourceFactQuery {
     pub(crate) fn matches(&self, fact: &SourceFactRecord) -> bool {
-        self.kind.as_deref().is_none_or(|kind| fact.kind == kind)
+        self.kind.is_none_or(|kind| fact.kind == kind)
             && self.name.as_deref().is_none_or(|name| fact.name == name)
             && self
                 .target_kind
-                .as_deref()
                 .is_none_or(|target_kind| fact.target_kind == target_kind)
             && self
                 .target_name

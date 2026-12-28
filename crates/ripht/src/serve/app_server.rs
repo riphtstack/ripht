@@ -20,7 +20,7 @@ use crate::{RollRequest, ShutdownRequest};
 use super::{
     APP_SERVER_WORKER_ENV, ApplicationWorkerBootstrapError, ApplicationWorkerError,
     DRAIN_WORKER_ON_SIGNAL_ENV, PoolConfig, RouterTransform, RunningServer, ServeError,
-    ServeErrorKind, StandardPhpAdapter, TraceSelection, WorkerCount, observed_protocol_failure,
+    ServeErrorKind, StandardPhpAdapter, TracePatterns, WorkerCount, observed_protocol_failure,
     project_resolver_config, take_worker_markers,
 };
 
@@ -662,7 +662,7 @@ impl AppServer {
             self.app
                 .config
                 .as_ref()
-                .and_then(ripht_app::RiphtConfig::write_timeout)
+                .and_then(ripht_app::Config::write_timeout)
         });
 
         match self.source {
@@ -705,7 +705,7 @@ impl AppServer {
                 server.app_server = true;
                 server.php_ini = php_ini;
                 if let Some(selection) = trace_selection {
-                    server = server.function_tracing(true).trace_selection(selection);
+                    server = server.function_tracing(true).trace_patterns(selection);
                 }
                 if let Some(limits) = self.settings.held_streams {
                     server = server.held_streams(limits);
@@ -846,20 +846,23 @@ fn require_linked_parent() -> Result<()> {
     require_parent()
 }
 
-fn trace_selection(app: &App) -> Result<Option<TraceSelection>> {
+fn trace_selection(app: &App) -> Result<Option<TracePatterns>> {
     Ok(match &app.trace {
         Some(patterns) => {
-            patterns.validate()?;
+            patterns.ensure_valid()?;
             Some(
-                TraceSelection::new(patterns.includes().to_vec(), patterns.excludes().to_vec())
-                    .capture_types(patterns.captures_types()),
+                TracePatterns::from_lists(
+                    patterns.includes().to_vec(),
+                    patterns.excludes().to_vec(),
+                )
+                .capture_types(patterns.captures_types()),
             )
         }
         None => app.config.as_ref().and_then(|config| {
             if config.trace_includes().is_empty() && config.trace_excludes().is_empty() {
                 None
             } else {
-                Some(TraceSelection::new(
+                Some(TracePatterns::from_lists(
                     config.trace_includes().to_vec(),
                     config.trace_excludes().to_vec(),
                 ))
@@ -874,7 +877,7 @@ type LinkedBuilder =
 fn linked_builder(
     app: &App,
     pool: PoolConfig,
-    trace_selection: Option<TraceSelection>,
+    trace_selection: Option<TracePatterns>,
     settings: &PoolSettings,
 ) -> Result<LinkedBuilder> {
     let config = project_resolver_config(app.config.as_ref(), app.web())?;
@@ -960,7 +963,7 @@ fn linked_builder(
         server = server.trace_sample(sample);
     }
     if let Some(selection) = trace_selection {
-        server = server.trace_selection(selection);
+        server = server.trace_patterns(selection);
     }
     if let Some(registered) = &registered {
         for mount in registered.host_mounts() {
@@ -1530,8 +1533,7 @@ mod reload {
     use std::time::{Duration, Instant};
 
     use ripht_host::watch::{
-        FilesystemEvent, FilesystemKind, FilesystemWatcher, WatchBatcher, WatchChangeKind,
-        WatchError, WatchMode,
+        Batcher, ChangeKind, Error, FilesystemEvent, FilesystemEventKind, FilesystemWatcher, Mode,
     };
     use tokio::sync::mpsc;
 
@@ -1541,7 +1543,7 @@ mod reload {
     const QUIET_WINDOW: Duration = Duration::from_millis(150);
     const LONGEST_BATCH: Duration = Duration::from_secs(1);
 
-    type Event = std::result::Result<FilesystemEvent, WatchError>;
+    type Event = std::result::Result<FilesystemEvent, Error>;
 
     /// A watcher registered on every path, waiting for the server it rolls.
     pub(super) struct Watch {
@@ -1603,7 +1605,7 @@ mod reload {
 
     impl Running {
         async fn roll_on_change(mut self, control: ServerControl) {
-            let mut batcher = WatchBatcher::with_windows(QUIET_WINDOW, LONGEST_BATCH);
+            let mut batcher = Batcher::with_windows(QUIET_WINDOW, LONGEST_BATCH);
             let stopped = control.wait_stopped();
             tokio::pin!(stopped);
 
@@ -1638,17 +1640,17 @@ mod reload {
         }
     }
 
-    fn record(batcher: &mut WatchBatcher, event: FilesystemEvent) {
+    fn record(batcher: &mut Batcher, event: FilesystemEvent) {
         let now = Instant::now();
-        if event.rescan {
+        if event.needs_rescan {
             batcher.request_rescan(now);
         }
         // Linux reports every open, including a request reading a watched file.
-        if event.kind == FilesystemKind::Accessed {
+        if event.kind == FilesystemEventKind::Accessed {
             return;
         }
         for path in event.paths {
-            batcher.record(path, WatchChangeKind::Changed, now);
+            batcher.record(path, ChangeKind::Changed, now);
         }
     }
 
@@ -1662,15 +1664,15 @@ mod reload {
     fn own_watcher(
         paths: Vec<PathBuf>,
         events: mpsc::UnboundedSender<Event>,
-        registered: &std_mpsc::Sender<std::result::Result<(), WatchError>>,
+        registered: &std_mpsc::Sender<std::result::Result<(), Error>>,
         stop: &std_mpsc::Receiver<()>,
     ) {
-        let watcher = FilesystemWatcher::recommended(move |event| {
+        let watcher = FilesystemWatcher::native(move |event| {
             let _ = events.send(event);
         })
         .and_then(|mut watcher| {
             for path in &paths {
-                watcher.watch(path, WatchMode::Recursive)?;
+                watcher.watch(path, Mode::Recursive)?;
             }
             Ok(watcher)
         });
@@ -1696,12 +1698,12 @@ mod reload {
 
         #[test]
         fn a_read_is_not_a_change_and_a_write_is() {
-            let mut batcher = WatchBatcher::with_windows(QUIET_WINDOW, LONGEST_BATCH);
+            let mut batcher = Batcher::with_windows(QUIET_WINDOW, LONGEST_BATCH);
 
             record(
                 &mut batcher,
                 FilesystemEvent::new(
-                    FilesystemKind::Accessed,
+                    FilesystemEventKind::Accessed,
                     vec![PathBuf::from("routes/web.php")],
                 ),
             );
@@ -1710,7 +1712,7 @@ mod reload {
             record(
                 &mut batcher,
                 FilesystemEvent::new(
-                    FilesystemKind::WriteClosed,
+                    FilesystemEventKind::WriteClosed,
                     vec![PathBuf::from("routes/web.php")],
                 ),
             );

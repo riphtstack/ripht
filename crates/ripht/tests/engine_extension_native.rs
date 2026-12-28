@@ -688,7 +688,7 @@ mod host_control {
         let registered = host_control();
 
         for function in native_functions(&registered) {
-            assert_eq!(function.required_num_args(), 0, "{:?}", function.name());
+            assert_eq!(function.num_args(), 0, "{:?}", function.name());
         }
     }
 

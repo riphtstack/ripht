@@ -195,7 +195,7 @@ fn verify_pre_execution_completion() -> Result<(), Box<dyn std::error::Error>> {
     let report = session.complete_without_execution(error_report(400), completed)?;
 
     assert_eq!(report.status_code, 400);
-    assert!(!report.php_success);
+    assert!(!report.succeeded);
     assert!(matches!(
         &writer.frames()?[..],
         [
@@ -205,7 +205,7 @@ fn verify_pre_execution_completion() -> Result<(), Box<dyn std::error::Error>> {
             WorkerResponseFrame::RequestDone { report, .. },
         ] if bytes == b"bad request\n"
             && report.status_code == 400
-            && !report.php_success
+            && !report.succeeded
     ));
 
     let writer = SharedBuffer::default();
@@ -234,7 +234,7 @@ fn error_report(status: u16) -> WorkerExecutionReport {
     WorkerExecutionReport {
         status_code: status,
         exit_status: 1,
-        php_success: false,
+        succeeded: false,
         finalized_early: false,
         aborted: false,
         client_closed: false,
@@ -528,7 +528,7 @@ fn worker() -> Result<(), Box<dyn std::error::Error>> {
     Engine::configure(
         SapiConfig::new()
             .sapi_name("embed")
-            .function_tracing(ripht_php_worker::trace_observer_requested()),
+            .function_tracing(ripht_php_worker::is_trace_observer_requested()),
     )?;
     // The same loop the engine ships, so this exercises what production runs
     // rather than a second implementation that happens to agree with it.
@@ -713,7 +713,7 @@ async fn php_files_run_by_every_name() -> Result<(), Box<dyn std::error::Error>>
         let mut config = ResolverConfig::default();
         config.mode = mode;
         config.symlinks = symlinks;
-        config.router = router;
+        config.router_script = router;
         let one = NonZeroU32::MIN;
         let server = ServerBuilder::new(
             "127.0.0.1:0".parse()?,

@@ -2,6 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::records::{
+    CodeNodeKind, DeclarationKind, ReferenceKind, SourceFactKind, TargetKind, TypeKind, VendorScope,
+};
+
 /// A JSON command accepted by [`JsonSourceAdapter`](crate::JsonSourceAdapter).
 ///
 /// Serializes with an `"op"` tag in `snake_case` (for example, `{"op": "parse_source", ...}` or
@@ -24,7 +28,7 @@ pub enum SourceRequest {
         path: String,
         /// Accepted for schema compatibility; single-file parsing never scans `vendor/`.
         #[serde(default)]
-        include_vendor: bool,
+        vendor_scope: VendorScope,
     },
     /// Indexes all PHP files under a project root and returns a summary payload.
     IndexProject {
@@ -32,7 +36,7 @@ pub enum SourceRequest {
         root: String,
         /// Set to `true` to also index PHP files under `vendor/`.
         #[serde(default)]
-        include_vendor: bool,
+        vendor_scope: VendorScope,
         /// Optional external project fingerprint (such as a Composer lock hash) to invalidate
         /// cached indexes when metadata changes.
         #[serde(default)]
@@ -44,7 +48,7 @@ pub enum SourceRequest {
         root: String,
         /// Set to `true` to also index PHP files under `vendor/`.
         #[serde(default)]
-        include_vendor: bool,
+        vendor_scope: VendorScope,
         /// Optional external project fingerprint for cache invalidation.
         #[serde(default)]
         descriptor_fingerprint: Option<String>,
@@ -58,7 +62,7 @@ pub enum SourceRequest {
         root: String,
         /// Set to `true` to also index PHP files under `vendor/`.
         #[serde(default)]
-        include_vendor: bool,
+        vendor_scope: VendorScope,
         /// Optional external project fingerprint for cache invalidation.
         #[serde(default)]
         descriptor_fingerprint: Option<String>,
@@ -72,7 +76,7 @@ pub enum SourceRequest {
         root: String,
         /// Set to `true` to also index PHP files under `vendor/`.
         #[serde(default)]
-        include_vendor: bool,
+        vendor_scope: VendorScope,
         /// Optional external project fingerprint for cache invalidation.
         #[serde(default)]
         descriptor_fingerprint: Option<String>,
@@ -86,7 +90,7 @@ pub enum SourceRequest {
         root: String,
         /// Set to `true` to also index PHP files under `vendor/`.
         #[serde(default)]
-        include_vendor: bool,
+        vendor_scope: VendorScope,
         /// Optional external project fingerprint for cache invalidation.
         #[serde(default)]
         descriptor_fingerprint: Option<String>,
@@ -100,7 +104,7 @@ pub enum SourceRequest {
         root: String,
         /// Set to `true` to also index PHP files under `vendor/`.
         #[serde(default)]
-        include_vendor: bool,
+        vendor_scope: VendorScope,
         /// Optional external project fingerprint for cache invalidation.
         #[serde(default)]
         descriptor_fingerprint: Option<String>,
@@ -114,7 +118,7 @@ pub enum SourceRequest {
         root: String,
         /// Set to `true` to also index PHP files under `vendor/`.
         #[serde(default)]
-        include_vendor: bool,
+        vendor_scope: VendorScope,
         /// Optional external project fingerprint for cache invalidation.
         #[serde(default)]
         descriptor_fingerprint: Option<String>,
@@ -148,7 +152,7 @@ pub enum SourceRequest {
 /// use ripht_php_ast::{DeclarationKind, DeclarationQuery, SourceEngine};
 ///
 /// let engine = SourceEngine::builder().build()?;
-/// let index = engine.index(project_root, false, None)?;
+/// let index = engine.index(project_root, VendorScope::Exclude, None)?;
 ///
 /// let query = DeclarationQuery {
 ///     kind: Some(DeclarationKind::Method.as_str().to_string()),
@@ -167,8 +171,8 @@ pub enum SourceRequest {
 /// ```
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct DeclarationQuery {
-    /// Exact declaration kind (see [`DeclarationKind::as_str`](crate::DeclarationKind::as_str)).
-    pub kind: Option<String>,
+    /// Exact declaration kind.
+    pub kind: Option<DeclarationKind>,
     /// Exact short name (for example, `"OrderService"`, `"createOrder"`, or `"$total"`).
     pub name: Option<String>,
     /// Exact fully qualified name without a leading `\` (for example,
@@ -200,13 +204,13 @@ pub struct DeclarationQuery {
 /// #     "<?php\nnamespace App;\ninterface Notifier {}\ninterface EmailNotifier extends Notifier {}\nfinal class SmtpNotifier implements EmailNotifier {}\n",
 /// # )?;
 /// # let project_root = dir.path();
-/// use ripht_php_ast::{SourceEngine, TypeQuery};
+/// use ripht_php_ast::{SourceEngine, TypeKind, TypeQuery, VendorScope};
 ///
 /// let engine = SourceEngine::builder().build()?;
-/// let index = engine.index(project_root, false, None)?;
+/// let index = engine.index(project_root, VendorScope::Exclude, None)?;
 ///
 /// let query = TypeQuery {
-///     kind: Some("class".to_string()),
+///     kind: Some(TypeKind::Class),
 ///     is_final: Some(true),
 ///     implements: Some("App\\Notifier".to_string()),
 ///     ..TypeQuery::default()
@@ -222,8 +226,8 @@ pub struct DeclarationQuery {
 /// ```
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct TypeQuery {
-    /// Exact type kind: `"class"`, `"interface"`, `"trait"`, or `"enum"`.
-    pub kind: Option<String>,
+    /// Exact type kind.
+    pub kind: Option<TypeKind>,
     /// Exact short type name (for example, `"SmtpNotifier"`).
     pub name: Option<String>,
     /// Exact fully qualified type name without a leading `\` (for example,
@@ -232,7 +236,7 @@ pub struct TypeQuery {
     /// Exact namespace without a leading `\` (for example, `"App\\Mail"`).
     pub namespace: Option<String>,
     /// Exact project-relative file path (for example, `"src/SmtpNotifier.php"`).
-    pub relative_file: Option<String>,
+    pub file: Option<String>,
     /// Matches types with (`Some(true)`) or without (`Some(false)`) the `abstract` modifier.
     #[serde(rename = "abstract")]
     pub is_abstract: Option<bool>,
@@ -282,8 +286,8 @@ pub struct TokenQuery {
 /// `"property-access"`, `"null-safe-property-access"`, `"class-constant-access"`).
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct NodeQuery {
-    /// Exact syntax node kind (for example, `"method-call"` or `"function"`).
-    pub kind: Option<String>,
+    /// Exact syntax node kind.
+    pub kind: Option<CodeNodeKind>,
     /// Exact identifier name associated with the node (for example, `"findByEmail"`).
     pub name: Option<String>,
     /// Exact project-relative file path.
@@ -314,13 +318,13 @@ pub struct NodeQuery {
 /// #     "<?php\nnamespace App;\nclass AuthService {\n    public function login(string $email): void {\n        $this->users->findByEmail($email);\n    }\n}\n",
 /// # )?;
 /// # let project_root = dir.path();
-/// use ripht_php_ast::{ReferenceQuery, SourceEngine};
+/// use ripht_php_ast::{ReferenceKind, ReferenceQuery, SourceEngine, VendorScope};
 ///
 /// let engine = SourceEngine::builder().build()?;
-/// let index = engine.index(project_root, false, None)?;
+/// let index = engine.index(project_root, VendorScope::Exclude, None)?;
 ///
 /// let query = ReferenceQuery {
-///     kind: Some("method".to_string()),
+///     kind: Some(DeclarationKind::Method),
 ///     name: Some("findByEmail".to_string()),
 ///     ..ReferenceQuery::default()
 /// };
@@ -336,9 +340,8 @@ pub struct NodeQuery {
 /// ```
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ReferenceQuery {
-    /// Exact reference kind (`"variable"`, `"function"`, `"method"`, `"static-method"`,
-    /// `"constant"`, `"property"`, or `"class-constant"`).
-    pub kind: Option<String>,
+    /// Exact reference kind.
+    pub kind: Option<ReferenceKind>,
     /// Exact referenced name (for example, `"greet"`, `"findByEmail"`, or `"$email"`).
     pub name: Option<String>,
     /// Exact source text of the receiver expression for member accesses and calls (for example,
@@ -360,15 +363,15 @@ pub struct ReferenceQuery {
 /// [`SourceFactPolicy`](crate::SourceFactPolicy)).
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct SourceFactQuery {
-    /// Exact fact kind (for example, `"attribute"` or `"executable_signature"`).
-    pub kind: Option<String>,
+    /// Exact fact kind.
+    pub kind: Option<SourceFactKind>,
     /// Exact fact name (such as the attribute name or method name).
     pub name: Option<String>,
     /// Exact project-relative file path.
     pub file: Option<String>,
     /// Exact kind of PHP symbol the fact attaches to (`"class"`, `"interface"`, `"trait"`,
     /// `"enum"`, `"function"`, `"method"`, `"property"`, or `"parameter"`).
-    pub target_kind: Option<String>,
+    pub target_kind: Option<TargetKind>,
     /// Exact fully qualified name of the target symbol (for example, `"App\\User::$email"`).
     pub target_name: Option<String>,
     /// Exact fully qualified declaring class, interface, trait, or enum when the fact belongs to

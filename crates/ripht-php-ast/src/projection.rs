@@ -7,7 +7,7 @@ use mago_syntax::cst::{
 };
 use mago_syntax::walker::{Walker, walk_program};
 
-use super::records::{CodeNodeRecord, ReferenceRecord};
+use super::records::{CodeNodeKind, CodeNodeRecord, ReferenceKind, ReferenceRecord};
 use super::{AnalysisSource, identifier_name, local_name, member_name, qualified_name};
 
 pub(crate) fn collect_search_projection(
@@ -63,7 +63,7 @@ impl<'ast, 'arena, 'source> Walker<'ast, 'arena, ProjectionContext<'source>> for
 
         let fqn = qualified_name(context.namespace.as_deref(), &name);
 
-        context.push_node("class", Some(name), class.span());
+        context.push_node(CodeNodeKind::Class, Some(name), class.span());
 
         context.context_stack.push(fqn);
     }
@@ -85,7 +85,7 @@ impl<'ast, 'arena, 'source> Walker<'ast, 'arena, ProjectionContext<'source>> for
 
         let fqn = qualified_name(context.namespace.as_deref(), &name);
 
-        context.push_node("interface", Some(name), interface.span());
+        context.push_node(CodeNodeKind::Interface, Some(name), interface.span());
 
         context.context_stack.push(fqn);
     }
@@ -107,7 +107,7 @@ impl<'ast, 'arena, 'source> Walker<'ast, 'arena, ProjectionContext<'source>> for
 
         let fqn = qualified_name(context.namespace.as_deref(), &name);
 
-        context.push_node("trait", Some(name), r#trait.span());
+        context.push_node(CodeNodeKind::Trait, Some(name), r#trait.span());
 
         context.context_stack.push(fqn);
     }
@@ -129,7 +129,7 @@ impl<'ast, 'arena, 'source> Walker<'ast, 'arena, ProjectionContext<'source>> for
 
         let fqn = qualified_name(context.namespace.as_deref(), &name);
 
-        context.push_node("enum", Some(name), r#enum.span());
+        context.push_node(CodeNodeKind::Enum, Some(name), r#enum.span());
 
         context.context_stack.push(fqn);
     }
@@ -151,7 +151,7 @@ impl<'ast, 'arena, 'source> Walker<'ast, 'arena, ProjectionContext<'source>> for
 
         let fqn = qualified_name(context.namespace.as_deref(), &name);
 
-        context.push_node("function", Some(name), function.span());
+        context.push_node(CodeNodeKind::Function, Some(name), function.span());
 
         context.context_stack.push(fqn);
     }
@@ -176,7 +176,7 @@ impl<'ast, 'arena, 'source> Walker<'ast, 'arena, ProjectionContext<'source>> for
             |declaring_type| member_name(&declaring_type, &name),
         );
 
-        context.push_node("method", Some(name), method.span());
+        context.push_node(CodeNodeKind::Method, Some(name), method.span());
 
         context.context_stack.push(fqn);
     }
@@ -196,7 +196,7 @@ impl<'ast, 'arena, 'source> Walker<'ast, 'arena, ProjectionContext<'source>> for
     ) {
         let name = String::from_utf8_lossy(variable.name).into_owned();
 
-        context.push_reference("variable", name, variable.span(), None);
+        context.push_reference(ReferenceKind::Variable, name, variable.span(), None);
     }
 
     fn walk_in_function_call(
@@ -205,8 +205,13 @@ impl<'ast, 'arena, 'source> Walker<'ast, 'arena, ProjectionContext<'source>> for
         context: &mut ProjectionContext<'source>,
     ) {
         if let Some(name) = expression_identifier(call.function) {
-            context.push_reference("function", name.clone(), call.function.span(), None);
-            context.push_node("function-call", Some(name), call.span());
+            context.push_reference(
+                ReferenceKind::Function,
+                name.clone(),
+                call.function.span(),
+                None,
+            );
+            context.push_node(CodeNodeKind::FunctionCall, Some(name), call.span());
         }
     }
 
@@ -218,8 +223,13 @@ impl<'ast, 'arena, 'source> Walker<'ast, 'arena, ProjectionContext<'source>> for
         if let Some(name) = member_selector_name(&call.method) {
             let receiver = context.source.map.source_text(call.object.span());
 
-            context.push_reference("method", name.clone(), call.method.span(), receiver);
-            context.push_node("method-call", Some(name), call.span());
+            context.push_reference(
+                ReferenceKind::Method,
+                name.clone(),
+                call.method.span(),
+                receiver,
+            );
+            context.push_node(CodeNodeKind::MethodCall, Some(name), call.span());
         }
     }
 
@@ -231,8 +241,13 @@ impl<'ast, 'arena, 'source> Walker<'ast, 'arena, ProjectionContext<'source>> for
         if let Some(name) = member_selector_name(&call.method) {
             let receiver = context.source.map.source_text(call.object.span());
 
-            context.push_reference("method", name.clone(), call.method.span(), receiver);
-            context.push_node("null-safe-method-call", Some(name), call.span());
+            context.push_reference(
+                ReferenceKind::Method,
+                name.clone(),
+                call.method.span(),
+                receiver,
+            );
+            context.push_node(CodeNodeKind::NullSafeMethodCall, Some(name), call.span());
         }
     }
 
@@ -244,8 +259,13 @@ impl<'ast, 'arena, 'source> Walker<'ast, 'arena, ProjectionContext<'source>> for
         if let Some(name) = member_selector_name(&call.method) {
             let receiver = context.source.map.source_text(call.class.span());
 
-            context.push_reference("static-method", name.clone(), call.method.span(), receiver);
-            context.push_node("static-method-call", Some(name), call.span());
+            context.push_reference(
+                ReferenceKind::StaticMethod,
+                name.clone(),
+                call.method.span(),
+                receiver,
+            );
+            context.push_node(CodeNodeKind::StaticMethodCall, Some(name), call.span());
         }
     }
 
@@ -256,7 +276,7 @@ impl<'ast, 'arena, 'source> Walker<'ast, 'arena, ProjectionContext<'source>> for
     ) {
         let name = identifier_name(&access.name);
 
-        context.push_reference("constant", name, access.span(), None);
+        context.push_reference(ReferenceKind::Constant, name, access.span(), None);
     }
 
     fn walk_in_property_access(
@@ -267,8 +287,13 @@ impl<'ast, 'arena, 'source> Walker<'ast, 'arena, ProjectionContext<'source>> for
         if let Some(name) = member_selector_name(&access.property) {
             let receiver = context.source.map.source_text(access.object.span());
 
-            context.push_reference("property", name.clone(), access.property.span(), receiver);
-            context.push_node("property-access", Some(name), access.span());
+            context.push_reference(
+                ReferenceKind::Property,
+                name.clone(),
+                access.property.span(),
+                receiver,
+            );
+            context.push_node(CodeNodeKind::PropertyAccess, Some(name), access.span());
         }
     }
 
@@ -280,8 +305,17 @@ impl<'ast, 'arena, 'source> Walker<'ast, 'arena, ProjectionContext<'source>> for
         if let Some(name) = member_selector_name(&access.property) {
             let receiver = context.source.map.source_text(access.object.span());
 
-            context.push_reference("property", name.clone(), access.property.span(), receiver);
-            context.push_node("null-safe-property-access", Some(name), access.span());
+            context.push_reference(
+                ReferenceKind::Property,
+                name.clone(),
+                access.property.span(),
+                receiver,
+            );
+            context.push_node(
+                CodeNodeKind::NullSafePropertyAccess,
+                Some(name),
+                access.span(),
+            );
         }
     }
 
@@ -294,12 +328,12 @@ impl<'ast, 'arena, 'source> Walker<'ast, 'arena, ProjectionContext<'source>> for
             let receiver = context.source.map.source_text(access.class.span());
 
             context.push_reference(
-                "class-constant",
+                ReferenceKind::ClassConstant,
                 name.clone(),
                 access.constant.span(),
                 receiver,
             );
-            context.push_node("class-constant-access", Some(name), access.span());
+            context.push_node(CodeNodeKind::ClassConstantAccess, Some(name), access.span());
         }
     }
 }
@@ -309,7 +343,7 @@ impl ProjectionContext<'_> {
         self.context_stack.last().cloned()
     }
 
-    fn push_node(&mut self, kind: &'static str, name: Option<String>, span: Span) {
+    fn push_node(&mut self, kind: CodeNodeKind, name: Option<String>, span: Span) {
         if !self.source.map.contains_source_span(span) {
             return;
         }
@@ -325,7 +359,7 @@ impl ProjectionContext<'_> {
 
     fn push_reference(
         &mut self,
-        kind: &'static str,
+        kind: ReferenceKind,
         name: String,
         span: Span,
         receiver: Option<String>,

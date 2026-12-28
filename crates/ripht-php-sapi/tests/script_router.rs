@@ -68,14 +68,18 @@ echo 'router:', $uri;
     directory
 }
 
-fn routed(directory: &Path, uri: &str, then_script: bool) -> ExecutionResult {
+fn routed(
+    directory: &Path,
+    uri: &str,
+    runs_script_on_decline: bool,
+) -> ExecutionResult {
     let mut context = WebRequest::get()
         .uri(uri)
         .build(directory.join("target.php"))
         .expect("the target exists");
     context.router = Some(ScriptRouter {
         script: directory.join("router.php"),
-        then_script,
+        runs_script_on_decline,
     });
     Engine::execute(context).expect("the request runs")
 }
@@ -86,7 +90,7 @@ fn a_router_handles_or_declines_each_request() {
     let fixture = fixture();
     let directory = fixture.path();
 
-    for (uri, then_script, body, declined) in [
+    for (uri, runs_script_on_decline, body, declined) in [
         ("/page", true, "router:/page", false),
         ("/declines", true, "target:-:target.php", true),
         ("/state", true, "target:kept:target.php", true),
@@ -95,9 +99,13 @@ fn a_router_handles_or_declines_each_request() {
         ("/null", true, "", false),
         ("/exits", true, "left", false),
     ] {
-        let result = routed(directory, uri, then_script);
-        assert_eq!(result.text(), body, "{uri} {then_script}");
-        assert_eq!(result.router_declined(), declined, "{uri} {then_script}");
+        let result = routed(directory, uri, runs_script_on_decline);
+        assert_eq!(result.text(), body, "{uri} {runs_script_on_decline}");
+        assert_eq!(
+            result.is_router_declined(),
+            declined,
+            "{uri} {runs_script_on_decline}"
+        );
     }
 
     // A streaming request reports the decline too, and streams the target.
@@ -107,7 +115,7 @@ fn a_router_handles_or_declines_each_request() {
         .unwrap();
     context.router = Some(ScriptRouter {
         script: directory.join("router.php"),
-        then_script: true,
+        runs_script_on_decline: true,
     });
     let streamed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let sink = std::rc::Rc::clone(&streamed);
@@ -116,11 +124,11 @@ fn a_router_handles_or_declines_each_request() {
             .extend_from_slice(chunk);
     })
     .unwrap();
-    assert!(result.router_declined());
+    assert!(result.is_router_declined());
     assert_eq!(streamed.borrow().as_slice(), b"target:-:target.php");
 
     // A host sink hears of a decline that leaves the request to it.
-    for (uri, then_script, declined) in [
+    for (uri, runs_script_on_decline, declined) in [
         ("/declines", false, true),
         ("/declines", true, false),
         ("/page", false, false),
@@ -131,7 +139,7 @@ fn a_router_handles_or_declines_each_request() {
             .unwrap();
         context.router = Some(ScriptRouter {
             script: directory.join("router.php"),
-            then_script,
+            runs_script_on_decline,
         });
         let heard = std::rc::Rc::new(std::cell::Cell::new(false));
         Engine::execute_with_sink(
@@ -141,7 +149,7 @@ fn a_router_handles_or_declines_each_request() {
             },
         )
         .unwrap();
-        assert_eq!(heard.get(), declined, "{uri} {then_script}");
+        assert_eq!(heard.get(), declined, "{uri} {runs_script_on_decline}");
     }
 
     // Without a router the target runs and nothing declines.
@@ -153,7 +161,7 @@ fn a_router_handles_or_declines_each_request() {
     )
     .unwrap();
     assert_eq!(plain.text(), "target:-:target.php");
-    assert!(!plain.router_declined());
+    assert!(!plain.is_router_declined());
 }
 
 #[cfg(windows)]

@@ -173,12 +173,12 @@ pub(crate) fn sync_tree(path: &Path) -> Result<(), DirectorySyncError> {
     walk_tree(path, true, false)
 }
 
-pub(crate) fn validate_tree(path: &Path) -> Result<(), DirectorySyncError> {
+pub(crate) fn ensure_safe_tree(path: &Path) -> Result<(), DirectorySyncError> {
     walk_tree(path, false, false)
 }
 
 #[cfg(any(unix, windows))]
-pub(crate) fn validate_read_only_tree(path: &Path) -> Result<(), DirectorySyncError> {
+pub(crate) fn ensure_read_only_tree(path: &Path) -> Result<(), DirectorySyncError> {
     walk_tree(path, false, true)
 }
 

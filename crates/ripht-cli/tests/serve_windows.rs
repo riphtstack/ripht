@@ -283,7 +283,7 @@ fn doctor_runs_the_build_ripht_php_build_names() {
     write_bundle_with_worker_binary(&other, &launcher, PHP_VERSION);
     fs::write(other.join("variant"), "other").unwrap();
     let store = release.store();
-    let id = store.install(&other, None).unwrap().build_id;
+    let id = store.install(&other).unwrap().build_id;
     store
         .name_build(&BuildName::parse("other").unwrap(), &id)
         .unwrap();
@@ -429,7 +429,7 @@ fn the_app_s_paths_take_backslashes() {
             "--document-root",
             r".\public\",
             "--entry-script",
-            r".\index.php",
+            r".\public\index.php",
         ],
         CREATE_NEW_PROCESS_GROUP,
     );

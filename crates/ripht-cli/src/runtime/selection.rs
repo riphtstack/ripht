@@ -22,7 +22,7 @@ use ripht::PhpBuild;
 use ripht::advanced::build::{BuildLease, PhpRelease};
 use ripht::build::{BuildId, BuildName, BuildSelection};
 use ripht::config::PhpSelection;
-use ripht::runtime::RuntimeProfileMetadata;
+use ripht::runtime::RuntimeProfile;
 use serde::Serialize;
 use toml_edit::Item;
 
@@ -69,7 +69,7 @@ impl Session {
             return self.show_build();
         };
         let name = self.parse_name(requested)?;
-        let lease = match self.store.acquire_named(&name) {
+        let lease = match self.store.lease_named(&name) {
             Ok(lease) if let Some(older) = crate::bundled::made_by_older_ripht(lease.path()) => {
                 drop(lease);
                 if !self.install_requested_php(requested)? {
@@ -79,13 +79,13 @@ impl Session {
                     return Err(self.problem(None, problem));
                 }
                 self.store
-                    .acquire_named(&name)
+                    .lease_named(&name)
                     .map_err(|error| self.fail(&error))?
             }
             Ok(lease) => lease,
             Err(StoreError::BuildNotFound { .. }) if self.install_requested_php(requested)? => self
                 .store
-                .acquire_named(&name)
+                .lease_named(&name)
                 .map_err(|error| self.fail(&error))?,
             Err(error) => return Err(self.fail(&error)),
         };
@@ -99,7 +99,7 @@ impl Session {
     ) -> Result<(), Box<dyn Error>> {
         let lease = self
             .store
-            .acquire_named(name)
+            .lease_named(name)
             .map_err(|error| self.fail(&error))?;
         if lease.build_id() != expected {
             return Err(self.fail(&StoreError::BuildChanged { name: name.clone() }));
@@ -194,7 +194,7 @@ impl Session {
                 if self.config.as_ref().is_some_and(|config| !uses_global_runtime_store(config)) {
                     command.extend([
                         "env".to_owned(),
-                        format!("RIPHT_RUNTIME_STORE={}", self.store.root().display()),
+                        format!("RIPHT_BUILD_STORE={}", self.store.root().display()),
                     ]);
                 }
                 command.extend(["ripht", "use", "<name>", "--global"].map(str::to_owned));
@@ -260,20 +260,16 @@ impl Session {
         let selected = crate::handoff::select_php(self.config.as_ref().expect("project session"))
             .map_err(|error| self.problem(None, *error))?;
         let (lease, file, source) = match &selected {
-            PhpSelection::Builtin { explicit } => (
-                None,
-                None,
-                if *explicit { "environment" } else { "builtin" },
-            ),
+            PhpSelection::ExplicitBuiltin => (None, None, "environment"),
+            PhpSelection::FallbackBuiltin => (None, None, "builtin"),
             PhpSelection::Environment(lease) => (Some(lease), None, "environment"),
             PhpSelection::Project { file, build } => (Some(build), Some(file.as_path()), "project"),
             PhpSelection::GlobalDefault(lease) => (Some(lease), None, "global"),
         };
         let profile = lease.map(|lease| self.read_profile(lease)).transpose()?;
-        let version = profile.as_ref().map_or(
-            ripht::execution::PHP_VERSION,
-            RuntimeProfileMetadata::php_version,
-        );
+        let version = profile
+            .as_ref()
+            .map_or(ripht::execution::PHP_VERSION, RuntimeProfile::php_version);
         self.render_selection(version, lease, file, source, default.as_ref())
     }
 
@@ -283,7 +279,7 @@ impl Session {
             .map_err(|error| self.fail(&error))
     }
 
-    fn read_profile(&self, lease: &BuildLease) -> Result<RuntimeProfileMetadata, Box<dyn Error>> {
+    fn read_profile(&self, lease: &BuildLease) -> Result<RuntimeProfile, Box<dyn Error>> {
         const LIMIT: u64 = 1024 * 1024;
         let mut contents = String::new();
         File::open(lease.path().join("ripht-runtime.json"))
@@ -305,7 +301,7 @@ impl Session {
                 "The PHP build report is too large.".to_owned(),
             ));
         }
-        RuntimeProfileMetadata::from_json(&contents).map_err(|error| {
+        RuntimeProfile::from_json(&contents).map_err(|error| {
             self.problem(
                 None,
                 Problem::reported(

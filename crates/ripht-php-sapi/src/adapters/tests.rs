@@ -1,3 +1,4 @@
+#[cfg(feature = "tracing")]
 use super::*;
 
 #[cfg(feature = "tracing")]

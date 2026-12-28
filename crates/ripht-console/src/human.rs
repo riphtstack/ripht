@@ -270,7 +270,7 @@ fn fit(elements: &[Element], viewport: Viewport, height: usize) -> String {
     // for drawing it into its share.
     let mut pieces: Vec<Option<String>> = elements
         .iter()
-        .map(|element| (!windowed(element)).then(|| one(element, viewport)))
+        .map(|element| (!is_windowed(element)).then(|| one(element, viewport)))
         .collect();
     let mut kept: Vec<(usize, layout::Measured)> = Vec::new();
     let natural: Vec<usize> = elements
@@ -289,11 +289,11 @@ fn fit(elements: &[Element], viewport: Viewport, height: usize) -> String {
 
     if natural.iter().copied().fold(0_usize, usize::saturating_add) > height {
         let fixed = (0..elements.len())
-            .filter(|&index| !windowed(&elements[index]))
+            .filter(|&index| !is_windowed(&elements[index]))
             .map(|index| natural[index])
             .fold(0_usize, usize::saturating_add);
         let mut lists: Vec<usize> = (0..elements.len())
-            .filter(|&index| windowed(&elements[index]))
+            .filter(|&index| is_windowed(&elements[index]))
             .collect();
         lists.sort_by_key(|&index| natural[index]);
 
@@ -373,7 +373,7 @@ fn listed_lines(element: &Element, viewport: Viewport) -> (usize, Option<layout:
 }
 
 /// Whether an element draws a list the engine windows to a height.
-pub(crate) fn windowed(element: &Element) -> bool {
+pub(crate) fn is_windowed(element: &Element) -> bool {
     matches!(
         element,
         Element::ChoiceList { .. }
@@ -1125,7 +1125,7 @@ mod tests {
     /// or repaints the line it is on.
     #[test]
     fn a_cell_carrying_an_escape_cannot_repaint_the_line() {
-        let rendered = laid_out(&[element::facts(
+        let rendered = laid_out(&[Element::facts(
             None,
             [("key", Text::new("value\u{1b}[31m"))],
         )]);
@@ -1203,7 +1203,7 @@ mod tests {
     #[test]
     fn a_long_fact_is_broken_under_its_own_label() {
         let rendered = laid_out_in(
-            &[element::facts(
+            &[Element::facts(
                 None,
                 [("root", Text::new("/workspace/src/Domain/Invoices"))],
             )],
@@ -1321,9 +1321,8 @@ mod tests {
 
     #[test]
     fn a_colored_status_folds_before_applying_detail_style() {
-        let elements =
-            [Element::status(Tone::Success, "finished 👩‍💻 e\u{301}")
-                .hinting("detail with 👍🏽 and 🇺🇸")];
+        let elements = [Element::status(Tone::Success, "finished 👩‍💻 e\u{301}")
+            .with_detail("detail with 👍🏽 and 🇺🇸")];
         let colored = render(
             &elements,
             Viewport {
@@ -1361,7 +1360,7 @@ mod tests {
     fn a_hint_is_clipped_without_becoming_two_lines() {
         let hint = "ripht build --from-source --with-a-very-long-flag=value";
         let rendered = laid_out_in(
-            &[Element::message(Tone::Error, "no runtime").hinting(hint)],
+            &[Element::message(Tone::Error, "no runtime").with_hint(hint)],
             narrow(20),
         );
 
@@ -1444,7 +1443,7 @@ mod tests {
 
     #[test]
     fn facts_line_their_values_up() {
-        let rendered = laid_out(&[element::facts(
+        let rendered = laid_out(&[Element::facts(
             None,
             [("version", "0.3.0"), ("php", "8.5.0")],
         )]);
@@ -1488,7 +1487,7 @@ mod tests {
     }
 
     #[test]
-    fn one_hidden_row_is_not_pluralised() {
+    fn one_hidden_row_is_not_pluralized() {
         let rendered = laid_out(&[Element::Listing {
             title: None,
             items: vec![Text::new("src")],
@@ -1617,7 +1616,7 @@ mod tests {
     fn a_message_can_carry_the_command_that_fixes_it() {
         let rendered = render(
             &[Element::message(Tone::Error, "no runtime found")
-                .hinting("ripht build --from-source")],
+                .with_hint("ripht build --from-source")],
             plain(),
         );
 
@@ -1645,7 +1644,7 @@ mod tests {
     /// non-Latin name comes out ragged.
     #[test]
     fn column_widths_are_measured_in_display_columns() {
-        let rendered = laid_out(&[element::facts(None, [("名前", "a"), ("x", "b")])]);
+        let rendered = laid_out(&[Element::facts(None, [("名前", "a"), ("x", "b")])]);
 
         let lines: Vec<&str> = rendered.lines().collect();
 
@@ -1951,7 +1950,7 @@ mod tests {
         let plain_text = Text::new(long.text.clone());
         for element in [
             |t: Text| Element::child(t),
-            |t: Text| element::listing(None, [t]),
+            |t: Text| Element::listing(None, [t]),
             |t: Text| Element::Facts {
                 title: None,
                 rows: vec![("key".to_string(), t)],
@@ -2045,9 +2044,9 @@ mod tests {
         let long = "acknowledged by the operator";
         let cases = [
             ("line", Element::line(long), 6),
-            ("listing item", element::listing(None, [long]), 10),
+            ("listing item", Element::listing(None, [long]), 10),
             ("child", Element::child(long), 13),
-            ("facts value", element::facts(None, [("k", long)]), 11),
+            ("facts value", Element::facts(None, [("k", long)]), 11),
             ("status", Element::status(Tone::Warn, long), 11),
             ("rule status", Element::status_rule(Tone::Warn, long), 17),
             ("message", Element::message(Tone::Info, long), 12),
@@ -2065,7 +2064,7 @@ mod tests {
     #[test]
     fn a_narrow_listing_draws_one_line_per_item() {
         let items = ["first item to do", "second item to do", "third item to do"];
-        let lines = drawn_lines(element::listing(None, items), 10);
+        let lines = drawn_lines(Element::listing(None, items), 10);
 
         assert_eq!(lines.len(), 3, "{lines:?}");
         for (line, item) in lines.iter().zip(items) {
@@ -2103,7 +2102,7 @@ mod tests {
 
     #[test]
     fn a_body_with_no_room_keeps_only_its_marker() {
-        let lines = drawn_lines(element::listing(None, ["acknowledged"]), 4);
+        let lines = drawn_lines(Element::listing(None, ["acknowledged"]), 4);
 
         assert_eq!(lines, ["  | "]);
     }
@@ -2200,7 +2199,7 @@ mod tests {
 
         let elements = vec![
             Element::title("a title"),
-            element::facts(Some("facts"), [("key", Text::new("value"))]),
+            Element::facts(Some("facts"), [("key", Text::new("value"))]),
             Element::Table {
                 columns: vec![Column::new("column")],
                 rows: vec![vec![Text::new("cell")]],
@@ -2212,7 +2211,7 @@ mod tests {
                 subject: "subject".into(),
                 detail: Some("detail".into()),
             },
-            element::listing(Some("items"), ["one", "two"]),
+            Element::listing(Some("items"), ["one", "two"]),
             Element::Child {
                 text: Text::new("child"),
             },
@@ -2224,10 +2223,10 @@ mod tests {
                     detail: Some("detail".into()),
                 }),
             },
-            Element::message(Tone::Error, "message").hinting("a very long copyable command"),
+            Element::message(Tone::Error, "message").with_hint("a very long copyable command"),
             Element::spinner("waiting", 2),
             Element::progress("working", 0.5),
-            Element::input("name", "value", 2, false),
+            Element::input("name", "value", 2),
             Element::confirm("continue", true),
             Element::choice_list("pick", ["one".into(), "two".into()], 0, None),
             Element::MultiChoiceList {

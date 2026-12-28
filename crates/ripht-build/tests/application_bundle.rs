@@ -332,7 +332,9 @@ fn the_manifest_is_not_part_of_the_extracted_tree_or_its_digest() {
         3,
         "bin, empty, public"
     );
-    cache.verify(application.id(), bundle.manifest()).unwrap();
+    cache
+        .ensure_valid(application.id(), bundle.manifest())
+        .unwrap();
 }
 
 #[test]
@@ -1077,7 +1079,7 @@ fn a_cache_hit_trusts_the_name_and_verify_reads_the_tree() {
 
     assert_eq!(hit.disposition(), ExtractionDisposition::Reused);
     assert!(matches!(
-        cache.verify(bundle.id(), bundle.manifest()),
+        cache.ensure_valid(bundle.id(), bundle.manifest()),
         Err(ApplicationBundleError::Tree(
             TreeIdentityError::DigestMismatch { .. }
         ))
@@ -1297,7 +1299,7 @@ fn concurrent_extractors_converge_on_one_directory() {
         [bundle.id().to_string()],
         "every loser removed its stage and its lock"
     );
-    cache.verify(bundle.id(), bundle.manifest()).unwrap();
+    cache.ensure_valid(bundle.id(), bundle.manifest()).unwrap();
 }
 
 #[test]

@@ -14,9 +14,9 @@ namespace App\Controllers\Api\V1;
  * auto-routing: the URL shape lives in one place, and a controller is just a
  * class.
  *
- * Reached as `/api/v1/foo/...` from `app/Controllers/Api/V1/Foo.php`.
+ * Reached as `/api/v1/users/...` from `app/Controllers/Api/V1/Users.php`.
  */
-final class Foo
+final class Users
 {
     /**
      * @return array<string, mixed>

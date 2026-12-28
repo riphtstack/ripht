@@ -2,6 +2,32 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** `RIPHT_RUNTIME_STORE` -> `RIPHT_BUILD_STORE` and `[runtime]
+  store` -> `[build] store`.
+- **Breaking:** JSON and log field/value renames: `request_trace` ->
+  `request_traced`, `WorkerExit` `recycle` -> `recycled`, `php_success` ->
+  `succeeded`, log field `slot` -> `slot_id`, new `trace_revision` field, and
+  `"cancelling"` / `"cancelled"` -> `"canceling"` / `"canceled"`.
+- **Breaking:** Error codes renamed from `runtime_*` to `build_*`:
+  `runtime_not_found` -> `build_not_found`, `runtime_identity_mismatch` ->
+  `build_identity_mismatch`, `runtime_invalid` -> `build_invalid`,
+  `runtime_not_ready` -> `build_not_ready`, `runtime_tree_invalid` ->
+  `build_tree_invalid`, `runtime_build_failed` -> `build_failed`,
+  `runtime_file_unavailable` -> `build_file_unavailable`,
+  `runtime_manifest_invalid` -> `build_manifest_invalid`,
+  `runtime_licenses_invalid` -> `build_licenses_invalid`,
+  `runtime_link_plan_invalid` -> `build_link_plan_invalid`,
+  `runtime_built_by_older_ripht` -> `build_from_older_ripht`,
+  `runtime_built_by_newer_ripht` -> `build_from_newer_ripht`,
+  `runtime_artifact_invalid` -> `build_artifact_invalid`,
+  `runtime_lease_failed` -> `build_lease_failed`, `runtime_changed` ->
+  `build_changed`, `runtime_target_mismatch` -> `build_target_mismatch`,
+  `runtime_host_unsupported` -> `build_host_unsupported`,
+  `runtime_php_unsupported` -> `build_php_unsupported`, `runtime_worker_failed`
+  -> `build_worker_failed`.
+
 ### Fixed
 
 - `ripht use` waits up to 30 seconds for a new PHP build's first start, since

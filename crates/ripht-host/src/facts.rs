@@ -76,7 +76,7 @@ impl fmt::Display for RequestId {
 pub enum RequestRoute {
     /// Answered directly from disk as a static file.
     Static,
-    /// Answered by the built-in status endpoint configured via [`HostRouterConfig::status_route`](crate::HostRouterConfig::status_route).
+    /// Answered by the built-in status endpoint configured via [`HostRouterConfig::with_status_path`](crate::HostRouterConfig::with_status_path).
     Status,
     /// Executed the configured PHP front controller (`public/index.php`).
     FrontController,
@@ -144,7 +144,7 @@ pub enum RequestOutcome {
     /// Request exceeded the configured request timeout (`504` before headers, or cut stream).
     Timeout,
     /// Stopped by host shutdown or explicit request cancellation.
-    Cancelled,
+    Canceled,
     /// Writing response bytes to the worker sink failed.
     SinkFailure,
     /// Worker process crashed, exited unexpectedly, or had a transport error.
@@ -167,7 +167,7 @@ impl RequestOutcome {
             Self::ServerError => "server_error",
             Self::ClientClosed => "client_closed",
             Self::Timeout => "timeout",
-            Self::Cancelled => "cancelled",
+            Self::Canceled => "canceled",
             Self::SinkFailure => "sink_failure",
             Self::WorkerError => "worker_error",
             Self::ProjectionError => "projection_error",
@@ -180,7 +180,7 @@ impl RequestOutcome {
         match self {
             Self::Completed => 0,
             Self::Rejected => 1,
-            Self::Cancelled => 2,
+            Self::Canceled => 2,
             Self::ClientClosed => 3,
             Self::WorkerError => 4,
             Self::ProjectionError => 5,
@@ -229,7 +229,7 @@ pub struct RequestCompletion {
 
 /// PHP function call tree correlated to one HTTP request.
 ///
-/// Published as [`HostFact::RequestTrace`](crate::HostFact::RequestTrace)
+/// Published as [`HostFact::RequestTraced`](crate::HostFact::RequestTraced)
 /// immediately before the matching [`RequestCompletion`].
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[non_exhaustive]

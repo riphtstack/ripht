@@ -1,17 +1,17 @@
-//! Nonblocking pipe reads and cancellable waits for child-process output.
+//! Nonblocking pipe reads and cancelable waits for child-process output.
 //!
 //! When a host spawns a child process and reads its stdout or stderr pipe on a
 //! background thread, a plain blocking `read()` cannot wake up when the host
 //! shuts down or cancels the reader. This module provides the Unix descriptor
-//! helpers needed to build a clean, cancellable pipe reader:
+//! helpers needed to build a clean, cancelable pipe reader:
 //!
 //! 1. Call [`set_nonblocking`] on the child's stdout/stderr pipe before moving
 //!    it into a reader thread.
-//! 2. Create a shared [`Cancel`] handle and pass each reader thread a
-//!    [`CancelWatch`] obtained from [`Cancel::watch`].
+//! 2. Create a shared [`CancelSignal`] handle and pass each reader thread a
+//!    [`CancelWatch`] obtained from [`CancelSignal::watch`].
 //! 3. Whenever a nonblocking read returns [`std::io::ErrorKind::WouldBlock`],
 //!    park the thread in [`wait_for_output`] until either data arrives or
-//!    [`Cancel::signal`] wakes it.
+//!    [`CancelSignal::signal`] wakes it.
 //! 4. During shutdown, wait up to a deadline for reader threads to exit with
 //!    [`wait_for_threads`].
 //!
@@ -24,7 +24,7 @@
 //! ```rust,no_run
 //! use std::io::{self, Read};
 //! use std::process::{Command, Stdio};
-//! use ripht_host::child_output::{Cancel, Woken, set_nonblocking, wait_for_output};
+//! use ripht_host::child_output::{CancelSignal, OutputWait, set_nonblocking, wait_for_output};
 //!
 //! # fn example() -> io::Result<()> {
 //! let mut child = Command::new("/bin/echo")
@@ -34,7 +34,7 @@
 //! let mut stdout = child.stdout.take().expect("piped stdout");
 //! set_nonblocking(&stdout)?;
 //!
-//! let cancel = Cancel::open()?;
+//! let cancel = CancelSignal::open()?;
 //! let watch = cancel.watch()?;
 //! let mut buf = [0_u8; 4096];
 //!
@@ -43,7 +43,7 @@
 //!         Ok(0) => break,
 //!         Ok(n) => println!("read {} bytes", n),
 //!         Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-//!             if wait_for_output(&stdout, &watch)? == Woken::Cancelled {
+//!             if wait_for_output(&stdout, &watch)? == OutputWait::Canceled {
 //!                 break;
 //!             }
 //!         }
@@ -114,20 +114,20 @@ fn close_on_exec(descriptor: &impl AsRawFd) -> std::io::Result<()> {
 /// A one-way cancellation signal that wakes reader threads parked in
 /// [`wait_for_output`].
 ///
-/// Once [`Cancel::signal`] is called (or the `Cancel` value is dropped), every
+/// Once [`CancelSignal::signal`] is called (or the `Cancel` value is dropped), every
 /// existing and future [`CancelWatch`] created from it immediately reports
-/// [`Woken::Cancelled`]. Under the hood this uses a close-on-exec Unix pipe
+/// [`OutputWait::Canceled`]. Under the hood this uses a close-on-exec Unix pipe
 /// whose written byte is never drained, so cancellation stays latched for all
 /// readers without polling or timers.
 #[derive(Debug)]
-pub struct Cancel {
+pub struct CancelSignal {
     read: OwnedFd,
     write: OwnedFd,
 }
 
-/// A reader thread's handle to a shared [`Cancel`] signal.
+/// A reader thread's handle to a shared [`CancelSignal`] signal.
 ///
-/// Obtain one per reader thread with [`Cancel::watch`] and pass it to
+/// Obtain one per reader thread with [`CancelSignal::watch`] and pass it to
 /// [`wait_for_output`].
 #[derive(Debug)]
 pub struct CancelWatch {
@@ -140,9 +140,9 @@ impl AsRawFd for CancelWatch {
     }
 }
 
-impl Cancel {
+impl CancelSignal {
     /// Creates a new close-on-exec cancellation signal that can be shared with
-    /// any number of reader threads via [`Cancel::watch`].
+    /// any number of reader threads via [`CancelSignal::watch`].
     ///
     /// # Errors
     ///
@@ -173,7 +173,7 @@ impl Cancel {
     ///
     /// Each watch duplicates the read end of the cancellation pipe so reader
     /// threads can own their watch independently without affecting when
-    /// dropping [`Cancel`] triggers cancellation.
+    /// dropping [`CancelSignal`] triggers cancellation.
     ///
     /// # Errors
     ///
@@ -220,11 +220,11 @@ impl Cancel {
 
 /// Reason [`wait_for_output`] returned.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Woken {
+pub enum OutputWait {
     /// The child pipe has bytes available to read or reached EOF.
     Readable,
-    /// [`Cancel::signal`] was called or the [`Cancel`] owner was dropped.
-    Cancelled,
+    /// [`CancelSignal::signal`] was called or the [`CancelSignal`] owner was dropped.
+    Canceled,
 }
 
 /// Blocks the calling thread until `source` is ready to read or `cancel` is
@@ -232,14 +232,14 @@ pub enum Woken {
 ///
 /// Uses `poll(2)` with no timeout, so an idle child process consumes zero CPU.
 /// If both the child pipe and the cancellation signal are ready at the same
-/// time, [`Woken::Cancelled`] takes precedence so shutdown cannot be starved
+/// time, [`OutputWait::Canceled`] takes precedence so shutdown cannot be starved
 /// by a noisy child.
 ///
 /// # Errors
 ///
 /// Returns an operating-system error if `poll(2)` fails (other than `EINTR`,
 /// which is retried automatically).
-pub fn wait_for_output(source: &impl AsRawFd, cancel: &CancelWatch) -> std::io::Result<Woken> {
+pub fn wait_for_output(source: &impl AsRawFd, cancel: &CancelWatch) -> std::io::Result<OutputWait> {
     const SOURCE: usize = 0;
     const CANCEL: usize = 1;
 
@@ -270,10 +270,10 @@ pub fn wait_for_output(source: &impl AsRawFd, cancel: &CancelWatch) -> std::io::
             return Err(error);
         }
         if watched[CANCEL].revents != 0 {
-            return Ok(Woken::Cancelled);
+            return Ok(OutputWait::Canceled);
         }
         if watched[SOURCE].revents != 0 {
-            return Ok(Woken::Readable);
+            return Ok(OutputWait::Readable);
         }
     }
 }
@@ -291,7 +291,7 @@ pub enum ThreadWait {
 /// without consuming the [`std::thread::JoinHandle`]s.
 ///
 /// Call this during shutdown or cleanup to give reader threads a bounded grace
-/// period to finish draining after the child exits or [`Cancel::signal`] is
+/// period to finish draining after the child exits or [`CancelSignal::signal`] is
 /// called. Because handles are borrowed rather than consumed, any thread that
 /// finishes can be joined afterward while stuck threads remain inspectable.
 pub fn wait_for_threads<T>(threads: &[thread::JoinHandle<T>], deadline: Instant) -> ThreadWait {

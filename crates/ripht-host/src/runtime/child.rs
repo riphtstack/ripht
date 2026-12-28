@@ -1,0 +1,1229 @@
+use super::*;
+
+/// How long a worker may keep serving requests before its process tree is
+/// re-read.
+///
+/// The read is the expensive half of this feature and the only one that is not
+/// on a teardown path, so its cadence is the whole steady-state cost of
+/// carrying it: one process census per worker per interval, and only while
+/// that worker is actually serving. Five seconds keeps that cost small beside
+/// the request work it rides along with, while bounding the window in which a
+/// fork can appear and its parent can die before anything recorded the child.
+const DESCENDANT_READ_INTERVAL: Duration = Duration::from_secs(5);
+
+/// A worker's process tree, remembered while the worker is provably alive.
+///
+/// Nothing here is discovered during teardown, because by then there is nothing
+/// left to discover: a worker's children reparent to init the instant it dies,
+/// and the parent links that identify them as *this* worker's descendants
+/// vanish with it. So the set is read ahead of time and consulted afterwards.
+/// Every member carries the start token it was read with, which is what lets a
+/// signal name one exact process instead of whatever now answers to that PID.
+#[derive(Clone, Default)]
+pub(super) struct WorkerDescendants {
+    pub(super) topology: Option<ProcessTopology>,
+    read_at: Option<tokio::time::Instant>,
+}
+
+impl WorkerDescendants {
+    /// Reads the tree, adding anything forked since the previous read.
+    ///
+    /// Costs one full process census. Parent links are the only portable way to
+    /// prove descent, and they can only be walked across the whole table, so
+    /// this is deliberately kept off every hot path. A failed read leaves the
+    /// previously known members intact rather than forgetting them.
+    fn read(&mut self, root_pid: NonZeroU32) {
+        self.read_at = Some(tokio::time::Instant::now());
+
+        match self.topology.as_mut() {
+            Some(topology) => {
+                let _ = topology.refresh_descendants();
+            }
+            None => self.topology = ProcessTopology::capture_descendants(root_pid.get()).ok(),
+        }
+    }
+
+    /// Reports whether the tree has gone unread for a full interval.
+    fn is_read_due(&self, now: tokio::time::Instant) -> bool {
+        self.read_at.is_none_or(|read_at| {
+            now.saturating_duration_since(read_at) >= DESCENDANT_READ_INTERVAL
+        })
+    }
+
+    /// Kills every remembered member that still carries its recorded identity.
+    ///
+    /// A descendant is not this process's child, so there is no status to wait
+    /// for and no way to observe a polite request being ignored. The worker
+    /// that owned the tree has already had its full grace window to shut the
+    /// tree down itself; anything still answering here outlived its parent and
+    /// gets no second one. Members that exited, and PIDs that were recycled
+    /// into some unrelated process, are refused by the identity check inside
+    /// the signal rather than filtered here.
+    fn reap(&self) {
+        let Some(topology) = self.topology.as_ref() else {
+            return;
+        };
+
+        let _ = topology.signal_all(ProcessSignal::Kill);
+    }
+}
+
+/// Re-reads a worker's process tree without blocking the reactor.
+///
+/// A census is milliseconds of synchronous work; running it on a reactor thread
+/// would stall every other connection that thread is driving. The set is cloned
+/// across the boundary so a runtime that refuses the blocking task leaves the
+/// known members untouched.
+async fn read_descendants(descendants: &mut WorkerDescendants, root_pid: NonZeroU32) {
+    let mut pending = descendants.clone();
+
+    if let Ok(read) = tokio::task::spawn_blocking(move || {
+        pending.read(root_pid);
+        pending
+    })
+    .await
+    {
+        *descendants = read;
+    }
+}
+
+/// The status PHP's `_exit` reports when a request crosses its hard memory
+/// limit, which ends the whole worker process (`Zend/zend_alloc.c`).
+const PHP_HARD_MEMORY_LIMIT_EXIT: i32 = 137;
+
+/// Exact supervised child process and framed transport.
+pub(crate) struct ChildWorker {
+    pub(super) identity: WorkerIdentity,
+    pub(super) child: WorkerProcess,
+    pub(super) input: WorkerInputWriter,
+    pub(super) input_owner: Option<tokio::task::JoinHandle<()>>,
+    pub(super) stdout: WorkerStdout,
+    pub(super) live: bool,
+    pub(super) process_faults: ProcessFaults,
+    pub(super) descendants: WorkerDescendants,
+    pub(super) trace_state: Arc<Mutex<Option<u64>>>,
+}
+
+/// Widens `kill_on_drop` from the direct child to the tree it started.
+///
+/// Every teardown path in this crate ends by dropping the handle — a clean
+/// stop, a forced stop, a worker that died on its own, and a slot actor that
+/// panicked all converge here — so this is the one place that cannot be
+/// forgotten. It runs before the fields drop, so the worker is still holding
+/// its children when they are signaled and cannot fork more of them.
+impl Drop for ChildWorker {
+    fn drop(&mut self) {
+        self.descendants.reap();
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct WorkerInputWriter {
+    pub(super) commands: mpsc::Sender<WorkerInputCommand>,
+}
+
+/// Exact-worker handle for writing trace configuration while PHP is busy.
+///
+/// The shared generation lock orders each configuration frame against the
+/// next request frame on the same input writer. A generation belongs to at
+/// most one request boundary: `ChildWorker::execute` takes it only after its
+/// request frame has been written.
+#[derive(Clone)]
+pub(crate) struct WorkerTraceConfigurator {
+    pub(super) identity: WorkerIdentity,
+    input: WorkerInputWriter,
+    pending_generation: Arc<Mutex<Option<u64>>>,
+}
+
+impl WorkerTraceConfigurator {
+    pub(crate) async fn configure(
+        &self,
+        expected: WorkerIdentity,
+        revision: u64,
+        bytes: Vec<u8>,
+    ) -> Result<(), RuntimeError> {
+        if self.identity != expected {
+            return Err(RuntimeError::TraceDelivery {
+                revision,
+                failed_slots: vec![expected.slot_id()],
+            });
+        }
+
+        let mut pending = self.pending_generation.lock().await;
+        self.input.configure(bytes).await?;
+        *pending = Some(revision);
+
+        Ok(())
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) async fn pending_generation(&self) -> Option<u64> {
+        *self.pending_generation.lock().await
+    }
+}
+
+pub(super) const WORKER_INPUT_CAPACITY: usize = 8;
+
+impl WorkerInputWriter {
+    pub(super) fn spawn<W: AsyncWrite + Unpin + Send + 'static>(
+        stdin: W,
+    ) -> (Self, tokio::task::JoinHandle<()>) {
+        let (commands, receiver) = mpsc::channel(WORKER_INPUT_CAPACITY);
+        let owner = tokio::spawn(run_worker_input(stdin, receiver));
+
+        (Self { commands }, owner)
+    }
+
+    pub(super) async fn start_request<T: Serialize>(
+        &self,
+        request_id: u64,
+        identity: WorkerIdentity,
+        frame: &T,
+    ) -> Result<(), RuntimeError> {
+        let bytes = encode_frame(frame)?;
+        let (result, response) = oneshot::channel();
+
+        self.send(WorkerInputCommand::Start {
+            request_id,
+            identity,
+            bytes,
+            result,
+        })
+        .await?;
+
+        response
+            .await
+            .map_err(|_| RuntimeError::InputWriterClosed)?
+    }
+
+    async fn control(
+        &self,
+        request_id: u64,
+        identity: WorkerIdentity,
+        action: WorkerControlAction,
+    ) -> Result<(), RuntimeError> {
+        let bytes = encode_frame(&WorkerInputFrame::<()>::control(
+            request_id, identity, action,
+        ))?;
+        let (result, response) = oneshot::channel();
+
+        self.send(WorkerInputCommand::Control {
+            request_id,
+            identity,
+            bytes,
+            result,
+        })
+        .await?;
+
+        response
+            .await
+            .map_err(|_| RuntimeError::InputWriterClosed)?
+    }
+
+    /// Writes one encoded host reply or host call reply to the worker that owns
+    /// the active request.
+    ///
+    /// The frame is encoded into a single buffer by the caller and written
+    /// whole by the input owner, so it cannot interleave with a control or
+    /// request frame.
+    pub(super) async fn host_reply(
+        &self,
+        request_id: u64,
+        identity: WorkerIdentity,
+        bytes: Vec<u8>,
+    ) -> Result<(), RuntimeError> {
+        let (result, response) = oneshot::channel();
+
+        self.send(WorkerInputCommand::HostReply {
+            request_id,
+            identity,
+            bytes,
+            result,
+        })
+        .await?;
+
+        response
+            .await
+            .map_err(|_| RuntimeError::InputWriterClosed)?
+    }
+
+    async fn configure(&self, bytes: Vec<u8>) -> Result<(), RuntimeError> {
+        let (result, response) = oneshot::channel();
+
+        self.send(WorkerInputCommand::Configure { bytes, result })
+            .await?;
+
+        response
+            .await
+            .map_err(|_| RuntimeError::InputWriterClosed)?
+    }
+
+    pub(super) async fn deactivate(
+        &self,
+        request_id: u64,
+        identity: WorkerIdentity,
+    ) -> Result<(), RuntimeError> {
+        let (result, response) = oneshot::channel();
+
+        self.send(WorkerInputCommand::Deactivate {
+            request_id,
+            identity,
+            result,
+        })
+        .await?;
+
+        response
+            .await
+            .map_err(|_| RuntimeError::InputWriterClosed)?
+    }
+
+    pub(super) async fn close(&self) {
+        let (result, response) = oneshot::channel();
+
+        if self.send(WorkerInputCommand::Close(result)).await.is_ok() {
+            let _ = response.await;
+        }
+    }
+
+    pub(super) async fn send(&self, command: WorkerInputCommand) -> Result<(), RuntimeError> {
+        self.commands
+            .send(command)
+            .await
+            .map_err(|_| RuntimeError::InputWriterClosed)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) async fn pause(
+        &self,
+    ) -> Result<(oneshot::Receiver<()>, oneshot::Sender<()>), RuntimeError> {
+        let (entered, entered_rx) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel();
+
+        self.send(WorkerInputCommand::Pause {
+            entered,
+            release: release_rx,
+        })
+        .await?;
+
+        Ok((entered_rx, release))
+    }
+}
+
+pub(super) enum WorkerInputCommand {
+    Start {
+        request_id: u64,
+        identity: WorkerIdentity,
+        bytes: Vec<u8>,
+        result: oneshot::Sender<Result<(), RuntimeError>>,
+    },
+    Control {
+        request_id: u64,
+        identity: WorkerIdentity,
+        bytes: Vec<u8>,
+        result: oneshot::Sender<Result<(), RuntimeError>>,
+    },
+    HostReply {
+        request_id: u64,
+        identity: WorkerIdentity,
+        bytes: Vec<u8>,
+        result: oneshot::Sender<Result<(), RuntimeError>>,
+    },
+    Configure {
+        bytes: Vec<u8>,
+        result: oneshot::Sender<Result<(), RuntimeError>>,
+    },
+    Deactivate {
+        request_id: u64,
+        identity: WorkerIdentity,
+        result: oneshot::Sender<Result<(), RuntimeError>>,
+    },
+    Close(oneshot::Sender<()>),
+    #[cfg(all(test, unix))]
+    Pause {
+        entered: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    },
+}
+
+async fn run_worker_input<W: AsyncWrite + Unpin>(
+    mut stdin: W,
+    mut commands: mpsc::Receiver<WorkerInputCommand>,
+) {
+    let mut active = None;
+
+    while let Some(command) = commands.recv().await {
+        match command {
+            WorkerInputCommand::Start {
+                request_id,
+                identity,
+                bytes,
+                result,
+            } => {
+                if active.is_some() {
+                    let _ = result.send(Err(RuntimeError::RequestControlActive));
+                    continue;
+                }
+
+                if let Err(error) = write_encoded_frame(&mut stdin, &bytes).await {
+                    let _ = result.send(Err(error));
+                    return;
+                }
+
+                active = Some((request_id, identity));
+                let _ = result.send(Ok(()));
+            }
+            WorkerInputCommand::Control {
+                request_id,
+                identity,
+                bytes,
+                result,
+            }
+            | WorkerInputCommand::HostReply {
+                request_id,
+                identity,
+                bytes,
+                result,
+            } => {
+                if active != Some((request_id, identity)) {
+                    let _ = result.send(Err(RuntimeError::RequestControlInactive));
+                    continue;
+                }
+
+                if let Err(error) = write_encoded_frame(&mut stdin, &bytes).await {
+                    let _ = result.send(Err(error));
+                    return;
+                }
+
+                let _ = result.send(Ok(()));
+            }
+            WorkerInputCommand::Configure { bytes, result } => {
+                if let Err(error) = write_encoded_frame(&mut stdin, &bytes).await {
+                    let _ = result.send(Err(error));
+                    return;
+                }
+
+                let _ = result.send(Ok(()));
+            }
+            WorkerInputCommand::Deactivate {
+                request_id,
+                identity,
+                result,
+            } => {
+                if active != Some((request_id, identity)) {
+                    let _ = result.send(Err(RuntimeError::RequestControlInactive));
+                    continue;
+                }
+
+                active = None;
+                let _ = result.send(Ok(()));
+            }
+            WorkerInputCommand::Close(result) => {
+                let _ = result.send(());
+                return;
+            }
+            #[cfg(all(test, unix))]
+            WorkerInputCommand::Pause { entered, release } => {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+/// Handle for sending cooperative cancel/disconnect notices to one in-flight
+/// PHP request (for example telling PHP the client disconnected on an SSE stream).
+pub struct WorkerRequestControl {
+    pub(super) request_id: u64,
+    pub(super) identity: WorkerIdentity,
+    pub(super) input: WorkerInputWriter,
+}
+
+impl WorkerRequestControl {
+    /// Returns the request receiving controls from this handle.
+    pub fn request_id(&self) -> u64 {
+        self.request_id
+    }
+
+    /// Sends one request-scoped action through the serialized worker input pipe.
+    ///
+    /// # Errors
+    ///
+    /// - [`RuntimeError::Protocol`] — the control frame failed JSON encoding
+    ///   or exceeds the frame limit.
+    /// - [`RuntimeError::RequestControlInactive`] — the request no longer
+    ///   owns the active input epoch.
+    /// - [`RuntimeError::InputWriterClosed`] — the dedicated worker input
+    ///   owner is gone.
+    /// - [`RuntimeError::Io`] — writing the frame to worker stdin failed.
+    pub async fn send(&self, action: WorkerControlAction) -> Result<(), RuntimeError> {
+        self.input
+            .control(self.request_id, self.identity, action)
+            .await
+    }
+}
+
+/// Where [`ChildWorker::execute`] delivers what a request's worker produces.
+pub(crate) struct RequestSinks<'a> {
+    /// Receives each validated response frame.
+    pub(crate) frames: mpsc::Sender<WorkerResponseFrame>,
+    /// Receives the request-bound control handle once the request is written.
+    pub(crate) control: Option<oneshot::Sender<WorkerRequestControl>>,
+    /// Answers the worker's host requests; `None` refuses them as unsupported.
+    pub(crate) host_port: Option<&'a HostRequestPort>,
+}
+
+pub(crate) struct SpawnFailure {
+    error: RuntimeError,
+    retained: Option<FailedSpawnChild>,
+}
+
+impl SpawnFailure {
+    pub(crate) fn into_parts(self) -> (RuntimeError, Option<FailedSpawnChild>) {
+        (self.error, self.retained)
+    }
+}
+
+pub(crate) struct FailedSpawnChild {
+    pub(super) identity: Option<WorkerIdentity>,
+    pub(super) child: WorkerProcess,
+    pub(super) live: bool,
+    pub(super) process_faults: ProcessFaults,
+    pub(super) descendants: WorkerDescendants,
+}
+
+/// A worker that never finished its handshake still ran, and anything it forked
+/// while it was running outlives it exactly the same way.
+impl Drop for FailedSpawnChild {
+    fn drop(&mut self) {
+        self.descendants.reap();
+    }
+}
+
+impl FailedSpawnChild {
+    pub(crate) fn identity(&self) -> Option<WorkerIdentity> {
+        self.identity
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        self.live
+    }
+
+    pub(crate) async fn stop(&mut self) -> Result<(), RuntimeError> {
+        if let Some(identity) = self.identity.filter(|_| self.live) {
+            self.descendants.read(identity.pid());
+        }
+        reap_failed_spawn(&mut self.child, &self.process_faults).await?;
+        self.live = false;
+
+        Ok(())
+    }
+}
+
+impl ChildWorker {
+    #[cfg(all(test, unix))]
+    pub(crate) fn from_test_child(
+        mut child: Child,
+        slot_id: u32,
+        generation: NonZeroU64,
+        command: &WorkerCommand,
+    ) -> Result<Self, RuntimeError> {
+        let pid = child
+            .id()
+            .and_then(NonZeroU32::new)
+            .ok_or(RuntimeError::MissingPid)?;
+        let stdin = child.stdin.take().ok_or(RuntimeError::MissingStdin)?;
+        let stdout = child.stdout.take().ok_or(RuntimeError::MissingStdout)?;
+        let (input, input_owner) = WorkerInputWriter::spawn(stdin);
+        let trace_state = Arc::new(Mutex::new(None));
+        let mut descendants = WorkerDescendants::default();
+        descendants.read(pid);
+
+        Ok(Self {
+            identity: WorkerIdentity::new(slot_id, generation, pid),
+            child: WorkerProcess::Exec(child),
+            input,
+            input_owner: Some(input_owner),
+            stdout: Box::new(stdout),
+            live: true,
+            process_faults: command.process_faults.clone(),
+            descendants,
+            trace_state,
+        })
+    }
+
+    /// Spawns and validates one exact worker generation handshake.
+    pub(crate) async fn spawn<T: Serialize>(
+        command: &WorkerCommand,
+        slot_id: u32,
+        generation: NonZeroU64,
+        payload: T,
+        timeout: Duration,
+    ) -> Result<Self, Box<SpawnFailure>> {
+        Self::spawn_until(
+            command,
+            slot_id,
+            generation,
+            payload,
+            timeout,
+            std::future::pending(),
+        )
+        .await
+    }
+
+    pub(crate) async fn spawn_until<T: Serialize>(
+        command: &WorkerCommand,
+        slot_id: u32,
+        generation: NonZeroU64,
+        payload: T,
+        timeout: Duration,
+        cancelled: impl std::future::Future<Output = ()>,
+    ) -> Result<Self, Box<SpawnFailure>> {
+        tokio::pin!(cancelled);
+        tokio::select! {
+            biased;
+            () = &mut cancelled => return Err(Box::new(SpawnFailure {
+                error: RuntimeError::StartupInterrupted,
+                retained: None,
+            })),
+            () = std::future::ready(()) => {}
+        }
+        let deadline = tokio::time::Instant::now()
+            .checked_add(timeout)
+            .ok_or(SpawnFailure {
+                error: RuntimeError::DeadlineOverflow(TimeoutPhase::Startup),
+                retained: None,
+            })?;
+        command
+            .ensure_executable_unchanged()
+            .map_err(|error| SpawnFailure {
+                error,
+                retained: None,
+            })?;
+        #[cfg(unix)]
+        if let Some(template) = command.template.as_ref() {
+            let forked = tokio::select! {
+                biased;
+                () = &mut cancelled => Err(RuntimeError::StartupInterrupted),
+                result = tokio::time::timeout_at(
+                    deadline,
+                    template.fork(command, slot_id, generation, &payload),
+                ) => result.map_err(|_| RuntimeError::StartupTimeout).and_then(|result| result),
+            };
+            let launch = forked.map_err(|error| SpawnFailure {
+                error,
+                retained: None,
+            })?;
+
+            let launch = Launch::<T> {
+                child: WorkerProcess::Forked(launch.process),
+                stdin: Box::new(launch.stdin),
+                stdout: Box::new(launch.stdout),
+                init: None,
+            };
+
+            return Self::handshake(command, slot_id, generation, launch, deadline, cancelled)
+                .await;
+        }
+
+        #[cfg(unix)]
+        let launch = Self::launch_unix(command, payload)?;
+        #[cfg(windows)]
+        let launch = Self::launch_windows(command, payload).await?;
+
+        Self::handshake(command, slot_id, generation, launch, deadline, cancelled).await
+    }
+
+    /// Executes the worker with frames on its stdin and stdout, and the host's
+    /// stdout on the protocol's private application-stdout descriptor.
+    #[cfg(unix)]
+    fn launch_unix<T>(command: &WorkerCommand, payload: T) -> Result<Launch<T>, Box<SpawnFailure>> {
+        let mut process = command.process();
+        process.stdin(Stdio::piped()).stdout(Stdio::piped());
+
+        let worker_stdout = WorkerApplicationStdout::current().map_err(|error| SpawnFailure {
+            error: RuntimeError::WorkerApplicationStdout(error),
+            retained: None,
+        })?;
+        let child = worker_stdout.spawn(&mut process);
+        let mut child = child.map_err(|error| SpawnFailure {
+            error: RuntimeError::from(error),
+            retained: None,
+        })?;
+        let (stdin, stdout) = match (child.stdin.take(), child.stdout.take()) {
+            (Some(stdin), Some(stdout)) => (stdin, stdout),
+            (stdin, _) => {
+                return Err(Box::new(SpawnFailure {
+                    error: if stdin.is_none() {
+                        RuntimeError::MissingStdin
+                    } else {
+                        RuntimeError::MissingStdout
+                    },
+                    retained: Some(FailedSpawnChild {
+                        identity: None,
+                        child: WorkerProcess::Exec(child),
+                        live: true,
+                        process_faults: command.process_faults.clone(),
+                        descendants: WorkerDescendants::default(),
+                    }),
+                }));
+            }
+        };
+
+        Ok(Launch {
+            child: WorkerProcess::Exec(child),
+            stdin: Box::new(stdin),
+            stdout: Box::new(stdout),
+            init: Some(payload),
+        })
+    }
+
+    /// Starts the worker in its own job object with frames on two named pipes,
+    /// named to it by [`WORKER_CHANNEL_ENV`]. Its stdout is the host's stdout.
+    #[cfg(windows)]
+    async fn launch_windows<T>(
+        command: &WorkerCommand,
+        payload: T,
+    ) -> Result<Launch<T>, Box<SpawnFailure>> {
+        let failure = |error: std::io::Error| SpawnFailure {
+            error: RuntimeError::from(error),
+            retained: None,
+        };
+        let pipes = FramePipes::create().await.map_err(failure)?;
+        let mut env = command.env.clone();
+        insert_environment(
+            &mut env,
+            OsString::from(WORKER_CHANNEL_ENV),
+            pipes.channel_value(),
+        );
+        let launch = WorkerLaunch {
+            program: &command.program,
+            args: &command.args,
+            env: &env,
+            current_dir: command.current_dir.as_deref(),
+        };
+        let child = JobProcess::spawn(&launch, &pipes.client_handles()).map_err(failure)?;
+        // The host's copies of the client ends close here, so a worker that
+        // exits ends both streams.
+        let (requests, responses) = pipes.into_host_ends();
+
+        Ok(Launch {
+            child: WorkerProcess::Job(child),
+            stdin: Box::new(requests),
+            stdout: Box::new(responses),
+            init: Some(payload),
+        })
+    }
+
+    /// Reads a started worker's handshake, writing its init frame first when
+    /// it takes one.
+    async fn handshake<T: Serialize>(
+        command: &WorkerCommand,
+        slot_id: u32,
+        generation: NonZeroU64,
+        launch: Launch<T>,
+        deadline: tokio::time::Instant,
+        mut cancelled: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+    ) -> Result<Self, Box<SpawnFailure>> {
+        let Launch {
+            child,
+            mut stdin,
+            mut stdout,
+            init,
+        } = launch;
+        let expected_identity = child
+            .id()
+            .and_then(NonZeroU32::new)
+            .map(|pid| WorkerIdentity::new(slot_id, generation, pid));
+        let setup = async {
+            let identity = expected_identity.ok_or(RuntimeError::MissingPid)?;
+
+            if let Some(payload) = init {
+                write_frame_async(&mut stdin, &WorkerInit::new(slot_id, generation, payload))
+                    .await?;
+            }
+            let ready = read_handshake(&mut stdout, identity).await?;
+            let identity = ready
+                .ensure_valid(slot_id, generation, identity.pid())
+                .map_err(RuntimeError::from_wire_protocol)?;
+            let actual_runtime = ready.runtime;
+            if let Some(expected) = command.runtime.as_ref()
+                && actual_runtime != *expected
+            {
+                return Err(RuntimeError::WorkerRuntimeMismatch {
+                    expected: Box::new(expected.clone()),
+                    actual: Box::new(actual_runtime),
+                });
+            }
+            if ready.extension_fingerprint != command.extension_fingerprint {
+                return Err(RuntimeError::ExtensionMismatch {
+                    expected: command.extension_fingerprint.clone(),
+                    actual: ready.extension_fingerprint,
+                });
+            }
+
+            Ok::<_, RuntimeError>((identity, stdin, stdout))
+        };
+        let setup = tokio::select! {
+            biased;
+            () = &mut cancelled => Err(RuntimeError::StartupInterrupted),
+            result = tokio::time::timeout_at(deadline, setup) =>
+                result.map_err(|_| RuntimeError::StartupTimeout).and_then(|result| result),
+        };
+        let (identity, stdin, stdout) = match setup {
+            Ok(parts) => parts,
+            Err(error) => {
+                let mut descendants = WorkerDescendants::default();
+                if let Some(expected) = expected_identity {
+                    read_descendants(&mut descendants, expected.pid()).await;
+                }
+
+                return Err(Box::new(SpawnFailure {
+                    error,
+                    retained: Some(FailedSpawnChild {
+                        identity: expected_identity,
+                        child,
+                        live: true,
+                        process_faults: command.process_faults.clone(),
+                        descendants,
+                    }),
+                }));
+            }
+        };
+
+        let (input, input_owner) = WorkerInputWriter::spawn(stdin);
+        let trace_state = Arc::new(Mutex::new(None));
+        // Read the tree only once the handshake has landed. A worker that forks
+        // during its own startup — a PHP application that brings up its own
+        // process manager, say — has already done so by the time it reports
+        // ready, so this one read covers a case that a read taken at fork time
+        // would always be too early to see.
+        let mut descendants = WorkerDescendants::default();
+        read_descendants(&mut descendants, identity.pid()).await;
+
+        Ok(Self {
+            identity,
+            child,
+            input,
+            input_owner: Some(input_owner),
+            stdout,
+            live: true,
+            process_faults: command.process_faults.clone(),
+            descendants,
+            trace_state,
+        })
+    }
+
+    /// Returns the exact live child identity.
+    pub(crate) fn identity(&self) -> WorkerIdentity {
+        self.identity
+    }
+
+    /// Roll epoch of the template this worker was forked from; `None` for an
+    /// executed worker.
+    pub(crate) fn template_epoch(&self) -> Option<u64> {
+        match &self.child {
+            #[cfg(unix)]
+            WorkerProcess::Exec(_) => None,
+            #[cfg(unix)]
+            WorkerProcess::Forked(worker) => Some(worker.epoch()),
+            #[cfg(windows)]
+            WorkerProcess::Job(_) => None,
+        }
+    }
+
+    pub(crate) fn trace_configurator(&self) -> WorkerTraceConfigurator {
+        WorkerTraceConfigurator {
+            identity: self.identity,
+            input: self.input.clone(),
+            pending_generation: Arc::clone(&self.trace_state),
+        }
+    }
+
+    /// Reports whether this exact child still requires termination or reaping.
+    pub(crate) fn is_live(&self) -> bool {
+        self.live
+    }
+
+    /// Reports whether this worker's process tree has gone unread long enough
+    /// to be worth another census.
+    pub(crate) fn is_descendant_read_due(&self) -> bool {
+        self.live && self.descendants.is_read_due(tokio::time::Instant::now())
+    }
+
+    /// Re-reads this worker's process tree without stalling the reactor.
+    pub(crate) async fn read_descendants(&mut self) {
+        read_descendants(&mut self.descendants, self.identity.pid()).await;
+    }
+
+    /// Sends one worker-scoped trace selection to this exact generation.
+    pub(crate) async fn configure_trace(
+        &mut self,
+        generation: u64,
+        bytes: Vec<u8>,
+    ) -> Result<(), RuntimeError> {
+        self.trace_configurator()
+            .configure(self.identity, generation, bytes)
+            .await
+    }
+
+    /// Re-reads this worker's process tree on the calling thread.
+    ///
+    /// Teardown reads stay inline deliberately. [`Self::stop`] documents that a
+    /// zero-grace stop signals before every await it takes, and moving this
+    /// read onto the blocking pool would put a thread hand-off in front of that
+    /// signal — turning a bounded stretch of CPU into an unbounded scheduling
+    /// wait, on the one path whose whole contract is that it does not wait.
+    fn read_descendants_before_teardown(&mut self) {
+        self.descendants.read(self.identity.pid());
+    }
+
+    /// Executes one request and forwards each validated frame to the caller.
+    ///
+    /// A worker-initiated host request is not forwarded. It is answered on the
+    /// spot, through `sinks.host_port` when the request has one and with
+    /// [`HostRefusal::NotSupported`] otherwise, and the worker's next frame is
+    /// read only after the reply is written. A host call is not forwarded
+    /// either: its handler runs while the worker's output is still read (see
+    /// [`host_call_exchange`]). Reading stays in this loop, so every wait is
+    /// inside the request deadline and the cancellation select.
+    pub(crate) async fn execute<T: Serialize + Sync + ?Sized>(
+        &mut self,
+        request_id: u64,
+        payload: &T,
+        trace: bool,
+        deadline: tokio::time::Instant,
+        mut cancelled: watch::Receiver<bool>,
+        sinks: RequestSinks<'_>,
+    ) -> Result<(), RuntimeError> {
+        let RequestSinks {
+            frames,
+            control,
+            host_port,
+        } = sinks;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let request =
+            WorkerInputFrame::request(request_id, self.identity, Some(remaining), payload);
+        let request = if trace { request } else { request.untraced() };
+        let exchange = async {
+            let expected_trace_generation = {
+                let mut pending = self.trace_state.lock().await;
+                self.input
+                    .start_request(request_id, self.identity, &request)
+                    .await?;
+                pending.take()
+            };
+            if let Some(control) = control {
+                control
+                    .send(WorkerRequestControl {
+                        request_id,
+                        identity: self.identity,
+                        input: self.input.clone(),
+                    })
+                    .map_err(|_| RuntimeError::ControlReceiverClosed)?;
+            }
+            let mut sequence = ResponseSequence::new(request_id, self.identity);
+            let mut read_during_call = VecDeque::new();
+            while !sequence.is_reusable() {
+                let frame = match read_during_call.pop_front() {
+                    Some(frame) => frame,
+                    None => read_response_frame(&mut self.stdout).await?,
+                };
+                sequence
+                    .accept(&frame)
+                    .map_err(RuntimeError::from_wire_protocol)?;
+
+                // `accept` has matched a host request's or host call's request
+                // and worker identity against this lease, so the port receives
+                // the lease's own values and nothing the worker chose except
+                // `call_id`, which is only echoed back, and what it asks for.
+                if let WorkerResponseFrame::HostRequest {
+                    call_id, request, ..
+                } = &frame
+                {
+                    let decision = match host_port {
+                        Some(port) => {
+                            port.answer(request_id, self.identity, *request, deadline)
+                                .await
+                        }
+                        None => HostDecision::Refused {
+                            reason: HostRefusal::NotSupported,
+                        },
+                    };
+                    let reply = encode_host_reply(request_id, self.identity, *call_id, decision)?;
+
+                    self.input
+                        .host_reply(request_id, self.identity, reply)
+                        .await?;
+
+                    continue;
+                }
+
+                if let WorkerResponseFrame::HostCall {
+                    call_id,
+                    name,
+                    payload,
+                    wait_ms,
+                    ..
+                } = frame
+                {
+                    let call = async {
+                        match host_port {
+                            Some(port) => {
+                                let wait = Duration::from_millis(wait_ms);
+
+                                port.call(request_id, &name, payload, wait, deadline).await
+                            }
+                            None => HostCallResult::failed(
+                                HostCallFailure::UnknownCall,
+                                "this host runs no host calls",
+                            ),
+                        }
+                    };
+
+                    read_during_call = host_call_exchange(
+                        call,
+                        &mut self.stdout,
+                        &self.input,
+                        HostCallReplyTo {
+                            request_id,
+                            identity: self.identity,
+                            call_id,
+                        },
+                    )
+                    .await?;
+
+                    continue;
+                }
+
+                if let WorkerResponseFrame::TraceSelectionRefused {
+                    revision, refusal, ..
+                } = &frame
+                {
+                    validate_trace_refusal(
+                        request_id,
+                        self.identity,
+                        expected_trace_generation,
+                        *revision,
+                        refusal,
+                    )?;
+                    continue;
+                }
+                frames
+                    .send(frame)
+                    .await
+                    .map_err(|_| RuntimeError::ResponseReceiverClosed)?;
+            }
+            Ok::<_, RuntimeError>(())
+        };
+
+        let result = tokio::select! {
+            result = tokio::time::timeout_at(deadline, exchange) => {
+                result.map_err(|_| RuntimeError::RequestTimeout).and_then(|result| result)
+            }
+            changed = cancelled.changed() => {
+                let _ = changed;
+
+                Err(RuntimeError::RequestCanceled)
+            }
+        };
+        match result {
+            Ok(()) => {
+                let deactivated = tokio::time::timeout_at(
+                    deadline,
+                    self.input.deactivate(request_id, self.identity),
+                )
+                .await
+                .map_err(|_| RuntimeError::RequestTimeout)
+                .and_then(|result| result);
+                match deactivated {
+                    Ok(()) => Ok(()),
+                    Err(operation) => match self.kill_and_reap().await {
+                        // The response is already terminal. Retiring the exact
+                        // child makes it safe to preserve that completed
+                        // response even when input cleanup could not finish.
+                        Ok(()) => Ok(()),
+                        Err(cleanup) => Err(RuntimeError::Cleanup {
+                            operation: Box::new(operation),
+                            cleanup: Box::new(cleanup),
+                        }),
+                    },
+                }
+            }
+            Err(operation) => match self.kill_and_reap().await {
+                Ok(()) => Err(operation),
+                Err(cleanup) => Err(RuntimeError::Cleanup {
+                    operation: Box::new(operation),
+                    cleanup: Box::new(cleanup),
+                }),
+            },
+        }
+    }
+
+    /// Waits for this exact child to exit without polling.
+    pub(crate) async fn wait(&mut self) -> Result<ExitStatus, RuntimeError> {
+        let status = self.process_faults.wait(&mut self.child).await?;
+        self.exited(status);
+
+        Ok(status)
+    }
+
+    /// Records the first observed exit of this child.
+    fn exited(&mut self, status: ExitStatus) {
+        if self.live && status.code() == Some(PHP_HARD_MEMORY_LIMIT_EXIT) {
+            tracing::warn!(
+                target: "ripht::worker",
+                event = "worker.hard_memory_limit",
+                slot_id = self.identity.slot_id(),
+                pid = self.identity.pid().get(),
+                "worker exited with status 137, which PHP's hard memory limit \
+                 (memory_hard_limit_percent) reports; it is replaced like any crashed worker",
+            );
+        }
+        self.live = false;
+    }
+
+    /// Stops and reaps this exact child, escalating after the grace period.
+    pub(crate) async fn stop(&mut self, grace: Duration) -> Result<ExitStatus, RuntimeError> {
+        let (_deadline, receiver) = watch::channel(tokio::time::Instant::now() + grace);
+
+        self.stop_until(receiver).await
+    }
+
+    /// Stops this exact child by one deadline that may only move earlier.
+    pub(crate) async fn stop_until(
+        &mut self,
+        mut deadline: watch::Receiver<tokio::time::Instant>,
+    ) -> Result<ExitStatus, RuntimeError> {
+        if !self.live {
+            self.close_input().await;
+
+            return self
+                .process_faults
+                .wait(&mut self.child)
+                .await
+                .map_err(RuntimeError::from);
+        }
+
+        // Last call for the process tree. The worker is still running here, and
+        // that is the only reason its children can still be named; every line
+        // below this one moves it closer to the point where they cannot.
+        self.read_descendants_before_teardown();
+
+        // An elapsed deadline has nothing left to wait for, so the signal must
+        // come before every unbounded await. `close_input` parks on the writer task,
+        // which itself can be parked inside a frame write to a stdin the worker
+        // has stopped reading; running it first would give an immediate stop an
+        // unbounded prologue. Killing first is what makes the trailing
+        // `close_input` bounded: the reaped child's stdin read end is closed, so
+        // the parked write fails and the writer task returns. `kill_and_reap`
+        // already orders it this way.
+        //
+        // The `try_wait` guard is the other half of that ordering: a caller that
+        // retries after a failed reap must not signal a process that is already
+        // gone, because a second signal is refused and would mask the reap
+        // failure the retry exists to clear.
+        if *deadline.borrow() <= tokio::time::Instant::now() {
+            if self.process_faults.try_wait(&mut self.child)?.is_none() {
+                self.process_faults.kill(&mut self.child).await?;
+            }
+            let status = self.process_faults.wait(&mut self.child).await?;
+            self.exited(status);
+            self.close_input().await;
+
+            return Ok(status);
+        }
+
+        let input_closed = {
+            let close = self.input.close();
+            tokio::pin!(close);
+            tokio::select! {
+                () = &mut close => true,
+                () = stop_deadline(&mut deadline) => false,
+            }
+        };
+        if !input_closed {
+            return self.force_stop_after_deadline().await;
+        }
+
+        let waited = {
+            let wait = self.process_faults.wait(&mut self.child);
+            tokio::pin!(wait);
+            tokio::select! {
+                status = &mut wait => Some(status),
+                () = stop_deadline(&mut deadline) => None,
+            }
+        };
+        match waited {
+            Some(status) => {
+                let status = status?;
+                self.exited(status);
+                self.join_input_owner().await;
+
+                Ok(status)
+            }
+            None => self.force_stop_after_deadline().await,
+        }
+    }
+
+    async fn force_stop_after_deadline(&mut self) -> Result<ExitStatus, RuntimeError> {
+        if self.process_faults.try_wait(&mut self.child)?.is_none() {
+            self.process_faults.kill(&mut self.child).await?;
+        }
+        let status = self.process_faults.wait(&mut self.child).await?;
+        self.exited(status);
+        self.close_input().await;
+
+        Ok(status)
+    }
+
+    async fn kill_and_reap(&mut self) -> Result<(), RuntimeError> {
+        if self.live {
+            self.read_descendants_before_teardown();
+
+            if let Some(status) = self.process_faults.try_wait(&mut self.child)? {
+                self.exited(status);
+                self.close_input().await;
+
+                return Ok(());
+            }
+
+            self.process_faults.kill(&mut self.child).await?;
+            let status = self.process_faults.wait(&mut self.child).await?;
+            self.exited(status);
+            self.close_input().await;
+        }
+
+        Ok(())
+    }
+
+    async fn close_input(&mut self) {
+        self.input.close().await;
+
+        self.join_input_owner().await;
+    }
+
+    async fn join_input_owner(&mut self) {
+        if let Some(owner) = self.input_owner.take() {
+            let _ = owner.await;
+        }
+    }
+}
+
+async fn stop_deadline(deadline: &mut watch::Receiver<tokio::time::Instant>) {
+    loop {
+        let at = *deadline.borrow_and_update();
+        if at <= tokio::time::Instant::now() {
+            return;
+        }
+        tokio::select! {
+            () = tokio::time::sleep_until(at) => return,
+            changed = deadline.changed() => {
+                if changed.is_err() {
+                    tokio::time::sleep_until(at).await;
+                    return;
+                }
+            }
+        }
+    }
+}

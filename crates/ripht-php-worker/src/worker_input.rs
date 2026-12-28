@@ -15,12 +15,12 @@ use std::time::{Duration, Instant};
 use ripht_php_protocol::{
     ProtocolError, WorkerControlAction, WorkerIdentity, WorkerInputFrame, read_frame,
 };
-use ripht_php_sapi::{ExecutionControl, ExecutionOptions};
+use ripht_php_sapi::{ExecutionControl, ExecutionOptions, TracePatterns};
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 
 use crate::host_mailbox::{Mailbox, Reply};
-use crate::host_port::{HostPort, HostRequestWriter};
+use crate::host_port::{HostPort, HostWriter};
 use crate::threads::spawn_masked;
 
 struct ActiveRequest {
@@ -40,7 +40,7 @@ struct RequestRegistry {
     /// is pinned to one thread, which is not this reader. The execution side
     /// takes it before running a request, which is also exactly the documented
     /// semantics — a selection change takes effect on the next request.
-    pending_trace: Option<TraceSelection>,
+    pending_trace: Option<TraceUpdate>,
     /// The newest generation seen, whether or not it is still pending.
     ///
     /// Separate from `pending_trace` because taking the selection must not
@@ -54,21 +54,17 @@ struct RequestRegistry {
     /// cost is that a selection, once applied, can never be re-applied at the
     /// same or a lower generation — deliberate, and invisible to the host,
     /// which sees `Ok(())` either way.
-    trace_generation: Option<u64>,
+    trace_revision: Option<u64>,
 }
 
 /// Function-tracing pattern update sent by the host and applied on the PHP
 /// thread before the next request starts.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TraceSelection {
-    /// Monotonic host generation that selected these patterns.
-    pub generation: u64,
+#[derive(Clone, Debug, Default)]
+pub struct TraceUpdate {
+    /// Monotonic host revision that selected these patterns.
+    pub revision: u64,
     /// Patterns selecting functions to observe.
-    pub include: Vec<String>,
-    /// Patterns overriding `include`.
-    pub exclude: Vec<String>,
-    /// Whether traces record argument and return types.
-    pub capture_types: bool,
+    pub patterns: TracePatterns,
 }
 
 #[derive(Debug)]
@@ -129,7 +125,7 @@ impl<T> WorkerExecution<T> {
     /// Without this call, [`host_port`](Self::host_port) returns `None` and
     /// native functions find no [`HostPort`] in request state.
     #[must_use]
-    pub fn with_host_writer(mut self, writer: HostRequestWriter) -> Self {
+    pub fn with_host_writer(mut self, writer: HostWriter) -> Self {
         self.host_port = Some(HostPort::new(
             self.request_id,
             self.identity,
@@ -225,7 +221,7 @@ where
     /// Call on the PHP execution thread right before running a request.
     /// Returning `Ok(None)` means no update arrived and the engine's current
     /// trace patterns stay unchanged.
-    pub fn take_trace_selection(&self) -> Result<Option<TraceSelection>, WorkerInputError> {
+    pub fn take_trace_update(&self) -> Result<Option<TraceUpdate>, WorkerInputError> {
         let mut registry = lock_registry(&self.registry)?;
 
         Ok(registry.pending_trace.take())
@@ -244,7 +240,7 @@ where
         request_id: u64,
         identity: WorkerIdentity,
     ) -> Result<CompletedRequest, WorkerInputError> {
-        validate_identity(self.identity, identity)?;
+        ensure_identity(self.identity, identity)?;
 
         let mut registry = lock_registry(&self.registry)?;
         let current = registry
@@ -341,7 +337,7 @@ fn apply_frame<T>(
         frame,
         WorkerInputFrame::HostReply { .. } | WorkerInputFrame::HostCallReply { .. }
     ) {
-        validate_identity(identity, frame.identity())?;
+        ensure_identity(identity, frame.identity())?;
     }
 
     match frame {
@@ -349,7 +345,7 @@ fn apply_frame<T>(
             request_id,
             identity,
             deadline_remaining_ns,
-            trace,
+            traced: trace,
             payload,
         } => {
             let control = request_control(deadline_remaining_ns)?;
@@ -383,8 +379,8 @@ fn apply_frame<T>(
                 }))
                 .map_err(|_| WorkerInputError::ExecutionReceiverClosed)
         }
-        WorkerInputFrame::Configure {
-            generation,
+        WorkerInputFrame::ConfigureTrace {
+            revision,
             include,
             exclude,
             capture_types,
@@ -392,21 +388,20 @@ fn apply_frame<T>(
         } => {
             let mut registry = lock_registry(registry)?;
 
-            // Older or repeated generations are ignored, so a resend cannot
+            // Older or repeated revisions are ignored, so a resend cannot
             // roll the selection backwards. Compared against the watermark, not
             // against what is still pending: an applied selection is no longer
-            // pending, and forgetting it would make every generation look new.
-            if registry
-                .trace_generation
-                .is_none_or(|seen| generation > seen)
-            {
-                registry.trace_generation = Some(generation);
-                registry.pending_trace = Some(TraceSelection {
-                    generation,
-                    include,
-                    exclude,
-                    capture_types,
-                });
+            // pending, and forgetting it would make every revision look new.
+            if registry.trace_revision.is_none_or(|seen| revision > seen) {
+                let mut patterns = TracePatterns::new().capture_types(capture_types);
+                for pattern in include {
+                    patterns = patterns.include(pattern);
+                }
+                for pattern in exclude {
+                    patterns = patterns.exclude(pattern);
+                }
+                registry.trace_revision = Some(revision);
+                registry.pending_trace = Some(TraceUpdate { revision, patterns });
             }
             Ok(())
         }
@@ -523,12 +518,12 @@ fn apply_control(control: &ExecutionControl, action: WorkerControlAction) {
         WorkerControlAction::DeadlineExceeded => {
             let now = Instant::now();
             control.set_deadline(now);
-            control.deadline_exceeded(now);
+            control.expire_if_past(now);
         }
     }
 }
 
-fn validate_identity(
+fn ensure_identity(
     expected: WorkerIdentity,
     actual: WorkerIdentity,
 ) -> Result<(), WorkerInputError> {
@@ -727,7 +722,7 @@ mod tests {
             })
         ));
         assert!(!request.control().is_client_closed());
-        assert!(request.control().is_cancelled());
+        assert!(request.control().is_canceled());
         drop(writer);
         input.join().expect("join reader");
     }
@@ -774,7 +769,7 @@ mod tests {
         .expect("control after the replies");
         wait_until(|| request.control().is_client_closed());
 
-        assert!(!request.control().is_cancelled());
+        assert!(!request.control().is_canceled());
         assert!(request.host_port().is_none(), "no writer was attached");
 
         input.complete(11, worker).expect("complete request");
@@ -810,7 +805,7 @@ mod tests {
                 ProtocolError::WorkerIdentity { .. }
             ))
         ));
-        assert!(request.control().is_cancelled());
+        assert!(request.control().is_canceled());
         drop(writer);
         input.join().expect("join reader");
 
@@ -831,7 +826,7 @@ mod tests {
             input.next_request(),
             Err(WorkerInputError::UnexpectedEof)
         ));
-        assert!(request.control().is_cancelled());
+        assert!(request.control().is_canceled());
         input.join().expect("join reader");
     }
 
@@ -859,7 +854,7 @@ mod tests {
             input.next_request(),
             Err(WorkerInputError::Protocol(ProtocolError::Json(_)))
         ));
-        assert!(request.control().is_cancelled());
+        assert!(request.control().is_canceled());
         drop(writer);
         input.join().expect("join reader");
     }
@@ -894,7 +889,7 @@ mod tests {
             .expect("second request");
 
         assert_eq!(second.request_id(), 12);
-        assert!(!second.control().is_cancelled());
+        assert!(!second.control().is_canceled());
 
         input.complete(12, worker).expect("complete second");
         drop(writer);
@@ -938,7 +933,7 @@ mod tests {
 
         assert_eq!(second.request_id(), 12);
         assert!(!second.control().is_client_closed());
-        assert!(!second.control().is_cancelled());
+        assert!(!second.control().is_canceled());
 
         input.complete(12, worker).expect("complete second");
         drop(writer);
@@ -961,13 +956,14 @@ mod tests {
         let (reader, mut writer) = UnixStream::pair().expect("worker stream");
         let input = WorkerInput::<String>::spawn(reader, worker).expect("input reader");
 
-        let configure = |generation: u64, include: &str| WorkerInputFrame::<String>::Configure {
-            generation,
-            identity: worker,
-            include: vec![include.to_string()],
-            exclude: Vec::new(),
-            capture_types: false,
-        };
+        let configure =
+            |generation: u64, include: &str| WorkerInputFrame::<String>::ConfigureTrace {
+                revision: generation,
+                identity: worker,
+                include: vec![include.to_string()],
+                exclude: Vec::new(),
+                capture_types: false,
+            };
         let barrier = |writer: &mut UnixStream, request_id: u64| {
             write_frame(
                 writer,
@@ -984,11 +980,11 @@ mod tests {
         write_frame(&mut writer, &configure(5, "App\\*")).expect("generation 5");
         barrier(&mut writer, 11);
         let applied = input
-            .take_trace_selection()
+            .take_trace_update()
             .expect("take")
             .expect("generation 5 is pending");
 
-        assert_eq!(applied.include, vec!["App\\*".to_string()]);
+        assert_eq!(applied.patterns.includes(), &["App\\*".to_string()]);
 
         // Generation 3 is a resend of something older. It must not win.
         write_frame(&mut writer, &configure(3, "Stale\\*")).expect("generation 3");
@@ -996,7 +992,7 @@ mod tests {
 
         assert!(
             input
-                .take_trace_selection()
+                .take_trace_update()
                 .expect("take after the stale resend")
                 .is_none(),
             "an older generation rolled the selection backwards"
@@ -1006,11 +1002,11 @@ mod tests {
         write_frame(&mut writer, &configure(6, "Fresh\\*")).expect("generation 6");
         barrier(&mut writer, 13);
         let fresh = input
-            .take_trace_selection()
+            .take_trace_update()
             .expect("take")
             .expect("generation 6 is pending");
 
-        assert_eq!(fresh.include, vec!["Fresh\\*".to_string()]);
+        assert_eq!(fresh.patterns.includes(), &["Fresh\\*".to_string()]);
 
         drop(writer);
         assert!(input.next_request().expect("clean eof").is_none());
@@ -1061,7 +1057,7 @@ mod tests {
             .expect("second request");
 
         assert_eq!(second.request_id(), 12);
-        assert!(!second.control().is_cancelled());
+        assert!(!second.control().is_canceled());
 
         input.complete(12, worker).expect("complete second");
         drop(writer);
@@ -1110,7 +1106,7 @@ mod tests {
             }))
         ));
         assert!(!second.control().is_client_closed());
-        assert!(second.control().is_cancelled());
+        assert!(second.control().is_canceled());
         drop(writer);
         input.join().expect("join reader");
     }

@@ -345,7 +345,7 @@ fn main() -> ripht::Result<()> {
 }
 ```
 
-Captured call tree (delivered via `HostFact::RequestTrace` on `server.control().subscribe_facts()`, or printed directly by `ripht run --trace=...`):
+Captured call tree (delivered via `HostFact::RequestTraced` on `server.control().subscribe_facts()`, or printed directly by `ripht run --trace=...`):
 
 ```text
 App\Checkout::submit 412 µs

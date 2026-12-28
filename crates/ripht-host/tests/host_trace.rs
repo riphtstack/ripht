@@ -1,5 +1,5 @@
 #[cfg(unix)]
-#[path = "php_host_trace/unix.rs"]
+#[path = "host_trace/unix.rs"]
 mod unix;
 
 #[cfg(unix)]

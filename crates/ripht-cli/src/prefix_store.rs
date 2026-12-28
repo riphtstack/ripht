@@ -50,7 +50,7 @@ impl Store {
             .any(|entry| entry.path().join("ripht-runtime.json").exists());
         if unix_build || root.join("transactions").exists() {
             return Err(invalid(format!(
-                "{} holds PHP builds made on macOS or Linux. Set RIPHT_RUNTIME_STORE to another directory for Windows builds.",
+                "{} holds PHP builds made on macOS or Linux. Set RIPHT_BUILD_STORE to another directory for Windows builds.",
                 root.display()
             )));
         }
@@ -219,7 +219,7 @@ fn unpack(archive: File, root: &str, destination: &Path, installed: &Path) -> io
         let length = path_length(&installed.join(&path));
         if length > MAX_PATH {
             return Err(invalid(format!(
-                "PHP's files would sit deeper than Windows build tools open: {length} characters, over {MAX_PATH}. Set RIPHT_RUNTIME_STORE to a shorter directory."
+                "PHP's files would sit deeper than Windows build tools open: {length} characters, over {MAX_PATH}. Set RIPHT_BUILD_STORE to a shorter directory."
             )));
         }
         let output = destination.join(&path);
@@ -559,6 +559,6 @@ mod tests {
 
         let error = unpack(prefix_zip(), ROOT, destination.path(), &installed).unwrap_err();
 
-        assert!(error.to_string().contains("RIPHT_RUNTIME_STORE"), "{error}");
+        assert!(error.to_string().contains("RIPHT_BUILD_STORE"), "{error}");
     }
 }

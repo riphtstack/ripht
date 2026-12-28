@@ -349,7 +349,7 @@ impl PlatformBackend {
         readiness: EpollFlags,
         batch: &mut BackendBatch,
     ) -> Result<(), ProcessEventError> {
-        if readiness.contains(EpollFlags::EPOLLIN) && self.wake_has_data()? {
+        if readiness.contains(EpollFlags::EPOLLIN) && self.has_pending_wake()? {
             batch.events.push(BackendEvent::WorkReady);
         }
 
@@ -368,7 +368,7 @@ impl PlatformBackend {
         Ok(())
     }
 
-    fn wake_has_data(&self) -> Result<bool, ProcessEventError> {
+    fn has_pending_wake(&self) -> Result<bool, ProcessEventError> {
         let mut byte = [MaybeUninit::uninit()];
         let mut interrupted = 0_usize;
 

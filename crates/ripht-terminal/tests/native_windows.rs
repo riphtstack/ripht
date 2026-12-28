@@ -122,16 +122,16 @@ fn prove_explicit_restore_and_reentry(baseline: u32) -> io::Result<()> {
     assert!(mode.is_active());
     assert_eq!(current_input_mode()?, expected);
 
-    mode.restore().map_err(io::Error::other)?;
+    mode.suspend().map_err(io::Error::other)?;
     assert!(!mode.is_active());
     assert_eq!(current_input_mode()?, baseline);
-    mode.restore().map_err(io::Error::other)?;
+    mode.suspend().map_err(io::Error::other)?;
     assert_eq!(current_input_mode()?, baseline);
 
-    mode.reenter().map_err(io::Error::other)?;
+    mode.resume().map_err(io::Error::other)?;
     assert!(mode.is_active());
     assert_eq!(current_input_mode()?, expected);
-    mode.restore().map_err(io::Error::other)?;
+    mode.suspend().map_err(io::Error::other)?;
     assert_eq!(current_input_mode()?, baseline);
     Ok(())
 }

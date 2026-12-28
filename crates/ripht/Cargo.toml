@@ -25,13 +25,13 @@ process = ["dep:ripht-host"]
 terminal = ["dep:ripht-terminal"]
 watch = ["dep:ripht-host", "ripht-host/watch"]
 extension = []
-serve = ["app", "run", "runtime", "process", "runtime-bundle", "extension", "ripht-host/http", "dep:axum", "dep:tokio", "tokio/rt-multi-thread", "tokio/signal", "tokio/macros", "dep:ripht-php-worker", "dep:serde", "dep:tracing", "dep:windows-sys"]
-runtime-bundle = ["runtime", "dep:ripht-build", "dep:ripht-host", "ripht-host/runtime-bundle"]
+serve = ["app", "run", "runtime", "process", "php-build", "extension", "ripht-host/http", "dep:axum", "dep:tokio", "tokio/rt-multi-thread", "tokio/signal", "tokio/macros", "dep:ripht-php-worker", "dep:serde", "dep:tracing", "dep:windows-sys"]
+php-build = ["runtime", "dep:ripht-build", "dep:ripht-host", "ripht-host/php-build"]
 build-contract = ["runtime"]
-native-functions = ["run", "extension", "process", "ripht-php-sapi/serde", "dep:getrandom", "dep:hex", "dep:hmac", "dep:libc", "dep:nix", "dep:polling", "dep:rustix", "dep:sha2", "dep:socket2", "dep:tokio", "dep:windows-sys"]
+native-functions = ["run", "extension", "process", "ripht-php-sapi/serde-json", "dep:getrandom", "dep:hex", "dep:hmac", "dep:libc", "dep:nix", "dep:polling", "dep:rustix", "dep:sha2", "dep:socket2", "dep:tokio", "dep:windows-sys"]
 transform = ["app", "run", "dep:mago-text-edit"]
 private-process-events = ["process"]
-full = ["app", "ast", "env", "extension", "serve", "runtime-bundle", "build", "build-contract", "native-functions", "terminal", "transform", "watch"]
+full = ["app", "ast", "env", "extension", "serve", "php-build", "build", "build-contract", "native-functions", "terminal", "transform", "watch"]
 
 [dependencies]
 thiserror.workspace = true
@@ -79,7 +79,7 @@ windows-sys = { workspace = true, optional = true, features = [
     "Win32_System_Threading",
 ] }
 
-# The runtime store `runtime-bundle` reads. Runtime generations are built by
+# The runtime store `php-build` reads. Runtime generations are built by
 # static-php-cli on macOS and Linux only; the `build` feature refuses to compile
 # anywhere else.
 [target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dependencies]
@@ -129,7 +129,7 @@ required-features = ["serve"]
 [[test]]
 name = "embedded_app"
 path = "tests/embedded_app.rs"
-required-features = ["app", "run", "runtime-bundle"]
+required-features = ["app", "run", "php-build"]
 
 [[test]]
 name = "embedded_app_serve"

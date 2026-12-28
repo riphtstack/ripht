@@ -438,14 +438,14 @@ fn serving_sapi_releases_only_invocation_owned_descriptors_case() {
     let request = WebRequest::get()
         .build(php_script_path("sink_events.php"))
         .expect("build failed");
-    let cancelled = Engine::execute_with_sink_and_options(
+    let canceled = Engine::execute_with_sink_and_options(
         request,
         StoppingSink::new(DeliveryStop::Cancel, Arc::clone(&control)),
         ExecutionOptions::default().control(control),
     )
-    .expect("cancelled execution failed");
-    assert!(cancelled.aborted);
-    assert_eq!(cancelled.abort_reason, Some(AbortReason::HostAbort));
+    .expect("canceled execution failed");
+    assert!(canceled.aborted);
+    assert_eq!(canceled.abort_reason, Some(AbortReason::HostAbort));
     assert_table_unchanged(&booted, "host cancellation");
 
     let control = Arc::new(ExecutionControl::default());

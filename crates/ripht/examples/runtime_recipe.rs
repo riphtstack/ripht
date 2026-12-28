@@ -48,7 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some("8.5.14".into()),
         )?,
     ])?;
-    let build_lock = RuntimeBuildLock::new_with_resolved_extensions(
+    let build_lock = RuntimeBuildLock::new(
         &recipe,
         provider,
         closure,
@@ -69,9 +69,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     println!("php={}", recipe.php_version());
-    println!("target={}", recipe.target().triple());
+    println!("target={}", recipe.target().as_str());
     println!("artifacts={}", build_lock.artifacts().len());
-    for extension in build_lock.resolved_extensions() {
+    for extension in build_lock.built_extensions() {
         println!("{} {}", extension.name(), extension.origin());
     }
     println!("recipe_sha256={}", build_lock.recipe_sha256());

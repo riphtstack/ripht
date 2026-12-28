@@ -14,7 +14,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{PoolConfig, RestartPolicy, WorkerCount};
-use crate::control::{ControlError, ControlSnapshot, HostControl, ShutdownPhase, ShutdownRequest};
+use crate::control::{
+    ShutdownError, ShutdownPhase, ShutdownRequest, ShutdownSnapshot, ShutdownTracker,
+};
 use ripht_php_protocol::WorkerIdentity;
 
 const MAX_MEMORY_RECYCLES: u8 = 3;
@@ -263,7 +265,7 @@ pub enum WorkerExit {
     /// The worker crashed (non-zero exit, fatal signal, segfault, or hard memory limit).
     Crash,
     /// The host stopped the worker to replace it with a fresh process.
-    Recycle,
+    Recycled,
     /// The host stopped the worker permanently (shutdown or memory circuit breaker).
     Retired,
 }
@@ -284,7 +286,7 @@ pub(crate) struct WorkerPool<T> {
     config: PoolConfig,
     queue: VecDeque<Job<T>>,
     slots: Vec<WorkerSlot>,
-    control: HostControl,
+    control: ShutdownTracker,
     trace_demoted: u64,
     roll: Roll,
 }
@@ -349,7 +351,7 @@ impl<T> WorkerPool<T> {
             config,
             queue: VecDeque::new(),
             slots,
-            control: HostControl::running(0),
+            control: ShutdownTracker::running(0),
             trace_demoted: 0,
             roll: Roll::default(),
         }
@@ -487,7 +489,7 @@ impl<T> WorkerPool<T> {
         let roll_room = self.roll_has_room_besides(worker.slot_id());
         let slot = self.slot_mut(worker.slot_id())?;
 
-        validate_owned_lease(slot, worker, request_id)?;
+        ensure_owned_lease(slot, worker, request_id)?;
 
         let roll_pending = std::mem::take(&mut slot.roll_pending);
         slot.active_request = None;
@@ -576,7 +578,7 @@ impl<T> WorkerPool<T> {
     ) -> Result<(), PoolError> {
         let slot = self.slot_mut(worker.slot_id())?;
 
-        validate_lease(slot, worker, request_id)?;
+        ensure_lease(slot, worker, request_id)?;
         slot.host_recycle_pending = true;
 
         Ok(())
@@ -589,7 +591,7 @@ impl<T> WorkerPool<T> {
     ) -> Result<(), PoolError> {
         let slot = self.slot_mut(worker.slot_id())?;
 
-        validate_owned_lease(slot, worker, request_id)?;
+        ensure_owned_lease(slot, worker, request_id)?;
         slot.active_request = None;
         slot.roll_pending = false;
         slot.status.state = WorkerState::Stopping;
@@ -706,7 +708,7 @@ impl<T> WorkerPool<T> {
         slot.host_recycle_pending = false;
         slot.roll_pending = false;
         let preserve_memory_streak = slot.memory_recycle_triggered
-            && matches!(exit, WorkerExit::Recycle | WorkerExit::Retired);
+            && matches!(exit, WorkerExit::Recycled | WorkerExit::Retired);
         slot.memory_recycle_triggered = false;
         if !preserve_memory_streak {
             slot.memory_recycle_streak = 0;
@@ -716,7 +718,7 @@ impl<T> WorkerPool<T> {
             && may_restart
             && match (exit, restart) {
                 (WorkerExit::Retired, _) => false,
-                (WorkerExit::Recycle, _) | (_, RestartPolicy::Always) => true,
+                (WorkerExit::Recycled, _) | (_, RestartPolicy::Always) => true,
                 (WorkerExit::Crash, RestartPolicy::OnCrash) => true,
                 (WorkerExit::Clean | WorkerExit::Crash, RestartPolicy::Never)
                 | (WorkerExit::Clean, RestartPolicy::OnCrash) => false,
@@ -749,13 +751,13 @@ impl<T> WorkerPool<T> {
     ///
     /// # Errors
     ///
-    /// - [`ControlError::GenerationExhausted`] — the `u64` shutdown-request
+    /// - [`ShutdownError::RevisionExhausted`] — the `u64` shutdown-request
     ///   generation would overflow.
     pub(crate) fn request_shutdown_at(
         &mut self,
         request: ShutdownRequest,
         origin: std::time::Instant,
-    ) -> Result<ControlSnapshot, ControlError> {
+    ) -> Result<ShutdownSnapshot, ShutdownError> {
         let snapshot = self.control.request_shutdown_at(request, origin)?;
 
         for slot in &mut self.slots {
@@ -778,7 +780,7 @@ impl<T> WorkerPool<T> {
     /// - [`PoolError::InvalidWorkerIdentity`] — the generation or PID does
     ///   not match the slot.
     /// - [`PoolError::InvalidState`] — the slot is not idle.
-    pub fn idle_expired(
+    pub fn recycle_if_idle(
         &mut self,
         worker: WorkerIdentity,
         idle_for: Duration,
@@ -1037,7 +1039,7 @@ impl<T> WorkerPool<T> {
     }
 
     /// Advances soft and hard shutdown deadlines.
-    pub fn advance_shutdown(&mut self, elapsed: Duration) -> ControlSnapshot {
+    pub fn advance_shutdown(&mut self, elapsed: Duration) -> ShutdownSnapshot {
         let unfinished = self.queue.len()
             + self
                 .slots
@@ -1053,7 +1055,7 @@ impl<T> WorkerPool<T> {
 
         if matches!(
             snapshot.phase,
-            ShutdownPhase::Cancelling | ShutdownPhase::Forced
+            ShutdownPhase::Canceling | ShutdownPhase::Forced
         ) {
             for slot in &mut self.slots {
                 if slot.active_request.is_some() {
@@ -1066,7 +1068,7 @@ impl<T> WorkerPool<T> {
     }
 
     /// Marks all workers stopped and returns jobs that could not be drained.
-    pub fn finish_shutdown(&mut self) -> (ControlSnapshot, Vec<Job<T>>) {
+    pub fn finish_shutdown(&mut self) -> (ShutdownSnapshot, Vec<Job<T>>) {
         let abandoned = self.queue.drain(..).collect();
 
         for slot in &mut self.slots {
@@ -1178,7 +1180,7 @@ impl<T> WorkerPool<T> {
     }
 
     /// Returns the current shutdown control state.
-    pub fn control_snapshot(&self) -> ControlSnapshot {
+    pub fn shutdown_snapshot(&self) -> ShutdownSnapshot {
         self.control.snapshot()
     }
 
@@ -1195,7 +1197,7 @@ impl<T> WorkerPool<T> {
     }
 }
 
-fn validate_lease(
+fn ensure_lease(
     slot: &WorkerSlot,
     worker: WorkerIdentity,
     request_id: u64,
@@ -1212,9 +1214,9 @@ fn validate_lease(
     Ok(())
 }
 
-/// Like [`validate_lease`], but also accepts a lease that a cancelling or
+/// Like [`ensure_lease`], but also accepts a lease that a canceling or
 /// forced shutdown marked `Stopping` while its request was still running.
-fn validate_owned_lease(
+fn ensure_owned_lease(
     slot: &WorkerSlot,
     worker: WorkerIdentity,
     request_id: u64,
@@ -1228,7 +1230,7 @@ fn validate_owned_lease(
         return Ok(());
     }
 
-    validate_lease(slot, worker, request_id)
+    ensure_lease(slot, worker, request_id)
 }
 
 #[cfg(test)]
@@ -1352,7 +1354,7 @@ mod tests {
 
         assert_eq!(pool.complete(identity, 7), Ok(CompletionAction::Recycle));
         assert_eq!(
-            pool.worker_exited(identity, WorkerExit::Recycle),
+            pool.worker_exited(identity, WorkerExit::Recycled),
             Ok(ExitAction::Restart {
                 generation: NonZeroU64::new(2).expect("generation")
             })
@@ -1421,7 +1423,7 @@ mod tests {
                 Ok(MemoryAction::Recycle)
             );
             let next = match pool
-                .worker_exited(identity, WorkerExit::Recycle)
+                .worker_exited(identity, WorkerExit::Recycled)
                 .expect("recycle exit")
             {
                 ExitAction::Restart { generation } => generation,
@@ -1472,7 +1474,7 @@ mod tests {
                 "generation {generation} should recycle"
             );
             let action = pool
-                .worker_exited(identity, WorkerExit::Recycle)
+                .worker_exited(identity, WorkerExit::Recycled)
                 .expect("recycle exit");
             let next = match action {
                 ExitAction::Restart { generation } => generation,
@@ -1542,7 +1544,7 @@ mod tests {
             Ok(MemoryAction::Recycle)
         );
         let generation = match pool
-            .worker_exited(identity, WorkerExit::Recycle)
+            .worker_exited(identity, WorkerExit::Recycled)
             .expect("recycle exit")
         {
             ExitAction::Restart { generation } => generation,
@@ -1617,11 +1619,11 @@ mod tests {
 
         assert!(
             !pool
-                .idle_expired(identity, Duration::from_secs(4))
+                .recycle_if_idle(identity, Duration::from_secs(4))
                 .expect("idle")
         );
         assert!(
-            pool.idle_expired(identity, Duration::from_secs(5))
+            pool.recycle_if_idle(identity, Duration::from_secs(5))
                 .expect("expired")
         );
     }
@@ -1875,7 +1877,7 @@ mod tests {
             WorkerState::Stopping
         );
         assert_eq!(
-            pool.worker_exited(identity, WorkerExit::Recycle),
+            pool.worker_exited(identity, WorkerExit::Recycled),
             Ok(ExitAction::Restart {
                 generation: NonZeroU64::new(2).expect("generation")
             }),
@@ -1956,7 +1958,7 @@ mod tests {
 
         assert_eq!(pool.complete(identity, 7), Ok(CompletionAction::Recycle));
         assert_eq!(
-            pool.worker_exited(identity, WorkerExit::Recycle),
+            pool.worker_exited(identity, WorkerExit::Recycled),
             Ok(ExitAction::Stop),
             "a drain with no queued work has nothing to restart for"
         );
@@ -1974,7 +1976,7 @@ mod tests {
                 Ok(MemoryAction::Recycle)
             );
             let ExitAction::Restart { generation: next } = pool
-                .worker_exited(identity, WorkerExit::Recycle)
+                .worker_exited(identity, WorkerExit::Recycled)
                 .expect("recycle exit")
             else {
                 panic!("recycle should restart");
@@ -2039,7 +2041,7 @@ mod tests {
         epoch: u64,
     ) -> WorkerIdentity {
         let ExitAction::Restart { generation } = pool
-            .worker_exited(worker, WorkerExit::Recycle)
+            .worker_exited(worker, WorkerExit::Recycled)
             .expect("recycle exit")
         else {
             panic!("a recycle restarts");
@@ -2070,7 +2072,7 @@ mod tests {
             "the stopping worker fills the budget"
         );
         assert_eq!(
-            pool.worker_exited(workers[0], WorkerExit::Recycle),
+            pool.worker_exited(workers[0], WorkerExit::Recycled),
             Ok(ExitAction::Restart {
                 generation: NonZeroU64::new(2).expect("generation")
             })

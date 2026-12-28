@@ -2,7 +2,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
 
-use ripht_app::{App, ApplicationPlan, EnvVars, PlanError, RuntimeIdentity};
+use ripht_app::{ApplicationPlan, EnvVars, PlanError, Project, RuntimeIdentity};
 use static_assertions::{assert_impl_all, assert_not_impl_any};
 use tempfile::TempDir;
 
@@ -28,7 +28,7 @@ fn project(console: bool, web: bool) -> TempDir {
 }
 
 fn plan(path: &Path) -> ApplicationPlan {
-    let app = App::discover(path).expect("discovery");
+    let app = Project::discover(path).expect("discovery");
     let env_vars = EnvVars::builder().values("fixture", [("SECRET", "private-value-48291")]);
     let runtime = RuntimeIdentity::new("8.5", RUNTIME_DIGEST).expect("runtime");
 
@@ -51,8 +51,8 @@ fn plan_captures_project_env_vars_and_runtime_without_php() {
             .as_os_str(),
         OsStr::new("private-value-48291")
     );
-    assert!(plan.require_console().is_ok());
-    assert!(plan.require_web().is_ok());
+    assert!(plan.console_entrypoint().is_ok());
+    assert!(plan.web_entrypoint().is_ok());
     assert!(!format!("{plan:?}").contains("private-value-48291"));
 }
 
@@ -61,15 +61,15 @@ fn mode_requirements_are_typed_and_independent() {
     let fixture = project(false, true);
     let web_plan = plan(fixture.path());
     assert_eq!(
-        web_plan.require_console(),
+        web_plan.console_entrypoint(),
         Err(PlanError::MissingConsoleEntrypoint)
     );
-    assert!(web_plan.require_web().is_ok());
+    assert!(web_plan.web_entrypoint().is_ok());
 
     let fixture = project(true, false);
     let plan = plan(fixture.path());
-    assert!(plan.require_console().is_ok());
-    assert_eq!(plan.require_web(), Err(PlanError::MissingWebEntrypoint));
+    assert!(plan.console_entrypoint().is_ok());
+    assert_eq!(plan.web_entrypoint(), Err(PlanError::MissingWebEntrypoint));
 }
 
 #[test]
@@ -124,11 +124,11 @@ fn invalid_runtime_identities_fail_before_plan_construction() {
 fn a_new_project_generation_keeps_the_previous_plan_unchanged() {
     let fixture = project(true, false);
     let first = plan(fixture.path());
-    let fingerprint = first.descriptor().fingerprint().to_string();
+    let fingerprint = first.project().fingerprint().to_string();
 
     fs::write(fixture.path().join("artisan"), "<?php echo 'changed';\n").expect("change");
     let second = plan(fixture.path());
 
-    assert_eq!(first.descriptor().fingerprint().to_string(), fingerprint);
-    assert_ne!(second.descriptor().fingerprint().to_string(), fingerprint);
+    assert_eq!(first.project().fingerprint().to_string(), fingerprint);
+    assert_ne!(second.project().fingerprint().to_string(), fingerprint);
 }

@@ -129,7 +129,7 @@ struct Unpacked {
 impl ExtractedTree {
     /// Fails with [`TreeIdentityError::DigestMismatch`] unless the extracted
     /// tree has the `expected` canonical digest.
-    pub(crate) fn require_tree_sha256(&self, expected: &str) -> Result<(), TreeIdentityError> {
+    pub(crate) fn ensure_tree_sha256(&self, expected: &str) -> Result<(), TreeIdentityError> {
         if self.tree_sha256 == expected {
             Ok(())
         } else {
@@ -158,7 +158,7 @@ pub(crate) fn extract_archive<R: Read>(
 ) -> Result<(Vec<u8>, ExtractedTree), TreeIdentityError> {
     let root = open_directory(destination)?;
 
-    require_empty(&root, destination)?;
+    ensure_empty(&root, destination)?;
 
     match extract_into(archive, &root, destination, limits, leading) {
         Ok(tree) => Ok(tree),
@@ -254,7 +254,7 @@ fn extract_into<R: Read>(
     Ok((unpacked.leading, tree))
 }
 
-fn require_empty(root: &Dir, destination: &Path) -> Result<(), TreeIdentityError> {
+fn ensure_empty(root: &Dir, destination: &Path) -> Result<(), TreeIdentityError> {
     let mut entries = root
         .entries()
         .map_err(|source| TreeIdentityError::io("read", destination, source))?;
@@ -343,7 +343,7 @@ fn unpack_capped<R: Read>(
         bytes
     };
 
-    require_terminator(archive.into_inner())?;
+    ensure_terminator(archive.into_inner())?;
 
     Ok(Unpacked {
         files: unpacker.files,
@@ -355,7 +355,7 @@ fn unpack_capped<R: Read>(
 ///
 /// The entry iterator consumes the first zero block; a second must follow.
 /// Anything after it must be zero padding.
-fn require_terminator<R: Read>(mut reader: R) -> Result<(), TreeIdentityError> {
+fn ensure_terminator<R: Read>(mut reader: R) -> Result<(), TreeIdentityError> {
     let mut chunk = [0_u8; 4096];
     let mut total = 0_u64;
 

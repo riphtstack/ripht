@@ -64,7 +64,7 @@ impl StaticPhpCliOutput {
 
     /// Returns all static PHP extensions compiled into the build along with
     /// each extension's origin, version, and artifact reference.
-    pub fn resolved_extensions(&self) -> &BuiltExtensions {
+    pub fn built_extensions(&self) -> &BuiltExtensions {
         &self.resolved_extensions
     }
 
@@ -84,7 +84,7 @@ pub enum ProviderOutputError {
     /// Provider output was validated against another recipe.
     #[error("provider output belongs to another runtime recipe")]
     RecipeMismatch,
-    /// Provider output came from another Static PHP CLI release.
+    /// Provider output came from another static-php-cli release.
     #[error("provider version mismatch: expected {expected:?}, found {found:?}")]
     ProviderVersionMismatch {
         /// Provider version.
@@ -151,8 +151,8 @@ pub fn source_build_lock(
     }
     if output.target != *recipe.target() {
         return Err(ProviderOutputError::TargetMismatch {
-            expected: recipe.target().triple().to_string(),
-            found: output.target.triple().to_string(),
+            expected: recipe.target().as_str().to_string(),
+            found: output.target.as_str().to_string(),
         });
     }
 
@@ -165,7 +165,7 @@ pub fn source_build_lock(
         return Err(ProviderOutputError::PhpSourceNotSource);
     }
 
-    RuntimeBuildLock::new_with_resolved_extensions(
+    RuntimeBuildLock::new(
         recipe,
         provider,
         output.resolved_extensions,

@@ -4,8 +4,8 @@ use std::fs;
 use std::num::NonZeroUsize;
 
 use ripht_php_ast::{
-    DeclarationQuery, JsonSourceAdapter, ProjectSourcePolicy, SourceEngine, SourceError,
-    SourceFactPolicy, final_expression_range,
+    DeclarationKind, DeclarationQuery, JsonSourceAdapter, ProjectSourcePolicy, SourceEngine,
+    SourceError, SourceFactKind, SourceFactPolicy, VendorScope, final_expression_range,
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -42,23 +42,23 @@ fn indexes_queries_and_invalidates_immutable_snapshots() {
 
     let engine = engine();
     let first = engine
-        .index(project.path(), false, None)
+        .index(project.path(), VendorScope::Exclude, None)
         .expect("index project");
     let cached = engine
-        .index(project.path(), false, None)
+        .index(project.path(), VendorScope::Exclude, None)
         .expect("reuse project index");
 
-    assert_eq!(first.generation(), 1);
-    assert_eq!(cached.generation(), 1);
+    assert_eq!(first.revision(), 1);
+    assert_eq!(cached.revision(), 1);
     assert_eq!(first.fingerprint(), cached.fingerprint());
 
     let found = engine
         .query_declarations(
             project.path(),
-            false,
+            VendorScope::Exclude,
             None,
             &DeclarationQuery {
-                kind: Some("class".to_string()),
+                kind: Some(DeclarationKind::Class),
                 name: Some("Example".to_string()),
                 ..DeclarationQuery::default()
             },
@@ -77,12 +77,12 @@ fn indexes_queries_and_invalidates_immutable_snapshots() {
     .expect("change source");
 
     let changed = engine
-        .index(project.path(), false, None)
+        .index(project.path(), VendorScope::Exclude, None)
         .expect("refresh project index");
-    assert_eq!(changed.generation(), 2);
+    assert_eq!(changed.revision(), 2);
     assert_ne!(first.fingerprint(), changed.fingerprint());
-    assert_eq!(first.all_declarations().len(), 1);
-    assert_eq!(changed.all_declarations().len(), 2);
+    assert_eq!(first.declarations().len(), 1);
+    assert_eq!(changed.declarations().len(), 2);
 }
 
 #[test]
@@ -135,7 +135,7 @@ fn applies_caller_owned_path_and_framework_policy() {
         .build()
         .expect("build configured engine");
     let index = engine
-        .index(project.path(), false, None)
+        .index(project.path(), VendorScope::Exclude, None)
         .expect("index configured project");
 
     assert!(
@@ -151,13 +151,14 @@ fn applies_caller_owned_path_and_framework_policy() {
             .all(|record| record.name != "GeneratedType")
     );
     assert!(index.source_facts().iter().any(|fact| {
-        fact.kind == "inject_property" && fact.target_name == "Example\\Work::$logger"
+        fact.kind == SourceFactKind::InjectProperty && fact.target_name == "Example\\Work::$logger"
     }));
     assert!(index.source_facts().iter().any(|fact| {
-        fact.kind == "validate_parameter" && fact.target_name == "Example\\Work::show"
+        fact.kind == SourceFactKind::ValidateParameter && fact.target_name == "Example\\Work::show"
     }));
     assert!(index.source_facts().iter().any(|fact| {
-        fact.kind == "dispatchable_verb_signature" && fact.target_name == "Example\\Work::show"
+        fact.kind == SourceFactKind::DispatchableVerbSignature
+            && fact.target_name == "Example\\Work::show"
     }));
 }
 
@@ -207,7 +208,15 @@ fn explicit_vendor_policy_overrides_query_selection() {
             .build()
             .expect("build configured engine");
         let index = engine
-            .index(project.path(), include_vendor, None)
+            .index(
+                project.path(),
+                if include_vendor {
+                    VendorScope::Include
+                } else {
+                    VendorScope::Exclude
+                },
+                None,
+            )
             .expect("index project");
 
         assert_eq!(
@@ -235,18 +244,18 @@ fn policy_and_descriptor_fingerprints_partition_project_identity() {
         .build()
         .expect("build engine");
     let first = engine
-        .index(project.path(), false, Some("composer-a"))
+        .index(project.path(), VendorScope::Exclude, Some("composer-a"))
         .expect("index first project");
     let cached = engine
-        .index(project.path(), false, Some("composer-a"))
+        .index(project.path(), VendorScope::Exclude, Some("composer-a"))
         .expect("reuse first project");
     let second = engine
-        .index(project.path(), false, Some("composer-b"))
+        .index(project.path(), VendorScope::Exclude, Some("composer-b"))
         .expect("index second project");
 
-    assert_eq!(first.generation(), 1);
-    assert_eq!(cached.generation(), 1);
-    assert_eq!(second.generation(), 2);
+    assert_eq!(first.revision(), 1);
+    assert_eq!(cached.revision(), 1);
+    assert_eq!(second.revision(), 2);
     assert_ne!(first.fingerprint(), second.fingerprint());
 }
 
@@ -262,21 +271,21 @@ fn project_and_fact_policies_each_partition_project_identity() {
         .worker_count(NonZeroUsize::MIN)
         .build()
         .expect("build baseline engine")
-        .index(project.path(), false, None)
+        .index(project.path(), VendorScope::Exclude, None)
         .expect("index baseline");
     let project_policy = SourceEngine::builder()
         .worker_count(NonZeroUsize::MIN)
         .project_policy(ProjectSourcePolicy::common().ignoring("generated"))
         .build()
         .expect("build project-policy engine")
-        .index(project.path(), false, None)
+        .index(project.path(), VendorScope::Exclude, None)
         .expect("index project policy");
     let fact_policy = SourceEngine::builder()
         .worker_count(NonZeroUsize::MIN)
         .fact_policy(SourceFactPolicy::default().executable_method("execute"))
         .build()
         .expect("build fact-policy engine")
-        .index(project.path(), false, None)
+        .index(project.path(), VendorScope::Exclude, None)
         .expect("index fact policy");
 
     assert_ne!(baseline.fingerprint(), project_policy.fingerprint());
@@ -304,14 +313,14 @@ fn policy_fingerprints_are_independent_of_builder_insertion_order() {
         .fact_policy(first_policy)
         .build()
         .expect("build first engine")
-        .index(project.path(), false, None)
+        .index(project.path(), VendorScope::Exclude, None)
         .expect("index first policy");
     let second = SourceEngine::builder()
         .worker_count(NonZeroUsize::MIN)
         .fact_policy(second_policy)
         .build()
         .expect("build second engine")
-        .index(project.path(), false, None)
+        .index(project.path(), VendorScope::Exclude, None)
         .expect("index second policy");
 
     assert_eq!(first.fingerprint(), second.fingerprint());
@@ -344,7 +353,7 @@ fn reports_json_errors_and_uses_the_default_source_name() {
 fn reports_typed_root_errors_and_final_expression_ranges() {
     let engine = engine();
     let error = engine
-        .index(std::path::Path::new(""), false, None)
+        .index(std::path::Path::new(""), VendorScope::Exclude, None)
         .expect_err("empty root must fail");
     assert!(matches!(error, SourceError::InvalidRoot { .. }));
 
@@ -364,15 +373,15 @@ fn one_snapshot_serves_multiple_queries_from_one_generation() {
     .expect("write source");
     let engine = engine();
     let index = engine
-        .index(project.path(), false, None)
+        .index(project.path(), VendorScope::Exclude, None)
         .expect("index project");
-    let generation = index.generation();
+    let generation = index.revision();
     let classes = index.query_declarations(&DeclarationQuery {
-        kind: Some("class".to_string()),
+        kind: Some(DeclarationKind::Class),
         ..DeclarationQuery::default()
     });
     let methods = index.query_declarations(&DeclarationQuery {
-        kind: Some("method".to_string()),
+        kind: Some(DeclarationKind::Method),
         ..DeclarationQuery::default()
     });
 
@@ -382,8 +391,8 @@ fn one_snapshot_serves_multiple_queries_from_one_generation() {
     )
     .expect("change source");
 
-    assert_eq!(classes.meta.generation, Some(generation));
-    assert_eq!(methods.meta.generation, Some(generation));
+    assert_eq!(classes.meta.revision, Some(generation));
+    assert_eq!(methods.meta.revision, Some(generation));
     assert_eq!(classes.declarations[0].name, "App");
     assert_eq!(methods.declarations[0].name, "run");
     assert_eq!(
@@ -394,9 +403,9 @@ fn one_snapshot_serves_multiple_queries_from_one_generation() {
     );
     assert!(
         engine
-            .index(project.path(), false, None)
+            .index(project.path(), VendorScope::Exclude, None)
             .expect("reindex")
-            .generation()
+            .revision()
             > generation
     );
 }
@@ -423,14 +432,14 @@ fn project_policy_controls_extensions_and_hidden_entries() {
         .project_policy(ProjectSourcePolicy::empty())
         .build()
         .expect("build empty-policy engine")
-        .index(project.path(), false, None)
+        .index(project.path(), VendorScope::Exclude, None)
         .expect("index with empty policy");
     let templates = SourceEngine::builder()
         .worker_count(NonZeroUsize::MIN)
         .project_policy(ProjectSourcePolicy::empty().including_extension("phtml"))
         .build()
         .expect("build template engine")
-        .index(project.path(), false, None)
+        .index(project.path(), VendorScope::Exclude, None)
         .expect("index templates");
     let hidden = SourceEngine::builder()
         .worker_count(NonZeroUsize::MIN)
@@ -441,7 +450,7 @@ fn project_policy_controls_extensions_and_hidden_entries() {
         )
         .build()
         .expect("build hidden engine")
-        .index(project.path(), false, None)
+        .index(project.path(), VendorScope::Exclude, None)
         .expect("index hidden templates");
 
     assert!(empty.files().is_empty());

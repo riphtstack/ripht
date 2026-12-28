@@ -3,7 +3,7 @@
 //! Generation leases and garbage collection rely on directory `flock` (Unix)
 //! or delete share modes (Windows), which behave unreliably on NFS, SMB, and
 //! other remote mounts. This module rejects known network filesystems before
-//! taking a lease or running `gc`.
+//! taking a lease or running `clean`.
 
 use std::fs::File;
 use std::io;

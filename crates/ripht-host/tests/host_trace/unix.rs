@@ -6,13 +6,13 @@ use std::time::Duration;
 use ripht_host::{
     DynamicRequest, FactSubscriber, HostFact, HostRouterConfig, HostRuntime, PhpRequestPayload,
     PhpResponseEvent, PoolConfig, RequestTrace, ResolverConfig, RestartPolicy, RuntimeAdapter,
-    RuntimeError, ServeResolver, ShutdownRequest, TraceSelection, TraceValueKind, WorkerCommand,
+    RuntimeError, ServeResolver, ShutdownRequest, TracePatterns, TraceValueKind, WorkerCommand,
     WorkerCount, host_router, project_request, serve_router,
 };
 use ripht_php_sapi::{Engine, SapiConfig};
 use ripht_php_worker::{
     PhpWorker, WorkerEngine, WorkerRuntimeIdentity, WorkerRuntimeIdentityError,
-    trace_observer_requested,
+    is_trace_observer_requested,
 };
 use serde::{Deserialize, Serialize};
 use tempfile::tempdir;
@@ -113,7 +113,7 @@ fn worker() -> Result<(), Box<dyn std::error::Error>> {
     Engine::configure(
         SapiConfig::new()
             .sapi_name("embed")
-            .function_tracing(trace_observer_requested()),
+            .function_tracing(is_trace_observer_requested()),
     )?;
     PhpWorker::new(|_init: TestInit| {
         Engine::start().expect("engine failed to start");
@@ -141,14 +141,14 @@ async fn prove_real_php_trace(events: TraceEvents) -> Result<(), Box<dyn std::er
     prove_armed_worker(root.path()).await?;
     prove_unarmed_worker(root.path(), events).await?;
 
-    eprintln!("php_host_trace: real routed trace and default-unarmed cases passed");
+    eprintln!("host_trace: real routed trace and default-unarmed cases passed");
     Ok(())
 }
 
 async fn prove_armed_worker(root: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
     let (runtime, mut facts) = runtime(true, root).await?;
     runtime
-        .set_trace_selection(TraceSelection::new(
+        .set_trace_patterns(TracePatterns::from_lists(
             vec!["RealTrace\\*".to_string()],
             Vec::new(),
         ))
@@ -192,8 +192,9 @@ async fn prove_armed_worker(root: &std::path::Path) -> Result<(), Box<dyn std::e
     );
 
     runtime
-        .set_trace_selection(
-            TraceSelection::new(vec!["RealTrace\\*".to_string()], Vec::new()).capture_types(true),
+        .set_trace_patterns(
+            TracePatterns::from_lists(vec!["RealTrace\\*".to_string()], Vec::new())
+                .capture_types(true),
         )
         .await?;
     assert_eq!(request(address).await?, b"real-php");
@@ -215,7 +216,7 @@ async fn prove_armed_worker(root: &std::path::Path) -> Result<(), Box<dyn std::e
     assert_eq!(returns("RealTrace\\leaf"), Some(vec![TraceValueKind::Null]));
 
     runtime
-        .set_trace_selection(TraceSelection::new(vec![String::new()], Vec::new()))
+        .set_trace_patterns(TracePatterns::from_lists(vec![String::new()], Vec::new()))
         .await?;
     assert_eq!(request(address).await?, b"real-php");
     assert!(receive_request_facts(&mut facts).await?.is_none());
@@ -223,7 +224,7 @@ async fn prove_armed_worker(root: &std::path::Path) -> Result<(), Box<dyn std::e
     assert!(receive_request_facts(&mut facts).await?.is_none());
 
     runtime
-        .set_trace_selection(TraceSelection::new(
+        .set_trace_patterns(TracePatterns::from_lists(
             (0..33)
                 .map(|index| format!("RealTrace\\f{index}"))
                 .collect(),
@@ -247,7 +248,7 @@ async fn prove_unarmed_worker(
     let original = runtime.snapshot().expect("host snapshot").workers()[0].clone();
     let refusals = refusal_count(&events);
     runtime
-        .set_trace_selection(TraceSelection::new(
+        .set_trace_patterns(TracePatterns::from_lists(
             vec!["RealTrace\\selected".to_string()],
             Vec::new(),
         ))
@@ -386,7 +387,7 @@ async fn receive_request_facts(
 
         loop {
             match facts.receive().await? {
-                HostFact::RequestTrace(next) => {
+                HostFact::RequestTraced(next) => {
                     if trace.replace(next).is_some() {
                         return Err("request published more than one trace".into());
                     }

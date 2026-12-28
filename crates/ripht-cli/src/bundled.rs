@@ -11,7 +11,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use ripht::advanced::build::{BuildLease, BuildStore, BuildStoreError, LINK_PLAN_SCHEMA_VERSION};
-use ripht::{PhpBuild, PhpBuildError, RiphtConfig};
+use ripht::{Config, PhpBuild, PhpBuildError};
 use ripht_runtime_manifest::{BuildId, BuildName};
 use sha2::{Digest, Sha256};
 
@@ -40,7 +40,7 @@ pub(crate) fn store_failure(
 
 pub(crate) fn install(
     executable: &Path,
-    config: &RiphtConfig,
+    config: &Config,
     announce: bool,
 ) -> Result<Option<BuildLease>, Box<Problem>> {
     let Some(runtime) = locate(executable)? else {
@@ -71,11 +71,9 @@ pub(crate) fn install(
             "Setting up PHP {version} that came with Ripht (one time)…"
         );
     }
-    let outcome = store
-        .install(&runtime, None)
-        .map_err(|error| failure(&error))?;
+    let outcome = store.install(&runtime).map_err(|error| failure(&error))?;
     let lease = store
-        .lease_worker(&outcome.build_id)
+        .lease_build_worker(&outcome.build_id)
         .map_err(|error| failure(&error))?;
     match store.name_build(&name, lease.build_id()) {
         Ok(()) => {}
@@ -105,7 +103,7 @@ pub(crate) fn install(
 /// Returns the schema error if `build` was staged by an older Ripht whose link
 /// plan schema is below [`LINK_PLAN_SCHEMA_VERSION`].
 pub(crate) fn made_by_older_ripht(build: &Path) -> Option<PhpBuildError> {
-    PhpBuild::check_link_plan_schema(build).err().filter(|error| {
+    PhpBuild::ensure_link_plan_schema(build).err().filter(|error| {
         matches!(error, PhpBuildError::UnsupportedLinkPlanSchema { found, .. } if *found < LINK_PLAN_SCHEMA_VERSION)
     })
 }
@@ -122,7 +120,7 @@ where
     E: std::fmt::Display,
 {
     match store.named_builds()?.get(name) {
-        Some(held) if made_by_older_ripht(&store.generation_path(held)).is_some() => {
+        Some(held) if made_by_older_ripht(&store.build_path(held)).is_some() => {
             store.replace_name(name, held, replacement)
         }
         _ => Err(BuildStoreError::BuildNameTaken { name: name.clone() }),

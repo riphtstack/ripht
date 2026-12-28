@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use ripht_php_protocol::{HostCallResult, HostDecision, MAX_HOST_CALL_ID};
 use ripht_php_sapi::ExecutionControl;
 
-use crate::host_port::HostCallOutcome;
+use crate::host_port::HostOutcome;
 
 /// Which frame answers a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,7 +102,7 @@ pub(crate) struct Mailbox {
 /// What one look at the mailbox and the request's control decided.
 enum Step<T> {
     /// The call is over.
-    Done(HostCallOutcome<T>),
+    Done(HostOutcome<T>),
     /// The call is still open; sleep until an event or this instant.
     Wait(Instant),
 }
@@ -120,26 +120,26 @@ impl Mailbox {
 
     /// Registers the next call, or refuses it.
     ///
-    /// The refusal is the outcome the caller reports: [`HostCallOutcome::Unavailable`]
-    /// once the request ended, [`HostCallOutcome::Busy`] while another call is
-    /// pending, and [`HostCallOutcome::WriteFailed`] once `MAX_HOST_CALL_ID`
+    /// The refusal is the outcome the caller reports: [`HostOutcome::Unavailable`]
+    /// once the request ended, [`HostOutcome::Busy`] while another call is
+    /// pending, and [`HostOutcome::WriteFailed`] once `MAX_HOST_CALL_ID`
     /// call ids have been used, which no request reaches in practice.
-    pub(crate) fn begin_call<T: Answer>(&self) -> Result<PendingCall<'_, T>, HostCallOutcome<T>> {
+    pub(crate) fn begin_call<T: Answer>(&self) -> Result<PendingCall<'_, T>, HostOutcome<T>> {
         let mut state = self.lock();
 
         if state.ended {
-            return Err(HostCallOutcome::Unavailable);
+            return Err(HostOutcome::Unavailable);
         }
 
         if state.pending.is_some() {
-            return Err(HostCallOutcome::Busy);
+            return Err(HostOutcome::Busy);
         }
 
         let call_id = state
             .last_call_id
             .checked_add(1)
             .filter(|call_id| *call_id <= MAX_HOST_CALL_ID)
-            .ok_or(HostCallOutcome::WriteFailed)?;
+            .ok_or(HostOutcome::WriteFailed)?;
 
         state.last_call_id = call_id;
         state.pending = Some((call_id, T::KIND));
@@ -192,7 +192,7 @@ impl Mailbox {
     /// Records that nothing more will arrive for this request.
     ///
     /// Called when the input stream ends or fails. A blocked call reports
-    /// [`HostCallOutcome::Shutdown`].
+    /// [`HostOutcome::Shutdown`].
     pub(crate) fn close(&self) {
         self.lock().closed = true;
         self.changed.notify_all();
@@ -200,7 +200,7 @@ impl Mailbox {
 
     /// Records that the request completed.
     ///
-    /// Later calls report [`HostCallOutcome::Unavailable`], and a reply that
+    /// Later calls report [`HostOutcome::Unavailable`], and a reply that
     /// arrives afterwards is dropped.
     pub(crate) fn end(&self) {
         self.lock().ended = true;
@@ -217,7 +217,7 @@ impl Mailbox {
 ///
 /// Dropping it clears the pending slot on every exit path, including a panic
 /// inside the native, so a call that never returned normally cannot leave the
-/// request permanently [`HostCallOutcome::Busy`].
+/// request permanently [`HostOutcome::Busy`].
 pub(crate) struct PendingCall<'a, T> {
     mailbox: &'a Mailbox,
     call_id: u64,
@@ -238,7 +238,7 @@ impl<T: Answer> PendingCall<'_, T> {
         &self,
         limit: Instant,
         control: &ExecutionControl,
-    ) -> Option<HostCallOutcome<T>> {
+    ) -> Option<HostOutcome<T>> {
         let mut state = self.mailbox.lock();
 
         match step(&mut state, self.call_id, limit, control) {
@@ -253,7 +253,7 @@ impl<T: Answer> PendingCall<'_, T> {
     /// notification, a close, an end of the request, or the earlier of `limit`
     /// and the request's own deadline. Nothing ticks: with no event and no
     /// deadline the wake-up is exactly `limit`.
-    pub(crate) fn wait(&self, limit: Instant, control: &ExecutionControl) -> HostCallOutcome<T> {
+    pub(crate) fn wait(&self, limit: Instant, control: &ExecutionControl) -> HostOutcome<T> {
         let mut state = self.mailbox.lock();
 
         loop {
@@ -311,34 +311,34 @@ fn step<T: Answer>(
     if state.pending == Some((call_id, T::KIND))
         && let Some(answer) = T::take(state)
     {
-        return Step::Done(HostCallOutcome::Reply(answer));
+        return Step::Done(HostOutcome::Reply(answer));
     }
 
     if state.ended {
-        return Step::Done(HostCallOutcome::Unavailable);
+        return Step::Done(HostOutcome::Unavailable);
     }
 
     if state.closed {
-        return Step::Done(HostCallOutcome::Shutdown);
+        return Step::Done(HostOutcome::Shutdown);
     }
 
     let now = Instant::now();
     let request_remaining = control.deadline_remaining(now);
 
     if request_remaining == Some(Duration::ZERO) {
-        return Step::Done(HostCallOutcome::DeadlineExceeded);
+        return Step::Done(HostOutcome::DeadlineExceeded);
     }
 
     if control.is_client_closed() {
-        return Step::Done(HostCallOutcome::ClientClosed);
+        return Step::Done(HostOutcome::ClientClosed);
     }
 
-    if control.is_cancelled() {
-        return Step::Done(HostCallOutcome::HostAbort);
+    if control.is_canceled() {
+        return Step::Done(HostOutcome::HostAbort);
     }
 
     if now >= limit {
-        return Step::Done(HostCallOutcome::TimedOut);
+        return Step::Done(HostOutcome::TimedOut);
     }
 
     let request_deadline = request_remaining.and_then(|remaining| now.checked_add(remaining));
@@ -386,7 +386,7 @@ mod tests {
 
         assert_eq!(
             mailbox.begin_call::<HostDecision>().err(),
-            Some(HostCallOutcome::WriteFailed),
+            Some(HostOutcome::WriteFailed),
             "an exhausted id space refuses the call"
         );
     }
@@ -398,7 +398,7 @@ mod tests {
 
         assert_eq!(
             mailbox.begin_call::<HostDecision>().err(),
-            Some(HostCallOutcome::Busy)
+            Some(HostOutcome::Busy)
         );
 
         drop(first);
@@ -417,7 +417,7 @@ mod tests {
         assert!(!mailbox.deliver(call.call_id(), Reply::Decision(HostDecision::Accepted)));
         assert_eq!(
             mailbox.begin_call::<HostDecision>().err(),
-            Some(HostCallOutcome::Unavailable)
+            Some(HostOutcome::Unavailable)
         );
     }
 
@@ -438,7 +438,7 @@ mod tests {
         );
         assert_eq!(
             call.wait(later(LONG), &control),
-            HostCallOutcome::Reply(HostDecision::Accepted)
+            HostOutcome::Reply(HostDecision::Accepted)
         );
     }
 
@@ -456,7 +456,7 @@ mod tests {
         assert!(!mailbox.deliver(first_id, Reply::Decision(refusal())));
         assert_eq!(
             second.wait(later(Duration::ZERO), &control),
-            HostCallOutcome::TimedOut
+            HostOutcome::TimedOut
         );
     }
 
@@ -473,7 +473,7 @@ mod tests {
             client_closed: bool,
             cancelled: bool,
             expired: bool,
-            expected: HostCallOutcome,
+            expected: HostOutcome,
         }
 
         let cases = [
@@ -484,7 +484,7 @@ mod tests {
                 client_closed: true,
                 cancelled: true,
                 expired: true,
-                expected: HostCallOutcome::Reply(HostDecision::Accepted),
+                expected: HostOutcome::Reply(HostDecision::Accepted),
             },
             Case {
                 reply: false,
@@ -493,7 +493,7 @@ mod tests {
                 client_closed: true,
                 cancelled: true,
                 expired: true,
-                expected: HostCallOutcome::Shutdown,
+                expected: HostOutcome::Shutdown,
             },
             Case {
                 reply: false,
@@ -502,7 +502,7 @@ mod tests {
                 client_closed: true,
                 cancelled: true,
                 expired: true,
-                expected: HostCallOutcome::DeadlineExceeded,
+                expected: HostOutcome::DeadlineExceeded,
             },
             Case {
                 reply: false,
@@ -511,7 +511,7 @@ mod tests {
                 client_closed: true,
                 cancelled: true,
                 expired: true,
-                expected: HostCallOutcome::ClientClosed,
+                expected: HostOutcome::ClientClosed,
             },
             Case {
                 reply: false,
@@ -520,7 +520,7 @@ mod tests {
                 client_closed: false,
                 cancelled: true,
                 expired: true,
-                expected: HostCallOutcome::HostAbort,
+                expected: HostOutcome::HostAbort,
             },
             Case {
                 reply: false,
@@ -529,7 +529,7 @@ mod tests {
                 client_closed: false,
                 cancelled: false,
                 expired: true,
-                expected: HostCallOutcome::TimedOut,
+                expected: HostOutcome::TimedOut,
             },
         ];
 
@@ -589,7 +589,7 @@ mod tests {
 
         assert_eq!(
             call.settled(later(LONG), &control),
-            Some(HostCallOutcome::ClientClosed)
+            Some(HostOutcome::ClientClosed)
         );
     }
 
@@ -601,7 +601,7 @@ mod tests {
         let control = ExecutionControl::with_deadline(started + Duration::from_millis(50));
         let outcome = call.wait(later(LONG), &control);
 
-        assert_eq!(outcome, HostCallOutcome::DeadlineExceeded);
+        assert_eq!(outcome, HostOutcome::DeadlineExceeded);
         assert!(started.elapsed() >= Duration::from_millis(50));
         assert!(started.elapsed() < Duration::from_secs(5));
     }
@@ -611,7 +611,7 @@ mod tests {
         let mailbox = Arc::new(Mailbox::default());
         let control = Arc::new(ExecutionControl::default());
         let call = mailbox.begin_call::<HostDecision>().expect("call");
-        let signaller = {
+        let signaler = {
             let mailbox = Arc::clone(&mailbox);
             let control = Arc::clone(&control);
 
@@ -622,9 +622,9 @@ mod tests {
         };
         let outcome = call.wait(later(LONG), &control);
 
-        signaller.join().expect("signaller");
+        signaler.join().expect("signaler");
 
-        assert_eq!(outcome, HostCallOutcome::ClientClosed);
+        assert_eq!(outcome, HostOutcome::ClientClosed);
     }
 
     #[test]
@@ -652,7 +652,7 @@ mod tests {
         mailbox.notify();
         assert_eq!(
             call.wait(later(LONG), &control),
-            HostCallOutcome::Reply(HostDecision::Accepted)
+            HostOutcome::Reply(HostDecision::Accepted)
         );
 
         mailbox.close();
@@ -673,7 +673,7 @@ mod tests {
         assert!(mailbox.deliver(call.call_id(), Reply::Decision(decision)));
         assert_eq!(
             call.wait(later(LONG), &control),
-            HostCallOutcome::Reply(decision)
+            HostOutcome::Reply(decision)
         );
     }
 }

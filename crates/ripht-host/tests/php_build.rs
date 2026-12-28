@@ -7,12 +7,12 @@ use std::time::Duration;
 #[cfg(unix)]
 use ripht_build::BuildState;
 use ripht_build::{
-    BuildId, BuildName, BuildStore, BuildStoreError, RuntimeActivationMode, RuntimeGcKeepReason,
-    RuntimeGcOptions,
+    BuildActivationMode, BuildCleanMode, BuildId, BuildKeepReason, BuildName, BuildStore,
+    BuildStoreError,
 };
 use ripht_host::{
-    HostRuntime, PhpBuild, PhpBuildError, PoolConfig, ProcessModel, ResolverConfig,
-    RuntimeProfileMetadata, ServeResolver, ShutdownRequest, WorkerCount,
+    HostRuntime, PhpBuild, PhpBuildError, PoolConfig, ProcessModel, ResolverConfig, RuntimeProfile,
+    ServeResolver, ShutdownRequest, WorkerCount,
 };
 use ripht_runtime_manifest::RuntimeLicenseManifest;
 use sha2::{Digest, Sha256};
@@ -27,7 +27,7 @@ use support::{
 
 fn replace_runtime_metadata(root: &Path, metadata: serde_json::Value) {
     let metadata = serde_json::to_string_pretty(&metadata).unwrap();
-    let runtime = RuntimeProfileMetadata::from_json(&metadata).unwrap();
+    let runtime = RuntimeProfile::from_json(&metadata).unwrap();
     let licenses_path = root.join("ripht-licenses.json");
     let licenses =
         RuntimeLicenseManifest::from_json(&fs::read_to_string(&licenses_path).unwrap()).unwrap();
@@ -79,7 +79,7 @@ fn a_gnu_host_accepts_a_musl_runtime_generation() {
     .unwrap();
 
     assert_eq!(
-        bundle.metadata().target().triple(),
+        bundle.metadata().target().as_str(),
         support::compatible_runtime_target_triple()
     );
     assert_eq!(link_plan["target"]["env"], "musl");
@@ -94,7 +94,7 @@ fn a_gnu_host_accepts_a_glibc_runtime_generation() {
 
     let bundle = PhpBuild::open(temp.path()).unwrap();
 
-    assert_eq!(bundle.metadata().target().triple(), target);
+    assert_eq!(bundle.metadata().target().as_str(), target);
 }
 
 #[test]
@@ -120,7 +120,7 @@ fn rejects_a_tampered_license_notice() {
 
     assert!(matches!(
         PhpBuild::open(temp.path()),
-        Err(PhpBuildError::LicenseBundle(_))
+        Err(PhpBuildError::LicenseNotices(_))
     ));
 }
 
@@ -202,7 +202,7 @@ fn refuses_a_generation_staged_under_an_older_link_plan_schema() {
         ),
         "{error:?}"
     );
-    assert_eq!(error.code(), "runtime_built_by_older_ripht");
+    assert_eq!(error.code(), "build_from_older_ripht");
 }
 
 fn stage_under_schema_5(root: &Path) {
@@ -218,12 +218,12 @@ fn stage_under_schema_5(root: &Path) {
 fn an_older_generation_is_named_without_validating_the_rest() {
     let temp = tempdir().unwrap();
     write_bundle(temp.path());
-    PhpBuild::check_link_plan_schema(temp.path()).unwrap();
+    PhpBuild::ensure_link_plan_schema(temp.path()).unwrap();
     stage_under_schema_5(temp.path());
     fs::write(temp.path().join(WORKER), b"replaced").unwrap();
 
     for error in [
-        PhpBuild::check_link_plan_schema(temp.path()).unwrap_err(),
+        PhpBuild::ensure_link_plan_schema(temp.path()).unwrap_err(),
         PhpBuild::open(temp.path()).unwrap_err(),
     ] {
         assert!(
@@ -249,7 +249,7 @@ fn an_older_plan_without_a_recorded_digest_is_not_named_older() {
     replace_runtime_metadata(temp.path(), metadata);
 
     assert!(matches!(
-        PhpBuild::check_link_plan_schema(temp.path()),
+        PhpBuild::ensure_link_plan_schema(temp.path()),
         Err(PhpBuildError::MissingLinkPlanDigest)
     ));
     assert!(matches!(
@@ -270,7 +270,7 @@ fn refuses_a_generation_staged_under_a_newer_link_plan_schema() {
 
     assert_eq!(
         PhpBuild::open(temp.path()).unwrap_err().code(),
-        "runtime_built_by_newer_ripht"
+        "build_from_newer_ripht"
     );
 }
 
@@ -320,22 +320,22 @@ fn accepts_the_top_level_php_include_layout() {
     assert!(PhpBuild::open(temp.path()).is_ok());
 }
 
-fn load_bundle(path: &Path) -> Result<(), PhpBuildError> {
+fn ensure_php_build(path: &Path) -> Result<(), PhpBuildError> {
     PhpBuild::open(path).map(|_| ())
 }
 
 type Validator = fn(&Path) -> Result<(), PhpBuildError>;
 
 fn store_at(root: &Path) -> BuildStore<Validator> {
-    BuildStore::open(root, load_bundle as Validator).unwrap()
+    BuildStore::open(root, ensure_php_build as Validator).unwrap()
 }
 
 fn install_variant(
     store: &Path,
     variant: &str,
-    activation: Option<RuntimeActivationMode>,
+    activation: Option<BuildActivationMode>,
 ) -> BuildId {
-    install_generation(store, load_bundle, activation, |root| {
+    install_generation(store, ensure_php_build, activation, |root| {
         write_variant_bundle(root, variant)
     })
 }
@@ -344,7 +344,7 @@ fn install_variant(
 #[test]
 fn current_must_be_a_relative_in_store_link() {
     let temp = tempdir().unwrap();
-    let generation = install_variant(temp.path(), "a", Some(RuntimeActivationMode::Initialize));
+    let generation = install_variant(temp.path(), "a", Some(BuildActivationMode::Initialize));
 
     assert_eq!(
         fs::read_link(temp.path().join("current")).unwrap(),
@@ -365,7 +365,7 @@ fn current_must_be_a_relative_in_store_link() {
 
 #[cfg(unix)]
 #[test]
-fn load_current_refuses_a_generation_name_that_is_not_a_digest() {
+fn current_refuses_a_build_id_that_is_not_a_digest() {
     let temp = tempdir().unwrap();
     let generation = temp.path().join("generations/abc");
     write_bundle(&generation);
@@ -381,7 +381,7 @@ fn load_current_refuses_a_generation_name_that_is_not_a_digest() {
 
 #[cfg(unix)]
 #[test]
-fn load_current_refuses_a_generation_that_is_not_frozen() {
+fn current_refuses_a_build_that_is_not_frozen() {
     let temp = tempdir().unwrap();
     let name = "a".repeat(64);
     let generation = temp.path().join("generations").join(&name);
@@ -402,22 +402,18 @@ fn load_current_refuses_a_generation_that_is_not_frozen() {
 fn a_current_bundle_keeps_its_generation_from_collection_until_the_last_clone_drops() {
     let temp = tempdir().unwrap();
     let store = store_at(temp.path());
-    let leased = install_variant(temp.path(), "a", Some(RuntimeActivationMode::Initialize));
+    let leased = install_variant(temp.path(), "a", Some(BuildActivationMode::Initialize));
     let bundle = PhpBuild::current(temp.path()).unwrap();
-    let current = install_variant(
-        temp.path(),
-        "b",
-        Some(RuntimeActivationMode::ReplaceCurrent),
-    );
+    let current = install_variant(temp.path(), "b", Some(BuildActivationMode::ReplaceCurrent));
 
-    let report = store.gc(RuntimeGcOptions::default()).unwrap();
+    let report = store.clean(BuildCleanMode::default()).unwrap();
 
-    assert!(report.retired.is_empty());
+    assert!(report.removed.is_empty());
     assert!(
         report
             .kept
             .iter()
-            .any(|kept| kept.build_id == leased && kept.reason == RuntimeGcKeepReason::Leased)
+            .any(|kept| kept.build_id == leased && kept.reason == BuildKeepReason::Leased)
     );
 
     let clone = bundle.clone();
@@ -426,22 +422,22 @@ fn a_current_bundle_keeps_its_generation_from_collection_until_the_last_clone_dr
 
     assert!(
         store
-            .gc(RuntimeGcOptions::default())
+            .clean(BuildCleanMode::default())
             .unwrap()
-            .retired
+            .removed
             .is_empty()
     );
 
     drop(clone);
 
-    let report = store.gc(RuntimeGcOptions::default()).unwrap();
+    let report = store.clean(BuildCleanMode::default()).unwrap();
 
-    assert_eq!(report.retired, [leased]);
+    assert_eq!(report.removed, [leased]);
     assert!(
         report
             .kept
             .iter()
-            .any(|kept| kept.build_id == current && kept.reason == RuntimeGcKeepReason::Current)
+            .any(|kept| kept.build_id == current && kept.reason == BuildKeepReason::Current)
     );
 }
 
@@ -450,11 +446,7 @@ fn a_current_bundle_keeps_its_generation_from_collection_until_the_last_clone_dr
 fn the_named_default_and_legacy_current_are_independent() {
     let temp = tempdir().unwrap();
     let store = store_at(temp.path());
-    let legacy = install_variant(
-        temp.path(),
-        "legacy",
-        Some(RuntimeActivationMode::Initialize),
-    );
+    let legacy = install_variant(temp.path(), "legacy", Some(BuildActivationMode::Initialize));
     let named = install_variant(temp.path(), "named", None);
     let name = BuildName::parse("stable").unwrap();
 
@@ -492,7 +484,7 @@ fn the_selected_build_is_the_named_default() {
 
     assert_eq!(
         PhpBuild::selected(temp.path()).unwrap().unwrap().root(),
-        store.generation_path(&named).canonicalize().unwrap()
+        store.build_path(&named).canonicalize().unwrap()
     );
 }
 
@@ -516,9 +508,9 @@ fn a_named_bundle_and_a_bundle_loaded_by_id_both_hold_leases() {
     ));
     assert!(
         store
-            .gc(RuntimeGcOptions::default())
+            .clean(BuildCleanMode::default())
             .unwrap()
-            .retired
+            .removed
             .is_empty()
     );
 
@@ -526,20 +518,24 @@ fn a_named_bundle_and_a_bundle_loaded_by_id_both_hold_leases() {
     drop(exact_bundle);
     store.remove_name(&name).unwrap();
     assert_eq!(
-        store.gc(RuntimeGcOptions::default()).unwrap().retired.len(),
+        store
+            .clean(BuildCleanMode::default())
+            .unwrap()
+            .removed
+            .len(),
         2
     );
 }
 
 #[test]
-fn a_plain_load_holds_no_lease() {
+fn open_holds_no_lease() {
     let temp = tempdir().unwrap();
     let store = store_at(temp.path());
     let unleased = install_variant(temp.path(), "a", None);
-    let bundle = PhpBuild::open(store.generation_path(&unleased)).unwrap();
+    let bundle = PhpBuild::open(store.build_path(&unleased)).unwrap();
 
     assert_eq!(
-        store.gc(RuntimeGcOptions::default()).unwrap().retired,
+        store.clean(BuildCleanMode::default()).unwrap().removed,
         [unleased]
     );
     drop(bundle);
@@ -553,7 +549,7 @@ fn a_published_build_starts_its_own_worker_and_stays_leased() {
     let application = tempdir().unwrap();
     let store = store_at(temp.path());
     let smoke = fs::read(env!("CARGO_BIN_EXE_ripht-host-smoke")).unwrap();
-    let id = install_generation(temp.path(), load_bundle, None, |root| {
+    let id = install_generation(temp.path(), ensure_php_build, None, |root| {
         write_bundle_with_worker(root, &smoke)
     });
     let bundle = PhpBuild::by_id(temp.path(), &id).unwrap();
@@ -613,11 +609,11 @@ fn a_published_build_starts_its_own_worker_and_stays_leased() {
         assert_eq!(executable, bundle.root().join(WORKER));
         assert!(
             store
-                .gc(RuntimeGcOptions::default())
+                .clean(BuildCleanMode::default())
                 .unwrap()
                 .kept
                 .iter()
-                .any(|kept| kept.build_id == id && kept.reason == RuntimeGcKeepReason::Leased)
+                .any(|kept| kept.build_id == id && kept.reason == BuildKeepReason::Leased)
         );
 
         within_deadline(
@@ -937,7 +933,7 @@ fn a_worker_load_still_validates_the_manifests() {
 
     assert!(matches!(
         PhpBuild::open_in_worker(temp.path()),
-        Err(PhpBuildError::LicenseBundle(_))
+        Err(PhpBuildError::LicenseNotices(_))
     ));
 }
 

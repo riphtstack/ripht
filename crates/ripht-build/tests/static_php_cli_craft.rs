@@ -4,9 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use ripht_build::{
-    BuildSapi, PackageSourcePolicy, ProviderPlanError, RuntimeRecipe, render_static_php_cli_craft,
-};
+use ripht_build::{BuildSapi, PackageSourcePolicy, RuntimeRecipe, static_php_cli};
 use ripht_runtime_manifest::{ExtensionInputs, RuntimeTargetTriple};
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
@@ -23,7 +21,7 @@ fn builder() -> ripht_build::RuntimeRecipeBuilder {
 #[test]
 fn a_recipe_without_overrides_renders_its_pinned_release() {
     let staging = tempdir().unwrap();
-    let craft = render_static_php_cli_craft(
+    let craft = static_php_cli::render_craft(
         &builder().build().unwrap(),
         &BTreeMap::new(),
         staging.path(),
@@ -62,7 +60,7 @@ fn a_recipe_renders_every_section_with_quoted_values() {
     let staging = tempdir().unwrap();
 
     assert_eq!(
-        render_static_php_cli_craft(&recipe, &BTreeMap::new(), staging.path()).unwrap(),
+        static_php_cli::render_craft(&recipe, &BTreeMap::new(), staging.path()).unwrap(),
         concat!(
             "php-version: \"8.5.14\"\n",
             "clean-build: true\n",
@@ -104,12 +102,12 @@ fn an_override_needs_an_archive_suffix_static_php_cli_reads() {
     let staging = tempdir().unwrap();
 
     assert!(matches!(
-        render_static_php_cli_craft(
+        static_php_cli::render_craft(
             &recipe,
             &BTreeMap::from([("openssl".to_string(), archive)]),
             staging.path(),
         ),
-        Err(ProviderPlanError::UnsupportedSourceArchiveFormat { .. })
+        Err(static_php_cli::CraftRenderError::UnsupportedSourceArchiveFormat { .. })
     ));
     assert_eq!(fs::read_dir(staging.path()).unwrap().count(), 0);
 }
@@ -132,7 +130,7 @@ fn an_override_is_staged_verified_and_named_by_its_staged_path() {
     let staging = tempdir().unwrap();
     let archives = BTreeMap::from([("igbinary".to_string(), archive.clone())]);
 
-    let craft = render_static_php_cli_craft(&recipe, &archives, staging.path()).unwrap();
+    let craft = static_php_cli::render_craft(&recipe, &archives, staging.path()).unwrap();
     let staged = fs::canonicalize(staging.path())
         .unwrap()
         .join("igbinary.tar.gz");
@@ -148,19 +146,19 @@ fn an_override_is_staged_verified_and_named_by_its_staged_path() {
     fs::write(&archive, b"tampered").unwrap();
     let again = tempdir().unwrap();
     assert!(matches!(
-        render_static_php_cli_craft(&recipe, &archives, again.path()),
-        Err(ProviderPlanError::SourceArchiveDigestMismatch { .. })
+        static_php_cli::render_craft(&recipe, &archives, again.path()),
+        Err(static_php_cli::CraftRenderError::SourceArchiveDigestMismatch { .. })
     ));
     assert!(matches!(
-        render_static_php_cli_craft(&recipe, &BTreeMap::new(), again.path()),
-        Err(ProviderPlanError::MissingSourceArchive { .. })
+        static_php_cli::render_craft(&recipe, &BTreeMap::new(), again.path()),
+        Err(static_php_cli::CraftRenderError::MissingSourceArchive { .. })
     ));
     let stray = BTreeMap::from([
         ("igbinary".to_string(), archive),
         ("redis".to_string(), PathBuf::from("/nonexistent")),
     ]);
     assert!(matches!(
-        render_static_php_cli_craft(&recipe, &stray, again.path()),
-        Err(ProviderPlanError::UnexpectedSourceArchive { .. })
+        static_php_cli::render_craft(&recipe, &stray, again.path()),
+        Err(static_php_cli::CraftRenderError::UnexpectedSourceArchive { .. })
     ));
 }

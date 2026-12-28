@@ -11,7 +11,10 @@ use mago_syntax::cst::{
 };
 use mago_syntax_core::cst::Sequence;
 
-use super::records::{SignatureParameterRecord, SourceFactRecord};
+use super::records::{
+    PropertyShape, SignatureParameterRecord, SourceFactKind, SourceFactRecord, TargetKind,
+    Visibility, WriteVisibility,
+};
 use super::{
     AnalysisSource, SourceFactPolicy, identifier_name, local_name, member_name, qualified_name,
 };
@@ -24,7 +27,7 @@ struct FactContext<'a> {
 }
 
 struct ParameterFactTarget<'a> {
-    target_kind: &'static str,
+    target_kind: TargetKind,
     target_name: &'a str,
     declaring_type: Option<&'a str>,
     parameter_name: &'a str,
@@ -36,7 +39,7 @@ struct PropertyFactTarget<'a, 'ast> {
     attribute_lists: &'a [AttributeList<'ast>],
     modifiers: &'a Sequence<'ast, Modifier<'ast>>,
     hint: Option<&'a Hint<'ast>>,
-    property_shape: &'static str,
+    property_shape: PropertyShape,
     policy: &'a SourceFactPolicy,
 }
 
@@ -91,7 +94,7 @@ fn collect_statement_facts(
                 collect_attribute_facts(
                     source,
                     class.attribute_lists.as_slice(),
-                    "class",
+                    TargetKind::Class,
                     &fqn,
                     None,
                     facts,
@@ -110,7 +113,7 @@ fn collect_statement_facts(
                 collect_attribute_facts(
                     source,
                     interface.attribute_lists.as_slice(),
-                    "interface",
+                    TargetKind::Interface,
                     &fqn,
                     None,
                     facts,
@@ -129,7 +132,7 @@ fn collect_statement_facts(
                 collect_attribute_facts(
                     source,
                     r#trait.attribute_lists.as_slice(),
-                    "trait",
+                    TargetKind::Trait,
                     &fqn,
                     None,
                     facts,
@@ -148,7 +151,7 @@ fn collect_statement_facts(
                 collect_attribute_facts(
                     source,
                     r#enum.attribute_lists.as_slice(),
-                    "enum",
+                    TargetKind::Enum,
                     &fqn,
                     None,
                     facts,
@@ -167,7 +170,7 @@ fn collect_statement_facts(
                 collect_attribute_facts(
                     source,
                     function.attribute_lists.as_slice(),
-                    "function",
+                    TargetKind::Function,
                     &fqn,
                     None,
                     facts,
@@ -231,7 +234,7 @@ fn collect_method_facts(
     collect_attribute_facts(
         source,
         method.attribute_lists.as_slice(),
-        "method",
+        TargetKind::Method,
         &target_name,
         Some(declaring_type),
         facts,
@@ -240,10 +243,10 @@ fn collect_method_facts(
     if context.policy.is_executable_method(&name) {
         facts.push(source_fact(
             source,
-            "executable_signature",
+            SourceFactKind::ExecutableSignature,
             &name,
             method.name.span(),
-            "method",
+            TargetKind::Method,
             &target_name,
             Some(declaring_type),
             None,
@@ -264,10 +267,10 @@ fn collect_method_facts(
     } else if context.dispatchable_verbs.contains(&name) {
         facts.push(source_fact(
             source,
-            "dispatchable_verb_signature",
+            SourceFactKind::DispatchableVerbSignature,
             &name,
             method.name.span(),
-            "method",
+            TargetKind::Method,
             &target_name,
             Some(declaring_type),
             None,
@@ -614,7 +617,7 @@ fn collect_parameter_facts(
         source,
         parameter.attribute_lists.as_slice(),
         &ParameterFactTarget {
-            target_kind: "parameter",
+            target_kind: TargetKind::Parameter,
             target_name,
             declaring_type,
             parameter_name: &parameter_name,
@@ -645,7 +648,7 @@ fn collect_property_facts(
                         attribute_lists: plain.attribute_lists.as_slice(),
                         modifiers: &plain.modifiers,
                         hint: plain.hint.as_ref(),
-                        property_shape: "plain",
+                        property_shape: PropertyShape::Plain,
                         policy: context.policy,
                     },
                     item,
@@ -661,7 +664,7 @@ fn collect_property_facts(
                     attribute_lists: hooked.attribute_lists.as_slice(),
                     modifiers: &hooked.modifiers,
                     hint: hooked.hint.as_ref(),
-                    property_shape: "hooked",
+                    property_shape: PropertyShape::Hooked,
                     policy: context.policy,
                 },
                 &hooked.item,
@@ -688,7 +691,7 @@ fn collect_property_item_facts<'ast>(
     collect_attribute_facts(
         source,
         target.attribute_lists,
-        "property",
+        TargetKind::Property,
         &target_name,
         Some(target.declaring_type),
         facts,
@@ -705,10 +708,10 @@ fn collect_property_item_facts<'ast>(
 
         facts.push(source_fact(
             source,
-            "inject_property",
+            SourceFactKind::InjectProperty,
             &attribute_name(attribute),
             attribute.span(),
-            "property",
+            TargetKind::Property,
             &target_name,
             Some(target.declaring_type),
             None,
@@ -754,7 +757,7 @@ fn collect_attribute_fact_for_parameter(
 
     facts.push(source_fact(
         source,
-        "attribute",
+        SourceFactKind::Attribute,
         &name,
         attribute.span(),
         target.target_kind,
@@ -778,7 +781,7 @@ fn collect_attribute_fact_for_parameter(
     if policy.is_validation_attribute(&name) {
         facts.push(source_fact(
             source,
-            "validate_parameter",
+            SourceFactKind::ValidateParameter,
             &name,
             attribute.span(),
             target.target_kind,
@@ -804,7 +807,7 @@ fn collect_attribute_fact_for_parameter(
 fn collect_attribute_facts(
     source: &AnalysisSource,
     attribute_lists: &[AttributeList<'_>],
-    target_kind: &'static str,
+    target_kind: TargetKind,
     target_name: &str,
     declaring_type: Option<&str>,
     facts: &mut Vec<SourceFactRecord>,
@@ -817,7 +820,7 @@ fn collect_attribute_facts(
 
         facts.push(source_fact(
             source,
-            "attribute",
+            SourceFactKind::Attribute,
             &name,
             attribute.span(),
             target_kind,
@@ -953,43 +956,48 @@ fn collect_property_names(property: &Property<'_>, properties: &mut BTreeSet<Str
     }
 }
 
-fn visibility(modifiers: &Sequence<'_, Modifier<'_>>) -> Option<&'static str> {
-    modifiers.get_first_visibility().map(modifier_name)
+fn visibility(modifiers: &Sequence<'_, Modifier<'_>>) -> Option<Visibility> {
+    modifiers.get_first_visibility().and_then(visibility_of)
 }
 
-fn read_visibility(modifiers: &Sequence<'_, Modifier<'_>>) -> Option<&'static str> {
+fn read_visibility(modifiers: &Sequence<'_, Modifier<'_>>) -> Option<Visibility> {
     modifiers
         .get_first_read_visibility()
-        .map(modifier_name)
-        .or_else(|| modifiers.get_first_write_visibility().map(|_| "public"))
+        .and_then(visibility_of)
+        .or_else(|| {
+            modifiers
+                .get_first_write_visibility()
+                .map(|_| Visibility::Public)
+        })
 }
 
-fn write_visibility(modifiers: &Sequence<'_, Modifier<'_>>) -> Option<&'static str> {
-    modifiers.get_first_write_visibility().map(modifier_name)
+fn write_visibility(modifiers: &Sequence<'_, Modifier<'_>>) -> Option<WriteVisibility> {
+    modifiers
+        .get_first_write_visibility()
+        .and_then(|modifier| match modifier {
+            Modifier::PublicSet(_) => Some(WriteVisibility::PublicSet),
+            Modifier::ProtectedSet(_) => Some(WriteVisibility::ProtectedSet),
+            Modifier::PrivateSet(_) => Some(WriteVisibility::PrivateSet),
+            _ => None,
+        })
 }
 
-fn modifier_name(modifier: &Modifier<'_>) -> &'static str {
+fn visibility_of(modifier: &Modifier<'_>) -> Option<Visibility> {
     match modifier {
-        Modifier::Static(_) => "static",
-        Modifier::Final(_) => "final",
-        Modifier::Abstract(_) => "abstract",
-        Modifier::Readonly(_) => "readonly",
-        Modifier::Public(_) => "public",
-        Modifier::PublicSet(_) => "public(set)",
-        Modifier::Protected(_) => "protected",
-        Modifier::ProtectedSet(_) => "protected(set)",
-        Modifier::Private(_) => "private",
-        Modifier::PrivateSet(_) => "private(set)",
+        Modifier::Public(_) => Some(Visibility::Public),
+        Modifier::Protected(_) => Some(Visibility::Protected),
+        Modifier::Private(_) => Some(Visibility::Private),
+        _ => None,
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn source_fact(
     source: &AnalysisSource,
-    kind: &'static str,
+    kind: SourceFactKind,
     name: &str,
     span: Span,
-    target_kind: &'static str,
+    target_kind: TargetKind,
     target_name: &str,
     declaring_type: Option<&str>,
     parameter: Option<String>,
@@ -997,12 +1005,12 @@ fn source_fact(
     type_hint: Option<String>,
     return_type: Option<String>,
     parameters: Vec<SignatureParameterRecord>,
-    visibility: Option<&'static str>,
-    read_visibility: Option<&'static str>,
-    write_visibility: Option<&'static str>,
+    visibility: Option<Visibility>,
+    read_visibility: Option<Visibility>,
+    write_visibility: Option<WriteVisibility>,
     is_static: Option<bool>,
     is_readonly: Option<bool>,
-    property_shape: Option<&'static str>,
+    property_shape: Option<PropertyShape>,
 ) -> SourceFactRecord {
     SourceFactRecord {
         kind,

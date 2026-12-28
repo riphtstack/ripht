@@ -114,7 +114,7 @@
 //! | `env` | — | Source-tracked `EnvVars` and `.env` loading. Links no PHP. |
 //! | `run` | — | Static PHP engine (`Engine`), in-process web/CLI requests, PHP CLI parsing (`Command`), and function tracing. |
 //! | `runtime` | — | PHP runtime identity, extension records, and license manifests. |
-//! | `serve` | `app`, `run`, `runtime`, `process`, `runtime-bundle`, `extension` | Multi-process HTTP server (`App::serve`, `AppServer`), worker pools, static files, Tower service, and held SSE streams. |
+//! | `serve` | `app`, `run`, `runtime`, `process`, `php-build`, `extension` | Multi-process HTTP server (`App::serve`, `AppServer`), worker pools, static files, Tower service, and held SSE streams. |
 //! | `native-functions` | `run`, `extension`, `process` | Typed `PhpFunction` / `PhpClass` / `PhpNamespace` closures (with `app`), `PhpValue`, `PhpException`, and the `ripht_*` runtime floor. |
 //! | `transform` | `app`, `run` | Edits to PHP files as PHP compiles them (`App::transform`). |
 //! | `build` | `runtime` | An app inside your executable (`embed_app`), static PHP build recipes, build locks, build store, and application bundles. macOS and Linux only. |
@@ -122,7 +122,7 @@
 //! | `watch` | — | Filesystem observation, change batching, and hot worker reload triggers. |
 //! | `full` | All public features | Used for `docs.rs` builds. |
 //!
-//! Additional lower-level features (`process`, `extension`, `runtime-bundle`,
+//! Additional lower-level features (`process`, `extension`, `php-build`,
 //! `build-contract`) are enabled automatically by the features above and can be
 //! selected individually when composing [`advanced`] APIs.
 //!
@@ -319,16 +319,16 @@
 compile_error!("ripht's build feature requires macOS or Linux");
 
 #[cfg(all(
-    any(feature = "serve", feature = "runtime-bundle"),
+    any(feature = "serve", feature = "php-build"),
     not(any(target_os = "macos", target_os = "linux", windows))
 ))]
-compile_error!("ripht's serve and runtime-bundle features require macOS, Linux, or Windows");
+compile_error!("ripht's serve and php-build features require macOS, Linux, or Windows");
 
 #[cfg(feature = "app")]
 pub use app::App;
 
 #[cfg(feature = "app")]
-pub use ripht_app::RiphtConfig;
+pub use ripht_app::Config;
 
 #[cfg(feature = "ast")]
 pub use ripht_php_ast::SourceEngine;
@@ -354,7 +354,7 @@ pub mod app;
 pub mod config {
     //! Typed `ripht.toml` and `RIPHT_*` configuration with per-key origin tracking.
     //!
-    //! Use [`RiphtConfig`](crate::RiphtConfig) (or [`App::load_config`](crate::App::load_config))
+    //! Use [`Config`](crate::Config) (or [`App::load_config`](crate::App::load_config))
     //! to read settings and inspect [`ConfigOrigin`] to see whether each key came
     //! from a built-in default, `ripht.toml`, an environment variable, the CLI, or
     //! Rust code.
@@ -386,13 +386,15 @@ pub mod ast {
     //! Mago parser and does not require a PHP build.
 
     pub use ripht_php_ast::{
-        CodeNodeRecord, DeclarationKind, DeclarationQuery, DeclarationQueryPayload,
+        CodeNodeKind, CodeNodeRecord, DeclarationKind, DeclarationQuery, DeclarationQueryPayload,
         DeclarationRecord, InvalidRootReason, NodeQuery, NodeQueryPayload, ParseErrorRecord,
-        ParsePayload, ProjectIndexPayload, ReferenceQuery, ReferenceQueryPayload, ReferenceRecord,
-        SignatureParameterRecord, SourceError, SourceFactQuery, SourceFactQueryPayload,
-        SourceFactRecord, SourceFileIdentityRecord, SourceFileRecord, SourceInputError,
-        SourceMetadata, SpanRecord, TokenQuery, TokenQueryPayload, TokenRecord, TypeQuery,
-        TypeQueryPayload, TypeQueryWarningRecord, TypeRecord,
+        ParsePayload, ProjectIndexPayload, PropertyShape, ReferenceKind, ReferenceQuery,
+        ReferenceQueryPayload, ReferenceRecord, SignatureParameterRecord, SourceError,
+        SourceFactKind, SourceFactQuery, SourceFactQueryPayload, SourceFactRecord,
+        SourceFileIdentityRecord, SourceFileRecord, SourceInputError, SourceMetadata, SpanRecord,
+        TargetKind, TokenQuery, TokenQueryPayload, TokenRecord, TypeKind, TypeQuery,
+        TypeQueryFilter, TypeQueryPayload, TypeQueryWarningRecord, TypeRecord, VendorScope,
+        Visibility, WriteVisibility,
     };
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -429,7 +431,7 @@ mod error;
     all(
         feature = "app",
         feature = "run",
-        feature = "runtime-bundle",
+        feature = "php-build",
         any(target_os = "linux", target_os = "macos")
     )
 ))]
@@ -498,10 +500,10 @@ pub mod worker {
 #[cfg(feature = "serve")]
 pub use ripht_host::{
     ShutdownOutcome, ShutdownPhase, ShutdownRequest, ShutdownRequestBuilder, ShutdownRequestError,
-    TraceSelection,
+    TracePatterns,
 };
 
-#[cfg(feature = "runtime-bundle")]
+#[cfg(feature = "php-build")]
 pub use ripht_host::{PhpBuild, PhpBuildError, WorkerBuild};
 
 /// Executes one PHP request in-process and returns its buffered response.
@@ -535,13 +537,13 @@ pub mod runtime {
     pub use ripht_runtime_manifest::{
         ArtifactReference, ArtifactReferenceError, BuiltExtension, BuiltExtensions,
         ExtensionArtifact, ExtensionInputs, ExtensionNameError, ExtensionOrigin,
-        ExtensionResolutionError, ExtensionSource, LicenseBundleError, LicenseManifestCreateError,
+        ExtensionResolutionError, ExtensionSource, LicenseManifestCreateError,
         LicenseManifestError, LicenseManifestJsonError, LicenseManifestProfileError,
-        PhpExtensionName, PhpExtensionNameError, ProviderPin,
-        RUNTIME_LICENSE_MANIFEST_SCHEMA_VERSION, RUNTIME_PROFILE_METADATA_SCHEMA_VERSION,
-        ResolvedExtension, ResolvedExtensions, RuntimeArtifactDigests, RuntimeArtifacts,
-        RuntimeLicenseEntry, RuntimeLicenseManifest, RuntimeProfileError, RuntimeProfileJsonError,
-        RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple,
+        LicenseNoticesError, PhpExtensionName, PhpExtensionNameError, ProviderPin,
+        RUNTIME_LICENSE_MANIFEST_SCHEMA_VERSION, RUNTIME_PROFILE_SCHEMA_VERSION, ResolvedExtension,
+        ResolvedExtensions, RuntimeArtifactDigests, RuntimeArtifacts, RuntimeLicenseEntry,
+        RuntimeLicenseManifest, RuntimeProfile, RuntimeProfileError, RuntimeProfileInput,
+        RuntimeProfileJsonError, RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple,
         RuntimeTargetTripleError, ThreadModel,
     };
 }
@@ -568,16 +570,16 @@ pub mod build {
     pub use ripht_build::{
         APPLICATION_BUNDLE_SCHEMA, APPLICATION_MANIFEST_MEMBER, ApplicationBundle,
         ApplicationBundleBuilder, ApplicationBundleError, ApplicationBundleId,
-        ApplicationBundleIdError, ApplicationBundleLimits, ApplicationManifest, BuildEntry,
-        BuildId, BuildIdError, BuildName, BuildNameError, BuildSapi, BuildSelection, BuildSelector,
-        BuildSelectorError, BuildState, BuildStoreListing, BuildVerification, CurrentBuild,
-        PackageSourcePolicy, PhpConfigurationLayout, RESOLVED_BUILD_LOCK_SCHEMA_VERSION,
-        RUNTIME_RECIPE_SCHEMA_VERSION, ResolvedArtifact, ResolvedArtifactKind, RuntimeBuildLock,
-        RuntimeBuildLockCreateError, RuntimeBuildLockError, RuntimeBuildLockJsonError,
-        RuntimeBuildLockProfileError, RuntimeBuildLockRecipeError, RuntimeGcKeepReason,
-        RuntimeGcKept, RuntimeGcLeftover, RuntimeGcLeftoverOutcome, RuntimeGcReport, RuntimeRecipe,
-        RuntimeRecipeBuilder, RuntimeRecipeError, RuntimeRecipeJsonError, RuntimeSelectDisposition,
-        RuntimeSelectOutcome, SourceOverride,
+        ApplicationBundleIdError, ApplicationBundleLimits, ApplicationManifest, BuildCleanReport,
+        BuildEntry, BuildId, BuildIdError, BuildKeepReason, BuildName, BuildNameError, BuildSapi,
+        BuildSelectDisposition, BuildSelectOutcome, BuildSelection, BuildSelector,
+        BuildSelectorError, BuildState, BuildStoreListing, BuildVerification, CleanLeftover,
+        CleanLeftoverOutcome, CurrentBuild, KeptBuild, PackageSourcePolicy, PhpConfigurationLayout,
+        RUNTIME_BUILD_LOCK_SCHEMA_VERSION, RUNTIME_RECIPE_SCHEMA_VERSION, ResolvedArtifact,
+        ResolvedArtifactKind, RuntimeBuildLock, RuntimeBuildLockCreateError, RuntimeBuildLockError,
+        RuntimeBuildLockJsonError, RuntimeBuildLockProfileError, RuntimeBuildLockRecipeError,
+        RuntimeRecipe, RuntimeRecipeBuilder, RuntimeRecipeError, RuntimeRecipeJsonError,
+        SourceOverride,
     };
 }
 
@@ -626,7 +628,7 @@ pub mod terminal {
         TerminalInputState, TerminalKeyCode, TerminalKeyEvent, TerminalKeyEventKind,
         TerminalKeyEventState, TerminalKeyModifiers, TerminalMediaKey, TerminalModifierKey,
         TerminalMouseButton, TerminalMouseEvent, TerminalMouseEventKind, TerminalNamedKey,
-        TerminalSize, UnsupportedInputMode, event_feed, measure_color,
+        TerminalSize, UnsupportedInputMode, event_feed, resolve_color,
     };
 
     #[cfg(any(unix, windows))]
@@ -642,18 +644,15 @@ pub mod host {
     //! or read a point-in-time [`HostSnapshot`] for health checks and metrics.
 
     pub use ripht_host::{
-        ControlSnapshot, FactReceiveError, FactSubscriber, HostFact, HostSnapshot,
-        HostSnapshotChange, HostSnapshotCursor, HostSnapshotState, HostSnapshotUnavailable,
-        PhpAbortReason, PhpExecutionMessage, PhpExecutionReport, PhpMessageLevel, PhpTrace,
-        PhpTraceNode, RequestCompletion, RequestId, RequestOutcome, RequestRoute, RequestTrace,
-        TraceFunctionTypes, TraceTypeSet, TraceValueKind, WorkerExit, WorkerIdentity, WorkerState,
-        WorkerStatus,
+        FactReceiveError, FactSubscriber, HostFact, HostSnapshot, HostSnapshotChange,
+        HostSnapshotCursor, HostSnapshotUnavailable, PhpAbortReason, PhpExecutionMessage,
+        PhpExecutionReport, PhpMessageLevel, PhpTrace, PhpTraceNode, RequestCompletion, RequestId,
+        RequestOutcome, RequestRoute, RequestTrace, ShutdownSnapshot, TraceFunctionTypes,
+        TraceTypeSet, TraceValueKind, WorkerExit, WorkerIdentity, WorkerState, WorkerStatus,
     };
 
     #[cfg(unix)]
-    pub use ripht_host::managed_service::{
-        ManagedServiceExit, ManagedServiceOutcome, ManagedServiceReadiness, ManagedServiceRefusal,
-    };
+    pub use ripht_host::managed_service::{Exit, Outcome, Readiness, Refusal};
 }
 
 #[cfg(feature = "extension")]
@@ -670,8 +669,8 @@ pub mod advanced {
     #[cfg(feature = "watch")]
     pub mod watch {
         pub use ripht_host::watch::{
-            FilesystemEvent, FilesystemKind, FilesystemWatcher, WatchBatch, WatchBatcher,
-            WatchChange, WatchChangeKind, WatchError, WatchMode,
+            Batch, Batcher, Change, ChangeKind, Error, FilesystemEvent, FilesystemEventKind,
+            FilesystemWatcher, Mode,
         };
     }
 
@@ -720,7 +719,7 @@ pub mod advanced {
             BufferedResponseSink, CompileTransform, Compiled, ExecutionControl, ExecutionHooks,
             ExecutionOptions, IniDirectiveError, MAX_TRACE_NODES, MAX_TRACE_PATTERNS, NoOpHooks,
             OutputAction, PHP_VERSION_ID, ResponseSink, SapiConfig, SapiError, SinkResult,
-            StreamingResponseSink, validate_ini_directive,
+            StreamingResponseSink, ensure_valid_ini_directive,
         };
 
         #[doc(hidden)]
@@ -730,11 +729,10 @@ pub mod advanced {
         #[cfg(feature = "native-functions")]
         pub mod native {
             pub use ripht_php_sapi::native::{
-                ArgInfo, Call, Class, Function, Handler, NativeError, NativeResult, NativeType,
-                OwnedClass, OwnedFunction, PhpKey, PhpResult, ReturnValue, ZvalRef,
-                builtin_function_names, class_declared, class_name_problem, configure,
-                configure_classes, configure_owned, configure_owned_classes, configure_startup,
-                invoke, invoke_throwing,
+                ArgInfo, Call, Callback, Class, Function, NativeError, NativeResult, NativeType,
+                OwnedClass, OwnedFunction, PhpKey, PhpResult, Registrations, ReturnValue, ZvalRef,
+                builtin_function_names, class_name_problem, configure_startup, invoke,
+                invoke_throwing, is_class_declared,
             };
         }
     }
@@ -827,7 +825,7 @@ pub mod advanced {
     }
 
     /// Validated runtime bundles and worker-launch values.
-    #[cfg(any(feature = "serve", feature = "runtime-bundle"))]
+    #[cfg(any(feature = "serve", feature = "php-build"))]
     pub mod runtime {
         pub use ripht_host::{
             RuntimeError, WorkerCommand, WorkerRuntimeIdentity, WorkerRuntimeIdentityError,
@@ -835,57 +833,46 @@ pub mod advanced {
     }
 
     /// Static PHP build and link contracts.
-    #[cfg(any(
-        feature = "build",
-        feature = "build-contract",
-        feature = "runtime-bundle"
-    ))]
+    #[cfg(any(feature = "build", feature = "build-contract", feature = "php-build"))]
     pub mod build {
         #[cfg(feature = "build")]
         pub use ripht_build::{ApplicationCache, ExtractedApplication, ExtractionDisposition};
 
-        #[cfg(any(feature = "build", feature = "runtime-bundle"))]
+        #[cfg(any(feature = "build", feature = "php-build"))]
         pub use ripht_build::{
-            BuildLease, BuildStore, BuildStoreError, RuntimePublicationOutcome,
-            RuntimePublicationStoreError,
+            BuildLease, BuildPublicationOutcome, BuildPublicationStoreError, BuildStore,
+            BuildStoreError,
         };
 
         #[cfg(feature = "build")]
-        pub use ripht_build::{RuntimeGcOptions, RuntimeVerification};
+        pub use ripht_build::{BuildCleanMode, BuildVerificationMode};
 
         #[cfg(all(feature = "build", unix))]
-        pub use ripht_build::RuntimeAssemblyError;
+        pub use ripht_build::BuildTreeError;
 
         #[cfg(feature = "build")]
         pub use ripht_build::{
-            ProviderExecutableError, ProviderOutputError, ProviderPlanError, RuntimeActivationMode,
-            RuntimePublicationDisposition, RuntimePublicationInputsError, StaticPhpCliLicenseError,
-            StaticPhpCliOutput, StaticPhpCliOutputReadError, StaticPhpCliPlatformCommandFailure,
-            StaticPhpCliPlatformError, StaticPhpCliPlatformExecution, StaticPhpCliPlatformInputs,
-            StaticPhpCliPlatformTools, StaticPhpCliPrefix, StaticPhpCliPrefixError,
-            StaticPhpCliPrefixIdentity, collect_static_php_cli_platform_inputs,
-            ingest_static_php_cli_licenses, materialize_static_php_cli_prefix,
-            read_static_php_cli_output, render_static_php_cli_craft, source_build_lock,
-            static_php_cli_execution_target, validate_runtime_publication_inputs,
+            BuildActivationMode, BuildPublicationDisposition, BuildPublicationInputsError,
+            ensure_build_publication_inputs, static_php_cli,
         };
 
-        #[cfg(any(feature = "build-contract", feature = "runtime-bundle"))]
+        #[cfg(any(feature = "build-contract", feature = "php-build"))]
         pub use ripht_runtime_manifest::{
-            GenerateError, LINK_OWNER_ENV, LINK_PLAN, LINK_PLAN_SCHEMA_VERSION,
-            LINUX_REQUIRED_LINK_DIRECTIVES, LinkPlanArchive, LinkPlanInput, LinkPlanOutput,
+            LINK_OWNER_ENV, LINK_PLAN, LINK_PLAN_SCHEMA_VERSION, LINUX_REQUIRED_LINK_DIRECTIVES,
+            LinkPlanArchive, LinkPlanGenerateError, LinkPlanInput, LinkPlanOutput,
             LinkPlanPlatformInputs, LinkPlanSchema, LinkPlanSourceInputs, LinkPlanTarget,
             MACOS_REQUIRED_LINK_DIRECTIVES, PHP_CONFIG, PHP_MIN_VERSION_ID, PHP_PREFIX_ENV,
             PHP_SECURITY_FLOOR, PHP_VERSION_ENV, PHP_VERSION_ID_CEILING, PHP_VERSION_SELECTORS,
             PhpConfigQueryError, PhpPrefix, PhpRelease, PhpReleaseError, PhpVersionSelectionError,
             PrefixCandidates, PrefixReleaseError, PrefixSelectionError, PrefixValidationError,
             REQUIRED_PHP_HEADERS, StagedLinkPlan, StaticPhpLinkOwner, ValidatedLinkPlan,
-            cargo_plan, cargo_plan_from_bytes, check_php_release, check_prefix_release,
-            complete_generated_platform_directives, derive_link_plan, docs_rs_enabled,
+            cargo_plan, cargo_plan_from_bytes, complete_generated_platform_directives,
+            derive_link_plan, ensure_php_prefix, ensure_php_release, ensure_prefix_release,
             fallback_prefixes, generate_link_plan, inspect_link_plan, inspect_link_plan_from_bytes,
-            invalid_prefix_message, link_plan_input, link_plan_schema, missing_prefix_message,
-            php_include_dir, php_version, prefix_candidates, query_libs, sapi_shim_defines,
-            security_floor, select_php_prefix, selected_prefix_message, staged_link_plan,
-            staged_link_plan_entry, validate_runtime_prefix,
+            invalid_prefix_message, is_docs_rs, link_plan_input, link_plan_schema,
+            missing_prefix_message, php_include_dir, php_version, prefix_candidates, query_libs,
+            sapi_shim_defines, security_floor, select_php_prefix, selected_prefix_message,
+            staged_link_plan, staged_link_plan_entry,
         };
     }
 
@@ -929,7 +916,7 @@ pub mod advanced {
         };
         pub use ripht_host::ListenerSource;
         pub use ripht_host::{
-            AdmissionError, ConnectionMetadata, ControlError, DynamicRequest, FactChannelError,
+            AdmissionError, ConnectionMetadata, DynamicRequest, FactChannelError,
             FactPublishOutcome, FactPublisher, ForwardedHeader, HOST_FACT_CAPACITY, HiddenFiles,
             HostRouterConfig, HostRouterConfigError, HostRuntime, MAX_FACT_CAPACITY, MountPrefix,
             MountPrefixError, PhpPlan, PhpRequestPayload, PhpResponseEvent, PoolBuildError,
@@ -937,22 +924,20 @@ pub mod advanced {
             ProxyNetwork, ProxyNetworkError, PublicRoot, RequestProjectionError,
             ResolverBuildError, ResolverConfig, RestartPolicy, RouteMount, RouteMountError,
             RuntimeAdapter, ScriptPath, ServeMode, ServePlan, ServeRequest, ServeResolver,
-            ServerBuilder, SharedHostRuntime, StaticFileError, StaticPlan, StatusBody,
-            SymlinkPolicy, TimeoutPhase, TrustedProxies, WorkerControlAction, WorkerCount,
-            WorkerMemoryPolicy, WorkerMemoryPolicyError, WorkerProtocolError, WorkerRequestControl,
-            fact_channel, host_router, project_request, serve_router, static_response,
+            ServerBuilder, SharedHostRuntime, ShutdownError, StaticFileError, StaticPlan,
+            StatusBody, SymlinkPolicy, TimeoutPhase, TrustedProxies, TryFile, WorkerControlAction,
+            WorkerCount, WorkerMemoryPolicy, WorkerMemoryPolicyError, WorkerProtocolError,
+            WorkerRequestControl, fact_channel, host_router, project_request, serve_router,
+            static_response,
         };
 
         /// Generic child-service lifecycle.
         #[cfg(unix)]
         pub mod managed_service {
             pub use ripht_host::managed_service::{
-                ManagedService, ManagedServiceCleanup, ManagedServiceCleanupCompletion,
-                ManagedServiceCleanupError, ManagedServiceCompletion, ManagedServiceConfig,
-                ManagedServiceControlError, ManagedServiceController, ManagedServiceDrain,
-                ManagedServiceFailureGuard, ManagedServiceHealth, ManagedServiceLaunchError,
-                ManagedServicePhase, ManagedServiceStatus, ManagedServiceStop, ManagedServiceWait,
-                ManagedServiceWaitError,
+                Cleanup, CleanupCompletion, CleanupError, Completion, Config, Control,
+                ControlError, Drain, FailureGuard, Health, LaunchError, Phase, Service, Status,
+                Stop, Wait, WaitError,
             };
         }
 
@@ -960,10 +945,10 @@ pub mod advanced {
         #[cfg(unix)]
         pub mod service_endpoint {
             pub use ripht_host::service_endpoint::{
-                Client, ClientError, Credentials, ENDPOINT_ADDRESS_ENV, ENDPOINT_GENERATION_ENV,
+                Client, ClientError, Credentials, ENDPOINT_ADDRESS_ENV, ENDPOINT_RUN_ID_ENV,
                 ENDPOINT_TOKEN_ENV, Endpoint, EndpointActivity, EndpointCommandActivity,
-                EndpointConfig, EndpointError, EndpointReservation, Health, Observer, Outcome,
-                Phase, Readiness, Snapshot,
+                EndpointConfig, EndpointError, EndpointReservation, ErrorCode, Health, Observer,
+                Outcome, Phase, Readiness, Snapshot,
             };
         }
 
@@ -971,8 +956,8 @@ pub mod advanced {
         #[cfg(unix)]
         pub mod child_output {
             pub use ripht_host::child_output::{
-                Cancel, CancelWatch, ThreadWait, Woken, set_nonblocking, wait_for_output,
-                wait_for_threads,
+                CancelSignal, CancelWatch, OutputWait, ThreadWait, set_nonblocking,
+                wait_for_output, wait_for_threads,
             };
         }
 
@@ -980,7 +965,7 @@ pub mod advanced {
         pub mod worker {
             pub use ripht_php_worker::{
                 DEFAULT_RESPONSE_BUFFER_LIMIT, PhpWorker, WORKER_ENV, WORKER_TOKEN, WorkerEngine,
-                WorkerError, WorkerInputError, WorkerResponseError, trace_observer_requested,
+                WorkerError, WorkerInputError, WorkerResponseError, is_trace_observer_requested,
             };
         }
     }

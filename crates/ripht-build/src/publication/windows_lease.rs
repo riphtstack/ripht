@@ -37,7 +37,7 @@ use super::filesystem::{self, FilesystemKind};
 use super::reader::{self, classify_generation};
 use super::store::{BuildLease, BuildState, BuildStoreError};
 use super::{
-    BuildId, GENERATIONS_DIRECTORY, RuntimePublicationStoreError, io_error, open_child_directory,
+    BuildId, BuildPublicationStoreError, GENERATIONS_DIRECTORY, io_error, open_child_directory,
     unsafe_path,
 };
 
@@ -111,7 +111,7 @@ pub(super) fn acquire_from<E>(
             }
         };
 
-        require_local(&hold, &path)?;
+        ensure_local_filesystem(&hold, &path)?;
 
         if read_generation(root_dir, root)? != generation {
             continue;
@@ -146,7 +146,7 @@ fn validate_worker(
     generations: &Dir,
     name: &OsStr,
     path: &Path,
-) -> Result<(), RuntimePublicationStoreError> {
+) -> Result<(), BuildPublicationStoreError> {
     let worker_path = path.join(WORKER_FILE);
     let worker = generations
         .symlink_metadata(Path::new(name).join(WORKER_FILE))
@@ -171,7 +171,7 @@ fn holds_entry(
     name: &OsStr,
     hold: &File,
     path: &Path,
-) -> Result<bool, RuntimePublicationStoreError> {
+) -> Result<bool, BuildPublicationStoreError> {
     let held = hold
         .metadata()
         .map_err(|source| io_error("inspect held generation directory", path, source))?;
@@ -205,7 +205,7 @@ pub(super) fn lock_shared(
     generations: &Dir,
     name: &OsStr,
     path: &Path,
-) -> Result<SharedLock, RuntimePublicationStoreError> {
+) -> Result<SharedLock, BuildPublicationStoreError> {
     let mut options = OpenOptions::new();
     options
         .read(true)
@@ -239,7 +239,7 @@ pub(super) fn lock_exclusive(
     generations: &Dir,
     name: &OsStr,
     path: &Path,
-) -> Result<ExclusiveLock, RuntimePublicationStoreError> {
+) -> Result<ExclusiveLock, BuildPublicationStoreError> {
     let mut options = OpenOptions::new();
     options
         .access_mode(DELETE | FILE_READ_ATTRIBUTES)
@@ -256,7 +256,10 @@ pub(super) fn lock_exclusive(
 }
 
 /// Refuses a network drive.
-pub(super) fn require_local<E>(file: &File, path: &Path) -> Result<(), BuildStoreError<E>> {
+pub(super) fn ensure_local_filesystem<E>(
+    file: &File,
+    path: &Path,
+) -> Result<(), BuildStoreError<E>> {
     match filesystem::classify(file) {
         Ok(FilesystemKind::Local) => Ok(()),
         Ok(FilesystemKind::Network(filesystem)) => Err(BuildStoreError::NetworkFilesystem {
@@ -267,18 +270,18 @@ pub(super) fn require_local<E>(file: &File, path: &Path) -> Result<(), BuildStor
     }
 }
 
-pub(super) fn is_not_found(error: &RuntimePublicationStoreError) -> bool {
+pub(super) fn is_not_found(error: &BuildPublicationStoreError) -> bool {
     matches!(
         error,
-        RuntimePublicationStoreError::Io { source, .. } if source.kind() == io::ErrorKind::NotFound
+        BuildPublicationStoreError::Io { source, .. } if source.kind() == io::ErrorKind::NotFound
     )
 }
 
 /// Whether Windows refused `error`'s operation because another handle holds the
 /// file, such as a running executable's image.
-pub(super) fn is_in_use(error: &RuntimePublicationStoreError) -> bool {
+pub(super) fn is_in_use(error: &BuildPublicationStoreError) -> bool {
     matches!(
         error,
-        RuntimePublicationStoreError::Io { source, .. } if windows_file::is_held(source)
+        BuildPublicationStoreError::Io { source, .. } if windows_file::is_held(source)
     )
 }

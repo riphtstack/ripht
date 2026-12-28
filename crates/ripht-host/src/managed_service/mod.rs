@@ -6,24 +6,24 @@
 //! PHP queue supervisor, scheduler, or custom daemon) and needs a clean way to
 //! track its lifecycle from startup through shutdown without polling timers.
 //!
-//! Calling [`ManagedService::launch`] spawns the child inside its own Unix
+//! Calling [`Service::launch`] spawns the child inside its own Unix
 //! session and starts a dedicated Tokio task that sleeps until a command
 //! arrives, `SIGCHLD` fires, or a drain/kill deadline expires. It returns three
 //! handles:
 //!
-//! - [`ManagedService::controller`] ([`ManagedServiceController`]): a cloneable
+//! - [`Service::control`] ([`Control`]): a cloneable
 //!   handle for reporting readiness/health, reading captured output, or
 //!   requesting graceful drain and stop.
-//! - [`ManagedService::status`]: a [`tokio::sync::watch::Receiver`] that
-//!   publishes [`ManagedServiceStatus`] snapshots only when state actually
+//! - [`Service::status`]: a [`tokio::sync::watch::Receiver`] that
+//!   publishes [`Status`] snapshots only when state actually
 //!   changes.
-//! - [`ManagedService::completion`] ([`ManagedServiceWait`]): a future that
+//! - [`Service::completion`] ([`Wait`]): a future that
 //!   resolves once the child and its process group have been reaped and cleaned
-//!   up, returning a [`ManagedServiceCompletion`].
+//!   up, returning a [`Completion`].
 //!
 //! To let the child process itself report readiness, health, or stop
 //! acceptance back to this supervisor over an authenticated local socket, pair
-//! [`ManagedService`] with [`crate::service_endpoint::Endpoint`].
+//! [`Service`] with [`crate::service_endpoint::Endpoint`].
 //!
 //! # Example
 //!
@@ -31,7 +31,7 @@
 //! use std::num::NonZeroU64;
 //! use std::time::Duration;
 //! use ripht_host::managed_service::{
-//!     ManagedService, ManagedServiceConfig, ManagedServiceStop,
+//!     Service, Config, Stop,
 //! };
 //! use ripht_host::process::ProcessLaunchSpec;
 //!
@@ -39,15 +39,15 @@
 //! let spec = ProcessLaunchSpec::new("/bin/sleep")
 //!     .arguments(["30"])
 //!     .capture_output(true);
-//! let config = ManagedServiceConfig::new(spec, NonZeroU64::new(1).unwrap());
+//! let config = Config::new(spec, NonZeroU64::new(1).unwrap());
 //!
-//! let service = ManagedService::launch(config).await?;
-//! service.controller.report_ready().await?;
+//! let service = Service::launch(config).await?;
+//! service.control.report_ready().await?;
 //!
 //! // Ask the child to stop gracefully, escalating to SIGKILL after 5 seconds.
 //! service
-//!     .controller
-//!     .request_stop(ManagedServiceStop::Graceful {
+//!     .control
+//!     .request_stop(Stop::Graceful {
 //!         kill_after: Some(Duration::from_secs(5)),
 //!     })
 //!     .await?;
@@ -63,13 +63,9 @@ mod failure_guard;
 mod state;
 mod types;
 
-pub use actor::{ManagedService, ManagedServiceController, ManagedServiceWait};
-pub use failure_guard::{
-    ManagedServiceCleanup, ManagedServiceCleanupError, ManagedServiceFailureGuard,
-};
+pub use actor::{Control, Service, Wait};
+pub use failure_guard::{Cleanup, CleanupError, FailureGuard};
 pub use types::{
-    ManagedServiceCleanupCompletion, ManagedServiceCompletion, ManagedServiceConfig,
-    ManagedServiceControlError, ManagedServiceDrain, ManagedServiceExit, ManagedServiceHealth,
-    ManagedServiceLaunchError, ManagedServiceOutcome, ManagedServicePhase, ManagedServiceReadiness,
-    ManagedServiceRefusal, ManagedServiceStatus, ManagedServiceStop, ManagedServiceWaitError,
+    CleanupCompletion, Completion, Config, ControlError, Drain, Exit, Health, LaunchError, Outcome,
+    Phase, Readiness, Refusal, Status, Stop, WaitError,
 };

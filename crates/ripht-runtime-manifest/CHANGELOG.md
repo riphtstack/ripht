@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `RuntimeProfileMetadata` -> `RuntimeProfile`,
+  `RUNTIME_PROFILE_METADATA_SCHEMA_VERSION` -> `RUNTIME_PROFILE_SCHEMA_VERSION`,
+  and `RuntimeProfile::new` takes `RuntimeProfileInput`.
+- `RuntimeProfile::validate` -> `ensure_valid`.
+- `RuntimeTargetTriple::triple` -> `as_str` (with `Display` and `AsRef<str>`).
+- `RuntimeLicenseManifest::validate` -> `ensure_valid`,
+  `validate_runtime_profile` -> `ensure_runtime_profile`, `validate_bundle` ->
+  `ensure_notices`, and `LicenseBundleError` -> `LicenseNoticesError`.
+- `check_php_release` -> `ensure_php_release`, `check_prefix_release` ->
+  `ensure_prefix_release`, `windows_crt_static_required` ->
+  `ensure_windows_crt_static`, `libphp_archives_cli_sapi` ->
+  `libphp_contains_cli_sapi`, `docs_rs_enabled` -> `is_docs_rs`, and
+  `validate_runtime_prefix` -> `ensure_php_prefix`.
+- `GenerateError` -> `LinkPlanGenerateError`, and implemented
+  `std::error::Error` for `LinkPlanGenerateError`, `PrefixValidationError`, and
+  `PrefixSelectionError`.
+- `cargo_selection::STORE_ENV` is `"RIPHT_BUILD_STORE"` and reads `[build] store`.
+- `BuildIdError` and selection record errors say `"PHP build ID"` / `"expected a build ID"`.
+
 ### Removed
 
 - Extension presets: `ExtensionPreset` and `ExtensionInputs::from_preset`. List

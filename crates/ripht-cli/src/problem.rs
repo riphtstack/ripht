@@ -18,8 +18,8 @@ use serde::Serialize;
 
 use ripht::PhpBuildError;
 #[cfg(unix)]
-use ripht::advanced::build::RuntimeAssemblyError;
-use ripht::advanced::build::{BuildStoreError, PhpRelease, RuntimePublicationStoreError};
+use ripht::advanced::build::BuildTreeError;
+use ripht::advanced::build::{BuildPublicationStoreError, BuildStoreError, PhpRelease};
 use ripht::config::{ConfigError, ConfigKey};
 
 use crate::Cli;
@@ -30,8 +30,8 @@ const LIBRARY_CODES: &[&[&str]] = &[
     PhpBuildError::ALL_CODES,
     BuildStoreError::<PhpBuildError>::ALL_CODES,
     #[cfg(unix)]
-    RuntimeAssemblyError::ALL_CODES,
-    RuntimePublicationStoreError::ALL_CODES,
+    BuildTreeError::ALL_CODES,
+    BuildPublicationStoreError::ALL_CODES,
 ];
 
 fn catalog_message(code: &str) -> Option<&'static str> {
@@ -46,46 +46,45 @@ fn catalog_message(code: &str) -> Option<&'static str> {
         "config_front_controller_outside_public" => {
             "The PHP entry script must be inside the public directory."
         }
-        "config_scripts_conflict" => "Choose one PHP entry script.",
         "config_php_ini_not_string" => "Each [php.ini] value in the project settings is a string.",
-        "runtime_file_unavailable" => "A file needed by the PHP build is missing or unreadable.",
-        "runtime_manifest_invalid" => "The PHP build information is missing or invalid.",
-        "runtime_identity_mismatch" | "runtime_tree_invalid" => {
+        "build_file_unavailable" => "A file needed by the PHP build is missing or unreadable.",
+        "build_manifest_invalid" => "The PHP build information is missing or invalid.",
+        "build_identity_mismatch" | "build_tree_invalid" => {
             "The PHP build files have changed or cannot be verified."
         }
-        "runtime_licenses_invalid" | "license_invalid" => {
+        "build_licenses_invalid" | "license_invalid" => {
             "The PHP build is missing valid license information."
         }
-        "runtime_link_plan_invalid" | "prefix_invalid" => {
+        "build_link_plan_invalid" | "prefix_invalid" => {
             "The files needed to link PHP are missing or invalid."
         }
-        "runtime_built_by_older_ripht" => "This PHP build was made by an older Ripht.",
-        "runtime_built_by_newer_ripht" => "This PHP build was made by a newer Ripht.",
-        "runtime_artifact_invalid" => "The PHP build contains a file Ripht can't use.",
-        "runtime_lease_failed" => "Ripht couldn't keep the PHP build open.",
-        "runtime_changed" | "build_changed" => "The PHP build changed while Ripht was opening it.",
-        "runtime_target_mismatch" => {
+        "build_from_older_ripht" => "This PHP build was made by an older Ripht.",
+        "build_from_newer_ripht" => "This PHP build was made by a newer Ripht.",
+        "build_artifact_invalid" => "The PHP build contains a file Ripht can't use.",
+        "build_lease_failed" => "Ripht couldn't keep the PHP build open.",
+        "build_changed" => "The PHP build changed while Ripht was opening it.",
+        "build_target_mismatch" => {
             "This PHP build is for a different operating system or processor."
         }
-        "runtime_host_unsupported" | "store_unsupported" => "Ripht can't use this PHP build here.",
-        "runtime_php_unsupported" => "This PHP build uses an unsupported PHP configuration.",
-        "runtime_worker_failed" | "worker_invalid" => {
+        "build_host_unsupported" | "store_unsupported" => "Ripht can't use this PHP build here.",
+        "build_php_unsupported" => "This PHP build uses an unsupported PHP configuration.",
+        "build_worker_failed" | "worker_invalid" => {
             "The executable for this PHP build could not start."
         }
         "build_is_default" => "Choose another default PHP build before removing this one.",
         "build_name_reserved" => "Use a full PHP version or a custom name.",
         "build_name_taken" => "That PHP build name is already in use.",
         "build_name_version_mismatch" => "The build name and the PHP version must agree.",
-        "build_not_found" | "runtime_not_found" => "The requested PHP build is missing.",
+        "build_not_found" => "The requested PHP build is missing.",
         "current_unusable" => "No PHP build is ready to use.",
-        "runtime_invalid" => "Ripht couldn't validate the PHP build.",
-        "runtime_not_ready" => "This PHP build is still being prepared or is incomplete.",
+        "build_invalid" => "Ripht couldn't validate the PHP build.",
+        "build_not_ready" => "This PHP build is still being prepared or is incomplete.",
         "selector_ambiguous" => "More than one PHP build matches that value.",
         "selector_invalid" => "Enter a PHP version or a valid build name.",
         "store_busy" => "This PHP build is in use. Try again after it has been released.",
         "store_failed" => "Ripht couldn't read or save your PHP builds.",
         "recipe_invalid" => "The PHP build settings are invalid.",
-        "runtime_build_failed" => "Ripht couldn't finish building PHP.",
+        "build_failed" => "Ripht couldn't finish building PHP.",
         _ => return None,
     })
 }
@@ -102,10 +101,10 @@ fn library_code(error: &(dyn Error + 'static)) -> Option<&'static str> {
         return Some(error.code());
     }
     #[cfg(unix)]
-    if let Some(error) = error.downcast_ref::<RuntimeAssemblyError>() {
+    if let Some(error) = error.downcast_ref::<BuildTreeError>() {
         return Some(error.code());
     }
-    if let Some(error) = error.downcast_ref::<RuntimePublicationStoreError>() {
+    if let Some(error) = error.downcast_ref::<BuildPublicationStoreError>() {
         return Some(error.code());
     }
     None
@@ -370,7 +369,7 @@ impl Problem {
             return None;
         };
         let code = error.code();
-        if code == "runtime_built_by_newer_ripht" {
+        if code == "build_from_newer_ripht" {
             let problem = Self::reported(
                 code,
                 format!("PHP {php_version} was made by a newer Ripht. Update Ripht to use it."),
@@ -456,7 +455,7 @@ impl Problem {
             BuildStoreError::BuildIsDefault { .. } => {
                 problem.next_build(["ripht", "use", "--global"])
             }
-            BuildStoreError::Storage(RuntimePublicationStoreError::Io { source, .. }) => {
+            BuildStoreError::Storage(BuildPublicationStoreError::Io { source, .. }) => {
                 problem.external(Source::Os, source)
             }
             BuildStoreError::Validation { source, .. } => {
@@ -659,14 +658,19 @@ mod tests {
                 assert_plain(message);
             }
         }
-        for code in RuntimePublicationStoreError::ALL_CODES {
+        for code in BuildPublicationStoreError::ALL_CODES {
             assert_plain(catalog_message(code).expect("publication error message"));
         }
 
-        let error = ConfigError::ConflictingScripts;
+        let error = ConfigError::DuplicateEnvironment {
+            key: ripht::config::ConfigKey::Workers,
+        };
         let classified = Problem::from_library(&error).unwrap();
         assert_eq!(classified.code, error.code());
-        assert_eq!(classified.message(), "Choose one PHP entry script.");
+        assert_eq!(
+            classified.message(),
+            "An environment setting was supplied twice."
+        );
     }
 
     fn assert_plain(message: &str) {

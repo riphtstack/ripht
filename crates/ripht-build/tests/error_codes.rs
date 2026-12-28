@@ -2,8 +2,8 @@ use std::io;
 use std::path::PathBuf;
 
 use ripht_build::{
-    BuildId, BuildState, BuildStoreError, RuntimeGcKeepReason, RuntimeGcLeftoverOutcome,
-    RuntimePublicationDisposition, RuntimePublicationStoreError,
+    BuildId, BuildKeepReason, BuildPublicationDisposition, BuildPublicationStoreError, BuildState,
+    BuildStoreError, CleanLeftoverOutcome,
 };
 
 type StoreError = BuildStoreError<io::Error>;
@@ -20,39 +20,39 @@ fn generation() -> BuildId {
     BuildId::parse("a".repeat(64)).unwrap()
 }
 
-fn publication_errors() -> [(RuntimePublicationStoreError, &'static str); 6] {
+fn publication_errors() -> [(BuildPublicationStoreError, &'static str); 6] {
     [
         (
-            RuntimePublicationStoreError::PublisherBusy { root: path() },
+            BuildPublicationStoreError::PublisherBusy { root: path() },
             "store_busy",
         ),
         (
-            RuntimePublicationStoreError::CurrentBuildExists {
+            BuildPublicationStoreError::CurrentBuildExists {
                 root: path(),
                 current: generation(),
             },
             "store_failed",
         ),
         (
-            RuntimePublicationStoreError::UnsafePath {
+            BuildPublicationStoreError::UnsafePath {
                 path: path(),
                 reason: "symlink".to_owned(),
             },
             "store_failed",
         ),
         (
-            RuntimePublicationStoreError::TransactionRetained {
+            BuildPublicationStoreError::TransactionRetained {
                 path: path(),
                 reason: "ambiguous".to_owned(),
             },
             "store_failed",
         ),
         (
-            RuntimePublicationStoreError::UnsupportedPlatform,
+            BuildPublicationStoreError::UnsupportedPlatform,
             "store_failed",
         ),
         (
-            RuntimePublicationStoreError::Io {
+            BuildPublicationStoreError::Io {
                 operation: "open",
                 path: path(),
                 source: io_error(),
@@ -69,11 +69,11 @@ fn store_errors() -> Vec<(StoreError, &'static str)> {
     )]
     let mut errors = vec![
         (
-            BuildStoreError::Storage(RuntimePublicationStoreError::PublisherBusy { root: path() }),
+            BuildStoreError::Storage(BuildPublicationStoreError::PublisherBusy { root: path() }),
             "store_busy",
         ),
         (
-            BuildStoreError::Storage(RuntimePublicationStoreError::UnsupportedPlatform),
+            BuildStoreError::Storage(BuildPublicationStoreError::UnsupportedPlatform),
             "store_failed",
         ),
         (
@@ -81,17 +81,17 @@ fn store_errors() -> Vec<(StoreError, &'static str)> {
                 path: path(),
                 source: io_error(),
             },
-            "runtime_invalid",
+            "build_invalid",
         ),
         (
             BuildStoreError::Digest(BuildId::parse("x").unwrap_err()),
-            "runtime_tree_invalid",
+            "build_tree_invalid",
         ),
         (
             BuildStoreError::NotFound {
                 selector: "aaaaaaaaaaaa".to_owned(),
             },
-            "runtime_not_found",
+            "build_not_found",
         ),
         (
             BuildStoreError::Ambiguous {
@@ -104,21 +104,21 @@ fn store_errors() -> Vec<(StoreError, &'static str)> {
             BuildStoreError::BuildMissing {
                 build_id: generation(),
             },
-            "runtime_not_found",
+            "build_not_found",
         ),
         (
             BuildStoreError::BuildNotReady {
                 build_id: generation(),
                 state: BuildState::Publishing,
             },
-            "runtime_not_ready",
+            "build_not_ready",
         ),
         (
             BuildStoreError::IdentityMismatch {
                 build_id: generation(),
                 actual: generation(),
             },
-            "runtime_identity_mismatch",
+            "build_identity_mismatch",
         ),
         (BuildStoreError::NoCurrentBuild, "current_unusable"),
         (
@@ -143,7 +143,7 @@ fn store_errors() -> Vec<(StoreError, &'static str)> {
             path: path(),
             source: ripht_build::TreeIdentityError::UnsafeRoot { path: path() },
         },
-        "runtime_tree_invalid",
+        "build_tree_invalid",
     ));
 
     errors
@@ -182,38 +182,37 @@ fn generation_states_have_stable_codes() {
 
 #[test]
 fn gc_keep_reasons_have_stable_codes() {
-    let unsafe_entry = RuntimeGcKeepReason::Unsafe {
+    let unsafe_entry = BuildKeepReason::Unsafe {
         reason: "symlink".to_owned(),
     };
 
-    assert_eq!(RuntimeGcKeepReason::Current.code(), "current");
-    assert_eq!(RuntimeGcKeepReason::Leased.code(), "leased");
+    assert_eq!(BuildKeepReason::Current.code(), "current");
+    assert_eq!(BuildKeepReason::Leased.code(), "leased");
     assert_eq!(unsafe_entry.code(), "unsafe");
-    assert_eq!(RuntimeGcKeepReason::Current.reason(), None);
-    assert_eq!(RuntimeGcKeepReason::Leased.reason(), None);
+    assert_eq!(BuildKeepReason::Current.reason(), None);
+    assert_eq!(BuildKeepReason::Leased.reason(), None);
     assert_eq!(unsafe_entry.reason(), Some("symlink"));
 }
 
 #[test]
 fn gc_leftover_outcomes_have_stable_codes() {
-    assert_eq!(RuntimeGcLeftoverOutcome::Removed.code(), "removed");
-    assert_eq!(RuntimeGcLeftoverOutcome::WouldRemove.code(), "would_remove");
-    assert_eq!(RuntimeGcLeftoverOutcome::Leased.code(), "leased");
+    assert_eq!(CleanLeftoverOutcome::Removed.code(), "removed");
+    assert_eq!(CleanLeftoverOutcome::WouldRemove.code(), "would_remove");
+    assert_eq!(CleanLeftoverOutcome::Leased.code(), "leased");
 }
 
 #[test]
 fn publication_dispositions_have_stable_codes() {
-    assert_eq!(RuntimePublicationDisposition::Published.code(), "published");
-    assert_eq!(RuntimePublicationDisposition::Reused.code(), "reused");
+    assert_eq!(BuildPublicationDisposition::Published.code(), "published");
+    assert_eq!(BuildPublicationDisposition::Reused.code(), "reused");
 }
 
 /// Runtime assembly is Unix-only.
 #[cfg(unix)]
 mod assembly {
     use ripht_build::{
-        RuntimeAssemblyError, RuntimeBuildLockJsonError, RuntimeBuildLockProfileError,
-        RuntimeRecipeError, RuntimeRecipeJsonError, StaticPhpCliLicenseError,
-        StaticPhpCliPrefixError,
+        BuildTreeError, RuntimeBuildLockJsonError, RuntimeBuildLockProfileError,
+        RuntimeRecipeError, RuntimeRecipeJsonError, static_php_cli,
     };
     use ripht_runtime_manifest::{
         ArtifactReferenceError, LicenseManifestJsonError, RuntimeProfileError,
@@ -234,79 +233,76 @@ mod assembly {
         RuntimeProfileError::MissingField { field: "target" }
     }
 
-    fn assembly_errors() -> Vec<(RuntimeAssemblyError, &'static str)> {
+    fn assembly_errors() -> Vec<(BuildTreeError, &'static str)> {
         let worker = PathBuf::from("worker");
 
         vec![
             (
-                RuntimeAssemblyError::RecipeJson(RuntimeRecipeJsonError::Json(json_error())),
+                BuildTreeError::RecipeJson(RuntimeRecipeJsonError::Json(json_error())),
                 "recipe_invalid",
             ),
             (
-                RuntimeAssemblyError::BuildLockJson(RuntimeBuildLockJsonError::Json(json_error())),
-                "runtime_build_failed",
+                BuildTreeError::BuildLockJson(RuntimeBuildLockJsonError::Json(json_error())),
+                "build_failed",
             ),
             (
-                RuntimeAssemblyError::Prefix(StaticPhpCliPrefixError::Recipe(recipe_error())),
+                BuildTreeError::Prefix(static_php_cli::PrefixError::Recipe(recipe_error())),
                 "prefix_invalid",
             ),
             (
-                RuntimeAssemblyError::WorkerMissing {
+                BuildTreeError::WorkerMissing {
                     path: worker.clone(),
                 },
                 "worker_invalid",
             ),
             (
-                RuntimeAssemblyError::WorkerNotRegular {
+                BuildTreeError::WorkerNotRegular {
                     path: worker.clone(),
                 },
                 "worker_invalid",
             ),
             (
-                RuntimeAssemblyError::WorkerNotExecutable {
+                BuildTreeError::WorkerNotExecutable {
                     path: worker.clone(),
                 },
                 "worker_invalid",
             ),
             (
-                RuntimeAssemblyError::WorkerEmpty { path: worker },
+                BuildTreeError::WorkerEmpty { path: worker },
                 "worker_invalid",
             ),
             (
-                RuntimeAssemblyError::ArtifactReference(ArtifactReferenceError::Empty),
-                "runtime_build_failed",
+                BuildTreeError::ArtifactReference(ArtifactReferenceError::Empty),
+                "build_failed",
+            ),
+            (BuildTreeError::Profile(profile_error()), "build_failed"),
+            (
+                BuildTreeError::ProfileJson(RuntimeProfileJsonError::Json(json_error())),
+                "build_failed",
             ),
             (
-                RuntimeAssemblyError::Profile(profile_error()),
-                "runtime_build_failed",
-            ),
-            (
-                RuntimeAssemblyError::ProfileJson(RuntimeProfileJsonError::Json(json_error())),
-                "runtime_build_failed",
-            ),
-            (
-                RuntimeAssemblyError::BuildLockProfile(RuntimeBuildLockProfileError::Lock(
+                BuildTreeError::BuildLockProfile(RuntimeBuildLockProfileError::Lock(
                     RuntimeBuildLockJsonError::Json(json_error()),
                 )),
-                "runtime_build_failed",
+                "build_failed",
             ),
             (
-                RuntimeAssemblyError::Licenses(StaticPhpCliLicenseError::RuntimeProfile(
+                BuildTreeError::Licenses(static_php_cli::LicenseError::RuntimeProfile(
                     profile_error(),
                 )),
                 "license_invalid",
             ),
             (
-                RuntimeAssemblyError::LicenseJson(LicenseManifestJsonError::Json(json_error())),
+                BuildTreeError::LicenseJson(LicenseManifestJsonError::Json(json_error())),
                 "license_invalid",
             ),
             (
-                RuntimeAssemblyError::Io {
+                BuildTreeError::Io {
                     operation: "read",
                     path: path(),
                     source: io_error(),
                 },
-                "runtime_build_failed",
+                "build_failed",
             ),
         ]
     }

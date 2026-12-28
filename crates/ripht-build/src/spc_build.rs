@@ -16,14 +16,16 @@ use std::time::Duration;
 use processkit::{
     CancellationToken, Command, JobRunner, Outcome, OutputBufferPolicy, ProcessRunner, StdioMode,
 };
-use ripht_runtime_manifest::{PhpReleaseError, check_php_release};
+use ripht_runtime_manifest::{PhpReleaseError, ensure_php_release};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::{
-    ProviderPlanError, RuntimeRecipe, StagedStaticPhpCliPrefix, StaticPhpCliPlatformExecution,
-    StaticPhpCliPlatformTools, StaticPhpCliSource, StaticPhpCliSourceError, StaticPhpCliStageError,
-    render_static_php_cli_craft, stage_static_php_cli_prefix,
+use crate::RuntimeRecipe;
+use crate::craft::{CraftRenderError, render_craft};
+use crate::platform::{StaticPhpCliPlatformExecution, StaticPhpCliPlatformTools};
+use crate::spc_source::{StaticPhpCliSource, StaticPhpCliSourceError};
+use crate::spc_stage::{
+    StagedStaticPhpCliPrefix, StaticPhpCliStageError, stage_static_php_cli_prefix,
 };
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -41,7 +43,7 @@ pub struct StaticPhpCliSourceBuild<'a> {
     pub ripht: &'a Path,
     /// Installed build ID to run `static-php-cli` with, or `builtin` for the launcher's own PHP.
     pub php_build: &'a OsStr,
-    /// Optional runtime store directory holding `php_build`.
+    /// Optional build store directory holding `php_build`.
     pub store: Option<&'a Path>,
     /// Private scratch directory for `craft.yml`, `buildroot/`, `downloads/`, and `source/`.
     pub workspace: &'a Path,
@@ -74,13 +76,13 @@ impl StaticPhpCliSourceBuild<'_> {
         if php.trim().ends_with(":zts") {
             return Err(StaticPhpCliSourceBuildError::ThreadSafePhp);
         }
-        check_php_release(php.trim())?;
+        ensure_php_release(php.trim())?;
 
         let spc = self.source.directory().join("bin/spc");
         let mut command = interpreter.clone().arg(&spc);
         let version = checked_output(
             command.clone().arg("--version"),
-            "read the StaticPHP version",
+            "read the static-php-cli version",
         )
         .await?;
         let version = version
@@ -105,13 +107,13 @@ impl StaticPhpCliSourceBuild<'_> {
             )
             .await?;
             command = command.env("SPC_REGISTRIES", overlay.join("spc.registry.yml"));
-            verify_overlay(&command, &workspace).await?;
+            ensure_overlay(&command, &workspace).await?;
         }
 
         let overrides = workspace.join("source-overrides");
         fs::create_dir(&overrides)?;
         let craft = workspace.join("craft.yml");
-        let manifest = render_static_php_cli_craft(self.recipe, &BTreeMap::new(), &overrides)?;
+        let manifest = render_craft(self.recipe, &BTreeMap::new(), &overrides)?;
         fs::write(&craft, manifest)?;
         stream(
             command
@@ -131,7 +133,7 @@ impl StaticPhpCliSourceBuild<'_> {
             }
         }
         if cancellation.is_cancelled() {
-            return Err(StaticPhpCliSourceBuildError::Cancelled);
+            return Err(StaticPhpCliSourceBuildError::Canceled);
         }
         let execution = StaticPhpCliPlatformExecution::new(
             Duration::from_secs(60),
@@ -182,7 +184,7 @@ impl StaticPhpCliSourceBuild<'_> {
             .cancel_grace(SHUTDOWN_GRACE)
             .cancel_on(cancellation.clone());
         if let Some(store) = self.store {
-            command = command.env("RIPHT_RUNTIME_STORE", store);
+            command = command.env("RIPHT_BUILD_STORE", store);
         }
         for (key, _) in std::env::vars_os() {
             if key.as_encoded_bytes().starts_with(b"SPC_")
@@ -252,7 +254,7 @@ async fn stream(
     Ok(())
 }
 
-async fn verify_overlay(
+async fn ensure_overlay(
     command: &Command,
     workspace: &Path,
 ) -> Result<(), StaticPhpCliSourceBuildError> {
@@ -307,20 +309,20 @@ pub enum StaticPhpCliSourceBuildError {
     #[error(transparent)]
     Php(#[from] PhpReleaseError),
     /// The interpreter is a thread-safe PHP build.
-    #[error("Choose a non-thread-safe PHP build to run StaticPHP.")]
+    #[error("Choose a non-thread-safe PHP build to run static-php-cli.")]
     ThreadSafePhp,
-    /// The verified checkout did not report a StaticPHP version.
-    #[error("Couldn't read the StaticPHP version.")]
+    /// The verified checkout did not report a static-php-cli version.
+    #[error("Couldn't read the static-php-cli version.")]
     Version,
     /// The source provenance cannot be recorded.
     #[error(transparent)]
     Source(#[from] StaticPhpCliSourceError),
-    /// An SPC subprocess could not run or was canceled.
+    /// A static-php-cli subprocess could not run or was canceled.
     #[error(transparent)]
     Process(#[from] processkit::Error),
     /// Ripht received a cancellation before staging the prefix.
     #[error("PHP build canceled.")]
-    Cancelled,
+    Canceled,
     /// A short command could not return the required information.
     #[error("Couldn't {operation}. {detail}")]
     Probe {
@@ -337,16 +339,16 @@ pub enum StaticPhpCliSourceBuildError {
         /// Exit, signal, or timeout reported by the process runner.
         outcome: Outcome,
     },
-    /// SPC did not use the expected system-iconv package or library.
+    /// static-php-cli did not use the expected system-iconv package or library.
     #[error("The system-iconv overlay did not apply to '{0}'.")]
     Overlay(String),
-    /// The recipe could not be written as a StaticPHP craft file.
+    /// The recipe could not be written as a static-php-cli craft file.
     #[error(transparent)]
-    Recipe(#[from] ProviderPlanError),
+    Recipe(#[from] CraftRenderError),
     /// Staging execution settings are invalid.
     #[error(transparent)]
-    Platform(#[from] crate::StaticPhpCliPlatformError),
-    /// StaticPHP output could not be staged.
+    Platform(#[from] crate::platform::StaticPhpCliPlatformError),
+    /// static-php-cli output could not be staged.
     #[error(transparent)]
     Stage(#[from] StaticPhpCliStageError),
 }

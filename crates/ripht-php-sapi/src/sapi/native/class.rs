@@ -29,7 +29,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::OnceLock;
 
 use super::{
-    Call, Function, Handler, OwnedFunction, PhpException, PhpResult, ffi,
+    Call, Callback, Function, OwnedFunction, PhpException, PhpResult, ffi,
     is_php_identifier, php_name_problem, zend_function_entry,
 };
 use crate::SapiError;
@@ -51,7 +51,7 @@ const PUBLIC_STATIC: EntryFlags = PUBLIC | (1 << 4);
 ///
 /// Build `methods` in a `static` slice using
 /// [`Function::static_method_unchecked`], ending with [`Function::end`], and
-/// register with [`configure_classes`].
+/// register with [`Registrations::classes`](super::Registrations::classes).
 #[derive(Clone, Copy, Debug)]
 pub struct Class {
     /// Fully-qualified PHP class name without a leading `\` (for example
@@ -63,7 +63,7 @@ pub struct Class {
 
 impl Function {
     /// Creates a public static method entry for a [`Class`] registered with
-    /// [`configure_classes`].
+    /// [`Registrations::classes`](super::Registrations::classes).
     ///
     /// # Safety
     ///
@@ -71,7 +71,7 @@ impl Function {
     /// must remain valid for the life of the process.
     pub const unsafe fn static_method_unchecked(
         name: *const c_char,
-        handler: super::Handler,
+        handler: super::Callback,
         arg_info: *const c_void,
         num_args: u32,
     ) -> Self {
@@ -100,7 +100,7 @@ impl Function {
 /// methods and PHP refuses `new`. Every `OwnedClass` is `final` and refuses
 /// cloning, serialization, and dynamic properties.
 ///
-/// Register with [`configure_owned_classes`](super::configure_owned_classes)
+/// Register with [`Registrations::owned_classes`](super::Registrations::owned_classes)
 /// before PHP starts. Clones share the underlying closures.
 #[derive(Clone)]
 pub struct OwnedClass {
@@ -400,9 +400,9 @@ unsafe impl Send for RawClasses {}
 // SAFETY: as above: the pointers are `'static` and nothing writes through them.
 unsafe impl Sync for RawClasses {}
 
-/// The classes [`configure_classes`] took, with the raw methods startup binds
+/// The classes [`Registrations::classes`](super::Registrations::classes) took, with the raw methods startup binds
 /// behind the trampoline. It mirrors PHP's one module startup
-/// per process: [`configure_classes`] takes no handle to hold them, and MINIT's
+/// per process: [`Registrations::classes`](super::Registrations::classes) takes no handle to hold them, and MINIT's
 /// C entry `ripht_pending_classes(size_t *)` (`csrc/ripht_module.c`) takes no
 /// context.
 static PENDING_CLASSES: OnceLock<(RawClasses, Vec<RawMethod>)> =
@@ -438,32 +438,13 @@ fn minit_classes() -> &'static [RawClass] {
     classes.0.as_slice()
 }
 
-/// Registers static-method [`Class`] tables to be declared during PHP module
-/// startup.
-///
-/// Call at most once before the first [`Engine::start`](crate::Engine::start)
-/// or script execution. The classes remain declared for every request in the process.
-///
-/// # Errors
-///
-/// - [`SapiError::InvalidNativeClass`] if any class name is invalid (see
-///   [`class_name_problem`]) or repeated (ASCII case-insensitively), if a
-///   method table lacks [`Function::end`] or contains a non-static method, or
-///   if two methods on the same class share a name.
-/// - [`SapiError::AlreadyInitialized`] once engine startup has begun
-///   (including from inside a [`configure_startup`](super::configure_startup)
-///   hook).
-/// - [`SapiError::AlreadyConfigured`] on a second call.
-///
-/// Collisions with classes PHP or statically linked extensions already declare
-/// are caught at engine startup and return [`SapiError::NativeClassCollision`].
-pub fn configure_classes(classes: &'static [Class]) -> Result<(), SapiError> {
-    validate(classes)?;
+/// Validates static-method [`Class`] tables before registration via
+/// [`Registrations::configure`](super::Registrations::configure).
+pub(super) fn ensure_valid(classes: &[Class]) -> Result<(), SapiError> {
+    validate(classes)
+}
 
-    if crate::sapi::engine_init_attempted() {
-        return Err(SapiError::AlreadyInitialized);
-    }
-
+pub(super) fn install_validated_classes(classes: &'static [Class]) {
     // SAFETY: returns the address of a C function; no state is read.
     let trampoline = unsafe { ffi::ripht_raw_trampoline_handler() };
     let mut methods = Vec::new();
@@ -502,16 +483,14 @@ pub fn configure_classes(classes: &'static [Class]) -> Result<(), SapiError> {
         })
         .collect();
 
-    PENDING_CLASSES
-        .set((RawClasses(raw), methods))
-        .map_err(|_| SapiError::AlreadyConfigured)
+    let _ = PENDING_CLASSES.set((RawClasses(raw), methods));
 }
 
 /// One static method of a [`Class`] and the Rust handler its trampoline calls.
 pub(crate) struct RawMethod {
     pub class: &'static CStr,
     pub name: &'static CStr,
-    pub handler: Handler,
+    pub handler: Callback,
 }
 
 /// The raw class methods whose handlers startup binds.

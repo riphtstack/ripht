@@ -57,7 +57,9 @@ static FUNCTIONS: [Function; 1] = [
 fn raw_natives_without_a_free_slot_refuse_startup() {
     native::configure_startup(claim_every_slot)
         .expect("the hook is configured before startup");
-    native::configure(SapiConfig::new(), &FUNCTIONS)
+    native::Registrations::new()
+        .functions(&FUNCTIONS)
+        .configure(SapiConfig::new())
         .expect("configure precedes the first start()");
 
     let error = Engine::start().expect_err("no slot is left for the handler");

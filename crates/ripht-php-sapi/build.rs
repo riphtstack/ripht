@@ -76,10 +76,10 @@ use ripht_runtime_manifest::{
     LINK_OWNER_ENV, LINK_PLAN, LinkPlanInput, PHP_8_5_VERSION_ID,
     PHP_8_6_VERSION_ID, PHP_CONFIG, PHP_PREFIX_ENV, PHP_VERSION_ENV,
     PHP_VERSION_HEADER, PhpPrefix, PrefixValidationError, StaticPhpLinkOwner,
-    check_prefix_release, derive_link_plan, docs_rs_enabled,
-    libphp_archives_cli_sapi, php_include_dir, php_static_library,
+    derive_link_plan, ensure_prefix_release, ensure_windows_crt_static,
+    is_docs_rs, libphp_contains_cli_sapi, php_include_dir, php_static_library,
     php_version_id, prefix_candidates, query_libs, sapi_shim_defines,
-    select_php_prefix, windows_crt_static_required,
+    select_php_prefix,
 };
 
 /// The most nodes one request's trace can hold.
@@ -161,7 +161,7 @@ fn main() {
     .unwrap_or_else(|error| panic!("{error}"));
     println!("cargo::metadata=link_owner={}", link_owner.metadata_value());
 
-    if docs_rs_enabled(
+    if is_docs_rs(
         env::var("DOCS_RS")
             .ok()
             .as_deref(),
@@ -176,7 +176,7 @@ fn main() {
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     if target_os == "windows"
-        && let Err(error) = require_windows_msvc_static_crt(&target_env)
+        && let Err(error) = ensure_windows_msvc_static_crt(&target_env)
     {
         cargo_error(&error);
         return;
@@ -230,14 +230,14 @@ fn main() {
 
 /// Refuses a Windows target other than MSVC with the static CRT, before any
 /// prefix is read.
-fn require_windows_msvc_static_crt(target_env: &str) -> Result<(), String> {
+fn ensure_windows_msvc_static_crt(target_env: &str) -> Result<(), String> {
     if target_env != "msvc" {
         return Err(format!(
             "RIPHT_STATIC_PHP_TARGET_UNSUPPORTED: static PHP linking on Windows supports MSVC. Cargo selected windows-{target_env}."
         ));
     }
     let features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
-    windows_crt_static_required(&features)
+    ensure_windows_crt_static(&features)
 }
 
 fn cargo_error(message: &str) {
@@ -271,7 +271,7 @@ fn emit_php_version_cfg(prefix: &Path) {
         );
     };
 
-    let release = check_prefix_release(
+    let release = ensure_prefix_release(
         prefix,
         &["main/php_config.h", "main/config.w32.h"],
     )
@@ -422,6 +422,7 @@ fn compile_sapi_shim(php_prefix: &Path) {
     }
     println!("cargo:rerun-if-changed=csrc/ripht_tracer.h");
     println!("cargo:rerun-if-changed=csrc/ripht_bailout.h");
+    println!("cargo:rerun-if-changed=csrc/ripht_cli_status.h");
     println!("cargo:rerun-if-changed=csrc/vendor");
 
     let mut build = cc::Build::new();
@@ -435,7 +436,7 @@ fn compile_sapi_shim(php_prefix: &Path) {
     // Such a libphp defines php-cli's shell callbacks itself; a second
     // definition would not link.
     if target_os != "windows"
-        && libphp_archives_cli_sapi(php_prefix).unwrap_or_else(|error| {
+        && libphp_contains_cli_sapi(php_prefix).unwrap_or_else(|error| {
             panic!("RIPHT_STATIC_PHP_ARCHIVE_UNREADABLE: {error}")
         })
     {
@@ -476,7 +477,7 @@ fn generate_bindgen_validation(php_prefix: &Path, target_os: &str) {
     let output_path = out_dir.join("bindgen_validation.rs");
 
     let Some(include_dir) = php_include_dir(php_prefix) else {
-        if bindgen_required() {
+        if is_bindgen_required() {
             panic!(
                 "{REQUIRE_BINDGEN_ENV}=1: PHP headers not found under {}",
                 php_prefix.display()
@@ -570,7 +571,7 @@ fn generate_bindgen_validation(php_prefix: &Path, target_os: &str) {
             println!("cargo:rustc-cfg=bindgen_available");
         }
         Err(e) => {
-            if bindgen_required() {
+            if is_bindgen_required() {
                 panic!(
                     "{REQUIRE_BINDGEN_ENV}=1: bindgen generation failed: {e}"
                 );
@@ -621,6 +622,6 @@ fn generate_catching_panic(
 }
 
 /// Whether a bindgen failure fails the build instead of warning.
-fn bindgen_required() -> bool {
+fn is_bindgen_required() -> bool {
     env::var(REQUIRE_BINDGEN_ENV).is_ok_and(|value| value == "1")
 }

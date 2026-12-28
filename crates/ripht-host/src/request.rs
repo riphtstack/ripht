@@ -118,7 +118,7 @@ fn development_server(
     let router = plan
         .router
         .map(|router| {
-            let then_script = router.then_script();
+            let runs_script_on_decline = router.runs_script_on_decline();
             let script = router
                 .script
                 .into_os_string()
@@ -126,7 +126,7 @@ fn development_server(
                 .map_err(|_| RequestProjectionError::NonUtf8ScriptFilename)?;
             Ok(PhpRequestRouter {
                 script,
-                then_script,
+                runs_script_on_decline,
                 target_found: router.target_found,
             })
         })
@@ -185,7 +185,7 @@ pub fn project_request(
         ConnectionMetadata::new(
             metadata.remote_addr(),
             metadata.local_addr(),
-            metadata.tls(),
+            metadata.is_tls(),
         )
     });
 

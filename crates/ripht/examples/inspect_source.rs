@@ -22,23 +22,23 @@ fn main() {
 fn main() -> Result<(), Box<dyn Error>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/project");
     let app = App::discover(&root)?;
-    let descriptor = app.descriptor();
+    let descriptor = app;
     let source = SourceEngine::builder()
         .worker_count(NonZeroUsize::MIN)
         .project_policy(ProjectSourcePolicy::common())
         .fact_policy(SourceFactPolicy::default().executable_method("execute"))
         .build()?;
     let index = source.index(
-        descriptor.root().path(),
-        false,
+        descriptor.root(),
+        ripht::ast::VendorScope::Exclude,
         Some(descriptor.fingerprint().as_str()),
     )?;
     let classes = index.query_declarations(&DeclarationQuery {
-        kind: Some("class".to_string()),
+        kind: Some(ripht::ast::DeclarationKind::Class),
         ..DeclarationQuery::default()
     });
 
-    println!("generation={}", index.generation());
+    println!("revision={}", index.revision());
     println!("classes={}", classes.declarations.len());
     println!("source_facts={}", index.source_facts().len());
 

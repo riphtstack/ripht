@@ -13,8 +13,8 @@ use thiserror::Error;
 use super::SapiError;
 use super::compile_transform::{CompileTransform, CompileTransforms};
 use super::ffi::{self, zend_function_entry};
+use super::native::Callback;
 use super::native::Function as NativeFunction;
-use super::native::Handler as NativeHandler;
 use super::native::{OwnedClass, OwnedFunction, php_name_problem};
 use super::native_functions;
 
@@ -45,7 +45,7 @@ const DEFAULT_INI_DEFAULTS: &[(&str, &str)] = &[
     ("request_order", "GP"),
 ];
 
-/// Error returned by [`validate_ini_directive`] when a startup INI key or
+/// Error returned by [`ensure_valid_ini_directive`] when a startup INI key or
 /// value has invalid syntax.
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 #[non_exhaustive]
@@ -69,7 +69,7 @@ pub enum IniDirectiveError {
 ///
 /// Returns [`IniDirectiveError::InvalidKey`] or
 /// [`IniDirectiveError::InvalidValue`].
-pub fn validate_ini_directive(
+pub fn ensure_valid_ini_directive(
     key: &str,
     value: &str,
 ) -> Result<(), IniDirectiveError> {
@@ -598,7 +598,7 @@ impl SapiConfig {
                 return Err(SapiError::InvalidIniValue);
             }
 
-            validate_ini_directive(key, value)?;
+            ensure_valid_ini_directive(key, value)?;
         }
         let ini_defaults: &'static [(CString, CString)] = Box::leak(
             self.ini_defaults
@@ -834,7 +834,7 @@ pub(crate) struct ResolvedConfig {
     pub automatic_trace_node_limit: NonZeroU32,
     pub native_functions: &'static [zend_function_entry],
     /// Each raw native's name and the Rust handler its trampoline calls.
-    pub raw_functions: &'static [(&'static CStr, NativeHandler)],
+    pub raw_functions: &'static [(&'static CStr, Callback)],
     pub owned_functions: &'static [OwnedFunction],
     pub owned_classes: &'static [OwnedClass],
 }
@@ -856,7 +856,7 @@ mod tests {
     #[test]
     fn directive_syntax_accepts_exact_key_alphabet_and_single_line_values() {
         assert_eq!(
-            validate_ini_directive(
+            ensure_valid_ini_directive(
                 "opcache.jit-buffer_size_1",
                 "quoted = value; $x"
             ),
@@ -868,14 +868,14 @@ mod tests {
     fn directive_syntax_rejects_invalid_keys_and_multiline_values() {
         for key in ["", "x=y", "x y", "é", "x\n"] {
             assert_eq!(
-                validate_ini_directive(key, "value"),
+                ensure_valid_ini_directive(key, "value"),
                 Err(IniDirectiveError::InvalidKey(key.to_owned()))
             );
         }
 
         for value in ["a\0b", "a\nb", "a\rb"] {
             assert_eq!(
-                validate_ini_directive("memory_limit", value),
+                ensure_valid_ini_directive("memory_limit", value),
                 Err(IniDirectiveError::InvalidValue("memory_limit".to_owned()))
             );
         }

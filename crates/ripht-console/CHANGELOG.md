@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** Renamed `mod facts` to `mod profile`, `Facts` to
+  `TerminalProfile`, and `Viewport::from_facts` to `Viewport::from_profile`.
+- **Breaking:** Renamed `session::console_session` to `session::serve`,
+  `session::session` to `session::serve_with`, `SessionTerminal` to `Terminal`,
+  `SessionWaker` to `Waker`, and `SessionSocket` to `Socket`.
+- Implemented `std::error::Error` for `session::Refusal`.
+- **Breaking:** Moved `element::facts` and `element::listing` onto
+  `Element::facts` and `Element::listing`.
+- **Breaking:** Split `Element::hinting` into `Element::with_hint` (for
+  `Element::Message`) and `Element::with_detail` (for `Element::Status` and
+  status `Element::Rule`).
+- **Breaking:** Split `Element::input(label, value, cursor, mask)` into
+  `Element::input(label, value, cursor)` and
+  `Element::password(label, value, cursor)`.
+
 ### Removed
 
 - The `live`, `help`, `json`, `schema` and `surface` modules and the `Project`
@@ -11,7 +28,7 @@
 - `terminal::{attended, is_terminal, size_of}`. `std::io::IsTerminal` tells
   whether a stream is a terminal, and `terminal::width_of` measures its width.
 - `Element::tone`.
-- `facts::color_from`. `Facts::resolve` decides about color.
+- `facts::color_from`. `TerminalProfile::resolve` decides about color.
 
 ## [0.4.0-beta.13] - 2026-12-28
 

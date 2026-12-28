@@ -4,11 +4,11 @@
 //! [`ShutdownRequest::forced`]) and pass it to
 //! [`RunningServer::shutdown`](crate::RunningServer::shutdown),
 //! [`PhpPool::shutdown`](crate::PhpPool::shutdown), or
-//! [`ServerControl::shutdown`](crate::ServerControl::shutdown). The host then
+//! [`HostControl::shutdown`](crate::HostControl::shutdown). The host then
 //! moves forward through [`ShutdownPhase`] stages:
 //!
 //! ```text
-//! Running -> Draining -> Cancelling -> Forced -> Stopped
+//! Running -> Draining -> Canceling -> Forced -> Stopped
 //! ```
 //!
 //! This crate does not install OS signal handlers; wire `SIGINT`/`SIGTERM` in
@@ -20,24 +20,24 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 /// Snapshot of the host's shutdown state at one point in time.
-pub struct ControlSnapshot {
+pub struct ShutdownSnapshot {
     /// Counter incremented each time a shutdown request is applied.
-    pub generation: u64,
+    pub revision: u64,
     /// Current stage in the shutdown lifecycle.
     pub phase: ShutdownPhase,
     /// Optional human-readable reason for the shutdown (for example `"SIGTERM"`).
     pub reason: Option<String>,
-    /// Elapsed time after shutdown began when in-flight requests start being cancelled.
+    /// Elapsed time after shutdown began when in-flight requests start being canceled.
     pub soft_deadline: Option<Duration>,
     /// Elapsed time after shutdown began when remaining workers are forcefully killed.
     pub hard_deadline: Option<Duration>,
 }
 
-impl ControlSnapshot {
+impl ShutdownSnapshot {
     /// Returns `true` when the host is still [`ShutdownPhase::Running`] and
     /// accepting new requests.
     pub fn admits_work(&self) -> bool {
-        self.phase == ShutdownPhase::Running
+        self.phase.admits_work()
     }
 }
 
@@ -50,8 +50,8 @@ pub enum ShutdownPhase {
     Running,
     /// Stopped accepting new requests while giving in-flight requests time to finish.
     Draining,
-    /// Drain deadline elapsed; actively cancelling requests still running.
-    Cancelling,
+    /// Drain deadline elapsed; actively canceling requests still running.
+    Canceling,
     /// Hard deadline elapsed (or forced shutdown requested); killing remaining workers immediately.
     Forced,
     /// Every request has ended and every worker process has been reaped.
@@ -60,16 +60,28 @@ pub enum ShutdownPhase {
 
 impl ShutdownPhase {
     /// Returns the lowercase name used in status JSON and logs
-    /// (`"running"`, `"draining"`, `"cancelling"`, `"forced"`, or `"stopped"`).
+    /// (`"running"`, `"draining"`, `"canceling"`, `"forced"`, or `"stopped"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Running => "running",
             Self::Draining => "draining",
-            Self::Cancelling => "cancelling",
+            Self::Canceling => "canceling",
             Self::Forced => "forced",
             Self::Stopped => "stopped",
         }
+    }
+
+    /// Reports whether the host may accept new work in this phase.
+    #[must_use]
+    pub const fn admits_work(self) -> bool {
+        matches!(self, Self::Running)
+    }
+
+    /// Reports whether the host has reached its final stopped phase.
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Stopped)
     }
 }
 
@@ -159,7 +171,7 @@ impl ShutdownRequestBuilder {
     }
 
     /// Sets how long in-flight requests may finish before the host begins
-    /// cancelling them.
+    /// canceling them.
     pub fn drain(mut self, duration: Duration) -> Self {
         self.request.soft_deadline = Some(ShutdownDeadline::Relative(duration));
         self
@@ -173,7 +185,7 @@ impl ShutdownRequestBuilder {
         self
     }
 
-    /// Sets the monotonic instant when the host begins cancelling in-flight requests.
+    /// Sets the monotonic instant when the host begins canceling in-flight requests.
     ///
     /// Pair with [`Self::deadline_at`] (do not mix relative durations and absolute instants).
     pub fn drain_until(mut self, instant: Instant) -> Self {
@@ -258,38 +270,38 @@ impl std::error::Error for ShutdownRequestError {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Error returned when a shutdown request cannot be applied.
 #[non_exhaustive]
-pub enum ControlError {
-    /// The `u64` shutdown generation counter reached `u64::MAX`.
-    GenerationExhausted,
+pub enum ShutdownError {
+    /// The `u64` shutdown revision counter reached `u64::MAX`.
+    RevisionExhausted,
 }
 
-impl std::fmt::Display for ControlError {
+impl std::fmt::Display for ShutdownError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("shutdown generation is exhausted")
+        formatter.write_str("shutdown revision is exhausted")
     }
 }
 
-impl std::error::Error for ControlError {}
+impl std::error::Error for ShutdownError {}
 
 #[derive(Debug)]
 /// Pure state machine tracking host shutdown phases and deadlines.
 ///
-/// Phases only move forward (`Running` -> `Draining` -> `Cancelling` ->
+/// Phases only move forward (`Running` -> `Draining` -> `Canceling` ->
 /// `Forced` -> `Stopped`), and repeated shutdown requests can tighten deadlines
 /// or escalate to `Forced`, never relax them.
-pub(crate) struct HostControl {
-    generation: u64,
+pub(crate) struct ShutdownTracker {
+    revision: u64,
     phase: ShutdownPhase,
     reason: Option<String>,
     soft_deadline: Option<Duration>,
     hard_deadline: Option<Duration>,
 }
 
-impl HostControl {
-    /// Creates a controller starting in [`ShutdownPhase::Running`].
-    pub fn running(generation: u64) -> Self {
+impl ShutdownTracker {
+    /// Creates a tracker starting in [`ShutdownPhase::Running`].
+    pub fn running(revision: u64) -> Self {
         Self {
-            generation,
+            revision,
             phase: ShutdownPhase::Running,
             reason: None,
             soft_deadline: None,
@@ -298,9 +310,9 @@ impl HostControl {
     }
 
     /// Returns a snapshot of the current shutdown state.
-    pub fn snapshot(&self) -> ControlSnapshot {
-        ControlSnapshot {
-            generation: self.generation,
+    pub fn snapshot(&self) -> ShutdownSnapshot {
+        ShutdownSnapshot {
+            revision: self.revision,
             phase: self.phase,
             reason: self.reason.clone(),
             soft_deadline: self.soft_deadline,
@@ -314,18 +326,18 @@ impl HostControl {
     ///
     /// # Errors
     ///
-    /// Returns [`ControlError::GenerationExhausted`] if the `u64` generation
+    /// Returns [`ShutdownError::RevisionExhausted`] if the `u64` revision
     /// counter would overflow.
     pub(crate) fn request_shutdown_at(
         &mut self,
         request: ShutdownRequest,
         origin: Instant,
-    ) -> Result<ControlSnapshot, ControlError> {
+    ) -> Result<ShutdownSnapshot, ShutdownError> {
         let request = request.relative_to(origin);
-        self.generation = self
-            .generation
+        self.revision = self
+            .revision
             .checked_add(1)
-            .ok_or(ControlError::GenerationExhausted)?;
+            .ok_or(ShutdownError::RevisionExhausted)?;
         self.reason = request.reason.or_else(|| self.reason.take());
         self.soft_deadline = earlier_deadline(
             self.soft_deadline,
@@ -347,7 +359,7 @@ impl HostControl {
 
     /// Advances the shutdown phase based on `elapsed` time since shutdown
     /// began and the number of unfinished leases (`active_leases`).
-    pub fn advance(&mut self, elapsed: Duration, active_leases: usize) -> ControlSnapshot {
+    pub fn advance(&mut self, elapsed: Duration, active_leases: usize) -> ShutdownSnapshot {
         if self.phase == ShutdownPhase::Draining && active_leases == 0 {
             self.phase = ShutdownPhase::Stopped;
         } else if self.phase == ShutdownPhase::Draining
@@ -355,7 +367,7 @@ impl HostControl {
                 .soft_deadline
                 .is_some_and(|deadline| elapsed >= deadline)
         {
-            self.phase = ShutdownPhase::Cancelling;
+            self.phase = ShutdownPhase::Canceling;
         }
 
         if self.phase != ShutdownPhase::Stopped
@@ -370,7 +382,7 @@ impl HostControl {
     }
 
     /// Marks shutdown complete ([`ShutdownPhase::Stopped`]) after all workers have exited.
-    pub fn mark_stopped(&mut self) -> ControlSnapshot {
+    pub fn mark_stopped(&mut self) -> ShutdownSnapshot {
         self.phase = ShutdownPhase::Stopped;
 
         self.snapshot()
@@ -417,7 +429,7 @@ mod tests {
             .deadline_at(origin + Duration::from_secs(4))
             .build()
             .expect("ordered deadlines");
-        let mut control = HostControl::running(1);
+        let mut control = ShutdownTracker::running(1);
 
         let snapshot = control
             .request_shutdown_at(request, origin)
@@ -428,8 +440,8 @@ mod tests {
     }
 
     #[test]
-    fn graceful_shutdown_drains_before_cancelling_and_forcing() {
-        let mut control = HostControl::running(4);
+    fn graceful_shutdown_drains_before_canceling_and_forcing() {
+        let mut control = ShutdownTracker::running(4);
         let request = ShutdownRequest::graceful()
             .reason("deploy")
             .drain(Duration::from_secs(2))
@@ -446,7 +458,7 @@ mod tests {
         );
         assert_eq!(
             control.advance(Duration::from_secs(2), 1).phase,
-            ShutdownPhase::Cancelling
+            ShutdownPhase::Canceling
         );
         assert_eq!(
             control.advance(Duration::from_secs(4), 1).phase,
@@ -456,7 +468,7 @@ mod tests {
 
     #[test]
     fn empty_pool_finishes_a_graceful_drain() {
-        let mut control = HostControl::running(0);
+        let mut control = ShutdownTracker::running(0);
         let request = ShutdownRequest::graceful().build().expect("valid request");
 
         control
@@ -471,7 +483,7 @@ mod tests {
 
     #[test]
     fn later_shutdown_requests_cannot_downgrade_or_extend_shutdown() {
-        let mut control = HostControl::running(0);
+        let mut control = ShutdownTracker::running(0);
 
         control
             .request_shutdown_at(

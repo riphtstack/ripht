@@ -11,8 +11,8 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use ripht::Config;
 use ripht::PhpBuild;
-use ripht::RiphtConfig;
 use ripht::config::{ConfigOverrides, PhpSelection};
 use ripht_runtime_manifest::cargo_selection::{
     BUILD_ENV, CargoPhpSource, CargoPrefixOrigin, HOME_ENV, PROJECT_ENV, STORE_ENV,
@@ -92,7 +92,7 @@ impl BuildChoice {
 
 impl DoctorBuilds {
     pub(super) fn inspect(
-        config: &RiphtConfig,
+        config: &Config,
         config_file: Option<&Path>,
         bundle: &PhpBuild,
         worker: Option<&Worker>,
@@ -192,22 +192,19 @@ fn differs_in_version(left: &BuildChoice, right: &BuildChoice) -> bool {
 /// Reports the PHP build used by `ripht run` on Windows (always the PHP built
 /// into `ripht.exe`).
 #[cfg(windows)]
-fn run_choice(_config: &RiphtConfig) -> BuildChoice {
+fn run_choice(_config: &Config) -> BuildChoice {
     BuildChoice::selected(ripht::execution::PHP_VERSION, None, "built into Ripht")
 }
 
 #[cfg(unix)]
-fn run_choice(config: &RiphtConfig) -> BuildChoice {
+fn run_choice(config: &Config) -> BuildChoice {
     match handoff::select_php(config) {
-        Ok(PhpSelection::Builtin { explicit }) => BuildChoice::selected(
-            ripht::execution::PHP_VERSION,
-            None,
-            if explicit {
-                "from RIPHT_PHP_BUILD"
-            } else {
-                "built into Ripht"
-            },
-        ),
+        Ok(PhpSelection::ExplicitBuiltin) => {
+            BuildChoice::selected(ripht::execution::PHP_VERSION, None, "from RIPHT_PHP_BUILD")
+        }
+        Ok(PhpSelection::FallbackBuiltin) => {
+            BuildChoice::selected(ripht::execution::PHP_VERSION, None, "built into Ripht")
+        }
         Ok(selection) => {
             let Some((lease, source)) = described(&selection) else {
                 unreachable!("installed PHP selection")
@@ -224,7 +221,7 @@ fn run_choice(config: &RiphtConfig) -> BuildChoice {
     }
 }
 
-fn selection_source(config: &RiphtConfig, id: &BuildId) -> Option<String> {
+fn selection_source(config: &Config, id: &BuildId) -> Option<String> {
     let selection = handoff::select_php(config).ok()?;
     let (lease, source) = described(&selection)?;
     (lease.build_id() == id).then_some(source)
@@ -237,7 +234,7 @@ fn described(
         PhpSelection::Environment(lease) => Some((lease, "from RIPHT_PHP_BUILD".into())),
         PhpSelection::Project { file, build } => Some((build, format!("from {}", file.display()))),
         PhpSelection::GlobalDefault(lease) => Some((lease, "from your default".into())),
-        PhpSelection::Builtin { .. } => None,
+        PhpSelection::ExplicitBuiltin | PhpSelection::FallbackBuiltin => None,
     }
 }
 

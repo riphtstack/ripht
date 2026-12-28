@@ -2,7 +2,7 @@
 //! host while PHP is running.
 //!
 //! [`HostPort`] is the public API used inside native functions. It writes
-//! frames through [`HostRequestWriter`] and returns bounded [`HostCallOutcome`]
+//! frames through [`HostWriter`] and returns bounded [`HostOutcome`]
 //! values.
 
 use std::fmt;
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use ripht_php_protocol::{
     HOST_CALL_FRAME_LIMIT, HOST_REQUEST_FRAME_LIMIT, HostCallFailure, HostCallResult, HostDecision,
-    HostRequestKind, WorkerIdentity, WorkerResponseFrame, validate_host_call_payload,
+    HostRequestKind, WorkerIdentity, WorkerResponseFrame, ensure_host_call_payload,
 };
 use ripht_php_sapi::ExecutionControl;
 
@@ -34,7 +34,7 @@ pub const MAX_HOST_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// Intentionally exhaustive so callers translating outcomes for PHP must handle
 /// every variant explicitly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HostCallOutcome<R = HostDecision> {
+pub enum HostOutcome<R = HostDecision> {
     /// The host answered.
     Reply(R),
     /// No reply arrived within the call's timeout.
@@ -62,7 +62,7 @@ pub enum HostCallOutcome<R = HostDecision> {
     Unavailable,
 }
 
-impl<R> HostCallOutcome<R> {
+impl<R> HostOutcome<R> {
     /// Returns the short snake_case code reported to PHP for this outcome.
     #[must_use]
     pub const fn code(&self) -> &'static str {
@@ -113,24 +113,22 @@ pub(crate) trait HostFrameWriter: Send + Sync {
 /// Handle to the current request's response pipe used by [`HostPort`] to write
 /// host-bound frames without interleaving them with PHP response frames.
 ///
-/// Obtained from [`WorkerResponseSession::host_request_writer`](crate::WorkerResponseSession::host_request_writer)
+/// Obtained from [`WorkerResponseSession::host_writer`](crate::WorkerResponseSession::host_writer)
 /// so both sides share the same writer lock.
 #[derive(Clone)]
-pub struct HostRequestWriter {
+pub struct HostWriter {
     transport: Arc<dyn HostFrameWriter>,
 }
 
-impl HostRequestWriter {
+impl HostWriter {
     pub(crate) fn new(transport: Arc<dyn HostFrameWriter>) -> Self {
         Self { transport }
     }
 }
 
-impl fmt::Debug for HostRequestWriter {
+impl fmt::Debug for HostWriter {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("HostRequestWriter")
-            .finish_non_exhaustive()
+        formatter.debug_struct("HostWriter").finish_non_exhaustive()
     }
 }
 
@@ -139,7 +137,7 @@ struct PortInner {
     identity: WorkerIdentity,
     mailbox: Arc<Mailbox>,
     control: Arc<ExecutionControl>,
-    writer: HostRequestWriter,
+    writer: HostWriter,
 }
 
 /// Request-scoped channel that lets a Rust native function call back to the
@@ -155,7 +153,7 @@ struct PortInner {
 /// Attached to each request through `ExecutionOptions::request_state` and read
 /// inside native functions with `Call::request_state::<HostPort>()`. Clones are
 /// cheap and bound to that single request: once the request completes, every
-/// clone returns [`HostCallOutcome::Unavailable`].
+/// clone returns [`HostOutcome::Unavailable`].
 ///
 /// # Guarantees
 ///
@@ -166,7 +164,7 @@ struct PortInner {
 ///   blocked call right after applying a cancel, client-close, or deadline
 ///   control frame—no polling loop.
 /// - **One call at a time:** a second concurrent call on the same request is
-///   rejected immediately with [`HostCallOutcome::Busy`].
+///   rejected immediately with [`HostOutcome::Busy`].
 /// - **Atomic frame writes:** each frame is encoded into one buffer and written
 ///   under the response session's lock, so it never splits a PHP response frame
 ///   and never arrives after `RequestDone`.
@@ -192,7 +190,7 @@ impl HostPort {
         identity: WorkerIdentity,
         mailbox: Arc<Mailbox>,
         control: Arc<ExecutionControl>,
-        writer: HostRequestWriter,
+        writer: HostWriter,
     ) -> Self {
         Self {
             inner: Arc::new(PortInner {
@@ -212,21 +210,21 @@ impl HostPort {
     /// closed pipe, or an earlier abort), nothing is written to the host.
     ///
     /// When multiple conditions hold at once, precedence is:
-    /// 1. [`HostCallOutcome::Reply`]
-    /// 2. [`HostCallOutcome::Unavailable`] (request ended)
-    /// 3. [`HostCallOutcome::Shutdown`] (host pipe closed)
-    /// 4. [`HostCallOutcome::DeadlineExceeded`]
-    /// 5. [`HostCallOutcome::ClientClosed`]
-    /// 6. [`HostCallOutcome::HostAbort`]
-    /// 7. [`HostCallOutcome::TimedOut`]
+    /// 1. [`HostOutcome::Reply`]
+    /// 2. [`HostOutcome::Unavailable`] (request ended)
+    /// 3. [`HostOutcome::Shutdown`] (host pipe closed)
+    /// 4. [`HostOutcome::DeadlineExceeded`]
+    /// 5. [`HostOutcome::ClientClosed`]
+    /// 6. [`HostOutcome::HostAbort`]
+    /// 7. [`HostOutcome::TimedOut`]
     ///
-    /// Returns [`HostCallOutcome::Busy`] if another call on this request is
-    /// still waiting, or [`HostCallOutcome::WriteFailed`] if writing the frame
+    /// Returns [`HostOutcome::Busy`] if another call on this request is
+    /// still waiting, or [`HostOutcome::WriteFailed`] if writing the frame
     /// fails (which also poisons the response session).
     ///
     /// Bound `timeout` with `Call::execution_time_remaining()` so waiting does
     /// not overrun PHP's `max_execution_time`.
-    pub fn request(&self, kind: HostRequestKind, timeout: Duration) -> HostCallOutcome {
+    pub fn request(&self, kind: HostRequestKind, timeout: Duration) -> HostOutcome {
         let inner = &*self.inner;
 
         self.exchange(timeout, HOST_REQUEST_FRAME_LIMIT, |call_id| {
@@ -254,7 +252,7 @@ impl HostPort {
     /// Like [`request`](Self::request), this does not clamp `timeout` to PHP's
     /// `max_execution_time`.
     pub fn call(&self, name: &str, payload: &[u8], timeout: Duration) -> HostCallResult {
-        if validate_host_call_payload(payload).is_err() {
+        if ensure_host_call_payload(payload).is_err() {
             return payload_too_large("the call", payload.len());
         }
 
@@ -273,8 +271,8 @@ impl HostPort {
         });
 
         match outcome {
-            HostCallOutcome::Reply(HostCallResult::Ok { payload })
-                if validate_host_call_payload(&payload).is_err() =>
+            HostOutcome::Reply(HostCallResult::Ok { payload })
+                if ensure_host_call_payload(&payload).is_err() =>
             {
                 payload_too_large("the reply", payload.len())
             }
@@ -289,7 +287,7 @@ impl HostPort {
         timeout: Duration,
         frame_limit: usize,
         frame: impl FnOnce(u64) -> WorkerResponseFrame,
-    ) -> HostCallOutcome<T> {
+    ) -> HostOutcome<T> {
         let inner = &*self.inner;
         let limit = call_limit(Instant::now(), timeout);
         let call = match inner.mailbox.begin_call::<T>() {
@@ -311,8 +309,8 @@ impl HostPort {
 
         match written {
             Ok(HostFrameWrite::Written) => call.wait(limit, &inner.control),
-            Ok(HostFrameWrite::RequestEnded) => HostCallOutcome::Unavailable,
-            Err(_) => HostCallOutcome::WriteFailed,
+            Ok(HostFrameWrite::RequestEnded) => HostOutcome::Unavailable,
+            Err(_) => HostOutcome::WriteFailed,
         }
     }
 }
@@ -328,35 +326,35 @@ fn payload_too_large(whose: &str, length: usize) -> HostCallResult {
 }
 
 /// The host's answer, or the failure a call that ended without one reports.
-fn call_result(outcome: HostCallOutcome<HostCallResult>) -> HostCallResult {
+fn call_result(outcome: HostOutcome<HostCallResult>) -> HostCallResult {
     let (reason, message) = match outcome {
-        HostCallOutcome::Reply(result) => return result,
-        HostCallOutcome::TimedOut => (
+        HostOutcome::Reply(result) => return result,
+        HostOutcome::TimedOut => (
             HostCallFailure::Timeout,
             "the host did not answer within the call's wait",
         ),
-        HostCallOutcome::HostAbort => (HostCallFailure::HostAbort, "the host aborted the request"),
-        HostCallOutcome::ClientClosed => (
+        HostOutcome::HostAbort => (HostCallFailure::HostAbort, "the host aborted the request"),
+        HostOutcome::ClientClosed => (
             HostCallFailure::ClientClosed,
             "the client closed the connection",
         ),
-        HostCallOutcome::DeadlineExceeded => (
+        HostOutcome::DeadlineExceeded => (
             HostCallFailure::DeadlineExceeded,
             "the request's deadline passed",
         ),
-        HostCallOutcome::Shutdown => (
+        HostOutcome::Shutdown => (
             HostCallFailure::ShuttingDown,
             "the host's stream to this worker closed",
         ),
-        HostCallOutcome::WriteFailed => (
+        HostOutcome::WriteFailed => (
             HostCallFailure::ShuttingDown,
             "the call could not be sent to the host",
         ),
-        HostCallOutcome::Busy => (
+        HostOutcome::Busy => (
             HostCallFailure::Busy,
             "another host call on this request is still waiting",
         ),
-        HostCallOutcome::Unavailable => (HostCallFailure::ShuttingDown, "the request has ended"),
+        HostOutcome::Unavailable => (HostCallFailure::ShuttingDown, "the request has ended"),
     };
 
     HostCallResult::failed(reason, message)
@@ -479,7 +477,7 @@ mod tests {
                 request_id,
                 worker(),
             );
-            let execution = execution.with_host_writer(session.host_request_writer());
+            let execution = execution.with_host_writer(session.host_writer());
             let port = execution.host_port().expect("port").clone();
 
             Active {
@@ -557,7 +555,7 @@ mod tests {
         port: &HostPort,
         kind: HostRequestKind,
         timeout: Duration,
-    ) -> JoinHandle<(HostCallOutcome, Instant)> {
+    ) -> JoinHandle<(HostOutcome, Instant)> {
         let port = port.clone();
 
         thread::spawn(move || {
@@ -598,7 +596,7 @@ mod tests {
             .next_request()
             .expect("read request")
             .expect("request")
-            .with_host_writer(session.host_request_writer());
+            .with_host_writer(session.host_writer());
         let (payload, _options) = execution.into_payload_and_options();
 
         assert_eq!(payload, "payload");
@@ -618,7 +616,7 @@ mod tests {
 
         let (outcome, _) = call.join().expect("call");
 
-        assert_eq!(outcome, HostCallOutcome::Reply(HostDecision::Accepted));
+        assert_eq!(outcome, HostOutcome::Reply(HostDecision::Accepted));
 
         wire.finish(active);
     }
@@ -670,7 +668,7 @@ mod tests {
 
             round_trips.push(started.elapsed());
 
-            assert_eq!(outcome, HostCallOutcome::Reply(HostDecision::Accepted));
+            assert_eq!(outcome, HostOutcome::Reply(HostDecision::Accepted));
         }
 
         round_trips.sort_unstable();
@@ -698,7 +696,7 @@ mod tests {
     /// The write of a control frame to the blocked call's return, over repeated
     /// requests, for one action. Returns the slowest wake and the outcome each
     /// time.
-    fn control_wakes(action: WorkerControlAction) -> Vec<(HostCallOutcome, Duration)> {
+    fn control_wakes(action: WorkerControlAction) -> Vec<(HostOutcome, Duration)> {
         const RUNS: u64 = 10;
 
         let wire = Wire::new();
@@ -724,7 +722,7 @@ mod tests {
         wakes
     }
 
-    fn assert_control_wakes(action: WorkerControlAction, expected: HostCallOutcome) {
+    fn assert_control_wakes(action: WorkerControlAction, expected: HostOutcome) {
         let wakes = control_wakes(action);
         let mut latencies = wakes
             .iter()
@@ -750,36 +748,30 @@ mod tests {
 
     #[test]
     fn a_host_abort_wakes_the_blocked_call() {
-        assert_control_wakes(WorkerControlAction::HostAbort, HostCallOutcome::HostAbort);
+        assert_control_wakes(WorkerControlAction::HostAbort, HostOutcome::HostAbort);
     }
 
     #[test]
     fn a_client_close_wakes_the_blocked_call() {
-        assert_control_wakes(
-            WorkerControlAction::ClientClosed,
-            HostCallOutcome::ClientClosed,
-        );
+        assert_control_wakes(WorkerControlAction::ClientClosed, HostOutcome::ClientClosed);
     }
 
     #[test]
     fn a_deadline_control_wakes_the_blocked_call() {
         assert_control_wakes(
             WorkerControlAction::DeadlineExceeded,
-            HostCallOutcome::DeadlineExceeded,
+            HostOutcome::DeadlineExceeded,
         );
     }
 
     #[test]
     fn a_signal_that_arrived_before_the_call_ends_it_at_once_and_writes_nothing() {
         let cases = [
-            (WorkerControlAction::HostAbort, HostCallOutcome::HostAbort),
-            (
-                WorkerControlAction::ClientClosed,
-                HostCallOutcome::ClientClosed,
-            ),
+            (WorkerControlAction::HostAbort, HostOutcome::HostAbort),
+            (WorkerControlAction::ClientClosed, HostOutcome::ClientClosed),
             (
                 WorkerControlAction::DeadlineExceeded,
-                HostCallOutcome::DeadlineExceeded,
+                HostOutcome::DeadlineExceeded,
             ),
         ];
         let wire = Wire::new();
@@ -817,7 +809,7 @@ mod tests {
         let outcome = active.port.request(HostRequestKind::Status, NEVER);
         let elapsed = started.elapsed();
 
-        assert_eq!(outcome, HostCallOutcome::DeadlineExceeded);
+        assert_eq!(outcome, HostOutcome::DeadlineExceeded);
         assert!(
             elapsed >= deadline,
             "ended {elapsed:?} in, before {deadline:?}"
@@ -854,7 +846,7 @@ mod tests {
 
             println!("250 ms timeout run {run}: ended after {elapsed:?}");
 
-            assert_eq!(outcome, HostCallOutcome::TimedOut);
+            assert_eq!(outcome, HostOutcome::TimedOut);
             assert!(elapsed >= timeout, "ended {elapsed:?} in");
             assert!(elapsed <= timeout * 4, "ended {elapsed:?} in");
 
@@ -869,7 +861,7 @@ mod tests {
 
         assert_eq!(
             active.port.request(HostRequestKind::Status, Duration::ZERO),
-            HostCallOutcome::TimedOut
+            HostOutcome::TimedOut
         );
 
         wire.assert_nothing_written();
@@ -909,9 +901,9 @@ mod tests {
 
         let (outcome, _) = call.join().expect("call");
 
-        assert_eq!(outcome, HostCallOutcome::Shutdown);
+        assert_eq!(outcome, HostOutcome::Shutdown);
         assert!(
-            active.control.is_cancelled(),
+            active.control.is_canceled(),
             "the request is canceled after the mailbox closes"
         );
         assert!(matches!(
@@ -951,7 +943,7 @@ mod tests {
             .expect("read request")
             .expect("request");
         let session = WorkerResponseSession::new(response, 11, worker());
-        let execution = execution.with_host_writer(session.host_request_writer());
+        let execution = execution.with_host_writer(session.host_writer());
         let port = execution.host_port().expect("port").clone();
         let call = call_in_background(&port, HostRequestKind::Status, NEVER);
 
@@ -963,7 +955,7 @@ mod tests {
 
         let (outcome, _) = call.join().expect("call");
 
-        assert_eq!(outcome, HostCallOutcome::Shutdown);
+        assert_eq!(outcome, HostOutcome::Shutdown);
         assert!(matches!(
             input.join(),
             Err(WorkerInputError::ReaderPanicked)
@@ -984,7 +976,7 @@ mod tests {
 
         let (outcome, _) = call.join().expect("call");
 
-        assert_eq!(outcome, HostCallOutcome::Reply(HostDecision::Accepted));
+        assert_eq!(outcome, HostOutcome::Reply(HostDecision::Accepted));
 
         wire.finish(active);
     }
@@ -1001,7 +993,7 @@ mod tests {
 
         wire.next_host_request();
 
-        assert_eq!(call.join().expect("call").0, HostCallOutcome::TimedOut);
+        assert_eq!(call.join().expect("call").0, HostOutcome::TimedOut);
 
         wire.finish(first);
         wire.reply(11, worker(), 1, refusal());
@@ -1016,7 +1008,7 @@ mod tests {
 
         assert_eq!(
             call.join().expect("call").0,
-            HostCallOutcome::Reply(HostDecision::Accepted)
+            HostOutcome::Reply(HostDecision::Accepted)
         );
 
         wire.finish(second);
@@ -1031,7 +1023,7 @@ mod tests {
             active
                 .port
                 .request(HostRequestKind::Status, Duration::from_millis(20)),
-            HostCallOutcome::TimedOut
+            HostOutcome::TimedOut
         );
         assert_eq!(wire.next_host_request().1, 1);
 
@@ -1045,7 +1037,7 @@ mod tests {
 
         assert_eq!(
             call.join().expect("call").0,
-            HostCallOutcome::Reply(HostDecision::Accepted)
+            HostOutcome::Reply(HostDecision::Accepted)
         );
 
         wire.finish(active);
@@ -1060,14 +1052,14 @@ mod tests {
 
         assert_eq!(
             active.port.request(HostRequestKind::Drain, NEVER),
-            HostCallOutcome::Busy
+            HostOutcome::Busy
         );
 
         wire.reply(11, worker(), call_id, HostDecision::Accepted);
 
         assert_eq!(
             call.join().expect("call").0,
-            HostCallOutcome::Reply(HostDecision::Accepted)
+            HostOutcome::Reply(HostDecision::Accepted)
         );
 
         wire.assert_nothing_written();
@@ -1084,7 +1076,7 @@ mod tests {
 
         assert_eq!(
             port.request(HostRequestKind::Status, NEVER),
-            HostCallOutcome::Unavailable
+            HostOutcome::Unavailable
         );
 
         wire.assert_nothing_written();
@@ -1110,13 +1102,13 @@ mod tests {
             worker(),
             Arc::new(Mailbox::default()),
             Arc::new(ExecutionControl::default()),
-            session.host_request_writer(),
+            session.host_writer(),
         );
 
         for _ in 0..2 {
             assert_eq!(
                 port.request(HostRequestKind::Status, NEVER),
-                HostCallOutcome::WriteFailed,
+                HostOutcome::WriteFailed,
                 "a failed write must not leave the call pending"
             );
         }
@@ -1134,7 +1126,7 @@ mod tests {
 
         assert_eq!(
             active.port.request(HostRequestKind::Status, NEVER),
-            HostCallOutcome::WriteFailed
+            HostOutcome::WriteFailed
         );
 
         let completed = wire
@@ -1296,14 +1288,14 @@ mod tests {
 
         assert_eq!(
             request.join().expect("request").0,
-            HostCallOutcome::Reply(HostDecision::Accepted)
+            HostOutcome::Reply(HostDecision::Accepted)
         );
 
         assert_eq!(
             active
                 .port
                 .request(HostRequestKind::Status, Duration::from_millis(20)),
-            HostCallOutcome::TimedOut
+            HostOutcome::TimedOut
         );
         assert_eq!(wire.next_host_request().1, 3);
 
@@ -1336,15 +1328,15 @@ mod tests {
     #[test]
     fn every_outcome_has_a_distinct_stable_code() {
         let outcomes = [
-            (HostCallOutcome::Reply(HostDecision::Accepted), "reply"),
-            (HostCallOutcome::TimedOut, "timeout"),
-            (HostCallOutcome::HostAbort, "host_abort"),
-            (HostCallOutcome::ClientClosed, "client_closed"),
-            (HostCallOutcome::DeadlineExceeded, "deadline_exceeded"),
-            (HostCallOutcome::Shutdown, "shutdown"),
-            (HostCallOutcome::WriteFailed, "write_failed"),
-            (HostCallOutcome::Busy, "busy"),
-            (HostCallOutcome::Unavailable, "unavailable"),
+            (HostOutcome::Reply(HostDecision::Accepted), "reply"),
+            (HostOutcome::TimedOut, "timeout"),
+            (HostOutcome::HostAbort, "host_abort"),
+            (HostOutcome::ClientClosed, "client_closed"),
+            (HostOutcome::DeadlineExceeded, "deadline_exceeded"),
+            (HostOutcome::Shutdown, "shutdown"),
+            (HostOutcome::WriteFailed, "write_failed"),
+            (HostOutcome::Busy, "busy"),
+            (HostOutcome::Unavailable, "unavailable"),
         ];
 
         for (outcome, code) in outcomes {
@@ -1357,8 +1349,8 @@ mod tests {
 
         assert!(codes.windows(2).all(|pair| pair[0] != pair[1]));
         assert_eq!(
-            HostCallOutcome::Reply(refusal()).code(),
-            HostCallOutcome::Reply(HostDecision::Accepted).code(),
+            HostOutcome::Reply(refusal()).code(),
+            HostOutcome::Reply(HostDecision::Accepted).code(),
             "the code names the outcome, not the decision"
         );
     }

@@ -421,7 +421,7 @@ fn cell(
         if drawn.matches('\n').count() <= lines {
             return drawn;
         }
-        if !human::windowed(child) {
+        if !human::is_windowed(child) {
             return human::clipped(&drawn, lines, inside);
         }
     }
@@ -683,7 +683,7 @@ mod tests {
 
     #[test]
     fn a_fit_child_in_a_column_takes_its_own_lines_and_a_growing_child_the_rest() {
-        let head = crate::element::facts(None, [("one", "1"), ("two", "2")]);
+        let head = crate::element::Element::facts(None, [("one", "1"), ("two", "2")]);
         let own = Measured::default().lines(0, &head, 40, plain(40, Some(10)));
         let rendered = drawn(
             Direction::Column,
@@ -725,7 +725,8 @@ mod tests {
 
     #[test]
     fn a_fit_child_taller_than_the_room_gives_way() {
-        let tall = crate::element::listing(None, (0..20).map(|index| format!("item-{index}")));
+        let tall =
+            crate::element::Element::listing(None, (0..20).map(|index| format!("item-{index}")));
         let rendered = drawn(
             Direction::Column,
             0,
@@ -740,7 +741,8 @@ mod tests {
 
     #[test]
     fn a_one_line_fit_child_never_shrinks_away() {
-        let list = crate::element::listing(None, (0..40).map(|index| format!("item-{index}")));
+        let list =
+            crate::element::Element::listing(None, (0..40).map(|index| format!("item-{index}")));
         let rendered = drawn(
             Direction::Column,
             0,
@@ -790,7 +792,8 @@ mod tests {
 
     #[test]
     fn a_growing_child_gives_up_its_room_before_a_fit_child_shrinks() {
-        let tall = crate::element::listing(None, (0..20).map(|index| format!("item-{index}")));
+        let tall =
+            crate::element::Element::listing(None, (0..20).map(|index| format!("item-{index}")));
         let rendered = drawn(
             Direction::Column,
             0,
@@ -826,7 +829,8 @@ mod tests {
 
     #[test]
     fn a_two_line_box_shows_its_first_line_and_counts_the_rest() {
-        let list = crate::element::listing(None, (0..5).map(|index| format!("item-{index}")));
+        let list =
+            crate::element::Element::listing(None, (0..5).map(|index| format!("item-{index}")));
         let rendered = drawn(
             Direction::Column,
             0,
@@ -989,8 +993,9 @@ mod tests {
 
     #[test]
     fn a_layout_counts_the_lines_it_draws_with_no_height_limit() {
-        let items =
-            |count: usize| crate::element::listing(None, (0..count).map(|i| format!("item-{i}")));
+        let items = |count: usize| {
+            crate::element::Element::listing(None, (0..count).map(|i| format!("item-{i}")))
+        };
         let open = plain(40, None);
         let layouts = [
             (

@@ -7,7 +7,7 @@ use std::process::{Child, Command};
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
-use ripht_host::managed_service::{ManagedService, ManagedServiceConfig, ManagedServiceOutcome};
+use ripht_host::managed_service::{Config, Outcome, Service};
 use ripht_host::process::{ProcessIdentity, ProcessLaunchSpec};
 use ripht_host::service_endpoint::{
     Client, ClientError, Credentials, ENDPOINT_TOKEN_ENV, Endpoint, EndpointConfig, EndpointError,
@@ -22,7 +22,7 @@ fn generation() -> NonZeroU64 {
     NonZeroU64::new(41).expect("generation")
 }
 
-async fn fixture(endpoint: EndpointConfig) -> (ManagedService, Endpoint, Credentials) {
+async fn fixture(endpoint: EndpointConfig) -> (Service, Endpoint, Credentials) {
     let reservation = Endpoint::reserve(generation(), endpoint)
         .await
         .expect("reserve endpoint");
@@ -33,14 +33,14 @@ async fn fixture(endpoint: EndpointConfig) -> (ManagedService, Endpoint, Credent
         ProcessLaunchSpec::new("/bin/sh")
             .arguments([
                 "-c",
-                "test -n \"$RIPHT_MANAGED_SERVICE_ADDR\" && test -n \"$RIPHT_MANAGED_SERVICE_TOKEN\" && test \"$RIPHT_MANAGED_SERVICE_GENERATION\" = 41 || exit 70; exec sleep 30",
+                "test -n \"$RIPHT_MANAGED_SERVICE_ADDRESS\" && test -n \"$RIPHT_MANAGED_SERVICE_TOKEN\" && test \"$RIPHT_MANAGED_SERVICE_RUN_ID\" = 41 || exit 70; exec sleep 30",
             ]),
     );
-    let service = ManagedService::launch(ManagedServiceConfig::new(launch, generation()))
+    let service = Service::launch(Config::new(launch, generation()))
         .await
         .expect("launch service");
     let endpoint = reservation
-        .start(service.controller.clone())
+        .start(service.control.clone())
         .expect("start endpoint");
 
     (service, endpoint, credentials)
@@ -73,7 +73,7 @@ async fn public_client_attaches_reconnects_and_drives_typed_lifecycle() {
         .expect("service completion");
     assert!(matches!(
         completion.status.outcome,
-        Some(ManagedServiceOutcome::Stopped { forced: false, .. })
+        Some(Outcome::Stopped { forced: false, .. })
     ));
     endpoint.shutdown().await;
 }
@@ -112,7 +112,7 @@ async fn accepted_stop_cancels_soft_signal_but_keeps_hard_deadline() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
         service
-            .controller
+            .control
             .subscribe()
             .borrow()
             .root
@@ -127,7 +127,7 @@ async fn accepted_stop_cancels_soft_signal_but_keeps_hard_deadline() {
         .expect("forced-stop completion");
     assert!(matches!(
         completion.status.outcome,
-        Some(ManagedServiceOutcome::Stopped { forced: true, .. })
+        Some(Outcome::Stopped { forced: true, .. })
     ));
     endpoint.shutdown().await;
 }
@@ -145,7 +145,7 @@ async fn attachment_activity_wakes_once_per_new_exact_client() {
             raw_exchange(
                 &credentials,
                 json!({
-                    "version": 2, "generation": generation().get(), "client": client,
+                    "version": 3, "run_id": generation().get(), "client": client,
                     "sequence": 1, "command": {"kind": "attach", "role": "event_worker"}
                 }),
             )
@@ -166,7 +166,7 @@ async fn attachment_activity_wakes_once_per_new_exact_client() {
             raw_exchange(
                 &credentials,
                 json!({
-                    "version": 2, "generation": generation().get(),
+                    "version": 3, "run_id": generation().get(),
                     "client": {"pid": std::process::id(), "start_token": 991},
                     "sequence": 2, "command": {"kind": "observe"}
                 }),
@@ -244,7 +244,7 @@ async fn observer_marks_each_delivered_revision_seen_before_waiting_again() {
             raw_exchange(
                 &credentials,
                 json!({
-                    "version": 2, "generation": generation().get(), "client": client_identity,
+                    "version": 3, "run_id": generation().get(), "client": client_identity,
                     "sequence": 1, "command": {"kind": "attach", "role": "master"}
                 }),
             )
@@ -284,7 +284,7 @@ async fn observer_marks_each_delivered_revision_seen_before_waiting_again() {
             raw_exchange(
                 &credentials,
                 json!({
-                    "version": 2, "generation": generation().get(), "client": client_identity,
+                    "version": 3, "run_id": generation().get(), "client": client_identity,
                     "sequence": 2, "command": {"kind": "ready"}
                 }),
             )
@@ -317,7 +317,7 @@ async fn observer_marks_each_delivered_revision_seen_before_waiting_again() {
             raw_exchange(
                 &credentials,
                 json!({
-                    "version": 2, "generation": generation().get(), "client": client_identity,
+                    "version": 3, "run_id": generation().get(), "client": client_identity,
                     "sequence": 3, "command": {
                         "kind": "health", "health": {"kind": "healthy"}
                     }
@@ -384,7 +384,7 @@ async fn observer_capacity_leaves_lifecycle_control_available() {
             raw_exchange(
                 &credentials,
                 json!({
-                    "version": 2, "generation": generation().get(),
+                    "version": 3, "run_id": generation().get(),
                     "client": {"pid": std::process::id(), "start_token": 188},
                     "sequence": 1, "command": {"kind": "wait", "revision": 0}
                 }),
@@ -498,7 +498,7 @@ async fn protocol_v1_is_refused_with_a_typed_error() {
     .await
     .expect("join version-one client");
 
-    assert_eq!(response["version"], 2);
+    assert_eq!(response["version"], 3);
     assert_error(&response, "wrong_version");
 
     stop(service).await;
@@ -510,21 +510,31 @@ async fn framing_version_generation_and_message_failures_are_typed_and_bounded()
     let (service, endpoint, credentials) = fixture(EndpointConfig::default()).await;
 
     let results = tokio::task::spawn_blocking(move || {
-        let wrong_version = raw_exchange(
+        let v2_frame = raw_exchange(
             &credentials,
             json!({
-                "version": 3,
+                "version": 2,
                 "generation": generation().get(),
                 "client": {"pid": std::process::id(), "start_token": 1},
                 "sequence": 1,
                 "command": {"kind": "attach", "role": "master"}
             }),
         );
-        let wrong_generation = raw_exchange(
+        let future_version = raw_exchange(
             &credentials,
             json!({
-                "version": 2,
-                "generation": generation().get() + 1,
+                "version": 4,
+                "run_id": generation().get(),
+                "client": {"pid": std::process::id(), "start_token": 1},
+                "sequence": 1,
+                "command": {"kind": "attach", "role": "master"}
+            }),
+        );
+        let wrong_run_id = raw_exchange(
+            &credentials,
+            json!({
+                "version": 3,
+                "run_id": generation().get() + 1,
                 "client": {"pid": std::process::id(), "start_token": 2},
                 "sequence": 1,
                 "command": {"kind": "attach", "role": "master"}
@@ -533,8 +543,8 @@ async fn framing_version_generation_and_message_failures_are_typed_and_bounded()
         let unknown = raw_exchange(
             &credentials,
             json!({
-                "version": 2,
-                "generation": generation().get(),
+                "version": 3,
+                "run_id": generation().get(),
                 "client": {"pid": std::process::id(), "start_token": 3},
                 "sequence": 1,
                 "command": {"kind": "execute_process", "pid": 1}
@@ -542,15 +552,16 @@ async fn framing_version_generation_and_message_failures_are_typed_and_bounded()
         );
         let oversized = raw_length(&credentials, FRAME_LIMIT + 1);
 
-        (wrong_version, wrong_generation, unknown, oversized)
+        (v2_frame, future_version, wrong_run_id, unknown, oversized)
     })
     .await
     .expect("join malformed clients");
 
     assert_error(&results.0, "wrong_version");
-    assert_error(&results.1, "wrong_generation");
-    assert_error(&results.2, "invalid_message");
+    assert_error(&results.1, "wrong_version");
+    assert_error(&results.2, "wrong_run_id");
     assert_error(&results.3, "invalid_message");
+    assert_error(&results.4, "invalid_message");
 
     stop(service).await;
     endpoint.shutdown().await;
@@ -565,12 +576,12 @@ async fn duplicate_sequence_replays_and_stale_sequence_is_refused() {
         let attached = raw_exchange(
             &credentials,
             json!({
-                "version": 2, "generation": generation().get(), "client": client,
+                "version": 3, "run_id": generation().get(), "client": client,
                 "sequence": 1, "command": {"kind": "attach", "role": "master"}
             }),
         );
         let request = json!({
-            "version": 2, "generation": generation().get(),
+            "version": 3, "run_id": generation().get(),
             "client": {"pid": std::process::id(), "start_token": 91},
             "sequence": 2, "command": {"kind": "ready"}
         });
@@ -579,7 +590,7 @@ async fn duplicate_sequence_replays_and_stale_sequence_is_refused() {
         let stale = raw_exchange(
             &credentials,
             json!({
-                "version": 2, "generation": generation().get(),
+                "version": 3, "run_id": generation().get(),
                 "client": {"pid": std::process::id(), "start_token": 91},
                 "sequence": 1, "command": {"kind": "observe"}
             }),
@@ -605,7 +616,7 @@ async fn client_limit_refuses_an_additional_live_attachment() {
     let (service, endpoint, credentials) = fixture(config).await;
 
     let current = ProcessIdentity::current().expect("current process identity");
-    let managed_root = service.controller.subscribe().borrow().root;
+    let managed_root = service.control.subscribe().borrow().root;
     let refused = tokio::task::spawn_blocking(move || {
         let attached = raw_attach(&credentials, current, "master");
         assert_eq!(attached["result"]["kind"], "state");
@@ -626,7 +637,7 @@ async fn client_limit_reclaims_only_proven_dead_clients() {
         EndpointConfig::default().client_limit(NonZeroUsize::new(2).expect("client limit"));
     let (service, endpoint, credentials) = fixture(config).await;
     let current = ProcessIdentity::current().expect("current process identity");
-    let managed_root = service.controller.subscribe().borrow().root;
+    let managed_root = service.control.subscribe().borrow().root;
     let departed = json!({
         "pid": current.pid().get(),
         "start_token": current.start_token() ^ 1,
@@ -643,7 +654,7 @@ async fn client_limit_reclaims_only_proven_dead_clients() {
         let retained = raw_exchange(
             &credentials,
             json!({
-                "version": 2, "generation": generation().get(),
+                "version": 3, "run_id": generation().get(),
                 "client": exact_client(current),
                 "sequence": 2, "command": {"kind": "observe"}
             }),
@@ -667,7 +678,7 @@ async fn client_limit_serializes_contenders_for_one_reclaimed_slot() {
         EndpointConfig::default().client_limit(NonZeroUsize::new(1).expect("client limit"));
     let (service, endpoint, credentials) = fixture(config).await;
     let current = ProcessIdentity::current().expect("current process identity");
-    let managed_root = service.controller.subscribe().borrow().root;
+    let managed_root = service.control.subscribe().borrow().root;
     let departed = json!({
         "pid": current.pid().get(),
         "start_token": current.start_token() ^ 1,
@@ -828,7 +839,7 @@ fn raw_attach_value(credentials: &Credentials, client: Value, role: &str) -> Val
     raw_exchange(
         credentials,
         json!({
-            "version": 2, "generation": generation().get(), "client": client,
+            "version": 3, "run_id": generation().get(), "client": client,
             "sequence": 1, "command": {"kind": "attach", "role": role}
         }),
     )
@@ -893,10 +904,10 @@ fn assert_error(response: &Value, code: &str) {
     assert_eq!(response["result"]["code"], code);
 }
 
-async fn stop(service: ManagedService) {
+async fn stop(service: Service) {
     service
-        .controller
-        .request_stop(ripht_host::managed_service::ManagedServiceStop::Forced)
+        .control
+        .request_stop(ripht_host::managed_service::Stop::Forced)
         .await
         .expect("force service stop");
     service.completion.await.expect("service completion");

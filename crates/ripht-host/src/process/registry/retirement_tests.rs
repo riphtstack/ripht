@@ -142,7 +142,7 @@ fn unfinished_capture_is_a_failure_without_a_blocking_join() {
         transcript: Arc::new(Mutex::new(Transcript::default())),
         activity,
         readers: vec![reader],
-        cancel: child_output::Cancel::open().unwrap(),
+        cancel: child_output::CancelSignal::open().unwrap(),
     };
     let started = Instant::now();
     let error = capture.finish(started).unwrap_err();
@@ -176,7 +176,7 @@ fn completed_capture_reader_errors_are_not_discarded() {
         transcript: Arc::new(Mutex::new(Transcript::default())),
         activity,
         readers: vec![reader],
-        cancel: child_output::Cancel::open().unwrap(),
+        cancel: child_output::CancelSignal::open().unwrap(),
     };
 
     assert!(
@@ -217,7 +217,7 @@ fn a_completed_reader_panic_drops_its_payload() {
         transcript: Arc::new(Mutex::new(Transcript::default())),
         activity,
         readers: vec![reader],
-        cancel: child_output::Cancel::open().unwrap(),
+        cancel: child_output::CancelSignal::open().unwrap(),
     };
 
     assert!(capture.finish(cleanup::deadline()).is_err());
@@ -344,7 +344,7 @@ fn partial_capture_spawn_failure_retains_the_started_reader_and_child() {
         transcript: Arc::new(Mutex::new(Transcript::default())),
         activity,
         readers: vec![reader],
-        cancel: child_output::Cancel::open().unwrap(),
+        cancel: child_output::CancelSignal::open().unwrap(),
     };
     let failure = capture.with_reader(Err(io::Error::other("second reader unavailable")));
     let CaptureStartError { source, capture } = match failure {

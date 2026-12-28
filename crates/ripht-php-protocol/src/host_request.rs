@@ -68,8 +68,8 @@ pub enum HostPhase {
     Running,
     /// Refusing new requests while letting already-admitted requests finish.
     Draining,
-    /// Actively cancelling in-flight requests after the graceful drain window.
-    Cancelling,
+    /// Actively canceling in-flight requests after the graceful drain window.
+    Canceling,
     /// Terminating remaining worker processes immediately.
     Forced,
     /// All requests and workers have stopped.
@@ -83,7 +83,7 @@ impl HostPhase {
         match self {
             Self::Running => "running",
             Self::Draining => "draining",
-            Self::Cancelling => "cancelling",
+            Self::Canceling => "canceling",
             Self::Forced => "forced",
             Self::Stopped => "stopped",
         }
@@ -206,8 +206,8 @@ mod tests {
 
     use super::*;
     use crate::frame::{
-        ProtocolError, WorkerIdentity, WorkerInputFrame, WorkerResponseFrame, read_frame,
-        validate_frame_size_with_limit, write_frame,
+        ProtocolError, WorkerIdentity, WorkerInputFrame, WorkerResponseFrame,
+        ensure_frame_size_with_limit, read_frame, write_frame,
     };
 
     const KINDS: [HostRequestKind; 3] = [
@@ -218,7 +218,7 @@ mod tests {
     const PHASES: [HostPhase; 5] = [
         HostPhase::Running,
         HostPhase::Draining,
-        HostPhase::Cancelling,
+        HostPhase::Canceling,
         HostPhase::Forced,
         HostPhase::Stopped,
     ];
@@ -244,7 +244,7 @@ mod tests {
 
     fn maximum_status() -> HostStatusFacts {
         HostStatusFacts {
-            phase: HostPhase::Cancelling,
+            phase: HostPhase::Canceling,
             admits_work: false,
             queued: u32::MAX,
             workers: HostWorkerCounts {
@@ -487,9 +487,9 @@ mod tests {
         };
         let length = serde_json::to_vec(&request).expect("encode request").len();
 
-        assert!(validate_frame_size_with_limit(&request, length).is_ok());
+        assert!(ensure_frame_size_with_limit(&request, length).is_ok());
         assert!(matches!(
-            validate_frame_size_with_limit(&request, length - 1),
+            ensure_frame_size_with_limit(&request, length - 1),
             Err(ProtocolError::FrameTooLarge { length: actual, limit })
                 if actual == length && limit == length - 1
         ));
@@ -502,9 +502,9 @@ mod tests {
         );
         let length = serde_json::to_vec(&reply).expect("encode reply").len();
 
-        assert!(validate_frame_size_with_limit(&reply, length).is_ok());
+        assert!(ensure_frame_size_with_limit(&reply, length).is_ok());
         assert!(matches!(
-            validate_frame_size_with_limit(&reply, length - 1),
+            ensure_frame_size_with_limit(&reply, length - 1),
             Err(ProtocolError::FrameTooLarge { length: actual, limit })
                 if actual == length && limit == length - 1
         ));

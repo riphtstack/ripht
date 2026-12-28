@@ -9,18 +9,16 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use ripht_build::{
-    BuildSapi, PackageSourcePolicy, RESOLVED_BUILD_LOCK_SCHEMA_VERSION,
+    BuildSapi, PackageSourcePolicy, RUNTIME_BUILD_LOCK_SCHEMA_VERSION,
     RUNTIME_RECIPE_SCHEMA_VERSION, ResolvedArtifact, ResolvedArtifactKind, RuntimeBuildLock,
     RuntimeBuildLockCreateError, RuntimeBuildLockError, RuntimeBuildLockJsonError,
-    RuntimeBuildLockProfileError, RuntimeRecipe, StaticPhpCliOutput, StaticPhpCliOutputReadError,
-    StaticPhpCliPlatformInputs, StaticPhpCliPrefixError, materialize_static_php_cli_prefix,
-    read_static_php_cli_output,
+    RuntimeBuildLockProfileError, RuntimeRecipe, static_php_cli,
 };
 use ripht_runtime_manifest::{
     BuiltExtension, BuiltExtensions, ExtensionArtifact, ExtensionInputs, ExtensionOrigin,
     ExtensionSource, PhpExtensionName, ProviderPin, REQUIRED_PHP_HEADERS,
-    RUNTIME_PROFILE_METADATA_SCHEMA_VERSION, RuntimeArtifactDigests, RuntimeArtifacts,
-    RuntimeProfileError, RuntimeProfileJsonError, RuntimeProfileMetadata, RuntimeProvenance,
+    RUNTIME_PROFILE_SCHEMA_VERSION, RuntimeArtifactDigests, RuntimeArtifacts, RuntimeProfile,
+    RuntimeProfileError, RuntimeProfileInput, RuntimeProfileJsonError, RuntimeProvenance,
     RuntimeSapi, RuntimeTargetTriple, ThreadModel,
 };
 use serde_json::{Value, json};
@@ -182,23 +180,23 @@ fn write_cache(root: &Path, igbinary_version: Option<&str>) {
     .unwrap();
 }
 
-fn read_output(root: &Path) -> StaticPhpCliOutput {
-    read_static_php_cli_output(&recipe(), root).unwrap()
+fn read_output(root: &Path) -> static_php_cli::Output {
+    static_php_cli::read_output(&recipe(), root).unwrap()
 }
 
-fn lock_from(output: &StaticPhpCliOutput) -> RuntimeBuildLock {
-    RuntimeBuildLock::new_with_resolved_extensions(
+fn lock_from(output: &static_php_cli::Output) -> RuntimeBuildLock {
+    RuntimeBuildLock::new(
         &recipe(),
         provider(),
-        output.resolved_extensions().clone(),
+        output.built_extensions().clone(),
         output.artifacts().to_vec(),
     )
     .unwrap()
 }
 
-fn record<'a>(output: &'a StaticPhpCliOutput, extension: &str) -> &'a BuiltExtension {
+fn record<'a>(output: &'a static_php_cli::Output, extension: &str) -> &'a BuiltExtension {
     output
-        .resolved_extensions()
+        .built_extensions()
         .iter()
         .find(|record| record.name() == extension)
         .unwrap()
@@ -212,7 +210,7 @@ fn selection_labels_requested_sources_and_closure_only_additions() {
 
     assert_eq!(
         output
-            .resolved_extensions()
+            .built_extensions()
             .iter()
             .map(|record| (record.name().as_str(), record.sources().to_vec()))
             .collect::<Vec<_>>(),
@@ -263,7 +261,7 @@ fn third_party_artifact_pins_the_digest_and_location_the_lock_holds() {
     assert_eq!(locked.sha256(), igbinary.sha256());
     assert_eq!(locked.location(), igbinary.location());
     assert!(record(&output, "zlib").artifact().is_none());
-    lock.validate_recipe(&recipe()).unwrap();
+    lock.ensure_recipe(&recipe()).unwrap();
 }
 
 #[test]
@@ -284,8 +282,8 @@ fn unsupported_selections_are_refused() {
     .build()
     .unwrap();
     assert!(matches!(
-        read_static_php_cli_output(&requests_redis, workspace.path()).unwrap_err(),
-        StaticPhpCliOutputReadError::MissingRecipeExtension { extension } if extension == "redis"
+        static_php_cli::read_output(&requests_redis, workspace.path()).unwrap_err(),
+        static_php_cli::OutputReadError::MissingRecipeExtension { extension } if extension == "redis"
     ));
 
     let packages = json!([
@@ -300,8 +298,8 @@ fn unsupported_selections_are_refused() {
         &json!(["curl", "igbinary", "zlib"]),
     );
     assert!(matches!(
-        read_static_php_cli_output(&recipe(), workspace.path()).unwrap_err(),
-        StaticPhpCliOutputReadError::InvalidManifest { .. }
+        static_php_cli::read_output(&recipe(), workspace.path()).unwrap_err(),
+        static_php_cli::OutputReadError::InvalidManifest { .. }
     ));
 
     for bad_name in ["ext-Zlib", "noprefix"] {
@@ -314,8 +312,8 @@ fn unsupported_selections_are_refused() {
         write_manifest(workspace.path(), &packages, &json!(["igbinary", "zlib"]));
         assert!(
             matches!(
-                read_static_php_cli_output(&recipe(), workspace.path()).unwrap_err(),
-                StaticPhpCliOutputReadError::InvalidManifest { .. }
+                static_php_cli::read_output(&recipe(), workspace.path()).unwrap_err(),
+                static_php_cli::OutputReadError::InvalidManifest { .. }
             ),
             "{bad_name}"
         );
@@ -372,13 +370,8 @@ fn a_lock_refuses_an_extension_artifact_it_does_not_hold() {
     ])
     .unwrap();
     assert!(matches!(
-        RuntimeBuildLock::new_with_resolved_extensions(
-            &recipe(),
-            provider(),
-            closure,
-            output.artifacts().to_vec(),
-        )
-        .unwrap_err(),
+        RuntimeBuildLock::new(&recipe(), provider(), closure, output.artifacts().to_vec(),)
+            .unwrap_err(),
         RuntimeBuildLockCreateError::Lock(RuntimeBuildLockError::ExtensionArtifactNotLocked { .. })
     ));
 }
@@ -403,7 +396,7 @@ fn a_lock_refuses_sources_that_disagree_with_the_recipe() {
     .unwrap();
 
     assert!(matches!(
-        RuntimeBuildLock::new_with_resolved_extensions(
+        RuntimeBuildLock::new(
             &recipe(),
             provider(),
             closure,
@@ -424,28 +417,28 @@ fn a_profile_must_record_exactly_the_locked_closure() {
     let lock = lock_from(&output);
     let recipe = recipe();
     let profile = |extensions: BuiltExtensions| {
-        RuntimeProfileMetadata::new(
-            "sha256:runtime",
-            lock.sha256().unwrap(),
-            PHP_VERSION,
-            RuntimeSapi::Embed,
-            ThreadModel::Nts,
-            recipe.target().clone(),
+        RuntimeProfile::new(RuntimeProfileInput {
+            runtime_fingerprint: "sha256:runtime".into(),
+            build_lock_sha256: lock.sha256().unwrap(),
+            php_version: PHP_VERSION.into(),
+            sapi: RuntimeSapi::Embed,
+            thread_model: ThreadModel::Nts,
+            target: recipe.target().clone(),
             extensions,
-            RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
-            RuntimeArtifactDigests::new("a".repeat(64), "b".repeat(64)).unwrap(),
-            RuntimeProvenance::new("static-php-cli")
+            artifacts: RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
+            artifact_digests: RuntimeArtifactDigests::new("a".repeat(64), "b".repeat(64)).unwrap(),
+            provenance: RuntimeProvenance::new("static-php-cli")
                 .unwrap()
                 .with_provider_version(PROVIDER_VERSION)
                 .unwrap(),
-        )
+        })
         .unwrap()
     };
 
-    lock.validate_runtime_profile(&recipe, &profile(output.resolved_extensions().clone()))
+    lock.ensure_runtime_profile(&recipe, &profile(output.built_extensions().clone()))
         .unwrap();
 
-    let other_version = BuiltExtensions::new(output.resolved_extensions().iter().map(|record| {
+    let other_version = BuiltExtensions::new(output.built_extensions().iter().map(|record| {
         if record.name() == "zlib" {
             BuiltExtension::builtin(
                 record.name().clone(),
@@ -459,7 +452,7 @@ fn a_profile_must_record_exactly_the_locked_closure() {
     }))
     .unwrap();
     assert!(matches!(
-        lock.validate_runtime_profile(&recipe, &profile(other_version))
+        lock.ensure_runtime_profile(&recipe, &profile(other_version))
             .unwrap_err(),
         RuntimeBuildLockProfileError::ExtensionsMismatch
     ));
@@ -467,8 +460,8 @@ fn a_profile_must_record_exactly_the_locked_closure() {
 
 #[test]
 fn stale_schema_versions_are_refused_with_a_typed_error() {
-    assert_eq!(RESOLVED_BUILD_LOCK_SCHEMA_VERSION, 4);
-    assert_eq!(RUNTIME_PROFILE_METADATA_SCHEMA_VERSION, 5);
+    assert_eq!(RUNTIME_BUILD_LOCK_SCHEMA_VERSION, 4);
+    assert_eq!(RUNTIME_PROFILE_SCHEMA_VERSION, 5);
 
     let workspace = tempdir().unwrap();
     write_workspace(workspace.path());
@@ -487,7 +480,7 @@ fn stale_schema_versions_are_refused_with_a_typed_error() {
 
     let stale_profile = r#"{"schema_version":4}"#;
     assert!(matches!(
-        RuntimeProfileMetadata::from_json(stale_profile).unwrap_err(),
+        RuntimeProfile::from_json(stale_profile).unwrap_err(),
         RuntimeProfileJsonError::Invalid(RuntimeProfileError::UnsupportedSchemaVersion {
             expected: 5,
             found: 4,
@@ -671,13 +664,13 @@ impl PrefixFixture {
         &self,
         recipe: &RuntimeRecipe,
         lock: &RuntimeBuildLock,
-    ) -> Result<ripht_build::StaticPhpCliPrefix, StaticPhpCliPrefixError> {
-        materialize_static_php_cli_prefix(
+    ) -> Result<ripht_build::static_php_cli::Prefix, static_php_cli::PrefixError> {
+        static_php_cli::materialize_prefix(
             recipe,
             lock,
             &self.workspace,
             &self.root.path().join("prefix"),
-            &StaticPhpCliPlatformInputs::Linux {
+            &static_php_cli::PlatformInputs::Linux {
                 compiler_sha256: DIGEST.to_string(),
             },
         )
@@ -726,7 +719,7 @@ fn probe_inputs() -> (RuntimeRecipe, RuntimeBuildLock) {
         BuiltExtension::builtin(name("zlib"), [ExtensionSource::Baseline], None).unwrap(),
     ])
     .unwrap();
-    let lock = RuntimeBuildLock::new_with_resolved_extensions(
+    let lock = RuntimeBuildLock::new(
         &recipe,
         ProviderPin::new(
             "static-php-cli",
@@ -802,7 +795,7 @@ fn probe_refuses_an_extension_outside_the_closure_and_the_core_set() {
 
     assert!(matches!(
         fixture.materialize(&recipe, &lock).unwrap_err(),
-        StaticPhpCliPrefixError::UnexpectedRuntimeExtension { extension } if extension == "xdebug"
+        static_php_cli::PrefixError::UnexpectedRuntimeExtension { extension } if extension == "xdebug"
     ));
 }
 
@@ -813,7 +806,7 @@ fn probe_refuses_a_closure_extension_the_runtime_does_not_load() {
 
     assert!(matches!(
         fixture.materialize(&recipe, &lock).unwrap_err(),
-        StaticPhpCliPrefixError::MissingRuntimeExtension { extension } if extension == "curl"
+        static_php_cli::PrefixError::MissingRuntimeExtension { extension } if extension == "curl"
     ));
 }
 
@@ -824,7 +817,7 @@ fn probe_refuses_a_core_extension_the_runtime_does_not_load() {
 
     assert!(matches!(
         fixture.materialize(&recipe, &lock).unwrap_err(),
-        StaticPhpCliPrefixError::MissingRuntimeExtension { extension } if extension == "uri"
+        static_php_cli::PrefixError::MissingRuntimeExtension { extension } if extension == "uri"
     ));
 }
 
@@ -864,7 +857,7 @@ fn probe_accepts_the_loaded_set_measured_on_a_real_static_prefix() {
     .sapi(BuildSapi::Embed)
     .build()
     .unwrap();
-    let lock = RuntimeBuildLock::new_with_resolved_extensions(
+    let lock = RuntimeBuildLock::new(
         &recipe,
         ProviderPin::new(
             "static-php-cli",

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use super::AbortReason;
 
-/// Shared handle for cancelling a running PHP request or marking its client
+/// Shared handle for canceling a running PHP request or marking its client
 /// disconnected from another thread.
 ///
 /// Wrap one in an [`Arc`], pass it to [`ExecutionOptions::control`], and keep
@@ -31,12 +31,12 @@ use super::AbortReason;
 ///
 /// // From another thread while PHP runs:
 /// control.cancel();
-/// assert!(control.is_cancelled());
+/// assert!(control.is_canceled());
 /// ```
 #[derive(Debug, Default)]
 pub struct ExecutionControl {
     claimed: AtomicBool,
-    cancelled: AtomicBool,
+    canceled: AtomicBool,
     client_closed: AtomicBool,
     deadline_exceeded: AtomicBool,
     deadline: Mutex<Option<Instant>>,
@@ -62,7 +62,7 @@ impl ExecutionControl {
     ///
     /// Does not preemptively interrupt a PHP loop that is not writing output.
     pub fn cancel(&self) {
-        self.cancelled
+        self.canceled
             .store(true, Ordering::SeqCst);
     }
 
@@ -86,8 +86,8 @@ impl ExecutionControl {
     }
 
     /// Returns `true` if [`cancel`](Self::cancel) was called.
-    pub fn is_cancelled(&self) -> bool {
-        self.cancelled
+    pub fn is_canceled(&self) -> bool {
+        self.canceled
             .load(Ordering::SeqCst)
     }
 
@@ -101,7 +101,7 @@ impl ExecutionControl {
     /// Returns `true` if the deadline has already been observed as expired.
     ///
     /// Does not check the clock again; call
-    /// [`deadline_exceeded`](Self::deadline_exceeded) to test against a current
+    /// [`expire_if_past`](Self::expire_if_past) to test against a current
     /// [`Instant`].
     pub fn is_deadline_exceeded(&self) -> bool {
         self.deadline_exceeded
@@ -114,7 +114,7 @@ impl ExecutionControl {
     /// Once this returns `true`, the control permanently reports
     /// deadline-exceeded even if [`set_deadline`](Self::set_deadline) is called
     /// later.
-    pub fn deadline_exceeded(&self, now: Instant) -> bool {
+    pub fn expire_if_past(&self, now: Instant) -> bool {
         if self.is_deadline_exceeded() {
             return true;
         }
@@ -168,7 +168,7 @@ impl ExecutionControl {
             return Some(AbortReason::DeadlineExceeded);
         }
 
-        if self.is_cancelled() {
+        if self.is_canceled() {
             return Some(AbortReason::HostAbort);
         }
 
@@ -248,7 +248,7 @@ impl ExecutionOptions {
         self
     }
 
-    /// Attaches a shared [`ExecutionControl`] handle for cancelling the
+    /// Attaches a shared [`ExecutionControl`] handle for canceling the
     /// request or signaling client disconnect from another thread.
     pub fn control(mut self, control: Arc<ExecutionControl>) -> Self {
         self.control = Some(control);
@@ -325,7 +325,7 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn options_reject_reused_cancelled_control() {
+    fn options_reject_reused_canceled_control() {
         let control = Arc::new(ExecutionControl::default());
 
         assert!(
@@ -379,7 +379,7 @@ mod tests {
                 .is_some()
         );
 
-        assert!(control.deadline_exceeded(Instant::now()));
+        assert!(control.expire_if_past(Instant::now()));
 
         assert!(
             ExecutionOptions::default()
@@ -415,7 +415,7 @@ mod tests {
         let now = Instant::now();
         let control = ExecutionControl::with_deadline(now);
 
-        assert!(control.deadline_exceeded(now));
+        assert!(control.expire_if_past(now));
 
         control.set_deadline(now + Duration::from_secs(60));
 

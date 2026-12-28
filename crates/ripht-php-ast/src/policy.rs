@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path};
 
+use crate::records::VendorScope;
+
 /// Controls which PHP files and directories are visited during project indexing.
 ///
 /// Project traversal uses these explicit rules instead of reading `.gitignore`, so indexing
@@ -37,7 +39,7 @@ pub struct ProjectSourcePolicy {
     extensions: BTreeSet<OsString>,
     include_hidden: bool,
     ignored_components: BTreeSet<OsString>,
-    vendor_override: Option<bool>,
+    vendor_override: Option<VendorScope>,
 }
 
 impl ProjectSourcePolicy {
@@ -102,7 +104,7 @@ impl ProjectSourcePolicy {
     pub fn ignoring(mut self, component: impl Into<OsString>) -> Self {
         let component = component.into();
         if component == OsStr::new("vendor") {
-            self.vendor_override = Some(false);
+            self.vendor_override = Some(VendorScope::Exclude);
         }
         self.ignored_components.insert(component);
         self
@@ -116,7 +118,7 @@ impl ProjectSourcePolicy {
     /// called, the last call wins.
     pub fn including(mut self, component: impl AsRef<OsStr>) -> Self {
         if component.as_ref() == OsStr::new("vendor") {
-            self.vendor_override = Some(true);
+            self.vendor_override = Some(VendorScope::Include);
         }
         self.ignored_components.remove(component.as_ref());
         self
@@ -127,22 +129,25 @@ impl ProjectSourcePolicy {
     ///
     /// Returns `false` if any component is ignored, hidden (when hidden entries are excluded), or
     /// non-relative (`..` or a root prefix).
-    pub fn includes_directory(&self, relative: &Path, include_vendor: bool) -> bool {
-        self.includes_path(relative, include_vendor)
+    pub fn includes_directory(&self, relative: &Path, vendor_scope: VendorScope) -> bool {
+        self.includes_path(relative, vendor_scope)
     }
 
     /// Returns `true` if `relative` has a recognized source extension and every path component is
     /// permitted by this policy.
-    pub fn includes_source_file(&self, relative: &Path, include_vendor: bool) -> bool {
+    pub fn includes_source_file(&self, relative: &Path, vendor_scope: VendorScope) -> bool {
         relative
             .extension()
             .is_some_and(|extension| self.extensions.contains(extension))
-            && self.includes_path(relative, include_vendor)
+            && self.includes_path(relative, vendor_scope)
     }
 
-    pub(crate) fn includes_component(&self, component: &OsStr, include_vendor: bool) -> bool {
+    pub(crate) fn includes_component(&self, component: &OsStr, vendor_scope: VendorScope) -> bool {
         if component == OsStr::new("vendor") {
-            return self.vendor_override.unwrap_or(include_vendor);
+            return self
+                .vendor_override
+                .unwrap_or(vendor_scope)
+                .includes_vendor();
         }
 
         (self.include_hidden || !component.as_encoded_bytes().starts_with(b"."))
@@ -166,18 +171,18 @@ impl ProjectSourcePolicy {
             hasher.update(component.as_encoded_bytes());
             hasher.update(&[0]);
         }
-        if let Some(include_vendor) = self.vendor_override {
+        if let Some(vendor_scope) = self.vendor_override {
             hasher.update(b"vendor-override\0");
-            hasher.update(&[u8::from(include_vendor)]);
+            hasher.update(&[u8::from(vendor_scope.includes_vendor())]);
         }
 
         hasher.finalize().to_hex().to_string()
     }
 
-    fn includes_path(&self, relative: &Path, include_vendor: bool) -> bool {
+    fn includes_path(&self, relative: &Path, vendor_scope: VendorScope) -> bool {
         relative.components().all(|component| match component {
             Component::CurDir => true,
-            Component::Normal(component) => self.includes_component(component, include_vendor),
+            Component::Normal(component) => self.includes_component(component, vendor_scope),
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => false,
         })
     }

@@ -1,7 +1,7 @@
 //! Registers the `"console"` duplex endpoint inside `ripht`.
 //!
 //! When a PHP script running under `ripht run` opens the `"console"` duplex
-//! endpoint, Ripht connects it to [`ripht_console::session::console_session`]
+//! endpoint, Ripht connects it to [`ripht_console::session::serve`]
 //! to render interactive terminal UI and prompts.
 //!
 //! In processes that never run PHP (such as the `ripht serve` host) the
@@ -17,7 +17,7 @@ use ripht::extension::{
 /// Endpoint name opened from PHP via `Duplex::open($ctx, 'console', ...)`.
 const ENDPOINT: &str = "console";
 
-/// Engine extension that attaches [`ripht_console::session::console_session`]
+/// Engine extension that attaches [`ripht_console::session::serve`]
 /// to the `"console"` duplex endpoint.
 pub(crate) struct ConsoleEndpoint;
 
@@ -38,7 +38,7 @@ impl EngineExtension for ConsoleEndpoint {
                 // A socket that cannot be made a blocking stream is dropped, so PHP reads
                 // end-of-file, as it does when the session's own socket setup fails.
                 if let Ok(stream) = socket.into_std() {
-                    ripht_console::session::console_session(stream);
+                    ripht_console::session::serve(stream);
                 }
             })
     }

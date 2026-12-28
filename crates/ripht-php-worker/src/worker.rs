@@ -46,19 +46,19 @@ use std::marker::PhantomData;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use ripht_php_sapi::{Engine, ResponseHeader, ResponseSink, SinkResult, TraceError, TracePatterns};
+use ripht_php_sapi::{Engine, ResponseHeader, ResponseSink, SinkResult, TraceError};
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 
 use crate::worker_response::DEFAULT_RESPONSE_BUFFER_LIMIT;
 use crate::{
-    RequestMapErrorClass, TraceSelection, WorkerInput, WorkerResponseSession, WorkerResponseSink,
+    RequestMapErrorClass, TraceUpdate, WorkerInput, WorkerResponseSession, WorkerResponseSink,
     execution_context,
 };
 use ripht_php_protocol::PhpRequestFrame;
 use ripht_php_protocol::{
     PROTOCOL_VERSION, WorkerExecutionReport, WorkerIdentity, WorkerInit, WorkerReady,
-    WorkerRuntimeIdentity, WorkerStartupFailed, read_frame, write_frame,
+    WorkerRuntimeIdentity, WorkerStartupFailed, read_versioned_frame, write_frame,
 };
 
 /// Environment variable that marks a process as a Ripht worker.
@@ -80,7 +80,7 @@ pub use ripht_php_protocol::WORKER_TOKEN;
 /// Call this inside your bootstrap closure before [`Engine::start`] and pass
 /// the result to [`ripht_php_sapi::SapiConfig::function_tracing`].
 #[must_use]
-pub fn trace_observer_requested() -> bool {
+pub fn is_trace_observer_requested() -> bool {
     std::env::var_os(ripht_php_protocol::WORKER_TRACE_ENV)
         .is_some_and(|value| value == ripht_php_protocol::WORKER_TRACE_TOKEN)
 }
@@ -199,7 +199,7 @@ pub enum WorkerError {
     /// another request on it; the host answers the request that was in flight
     /// as a worker failure and starts a replacement.
     #[error("the after-request hook panicked: {0}")]
-    AfterRequest(String),
+    AfterRequestPanic(String),
     /// Opening the consumer's execution scope failed before PHP entered.
     #[error("opening the request execution scope")]
     RequestScope(#[source] Box<dyn StdError + Send + Sync>),
@@ -222,7 +222,7 @@ pub struct PhpWorker<I, B> {
 /// What every request a started worker serves runs with.
 struct RequestLoop {
     buffer_limit: usize,
-    extensions: String,
+    extension_fingerprint: String,
     request_scope: Option<RequestScopeFactory>,
     on_ready: Option<Box<dyn FnOnce() + Send + Sync>>,
     after_request: Option<AfterRequest>,
@@ -249,7 +249,7 @@ where
             drain_on_signal: false,
             requests: RequestLoop {
                 buffer_limit: DEFAULT_RESPONSE_BUFFER_LIMIT,
-                extensions: String::new(),
+                extension_fingerprint: String::new(),
                 request_scope: None,
                 on_ready: None,
                 after_request: None,
@@ -284,11 +284,11 @@ where
 
     /// Sets the opaque fingerprint of Rust extensions registered in this worker.
     ///
-    /// Sent verbatim in [`WorkerReady::extensions`] so the host can confirm
+    /// Sent verbatim in [`WorkerReady::extension_fingerprint`] so the host can confirm
     /// the worker matches its own extension set. Defaults to an empty string.
     #[must_use]
     pub fn extension_fingerprint(mut self, fingerprint: impl Into<String>) -> Self {
-        self.requests.extensions = fingerprint.into();
+        self.requests.extension_fingerprint = fingerprint.into();
         self
     }
 
@@ -308,7 +308,7 @@ where
     /// Runs regardless of how the request ended (normal completion, PHP fatal,
     /// timeout, host abort, client disconnect, or unmappable request), so state
     /// cleared by `hook` never leaks into the next request. If `hook` panics,
-    /// the worker stops with [`WorkerError::AfterRequest`].
+    /// the worker stops with [`WorkerError::AfterRequestPanic`].
     #[must_use]
     pub fn after_request(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
         self.requests.after_request = Some(Box::new(hook));
@@ -374,11 +374,7 @@ where
         }
         #[cfg(unix)]
         let mut requests = request_stream().map_err(WorkerError::RequestStream)?;
-        let init: WorkerInit<I> = read_frame(&mut requests)
-            .map_err(WorkerError::Init)?
-            .ok_or(WorkerError::MissingInit)?;
-
-        check_protocol(init.protocol)?;
+        let init: WorkerInit<I> = read_init_frame(&mut requests)?;
 
         let pid = NonZeroU32::new(std::process::id()).ok_or(WorkerError::ProcessIdentity)?;
         let identity = WorkerIdentity::new(init.slot_id, init.generation, pid);
@@ -430,7 +426,7 @@ impl RequestLoop {
                 protocol: PROTOCOL_VERSION,
                 identity,
                 runtime,
-                extensions: self.extensions,
+                extension_fingerprint: self.extension_fingerprint,
             },
         )
         .map_err(WorkerError::Ready)?;
@@ -456,16 +452,16 @@ impl RequestLoop {
             // The refusal frame belongs to this request boundary but not its
             // response lifecycle. The host validates and consumes it before
             // forwarding response frames, so the request and worker continue.
-            if let Some(selection) = input.take_trace_selection().map_err(WorkerError::Input)? {
-                let generation = selection.generation;
+            if let Some(update) = input.take_trace_update().map_err(WorkerError::Input)? {
+                let revision = update.revision;
 
-                if let Err(error) = apply_trace_selection(selection) {
+                if let Err(error) = apply_trace_update(&update) {
                     write_frame(
                         &mut output,
                         &ripht_php_protocol::WorkerResponseFrame::TraceSelectionRefused {
                             request_id: request.request_id(),
                             identity: request.identity(),
-                            generation,
+                            revision,
                             refusal: trace_selection_refusal(error),
                         },
                     )
@@ -485,7 +481,7 @@ impl RequestLoop {
             // The port writes through the session's writer, so it is attached
             // once the session is fully configured. The request drops it when
             // it ends; a native that kept a clone finds the request over.
-            let request = request.with_host_writer(session.host_request_writer());
+            let request = request.with_host_writer(session.host_writer());
             let (payload, options) = request.into_payload_and_options();
             let sink = session.take_sink()?;
 
@@ -543,7 +539,7 @@ impl RequestLoop {
 }
 
 /// Runs the configured after-request hook, catching any panic so it becomes
-/// [`WorkerError::AfterRequest`] instead of unwinding out of [`PhpWorker::serve`].
+/// [`WorkerError::AfterRequestPanic`] instead of unwinding out of [`PhpWorker::serve`].
 fn run_after_request(hook: Option<&(dyn Fn() + Send + Sync)>) -> Result<(), WorkerError> {
     let Some(hook) = hook else {
         return Ok(());
@@ -558,7 +554,7 @@ fn run_after_request(hook: Option<&(dyn Fn() + Send + Sync)>) -> Result<(), Work
             .or_else(|| payload.downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "a non-string panic payload".to_string());
 
-        WorkerError::AfterRequest(message)
+        WorkerError::AfterRequestPanic(message)
     })
 }
 
@@ -591,24 +587,16 @@ fn open_request_scope(
 /// Passing an empty include list directly to [`Engine::set_trace_patterns`]
 /// would keep tracing armed and produce empty trace trees on every request, so
 /// empty selections call [`Engine::clear_trace_patterns`] instead.
-fn apply_trace_selection(selection: TraceSelection) -> Result<(), ripht_php_sapi::TraceError> {
-    if selection.include.is_empty() && selection.exclude.is_empty() {
+fn apply_trace_update(update: &TraceUpdate) -> Result<(), ripht_php_sapi::TraceError> {
+    if update.patterns.includes().is_empty() && update.patterns.excludes().is_empty() {
         return Engine::clear_trace_patterns();
     }
 
-    let mut patterns = TracePatterns::new().capture_types(selection.capture_types);
-    for pattern in selection.include {
-        patterns = patterns.include(pattern);
-    }
-    for pattern in selection.exclude {
-        patterns = patterns.exclude(pattern);
-    }
-
-    match Engine::set_trace_patterns(&patterns) {
+    match Engine::set_trace_patterns(&update.patterns) {
         Ok(()) => Ok(()),
         Err(error) => {
             // The public SAPI clears a refused pattern set. Disarm as well so
-            // this worker emits no empty trace for the rejected generation.
+            // this worker emits no empty trace for the rejected revision.
             let _ = Engine::clear_trace_patterns();
             Err(error)
         }
@@ -992,35 +980,54 @@ fn defer_shutdown_to_host() -> io::Result<()> {
     Ok(())
 }
 
-/// Refuses a host whose init frame, to a worker or a template, names another
-/// protocol version.
-pub(crate) fn check_protocol(protocol: u32) -> Result<(), WorkerError> {
-    if protocol != PROTOCOL_VERSION {
-        return Err(WorkerError::ProtocolVersion {
-            expected: PROTOCOL_VERSION,
-            actual: protocol,
-        });
-    }
-
-    Ok(())
+/// Reads a versioned init frame for a worker or a template, turning a protocol
+/// mismatch into [`WorkerError::ProtocolVersion`].
+pub(crate) fn read_init_frame<T: DeserializeOwned>(
+    reader: &mut impl io::Read,
+) -> Result<T, WorkerError> {
+    read_versioned_frame(reader)
+        .map_err(|error| match error {
+            ripht_php_protocol::ProtocolError::Version { expected, actual } => {
+                WorkerError::ProtocolVersion { expected, actual }
+            }
+            other => WorkerError::Init(other),
+        })?
+        .ok_or(WorkerError::MissingInit)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A worker or a template built before host calls is refused by its init
-    /// frame, so a mixed pair never meets an unknown frame mid-request.
+    /// A worker or a template built for another protocol refuses the init frame
+    /// and names both versions.
     #[test]
     fn an_init_from_the_previous_protocol_is_refused() {
-        assert!(check_protocol(PROTOCOL_VERSION).is_ok());
+        let wrong = PROTOCOL_VERSION - 1;
+        let body = serde_json::json!({
+            "protocol": wrong,
+            "slot_id": 0,
+            "generation": 1,
+            "payload": null,
+        })
+        .to_string();
+        let mut frame = (body.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(body.as_bytes());
+
+        let error = read_init_frame::<WorkerInit<()>>(&mut io::Cursor::new(frame))
+            .expect_err("wrong protocol version must be refused");
+
         assert!(matches!(
-            check_protocol(PROTOCOL_VERSION - 1),
-            Err(WorkerError::ProtocolVersion {
-                expected: 12,
-                actual: 11
-            })
+            error,
+            WorkerError::ProtocolVersion { expected, actual }
+                if expected == PROTOCOL_VERSION && actual == wrong
         ));
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains(&PROTOCOL_VERSION.to_string()),
+            "{rendered}"
+        );
+        assert!(rendered.contains(&wrong.to_string()), "{rendered}");
     }
 
     #[cfg(unix)]
@@ -1047,12 +1054,12 @@ mod tests {
     /// is carried verbatim: the worker does not interpret it.
     #[test]
     fn the_extension_fingerprint_defaults_to_empty_and_is_kept_verbatim() {
-        assert_eq!(unstarted_worker().requests.extensions, "");
+        assert_eq!(unstarted_worker().requests.extension_fingerprint, "");
         assert_eq!(
             unstarted_worker()
                 .extension_fingerprint("host-control@1;metrics@0.3.1")
                 .requests
-                .extensions,
+                .extension_fingerprint,
             "host-control@1;metrics@0.3.1"
         );
     }
@@ -1141,7 +1148,7 @@ mod tests {
         assert!(run_after_request(Some(&after_request_hook)).is_ok());
         assert!(matches!(
             run_after_request(Some(&panicking_hook)),
-            Err(WorkerError::AfterRequest(message)) if message == "reset failed"
+            Err(WorkerError::AfterRequestPanic(message)) if message == "reset failed"
         ));
     }
 
@@ -1188,13 +1195,13 @@ mod tests {
         unsafe {
             std::env::remove_var(ripht_php_protocol::WORKER_TRACE_ENV);
         }
-        assert!(!trace_observer_requested());
+        assert!(!is_trace_observer_requested());
 
         // SAFETY: as above.
         unsafe {
             std::env::set_var(ripht_php_protocol::WORKER_TRACE_ENV, "yes");
         }
-        assert!(!trace_observer_requested());
+        assert!(!is_trace_observer_requested());
 
         // SAFETY: as above.
         unsafe {
@@ -1203,7 +1210,7 @@ mod tests {
                 ripht_php_protocol::WORKER_TRACE_TOKEN,
             );
         }
-        assert!(trace_observer_requested());
+        assert!(is_trace_observer_requested());
 
         // SAFETY: as above.
         unsafe {
@@ -1249,7 +1256,7 @@ mod tests {
 
         assert_eq!(report.status_code, 400);
         assert_eq!(report.exit_status, 1);
-        assert!(!report.php_success);
+        assert!(!report.succeeded);
         assert!(!report.aborted, "the response was delivered in full");
         assert!(report.abort_reason.is_none());
     }

@@ -140,7 +140,7 @@ pub trait Acceptor: Send + Sync + 'static {
 
     /// Returns `true` when this acceptor terminates TLS.
     ///
-    /// When `true`, [`Connection::tls`] is `true` and PHP receives
+    /// When `true`, [`Connection::is_tls`] is `true` and PHP receives
     /// `$_SERVER['HTTPS'] = 'on'`.
     fn terminates_tls(&self) -> bool;
 }

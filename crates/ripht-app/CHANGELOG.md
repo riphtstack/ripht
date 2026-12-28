@@ -6,12 +6,29 @@
 
 - `App::discover` takes a path of only spaces as a directory with that name, not
   as the current directory. An empty path is still the current directory.
+- **Breaking:** Merged `ripht_app::App` and `ProjectDescriptor` into
+  `ripht_app::Project` (`ripht_app::Project` is what is on disk; `ripht::App`
+  is the application you configure and run).
+- **Breaking:** `RiphtConfig` -> `Config`; `[runtime] store` -> `[build] store`;
+  `RIPHT_RUNTIME_STORE` -> `RIPHT_BUILD_STORE`; `ConfigOverrides::runtime_store`
+  -> `build_store`; `Config::build_store(&self)` now returns `Option<&Path>`
+  with no default `.ripht/runtime/default`.
+- **Breaking:** `PhpSelection::Builtin { explicit }` split into
+  `PhpSelection::ExplicitBuiltin` and `PhpSelection::FallbackBuiltin`.
+- **Breaking:** `ApplicationPlan::{require_console -> console_entrypoint,
+  require_web -> web_entrypoint, descriptor -> project}`.
+- **Breaking:** `VarError::NotUnicode` -> `VarError::NotUtf8`.
+- **Breaking:** `ConfigError` Display now formats keys, directories, and line
+  locations with `Display` instead of `Debug` formatting.
 
 ### Removed
 
+- `ConfigOverrides::entry_script`, `ConfigError::ConflictingScripts`, and
+  `"config_scripts_conflict"`; use app-relative `front_controller`.
+
 - `ApplicationPlan::new`. Use `App::into_plan`.
-- `ProjectRoot::try_from_path`. `App::discover` and `App::at` return the root in
-  `App::descriptor`.
+- `ProjectRoot::try_from_path`. `Project::discover` and `Project::at` return
+  the project root.
 - `ComposerProject::declares_requirement`. Search
   `ComposerProject::requirements`.
 - `DotenvFile::source`, `DotenvFile::is_required`,

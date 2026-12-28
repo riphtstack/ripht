@@ -11,7 +11,7 @@ use std::sync::Arc;
 /// Immutable, layered environment variables for a PHP application, tracking
 /// where every value came from without modifying the parent process environment.
 ///
-/// While [`RiphtConfig`](crate::RiphtConfig) holds Ripht's own serving settings
+/// While [`Config`](crate::Config) holds Ripht's own serving settings
 /// (`ripht.toml`), `EnvVars` holds the application variables your PHP scripts
 /// read with `getenv()` or `$_ENV`.
 ///
@@ -50,11 +50,11 @@ use std::sync::Arc;
 /// ```
 #[derive(Clone, Default)]
 pub struct EnvVars {
-    data: Arc<EnvVarsData>,
+    inner: Arc<EnvVarsInner>,
 }
 
 #[derive(Default)]
-struct EnvVarsData {
+struct EnvVarsInner {
     sources: Vec<EnvVarSource>,
     entries: BTreeMap<EnvVarKey, EnvVar>,
 }
@@ -70,12 +70,12 @@ impl EnvVars {
     /// # Errors
     ///
     /// Returns [`VarError::NotPresent`] if `key` is unset, or
-    /// [`VarError::NotUnicode`] if the stored OS value is not valid UTF-8.
+    /// [`VarError::NotUtf8`] if the stored OS value is not valid UTF-8.
     pub fn var(&self, key: impl AsRef<OsStr>) -> Result<&str, VarError> {
         self.var_os(key)
             .ok_or(VarError::NotPresent)?
             .to_str()
-            .ok_or(VarError::NotUnicode)
+            .ok_or(VarError::NotUtf8)
     }
 
     /// Returns the active OS-native value for `key`, or `None` if unset.
@@ -87,12 +87,12 @@ impl EnvVars {
     ///
     /// Optional `.env` files that did not exist on disk are omitted.
     pub fn sources(&self) -> &[EnvVarSource] {
-        &self.data.sources
+        &self.inner.sources
     }
 
     /// Iterates over every active variable in sorted key order.
     pub fn entries(&self) -> impl ExactSizeIterator<Item = &EnvVar> {
-        self.data.entries.values()
+        self.inner.entries.values()
     }
 
     /// Returns the active [`EnvVar`] entry (value, source, and optional line
@@ -102,7 +102,7 @@ impl EnvVars {
     /// matching OS environment semantics.
     pub fn get(&self, key: impl AsRef<OsStr>) -> Option<&EnvVar> {
         let key = key.as_ref();
-        self.data
+        self.inner
             .entries
             .iter()
             .find(|(candidate, _)| compare_key_bytes(candidate.as_os_str(), key).is_eq())
@@ -114,8 +114,8 @@ impl fmt::Debug for EnvVars {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("EnvVars")
-            .field("sources", &self.data.sources)
-            .field("entry_count", &self.data.entries.len())
+            .field("sources", &self.inner.sources)
+            .field("entry_count", &self.inner.entries.len())
             .finish()
     }
 }
@@ -130,7 +130,7 @@ pub enum VarError {
     /// The variable is set, but its OS-native bytes are not valid UTF-8.
     /// Use [`EnvVars::var_os`] to read it without UTF-8 conversion.
     #[error("environment variable is not UTF-8")]
-    NotUnicode,
+    NotUtf8,
 }
 
 /// A validated OS-native environment variable name (nonempty, with no `=` or
@@ -555,7 +555,7 @@ impl EnvVarsBuilder {
     /// Adds the layers and values of an existing [`EnvVars`] on top of this
     /// builder.
     pub fn env_vars(mut self, env_vars: &EnvVars) -> Self {
-        self.sources.extend(env_vars.data.sources.iter().cloned());
+        self.sources.extend(env_vars.inner.sources.iter().cloned());
         self.extend_entries(env_vars.entries().cloned());
 
         self
@@ -573,7 +573,7 @@ impl EnvVarsBuilder {
             return Err(error);
         }
         Ok(EnvVars {
-            data: Arc::new(EnvVarsData {
+            inner: Arc::new(EnvVarsInner {
                 sources: self.sources,
                 entries: self.entries,
             }),
@@ -599,7 +599,7 @@ fn parse_dotenv(bytes: &[u8], source: &EnvVarSource) -> Result<Vec<EnvVar>, EnvV
             continue;
         };
         let (key, value) = (&line[..separator], &line[separator + 1..]);
-        if !valid_dotenv_key(key) {
+        if !is_valid_dotenv_key(key) {
             continue;
         }
 
@@ -614,7 +614,7 @@ fn parse_dotenv(bytes: &[u8], source: &EnvVarSource) -> Result<Vec<EnvVar>, EnvV
     Ok(entries)
 }
 
-fn valid_dotenv_key(key: &[u8]) -> bool {
+fn is_valid_dotenv_key(key: &[u8]) -> bool {
     let Some((first, rest)) = key.split_first() else {
         return false;
     };

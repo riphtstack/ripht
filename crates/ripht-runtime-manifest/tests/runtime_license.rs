@@ -1,10 +1,10 @@
 use std::fs;
 
 use ripht_runtime_manifest::{
-    ArtifactReferenceError, BuiltExtensions, LicenseBundleError, LicenseManifestCreateError,
-    LicenseManifestError, LicenseManifestProfileError, ProviderPin, RuntimeArtifactDigests,
-    RuntimeArtifacts, RuntimeLicenseEntry, RuntimeLicenseManifest, RuntimeProfileMetadata,
-    RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
+    ArtifactReferenceError, BuiltExtensions, LicenseManifestCreateError, LicenseManifestError,
+    LicenseManifestProfileError, LicenseNoticesError, ProviderPin, RuntimeArtifactDigests,
+    RuntimeArtifacts, RuntimeLicenseEntry, RuntimeLicenseManifest, RuntimeProfile,
+    RuntimeProfileInput, RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
 };
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -38,26 +38,26 @@ fn entry(name: &str, contents: &[u8]) -> RuntimeLicenseEntry {
     RuntimeLicenseEntry::new(name, "MIT", format!("{name}_LICENSE.txt"), digest(contents)).unwrap()
 }
 
-fn profile(fingerprint: &str) -> RuntimeProfileMetadata {
-    RuntimeProfileMetadata::new(
-        fingerprint,
-        "4".repeat(64),
-        "8.5.14",
-        RuntimeSapi::Embed,
-        ThreadModel::Nts,
-        RuntimeTargetTriple::new("aarch64-apple-darwin").unwrap(),
-        BuiltExtensions::default(),
-        RuntimeArtifacts::new("prefix", "bin/worker", "bin/php").unwrap(),
-        RuntimeArtifactDigests::new("2".repeat(64), "3".repeat(64)).unwrap(),
-        RuntimeProvenance::new("static-php-cli")
+fn profile(fingerprint: &str) -> RuntimeProfile {
+    RuntimeProfile::new(RuntimeProfileInput {
+        runtime_fingerprint: fingerprint.into(),
+        build_lock_sha256: "4".repeat(64),
+        php_version: "8.5.14".into(),
+        sapi: RuntimeSapi::Embed,
+        thread_model: ThreadModel::Nts,
+        target: RuntimeTargetTriple::new("aarch64-apple-darwin").unwrap(),
+        extensions: BuiltExtensions::default(),
+        artifacts: RuntimeArtifacts::new("prefix", "bin/worker", "bin/php").unwrap(),
+        artifact_digests: RuntimeArtifactDigests::new("2".repeat(64), "3".repeat(64)).unwrap(),
+        provenance: RuntimeProvenance::new("static-php-cli")
             .unwrap()
             .with_provider_version("3.0.0-alpha.1+ripht.1")
             .unwrap(),
-    )
+    })
     .unwrap()
 }
 
-fn fixture() -> (TempDir, RuntimeProfileMetadata, RuntimeLicenseManifest) {
+fn fixture() -> (TempDir, RuntimeProfile, RuntimeLicenseManifest) {
     let root = tempdir();
     fs::write(root.path().join("alpha_LICENSE.txt"), b"alpha notice").unwrap();
     fs::write(root.path().join("zeta_LICENSE.txt"), b"zeta notice").unwrap();
@@ -123,7 +123,7 @@ fn manifest_rejects_duplicate_identities() {
 #[test]
 fn provider_pin_validates_each_identity_component() {
     let target = RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap();
-    assert_eq!(target.triple(), "x86_64-unknown-linux-musl");
+    assert_eq!(target.as_str(), "x86_64-unknown-linux-musl");
 
     for (provider, version, digest) in [
         ("", "3.0.0", "1".repeat(64)),
@@ -157,12 +157,10 @@ fn manifest_is_bound_to_one_runtime_profile() {
     let (_, original_profile, manifest) = fixture();
     let different_profile = profile("sha256:runtime-beta");
 
-    manifest
-        .validate_runtime_profile(&original_profile)
-        .unwrap();
+    manifest.ensure_runtime_profile(&original_profile).unwrap();
     assert!(matches!(
         manifest
-            .validate_runtime_profile(&different_profile)
+            .ensure_runtime_profile(&different_profile)
             .unwrap_err(),
         LicenseManifestProfileError::DigestMismatch { .. }
     ));
@@ -340,7 +338,7 @@ fn serialized_digests_must_be_lowercase_sha256() {
 #[test]
 fn complete_notice_bundle_passes() {
     let (root, profile, manifest) = fixture();
-    manifest.validate_bundle(&profile, root.path()).unwrap();
+    manifest.ensure_notices(&profile, root.path()).unwrap();
 }
 
 #[test]
@@ -350,9 +348,9 @@ fn notice_bundle_rejects_a_different_runtime_profile() {
 
     assert!(matches!(
         manifest
-            .validate_bundle(&different_profile, root.path())
+            .ensure_notices(&different_profile, root.path())
             .unwrap_err(),
-        LicenseBundleError::RuntimeProfile(LicenseManifestProfileError::DigestMismatch { .. })
+        LicenseNoticesError::RuntimeProfile(LicenseManifestProfileError::DigestMismatch { .. })
     ));
 }
 
@@ -378,7 +376,7 @@ fn nested_notice_bundle_passes() {
     )
     .unwrap();
 
-    manifest.validate_bundle(&profile, root.path()).unwrap();
+    manifest.ensure_notices(&profile, root.path()).unwrap();
 }
 
 #[test]
@@ -391,8 +389,8 @@ fn missing_or_nondirectory_notice_root_fails() {
 
     for path in [file.as_path(), missing.as_path(), std::path::Path::new("")] {
         assert!(matches!(
-            manifest.validate_bundle(&profile, path).unwrap_err(),
-            LicenseBundleError::UnsafeRoot { .. }
+            manifest.ensure_notices(&profile, path).unwrap_err(),
+            LicenseNoticesError::UnsafeRoot { .. }
         ));
     }
 }
@@ -404,28 +402,28 @@ fn missing_empty_extra_and_tampered_notices_fail() {
 
     fs::remove_file(root.path().join("alpha_LICENSE.txt")).unwrap();
     assert!(matches!(
-        manifest.validate_bundle(&profile, root.path()).unwrap_err(),
-        LicenseBundleError::MissingNotice { .. }
+        manifest.ensure_notices(&profile, root.path()).unwrap_err(),
+        LicenseNoticesError::MissingNotice { .. }
     ));
 
     fs::write(root.path().join("alpha_LICENSE.txt"), b"").unwrap();
     assert!(matches!(
-        manifest.validate_bundle(&profile, root.path()).unwrap_err(),
-        LicenseBundleError::EmptyNotice { .. }
+        manifest.ensure_notices(&profile, root.path()).unwrap_err(),
+        LicenseNoticesError::EmptyNotice { .. }
     ));
 
     fs::write(root.path().join("alpha_LICENSE.txt"), b"alpha notice").unwrap();
     fs::write(root.path().join("stale_LICENSE.txt"), b"stale").unwrap();
     assert!(matches!(
-        manifest.validate_bundle(&profile, root.path()).unwrap_err(),
-        LicenseBundleError::ExtraNotice { .. }
+        manifest.ensure_notices(&profile, root.path()).unwrap_err(),
+        LicenseNoticesError::ExtraNotice { .. }
     ));
 
     fs::remove_file(root.path().join("stale_LICENSE.txt")).unwrap();
     fs::write(root.path().join("alpha_LICENSE.txt"), b"tampered").unwrap();
     assert!(matches!(
-        manifest.validate_bundle(&profile, root.path()).unwrap_err(),
-        LicenseBundleError::DigestMismatch { .. }
+        manifest.ensure_notices(&profile, root.path()).unwrap_err(),
+        LicenseNoticesError::DigestMismatch { .. }
     ));
 }
 
@@ -442,8 +440,8 @@ fn symlinked_notice_fails() {
     symlink(outside, root.path().join("alpha_LICENSE.txt")).unwrap();
 
     assert!(matches!(
-        manifest.validate_bundle(&profile, root.path()).unwrap_err(),
-        LicenseBundleError::UnsafeNotice { .. }
+        manifest.ensure_notices(&profile, root.path()).unwrap_err(),
+        LicenseNoticesError::UnsafeNotice { .. }
     ));
 }
 
@@ -458,8 +456,8 @@ fn symlinked_notice_root_fails() {
     symlink(root.path(), &linked).unwrap();
 
     assert!(matches!(
-        manifest.validate_bundle(&profile, &linked).unwrap_err(),
-        LicenseBundleError::UnsafeRoot { .. }
+        manifest.ensure_notices(&profile, &linked).unwrap_err(),
+        LicenseNoticesError::UnsafeRoot { .. }
     ));
 }
 
@@ -475,10 +473,8 @@ fn symlinked_parent_of_notice_root_fails() {
     let linked_root = linked_parent.join(root.path().file_name().unwrap());
 
     assert!(matches!(
-        manifest
-            .validate_bundle(&profile, &linked_root)
-            .unwrap_err(),
-        LicenseBundleError::UnsafeRoot { .. }
+        manifest.ensure_notices(&profile, &linked_root).unwrap_err(),
+        LicenseNoticesError::UnsafeRoot { .. }
     ));
 }
 
@@ -508,8 +504,8 @@ fn symlinked_notice_directory_fails() {
     .unwrap();
 
     assert!(matches!(
-        manifest.validate_bundle(&profile, root.path()).unwrap_err(),
-        LicenseBundleError::UnsafeNotice { .. }
+        manifest.ensure_notices(&profile, root.path()).unwrap_err(),
+        LicenseNoticesError::UnsafeNotice { .. }
     ));
 }
 
@@ -569,7 +565,7 @@ fn concurrent_symlink_replacement_never_validates() {
     started.wait();
     let mut unexpected_success = false;
     for _ in 0..1_000 {
-        unexpected_success |= manifest.validate_bundle(&profile, &root).is_ok();
+        unexpected_success |= manifest.ensure_notices(&profile, &root).is_ok();
     }
 
     running.store(false, Ordering::Relaxed);
@@ -625,21 +621,21 @@ fn a_junction_on_the_way_to_or_inside_the_notice_root_fails() {
     let linked_parent = parent.path().join("generation");
     junction(&linked_parent, root.path().parent().unwrap());
 
-    manifest.validate_bundle(&profile, root.path()).unwrap();
+    manifest.ensure_notices(&profile, root.path()).unwrap();
     for path in [
         linked_root.clone(),
         linked_parent.join(root.path().file_name().unwrap()),
     ] {
         assert!(matches!(
-            manifest.validate_bundle(&profile, &path).unwrap_err(),
-            LicenseBundleError::UnsafeRoot { .. }
+            manifest.ensure_notices(&profile, &path).unwrap_err(),
+            LicenseNoticesError::UnsafeRoot { .. }
         ));
     }
 
     let outside = tempdir();
     junction(&root.path().join("licenses"), outside.path());
     assert!(matches!(
-        manifest.validate_bundle(&profile, root.path()).unwrap_err(),
-        LicenseBundleError::UnsafeNotice { .. }
+        manifest.ensure_notices(&profile, root.path()).unwrap_err(),
+        LicenseNoticesError::UnsafeNotice { .. }
     ));
 }

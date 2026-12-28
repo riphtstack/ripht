@@ -1,25 +1,17 @@
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Weak};
 
-use crate::managed_service::ManagedServiceFailureGuard;
+use crate::managed_service::FailureGuard;
 use crate::process::ProcessLaunchSpec;
 use crate::process::failure_conduit::{FailureListener, FailureReceiver};
 
 use super::*;
 
-fn guarded() -> (
-    ManagedServiceConfig,
-    ManagedServiceFailureGuard,
-    Weak<FailureReceiver>,
-) {
+fn guarded() -> (Config, FailureGuard, Weak<FailureReceiver>) {
     guarded_with(ProcessLaunchSpec::new("/bin/sh").arguments(["-c", "exec sleep 30"]))
 }
 
-fn guarded_tree() -> (
-    ManagedServiceConfig,
-    ManagedServiceFailureGuard,
-    Weak<FailureReceiver>,
-) {
+fn guarded_tree() -> (Config, FailureGuard, Weak<FailureReceiver>) {
     guarded_with(
         ProcessLaunchSpec::new("/bin/sh")
             .arguments([
@@ -30,26 +22,19 @@ fn guarded_tree() -> (
     )
 }
 
-fn guarded_with(
-    launch: ProcessLaunchSpec,
-) -> (
-    ManagedServiceConfig,
-    ManagedServiceFailureGuard,
-    Weak<FailureReceiver>,
-) {
-    let generation = NonZeroU64::new(8).unwrap();
-    let listener = FailureListener::bind(generation).unwrap();
+fn guarded_with(launch: ProcessLaunchSpec) -> (Config, FailureGuard, Weak<FailureReceiver>) {
+    let run_id = NonZeroU64::new(8).unwrap();
+    let listener = FailureListener::bind(run_id).unwrap();
     let endpoint = Arc::new(listener.into_async().unwrap());
     let weak = Arc::downgrade(&endpoint);
-    let configuration = ManagedServiceConfig::new(launch, generation)
-        .command_capacity(NonZeroUsize::new(1).unwrap());
+    let configuration = Config::new(launch, run_id).command_capacity(NonZeroUsize::new(1).unwrap());
     let (configuration, guard) =
         configuration.with_failure_guard(endpoint, Duration::from_millis(20));
 
     (configuration, guard, weak)
 }
 
-async fn captured_descendant(controller: &ManagedServiceController) -> ProcessIdentity {
+async fn captured_descendant(controller: &Control) -> ProcessIdentity {
     tokio::time::timeout(Duration::from_secs(4), async {
         loop {
             let output = controller.read_output(16).await.unwrap();
@@ -93,7 +78,7 @@ async fn successful_launch_rollback_releases_the_endpoint_before_acknowledgment(
 
     let mut cleanup = guard.subscribe_cleanup();
 
-    assert!(ManagedService::launch(configuration).await.is_err());
+    assert!(Service::launch(configuration).await.is_err());
 
     assert!(cleanup.wait().await.is_ok());
 
@@ -104,18 +89,18 @@ async fn successful_launch_rollback_releases_the_endpoint_before_acknowledgment(
 async fn independent_guard_bypasses_a_saturated_command_mailbox() {
     let (configuration, mut guard, _endpoint) = guarded();
     let mut cleanup = guard.subscribe_cleanup();
-    let service = ManagedService::launch(configuration).await.unwrap();
+    let service = Service::launch(configuration).await.unwrap();
     let (response, received) = oneshot::channel();
 
     assert!(
         service
-            .controller
+            .control
             .commands
             .try_send(ServiceCommand::Ready(response))
             .is_ok()
     );
 
-    assert_eq!(service.controller.commands.capacity(), 0);
+    assert_eq!(service.control.commands.capacity(), 0);
 
     guard.report(tokio::time::Instant::now() - Duration::from_secs(1));
 
@@ -140,9 +125,9 @@ async fn independent_guard_bypasses_a_saturated_command_mailbox() {
 async fn actor_panic_cleans_a_captured_term_resistant_tree_before_releasing_its_lease() {
     let (configuration, guard, endpoint) = guarded_tree();
     let mut cleanup = guard.subscribe_cleanup();
-    let service = ManagedService::launch(configuration).await.unwrap();
+    let service = Service::launch(configuration).await.unwrap();
     let identity = service.status.borrow().root;
-    let descendant = captured_descendant(&service.controller).await;
+    let descendant = captured_descendant(&service.control).await;
 
     assert!(endpoint.upgrade().is_some());
 
@@ -150,7 +135,7 @@ async fn actor_panic_cleans_a_captured_term_resistant_tree_before_releasing_its_
 
     assert!(
         service
-            .controller
+            .control
             .commands
             .try_send(ServiceCommand::Panic)
             .is_ok()
@@ -181,9 +166,9 @@ fn runtime_shutdown_cleans_a_captured_term_resistant_tree_before_releasing_its_l
     let (mut cleanup, endpoint, identity) = runtime.block_on(async {
         let (configuration, guard, endpoint) = guarded_tree();
         let cleanup = guard.subscribe_cleanup();
-        let service = ManagedService::launch(configuration).await.unwrap();
+        let service = Service::launch(configuration).await.unwrap();
         let identity = service.status.borrow().root;
-        let descendant = captured_descendant(&service.controller).await;
+        let descendant = captured_descendant(&service.control).await;
 
         // Keep the controller live until the runtime cancels its tasks, so
         // cancellation itself must own and complete process cleanup.
@@ -215,11 +200,11 @@ async fn unverified_cleanup_fails_completion_and_every_cleanup_subscriber() {
 
     let mut cleanup = guard.subscribe_cleanup();
     let mut replay = cleanup.clone();
-    let service = ManagedService::launch(configuration).await.unwrap();
+    let service = Service::launch(configuration).await.unwrap();
     let identity = service.status.borrow().root;
 
     service
-        .controller
+        .control
         .commands
         .try_send(ServiceCommand::FailCleanup)
         .unwrap();
@@ -276,7 +261,7 @@ async fn failed_cleanup_keeps_the_endpoint_and_unreaped_leader_until_worker_comp
     let launched = registry.launch(configuration.launch).unwrap();
     let identity = launched.identity();
     let state = ServiceState::new(
-        configuration.generation,
+        configuration.run_id,
         identity,
         configuration.drain_signal,
         configuration.stop_signal,
@@ -337,10 +322,7 @@ async fn failed_cleanup_keeps_the_endpoint_and_unreaped_leader_until_worker_comp
         .expect("first retained recovery round is bounded")
         .unwrap_err();
 
-    assert!(matches!(
-        retained_error,
-        ManagedServiceCleanupError::Operation(_)
-    ));
+    assert!(matches!(retained_error, CleanupError::Operation(_)));
 
     assert!(endpoint.upgrade().is_some());
 

@@ -5,8 +5,9 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 
 use ripht_php_ast::{
-    DeclarationQuery, JsonSourceAdapter, NodeQuery, ReferenceQuery, SourceEngine, SourceFactPolicy,
-    SourceFactQuery, TokenQuery, TypeQuery, final_expression_range,
+    CodeNodeKind, DeclarationKind, DeclarationQuery, JsonSourceAdapter, NodeQuery, ReferenceKind,
+    ReferenceQuery, SourceEngine, SourceFactKind, SourceFactPolicy, SourceFactQuery, TargetKind,
+    TokenQuery, TypeKind, TypeQuery, TypeQueryFilter, VendorScope, final_expression_range,
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -50,7 +51,7 @@ fn tagged_source_remains_unwrapped() {
         payload
             .declarations
             .iter()
-            .any(|record| record.kind == "function")
+            .any(|record| record.kind == DeclarationKind::Function)
     );
 }
 
@@ -105,12 +106,12 @@ fn projection_records_calls_accesses_and_receivers() {
     );
 
     for (kind, name, receiver) in [
-        ("function", "helper", None),
-        ("method", "name", Some("$this")),
-        ("method", "maybe", Some("$this")),
-        ("static-method", "make", Some("self")),
-        ("property", "prop", Some("$this")),
-        ("class-constant", "VALUE", Some("self")),
+        (ReferenceKind::Function, "helper", None),
+        (ReferenceKind::Method, "name", Some("$this")),
+        (ReferenceKind::Method, "maybe", Some("$this")),
+        (ReferenceKind::StaticMethod, "make", Some("self")),
+        (ReferenceKind::Property, "prop", Some("$this")),
+        (ReferenceKind::ClassConstant, "VALUE", Some("self")),
     ] {
         assert!(payload.references.iter().any(|reference| {
             reference.kind == kind
@@ -118,7 +119,12 @@ fn projection_records_calls_accesses_and_receivers() {
                 && reference.receiver.as_deref() == receiver
         }));
     }
-    assert!(payload.nodes.iter().all(|node| node.kind != "variable"));
+    assert!(
+        payload
+            .nodes
+            .iter()
+            .all(|node| node.kind.as_str() != "variable")
+    );
 }
 
 #[test]
@@ -237,14 +243,14 @@ fn declaration_query_filters_kind_name_fqn_and_file() {
         "<?php namespace App; class Demo { public function run(): void {} }",
     );
     let query = DeclarationQuery {
-        kind: Some("method".to_string()),
+        kind: Some(DeclarationKind::Method),
         name: Some("run".to_string()),
         fqn: Some("App\\Demo::run".to_string()),
         file: Some("src/Demo.php".to_string()),
     };
 
     let payload = engine()
-        .query_declarations(project.path(), false, None, &query)
+        .query_declarations(project.path(), VendorScope::Exclude, None, &query)
         .expect("query declarations");
 
     assert_eq!(payload.declarations.len(), 1);
@@ -255,7 +261,7 @@ fn token_query_filters_kind_text_and_file() {
     let project = TempDir::new().expect("create project");
     write_source(project.path(), "src/Demo.php", "<?php final class Demo {}");
     let index = engine()
-        .index(project.path(), false, None)
+        .index(project.path(), VendorScope::Exclude, None)
         .expect("index project");
     let class = index
         .tokens()
@@ -269,7 +275,7 @@ fn token_query_filters_kind_text_and_file() {
     };
 
     let payload = engine()
-        .query_tokens(project.path(), false, None, &query)
+        .query_tokens(project.path(), VendorScope::Exclude, None, &query)
         .expect("query tokens");
 
     assert_eq!(payload.tokens.len(), 1);
@@ -284,14 +290,14 @@ fn node_query_filters_kind_name_context_and_file() {
         "<?php namespace App; class Demo { public function run(): void {} }",
     );
     let query = NodeQuery {
-        kind: Some("method".to_string()),
+        kind: Some(CodeNodeKind::Method),
         name: Some("run".to_string()),
         file: Some("src/Demo.php".to_string()),
         context: Some("App\\Demo".to_string()),
     };
 
     let payload = engine()
-        .query_nodes(project.path(), false, None, &query)
+        .query_nodes(project.path(), VendorScope::Exclude, None, &query)
         .expect("query nodes");
 
     assert_eq!(payload.nodes.len(), 1);
@@ -306,7 +312,7 @@ fn reference_query_distinguishes_receivers() {
         "<?php class Demo { function run($other) { $this->name(); $other->name(); } }",
     );
     let query = ReferenceQuery {
-        kind: Some("method".to_string()),
+        kind: Some(ReferenceKind::Method),
         name: Some("name".to_string()),
         receiver: Some("$other".to_string()),
         file: Some("src/Demo.php".to_string()),
@@ -314,7 +320,7 @@ fn reference_query_distinguishes_receivers() {
     };
 
     let payload = engine()
-        .query_references(project.path(), false, None, &query)
+        .query_references(project.path(), VendorScope::Exclude, None, &query)
         .expect("query references");
 
     assert_eq!(payload.references.len(), 1);
@@ -351,10 +357,10 @@ fn type_query_follows_imported_and_transitive_interfaces() {
     let payload = engine()
         .query_types(
             project.path(),
-            false,
+            VendorScope::Exclude,
             None,
             &TypeQuery {
-                kind: Some("class".to_string()),
+                kind: Some(TypeKind::Class),
                 implements: Some("Library\\Boundary".to_string()),
                 ..TypeQuery::default()
             },
@@ -370,7 +376,7 @@ fn type_query_follows_imported_and_transitive_interfaces() {
 }
 
 #[test]
-fn type_query_filters_qualities_members_and_relative_file() {
+fn type_query_filters_qualities_members_and_file() {
     let project = TempDir::new().expect("create project");
     write_source(
         project.path(),
@@ -388,8 +394,8 @@ fn type_query_filters_qualities_members_and_relative_file() {
         "#,
     );
     let query = TypeQuery {
-        kind: Some("class".to_string()),
-        relative_file: Some("src/Types.php".to_string()),
+        kind: Some(TypeKind::Class),
+        file: Some("src/Types.php".to_string()),
         is_abstract: Some(false),
         is_final: Some(true),
         is_readonly: Some(false),
@@ -403,7 +409,7 @@ fn type_query_filters_qualities_members_and_relative_file() {
 
     let engine = engine();
     let payload = engine
-        .query_types(project.path(), false, None, &query)
+        .query_types(project.path(), VendorScope::Exclude, None, &query)
         .expect("query types");
 
     assert_eq!(payload.types.len(), 1, "types: {:#?}", payload.types);
@@ -418,7 +424,7 @@ fn missing_type_filter_target_emits_a_machine_readable_warning() {
     let payload = engine()
         .query_types(
             project.path(),
-            false,
+            VendorScope::Exclude,
             None,
             &TypeQuery {
                 implements: Some("Missing\\Boundary".to_string()),
@@ -429,7 +435,7 @@ fn missing_type_filter_target_emits_a_machine_readable_warning() {
 
     assert!(payload.types.is_empty());
     assert_eq!(payload.warnings[0].code, "type_target_not_indexed");
-    assert_eq!(payload.warnings[0].filter, "implements");
+    assert_eq!(payload.warnings[0].filter, TypeQueryFilter::Implements);
     assert_eq!(payload.warnings[0].target, "Missing\\Boundary");
 }
 
@@ -444,9 +450,9 @@ fn default_fact_policy_does_not_assign_framework_meaning() {
     );
 
     assert!(payload.source_facts.iter().all(|fact| {
-        fact.kind != "inject_property"
-            && fact.kind != "validate_parameter"
-            && fact.kind != "executable_signature"
+        fact.kind != SourceFactKind::InjectProperty
+            && fact.kind != SourceFactKind::ValidateParameter
+            && fact.kind != SourceFactKind::ExecutableSignature
     }));
 }
 
@@ -464,7 +470,9 @@ fn bare_function_and_method_parameter_attributes_both_produce_attribute_facts() 
     let parameter_attributes = payload
         .source_facts
         .iter()
-        .filter(|fact| fact.kind == "attribute" && fact.target_kind == "parameter")
+        .filter(|fact| {
+            fact.kind == SourceFactKind::Attribute && fact.target_kind == TargetKind::Parameter
+        })
         .collect::<Vec<_>>();
 
     assert_eq!(parameter_attributes.len(), 2);
@@ -496,7 +504,7 @@ fn executable_method_classification_is_caller_defined() {
     let executable = payload
         .source_facts
         .iter()
-        .filter(|fact| fact.kind == "executable_signature")
+        .filter(|fact| fact.kind == SourceFactKind::ExecutableSignature)
         .collect::<Vec<_>>();
 
     assert_eq!(executable.len(), 1);
@@ -537,22 +545,22 @@ fn configured_attribute_and_dispatch_facts_are_queryable() {
         .expect("build source engine");
 
     for kind in [
-        "inject_property",
-        "validate_parameter",
-        "dispatchable_verb_signature",
+        SourceFactKind::InjectProperty,
+        SourceFactKind::ValidateParameter,
+        SourceFactKind::DispatchableVerbSignature,
     ] {
         let payload = engine
             .query_source_facts(
                 project.path(),
-                false,
+                VendorScope::Exclude,
                 None,
                 &SourceFactQuery {
-                    kind: Some(kind.to_string()),
+                    kind: Some(kind),
                     ..SourceFactQuery::default()
                 },
             )
             .expect("query source facts");
-        assert_eq!(payload.source_facts.len(), 1, "missing {kind}");
+        assert_eq!(payload.source_facts.len(), 1, "missing {kind:?}");
     }
 }
 
@@ -581,12 +589,9 @@ fn constructor_style_table_assignment_is_caller_defined() {
         Some("work.php"),
     );
 
-    assert!(
-        payload
-            .source_facts
-            .iter()
-            .any(|fact| { fact.kind == "dispatchable_verb_signature" && fact.name == "show" })
-    );
+    assert!(payload.source_facts.iter().any(|fact| {
+        fact.kind == SourceFactKind::DispatchableVerbSignature && fact.name == "show"
+    }));
 }
 
 #[test]
@@ -600,10 +605,10 @@ fn vendor_sources_require_explicit_opt_in() {
     );
     let engine = engine();
     let without = engine
-        .index(project.path(), false, None)
+        .index(project.path(), VendorScope::Exclude, None)
         .expect("index application");
     let with = engine
-        .index(project.path(), true, None)
+        .index(project.path(), VendorScope::Include, None)
         .expect("index dependencies");
 
     assert_eq!(without.files().len(), 1);
@@ -623,7 +628,7 @@ fn project_records_are_sorted_by_relative_path() {
     );
 
     let index = engine()
-        .index(project.path(), false, None)
+        .index(project.path(), VendorScope::Exclude, None)
         .expect("index project");
     let paths = index
         .file_identities()
@@ -638,12 +643,12 @@ fn project_records_are_sorted_by_relative_path() {
 }
 
 #[test]
-fn indexed_parse_errors_are_attributed_to_relative_files() {
+fn indexed_parse_errors_are_attributed_to_files() {
     let project = TempDir::new().expect("create project");
     write_source(project.path(), "src/Broken.php", "<?php class {");
 
     let index = engine()
-        .index(project.path(), false, None)
+        .index(project.path(), VendorScope::Exclude, None)
         .expect("index project");
 
     assert!(

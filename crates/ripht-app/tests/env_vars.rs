@@ -165,7 +165,7 @@ fn dotenv_values_preserve_non_utf8_bytes() {
             .as_bytes(),
         b"before-\xff-after"
     );
-    assert_eq!(env_vars.var("OPAQUE"), Err(ripht_app::VarError::NotUnicode));
+    assert_eq!(env_vars.var("OPAQUE"), Err(ripht_app::VarError::NotUtf8));
     assert_eq!(
         env_vars.var("MISSING"),
         Err(ripht_app::VarError::NotPresent)

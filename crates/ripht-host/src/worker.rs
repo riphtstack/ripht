@@ -182,7 +182,7 @@ fn expected_frame(phase: ResponsePhase) -> &'static str {
 mod tests {
     use super::*;
     use ripht_php_protocol::{
-        HostRequestKind, TraceSelectionRefusal, WireTraceNode, WorkerExecutionReport,
+        HostRequestKind, TraceSelectionRefusal, WorkerExecutionReport, WorkerTraceNode,
     };
     use std::num::{NonZeroU32, NonZeroU64};
 
@@ -207,7 +207,7 @@ mod tests {
         WorkerResponseFrame::TraceSelectionRefused {
             request_id,
             identity: identity(),
-            generation: 3,
+            revision: 3,
             refusal: TraceSelectionRefusal::ObserverNotRegistered,
         }
     }
@@ -580,7 +580,7 @@ mod tests {
             request_id,
             identity: identity(),
             names: vec!["App\\Http\\Kernel::handle".to_string()],
-            nodes: vec![WireTraceNode {
+            nodes: vec![WorkerTraceNode {
                 parent: None,
                 name: 0,
                 elapsed_ns: 1_000,

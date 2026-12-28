@@ -27,11 +27,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("php={}", plan.runtime().php_version());
     println!(
         "console={}",
-        plan.require_console()?.script().declared().display()
+        plan.console_entrypoint()?.script().declared().display()
     );
     println!(
         "web={}",
-        plan.require_web()?.front_controller().declared().display()
+        plan.web_entrypoint()?
+            .front_controller()
+            .declared()
+            .display()
     );
 
     Ok(())

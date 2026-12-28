@@ -95,7 +95,9 @@ impl ExecutionHooks for ReentersFromHooks {
 fn engine_calls_from_inside_an_engine_call_are_refused() {
     native::configure_startup(start_from_startup)
         .expect("startup hook before start");
-    native::configure(ripht_php_sapi::SapiConfig::new(), functions())
+    native::Registrations::new()
+        .functions(functions())
+        .configure(ripht_php_sapi::SapiConfig::new())
         .expect("natives before start");
     Engine::start().expect("the engine starts");
     assert_eq!(

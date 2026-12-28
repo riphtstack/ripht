@@ -21,7 +21,7 @@ use axum::body::Bytes;
 
 type HandlerFuture = Pin<Box<dyn Future<Output = Result<Bytes, String>> + Send + 'static>>;
 
-pub(crate) type Handler = Arc<dyn Fn(HostCall) -> HandlerFuture + Send + Sync + 'static>;
+pub(crate) type HostCallFn = Arc<dyn Fn(HostCall) -> HandlerFuture + Send + Sync + 'static>;
 
 /// Input received by a Rust handler when PHP invokes a host call.
 #[derive(Clone, Debug)]
@@ -87,7 +87,7 @@ impl HostCall {
 /// - Valid handler names are 1 to 64 bytes of lowercase ASCII letters, digits,
 ///   `-`, and `_`, starting with a letter.
 /// - Calls still run while the host is draining so in-flight requests can
-///   finish; once the host enters `Cancelling`, `Forced`, or `Stopped`, calls
+///   finish; once the host enters `Canceling`, `Forced`, or `Stopped`, calls
 ///   fail immediately with `shutting_down`.
 ///
 /// # PHP exceptions and error codes
@@ -121,20 +121,20 @@ impl HostCall {
 /// static VISITS: AtomicU64 = AtomicU64::new(0);
 ///
 /// let mut calls = HostCalls::default();
-/// calls.handler("visits", |_call: HostCall| async {
+/// calls.register("visits", |_call: HostCall| async {
 ///     let count = VISITS.fetch_add(1, Ordering::Relaxed) + 1;
 ///     Ok(Bytes::from(count.to_string()))
 /// });
 /// ```
 #[derive(Clone, Default)]
 pub struct HostCalls {
-    handlers: BTreeMap<String, Handler>,
+    handlers: BTreeMap<String, HostCallFn>,
 }
 
 impl HostCalls {
     /// Registers an async `handler` under `name`, replacing any existing handler
     /// with the same name.
-    pub fn handler<F, Fut>(&mut self, name: impl Into<String>, handler: F)
+    pub fn register<F, Fut>(&mut self, name: impl Into<String>, handler: F)
     where
         F: Fn(HostCall) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Bytes, String>> + Send + 'static,
@@ -151,7 +151,7 @@ impl HostCalls {
         self.handlers.extend(other.handlers);
     }
 
-    pub(crate) fn get(&self, name: &str) -> Option<&Handler> {
+    pub(crate) fn get(&self, name: &str) -> Option<&HostCallFn> {
         self.handlers.get(name)
     }
 }

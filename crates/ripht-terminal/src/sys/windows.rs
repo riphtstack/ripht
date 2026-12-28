@@ -43,7 +43,7 @@ const CONOUT: [u16; 8] = [
 
 /// Returns `true` when process standard output is attached to a Windows
 /// console buffer that `GetConsoleMode` can inspect.
-pub(crate) fn standard_output_is_console() -> bool {
+pub(crate) fn is_standard_output_console() -> bool {
     // SAFETY: GetStdHandle has no preconditions. GetConsoleMode only borrows
     // the returned process-table handle and writes to `mode` on success.
     let output = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
@@ -414,20 +414,20 @@ mod tests {
         FAIL_NEXT_SET_MODE.store(true, Ordering::SeqCst);
 
         assert!(matches!(
-            raw.restore(),
+            raw.suspend(),
             Err(crate::TerminalControlError::Backend(_))
         ));
         assert!(raw.is_active());
         assert_ne!(console.mode().unwrap(), console.baseline_mode);
 
-        raw.restore().expect("second restoration should succeed");
+        raw.suspend().expect("second restoration should succeed");
         assert!(!raw.is_active());
         assert_eq!(console.mode().unwrap(), console.baseline_mode);
         drop(raw);
 
         crate::RawMode::enable()
             .expect("successful retry must release the terminal lease")
-            .restore()
+            .suspend()
             .expect("verification guard should restore");
     }
 

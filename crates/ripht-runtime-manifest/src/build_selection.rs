@@ -73,7 +73,7 @@ impl fmt::Display for BuildId {
 /// Error returned when a string is not a 64-character lowercase SHA-256 hex
 /// [`BuildId`].
 #[derive(Debug, Error)]
-#[error("runtime generation identity must be one lowercase SHA-256 value, got `{value}`")]
+#[error("PHP build ID must be one lowercase SHA-256 value, got `{value}`")]
 pub struct BuildIdError {
     value: String,
 }
@@ -172,7 +172,7 @@ pub fn parse_build_names(doc: &DocumentMut) -> io::Result<BuildNames> {
             let name = BuildName::parse(name).map_err(invalid_record)?;
             let id = id
                 .as_str()
-                .ok_or_else(|| invalid_record("expected a generation id"))?;
+                .ok_or_else(|| invalid_record("expected a build ID"))?;
             let id = BuildId::parse(id).map_err(invalid_record)?;
             Ok((name, id))
         })
@@ -193,7 +193,7 @@ pub fn parse_build_selection(doc: &DocumentMut) -> io::Result<BuildSelection> {
     let generation = doc
         .get("generation")
         .and_then(Item::as_str)
-        .ok_or_else(|| invalid_record("expected a generation id"))?;
+        .ok_or_else(|| invalid_record("expected a build ID"))?;
     Ok(BuildSelection {
         name: BuildName::parse(name).map_err(invalid_record)?,
         build_id: BuildId::parse(generation).map_err(invalid_record)?,

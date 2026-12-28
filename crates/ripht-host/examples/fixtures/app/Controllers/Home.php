@@ -19,9 +19,9 @@ final class Home
             'action' => 'index',
             'try' => [
                 '/about' => 'no About controller exists, so this default one answers',
-                '/api/v1/foo/getUsers' => 'a method on a class in app/Controllers/Api/V1/Foo.php',
-                '/api/v1/foo.php/getUsers' => 'the same -- the extension is optional',
-                '/api/v1/foo/getUser/2' => 'the trailing segment becomes the argument',
+                '/api/v1/users/getUsers' => 'a method on a class in app/Controllers/Api/V1/Users.php',
+                '/api/v1/users.php/getUsers' => 'the same -- the extension is optional',
+                '/api/v1/users/getUser/2' => 'the trailing segment becomes the argument',
                 '/about.html' => 'a static file, answered without waking a worker',
                 '/status.json' => 'the same, with a different content type',
                 '/api/v1/ping.php' => 'the older shape: one file, one endpoint, no router',

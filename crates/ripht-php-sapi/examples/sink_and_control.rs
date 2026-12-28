@@ -3,7 +3,7 @@
 //! [`ExecutionReport`].
 //!
 //! The sink sees status, headers, and body chunks as PHP produces them; the
-//! report afterwards carries `php_success`, `timed_out`, `abort_reason`, and
+//! report afterwards carries `succeeded`, `timed_out`, `abort_reason`, and
 //! `finalized_early`. Deadlines are cooperative: they cut off delivery at
 //! output edges rather than preempting a computing script — pair them with a
 //! process-level timeout (for example `ripht-host`'s request timeout) when
@@ -72,15 +72,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     println!(
-        "report: php_success={} timed_out={} aborted={} abort_reason={:?} finalized_early={}",
-        report.php_success,
+        "report: succeeded={} timed_out={} aborted={} abort_reason={:?} finalized_early={}",
+        report.succeeded,
         report.timed_out,
         report.aborted,
         report.abort_reason,
         report.finalized_early,
     );
 
-    if !report.php_success || report.aborted {
+    if !report.succeeded || report.aborted {
         return Err("the request did not complete".into());
     }
 

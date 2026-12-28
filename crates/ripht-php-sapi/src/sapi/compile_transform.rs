@@ -48,7 +48,7 @@ use super::{RESOLVED_CONFIG, forget_panic_or_else};
 ///             .position(|line| line.starts_with(b"<? "));
 ///
 ///         match short {
-///             Some(index) => Compiled::Reject {
+///             Some(index) => Compiled::Rejected {
 ///                 line: index as u32 + 1,
 ///                 message: "write <?php, not <?".to_owned(),
 ///             },
@@ -108,7 +108,7 @@ pub enum Compiled {
     ///
     /// `include` throws it where the caller can catch it. For the script itself
     /// it is a fatal error.
-    Reject {
+    Rejected {
         /// The line, counted from 1. PHP reports 0 as line 1.
         line: u32,
         /// What the error says.
@@ -190,7 +190,7 @@ impl CompileTransforms {
                 catch_unwind(AssertUnwindSafe(|| {
                     transform.transform(path, current)
                 })),
-                || Compiled::Reject {
+                || Compiled::Rejected {
                     line: 1,
                     message: "the transform panicked".to_owned(),
                 },
@@ -198,7 +198,7 @@ impl CompileTransforms {
             let next = match compiled {
                 Compiled::Unchanged => continue,
                 Compiled::Source(source) => source,
-                Compiled::Reject { line, message } => {
+                Compiled::Rejected { line, message } => {
                     return Transformed::Rejected {
                         line: line.max(1),
                         message: format!("{name}: {message}"),

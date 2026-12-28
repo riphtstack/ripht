@@ -62,7 +62,7 @@ fn application_plan_is_available_from_the_facade() {
 #[cfg(feature = "app")]
 #[test]
 fn typed_configuration_is_available_from_the_facade() {
-    fn accepts_config(_: ripht::RiphtConfig) {}
+    fn accepts_config(_: ripht::Config) {}
     fn accepts_builder(_: ripht::config::ConfigBuilder) {}
     fn accepts_error(_: ripht::config::ConfigError) {}
 
@@ -74,7 +74,7 @@ fn typed_configuration_is_available_from_the_facade() {
 #[cfg(feature = "runtime")]
 #[test]
 fn runtime_types_are_available_from_the_facade() {
-    fn accepts_manifest(_: ripht::runtime::RuntimeProfileMetadata) {}
+    fn accepts_manifest(_: ripht::runtime::RuntimeProfile) {}
     fn accepts_error(_: ripht::runtime::RuntimeProfileError) {}
 
     let _ = accepts_manifest;
@@ -117,7 +117,7 @@ fn serving_and_worker_types_are_available_from_the_facade() {
 
     fn worker_sapi_config() -> ripht::advanced::execution::SapiConfig {
         ripht::advanced::execution::SapiConfig::new()
-            .function_tracing(ripht::advanced::serve::worker::trace_observer_requested())
+            .function_tracing(ripht::advanced::serve::worker::is_trace_observer_requested())
     }
     fn accepts_host(_: ripht::host::HostSnapshot) {}
     fn accepts_host_query(
@@ -178,7 +178,7 @@ fn serving_and_worker_types_are_available_from_the_facade() {
         _: ripht::ShutdownRequest,
         _: ripht::ShutdownOutcome,
         _: ripht::ShutdownPhase,
-        _: ripht::TraceSelection,
+        _: ripht::TracePatterns,
     ) {
     }
     fn accepts_advanced_server<I, F, A>(
@@ -222,19 +222,19 @@ fn unix_service_types_are_available_from_the_facade() {
     fn accepts_endpoint(_: ripht::advanced::serve::service_endpoint::Snapshot) {}
     fn accepts_wait(_: ripht::advanced::serve::child_output::ThreadWait) {}
     fn accepts_managed_service_support(
-        _: ripht::advanced::serve::managed_service::ManagedServiceCleanupCompletion,
-        _: ripht::advanced::serve::managed_service::ManagedServiceCleanupError,
-        _: ripht::advanced::serve::managed_service::ManagedServiceCompletion,
-        _: ripht::host::ManagedServiceExit,
-        _: ripht::advanced::serve::managed_service::ManagedServiceHealth,
-        _: ripht::advanced::serve::managed_service::ManagedServiceStatus,
+        _: ripht::advanced::serve::managed_service::CleanupCompletion,
+        _: ripht::advanced::serve::managed_service::CleanupError,
+        _: ripht::advanced::serve::managed_service::Completion,
+        _: ripht::host::Exit,
+        _: ripht::advanced::serve::managed_service::Health,
+        _: ripht::advanced::serve::managed_service::Status,
     ) {
     }
     fn accepts_managed_service_outcomes(
-        _: ripht::advanced::serve::managed_service::ManagedServiceLaunchError,
-        _: ripht::advanced::serve::managed_service::ManagedServicePhase,
-        _: ripht::host::ManagedServiceRefusal,
-        _: ripht::advanced::serve::managed_service::ManagedServiceWaitError,
+        _: ripht::advanced::serve::managed_service::LaunchError,
+        _: ripht::advanced::serve::managed_service::Phase,
+        _: ripht::host::Refusal,
+        _: ripht::advanced::serve::managed_service::WaitError,
     ) {
     }
     fn accepts_process_launch(_: ripht::advanced::process::ProcessLaunch) {}
@@ -248,8 +248,8 @@ fn unix_service_types_are_available_from_the_facade() {
     where
         F: std::future::Future<
                 Output = Result<
-                    ripht::advanced::serve::managed_service::ManagedServiceCompletion,
-                    ripht::advanced::serve::managed_service::ManagedServiceWaitError,
+                    ripht::advanced::serve::managed_service::Completion,
+                    ripht::advanced::serve::managed_service::WaitError,
                 >,
             >,
     {
@@ -262,16 +262,16 @@ fn unix_service_types_are_available_from_the_facade() {
     let _ = accepts_managed_service_outcomes;
     let _ = accepts_process_launch;
     let _ = accepts_endpoint_support;
-    let _ = assert_wait_output::<ripht::advanced::serve::managed_service::ManagedServiceWait>;
+    let _ = assert_wait_output::<ripht::advanced::serve::managed_service::Wait>;
 }
 
-#[cfg(feature = "runtime-bundle")]
+#[cfg(feature = "php-build")]
 #[test]
 fn bundle_types_are_available_from_the_advanced_modules() {
     fn accepts_bundle(_: ripht::PhpBuild) {}
     fn accepts_link_plan(_: ripht::advanced::build::LinkPlanOutput) {}
     fn accepts_bundle_support(
-        _: ripht::advanced::build::GenerateError,
+        _: ripht::advanced::build::LinkPlanGenerateError,
         _: ripht::advanced::runtime::WorkerCommand,
         _: ripht::advanced::runtime::RuntimeError,
         _: ripht::advanced::runtime::WorkerRuntimeIdentity,
@@ -324,21 +324,21 @@ fn runtime_store_types_are_available_from_the_facade() {
     ) {
     }
     fn accepts_write_values(
-        _: ripht::build::RuntimeGcKeepReason,
-        _: ripht::build::RuntimeGcKept,
-        _: ripht::build::RuntimeGcLeftover,
-        _: ripht::build::RuntimeGcLeftoverOutcome,
-        _: ripht::build::RuntimeGcReport,
-        _: ripht::build::RuntimeSelectDisposition,
-        _: ripht::build::RuntimeSelectOutcome,
+        _: ripht::build::BuildKeepReason,
+        _: ripht::build::KeptBuild,
+        _: ripht::build::CleanLeftover,
+        _: ripht::build::CleanLeftoverOutcome,
+        _: ripht::build::BuildCleanReport,
+        _: ripht::build::BuildSelectDisposition,
+        _: ripht::build::BuildSelectOutcome,
     ) {
     }
     fn accepts_store(
         _: ripht::advanced::build::BuildLease,
-        _: ripht::advanced::build::RuntimeGcOptions,
+        _: ripht::advanced::build::BuildCleanMode,
         _: ripht::advanced::build::BuildStore<Validator>,
         _: ripht::advanced::build::BuildStoreError<std::io::Error>,
-        _: ripht::advanced::build::RuntimeVerification,
+        _: ripht::advanced::build::BuildVerificationMode,
     ) {
     }
 
@@ -406,7 +406,7 @@ impl Drop for TempDirectory {
 #[cfg(all(feature = "build", unix))]
 #[test]
 fn a_runtime_store_installs_selects_and_lists_through_facade_paths() {
-    use ripht::advanced::build::{BuildStore, RuntimeVerification};
+    use ripht::advanced::build::{BuildStore, BuildVerificationMode};
     use ripht::build::{BuildSelector, CurrentBuild};
 
     let scratch = TempDirectory(tempfile::tempdir().expect("scratch").keep());
@@ -418,12 +418,12 @@ fn a_runtime_store_installs_selects_and_lists_through_facade_paths() {
     let validator: fn(&std::path::Path) -> Result<(), std::io::Error> =
         |path| std::fs::metadata(path.join("prefix/libphp.a")).map(|_| ());
     let store = BuildStore::open(scratch.path().join("store"), validator).expect("store");
-    let installed = store.install(&source, None).expect("install");
+    let installed = store.install(&source).expect("install");
     let selector = BuildSelector::parse(&installed.build_id.as_str()[..12]).expect("selector");
 
     store.select(&selector).expect("select");
 
-    let listing = store.list(RuntimeVerification::Full).expect("list");
+    let listing = store.list(BuildVerificationMode::Full).expect("list");
 
     assert_eq!(listing.current, CurrentBuild::Selected(installed.build_id));
     assert_eq!(listing.builds.len(), 1);
@@ -459,6 +459,6 @@ fn an_application_bundle_round_trips_through_facade_paths() {
     assert_eq!(extracted.disposition(), ExtractionDisposition::Published);
     assert!(extracted.root().join("public/index.php").is_file());
     cache
-        .verify(extracted.id(), bundle.manifest())
+        .ensure_valid(extracted.id(), bundle.manifest())
         .expect("published tree matches its manifest");
 }

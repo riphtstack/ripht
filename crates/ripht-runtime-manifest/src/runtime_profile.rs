@@ -8,7 +8,7 @@
 //!   [`ResolvedExtensions`] list.
 //! - [`RuntimeTargetTriple`] parses and inspects Rust target triples such as
 //!   `"aarch64-apple-darwin"` or `"x86_64-unknown-linux-gnu"`.
-//! - [`RuntimeProfileMetadata`] serializes and validates the complete JSON
+//! - [`RuntimeProfile`] serializes and validates the complete JSON
 //!   manifest for a built PHP runtime (PHP version, target, compiled
 //!   extensions, relative file paths, SHA-256 digests, and builder provenance).
 
@@ -24,8 +24,8 @@ use crate::php_extension::{
     BuiltExtension, BuiltExtensionWire, BuiltExtensions, PhpExtensionName, PhpExtensionNameError,
 };
 
-/// Current JSON schema version for [`RuntimeProfileMetadata`].
-pub const RUNTIME_PROFILE_METADATA_SCHEMA_VERSION: u32 = 5;
+/// Current JSON schema version for [`RuntimeProfile`].
+pub const RUNTIME_PROFILE_SCHEMA_VERSION: u32 = 5;
 
 /// Explains why a PHP extension was included in a runtime build.
 ///
@@ -477,7 +477,7 @@ impl RuntimeTargetTriple {
     }
 
     /// Returns the full target triple string.
-    pub fn triple(&self) -> &str {
+    pub fn as_str(&self) -> &str {
         &self.triple
     }
 
@@ -528,6 +528,18 @@ impl RuntimeTargetTriple {
             });
         }
         Ok(())
+    }
+}
+
+impl fmt::Display for RuntimeTargetTriple {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.triple)
+    }
+}
+
+impl AsRef<str> for RuntimeTargetTriple {
+    fn as_ref(&self) -> &str {
+        &self.triple
     }
 }
 
@@ -897,7 +909,7 @@ impl RuntimeProvenance {
 /// [`from_json`](Self::from_json) for deterministic serialization and
 /// schema-version checking.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct RuntimeProfileMetadata {
+pub struct RuntimeProfile {
     schema_version: u32,
     runtime_fingerprint: String,
     build_lock_sha256: String,
@@ -913,7 +925,7 @@ pub struct RuntimeProfileMetadata {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RuntimeProfileMetadataWire {
+struct RuntimeProfileWire {
     schema_version: u32,
     runtime_fingerprint: String,
     build_lock_sha256: String,
@@ -927,50 +939,63 @@ struct RuntimeProfileMetadataWire {
     provenance: RuntimeProvenance,
 }
 
-impl<'de> Deserialize<'de> for RuntimeProfileMetadata {
+impl<'de> Deserialize<'de> for RuntimeProfile {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
-        let wire = RuntimeProfileMetadataWire::deserialize(deserializer)?;
+        let wire = RuntimeProfileWire::deserialize(deserializer)?;
         Self::from_wire(wire).map_err(de::Error::custom)
     }
 }
 
-impl RuntimeProfileMetadata {
+/// Named fields passed to [`RuntimeProfile::new`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RuntimeProfileInput {
+    /// Runtime fingerprint hash.
+    pub runtime_fingerprint: String,
+    /// SHA-256 digest of the `RuntimeBuildLock`.
+    pub build_lock_sha256: String,
+    /// Exact PHP version string (for example, `"8.5.14"`).
+    pub php_version: String,
+    /// Built SAPI configuration.
+    pub sapi: RuntimeSapi,
+    /// PHP thread model.
+    pub thread_model: ThreadModel,
+    /// Normalized Rust target triple.
+    pub target: RuntimeTargetTriple,
+    /// Built extension set.
+    pub extensions: BuiltExtensions,
+    /// Relative paths to build artifacts.
+    pub artifacts: RuntimeArtifacts,
+    /// SHA-256 digests of build artifacts.
+    pub artifact_digests: RuntimeArtifactDigests,
+    /// Build provenance metadata.
+    pub provenance: RuntimeProvenance,
+}
+
+impl RuntimeProfile {
     /// Creates and validates metadata for a built PHP runtime.
     ///
     /// # Errors
     ///
     /// Returns [`RuntimeProfileError`] if any digest, target triple, extension
     /// record, artifact path, or required string field fails validation.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        runtime_fingerprint: impl Into<String>,
-        build_lock_sha256: impl Into<String>,
-        php_version: impl Into<String>,
-        sapi: RuntimeSapi,
-        thread_model: ThreadModel,
-        target: RuntimeTargetTriple,
-        extensions: BuiltExtensions,
-        artifacts: RuntimeArtifacts,
-        artifact_digests: RuntimeArtifactDigests,
-        provenance: RuntimeProvenance,
-    ) -> Result<Self, RuntimeProfileError> {
+    pub fn new(input: RuntimeProfileInput) -> Result<Self, RuntimeProfileError> {
         let metadata = Self {
-            schema_version: RUNTIME_PROFILE_METADATA_SCHEMA_VERSION,
-            runtime_fingerprint: runtime_fingerprint.into(),
-            build_lock_sha256: build_lock_sha256.into(),
-            php_version: php_version.into(),
-            sapi,
-            thread_model,
-            target,
-            extensions,
-            artifacts,
-            artifact_digests,
-            provenance,
+            schema_version: RUNTIME_PROFILE_SCHEMA_VERSION,
+            runtime_fingerprint: input.runtime_fingerprint,
+            build_lock_sha256: input.build_lock_sha256,
+            php_version: input.php_version,
+            sapi: input.sapi,
+            thread_model: input.thread_model,
+            target: input.target,
+            extensions: input.extensions,
+            artifacts: input.artifacts,
+            artifact_digests: input.artifact_digests,
+            provenance: input.provenance,
         };
-        metadata.validate()?;
+        metadata.ensure_valid()?;
         Ok(metadata)
     }
 
@@ -980,10 +1005,10 @@ impl RuntimeProfileMetadata {
     /// # Errors
     ///
     /// Returns [`RuntimeProfileError`] if any field fails validation.
-    pub fn validate(&self) -> Result<(), RuntimeProfileError> {
-        if self.schema_version != RUNTIME_PROFILE_METADATA_SCHEMA_VERSION {
+    pub fn ensure_valid(&self) -> Result<(), RuntimeProfileError> {
+        if self.schema_version != RUNTIME_PROFILE_SCHEMA_VERSION {
             return Err(RuntimeProfileError::UnsupportedSchemaVersion {
-                expected: RUNTIME_PROFILE_METADATA_SCHEMA_VERSION,
+                expected: RUNTIME_PROFILE_SCHEMA_VERSION,
                 found: self.schema_version,
             });
         }
@@ -1008,14 +1033,14 @@ impl RuntimeProfileMetadata {
     /// Returns [`RuntimeProfileJsonError::Invalid`] if validation fails, or
     /// [`RuntimeProfileJsonError::Json`] if JSON serialization fails.
     pub fn to_json(&self) -> Result<String, RuntimeProfileJsonError> {
-        self.validate()?;
+        self.ensure_valid()?;
         serde_json::to_string_pretty(self).map_err(RuntimeProfileJsonError::Json)
     }
 
     /// Parses and validates runtime metadata from JSON.
     ///
     /// Checks `schema_version` against
-    /// [`RUNTIME_PROFILE_METADATA_SCHEMA_VERSION`] before validating fields,
+    /// [`RUNTIME_PROFILE_SCHEMA_VERSION`] before validating fields,
     /// and rejects unknown or duplicate JSON keys.
     ///
     /// # Errors
@@ -1026,10 +1051,10 @@ impl RuntimeProfileMetadata {
     pub fn from_json(input: &str) -> Result<Self, RuntimeProfileJsonError> {
         let mut envelope =
             SchemaJsonObject::from_json(input).map_err(RuntimeProfileJsonError::Json)?;
-        if envelope.schema_version != RUNTIME_PROFILE_METADATA_SCHEMA_VERSION {
+        if envelope.schema_version != RUNTIME_PROFILE_SCHEMA_VERSION {
             return Err(RuntimeProfileJsonError::Invalid(
                 RuntimeProfileError::UnsupportedSchemaVersion {
-                    expected: RUNTIME_PROFILE_METADATA_SCHEMA_VERSION,
+                    expected: RUNTIME_PROFILE_SCHEMA_VERSION,
                     found: envelope.schema_version,
                 },
             ));
@@ -1057,7 +1082,7 @@ impl RuntimeProfileMetadata {
                 .map(|(index, extension)| BuiltExtension::from_wire(extension, index))
                 .collect::<Result<_, _>>()?,
         )?;
-        let wire = RuntimeProfileMetadataWire {
+        let wire = RuntimeProfileWire {
             schema_version: envelope.schema_version,
             runtime_fingerprint: parse_required_profile_json(
                 envelope.take("runtime_fingerprint"),
@@ -1135,7 +1160,7 @@ impl RuntimeProfileMetadata {
         &self.provenance
     }
 
-    fn from_wire(wire: RuntimeProfileMetadataWire) -> Result<Self, RuntimeProfileError> {
+    fn from_wire(wire: RuntimeProfileWire) -> Result<Self, RuntimeProfileError> {
         let metadata = Self {
             schema_version: wire.schema_version,
             runtime_fingerprint: wire.runtime_fingerprint,
@@ -1149,7 +1174,7 @@ impl RuntimeProfileMetadata {
             artifact_digests: wire.artifact_digests,
             provenance: wire.provenance,
         };
-        metadata.validate()?;
+        metadata.ensure_valid()?;
         Ok(metadata)
     }
 }
@@ -1271,7 +1296,7 @@ fn validate_sha256(field: &'static str, value: &str) -> Result<(), RuntimeProfil
     Ok(())
 }
 
-/// Error returned when [`RuntimeProfileMetadata`] or one of its nested fields
+/// Error returned when [`RuntimeProfile`] or one of its nested fields
 /// fails validation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -1299,7 +1324,7 @@ pub enum RuntimeProfileError {
         field: &'static str,
     },
     /// The JSON uses a `schema_version` other than
-    /// [`RUNTIME_PROFILE_METADATA_SCHEMA_VERSION`].
+    /// [`RUNTIME_PROFILE_SCHEMA_VERSION`].
     UnsupportedSchemaVersion {
         /// Schema version expected by this crate.
         expected: u32,
@@ -1461,8 +1486,8 @@ impl From<ArtifactReferenceError> for RuntimeProfileError {
     }
 }
 
-/// Error returned by [`RuntimeProfileMetadata::to_json`] and
-/// [`RuntimeProfileMetadata::from_json`].
+/// Error returned by [`RuntimeProfile::to_json`] and
+/// [`RuntimeProfile::from_json`].
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum RuntimeProfileJsonError {

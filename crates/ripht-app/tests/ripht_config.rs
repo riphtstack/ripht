@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ripht_app::{
-    App, ConfigBuilder, ConfigError, ConfigKey, ConfigOverrides, ConfigSource, EnvVars, PlanError,
-    RuntimeIdentity, SourceLocation,
+    ConfigBuilder, ConfigError, ConfigKey, ConfigOverrides, ConfigSource, EnvVars, PlanError,
+    Project, RuntimeIdentity, SourceLocation,
 };
 
 fn overrides(set: impl FnOnce(&mut ConfigOverrides)) -> ConfigOverrides {
@@ -28,14 +28,7 @@ fn defaults_and_file_discovery_keep_path_bases_distinct() {
 
     assert_eq!(defaults.public_root(), Path::new("public"));
     assert_eq!(defaults.front_controller(), Path::new("public/index.php"));
-    assert_eq!(
-        defaults.runtime_store_path(),
-        invocation
-            .path()
-            .canonicalize()
-            .expect("invocation")
-            .join(".ripht/runtime/default")
-    );
+    assert_eq!(defaults.build_store(), None);
     assert_eq!(defaults.address(), "127.0.0.1:8747");
     assert_eq!(defaults.workers().get(), 1);
     assert!(defaults.trace_includes().is_empty());
@@ -47,7 +40,7 @@ fn defaults_and_file_discovery_keep_path_bases_distinct() {
 
     fs::write(
         root.path().join("ripht.toml"),
-        "[app]\npublic = 'web'\n\n[runtime]\nstore = 'build/php'\n",
+        "[app]\npublic = 'web'\n\n[build]\nstore = 'build/php'\n",
     )
     .expect("config");
     let config = ConfigBuilder::new(root.path(), invocation.path())
@@ -56,8 +49,14 @@ fn defaults_and_file_discovery_keep_path_bases_distinct() {
 
     assert_eq!(config.public_root(), Path::new("web"));
     assert_eq!(
-        config.runtime_store_path(),
-        root.path().canonicalize().expect("root").join("build/php")
+        config.build_store(),
+        Some(
+            root.path()
+                .canonicalize()
+                .expect("root")
+                .join("build/php")
+                .as_path()
+        )
     );
     assert_eq!(
         config.origin(ConfigKey::PublicRoot).winner().location,
@@ -459,7 +458,7 @@ fn paths_scripts_and_address_are_checked_before_consumption() {
     let config = ConfigBuilder::new(root.path(), root.path())
         .cli(overrides(|set| {
             set.public_root = Some(PathBuf::from("web"));
-            set.entry_script = Some(PathBuf::from("start.php"));
+            set.front_controller = Some(PathBuf::from("web/start.php"));
             set.address = Some(String::from("localhost:0"));
         }))
         .build()
@@ -506,7 +505,7 @@ fn explicit_file_and_runtime_override_use_the_correct_directories() {
     let invocation = tempfile::tempdir().expect("invocation");
     fs::write(
         invocation.path().join("chosen.toml"),
-        "[runtime]\nstore = 'from-file'\n",
+        "[build]\nstore = 'from-file'\n",
     )
     .expect("config");
 
@@ -515,28 +514,34 @@ fn explicit_file_and_runtime_override_use_the_correct_directories() {
         .build()
         .expect("explicit file");
     assert_eq!(
-        file.runtime_store_path(),
-        invocation
-            .path()
-            .canonicalize()
-            .expect("invocation")
-            .join("from-file")
+        file.build_store(),
+        Some(
+            invocation
+                .path()
+                .canonicalize()
+                .expect("invocation")
+                .join("from-file")
+                .as_path()
+        )
     );
 
     let cli = ConfigBuilder::new(root.path(), invocation.path())
         .config_file(Some(PathBuf::from("chosen.toml")))
         .cli(overrides(|set| {
-            set.runtime_store = Some(PathBuf::from("from-cli"))
+            set.build_store = Some(PathBuf::from("from-cli"))
         }))
         .build()
         .expect("CLI store");
     assert_eq!(
-        cli.runtime_store_path(),
-        invocation
-            .path()
-            .canonicalize()
-            .expect("invocation")
-            .join("from-cli")
+        cli.build_store(),
+        Some(
+            invocation
+                .path()
+                .canonicalize()
+                .expect("invocation")
+                .join("from-cli")
+                .as_path()
+        )
     );
     assert_eq!(
         cli.origin(ConfigKey::BuildStore).winner().source,
@@ -579,7 +584,7 @@ fn project_plan_accepts_only_matching_configuration() {
     let runtime =
         RuntimeIdentity::new("8.5", format!("sha256:{}", "a".repeat(64))).expect("runtime");
     let env_vars = EnvVars::builder().build().expect("env vars");
-    let plan = App::discover(first.path())
+    let plan = Project::discover(first.path())
         .expect("app")
         .into_plan(env_vars, runtime);
     let config = ConfigBuilder::new(first.path(), first.path())
@@ -599,7 +604,7 @@ fn project_plan_accepts_only_matching_configuration() {
         Err(PlanError::ConfigAlreadyAttached)
     ));
 
-    let another = App::discover(first.path()).expect("app").into_plan(
+    let another = Project::discover(first.path()).expect("app").into_plan(
         EnvVars::builder().build().expect("env vars"),
         RuntimeIdentity::new("8.5", format!("sha256:{}", "a".repeat(64))).expect("runtime"),
     );

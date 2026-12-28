@@ -1,5 +1,5 @@
 //! Supervisor task, controller handle, and completion future for a
-//! [`ManagedService`].
+//! [`Service`].
 
 use std::future::Future;
 use std::num::NonZeroU64;
@@ -14,18 +14,16 @@ use crate::process::{
     OwnedProcessRegistry, ProcessIdentity, ProcessOutputActivity, ProcessOutputBatch, ProcessWait,
 };
 
-use super::failure_guard::{FailureRegistration, ManagedServiceCleanupError};
+use super::failure_guard::{CleanupError, FailureRegistration};
 use super::state::{ServiceAction, ServiceEvent, ServiceState};
 use super::types::{
-    ManagedServiceCleanupCompletion, ManagedServiceCompletion, ManagedServiceConfig,
-    ManagedServiceControlError, ManagedServiceDrain, ManagedServiceExit, ManagedServiceHealth,
-    ManagedServiceLaunchError, ManagedServiceRefusal, ManagedServiceStatus, ManagedServiceStop,
-    ManagedServiceWaitError,
+    CleanupCompletion, Completion, Config, ControlError, Drain, Exit, Health, LaunchError, Refusal,
+    Status, Stop, WaitError,
 };
 
-type CommandResult = Result<ManagedServiceStatus, ManagedServiceControlError>;
+type CommandResult = Result<Status, ControlError>;
 type CommandResponse = oneshot::Sender<CommandResult>;
-type OutputResponse = oneshot::Sender<Result<ProcessOutputBatch, ManagedServiceControlError>>;
+type OutputResponse = oneshot::Sender<Result<ProcessOutputBatch, ControlError>>;
 
 enum ServiceCommand {
     #[cfg(test)]
@@ -34,20 +32,20 @@ enum ServiceCommand {
     FailCleanup,
     Ready(CommandResponse),
     Refused {
-        refusal: ManagedServiceRefusal,
+        refusal: Refusal,
         response: CommandResponse,
     },
     Health {
-        health: ManagedServiceHealth,
+        health: Health,
         response: CommandResponse,
     },
     AcceptStop(CommandResponse),
     Drain {
-        request: ManagedServiceDrain,
+        request: Drain,
         response: CommandResponse,
     },
     Stop {
-        request: ManagedServiceStop,
+        request: Stop,
         response: CommandResponse,
     },
     ReadOutput {
@@ -57,29 +55,29 @@ enum ServiceCommand {
 }
 
 /// Cloneable handle for sending lifecycle commands to a running
-/// [`ManagedService`] and reading its captured output.
+/// [`Service`] and reading its captured output.
 ///
 /// Dropping all controllers for a running service immediately triggers a forced
 /// stop (`SIGKILL`) of the child's process group so orphaned services cannot
 /// outlive their supervisor.
 #[derive(Clone)]
-pub struct ManagedServiceController {
-    generation: NonZeroU64,
+pub struct Control {
+    run_id: NonZeroU64,
     commands: mpsc::Sender<ServiceCommand>,
-    status: watch::Receiver<ManagedServiceStatus>,
+    status: watch::Receiver<Status>,
     output: Option<watch::Receiver<ProcessOutputActivity>>,
 }
 
-impl ManagedServiceController {
-    /// Returns the nonzero generation number fixed when this service was
+impl Control {
+    /// Returns the nonzero run ID fixed when this service was
     /// launched.
-    pub fn generation(&self) -> NonZeroU64 {
-        self.generation
+    pub fn run_id(&self) -> NonZeroU64 {
+        self.run_id
     }
 
-    /// Returns a new [`watch::Receiver`] that receives [`ManagedServiceStatus`]
+    /// Returns a new [`watch::Receiver`] that receives [`Status`]
     /// updates whenever the service's lifecycle state changes.
-    pub fn subscribe(&self) -> watch::Receiver<ManagedServiceStatus> {
+    pub fn subscribe(&self) -> watch::Receiver<Status> {
         self.status.clone()
     }
 
@@ -93,17 +91,17 @@ impl ManagedServiceController {
     }
 
     /// Marks the service as ready to handle work, moving it from
-    /// [`crate::managed_service::ManagedServicePhase::Booting`] to
-    /// [`crate::managed_service::ManagedServicePhase::Ready`].
+    /// [`crate::managed_service::Phase::Booting`] to
+    /// [`crate::managed_service::Phase::Ready`].
     ///
     /// Calling this after the service has left `Booting` is a no-op and returns
     /// the current status unchanged.
     ///
     /// # Errors
     ///
-    /// Returns a [`ManagedServiceControlError`] if the supervisor task has
+    /// Returns a [`ControlError`] if the supervisor task has
     /// already closed.
-    pub async fn report_ready(&self) -> Result<ManagedServiceStatus, ManagedServiceControlError> {
+    pub async fn report_ready(&self) -> Result<Status, ControlError> {
         self.call(ServiceCommand::Ready).await
     }
 
@@ -111,16 +109,13 @@ impl ManagedServiceController {
     /// stop signal to its process group, and arms the refusal kill deadline.
     ///
     /// Ignored if the service is no longer in
-    /// [`crate::managed_service::ManagedServicePhase::Booting`].
+    /// [`crate::managed_service::Phase::Booting`].
     ///
     /// # Errors
     ///
-    /// Returns a [`ManagedServiceControlError`] if the supervisor task is
+    /// Returns a [`ControlError`] if the supervisor task is
     /// closed, the refusal deadline overflows, or signaling the child fails.
-    pub async fn report_refused(
-        &self,
-        refusal: ManagedServiceRefusal,
-    ) -> Result<ManagedServiceStatus, ManagedServiceControlError> {
+    pub async fn report_refused(&self, refusal: Refusal) -> Result<Status, ControlError> {
         self.call(|response| ServiceCommand::Refused { refusal, response })
             .await
     }
@@ -131,12 +126,9 @@ impl ManagedServiceController {
     ///
     /// # Errors
     ///
-    /// Returns a [`ManagedServiceControlError`] if the supervisor task is
+    /// Returns a [`ControlError`] if the supervisor task is
     /// closed.
-    pub async fn report_health(
-        &self,
-        health: ManagedServiceHealth,
-    ) -> Result<ManagedServiceStatus, ManagedServiceControlError> {
+    pub async fn report_health(&self, health: Health) -> Result<Status, ControlError> {
         self.call(|response| ServiceCommand::Health { health, response })
             .await
     }
@@ -145,33 +137,30 @@ impl ManagedServiceController {
     /// is shutting down on its own.
     ///
     /// Moves the service from
-    /// [`crate::managed_service::ManagedServicePhase::Draining`] to
-    /// [`crate::managed_service::ManagedServicePhase::Stopping`] and cancels
+    /// [`crate::managed_service::Phase::Draining`] to
+    /// [`crate::managed_service::Phase::Stopping`] and cancels
     /// the soft stop timer while keeping any armed `SIGKILL` deadline in place.
     ///
     /// # Errors
     ///
-    /// Returns a [`ManagedServiceControlError`] if the supervisor task is
+    /// Returns a [`ControlError`] if the supervisor task is
     /// closed.
-    pub async fn accept_stop(&self) -> Result<ManagedServiceStatus, ManagedServiceControlError> {
+    pub async fn accept_stop(&self) -> Result<Status, ControlError> {
         self.call(ServiceCommand::AcceptStop).await
     }
 
     /// Starts graceful drain or tightens existing drain/kill deadlines.
     ///
     /// On the first transition into
-    /// [`crate::managed_service::ManagedServicePhase::Draining`], sends the
-    /// optional [`ManagedServiceConfig::drain_signal`] to the root child
+    /// [`crate::managed_service::Phase::Draining`], sends the
+    /// optional [`Config::drain_signal`] to the root child
     /// process. Subsequent calls never extend an earlier deadline.
     ///
     /// # Errors
     ///
-    /// Returns a [`ManagedServiceControlError`] if the supervisor task is
+    /// Returns a [`ControlError`] if the supervisor task is
     /// closed, a deadline overflows, or delivering the drain signal fails.
-    pub async fn request_drain(
-        &self,
-        request: ManagedServiceDrain,
-    ) -> Result<ManagedServiceStatus, ManagedServiceControlError> {
+    pub async fn request_drain(&self, request: Drain) -> Result<Status, ControlError> {
         self.call(|response| ServiceCommand::Drain { request, response })
             .await
     }
@@ -181,12 +170,9 @@ impl ManagedServiceController {
     ///
     /// # Errors
     ///
-    /// Returns a [`ManagedServiceControlError`] if the supervisor task is
+    /// Returns a [`ControlError`] if the supervisor task is
     /// closed, a deadline overflows, or signaling the child fails.
-    pub async fn request_stop(
-        &self,
-        request: ManagedServiceStop,
-    ) -> Result<ManagedServiceStatus, ManagedServiceControlError> {
+    pub async fn request_stop(&self, request: Stop) -> Result<Status, ControlError> {
         self.call(|response| ServiceCommand::Stop { request, response })
             .await
     }
@@ -196,21 +182,16 @@ impl ManagedServiceController {
     ///
     /// # Errors
     ///
-    /// Returns a [`ManagedServiceControlError`] if the supervisor task is
+    /// Returns a [`ControlError`] if the supervisor task is
     /// closed or reading the output transcript fails.
-    pub async fn read_output(
-        &self,
-        max: usize,
-    ) -> Result<ProcessOutputBatch, ManagedServiceControlError> {
+    pub async fn read_output(&self, max: usize) -> Result<ProcessOutputBatch, ControlError> {
         let (response, received) = oneshot::channel();
         self.commands
             .send(ServiceCommand::ReadOutput { max, response })
             .await
-            .map_err(|_| ManagedServiceControlError::Closed)?;
+            .map_err(|_| ControlError::Closed)?;
 
-        received
-            .await
-            .map_err(|_| ManagedServiceControlError::ResponseDropped)?
+        received.await.map_err(|_| ControlError::ResponseDropped)?
     }
 
     async fn call<F>(&self, command: F) -> CommandResult
@@ -221,48 +202,46 @@ impl ManagedServiceController {
         self.commands
             .send(command(response))
             .await
-            .map_err(|_| ManagedServiceControlError::Closed)?;
+            .map_err(|_| ControlError::Closed)?;
 
-        received
-            .await
-            .map_err(|_| ManagedServiceControlError::ResponseDropped)?
+        received.await.map_err(|_| ControlError::ResponseDropped)?
     }
 }
 
 /// Future that resolves once the managed child process has exited, its process
 /// group has been cleaned up, and final output has been drained.
 ///
-/// Await this (from [`ManagedService::completion`]) to obtain the final
-/// [`ManagedServiceCompletion`].
-pub struct ManagedServiceWait {
-    completion: oneshot::Receiver<ManagedServiceCompletion>,
+/// Await this (from [`Service::completion`]) to obtain the final
+/// [`Completion`].
+pub struct Wait {
+    completion: oneshot::Receiver<Completion>,
 }
 
-impl Future for ManagedServiceWait {
-    type Output = Result<ManagedServiceCompletion, ManagedServiceWaitError>;
+impl Future for Wait {
+    type Output = Result<Completion, WaitError>;
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         Pin::new(&mut self.completion)
             .poll(context)
-            .map(|result| result.map_err(|_| ManagedServiceWaitError::ActorDropped))
+            .map(|result| result.map_err(|_| WaitError::ActorDropped))
     }
 }
 
-/// Handles returned by [`ManagedService::launch`] for controlling, observing,
+/// Handles returned by [`Service::launch`] for controlling, observing,
 /// and awaiting one supervised child process.
-pub struct ManagedService {
+pub struct Service {
     /// Cloneable handle for sending lifecycle commands and reading captured
     /// output.
-    pub controller: ManagedServiceController,
-    /// Watch channel updated whenever [`ManagedServiceStatus`] changes.
-    pub status: watch::Receiver<ManagedServiceStatus>,
+    pub control: Control,
+    /// Watch channel updated whenever [`Status`] changes.
+    pub status: watch::Receiver<Status>,
     /// Future that resolves when the child exits and cleanup finishes.
     ///
     /// Safe to await even after all controllers have been dropped.
-    pub completion: ManagedServiceWait,
+    pub completion: Wait,
 }
 
-impl ManagedService {
+impl Service {
     /// Spawns the child process described by `configuration` and starts its
     /// background Tokio supervisor task.
     ///
@@ -273,12 +252,10 @@ impl ManagedService {
     ///
     /// # Errors
     ///
-    /// Returns [`ManagedServiceLaunchError::ChildEvents`] if Tokio cannot
-    /// listen for `SIGCHLD`, or [`ManagedServiceLaunchError::Process`] if the
+    /// Returns [`LaunchError::ChildEvents`] if Tokio cannot
+    /// listen for `SIGCHLD`, or [`LaunchError::Process`] if the
     /// child could not be launched or registered.
-    pub async fn launch(
-        configuration: ManagedServiceConfig,
-    ) -> Result<Self, ManagedServiceLaunchError> {
+    pub async fn launch(configuration: Config) -> Result<Self, LaunchError> {
         // Declare the endpoint/cleanup lease before the registry so every
         // launch error destroys owned children before acknowledging cleanup.
         let failure = configuration.failure;
@@ -289,7 +266,7 @@ impl ManagedService {
                     failure.finish(Ok(()));
                 }
 
-                return Err(ManagedServiceLaunchError::ChildEvents(error));
+                return Err(LaunchError::ChildEvents(error));
             }
         };
         let registry = OwnedProcessRegistry::default();
@@ -299,9 +276,9 @@ impl ManagedService {
                 let cleanup = match &error {
                     crate::process::ProcessRegistryError::Cleanup(_)
                     | crate::process::ProcessRegistryError::Wait { .. } => {
-                        Err(ManagedServiceCleanupError::LaunchRollbackUnverified)
+                        Err(CleanupError::LaunchRollbackUnverified)
                     }
-                    _ => registry.cleanup().map_err(ManagedServiceCleanupError::from),
+                    _ => registry.cleanup().map_err(CleanupError::from),
                 };
 
                 match cleanup {
@@ -329,11 +306,11 @@ impl ManagedService {
             }
         };
         let identity = launched.identity();
-        let captured = launched.captured();
+        let captured = launched.captures_output();
         let output = match registry.subscribe_output(identity) {
             Ok(output) => output,
             Err(error) => {
-                let cleanup = registry.cleanup().map_err(ManagedServiceCleanupError::from);
+                let cleanup = registry.cleanup().map_err(CleanupError::from);
 
                 match cleanup {
                     Ok(()) => {
@@ -360,7 +337,7 @@ impl ManagedService {
             }
         };
         let state = ServiceState::new(
-            configuration.generation,
+            configuration.run_id,
             identity,
             configuration.drain_signal,
             configuration.stop_signal,
@@ -368,8 +345,8 @@ impl ManagedService {
         let (status_tx, status) = watch::channel(state.status().clone());
         let (commands, command_rx) = mpsc::channel(configuration.command_capacity.get());
         let (completion_tx, completion) = oneshot::channel();
-        let controller = ManagedServiceController {
-            generation: configuration.generation,
+        let control = Control {
+            run_id: configuration.run_id,
             commands,
             status: status.clone(),
             output,
@@ -393,9 +370,9 @@ impl ManagedService {
         tokio::spawn(actor.run());
 
         Ok(Self {
-            controller,
+            control,
             status,
-            completion: ManagedServiceWait { completion },
+            completion: Wait { completion },
         })
     }
 }
@@ -407,15 +384,15 @@ struct ServiceActor {
     captured: bool,
     refusal_kill_after: Option<Duration>,
     commands: mpsc::Receiver<ServiceCommand>,
-    status: watch::Sender<ManagedServiceStatus>,
-    completion: Option<oneshot::Sender<ManagedServiceCompletion>>,
+    status: watch::Sender<Status>,
+    completion: Option<oneshot::Sender<Completion>>,
     child_events: Signal,
     commands_open: bool,
     // The actor's Drop explicitly verifies registry cleanup before releasing
     // this endpoint lease and acknowledging its outcome.
     failure: Option<FailureRegistration>,
-    cleanup_outcome: Option<Result<(), ManagedServiceCleanupError>>,
-    cleanup_completion: Option<ManagedServiceCleanupCompletion>,
+    cleanup_outcome: Option<Result<(), CleanupError>>,
+    cleanup_completion: Option<CleanupCompletion>,
 }
 
 impl ServiceActor {
@@ -502,7 +479,7 @@ impl ServiceActor {
                     .as_ref()
                     .expect("live actor registry")
                     .read_output(self.identity, max)
-                    .map_err(|error| ManagedServiceControlError::Operation(error.to_string()));
+                    .map_err(|error| ControlError::Operation(error.to_string()));
                 let _ = response.send(result);
                 return;
             }
@@ -514,12 +491,12 @@ impl ServiceActor {
         let _ = response.send(result.map(|()| self.state.status().clone()));
     }
 
-    fn apply(&mut self, event: ServiceEvent) -> Result<(), ManagedServiceControlError> {
+    fn apply(&mut self, event: ServiceEvent) -> Result<(), ControlError> {
         let actions = self.state.reduce(event);
         for action in actions {
             if let Err(error) = self.perform(action) {
                 self.fail(error.to_string());
-                return Err(ManagedServiceControlError::Operation(error.to_string()));
+                return Err(ControlError::Operation(error.to_string()));
             }
         }
         self.poll_child();
@@ -554,10 +531,7 @@ impl ServiceActor {
             Ok(ProcessWait::Running) => {}
             Ok(ProcessWait::Exited { code, signal }) => {
                 self.state
-                    .reduce(ServiceEvent::ChildExited(ManagedServiceExit {
-                        code,
-                        signal,
-                    }));
+                    .reduce(ServiceEvent::ChildExited(Exit { code, signal }));
             }
             Ok(ProcessWait::Unknown) => {
                 self.fail(
@@ -573,13 +547,13 @@ impl ServiceActor {
         self.publish();
     }
 
-    fn cleanup(&mut self) -> Result<(), ManagedServiceCleanupError> {
+    fn cleanup(&mut self) -> Result<(), CleanupError> {
         if let Some(result) = &self.cleanup_outcome {
             return result.clone();
         }
 
         let result = self.registry.as_ref().map_or(Ok(()), |registry| {
-            registry.cleanup().map_err(ManagedServiceCleanupError::from)
+            registry.cleanup().map_err(CleanupError::from)
         });
 
         self.cleanup_outcome = Some(result.clone());
@@ -611,7 +585,7 @@ impl ServiceActor {
             crate::process::RetainedCleanup::finished()
         };
 
-        self.cleanup_completion = Some(ManagedServiceCleanupCompletion { retained });
+        self.cleanup_completion = Some(CleanupCompletion { retained });
 
         result
     }
@@ -633,13 +607,13 @@ impl ServiceActor {
         self.publish();
 
         let output = match cleanup {
-            Err(error) => Err(ManagedServiceControlError::Operation(error.to_string())),
+            Err(error) => Err(ControlError::Operation(error.to_string())),
             Ok(()) if self.captured => match self.registry.as_ref() {
                 Some(registry) => registry
                     .read_output(self.identity, usize::MAX)
                     .map(Some)
-                    .map_err(|error| ManagedServiceControlError::Operation(error.to_string())),
-                None => Err(ManagedServiceControlError::Operation(
+                    .map_err(|error| ControlError::Operation(error.to_string())),
+                None => Err(ControlError::Operation(
                     "captured output is unavailable after lifecycle failure".to_string(),
                 )),
             },
@@ -647,7 +621,7 @@ impl ServiceActor {
         };
 
         if let Some(completion) = self.completion.take() {
-            let _ = completion.send(ManagedServiceCompletion {
+            let _ = completion.send(Completion {
                 status: self.state.status().clone(),
                 output,
                 cleanup: cleanup_completion,
@@ -677,20 +651,20 @@ async fn observe_failure(failure: &mut Option<FailureRegistration>) -> ServiceEv
     }
 }
 
-fn drain_event(request: ManagedServiceDrain) -> Result<ServiceEvent, ManagedServiceControlError> {
+fn drain_event(request: Drain) -> Result<ServiceEvent, ControlError> {
     let stop_at = deadline_after(request.stop_after)?;
     let kill_at = deadline_after(request.kill_after)?;
 
     Ok(ServiceEvent::Drain { stop_at, kill_at })
 }
 
-fn stop_event(request: ManagedServiceStop) -> Result<ServiceEvent, ManagedServiceControlError> {
+fn stop_event(request: Stop) -> Result<ServiceEvent, ControlError> {
     match request {
-        ManagedServiceStop::Graceful { kill_after } => Ok(ServiceEvent::Stop {
+        Stop::Graceful { kill_after } => Ok(ServiceEvent::Stop {
             kill_at: deadline_after(kill_after)?,
             forced: false,
         }),
-        ManagedServiceStop::Forced => Ok(ServiceEvent::Stop {
+        Stop::Forced => Ok(ServiceEvent::Stop {
             kill_at: None,
             forced: true,
         }),
@@ -699,12 +673,12 @@ fn stop_event(request: ManagedServiceStop) -> Result<ServiceEvent, ManagedServic
 
 fn deadline_after(
     duration: Option<Duration>,
-) -> Result<Option<tokio::time::Instant>, ManagedServiceControlError> {
+) -> Result<Option<tokio::time::Instant>, ControlError> {
     duration
         .map(|duration| {
             tokio::time::Instant::now()
                 .checked_add(duration)
-                .ok_or(ManagedServiceControlError::DeadlineOverflow)
+                .ok_or(ControlError::DeadlineOverflow)
         })
         .transpose()
 }

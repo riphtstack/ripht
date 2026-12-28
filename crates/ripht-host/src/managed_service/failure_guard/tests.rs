@@ -4,7 +4,7 @@ use crate::process::failure_conduit::FailureListener;
 
 use super::*;
 
-fn registration(budget: Duration) -> (FailureRegistration, ManagedServiceFailureGuard) {
+fn registration(budget: Duration) -> (FailureRegistration, FailureGuard) {
     let listener = FailureListener::bind(NonZeroU64::new(1).unwrap()).unwrap();
     let endpoint = Arc::new(listener.into_async().unwrap());
 
@@ -51,10 +51,7 @@ async fn registration_loss_is_not_verified_cleanup() {
 
     drop(registration);
 
-    assert!(matches!(
-        cleanup.wait().await,
-        Err(ManagedServiceCleanupError::Abandoned)
-    ));
+    assert!(matches!(cleanup.wait().await, Err(CleanupError::Abandoned)));
 }
 
 #[tokio::test]
@@ -62,13 +59,13 @@ async fn cleanup_outcome_survives_registration_drop() {
     let (registration, guard) = registration(Duration::ZERO);
     let mut cleanup = guard.subscribe_cleanup();
 
-    registration.fail(ManagedServiceCleanupError::LaunchRollbackUnverified);
+    registration.fail(CleanupError::LaunchRollbackUnverified);
 
     drop(registration);
 
     assert!(matches!(
         cleanup.wait().await,
-        Err(ManagedServiceCleanupError::LaunchRollbackUnverified)
+        Err(CleanupError::LaunchRollbackUnverified)
     ));
 }
 
@@ -90,12 +87,12 @@ async fn eventual_cleanup_cannot_overwrite_the_initial_failure() {
     let (registration, guard) = registration(Duration::ZERO);
     let mut cleanup = guard.subscribe_cleanup();
 
-    registration.fail(ManagedServiceCleanupError::LaunchRollbackUnverified);
+    registration.fail(CleanupError::LaunchRollbackUnverified);
 
     registration.finish(Ok(()));
 
     assert!(matches!(
         cleanup.wait().await,
-        Err(ManagedServiceCleanupError::LaunchRollbackUnverified)
+        Err(CleanupError::LaunchRollbackUnverified)
     ));
 }

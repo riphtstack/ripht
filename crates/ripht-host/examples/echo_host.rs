@@ -114,7 +114,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let router_config = HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("limit"))
-        .status_route("/_ripht/status")?;
+        .with_status_path("/_ripht/status")?;
     let router = host_router(Arc::clone(&runtime), EchoAdapter::default, router_config);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:9095").await?;
@@ -174,7 +174,7 @@ mod private_echo_worker {
                     "fixture",
                     Vec::new(),
                 )?,
-                extensions: String::new(),
+                extension_fingerprint: String::new(),
             },
         )?;
 

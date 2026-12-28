@@ -56,7 +56,7 @@ impl Release {
             .env("HOME", &self.home)
             .env_remove("RIPHT_HOME")
             .env_remove("RIPHT_PHP_BUILD")
-            .env_remove("RIPHT_RUNTIME_STORE")
+            .env_remove("RIPHT_BUILD_STORE")
             .args(args)
             .output()
             .unwrap()
@@ -77,7 +77,7 @@ impl Release {
         write_bundle_with_worker_binary(&staged, &self.launcher, PHP_VERSION);
         stage_under_schema(&staged, schema);
         let store = self.store();
-        let id = store.install(&staged, None).unwrap().build_id;
+        let id = store.install(&staged).unwrap().build_id;
         let name = BuildName::parse(name).unwrap();
         store.name_build(&name, &id).unwrap();
         store.select_named(&name, &id).unwrap();
@@ -159,7 +159,7 @@ fn an_older_build_under_another_name_is_refused_with_the_command_for_its_php() {
         "{listed}"
     );
     let report = json_report(&selected, "use", false);
-    assert_eq!(report["error"]["code"], "runtime_built_by_older_ripht");
+    assert_eq!(report["error"]["code"], "build_from_older_ripht");
     assert_eq!(
         report["error"]["next"],
         serde_json::json!(["ripht", "use", branch, "--global"])
@@ -237,7 +237,7 @@ fn setup_reinstalls_a_named_build_whose_files_are_gone() {
     json_report(&release.run(&setup), "setup", true);
     let store = release.store();
     let lost = store.default_build().unwrap().unwrap().build_id;
-    let files = store.generation_path(&lost);
+    let files = store.build_path(&lost);
     let writable = Command::new("chmod")
         .args(["-R", "u+w"])
         .arg(&files)

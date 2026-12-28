@@ -9,23 +9,23 @@
 //!
 //! | Need | Start here | What it does |
 //! |---|---|---|
-//! | Inspect a Composer project | [`App::discover`] | Walks up to `composer.json`, parses PSR-4 / PSR-0 / classmap / files autoload rules and requirements, detects web (`public/index.php`) and console (`artisan`, `bin/console`) entrypoints, and computes a [`DiscoveryFingerprint`]. |
-//! | Load `ripht.toml` settings | [`RiphtConfig`], [`ConfigBuilder`] | Merges defaults, `ripht.toml`, `RIPHT_*` env vars, CLI flags, and Rust overrides, plus `[php.ini]` startup directives—recording which layer won (`origin(key).winner()`) and every layer it replaced. |
+//! | Inspect a Composer project | [`Project::discover`] | Walks up to `composer.json`, parses PSR-4 / PSR-0 / classmap / files autoload rules and requirements, detects web (`public/index.php`) and console (`artisan`, `bin/console`) entrypoints, and computes a [`DiscoveryFingerprint`]. |
+//! | Load `ripht.toml` settings | [`Config`], [`ConfigBuilder`] | Merges defaults, `ripht.toml`, `RIPHT_*` env vars, CLI flags, and Rust overrides, plus `[php.ini]` startup directives—recording which layer won (`origin(key).winner()`) and every layer it replaced. |
 //! | Layer `.env` variables | [`EnvVars`], [`EnvVarsBuilder`] | Stacks `.env` files and named in-memory layers without modifying the parent process environment. Records which layer set each value and redacts values in `Debug`. |
 //! | Scrub secrets from logs | [`Redactor`] | Flags sensitive variable names (`DB_PASSWORD`, `API_KEY`, ...) and redacts credentials in URLs, HTTP headers, and `key=value` lines. |
 //! | Pick a PHP build | [`PhpSelection::resolve`] | Resolves `RIPHT_PHP_BUILD`, `[php] build`, a per-user default, or the built-in PHP in precedence order. |
-//! | Bundle pre-flight facts | [`ApplicationPlan`] | Combines a [`ProjectDescriptor`], [`EnvVars`], [`RuntimeIdentity`], and an optional [`RiphtConfig`] verified against the same canonical project root. |
+//! | Bundle pre-flight facts | [`ApplicationPlan`] | Combines a [`Project`], [`EnvVars`], [`RuntimeIdentity`], and an optional [`Config`] verified against the same canonical project root. |
 //!
 //! ## Two kinds of configuration
 //!
 //! Two kinds of settings meet in a Ripht app, and both can tell you which layer
 //! supplied any value:
 //!
-//! - **`ripht.toml` ([`RiphtConfig`])** configures Ripht itself: the public
+//! - **`ripht.toml` ([`Config`])** configures Ripht itself: the public
 //!   directory (`[app] public`), front controller (`[app] front_controller`),
 //!   worker count (`[serve] workers`), listener address (`[serve] address`),
 //!   write timeout (`[serve] write_timeout`), trace filters (`[serve.trace]`),
-//!   runtime store (`[runtime] store`), pinned PHP build (`[php] build`), and
+//!   build store (`[build] store`), pinned PHP build (`[php] build`), and
 //!   startup INI directives (`[php.ini]`).
 //! - **Environment variables ([`EnvVars`])** hold what your PHP code reads
 //!   with `getenv()` or `$_ENV`, assembled from `.env` files and named layers
@@ -37,7 +37,7 @@
 //! use std::ffi::OsString;
 //! use std::fs;
 //! use std::path::Path;
-//! use ripht_app::{App, ConfigBuilder, ConfigKey, EnvVars, Redactor};
+//! use ripht_app::{ConfigBuilder, ConfigKey, EnvVars, Project, Redactor};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let dir = tempfile::tempdir()?;
@@ -51,10 +51,10 @@
 //! fs::write(dir.path().join(".env"), "APP_ENV=local\nDB_PASSWORD=secret\n")?;
 //!
 //! // 1. Discover the Composer project and its entrypoints (no PHP required):
-//! let app = App::discover(dir.path())?;
-//! assert_eq!(app.descriptor().composer().package(), Some("acme/storefront"));
+//! let project = Project::discover(dir.path())?;
+//! assert_eq!(project.composer().package(), Some("acme/storefront"));
 //! assert_eq!(
-//!     app.descriptor().entrypoints().web().unwrap().front_controller().declared(),
+//!     project.entrypoints().web().unwrap().front_controller().declared(),
 //!     Path::new("public/index.php")
 //! );
 //!
@@ -86,7 +86,6 @@
 
 mod composer;
 mod config;
-mod descriptor;
 mod entrypoint;
 mod env_vars;
 mod error;
@@ -102,10 +101,9 @@ use std::path::{Path, PathBuf};
 
 pub use composer::{ComposerAutoload, ComposerProject, Psr0Root, Psr4Root, parse_composer};
 pub use config::{
-    ConfigBuilder, ConfigDirectory, ConfigError, ConfigKey, ConfigOrigin, ConfigOverrides,
-    ConfigSource, ConfigSourceSite, PhpSelection, RiphtConfig, SourceLocation, parse_duration,
+    Config, ConfigBuilder, ConfigDirectory, ConfigError, ConfigKey, ConfigOrigin, ConfigOverrides,
+    ConfigSource, ConfigSourceSite, PhpSelection, SourceLocation, parse_duration,
 };
-pub use descriptor::ProjectDescriptor;
 pub use entrypoint::{
     ConsoleEntrypoint, EntrypointPolicy, Entrypoints, WebEntrypoint, discover_entrypoints,
 };
@@ -121,17 +119,44 @@ pub use project_path::ProjectPath;
 pub use redaction::Redactor;
 pub use requirement::{Requirement, RequirementScope};
 
-/// Entry point for inspecting a Composer-based PHP application on disk.
+/// Immutable metadata captured from a Composer project on disk.
 ///
-/// Wraps a [`ProjectDescriptor`] discovered via [`App::discover`] and can be
-/// promoted into an [`ApplicationPlan`] with [`App::into_plan`] once you have
-/// resolved [`EnvVars`] and a [`RuntimeIdentity`].
+/// `ripht_app::Project` is what is on disk; `ripht::App` is the application you
+/// configure and run.
+///
+/// Produced by [`Project::discover`] or [`Project::at`], a `Project` bundles:
+/// - the canonical project root directory ([`root`](Self::root)),
+/// - parsed `composer.json` autoload maps and dependencies
+///   ([`composer`](Self::composer)),
+/// - auto-detected web and console PHP entrypoints
+///   ([`entrypoints`](Self::entrypoints)), and
+/// - a content fingerprint that changes when `composer.json` or an entrypoint
+///   script changes ([`fingerprint`](Self::fingerprint)).
+///
+/// Promote a `Project` into an [`ApplicationPlan`] with [`Project::into_plan`]
+/// once you have resolved [`EnvVars`] and a [`RuntimeIdentity`].
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct App {
-    descriptor: ProjectDescriptor,
+pub struct Project {
+    root: ProjectRoot,
+    composer: ComposerProject,
+    entrypoints: Entrypoints,
+    fingerprint: DiscoveryFingerprint,
 }
 
-impl App {
+impl Project {
+    pub(crate) fn read(root: ProjectRoot, composer: PathBuf) -> Result<Self, DiscoveryError> {
+        let (composer, bytes) = ComposerProject::read(root.path(), composer)?;
+        let entrypoints = entrypoint::discover_from_root(root.path(), &EntrypointPolicy::default());
+        let fingerprint = DiscoveryFingerprint::calculate(&bytes, root.path(), &entrypoints);
+
+        Ok(Self {
+            root,
+            composer,
+            entrypoints,
+            fingerprint,
+        })
+    }
+
     /// Finds a Composer project at or above `path` and parses its metadata and
     /// PHP entrypoints without starting the PHP engine.
     ///
@@ -144,7 +169,7 @@ impl App {
     /// ```rust
     /// use std::fs;
     /// use std::path::Path;
-    /// use ripht_app::App;
+    /// use ripht_app::Project;
     ///
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let dir = tempfile::tempdir()?;
@@ -156,12 +181,11 @@ impl App {
     /// fs::write(dir.path().join("public/index.php"), "<?php echo 'ok';")?;
     ///
     /// // Discovering from a subdirectory walks up to composer.json:
-    /// let app = App::discover(dir.path().join("public"))?;
-    /// let descriptor = app.descriptor();
+    /// let project = Project::discover(dir.path().join("public"))?;
     ///
-    /// assert_eq!(descriptor.composer().package(), Some("acme/blog"));
+    /// assert_eq!(project.composer().package(), Some("acme/blog"));
     /// assert_eq!(
-    ///     descriptor.entrypoints().web().unwrap().public_root().declared(),
+    ///     project.entrypoints().web().unwrap().public_root().declared(),
     ///     Path::new("public")
     /// );
     /// # Ok(())
@@ -180,7 +204,7 @@ impl App {
 
     /// Reads the Composer project whose root is `root`.
     ///
-    /// Unlike [`App::discover`], this never looks above `root`.
+    /// Unlike [`Project::discover`], this never looks above `root`.
     ///
     /// # Errors
     ///
@@ -191,7 +215,7 @@ impl App {
         let root = ProjectRoot::try_from_path(root.as_ref())?;
         let composer = root.path().join(project::COMPOSER_FILE);
 
-        ProjectDescriptor::read(root, composer).map(|descriptor| Self { descriptor })
+        Self::read(root, composer)
     }
 
     fn discover_with(
@@ -206,22 +230,41 @@ impl App {
                 .join(path)
         };
 
-        project::read_project_from(&path).map(|descriptor| Self { descriptor })
+        project::read_project_from(&path)
     }
 
-    /// Returns the immutable [`ProjectDescriptor`] captured at discovery time
-    /// (canonical root, parsed `composer.json`, entrypoints, and content
-    /// fingerprint).
-    pub fn descriptor(&self) -> &ProjectDescriptor {
-        &self.descriptor
+    /// Returns the canonical directory containing `composer.json`.
+    pub fn root(&self) -> &ProjectRoot {
+        &self.root
+    }
+
+    /// Returns the parsed `composer.json` metadata, including autoload rules
+    /// and package requirements.
+    pub fn composer(&self) -> &ComposerProject {
+        &self.composer
+    }
+
+    /// Returns the console script and web front controller discovered under
+    /// the project root using the default [`EntrypointPolicy`].
+    pub fn entrypoints(&self) -> &Entrypoints {
+        &self.entrypoints
+    }
+
+    /// Returns the SHA-256 fingerprint of `composer.json` and the discovered
+    /// entrypoints.
+    ///
+    /// Because the digest excludes the absolute directory path, identical
+    /// checkouts in different locations have the same fingerprint.
+    pub fn fingerprint(&self) -> &DiscoveryFingerprint {
+        &self.fingerprint
     }
 
     /// Bundles this discovered project with resolved [`EnvVars`] and a
     /// [`RuntimeIdentity`] into an [`ApplicationPlan`].
     ///
-    /// Attach a [`RiphtConfig`] afterward with [`ApplicationPlan::with_config`].
+    /// Attach a [`Config`] afterward with [`ApplicationPlan::with_config`].
     pub fn into_plan(self, env_vars: EnvVars, runtime: RuntimeIdentity) -> ApplicationPlan {
-        ApplicationPlan::new(self.descriptor, env_vars, runtime)
+        ApplicationPlan::new(self, env_vars, runtime)
     }
 }
 
@@ -234,13 +277,13 @@ mod tests {
         let project = tempfile::tempdir().expect("project");
         std::fs::write(project.path().join("composer.json"), "{}").expect("manifest");
 
-        let app = App::discover_with(project.path(), || {
+        let discovered = Project::discover_with(project.path(), || {
             panic!("absolute discovery must not resolve the process directory")
         })
-        .expect("app");
+        .expect("project");
 
         assert_eq!(
-            app.descriptor().root().path(),
+            discovered.root().path(),
             project.path().canonicalize().expect("canonical project")
         );
     }
@@ -254,10 +297,10 @@ mod tests {
         let expected = root.canonicalize().expect("canonical project");
 
         for (current, path) in [(parent.path(), "project"), (root.as_path(), "")] {
-            let app =
-                App::discover_with(Path::new(path), || Ok(current.to_path_buf())).expect("app");
+            let discovered = Project::discover_with(Path::new(path), || Ok(current.to_path_buf()))
+                .expect("project");
 
-            assert_eq!(app.descriptor().root().path(), expected);
+            assert_eq!(discovered.root().path(), expected);
         }
     }
 
@@ -267,7 +310,7 @@ mod tests {
         let missing = parent.path().join("missing");
 
         assert!(matches!(
-            App::discover_with(&missing, || {
+            Project::discover_with(&missing, || {
                 panic!("absolute discovery must not resolve the process directory")
             }),
             Err(DiscoveryError::ResolveProjectPath { path, .. }) if path == missing

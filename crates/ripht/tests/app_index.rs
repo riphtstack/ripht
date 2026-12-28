@@ -18,11 +18,11 @@ fn main() -> ripht::Result<()> {
 
     let first = app.index()?;
     assert_eq!(
-        first.declarations(DeclarationKind::Class)[0].name,
+        first.declarations_of_kind(DeclarationKind::Class)[0].name,
         "Greeter"
     );
     assert_eq!(
-        first.declarations(DeclarationKind::Function)[0].name,
+        first.declarations_of_kind(DeclarationKind::Function)[0].name,
         "greet"
     );
     assert_eq!(
@@ -32,9 +32,12 @@ fn main() -> ripht::Result<()> {
 
     fs::write(&source, "<?php class Greeter {} class Invitation {}").unwrap();
     let next = app.clone().index()?;
-    assert_eq!(next.declarations(DeclarationKind::Class).len(), 2);
-    assert!(next.declarations(DeclarationKind::Function).is_empty());
-    assert!(next.generation() > first.generation());
+    assert_eq!(next.declarations_of_kind(DeclarationKind::Class).len(), 2);
+    assert!(
+        next.declarations_of_kind(DeclarationKind::Function)
+            .is_empty()
+    );
+    assert!(next.revision() > first.revision());
 
     // SAFETY: the source-only test runs from a single-threaded main.
     let child = unsafe { libc::fork() };
@@ -45,10 +48,10 @@ fn main() -> ripht::Result<()> {
             fs::write(&source, "<?php class Greeter {}").unwrap();
             let refreshed = app.index()?;
             Ok::<bool, ripht::Error>(
-                first.declarations(DeclarationKind::Class).len() == 2
-                    && refreshed.declarations(DeclarationKind::Class).len() == 1
-                    && refreshed.generation() > first.generation()
-                    && app.index()?.generation() == refreshed.generation(),
+                first.declarations_of_kind(DeclarationKind::Class).len() == 2
+                    && refreshed.declarations_of_kind(DeclarationKind::Class).len() == 1
+                    && refreshed.revision() > first.revision()
+                    && app.index()?.revision() == refreshed.revision(),
             )
         })()
         .unwrap_or(false);

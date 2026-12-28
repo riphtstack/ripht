@@ -1,6 +1,6 @@
 //! Crash-recovery and race tests for store garbage collection and leases.
 //!
-//! Uses internal step hooks to interrupt `gc` and `acquire_lease` between
+//! Uses internal step hooks to interrupt `clean` and `lease_current` between
 //! filesystem operations and verify recovery on the next call.
 
 use std::fs::{self, File};
@@ -18,8 +18,8 @@ use super::gc::{self, GcStep};
 use super::lease::{self, LeaseStep};
 use super::reader;
 use super::{
-    BuildId, BuildSelector, BuildStore, BuildStoreError, BuildVerification, GENERATIONS_DIRECTORY,
-    RuntimeActivationMode, RuntimeGcOptions, RuntimeVerification, open_child_directory,
+    BuildActivationMode, BuildCleanMode, BuildId, BuildSelector, BuildStore, BuildStoreError,
+    BuildVerification, BuildVerificationMode, GENERATIONS_DIRECTORY, open_child_directory,
     read_directory_names,
 };
 
@@ -103,13 +103,12 @@ fn selector(generation: &BuildId) -> BuildSelector {
 }
 
 fn install(store: &BuildStore<Validator>, source: &Path, current: bool) -> BuildId {
-    store
-        .install(
-            source,
-            current.then_some(RuntimeActivationMode::ReplaceCurrent),
-        )
-        .unwrap()
-        .build_id
+    let outcome = if current {
+        store.install_and_activate(source, BuildActivationMode::ReplaceCurrent)
+    } else {
+        store.install(source)
+    };
+    outcome.unwrap().build_id
 }
 
 fn names(path: &Path) -> Vec<String> {
@@ -169,7 +168,7 @@ fn a_crash_at_each_retirement_step_leaves_a_state_the_next_collection_finishes()
         let error = gc::collect_with(
             &root,
             &(validate as Validator),
-            RuntimeGcOptions::default(),
+            BuildCleanMode::default(),
             &mut crash_at(step, occurrence),
         )
         .unwrap_err();
@@ -222,7 +221,7 @@ fn a_crash_at_each_retirement_step_leaves_a_state_the_next_collection_finishes()
             "{step:?}: a retired entry must never sit under transactions/"
         );
 
-        let listing = store.list(RuntimeVerification::Structural).unwrap();
+        let listing = store.list(BuildVerificationMode::Structural).unwrap();
 
         assert!(listing.unrecognized.is_empty(), "{step:?}");
         assert_eq!(
@@ -231,17 +230,15 @@ fn a_crash_at_each_retirement_step_leaves_a_state_the_next_collection_finishes()
             "{step:?}"
         );
 
-        store
-            .install(&scratch.source("while-interrupted"), None)
-            .unwrap();
+        store.install(&scratch.source("while-interrupted")).unwrap();
 
-        let report = store.gc(RuntimeGcOptions::default()).unwrap();
+        let report = store.clean(BuildCleanMode::default()).unwrap();
 
         assert!(!retired.exists(), "{step:?}");
         assert!(!generations.join(stale.as_str()).exists(), "{step:?}");
         assert!(generations.join(current.as_str()).is_dir(), "{step:?}");
         assert_eq!(
-            report.retired.contains(&stale),
+            report.removed.contains(&stale),
             step == GcStep::BeforeRename,
             "{step:?}"
         );
@@ -279,7 +276,7 @@ fn an_interrupted_collection_releases_its_lock() {
     gc::collect_with(
         &root,
         &(validate as Validator),
-        RuntimeGcOptions::default(),
+        BuildCleanMode::default(),
         &mut crash_at(GcStep::AfterRename, 1),
     )
     .unwrap_err();
@@ -288,7 +285,7 @@ fn an_interrupted_collection_releases_its_lock() {
 
     retired.try_lock().unwrap();
     drop(retired);
-    store.gc(RuntimeGcOptions::default()).unwrap();
+    store.clean(BuildCleanMode::default()).unwrap();
 }
 
 /// Opens the `generations` directory the way `list`/`show` do, for a test
@@ -318,7 +315,7 @@ fn verify_reports_contended_while_a_collection_holds_the_shared_lock() {
         gc::collect_with(
             &collection_root,
             &(validate as Validator),
-            RuntimeGcOptions::default(),
+            BuildCleanMode::default(),
             &mut |step| {
                 if step == GcStep::BeforeRename {
                     reached_tx.send(()).unwrap();
@@ -346,7 +343,7 @@ fn verify_reports_contended_while_a_collection_holds_the_shared_lock() {
         ),
         "{outcome:?}"
     );
-    assert!(report.retired.contains(&stale));
+    assert!(report.removed.contains(&stale));
 }
 
 #[test]
@@ -360,7 +357,7 @@ fn verify_reports_vanished_after_a_collection_retires_the_generation() {
     gc::collect_with(
         &root,
         &(validate as Validator),
-        RuntimeGcOptions::default(),
+        BuildCleanMode::default(),
         &mut crash_at(GcStep::AfterRename, 1),
     )
     .unwrap_err();
@@ -453,9 +450,9 @@ fn a_lease_locks_the_inode_of_the_directory_current_names_now() {
             churned = true;
             store.select(&selector(&other)).unwrap();
 
-            let report = store.gc(RuntimeGcOptions::default()).unwrap();
+            let report = store.clean(BuildCleanMode::default()).unwrap();
 
-            assert_eq!(report.retired, std::slice::from_ref(&x));
+            assert_eq!(report.removed, std::slice::from_ref(&x));
             assert_eq!(install(&store, &source, false), x);
             store.select(&selector(&x)).unwrap();
         }
@@ -575,7 +572,7 @@ fn a_lease_refuses_an_unfrozen_current_generation() {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
 
     assert!(matches!(
-        store.acquire_lease().unwrap_err(),
+        store.lease_current().unwrap_err(),
         BuildStoreError::BuildNotReady { .. }
     ));
 }

@@ -12,27 +12,27 @@ use std::panic::catch_unwind;
 use std::sync::Arc;
 
 use super::{
-    ArgInfo, Call, Function, NativeResult, OwnedClass, PhpException, PhpResult,
-    PhpValue, ReturnValue, ffi, invoke_throwing, invoke_with_fallback,
+    ArgInfo, Call, Function, NativeResult, PhpException, PhpResult, PhpValue,
+    ReturnValue, ffi, invoke_throwing, invoke_with_fallback,
 };
 use crate::SapiError;
 use crate::sapi::forget_panic_or_else;
 
-type FallingHandler = dyn for<'frame> Fn(&'frame Call<'frame>) -> NativeResult<PhpValue>
+type FallbackFn = dyn for<'frame> Fn(&'frame Call<'frame>) -> NativeResult<PhpValue>
     + Send
     + Sync;
 
-type ThrowingHandler = dyn for<'frame> Fn(&'frame Call<'frame>) -> PhpResult<PhpValue>
+type ThrowingFn = dyn for<'frame> Fn(&'frame Call<'frame>) -> PhpResult<PhpValue>
     + Send
     + Sync;
 
 /// What the trampoline finds in a function's reserved slot.
 enum Closure {
-    Falling {
+    Fallback {
         fallback: PhpValue,
-        respond: Box<FallingHandler>,
+        respond: Box<FallbackFn>,
     },
-    Throwing(Box<ThrowingHandler>),
+    Throwing(Box<ThrowingFn>),
 }
 
 /// A native PHP function implemented by an owned Rust closure
@@ -41,8 +41,9 @@ enum Closure {
 /// Unlike [`Function`] (which requires a stateless `unsafe extern "C"`
 /// function), `OwnedFunction` lets your handler capture Rust state such as
 /// configuration, channels, or shared handles. Register standalone functions
-/// with [`configure_owned`], or attach them to a class with [`OwnedClass`] and
-/// [`configure_owned_classes`], before PHP starts.
+/// with [`Registrations::owned_functions`](super::Registrations::owned_functions),
+/// or attach them to a class with [`OwnedClass`](super::OwnedClass) and
+/// [`Registrations::owned_classes`](super::Registrations::owned_classes), before PHP starts.
 ///
 /// # Lifetime and panic containment
 ///
@@ -70,12 +71,7 @@ impl fmt::Debug for OwnedFunction {
         formatter
             .debug_struct("OwnedFunction")
             .field("name", &self.name)
-            .field(
-                "num_args",
-                &self
-                    .function
-                    .required_num_args(),
-            )
+            .field("num_args", &self.function.num_args())
             .finish_non_exhaustive()
     }
 }
@@ -115,7 +111,7 @@ impl OwnedFunction {
             name,
             arg_info,
             num_args,
-            Closure::Falling {
+            Closure::Fallback {
                 fallback,
                 respond: Box::new(handler),
             },
@@ -276,59 +272,13 @@ impl OwnedFunction {
     }
 }
 
-/// Configures the PHP engine with static [`Function`] entries and owned
-/// [`OwnedFunction`] closures.
-///
-/// Must be called once before the first [`Engine::start`](crate::Engine::start)
-/// or script execution (replaces calling [`Engine::configure`](crate::Engine::configure)
-/// directly). Collision checks and reserved-slot rules follow
-/// [`configure`](super::configure).
-///
-/// # Errors
-///
-/// Same as [`configure`](super::configure).
-pub fn configure_owned(
-    config: crate::SapiConfig,
-    functions: &'static [Function],
-    owned: Vec<OwnedFunction>,
-) -> Result<(), SapiError> {
-    configure_owned_classes(config, functions, owned, Vec::new())
-}
-
-/// Configures the PHP engine with static [`Function`] entries,
-/// [`OwnedFunction`] closures, and [`OwnedClass`] definitions.
-///
-/// Must be called once before the first [`Engine::start`](crate::Engine::start)
-/// or script execution. Owned classes are registered during module startup
-/// after any classes configured via [`configure_classes`](super::configure_classes),
-/// and share the same reserved function slot as owned functions. Any class
-/// name already declared by PHP or an extension fails startup with
-/// [`SapiError::NativeClassCollision`].
-///
-/// # Errors
-///
-/// Same as [`configure`](super::configure).
-pub fn configure_owned_classes(
-    config: crate::SapiConfig,
-    functions: &'static [Function],
-    owned: Vec<OwnedFunction>,
-    classes: Vec<OwnedClass>,
-) -> Result<(), SapiError> {
-    crate::Engine::configure(
-        config
-            .with_native_functions(functions)
-            .with_owned_functions(owned)
-            .with_owned_classes(classes),
-    )
-}
-
 /// Refuses startup when raw or owned natives are configured but MINIT found no
 /// reserved slot for them.
 ///
 /// # Safety
 ///
 /// PHP module startup must have returned.
-pub(crate) unsafe fn require_slot(wanted: bool) -> Result<(), SapiError> {
+pub(crate) unsafe fn ensure_slot(wanted: bool) -> Result<(), SapiError> {
     // SAFETY: reads a C static MINIT wrote; module startup has returned.
     if wanted && unsafe { ffi::ripht_native_slot_index() } < 0 {
         return Err(SapiError::NativeSlotUnavailable);
@@ -450,7 +400,7 @@ unsafe extern "C" fn ripht_owned_dispatch(
     };
 
     match closure {
-        Some(Closure::Falling { fallback, respond }) => {
+        Some(Closure::Fallback { fallback, respond }) => {
             // SAFETY: PHP supplies both pointers for the active invocation,
             // and `respond` retains neither.
             let _ = unsafe {

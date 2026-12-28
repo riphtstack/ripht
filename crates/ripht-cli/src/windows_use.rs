@@ -15,13 +15,13 @@ use std::process::ExitCode;
 use ripht::config::ConfigOverrides;
 use ripht_runtime_manifest::cargo_selection::BUILD_ENV;
 use ripht_runtime_manifest::{
-    BuildId, BuildName, BuildSelection, PhpRelease, php_version, query_libs, resolve_build_name,
-    validate_runtime_prefix,
+    BuildId, BuildName, BuildSelection, PhpRelease, ensure_php_prefix, php_version, query_libs,
+    resolve_build_name,
 };
 use serde::Serialize;
 
 use crate::locations::{
-    global_runtime_store_path, home_problem, resolve_php_config, ripht_home, runtime_store_path,
+    global_build_store, home_problem, resolve_php_config, ripht_home, runtime_store_path,
     settings_problem,
 };
 use crate::prefix_store::Store;
@@ -53,11 +53,11 @@ pub(crate) fn select(
     if args.global && args.options.runtime_store.is_some() {
         return Err(failed(Problem::reported(
             "global_runtime_store_conflict",
-            "Remove --runtime-store when using --global. Set RIPHT_RUNTIME_STORE or RIPHT_HOME to an absolute directory to change where Ripht keeps its global builds.",
+            "Remove --runtime-store when using --global. Set RIPHT_BUILD_STORE or RIPHT_HOME to an absolute directory to change where Ripht keeps its global builds.",
         )));
     }
     let (project, store_root) = if args.global {
-        let root = global_runtime_store_path()
+        let root = global_build_store()
             .and_then(|store| {
                 store.ok_or_else(|| io::Error::other("Cannot find your home directory."))
             })
@@ -65,7 +65,7 @@ pub(crate) fn select(
         (None, root)
     } else {
         let mut overrides = ConfigOverrides::default();
-        overrides.runtime_store = args.options.runtime_store;
+        overrides.build_store = args.options.runtime_store;
         let config = resolve_php_config(Path::new("."), config_file, overrides)
             .map_err(|error| failed(settings_problem(error.as_ref())))?;
         let root = runtime_store_path(&config).map_err(|error| failed(home_problem(&error)))?;
@@ -95,7 +95,7 @@ pub(crate) fn select(
 
 /// Whether Cargo can link the PHP prefix: the check `ripht-php-sapi`'s build runs.
 fn can_link(prefix: &Path) -> Result<(), String> {
-    validate_runtime_prefix(prefix, "windows", "x86_64", "msvc", query_libs)
+    ensure_php_prefix(prefix, "windows", "x86_64", "msvc", query_libs)
 }
 
 struct UseCommand {

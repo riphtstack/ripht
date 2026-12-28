@@ -89,7 +89,9 @@ fn functions() -> &'static [Function] {
 
 #[test]
 fn a_signal_raised_while_interruptions_are_blocked_runs_when_they_unblock() {
-    native::configure(SapiConfig::new(), functions())
+    native::Registrations::new()
+        .functions(functions())
+        .configure(SapiConfig::new())
         .expect("configure precedes start");
     Engine::start().expect("the engine starts");
 

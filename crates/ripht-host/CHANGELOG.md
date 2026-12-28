@@ -6,27 +6,97 @@
 
 - **Breaking:** Worker protocol 12: the host refuses a worker or template from
   protocol 11.
+- **Breaking:** Cargo feature `runtime-bundle` -> `php-build`.
+- **Breaking:** `ripht_host::ServerControl` -> `HostControl`.
+- **Breaking:** `ControlSnapshot` -> `ShutdownSnapshot` (`generation` ->
+  `revision`); `ControlError` -> `ShutdownError` (`GenerationExhausted` ->
+  `RevisionExhausted`); `ShutdownPhase::Cancelling` -> `Canceling`
+  (`"canceling"`). Merged `HostSnapshotState` into `ShutdownPhase` (use
+  `HostSnapshot::phase()` and `ShutdownPhase::{admits_work, is_terminal}`).
+- **Breaking:** `RequestOutcome::Cancelled` -> `Canceled` (`"canceled"`);
+  `HostFact::RequestTrace` -> `RequestTraced` (`request_trace` ->
+  `request_traced`); `PhpExecutionReport::php_success` -> `succeeded`; log
+  field `slot` -> `slot_id`; new field `trace_revision`; `"cancelling"` /
+  `"cancelled"` -> `"canceling"` / `"canceled"`.
+- **Breaking:** `TraceSelection` -> `TracePatterns` (`new()` empty builder,
+  `include()`, `exclude()`, `capture_types()`, plus `from_lists()`);
+  `set_trace_selection` -> `set_trace_patterns`; `ServerBuilder::trace_selection`
+  -> `trace_patterns`.
+- **Breaking:** `RuntimeError::{RequestCancelled -> RequestCanceled,
+  Control -> Shutdown, TraceSelectionGenerationExhausted ->
+  TraceRevisionExhausted, TraceSelectionDelivery { generation, .. } ->
+  TraceDelivery { revision, .. }}`.
+- **Breaking:** `WorkerExit::Recycle` -> `Recycled` (`recycle` ->
+  `recycled`); `PoolConfigError::InvalidIdleTimeout` -> `IdleTimeoutRequired`.
+  Worker `generation` stays exclusively for worker processes.
+- **Breaking:** `ResolverConfig::{entry -> front_controller, router ->
+  router_script, try_files: Vec<String> -> Vec<TryFile>}` (`TryFile::{Path,
+  Directory, FrontController}`); dropped `"/index.php"` and
+  `ResolverBuildError::UnsupportedTryFile`.
+- **Breaking:** `RouterPlan::then_script` -> `runs_script_on_decline`;
+  `ResolverBuildError::{Entry* -> FrontController*, RouterNotAFile ->
+  RouterScriptNotAFile}` and variant fields `entry` -> `front_controller`,
+  `router` -> `router_script`.
+- **Breaking:** `HostRouterConfig::status_route` -> `with_status_path`;
+  `Connection::tls` -> `is_tls`; `HostCalls::handler` -> `register`;
+  `HeldStreamsError::Queue` -> `QueueTooLarge`; `ServeError::AddressRequired`
+  -> `ListenerRequired`; `ProxyNetworkError::addr` -> `address`.
+- **Breaking:** `MountPrefixError::code()` and `RouteMountError::code()` now
+  return `snake_case` instead of dot-separated names.
+- **Breaking:** `PhpBuild::check_link_plan_schema` -> `ensure_link_plan_schema`;
+  `PhpBuildError::LicenseBundle` -> `LicenseNotices`; `PhpBuildError::code()`
+  and `ALL_CODES` renamed from `runtime_*` to `build_*` (in lockstep with CLI
+  error codes).
+- **Breaking:** `child_output::{Cancel -> CancelSignal, Woken -> OutputWait,
+  Woken::Cancelled -> OutputWait::Canceled}`.
+- **Breaking:** `ProcessLaunch::captured` -> `captures_output`;
+  `ProcessOutputBatch::{known -> is_known, captured -> is_captured, more ->
+  has_more}`; `FailureCredentials::generation` -> `run_id`;
+  `CapabilityError::receiver_consumed` -> `is_receiver_consumed`.
+- **Breaking:** Dropped `ManagedService*` prefix across all 21 exports in
+  `managed_service`; `Service::controller` -> `control`; `Control::generation`
+  -> `run_id`; `Status::generation` -> `run_id` (`forced` unchanged).
+- **Breaking:** Managed-service endpoint protocol v2 -> v3 with version-first
+  decoding in both directions: `"generation"` -> `"run_id"`,
+  `ErrorCode::WrongGeneration` -> `WrongRunId` (`"wrong_run_id"`),
+  `Command::Stop`, `Client::request_stop(managed_service::Stop)`,
+  public `service_endpoint::ErrorCode` on `ClientError::Remote`,
+  `EndpointError::RunIdMismatch { reserved, control }`,
+  `RIPHT_MANAGED_SERVICE_ADDR` -> `RIPHT_MANAGED_SERVICE_ADDRESS`, and
+  `ENDPOINT_GENERATION_ENV` (`RIPHT_MANAGED_SERVICE_GENERATION`) ->
+  `ENDPOINT_RUN_ID_ENV` (`RIPHT_MANAGED_SERVICE_RUN_ID`).
+- **Breaking:** `watch` renames: `FilesystemKind` -> `FilesystemEventKind`,
+  `FilesystemEvent::rescan` -> `needs_rescan`, `WatchError` -> `Error`,
+  `WatchMode` -> `Mode`, `FilesystemWatcher::recommended` -> `native`,
+  `WatchChangeKind` -> `ChangeKind`, `WatchChange` -> `Change`, `WatchBatch` ->
+  `Batch` (`events` -> `changes`, `rescan` -> `needs_rescan`), and
+  `WatchBatcher` -> `Batcher`.
+- **Breaking:** Re-exported `ripht-build` and `ripht-runtime-manifest` build
+  store, profile, and error names; `PhpBuildError` codes renamed from
+  `runtime_*` to `build_*` (including `runtime_built_by_older_ripht` ->
+  `build_from_older_ripht` and `runtime_built_by_newer_ripht` ->
+  `build_from_newer_ripht`).
 
 ### Removed
 
 - `PhpShutdownState`, and the `shutdown` field of `PhpResponseEvent::Head`,
   `ResponseEnd` and `RequestDone`, which leaves `ResponseEnd` with no fields.
-  `ServerControl::snapshot` reports a shutdown's phase.
+  `HostControl::snapshot` reports a shutdown's phase.
 - `ExtensionPreset`. List the extensions in `ExtensionInputs::baseline`.
 - `RuntimeError::{InvalidRuntimeProfile, MissingChild, NoIdleWorker,
   NoQueuedRequest, StartupCleanup}`, which nothing returned.
   `RuntimeError::Cleanup` reports a worker that could not be stopped after a
   failure.
-- `WorkerPool`, `Job`, `Lease`, `CompletionAction`, `ExitAction` and
-  `HostControl`. `HostRuntime` runs the pool, `HostRuntime::dispatch` sends it a
-  request, and `ServerControl::shutdown` stops it.
+- `WorkerPool`, `Job`, `Lease`, `CompletionAction`, and `ExitAction`.
+  `HostRuntime` runs the pool, `HostRuntime::dispatch` sends it a request, and
+  `HostControl::shutdown` stops it.
 - `HostRuntime::subscribe_facts`, `snapshot_after`, `request_shutdown` and
   `wait_stopped`. Call them on `HostRuntime::control`.
 - `PhaseDeadline`, `DeadlineError`, `TimeoutPhase::Queue` and
   `TimeoutPhase::Shutdown`. Use `Instant::checked_add` for a deadline.
 - `PoolConfig::recycle_idle_after`. Use `PoolConfigBuilder::idle_timeout`.
-- `ManagedServiceController::refresh_child`. `ManagedServiceController::subscribe`
-  reports the child's state.
+- `ManagedServiceController::refresh_child`.
+  `managed_service::Control::subscribe` reports the child's state.
 - `service_endpoint::Endpoint::bind`. Use `Endpoint::reserve`, then
   `EndpointReservation::start`.
 - `ProcessTopology::merge` and `ProcessTopologyError::RootMismatch`.
@@ -38,7 +108,8 @@
 - `process::events::TokenKind::Waiter`, which no token had.
 - `FilesystemEvent::with_rescan`, `WatchError::missing_path`,
   `WatchError::other`, `WatchBatcher::extend_pending` and `WatchBatcher::clear`.
-  Set the event's `rescan` field, and empty a batch with `WatchBatcher::finish`.
+  Set the event's `needs_rescan` field, and empty a batch with
+  `watch::Batcher::finish`.
 - `FilesystemWatcher::watch_verified`, `watch::DirectoryIdentity`,
   `watch::ContentFingerprint` and `watch::relative_watch_path`.
   `FilesystemWatcher::watch` watches a path, and a watcher from

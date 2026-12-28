@@ -687,13 +687,13 @@ impl ServerContext {
     fn stop_delivery_if_controlled(&mut self) -> bool {
         if self
             .control
-            .deadline_exceeded(Instant::now())
+            .expire_if_past(Instant::now())
         {
             self.abort_response(AbortReason::DeadlineExceeded);
             return true;
         }
 
-        if self.control.is_cancelled() {
+        if self.control.is_canceled() {
             self.abort_response(AbortReason::HostAbort);
             return true;
         }
@@ -768,13 +768,13 @@ impl ServerContext {
     pub fn into_report(
         mut self,
         exit_status: i32,
-        php_success: bool,
+        succeeded: bool,
     ) -> ExecutionReport {
         ExecutionReport {
             trace: self.trace.take(),
             status_code: self.status_code.get(),
             exit_status,
-            php_success,
+            succeeded,
             finalized_early: self.finalized_early(),
             aborted: self.report_aborted(),
             client_closed: self.client_closed(),

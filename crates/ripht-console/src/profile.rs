@@ -3,7 +3,7 @@
 //! another calls `setenv` is undefined behavior in the C library, and an embedded PHP engine calls
 //! `setenv` whenever a script calls `putenv()`. So a renderer on a foreign thread never reads the
 //! environment. The owning thread copies the values it needs into an
-//! [`EnvSnapshot`](crate::facts::EnvSnapshot), and [`Facts`](crate::facts::Facts) resolves them here
+//! [`EnvSnapshot`](crate::profile::EnvSnapshot), and [`TerminalProfile`](crate::profile::TerminalProfile) resolves them here
 //! with the same rules the environment-reading path uses.
 
 use std::ffi::OsString;
@@ -59,15 +59,15 @@ impl EnvSnapshot {
 
 /// Everything a viewport needs about a terminal except its live width.
 ///
-/// Build one via [`Facts::resolve`] from an [`EnvSnapshot`] captured on the
+/// Build one via [`TerminalProfile::resolve`] from an [`EnvSnapshot`] captured on the
 /// thread that owns the environment, then turn it into a
 /// [`Viewport`](crate::terminal::Viewport) with
-/// [`Viewport::from_facts`](crate::terminal::Viewport::from_facts).
+/// [`Viewport::from_profile`](crate::terminal::Viewport::from_profile).
 ///
 /// # Examples
 ///
 /// ```rust
-/// use ripht_console::facts::{EnvSnapshot, Facts};
+/// use ripht_console::profile::{EnvSnapshot, TerminalProfile};
 /// use ripht_console::theme::{Depth, Glyphs, Ground};
 ///
 /// let env = EnvSnapshot::from_lookup(|name| match name {
@@ -78,15 +78,15 @@ impl EnvSnapshot {
 ///     _ => None,
 /// });
 ///
-/// let facts = Facts::resolve(&env, true);
-/// assert_eq!(facts.depth, Depth::Indexed);
-/// assert_eq!(facts.glyphs, Glyphs::Unicode);
-/// assert_eq!(facts.ground, Ground::Light);
-/// assert!(facts.color);
-/// assert_eq!(facts.columns, Some(100));
+/// let profile = TerminalProfile::resolve(&env, true);
+/// assert_eq!(profile.depth, Depth::Indexed);
+/// assert_eq!(profile.glyphs, Glyphs::Unicode);
+/// assert_eq!(profile.ground, Ground::Light);
+/// assert!(profile.color);
+/// assert_eq!(profile.columns, Some(100));
 /// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Facts {
+pub struct TerminalProfile {
     /// The color depth the terminal reports.
     pub depth: Depth,
     /// The glyph set the locale allows.
@@ -99,16 +99,16 @@ pub struct Facts {
     pub columns: Option<usize>,
 }
 
-impl Facts {
-    /// The facts for a terminal the snapshot describes. `is_terminal` is whether the destination is a
-    /// terminal; a console session only ever draws on one.
+impl TerminalProfile {
+    /// The profile for a terminal the snapshot describes. `is_terminal` is whether the destination
+    /// is a terminal; a console session only ever draws on one.
     pub fn resolve(env: &EnvSnapshot, is_terminal: bool) -> Self {
         let term = env.get("TERM");
 
         Self {
             depth: depth_from(
                 term_supports_color(term),
-                non_empty(env.get("CLICOLOR_FORCE")),
+                is_nonempty(env.get("CLICOLOR_FORCE")),
                 env.os("COLORTERM"),
                 env.os("TERM"),
             ),
@@ -116,7 +116,7 @@ impl Facts {
                 ["LC_ALL", "LC_CTYPE", "LANG"].map(|name| env.get(name).map(str::to_string)),
             ),
             ground: ground_from(env.os("RIPHT_THEME"), env.os("COLORFGBG")),
-            color: color_from(env, is_terminal),
+            color: is_color_enabled(env, is_terminal),
             columns: width_from(env.os("COLUMNS").as_deref()),
         }
     }
@@ -130,12 +130,12 @@ impl Facts {
 /// 4. a terminal, and `TERM` supports color or `CLICOLOR` is set to something other than `"0"` → on
 /// 5. otherwise off
 // Matches anstream-1.0.0/src/auto.rs:198-222 (ColorChoice::Auto) and anstyle-query-1.1.5/src/lib.rs:23-55.
-fn color_from(env: &EnvSnapshot, is_terminal: bool) -> bool {
+fn is_color_enabled(env: &EnvSnapshot, is_terminal: bool) -> bool {
     let clicolor = env.get("CLICOLOR").map(|value| value != "0");
 
-    if non_empty(env.get("NO_COLOR")) {
+    if is_nonempty(env.get("NO_COLOR")) {
         false
-    } else if non_empty(env.get("CLICOLOR_FORCE")) {
+    } else if is_nonempty(env.get("CLICOLOR_FORCE")) {
         true
     } else if clicolor == Some(false) {
         false
@@ -150,7 +150,7 @@ fn term_supports_color(term: Option<&str>) -> bool {
 }
 
 // anstyle-query-1.1.5/src/lib.rs:137: set and not empty.
-fn non_empty(value: Option<&str>) -> bool {
+fn is_nonempty(value: Option<&str>) -> bool {
     value.is_some_and(|value| !value.is_empty())
 }
 
@@ -175,7 +175,7 @@ mod tests {
     // The resolution half: `session::tests` draws a frame with these facts.
     #[test]
     fn snapshot_values_resolve_to_the_same_facts_the_environment_would() {
-        let facts = Facts::resolve(
+        let profile = TerminalProfile::resolve(
             &env(&[
                 ("TERM", "xterm-256color"),
                 ("LANG", "C"),
@@ -186,8 +186,8 @@ mod tests {
         );
 
         assert_eq!(
-            facts,
-            Facts {
+            profile,
+            TerminalProfile {
                 depth: Depth::Indexed,
                 glyphs: Glyphs::Ascii,
                 ground: Ground::Light,
@@ -230,7 +230,11 @@ mod tests {
         for row in non_terminal_rows {
             let mut child = Command::new(&exe);
             child
-                .args(["facts::tests::color_oracle_child", "--exact", "--nocapture"])
+                .args([
+                    "profile::tests::color_oracle_child",
+                    "--exact",
+                    "--nocapture",
+                ])
                 .env(ORACLE, "1")
                 .env_remove("CI");
             for name in ENV_NAMES {
@@ -247,14 +251,14 @@ mod tests {
                 .unwrap_or_else(|| panic!("no oracle answer for {row:?}: {stdout}"));
 
             assert_eq!(
-                color_from(&env(row), false),
+                is_color_enabled(&env(row), false),
                 oracle == "Always",
                 "row {row:?}: anstream chose {oracle}"
             );
         }
 
         // Terminal rows cannot be driven without a pty; they follow the pinned source cited on
-        // `color_from`.
+        // `is_color_enabled`.
         let terminal_rows: &[(&[(&str, &str)], bool)] = &[
             (&[("TERM", "xterm")], true),
             (&[("TERM", "dumb")], false),
@@ -266,7 +270,7 @@ mod tests {
         ];
         for (row, expected) in terminal_rows {
             assert_eq!(
-                color_from(&env(row), true),
+                is_color_enabled(&env(row), true),
                 *expected,
                 "terminal row {row:?}"
             );

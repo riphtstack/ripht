@@ -1,8 +1,8 @@
 //! PHP version parsing and branch security-floor validation.
 //!
 //! Ripht links against non-thread-safe PHP 8.4, 8.5, or 8.6 builds at or above
-//! each branch's [`PHP_SECURITY_FLOOR`]. Use [`check_php_release`] to validate
-//! a version string on its own, or [`check_prefix_release`] to verify a full
+//! each branch's [`PHP_SECURITY_FLOOR`]. Use [`ensure_php_release`] to validate
+//! a version string on its own, or [`ensure_prefix_release`] to verify a full
 //! PHP installation prefix on disk.
 
 use std::cmp::Ordering;
@@ -16,7 +16,7 @@ use crate::build_contract::{PHP_VERSION_HEADER, php_include_dir, php_version_id}
 ///
 /// Every entry is the first release on its branch carrying all published PHP
 /// security fixes. Any PHP prefix, build recipe, or artifact below its branch's
-/// floor is refused by [`check_php_release`] and [`check_prefix_release`].
+/// floor is refused by [`ensure_php_release`] and [`ensure_prefix_release`].
 ///
 /// ```rust
 /// use ripht_runtime_manifest::{PHP_SECURITY_FLOOR, security_floor};
@@ -233,22 +233,22 @@ pub fn security_floor(branch: &str) -> Option<PhpRelease> {
 /// # Example
 ///
 /// ```rust
-/// use ripht_runtime_manifest::{PhpReleaseError, check_php_release};
+/// use ripht_runtime_manifest::{PhpReleaseError, ensure_php_release};
 ///
-/// let ok = check_php_release("8.5.14")?;
+/// let ok = ensure_php_release("8.5.14")?;
 /// assert_eq!(ok.to_string(), "8.5.14");
 ///
 /// assert!(matches!(
-///     check_php_release("8.5.13"),
+///     ensure_php_release("8.5.13"),
 ///     Err(PhpReleaseError::BelowSecurityFloor { .. })
 /// ));
 /// assert!(matches!(
-///     check_php_release("8.3.36"),
+///     ensure_php_release("8.3.36"),
 ///     Err(PhpReleaseError::UnsupportedBranch(_))
 /// ));
 /// # Ok::<(), PhpReleaseError>(())
 /// ```
-pub fn check_php_release(version: &str) -> Result<PhpRelease, PhpReleaseError> {
+pub fn ensure_php_release(version: &str) -> Result<PhpRelease, PhpReleaseError> {
     let release =
         PhpRelease::parse(version).ok_or_else(|| PhpReleaseError::Unparsable(version.into()))?;
     let floor =
@@ -278,7 +278,7 @@ pub enum PrefixReleaseError {
     /// The prefix's `main/php_version.h` does not declare a readable
     /// `PHP_VERSION` string.
     VersionUnreadable(PathBuf),
-    /// The declared PHP version failed [`check_php_release`].
+    /// The declared PHP version failed [`ensure_php_release`].
     Release(PhpReleaseError),
     /// One of the prefix's configuration headers defines `ZTS` (thread-safe
     /// PHP); Ripht requires a non-thread-safe build.
@@ -335,13 +335,13 @@ impl std::error::Error for PrefixReleaseError {}
 /// Returns [`PrefixReleaseError`] when the version header is unreadable, the
 /// version is unsupported or below its security floor, `PHP_VERSION_ID`
 /// disagrees with `PHP_VERSION`, or any config header defines `ZTS`.
-pub fn check_prefix_release(
+pub fn ensure_prefix_release(
     prefix: &Path,
     config_headers: &[&str],
 ) -> Result<PhpRelease, PrefixReleaseError> {
     let version = php_version(prefix)
         .ok_or_else(|| PrefixReleaseError::VersionUnreadable(prefix.to_path_buf()))?;
-    let release = check_php_release(&version).map_err(PrefixReleaseError::Release)?;
+    let release = ensure_php_release(&version).map_err(PrefixReleaseError::Release)?;
     let version_id = php_version_id(prefix);
     if version_id != Some(release.version_id()) {
         return Err(PrefixReleaseError::VersionIdMismatch {
@@ -447,7 +447,7 @@ mod tests {
     fn the_floor_admits_only_patched_releases() {
         for accepted in ["8.4.29", "8.4.30", "8.5.14", "8.5.15", "8.6.1", "8.6.2"] {
             assert_eq!(
-                check_php_release(accepted).map(|r| r.to_string()),
+                ensure_php_release(accepted).map(|r| r.to_string()),
                 Ok(accepted.into())
             );
         }
@@ -458,7 +458,7 @@ mod tests {
             ("8.6.0RC7", "8.6.1"),
         ] {
             assert_eq!(
-                check_php_release(refused),
+                ensure_php_release(refused),
                 Err(PhpReleaseError::BelowSecurityFloor {
                     release: release(refused),
                     floor: release(floor),
@@ -472,13 +472,13 @@ mod tests {
     fn branches_outside_the_window_are_refused() {
         for version in ["8.3.36", "8.2.35", "8.7.0alpha1", "9.0.0"] {
             assert_eq!(
-                check_php_release(version),
+                ensure_php_release(version),
                 Err(PhpReleaseError::UnsupportedBranch(release(version))),
                 "{version}"
             );
         }
         assert!(matches!(
-            check_php_release("8.5"),
+            ensure_php_release("8.5"),
             Err(PhpReleaseError::Unparsable(_))
         ));
     }
@@ -494,13 +494,13 @@ mod tests {
 
     #[test]
     fn errors_name_their_codes() {
-        let text = check_php_release("8.5.10").unwrap_err().to_string();
+        let text = ensure_php_release("8.5.10").unwrap_err().to_string();
         assert!(
             text.starts_with("RIPHT_PHP_SECURITY_FLOOR: PHP 8.5.10"),
             "{text}"
         );
         assert!(text.contains("8.5.14"), "{text}");
-        let text = check_php_release("8.3.36").unwrap_err().to_string();
+        let text = ensure_php_release("8.3.36").unwrap_err().to_string();
         assert!(text.starts_with("RIPHT_PHP_VERSION_OUT_OF_RANGE"), "{text}");
     }
 }

@@ -2,7 +2,7 @@
 //!
 //! The artifact is a fixture in the shape the Windows prefix job writes: the
 //! prefix root with `include\`, `lib\`, `provider-licenses\`, and the recipe,
-//! build lock and link plan that `record_static_php_cli_windows_provenance`
+//! build lock and link plan that `static_php_cli::record_windows_provenance`
 //! records from a fixture Static PHP CLI workspace. Nothing here runs SPC or PHP.
 
 #![cfg(windows)]
@@ -11,8 +11,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use ripht_build::{
-    BuildSapi, BuildTree, PackageSourcePolicy, RuntimeAssemblyError, RuntimeBuildLock,
-    RuntimeRecipe, StaticPhpCliWindowsProvenanceError, record_static_php_cli_windows_provenance,
+    BuildSapi, BuildTree, BuildTreeError, PackageSourcePolicy, RuntimeBuildLock, RuntimeRecipe,
+    static_php_cli::{self, WindowsProvenanceError},
 };
 use ripht_runtime_manifest::{
     ExtensionInputs, LINK_PLAN, ProviderPin, REQUIRED_PHP_HEADERS, RuntimeTargetTriple,
@@ -50,7 +50,7 @@ impl Fixture {
         fs::create_dir(fixture_paths.scratch()).unwrap();
         fs::copy(system_executable(), fixture_paths.worker()).unwrap();
 
-        let build_lock = record_static_php_cli_windows_provenance(
+        let build_lock = static_php_cli::record_windows_provenance(
             &recipe,
             &fixture_paths.workspace(),
             &fixture_paths.artifact(),
@@ -70,11 +70,11 @@ impl Fixture {
         FixturePaths(self.root.path().to_path_buf())
     }
 
-    fn assemble_with(&self, worker: &Path) -> Result<BuildTree, RuntimeAssemblyError> {
+    fn assemble_with(&self, worker: &Path) -> Result<BuildTree, BuildTreeError> {
         BuildTree::from_prefix_artifact(&self.paths().artifact(), worker, &self.paths().scratch())
     }
 
-    fn assemble(&self) -> Result<BuildTree, RuntimeAssemblyError> {
+    fn assemble(&self) -> Result<BuildTree, BuildTreeError> {
         self.assemble_with(&self.paths().worker())
     }
 
@@ -86,7 +86,7 @@ impl Fixture {
     }
 
     /// Asserts that a refused assembly left nothing in the scratch directory.
-    fn assert_refused(&self, result: Result<BuildTree, RuntimeAssemblyError>, code: &str) {
+    fn assert_refused(&self, result: Result<BuildTree, BuildTreeError>, code: &str) {
         let error = result.unwrap_err();
 
         assert_eq!(error.code(), code, "{error}");
@@ -295,7 +295,7 @@ fn provenance_is_never_recorded_twice_or_for_another_target() {
     let fixture = Fixture::new();
     let paths = fixture.paths();
     let record = |recipe: &RuntimeRecipe| {
-        record_static_php_cli_windows_provenance(
+        static_php_cli::record_windows_provenance(
             recipe,
             &paths.workspace(),
             &paths.artifact(),
@@ -306,7 +306,7 @@ fn provenance_is_never_recorded_twice_or_for_another_target() {
 
     assert!(matches!(
         record(&fixture.recipe).unwrap_err(),
-        StaticPhpCliWindowsProvenanceError::Exists { path } if path == paths.provenance("ripht-recipe.json")
+        static_php_cli::WindowsProvenanceError::Exists { path } if path == paths.provenance("ripht-recipe.json")
     ));
     let linux = RuntimeRecipe::builder(
         PHP_VERSION,
@@ -318,7 +318,7 @@ fn provenance_is_never_recorded_twice_or_for_another_target() {
     .unwrap();
     assert!(matches!(
         record(&linux).unwrap_err(),
-        StaticPhpCliWindowsProvenanceError::UnsupportedTarget { .. }
+        static_php_cli::WindowsProvenanceError::UnsupportedTarget { .. }
     ));
 }
 
@@ -329,7 +329,7 @@ fn an_artifact_that_passes_every_check_reaches_the_worker_probe() {
     let error = fixture.assemble().unwrap_err();
 
     assert!(
-        matches!(error, RuntimeAssemblyError::WorkerProbe { .. }),
+        matches!(error, BuildTreeError::WorkerProbe { .. }),
         "{error}"
     );
     fixture.assert_refused(Err(error), "worker_invalid");
@@ -344,7 +344,7 @@ fn an_artifact_without_its_recipe_or_build_lock_is_refused() {
         let result = fixture.assemble();
 
         assert!(
-            matches!(&result, Err(RuntimeAssemblyError::PrefixFileMissing { path }) if path.ends_with(name)),
+            matches!(&result, Err(BuildTreeError::PrefixFileMissing { path }) if path.ends_with(name)),
             "{result:?}"
         );
         fixture.assert_refused(result, "prefix_invalid");
@@ -363,7 +363,7 @@ fn a_build_lock_for_another_recipe_is_refused() {
     let result = fixture.assemble();
 
     assert!(
-        matches!(result, Err(RuntimeAssemblyError::PrefixBuildLock(_))),
+        matches!(result, Err(BuildTreeError::PrefixBuildLock(_))),
         "{result:?}"
     );
     fixture.assert_refused(result, "prefix_invalid");
@@ -379,7 +379,7 @@ fn a_plan_bound_to_another_build_lock_is_refused() {
     assert!(
         matches!(
             result,
-            Err(RuntimeAssemblyError::PrefixSourceMismatch {
+            Err(BuildTreeError::PrefixSourceMismatch {
                 field: "build_lock_sha256"
             })
         ),
@@ -396,7 +396,7 @@ fn a_plan_of_an_older_schema_is_refused() {
     let result = fixture.assemble();
 
     assert!(
-        matches!(&result, Err(RuntimeAssemblyError::PrefixContract { detail, .. }) if detail.contains("RIPHT_LINK_PLAN_OUTDATED")),
+        matches!(&result, Err(BuildTreeError::PrefixContract { detail, .. }) if detail.contains("RIPHT_LINK_PLAN_OUTDATED")),
         "{result:?}"
     );
     fixture.assert_refused(result, "prefix_invalid");
@@ -420,7 +420,7 @@ fn a_prefix_without_a_required_header_is_refused() {
     let result = fixture.assemble();
 
     assert!(
-        matches!(&result, Err(RuntimeAssemblyError::PrefixContract { detail, .. }) if detail.contains("sapi/cli/cli.h")),
+        matches!(&result, Err(BuildTreeError::PrefixContract { detail, .. }) if detail.contains("sapi/cli/cli.h")),
         "{result:?}"
     );
     fixture.assert_refused(result, "prefix_invalid");
@@ -435,10 +435,7 @@ fn a_worker_without_an_exe_name_is_refused() {
     let result = fixture.assemble_with(&worker);
 
     assert!(
-        matches!(
-            result,
-            Err(RuntimeAssemblyError::WorkerNotExecutable { .. })
-        ),
+        matches!(result, Err(BuildTreeError::WorkerNotExecutable { .. })),
         "{result:?}"
     );
     fixture.assert_refused(result, "worker_invalid");

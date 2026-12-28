@@ -27,7 +27,7 @@ fn global_selection_uses_home_or_the_environment_store() {
     fs::create_dir_all(&project_store).unwrap();
     fs::write(
         project.join("ripht.toml"),
-        "[runtime]\nstore = \"php-builds\"\n",
+        "[build]\nstore = \"php-builds\"\n",
     )
     .unwrap();
     let name = BuildName::parse("cedar").unwrap();
@@ -61,7 +61,7 @@ fn global_selection_uses_home_or_the_environment_store() {
     );
     let overridden = ripht_command(&project)
         .env("RIPHT_HOME", &home)
-        .env("RIPHT_RUNTIME_STORE", &project_store)
+        .env("RIPHT_BUILD_STORE", &project_store)
         .args(["use", "cedar", "--global", "--json"])
         .output()
         .unwrap();
@@ -77,7 +77,7 @@ fn global_selection_uses_home_or_the_environment_store() {
     );
     assert_eq!(
         fs::read_to_string(project.join("ripht.toml")).unwrap(),
-        "[runtime]\nstore = \"php-builds\"\n"
+        "[build]\nstore = \"php-builds\"\n"
     );
     let removal = ripht_command(&project)
         .args(["remove", "cedar", "--json"])
@@ -90,7 +90,7 @@ fn global_selection_uses_home_or_the_environment_store() {
     let store = next[1]
         .as_str()
         .unwrap()
-        .strip_prefix("RIPHT_RUNTIME_STORE=")
+        .strip_prefix("RIPHT_BUILD_STORE=")
         .unwrap();
     assert_eq!(
         fs::canonicalize(store).unwrap(),
@@ -99,14 +99,14 @@ fn global_selection_uses_home_or_the_environment_store() {
     assert_eq!(&next[2..], &["ripht", "use", "<name>", "--global"]);
 
     let relative = ripht_command(&project)
-        .env("RIPHT_RUNTIME_STORE", "php-builds")
+        .env("RIPHT_BUILD_STORE", "php-builds")
         .args(["use", "cedar", "--global", "--json"])
         .output()
         .unwrap();
     let report = json_report(&relative, "use", false);
     assert_eq!(
         report["error"]["message"],
-        "RIPHT_RUNTIME_STORE must be an absolute path."
+        "RIPHT_BUILD_STORE must be an absolute path."
     );
 
     let conflicting = ripht_command(&project)
@@ -129,7 +129,7 @@ fn global_selection_uses_home_or_the_environment_store() {
 #[test]
 fn a_relative_home_gives_a_configuration_error() {
     let root = tempdir().unwrap();
-    for variable in ["RIPHT_HOME", "RIPHT_RUNTIME_STORE"] {
+    for variable in ["RIPHT_HOME", "RIPHT_BUILD_STORE"] {
         let output = ripht_command(root.path())
             .env(variable, "local-builds")
             .args(["builds", "--json"])
@@ -295,7 +295,7 @@ fn a_same_schema_release_upgrade_refreshes_the_installed_worker() {
     assert_ne!(selected.build_id, old);
     assert_eq!(selected.name, name);
     assert_eq!(builds.named_builds().unwrap()[&name], selected.build_id);
-    assert!(builds.generation_path(&old).is_dir());
+    assert!(builds.build_path(&old).is_dir());
 }
 
 #[test]

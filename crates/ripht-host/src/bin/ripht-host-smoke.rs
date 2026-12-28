@@ -7,8 +7,8 @@ use std::num::NonZeroU32;
 
 use ripht_php_protocol::{
     HostCallResult, HostRequestKind, PROTOCOL_VERSION, PhpRequestFrame, TraceSelectionRefusal,
-    WireTraceNode, WorkerAbortReason, WorkerControlAction, WorkerExecutionReport, WorkerIdentity,
-    WorkerInit, WorkerInputFrame, WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity,
+    WorkerAbortReason, WorkerControlAction, WorkerExecutionReport, WorkerIdentity, WorkerInit,
+    WorkerInputFrame, WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity, WorkerTraceNode,
     read_frame, write_frame,
 };
 use serde::{Deserialize, Serialize};
@@ -310,7 +310,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             protocol: PROTOCOL_VERSION,
             identity: WorkerIdentity::new(init.slot_id, init.generation, ready_pid),
             runtime,
-            extensions: std::env::var("RIPHT_SMOKE_EXTENSIONS").unwrap_or_default(),
+            extension_fingerprint: std::env::var("RIPHT_SMOKE_EXTENSIONS").unwrap_or_default(),
         },
     )?;
 
@@ -324,27 +324,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(42);
     }
 
-    let mut trace_generation = None;
+    let mut trace_revision = None;
     let mut trace_patterns = None;
     let mut trace_refusal = None;
     let mut request_count = 0_u64;
 
     while let Some(frame) = read_frame::<WorkerInputFrame<SmokePayload>>(&mut input)? {
         let (request_id, payload) = match frame {
-            WorkerInputFrame::Configure {
-                generation,
+            WorkerInputFrame::ConfigureTrace {
+                revision,
                 include,
                 exclude,
                 ..
             } => {
-                if trace_generation.is_none_or(|seen| generation > seen) {
-                    trace_generation = Some(generation);
+                if trace_revision.is_none_or(|seen| revision > seen) {
+                    trace_revision = Some(revision);
 
                     if matches!(
                         mode.as_str(),
                         "unarmed-trace" | "repeat-trace-refusal" | "late-trace-refusal"
                     ) {
-                        trace_refusal = Some(generation);
+                        trace_refusal = Some(revision);
                     } else {
                         trace_patterns = Some((include, exclude));
                     }
@@ -362,18 +362,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
 
         request_count += 1;
-        let refusal_generation = match mode.as_str() {
+        let refusal_revision = match mode.as_str() {
             "repeat-trace-refusal" => trace_refusal,
             "late-trace-refusal" if request_count == 1 => None,
             _ => trace_refusal.take(),
         };
-        if let Some(generation) = refusal_generation {
+        if let Some(revision) = refusal_revision {
             write_frame(
                 &mut output,
                 &WorkerResponseFrame::TraceSelectionRefused {
                     request_id,
                     identity,
-                    generation,
+                    revision,
                     refusal: TraceSelectionRefusal::ObserverNotRegistered,
                 },
             )?;
@@ -661,7 +661,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     request_id,
                     identity,
                     names: vec!["App\\Http\\Kernel::handle".to_string()],
-                    nodes: vec![WireTraceNode {
+                    nodes: vec![WorkerTraceNode {
                         parent: None,
                         name: 0,
                         elapsed_ns: 4_200,

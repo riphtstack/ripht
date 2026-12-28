@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::Scratch;
 use crate::publication::{
-    Acquisition, BuildId, BuildPublicationStore, BuildPublisher, LockWait, RuntimeActivationMode,
-    RuntimePublicationDisposition, RuntimePublicationError, RuntimePublicationStoreError,
+    Acquisition, BuildActivationMode, BuildId, BuildPublicationDisposition, BuildPublicationError,
+    BuildPublicationStore, BuildPublicationStoreError, BuildPublisher, LockWait,
 };
 
 const ALPHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -34,7 +34,7 @@ fn make_tree_read_only(path: &Path) -> io::Result<()> {
 fn acquire<V>(
     root: &Path,
     validator: V,
-) -> Result<BuildPublisher<V>, RuntimePublicationError<io::Error>>
+) -> Result<BuildPublisher<V>, BuildPublicationError<io::Error>>
 where
     V: FnMut(&Path) -> io::Result<BuildId>,
 {
@@ -46,10 +46,10 @@ where
 }
 
 fn publisher(root: &Path) -> BuildPublisher<impl FnMut(&Path) -> io::Result<BuildId>> {
-    acquire(root, validate_generation).unwrap()
+    acquire(root, read_build_id).unwrap()
 }
 
-fn validate_generation(path: &Path) -> io::Result<BuildId> {
+fn read_build_id(path: &Path) -> io::Result<BuildId> {
     let identity = fs::read_to_string(path.join("identity"))?;
 
     BuildId::parse(identity.trim().to_owned())
@@ -96,15 +96,12 @@ fn clean_publication_activates_one_content_addressed_generation() {
     write_generation(stage.path(), ALPHA);
 
     let outcome = publisher
-        .publish(stage, RuntimeActivationMode::Initialize)
+        .publish(stage, BuildActivationMode::Initialize)
         .unwrap();
 
     assert_eq!(outcome.build_id.as_str(), ALPHA);
     assert_eq!(outcome.previous, None);
-    assert_eq!(
-        outcome.disposition,
-        RuntimePublicationDisposition::Published
-    );
+    assert_eq!(outcome.disposition, BuildPublicationDisposition::Published);
     assert_eq!(
         current_target(&root.path),
         PathBuf::from("generations").join(ALPHA),
@@ -124,29 +121,29 @@ fn reuse_is_idempotent_and_replacement_requires_explicit_authority() {
 
     write_generation(first.path(), ALPHA);
     publisher
-        .publish(first, RuntimeActivationMode::Initialize)
+        .publish(first, BuildActivationMode::Initialize)
         .unwrap();
 
     let duplicate = publisher.create_stage().unwrap();
     write_generation(duplicate.path(), ALPHA);
     let reused = publisher
-        .publish(duplicate, RuntimeActivationMode::Initialize)
+        .publish(duplicate, BuildActivationMode::Initialize)
         .unwrap();
-    assert_eq!(reused.disposition, RuntimePublicationDisposition::Reused);
+    assert_eq!(reused.disposition, BuildPublicationDisposition::Reused);
 
     let refused = publisher.create_stage().unwrap();
     write_generation(refused.path(), BETA);
     assert!(matches!(
         publisher
-            .publish(refused, RuntimeActivationMode::Initialize)
+            .publish(refused, BuildActivationMode::Initialize)
             .unwrap_err(),
-        RuntimePublicationError::Store(RuntimePublicationStoreError::CurrentBuildExists { .. })
+        BuildPublicationError::Store(BuildPublicationStoreError::CurrentBuildExists { .. })
     ));
 
     let replacement = publisher.create_stage().unwrap();
     write_generation(replacement.path(), BETA);
     let published = publisher
-        .publish(replacement, RuntimeActivationMode::ReplaceCurrent)
+        .publish(replacement, BuildActivationMode::ReplaceCurrent)
         .unwrap();
 
     assert_eq!(published.build_id.as_str(), BETA);
@@ -162,11 +159,11 @@ fn reuse_is_idempotent_and_replacement_requires_explicit_authority() {
 fn competing_publisher_is_refused() {
     let root = Scratch::new("lock");
     let _first = publisher(&root.path);
-    let error = acquire(&root.path, validate_generation).unwrap_err();
+    let error = acquire(&root.path, read_build_id).unwrap_err();
 
     assert!(matches!(
         error,
-        RuntimePublicationError::Store(RuntimePublicationStoreError::PublisherBusy { .. })
+        BuildPublicationError::Store(BuildPublicationStoreError::PublisherBusy { .. })
     ));
 }
 
@@ -206,9 +203,9 @@ fn stage_authority_cannot_cross_publisher_acquisitions() {
 
     assert!(matches!(
         second
-            .publish(stage, RuntimeActivationMode::Initialize)
+            .publish(stage, BuildActivationMode::Initialize)
             .unwrap_err(),
-        RuntimePublicationError::Store(RuntimePublicationStoreError::UnsafePath { .. })
+        BuildPublicationError::Store(BuildPublicationStoreError::UnsafePath { .. })
     ));
     assert!(!root.path.join("current").exists());
 }
@@ -222,9 +219,9 @@ fn invalid_or_symlinked_staging_never_reaches_a_generation() {
     fs::write(invalid.path().join("identity"), "invalid").unwrap();
     assert!(matches!(
         publisher
-            .publish(invalid, RuntimeActivationMode::Initialize)
+            .publish(invalid, BuildActivationMode::Initialize)
             .unwrap_err(),
-        RuntimePublicationError::Validation { .. }
+        BuildPublicationError::Validation { .. }
     ));
 
     let outside = root.path.join("outside");
@@ -233,18 +230,18 @@ fn invalid_or_symlinked_staging_never_reaches_a_generation() {
     std::os::unix::fs::symlink(&outside, symlinked.path().join("identity")).unwrap();
     assert!(matches!(
         publisher
-            .publish(symlinked, RuntimeActivationMode::Initialize)
+            .publish(symlinked, BuildActivationMode::Initialize)
             .unwrap_err(),
-        RuntimePublicationError::Store(RuntimePublicationStoreError::UnsafePath { .. })
+        BuildPublicationError::Store(BuildPublicationStoreError::UnsafePath { .. })
     ));
 
     let hard_linked = publisher.create_stage().unwrap();
     fs::hard_link(&outside, hard_linked.path().join("identity")).unwrap();
     assert!(matches!(
         publisher
-            .publish(hard_linked, RuntimeActivationMode::Initialize)
+            .publish(hard_linked, BuildActivationMode::Initialize)
             .unwrap_err(),
-        RuntimePublicationError::Store(RuntimePublicationStoreError::UnsafePath { .. })
+        BuildPublicationError::Store(BuildPublicationStoreError::UnsafePath { .. })
     ));
 
     assert!(!root.path.join("current").exists());
@@ -300,7 +297,7 @@ fn recovery_completes_an_authorized_current_switch() {
     let first = first_publisher.create_stage().unwrap();
     write_generation(first.path(), ALPHA);
     first_publisher
-        .publish(first, RuntimeActivationMode::Initialize)
+        .publish(first, BuildActivationMode::Initialize)
         .unwrap();
     drop(first_publisher);
 
@@ -326,11 +323,11 @@ fn tampered_recovery_transaction_is_retained_without_activation() {
     write_intent(&transaction, ALPHA, None, false);
     write_generation(&transaction.join("stage"), BETA);
 
-    let error = acquire(&root.path, validate_generation).unwrap_err();
+    let error = acquire(&root.path, read_build_id).unwrap_err();
 
     assert!(matches!(
         error,
-        RuntimePublicationError::Store(RuntimePublicationStoreError::TransactionRetained { .. })
+        BuildPublicationError::Store(BuildPublicationStoreError::TransactionRetained { .. })
     ));
     assert!(transaction.is_dir());
     assert!(!root.path.join("current").exists());
@@ -346,15 +343,15 @@ fn symlinked_store_and_managed_paths_are_refused() {
     std::os::unix::fs::symlink(&target, &linked).unwrap();
     assert!(matches!(
         BuildPublicationStore::open(&linked).unwrap_err(),
-        RuntimePublicationStoreError::UnsafePath { .. }
+        BuildPublicationStoreError::UnsafePath { .. }
     ));
 
     let root = parent.path.join("store");
     fs::create_dir_all(root.join("outside-generations")).unwrap();
     std::os::unix::fs::symlink(root.join("outside-generations"), root.join("generations")).unwrap();
     assert!(matches!(
-        acquire(&root, validate_generation).unwrap_err(),
-        RuntimePublicationError::Store(RuntimePublicationStoreError::UnsafePath { .. })
+        acquire(&root, read_build_id).unwrap_err(),
+        BuildPublicationError::Store(BuildPublicationStoreError::UnsafePath { .. })
     ));
 }
 
@@ -364,12 +361,12 @@ fn current_pointer_cannot_escape_the_generation_store() {
     drop(publisher(&root.path));
     std::os::unix::fs::symlink(&root.path, root.path.join("current")).unwrap();
 
-    let error = acquire(&root.path, validate_generation).unwrap_err();
+    let error = acquire(&root.path, read_build_id).unwrap_err();
 
     assert!(
         matches!(
             error,
-            RuntimePublicationError::Store(RuntimePublicationStoreError::UnsafePath { .. })
+            BuildPublicationError::Store(BuildPublicationStoreError::UnsafePath { .. })
         ),
         "{error:?}"
     );
@@ -382,7 +379,7 @@ fn current_generation_cannot_gain_a_symlink_after_publication() {
     let stage = first.create_stage().unwrap();
     write_generation(stage.path(), ALPHA);
     first
-        .publish(stage, RuntimeActivationMode::Initialize)
+        .publish(stage, BuildActivationMode::Initialize)
         .unwrap();
     drop(first);
 
@@ -396,12 +393,12 @@ fn current_generation_cannot_gain_a_symlink_after_publication() {
     fs::remove_file(&library).unwrap();
     std::os::unix::fs::symlink(root.path.join(".publication.lock"), &library).unwrap();
 
-    let error = acquire(&root.path, validate_generation).unwrap_err();
+    let error = acquire(&root.path, read_build_id).unwrap_err();
 
     assert!(
         matches!(
             error,
-            RuntimePublicationError::Store(RuntimePublicationStoreError::UnsafePath { .. })
+            BuildPublicationError::Store(BuildPublicationStoreError::UnsafePath { .. })
         ),
         "{error:?}"
     );
@@ -414,7 +411,7 @@ fn current_pointer_replacement_during_validation_is_refused() {
     let stage = initial.create_stage().unwrap();
     write_generation(stage.path(), ALPHA);
     initial
-        .publish(stage, RuntimeActivationMode::Initialize)
+        .publish(stage, BuildActivationMode::Initialize)
         .unwrap();
     drop(initial);
 
@@ -425,13 +422,13 @@ fn current_pointer_replacement_during_validation_is_refused() {
         fs::remove_file(&replace_current)?;
         std::os::unix::fs::symlink(target, &replace_current)?;
 
-        validate_generation(path)
+        read_build_id(path)
     };
     let error = acquire(&root.path, validator).unwrap_err();
 
     assert!(matches!(
         error,
-        RuntimePublicationError::Store(RuntimePublicationStoreError::UnsafePath { .. })
+        BuildPublicationError::Store(BuildPublicationStoreError::UnsafePath { .. })
     ));
 }
 
@@ -442,7 +439,7 @@ fn current_generation_directory_replacement_during_validation_is_refused() {
     let stage = initial.create_stage().unwrap();
     write_generation(stage.path(), ALPHA);
     initial
-        .publish(stage, RuntimeActivationMode::Initialize)
+        .publish(stage, BuildActivationMode::Initialize)
         .unwrap();
     drop(initial);
 
@@ -460,14 +457,14 @@ fn current_generation_directory_replacement_during_validation_is_refused() {
         fs::rename(&replace_generation, &move_original_to)?;
         fs::rename(&move_replacement_from, &replace_generation)?;
 
-        validate_generation(path)
+        read_build_id(path)
     };
     let error = acquire(&root.path, validator).unwrap_err();
 
     assert!(
         matches!(
             error,
-            RuntimePublicationError::Store(RuntimePublicationStoreError::UnsafePath { .. })
+            BuildPublicationError::Store(BuildPublicationStoreError::UnsafePath { .. })
         ),
         "{error:?}"
     );
@@ -489,9 +486,9 @@ fn runtime_tree_beyond_depth_limit_is_refused() {
 
     assert!(matches!(
         publisher
-            .publish(stage, RuntimeActivationMode::Initialize)
+            .publish(stage, BuildActivationMode::Initialize)
             .unwrap_err(),
-        RuntimePublicationError::Store(RuntimePublicationStoreError::UnsafePath { .. })
+        BuildPublicationError::Store(BuildPublicationStoreError::UnsafePath { .. })
     ));
     assert!(!root.path.join("current").exists());
 }
@@ -512,9 +509,9 @@ fn runtime_tree_beyond_entry_limit_is_refused() {
 
     assert!(matches!(
         publisher
-            .publish(stage, RuntimeActivationMode::Initialize)
+            .publish(stage, BuildActivationMode::Initialize)
             .unwrap_err(),
-        RuntimePublicationError::Store(RuntimePublicationStoreError::UnsafePath { .. })
+        BuildPublicationError::Store(BuildPublicationStoreError::UnsafePath { .. })
     ));
     assert!(!root.path.join("current").exists());
 }
@@ -574,7 +571,7 @@ fn publication_freezes_and_revalidates_complete_generation() {
     .unwrap();
 
     publisher
-        .publish(stage, RuntimeActivationMode::Initialize)
+        .publish(stage, BuildActivationMode::Initialize)
         .unwrap();
 
     assert_eq!(calls.load(Ordering::SeqCst), 3);
@@ -591,8 +588,8 @@ fn replaced_lock_and_intent_paths_are_refused() {
     std::os::unix::fs::symlink(&outside, &lock).unwrap();
 
     assert!(matches!(
-        acquire(&lock_root.path, validate_generation).unwrap_err(),
-        RuntimePublicationError::Store(RuntimePublicationStoreError::UnsafePath { .. })
+        acquire(&lock_root.path, read_build_id).unwrap_err(),
+        BuildPublicationError::Store(BuildPublicationStoreError::UnsafePath { .. })
     ));
 
     let hard_link_root = Scratch::new("hard-linked-lock");
@@ -604,8 +601,8 @@ fn replaced_lock_and_intent_paths_are_refused() {
     fs::hard_link(&hard_link_outside, &hard_link_lock).unwrap();
 
     assert!(matches!(
-        acquire(&hard_link_root.path, validate_generation).unwrap_err(),
-        RuntimePublicationError::Store(RuntimePublicationStoreError::UnsafePath { .. })
+        acquire(&hard_link_root.path, read_build_id).unwrap_err(),
+        BuildPublicationError::Store(BuildPublicationStoreError::UnsafePath { .. })
     ));
 
     let intent_root = Scratch::new("replaced-intent");
@@ -629,8 +626,8 @@ fn replaced_lock_and_intent_paths_are_refused() {
     write_generation(&transaction.join("stage"), ALPHA);
 
     assert!(matches!(
-        acquire(&intent_root.path, validate_generation).unwrap_err(),
-        RuntimePublicationError::Store(RuntimePublicationStoreError::TransactionRetained { .. })
+        acquire(&intent_root.path, read_build_id).unwrap_err(),
+        BuildPublicationError::Store(BuildPublicationStoreError::TransactionRetained { .. })
     ));
     assert!(!intent_root.path.join("current").exists());
 }
@@ -647,7 +644,7 @@ fn active_lock_and_intent_replacement_is_refused() {
         fs::remove_file(&replace_lock)?;
         std::os::unix::fs::symlink(&lock_target, &replace_lock)?;
 
-        validate_generation(path)
+        read_build_id(path)
     })
     .unwrap();
     let stage = lock_publisher.create_stage().unwrap();
@@ -655,9 +652,9 @@ fn active_lock_and_intent_replacement_is_refused() {
 
     assert!(matches!(
         lock_publisher
-            .publish(stage, RuntimeActivationMode::Initialize)
+            .publish(stage, BuildActivationMode::Initialize)
             .unwrap_err(),
-        RuntimePublicationError::Store(RuntimePublicationStoreError::UnsafePath { .. })
+        BuildPublicationError::Store(BuildPublicationStoreError::UnsafePath { .. })
     ));
     assert!(!lock_root.path.join("current").exists());
 
@@ -681,7 +678,7 @@ fn active_lock_and_intent_replacement_is_refused() {
             fs::hard_link(&intent_target, &intent)?;
         }
 
-        validate_generation(path)
+        read_build_id(path)
     })
     .unwrap();
     let stage = intent_publisher.create_stage().unwrap();
@@ -689,9 +686,9 @@ fn active_lock_and_intent_replacement_is_refused() {
 
     assert!(matches!(
         intent_publisher
-            .publish(stage, RuntimeActivationMode::Initialize)
+            .publish(stage, BuildActivationMode::Initialize)
             .unwrap_err(),
-        RuntimePublicationError::Store(RuntimePublicationStoreError::UnsafePath { .. })
+        BuildPublicationError::Store(BuildPublicationStoreError::UnsafePath { .. })
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     assert!(!intent_root.path.join("current").exists());
@@ -712,7 +709,7 @@ fn oversized_publication_intent_is_refused_without_activation() {
                 .path();
             fs::write(transaction.join("intent.json"), vec![b'x'; 65 * 1024])?;
         }
-        validate_generation(path)
+        read_build_id(path)
     })
     .unwrap();
     let stage = publisher.create_stage().unwrap();
@@ -720,9 +717,9 @@ fn oversized_publication_intent_is_refused_without_activation() {
 
     assert!(matches!(
         publisher
-            .publish(stage, RuntimeActivationMode::Initialize)
+            .publish(stage, BuildActivationMode::Initialize)
             .unwrap_err(),
-        RuntimePublicationError::Store(RuntimePublicationStoreError::UnsafePath { .. })
+        BuildPublicationError::Store(BuildPublicationStoreError::UnsafePath { .. })
     ));
     assert!(!root.path.join("current").exists());
 }

@@ -10,7 +10,7 @@ use ripht::App;
 fn main() -> Result<(), Box<dyn Error>> {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/project");
     let app = App::discover(fixture)?;
-    let descriptor = app.descriptor();
+    let descriptor = app.project();
 
     println!(
         "package={}",

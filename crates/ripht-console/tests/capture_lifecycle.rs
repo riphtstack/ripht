@@ -8,7 +8,7 @@ use std::os::unix::net::UnixStream;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ripht_console::session::console_session;
+use ripht_console::session::serve;
 use serde_json::{Value, json};
 
 fn send(socket: &mut UnixStream, body: &Value) {
@@ -35,7 +35,7 @@ fn receive(socket: &mut UnixStream) -> Option<Value> {
 fn cycle() {
     let (mut php, endpoint) = UnixStream::pair().expect("socketpair");
     php.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let served = thread::spawn(move || console_session(endpoint));
+    let served = thread::spawn(move || serve(endpoint));
 
     let env: serde_json::Map<String, Value> = [
         "TERM",

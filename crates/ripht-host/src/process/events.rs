@@ -741,7 +741,7 @@ impl ProcessEventWait {
     /// the kernel lacks `pidfd_open`, or a thread/process ownership or kernel
     /// error.
     pub fn watch(&mut self, process: ProcessIdentity) -> Result<WatchToken, ProcessEventError> {
-        self.assert_owner()?;
+        self.ensure_owner()?;
         if self.watches.values().any(|watched| *watched == process) {
             return Err(ProcessEventError::AlreadyWatched(process));
         }
@@ -767,7 +767,7 @@ impl ProcessEventWait {
     /// another waiter, [`ProcessEventError::StaleWatchToken`] if it was already
     /// unwatched or fired, or a thread/process ownership or kernel error.
     pub fn unwatch(&mut self, token: WatchToken) -> Result<(), ProcessEventError> {
-        self.assert_owner()?;
+        self.ensure_owner()?;
         let process = self.watched_process(&token)?;
         self.backend.unwatch(token.clone(), process)?;
         self.watches.remove(&token);
@@ -792,7 +792,7 @@ impl ProcessEventWait {
         &mut self,
         deadline: Option<Instant>,
     ) -> Result<EventBatch, ProcessEventError> {
-        self.assert_owner()?;
+        self.ensure_owner()?;
         if let Some(token) = &self.pending_work {
             return Err(ProcessEventError::WorkNotificationPending(token.clone()));
         }
@@ -825,7 +825,7 @@ impl ProcessEventWait {
     /// another waiter, [`ProcessEventError::StaleWorkToken`] if it was already
     /// consumed, or an ownership/kernel error.
     pub fn consume_work_notification(&mut self, token: WorkToken) -> Result<(), ProcessEventError> {
-        self.assert_owner()?;
+        self.ensure_owner()?;
         if token.owner != self.owner {
             return Err(ProcessEventError::ForeignWorkToken);
         }
@@ -839,7 +839,7 @@ impl ProcessEventWait {
         Ok(())
     }
 
-    fn assert_owner(&self) -> Result<(), ProcessEventError> {
+    fn ensure_owner(&self) -> Result<(), ProcessEventError> {
         let current = NonZeroU32::new(std::process::id())
             .expect("the operating system process id must be nonzero");
         if current != self.owner.process().pid() {

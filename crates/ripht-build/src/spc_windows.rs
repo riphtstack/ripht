@@ -11,18 +11,19 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use ripht_runtime_manifest::{
-    GenerateError, LINK_PLAN, ProviderPin, generate_windows_link_plan, inspect_link_plan_from_bytes,
+    LINK_PLAN, LinkPlanGenerateError, ProviderPin, generate_windows_link_plan,
+    inspect_link_plan_from_bytes,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::provider_output::patched_files_sha256;
+use crate::provider_output::{ProviderOutputError, patched_files_sha256, source_build_lock};
 use crate::runtime_build::{RECIPE_FILE, WINDOWS_BUILD_LOCK_FILE, WINDOWS_PROVENANCE_DIRECTORY};
+use crate::spc_output::{StaticPhpCliOutputReadError, read_static_php_cli_output};
 use crate::{
-    ProviderOutputError, RuntimeBuildLock, RuntimeBuildLockJsonError, RuntimeRecipe,
-    RuntimeRecipeJsonError, StaticPhpCliOutputReadError, read_static_php_cli_output,
-    source_build_lock, windows_file,
+    RuntimeBuildLock, RuntimeBuildLockJsonError, RuntimeRecipe, RuntimeRecipeJsonError,
+    windows_file,
 };
 
 /// The only target a Windows prefix is staged for.
@@ -44,7 +45,7 @@ pub fn record_static_php_cli_windows_provenance(
     provider: ProviderPin,
     spc_libs: &str,
 ) -> Result<RuntimeBuildLock, StaticPhpCliWindowsProvenanceError> {
-    let triple = recipe.target().triple();
+    let triple = recipe.target().as_str();
     if triple != WINDOWS_TARGET {
         return Err(StaticPhpCliWindowsProvenanceError::UnsupportedTarget {
             triple: triple.to_string(),
@@ -126,7 +127,7 @@ pub enum StaticPhpCliWindowsProvenanceError {
         /// The existing file.
         path: PathBuf,
     },
-    /// Static PHP CLI did not produce the expected files and build metadata.
+    /// static-php-cli did not produce the expected files and build metadata.
     #[error(transparent)]
     Output(#[from] StaticPhpCliOutputReadError),
     /// The run's output disagrees with its recipe or provider.
@@ -140,7 +141,7 @@ pub enum StaticPhpCliWindowsProvenanceError {
     },
     /// The link plan could not be generated from the prefix and `spc_libs`.
     #[error("cannot generate the Windows link plan: {0}")]
-    Generate(GenerateError),
+    Generate(LinkPlanGenerateError),
     /// The generated link plan fails the static-prefix contract.
     #[error("generated Windows link plan is invalid: {0}")]
     LinkPlan(String),

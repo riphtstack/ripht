@@ -35,7 +35,7 @@ unsafe extern "C" fn zif_ripht_recursive_panic(
             return_value,
             PhpValue::string("contained"),
             |call| {
-                call.expect_argc(0)?;
+                call.ensure_arg_count(0)?;
                 std::panic::panic_any(RecursivePanicPayload);
             },
         )
@@ -49,7 +49,7 @@ unsafe extern "C" fn zif_ripht_after_recursive_panic(
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
         native::invoke(execute_data, return_value, PhpValue::Null, |call| {
-            call.expect_argc(0)?;
+            call.ensure_arg_count(0)?;
             RECOVERY_CALLS.fetch_add(1, Ordering::Relaxed);
 
             Ok(PhpValue::string("alive"))
@@ -91,7 +91,9 @@ fn recursively_panicking_payload_is_abandoned_and_php_continues() {
     PAYLOAD_DROPS.store(0, Ordering::Relaxed);
     RECOVERY_CALLS.store(0, Ordering::Relaxed);
 
-    native::configure(SapiConfig::new(), native_functions())
+    native::Registrations::new()
+        .functions(native_functions())
+        .configure(SapiConfig::new())
         .expect("configure must precede the first start() in this binary");
     let script = php_script_path("native_panic_payload.php");
     let request = CliRequest::new()

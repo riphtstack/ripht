@@ -155,7 +155,7 @@
 //! optional argument/return type summaries when [`TracePatterns::capture_types`]
 //! is enabled. Use [`Engine::set_trace_enabled`] to pause without losing your
 //! patterns, [`Engine::clear_trace_patterns`] to stop, and
-//! [`Engine::trace_capability`] to check whether tracing was registered at
+//! [`Engine::can_trace_functions`] to check whether tracing was registered at
 //! startup. Automatic sessions reserve up to 4,096 nodes by default; adjust
 //! this with [`SapiConfig::automatic_trace_node_limit`].
 //!
@@ -243,7 +243,7 @@ pub use adapters::{
 pub use sapi::{
     BufferedResponseSink, CompileTransform, Compiled, Engine, ExecutionError,
     IniDirectiveError, SapiConfig, SapiError, StreamingResponseSink,
-    capture_process_title, native, validate_ini_directive,
+    capture_process_title, ensure_valid_ini_directive, native,
 };
 
 #[doc(hidden)]

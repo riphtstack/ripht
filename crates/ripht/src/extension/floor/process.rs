@@ -710,7 +710,11 @@ pub(super) fn configure_engine_with(
         return Engine::configure(config);
     }
 
-    ripht_php_sapi::native::configure_owned_classes(config, functions, owned, classes)
+    ripht_php_sapi::native::Registrations::new()
+        .functions(functions)
+        .owned_functions(owned)
+        .owned_classes(classes)
+        .configure(config)
 }
 
 /// Ignores `SIGPIPE` process-wide, so a closed reader of a std-stream handle never

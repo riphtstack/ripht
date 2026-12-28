@@ -1,9 +1,9 @@
 use ripht_runtime_manifest::{
     ArtifactReference, ArtifactReferenceError, BuiltExtension, BuiltExtensions, ExtensionArtifact,
     ExtensionInputs, ExtensionOrigin, ExtensionSource, PhpExtensionName, PhpExtensionNameError,
-    ResolvedExtensions, RuntimeArtifactDigests, RuntimeArtifacts, RuntimeProfileError,
-    RuntimeProfileJsonError, RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi,
-    RuntimeTargetTriple, ThreadModel,
+    ResolvedExtensions, RuntimeArtifactDigests, RuntimeArtifacts, RuntimeProfile,
+    RuntimeProfileError, RuntimeProfileInput, RuntimeProfileJsonError, RuntimeProvenance,
+    RuntimeSapi, RuntimeTargetTriple, ThreadModel,
 };
 
 const DIGEST: &str = "306c6ca7407560340797866e077e053627ad409277d1b9da58106fce4cf717cb";
@@ -12,22 +12,22 @@ fn name(value: &str) -> PhpExtensionName {
     PhpExtensionName::new(value).unwrap()
 }
 
-fn minimal_metadata() -> RuntimeProfileMetadata {
-    RuntimeProfileMetadata::new(
-        "sha256:runtime",
-        "4".repeat(64),
-        "8.5.0",
-        RuntimeSapi::Embed,
-        ThreadModel::Nts,
-        RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap(),
-        BuiltExtensions::default(),
-        RuntimeArtifacts::new("prefix", "bin/worker", "bin/php").unwrap(),
-        RuntimeArtifactDigests::new("a".repeat(64), "b".repeat(64)).unwrap(),
-        RuntimeProvenance::new("test")
+fn minimal_metadata() -> RuntimeProfile {
+    RuntimeProfile::new(RuntimeProfileInput {
+        runtime_fingerprint: "sha256:runtime".into(),
+        build_lock_sha256: "4".repeat(64),
+        php_version: "8.5.0".into(),
+        sapi: RuntimeSapi::Embed,
+        thread_model: ThreadModel::Nts,
+        target: RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap(),
+        extensions: BuiltExtensions::default(),
+        artifacts: RuntimeArtifacts::new("prefix", "bin/worker", "bin/php").unwrap(),
+        artifact_digests: RuntimeArtifactDigests::new("a".repeat(64), "b".repeat(64)).unwrap(),
+        provenance: RuntimeProvenance::new("test")
             .unwrap()
             .with_provider_version("1")
             .unwrap(),
-    )
+    })
     .unwrap()
 }
 
@@ -171,26 +171,26 @@ fn metadata_json_round_trips_without_absolute_paths() {
         .unwrap()
         .with_link_plan_digest("sha256:link-plan")
         .unwrap();
-    let metadata = RuntimeProfileMetadata::new(
-        "sha256:runtime",
-        "4".repeat(64),
-        "8.5.0",
-        RuntimeSapi::Embed,
-        ThreadModel::Nts,
-        RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap(),
+    let metadata = RuntimeProfile::new(RuntimeProfileInput {
+        runtime_fingerprint: "sha256:runtime".into(),
+        build_lock_sha256: "4".repeat(64),
+        php_version: "8.5.0".into(),
+        sapi: RuntimeSapi::Embed,
+        thread_model: ThreadModel::Nts,
+        target: RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap(),
         extensions,
         artifacts,
-        RuntimeArtifactDigests::new(
+        artifact_digests: RuntimeArtifactDigests::new(
             "306c6ca7407560340797866e077e053627ad409277d1b9da58106fce4cf717cb",
             "306c6ca7407560340797866e077e053627ad409277d1b9da58106fce4cf717cb",
         )
         .unwrap(),
         provenance,
-    )
+    })
     .unwrap();
 
     let json = metadata.to_json().unwrap();
-    let decoded = RuntimeProfileMetadata::from_json(&json).unwrap();
+    let decoded = RuntimeProfile::from_json(&json).unwrap();
 
     assert_eq!(decoded, metadata);
     assert_eq!(decoded.artifacts().php().as_str(), "bin/php");
@@ -243,7 +243,7 @@ fn profile_json_rejects_unknown_and_duplicate_top_level_fields() {
         1,
     );
     assert!(matches!(
-        RuntimeProfileMetadata::from_json(&unknown).unwrap_err(),
+        RuntimeProfile::from_json(&unknown).unwrap_err(),
         RuntimeProfileJsonError::Json(_)
     ));
 
@@ -253,7 +253,7 @@ fn profile_json_rejects_unknown_and_duplicate_top_level_fields() {
         1,
     );
     assert!(matches!(
-        RuntimeProfileMetadata::from_json(&duplicate).unwrap_err(),
+        RuntimeProfile::from_json(&duplicate).unwrap_err(),
         RuntimeProfileJsonError::Json(_)
     ));
 }
@@ -267,7 +267,7 @@ fn profile_schema_and_target_environment_are_explicit() {
         (r#"{"schema_version":4,"future_field":true}"#, 4),
     ] {
         assert!(matches!(
-            RuntimeProfileMetadata::from_json(json).unwrap_err(),
+            RuntimeProfile::from_json(json).unwrap_err(),
             RuntimeProfileJsonError::Invalid(RuntimeProfileError::UnsupportedSchemaVersion {
                 found: rejected,
                 expected: 5,
@@ -304,18 +304,19 @@ fn profile_requires_a_canonical_build_lock_digest() {
     let uppercase = "A".repeat(64);
     for digest in ["", "4", uppercase.as_str()] {
         assert!(matches!(
-            RuntimeProfileMetadata::new(
-                "sha256:runtime",
-                digest,
-                "8.5.0",
-                RuntimeSapi::Embed,
-                ThreadModel::Nts,
-                RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap(),
-                BuiltExtensions::default(),
-                RuntimeArtifacts::new("prefix", "bin/worker", "bin/php").unwrap(),
-                RuntimeArtifactDigests::new("a".repeat(64), "b".repeat(64)).unwrap(),
-                RuntimeProvenance::new("test").unwrap(),
-            ),
+            RuntimeProfile::new(RuntimeProfileInput {
+                runtime_fingerprint: "sha256:runtime".into(),
+                build_lock_sha256: digest.into(),
+                php_version: "8.5.0".into(),
+                sapi: RuntimeSapi::Embed,
+                thread_model: ThreadModel::Nts,
+                target: RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap(),
+                extensions: BuiltExtensions::default(),
+                artifacts: RuntimeArtifacts::new("prefix", "bin/worker", "bin/php").unwrap(),
+                artifact_digests: RuntimeArtifactDigests::new("a".repeat(64), "b".repeat(64))
+                    .unwrap(),
+                provenance: RuntimeProvenance::new("test").unwrap(),
+            }),
             Err(RuntimeProfileError::InvalidDigest {
                 field: "build_lock_sha256"
             })
@@ -340,7 +341,7 @@ fn json_rejects_absolute_artifacts() {
     }"#;
 
     assert!(matches!(
-        RuntimeProfileMetadata::from_json(json),
+        RuntimeProfile::from_json(json),
         Err(RuntimeProfileJsonError::Json(_))
     ));
 }
@@ -362,7 +363,7 @@ fn json_rejects_noncanonical_artifact_separators() {
     }"#;
 
     assert!(matches!(
-        RuntimeProfileMetadata::from_json(json),
+        RuntimeProfile::from_json(json),
         Err(RuntimeProfileJsonError::Json(_))
     ));
 }
@@ -387,7 +388,7 @@ fn metadata_rejects_noncanonical_deserialized_extension_order() {
     }"#;
 
     assert!(matches!(
-        RuntimeProfileMetadata::from_json(json),
+        RuntimeProfile::from_json(json),
         Err(RuntimeProfileJsonError::Invalid(
             RuntimeProfileError::ExtensionsNotSorted { .. }
         ))
@@ -412,7 +413,7 @@ fn direct_metadata_deserialization_validates_nested_invariants() {
         "provenance": {"provider": "test", "provider_version": null, "source_digest": null, "link_plan_digest": null}
     }"#;
 
-    let result = serde_json::from_str::<RuntimeProfileMetadata>(json);
+    let result = serde_json::from_str::<RuntimeProfile>(json);
     assert!(
         result.is_err(),
         "direct deserialization must validate artifacts"
@@ -637,23 +638,23 @@ fn requested_extensions_refuse_the_provider_only_dependency_source() {
 
 #[test]
 fn profile_json_reports_the_index_of_an_invalid_extension() {
-    let metadata = RuntimeProfileMetadata::new(
-        "sha256:runtime",
-        "4".repeat(64),
-        "8.5.0",
-        RuntimeSapi::Embed,
-        ThreadModel::Nts,
-        RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap(),
-        built(&["curl", "mbstring"]),
-        RuntimeArtifacts::new("prefix", "bin/worker", "bin/php").unwrap(),
-        RuntimeArtifactDigests::new("a".repeat(64), "b".repeat(64)).unwrap(),
-        RuntimeProvenance::new("test").unwrap(),
-    )
+    let metadata = RuntimeProfile::new(RuntimeProfileInput {
+        runtime_fingerprint: "sha256:runtime".into(),
+        build_lock_sha256: "4".repeat(64),
+        php_version: "8.5.0".into(),
+        sapi: RuntimeSapi::Embed,
+        thread_model: ThreadModel::Nts,
+        target: RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap(),
+        extensions: built(&["curl", "mbstring"]),
+        artifacts: RuntimeArtifacts::new("prefix", "bin/worker", "bin/php").unwrap(),
+        artifact_digests: RuntimeArtifactDigests::new("a".repeat(64), "b".repeat(64)).unwrap(),
+        provenance: RuntimeProvenance::new("test").unwrap(),
+    })
     .unwrap();
     let json = metadata.to_json().unwrap();
 
     assert!(matches!(
-        RuntimeProfileMetadata::from_json(&json.replace("\"mbstring\"", "\"MbString\"")),
+        RuntimeProfile::from_json(&json.replace("\"mbstring\"", "\"MbString\"")),
         Err(RuntimeProfileJsonError::Invalid(
             RuntimeProfileError::InvalidResolvedExtension {
                 index: 1,
@@ -662,5 +663,5 @@ fn profile_json_reports_the_index_of_an_invalid_extension() {
             }
         ))
     ));
-    assert_eq!(RuntimeProfileMetadata::from_json(&json).unwrap(), metadata);
+    assert_eq!(RuntimeProfile::from_json(&json).unwrap(), metadata);
 }

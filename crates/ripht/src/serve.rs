@@ -1,5 +1,5 @@
 //! HTTP serving for PHP applications, worker pools, rolling reloads, and
-//! runtime-bundle hosting.
+//! php-build hosting.
 //!
 //! Most applications serve through [`App::serve`](crate::App::serve)
 //! ([`AppServer`]) or embed PHP in an existing Axum/Tower server through
@@ -15,11 +15,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ripht_app::{ApplicationPlan, PlanError, RiphtConfig, WebEntrypoint};
+use ripht_app::{ApplicationPlan, Config, PlanError, WebEntrypoint};
 use ripht_host::{
     DynamicRequest, HeldStreams, HostCalls, HostRouterConfig, PhpBuild, PhpBuildError,
     PhpRequestPayload, PhpResponseEvent, PoolConfig, ResolverConfig, RouteMount, RuntimeAdapter,
-    RuntimeError, ServeResolver, TraceSelection, WorkerCount, project_request,
+    RuntimeError, ServeResolver, TracePatterns, WorkerCount, project_request,
 };
 use serde::{Deserialize, Serialize};
 
@@ -106,7 +106,7 @@ pub struct ServeBuilder {
     resolver: Option<ResolverConfig>,
     router: HostRouterConfig,
     router_transform: Option<RouterTransform>,
-    trace_selection: Option<TraceSelection>,
+    trace_selection: Option<TracePatterns>,
     function_tracing: bool,
     mounts: Vec<RouteMount>,
     host_calls: HostCalls,
@@ -122,7 +122,7 @@ impl ServeBuilder {
         let (php_ini, write_timeout) = match &application {
             ServeApplication::Plan(plan) => (
                 php_ini::entries(plan.config(), &[]),
-                plan.config().and_then(RiphtConfig::write_timeout),
+                plan.config().and_then(Config::write_timeout),
             ),
             ServeApplication::Directory(_) => (Vec::new(), None),
         };
@@ -151,13 +151,13 @@ impl ServeBuilder {
         }
     }
 
-    /// Applies `config`'s PHP INI entries ([`RiphtConfig::php_ini`]) to every
+    /// Applies `config`'s PHP INI entries ([`Config::php_ini`]) to every
     /// worker at startup, replacing any entries from the application plan.
     ///
     /// If PHP does not recognize a directive name, worker startup fails with an
     /// error naming both the directive and its source.
     #[must_use]
-    pub fn php_ini(mut self, config: &RiphtConfig) -> Self {
+    pub fn php_ini(mut self, config: &Config) -> Self {
         self.php_ini = php_ini::entries(Some(config), &[]);
         self
     }
@@ -301,8 +301,8 @@ impl ServeBuilder {
     /// Sets the initial PHP function-trace selection before the listener begins
     /// accepting traffic.
     #[must_use]
-    pub fn trace_selection(mut self, selection: TraceSelection) -> Self {
-        self.trace_selection = Some(selection);
+    pub fn trace_patterns(mut self, patterns: TracePatterns) -> Self {
+        self.trace_selection = Some(patterns);
         self
     }
 
@@ -310,7 +310,7 @@ impl ServeBuilder {
     /// startup (default: `true`).
     ///
     /// Turning this off removes the ~2 ns per-call observer overhead; any
-    /// trace selection set here or via [`ServerControl::set_trace_selection`]
+    /// trace selection set here or via [`ServerControl::set_trace_patterns`]
     /// then records nothing.
     #[must_use]
     pub fn function_tracing(mut self, enabled: bool) -> Self {
@@ -385,7 +385,7 @@ impl ServeBuilder {
 }
 
 /// Initialization payload sent from [`ServeBuilder::start`] to a standalone
-/// runtime-bundle worker during the startup handshake.
+/// php-build worker during the startup handshake.
 ///
 /// Carries the runtime bundle root path and the startup PHP INI entries.
 /// Decoded automatically by [`run_application_worker`],
@@ -416,7 +416,7 @@ impl ApplicationWorkerInit {
     }
 }
 
-/// Runs a standalone runtime-bundle worker with no custom extensions.
+/// Runs a standalone php-build worker with no custom extensions.
 ///
 /// Call this at the top of `main` (before argument parsing or spawning any
 /// threads) when [`is_worker_process`] returns `true`. It strips Ripht's
@@ -435,7 +435,7 @@ pub fn run_application_worker() -> Result<(), ApplicationWorkerError> {
     run_application_worker_with(&RegisteredExtensions::default())
 }
 
-/// Runs a standalone runtime-bundle worker with the given `extensions` linked.
+/// Runs a standalone php-build worker with the given `extensions` linked.
 ///
 /// Call this at the top of `main` before spawning any threads when
 /// [`is_worker_process`] is `true`. Registers native PHP functions from
@@ -500,7 +500,7 @@ pub fn run_application_worker_with(
         .map_err(ApplicationWorkerError::worker)
 }
 
-/// Runs a standalone runtime-bundle worker inside an entered
+/// Runs a standalone php-build worker inside an entered
 /// [`EngineProcess`](crate::advanced::extension::EngineProcess) with runtime
 /// floor support (offload jobs, duplex channels, and forked PHP children).
 ///
@@ -525,7 +525,7 @@ pub fn run_application_worker_in(
     run_application_worker_in_with_php_binary(process, None)
 }
 
-/// Runs a standalone runtime-bundle worker inside an entered
+/// Runs a standalone php-build worker inside an entered
 /// [`EngineProcess`](crate::advanced::extension::EngineProcess), optionally
 /// setting `PHP_BINARY` to `php_binary`.
 ///
@@ -727,7 +727,7 @@ impl DevelopmentServer {
         resolver_config.mode = ripht_host::ServeMode::DevelopmentServer;
         // php -S follows links wherever they lead.
         resolver_config.symlinks = ripht_host::SymlinkPolicy::Allow;
-        resolver_config.router = self.router;
+        resolver_config.router_script = self.router;
         resolver_config.server_name = self.server_name;
         let resolver = ServeResolver::new(&self.document_root, &resolver_config)
             .map_err(ServeError::resolver)?;
@@ -976,7 +976,7 @@ pub(super) struct WorkerSettings {
 
 fn take_worker_markers() -> Result<WorkerSettings, ApplicationWorkerError> {
     let settings = WorkerSettings {
-        function_tracing: ripht_php_worker::trace_observer_requested(),
+        function_tracing: ripht_php_worker::is_trace_observer_requested(),
         app_server: std::env::var_os(APP_SERVER_WORKER_ENV).is_some_and(|value| value == "1"),
         drain_on_signal: std::env::var_os(DRAIN_WORKER_ON_SIGNAL_ENV)
             .is_some_and(|value| value == "1"),
@@ -1018,7 +1018,10 @@ fn configure_worker_engine(
         return ripht_php_sapi::Engine::configure(config);
     }
 
-    ripht_php_sapi::native::configure_owned(config, functions, owned.to_vec())
+    ripht_php_sapi::native::Registrations::new()
+        .functions(functions)
+        .owned_functions(owned.to_vec())
+        .configure(config)
 }
 
 #[cfg(not(feature = "native-functions"))]
@@ -1139,7 +1142,7 @@ where
         )
         .listener(listener);
         if let Some(selection) = trace_selection {
-            server = server.trace_selection(selection);
+            server = server.trace_patterns(selection);
         }
 
         for mount in mounts {
@@ -1277,7 +1280,7 @@ impl RunningServer {
 /// dynamic PHP trace filtering, and remote shutdown.
 #[derive(Clone)]
 pub struct ServerControl {
-    inner: ripht_host::ServerControl,
+    inner: ripht_host::HostControl,
 }
 
 impl ServerControl {
@@ -1371,9 +1374,9 @@ impl ServerControl {
     /// # Errors
     ///
     /// Returns a [`ServeError`] if pattern validation or delivery to workers fails.
-    pub async fn set_trace_selection(&self, selection: TraceSelection) -> Result<u64, ServeError> {
+    pub async fn set_trace_patterns(&self, selection: TracePatterns) -> Result<u64, ServeError> {
         self.inner
-            .set_trace_selection(selection)
+            .set_trace_patterns(selection)
             .await
             .map_err(ServeError::host_runtime)
     }
@@ -1387,7 +1390,7 @@ impl ServerControl {
     pub async fn request_shutdown(
         &self,
         request: crate::ShutdownRequest,
-    ) -> Result<crate::host::ControlSnapshot, ServeError> {
+    ) -> Result<crate::host::ShutdownSnapshot, ServeError> {
         self.inner
             .request_shutdown(request)
             .await
@@ -1447,12 +1450,12 @@ impl RuntimeAdapter<DynamicRequest> for StandardPhpAdapter {
 fn resolver_config(application: &ApplicationPlan) -> Result<ResolverConfig, ServeError> {
     project_resolver_config(
         application.config(),
-        application.descriptor().entrypoints().web(),
+        application.project().entrypoints().web(),
     )
 }
 
 fn project_resolver_config(
-    config: Option<&RiphtConfig>,
+    config: Option<&Config>,
     web: Option<&WebEntrypoint>,
 ) -> Result<ResolverConfig, ServeError> {
     let (public_root, entry) = match config {
@@ -1477,7 +1480,7 @@ fn project_resolver_config(
 
     let mut config = ResolverConfig::default();
     config.public_root = public_root;
-    config.entry = entry;
+    config.front_controller = entry;
     config.index = vec![entry_name, "index.html".to_string()];
 
     Ok(config)
@@ -2117,7 +2120,7 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddrV4};
     use std::path::Path;
 
-    use ripht_app::{App, RuntimeIdentity};
+    use ripht_app::{Project, RuntimeIdentity};
 
     use super::*;
 
@@ -2198,7 +2201,7 @@ mod tests {
 
     fn application_plan() -> ApplicationPlan {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/project");
-        let app = App::discover(fixture).expect("application fixture");
+        let app = Project::discover(fixture).expect("application fixture");
         let env_vars = crate::EnvVars::builder().values(
             "test",
             [
@@ -2399,7 +2402,7 @@ mod tests {
         let application = application_plan();
         let resolver = resolver_config(&application).expect("derived resolver");
         assert_eq!(resolver.public_root, Path::new("public"));
-        assert_eq!(resolver.entry, Path::new("public/index.php"));
+        assert_eq!(resolver.front_controller, Path::new("public/index.php"));
 
         let pool = PoolConfig::builder(WorkerCount::Fixed(
             NonZeroU32::new(2).expect("worker count"),

@@ -5,7 +5,7 @@ use http::{HeaderMap, Method, Version};
 use ripht_php_protocol::{
     ConnectionMetadata, PHP_REQUEST_FRAME_VERSION, PROTOCOL_VERSION, PhpRequestFrame,
     PhpRequestParts, ProtocolError, WorkerExecutionReport, WorkerIdentity, WorkerInputFrame,
-    WorkerResponseFrame, read_frame, validate_worker_request_size_with_limit, write_frame,
+    WorkerResponseFrame, ensure_worker_request_size_with_limit, read_frame, write_frame,
 };
 
 fn identity() -> WorkerIdentity {
@@ -71,7 +71,7 @@ fn request_schema_is_versioned_and_validated() {
 
     assert_eq!(frame.version(), PHP_REQUEST_FRAME_VERSION);
     assert_eq!(PROTOCOL_VERSION, 12);
-    assert!(frame.validate().is_ok());
+    assert!(frame.ensure_valid().is_ok());
 }
 
 #[test]
@@ -94,11 +94,11 @@ fn framing_distinguishes_clean_eof_from_truncation() {
 #[test]
 fn request_limit_reports_the_exact_encoded_length() {
     let payload = vec![u8::MAX; 32];
-    let generous = validate_worker_request_size_with_limit(&payload, 1024);
+    let generous = ensure_worker_request_size_with_limit(&payload, 1024);
 
     assert!(generous.is_ok());
 
-    let error = validate_worker_request_size_with_limit(&payload, 32)
+    let error = ensure_worker_request_size_with_limit(&payload, 32)
         .expect_err("encoded request exceeds the small limit");
 
     assert!(matches!(

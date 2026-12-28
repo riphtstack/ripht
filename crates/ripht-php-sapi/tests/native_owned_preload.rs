@@ -85,7 +85,10 @@ fn preload_runs_before_natives_answer_and_both_kinds_answer_after() {
         .ini_entry("opcache.enable", "1")
         .ini_entry("opcache.preload", script.to_string_lossy());
 
-    native::configure_owned(config, &CLASSIC, vec![owned])
+    native::Registrations::new()
+        .functions(&CLASSIC)
+        .owned_functions(vec![owned])
+        .configure(config)
         .expect("configure precedes the first start()");
     Engine::start().expect("the engine starts and preloads");
 

@@ -140,7 +140,7 @@ impl Task {
         let Some(control) = handle.upgrade() else {
             return Some(Duration::ZERO);
         };
-        if control.is_client_closed() || control.is_cancelled() || control.deadline_exceeded(now) {
+        if control.is_client_closed() || control.is_canceled() || control.expire_if_past(now) {
             return Some(Duration::ZERO);
         }
         // A closed client must interrupt even a blocking read on the child socket.

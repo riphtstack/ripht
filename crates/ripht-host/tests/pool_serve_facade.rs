@@ -12,7 +12,7 @@ use ripht_host::{
     DynamicRequest, HostCall, HostCalls, HostFact, HostRouterConfig, MountPrefix, PhpResponseEvent,
     PoolConfig, ProcessModel, ResolverConfig, RestartPolicy, RouteMount, RouteMountError,
     RuntimeAdapter, RuntimeError, ServeError, ServeResolver, ServerBuilder, ShutdownPhase,
-    ShutdownRequest, TraceSelection, WorkerCommand, WorkerCount, WorkerState,
+    ShutdownRequest, TracePatterns, WorkerCommand, WorkerCount, WorkerState,
 };
 use ripht_php_worker::{HostCallResult, HostDecision};
 use serde::Serialize;
@@ -249,7 +249,7 @@ async fn router_transform_panics_before_binding_or_starting_workers() {
 }
 
 #[tokio::test]
-async fn cancelled_startup_reaps_ready_and_booting_workers_before_returning() {
+async fn canceled_startup_reaps_ready_and_booting_workers_before_returning() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let held = WorkerCommand::new(PathBuf::from(env!("CARGO_BIN_EXE_ripht-host-smoke")))
@@ -303,7 +303,7 @@ async fn control_stops_listener_and_reaps_workers() {
         || TestAdapter,
         router(),
     )
-    .trace_selection(TraceSelection::default())
+    .trace_patterns(TracePatterns::default())
     .router_transform(move |router| {
         transformed_in_router.store(true, std::sync::atomic::Ordering::SeqCst);
         router
@@ -561,12 +561,12 @@ async fn a_host_call_survives_a_split_read_and_a_client_close_on_one_worker() {
     let held = Arc::clone(&dropped);
     let mut calls = HostCalls::default();
 
-    calls.handler("after-split", |_| async {
+    calls.register("after-split", |_| async {
         tokio::time::sleep(Duration::from_millis(200)).await;
 
         Ok(Bytes::from_static(b"after split"))
     });
-    calls.handler("hold", move |_| {
+    calls.register("hold", move |_| {
         let flag = DropFlag(Arc::clone(&held));
 
         async move {
@@ -577,7 +577,7 @@ async fn a_host_call_survives_a_split_read_and_a_client_close_on_one_worker() {
             Ok(Bytes::new())
         }
     });
-    calls.handler("echo", |call: HostCall| async move {
+    calls.register("echo", |call: HostCall| async move {
         Ok(call
             .payload()
             .iter()
@@ -678,7 +678,7 @@ async fn a_third_trace_during_a_host_call_ends_the_request() {
     let marker = temp.path().join("pids");
     let mut calls = HostCalls::default();
 
-    calls.handler("hold", |_| async {
+    calls.register("hold", |_| async {
         tokio::time::sleep(Duration::from_secs(3_600)).await;
 
         Ok(Bytes::new())
@@ -884,7 +884,7 @@ async fn overlapping_mounts_are_refused_before_bind_and_worker_spawn() {
 #[tokio::test]
 async fn a_mount_on_the_status_path_is_refused_before_bind_and_worker_spawn() {
     let router = router()
-        .status_route("/_ripht/status")
+        .with_status_path("/_ripht/status")
         .expect("status path");
 
     let error = refused(vec![mount("/_ripht", "a")], router).await;
@@ -938,7 +938,7 @@ async fn mounted_routes_are_served_and_visible_to_the_router_transform() {
         init(),
         resolver(&temp),
         || TestAdapter,
-        router().status_route("/status").expect("status path"),
+        router().with_status_path("/status").expect("status path"),
     )
     .router_transform(move |router| {
         *observed_in_transform.lock().expect("observed router") = Some(router.clone());

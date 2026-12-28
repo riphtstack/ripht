@@ -47,7 +47,9 @@ fn native_functions() -> &'static [Function] {
 
 #[test]
 fn a_clean_table_registers_every_function() {
-    native::configure(SapiConfig::new(), native_functions())
+    native::Registrations::new()
+        .functions(native_functions())
+        .configure(SapiConfig::new())
         .expect("configure must precede the first start() in this binary");
 
     let result = Engine::execute_cli(

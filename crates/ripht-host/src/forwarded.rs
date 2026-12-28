@@ -151,7 +151,7 @@ pub struct ProxyNetworkError {
 impl ProxyNetworkError {
     /// The address whose prefix was refused, so a caller can name the entry.
     #[must_use]
-    pub const fn addr(&self) -> IpAddr {
+    pub const fn address(&self) -> IpAddr {
         self.addr
     }
 
@@ -325,7 +325,7 @@ impl TrustedProxies {
         );
         let tls = forwarded_proto
             .as_ref()
-            .map_or(observed.tls(), |scheme| *scheme == Scheme::HTTPS);
+            .map_or(observed.is_tls(), |scheme| *scheme == Scheme::HTTPS);
 
         *connection = Some(ConnectionMetadata::new(
             remote_addr,
@@ -624,7 +624,7 @@ mod tests {
         let projected = connection.expect("connection");
 
         assert_eq!(projected.remote_addr().ip().to_string(), "203.0.113.10");
-        assert!(projected.tls());
+        assert!(projected.is_tls());
         assert_eq!(headers[HOST], "forwarded.test:9443");
         assert_eq!(
             authority.expect("authority").as_str(),
@@ -652,7 +652,7 @@ mod tests {
             )
             .expect("projection");
 
-        assert!(connection.expect("connection").tls());
+        assert!(connection.expect("connection").is_tls());
         assert_eq!(headers[HOST], "direct.test:9443");
         assert_eq!(authority.expect("authority").as_str(), "direct.test:9443");
         assert_eq!(target_scheme, Some(Scheme::HTTPS));
@@ -974,7 +974,7 @@ mod tests {
                 "an authority without a scheme is refused downstream"
             );
             assert!(
-                connection.expect("connection").tls(),
+                connection.expect("connection").is_tls(),
                 "the forwarded scheme reaches PHP on the connection regardless"
             );
         }

@@ -5,7 +5,7 @@ use std::path::Path;
 
 use thiserror::Error;
 
-use crate::{ConsoleEntrypoint, EnvVars, ProjectDescriptor, RiphtConfig, WebEntrypoint};
+use crate::{Config, ConsoleEntrypoint, EnvVars, Project, WebEntrypoint};
 
 /// Identifies the PHP build selected to run an application.
 ///
@@ -36,12 +36,13 @@ impl RuntimeIdentity {
         fingerprint: impl Into<String>,
     ) -> Result<Self, PlanError> {
         let php_version = php_version.into();
-        if !valid_php_version(&php_version) {
+        if !is_valid_php_version(&php_version) {
             return Err(PlanError::InvalidPhpVersion);
         }
 
         let mut fingerprint = fingerprint.into();
-        if !valid_fingerprint(&fingerprint, "sha256") && !valid_fingerprint(&fingerprint, "blake3")
+        if !is_valid_fingerprint(&fingerprint, "sha256")
+            && !is_valid_fingerprint(&fingerprint, "blake3")
         {
             return Err(PlanError::InvalidRuntimeFingerprint);
         }
@@ -67,8 +68,8 @@ impl RuntimeIdentity {
 
 /// Everything known about a PHP application before starting the PHP engine.
 ///
-/// An `ApplicationPlan` bundles a discovered [`ProjectDescriptor`], layered
-/// [`EnvVars`], and a [`RuntimeIdentity`], plus an optional [`RiphtConfig`]
+/// An `ApplicationPlan` bundles a discovered [`Project`], layered
+/// [`EnvVars`], and a [`RuntimeIdentity`], plus an optional [`Config`]
 /// checked against the exact same canonical project root.
 ///
 /// Entrypoint paths inside the plan are snapshots from discovery time. If
@@ -79,7 +80,7 @@ impl RuntimeIdentity {
 ///
 /// ```rust
 /// use std::fs;
-/// use ripht_app::{App, ConfigBuilder, EnvVars, RuntimeIdentity};
+/// use ripht_app::{ConfigBuilder, Project, EnvVars, RuntimeIdentity};
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let dir = tempfile::tempdir()?;
@@ -95,45 +96,41 @@ impl RuntimeIdentity {
 /// let config = ConfigBuilder::new(dir.path(), dir.path()).build()?;
 ///
 /// let plan = app.into_plan(env_vars, runtime).with_config(config)?;
-/// assert_eq!(plan.require_web()?.public_root().declared().to_str(), Some("public"));
+/// assert_eq!(plan.web_entrypoint()?.public_root().declared().to_str(), Some("public"));
 /// assert_eq!(plan.env_vars().var("APP_ENV")?, "production");
 /// # Ok(())
 /// # }
 /// ```
 #[derive(Clone, Debug)]
 pub struct ApplicationPlan {
-    descriptor: ProjectDescriptor,
+    project: Project,
     env_vars: EnvVars,
     runtime: RuntimeIdentity,
-    config: Option<RiphtConfig>,
+    config: Option<Config>,
 }
 
 impl ApplicationPlan {
-    pub(crate) fn new(
-        descriptor: ProjectDescriptor,
-        env_vars: EnvVars,
-        runtime: RuntimeIdentity,
-    ) -> Self {
+    pub(crate) fn new(project: Project, env_vars: EnvVars, runtime: RuntimeIdentity) -> Self {
         Self {
-            descriptor,
+            project,
             env_vars,
             runtime,
             config: None,
         }
     }
 
-    /// Attaches a [`RiphtConfig`] loaded for the same canonical project root.
+    /// Attaches a [`Config`] loaded for the same canonical project root.
     ///
     /// # Errors
     ///
     /// Returns [`PlanError::ConfigAlreadyAttached`] if configuration was
     /// already attached, or [`PlanError::ConfigRootMismatch`] if
     /// `config.app_root()` does not match this plan's project root.
-    pub fn with_config(mut self, config: RiphtConfig) -> Result<Self, PlanError> {
+    pub fn with_config(mut self, config: Config) -> Result<Self, PlanError> {
         if self.config.is_some() {
             return Err(PlanError::ConfigAlreadyAttached);
         }
-        if config.app_root() != self.descriptor.root().path() {
+        if config.app_root() != self.project.root().path() {
             return Err(PlanError::ConfigRootMismatch);
         }
 
@@ -143,8 +140,8 @@ impl ApplicationPlan {
     }
 
     /// Returns the discovered Composer project metadata and entrypoints.
-    pub fn descriptor(&self) -> &ProjectDescriptor {
-        &self.descriptor
+    pub fn project(&self) -> &Project {
+        &self.project
     }
 
     /// Returns the layered environment variables and their source history.
@@ -159,7 +156,7 @@ impl ApplicationPlan {
 
     /// Returns the attached `ripht.toml` configuration, if one was provided
     /// via [`with_config`](Self::with_config).
-    pub fn config(&self) -> Option<&RiphtConfig> {
+    pub fn config(&self) -> Option<&Config> {
         self.config.as_ref()
     }
 
@@ -170,8 +167,8 @@ impl ApplicationPlan {
     ///
     /// Returns [`PlanError::MissingConsoleEntrypoint`] when no console script
     /// was discovered.
-    pub fn require_console(&self) -> Result<&ConsoleEntrypoint, PlanError> {
-        self.descriptor
+    pub fn console_entrypoint(&self) -> Result<&ConsoleEntrypoint, PlanError> {
+        self.project
             .entrypoints()
             .console()
             .ok_or(PlanError::MissingConsoleEntrypoint)
@@ -184,8 +181,8 @@ impl ApplicationPlan {
     ///
     /// Returns [`PlanError::MissingWebEntrypoint`] when no web entrypoint was
     /// discovered.
-    pub fn require_web(&self) -> Result<&WebEntrypoint, PlanError> {
-        self.descriptor
+    pub fn web_entrypoint(&self) -> Result<&WebEntrypoint, PlanError> {
+        self.project
             .entrypoints()
             .web()
             .ok_or(PlanError::MissingWebEntrypoint)
@@ -193,7 +190,7 @@ impl ApplicationPlan {
 
     /// Returns the canonical project root directory.
     pub fn root(&self) -> &Path {
-        self.descriptor.root().path()
+        self.project.root().path()
     }
 }
 
@@ -209,28 +206,28 @@ pub enum PlanError {
     /// The runtime fingerprint was not `sha256:<64 hex>` or `blake3:<64 hex>`.
     #[error("runtime fingerprint must be sha256:<64 hex> or blake3:<64 hex>")]
     InvalidRuntimeFingerprint,
-    /// The attached [`RiphtConfig`] points to a different canonical project
-    /// root than the plan's [`ProjectDescriptor`].
+    /// The attached [`Config`] points to a different canonical project
+    /// root than the plan's [`Project`].
     #[error("configuration root does not match the application project root")]
     ConfigRootMismatch,
     /// [`ApplicationPlan::with_config`] was called more than once.
     #[error("application plan already has configuration")]
     ConfigAlreadyAttached,
-    /// [`ApplicationPlan::require_console`] was called on a project with no
+    /// [`ApplicationPlan::console_entrypoint`] was called on a project with no
     /// discovered console script.
     #[error("project has no discovered PHP console entrypoint")]
     MissingConsoleEntrypoint,
-    /// [`ApplicationPlan::require_web`] was called on a project with no
+    /// [`ApplicationPlan::web_entrypoint`] was called on a project with no
     /// discovered web front controller.
     #[error("project has no discovered PHP web entrypoint")]
     MissingWebEntrypoint,
     /// Startup PHP INI entries were supplied for a plan that has no
-    /// [`RiphtConfig`] attached to carry them.
+    /// [`Config`] attached to carry them.
     #[error("engine-start INI entries need the application's configuration loaded into the plan")]
     PhpIniWithoutConfig,
 }
 
-fn valid_php_version(version: &str) -> bool {
+fn is_valid_php_version(version: &str) -> bool {
     let mut components = version.split('.');
     let Some(major) = components.next().and_then(parse_version_component) else {
         return false;
@@ -242,11 +239,11 @@ fn valid_php_version(version: &str) -> bool {
         return false;
     }
 
-    components.next().is_none_or(valid_patch_component) && components.next().is_none()
+    components.next().is_none_or(is_valid_patch_component) && components.next().is_none()
 }
 
 /// A patch number, optionally followed by PHP's own prerelease suffix (`0beta3`, `0RC1`).
-fn valid_patch_component(component: &str) -> bool {
+fn is_valid_patch_component(component: &str) -> bool {
     let digits = component.bytes().take_while(u8::is_ascii_digit).count();
     let (number, suffix) = component.split_at(digits);
 
@@ -271,7 +268,7 @@ fn parse_version_component(component: &str) -> Option<u32> {
     component.parse().ok()
 }
 
-fn valid_fingerprint(value: &str, algorithm: &str) -> bool {
+fn is_valid_fingerprint(value: &str, algorithm: &str) -> bool {
     let Some(digest) = value
         .strip_prefix(algorithm)
         .and_then(|rest| rest.strip_prefix(':'))

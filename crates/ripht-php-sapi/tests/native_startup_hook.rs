@@ -74,9 +74,9 @@ unsafe extern "C" fn zim_noop(
     let _ = unsafe {
         native::invoke_throwing(execute_data, return_value, |call| {
             Ok(PhpValue::Bool(
-                call.class_declared("Ripht\\Hooked")
-                    && call.class_declared("\\DeclaredByScript")
-                    && !call.class_declared("No\\Such"),
+                call.is_class_declared("Ripht\\Hooked")
+                    && call.is_class_declared("\\DeclaredByScript")
+                    && !call.is_class_declared("No\\Such"),
             ))
         })
     };
@@ -112,13 +112,15 @@ fn record_startup_view() {
 
     for name in ["Ripht\\Hooked", "\\ArrayObject", "No\\Such"] {
         // SAFETY: called from the startup hook, inside module MINIT.
-        let declared = unsafe { native::class_declared(name) };
+        let declared = unsafe { native::is_class_declared(name) };
         seen.push(format!("{name}={declared}"));
     }
 
-    let classes = native::configure_classes(&CLASSES);
+    let classes = native::Registrations::new()
+        .classes(&CLASSES)
+        .configure(ripht_php_sapi::SapiConfig::new());
     seen.push(format!(
-        "configure_classes={}",
+        "registrations_configure={}",
         matches!(classes, Err(SapiError::AlreadyInitialized))
     ));
     let startup = native::configure_startup(install_counting_compile);
@@ -130,7 +132,10 @@ fn record_startup_view() {
 
 #[test]
 fn the_startup_hook_installs_an_engine_hook_from_rust() {
-    native::configure_classes(&CLASSES).expect("classes before start");
+    native::Registrations::new()
+        .classes(&CLASSES)
+        .configure(ripht_php_sapi::SapiConfig::new())
+        .expect("classes before start");
     native::configure_startup(install_counting_compile)
         .expect("startup hook before start");
     assert!(matches!(
@@ -161,7 +166,7 @@ fn the_startup_hook_installs_an_engine_hook_from_rust() {
             "Ripht\\Hooked=true",
             "\\ArrayObject=true",
             "No\\Such=false",
-            "configure_classes=true",
+            "registrations_configure=true",
             "configure_startup=true",
         ],
         "the hook sees its own classes and finds the startup seams closed"

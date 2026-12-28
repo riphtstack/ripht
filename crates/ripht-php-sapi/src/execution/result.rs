@@ -156,7 +156,7 @@ impl ExecutionResult {
 
     /// Returns `true` when the request's [`ScriptRouter`](crate::ScriptRouter)
     /// returned `false` to decline the request.
-    pub fn router_declined(&self) -> bool {
+    pub fn is_router_declined(&self) -> bool {
         self.router_declined
     }
 

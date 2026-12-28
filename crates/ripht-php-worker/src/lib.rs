@@ -87,15 +87,15 @@ use ripht_php_sapi::{ExecutionContext, ScriptRouter, WebRequest, WebRequestError
 use thiserror::Error;
 
 pub use host_port::{
-    DEFAULT_HOST_CALL_TIMEOUT, HostCallOutcome, HostPort, HostRequestWriter, MAX_HOST_CALL_TIMEOUT,
+    DEFAULT_HOST_CALL_TIMEOUT, HostOutcome, HostPort, HostWriter, MAX_HOST_CALL_TIMEOUT,
 };
 pub use ripht_php_protocol::*;
 pub use worker::{
     PhpWorker, WORKER_APPLICATION_STDOUT_FD, WORKER_ENV, WORKER_TOKEN, WorkerEngine, WorkerError,
-    is_worker_process, trace_observer_requested,
+    is_trace_observer_requested, is_worker_process,
 };
 pub use worker_input::{
-    CompletedRequest, TraceSelection, WorkerExecution, WorkerInput, WorkerInputError,
+    CompletedRequest, TraceUpdate, WorkerExecution, WorkerInput, WorkerInputError,
 };
 pub use worker_response::{
     DEFAULT_RESPONSE_BUFFER_LIMIT, WorkerResponseError, WorkerResponseSession, WorkerResponseSink,
@@ -123,20 +123,20 @@ pub use worker_response::{
 /// SAPI request builder. Call [`RequestMapError::classification`] to decide
 /// whether to answer with HTTP `400` or `500`.
 pub fn execution_context(frame: &PhpRequestFrame) -> Result<ExecutionContext, RequestMapError> {
-    frame.validate()?;
+    frame.ensure_valid()?;
 
     let method = Method::from_bytes(frame.method().as_bytes())?;
     let uri = frame.request_uri().parse::<Uri>()?;
     let connection = frame
         .connection()
         .ok_or(RequestMapError::MissingConnectionMetadata)?;
-    let projection = project_headers(frame, frame.body().len(), connection.tls())?;
+    let projection = project_headers(frame, frame.body().len(), connection.is_tls())?;
     let development = frame.development_server();
     let router = development.and_then(|development| development.router.as_ref());
     let (document_root, script) = match router {
         // The router runs instead of the script, which php names as
         // `SCRIPT_FILENAME` when the path found one, and the router otherwise.
-        Some(router) if !router.then_script => {
+        Some(router) if !router.runs_script_on_decline => {
             let document_root = canonical_document_root(frame.document_root())?;
             let named = if router.target_found {
                 frame.script_filename()
@@ -173,7 +173,7 @@ pub fn execution_context(frame: &PhpRequestFrame) -> Result<ExecutionContext, Re
         .remote_addr(connection.remote_addr().ip().to_string())
         .remote_port(connection.remote_addr().port())
         .server_protocol(frame.protocol())
-        .https(connection.tls());
+        .https(connection.is_tls());
 
     if !frame.path_info().is_empty() {
         request = request.path_info(frame.path_info());
@@ -200,7 +200,7 @@ pub fn execution_context(frame: &PhpRequestFrame) -> Result<ExecutionContext, Re
     if let Some(router) = router {
         context.router = Some(ScriptRouter {
             script: dunce::canonicalize(&router.script).map_err(RequestMapError::Script)?,
-            then_script: router.then_script,
+            runs_script_on_decline: router.runs_script_on_decline,
         });
     }
     Ok(context)
@@ -286,7 +286,7 @@ fn project_headers(
     let flavor = http_flavor(frame.protocol());
     let authority = request_authority(frame, &fields, flavor, tls)?;
     let excluded = excluded_headers(&fields, flavor)?;
-    reject_cgi_collisions(&fields, &excluded)?;
+    ensure_no_cgi_collisions(&fields, &excluded)?;
 
     let mut headers = http::HeaderMap::with_capacity(fields.len());
     for field in fields {
@@ -295,7 +295,7 @@ fn project_headers(
         }
 
         if field.name == CONTENT_LENGTH {
-            validate_content_length(&field.values, body_length)?;
+            ensure_content_length(&field.values, body_length)?;
             headers.insert(
                 CONTENT_LENGTH,
                 HeaderValue::from_str(&body_length.to_string())?,
@@ -362,11 +362,7 @@ fn request_authority(
                 .as_ref()
                 .ok_or(RequestMapError::MissingAuthority)?;
             let received_authority = host_authority(field(fields, &HOST))?;
-            reject_authority_disagreement(
-                target,
-                received_authority.as_ref(),
-                frame.target_scheme(),
-            )?;
+            ensure_authority_matches(target, received_authority.as_ref(), frame.target_scheme())?;
             Some(target.clone())
         }
         HttpFlavor::Http3 => {
@@ -376,7 +372,7 @@ fn request_authority(
                 .or(received_authority.clone())
                 .ok_or(RequestMapError::MissingAuthorityOrHost)?;
             if let Some(target) = &target_authority {
-                reject_authority_disagreement(
+                ensure_authority_matches(
                     target,
                     received_authority.as_ref(),
                     frame.target_scheme(),
@@ -393,7 +389,7 @@ fn request_authority(
         }
     };
 
-    validate_scheme(
+    ensure_scheme(
         flavor,
         frame.target_scheme(),
         target_authority.as_ref(),
@@ -419,7 +415,7 @@ fn target_authority(
         .map_err(RequestMapError::Authority)
 }
 
-fn reject_authority_disagreement(
+fn ensure_authority_matches(
     target: &http::uri::Authority,
     received: Option<&http::uri::Authority>,
     scheme: Option<&str>,
@@ -431,7 +427,7 @@ fn reject_authority_disagreement(
     Ok(())
 }
 
-fn validate_scheme(
+fn ensure_scheme(
     flavor: HttpFlavor,
     scheme: Option<&str>,
     target_authority: Option<&http::uri::Authority>,
@@ -633,7 +629,7 @@ fn is_protected_connection_option(name: &HeaderName) -> bool {
     )
 }
 
-fn reject_cgi_collisions(
+fn ensure_no_cgi_collisions(
     fields: &[FieldLines],
     excluded: &[HeaderName],
 ) -> Result<(), RequestMapError> {
@@ -676,7 +672,7 @@ fn cgi_name(name: &HeaderName) -> String {
     }
 }
 
-fn validate_content_length(values: &[String], body_length: usize) -> Result<(), RequestMapError> {
+fn ensure_content_length(values: &[String], body_length: usize) -> Result<(), RequestMapError> {
     let mut declared = None;
     for value in values {
         for member in value.split(',').map(str::trim) {
@@ -905,7 +901,7 @@ impl RequestMapError {
             | Self::ContentLengthMismatch { .. }
             | Self::CgiHeaderNameCollision { .. }
             | Self::ReservedCgiHeaderName { .. } => RequestMapErrorClass::BadRequest,
-            Self::Frame(error) if frame_error_is_bad_request(error) => {
+            Self::Frame(error) if is_bad_request_frame_error(error) => {
                 RequestMapErrorClass::BadRequest
             }
             Self::Frame(_)
@@ -921,7 +917,7 @@ impl RequestMapError {
     }
 }
 
-fn frame_error_is_bad_request(error: &PhpRequestFrameError) -> bool {
+fn is_bad_request_frame_error(error: &PhpRequestFrameError) -> bool {
     matches!(
         error,
         PhpRequestFrameError::InvalidMethod
@@ -1029,7 +1025,7 @@ mod tests {
 
         let mut value = frame_value(&root, &script);
         value["development_server"] = json!({ "router": {
-            "script": router, "then_script": true, "target_found": true
+            "script": router, "runs_script_on_decline": true, "target_found": true
         }});
         let context = execution_context(&serde_json::from_value(value).unwrap()).expect("script");
         assert_eq!(context.script_path, dunce::canonicalize(&script).unwrap());
@@ -1037,7 +1033,7 @@ mod tests {
             context.router,
             Some(ScriptRouter {
                 script: router_path.clone(),
-                then_script: true,
+                runs_script_on_decline: true,
             })
         );
 
@@ -1045,7 +1041,7 @@ mod tests {
         // the document root.
         let mut value = frame_value(&root, &router);
         value["development_server"] = json!({ "router": {
-            "script": router, "then_script": true, "target_found": true
+            "script": router, "runs_script_on_decline": true, "target_found": true
         }});
         assert!(matches!(
             execution_context(&serde_json::from_value(value).unwrap()),
@@ -1055,13 +1051,16 @@ mod tests {
         // Nothing found: the router is the script php names.
         let mut value = frame_value(&root, &root);
         value["development_server"] = json!({ "router": {
-            "script": router, "then_script": false, "target_found": false
+            "script": router, "runs_script_on_decline": false, "target_found": false
         }});
         let context = execution_context(&serde_json::from_value(value).unwrap()).expect("router");
         assert_eq!(context.script_path, router_path);
         assert_eq!(server_var(&context, "DOCUMENT_ROOT"), root_path.to_str());
         assert_eq!(
-            context.router.as_ref().map(|router| router.then_script),
+            context
+                .router
+                .as_ref()
+                .map(|router| router.runs_script_on_decline),
             Some(false)
         );
     }

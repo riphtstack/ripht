@@ -41,7 +41,7 @@ fn completed_request_is_owned_and_round_trips_without_authority() {
         "php": {
             "status_code": 202,
             "exit_status": 0,
-            "php_success": true,
+            "succeeded": true,
             "finalized_early": false,
             "aborted": false,
             "client_closed": false,
@@ -135,7 +135,7 @@ fn php_host_report_remains_an_owned_cross_process_projection() {
     let report = PhpExecutionReport {
         status_code: 503,
         exit_status: 1,
-        php_success: false,
+        succeeded: false,
         finalized_early: true,
         aborted: true,
         client_closed: false,
@@ -157,23 +157,20 @@ fn php_host_report_remains_an_owned_cross_process_projection() {
 #[cfg(unix)]
 #[test]
 fn managed_child_terminal_facts_are_owned_values() {
-    use ripht_host::managed_service::{
-        ManagedServiceExit, ManagedServiceOutcome, ManagedServiceReadiness,
-    };
+    use ripht_host::managed_service::{Exit, Outcome, Readiness};
 
     assert_eq!(
-        serde_json::to_value(ManagedServiceReadiness::Ready).expect("readiness"),
+        serde_json::to_value(Readiness::Ready).expect("readiness"),
         json!({"kind": "ready"})
     );
-    let outcome = ManagedServiceOutcome::Exited {
-        exit: ManagedServiceExit {
+    let outcome = Outcome::Exited {
+        exit: Exit {
             code: Some(12),
             signal: None,
         },
     };
     let encoded = serde_json::to_vec(&outcome).expect("serialize outcome");
-    let decoded: ManagedServiceOutcome =
-        serde_json::from_slice(&encoded).expect("deserialize outcome");
+    let decoded: Outcome = serde_json::from_slice(&encoded).expect("deserialize outcome");
 
     assert_eq!(decoded, outcome);
 }

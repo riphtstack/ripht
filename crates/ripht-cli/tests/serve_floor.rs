@@ -875,7 +875,7 @@ fn serve_runs_an_unpacked_bundle_after_the_source_is_removed() {
     fixture.app = PathBuf::from(lines.next().unwrap().strip_prefix("root: ").unwrap());
     let entrypoint = Path::new(lines.next().unwrap().strip_prefix("entrypoint: ").unwrap());
     let document_root = entrypoint.parent().unwrap().to_str().unwrap();
-    let entry_script = entrypoint.file_name().unwrap().to_str().unwrap();
+    let entry_script = entrypoint.to_str().unwrap();
 
     let server = Server::start_with(
         &fixture,
@@ -957,7 +957,7 @@ fn serve_logs_each_startup_step_in_order() {
     let workers = &steps[5..7];
     let slots = workers
         .iter()
-        .map(|worker| worker["slot"].as_u64().unwrap())
+        .map(|worker| worker["slot_id"].as_u64().unwrap())
         .collect::<Vec<_>>();
     let pids = workers
         .iter()

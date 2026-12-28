@@ -736,7 +736,7 @@ unsafe extern "C" {
         class_len: usize,
         name: *const c_char,
         len: usize,
-        handler: crate::sapi::native::Handler,
+        handler: crate::sapi::native::Callback,
     ) -> c_int;
 
     /// The state slot of `$this` in the call `execute_data`, or null when
@@ -1000,7 +1000,7 @@ unsafe extern "C" {
         name: *const c_char,
         length: usize,
     ) -> c_int;
-    pub fn ripht_php_sapi_exit_status() -> c_int;
+    pub fn ripht_sapi_exit_status() -> c_int;
     pub fn ripht_sapi_shutdown_failed_request();
     /// Whether a fatal error raised under a guarded call is waiting to be
     /// re-raised (`csrc/ripht_bailout.h`).
@@ -1045,7 +1045,7 @@ unsafe extern "C" {
     /// module startup, with process lifetime.
     pub fn ripht_sapi_set_php_binary(path: *const c_char);
     /// Whether each request defines `PHP_CLI_PROCESS_TITLE`.
-    pub fn ripht_cli_request_constants(enabled: c_int);
+    pub fn ripht_cli_set_request_constants(enabled: c_int);
     /// Hands php-src's ps_title.c the process's argv once; whether the process
     /// title can be set.
     pub fn ripht_sapi_capture_process_title() -> bool;
@@ -1065,7 +1065,38 @@ unsafe extern "C" {
     /// nul-terminated UTF-16.
     #[cfg(windows)]
     pub fn ripht_sapi_crt_setenv(name: *const u16, value: *const u16) -> c_int;
-    pub fn ripht_php_sapi_reset_exit_status();
+    pub fn ripht_sapi_reset_exit_status();
+}
+
+/// Named status values returned by C CLI command helpers (`csrc/ripht_cli_status.h`).
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CliCommandStatus {
+    Ok = 0,
+    Failure = -1,
+    InputUnavailable = -2,
+    PreparationFailed = -3,
+    SourceOpenFailed = -4,
+    InteractiveUnavailable = -5,
+}
+
+impl TryFrom<c_int> for CliCommandStatus {
+    type Error = c_int;
+
+    fn try_from(value: c_int) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Ok),
+            -1 => Ok(Self::Failure),
+            -2 => Ok(Self::InputUnavailable),
+            -3 => Ok(Self::PreparationFailed),
+            -4 => Ok(Self::SourceOpenFailed),
+            -5 => Ok(Self::InteractiveUnavailable),
+            other => Err(other),
+        }
+    }
+}
+
+unsafe extern "C" {
     pub fn ripht_sapi_error_shim(
         error_type: c_int,
         error_msg: *const c_char,

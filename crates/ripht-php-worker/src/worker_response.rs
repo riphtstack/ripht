@@ -22,9 +22,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use ripht_php_protocol::{
     DEFAULT_FRAME_LIMIT, ProtocolError, TraceFunctionTypes, TraceTypeSet, TraceValueKind,
-    WireTraceNode, WorkerAbortReason, WorkerExecutionMessage, WorkerExecutionReport,
-    WorkerIdentity, WorkerMessageLevel, WorkerResponseFrame, encode_frame_with_limit,
-    validate_worker_body_frame_size_with_limit, worker_body_frame_chunk_capacity_with_limit,
+    WorkerAbortReason, WorkerExecutionMessage, WorkerExecutionReport, WorkerIdentity,
+    WorkerMessageLevel, WorkerResponseFrame, WorkerTraceNode, encode_frame_with_limit,
+    ensure_worker_body_frame_size_with_limit, worker_body_frame_chunk_capacity_with_limit,
     write_frame,
 };
 use ripht_php_sapi::{
@@ -34,7 +34,7 @@ use ripht_php_sapi::{
 use thiserror::Error;
 
 use crate::CompletedRequest;
-use crate::host_port::{HostFrameWrite, HostFrameWriter, HostRequestWriter};
+use crate::host_port::{HostFrameWrite, HostFrameWriter, HostWriter};
 
 /// Default maximum byte size buffered for an ordinary (non-streaming) response.
 pub use ripht_php_protocol::DEFAULT_RESPONSE_BUFFER_LIMIT;
@@ -44,15 +44,33 @@ struct ResponseHead {
     headers: Vec<(String, String)>,
 }
 
-#[derive(Default)]
+enum WireDeliveryPhase {
+    Buffering {
+        head: Option<ResponseHead>,
+        body: Vec<u8>,
+    },
+    Streaming {
+        head_sent: bool,
+    },
+    Finished,
+    Aborted,
+}
+
 struct ResponseState {
-    head: Option<ResponseHead>,
-    body: Vec<u8>,
-    streaming: bool,
-    head_sent: bool,
-    finished: bool,
-    aborted: bool,
+    phase: WireDeliveryPhase,
     failure: Option<WorkerResponseError>,
+}
+
+impl Default for ResponseState {
+    fn default() -> Self {
+        Self {
+            phase: WireDeliveryPhase::Buffering {
+                head: None,
+                body: Vec::new(),
+            },
+            failure: None,
+        }
+    }
 }
 
 struct Shared<W> {
@@ -122,7 +140,7 @@ where
     /// [`ripht_php_sapi::Engine::execute_with_sink_and_options`].
     ///
     /// May be called once per session, either before or after
-    /// [`host_request_writer`](Self::host_request_writer). A second call
+    /// [`host_writer`](Self::host_writer). A second call
     /// returns [`WorkerResponseError::SinkAlreadyTaken`].
     pub fn take_sink(&mut self) -> Result<WorkerResponseSink<W>, WorkerResponseError> {
         if !self.sink_available {
@@ -187,7 +205,10 @@ where
         if let Some(error) = state.failure.take() {
             return Err(error);
         }
-        if !state.finished && !state.aborted {
+        if !matches!(
+            state.phase,
+            WireDeliveryPhase::Finished | WireDeliveryPhase::Aborted
+        ) {
             return Err(WorkerResponseError::ResponseOpen);
         }
         drop(state);
@@ -229,15 +250,15 @@ impl<W> WorkerResponseSession<W>
 where
     W: Write + Send + 'static,
 {
-    /// Returns a [`HostRequestWriter`] sharing this session's response pipe and
+    /// Returns a [`HostWriter`] sharing this session's response pipe and
     /// writer mutex, so [`HostPort`](crate::HostPort) frames are never
     /// interleaved with PHP response frames.
     ///
     /// Attach it to the request with
     /// [`WorkerExecution::with_host_writer`](crate::WorkerExecution::with_host_writer).
     #[must_use]
-    pub fn host_request_writer(&self) -> HostRequestWriter {
-        HostRequestWriter::new(Arc::clone(&self.shared) as Arc<dyn HostFrameWriter>)
+    pub fn host_writer(&self) -> HostWriter {
+        HostWriter::new(Arc::clone(&self.shared) as Arc<dyn HostFrameWriter>)
     }
 }
 
@@ -316,7 +337,11 @@ where
 
     fn ensure_head(&mut self) -> SinkResult {
         let needs_head = match lock(&self.shared.state) {
-            Ok(state) => state.head.is_none() && !state.head_sent,
+            Ok(state) => matches!(
+                &state.phase,
+                WireDeliveryPhase::Buffering { head: None, .. }
+                    | WireDeliveryPhase::Streaming { head_sent: false }
+            ),
             Err(error) => {
                 record_failure(&self.shared, error);
                 return SinkResult::Abort;
@@ -385,22 +410,28 @@ where
             }
         };
 
-        if state.finished {
-            return SinkResult::Closed;
-        }
-        if state.aborted || state.failure.is_some() {
+        if state.failure.is_some() {
             return SinkResult::Abort;
         }
-        if state.head.is_some() || state.head_sent {
-            return SinkResult::Continue;
+        match &mut state.phase {
+            WireDeliveryPhase::Finished => return SinkResult::Closed,
+            WireDeliveryPhase::Aborted => return SinkResult::Abort,
+            WireDeliveryPhase::Buffering { head: Some(_), .. }
+            | WireDeliveryPhase::Streaming { head_sent: true } => return SinkResult::Continue,
+            WireDeliveryPhase::Buffering { head: slot, .. } => {
+                if !streaming {
+                    *slot = Some(head);
+                    return SinkResult::Continue;
+                }
+                state.phase = WireDeliveryPhase::Streaming { head_sent: true };
+            }
+            WireDeliveryPhase::Streaming { head_sent } => {
+                if !streaming {
+                    return SinkResult::Continue;
+                }
+                *head_sent = true;
+            }
         }
-
-        state.streaming = streaming;
-        if !streaming {
-            state.head = Some(head);
-            return SinkResult::Continue;
-        }
-        state.head_sent = true;
         drop(state);
 
         self.emit(&head_frame(&self.shared, head))
@@ -422,26 +453,27 @@ where
                 return SinkResult::Abort;
             }
         };
-        if state.finished {
-            return SinkResult::Closed;
-        }
-        if state.aborted || state.failure.is_some() {
+        if state.failure.is_some() {
             return SinkResult::Abort;
         }
-        if state.streaming {
-            drop(state);
-            return self.emit_body(bytes);
+        match &mut state.phase {
+            WireDeliveryPhase::Finished => SinkResult::Closed,
+            WireDeliveryPhase::Aborted => SinkResult::Abort,
+            WireDeliveryPhase::Streaming { .. } => {
+                drop(state);
+                self.emit_body(bytes)
+            }
+            WireDeliveryPhase::Buffering { body, .. } => {
+                let Some(body_length) = body.len().checked_add(bytes.len()) else {
+                    return SinkResult::Abort;
+                };
+                if body_length > self.shared.buffer_limit {
+                    return SinkResult::Abort;
+                }
+                body.extend_from_slice(bytes);
+                SinkResult::Continue
+            }
         }
-
-        let Some(body_length) = state.body.len().checked_add(bytes.len()) else {
-            return SinkResult::Abort;
-        };
-        if body_length > self.shared.buffer_limit {
-            return SinkResult::Abort;
-        }
-
-        state.body.extend_from_slice(bytes);
-        SinkResult::Continue
     }
 
     fn flush(&mut self) -> SinkResult {
@@ -452,18 +484,20 @@ where
                 return SinkResult::Abort;
             }
         };
-        if state.finished {
-            return SinkResult::Closed;
-        }
-        if state.aborted || state.failure.is_some() {
+        if state.failure.is_some() {
             return SinkResult::Abort;
         }
-        if state.streaming {
-            drop(state);
-            return self.emit(&WorkerResponseFrame::Flush {
-                request_id: self.shared.request_id,
-                identity: self.shared.identity,
-            });
+        match state.phase {
+            WireDeliveryPhase::Finished => return SinkResult::Closed,
+            WireDeliveryPhase::Aborted => return SinkResult::Abort,
+            WireDeliveryPhase::Streaming { .. } => {
+                drop(state);
+                return self.emit(&WorkerResponseFrame::Flush {
+                    request_id: self.shared.request_id,
+                    identity: self.shared.identity,
+                });
+            }
+            WireDeliveryPhase::Buffering { .. } => {}
         }
         drop(state);
 
@@ -490,16 +524,16 @@ where
                 return SinkResult::Abort;
             }
         };
-        if state.finished {
-            return SinkResult::Closed;
-        }
-        if state.aborted || state.failure.is_some() {
+        if state.failure.is_some() {
             return SinkResult::Abort;
         }
 
-        let streaming = state.streaming;
-        let head = state.head.take();
-        let body = std::mem::take(&mut state.body);
+        let (head, body) = match &mut state.phase {
+            WireDeliveryPhase::Finished => return SinkResult::Closed,
+            WireDeliveryPhase::Aborted => return SinkResult::Abort,
+            WireDeliveryPhase::Streaming { .. } => (None, Vec::new()),
+            WireDeliveryPhase::Buffering { head, body } => (head.take(), std::mem::take(body)),
+        };
         drop(state);
 
         if let Some(head) = head {
@@ -508,7 +542,7 @@ where
                 return result;
             }
         }
-        if !streaming && !body.is_empty() {
+        if !body.is_empty() {
             let result = self.emit_body(&body);
             if result != SinkResult::Continue {
                 return result;
@@ -521,7 +555,7 @@ where
         if result == SinkResult::Continue
             && let Ok(mut state) = self.shared.state.lock()
         {
-            state.finished = true;
+            state.phase = WireDeliveryPhase::Finished;
         }
 
         result
@@ -535,7 +569,10 @@ where
                 return;
             }
         };
-        if state.finished || state.aborted {
+        if matches!(
+            state.phase,
+            WireDeliveryPhase::Finished | WireDeliveryPhase::Aborted
+        ) {
             return;
         }
 
@@ -549,7 +586,7 @@ where
         if self.emit(&frame) == SinkResult::Continue
             && let Ok(mut state) = self.shared.state.lock()
         {
-            state.aborted = true;
+            state.phase = WireDeliveryPhase::Aborted;
         }
     }
 
@@ -563,12 +600,10 @@ where
                 return;
             }
         };
-        if state.finished || state.aborted || state.failure.is_some() || state.head_sent {
+        if state.failure.is_some() || !matches!(state.phase, WireDeliveryPhase::Buffering { .. }) {
             return;
         }
-        state.head = None;
-        state.body.clear();
-        state.finished = true;
+        state.phase = WireDeliveryPhase::Finished;
         drop(state);
 
         let _ = self.emit(&WorkerResponseFrame::RouterDeclined {
@@ -602,7 +637,7 @@ fn body_chunk_length<W>(shared: &Shared<W>, bytes: &[u8]) -> Result<usize, Worke
         shared.frame_limit,
     )?;
     let length = bytes.len().min(capacity);
-    validate_worker_body_frame_size_with_limit(
+    ensure_worker_body_frame_size_with_limit(
         shared.request_id,
         shared.identity,
         &bytes[..length],
@@ -639,7 +674,7 @@ fn worker_report(report: ExecutionReport) -> Result<WorkerExecutionReport, Worke
     Ok(WorkerExecutionReport {
         status_code: report.status_code,
         exit_status: report.exit_status,
-        php_success: report.php_success,
+        succeeded: report.succeeded,
         finalized_early: report.finalized_early,
         aborted: report.aborted,
         client_closed: report.client_closed,
@@ -657,7 +692,7 @@ fn worker_report(report: ExecutionReport) -> Result<WorkerExecutionReport, Worke
 /// Sends every node the engine captured without imposing a second cap here.
 pub(crate) fn worker_trace(
     trace: &ripht_php_sapi::FunctionTrace,
-) -> Option<(Vec<String>, Vec<WireTraceNode>)> {
+) -> Option<(Vec<String>, Vec<WorkerTraceNode>)> {
     if trace.nodes().is_empty() {
         return None;
     }
@@ -679,7 +714,7 @@ pub(crate) fn worker_trace(
                     .is_none_or(|parent| u32::try_from(parent).is_ok()),
                 "a node's parent index does not fit the wire"
             );
-            WireTraceNode {
+            WorkerTraceNode {
                 parent: node.parent.and_then(|parent| u32::try_from(parent).ok()),
                 name: *name,
                 elapsed_ns: node.elapsed_ns,
@@ -743,7 +778,7 @@ fn wire_type_set(set: &ripht_php_sapi::TypeSet) -> TraceTypeSet {
             })
             .collect(),
         classes: set.classes().iter().map(ToString::to_string).collect(),
-        overflowed: set.overflowed(),
+        overflowed: set.is_overflowed(),
     }
 }
 
@@ -1167,7 +1202,7 @@ mod tests {
                 assert!(chunks.is_empty(), "ordinary body escaped before finish");
             }
             for chunk in chunks {
-                validate_worker_body_frame_size_with_limit(7, identity(), chunk, 160)
+                ensure_worker_body_frame_size_with_limit(7, identity(), chunk, 160)
                     .expect("bounded body frame");
             }
         }
@@ -1200,7 +1235,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(actual, body);
         for chunk in chunks {
-            validate_worker_body_frame_size_with_limit(7, identity(), chunk, 160)
+            ensure_worker_body_frame_size_with_limit(7, identity(), chunk, 160)
                 .expect("bounded body frame");
         }
         assert!(matches!(
@@ -1258,7 +1293,7 @@ mod tests {
     fn a_trace_at_the_engine_cap_fits_the_frame_limit() {
         let cap = ripht_php_sapi::MAX_TRACE_NODES as usize;
         let nodes = (0..cap)
-            .map(|index| WireTraceNode {
+            .map(|index| WorkerTraceNode {
                 parent: index
                     .checked_sub(1)
                     .and_then(|value| u32::try_from(value).ok()),

@@ -99,9 +99,9 @@ pub enum SourceError {
         resource: &'static str,
     },
 
-    /// The monotonic project generation counter reached `u64::MAX` and cannot increment further.
+    /// The monotonic project revision counter reached `u64::MAX` and cannot increment further.
     #[error("source generation overflow for {}", root.display())]
-    GenerationOverflow {
+    RevisionOverflow {
         /// Canonical root of the project whose generation could not advance.
         root: PathBuf,
     },

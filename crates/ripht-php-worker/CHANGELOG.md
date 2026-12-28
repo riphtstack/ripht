@@ -6,6 +6,13 @@
 
 - **Breaking:** Protocol 12: `WORKER_TOKEN` is `worker-v12`, and a worker refuses
   a host on protocol 11.
+- `HostCallOutcome` -> `HostOutcome`; `HostRequestWriter` -> `HostWriter`;
+  `WorkerResponseSession::host_request_writer` -> `host_writer`.
+- `trace_observer_requested` -> `is_trace_observer_requested`;
+  `WorkerError::AfterRequest` -> `AfterRequestPanic`.
+- `TraceSelection` -> `TraceUpdate { revision, patterns: TracePatterns }`;
+  `WorkerInput::take_trace_selection` -> `take_trace_update`.
+- `examples/request-map.rs` -> `examples/request_map.rs`.
 
 ### Removed
 

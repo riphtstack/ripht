@@ -21,13 +21,13 @@ use ripht::advanced::build::{BuildStore, BuildStoreError, PhpRelease, REQUIRED_P
 use ripht::execution::PHP_VERSION;
 use ripht::runtime::{
     BuiltExtension, BuiltExtensions, ExtensionInputs, ProviderPin, RuntimeArtifactDigests,
-    RuntimeArtifacts, RuntimeLicenseEntry, RuntimeLicenseManifest, RuntimeProfileMetadata,
-    RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
+    RuntimeArtifacts, RuntimeLicenseEntry, RuntimeLicenseManifest, RuntimeProfile,
+    RuntimeProfileInput, RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
 };
 use ripht::{PhpBuild, PhpBuildError};
 use ripht_build::{
-    BuildId, BuildSapi, PackageSourcePolicy, ResolvedArtifact, ResolvedArtifactKind,
-    RuntimeActivationMode, RuntimeBuildLock, RuntimeRecipe,
+    BuildActivationMode, BuildId, BuildSapi, PackageSourcePolicy, ResolvedArtifact,
+    ResolvedArtifactKind, RuntimeBuildLock, RuntimeRecipe,
 };
 use sha2::{Digest, Sha256};
 
@@ -112,7 +112,7 @@ pub fn isolated_command(program: impl AsRef<OsStr>, home: &Path) -> Command {
     command
         .env("RIPHT_HOME", home)
         .env_remove("RIPHT_PHP_BUILD")
-        .env_remove("RIPHT_RUNTIME_STORE")
+        .env_remove("RIPHT_BUILD_STORE")
         .env_remove("RIPHT_LEASE_FD")
         .env_remove("RIPHT_TEST_EXEC_WORKERS");
     command
@@ -262,7 +262,7 @@ pub fn open_store(root: &Path) -> Result<FixtureStore, BuildStoreError<PhpBuildE
 pub fn install_generation<E: Debug + std::fmt::Display>(
     store: &Path,
     validator: impl Fn(&Path) -> Result<(), E>,
-    activation: Option<RuntimeActivationMode>,
+    activation: Option<BuildActivationMode>,
     write: impl FnOnce(&Path),
 ) -> BuildId {
     let source = tempfile::tempdir().unwrap();
@@ -270,11 +270,18 @@ pub fn install_generation<E: Debug + std::fmt::Display>(
     write(source.path());
     fs::create_dir_all(store).unwrap();
 
-    BuildStore::open(store, validator)
-        .unwrap()
-        .install(source.path(), activation)
-        .unwrap()
-        .build_id
+    let store = BuildStore::open(store, validator).unwrap();
+    #[cfg(unix)]
+    let outcome = match activation {
+        Some(mode) => store.install_and_activate(source.path(), mode),
+        None => store.install(source.path()),
+    };
+    #[cfg(not(unix))]
+    let outcome = {
+        assert!(activation.is_none(), "activation is Unix-only");
+        store.install(source.path())
+    };
+    outcome.unwrap().build_id
 }
 
 /// Installs the generation `write` builds and makes it current.
@@ -282,7 +289,7 @@ pub fn install_current_generation(store: &Path, write: impl FnOnce(&Path)) -> Bu
     install_generation(
         store,
         load_bundle,
-        Some(RuntimeActivationMode::ReplaceCurrent),
+        Some(BuildActivationMode::ReplaceCurrent),
         write,
     )
 }
@@ -593,7 +600,7 @@ fn write_bundle_files(
         .unwrap()
     }))
     .unwrap();
-    let build_lock = RuntimeBuildLock::new_with_resolved_extensions(
+    let build_lock = RuntimeBuildLock::new(
         &recipe,
         provider.clone(),
         closure.clone(),
@@ -660,23 +667,23 @@ exit "${RIPHT_TEST_PHP_EXIT:-0}"
     }
     let worker_digest = format!("{:x}", Sha256::digest(fs::read(root.join(WORKER)).unwrap()));
     let php_digest = format!("{:x}", Sha256::digest(fs::read(root.join(PHP)).unwrap()));
-    let runtime = RuntimeProfileMetadata::new(
-        "sha256:runtime",
-        &build_lock_sha256,
-        php_version,
-        RuntimeSapi::Embed,
-        ThreadModel::Nts,
-        runtime_target,
-        closure,
-        RuntimeArtifacts::new("prefix", WORKER, PHP).unwrap(),
-        RuntimeArtifactDigests::new(&worker_digest, &php_digest).unwrap(),
-        RuntimeProvenance::new(provider.provider())
+    let runtime = RuntimeProfile::new(RuntimeProfileInput {
+        runtime_fingerprint: "sha256:runtime".into(),
+        build_lock_sha256: (&build_lock_sha256).into(),
+        php_version: php_version.into(),
+        sapi: RuntimeSapi::Embed,
+        thread_model: ThreadModel::Nts,
+        target: runtime_target,
+        extensions: closure,
+        artifacts: RuntimeArtifacts::new("prefix", WORKER, PHP).unwrap(),
+        artifact_digests: RuntimeArtifactDigests::new(&worker_digest, &php_digest).unwrap(),
+        provenance: RuntimeProvenance::new(provider.provider())
             .unwrap()
             .with_provider_version(provider.version())
             .unwrap()
             .with_link_plan_digest(&link_plan_digest)
             .unwrap(),
-    )
+    })
     .unwrap();
     let notice = b"PHP fixture license\n";
     let notice_name = "php_LICENSE.txt";
@@ -725,7 +732,7 @@ pub fn stage_under_schema(root: &Path, schema: u32) {
     let mut metadata: serde_json::Value =
         serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
     metadata["provenance"]["link_plan_digest"] = format!("{:x}", Sha256::digest(&plan)).into();
-    let runtime = RuntimeProfileMetadata::from_json(&metadata.to_string()).unwrap();
+    let runtime = RuntimeProfile::from_json(&metadata.to_string()).unwrap();
     let licenses_path = root.join("ripht-licenses.json");
     let licenses =
         RuntimeLicenseManifest::from_json(&fs::read_to_string(&licenses_path).unwrap()).unwrap();

@@ -9,11 +9,11 @@
 //!   ([`HostRouterConfig`]),
 //! - optional Rust routes mounted beside PHP ([`RouteMount`]), custom axum
 //!   layers ([`ServerBuilder::router_transform`]), shared-state [`HostCalls`],
-//!   function tracing ([`TraceSelection`], [`TraceSample`]), and stalled-write
+//!   function tracing ([`TracePatterns`], [`TraceSample`]), and stalled-write
 //!   timeouts ([`ServerBuilder::write_timeout`]).
 //!
 //! Calling [`ServerBuilder::start`] returns a [`RunningServer`] that exposes
-//! the bound address, [`ServerControl`], [`StreamHub`](crate::StreamHub), and
+//! the bound address, [`HostControl`], [`StreamHub`](crate::StreamHub), and
 //! graceful shutdown.
 
 use std::convert::Infallible;
@@ -40,14 +40,14 @@ use tokio::task::{AbortHandle, JoinError, JoinHandle};
 use tower::Service;
 
 use crate::host::{ListenerStopReason, startup_cancelled};
-use crate::mount::{panic_message, validate_mounts};
+use crate::mount::{ensure_valid_mounts, panic_message};
 use crate::php_service::{PhpPool, drop_shutdown};
 use crate::runtime::{serve_tcp, serve_with_acceptor};
-use crate::write_deadline::validate_write_timeout;
+use crate::write_deadline::ensure_valid_write_timeout;
 use crate::{
-    DynamicRequest, FactSubscriber, HostCalls, HostRouterConfig, HostRuntime, RouteMount,
-    RouteMountError, RuntimeAdapter, RuntimeError, ServeResolver, ServerControl, ShutdownOutcome,
-    ShutdownRequest, TraceSample, TraceSelection, WorkerCommand, host_router,
+    DynamicRequest, FactSubscriber, HostCalls, HostControl, HostRouterConfig, HostRuntime,
+    RouteMount, RouteMountError, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownOutcome,
+    ShutdownRequest, TracePatterns, TraceSample, WorkerCommand, host_router,
 };
 use crate::{ListenerSource, TransportAcceptor};
 
@@ -149,7 +149,7 @@ pub struct ServerBuilder<I, F, A> {
     resolver: ServeResolver,
     adapter_factory: F,
     router: HostRouterConfig,
-    trace_selection: Option<TraceSelection>,
+    trace_selection: Option<TracePatterns>,
     trace_sample: TraceSample,
     mounts: Vec<RouteMount>,
     host_calls: HostCalls,
@@ -262,9 +262,9 @@ where
     /// first request.
     ///
     /// Patterns can later be changed live via
-    /// [`ServerControl::set_trace_selection`].
-    pub fn trace_selection(mut self, selection: TraceSelection) -> Self {
-        self.trace_selection = Some(selection);
+    /// [`HostControl::set_trace_patterns`].
+    pub fn trace_patterns(mut self, patterns: TracePatterns) -> Self {
+        self.trace_selection = Some(patterns);
 
         self
     }
@@ -362,10 +362,10 @@ where
         cancellation: Option<watch::Receiver<bool>>,
     ) -> Result<RunningServer, ServeError> {
         let prepared = self.prepare_router()?;
-        let listener_source = self.listener.take().ok_or(ServeError::AddressRequired)?;
+        let listener_source = self.listener.take().ok_or(ServeError::ListenerRequired)?;
         let write_timeout = self.write_timeout;
         if let Some(timeout) = write_timeout {
-            validate_write_timeout(timeout)?;
+            ensure_valid_write_timeout(timeout)?;
         }
         let (listener, local_address) = listener_source.open().await?;
         let acceptor = self.acceptor.take();
@@ -465,7 +465,8 @@ where
     }
 
     fn prepare_router(&mut self) -> Result<Option<(Router, LatePhp)>, ServeError> {
-        validate_mounts(&self.mounts, self.router.status_path()).map_err(ServeError::RouteMount)?;
+        ensure_valid_mounts(&self.mounts, self.router.status_path())
+            .map_err(ServeError::RouteMount)?;
 
         let Some(transform) = self.router_transform.take() else {
             return Ok(None);
@@ -509,7 +510,7 @@ where
             () = startup_cancelled(cancellation.as_mut()) => Err(RuntimeError::StartupInterrupted),
             result = async {
                 if let Some(selection) = self.trace_selection {
-                    control.set_trace_selection(selection).await?;
+                    control.set_trace_patterns(selection).await?;
                 }
                 Ok(())
             } => result,
@@ -558,7 +559,7 @@ where
 /// workers in the background.
 pub struct RunningServer {
     local_address: SocketAddr,
-    control: ServerControl,
+    control: HostControl,
     startup_facts: Option<FactSubscriber>,
     listener_authority: ListenerAuthority,
     drop_cleanup: Option<mpsc::UnboundedSender<()>>,
@@ -574,7 +575,7 @@ impl RunningServer {
 
     /// Returns payload-independent observation and lifecycle authority.
     #[must_use]
-    pub fn control(&self) -> ServerControl {
+    pub fn control(&self) -> HostControl {
         self.control.clone()
     }
 
@@ -669,7 +670,7 @@ impl Drop for RunningServer {
 
 async fn finish_listener(
     listener: Result<Result<(), RuntimeError>, JoinError>,
-    control: &ServerControl,
+    control: &HostControl,
 ) -> Result<ShutdownOutcome, ServeError> {
     let operation = match listener {
         Ok(Ok(())) => ServeError::ListenerStopped,
@@ -727,7 +728,7 @@ pub enum ServeError {
         message: String,
     },
     /// The unbound builder was started as a server instead of a pool.
-    AddressRequired,
+    ListenerRequired,
     /// The listener address could not be bound or inspected.
     Bind {
         /// Requested listener address.
@@ -763,7 +764,7 @@ impl fmt::Display for ServeError {
             Self::RouterTransform { message } => {
                 write!(formatter, "router transform failed: {message}")
             }
-            Self::AddressRequired => formatter.write_str(
+            Self::ListenerRequired => formatter.write_str(
                 "a server needs a listener address; use start_pool for a caller-owned listener",
             ),
             Self::Bind { address, source } => {
@@ -793,7 +794,7 @@ impl Error for ServeError {
             Self::Runtime(error) | Self::Listener(error) => Some(error),
             Self::Cleanup { operation, .. } => Some(operation),
             Self::ListenerTask(error) => Some(error),
-            Self::AddressRequired
+            Self::ListenerRequired
             | Self::RouterTransform { .. }
             | Self::ListenerStopped
             | Self::WriteTimeout(_) => None,

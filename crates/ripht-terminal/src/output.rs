@@ -23,11 +23,6 @@ use crossterm::terminal::{Clear, ClearType};
 #[cfg(unix)]
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
-/// Maximum time a single Unix write waits for a full terminal buffer to drain
-/// before failing with [`io::ErrorKind::TimedOut`].
-#[cfg(unix)]
-const DRAIN_BOUND: Duration = Duration::from_secs(1);
-
 /// Unbuffered stdout writer for terminal control sequences and repaints.
 ///
 /// Use [`TerminalOutput::default`] to open standard output. On Unix, bytes go
@@ -46,6 +41,11 @@ impl Default for TerminalOutput {
 }
 
 impl TerminalOutput {
+    /// Maximum time a single Unix write waits for a full terminal buffer to
+    /// drain before failing with [`io::ErrorKind::TimedOut`].
+    #[cfg(unix)]
+    pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+
     /// Writes every byte of `bytes` to stdout, waiting up to one second
     /// if a non-blocking terminal buffer is full.
     ///
@@ -55,7 +55,7 @@ impl TerminalOutput {
     /// terminal does not become writable within one second.
     #[cfg(unix)]
     pub fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        write_fully(&mut RawFd1(&self.stdout), bytes, DRAIN_BOUND)
+        write_fully(&mut RawFd1(&self.stdout), bytes, Self::DRAIN_TIMEOUT)
     }
 
     /// Writes every byte of `bytes` to standard output and flushes immediately.

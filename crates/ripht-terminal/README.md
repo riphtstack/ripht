@@ -23,8 +23,8 @@
 
 | API | What it does |
 | --- | --- |
-| `inspect_terminal` / `measure_color` | Measures whether a descriptor is a TTY, its rows/columns, color depth (`TrueColor`, `Ansi256`, `Ansi16`, `None`), and foreground status |
-| `RawMode` | Guard that enables raw input mode and restores terminal settings on drop (or retryable `restore()`) |
+| `inspect_terminal` / `resolve_color` | Measures whether a descriptor is a TTY, its rows/columns, color depth (`TrueColor`, `Ansi256`, `Ansi16`, `None`), and foreground status |
+| `RawMode` | Guard that enables raw input mode and restores terminal settings on drop (or retryable `suspend()`) |
 | `AltScreen` | Guard for entering and cleanly leaving the alternate screen buffer |
 | `TerminalInput` / `TerminalOutput` | Keyboard and mouse event reading and bounded output draining |
 | `event_feed` | Channel pair (`EventSender` / `EventReceiver`) for passing terminal events between threads |

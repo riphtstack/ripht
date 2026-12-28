@@ -20,14 +20,14 @@
 //! with a [`Viewport`](terminal::Viewport), and pass both to [`human::render`]:
 //!
 //! ```rust
-//! use ripht_console::element::{Element, Tone, facts};
+//! use ripht_console::element::{Element, Tone};
 //! use ripht_console::human;
 //! use ripht_console::terminal::Viewport;
 //! use ripht_console::theme::{Brand, Depth, Glyphs, Ground, Theme};
 //!
 //! let elements = vec![
 //!     Element::title("Runtime check"),
-//!     facts(None, [("php", "8.5"), ("extensions", "12")]),
+//!     Element::facts(None, [("php", "8.5"), ("extensions", "12")]),
 //!     Element::status(Tone::Success, "ready"),
 //! ];
 //!
@@ -66,11 +66,11 @@
 
 /// Content model for headings, facts, tables, statuses, layouts, and interactive widgets.
 pub mod element;
-/// Thread-safe terminal facts resolved from an explicit snapshot of environment variables.
-pub mod facts;
 /// Pure renderer turning [`element::Element`] trees into styled or plain text.
 pub mod human;
 mod layout;
+/// Thread-safe terminal profile resolved from an explicit snapshot of environment variables.
+pub mod profile;
 /// The stdout/stderr split between an answer and the commentary about it.
 pub mod report;
 /// Interactive terminal render session served over a framed duplex socket.

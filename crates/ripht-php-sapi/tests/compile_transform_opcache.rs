@@ -64,7 +64,7 @@ impl CompileTransform for NoEval {
             panic!("the transform's own bug");
         }
         if String::from_utf8_lossy(source).contains("eval(") {
-            return Compiled::Reject {
+            return Compiled::Rejected {
                 line: 1,
                 message: "eval is not allowed".to_owned(),
             };

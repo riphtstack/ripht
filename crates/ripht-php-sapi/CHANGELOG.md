@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Cargo feature `serde` -> `serde-json`.
+- `ExecutionControl::is_cancelled` -> `is_canceled`; `deadline_exceeded` ->
+  `expire_if_past`.
+- `ExecutionReport::php_success` -> `succeeded`;
+  `ExecutionResult::router_declined` -> `is_router_declined`;
+  `ScriptRouter::then_script` -> `runs_script_on_decline`.
+- `TracePatterns::validate` -> `ensure_valid`; `TypeSet::overflowed` ->
+  `is_overflowed`; `Engine::trace_capability` -> `can_trace_functions`.
+- `validate_ini_directive` -> `ensure_valid_ini_directive`; `Compiled::Reject`
+  -> `Compiled::Rejected`.
+- `native::Handler` -> `native::Callback`; `Function::required_num_args` ->
+  `num_args`; `Call::expect_argc` -> `ensure_arg_count`;
+  `native::class_declared` / `Call::class_declared` -> `is_class_declared`;
+  `PhpException::{raised, fell_back}` -> `{is_raised, is_fallback}`.
+- Replaced `native::{configure, configure_owned, configure_classes,
+  configure_owned_classes}` with `native::Registrations`.
+- Removed `Default` for `WebRequest` and `WebRequestError::MissingMethod`.
+- `examples/tracing_demo.rs` -> `examples/sapi_tracing_logs.rs`.
+
 ### Removed
 
 - `PhpSapiAdapter` and `AdapterError`. Call `WebRequest::build` or

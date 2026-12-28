@@ -4,16 +4,16 @@
 //! execution:
 //!
 //! - **Owned closures** ([`OwnedFunction`](crate::native::OwnedFunction),
-//!   [`configure_owned`](crate::native::configure_owned)): register Rust
+//!   [`Registrations::owned_functions`](crate::native::Registrations::owned_functions)): register Rust
 //!   closures that can capture `Send + Sync + 'static` state.
 //! - **Final PHP classes** ([`OwnedClass`](crate::native::OwnedClass),
-//!   [`configure_owned_classes`](crate::native::configure_owned_classes), or
+//!   [`Registrations::owned_classes`](crate::native::Registrations::owned_classes), or
 //!   static-only [`Class`](crate::native::Class),
-//!   [`configure_classes`](crate::native::configure_classes)): expose
+//!   [`Registrations::classes`](crate::native::Registrations::classes)): expose
 //!   namespaced classes with static methods or instantiable objects holding
 //!   one Rust value per PHP object.
 //! - **Static C-ABI tables** ([`Function`](crate::native::Function),
-//!   [`configure`](crate::native::configure)): zero-overhead entries backed by
+//!   [`Registrations::functions`](crate::native::Registrations::functions)): zero-overhead entries backed by
 //!   `unsafe extern "C"` handlers wrapped in [`invoke`](crate::native::invoke)
 //!   or [`invoke_throwing`](crate::native::invoke_throwing).
 //! - **Startup hooks** ([`configure_startup`](crate::native::configure_startup)):
@@ -63,18 +63,127 @@ mod startup;
 
 pub(crate) use class::raw_methods;
 pub(super) use class::refused_class;
-pub use class::{Class, OwnedClass, class_name_problem, configure_classes};
+pub use class::{Class, OwnedClass, class_name_problem};
 pub use exception::{PhpException, PhpResult};
 pub use name::{is_php_identifier, php_name_problem};
-pub(super) use owned::require_slot as require_native_slot;
-pub use owned::{OwnedFunction, configure_owned, configure_owned_classes};
-pub use startup::{class_declared, configure_startup};
+pub use owned::OwnedFunction;
+pub(super) use owned::ensure_slot as ensure_native_slot;
+pub use startup::{configure_startup, is_class_declared};
+
+/// Native function and class registrations applied alongside [`crate::SapiConfig`]
+/// before PHP starts.
+#[derive(Default)]
+pub struct Registrations {
+    functions: &'static [Function],
+    owned_functions: Vec<OwnedFunction>,
+    classes: &'static [Class],
+    owned_classes: Vec<OwnedClass>,
+}
+
+impl Registrations {
+    /// Creates an empty registration builder.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a static table of raw native [`Function`] entries.
+    #[must_use]
+    pub fn functions(mut self, functions: &'static [Function]) -> Self {
+        self.functions = functions;
+        self
+    }
+
+    /// Registers [`OwnedFunction`] closures.
+    #[must_use]
+    pub fn owned_functions(
+        mut self,
+        owned_functions: Vec<OwnedFunction>,
+    ) -> Self {
+        self.owned_functions = owned_functions;
+        self
+    }
+
+    /// Registers a static table of [`Class`] entries.
+    #[must_use]
+    pub fn classes(mut self, classes: &'static [Class]) -> Self {
+        self.classes = classes;
+        self
+    }
+
+    /// Registers [`OwnedClass`] definitions.
+    #[must_use]
+    pub fn owned_classes(mut self, owned_classes: Vec<OwnedClass>) -> Self {
+        self.owned_classes = owned_classes;
+        self
+    }
+
+    /// Validates all registrations and configures the PHP engine once before
+    /// startup.
+    ///
+    /// Ripht appends static functions after its own built-in functions (listed
+    /// by [`builtin_function_names`]). Any static table and every pointer inside
+    /// it must remain valid for the life of the process.
+    ///
+    /// # Name collisions and reserved slots
+    ///
+    /// PHP registers a function table all-or-nothing. Ripht checks for
+    /// duplicate names (ASCII case-insensitively) before startup and verifies
+    /// after startup that no configured name collided with a PHP or extension
+    /// function, failing startup with [`crate::SapiError::NativeFunctionCollision`]
+    /// instead of silently dropping the table.
+    ///
+    /// Each non-empty table claims one of PHP's reserved function slots
+    /// (`zend_get_resource_handle`) so handlers run behind Ripht's C bailout
+    /// trampoline; if no slot is free, startup fails with
+    /// [`crate::SapiError::NativeSlotUnavailable`].
+    ///
+    /// # Errors
+    ///
+    /// - [`crate::SapiError::InvalidNativeClass`] — a static [`Class`] name is invalid
+    ///   (see [`class_name_problem`]) or repeated (ASCII case-insensitively), a
+    ///   method table lacks [`Function::end`] or contains a non-static method,
+    ///   or two methods on the same class share a name.
+    /// - [`crate::SapiError::AlreadyInitialized`] — engine startup has already begun
+    ///   (including from inside a [`configure_startup`] hook).
+    /// - [`crate::SapiError::AlreadyConfigured`] — the engine was already configured.
+    ///
+    /// Collisions with functions or classes PHP or statically linked extensions
+    /// already declare are caught at engine startup and return
+    /// [`crate::SapiError::NativeFunctionCollision`] or
+    /// [`crate::SapiError::NativeClassCollision`].
+    pub fn configure(
+        self,
+        config: crate::SapiConfig,
+    ) -> Result<(), crate::SapiError> {
+        if !self.classes.is_empty() {
+            class::ensure_valid(self.classes)?;
+        }
+
+        if crate::sapi::engine_init_attempted() {
+            return Err(crate::SapiError::AlreadyInitialized);
+        }
+
+        crate::Engine::configure(
+            config
+                .with_native_functions(self.functions)
+                .with_owned_functions(self.owned_functions)
+                .with_owned_classes(self.owned_classes),
+        )?;
+
+        if !self.classes.is_empty() {
+            class::install_validated_classes(self.classes);
+        }
+
+        Ok(())
+    }
+}
 
 /// Raw C-ABI function signature PHP invokes for a native function or method.
 ///
 /// Always implement handlers using [`invoke`] or [`invoke_throwing`] instead
 /// of dereferencing `execute_data` or `return_value` manually.
-pub type Handler = unsafe extern "C" fn(
+pub type Callback = unsafe extern "C" fn(
     execute_data: *mut c_void,
     return_value: *mut ReturnValue,
 );
@@ -115,7 +224,7 @@ pub enum NativeError {
         /// 1-based argument position requested.
         index: usize,
     },
-    /// PHP passed a different number of arguments than [`Call::expect_argc`]
+    /// PHP passed a different number of arguments than [`Call::ensure_arg_count`]
     /// required.
     #[error("expected {expected} argument(s), got {actual}")]
     ArgumentCountMismatch {
@@ -225,7 +334,7 @@ impl From<u64> for PhpKey {
 /// | [`Map`](Self::Map) | Exact PHP `stdClass` object with byte-string property names |
 ///
 /// User-defined objects, `stdClass` subclasses, closures, and PHP resources
-/// return [`NativeError::UnsupportedType`]. With the default `serde` feature
+/// return [`NativeError::UnsupportedType`]. With the default `serde-json` feature
 /// enabled, `PhpValue::try_from(serde_json::Value)` converts JSON values
 /// directly (arrays become [`List`](Self::List) and objects become
 /// [`Array`](Self::Array)).
@@ -349,7 +458,7 @@ where
     }
 }
 
-#[cfg(feature = "serde")]
+#[cfg(feature = "serde-json")]
 impl TryFrom<serde_json::Value> for PhpValue {
     type Error = NativeError;
 
@@ -399,50 +508,14 @@ impl TryFrom<serde_json::Value> for PhpValue {
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
 /// A static PHP function-table entry (`zend_function_entry`) pairing a PHP
-/// function name, a C-ABI [`Handler`], and an [`ArgInfo`] table.
+/// function name, a C-ABI [`Callback`], and an [`ArgInfo`] table.
 ///
-/// Store entries in a `static` slice and pass them to [`configure`]; PHP holds
+/// Store entries in a `static` slice and pass them to [`Registrations::functions`]; PHP holds
 /// pointers into the table for the lifetime of the process. If you want to
 /// register Rust closures that capture state, use [`OwnedFunction`] and
-/// [`configure_owned`] instead.
+/// [`Registrations::owned_functions`] instead.
 pub struct Function {
     entry: zend_function_entry,
-}
-
-/// Configures the PHP engine with a static table of native PHP functions.
-///
-/// Must be called once before the first [`Engine::start`](crate::Engine::start)
-/// or script execution (replaces calling [`Engine::configure`](crate::Engine::configure)
-/// directly). Ripht appends `functions` after its own built-in functions
-/// (listed by [`builtin_function_names`]). Both `functions` and every pointer
-/// inside it must remain valid for the life of the process.
-///
-/// # Name collisions and reserved slots
-///
-/// PHP registers a function table all-or-nothing. Ripht checks for duplicate
-/// names (ASCII case-insensitively) before startup and verifies after startup
-/// that no configured name collided with a PHP or extension function, failing
-/// startup with
-/// [`SapiError::NativeFunctionCollision`](crate::SapiError::NativeFunctionCollision)
-/// instead of silently dropping the table.
-///
-/// Each non-empty table claims one of PHP's reserved function slots
-/// (`zend_get_resource_handle`) so handlers run behind Ripht's C bailout
-/// trampoline; if no slot is free, startup fails with
-/// [`SapiError::NativeSlotUnavailable`](crate::SapiError::NativeSlotUnavailable).
-///
-/// # Errors
-///
-/// Returns [`SapiError::AlreadyInitialized`](crate::SapiError::AlreadyInitialized)
-/// after initialization was attempted, or
-/// [`SapiError::AlreadyConfigured`](crate::SapiError::AlreadyConfigured) if
-/// configuration was already applied. Name collisions and slot errors surface
-/// when the engine starts.
-pub fn configure(
-    config: crate::SapiConfig,
-    functions: &'static [Function],
-) -> Result<(), crate::SapiError> {
-    crate::Engine::configure_with_native_functions(config, functions)
 }
 
 /// Lists the built-in PHP function names Ripht registers by default (such as
@@ -451,7 +524,7 @@ pub fn configure(
 /// Yields those names regardless of whether
 /// [`SapiConfig::fastcgi_finish_request_compatibility`](crate::SapiConfig::fastcgi_finish_request_compatibility)
 /// is enabled. Built-in functions provided by PHP itself or its extensions are
-/// checked during startup instead (see [`configure`]).
+/// checked during startup instead (see [`Registrations::configure`]).
 pub fn builtin_function_names() -> impl Iterator<Item = &'static CStr> + Clone {
     native_functions::entries()
         .iter()
@@ -474,7 +547,7 @@ impl Function {
     /// Ripht's C trampoline with PHP's active call frame and return-value slot.
     pub const unsafe fn new_unchecked(
         fname: *const c_char,
-        handler: Handler,
+        handler: Callback,
         arg_info: *const c_void,
         num_args: u32,
     ) -> Self {
@@ -498,7 +571,7 @@ impl Function {
     /// Returns the total declared parameter-row count (`num_args`) stored in
     /// this entry (the minimum required argument count lives in [`ArgInfo`]
     /// row 0).
-    pub const fn required_num_args(&self) -> u32 {
+    pub const fn num_args(&self) -> u32 {
         self.entry.num_args
     }
 
@@ -801,7 +874,7 @@ impl<'frame> Call<'frame> {
 
     /// Fails with [`NativeError::ArgumentCountMismatch`] unless PHP passed
     /// exactly `expected` arguments.
-    pub fn expect_argc(&self, expected: u32) -> NativeResult<()> {
+    pub fn ensure_arg_count(&self, expected: u32) -> NativeResult<()> {
         if self.num_args == expected {
             Ok(())
         } else {
@@ -830,7 +903,7 @@ impl<'frame> Call<'frame> {
     ///     // SAFETY: PHP supplies both pointers for this active invocation.
     ///     let _ = unsafe {
     ///         native::invoke_throwing(execute_data, return_value, |call| {
-    ///             call.expect_argc(2)?;
+    ///             call.ensure_arg_count(2)?;
     ///             let key = call.typed_arg(1, ZvalRef::string)?;
     ///             let limit = call.typed_arg(2, ZvalRef::int)?;
     ///
@@ -1531,10 +1604,10 @@ where
 /// latched, and the C trampoline re-raises it once the handler returns, as for
 /// [`invoke`].
 ///
-/// Returns the exception for diagnostics. [`PhpException::raised`] is `false`
+/// Returns the exception for diagnostics. [`PhpException::is_raised`] is `false`
 /// when nothing was thrown: the engine refused the callback, PHP supplied no
 /// call frame or return slot, or an exit was unwinding the request.
-/// [`PhpException::fell_back`] is `true` when PHP received a different
+/// [`PhpException::is_fallback`] is `true` when PHP received a different
 /// exception than the one built.
 ///
 /// # Safety
@@ -1790,7 +1863,7 @@ mod tests {
         assert_eq!(entry.num_args, 2);
         assert!(entry.handler.is_some());
         assert!(entry.arg_info.is_null());
-        assert_eq!(function.required_num_args(), 2);
+        assert_eq!(function.num_args(), 2);
     }
 
     #[test]
@@ -1901,7 +1974,7 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "serde")]
+    #[cfg(feature = "serde-json")]
     #[test]
     fn serde_json_objects_project_as_php_arrays() {
         let value = PhpValue::try_from(serde_json::json!({"name": "ripht"}))

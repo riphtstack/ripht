@@ -75,11 +75,11 @@ mod tests;
 #[cfg(windows)]
 pub(crate) use store::IDENTITY_LIMITS;
 pub use store::{
-    BuildEntry, BuildLease, BuildName, BuildNameError, BuildSelection, BuildSelector,
+    BuildCleanMode, BuildCleanReport, BuildEntry, BuildKeepReason, BuildLease, BuildName,
+    BuildNameError, BuildSelectDisposition, BuildSelectOutcome, BuildSelection, BuildSelector,
     BuildSelectorError, BuildState, BuildStore, BuildStoreError, BuildStoreListing,
-    BuildVerification, CurrentBuild, RuntimeGcKeepReason, RuntimeGcKept, RuntimeGcLeftover,
-    RuntimeGcLeftoverOutcome, RuntimeGcOptions, RuntimeGcReport, RuntimeSelectDisposition,
-    RuntimeSelectOutcome, RuntimeVerification,
+    BuildVerification, BuildVerificationMode, CleanLeftover, CleanLeftoverOutcome, CurrentBuild,
+    KeptBuild,
 };
 
 const PUBLICATION_INTENT_SCHEMA_VERSION: u32 = 2;
@@ -118,7 +118,7 @@ impl PathSequence {
 /// Whether publishing a new PHP generation may replace an already-active `current`
 /// pointer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RuntimeActivationMode {
+pub enum BuildActivationMode {
     /// Set `current` only when no other generation is currently active.
     Initialize,
 
@@ -127,9 +127,9 @@ pub enum RuntimeActivationMode {
     ReplaceCurrent,
 }
 
-/// Summary returned after publishing a PHP runtime generation into the store.
+/// Summary returned after publishing a PHP build into the store.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RuntimePublicationOutcome {
+pub struct BuildPublicationOutcome {
     /// Content-addressed [`BuildId`] of the published generation.
     pub build_id: BuildId,
 
@@ -139,13 +139,13 @@ pub struct RuntimePublicationOutcome {
 
     /// Whether the generation directory was newly published or an existing
     /// identical generation was reused.
-    pub disposition: RuntimePublicationDisposition,
+    pub disposition: BuildPublicationDisposition,
 }
 
 /// Whether publication wrote a new generation directory or reused an identical
 /// one already in the store.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RuntimePublicationDisposition {
+pub enum BuildPublicationDisposition {
     /// The staged tree was frozen and moved into `generations/<id>`.
     Published,
 
@@ -153,7 +153,7 @@ pub enum RuntimePublicationDisposition {
     Reused,
 }
 
-impl RuntimePublicationDisposition {
+impl BuildPublicationDisposition {
     /// Returns the stable `snake_case` label (`"published"` or `"reused"`)
     /// emitted by the `ripht` CLI.
     pub fn code(self) -> &'static str {
@@ -168,7 +168,7 @@ impl RuntimePublicationDisposition {
 /// not describe the same build tool and artifact set.
 #[derive(Debug, Error)]
 #[non_exhaustive]
-pub enum RuntimePublicationInputsError {
+pub enum BuildPublicationInputsError {
     /// The build lock failed validation.
     #[error("invalid runtime build lock: {0}")]
     BuildLock(#[from] RuntimeBuildLockError),
@@ -200,15 +200,15 @@ pub enum RuntimePublicationInputsError {
 /// pin and the exact same sorted set of artifact names.
 ///
 /// Run this before validating the runtime profile and notice files on disk.
-pub fn validate_runtime_publication_inputs(
+pub fn ensure_build_publication_inputs(
     build_lock: &RuntimeBuildLock,
     license_manifest: &RuntimeLicenseManifest,
-) -> Result<(), RuntimePublicationInputsError> {
-    build_lock.validate()?;
-    license_manifest.validate()?;
+) -> Result<(), BuildPublicationInputsError> {
+    build_lock.ensure_valid()?;
+    license_manifest.ensure_valid()?;
 
     if build_lock.provider() != license_manifest.provider() {
-        return Err(RuntimePublicationInputsError::ProviderMismatch);
+        return Err(BuildPublicationInputsError::ProviderMismatch);
     }
 
     let mut resolved = build_lock
@@ -229,22 +229,22 @@ pub fn validate_runtime_publication_inputs(
                 licensed_name = licensed.next();
             }
             (Some(left), Some(right)) if left < right => {
-                return Err(RuntimePublicationInputsError::MissingLicenseArtifact {
+                return Err(BuildPublicationInputsError::MissingLicenseArtifact {
                     artifact: left.to_owned(),
                 });
             }
             (Some(_), Some(right)) => {
-                return Err(RuntimePublicationInputsError::UnexpectedLicenseArtifact {
+                return Err(BuildPublicationInputsError::UnexpectedLicenseArtifact {
                     artifact: right.to_owned(),
                 });
             }
             (Some(left), None) => {
-                return Err(RuntimePublicationInputsError::MissingLicenseArtifact {
+                return Err(BuildPublicationInputsError::MissingLicenseArtifact {
                     artifact: left.to_owned(),
                 });
             }
             (None, Some(right)) => {
-                return Err(RuntimePublicationInputsError::UnexpectedLicenseArtifact {
+                return Err(BuildPublicationInputsError::UnexpectedLicenseArtifact {
                     artifact: right.to_owned(),
                 });
             }
@@ -256,7 +256,7 @@ pub fn validate_runtime_publication_inputs(
 /// Storage failures that do not originate in generation validation.
 #[derive(Debug, Error)]
 #[non_exhaustive]
-pub enum RuntimePublicationStoreError {
+pub enum BuildPublicationStoreError {
     /// Another process holds the publication lock for this store.
     #[error("another runtime publisher holds the lock for {root}")]
     PublisherBusy {
@@ -265,7 +265,7 @@ pub enum RuntimePublicationStoreError {
     },
 
     /// A different current generation exists and replacement was not authorized.
-    #[error("runtime generation {current} is already current in {root}")]
+    #[error("PHP build {current} is already current in {root}")]
     CurrentBuildExists {
         /// The generation store whose current pointer cannot be replaced.
         root: PathBuf,
@@ -294,8 +294,8 @@ pub enum RuntimePublicationStoreError {
         reason: String,
     },
 
-    /// Runtime generation switching needs relative symbolic links.
-    #[error("runtime generation publication requires Unix symbolic-link support")]
+    /// PHP build switching needs relative symbolic links.
+    #[error("PHP build publication requires Unix symbolic-link support")]
     UnsupportedPlatform,
 
     /// A filesystem operation failed.
@@ -313,7 +313,7 @@ pub enum RuntimePublicationStoreError {
     },
 }
 
-impl RuntimePublicationStoreError {
+impl BuildPublicationStoreError {
     /// Every stable error code returned by this type.
     pub const ALL_CODES: &[&'static str] = &["store_busy", "store_failed"];
 
@@ -332,15 +332,15 @@ impl RuntimePublicationStoreError {
 
 /// A publication failure, preserving the caller's validation error type.
 #[derive(Debug, Error)]
-enum RuntimePublicationError<E> {
+enum BuildPublicationError<E> {
     #[error(transparent)]
-    Store(#[from] RuntimePublicationStoreError),
+    Store(#[from] BuildPublicationStoreError),
 
-    #[error("runtime generation validation failed for {path}: {source}")]
+    #[error("PHP build validation failed for {path}: {source}")]
     Validation { path: PathBuf, source: E },
 }
 
-/// A runtime store opened for transactional publication.
+/// A build store opened for transactional publication.
 ///
 /// [`BuildStore`] layers reading, naming, leasing, and garbage collection on
 /// top of this type.
@@ -360,7 +360,7 @@ impl fmt::Debug for BuildPublicationStore {
 
 impl BuildPublicationStore {
     /// Opens or creates a generation store without following a symlink at its root.
-    fn open(root: &Path) -> Result<Self, RuntimePublicationStoreError> {
+    fn open(root: &Path) -> Result<Self, BuildPublicationStoreError> {
         match fs::symlink_metadata(root) {
             Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
                 return Err(unsafe_path(
@@ -416,13 +416,13 @@ impl BuildPublicationStore {
     /// after recovery, so a damaged `current` does not block the operations that
     /// repair or collect around it. `lock_wait` decides how long a contended
     /// publication lock is retried before reporting
-    /// [`RuntimePublicationStoreError::PublisherBusy`]; see [`LockWait`].
+    /// [`BuildPublicationStoreError::PublisherBusy`]; see [`LockWait`].
     fn try_publisher<V, E>(
         &self,
         validator: V,
         acquisition: Acquisition,
         lock_wait: LockWait,
-    ) -> Result<BuildPublisher<V>, RuntimePublicationError<E>>
+    ) -> Result<BuildPublisher<V>, BuildPublicationError<E>>
     where
         V: FnMut(&Path) -> Result<BuildId, E>,
     {
@@ -492,7 +492,7 @@ enum Acquisition {
 
 /// How long [`BuildPublicationStore::try_publisher`] waits for a contended
 /// publication lock before reporting
-/// [`RuntimePublicationStoreError::PublisherBusy`].
+/// [`BuildPublicationStoreError::PublisherBusy`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LockWait {
     /// One non-blocking attempt.
@@ -525,7 +525,7 @@ fn lock_publication(
     directory: &Dir,
     wait: LockWait,
     access: PublicationAccess,
-) -> Result<(File, FileSnapshot), RuntimePublicationStoreError> {
+) -> Result<(File, FileSnapshot), BuildPublicationStoreError> {
     let path = root.join(LOCK_FILE);
     let (lock, original, created) = match access {
         #[cfg(any(unix, windows))]
@@ -540,7 +540,7 @@ fn lock_publication(
     if !acquire_publication_lock(&lock, wait, access)
         .map_err(|source| io_error("lock publication store", &path, source))?
     {
-        return Err(RuntimePublicationStoreError::PublisherBusy {
+        return Err(BuildPublicationStoreError::PublisherBusy {
             root: root.to_path_buf(),
         });
     }
@@ -614,7 +614,7 @@ impl<V> fmt::Debug for BuildPublisher<V> {
 
 impl<V> BuildPublisher<V> {
     /// Creates a uniquely owned staging directory on the store filesystem.
-    fn create_stage(&self) -> Result<BuildStage, RuntimePublicationStoreError> {
+    fn create_stage(&self) -> Result<BuildStage, BuildPublicationStoreError> {
         let staging = self.root.join(STAGING_DIRECTORY);
         let staging_directory =
             open_child_directory(&self.directory, STAGING_DIRECTORY.as_ref(), &staging)?;
@@ -660,8 +660,8 @@ where
     fn publish(
         &mut self,
         stage: BuildStage,
-        mode: RuntimeActivationMode,
-    ) -> Result<RuntimePublicationOutcome, RuntimePublicationError<E>> {
+        mode: BuildActivationMode,
+    ) -> Result<BuildPublicationOutcome, BuildPublicationError<E>> {
         self.publish_inner(stage, Some(mode))
     }
 
@@ -674,15 +674,15 @@ where
     fn publish_without_activation(
         &mut self,
         stage: BuildStage,
-    ) -> Result<RuntimePublicationOutcome, RuntimePublicationError<E>> {
+    ) -> Result<BuildPublicationOutcome, BuildPublicationError<E>> {
         self.publish_inner(stage, None)
     }
 
     fn publish_inner(
         &mut self,
         mut stage: BuildStage,
-        mode: Option<RuntimeActivationMode>,
-    ) -> Result<RuntimePublicationOutcome, RuntimePublicationError<E>> {
+        mode: Option<BuildActivationMode>,
+    ) -> Result<BuildPublicationOutcome, BuildPublicationError<E>> {
         self.verify_lock_binding()?;
         self.verify_stage_ownership(&stage)?;
         validate_tree_shape(stage.path())?;
@@ -695,9 +695,9 @@ where
 
         if let Some(current) = &previous
             && current != &generation
-            && mode == Some(RuntimeActivationMode::Initialize)
+            && mode == Some(BuildActivationMode::Initialize)
         {
-            return Err(RuntimePublicationStoreError::CurrentBuildExists {
+            return Err(BuildPublicationStoreError::CurrentBuildExists {
                 root: self.root.clone(),
                 current: current.clone(),
             }
@@ -705,16 +705,16 @@ where
         }
 
         if previous.as_ref() == Some(&generation) {
-            return Ok(RuntimePublicationOutcome {
+            return Ok(BuildPublicationOutcome {
                 build_id: generation,
                 previous,
-                disposition: RuntimePublicationDisposition::Reused,
+                disposition: BuildPublicationDisposition::Reused,
             });
         }
 
         sync_tree(stage.path())?;
 
-        let generation_path = self.generation_path(&generation);
+        let generation_path = self.build_path(&generation);
         let generation_exists = path_exists(&generation_path)?;
         let disposition = if generation_exists {
             ensure_directory(
@@ -734,13 +734,13 @@ where
                 .into());
             }
 
-            RuntimePublicationDisposition::Reused
+            BuildPublicationDisposition::Reused
         } else {
-            RuntimePublicationDisposition::Published
+            BuildPublicationDisposition::Published
         };
 
         if mode.is_none() && generation_exists {
-            return Ok(RuntimePublicationOutcome {
+            return Ok(BuildPublicationOutcome {
                 build_id: generation,
                 previous,
                 disposition,
@@ -752,7 +752,7 @@ where
             schema_version: PUBLICATION_INTENT_SCHEMA_VERSION,
             generation: generation.as_str().to_owned(),
             previous: previous.as_ref().map(|value| value.as_str().to_owned()),
-            replace_current: mode == Some(RuntimeActivationMode::ReplaceCurrent),
+            replace_current: mode == Some(BuildActivationMode::ReplaceCurrent),
             activate: mode.is_some(),
         };
 
@@ -784,7 +784,7 @@ where
         transaction.retain();
         self.resume_transaction(&transaction, &intent, &intent_binding)?;
 
-        Ok(RuntimePublicationOutcome {
+        Ok(BuildPublicationOutcome {
             build_id: generation,
             previous,
             disposition,
@@ -800,7 +800,7 @@ where
     fn select_existing(&mut self, generation: &BuildId) -> Result<Selection, SelectionFailure<E>> {
         self.verify_lock_binding()?;
 
-        let generation_path = self.generation_path(generation);
+        let generation_path = self.build_path(generation);
 
         ensure_directory(
             &generation_path,
@@ -843,7 +843,7 @@ where
         })
     }
 
-    fn recover(&mut self) -> Result<(), RuntimePublicationError<E>> {
+    fn recover(&mut self) -> Result<(), BuildPublicationError<E>> {
         self.verify_lock_binding()?;
         let transactions = self.root.join(TRANSACTIONS_DIRECTORY);
         let transactions_directory = open_child_directory(
@@ -876,7 +876,7 @@ where
                 match read_intent(&transaction.directory, transaction.path()) {
                     Ok(intent) => intent,
                     Err(error) => {
-                        return Err(RuntimePublicationStoreError::TransactionRetained {
+                        return Err(BuildPublicationStoreError::TransactionRetained {
                             path: transaction.path.clone(),
                             reason: error.to_string(),
                         }
@@ -885,12 +885,12 @@ where
                 };
 
             let generation = BuildId::parse(intent.generation.clone()).map_err(|error| {
-                RuntimePublicationStoreError::TransactionRetained {
+                BuildPublicationStoreError::TransactionRetained {
                     path: transaction.path.clone(),
                     reason: error.to_string(),
                 }
             })?;
-            let generation_path = self.generation_path(&generation);
+            let generation_path = self.build_path(&generation);
             let stage_path = transaction.path.join("stage");
 
             if !path_exists(&generation_path)? && !path_exists(&stage_path)? {
@@ -910,13 +910,13 @@ where
         transaction: &PublicationTransaction,
         intent: &PublicationIntent,
         intent_binding: &PublicationIntentBinding,
-    ) -> Result<(), RuntimePublicationError<E>> {
+    ) -> Result<(), BuildPublicationError<E>> {
         self.verify_lock_binding()?;
         transaction.verify_binding()?;
         intent_binding.verify(&transaction.directory)?;
 
         let generation = BuildId::parse(intent.generation.clone()).map_err(|error| {
-            RuntimePublicationStoreError::TransactionRetained {
+            BuildPublicationStoreError::TransactionRetained {
                 path: transaction.path.clone(),
                 reason: error.to_string(),
             }
@@ -926,13 +926,13 @@ where
             .as_ref()
             .map(|value| BuildId::parse(value.clone()))
             .transpose()
-            .map_err(|error| RuntimePublicationStoreError::TransactionRetained {
+            .map_err(|error| BuildPublicationStoreError::TransactionRetained {
                 path: transaction.path.clone(),
                 reason: error.to_string(),
             })?;
 
         if !intent.replace_current && previous.is_some() {
-            return Err(RuntimePublicationStoreError::TransactionRetained {
+            return Err(BuildPublicationStoreError::TransactionRetained {
                 path: transaction.path.clone(),
                 reason: "non-replacing transaction declares a previous generation".to_owned(),
             }
@@ -940,7 +940,7 @@ where
         }
 
         if !intent.activate && (previous.is_some() || intent.replace_current) {
-            return Err(RuntimePublicationStoreError::TransactionRetained {
+            return Err(BuildPublicationStoreError::TransactionRetained {
                 path: transaction.path.clone(),
                 reason: "non-activating transaction declares a current switch".to_owned(),
             }
@@ -953,7 +953,7 @@ where
             GENERATIONS_DIRECTORY.as_ref(),
             &generations,
         )?;
-        let generation_path = self.generation_path(&generation);
+        let generation_path = self.build_path(&generation);
         let stage = transaction.path.join("stage");
 
         if path_exists(&generation_path)? {
@@ -972,7 +972,7 @@ where
             let actual = self.validate(&generation_path)?;
 
             if actual != generation {
-                return Err(RuntimePublicationStoreError::TransactionRetained {
+                return Err(BuildPublicationStoreError::TransactionRetained {
                     path: transaction.path.clone(),
                     reason: "published generation content does not match the transaction identity"
                         .to_owned(),
@@ -986,7 +986,7 @@ where
             let actual = self.validate(&stage)?;
 
             if actual != generation {
-                return Err(RuntimePublicationStoreError::TransactionRetained {
+                return Err(BuildPublicationStoreError::TransactionRetained {
                     path: transaction.path.clone(),
                     reason: "transaction stage content does not match the transaction identity"
                         .to_owned(),
@@ -998,9 +998,7 @@ where
             transaction
                 .directory
                 .rename("stage", &generations_directory, generation.as_str())
-                .map_err(|source| {
-                    io_error("publish runtime generation", &generation_path, source)
-                })?;
+                .map_err(|source| io_error("publish PHP build", &generation_path, source))?;
             sync_cap_directory(&generations_directory, &generations)?;
             sync_cap_directory(&transaction.directory, transaction.path())?;
 
@@ -1015,7 +1013,7 @@ where
             let actual = self.validate(&generation_path)?;
 
             if actual != generation {
-                return Err(RuntimePublicationStoreError::TransactionRetained {
+                return Err(BuildPublicationStoreError::TransactionRetained {
                     path: transaction.path.clone(),
                     reason: "frozen generation content does not match the transaction identity"
                         .to_owned(),
@@ -1052,7 +1050,7 @@ where
         generation: &BuildId,
         previous: Option<&BuildId>,
         replace_current: bool,
-    ) -> Result<(), RuntimePublicationError<E>> {
+    ) -> Result<(), BuildPublicationError<E>> {
         let observed = match self.acquisition {
             Acquisition::Strict => match self.current_generation()? {
                 Some(current) => CurrentPointer::Names(current),
@@ -1068,7 +1066,7 @@ where
         };
 
         if !switch {
-            return Err(RuntimePublicationStoreError::TransactionRetained {
+            return Err(BuildPublicationStoreError::TransactionRetained {
                 path: transaction.path.clone(),
                 reason: format!(
                     "expected current generation {:?}, found {:?}",
@@ -1085,7 +1083,7 @@ where
     }
 
     /// Returns the current generation after revalidating its complete runtime tree.
-    fn current_generation(&mut self) -> Result<Option<BuildId>, RuntimePublicationError<E>> {
+    fn current_generation(&mut self) -> Result<Option<BuildId>, BuildPublicationError<E>> {
         self.verify_lock_binding()?;
         let current = self.root.join(CURRENT_POINTER);
 
@@ -1112,7 +1110,7 @@ where
             &generations_path,
         )?;
         let generations_identity = directory_snapshot(&generations, &generations_path)?;
-        let generation_path = self.generation_path(&generation);
+        let generation_path = self.build_path(&generation);
         let generation_directory =
             open_child_directory(&generations, generation.as_str().as_ref(), &generation_path)?;
         let generation_identity = directory_snapshot(&generation_directory, &generation_path)?;
@@ -1151,10 +1149,10 @@ where
         Ok(Some(generation))
     }
 
-    fn validate(&mut self, path: &Path) -> Result<BuildId, RuntimePublicationError<E>> {
+    fn validate(&mut self, path: &Path) -> Result<BuildId, BuildPublicationError<E>> {
         self.verify_root_binding()?;
         let result =
-            (self.validator)(path).map_err(|source| RuntimePublicationError::Validation {
+            (self.validator)(path).map_err(|source| BuildPublicationError::Validation {
                 path: path.to_path_buf(),
                 source,
             })?;
@@ -1167,7 +1165,7 @@ where
         &self,
         transaction: &PublicationTransaction,
         generation: &BuildId,
-    ) -> Result<(), RuntimePublicationStoreError> {
+    ) -> Result<(), BuildPublicationStoreError> {
         transaction.verify_binding()?;
 
         let pending = transaction.path.join(CURRENT_POINTER);
@@ -1196,7 +1194,7 @@ where
         sync_cap_directory(&self.directory, &self.root)
     }
 
-    fn begin_transaction(&self) -> Result<PublicationTransaction, RuntimePublicationStoreError> {
+    fn begin_transaction(&self) -> Result<PublicationTransaction, BuildPublicationStoreError> {
         let transactions = self.root.join(TRANSACTIONS_DIRECTORY);
         let transactions_directory = open_child_directory(
             &self.directory,
@@ -1238,16 +1236,13 @@ where
         ))
     }
 
-    fn generation_path(&self, generation: &BuildId) -> PathBuf {
+    fn build_path(&self, generation: &BuildId) -> PathBuf {
         self.root
             .join(GENERATIONS_DIRECTORY)
             .join(generation.as_str())
     }
 
-    fn verify_stage_ownership(
-        &self,
-        stage: &BuildStage,
-    ) -> Result<(), RuntimePublicationStoreError> {
+    fn verify_stage_ownership(&self, stage: &BuildStage) -> Result<(), BuildPublicationStoreError> {
         let expected_parent = self.root.join(STAGING_DIRECTORY);
 
         if !Arc::ptr_eq(&stage.owner, &self.owner)
@@ -1260,14 +1255,14 @@ where
         {
             return Err(unsafe_path(
                 stage.path(),
-                "stage was not created by this runtime generation store",
+                "stage was not created by this PHP build store",
             ));
         }
 
         stage.verify_binding()
     }
 
-    fn verify_lock_binding(&self) -> Result<(), RuntimePublicationStoreError> {
+    fn verify_lock_binding(&self) -> Result<(), BuildPublicationStoreError> {
         self.verify_root_binding()?;
         verify_opened_file(
             &self.directory,
@@ -1279,7 +1274,7 @@ where
         )
     }
 
-    fn verify_root_binding(&self) -> Result<(), RuntimePublicationStoreError> {
+    fn verify_root_binding(&self) -> Result<(), BuildPublicationStoreError> {
         let current = fs::symlink_metadata(&self.root)
             .map_err(|source| io_error("inspect publication root", &self.root, source))?;
         let opened = self
@@ -1310,7 +1305,7 @@ where
         Ok(())
     }
 
-    fn remove_orphan_stages(&self) -> Result<(), RuntimePublicationStoreError> {
+    fn remove_orphan_stages(&self) -> Result<(), BuildPublicationStoreError> {
         let staging = self.root.join(STAGING_DIRECTORY);
         let staging_directory =
             open_child_directory(&self.directory, STAGING_DIRECTORY.as_ref(), &staging)?;
@@ -1338,7 +1333,7 @@ where
 /// A temporary staging directory inside `<store>/staging/` owned by a
 /// [`BuildPublisher`].
 ///
-/// Write the complete PHP runtime generation into [`Self::path`], then pass
+/// Write the complete PHP build into [`Self::path`], then pass
 /// this value to [`BuildPublisher::publish`] or
 /// [`BuildPublisher::publish_without_activation`]. Dropping an unpublished
 /// stage removes its directory automatically.
@@ -1362,13 +1357,13 @@ impl BuildStage {
         self.owned = false;
     }
 
-    fn verify_binding(&self) -> Result<(), RuntimePublicationStoreError> {
+    fn verify_binding(&self) -> Result<(), BuildPublicationStoreError> {
         verify_opened_directory(
             &self.parent,
             &self.name,
             &self.path,
             &self.directory,
-            "runtime generation stage",
+            "PHP build stage",
         )
     }
 }
@@ -1425,7 +1420,7 @@ impl CurrentPointer {
 fn read_current_pointer(
     root: &Dir,
     root_path: &Path,
-) -> Result<CurrentPointer, RuntimePublicationStoreError> {
+) -> Result<CurrentPointer, BuildPublicationStoreError> {
     let pointer = root_path.join(CURRENT_POINTER);
     let metadata = match root.symlink_metadata(CURRENT_POINTER) {
         Ok(metadata) => metadata,
@@ -1486,18 +1481,18 @@ struct Selection {
 
 /// Why a selection did not happen.
 enum SelectionFailure<E> {
-    Publication(RuntimePublicationError<E>),
+    Publication(BuildPublicationError<E>),
     IdentityMismatch { actual: BuildId },
 }
 
-impl<E> From<RuntimePublicationStoreError> for SelectionFailure<E> {
-    fn from(error: RuntimePublicationStoreError) -> Self {
+impl<E> From<BuildPublicationStoreError> for SelectionFailure<E> {
+    fn from(error: BuildPublicationStoreError) -> Self {
         Self::Publication(error.into())
     }
 }
 
-impl<E> From<RuntimePublicationError<E>> for SelectionFailure<E> {
-    fn from(error: RuntimePublicationError<E>) -> Self {
+impl<E> From<BuildPublicationError<E>> for SelectionFailure<E> {
+    fn from(error: BuildPublicationError<E>) -> Self {
         Self::Publication(error)
     }
 }
@@ -1518,15 +1513,14 @@ impl PublicationTransaction {
     fn record(
         &self,
         intent: &PublicationIntent,
-    ) -> Result<PublicationIntentBinding, RuntimePublicationStoreError> {
+    ) -> Result<PublicationIntentBinding, BuildPublicationStoreError> {
         let path = self.path.join("intent.json");
-        let contents = serde_json::to_vec_pretty(intent).map_err(|source| {
-            RuntimePublicationStoreError::Io {
+        let contents =
+            serde_json::to_vec_pretty(intent).map_err(|source| BuildPublicationStoreError::Io {
                 operation: "serialize publication intent",
                 path: path.clone(),
                 source: io::Error::new(io::ErrorKind::InvalidData, source),
-            }
-        })?;
+            })?;
 
         let mut options = CapOpenOptions::new();
         options
@@ -1570,7 +1564,7 @@ impl PublicationTransaction {
     /// `intent.json` and writes it whole, and nothing else enters the directory
     /// until the intent is recorded. A directory in either state therefore
     /// never named a generation and has nothing to resume.
-    fn is_unrecorded(&self) -> Result<bool, RuntimePublicationStoreError> {
+    fn is_unrecorded(&self) -> Result<bool, BuildPublicationStoreError> {
         match read_directory_names(&self.directory, &self.path)?.as_slice() {
             [] => Ok(true),
             [name] if name == "intent.json" => Ok(open_verified_file(
@@ -1584,7 +1578,7 @@ impl PublicationTransaction {
         }
     }
 
-    fn verify_binding(&self) -> Result<(), RuntimePublicationStoreError> {
+    fn verify_binding(&self) -> Result<(), BuildPublicationStoreError> {
         verify_opened_directory(
             &self.parent,
             &self.name,
@@ -1594,7 +1588,7 @@ impl PublicationTransaction {
         )
     }
 
-    fn remove(&self, operation: &'static str) -> Result<(), RuntimePublicationStoreError> {
+    fn remove(&self, operation: &'static str) -> Result<(), BuildPublicationStoreError> {
         self.verify_binding()?;
         self.directory
             .try_clone()
@@ -1621,7 +1615,7 @@ impl Drop for PublicationTransaction {
 fn read_intent(
     directory: &Dir,
     path: &Path,
-) -> Result<(PublicationIntent, PublicationIntentBinding), RuntimePublicationStoreError> {
+) -> Result<(PublicationIntent, PublicationIntentBinding), BuildPublicationStoreError> {
     let intent_path = path.join("intent.json");
     let (mut file, identity) = open_verified_file(
         directory,
@@ -1655,7 +1649,7 @@ fn read_intent(
         "publication intent",
     )?;
     let intent = serde_json::from_slice::<PublicationIntent>(&contents).map_err(|source| {
-        RuntimePublicationStoreError::Io {
+        BuildPublicationStoreError::Io {
             operation: "parse publication intent",
             path: intent_path.clone(),
             source: io::Error::new(io::ErrorKind::InvalidData, source),
@@ -1683,7 +1677,7 @@ struct PublicationIntentBinding {
 }
 
 impl PublicationIntentBinding {
-    fn verify(&self, directory: &Dir) -> Result<(), RuntimePublicationStoreError> {
+    fn verify(&self, directory: &Dir) -> Result<(), BuildPublicationStoreError> {
         verify_opened_file(
             directory,
             "intent.json".as_ref(),
@@ -1698,7 +1692,7 @@ impl PublicationIntentBinding {
 fn parse_current_target(
     pointer: &Path,
     target: &Path,
-) -> Result<BuildId, RuntimePublicationStoreError> {
+) -> Result<BuildId, BuildPublicationStoreError> {
     let components = target.components().collect::<Vec<_>>();
 
     if components.len() != 2 || components[0] != Component::Normal(GENERATIONS_DIRECTORY.as_ref()) {
@@ -1731,19 +1725,19 @@ struct CurrentGenerationBinding {
 }
 
 impl CurrentGenerationBinding {
-    fn verify_forward(&self, root: &Dir) -> Result<(), RuntimePublicationStoreError> {
+    fn verify_forward(&self, root: &Dir) -> Result<(), BuildPublicationStoreError> {
         self.verify_pointer(root)?;
         self.verify_generations(root)?;
         self.verify_generation()
     }
 
-    fn verify_reverse(&self, root: &Dir) -> Result<(), RuntimePublicationStoreError> {
+    fn verify_reverse(&self, root: &Dir) -> Result<(), BuildPublicationStoreError> {
         self.verify_generation()?;
         self.verify_generations(root)?;
         self.verify_pointer(root)
     }
 
-    fn verify_generation(&self) -> Result<(), RuntimePublicationStoreError> {
+    fn verify_generation(&self) -> Result<(), BuildPublicationStoreError> {
         verify_directory_snapshot(
             &self.generations,
             self.generation.as_str().as_ref(),
@@ -1754,7 +1748,7 @@ impl CurrentGenerationBinding {
         )
     }
 
-    fn verify_generations(&self, root: &Dir) -> Result<(), RuntimePublicationStoreError> {
+    fn verify_generations(&self, root: &Dir) -> Result<(), BuildPublicationStoreError> {
         verify_directory_snapshot(
             root,
             GENERATIONS_DIRECTORY.as_ref(),
@@ -1765,7 +1759,7 @@ impl CurrentGenerationBinding {
         )
     }
 
-    fn verify_pointer(&self, root: &Dir) -> Result<(), RuntimePublicationStoreError> {
+    fn verify_pointer(&self, root: &Dir) -> Result<(), BuildPublicationStoreError> {
         let pointer = root
             .symlink_metadata(CURRENT_POINTER)
             .map_err(|source| io_error("reinspect current pointer", &self.pointer_path, source))?;
@@ -1904,7 +1898,7 @@ fn same_identity(left: &FileSnapshot, right: &FileSnapshot) -> bool {
     left.device == right.device && left.inode == right.inode
 }
 
-fn open_ambient_directory(path: &Path) -> Result<Dir, RuntimePublicationStoreError> {
+fn open_ambient_directory(path: &Path) -> Result<Dir, BuildPublicationStoreError> {
     let before =
         fs::symlink_metadata(path).map_err(|source| io_error("inspect directory", path, source))?;
 
@@ -1943,7 +1937,7 @@ fn open_child_directory(
     parent: &Dir,
     name: &OsStr,
     path: &Path,
-) -> Result<Dir, RuntimePublicationStoreError> {
+) -> Result<Dir, BuildPublicationStoreError> {
     let before = parent
         .symlink_metadata(name)
         .map_err(|source| io_error("inspect directory", path, source))?;
@@ -1969,7 +1963,7 @@ fn open_child_directory(
     parent: &Dir,
     name: &OsStr,
     path: &Path,
-) -> Result<Dir, RuntimePublicationStoreError> {
+) -> Result<Dir, BuildPublicationStoreError> {
     let before = parent
         .symlink_metadata(name)
         .map_err(|source| io_error("inspect directory", path, source))?;
@@ -1998,7 +1992,7 @@ fn verify_opened_directory(
     path: &Path,
     directory: &Dir,
     label: &str,
-) -> Result<(), RuntimePublicationStoreError> {
+) -> Result<(), BuildPublicationStoreError> {
     let opened = directory
         .dir_metadata()
         .map_err(|source| io_error("inspect opened directory", path, source))?;
@@ -2026,7 +2020,7 @@ fn verify_opened_directory(
 fn directory_snapshot(
     directory: &Dir,
     path: &Path,
-) -> Result<FileSnapshot, RuntimePublicationStoreError> {
+) -> Result<FileSnapshot, BuildPublicationStoreError> {
     directory
         .dir_metadata()
         .map(|metadata| cap_snapshot(&metadata))
@@ -2040,7 +2034,7 @@ fn verify_directory_snapshot(
     directory: &Dir,
     expected: FileSnapshot,
     label: &str,
-) -> Result<(), RuntimePublicationStoreError> {
+) -> Result<(), BuildPublicationStoreError> {
     let opened = directory_snapshot(directory, path)?;
     let current = parent
         .symlink_metadata(name)
@@ -2076,7 +2070,7 @@ fn open_verified_file(
     name: &OsStr,
     path: &Path,
     label: &str,
-) -> Result<(File, FileSnapshot), RuntimePublicationStoreError> {
+) -> Result<(File, FileSnapshot), BuildPublicationStoreError> {
     let before = directory
         .symlink_metadata(name)
         .map_err(|source| io_error("inspect file", path, source))?;
@@ -2110,7 +2104,7 @@ fn open_verified_file(
     name: &OsStr,
     path: &Path,
     label: &str,
-) -> Result<(File, FileSnapshot), RuntimePublicationStoreError> {
+) -> Result<(File, FileSnapshot), BuildPublicationStoreError> {
     let before = directory
         .symlink_metadata(name)
         .map_err(|source| io_error("inspect file", path, source))?;
@@ -2140,8 +2134,8 @@ fn open_verified_file(
     _name: &OsStr,
     _path: &Path,
     _label: &str,
-) -> Result<(File, FileSnapshot), RuntimePublicationStoreError> {
-    Err(RuntimePublicationStoreError::UnsupportedPlatform)
+) -> Result<(File, FileSnapshot), BuildPublicationStoreError> {
+    Err(BuildPublicationStoreError::UnsupportedPlatform)
 }
 
 fn verify_new_file(
@@ -2150,7 +2144,7 @@ fn verify_new_file(
     path: &Path,
     file: &File,
     label: &str,
-) -> Result<FileSnapshot, RuntimePublicationStoreError> {
+) -> Result<FileSnapshot, BuildPublicationStoreError> {
     let metadata = file
         .metadata()
         .map_err(|source| io_error("inspect opened file", path, source))?;
@@ -2169,7 +2163,7 @@ fn verify_opened_file(
     file: &File,
     expected: &FileSnapshot,
     label: &str,
-) -> Result<(), RuntimePublicationStoreError> {
+) -> Result<(), BuildPublicationStoreError> {
     let opened = file
         .metadata()
         .map_err(|source| io_error("inspect opened file", path, source))?;
@@ -2205,15 +2199,15 @@ fn verify_opened_file(
     _file: &File,
     _expected: &FileSnapshot,
     _label: &str,
-) -> Result<(), RuntimePublicationStoreError> {
-    Err(RuntimePublicationStoreError::UnsupportedPlatform)
+) -> Result<(), BuildPublicationStoreError> {
+    Err(BuildPublicationStoreError::UnsupportedPlatform)
 }
 
 fn ensure_managed_directory(
     root: &Path,
     directory: &Dir,
     name: &str,
-) -> Result<(), RuntimePublicationStoreError> {
+) -> Result<(), BuildPublicationStoreError> {
     let path = root.join(name);
 
     match directory.symlink_metadata(name) {
@@ -2235,7 +2229,7 @@ fn ensure_managed_directory(
     }
 }
 
-fn ensure_directory(path: &Path, reason: &str) -> Result<(), RuntimePublicationStoreError> {
+fn ensure_directory(path: &Path, reason: &str) -> Result<(), BuildPublicationStoreError> {
     let metadata =
         fs::symlink_metadata(path).map_err(|source| io_error("inspect directory", path, source))?;
 
@@ -2257,7 +2251,7 @@ fn validate_bound_runtime_tree(
     root: &Dir,
     path: &Path,
     require_read_only: bool,
-) -> Result<(), RuntimePublicationStoreError> {
+) -> Result<(), BuildPublicationStoreError> {
     let root_identity = directory_snapshot(root, path)?;
     let mut pending = vec![(PathBuf::new(), path.to_path_buf(), 0, root_identity)];
     let mut observed = Vec::new();
@@ -2276,10 +2270,7 @@ fn validate_bound_runtime_tree(
 
         #[cfg(unix)]
         if require_read_only && current.mode & 0o222 != 0 {
-            return Err(unsafe_path(
-                &directory_path,
-                "runtime generation must be read-only",
-            ));
+            return Err(unsafe_path(&directory_path, "PHP build must be read-only"));
         }
 
         let entries = directory
@@ -2317,10 +2308,7 @@ fn validate_bound_runtime_tree(
 
             #[cfg(unix)]
             if require_read_only && metadata.mode() & 0o222 != 0 {
-                return Err(unsafe_path(
-                    &entry_path,
-                    "runtime generation must be read-only",
-                ));
+                return Err(unsafe_path(&entry_path, "PHP build must be read-only"));
             }
 
             if metadata.is_dir() {
@@ -2356,10 +2344,7 @@ fn validate_bound_runtime_tree(
                         & 0o222
                         != 0
                 {
-                    return Err(unsafe_path(
-                        &entry_path,
-                        "runtime generation must be read-only",
-                    ));
+                    return Err(unsafe_path(&entry_path, "PHP build must be read-only"));
                 }
 
                 #[cfg(windows)]
@@ -2372,10 +2357,7 @@ fn validate_bound_runtime_tree(
                         .permissions()
                         .readonly()
                 {
-                    return Err(unsafe_path(
-                        &entry_path,
-                        "runtime generation must be read-only",
-                    ));
+                    return Err(unsafe_path(&entry_path, "PHP build must be read-only"));
                 }
 
                 verify_opened_file(
@@ -2420,15 +2402,15 @@ fn validate_bound_runtime_tree(
     _root: &Dir,
     _path: &Path,
     _require_read_only: bool,
-) -> Result<(), RuntimePublicationStoreError> {
-    Err(RuntimePublicationStoreError::UnsupportedPlatform)
+) -> Result<(), BuildPublicationStoreError> {
+    Err(BuildPublicationStoreError::UnsupportedPlatform)
 }
 
 fn open_relative_directory(
     root: &Dir,
     relative: &Path,
     root_path: &Path,
-) -> Result<Dir, RuntimePublicationStoreError> {
+) -> Result<Dir, BuildPublicationStoreError> {
     let mut directory = root
         .try_clone()
         .map_err(|source| io_error("clone runtime tree root", root_path, source))?;
@@ -2449,11 +2431,11 @@ fn open_relative_directory(
     Ok(directory)
 }
 
-fn validate_tree_shape(path: &Path) -> Result<(), RuntimePublicationStoreError> {
+fn validate_tree_shape(path: &Path) -> Result<(), BuildPublicationStoreError> {
     let directory = open_ambient_directory(path)?;
     validate_bound_runtime_tree(&directory, path, false)?;
 
-    directory_sync::validate_tree(path).map_err(|error| match error {
+    directory_sync::ensure_safe_tree(path).map_err(|error| match error {
         directory_sync::DirectorySyncError::Unsafe { path, reason } => unsafe_path(&path, reason),
         directory_sync::DirectorySyncError::Io {
             operation,
@@ -2468,7 +2450,7 @@ fn freeze_child_tree(
     parent: &Dir,
     name: &OsStr,
     path: &Path,
-) -> Result<(), RuntimePublicationStoreError> {
+) -> Result<(), BuildPublicationStoreError> {
     let directory = open_child_directory(parent, name, path)?;
     validate_bound_runtime_tree(&directory, path, false)?;
     let mut entry_count = 0;
@@ -2482,7 +2464,7 @@ fn freeze_directory(
     path: &Path,
     depth: usize,
     entry_count: &mut usize,
-) -> Result<(), RuntimePublicationStoreError> {
+) -> Result<(), BuildPublicationStoreError> {
     let names = read_directory_names(directory, path)?;
 
     for name in names {
@@ -2581,7 +2563,7 @@ fn freeze_directory(
     path: &Path,
     depth: usize,
     entry_count: &mut usize,
-) -> Result<(), RuntimePublicationStoreError> {
+) -> Result<(), BuildPublicationStoreError> {
     let names = read_directory_names(directory, path)?;
 
     for name in names {
@@ -2688,16 +2670,16 @@ fn freeze_child_tree(
     _parent: &Dir,
     _name: &OsStr,
     _path: &Path,
-) -> Result<(), RuntimePublicationStoreError> {
-    Err(RuntimePublicationStoreError::UnsupportedPlatform)
+) -> Result<(), BuildPublicationStoreError> {
+    Err(BuildPublicationStoreError::UnsupportedPlatform)
 }
 
 #[cfg(any(unix, windows))]
-fn validate_tree_frozen(path: &Path) -> Result<(), RuntimePublicationStoreError> {
+fn validate_tree_frozen(path: &Path) -> Result<(), BuildPublicationStoreError> {
     let directory = open_ambient_directory(path)?;
     validate_bound_runtime_tree(&directory, path, true)?;
 
-    directory_sync::validate_read_only_tree(path).map_err(|error| match error {
+    directory_sync::ensure_read_only_tree(path).map_err(|error| match error {
         directory_sync::DirectorySyncError::Unsafe { path, reason } => unsafe_path(&path, reason),
         directory_sync::DirectorySyncError::Io {
             operation,
@@ -2708,11 +2690,11 @@ fn validate_tree_frozen(path: &Path) -> Result<(), RuntimePublicationStoreError>
 }
 
 #[cfg(not(any(unix, windows)))]
-fn validate_tree_frozen(_path: &Path) -> Result<(), RuntimePublicationStoreError> {
-    Err(RuntimePublicationStoreError::UnsupportedPlatform)
+fn validate_tree_frozen(_path: &Path) -> Result<(), BuildPublicationStoreError> {
+    Err(BuildPublicationStoreError::UnsupportedPlatform)
 }
 
-fn sync_tree(path: &Path) -> Result<(), RuntimePublicationStoreError> {
+fn sync_tree(path: &Path) -> Result<(), BuildPublicationStoreError> {
     let directory = open_ambient_directory(path)?;
     validate_bound_runtime_tree(&directory, path, false)?;
 
@@ -2730,7 +2712,7 @@ fn sync_tree(path: &Path) -> Result<(), RuntimePublicationStoreError> {
 fn open_lock_file(
     root: &Path,
     directory: &Dir,
-) -> Result<(File, FileSnapshot, bool), RuntimePublicationStoreError> {
+) -> Result<(File, FileSnapshot, bool), BuildPublicationStoreError> {
     let path = root.join(LOCK_FILE);
     let mut create = CapOpenOptions::new();
     create
@@ -2778,18 +2760,18 @@ fn open_lock_file(
 fn open_lock_file(
     _root: &Path,
     _directory: &Dir,
-) -> Result<(File, FileSnapshot, bool), RuntimePublicationStoreError> {
-    Err(RuntimePublicationStoreError::UnsupportedPlatform)
+) -> Result<(File, FileSnapshot, bool), BuildPublicationStoreError> {
+    Err(BuildPublicationStoreError::UnsupportedPlatform)
 }
 
 /// Windows has no directory sync.
 #[cfg(windows)]
-fn sync_cap_directory(_directory: &Dir, _path: &Path) -> Result<(), RuntimePublicationStoreError> {
+fn sync_cap_directory(_directory: &Dir, _path: &Path) -> Result<(), BuildPublicationStoreError> {
     Ok(())
 }
 
 #[cfg(not(windows))]
-fn sync_cap_directory(directory: &Dir, path: &Path) -> Result<(), RuntimePublicationStoreError> {
+fn sync_cap_directory(directory: &Dir, path: &Path) -> Result<(), BuildPublicationStoreError> {
     directory_sync::readable_directory(directory)
         .and_then(|directory| directory.sync_all())
         .map_err(|source| io_error("sync directory", path, source))
@@ -2799,7 +2781,7 @@ fn sync_cap_directory(directory: &Dir, path: &Path) -> Result<(), RuntimePublica
 fn read_directory_names(
     directory: &Dir,
     path: &Path,
-) -> Result<Vec<OsString>, RuntimePublicationStoreError> {
+) -> Result<Vec<OsString>, BuildPublicationStoreError> {
     let mut names = Vec::new();
     let entries = directory
         .entries()
@@ -2824,7 +2806,7 @@ fn read_directory_names(
     Ok(names)
 }
 
-fn path_exists(path: &Path) -> Result<bool, RuntimePublicationStoreError> {
+fn path_exists(path: &Path) -> Result<bool, BuildPublicationStoreError> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -2836,7 +2818,7 @@ fn cap_path_exists(
     directory: &Dir,
     name: &OsStr,
     path: &Path,
-) -> Result<bool, RuntimePublicationStoreError> {
+) -> Result<bool, BuildPublicationStoreError> {
     match directory.symlink_metadata(name) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -2850,7 +2832,7 @@ fn create_relative_pointer(
     name: &OsStr,
     path: &Path,
     target: &Path,
-) -> Result<(), RuntimePublicationStoreError> {
+) -> Result<(), BuildPublicationStoreError> {
     directory
         .symlink(target, name)
         .map_err(|source| io_error("create current pointer", path, source))
@@ -2862,23 +2844,19 @@ fn create_relative_pointer(
     _name: &OsStr,
     _path: &Path,
     _target: &Path,
-) -> Result<(), RuntimePublicationStoreError> {
-    Err(RuntimePublicationStoreError::UnsupportedPlatform)
+) -> Result<(), BuildPublicationStoreError> {
+    Err(BuildPublicationStoreError::UnsupportedPlatform)
 }
 
-fn unsafe_path(path: &Path, reason: impl Into<String>) -> RuntimePublicationStoreError {
-    RuntimePublicationStoreError::UnsafePath {
+fn unsafe_path(path: &Path, reason: impl Into<String>) -> BuildPublicationStoreError {
+    BuildPublicationStoreError::UnsafePath {
         path: path.to_path_buf(),
         reason: reason.into(),
     }
 }
 
-fn io_error(
-    operation: &'static str,
-    path: &Path,
-    source: io::Error,
-) -> RuntimePublicationStoreError {
-    RuntimePublicationStoreError::Io {
+fn io_error(operation: &'static str, path: &Path, source: io::Error) -> BuildPublicationStoreError {
+    BuildPublicationStoreError::Io {
         operation,
         path: path.to_path_buf(),
         source,

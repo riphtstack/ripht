@@ -50,13 +50,10 @@ fn classes() -> Vec<OwnedClass> {
 
 #[test]
 fn an_object_reads_only_the_value_its_constructor_stored() {
-    native::configure_owned_classes(
-        SapiConfig::new(),
-        &[],
-        Vec::new(),
-        classes(),
-    )
-    .expect("configure precedes the first start in this binary");
+    native::Registrations::new()
+        .owned_classes(classes())
+        .configure(SapiConfig::new())
+        .expect("configure precedes the first start in this binary");
     Engine::start().expect("the engine starts with owned classes");
 
     let result = Engine::execute_cli(CliRequest::new().build_inline(

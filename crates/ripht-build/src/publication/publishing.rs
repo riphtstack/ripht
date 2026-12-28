@@ -14,13 +14,13 @@ use std::path::Path;
 use crate::tree_identity::{TreeIdentityError, copy_tree, tree_sha256};
 
 use super::store::{
-    BuildName, BuildSelector, BuildState, BuildStoreError, IDENTITY_LIMITS,
-    RuntimeSelectDisposition, RuntimeSelectOutcome,
+    BuildName, BuildSelectDisposition, BuildSelectOutcome, BuildSelector, BuildState,
+    BuildStoreError, IDENTITY_LIMITS,
 };
 use super::{
-    Acquisition, BuildId, BuildIdError, BuildPublicationStore, GENERATIONS_DIRECTORY, LockWait,
-    RuntimeActivationMode, RuntimePublicationError, RuntimePublicationOutcome, SelectionFailure,
-    open_child_directory,
+    Acquisition, BuildActivationMode, BuildId, BuildIdError, BuildPublicationError,
+    BuildPublicationOutcome, BuildPublicationStore, GENERATIONS_DIRECTORY, LockWait,
+    SelectionFailure, open_child_directory,
 };
 use super::{named, reader};
 
@@ -54,11 +54,11 @@ where
 
 /// Restores the caller's error type from a publisher failure.
 pub(super) fn publication_error<E>(
-    error: RuntimePublicationError<StoreValidation<E>>,
+    error: BuildPublicationError<StoreValidation<E>>,
 ) -> BuildStoreError<E> {
     match error {
-        RuntimePublicationError::Store(error) => BuildStoreError::Storage(error),
-        RuntimePublicationError::Validation { path, source } => match source {
+        BuildPublicationError::Store(error) => BuildStoreError::Storage(error),
+        BuildPublicationError::Validation { path, source } => match source {
             StoreValidation::Structure(source) => BuildStoreError::Validation { path, source },
             StoreValidation::Identity(source) => BuildStoreError::Identity { path, source },
             StoreValidation::Digest(error) => BuildStoreError::Digest(error),
@@ -71,8 +71,8 @@ pub(super) fn install<V, E>(
     root: &Path,
     validator: &V,
     source: &Path,
-    activation: Option<RuntimeActivationMode>,
-) -> Result<RuntimePublicationOutcome, BuildStoreError<E>>
+    activation: Option<BuildActivationMode>,
+) -> Result<BuildPublicationOutcome, BuildStoreError<E>>
 where
     V: Fn(&Path) -> Result<(), E>,
 {
@@ -83,14 +83,14 @@ pub(super) fn install_with_name<V, E>(
     root: &Path,
     validator: &V,
     source: &Path,
-    activation: Option<RuntimeActivationMode>,
+    activation: Option<BuildActivationMode>,
     name: Option<&BuildName>,
-) -> Result<RuntimePublicationOutcome, BuildStoreError<E>>
+) -> Result<BuildPublicationOutcome, BuildStoreError<E>>
 where
     V: Fn(&Path) -> Result<(), E>,
 {
     if let Some(name) = name {
-        named::require_concrete_name(name)?;
+        named::ensure_concrete_name(name)?;
     }
     let store = BuildPublicationStore::open(root)?;
     let acquisition = match activation {
@@ -125,7 +125,7 @@ where
         }
     })?;
     if let Some(name) = name {
-        named::require_name_version(name, &stage.path().join("prefix"))?;
+        named::ensure_name_matches_version(name, &stage.path().join("prefix"))?;
     }
 
     let outcome = match activation {
@@ -145,7 +145,7 @@ pub(super) fn select<V, E>(
     root: &Path,
     validator: &V,
     selector: &BuildSelector,
-) -> Result<RuntimeSelectOutcome, BuildStoreError<E>>
+) -> Result<BuildSelectOutcome, BuildStoreError<E>>
 where
     V: Fn(&Path) -> Result<(), E>,
     E: fmt::Display,
@@ -193,13 +193,13 @@ where
     }
 
     match publisher.select_existing(&generation) {
-        Ok(selection) => Ok(RuntimeSelectOutcome {
+        Ok(selection) => Ok(BuildSelectOutcome {
             build_id: generation,
             previous: reader::textual_pointer_view(&selection.previous),
             disposition: if selection.switched {
-                RuntimeSelectDisposition::Switched
+                BuildSelectDisposition::Switched
             } else {
-                RuntimeSelectDisposition::AlreadyCurrent
+                BuildSelectDisposition::AlreadyCurrent
             },
         }),
         Err(SelectionFailure::Publication(error)) => Err(publication_error(error)),

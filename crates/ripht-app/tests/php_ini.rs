@@ -1,10 +1,10 @@
 use std::fs;
 
 use ripht_app::{
-    ConfigBuilder, ConfigError, ConfigOverrides, ConfigSource, RiphtConfig, SourceLocation,
+    Config, ConfigBuilder, ConfigError, ConfigOverrides, ConfigSource, SourceLocation,
 };
 
-fn entries(config: &RiphtConfig) -> Vec<(String, String, ConfigSource)> {
+fn entries(config: &Config) -> Vec<(String, String, ConfigSource)> {
     config
         .php_ini()
         .map(|(name, value, origin)| (name.to_owned(), value.to_owned(), origin.winner().source))

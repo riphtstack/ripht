@@ -14,22 +14,22 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use ripht::Config;
 use ripht::PhpBuildError;
-use ripht::RiphtConfig;
 use ripht::advanced::build::{
-    BuildStore, PhpRelease, RuntimeGcOptions, RuntimePublicationDisposition,
-    RuntimePublicationOutcome, RuntimeVerification,
+    BuildCleanMode, BuildPublicationDisposition, BuildPublicationOutcome, BuildStore,
+    BuildVerificationMode, PhpRelease,
 };
 use ripht::build::{
-    BuildEntry, BuildId, BuildName, BuildSelection, BuildStoreListing, BuildVerification,
-    CurrentBuild, RuntimeGcReport,
+    BuildCleanReport, BuildEntry, BuildId, BuildName, BuildSelection, BuildStoreListing,
+    BuildVerification, CurrentBuild,
 };
 use ripht::config::ConfigOverrides;
 use serde::Serialize;
 
 use crate::bundled::{StoreError, Validator, load_bundle, made_by_older_ripht, store_failure};
 use crate::locations::{
-    global_runtime_store_path, home_problem, resolve_php_config, ripht_home, runtime_store_path,
+    global_build_store, home_problem, resolve_php_config, ripht_home, runtime_store_path,
     settings_problem,
 };
 use crate::problem::{JsonProblem, Problem};
@@ -48,7 +48,7 @@ pub(crate) use build::build;
 pub(crate) struct Session {
     label: &'static str,
     json: bool,
-    config: Option<RiphtConfig>,
+    config: Option<Config>,
     store: BuildStore<Validator>,
 }
 
@@ -79,7 +79,7 @@ pub(crate) fn select(
             Some("config"),
             Problem::reported(
                 "global_runtime_store_conflict",
-                "Remove --runtime-store when using --global. Set RIPHT_RUNTIME_STORE or RIPHT_HOME to an absolute directory to change where Ripht keeps its global builds.",
+                "Remove --runtime-store when using --global. Set RIPHT_BUILD_STORE or RIPHT_HOME to an absolute directory to change where Ripht keeps its global builds.",
             ),
         ));
     }
@@ -223,7 +223,7 @@ impl Session {
     ) -> Result<Self, Box<dyn Error>> {
         let failed = |problem| render_problem(json, label, Some("config"), problem);
         let (config, store_path) = if global {
-            let store_path = global_runtime_store_path()
+            let store_path = global_build_store()
                 .and_then(|store| {
                     store.ok_or_else(|| io::Error::other("Cannot find your home directory."))
                 })
@@ -231,7 +231,7 @@ impl Session {
             (None, store_path)
         } else {
             let mut overrides = ConfigOverrides::default();
-            overrides.runtime_store = runtime_store;
+            overrides.build_store = runtime_store;
             let config = resolve_php_config(Path::new("."), config_file, overrides)
                 .map_err(|error| failed(settings_problem(error.as_ref())))?;
             let store_path =
@@ -335,7 +335,7 @@ impl Session {
         let older = names
             .iter()
             .filter_map(|(name, id)| {
-                made_by_older_ripht(&self.store.generation_path(id)).map(|error| (name, error))
+                made_by_older_ripht(&self.store.build_path(id)).map(|error| (name, error))
             })
             .collect::<std::collections::BTreeMap<_, _>>();
         let mut text = if names.is_empty() {
@@ -379,14 +379,14 @@ impl Session {
     /// Reports a generation that was published, or found already published.
     fn render_publication(
         &self,
-        outcome: &RuntimePublicationOutcome,
+        outcome: &BuildPublicationOutcome,
         name: &BuildName,
     ) -> Result<(), Box<dyn Error>> {
         let text = match outcome.disposition {
-            RuntimePublicationDisposition::Published => {
+            BuildPublicationDisposition::Published => {
                 format!("Installed PHP build {name}.")
             }
-            RuntimePublicationDisposition::Reused => {
+            BuildPublicationDisposition::Reused => {
                 format!("PHP build {name} is already installed.")
             }
         };
@@ -405,18 +405,22 @@ impl Session {
     pub(crate) fn gc(&self, dry_run: bool) -> Result<(), Box<dyn Error>> {
         let report = self
             .store
-            .gc(RuntimeGcOptions { dry_run })
+            .clean(if dry_run {
+                BuildCleanMode::DryRun
+            } else {
+                BuildCleanMode::Apply
+            })
             .map_err(|error| self.fail(&error))?;
 
         self.render(&GcData::new(&report), &gc_text(&report), None)
     }
 }
 
-fn verification(verify: bool) -> RuntimeVerification {
+fn verification(verify: bool) -> BuildVerificationMode {
     if verify {
-        RuntimeVerification::Full
+        BuildVerificationMode::Full
     } else {
-        RuntimeVerification::Structural
+        BuildVerificationMode::Structural
     }
 }
 
@@ -578,12 +582,12 @@ struct GcData<'a> {
 }
 
 impl<'a> GcData<'a> {
-    fn new(report: &'a RuntimeGcReport) -> Self {
+    fn new(report: &'a BuildCleanReport) -> Self {
         Self {
-            dry_run: report.dry_run,
+            dry_run: report.is_dry_run(),
             current: PointerView::new(&report.current),
             retired: report
-                .retired
+                .removed
                 .iter()
                 .map(|generation| generation.as_str())
                 .collect(),
@@ -666,15 +670,15 @@ fn list_text(listing: &BuildStoreListing) -> String {
     lines.join("\n")
 }
 
-fn gc_text(report: &RuntimeGcReport) -> String {
+fn gc_text(report: &BuildCleanReport) -> String {
     let mut lines = Vec::new();
-    let retire = if report.dry_run {
+    let retire = if report.is_dry_run() {
         "would retire"
     } else {
         "retired"
     };
 
-    for generation in &report.retired {
+    for generation in &report.removed {
         lines.push(format!("{retire} {generation}"));
     }
 

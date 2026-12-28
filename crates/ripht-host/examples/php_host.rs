@@ -1,6 +1,6 @@
 //! A PHP application served end to end: real files on disk in, HTTP out.
 //!
-//! Serves `examples/fixtures`, an application in the CodeIgniter shape. Its
+//! Serves `examples/fixtures`, an application in the auto-routed controller shape. Its
 //! front controller does *auto-routing* — the URL picks a controller file, the
 //! next segment names a method on the class that file declares, and the rest
 //! become that method's arguments. The controllers are plain classes holding
@@ -20,9 +20,9 @@
 //! /status.json                static, json                static, json
 //! /                           Home::index()               Home::index()
 //! /about                      Home::about()               404
-//! /api/v1/foo/getUsers        Api\V1\Foo::getUsers()      404
-//! /api/v1/foo.php/getUsers    the same, extension ignored 404
-//! /api/v1/foo/getUser/2       Api\V1\Foo::getUser('2')    404
+//! /api/v1/users/getUsers        Api\V1\Users::getUsers()      404
+//! /api/v1/users.php/getUsers    the same, extension ignored 404
+//! /api/v1/users/getUser/2       Api\V1\Users::getUser('2')    404
 //! /api/v1/ping.php            the single-file endpoint    the same
 //! /api/v1/ping.php/xyz        router 404                  ping.php, PATH_INFO=/xyz
 //! ```
@@ -53,7 +53,7 @@ mod private_php_worker {
     use ripht_php_sapi::{Engine, SapiConfig, SapiError};
     use ripht_php_worker::{
         PhpWorker, WorkerEngine, WorkerRuntimeIdentity, WorkerRuntimeIdentityError,
-        trace_observer_requested,
+        is_trace_observer_requested,
     };
 
     #[derive(Debug)]
@@ -100,7 +100,7 @@ mod private_php_worker {
         Engine::configure(
             SapiConfig::new()
                 .sapi_name("embed")
-                .function_tracing(trace_observer_requested()),
+                .function_tracing(is_trace_observer_requested()),
         )?;
         // The bootstrap owns engine startup, so a worker that cannot start its
         // engine never announces itself ready.
@@ -153,7 +153,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     while let Some(argument) = args.next() {
         match argument.as_str() {
-            "--addr" => address = value(&mut args, "--addr")?,
+            "--address" => address = value(&mut args, "--address")?,
             "--root" => root = PathBuf::from(value(&mut args, "--root")?),
             "--mode" => {
                 mode = match value(&mut args, "--mode")?.as_str() {

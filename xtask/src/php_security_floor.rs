@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use clap::Args;
-use ripht_runtime_manifest::{PHP_SECURITY_FLOOR, PhpRelease, check_php_release, security_floor};
+use ripht_runtime_manifest::{PHP_SECURITY_FLOOR, PhpRelease, ensure_php_release, security_floor};
 
 use crate::DynResult;
 
@@ -54,7 +54,7 @@ pub(crate) fn run(args: PhpSecurityFloor) -> DynResult<()> {
     }
     for (path, version) in &pins {
         println!("pin {version} in {}", path.display());
-        if let Err(error) = check_php_release(version) {
+        if let Err(error) = ensure_php_release(version) {
             problems.push(format!("{}: {error}", path.display()));
         }
     }

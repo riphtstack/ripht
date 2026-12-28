@@ -118,7 +118,7 @@ fn hold(end: &'static str, dir: &Path, port: u16) -> Result<ExecutionReport, Box
     if let Some(canceller) = canceller {
         canceller
             .join()
-            .map_err(|_| "the cancelling thread panicked")??;
+            .map_err(|_| "the canceling thread panicked")??;
     }
 
     Ok(report)

@@ -1,13 +1,13 @@
 #![cfg(unix)]
 
 use ripht_build::{
-    BuildSapi, PackageSourcePolicy, ResolvedArtifact, ResolvedArtifactKind, RuntimeBuildLock,
-    RuntimePublicationInputsError, RuntimeRecipe, validate_runtime_publication_inputs,
+    BuildPublicationInputsError, BuildSapi, PackageSourcePolicy, ResolvedArtifact,
+    ResolvedArtifactKind, RuntimeBuildLock, RuntimeRecipe, ensure_build_publication_inputs,
 };
 use ripht_runtime_manifest::{
     BuiltExtensions, ExtensionInputs, ProviderPin, RuntimeArtifactDigests, RuntimeArtifacts,
-    RuntimeLicenseEntry, RuntimeLicenseManifest, RuntimeProfileMetadata, RuntimeProvenance,
-    RuntimeSapi, RuntimeTargetTriple, ThreadModel,
+    RuntimeLicenseEntry, RuntimeLicenseManifest, RuntimeProfile, RuntimeProfileInput,
+    RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
 };
 
 fn recipe() -> RuntimeRecipe {
@@ -42,22 +42,22 @@ fn artifact(name: &str, digest: char) -> ResolvedArtifact {
     .unwrap()
 }
 
-fn profile() -> RuntimeProfileMetadata {
-    RuntimeProfileMetadata::new(
-        "sha256:runtime",
-        "4".repeat(64),
-        "8.5.14",
-        RuntimeSapi::Embed,
-        ThreadModel::Nts,
-        RuntimeTargetTriple::new("aarch64-apple-darwin").unwrap(),
-        BuiltExtensions::default(),
-        RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
-        RuntimeArtifactDigests::new("5".repeat(64), "6".repeat(64)).unwrap(),
-        RuntimeProvenance::new("static-php-cli")
+fn profile() -> RuntimeProfile {
+    RuntimeProfile::new(RuntimeProfileInput {
+        runtime_fingerprint: "sha256:runtime".into(),
+        build_lock_sha256: "4".repeat(64),
+        php_version: "8.5.14".into(),
+        sapi: RuntimeSapi::Embed,
+        thread_model: ThreadModel::Nts,
+        target: RuntimeTargetTriple::new("aarch64-apple-darwin").unwrap(),
+        extensions: BuiltExtensions::default(),
+        artifacts: RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
+        artifact_digests: RuntimeArtifactDigests::new("5".repeat(64), "6".repeat(64)).unwrap(),
+        provenance: RuntimeProvenance::new("static-php-cli")
             .unwrap()
             .with_provider_version("3.0.0-alpha.1+ripht.1")
             .unwrap(),
-    )
+    })
     .unwrap()
 }
 
@@ -77,6 +77,7 @@ fn publication_inputs_require_exact_provider_and_artifact_identity() {
     let build_lock = RuntimeBuildLock::new(
         &recipe,
         provider('1'),
+        BuiltExtensions::default(),
         vec![artifact("php", '2'), artifact("zlib", '3')],
     )
     .unwrap();
@@ -87,14 +88,14 @@ fn publication_inputs_require_exact_provider_and_artifact_identity() {
     )
     .unwrap();
 
-    validate_runtime_publication_inputs(&build_lock, &valid).unwrap();
+    ensure_build_publication_inputs(&build_lock, &valid).unwrap();
 
     let missing =
         RuntimeLicenseManifest::new(&profile(), provider('1'), vec![license_entry("php", '7')])
             .unwrap();
     assert!(matches!(
-        validate_runtime_publication_inputs(&build_lock, &missing).unwrap_err(),
-        RuntimePublicationInputsError::MissingLicenseArtifact { artifact }
+        ensure_build_publication_inputs(&build_lock, &missing).unwrap_err(),
+        BuildPublicationInputsError::MissingLicenseArtifact { artifact }
             if artifact == "zlib"
     ));
 
@@ -109,8 +110,8 @@ fn publication_inputs_require_exact_provider_and_artifact_identity() {
     )
     .unwrap();
     assert!(matches!(
-        validate_runtime_publication_inputs(&build_lock, &extra).unwrap_err(),
-        RuntimePublicationInputsError::UnexpectedLicenseArtifact { artifact }
+        ensure_build_publication_inputs(&build_lock, &extra).unwrap_err(),
+        BuildPublicationInputsError::UnexpectedLicenseArtifact { artifact }
             if artifact == "curl"
     ));
 
@@ -121,7 +122,7 @@ fn publication_inputs_require_exact_provider_and_artifact_identity() {
     )
     .unwrap();
     assert!(matches!(
-        validate_runtime_publication_inputs(&build_lock, &foreign_provider).unwrap_err(),
-        RuntimePublicationInputsError::ProviderMismatch
+        ensure_build_publication_inputs(&build_lock, &foreign_provider).unwrap_err(),
+        BuildPublicationInputsError::ProviderMismatch
     ));
 }

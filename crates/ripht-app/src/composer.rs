@@ -89,7 +89,7 @@ impl ComposerAutoload {
 
 /// Parsed metadata from a project's `composer.json`.
 ///
-/// Accessed via [`ProjectDescriptor::composer`](crate::ProjectDescriptor::composer)
+/// Accessed via [`Project::composer`](crate::Project::composer)
 /// or parsed directly from a [`ComposerLocation`] with [`parse_composer`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ComposerProject {

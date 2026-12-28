@@ -16,7 +16,7 @@ use ripht_build::BuildTree;
 #[cfg(unix)]
 use ripht_build::RuntimeBuildLock;
 #[cfg(unix)]
-use ripht_runtime_manifest::RuntimeProfileMetadata;
+use ripht_runtime_manifest::RuntimeProfile;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use zip::write::SimpleFileOptions;
@@ -570,9 +570,8 @@ fn validate_generation(
 ) -> DynResult<()> {
     let stage: Value = serde_json::from_slice(&fs::read(artifact.join("stage.json"))?)?;
     let lock = RuntimeBuildLock::from_json(&stage["build_lock"].to_string())?;
-    let profile = RuntimeProfileMetadata::from_json(&fs::read_to_string(
-        generation.join("ripht-runtime.json"),
-    )?)?;
+    let profile =
+        RuntimeProfile::from_json(&fs::read_to_string(generation.join("ripht-runtime.json"))?)?;
 
     if profile.php_version() != release.php_version
         || profile.build_lock_sha256() != lock.sha256()?

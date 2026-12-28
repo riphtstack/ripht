@@ -4,8 +4,7 @@ use std::fs;
 use std::path::Path;
 
 use ripht_build::{
-    BuildSapi, PackageSourcePolicy, ProviderOutputError, ResolvedArtifactKind, RuntimeRecipe,
-    StaticPhpCliOutputReadError, read_static_php_cli_output, source_build_lock,
+    BuildSapi, PackageSourcePolicy, ResolvedArtifactKind, RuntimeRecipe, static_php_cli,
 };
 use ripht_runtime_manifest::{ExtensionInputs, ProviderPin, RuntimeTargetTriple};
 use serde_json::{Map, Value, json};
@@ -239,10 +238,10 @@ fn a_windows_run_binds_a_source_build_lock() {
     fixture_for_target(workspace.path(), false, "windows-x86_64", None);
     let recipe = windows_recipe(PackageSourcePolicy::SourceOnly);
 
-    let output = read_static_php_cli_output(&recipe, workspace.path()).unwrap();
-    let lock = source_build_lock(&recipe, output, windows_source_pin()).unwrap();
+    let output = static_php_cli::read_output(&recipe, workspace.path()).unwrap();
+    let lock = static_php_cli::source_build_lock(&recipe, output, windows_source_pin()).unwrap();
 
-    lock.validate_recipe(&recipe).unwrap();
+    lock.ensure_recipe(&recipe).unwrap();
     assert_eq!(lock.provider(), &windows_source_pin());
     assert_eq!(
         lock.artifacts()
@@ -262,10 +261,10 @@ fn a_prefer_binary_windows_lock_takes_only_the_hosted_icu_as_a_binary() {
     windows_fixture_with_hosted_icu(workspace.path());
     let recipe = windows_recipe(PackageSourcePolicy::PreferBinary);
 
-    let output = read_static_php_cli_output(&recipe, workspace.path()).unwrap();
-    let lock = source_build_lock(&recipe, output, windows_source_pin()).unwrap();
+    let output = static_php_cli::read_output(&recipe, workspace.path()).unwrap();
+    let lock = static_php_cli::source_build_lock(&recipe, output, windows_source_pin()).unwrap();
 
-    lock.validate_recipe(&recipe).unwrap();
+    lock.ensure_recipe(&recipe).unwrap();
     assert_eq!(
         lock.artifacts()
             .iter()
@@ -278,12 +277,12 @@ fn a_prefer_binary_windows_lock_takes_only_the_hosted_icu_as_a_binary() {
         ]
     );
     assert!(matches!(
-        read_static_php_cli_output(
+        static_php_cli::read_output(
             &windows_recipe(PackageSourcePolicy::SourceOnly),
             workspace.path()
         )
         .unwrap_err(),
-        StaticPhpCliOutputReadError::MissingResolvedInput { artifact, .. } if artifact == "icu"
+        static_php_cli::OutputReadError::MissingResolvedInput { artifact, .. } if artifact == "icu"
     ));
 }
 
@@ -324,10 +323,10 @@ fn a_windows_build_tool_stays_out_of_the_build_lock() {
     .unwrap();
     let recipe = windows_recipe(PackageSourcePolicy::PreferBinary);
 
-    let output = read_static_php_cli_output(&recipe, workspace.path()).unwrap();
-    let lock = source_build_lock(&recipe, output, windows_source_pin()).unwrap();
+    let output = static_php_cli::read_output(&recipe, workspace.path()).unwrap();
+    let lock = static_php_cli::source_build_lock(&recipe, output, windows_source_pin()).unwrap();
 
-    lock.validate_recipe(&recipe).unwrap();
+    lock.ensure_recipe(&recipe).unwrap();
     assert!(
         lock.artifacts()
             .iter()
@@ -336,7 +335,7 @@ fn a_windows_build_tool_stays_out_of_the_build_lock() {
 }
 
 #[test]
-fn linux_gnu_provider_output_validates_a_musl_runtime_recipe() {
+fn musl_provider_output_validates_a_musl_runtime_recipe() {
     let workspace = tempdir().unwrap();
     fixture_for_target(workspace.path(), false, "linux-x86_64", Some("musl"));
     let recipe = RuntimeRecipe::builder(
@@ -349,9 +348,9 @@ fn linux_gnu_provider_output_validates_a_musl_runtime_recipe() {
     .build()
     .unwrap();
 
-    let output = read_static_php_cli_output(&recipe, workspace.path()).unwrap();
+    let output = static_php_cli::read_output(&recipe, workspace.path()).unwrap();
 
-    assert_eq!(output.target().triple(), "x86_64-unknown-linux-musl");
+    assert_eq!(output.target().as_str(), "x86_64-unknown-linux-musl");
 }
 
 #[test]
@@ -376,14 +375,14 @@ fn a_linux_recipe_requires_the_libc_the_run_recorded() {
     ] {
         let workspace = tempdir().unwrap();
         fixture_for_target(workspace.path(), false, "linux-x86_64", libc);
-        let result = read_static_php_cli_output(&recipe(triple), workspace.path());
+        let result = static_php_cli::read_output(&recipe(triple), workspace.path());
         if accepted {
-            assert_eq!(result.unwrap().target().triple(), triple);
+            assert_eq!(result.unwrap().target().as_str(), triple);
         } else {
             assert!(
                 matches!(
                     result,
-                    Err(StaticPhpCliOutputReadError::LibcMismatch { .. })
+                    Err(static_php_cli::OutputReadError::LibcMismatch { .. })
                 ),
                 "{triple} {libc:?}: {result:?}"
             );
@@ -397,14 +396,14 @@ fn output_uses_exact_manifest_artifacts_and_resolution_policy() {
     fixture(workspace.path(), false);
 
     let output =
-        read_static_php_cli_output(&recipe(PackageSourcePolicy::PreferBinary), workspace.path())
+        static_php_cli::read_output(&recipe(PackageSourcePolicy::PreferBinary), workspace.path())
             .unwrap();
 
     assert_eq!(output.provider_version(), "3.0.0-alpha1");
     assert_eq!(output.php_version(), "8.5.14");
     assert_eq!(
         output
-            .resolved_extensions()
+            .built_extensions()
             .iter()
             .map(|extension| (extension.name().as_str(), extension.sources()))
             .collect::<Vec<_>>(),
@@ -429,7 +428,7 @@ fn a_source_run_binds_its_output_to_the_named_source() {
     let workspace = tempdir().unwrap();
     fixture(workspace.path(), false);
     let recipe = recipe(PackageSourcePolicy::PreferBinary);
-    let read = || read_static_php_cli_output(&recipe, workspace.path()).unwrap();
+    let read = || static_php_cli::read_output(&recipe, workspace.path()).unwrap();
     let pin = |version: &str| {
         ProviderPin::new(
             "static-php-cli",
@@ -440,13 +439,13 @@ fn a_source_run_binds_its_output_to_the_named_source() {
         .unwrap()
     };
 
-    let lock = source_build_lock(&recipe, read(), pin("3.0.0-alpha1")).unwrap();
+    let lock = static_php_cli::source_build_lock(&recipe, read(), pin("3.0.0-alpha1")).unwrap();
     assert_eq!(lock.provider(), &pin("3.0.0-alpha1"));
     assert_eq!(lock.artifacts()[0].name(), "php-src");
-    lock.validate_recipe(&recipe).unwrap();
+    lock.ensure_recipe(&recipe).unwrap();
 
     let commit = "47643b0d7cb79e875d82b77706671ea1cdfcc3c4";
-    let from_source = source_build_lock(
+    let from_source = static_php_cli::source_build_lock(
         &recipe,
         read(),
         pin(&format!("3.0.0-alpha1+source.{commit}")),
@@ -455,16 +454,16 @@ fn a_source_run_binds_its_output_to_the_named_source() {
     assert!(from_source.provider().version().ends_with(commit));
 
     assert!(matches!(
-        source_build_lock(&recipe, read(), pin("3.0.0-alpha2")),
-        Err(ProviderOutputError::ProviderVersionMismatch { .. })
+        static_php_cli::source_build_lock(&recipe, read(), pin("3.0.0-alpha2")),
+        Err(static_php_cli::OutputError::ProviderVersionMismatch { .. })
     ));
     let other = RuntimeRecipe::builder("8.5.14", recipe.target().clone(), zlib_extensions())
         .sapi(BuildSapi::Embed)
         .build()
         .unwrap();
     assert!(matches!(
-        source_build_lock(&other, read(), pin("3.0.0-alpha1")),
-        Err(ProviderOutputError::RecipeMismatch)
+        static_php_cli::source_build_lock(&other, read(), pin("3.0.0-alpha1")),
+        Err(static_php_cli::OutputError::RecipeMismatch)
     ));
 }
 
@@ -474,7 +473,7 @@ fn source_only_policy_ignores_a_cached_binary() {
     fixture(workspace.path(), false);
 
     let output =
-        read_static_php_cli_output(&recipe(PackageSourcePolicy::SourceOnly), workspace.path())
+        static_php_cli::read_output(&recipe(PackageSourcePolicy::SourceOnly), workspace.path())
             .unwrap();
 
     assert_eq!(output.artifacts()[1].kind(), ResolvedArtifactKind::Source);
@@ -491,7 +490,7 @@ fn directory_backed_output_records_stable_tree_and_replay_archive_identities() {
     use_directory_backed_zlib_source(workspace.path());
     let recipe = recipe(PackageSourcePolicy::SourceOnly);
 
-    let first = read_static_php_cli_output(&recipe, workspace.path()).unwrap();
+    let first = static_php_cli::read_output(&recipe, workspace.path()).unwrap();
     fs::write(
         workspace
             .path()
@@ -499,7 +498,7 @@ fn directory_backed_output_records_stable_tree_and_replay_archive_identities() {
         b"zlib source",
     )
     .unwrap();
-    let second = read_static_php_cli_output(&recipe, workspace.path()).unwrap();
+    let second = static_php_cli::read_output(&recipe, workspace.path()).unwrap();
     let first = first
         .artifacts()
         .iter()
@@ -539,7 +538,7 @@ fn source_override_restores_declared_provenance_after_local_staging() {
     .build()
     .unwrap();
 
-    let output = read_static_php_cli_output(&recipe, workspace.path()).unwrap();
+    let output = static_php_cli::read_output(&recipe, workspace.path()).unwrap();
     let zlib = output
         .artifacts()
         .iter()
@@ -549,8 +548,8 @@ fn source_override_restores_declared_provenance_after_local_staging() {
 
     fs::write(workspace.path().join("downloads/zlib.tar.gz"), b"other").unwrap();
     assert!(matches!(
-        read_static_php_cli_output(&recipe, workspace.path()).unwrap_err(),
-        StaticPhpCliOutputReadError::SourceOverrideDigestMismatch { .. }
+        static_php_cli::read_output(&recipe, workspace.path()).unwrap_err(),
+        static_php_cli::OutputReadError::SourceOverrideDigestMismatch { .. }
     ));
 }
 
@@ -564,8 +563,8 @@ fn output_of_another_manifest_schema_is_refused() {
     fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
 
     assert!(matches!(
-        read_static_php_cli_output(&recipe(PackageSourcePolicy::PreferBinary), workspace.path()),
-        Err(StaticPhpCliOutputReadError::UnsupportedManifestSchema { found: 2, .. })
+        static_php_cli::read_output(&recipe(PackageSourcePolicy::PreferBinary), workspace.path()),
+        Err(static_php_cli::OutputReadError::UnsupportedManifestSchema { found: 2, .. })
     ));
 }
 
@@ -582,16 +581,16 @@ fn output_rejects_target_duplicates_and_missing_cache_entries() {
     )
     .unwrap();
     assert!(matches!(
-        read_static_php_cli_output(&recipe(PackageSourcePolicy::PreferBinary), workspace.path())
+        static_php_cli::read_output(&recipe(PackageSourcePolicy::PreferBinary), workspace.path())
             .unwrap_err(),
-        StaticPhpCliOutputReadError::TargetMismatch { .. }
+        static_php_cli::OutputReadError::TargetMismatch { .. }
     ));
 
     fixture(workspace.path(), true);
     assert!(matches!(
-        read_static_php_cli_output(&recipe(PackageSourcePolicy::PreferBinary), workspace.path())
+        static_php_cli::read_output(&recipe(PackageSourcePolicy::PreferBinary), workspace.path())
             .unwrap_err(),
-        StaticPhpCliOutputReadError::DuplicateArtifact { .. }
+        static_php_cli::OutputReadError::DuplicateArtifact { .. }
     ));
 
     fixture(workspace.path(), false);
@@ -600,9 +599,9 @@ fn output_rejects_target_duplicates_and_missing_cache_entries() {
     cache.as_object_mut().unwrap().remove("zlib");
     fs::write(cache_path, serde_json::to_vec_pretty(&cache).unwrap()).unwrap();
     assert!(matches!(
-        read_static_php_cli_output(&recipe(PackageSourcePolicy::PreferBinary), workspace.path())
+        static_php_cli::read_output(&recipe(PackageSourcePolicy::PreferBinary), workspace.path())
             .unwrap_err(),
-        StaticPhpCliOutputReadError::MissingCacheEntry { .. }
+        static_php_cli::OutputReadError::MissingCacheEntry { .. }
     ));
 }
 
@@ -621,8 +620,8 @@ fn output_requires_every_recipe_selection() {
     .unwrap();
 
     assert!(matches!(
-        read_static_php_cli_output(&recipe, workspace.path()).unwrap_err(),
-        StaticPhpCliOutputReadError::MissingRecipeSelection {
+        static_php_cli::read_output(&recipe, workspace.path()).unwrap_err(),
+        static_php_cli::OutputReadError::MissingRecipeSelection {
             kind: "package",
             ..
         }
@@ -654,7 +653,7 @@ fn output_requires_the_static_php_target_contract() {
         .unwrap();
 
         assert!(
-            read_static_php_cli_output(
+            static_php_cli::read_output(
                 &recipe(PackageSourcePolicy::PreferBinary),
                 workspace.path()
             )
@@ -696,11 +695,11 @@ fn output_accepts_and_records_implicit_static_dependencies() {
     .build()
     .unwrap();
 
-    let output = read_static_php_cli_output(&selected_recipe, workspace.path()).unwrap();
+    let output = static_php_cli::read_output(&selected_recipe, workspace.path()).unwrap();
 
     assert_eq!(
         output
-            .resolved_extensions()
+            .built_extensions()
             .iter()
             .map(|extension| (extension.name().as_str(), extension.sources()))
             .collect::<Vec<_>>(),
@@ -735,9 +734,9 @@ fn output_rejects_a_missing_requested_static_extension() {
     .unwrap();
 
     assert!(matches!(
-        read_static_php_cli_output(&recipe(PackageSourcePolicy::PreferBinary), workspace.path())
+        static_php_cli::read_output(&recipe(PackageSourcePolicy::PreferBinary), workspace.path())
             .unwrap_err(),
-        StaticPhpCliOutputReadError::MissingRecipeExtension { extension }
+        static_php_cli::OutputReadError::MissingRecipeExtension { extension }
             if extension == "zlib"
     ));
 }
@@ -754,9 +753,9 @@ fn output_rejects_symlinked_resolved_bytes() {
     symlink("zlib.tar.gz", &archive).unwrap();
 
     assert!(matches!(
-        read_static_php_cli_output(&recipe(PackageSourcePolicy::PreferBinary), workspace.path())
+        static_php_cli::read_output(&recipe(PackageSourcePolicy::PreferBinary), workspace.path())
             .unwrap_err(),
-        StaticPhpCliOutputReadError::UnsafePath { .. }
+        static_php_cli::OutputReadError::UnsafePath { .. }
     ));
 }
 
@@ -768,9 +767,9 @@ fn output_rejects_hard_linked_resolved_bytes() {
     fs::hard_link(&archive, workspace.path().join("downloads/alias.tar.xz")).unwrap();
 
     assert!(matches!(
-        read_static_php_cli_output(&recipe(PackageSourcePolicy::PreferBinary), workspace.path())
+        static_php_cli::read_output(&recipe(PackageSourcePolicy::PreferBinary), workspace.path())
             .unwrap_err(),
-        StaticPhpCliOutputReadError::UnsafePath { .. }
+        static_php_cli::OutputReadError::UnsafePath { .. }
     ));
 }
 
@@ -786,9 +785,9 @@ fn output_rejects_a_symlinked_downloads_directory() {
     symlink("relocated-downloads", workspace.path().join("downloads")).unwrap();
 
     assert!(matches!(
-        read_static_php_cli_output(&recipe(PackageSourcePolicy::PreferBinary), workspace.path())
+        static_php_cli::read_output(&recipe(PackageSourcePolicy::PreferBinary), workspace.path())
             .unwrap_err(),
-        StaticPhpCliOutputReadError::UnsafePath { .. }
+        static_php_cli::OutputReadError::UnsafePath { .. }
     ));
 }
 
@@ -867,9 +866,9 @@ fn output_normalizes_a_relative_in_tree_file_symlink() {
     .unwrap();
 
     let linked =
-        read_static_php_cli_output(&recipe(PackageSourcePolicy::SourceOnly), linked.path())
+        static_php_cli::read_output(&recipe(PackageSourcePolicy::SourceOnly), linked.path())
             .unwrap();
-    let materialized = read_static_php_cli_output(
+    let materialized = static_php_cli::read_output(
         &recipe(PackageSourcePolicy::SourceOnly),
         materialized.path(),
     )
@@ -905,7 +904,7 @@ fn output_rejects_symlink_escape_absolute_cycle_and_directory_targets() {
         symlink(target, workspace.path().join("downloads/zlib-src/alias")).unwrap();
 
         assert!(
-            read_static_php_cli_output(&recipe(PackageSourcePolicy::SourceOnly), workspace.path(),)
+            static_php_cli::read_output(&recipe(PackageSourcePolicy::SourceOnly), workspace.path(),)
                 .is_err(),
             "{name}"
         );
@@ -918,14 +917,14 @@ fn output_rejects_symlink_escape_absolute_cycle_and_directory_targets() {
     symlink("first", workspace.path().join("downloads/zlib-src/second")).unwrap();
 
     assert!(matches!(
-        read_static_php_cli_output(&recipe(PackageSourcePolicy::SourceOnly), workspace.path())
+        static_php_cli::read_output(&recipe(PackageSourcePolicy::SourceOnly), workspace.path())
             .unwrap_err(),
-        StaticPhpCliOutputReadError::UnsafePath { .. }
+        static_php_cli::OutputReadError::UnsafePath { .. }
     ));
 }
 
 #[test]
-fn output_rejects_a_hardlink_in_a_directory_backed_source() {
+fn output_rejects_a_hard_link_in_a_directory_backed_source() {
     let workspace = tempdir().unwrap();
     fixture(workspace.path(), false);
     use_directory_backed_zlib_source(workspace.path());
@@ -941,8 +940,8 @@ fn output_rejects_a_hardlink_in_a_directory_backed_source() {
     .unwrap();
 
     assert!(matches!(
-        read_static_php_cli_output(&recipe(PackageSourcePolicy::SourceOnly), workspace.path())
+        static_php_cli::read_output(&recipe(PackageSourcePolicy::SourceOnly), workspace.path())
             .unwrap_err(),
-        StaticPhpCliOutputReadError::UnsafePath { .. }
+        static_php_cli::OutputReadError::UnsafePath { .. }
     ));
 }

@@ -214,7 +214,7 @@ pub(super) struct PhpRegistrations {
 
 impl PhpRegistrations {
     fn process_lifetime(&self) -> &'static [Function] {
-        // Leaked: `native::configure_owned` takes `&'static [Function]`
+        // Leaked: `native::Registrations::functions` takes `&'static [Function]`
         // (ripht-php-sapi `sapi/native/owned.rs:247`), since PHP keeps the entries.
         self.process_lifetime
             .get_or_init(|| Box::leak(self.functions.clone().into_boxed_slice()))
@@ -284,8 +284,8 @@ impl RegisteredExtensions {
 /// `registered`, in registration order.
 ///
 /// Use this when configuring a custom worker SAPI yourself through
-/// `ripht::advanced::execution::native::configure` (or `configure_owned`
-/// alongside [`owned_native_functions`]). The slice is leaked once per
+/// `ripht::advanced::execution::native::Registrations::configure` (alongside
+/// [`owned_native_functions`]). The slice is leaked once per
 /// `RegisteredExtensions` value to satisfy PHP's `'static` pointer lifetime.
 #[must_use]
 pub fn native_functions(registered: &RegisteredExtensions) -> &'static [Function] {
@@ -296,7 +296,7 @@ pub fn native_functions(registered: &RegisteredExtensions) -> &'static [Function
 /// `registered`, in registration order.
 ///
 /// Pass alongside [`native_functions`] to
-/// `ripht::advanced::execution::native::configure_owned` before starting the
+/// `ripht::advanced::execution::native::Registrations::owned_functions` before starting the
 /// PHP engine.
 #[must_use]
 pub fn owned_native_functions(registered: &RegisteredExtensions) -> Vec<OwnedFunction> {

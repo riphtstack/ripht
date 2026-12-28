@@ -312,7 +312,7 @@ fn doctor_reports_cargo_config_and_checks_exact_php_builds() {
     fs::write(app.join("Cargo.toml"), "[workspace]\n").unwrap();
     fs::write(
         app.join("ripht.toml"),
-        "[runtime]\nstore = \"../php-builds\"\n[php]\nbuild = \"cedar\"\n",
+        "[build]\nstore = \"../php-builds\"\n[php]\nbuild = \"cedar\"\n",
     )
     .unwrap();
     let projection = app.join(".cargo/config.toml");
@@ -368,7 +368,7 @@ fn doctor_uses_project_config_then_environment_then_one_run_flag() {
     fs::write(app.join("web/app.php"), "<?php echo 'ok';").unwrap();
     fs::write(
         project.join("ripht.toml"),
-        "[app]\npublic = \"web\"\nfront_controller = \"web/app.php\"\n[runtime]\nstore = \"../runtime/default\"\n[serve]\naddress = \"127.0.0.1:0\"\nworkers = 1\n",
+        "[app]\npublic = \"web\"\nfront_controller = \"web/app.php\"\n[build]\nstore = \"../runtime/default\"\n[serve]\naddress = \"127.0.0.1:0\"\nworkers = 1\n",
     )
     .unwrap();
 
@@ -410,7 +410,7 @@ fn doctor_uses_project_config_then_environment_then_one_run_flag() {
     assert_eq!(invalid["data"]["application_probe"]["outcome"], "failed");
     assert_eq!(invalid["data"]["application_probe"]["phase"], "resolver");
     assert_eq!(
-        probe(Some("web/absent.php"), Some("app.php"), true)["data"]["application_probe"]["status"],
+        probe(Some("web/absent.php"), Some("web/app.php"), true)["data"]["application_probe"]["status"],
         200
     );
 }
@@ -421,7 +421,7 @@ fn unknown_config_key_fails_before_runtime_loading_without_echoing_its_value() {
     let config = temp.path().join("ripht.toml");
     fs::write(
         &config,
-        "[runtime]\nsecret = \"private-config-value-48291\"\n",
+        "[build]\nsecret = \"private-config-value-48291\"\n",
     )
     .unwrap();
     let commands: &[(&[&str], &str)] = &[
@@ -494,7 +494,7 @@ fn doctor_uses_custom_document_root_entry_and_accepts_application_error_status()
             "--document-root",
             "web",
             "--entry-script",
-            "app.php",
+            "web/app.php",
             "--probe-path",
             "/status-500",
             "--runtime-store",
@@ -929,7 +929,7 @@ fn serve_trace_flags_override_config_and_reach_an_armed_worker_in_order() {
     fs::write(app.join("public/index.php"), "<?php echo 'ok';").unwrap();
     fs::write(
         app.join("ripht.toml"),
-        "[runtime]\nstore = '../runtime/default'\n[serve]\naddress = '127.0.0.1:0'\nworkers = 1\n[serve.trace]\ninclude = ['File\\\\First', 'File\\\\Second']\nexclude = ['File\\\\Hidden']\n",
+        "[build]\nstore = '../runtime/default'\n[serve]\naddress = '127.0.0.1:0'\nworkers = 1\n[serve.trace]\ninclude = ['File\\\\First', 'File\\\\Second']\nexclude = ['File\\\\Hidden']\n",
     )
     .unwrap();
 
@@ -1022,7 +1022,7 @@ fn serve_uses_project_config_and_handles_sigterm_with_graceful_worker_shutdown()
     fs::write(app.join("public/index.php"), "<?php echo 'ok';").unwrap();
     fs::write(
         app.join("ripht.toml"),
-        "[runtime]\nstore = '../runtime/default'\n[serve]\naddress = '127.0.0.1:0'\nworkers = 2\n",
+        "[build]\nstore = '../runtime/default'\n[serve]\naddress = '127.0.0.1:0'\nworkers = 2\n",
     )
     .unwrap();
 

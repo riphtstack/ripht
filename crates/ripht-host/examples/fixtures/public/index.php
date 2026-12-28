@@ -5,7 +5,7 @@ declare(strict_types=1);
 /**
  * Front controller and router.
  *
- * Auto-routing, the way CodeIgniter does it: the URL picks a controller file,
+ * Auto-routing, the way segment-based auto-routing does it: the URL picks a controller file,
  * the next segment names a method on the class that file declares, and
  * whatever follows becomes that method's arguments. Finding the file, loading
  * the class and calling the method is this file's job -- the controllers are
@@ -13,10 +13,10 @@ declare(strict_types=1);
  *
  *   /                          Home::index()
  *   /about                     Home::about()          no About controller, so the default one answers
- *   /api/v1/foo                Api\V1\Foo::index()
- *   /api/v1/foo/getUsers       Api\V1\Foo::getUsers()
- *   /api/v1/foo/getUser/2      Api\V1\Foo::getUser('2')
- *   /api/v1/foo.php/getUsers   the same -- the extension is optional
+ *   /api/v1/users                Api\V1\Users::index()
+ *   /api/v1/users/getUsers       Api\V1\Users::getUsers()
+ *   /api/v1/users/getUser/2      Api\V1\Users::getUser('2')
+ *   /api/v1/users.php/getUsers   the same -- the extension is optional
  *
  * Controllers live in `app/`, outside the public root, so none of them is
  * reachable as a file.

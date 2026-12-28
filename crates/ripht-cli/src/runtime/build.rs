@@ -4,7 +4,7 @@
 //! Validates `craft.yml`, checks for Rust/Cargo (meeting MSRV), C toolchain
 //! (`xcrun` on macOS, `gcc` on Linux), Git, a supported static-php-cli
 //! checkout, and at least 4 GiB of scratch disk space. Downloads the matching
-//! Ripht Rust source archive, compiles PHP via `StaticPhpCliSourceBuild`,
+//! Ripht Rust source archive, compiles PHP via `static_php_cli::SourceBuild`,
 //! builds `ripht-cli` linked against the new PHP prefix, verifies the
 //! assembled build tree, installs it into the local build store, and optionally
 //! selects it when `--use` is passed.
@@ -23,11 +23,7 @@ use processkit::{
 };
 use ripht::build::{BuildName, BuildSapi};
 use ripht::config::PhpSelection;
-use ripht_build::{
-    BuildTree, RuntimeRecipe, StaticPhpCliPlatformTools, StaticPhpCliSource,
-    StaticPhpCliSourceBuild, StaticPhpCliSourceBuildError, StaticPhpCliSourceError,
-    import_static_php_cli_craft, static_php_cli_execution_target,
-};
+use ripht_build::{BuildTree, RuntimeRecipe, static_php_cli};
 
 use super::{Session, StoreError, add::extract_release_source, download::source_archive};
 use crate::locations::{home_problem, ripht_home};
@@ -64,7 +60,7 @@ pub(crate) fn build(args: BuildArgs, config: Option<&Path>) -> Result<(), Box<dy
 impl Session {
     fn build_php(&self, args: BuildArgs) -> Result<(), Box<dyn Error>> {
         let inputs = |problem| self.problem(Some("inputs"), problem);
-        let target = static_php_cli_execution_target().map_err(|error| {
+        let target = static_php_cli::execution_target().map_err(|error| {
             inputs(
                 Problem::reported(
                     "unsupported_platform",
@@ -80,7 +76,7 @@ impl Session {
                 &error,
             ))
         })?;
-        let craft = import_static_php_cli_craft(&craft, target).map_err(|error| {
+        let craft = static_php_cli::import_craft(&craft, target).map_err(|error| {
             inputs(Problem::reported(
                 "craft_invalid",
                 format!("Check '{}'. {error}", args.craft.display()),
@@ -132,7 +128,7 @@ impl Session {
                 Ok(path) => path,
                 Err(problem) if problem.code() == "spc_not_found" => {
                     return Err(inputs(source_problem(
-                        &StaticPhpCliSourceError::Checkout(PathBuf::from("spc")),
+                        &static_php_cli::SourceError::Checkout(PathBuf::from("spc")),
                         &args.craft,
                         None,
                     )));
@@ -150,7 +146,7 @@ impl Session {
             ))
         })?;
         let interpreter = match &selected {
-            PhpSelection::Builtin { .. } => launcher,
+            PhpSelection::ExplicitBuiltin | PhpSelection::FallbackBuiltin => launcher,
             PhpSelection::Environment(lease)
             | PhpSelection::Project { build: lease, .. }
             | PhpSelection::GlobalDefault(lease) => lease.worker(),
@@ -186,9 +182,9 @@ impl Session {
             .block_on(check_cargo(&cargo))
             .map_err(|problem| inputs(*problem))?;
         let source = runtime
-            .block_on(StaticPhpCliSource::prepare(&spc, scratch.path()))
+            .block_on(static_php_cli::Source::prepare(&spc, scratch.path()))
             .map_err(|error| {
-                let found = if matches!(error, StaticPhpCliSourceError::Checkout(_))
+                let found = if matches!(error, static_php_cli::SourceError::Checkout(_))
                     && spc
                         .canonicalize()
                         .is_ok_and(|path| !path.ends_with("bin/spc"))
@@ -270,7 +266,7 @@ impl Session {
                     "Building PHP {}. This can take several minutes.",
                     craft.recipe.php_version()
                 ));
-                let staged = StaticPhpCliSourceBuild {
+                let staged = static_php_cli::SourceBuild {
                     recipe: &craft.recipe,
                     source: &source,
                     ripht: &interpreter,
@@ -373,7 +369,7 @@ impl Session {
     fn stage_metadata(
         &self,
         recipe: &RuntimeRecipe,
-        staged: &ripht_build::StagedStaticPhpCliPrefix,
+        staged: &ripht_build::static_php_cli::StagedPrefix,
         artifact: &Path,
         workspace: &Path,
         log: &Path,
@@ -470,17 +466,21 @@ impl Session {
         )
     }
 
-    fn spc_build_problem(&self, log: &Path, error: StaticPhpCliSourceBuildError) -> Box<dyn Error> {
+    fn spc_build_problem(
+        &self,
+        log: &Path,
+        error: static_php_cli::SourceBuildError,
+    ) -> Box<dyn Error> {
         let message = format!("Ripht couldn't build PHP. See '{}'.", log.display());
         let problem = match error {
-            StaticPhpCliSourceBuildError::Probe { operation, detail } => Problem::reported(
+            static_php_cli::SourceBuildError::Probe { operation, detail } => Problem::reported(
                 "php_build_failed",
                 format!("Ripht couldn't {operation}. See '{}'.", log.display()),
             )
             .external(Source::Spc, detail),
-            StaticPhpCliSourceBuildError::Php(_)
-            | StaticPhpCliSourceBuildError::ThreadSafePhp
-            | StaticPhpCliSourceBuildError::Overlay(_) => Problem::reported(
+            static_php_cli::SourceBuildError::Php(_)
+            | static_php_cli::SourceBuildError::ThreadSafePhp
+            | static_php_cli::SourceBuildError::Overlay(_) => Problem::reported(
                 "php_build_failed",
                 format!("{error} Build log: '{}'.", log.display()),
             ),
@@ -498,7 +498,11 @@ impl Session {
     }
 }
 
-fn source_problem(error: &StaticPhpCliSourceError, craft: &Path, found: Option<&str>) -> Problem {
+fn source_problem(
+    error: &static_php_cli::SourceError,
+    craft: &Path,
+    found: Option<&str>,
+) -> Problem {
     let message = match found {
         Some(version) => format!("{error} It reports StaticPHP {}.", version.escape_default()),
         None => error.to_string(),
@@ -603,11 +607,11 @@ fn rust_release(version: &str) -> Option<(u32, u32)> {
 async fn platform_tools(
     tool: &Path,
     cancel: &CancellationToken,
-) -> Result<StaticPhpCliPlatformTools, Box<dyn Error>> {
+) -> Result<static_php_cli::PlatformTools, Box<dyn Error>> {
     #[cfg(target_os = "linux")]
     {
         let _ = cancel;
-        Ok(StaticPhpCliPlatformTools::linux(tool.canonicalize()?)?)
+        Ok(static_php_cli::PlatformTools::linux(tool.canonicalize()?)?)
     }
     #[cfg(target_os = "macos")]
     {
@@ -617,6 +621,9 @@ async fn platform_tools(
             .output_buffer(OutputBufferPolicy::unbounded().with_max_bytes(4096));
         let clang = command.clone().args(["-f", "clang"]).run().await?;
         let sdk = command.arg("--show-sdk-path").run().await?;
-        Ok(StaticPhpCliPlatformTools::macos(clang.trim(), sdk.trim())?)
+        Ok(static_php_cli::PlatformTools::macos(
+            clang.trim(),
+            sdk.trim(),
+        )?)
     }
 }

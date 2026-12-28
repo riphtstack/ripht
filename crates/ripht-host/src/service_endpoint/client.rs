@@ -11,19 +11,20 @@ use std::time::Duration;
 use crate::process::{ProcessIdentity, ProcessIdentityError, ProcessLaunchSpec};
 
 use super::protocol::{
-    ClientIdentity, Command, FRAME_LIMIT, Health, MAGIC, PREFACE_BYTES, PROTOCOL_VERSION, Request,
-    Response, ResponseResult, Snapshot, TOKEN_BYTES,
+    ClientIdentity, Command, ErrorCode, FRAME_LIMIT, Health, MAGIC, PREFACE_BYTES,
+    PROTOCOL_VERSION, Request, Response, ResponseHeader, ResponseResult, Snapshot, StopWire,
+    TOKEN_BYTES,
 };
 
 /// Environment variable carrying the loopback socket address of the
 /// [`super::Endpoint`] (for example, `127.0.0.1:54321`).
-pub const ENDPOINT_ADDRESS_ENV: &str = "RIPHT_MANAGED_SERVICE_ADDR";
+pub const ENDPOINT_ADDRESS_ENV: &str = "RIPHT_MANAGED_SERVICE_ADDRESS";
 /// Environment variable carrying the 64-character lowercase hex authentication
-/// token for one service generation.
+/// token for one service run.
 pub const ENDPOINT_TOKEN_ENV: &str = "RIPHT_MANAGED_SERVICE_TOKEN";
-/// Environment variable carrying the nonzero decimal generation number for the
+/// Environment variable carrying the nonzero decimal run ID for the
 /// managed service.
-pub const ENDPOINT_GENERATION_ENV: &str = "RIPHT_MANAGED_SERVICE_GENERATION";
+pub const ENDPOINT_RUN_ID_ENV: &str = "RIPHT_MANAGED_SERVICE_RUN_ID";
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -77,7 +78,7 @@ impl Observer {
             .ok_or(ClientError::SequenceExhausted)?;
         let request = Request {
             version: PROTOCOL_VERSION,
-            generation: self.credentials.generation.get(),
+            run_id: self.credentials.run_id.get(),
             client: self.identity,
             sequence,
             command: Command::Wait { revision },
@@ -96,7 +97,7 @@ impl Observer {
     }
 }
 
-/// Loopback address, random token, and generation number that let a child
+/// Loopback address, random token, and run ID that let a child
 /// process connect to its supervisor's [`super::Endpoint`].
 ///
 /// [`fmt::Debug`] redacts the secret token (`"[REDACTED]"`). Pass credentials
@@ -106,19 +107,15 @@ impl Observer {
 pub struct Credentials {
     pub(super) address: SocketAddr,
     pub(super) token: [u8; TOKEN_BYTES],
-    pub(super) generation: NonZeroU64,
+    pub(super) run_id: NonZeroU64,
 }
 
 impl Credentials {
-    pub(super) fn new(
-        address: SocketAddr,
-        token: [u8; TOKEN_BYTES],
-        generation: NonZeroU64,
-    ) -> Self {
+    pub(super) fn new(address: SocketAddr, token: [u8; TOKEN_BYTES], run_id: NonZeroU64) -> Self {
         Self {
             address,
             token,
-            generation,
+            run_id,
         }
     }
 
@@ -128,20 +125,20 @@ impl Credentials {
         self.address
     }
 
-    /// Returns the nonzero service generation number.
-    pub fn generation(&self) -> NonZeroU64 {
-        self.generation
+    /// Returns the nonzero service run ID.
+    pub fn run_id(&self) -> NonZeroU64 {
+        self.run_id
     }
 
     /// Adds the three endpoint environment variables
     /// ([`ENDPOINT_ADDRESS_ENV`], [`ENDPOINT_TOKEN_ENV`], and
-    /// [`ENDPOINT_GENERATION_ENV`]) to a [`ProcessLaunchSpec`].
+    /// [`ENDPOINT_RUN_ID_ENV`]) to a [`ProcessLaunchSpec`].
     #[must_use]
     pub fn apply_to_launch(&self, launch: ProcessLaunchSpec) -> ProcessLaunchSpec {
         launch
             .environment(ENDPOINT_ADDRESS_ENV, self.address.to_string())
             .environment(ENDPOINT_TOKEN_ENV, encode_token(&self.token))
-            .environment(ENDPOINT_GENERATION_ENV, self.generation.to_string())
+            .environment(ENDPOINT_RUN_ID_ENV, self.run_id.to_string())
     }
 
     /// Returns the three `(key, value)` environment pairs for spawning a child
@@ -150,10 +147,7 @@ impl Credentials {
         [
             (ENDPOINT_ADDRESS_ENV.into(), self.address.to_string().into()),
             (ENDPOINT_TOKEN_ENV.into(), encode_token(&self.token).into()),
-            (
-                ENDPOINT_GENERATION_ENV.into(),
-                self.generation.to_string().into(),
-            ),
+            (ENDPOINT_RUN_ID_ENV.into(), self.run_id.to_string().into()),
         ]
     }
 
@@ -172,22 +166,22 @@ impl Credentials {
     ///
     /// Returns [`ClientError::InvalidEnvironment`] if only a subset of the
     /// three variables is set, the address is not loopback, the token is not
-    /// 64 lowercase hex characters, or the generation is not a nonzero integer.
+    /// 64 lowercase hex characters, or the run ID is not a nonzero integer.
     pub unsafe fn consume_environment() -> Result<Option<Self>, ClientError> {
         let address = std::env::var(ENDPOINT_ADDRESS_ENV).ok();
         let token = std::env::var(ENDPOINT_TOKEN_ENV).ok();
-        let generation = std::env::var(ENDPOINT_GENERATION_ENV).ok();
+        let run_id = std::env::var(ENDPOINT_RUN_ID_ENV).ok();
 
         // SAFETY: upheld by this function's caller.
         unsafe {
             std::env::remove_var(ENDPOINT_ADDRESS_ENV);
             std::env::remove_var(ENDPOINT_TOKEN_ENV);
-            std::env::remove_var(ENDPOINT_GENERATION_ENV);
+            std::env::remove_var(ENDPOINT_RUN_ID_ENV);
         }
 
-        match (address, token, generation) {
+        match (address, token, run_id) {
             (None, None, None) => Ok(None),
-            (Some(address), Some(token), Some(generation)) => {
+            (Some(address), Some(token), Some(run_id)) => {
                 let address: SocketAddr = address.parse().map_err(|_| {
                     ClientError::InvalidEnvironment(
                         "managed-service address must be a socket address",
@@ -199,18 +193,16 @@ impl Credentials {
                     ));
                 }
                 let token = decode_token(&token)?;
-                let generation = generation
-                    .parse::<u64>()
-                    .ok()
-                    .and_then(NonZeroU64::new)
-                    .ok_or(ClientError::InvalidEnvironment(
-                        "managed-service generation must be a nonzero integer",
-                    ))?;
+                let run_id = run_id.parse::<u64>().ok().and_then(NonZeroU64::new).ok_or(
+                    ClientError::InvalidEnvironment(
+                        "managed-service run_id must be a nonzero integer",
+                    ),
+                )?;
 
-                Ok(Some(Self::new(address, token, generation)))
+                Ok(Some(Self::new(address, token, run_id)))
             }
             _ => Err(ClientError::InvalidEnvironment(
-                "managed-service address, token, and generation must be provided together",
+                "managed-service address, token, and run_id must be provided together",
             )),
         }
     }
@@ -222,7 +214,7 @@ impl fmt::Debug for Credentials {
             .debug_struct("Credentials")
             .field("address", &self.address)
             .field("token", &"[REDACTED]")
-            .field("generation", &self.generation)
+            .field("run_id", &self.run_id)
             .finish()
     }
 }
@@ -348,8 +340,7 @@ impl Client {
         })
     }
 
-    /// Requests a graceful stop (`forced = false`) or immediate `SIGKILL`
-    /// (`forced = true`), with an optional forced-kill fallback delay.
+    /// Requests a graceful or forced stop.
     ///
     /// # Errors
     ///
@@ -357,13 +348,15 @@ impl Client {
     /// milliseconds, or another [`ClientError`] if the endpoint call fails.
     pub fn request_stop(
         &mut self,
-        forced: bool,
-        kill_after: Option<Duration>,
+        stop: crate::managed_service::Stop,
     ) -> Result<Snapshot, ClientError> {
-        self.send(Command::Stop {
-            forced,
-            kill_after_ms: duration_millis(kill_after)?,
-        })
+        let wire = match stop {
+            crate::managed_service::Stop::Graceful { kill_after } => StopWire::Graceful {
+                kill_after_ms: duration_millis(kill_after)?,
+            },
+            crate::managed_service::Stop::Forced => StopWire::Forced,
+        };
+        self.send(Command::Stop(wire))
     }
 
     /// Fetches the supervisor's latest [`Snapshot`] without mutating lifecycle
@@ -391,7 +384,7 @@ impl Client {
         };
         let request = Request {
             version: PROTOCOL_VERSION,
-            generation: self.credentials.generation.get(),
+            run_id: self.credentials.run_id.get(),
             client: self.identity,
             sequence,
             command,
@@ -434,9 +427,9 @@ fn exchange(
     preface[MAGIC.len()..].copy_from_slice(&credentials.token);
     stream.write_all(&preface).map_err(ClientError::Transport)?;
     write_frame(&mut stream, request)?;
-    let response: Response = read_frame(&mut stream)?;
+    let response: Response = read_response(&mut stream)?;
     if response.version != PROTOCOL_VERSION
-        || response.generation != credentials.generation.get()
+        || response.run_id != credentials.run_id.get()
         || response.sequence != request.sequence
     {
         return Err(ClientError::InvalidResponse);
@@ -448,10 +441,7 @@ fn exchange(
 fn response_state(response: Response) -> Result<Snapshot, ClientError> {
     match response.result {
         ResponseResult::State { state } => Ok(state),
-        ResponseResult::Error { code, message } => Err(ClientError::Remote {
-            code: format!("{code:?}"),
-            message,
-        }),
+        ResponseResult::Error { code, message } => Err(ClientError::Remote { code, message }),
     }
 }
 
@@ -472,7 +462,7 @@ pub enum ClientError {
     /// An outgoing or incoming JSON frame exceeded the 16 KiB limit.
     FrameTooLarge(usize),
     /// The server's response did not match the request's protocol version,
-    /// generation, or sequence number.
+    /// run ID, or sequence number.
     InvalidResponse,
     /// The previous command failed with an uncertain transport error; retry
     /// that exact command before sending a different one so sequence numbers
@@ -486,7 +476,7 @@ pub enum ClientError {
     /// The endpoint rejected the request with a structured error response.
     Remote {
         /// Wire error code name (such as `"NotAttached"` or `"Backpressure"`).
-        code: String,
+        code: ErrorCode,
         /// Human-readable error explanation from the endpoint.
         message: String,
     },
@@ -518,7 +508,7 @@ impl fmt::Display for ClientError {
             Self::Remote { code, message } => {
                 write!(
                     formatter,
-                    "managed-service endpoint refused {code}: {message}"
+                    "managed-service endpoint refused {code:?}: {message}"
                 )
             }
         }
@@ -554,7 +544,7 @@ fn write_frame(stream: &mut TcpStream, value: &impl serde::Serialize) -> Result<
         .map_err(ClientError::Transport)
 }
 
-fn read_frame<T: serde::de::DeserializeOwned>(stream: &mut TcpStream) -> Result<T, ClientError> {
+fn read_response(stream: &mut TcpStream) -> Result<Response, ClientError> {
     let mut length = [0_u8; 4];
     stream
         .read_exact(&mut length)
@@ -567,6 +557,10 @@ fn read_frame<T: serde::de::DeserializeOwned>(stream: &mut TcpStream) -> Result<
     stream
         .read_exact(&mut bytes)
         .map_err(ClientError::Transport)?;
+    let header: ResponseHeader = serde_json::from_slice(&bytes).map_err(ClientError::Encode)?;
+    if header.version != PROTOCOL_VERSION {
+        return Err(ClientError::InvalidResponse);
+    }
     serde_json::from_slice(&bytes).map_err(ClientError::Encode)
 }
 

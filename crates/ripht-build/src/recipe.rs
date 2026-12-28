@@ -15,7 +15,7 @@ use std::fmt;
 
 use ripht_runtime_manifest::{
     PhpReleaseError, ResolvedExtensions, RuntimeTargetTriple, RuntimeTargetTripleError,
-    ThreadModel, check_php_release,
+    ThreadModel, ensure_php_release,
 };
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
@@ -318,7 +318,7 @@ impl RuntimeRecipe {
 
     /// Serializes this validated recipe to deterministic pretty-printed JSON.
     pub fn to_json(&self) -> Result<String, RuntimeRecipeJsonError> {
-        self.validate()?;
+        self.ensure_valid()?;
         serde_json::to_string_pretty(self).map_err(RuntimeRecipeJsonError::Json)
     }
 
@@ -437,7 +437,7 @@ impl RuntimeRecipe {
 
     /// Checks that the PHP version meets its security floor, at least one SAPI
     /// is requested, and all lists are sorted and valid.
-    pub fn validate(&self) -> Result<(), RuntimeRecipeError> {
+    pub fn ensure_valid(&self) -> Result<(), RuntimeRecipeError> {
         if self.schema_version != RUNTIME_RECIPE_SCHEMA_VERSION {
             return Err(RuntimeRecipeError::UnsupportedSchemaVersion {
                 expected: RUNTIME_RECIPE_SCHEMA_VERSION,
@@ -471,7 +471,7 @@ impl RuntimeRecipe {
             php_configuration: wire.php_configuration,
             source_overrides: wire.source_overrides,
         };
-        recipe.validate()?;
+        recipe.ensure_valid()?;
         Ok(recipe)
     }
 }
@@ -669,7 +669,7 @@ impl RuntimeRecipeBuilder {
             php_configuration: self.php_configuration,
             source_overrides: self.source_overrides,
         };
-        recipe.validate()?;
+        recipe.ensure_valid()?;
         Ok(recipe)
     }
 }
@@ -689,7 +689,7 @@ fn validate_version(value: &str) -> Result<(), RuntimeRecipeError> {
             value: value.to_string(),
         });
     }
-    check_php_release(value).map_err(RuntimeRecipeError::UnpatchedPhp)?;
+    ensure_php_release(value).map_err(RuntimeRecipeError::UnpatchedPhp)?;
     Ok(())
 }
 

@@ -30,13 +30,14 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::provider_output::StaticPhpCliOutput;
 #[cfg(windows)]
 use crate::windows_file::{
     FileSnapshot, file_metadata, snapshot, snapshot as cap_snapshot, symlink_metadata,
 };
 use crate::{
     PackageSourcePolicy, ResolvedArtifact, ResolvedArtifactKind, RuntimeBuildLockError,
-    RuntimeRecipe, StaticPhpCliOutput,
+    RuntimeRecipe,
 };
 
 const BUILD_MANIFEST_SCHEMA: u64 = 1;
@@ -446,15 +447,15 @@ fn validate_recipe_selections(
     packages: &BTreeSet<String>,
 ) -> Result<(), StaticPhpCliOutputReadError> {
     for extension in recipe.extensions().iter() {
-        require_recipe_package(packages, "extension", &format!("ext-{}", extension.name()))?;
+        ensure_recipe_package(packages, "extension", &format!("ext-{}", extension.name()))?;
     }
     for package in recipe.packages() {
-        require_recipe_package(packages, "package", package)?;
+        ensure_recipe_package(packages, "package", package)?;
     }
     Ok(())
 }
 
-fn require_recipe_package(
+fn ensure_recipe_package(
     packages: &BTreeSet<String>,
     kind: &'static str,
     package: &str,
@@ -496,7 +497,7 @@ fn select_record<'a>(
     })
 }
 
-/// The C library a Linux recipe's run must have linked, as Static PHP CLI names it.
+/// The C library a Linux recipe's run must have linked, as static-php-cli names it.
 fn expected_libc(recipe: &RuntimeRecipe) -> Option<&'static str> {
     match (recipe.target().os(), recipe.target().environment()) {
         (Some("linux"), Some("gnu")) => Some("glibc"),
@@ -506,7 +507,7 @@ fn expected_libc(recipe: &RuntimeRecipe) -> Option<&'static str> {
 }
 
 fn provider_platform(recipe: &RuntimeRecipe) -> Result<&'static str, StaticPhpCliOutputReadError> {
-    match recipe.target().triple() {
+    match recipe.target().as_str() {
         "aarch64-apple-darwin" => Ok("macos-aarch64"),
         "x86_64-apple-darwin" => Ok("macos-x86_64"),
         "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl" => Ok("linux-aarch64"),
@@ -1156,7 +1157,7 @@ pub enum StaticPhpCliOutputReadError {
     #[error("could not compute runtime recipe identity: {0}")]
     Recipe(#[source] crate::RuntimeRecipeJsonError),
     /// A filesystem operation failed.
-    #[error("failed to {operation} Static PHP CLI output {path}: {source}")]
+    #[error("failed to {operation} static-php-cli output {path}: {source}")]
     Io {
         /// Operation that failed.
         operation: &'static str,
@@ -1167,7 +1168,7 @@ pub enum StaticPhpCliOutputReadError {
         source: io::Error,
     },
     /// A provider JSON file is malformed.
-    #[error("invalid Static PHP CLI JSON {path}: {source}")]
+    #[error("invalid static-php-cli JSON {path}: {source}")]
     Json {
         /// JSON file.
         path: PathBuf,
@@ -1176,7 +1177,7 @@ pub enum StaticPhpCliOutputReadError {
         source: serde_json::Error,
     },
     /// A provider JSON file omits or mis-types a required value.
-    #[error("invalid Static PHP CLI manifest {path}: {reason}")]
+    #[error("invalid static-php-cli manifest {path}: {reason}")]
     InvalidManifest {
         /// Manifest path.
         path: PathBuf,
@@ -1184,21 +1185,21 @@ pub enum StaticPhpCliOutputReadError {
         reason: String,
     },
     /// The build manifest uses another schema.
-    #[error("unsupported Static PHP CLI build-manifest schema {found}; expected {expected}")]
+    #[error("unsupported static-php-cli build-manifest schema {found}; expected {expected}")]
     UnsupportedManifestSchema {
         /// Supported schema.
         expected: u64,
         /// Observed schema.
         found: u64,
     },
-    /// The runtime recipe target has no Static PHP CLI platform spelling.
-    #[error("unsupported Static PHP CLI target {triple:?}")]
+    /// The runtime recipe target has no static-php-cli platform spelling.
+    #[error("unsupported static-php-cli target {triple:?}")]
     UnsupportedTarget {
         /// Rejected target triple.
         triple: String,
     },
     /// The provider output target differs from the recipe.
-    #[error("Static PHP CLI output target mismatch: expected {expected:?}, found {found:?}")]
+    #[error("static-php-cli output target mismatch: expected {expected:?}, found {found:?}")]
     TargetMismatch {
         /// Recipe-derived provider platform.
         expected: String,
@@ -1206,7 +1207,7 @@ pub enum StaticPhpCliOutputReadError {
         found: String,
     },
     /// A Linux run linked another C library than the recipe's target names.
-    #[error("Static PHP CLI output libc mismatch: expected {expected:?}, found {found:?}")]
+    #[error("static-php-cli output libc mismatch: expected {expected:?}, found {found:?}")]
     LibcMismatch {
         /// The libc the recipe's target requires.
         expected: &'static str,
@@ -1214,19 +1215,19 @@ pub enum StaticPhpCliOutputReadError {
         found: Option<String>,
     },
     /// The build manifest repeats one artifact identity.
-    #[error("Static PHP CLI build manifest repeats artifact {artifact:?}")]
+    #[error("static-php-cli build manifest repeats artifact {artifact:?}")]
     DuplicateArtifact {
         /// Repeated artifact.
         artifact: String,
     },
     /// The build manifest repeats one resolved package.
-    #[error("Static PHP CLI build manifest repeats package {package:?}")]
+    #[error("static-php-cli build manifest repeats package {package:?}")]
     DuplicatePackage {
         /// Repeated package.
         package: String,
     },
     /// The provider output omitted one selection requested by the recipe.
-    #[error("Static PHP CLI output omitted recipe {kind} package {package:?}")]
+    #[error("static-php-cli output omitted recipe {kind} package {package:?}")]
     MissingRecipeSelection {
         /// Selection category.
         kind: &'static str,
@@ -1234,19 +1235,19 @@ pub enum StaticPhpCliOutputReadError {
         package: String,
     },
     /// The resolved static closure omitted one extension requested by the recipe.
-    #[error("Static PHP CLI output omitted recipe extension {extension:?}")]
+    #[error("static-php-cli output omitted recipe extension {extension:?}")]
     MissingRecipeExtension {
         /// Missing canonical extension name.
         extension: String,
     },
     /// A built artifact has no download-cache entry.
-    #[error("Static PHP CLI download cache has no entry for artifact {artifact:?}")]
+    #[error("static-php-cli download cache has no entry for artifact {artifact:?}")]
     MissingCacheEntry {
         /// Missing artifact.
         artifact: String,
     },
     /// The recipe's resolution policy has no matching cached input.
-    #[error("Static PHP CLI resolved no usable input for {artifact:?} on {platform:?}")]
+    #[error("static-php-cli resolved no usable input for {artifact:?} on {platform:?}")]
     MissingResolvedInput {
         /// Unresolved artifact.
         artifact: String,
@@ -1254,7 +1255,7 @@ pub enum StaticPhpCliOutputReadError {
         platform: String,
     },
     /// The cache selected an input representation Ripht cannot identify safely.
-    #[error("unsupported Static PHP CLI cache type {cache_type:?} for {artifact:?}")]
+    #[error("unsupported static-php-cli cache type {cache_type:?} for {artifact:?}")]
     UnsupportedCacheType {
         /// Artifact name.
         artifact: String,
@@ -1262,44 +1263,44 @@ pub enum StaticPhpCliOutputReadError {
         cache_type: String,
     },
     /// A provider path escapes its fixed download directory.
-    #[error("unsafe Static PHP CLI relative path {path}")]
+    #[error("unsafe static-php-cli relative path {path}")]
     UnsafeRelativePath {
         /// Rejected relative path.
         path: PathBuf,
     },
     /// Provider output contains an unsafe link or unsupported file shape.
-    #[error("unsafe Static PHP CLI output path {path}")]
+    #[error("unsafe static-php-cli output path {path}")]
     UnsafePath {
         /// Rejected path.
         path: PathBuf,
     },
     /// A directory-backed source contains no files.
-    #[error("Static PHP CLI source directory is empty: {path}")]
+    #[error("static-php-cli source directory is empty: {path}")]
     EmptyDirectory {
         /// Empty source directory.
         path: PathBuf,
     },
     /// A source tree contains a path that cannot enter deterministic JSON identity.
-    #[error("Static PHP CLI source path is not UTF-8: {path:?}")]
+    #[error("static-php-cli source path is not UTF-8: {path:?}")]
     NonUtf8Path {
         /// Rejected path.
         path: PathBuf,
     },
     /// A digest-pinned source override resolved as a binary artifact.
-    #[error("Static PHP CLI resolved source override {artifact:?} as a binary artifact")]
+    #[error("static-php-cli resolved source override {artifact:?} as a binary artifact")]
     SourceOverrideKind {
         /// Mismatched artifact.
         artifact: String,
     },
     /// A digest-pinned source override resolved as a directory tree.
-    #[error("Static PHP CLI resolved source override {artifact:?} as a directory")]
+    #[error("static-php-cli resolved source override {artifact:?} as a directory")]
     SourceOverrideRepresentation {
         /// Mismatched artifact.
         artifact: String,
     },
     /// Provider output differs from the source bytes validated before execution.
     #[error(
-        "Static PHP CLI source override {artifact:?} digest mismatch: expected {expected}, found {found}"
+        "static-php-cli source override {artifact:?} digest mismatch: expected {expected}, found {found}"
     )]
     SourceOverrideDigestMismatch {
         /// Mismatched artifact.

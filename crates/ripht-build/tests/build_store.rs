@@ -8,11 +8,11 @@ use std::thread;
 use std::time::Duration;
 
 use ripht_build::{
-    BuildEntry, BuildId, BuildName, BuildSelection, BuildSelector, BuildSelectorError, BuildState,
-    BuildStore, BuildStoreError, BuildVerification, CurrentBuild, RuntimeActivationMode,
-    RuntimeGcKeepReason, RuntimeGcLeftoverOutcome, RuntimeGcOptions, RuntimePublicationDisposition,
-    RuntimePublicationStoreError, RuntimeSelectDisposition, RuntimeVerification, TreeIdentityError,
-    UnsupportedKind,
+    BuildActivationMode, BuildCleanMode, BuildEntry, BuildId, BuildKeepReason, BuildName,
+    BuildPublicationDisposition, BuildPublicationStoreError, BuildSelectDisposition,
+    BuildSelection, BuildSelector, BuildSelectorError, BuildState, BuildStore, BuildStoreError,
+    BuildVerification, BuildVerificationMode, CleanLeftoverOutcome, CurrentBuild,
+    TreeIdentityError, UnsupportedKind,
 };
 use sha2::{Digest, Sha256};
 
@@ -44,7 +44,7 @@ fn make_tree_read_only(path: &Path) -> io::Result<()> {
 }
 
 /// The structural check a runtime consumer would supply: a PHP archive and a worker.
-fn validate_runtime(path: &Path) -> io::Result<()> {
+fn ensure_valid_build(path: &Path) -> io::Result<()> {
     match fs::metadata(path.join("prefix/lib/libphp.a")) {
         Ok(metadata) if metadata.len() > 0 => {}
         _ => {
@@ -61,13 +61,13 @@ fn validate_runtime(path: &Path) -> io::Result<()> {
 }
 
 fn store(root: &Path) -> Store {
-    let validator: Validator = validate_runtime;
+    let validator: Validator = ensure_valid_build;
 
     BuildStore::open(root, validator).unwrap()
 }
 
 /// Writes a runtime tree whose content, and so digest, depends on `label`.
-fn write_runtime(path: &Path, label: &str) {
+fn write_build(path: &Path, label: &str) {
     fs::create_dir_all(path.join("prefix/lib")).unwrap();
     fs::write(path.join("prefix/lib/libphp.a"), label).unwrap();
     fs::write(path.join("worker"), format!("worker-{label}")).unwrap();
@@ -77,7 +77,7 @@ fn write_runtime(path: &Path, label: &str) {
 fn source(parent: &TestDirectory, label: &str) -> PathBuf {
     let path = parent.path().join(format!("source-{label}"));
 
-    write_runtime(&path, label);
+    write_build(&path, label);
 
     path
 }
@@ -92,13 +92,13 @@ fn id(text: &str) -> BuildId {
 
 fn install_current(store: &Store, source: &Path) -> BuildId {
     store
-        .install(source, Some(RuntimeActivationMode::ReplaceCurrent))
+        .install_and_activate(source, BuildActivationMode::ReplaceCurrent)
         .unwrap()
         .build_id
 }
 
 fn install_unselected(store: &Store, source: &Path) -> BuildId {
-    store.install(source, None).unwrap().build_id
+    store.install(source).unwrap().build_id
 }
 
 #[test]
@@ -139,7 +139,7 @@ fn competing_named_installs_publish_only_the_winning_build() {
     );
     assert_eq!(
         store
-            .list(RuntimeVerification::Structural)
+            .list(BuildVerificationMode::Structural)
             .unwrap()
             .builds
             .len(),
@@ -166,9 +166,9 @@ fn collection_preserves_the_generations_recorded_in_names_and_selection() {
     )
     .unwrap();
 
-    let report = store.gc(RuntimeGcOptions::default()).unwrap();
+    let report = store.clean(BuildCleanMode::default()).unwrap();
 
-    assert_eq!(report.retired, [unused]);
+    assert_eq!(report.removed, [unused]);
     assert!(
         store
             .root()
@@ -222,7 +222,7 @@ fn a_php_branch_resolves_by_release_and_refuses_a_stale_probe() {
         Err(StoreError::BuildNameReserved { name }) if name == branch
     ));
 
-    let probe = store.acquire_named(&branch).unwrap();
+    let probe = store.lease_named(&branch).unwrap();
     assert_eq!(probe.build_id(), &newer);
     store.name_build(&latest_name, &latest).unwrap();
 
@@ -232,7 +232,7 @@ fn a_php_branch_resolves_by_release_and_refuses_a_stale_probe() {
     ));
     assert_eq!(store.default_build().unwrap(), None);
 
-    let probe = store.acquire_named(&branch).unwrap();
+    let probe = store.lease_named(&branch).unwrap();
     assert_eq!(probe.build_id(), &latest);
     assert!(
         store
@@ -298,7 +298,7 @@ fn removing_a_name_and_collecting_respect_live_leases_and_the_default() {
     store.name_build(&development_name, &development).unwrap();
     store.select_named(&stable_name, &stable).unwrap();
 
-    let lease = store.acquire_named(&development_name).unwrap();
+    let lease = store.lease_named(&development_name).unwrap();
     assert_eq!(lease.build_id(), &development);
 
     assert!(matches!(
@@ -311,9 +311,9 @@ fn removing_a_name_and_collecting_respect_live_leases_and_the_default() {
     ));
     assert!(
         store
-            .gc(RuntimeGcOptions::default())
+            .clean(BuildCleanMode::default())
             .unwrap()
-            .retired
+            .removed
             .is_empty()
     );
 
@@ -321,18 +321,18 @@ fn removing_a_name_and_collecting_respect_live_leases_and_the_default() {
     assert_eq!(store.remove_name(&development_name).unwrap(), development);
     assert_eq!(store.named_builds().unwrap().len(), 1);
 
-    let lease = store.acquire_build(&development).unwrap();
+    let lease = store.lease_build(&development).unwrap();
     assert!(
         store
-            .gc(RuntimeGcOptions::default())
+            .clean(BuildCleanMode::default())
             .unwrap()
-            .retired
+            .removed
             .is_empty()
     );
     drop(lease);
 
     assert_eq!(
-        store.gc(RuntimeGcOptions::default()).unwrap().retired,
+        store.clean(BuildCleanMode::default()).unwrap().removed,
         [development]
     );
 }
@@ -349,13 +349,13 @@ fn naming_selection_and_collection_use_the_publication_lock() {
     let busy = |error| {
         matches!(
             error,
-            StoreError::Storage(RuntimePublicationStoreError::PublisherBusy { .. })
+            StoreError::Storage(BuildPublicationStoreError::PublisherBusy { .. })
         )
     };
     assert!(busy(store.name_build(&name, &id).unwrap_err()));
     assert!(busy(store.select_named(&name, &id).unwrap_err()));
     assert!(busy(store.remove_name(&name).unwrap_err()));
-    assert!(busy(store.gc(RuntimeGcOptions::default()).unwrap_err()));
+    assert!(busy(store.clean(BuildCleanMode::default()).unwrap_err()));
 
     drop(lock);
     store.name_build(&name, &id).unwrap();
@@ -373,7 +373,7 @@ fn a_damaged_name_registry_prevents_collection() {
     let named = install_unselected(&store, &source(&fixture, "named"));
     fs::write(store.root().join("names.toml"), "development = false").unwrap();
 
-    let result = store.gc(RuntimeGcOptions::default());
+    let result = store.clean(BuildCleanMode::default());
 
     assert!(result.is_err());
     assert!(
@@ -436,7 +436,7 @@ fn collect_entries(root: &Path, prefix: &str, out: &mut Vec<(String, u8, bool, V
 fn fabricate(root: &Path, name: &str, label: &str) -> PathBuf {
     let path = root.join("generations").join(name);
 
-    write_runtime(&path, label);
+    write_build(&path, label);
     make_tree_read_only(&path).unwrap();
 
     path
@@ -467,7 +467,7 @@ fn current_target(root: &Path) -> PathBuf {
 
 fn listing_ids(store: &Store) -> Vec<String> {
     store
-        .list(RuntimeVerification::Structural)
+        .list(BuildVerificationMode::Structural)
         .unwrap()
         .builds
         .iter()
@@ -532,9 +532,9 @@ fn hold_publication_lock(root: &Path) -> File {
 fn retry_busy<T>(mut operation: impl FnMut() -> Result<T, StoreError>) -> Result<T, StoreError> {
     for _ in 0..5000 {
         match operation() {
-            Err(BuildStoreError::Storage(RuntimePublicationStoreError::PublisherBusy {
-                ..
-            })) => thread::sleep(Duration::from_millis(1)),
+            Err(BuildStoreError::Storage(BuildPublicationStoreError::PublisherBusy { .. })) => {
+                thread::sleep(Duration::from_millis(1))
+            }
             other => return other,
         }
     }
@@ -549,14 +549,11 @@ fn the_store_computes_the_canonical_digest_and_uses_it_as_the_generation_id() {
     let store = store(&root);
     let first = source(&scratch, "one");
     let outcome = store
-        .install(&first, Some(RuntimeActivationMode::Initialize))
+        .install_and_activate(&first, BuildActivationMode::Initialize)
         .unwrap();
 
     assert_eq!(outcome.build_id.as_str(), canonical_digest(&first));
-    assert_eq!(
-        outcome.disposition,
-        RuntimePublicationDisposition::Published
-    );
+    assert_eq!(outcome.disposition, BuildPublicationDisposition::Published);
     assert_eq!(outcome.previous, None);
     assert_eq!(
         current_target(&root),
@@ -580,14 +577,14 @@ fn installing_identical_content_reuses_the_generation() {
     let scratch = TestDirectory::new("reuse");
     let store = store(&scratch.path().join("store"));
     let tree = source(&scratch, "same");
-    let first = store.install(&tree, None).unwrap();
-    let second = store.install(&tree, None).unwrap();
+    let first = store.install(&tree).unwrap();
+    let second = store.install(&tree).unwrap();
     let third = store
-        .install(&tree, Some(RuntimeActivationMode::Initialize))
+        .install_and_activate(&tree, BuildActivationMode::Initialize)
         .unwrap();
 
-    assert_eq!(first.disposition, RuntimePublicationDisposition::Published);
-    assert_eq!(second.disposition, RuntimePublicationDisposition::Reused);
+    assert_eq!(first.disposition, BuildPublicationDisposition::Published);
+    assert_eq!(second.disposition, BuildPublicationDisposition::Reused);
     assert_eq!(second.build_id, first.build_id);
     assert_eq!(third.build_id, first.build_id);
     assert_eq!(listing_ids(&store), [first.build_id.as_str()]);
@@ -599,24 +596,21 @@ fn initialize_refuses_a_different_current_and_replace_switches_it() {
     let store = store(&scratch.path().join("store"));
     let first = install_current(&store, &source(&scratch, "first"));
     let error = store
-        .install(
-            &source(&scratch, "second"),
-            Some(RuntimeActivationMode::Initialize),
-        )
+        .install_and_activate(&source(&scratch, "second"), BuildActivationMode::Initialize)
         .unwrap_err();
 
     assert!(
         matches!(
             error,
-            BuildStoreError::Storage(RuntimePublicationStoreError::CurrentBuildExists { .. })
+            BuildStoreError::Storage(BuildPublicationStoreError::CurrentBuildExists { .. })
         ),
         "{error:?}"
     );
 
     let replaced = store
-        .install(
+        .install_and_activate(
             &source(&scratch, "second"),
-            Some(RuntimeActivationMode::ReplaceCurrent),
+            BuildActivationMode::ReplaceCurrent,
         )
         .unwrap();
 
@@ -632,7 +626,7 @@ fn install_without_activation_leaves_current_alone_until_select() {
 
     assert!(!root.join("current").exists());
 
-    let listing = store.list(RuntimeVerification::Structural).unwrap();
+    let listing = store.list(BuildVerificationMode::Structural).unwrap();
 
     assert_eq!(listing.current, CurrentBuild::Absent);
     assert_eq!(listing.builds.len(), 1);
@@ -644,14 +638,14 @@ fn install_without_activation_leaves_current_alone_until_select() {
 
     assert_eq!(outcome.build_id, installed);
     assert_eq!(outcome.previous, CurrentBuild::Absent);
-    assert_eq!(outcome.disposition, RuntimeSelectDisposition::Switched);
+    assert_eq!(outcome.disposition, BuildSelectDisposition::Switched);
     assert_eq!(
         current_target(&root),
         PathBuf::from("generations").join(installed.as_str())
     );
     assert_eq!(
         store.select(&selector(&installed)).unwrap().disposition,
-        RuntimeSelectDisposition::AlreadyCurrent
+        BuildSelectDisposition::AlreadyCurrent
     );
 }
 
@@ -664,7 +658,7 @@ fn list_show_and_lease_work_while_a_publisher_holds_the_lock() {
     let other = install_unselected(&store, &source(&scratch, "other"));
     let lock = hold_publication_lock(&root);
 
-    let listing = store.list(RuntimeVerification::Full).unwrap();
+    let listing = store.list(BuildVerificationMode::Full).unwrap();
 
     assert_eq!(listing.builds.len(), 2);
     assert!(
@@ -676,28 +670,26 @@ fn list_show_and_lease_work_while_a_publisher_holds_the_lock() {
     assert_eq!(listing.current, CurrentBuild::Selected(current.clone()));
 
     let shown = store
-        .show(&selector(&other), RuntimeVerification::Structural)
+        .show(&selector(&other), BuildVerificationMode::Structural)
         .unwrap();
 
     assert_eq!(shown.id, other);
     assert!(!shown.selected);
-    assert_eq!(store.acquire_lease().unwrap().build_id(), &current);
+    assert_eq!(store.lease_current().unwrap().build_id(), &current);
 
-    let dry_run = store.gc(RuntimeGcOptions { dry_run: true }).unwrap();
+    let dry_run = store.clean(BuildCleanMode::DryRun).unwrap();
 
-    assert_eq!(dry_run.retired, [other]);
+    assert_eq!(dry_run.removed, [other]);
 
     for error in [
-        store
-            .install(&source(&scratch, "blocked"), None)
-            .unwrap_err(),
+        store.install(&source(&scratch, "blocked")).unwrap_err(),
         store.select(&selector(&current)).unwrap_err(),
-        store.gc(RuntimeGcOptions::default()).unwrap_err(),
+        store.clean(BuildCleanMode::default()).unwrap_err(),
     ] {
         assert!(
             matches!(
                 error,
-                BuildStoreError::Storage(RuntimePublicationStoreError::PublisherBusy { .. })
+                BuildStoreError::Storage(BuildPublicationStoreError::PublisherBusy { .. })
             ),
             "{error:?}"
         );
@@ -712,7 +704,7 @@ fn reading_never_creates_recovers_or_deletes_anything() {
     let scratch = TestDirectory::new("read-only");
     let root = scratch.path().join("absent");
     let store = store(&root);
-    let listing = store.list(RuntimeVerification::Full).unwrap();
+    let listing = store.list(BuildVerificationMode::Full).unwrap();
 
     assert!(listing.builds.is_empty());
     assert_eq!(listing.current, CurrentBuild::Absent);
@@ -721,7 +713,7 @@ fn reading_never_creates_recovers_or_deletes_anything() {
         store
             .show(
                 &BuildSelector::parse("a".repeat(12)).unwrap(),
-                RuntimeVerification::Structural,
+                BuildVerificationMode::Structural,
             )
             .unwrap_err(),
         BuildStoreError::NotFound { .. }
@@ -730,12 +722,12 @@ fn reading_never_creates_recovers_or_deletes_anything() {
         store.select(&BuildSelector::parse("a".repeat(12)).unwrap()),
         Err(BuildStoreError::NotFound { .. })
     ));
-    assert!(store.acquire_lease().is_err());
+    assert!(store.lease_current().is_err());
     assert!(
         store
-            .gc(RuntimeGcOptions::default())
+            .clean(BuildCleanMode::default())
             .unwrap()
-            .retired
+            .removed
             .is_empty()
     );
     assert!(!root.exists());
@@ -759,7 +751,7 @@ fn reading_never_creates_recovers_or_deletes_anything() {
         }),
     );
 
-    let listing = live_store.list(RuntimeVerification::Structural).unwrap();
+    let listing = live_store.list(BuildVerificationMode::Structural).unwrap();
 
     assert_eq!(listing.pending_transactions, 1);
     assert!(orphan_stage.join("partial").is_file());
@@ -782,7 +774,7 @@ fn prefixes_resolve_uniquely_and_report_ambiguity() {
     let show = |text: &str| {
         store.show(
             &BuildSelector::parse(text).unwrap(),
-            RuntimeVerification::Structural,
+            BuildVerificationMode::Structural,
         )
     };
 
@@ -790,7 +782,7 @@ fn prefixes_resolve_uniquely_and_report_ambiguity() {
 
     assert_eq!(
         ambiguous.to_string(),
-        format!("`aaaaaaaaaaaa` matches 2 runtime generations: {first}, {second}")
+        format!("`aaaaaaaaaaaa` matches 2 PHP builds: {first}, {second}")
     );
 
     match ambiguous {
@@ -862,10 +854,7 @@ fn a_select_only_transaction_resumes_after_a_crash() {
 
     let outcome = store.select(&selector(&second)).unwrap();
 
-    assert_eq!(
-        outcome.disposition,
-        RuntimeSelectDisposition::AlreadyCurrent
-    );
+    assert_eq!(outcome.disposition, BuildSelectDisposition::AlreadyCurrent);
     assert_eq!(outcome.previous, CurrentBuild::Selected(second.clone()));
     assert!(!transaction.exists());
     assert_eq!(
@@ -882,7 +871,7 @@ fn a_non_activating_transaction_publishes_without_touching_current() {
     let first = install_current(&store, &source(&scratch, "first"));
     let staged = scratch.path().join("staged");
 
-    write_runtime(&staged, "interrupted");
+    write_build(&staged, "interrupted");
 
     let interrupted = id(&canonical_digest(&staged));
     let transaction = write_transaction(
@@ -908,7 +897,7 @@ fn a_non_activating_transaction_publishes_without_touching_current() {
     assert!(listing_ids(&store).contains(&interrupted.as_str().to_owned()));
     assert_eq!(
         store
-            .show(&selector(&interrupted), RuntimeVerification::Full)
+            .show(&selector(&interrupted), BuildVerificationMode::Full)
             .unwrap()
             .verification,
         Some(BuildVerification::Verified)
@@ -922,7 +911,7 @@ fn a_non_activating_transaction_that_declares_a_switch_is_retained() {
     let store = store(&root);
     let staged = scratch.path().join("staged");
 
-    write_runtime(&staged, "inconsistent");
+    write_build(&staged, "inconsistent");
 
     let generation = id(&canonical_digest(&staged));
     let transaction = write_transaction(
@@ -939,12 +928,12 @@ fn a_non_activating_transaction_that_declares_a_switch_is_retained() {
 
     fs::rename(&staged, transaction.join("stage")).unwrap();
 
-    let error = store.install(&source(&scratch, "other"), None).unwrap_err();
+    let error = store.install(&source(&scratch, "other")).unwrap_err();
 
     assert!(
         matches!(
             error,
-            BuildStoreError::Storage(RuntimePublicationStoreError::TransactionRetained { .. })
+            BuildStoreError::Storage(BuildPublicationStoreError::TransactionRetained { .. })
         ),
         "{error:?}"
     );
@@ -979,14 +968,14 @@ fn a_transaction_that_recorded_nothing_is_discarded_and_blocks_no_command() {
 
         assert_eq!(
             store
-                .list(RuntimeVerification::Structural)
+                .list(BuildVerificationMode::Structural)
                 .unwrap()
                 .pending_transactions,
             1,
             "{label}"
         );
 
-        store.gc(RuntimeGcOptions::default()).unwrap();
+        store.clean(BuildCleanMode::default()).unwrap();
 
         assert!(!transaction.exists(), "{label}: gc left the transaction");
 
@@ -995,7 +984,7 @@ fn a_transaction_that_recorded_nothing_is_discarded_and_blocks_no_command() {
 
         assert_eq!(
             outcome.disposition,
-            RuntimeSelectDisposition::AlreadyCurrent,
+            BuildSelectDisposition::AlreadyCurrent,
             "{label}"
         );
         assert!(!transaction.exists(), "{label}: use left the transaction");
@@ -1010,7 +999,7 @@ fn a_transaction_that_recorded_nothing_is_discarded_and_blocks_no_command() {
         );
         assert_eq!(
             store
-                .list(RuntimeVerification::Structural)
+                .list(BuildVerificationMode::Structural)
                 .unwrap()
                 .pending_transactions,
             0,
@@ -1045,12 +1034,12 @@ fn a_transaction_with_a_torn_intent_or_extra_content_is_still_retained() {
             fs::create_dir(transaction.join(name)).unwrap();
         }
 
-        let error = store.gc(RuntimeGcOptions::default()).unwrap_err();
+        let error = store.clean(BuildCleanMode::default()).unwrap_err();
 
         assert!(
             matches!(
                 error,
-                BuildStoreError::Storage(RuntimePublicationStoreError::TransactionRetained { .. })
+                BuildStoreError::Storage(BuildPublicationStoreError::TransactionRetained { .. })
             ),
             "{label}: {error:?}"
         );
@@ -1088,30 +1077,30 @@ fn a_stale_or_inconsistent_intent_is_refused_without_bricking_the_read_path() {
         let transaction = write_transaction(&root, ".txn-stale", intent);
 
         for error in [
-            store.install(&source(&scratch, "new"), None).unwrap_err(),
+            store.install(&source(&scratch, "new")).unwrap_err(),
             store.select(&selector(&current)).unwrap_err(),
-            store.gc(RuntimeGcOptions::default()).unwrap_err(),
+            store.clean(BuildCleanMode::default()).unwrap_err(),
         ] {
             assert!(
                 matches!(
                     error,
                     BuildStoreError::Storage(
-                        RuntimePublicationStoreError::TransactionRetained { .. }
+                        BuildPublicationStoreError::TransactionRetained { .. }
                     )
                 ),
                 "{label}: {error:?}"
             );
         }
 
-        let listing = store.list(RuntimeVerification::Full).unwrap();
+        let listing = store.list(BuildVerificationMode::Full).unwrap();
 
         assert_eq!(listing.pending_transactions, 1, "{label}");
         assert_eq!(listing.builds.len(), 1, "{label}");
-        assert!(store.acquire_lease().is_ok(), "{label}");
+        assert!(store.lease_current().is_ok(), "{label}");
         assert!(transaction.is_dir(), "{label}");
 
         fs::remove_dir_all(&transaction).unwrap();
-        store.gc(RuntimeGcOptions::default()).unwrap();
+        store.clean(BuildCleanMode::default()).unwrap();
         install_unselected(&store, &source(&scratch, "after"));
     }
 }
@@ -1131,14 +1120,14 @@ fn a_tampered_generation_is_reported_and_refused() {
     );
 
     let cheap = store
-        .show(&selector(&bad), RuntimeVerification::Structural)
+        .show(&selector(&bad), BuildVerificationMode::Structural)
         .unwrap();
 
     assert_eq!(cheap.state, BuildState::Ready);
     assert_eq!(cheap.verification, None);
 
     match store
-        .show(&selector(&bad), RuntimeVerification::Full)
+        .show(&selector(&bad), BuildVerificationMode::Full)
         .unwrap()
         .verification
     {
@@ -1173,7 +1162,7 @@ fn a_generation_whose_name_is_not_its_digest_is_never_selectable() {
     fabricate(&root, &foreign, "foreign");
 
     let shown = store
-        .show(&selector(&id(&foreign)), RuntimeVerification::Full)
+        .show(&selector(&id(&foreign)), BuildVerificationMode::Full)
         .unwrap();
 
     assert!(matches!(
@@ -1200,7 +1189,7 @@ fn the_validator_rejects_structure_and_the_listing_reports_it() {
     make_tree_read_only(&path).unwrap();
 
     match store
-        .show(&selector(&id(&name)), RuntimeVerification::Full)
+        .show(&selector(&id(&name)), BuildVerificationMode::Full)
         .unwrap()
         .verification
     {
@@ -1212,7 +1201,7 @@ fn the_validator_rejects_structure_and_the_listing_reports_it() {
 
     assert!(matches!(
         store
-            .install(&scratch.path().join("no-such-source"), None)
+            .install(&scratch.path().join("no-such-source"))
             .unwrap_err(),
         BuildStoreError::Identity { .. }
     ));
@@ -1223,7 +1212,7 @@ fn the_validator_rejects_structure_and_the_listing_reports_it() {
     fs::write(unstructured.join("readme"), b"nothing runnable").unwrap();
 
     assert!(matches!(
-        store.install(&unstructured, None).unwrap_err(),
+        store.install(&unstructured).unwrap_err(),
         BuildStoreError::Validation { .. }
     ));
     assert!(listing_ids(&store).iter().all(|listed| listed == &name));
@@ -1241,9 +1230,9 @@ fn a_dry_run_leaves_out_an_unfrozen_generation_a_publisher_may_be_finishing() {
 
     fs::set_permissions(&unfrozen_path, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let preview = store.gc(RuntimeGcOptions { dry_run: true }).unwrap();
+    let preview = store.clean(BuildCleanMode::DryRun).unwrap();
 
-    assert_eq!(preview.retired, std::slice::from_ref(&stale));
+    assert_eq!(preview.removed, std::slice::from_ref(&stale));
     assert!(
         preview
             .kept
@@ -1252,9 +1241,9 @@ fn a_dry_run_leaves_out_an_unfrozen_generation_a_publisher_may_be_finishing() {
     );
     assert!(unfrozen_path.is_dir());
 
-    let report = store.gc(RuntimeGcOptions::default()).unwrap();
+    let report = store.clean(BuildCleanMode::default()).unwrap();
     let mut retired = report
-        .retired
+        .removed
         .iter()
         .map(|generation| generation.as_str().to_owned())
         .collect::<Vec<_>>();
@@ -1289,7 +1278,7 @@ fn unfrozen_and_damaged_entries_are_classified_and_never_selectable() {
     fs::create_dir(root.join("generations/.retired-ffff-0")).unwrap();
     fs::create_dir(root.join("generations/not-an-id")).unwrap();
 
-    let listing = store.list(RuntimeVerification::Structural).unwrap();
+    let listing = store.list(BuildVerificationMode::Structural).unwrap();
     let state_of = |name: &str| {
         listing
             .builds
@@ -1320,7 +1309,7 @@ fn unfrozen_and_damaged_entries_are_classified_and_never_selectable() {
         store
             .show(
                 &BuildSelector::parse("ffff".repeat(3)).unwrap(),
-                RuntimeVerification::Structural
+                BuildVerificationMode::Structural
             )
             .unwrap_err(),
         BuildStoreError::NotFound { .. }
@@ -1342,9 +1331,9 @@ fn a_tampered_current_is_recovered_through_lenient_select() {
     );
 
     let strict = store
-        .install(
+        .install_and_activate(
             &source(&scratch, "third"),
-            Some(RuntimeActivationMode::ReplaceCurrent),
+            BuildActivationMode::ReplaceCurrent,
         )
         .unwrap_err();
     let unactivated = install_unselected(&store, &source(&scratch, "unactivated"));
@@ -1354,23 +1343,23 @@ fn a_tampered_current_is_recovered_through_lenient_select() {
     assert!(
         matches!(
             strict,
-            BuildStoreError::Storage(RuntimePublicationStoreError::UnsafePath { .. })
+            BuildStoreError::Storage(BuildPublicationStoreError::UnsafePath { .. })
         ),
         "{strict:?}"
     );
 
     let outcome = store.select(&selector(&healthy)).unwrap();
 
-    assert_eq!(outcome.disposition, RuntimeSelectDisposition::Switched);
+    assert_eq!(outcome.disposition, BuildSelectDisposition::Switched);
     assert_eq!(outcome.previous, CurrentBuild::Selected(broken));
     assert_eq!(
         current_target(&root),
         PathBuf::from("generations").join(healthy.as_str())
     );
     store
-        .install(
+        .install_and_activate(
             &source(&scratch, "third"),
-            Some(RuntimeActivationMode::ReplaceCurrent),
+            BuildActivationMode::ReplaceCurrent,
         )
         .unwrap();
 }
@@ -1406,7 +1395,7 @@ fn an_unusable_current_is_replaced_by_select_and_refuses_gc() {
             }
         }
 
-        let error = store.gc(RuntimeGcOptions::default()).unwrap_err();
+        let error = store.clean(BuildCleanMode::default()).unwrap_err();
 
         assert!(
             matches!(error, BuildStoreError::CurrentUnusable { .. }),
@@ -1414,11 +1403,14 @@ fn an_unusable_current_is_replaced_by_select_and_refuses_gc() {
         );
         assert_eq!(listing_ids(&store), [healthy.as_str()], "{label}");
         assert!(matches!(
-            store.list(RuntimeVerification::Structural).unwrap().current,
+            store
+                .list(BuildVerificationMode::Structural)
+                .unwrap()
+                .current,
             CurrentBuild::Damaged { target: None, .. }
         ));
         assert!(matches!(
-            store.acquire_lease().unwrap_err(),
+            store.lease_current().unwrap_err(),
             BuildStoreError::CurrentUnusable { .. }
         ));
 
@@ -1426,7 +1418,7 @@ fn an_unusable_current_is_replaced_by_select_and_refuses_gc() {
 
         assert_eq!(
             outcome.disposition,
-            RuntimeSelectDisposition::Switched,
+            BuildSelectDisposition::Switched,
             "{label}"
         );
         assert!(matches!(
@@ -1455,16 +1447,16 @@ fn gc_runs_around_a_damaged_current_and_never_removes_it() {
     std::os::unix::fs::symlink("/etc/hosts", broken_path.join("prefix/lib/libphp.a")).unwrap();
     make_tree_read_only(&broken_path).unwrap();
 
-    let report = store.gc(RuntimeGcOptions::default()).unwrap();
+    let report = store.clean(BuildCleanMode::default()).unwrap();
 
-    assert_eq!(report.retired, [spare]);
+    assert_eq!(report.removed, [spare]);
     assert!(matches!(
         report.current,
         CurrentBuild::Damaged { target: Some(ref target), .. } if target == &broken
     ));
     assert_eq!(report.kept.len(), 1);
     assert_eq!(report.kept[0].build_id, broken);
-    assert_eq!(report.kept[0].reason, RuntimeGcKeepReason::Current);
+    assert_eq!(report.kept[0].reason, BuildKeepReason::Current);
     assert!(broken_path.is_dir());
 }
 
@@ -1474,35 +1466,35 @@ fn a_lease_blocks_collection_of_a_formerly_current_generation_until_it_drops() {
     let root = scratch.path().join("store");
     let store = store(&root);
     let first = install_current(&store, &source(&scratch, "first"));
-    let lease = store.acquire_lease().unwrap();
+    let lease = store.lease_current().unwrap();
 
     assert_eq!(lease.build_id(), &first);
     assert_eq!(lease.path(), root.join("generations").join(first.as_str()));
 
     let second = install_current(&store, &source(&scratch, "second"));
-    let report = store.gc(RuntimeGcOptions::default()).unwrap();
+    let report = store.clean(BuildCleanMode::default()).unwrap();
 
-    assert!(report.retired.is_empty());
+    assert!(report.removed.is_empty());
     assert_eq!(report.kept.len(), 2);
     assert!(
         report
             .kept
             .iter()
-            .any(|kept| kept.build_id == first && kept.reason == RuntimeGcKeepReason::Leased)
+            .any(|kept| kept.build_id == first && kept.reason == BuildKeepReason::Leased)
     );
     assert!(
         report
             .kept
             .iter()
-            .any(|kept| kept.build_id == second && kept.reason == RuntimeGcKeepReason::Current)
+            .any(|kept| kept.build_id == second && kept.reason == BuildKeepReason::Current)
     );
     assert!(lease.path().is_dir());
 
     drop(lease);
 
-    let report = store.gc(RuntimeGcOptions::default()).unwrap();
+    let report = store.clean(BuildCleanMode::default()).unwrap();
 
-    assert_eq!(report.retired, std::slice::from_ref(&first));
+    assert_eq!(report.removed, std::slice::from_ref(&first));
     assert_eq!(listing_ids(&store), [second.as_str()]);
     assert!(!root.join("generations").join(first.as_str()).exists());
 }
@@ -1515,7 +1507,7 @@ fn a_second_open_of_a_leased_directory_conflicts_with_an_exclusive_lock() {
 
     install_current(&store, &source(&scratch, "leased"));
 
-    let lease = store.acquire_lease().unwrap();
+    let lease = store.lease_current().unwrap();
     let second_open = File::open(lease.path()).unwrap();
 
     assert!(matches!(
@@ -1541,8 +1533,8 @@ fn a_lease_needs_no_write_access_to_the_generations_directory() {
     install_current(&store, &source(&scratch, "quiet"));
     fs::set_permissions(root.join("generations"), fs::Permissions::from_mode(0o555)).unwrap();
 
-    let lease = store.acquire_lease().unwrap();
-    let listing = store.list(RuntimeVerification::Full).unwrap();
+    let lease = store.lease_current().unwrap();
+    let listing = store.list(BuildVerificationMode::Full).unwrap();
 
     assert_eq!(listing.builds.len(), 1);
     assert_eq!(lease.build_id(), &listing.builds[0].id);
@@ -1555,32 +1547,32 @@ fn gc_keeps_leased_and_current_generations_and_a_dry_run_changes_nothing() {
     let store = store(&root);
     let stale = install_unselected(&store, &source(&scratch, "stale"));
     let leased = install_current(&store, &source(&scratch, "leased"));
-    let lease = store.acquire_lease().unwrap();
+    let lease = store.lease_current().unwrap();
     let current = install_current(&store, &source(&scratch, "current"));
 
     let before = snapshot(&root);
-    let preview = store.gc(RuntimeGcOptions { dry_run: true }).unwrap();
+    let preview = store.clean(BuildCleanMode::DryRun).unwrap();
 
-    assert!(preview.dry_run);
-    assert_eq!(preview.retired, std::slice::from_ref(&stale));
+    assert!(preview.is_dry_run());
+    assert_eq!(preview.removed, std::slice::from_ref(&stale));
     assert_eq!(preview.kept.len(), 2);
     assert_eq!(snapshot(&root), before);
 
-    let report = store.gc(RuntimeGcOptions::default()).unwrap();
+    let report = store.clean(BuildCleanMode::default()).unwrap();
 
-    assert!(!report.dry_run);
-    assert_eq!(report.retired, std::slice::from_ref(&stale));
+    assert!(!report.is_dry_run());
+    assert_eq!(report.removed, std::slice::from_ref(&stale));
     assert!(
         report
             .kept
             .iter()
-            .any(|kept| kept.build_id == leased && kept.reason == RuntimeGcKeepReason::Leased)
+            .any(|kept| kept.build_id == leased && kept.reason == BuildKeepReason::Leased)
     );
     assert!(
         report
             .kept
             .iter()
-            .any(|kept| kept.build_id == current && kept.reason == RuntimeGcKeepReason::Current)
+            .any(|kept| kept.build_id == current && kept.reason == BuildKeepReason::Current)
     );
 
     let mut remaining = vec![leased.as_str().to_owned(), current.as_str().to_owned()];
@@ -1615,17 +1607,17 @@ fn a_retained_transaction_blocks_collection() {
         }),
     );
 
-    write_runtime(
+    write_build(
         &transaction.join("stage"),
         "content that is not the declared digest",
     );
 
-    let error = store.gc(RuntimeGcOptions::default()).unwrap_err();
+    let error = store.clean(BuildCleanMode::default()).unwrap_err();
 
     assert!(
         matches!(
             error,
-            BuildStoreError::Storage(RuntimePublicationStoreError::TransactionRetained { .. })
+            BuildStoreError::Storage(BuildPublicationStoreError::TransactionRetained { .. })
         ),
         "{error:?}"
     );
@@ -1638,9 +1630,7 @@ fn a_retained_transaction_blocks_collection() {
 }
 
 /// Sets up a store whose first generation was current, then replaced.
-fn store_with_one_stale_generation(
-    label: &str,
-) -> (TestDirectory, PathBuf, Store, BuildId, BuildId) {
+fn store_with_one_stale_build(label: &str) -> (TestDirectory, PathBuf, Store, BuildId, BuildId) {
     let scratch = TestDirectory::new(label);
     let root = scratch.path().join("store");
     let store = store(&root);
@@ -1653,7 +1643,7 @@ fn store_with_one_stale_generation(
 #[test]
 fn an_interrupted_retirement_is_finished_by_the_next_collection() {
     for state in ["renamed", "thawed", "partly-deleted"] {
-        let (scratch, root, store, stale, current) = store_with_one_stale_generation(state);
+        let (scratch, root, store, stale, current) = store_with_one_stale_build(state);
         let generations = root.join("generations");
         let retired = generations.join(format!(".retired-{stale}-0"));
 
@@ -1671,36 +1661,36 @@ fn an_interrupted_retirement_is_finished_by_the_next_collection() {
         assert_eq!(listing_ids(&store), [current.as_str()], "{state}");
         assert!(
             store
-                .list(RuntimeVerification::Full)
+                .list(BuildVerificationMode::Full)
                 .unwrap()
                 .unrecognized
                 .is_empty()
         );
         assert!(matches!(
-            store.show(&selector(&stale), RuntimeVerification::Structural),
+            store.show(&selector(&stale), BuildVerificationMode::Structural),
             Err(BuildStoreError::NotFound { .. })
         ));
 
         store
-            .install(&source(&scratch, "installed-while-retired"), None)
+            .install(&source(&scratch, "installed-while-retired"))
             .unwrap();
 
-        let preview = store.gc(RuntimeGcOptions { dry_run: true }).unwrap();
+        let preview = store.clean(BuildCleanMode::DryRun).unwrap();
 
         assert_eq!(preview.leftovers.len(), 1, "{state}");
         assert_eq!(
             preview.leftovers[0].outcome,
-            RuntimeGcLeftoverOutcome::WouldRemove,
+            CleanLeftoverOutcome::WouldRemove,
             "{state}"
         );
         assert!(retired.exists());
 
-        let report = store.gc(RuntimeGcOptions::default()).unwrap();
+        let report = store.clean(BuildCleanMode::default()).unwrap();
 
         assert_eq!(report.leftovers.len(), 1, "{state}");
         assert_eq!(
             report.leftovers[0].outcome,
-            RuntimeGcLeftoverOutcome::Removed,
+            CleanLeftoverOutcome::Removed,
             "{state}"
         );
         assert_eq!(report.leftovers[0].name, format!(".retired-{stale}-0"));
@@ -1712,33 +1702,26 @@ fn an_interrupted_retirement_is_finished_by_the_next_collection() {
 
 #[test]
 fn a_lease_taken_before_a_rename_still_protects_the_renamed_directory() {
-    let (_scratch, root, store, stale, current) =
-        store_with_one_stale_generation("leftover-leased");
+    let (_scratch, root, store, stale, current) = store_with_one_stale_build("leftover-leased");
     let generations = root.join("generations");
     let retired = generations.join(format!(".retired-{current}-0"));
-    let lease = store.acquire_lease().unwrap();
+    let lease = store.lease_current().unwrap();
 
     fs::rename(generations.join(current.as_str()), &retired).unwrap();
 
-    let report = store.gc(RuntimeGcOptions::default()).unwrap();
+    let report = store.clean(BuildCleanMode::default()).unwrap();
 
-    assert_eq!(report.retired, [stale]);
+    assert_eq!(report.removed, [stale]);
     assert_eq!(report.leftovers.len(), 1);
-    assert_eq!(
-        report.leftovers[0].outcome,
-        RuntimeGcLeftoverOutcome::Leased
-    );
+    assert_eq!(report.leftovers[0].outcome, CleanLeftoverOutcome::Leased);
     assert!(retired.is_dir());
     assert!(lease.path().parent().is_some());
 
     drop(lease);
 
-    let report = store.gc(RuntimeGcOptions::default()).unwrap();
+    let report = store.clean(BuildCleanMode::default()).unwrap();
 
-    assert_eq!(
-        report.leftovers[0].outcome,
-        RuntimeGcLeftoverOutcome::Removed
-    );
+    assert_eq!(report.leftovers[0].outcome, CleanLeftoverOutcome::Removed);
     assert!(!retired.exists());
 }
 
@@ -1752,20 +1735,17 @@ fn reinstalling_a_collected_generation_publishes_it_again() {
 
     install_current(&store, &source(&scratch, "current"));
     assert_eq!(
-        store.gc(RuntimeGcOptions::default()).unwrap().retired,
+        store.clean(BuildCleanMode::default()).unwrap().removed,
         std::slice::from_ref(&stale)
     );
 
-    let outcome = store.install(&tree, None).unwrap();
+    let outcome = store.install(&tree).unwrap();
 
     assert_eq!(outcome.build_id, stale);
-    assert_eq!(
-        outcome.disposition,
-        RuntimePublicationDisposition::Published
-    );
+    assert_eq!(outcome.disposition, BuildPublicationDisposition::Published);
     assert_eq!(
         store
-            .show(&selector(&stale), RuntimeVerification::Full)
+            .show(&selector(&stale), BuildVerificationMode::Full)
             .unwrap()
             .verification,
         Some(BuildVerification::Verified)
@@ -1781,7 +1761,7 @@ fn hostile_sources_are_refused_before_anything_is_published() {
 
     std::os::unix::fs::symlink("/etc/hosts", tree.join("escape")).unwrap();
 
-    let error = store.install(&tree, None).unwrap_err();
+    let error = store.install(&tree).unwrap_err();
 
     assert!(
         matches!(
@@ -1804,7 +1784,7 @@ fn hostile_sources_are_refused_before_anything_is_published() {
     fs::hard_link(tree.join("worker"), tree.join("worker-again")).unwrap();
 
     assert!(matches!(
-        store.install(&tree, None).unwrap_err(),
+        store.install(&tree).unwrap_err(),
         BuildStoreError::Identity {
             source: TreeIdentityError::UnsupportedEntry {
                 kind: UnsupportedKind::HardLink,
@@ -1833,14 +1813,14 @@ fn the_publisher_lock_is_not_held_while_the_source_is_built() {
         .unwrap();
 
         store.select(&selector(&current)).unwrap();
-        store.gc(RuntimeGcOptions { dry_run: true }).unwrap();
-        store.list(RuntimeVerification::Structural).unwrap();
+        store.clean(BuildCleanMode::DryRun).unwrap();
+        store.list(BuildVerificationMode::Structural).unwrap();
         drop(hold_publication_lock(&root));
     }
 
-    write_runtime(&building, "finished");
+    write_build(&building, "finished");
     store
-        .install(&building, Some(RuntimeActivationMode::ReplaceCurrent))
+        .install_and_activate(&building, BuildActivationMode::ReplaceCurrent)
         .unwrap();
     drop(hold_publication_lock(&root));
 }
@@ -1859,10 +1839,11 @@ fn concurrent_select_gc_and_lease_keep_the_store_consistent() {
         scope.spawn(|| {
             for round in 0..20 {
                 let tree = if round % 2 == 0 { &second } else { &first };
-                let installed =
-                    retry_busy(|| store.install(tree, Some(RuntimeActivationMode::ReplaceCurrent)))
-                        .unwrap()
-                        .build_id;
+                let installed = retry_busy(|| {
+                    store.install_and_activate(tree, BuildActivationMode::ReplaceCurrent)
+                })
+                .unwrap()
+                .build_id;
 
                 match retry_busy(|| store.select(&selector(&installed))) {
                     Ok(_)
@@ -1874,12 +1855,12 @@ fn concurrent_select_gc_and_lease_keep_the_store_consistent() {
         });
         scope.spawn(|| {
             for _ in 0..30 {
-                match retry_busy(|| store.gc(RuntimeGcOptions::default())) {
+                match retry_busy(|| store.clean(BuildCleanMode::default())) {
                     Ok(report) => assert!(
                         report
                             .kept
                             .iter()
-                            .any(|kept| kept.reason == RuntimeGcKeepReason::Current)
+                            .any(|kept| kept.reason == BuildKeepReason::Current)
                             || report.current == CurrentBuild::Absent
                     ),
                     Err(other) => panic!("gc: {other:?}"),
@@ -1888,7 +1869,7 @@ fn concurrent_select_gc_and_lease_keep_the_store_consistent() {
         });
         scope.spawn(|| {
             for _ in 0..40 {
-                match store.acquire_lease() {
+                match store.lease_current() {
                     Ok(lease) => {
                         thread::sleep(Duration::from_millis(2));
 
@@ -1904,7 +1885,7 @@ fn concurrent_select_gc_and_lease_keep_the_store_consistent() {
         });
     });
 
-    let listing = store.list(RuntimeVerification::Full).unwrap();
+    let listing = store.list(BuildVerificationMode::Full).unwrap();
 
     assert!(matches!(listing.current, CurrentBuild::Selected(_)));
     assert!(listing.builds.iter().all(|entry: &BuildEntry| {
@@ -1935,8 +1916,8 @@ fn two_installers_of_the_same_generation_both_succeed() {
     let held = hold_publication_lock(&root);
 
     let outcomes = thread::scope(|scope| {
-        let first = scope.spawn(|| store.install(&tree, None));
-        let second = scope.spawn(|| store.install(&tree, None));
+        let first = scope.spawn(|| store.install(&tree));
+        let second = scope.spawn(|| store.install(&tree));
 
         thread::sleep(Duration::from_millis(20));
         drop(held);
@@ -1953,7 +1934,7 @@ fn two_installers_of_the_same_generation_both_succeed() {
     assert_eq!(
         dispositions
             .iter()
-            .filter(|disposition| **disposition == RuntimePublicationDisposition::Published)
+            .filter(|disposition| **disposition == BuildPublicationDisposition::Published)
             .count(),
         1,
         "{dispositions:?}"
@@ -1961,7 +1942,7 @@ fn two_installers_of_the_same_generation_both_succeed() {
     assert_eq!(
         dispositions
             .iter()
-            .filter(|disposition| **disposition == RuntimePublicationDisposition::Reused)
+            .filter(|disposition| **disposition == BuildPublicationDisposition::Reused)
             .count(),
         1,
         "{dispositions:?}"

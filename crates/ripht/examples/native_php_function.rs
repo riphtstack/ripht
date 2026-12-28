@@ -53,7 +53,9 @@ fn native_functions() -> &'static [Function] {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    native::configure(SapiConfig::new().sapi_name("cli"), native_functions())?;
+    native::Registrations::new()
+        .functions(native_functions())
+        .configure(SapiConfig::new().sapi_name("cli"))?;
 
     let result = Engine::execute(WebRequest::get().build(example_script("native_function.php"))?)?;
     let body = result.text();

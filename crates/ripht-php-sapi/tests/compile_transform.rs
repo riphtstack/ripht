@@ -42,15 +42,15 @@ impl CompileTransform for ByFileName {
         }
 
         match &*name {
-            "reject.php" => Compiled::Reject {
+            "reject.php" => Compiled::Rejected {
                 line: 3,
                 message: "eval is not allowed".to_owned(),
             },
-            "zero_byte.php" => Compiled::Reject {
+            "zero_byte.php" => Compiled::Rejected {
                 line: 2,
                 message: "before\0after".to_owned(),
             },
-            "line_zero.php" => Compiled::Reject {
+            "line_zero.php" => Compiled::Rejected {
                 line: 0,
                 message: "nowhere in particular".to_owned(),
             },

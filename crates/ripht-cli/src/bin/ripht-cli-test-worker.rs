@@ -27,7 +27,7 @@ use ripht::advanced::serve::ApplicationWorkerInit;
 use ripht_php_protocol::{
     PROTOCOL_VERSION, PhpRequestFrame, WORKER_TEMPLATE_ENV, WorkerExecutionReport, WorkerIdentity,
     WorkerInit, WorkerInputFrame, WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity,
-    read_frame, write_frame,
+    read_frame, read_versioned_frame, write_frame,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -41,7 +41,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();
-    let init: WorkerInit<ApplicationWorkerInit> = read_frame(&mut input)?.ok_or("missing init")?;
+    let init: WorkerInit<ApplicationWorkerInit> =
+        read_versioned_frame(&mut input)?.ok_or("missing init")?;
     PhpBuild::open_in_worker(init.payload.runtime_root())?;
     let pid = NonZeroU32::new(std::process::id()).ok_or("zero pid")?;
     let identity = WorkerIdentity::new(init.slot_id, init.generation, pid);
@@ -58,19 +59,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             protocol: PROTOCOL_VERSION,
             identity,
             runtime,
-            extensions: extension_fingerprint()?,
+            extension_fingerprint: extension_fingerprint()?,
         },
     )?;
 
     while let Some(frame) = read_frame::<WorkerInputFrame<PhpRequestFrame>>(&mut input)? {
         let (request_id, payload) = match frame {
-            WorkerInputFrame::Configure {
-                generation,
+            WorkerInputFrame::ConfigureTrace {
+                revision,
                 include,
                 exclude,
                 ..
             } => {
-                record_trace_selection(generation, &include, &exclude)?;
+                record_trace_selection(revision, &include, &exclude)?;
                 continue;
             }
             WorkerInputFrame::Request {

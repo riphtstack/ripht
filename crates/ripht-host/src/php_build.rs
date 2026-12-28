@@ -1,4 +1,4 @@
-//! Loading, verifying, and leasing immutable PHP runtime bundles (`runtime-bundle` feature).
+//! Loading, verifying, and leasing immutable PHP runtime bundles (`php-build` feature).
 //!
 //! A runtime bundle is a self-contained directory containing a static PHP
 //! prefix, a worker binary, manifests (`ripht-runtime.json`,
@@ -26,20 +26,19 @@ use cap_std::fs::{Dir, File, Metadata as CapMetadata, MetadataExt, OpenOptions};
 #[cfg(unix)]
 use crate::process::inheritance::ChildDescriptors;
 use crate::{
-    RuntimeError, RuntimeProfileJsonError, RuntimeProfileMetadata, RuntimeSapi, ThreadModel,
-    WorkerCommand,
+    RuntimeError, RuntimeProfile, RuntimeProfileJsonError, RuntimeSapi, ThreadModel, WorkerCommand,
 };
 use ripht_build::{
-    BuildId, BuildLease, BuildName, BuildStore, BuildStoreError, RuntimeBuildLock,
-    RuntimeBuildLockJsonError, RuntimeBuildLockProfileError, RuntimePublicationInputsError,
-    RuntimeRecipe, RuntimeRecipeJsonError, validate_runtime_publication_inputs,
+    BuildId, BuildLease, BuildName, BuildPublicationInputsError, BuildStore, BuildStoreError,
+    RuntimeBuildLock, RuntimeBuildLockJsonError, RuntimeBuildLockProfileError, RuntimeRecipe,
+    RuntimeRecipeJsonError, ensure_build_publication_inputs,
 };
 use ripht_php_protocol::{WORKER_ENV, WORKER_TOKEN};
 use ripht_runtime_manifest::{
-    LINK_PLAN_SCHEMA_VERSION, LicenseBundleError, LicenseManifestJsonError, LinkPlanSchema,
+    LINK_PLAN_SCHEMA_VERSION, LicenseManifestJsonError, LicenseNoticesError, LinkPlanSchema,
     PHP_CONFIG, REQUIRED_PHP_HEADERS as REQUIRED_PREFIX_FILES, RuntimeLicenseManifest,
-    ValidatedLinkPlan, inspect_link_plan_from_bytes, link_plan_schema, php_static_library,
-    query_libs, validate_runtime_prefix,
+    ValidatedLinkPlan, ensure_php_prefix, inspect_link_plan_from_bytes, link_plan_schema,
+    php_static_library, query_libs,
 };
 use sha2::{Digest, Sha256};
 
@@ -89,14 +88,14 @@ fn validate_runtime_target(actual: &str) -> Result<(), PhpBuildError> {
 ///
 /// Store-backed bundles hold a shared directory lease (`flock` on Unix,
 /// non-delete-sharing directory handle on Windows) that prevents garbage
-/// collection (`BuildStore::gc`) from deleting the generation while any clone
+/// collection (`BuildStore::clean`) from deleting the build while any clone
 /// of the `PhpBuild` is alive. Keep the `PhpBuild` alive in the host process
 /// for as long as workers started from it are running; worker child processes do
 /// not inherit the lease.
 #[derive(Clone, Debug)]
 pub struct PhpBuild {
     root: PathBuf,
-    metadata: RuntimeProfileMetadata,
+    metadata: RuntimeProfile,
     lease: Option<Arc<BuildLease>>,
 }
 
@@ -105,7 +104,7 @@ pub struct PhpBuild {
 #[derive(Clone, Debug)]
 pub struct WorkerBuild {
     root: PathBuf,
-    metadata: RuntimeProfileMetadata,
+    metadata: RuntimeProfile,
 }
 
 impl WorkerBuild {
@@ -115,7 +114,7 @@ impl WorkerBuild {
     }
 
     /// Returns the generation's runtime profile.
-    pub fn metadata(&self) -> &RuntimeProfileMetadata {
+    pub fn metadata(&self) -> &RuntimeProfile {
         &self.metadata
     }
 }
@@ -158,13 +157,10 @@ impl PhpBuild {
         }
         let directory = open_capability_directory(&root)?;
 
-        let metadata = RuntimeProfileMetadata::from_json(&read_manifest(
-            &root,
-            &directory,
-            RUNTIME_METADATA_FILE,
-        )?)
-        .map_err(PhpBuildError::Metadata)?;
-        check_link_plan_schema(&root, &directory, &metadata)?;
+        let metadata =
+            RuntimeProfile::from_json(&read_manifest(&root, &directory, RUNTIME_METADATA_FILE)?)
+                .map_err(PhpBuildError::Metadata)?;
+        ensure_link_plan_schema(&root, &directory, &metadata)?;
 
         let build_lock = validate_generation_manifests(&root, &directory, &metadata)?;
 
@@ -182,20 +178,17 @@ impl PhpBuild {
     ///
     /// Cheaper than [`PhpBuild::open`], which runs the same check before
     /// validating anything else. A generation that stages no plan passes.
-    pub fn check_link_plan_schema(path: impl AsRef<Path>) -> Result<(), PhpBuildError> {
+    pub fn ensure_link_plan_schema(path: impl AsRef<Path>) -> Result<(), PhpBuildError> {
         let requested_root = path.as_ref().to_path_buf();
         let root = fs::canonicalize(&requested_root).map_err(|source| PhpBuildError::Io {
             path: requested_root,
             source,
         })?;
         let directory = open_capability_directory(&root)?;
-        let metadata = RuntimeProfileMetadata::from_json(&read_manifest(
-            &root,
-            &directory,
-            RUNTIME_METADATA_FILE,
-        )?)
-        .map_err(PhpBuildError::Metadata)?;
-        check_link_plan_schema(&root, &directory, &metadata)
+        let metadata =
+            RuntimeProfile::from_json(&read_manifest(&root, &directory, RUNTIME_METADATA_FILE)?)
+                .map_err(PhpBuildError::Metadata)?;
+        ensure_link_plan_schema(&root, &directory, &metadata)
     }
 
     /// Loads the build from the store's legacy `current` link. Windows has no
@@ -210,19 +203,19 @@ impl PhpBuild {
     /// and its clones keep the lease.
     pub fn current(store: impl AsRef<Path>) -> Result<Self, PhpBuildError> {
         let store = Self::open_store(store.as_ref())?;
-        Self::lease_and_open(store.acquire_lease())
+        Self::lease_and_open(store.lease_current())
     }
 
     /// Loads a registered build by exact name or PHP branch and holds its generation lease.
     pub fn named(store: impl AsRef<Path>, name: &BuildName) -> Result<Self, PhpBuildError> {
         let store = Self::open_store(store.as_ref())?;
-        Self::lease_and_open(store.acquire_named(name))
+        Self::lease_and_open(store.lease_named(name))
     }
 
     /// Loads one exact content id and holds its generation lease.
     pub fn by_id(store: impl AsRef<Path>, build_id: &BuildId) -> Result<Self, PhpBuildError> {
         let store = Self::open_store(store.as_ref())?;
-        Self::lease_and_open(store.acquire_build(build_id))
+        Self::lease_and_open(store.lease_build(build_id))
     }
 
     /// Opens the user default set by `ripht use`, or returns `Ok(None)` before a default is set.
@@ -236,7 +229,7 @@ impl PhpBuild {
             result => result?,
         };
         store
-            .acquire_default()
+            .lease_default()
             .map_err(PhpBuildError::Lease)?
             .map(Self::open_leased)
             .transpose()
@@ -271,7 +264,7 @@ impl PhpBuild {
     }
 
     /// Returns the validated runtime profile.
-    pub fn metadata(&self) -> &RuntimeProfileMetadata {
+    pub fn metadata(&self) -> &RuntimeProfile {
         &self.metadata
     }
 
@@ -360,7 +353,7 @@ impl PhpBuild {
             return Err(PhpBuildError::UnsupportedThreadModel);
         }
         let target = self.metadata.target();
-        validate_runtime_target(target.triple())?;
+        validate_runtime_target(target.as_str())?;
         let target_os = target.os().expect("the supported runtime target has an OS");
         let static_library = php_static_library(target_os);
 
@@ -468,7 +461,7 @@ impl PhpBuild {
             confine_file_if_present(&self.root, &prefix.join(PHP_CONFIG), "php-config")?;
         }
 
-        validate_runtime_prefix(
+        ensure_php_prefix(
             &prefix,
             target_os,
             target.arch(),
@@ -487,7 +480,7 @@ impl PhpBuild {
 fn validate_generation_manifests(
     root: &Path,
     directory: &Dir,
-    metadata: &RuntimeProfileMetadata,
+    metadata: &RuntimeProfile,
 ) -> Result<RuntimeBuildLock, PhpBuildError> {
     let recipe = RuntimeRecipe::from_json(&read_manifest(root, directory, RUNTIME_RECIPE_FILE)?)
         .map_err(PhpBuildError::Recipe)?;
@@ -499,24 +492,24 @@ fn validate_generation_manifests(
             .map_err(PhpBuildError::Licenses)?;
 
     build_lock
-        .validate_runtime_profile(&recipe, metadata)
+        .ensure_runtime_profile(&recipe, metadata)
         .map_err(PhpBuildError::BuildIdentity)?;
-    validate_runtime_publication_inputs(&build_lock, &licenses)
+    ensure_build_publication_inputs(&build_lock, &licenses)
         .map_err(PhpBuildError::PublicationIdentity)?;
 
     let notices = root.join(RUNTIME_NOTICES_DIRECTORY);
     reject_symlink_components(root, &notices, RUNTIME_NOTICES_DIRECTORY)?;
     licenses
-        .validate_bundle(metadata, &notices)
-        .map_err(PhpBuildError::LicenseBundle)?;
+        .ensure_notices(metadata, &notices)
+        .map_err(PhpBuildError::LicenseNotices)?;
 
     Ok(build_lock)
 }
 
-fn check_link_plan_schema(
+fn ensure_link_plan_schema(
     root: &Path,
     directory: &Dir,
-    metadata: &RuntimeProfileMetadata,
+    metadata: &RuntimeProfile,
 ) -> Result<(), PhpBuildError> {
     let relative =
         Path::new(metadata.artifacts().prefix().as_str()).join("lib/ripht-link-plan.json");
@@ -541,7 +534,7 @@ fn check_link_plan_schema(
 
 fn validate_link_plan_source(
     link_plan: &ValidatedLinkPlan,
-    metadata: &RuntimeProfileMetadata,
+    metadata: &RuntimeProfile,
     build_lock: &RuntimeBuildLock,
 ) -> Result<(), PhpBuildError> {
     let source = link_plan.source_inputs();
@@ -1035,9 +1028,9 @@ pub enum PhpBuildError {
     /// The recipe, build lock, and runtime profile identify different builds.
     BuildIdentity(RuntimeBuildLockProfileError),
     /// The build lock and license manifest identify different provider inputs.
-    PublicationIdentity(RuntimePublicationInputsError),
+    PublicationIdentity(BuildPublicationInputsError),
     /// The runtime's notice directory does not match its license manifest.
-    LicenseBundle(LicenseBundleError),
+    LicenseNotices(LicenseNoticesError),
     /// A staged link plan does not identify the runtime inputs it accompanies.
     LinkPlanSourceMismatch {
         /// Link-plan source field that did not match.
@@ -1146,55 +1139,55 @@ pub enum PhpBuildError {
 impl PhpBuildError {
     /// Every stable error code returned by this type.
     pub const ALL_CODES: &[&'static str] = &[
-        "runtime_file_unavailable",
-        "runtime_manifest_invalid",
-        "runtime_identity_mismatch",
-        "runtime_licenses_invalid",
-        "runtime_link_plan_invalid",
-        "runtime_built_by_older_ripht",
-        "runtime_built_by_newer_ripht",
-        "runtime_artifact_invalid",
-        "runtime_lease_failed",
-        "runtime_changed",
-        "runtime_target_mismatch",
-        "runtime_host_unsupported",
-        "runtime_php_unsupported",
-        "runtime_worker_failed",
+        "build_file_unavailable",
+        "build_manifest_invalid",
+        "build_identity_mismatch",
+        "build_licenses_invalid",
+        "build_link_plan_invalid",
+        "build_from_older_ripht",
+        "build_from_newer_ripht",
+        "build_artifact_invalid",
+        "build_lease_failed",
+        "build_changed",
+        "build_target_mismatch",
+        "build_host_unsupported",
+        "build_php_unsupported",
+        "build_worker_failed",
     ];
 
     /// Returns the stable code used by Ripht diagnostics.
     pub fn code(&self) -> &'static str {
         match self {
-            Self::Io { .. } | Self::NotDirectory(_) => "runtime_file_unavailable",
+            Self::Io { .. } | Self::NotDirectory(_) => "build_file_unavailable",
             Self::InvalidUtf8 { .. }
             | Self::Metadata(_)
             | Self::Recipe(_)
             | Self::BuildLock(_)
-            | Self::Licenses(_) => "runtime_manifest_invalid",
+            | Self::Licenses(_) => "build_manifest_invalid",
             Self::BuildIdentity(_) | Self::PublicationIdentity(_) | Self::DigestMismatch { .. } => {
-                "runtime_identity_mismatch"
+                "build_identity_mismatch"
             }
-            Self::LicenseBundle(_) => "runtime_licenses_invalid",
+            Self::LicenseNotices(_) => "build_licenses_invalid",
             Self::UnsupportedLinkPlanSchema { found, .. } if *found < LINK_PLAN_SCHEMA_VERSION => {
-                "runtime_built_by_older_ripht"
+                "build_from_older_ripht"
             }
-            Self::UnsupportedLinkPlanSchema { .. } => "runtime_built_by_newer_ripht",
+            Self::UnsupportedLinkPlanSchema { .. } => "build_from_newer_ripht",
             Self::LinkPlanSourceMismatch { .. }
             | Self::MissingLinkPlanDigest
             | Self::UnexpectedLinkPlanDigest
             | Self::IncompletePrefix(_)
-            | Self::InvalidLinkPlan { .. } => "runtime_link_plan_invalid",
+            | Self::InvalidLinkPlan { .. } => "build_link_plan_invalid",
             Self::NotFile { .. }
             | Self::SymlinkArtifact { .. }
             | Self::UnsafeFileIdentity { .. }
             | Self::NotExecutable(_)
-            | Self::ArtifactEscapes { .. } => "runtime_artifact_invalid",
-            Self::Lease(_) => "runtime_lease_failed",
-            Self::BuildChanged(_) => "runtime_changed",
-            Self::TargetMismatch { .. } => "runtime_target_mismatch",
-            Self::UnsupportedHost { .. } => "runtime_host_unsupported",
-            Self::UnsupportedSapi | Self::UnsupportedThreadModel => "runtime_php_unsupported",
-            Self::Runtime(_) => "runtime_worker_failed",
+            | Self::ArtifactEscapes { .. } => "build_artifact_invalid",
+            Self::Lease(_) => "build_lease_failed",
+            Self::BuildChanged(_) => "build_changed",
+            Self::TargetMismatch { .. } => "build_target_mismatch",
+            Self::UnsupportedHost { .. } => "build_host_unsupported",
+            Self::UnsupportedSapi | Self::UnsupportedThreadModel => "build_php_unsupported",
+            Self::Runtime(_) => "build_worker_failed",
         }
     }
 }
@@ -1225,7 +1218,7 @@ impl fmt::Display for PhpBuildError {
             Self::PublicationIdentity(error) => {
                 write!(formatter, "runtime publication identity mismatch: {error}")
             }
-            Self::LicenseBundle(error) => {
+            Self::LicenseNotices(error) => {
                 write!(formatter, "invalid runtime license notices: {error}")
             }
             Self::LinkPlanSourceMismatch {
@@ -1348,7 +1341,7 @@ impl Error for PhpBuildError {
             Self::Licenses(error) => Some(error),
             Self::BuildIdentity(error) => Some(error),
             Self::PublicationIdentity(error) => Some(error),
-            Self::LicenseBundle(error) => Some(error),
+            Self::LicenseNotices(error) => Some(error),
             Self::Lease(error) => Some(error),
             Self::Runtime(error) => Some(error),
             _ => None,
@@ -1365,38 +1358,38 @@ mod tests {
     use super::test_support as support;
     use super::*;
 
-    use ripht_build::{RuntimeGcKeepReason, RuntimeGcOptions};
+    use ripht_build::{BuildCleanMode, BuildKeepReason};
 
-    fn load_bundle(path: &Path) -> Result<(), PhpBuildError> {
+    fn load_build(path: &Path) -> Result<(), PhpBuildError> {
         PhpBuild::open(path).map(|_| ())
     }
 
     #[test]
     fn revalidation_keeps_the_lease_of_the_bundle_it_came_from() {
         let temp = support::tempdir().unwrap();
-        let store = BuildStore::open(temp.path(), load_bundle).unwrap();
+        let store = BuildStore::open(temp.path(), load_build).unwrap();
         let leased =
-            support::install_generation(temp.path(), load_bundle, None, support::write_bundle);
+            support::install_generation(temp.path(), load_build, None, support::write_bundle);
         let bundle = PhpBuild::by_id(temp.path(), &leased).unwrap();
 
         let revalidated = bundle.revalidate().unwrap();
 
         drop(bundle);
 
-        let report = store.gc(RuntimeGcOptions::default()).unwrap();
+        let report = store.clean(BuildCleanMode::default()).unwrap();
 
-        assert!(report.retired.is_empty());
+        assert!(report.removed.is_empty());
         assert!(
             report
                 .kept
                 .iter()
-                .any(|kept| kept.build_id == leased && kept.reason == RuntimeGcKeepReason::Leased)
+                .any(|kept| kept.build_id == leased && kept.reason == BuildKeepReason::Leased)
         );
 
         drop(revalidated);
 
         assert_eq!(
-            store.gc(RuntimeGcOptions::default()).unwrap().retired,
+            store.clean(BuildCleanMode::default()).unwrap().removed,
             [leased]
         );
     }

@@ -6,13 +6,13 @@
 //! module defines and validates that layout:
 //!
 //! - Prefix discovery and selection ([`prefix_candidates`],
-//!   [`select_php_prefix`], [`validate_runtime_prefix`])
+//!   [`select_php_prefix`], [`ensure_php_prefix`])
 //! - Schema-6 `lib/ripht-link-plan.json` parsing, SHA-256 verification, and
 //!   Cargo directive expansion ([`inspect_link_plan`], [`cargo_plan`],
 //!   [`link_plan_schema`], [`derive_link_plan`])
 //! - Platform-specific compiler defines and linker directive translation
 //!   ([`sapi_shim_defines`], [`propagating_directive_for_target`],
-//!   [`windows_crt_static_required`])
+//!   [`ensure_windows_crt_static`])
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -23,7 +23,7 @@ use serde::Deserialize;
 
 use crate::php_config::{PHP_CONFIG, PhpConfigQueryError};
 use crate::php_release::{
-    PHP_SECURITY_FLOOR, PhpRelease, PrefixReleaseError, check_prefix_release, php_version,
+    PHP_SECURITY_FLOOR, PhpRelease, PrefixReleaseError, ensure_prefix_release, php_version,
 };
 use sha2::{Digest, Sha256};
 
@@ -100,7 +100,7 @@ const UNIX_STATIC_LIBRARY: &str = "lib/libphp.a";
 ///
 /// Returns an explanatory error message if `crt-static` is missing from
 /// `target_features`.
-pub fn windows_crt_static_required(target_features: &str) -> Result<(), String> {
+pub fn ensure_windows_crt_static(target_features: &str) -> Result<(), String> {
     if target_features
         .split(',')
         .any(|feature| feature == "crt-static")
@@ -232,7 +232,7 @@ const CLI_SAPI_ARCHIVE_MEMBER: &str = "php_cli.o";
 ///
 /// Returns an error description if `lib/libphp.a` cannot be opened or is not a
 /// valid `ar` archive.
-pub fn libphp_archives_cli_sapi(prefix: &Path) -> Result<bool, String> {
+pub fn libphp_contains_cli_sapi(prefix: &Path) -> Result<bool, String> {
     Ok(archive_members(&prefix.join("lib/libphp.a"))?.contains(CLI_SAPI_ARCHIVE_MEMBER))
 }
 
@@ -380,7 +380,7 @@ impl LinkPlanSourceInputs {
         self.build_lock_sha256.as_deref()
     }
 
-    /// Returns the optional Static PHP CLI executable digest.
+    /// Returns the optional `static-php-cli` executable digest.
     pub fn staticphp_builder_sha256(&self) -> Option<&str> {
         self.staticphp_builder_sha256.as_deref()
     }
@@ -626,6 +626,49 @@ impl std::fmt::Display for PrefixValidationError {
     }
 }
 
+impl std::fmt::Display for PrefixSelectionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ExplicitInvalid { prefix, cause } => {
+                write!(formatter, "prefix {} is invalid: {cause}", prefix.display())
+            }
+            Self::SelectedInvalid {
+                version,
+                prefix,
+                cause,
+            } => write!(
+                formatter,
+                "{PHP_VERSION_ENV}={version} prefix {} is invalid: {cause}",
+                prefix.display()
+            ),
+            Self::FallbackUnverified { prefix, cause } => write!(
+                formatter,
+                "fallback prefix {} could not be verified: {cause}",
+                prefix.display()
+            ),
+            Self::NoUsableFallback { rejected } => write!(
+                formatter,
+                "no usable fallback PHP prefix found ({} checked)",
+                rejected.len()
+            ),
+            Self::UnsupportedTarget(detail) => formatter.write_str(detail),
+        }
+    }
+}
+
+impl std::error::Error for PrefixSelectionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::ExplicitInvalid { cause, .. }
+            | Self::SelectedInvalid { cause, .. }
+            | Self::FallbackUnverified { cause, .. } => Some(cause),
+            Self::NoUsableFallback { .. } | Self::UnsupportedTarget(_) => None,
+        }
+    }
+}
+
+impl std::error::Error for PrefixValidationError {}
+
 /// Path to a staged `lib/ripht-link-plan.json` file discovered inside a PHP
 /// prefix.
 #[derive(Debug, Eq, PartialEq)]
@@ -678,7 +721,7 @@ impl PhpPrefix {
 
 /// Returns `true` when `DOCS_RS` is set, allowing docs.rs builds to skip
 /// native PHP discovery.
-pub fn docs_rs_enabled(value: Option<&str>) -> bool {
+pub fn is_docs_rs(value: Option<&str>) -> bool {
     value.is_some()
 }
 
@@ -809,7 +852,7 @@ fn validate_php_prefix_result(
 ) -> Result<PhpPrefix, PrefixValidationError> {
     if target_os == "windows" {
         validate_windows_prefix(prefix)?;
-        check_prefix_release(prefix, &WINDOWS_CONFIG_HEADERS)
+        ensure_prefix_release(prefix, &WINDOWS_CONFIG_HEADERS)
             .map_err(PrefixValidationError::PhpRelease)?;
     } else {
         if !regular_file(&prefix.join(UNIX_STATIC_LIBRARY)) {
@@ -818,7 +861,7 @@ fn validate_php_prefix_result(
         if php_include_dir(prefix).is_none() {
             return Err(PrefixValidationError::MissingHeaders);
         }
-        check_prefix_release(prefix, &[PHP_CONFIG_HEADER])
+        ensure_prefix_release(prefix, &[PHP_CONFIG_HEADER])
             .map_err(PrefixValidationError::PhpRelease)?;
     }
 
@@ -1524,7 +1567,7 @@ pub fn complete_generated_platform_directives(target_os: &str, directives: &mut 
 /// # Errors
 ///
 /// Returns a human-readable diagnostic explaining why `prefix` cannot be used.
-pub fn validate_runtime_prefix(
+pub fn ensure_php_prefix(
     prefix: &Path,
     target_os: &str,
     target_arch: &str,

@@ -83,7 +83,7 @@ fn malformed_wrong_kind_and_parent_claim_preserve_receiver() {
         .after_fork(&receiver, ProcessEventOptions::default())
         .unwrap_err();
     assert_eq!(error.reason(), "parent_process");
-    assert!(!error.receiver_consumed());
+    assert!(!error.is_receiver_consumed());
     runtime.close(&receiver).unwrap();
     assert_eq!(
         runtime.notify(&sender).unwrap_err().reason(),
