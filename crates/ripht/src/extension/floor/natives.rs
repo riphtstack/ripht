@@ -1,13 +1,11 @@
-//! The 28 `ripht_*` native PHP functions registered by
-//! [`RuntimeFloorExtension`](super::RuntimeFloorExtension), grouped into eleven
+//! The 27 `ripht_*` native PHP functions registered by
+//! [`RuntimeFloorExtension`](super::RuntimeFloorExtension), grouped into ten
 //! families:
 //!
 //! - **fd reactor** (`ripht_fd_*`): non-blocking readiness poller over opaque
 //!   integer handles ([`super::reactor`]).
 //! - **standard streams** (`ripht_std_stream`): non-blocking reactor handle for
 //!   stdin (`0`), stdout (`1`), or stderr (`2`).
-//! - **offload thread** (`ripht_offload_thread`): CPU work on a detached Rust
-//!   thread completing through a pollable socketpair handle.
 //! - **outbound TCP** (`ripht_net_connect`, `ripht_net_connect_result`):
 //!   non-blocking TCP connect resolved through the reactor.
 //! - **process-events reactor** (`ripht_reactor_*`): Unix process-event waits
@@ -40,9 +38,7 @@
 //! static entries in [`FUNCTIONS`].
 
 use std::ffi::{CStr, c_void};
-use std::hint::black_box;
 use std::sync::Arc;
-use std::thread;
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -63,7 +59,6 @@ use super::memory;
 use super::offload::OffloadPool;
 use super::protocol;
 use super::reactor::Reactor;
-use super::sys::{self, Owned};
 use super::{Floor, ProcessFacts};
 use crate::extension::error::ExtensionError;
 use crate::extension::php::PhpRegistry;
@@ -145,12 +140,6 @@ static NOTIFY_ARGINFO: [ArgInfo; 2] = [
 static ONE_HANDLE_ARGINFO: [ArgInfo; 2] = [
     ArgInfo::return_type(NativeType::Array, 1),
     ArgInfo::required(c"handle".as_ptr(), NativeType::String),
-];
-
-// --- offload arginfo ---
-static OFFLOAD_ARGINFO: [ArgInfo; 2] = [
-    ArgInfo::return_type(NativeType::Array, 1),
-    ArgInfo::required(c"work_units".as_ptr(), NativeType::Int),
 ];
 
 // --- outbound-connect arginfo ---
@@ -528,18 +517,6 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
             with(&reactor, fd_shutdown_write),
         )
     }?;
-    // --- offload: CPU work on a Rust thread, signaled back through an offload
-    //     socketpair the reactor already knows how to poll ---
-    // SAFETY: `OFFLOAD_ARGINFO` is a static of this module built only from
-    // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.
-    unsafe {
-        owned(
-            php,
-            c"ripht_offload_thread",
-            &OFFLOAD_ARGINFO,
-            with(&reactor, offload_thread),
-        )
-    }?;
     // --- std-streaming: a DUP of a process std fd (0/1/2) as a reactor handle ---
     // SAFETY: `STD_STREAM_ARGINFO` is a static of this module built only from
     // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.
@@ -912,43 +889,6 @@ fn std_stream(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
     Ok(handle_value(reactor.adopt_std(which)))
 }
 
-/// `ripht_offload_thread(int $work_units): array` → `{ok, handle}` or a refusal
-/// (a socketpair reason, or `offload_thread: …` when the thread cannot start).
-///
-/// Spawns a detached OS thread that runs `work_units` iterations of a pure-Rust
-/// busy loop and then writes one byte to an offload socketpair. The read handle
-/// is returned for PHP to arm with `onReadable`; the fiber suspends and the
-/// reactor keeps serving other timers/fibers while the CPU work runs OFF the
-/// PHP thread. The thread never enters the PHP engine, so the occupancy
-/// model is untouched — this is the non-ZTS escape hatch for CPU-bound work.
-fn offload_thread(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
-    let units = call.arg_value(1)?.int()?.max(0) as u64;
-
-    Ok(offload_on(reactor, units, spawn_offload))
-}
-
-/// The read handle of an offload pair whose write end `spawn` hands to a thread
-/// running `units` of work.
-fn offload_on(
-    reactor: &Reactor,
-    units: u64,
-    spawn: impl FnOnce(u64, Owned) -> std::io::Result<()>,
-) -> PhpValue {
-    let (read_id, write_fd) = match reactor.offload_pair() {
-        Ok(pair) => pair,
-        Err(reason) => return protocol::refused_value(&reason),
-    };
-
-    if let Err(error) = spawn(units, write_fd) {
-        // Without its thread the handle never completes.
-        let _ = reactor.close(read_id);
-
-        return protocol::refused_value(&format!("offload_thread: {error}"));
-    }
-
-    handle_value(Ok(read_id))
-}
-
 /// `ripht_net_connect(string $host, int $port, bool $tls): array` → `{ok, handle}`
 ///
 /// Opens a non-blocking outbound TCP connection in Rust and returns an opaque
@@ -1066,36 +1006,6 @@ fn offload_call(pool: &OffloadPool, reactor: &Reactor, call: &Call<'_>) -> Nativ
     Ok(handle_value(pool.call(reactor, job, input)))
 }
 
-/// Spawns the detached offload worker: it runs `units` iterations of a pure-Rust
-/// busy loop OFF the PHP thread, then signals completion with one byte on
-/// `write_fd`. Kept a free function — not a closure nested in the handler's
-/// `unsafe { native::invoke(..) }` — so the thread body stays outside that
-/// `unsafe` scope. The worker never enters the PHP engine, so occupancy is
-/// untouched.
-fn spawn_offload(units: u64, write_fd: Owned) -> std::io::Result<()> {
-    let spawned = sys::spawn_masked(
-        thread::Builder::new().name("ripht-offload-thread".to_string()),
-        move || {
-            // `black_box(i)` keeps the loop a loop: without it LLVM replaces the sum
-            // with its closed form on x86-64, and the burn returns at once.
-            let mut acc = 0_u64;
-            for i in 0..units {
-                acc = acc.wrapping_add(black_box(i).wrapping_mul(2_654_435_761));
-            }
-            black_box(acc);
-
-            // Signal completion with one byte, as a socket send, so SIGPIPE stays
-            // suppressed if PHP already closed the read side (see `sys::send`).
-            let sent = sys::send(&write_fd, &[1_u8], false);
-            // An error is a closed peer (EPIPE) — harmless: dropping `write_fd`
-            // below still delivers EOF/readable to the reactor.
-            let _ = sent;
-        },
-    );
-
-    spawned.map(drop)
-}
-
 /// `ripht_process_kill(int $pid): array` → `{ok: true}` or a refusal.
 ///
 /// Ends exactly `$pid` when it is a child `ripht_process_run` spawned and this
@@ -1207,8 +1117,6 @@ unsafe extern "C" fn zif_process_memory(execute_data: *mut c_void, return_value:
 #[cfg(test)]
 mod tests {
     use std::ffi::CStr;
-    #[cfg(unix)]
-    use std::fs::File;
     #[cfg(unix)]
     use std::io::{Read, Write};
     #[cfg(unix)]
@@ -1404,8 +1312,8 @@ mod tests {
         assert_eq!(report.lines().collect::<Vec<_>>(), expected, "{report}");
     }
 
-    /// Expected registration order for all 28 runtime-floor native functions.
-    const CONTRACT_ORDER: [&str; 28] = [
+    /// Expected registration order for all 27 runtime-floor native functions.
+    const CONTRACT_ORDER: [&str; 27] = [
         "ripht_fd_open",
         "ripht_fd_socketpair",
         "ripht_fd_arm",
@@ -1415,7 +1323,6 @@ mod tests {
         "ripht_fd_write",
         "ripht_fd_close",
         "ripht_fd_shutdown_write",
-        "ripht_offload_thread",
         "ripht_std_stream",
         "ripht_reactor_wait",
         "ripht_reactor_watch",
@@ -1437,7 +1344,7 @@ mod tests {
     ];
 
     /// Verifies that both static and closure-backed natives register in the
-    /// expected canonical order and cover all 28 runtime-floor functions.
+    /// expected canonical order and cover all 27 runtime-floor functions.
     #[test]
     fn natives_register_in_contract_order() {
         let registered = ExtensionSet::default()
@@ -1467,7 +1374,7 @@ mod tests {
         };
 
         assert_eq!(plain.len(), 3);
-        assert_eq!(owned.len(), 25);
+        assert_eq!(owned.len(), 24);
         assert_eq!(plain, in_contract_order(&plain));
         assert_eq!(owned, in_contract_order(&owned));
         assert_eq!(registered.native_functions().len(), plain.len());
@@ -1476,42 +1383,5 @@ mod tests {
                 .iter()
                 .all(|name| plain.contains(name) || owned.contains(name))
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn an_offload_thread_that_cannot_start_is_refused_and_its_handle_closed() {
-        let reactor = super::Reactor::new();
-        reactor.open().expect("open reactor");
-        let mut write_end = None;
-
-        let refused = super::offload_on(&reactor, 1, |_, write_fd| {
-            write_end = Some(write_fd);
-            Err(std::io::Error::other("no thread"))
-        });
-
-        assert_eq!(
-            refused,
-            super::protocol::refused_value("offload_thread: no thread")
-        );
-        let write_end = write_end.expect("the write end reached the spawn");
-        assert!(
-            super::sys::send(&write_end, &[1_u8], false).is_err(),
-            "the read end is still open"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn an_offload_thread_writes_one_byte_then_closes() {
-        let (read, write) = super::sys::pair("offload_socketpair", false).expect("socketpair");
-        super::spawn_offload(3, write).expect("the offload thread starts");
-        let mut received = Vec::new();
-
-        File::from(read)
-            .read_to_end(&mut received)
-            .expect("read the completion");
-
-        assert_eq!(received, [1]);
     }
 }

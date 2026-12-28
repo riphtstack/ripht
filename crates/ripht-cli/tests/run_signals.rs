@@ -536,7 +536,6 @@ fn only_the_scripts_thread_accepts_sigint_and_sigterm() {
     let application = application(
         r#"<?php
             ripht_duplex_open('signals');
-            ripht_offload_thread(2_000_000_000);
             function threads(): array {
                 $threads = [];
                 foreach (glob('/proc/self/task/*/status') as $status) {
@@ -582,8 +581,8 @@ fn only_the_scripts_thread_accepts_sigint_and_sigterm() {
         .collect();
 
     assert!(
-        threads.iter().any(|(name, _)| *name == "ripht-signals") && threads.len() == 3,
-        "the watcher, the subscriber and the offload thread run: {stdout}; stderr {}",
+        threads.iter().any(|(name, _)| *name == "ripht-signals") && threads.len() == 2,
+        "the watcher and the subscriber run: {stdout}; stderr {}",
         text(&output.stderr)
     );
     assert!(accepting.is_empty(), "{accepting:?} accept a stop signal");

@@ -2,13 +2,13 @@
 //! I/O, worker-local offload jobs, duplex byte channels, forked PHP children,
 //! HMAC message fingerprinting, process memory inspection, and Unix signals.
 //!
-//! [`RuntimeFloorExtension`] registers all 28 `ripht_*` functions through the
+//! [`RuntimeFloorExtension`] registers all 27 `ripht_*` functions through the
 //! standard extension registry as [`Capability::PhpNative`], so any app or
 //! worker opts in by adding it to its
 //! [`ExtensionSet`](crate::extension::ExtensionSet).
 //!
 //! ```text
-//! natives    the 28 registered PHP functions and their Zend arginfo tables
+//! natives    the 27 registered PHP functions and their Zend arginfo tables
 //! reactor    non-blocking fd/socket readiness poller behind opaque integer handles
 //! protocol   versioned PHP array value builders for events, ok replies, and refusals
 //! mac        HMAC-SHA256 message fingerprinting over a process-local secret
@@ -27,7 +27,7 @@
 //! on success, or `['protocol' => 1, 'kind' => 'refused', 'reason' => ...]`)
 //! rather than throwing PHP exceptions or unwinding Rust panics across FFI.
 //!
-//! On Windows, the same 28 functions register; the six Unix-only
+//! On Windows, the same 27 functions register; the six Unix-only
 //! `ripht_reactor_*` process-event functions return `unsupported_platform`.
 //! Child spawning, killing, and reaping work on macOS, Linux, and Windows.
 
@@ -207,7 +207,7 @@ impl Floor {
     }
 }
 
-/// Extension that registers Ripht's 28 low-level `ripht_*` runtime floor
+/// Extension that registers Ripht's 27 low-level `ripht_*` runtime floor
 /// functions in PHP workers.
 ///
 /// Required in your [`ExtensionSet`](crate::extension::ExtensionSet) whenever
@@ -223,8 +223,7 @@ impl Floor {
 /// - `ripht_std_stream` — non-blocking handle for stdin (`0`), stdout (`1`), or
 ///   stderr (`2`)
 /// - `ripht_net_connect`, `ripht_net_connect_result` — non-blocking outbound TCP
-/// - `ripht_offload_call`, `ripht_offload_thread` — background Rust work on
-///   worker threads
+/// - `ripht_offload_call` — registered Rust jobs on worker threads
 /// - `ripht_duplex_open` — open a registered bidirectional byte channel
 /// - `ripht_process_run`, `ripht_process_kill`, `ripht_process_reap`,
 ///   `ripht_process_hard_exit` — managed PHP child processes
