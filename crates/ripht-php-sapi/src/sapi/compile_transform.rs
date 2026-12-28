@@ -163,15 +163,17 @@ impl CompileTransforms {
         });
     }
 
-    /// Every transform's name and cache key in order, or `None` without one.
+    /// Every transform's name and cache key in order, each after its length, or
+    /// `None` without a transform.
     pub(crate) fn identity(&self) -> Option<String> {
-        let identities = self
+        let identity = self
             .0
             .iter()
-            .map(Registered::to_string)
-            .collect::<Vec<_>>();
+            .flat_map(|transform| [&transform.name, &transform.cache_key])
+            .map(|text| format!("{}:{text}", text.len()))
+            .collect::<String>();
 
-        (!identities.is_empty()).then(|| identities.join("\0"))
+        (!identity.is_empty()).then_some(identity)
     }
 
     /// Runs each transform on the source the one before it returned.
@@ -342,5 +344,43 @@ mod tests {
         assert_eq!(line_count(b"a\nb"), 2);
         assert_eq!(line_count(b"a\r\nb\r\n"), 3);
         assert_eq!(line_count(b"a\rb\r\rc"), 4);
+    }
+
+    struct Named(&'static str, &'static str);
+
+    impl CompileTransform for Named {
+        fn name(&self) -> &str {
+            self.0
+        }
+
+        fn cache_key(&self) -> String {
+            self.1.to_owned()
+        }
+
+        fn transform(&self, _path: &Path, _source: &[u8]) -> Compiled {
+            Compiled::Unchanged
+        }
+    }
+
+    #[test]
+    fn different_transforms_have_different_identities() {
+        let identity = |transforms: Vec<Named>| {
+            let mut configured = CompileTransforms::default();
+            for transform in transforms {
+                configured.push(transform);
+            }
+            configured
+                .identity()
+                .expect("an identity")
+        };
+
+        assert_ne!(
+            identity(vec![Named("a", "1"), Named("b", "2")]),
+            identity(vec![Named("a", "1\0b@2")])
+        );
+        assert_ne!(
+            identity(vec![Named("a@1", "2")]),
+            identity(vec![Named("a", "1@2")])
+        );
     }
 }
