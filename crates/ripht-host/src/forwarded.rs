@@ -499,8 +499,14 @@ fn forwarded_authority(value: &str) -> Result<Authority, ForwardedHeaderError> {
         ));
     }
 
-    let port = authority.as_str()[authority.host().len()..].strip_prefix(':');
-    if authority.host().is_empty() || port.is_some_and(|port| port_number(port).is_none()) {
+    let (host, port) = authority.as_str().split_at(authority.host().len());
+    let valid_host = if host.starts_with('[') {
+        hop_address(host).is_some()
+    } else {
+        !host.is_empty()
+    };
+    let valid_port = port.is_empty() || port.strip_prefix(':').and_then(port_number).is_some();
+    if !valid_host || !valid_port {
         return Err(invalid());
     }
 
@@ -801,6 +807,9 @@ mod tests {
             ("x-forwarded-host", "a.test:0"),
             ("x-forwarded-host", "a.test:+80"),
             ("x-forwarded-host", "[2001:db8::7]:99999"),
+            ("x-forwarded-host", "[2001:db8::7]x"),
+            ("x-forwarded-host", "[]"),
+            ("x-forwarded-host", "[a.test]"),
             ("x-forwarded-host", ":80"),
             ("x-forwarded-port", "0"),
             ("x-forwarded-port", "+443"),
@@ -824,6 +833,13 @@ mod tests {
                     &mut target_scheme,
                 )
                 .expect_err(value);
+        }
+    }
+
+    #[test]
+    fn a_forwarded_host_may_be_an_ipv6_address() {
+        for host in ["[2001:db8::7]", "[2001:db8::7]:8443"] {
+            assert_eq!(forwarded_authority(host).expect("authority"), host);
         }
     }
 
