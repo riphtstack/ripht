@@ -53,19 +53,20 @@ pub(crate) fn render_spinner(out: &mut String, message: &str, frame: usize, view
     let _ = writeln!(out, "{GUTTER}{accent}{glyph}{accent:#}  {message}");
 }
 
-/// A determinate progress bar: `message [████░░░░]  42%`.
+/// A determinate progress bar: `message [████░░░░]   42%`.
 ///
 /// The caller gives only a ratio; the engine clamps it to `0..=1`, sizes the track to the columns the
 /// message leaves (from [`MIN_BAR_WIDTH`] to [`BAR_WIDTH`]), picks the fill/track glyphs for the
-/// resolved [`Glyphs`], accents the filled run, and appends the rounded percentage. A message that
-/// leaves less than the narrowest track is cut. The fill is rounded so a non-zero ratio always shows
-/// at least one cell and a ratio below full never shows a completely filled track.
+/// resolved [`Glyphs`], accents the filled run, and appends the rounded percentage, right-aligned so
+/// that the line is as wide at `5%` as at `100%`. A message that leaves less than the narrowest track
+/// is cut. The fill is rounded so a non-zero ratio always shows at least one cell and a ratio below
+/// full never shows a completely filled track.
 pub(crate) fn render_progress(out: &mut String, message: &str, ratio: f64, viewport: Viewport) {
     let ratio = ratio.clamp(0.0, 1.0);
     let mut message = message.to_owned();
     let mut cells = BAR_WIDTH;
     if let Some(width) = viewport.width {
-        // The gutter, the gaps around the track, and `100%`, so the track keeps its size to the end.
+        // The gutter, the gaps around the track, and the percentage.
         let room = width.saturating_sub(GUTTER.len() + 8);
         cells = room
             .saturating_sub(layout::visible_width(&message))
@@ -92,7 +93,7 @@ pub(crate) fn render_progress(out: &mut String, message: &str, ratio: f64, viewp
 
     let _ = writeln!(
         out,
-        "{GUTTER}{message}  {accent}{}{accent:#}{muted}{}{muted:#}  {percent}%",
+        "{GUTTER}{message}  {accent}{}{accent:#}{muted}{}{muted:#}  {percent:>3}%",
         fill.repeat(filled),
         track.repeat(cells - filled),
     );
@@ -457,7 +458,7 @@ pub(crate) fn render_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::element::Element;
+    use crate::element::{Direction, Element, Size};
     use crate::theme::{Brand, Depth, Ground, Theme};
 
     fn viewport(glyphs: Glyphs, color: bool) -> Viewport {
@@ -549,7 +550,7 @@ mod tests {
         assert_eq!(
             out,
             format!(
-                "  downloading  {}{}  50%\n",
+                "  downloading  {}{}   50%\n",
                 "\u{2588}".repeat(12),
                 "\u{2591}".repeat(12)
             ),
@@ -569,7 +570,7 @@ mod tests {
 
         assert_eq!(
             bar(&long, 0.5, 80),
-            format!("  {long}  {}{}  50%\n", "#".repeat(10), "-".repeat(10)),
+            format!("  {long}  {}{}   50%\n", "#".repeat(10), "-".repeat(10)),
             "the track takes the columns the message leaves"
         );
         assert_eq!(
@@ -579,10 +580,45 @@ mod tests {
         );
         assert_eq!(
             bar(&long, 0.5, 40),
-            format!("  {}...  #-  50%\n", "m".repeat(25)),
+            format!("  {}...  #-   50%\n", "m".repeat(25)),
             "a message too long for the line is cut before the track is"
         );
-        assert_eq!(bar("x", 0.5, 10), "      50%\n");
+        assert_eq!(bar("x", 0.5, 10), "       50%\n");
+    }
+
+    #[test]
+    fn a_progress_bar_in_a_fitting_box_keeps_its_width_while_it_runs() {
+        let beside = |bar: Element| {
+            let children = vec![(Size::Fit, bar), (Size::Grow(1), Element::line("| next"))];
+            let row = Element::Layout {
+                direction: Direction::Row,
+                gap: 1,
+                children,
+            };
+
+            crate::human::render(&[row], narrow(Glyphs::Ascii, 80))
+        };
+
+        for (ratio, track, percent) in [
+            (0.05, format!("#{}", "-".repeat(23)), "  5%"),
+            (0.5, format!("{}{}", "#".repeat(12), "-".repeat(12)), " 50%"),
+            (1.0, "#".repeat(24), "100%"),
+        ] {
+            let bar = Element::progress("copying", ratio);
+            let nested = Element::Layout {
+                direction: Direction::Column,
+                gap: 0,
+                children: vec![(Size::Fit, bar.clone())],
+            };
+
+            for drawn in [beside(bar), beside(nested)] {
+                assert!(
+                    drawn.starts_with(&format!("  copying  {track}  {percent} ")),
+                    "{drawn:?}"
+                );
+                assert_eq!(drawn.find("| next"), Some(42), "{drawn:?}");
+            }
+        }
     }
 
     /// The ratio is clamped, and the fill never lies: a non-zero ratio shows at least one cell, and
