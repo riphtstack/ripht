@@ -239,6 +239,7 @@ pub struct ExecutionOptions {
 
 impl ExecutionOptions {
     /// Sets or replaces the cooperative request deadline.
+    #[must_use]
     pub fn deadline(mut self, deadline: Instant) -> Self {
         self.deadline = Some(deadline);
         self
@@ -246,6 +247,7 @@ impl ExecutionOptions {
 
     /// Attaches a shared [`ExecutionControl`] handle for canceling the
     /// request or signaling client disconnect from another thread.
+    #[must_use]
     pub fn control(mut self, control: Arc<ExecutionControl>) -> Self {
         self.control = Some(control);
         self
@@ -274,6 +276,7 @@ impl ExecutionOptions {
     ///
     /// let _ = ExecutionOptions::default().request_state(Arc::new(Rc::new(0)));
     /// ```
+    #[must_use]
     pub fn request_state<T: Any + Send + Sync>(
         mut self,
         state: Arc<T>,
@@ -287,6 +290,7 @@ impl ExecutionOptions {
     ///
     /// Pass `false` when sampling requests so unsampled requests record no
     /// trace even on an engine with function tracing enabled.
+    #[must_use]
     pub fn trace_session(mut self, trace: bool) -> Self {
         self.untraced = !trace;
         self

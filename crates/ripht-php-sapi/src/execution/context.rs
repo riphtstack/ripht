@@ -109,6 +109,7 @@ impl ExecutionContext {
     /// [`WebRequest::build`](crate::WebRequest::build) or
     /// [`CliRequest::build`](crate::CliRequest::build) to validate the script
     /// path up front and populate standard `$_SERVER` defaults.
+    #[must_use]
     pub fn script(path: impl Into<PathBuf>) -> Self {
         Self {
             input: Vec::new(),
@@ -129,6 +130,7 @@ impl ExecutionContext {
     /// or in `REQUEST_METHOD`, `QUERY_STRING`, `CONTENT_TYPE`, or
     /// `HTTP_COOKIE` (which PHP reads as C strings), fails the request with
     /// [`ExecutionError::InvalidServerVariable`].
+    #[must_use]
     pub fn var(
         mut self,
         key: impl Into<String>,
@@ -144,12 +146,14 @@ impl ExecutionContext {
     /// Request metadata PHP derives from SAPI fields still applies — for
     /// example, removing `QUERY_STRING` from `$_SERVER` does not stop PHP from
     /// populating `$_GET` from the request's query string.
+    #[must_use]
     pub fn without_var(mut self, key: &str) -> Self {
         self.server_vars.remove(key);
         self
     }
 
     /// Sets multiple `$_SERVER` entries at once. See [`var`](Self::var).
+    #[must_use]
     pub fn vars<I, K, V>(mut self, iter: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
@@ -169,6 +173,7 @@ impl ExecutionContext {
     }
 
     /// Sets the raw request body bytes exposed through `php://input`.
+    #[must_use]
     pub fn input(mut self, bytes: impl Into<Vec<u8>>) -> Self {
         self.input = bytes.into();
         self
@@ -176,6 +181,7 @@ impl ExecutionContext {
 
     /// Adds one environment variable exposed to PHP via `getenv()` and `$_ENV`.
     /// See [`env_vars`](Self::env_vars).
+    #[must_use]
     pub fn env(
         mut self,
         key: impl Into<String>,
@@ -187,6 +193,7 @@ impl ExecutionContext {
     }
 
     /// Adds multiple environment variables at once. See [`env`](Self::env).
+    #[must_use]
     pub fn envs<I, K, V>(mut self, iter: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
@@ -203,6 +210,7 @@ impl ExecutionContext {
     /// Adds a per-request `php.ini` override. See
     /// [`ini_overrides`](Self::ini_overrides) for which settings can change
     /// per request.
+    #[must_use]
     pub fn ini(
         mut self,
         key: impl Into<String>,
