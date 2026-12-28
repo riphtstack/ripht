@@ -1008,7 +1008,7 @@ pub mod advanced {
             pub use ripht_php_worker::{
                 DEFAULT_RESPONSE_BUFFER_LIMIT, PhpWorker, ShutdownRelay, WORKER_ENV, WORKER_TOKEN,
                 WorkerEngine, WorkerError, WorkerInputError, WorkerResponseError,
-                is_worker_process, trace_observer_requested,
+                trace_observer_requested,
             };
         }
     }
