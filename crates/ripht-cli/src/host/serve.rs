@@ -48,18 +48,21 @@ fn init_logging(log_format: LogFormat, log_level: Option<&str>) -> Result<(), Bo
         },
     };
 
+    // The subscriber reports a failed write with `eprintln!`, which panics once
+    // whatever reads stderr is gone.
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .log_internal_errors(false);
+
     match format {
         LogFormat::Auto => unreachable!("auto log format is resolved before subscriber setup"),
-        LogFormat::Compact => tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_writer(std::io::stderr)
+        LogFormat::Compact => subscriber
             .with_ansi(stderr_is_terminal)
             .compact()
             .try_init()
             .map_err(|error| std::io::Error::other(error.to_string()))?,
-        LogFormat::Json => tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_writer(std::io::stderr)
+        LogFormat::Json => subscriber
             .with_ansi(false)
             .json()
             .flatten_event(true)
