@@ -466,7 +466,7 @@ fn sdk_identity_with_hook(
     let mut hasher = Sha256::new();
     hasher.update(b"ripht-static-php-sdk-identity-v3");
     let mut budget = SdkIdentityBudget::production();
-    let mut proofs = Vec::new();
+    let mut hashed = Vec::new();
 
     for relative in SDK_IDENTITY_FILES {
         directory.open_regular_file("macOS SDK identity", Path::new(relative))?;
@@ -476,13 +476,29 @@ fn sdk_identity_with_hook(
         Path::new(""),
         &mut hasher,
         &mut budget,
-        &mut proofs,
+        &mut hashed,
     )?;
 
     after_hash();
-    for proof in &proofs {
-        proof.validate(&directory.directory)?;
+
+    for (path, snapshot) in hashed {
+        let current = directory
+            .directory
+            .symlink_metadata(&path)
+            .map_err(|source| StaticPhpCliPlatformError::Io {
+                operation: "reinspect macOS SDK entry",
+                path: path.clone(),
+                source,
+            })?;
+
+        if FileSnapshot::from_cap_metadata(&current) != snapshot {
+            return Err(StaticPhpCliPlatformError::InputChanged {
+                input: "macOS SDK",
+                path,
+            });
+        }
     }
+
     directory.validate_unchanged()?;
     Ok(format!("{:x}", hasher.finalize()))
 }
@@ -530,12 +546,14 @@ impl SdkIdentityBudget {
     }
 }
 
+/// Hashes everything under `directory` and records each entry's metadata in
+/// `hashed`.
 fn hash_sdk_directory(
     directory: &Dir,
     relative: &Path,
     hasher: &mut Sha256,
     budget: &mut SdkIdentityBudget,
-    proofs: &mut Vec<SdkEntryProof>,
+    hashed: &mut Vec<(PathBuf, FileSnapshot)>,
 ) -> Result<(), StaticPhpCliPlatformError> {
     let entries = directory
         .entries()
@@ -594,7 +612,7 @@ fn hash_sdk_directory(
                 });
             }
 
-            hash_sdk_directory(&opened, &child, hasher, budget, proofs)?;
+            hash_sdk_directory(&opened, &child, hasher, budget, hashed)?;
 
             let after = directory.symlink_metadata(&name).map_err(|source| {
                 StaticPhpCliPlatformError::Io {
@@ -618,10 +636,7 @@ fn hash_sdk_directory(
                     path: child,
                 });
             }
-            proofs.push(SdkEntryProof::Directory {
-                path: child,
-                snapshot: expected,
-            });
+            hashed.push((child, FileSnapshot::from_cap_metadata(&before)));
         } else if before.is_file() && !before.is_symlink() {
             hasher.update(b"file");
             let mut options = CapOpenOptions::new();
@@ -665,11 +680,7 @@ fn hash_sdk_directory(
                     path: child,
                 });
             }
-            proofs.push(SdkEntryProof::File {
-                path: child,
-                snapshot: expected,
-                digest,
-            });
+            hashed.push((child, expected));
         } else if before.is_symlink() {
             hasher.update(b"symlink");
             let target =
@@ -700,11 +711,7 @@ fn hash_sdk_directory(
                     path: child,
                 });
             }
-            proofs.push(SdkEntryProof::Symlink {
-                path: child,
-                snapshot: FileSnapshot::from_cap_metadata(&before),
-                target,
-            });
+            hashed.push((child, FileSnapshot::from_cap_metadata(&before)));
         } else {
             return Err(StaticPhpCliPlatformError::UnsafeInput {
                 input: "macOS SDK",
@@ -736,159 +743,6 @@ fn hash_open_sdk_file(
         }
         budget.consume_bytes(count)?;
         hasher.update(&buffer[..count]);
-    }
-}
-
-enum SdkEntryProof {
-    Directory {
-        path: PathBuf,
-        snapshot: DirectorySnapshot,
-    },
-    File {
-        path: PathBuf,
-        snapshot: FileSnapshot,
-        digest: [u8; 32],
-    },
-    Symlink {
-        path: PathBuf,
-        snapshot: FileSnapshot,
-        target: PathBuf,
-    },
-}
-
-impl SdkEntryProof {
-    fn validate(&self, root: &Dir) -> Result<(), StaticPhpCliPlatformError> {
-        match self {
-            Self::Directory { path, snapshot } => {
-                let path_metadata = root.symlink_metadata(path).map_err(|source| {
-                    StaticPhpCliPlatformError::Io {
-                        operation: "revalidate macOS SDK directory",
-                        path: path.clone(),
-                        source,
-                    }
-                })?;
-                let directory = root.open_dir_nofollow(path).map_err(|source| {
-                    StaticPhpCliPlatformError::Io {
-                        operation: "reopen retained macOS SDK directory",
-                        path: path.clone(),
-                        source,
-                    }
-                })?;
-                let open_metadata =
-                    directory
-                        .dir_metadata()
-                        .map_err(|source| StaticPhpCliPlatformError::Io {
-                            operation: "revalidate retained macOS SDK directory",
-                            path: path.clone(),
-                            source,
-                        })?;
-                if path_metadata.is_symlink()
-                    || DirectorySnapshot::from_cap_metadata(&path_metadata) != *snapshot
-                    || DirectorySnapshot::from_cap_metadata(&open_metadata) != *snapshot
-                {
-                    return Err(sdk_input_changed(path));
-                }
-            }
-            Self::File {
-                path,
-                snapshot,
-                digest,
-            } => {
-                let path_metadata = root.symlink_metadata(path).map_err(|source| {
-                    StaticPhpCliPlatformError::Io {
-                        operation: "revalidate macOS SDK file",
-                        path: path.clone(),
-                        source,
-                    }
-                })?;
-                let mut options = CapOpenOptions::new();
-                options
-                    .read(true)
-                    .follow(FollowSymlinks::No)
-                    .custom_flags(libc::O_NONBLOCK);
-                let file = root
-                    .open_with(path, &options)
-                    .map(cap_std::fs::File::into_std)
-                    .map_err(|source| StaticPhpCliPlatformError::Io {
-                        operation: "reopen retained macOS SDK file",
-                        path: path.clone(),
-                        source,
-                    })?;
-                let open_metadata =
-                    file.metadata()
-                        .map_err(|source| StaticPhpCliPlatformError::Io {
-                            operation: "revalidate retained macOS SDK file",
-                            path: path.clone(),
-                            source,
-                        })?;
-                if path_metadata.is_symlink()
-                    || !path_metadata.is_file()
-                    || FileSnapshot::from_cap_metadata(&path_metadata) != *snapshot
-                    || FileSnapshot::from_metadata(&open_metadata) != *snapshot
-                    || sdk_file_digest(&file, path)? != *digest
-                {
-                    return Err(sdk_input_changed(path));
-                }
-            }
-            Self::Symlink {
-                path,
-                snapshot,
-                target,
-            } => {
-                let path_metadata = root.symlink_metadata(path).map_err(|source| {
-                    StaticPhpCliPlatformError::Io {
-                        operation: "revalidate macOS SDK symbolic link",
-                        path: path.clone(),
-                        source,
-                    }
-                })?;
-                let current_target =
-                    root.read_link(path)
-                        .map_err(|source| StaticPhpCliPlatformError::Io {
-                            operation: "revalidate macOS SDK symbolic-link target",
-                            path: path.clone(),
-                            source,
-                        })?;
-                if !path_metadata.is_symlink()
-                    || FileSnapshot::from_cap_metadata(&path_metadata) != *snapshot
-                    || current_target != *target
-                {
-                    return Err(sdk_input_changed(path));
-                }
-            }
-        }
-
-        Ok(())
-    }
-}
-
-fn sdk_file_digest(file: &File, path: &Path) -> Result<[u8; 32], StaticPhpCliPlatformError> {
-    let mut file = file
-        .try_clone()
-        .map_err(|source| StaticPhpCliPlatformError::Io {
-            operation: "clone retained macOS SDK file",
-            path: path.to_path_buf(),
-            source,
-        })?;
-    file.seek(SeekFrom::Start(0))
-        .map_err(|source| StaticPhpCliPlatformError::Io {
-            operation: "rewind retained macOS SDK file",
-            path: path.to_path_buf(),
-            source,
-        })?;
-    let mut hasher = Sha256::new();
-    io::copy(&mut file, &mut hasher).map_err(|source| StaticPhpCliPlatformError::Io {
-        operation: "rehash retained macOS SDK file",
-        path: path.to_path_buf(),
-        source,
-    })?;
-    Ok(hasher.finalize().into())
-}
-
-fn sdk_input_changed(path: &Path) -> StaticPhpCliPlatformError {
-    StaticPhpCliPlatformError::InputChanged {
-        input: "macOS SDK",
-        path: path.to_path_buf(),
     }
 }
 
@@ -1966,18 +1820,46 @@ mod tests {
 
     #[test]
     fn sdk_identity_rejects_mutation_after_a_file_was_hashed() {
-        let sdk = tempfile::tempdir().unwrap();
-        sdk_fixture(sdk.path());
+        let rewrite_keeping_size_and_time = |sdk: &Path| {
+            let settings = sdk.join("SDKSettings.json");
+            let modified = fs::metadata(&settings).unwrap().modified().unwrap();
+            fs::write(&settings, b"evil").unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&settings)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        };
+        let retarget_link = |sdk: &Path| {
+            fs::remove_file(sdk.join("Current")).unwrap();
+            symlink("SDKSettings.json", sdk.join("Current")).unwrap();
+        };
+        let add_file = |sdk: &Path| fs::write(sdk.join("System/added.h"), b"").unwrap();
+        let mutations = [
+            (
+                "SDKSettings.json",
+                rewrite_keeping_size_and_time as fn(&Path),
+            ),
+            ("Current", retarget_link),
+            ("System", add_file),
+        ];
 
-        let error = sdk_identity_with_hook(sdk.path(), || {
-            fs::write(sdk.path().join("SDKSettings.json"), b"evil").unwrap();
-        })
-        .unwrap_err();
+        for (changed, mutate) in mutations {
+            let sdk = tempfile::tempdir().unwrap();
+            sdk_fixture(sdk.path());
+            symlink("System", sdk.path().join("Current")).unwrap();
 
-        assert!(matches!(
-            error,
-            StaticPhpCliPlatformError::InputChanged { .. }
-        ));
+            let error = sdk_identity_with_hook(sdk.path(), || mutate(sdk.path())).unwrap_err();
+
+            assert!(
+                matches!(
+                    &error,
+                    StaticPhpCliPlatformError::InputChanged { path, .. } if path == Path::new(changed)
+                ),
+                "{changed}: {error}"
+            );
+        }
     }
 
     #[test]
