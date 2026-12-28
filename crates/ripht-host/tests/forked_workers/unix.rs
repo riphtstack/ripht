@@ -101,6 +101,7 @@ struct Pool {
     workers: u32,
     max_requests: u32,
     request_timeout: Duration,
+    startup_timeout: Duration,
     process_model: ProcessModel,
     worker: &'static [&'static str],
     /// The last slot runs a command of its own, so the pool forks from two
@@ -119,6 +120,7 @@ impl Pool {
             workers,
             max_requests: 1_000,
             request_timeout: Duration::from_secs(10),
+            startup_timeout: Duration::from_secs(10),
             process_model: ProcessModel::Fork,
             worker: &["--worker", "1"],
             two_templates: false,
@@ -156,7 +158,7 @@ impl Pool {
         ))
         .max_requests(NonZeroU32::new(self.max_requests).ok_or("max_requests is zero")?)
         .request_timeout(self.request_timeout)
-        .startup_timeout(Duration::from_secs(10))
+        .startup_timeout(self.startup_timeout)
         .shutdown_grace(Duration::from_millis(50))
         .restart(RestartPolicy::OnCrash)
         .process_model(self.process_model);
@@ -361,6 +363,10 @@ async fn prove_forked_workers() -> Outcome {
     }
     a_kill_reaches_only_the_worker_it_names(root.path()).await?;
     a_lost_template_takes_its_workers_and_a_new_one_serves_new_code(root.path()).await?;
+    a_template_that_hangs_holds_up_neither_an_answer_nor_a_shutdown(root.path()).await?;
+    for limit in [Duration::from_secs(10), Duration::from_millis(1500)] {
+        a_start_that_a_hung_template_leaves_unanswered_gets_a_new_one(root.path(), limit).await?;
+    }
     workers_killed_while_compiling_leave_the_cache_whole(root.path()).await?;
     a_template_with_a_second_thread_refuses_to_fork(root.path()).await?;
     a_roll_forks_every_worker_from_a_new_template_and_the_old_one_exits(root.path()).await?;
@@ -645,6 +651,66 @@ async fn a_lost_template_takes_its_workers_and_a_new_one_serves_new_code(root: &
         "the template to exit with the pool",
     )
     .await
+}
+
+/// A process that got SIGSTOP answers nothing until SIGCONT or SIGKILL.
+async fn a_template_that_hangs_holds_up_neither_an_answer_nor_a_shutdown(root: &Path) -> Outcome {
+    let limit = Duration::from_secs(5);
+    let served = Pool::forked(2).start(root).await?;
+    let unused = served.idle_pids(&BTreeSet::new()).await?;
+    let worker = *unused.first().ok_or("no worker")?;
+    signal(parent(worker)?, libc::SIGSTOP);
+    signal(worker, libc::SIGKILL);
+    let before = served.idle_pids(&unused).await?;
+
+    let template = parent(*before.first().ok_or("no worker")?)?;
+    signal(template, libc::SIGSTOP);
+    let (status, _) = tokio::time::timeout(limit, served.get("/crash.php"))
+        .await
+        .map_err(|_| "the crashed page got no answer")??;
+    assert_eq!(status, 502);
+    wait_for(|| !is_alive(template), "the hung template to end").await?;
+    let after = served.idle_pids(&before).await?;
+    assert_eq!(served.get("/index.php").await?.0, 200);
+
+    let template = parent(*after.first().ok_or("no worker")?)?;
+    signal(template, libc::SIGSTOP);
+    tokio::time::timeout(limit, served.stop())
+        .await
+        .map_err(|_| "the shutdown waited for the hung template")??;
+    wait_for(|| !is_alive(template), "the hung template to end").await
+}
+
+async fn a_start_that_a_hung_template_leaves_unanswered_gets_a_new_one(
+    root: &Path,
+    startup_timeout: Duration,
+) -> Outcome {
+    let served = Pool {
+        startup_timeout,
+        ..Pool::forked(1)
+    }
+    .start(root)
+    .await?;
+    let mut worker = served.idle_pids(&BTreeSet::new()).await?;
+    let template = parent(*worker.first().ok_or("no worker")?)?;
+    // Each unused worker that ends doubles the pause before the next start.
+    for _ in 0..3 {
+        signal(*worker.first().ok_or("no worker")?, libc::SIGKILL);
+        worker = served.idle_pids(&worker).await?;
+    }
+    signal(*worker.first().ok_or("no worker")?, libc::SIGKILL);
+    served
+        .wait_for_workers("the pause before a start", |workers| {
+            workers[0].state == WorkerState::Retrying
+        })
+        .await?;
+
+    signal(template, libc::SIGSTOP);
+
+    let replacement = served.idle_pids(&worker).await?;
+    assert_ne!(parent(*replacement.first().ok_or("no worker")?)?, template);
+    assert_eq!(served.get("/index.php").await?.0, 200);
+    served.stop().await
 }
 
 async fn workers_killed_while_compiling_leave_the_cache_whole(root: &Path) -> Outcome {

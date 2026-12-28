@@ -7,8 +7,9 @@
 //! template reports each exit and kills on request, and only a worker it has
 //! not yet reaped, so a PID the system reused is never signaled. When the
 //! template is lost, every worker it forked ends with it, and the next fork
-//! starts a new template. A roll starts a new template and publishes it; the
-//! one it replaces lives until the last worker forked from it exits.
+//! starts a new template. One that answers nothing for [`ANSWER_WAIT`] is
+//! killed and counts as lost. A roll starts a new template and publishes it;
+//! the one it replaces lives until the last worker forked from it exits.
 
 use std::collections::HashMap;
 use std::num::{NonZeroU32, NonZeroU64};
@@ -17,13 +18,15 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use serde::Serialize;
 use tokio::io::{AsyncWriteExt, Interest};
 use tokio::net::unix::pipe;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::process::Child;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::time::Instant;
 
 use crate::process::inheritance::ChildDescriptors;
 use crate::runtime::{
@@ -34,6 +37,10 @@ use ripht_php_protocol::{
     FORK_DESCRIPTORS, ProtocolError, TemplateCommand, TemplateEvent, TemplateInit,
     WORKER_TEMPLATE_ENV,
 };
+
+/// How long a template may leave a fork or a kill unanswered while it sends
+/// nothing else either. It answers both within milliseconds.
+const ANSWER_WAIT: Duration = Duration::from_secs(2);
 
 /// The template one worker command's slots fork from, started on first use.
 #[derive(Default)]
@@ -156,14 +163,33 @@ type ForkReply = Result<(NonZeroU32, watch::Receiver<Option<ExitStatus>>), Runti
 struct TemplateProcess {
     commands: mpsc::UnboundedSender<Outgoing>,
     state: Arc<Mutex<TemplateState>>,
+    /// Tells the event reader that the template hangs.
+    hung: Arc<Notify>,
     /// Roll epoch every worker forked from this template belongs to.
     epoch: u64,
 }
 
-#[derive(Default)]
 struct TemplateState {
-    pending: HashMap<(u32, NonZeroU64), oneshot::Sender<ForkReply>>,
+    pending: HashMap<(u32, NonZeroU64), PendingFork>,
+    last_event: Instant,
     lost: bool,
+}
+
+impl TemplateState {
+    /// Since when the template owes an answer and sends nothing. A fork whose
+    /// caller gave up counts until the template answers it.
+    fn silent_since(&self) -> Instant {
+        self.pending
+            .values()
+            .map(|fork| fork.asked_at.max(self.last_event))
+            .min()
+            .unwrap_or_else(Instant::now)
+    }
+}
+
+struct PendingFork {
+    asked_at: Instant,
+    reply: oneshot::Sender<ForkReply>,
 }
 
 struct Outgoing {
@@ -226,13 +252,19 @@ impl TemplateProcess {
         }
 
         let (commands, outgoing) = mpsc::unbounded_channel();
-        let state = Arc::new(Mutex::new(TemplateState::default()));
+        let state = Arc::new(Mutex::new(TemplateState {
+            pending: HashMap::new(),
+            last_event: Instant::now(),
+            lost: false,
+        }));
+        let hung = Arc::new(Notify::new());
 
         tokio::spawn(write_commands(writer, outgoing));
         tokio::spawn(read_events(
             events,
             child,
             Arc::clone(&state),
+            Arc::clone(&hung),
             Arc::clone(losses),
         ));
         tracing::info!(
@@ -247,6 +279,7 @@ impl TemplateProcess {
         Ok(Arc::new(Self {
             commands,
             state,
+            hung,
             epoch,
         }))
     }
@@ -271,7 +304,13 @@ impl TemplateProcess {
             if state.lost {
                 return Err(RuntimeError::WorkerTemplateLost);
             }
-            state.pending.insert((slot_id, generation), reply);
+            state.pending.insert(
+                (slot_id, generation),
+                PendingFork {
+                    asked_at: Instant::now(),
+                    reply,
+                },
+            );
         }
         self.commands
             .send(Outgoing {
@@ -282,7 +321,8 @@ impl TemplateProcess {
                 descriptors: vec![request_read.into(), response_write.into()],
             })
             .map_err(|_| RuntimeError::WorkerTemplateLost)?;
-        let (pid, exit) = forked
+        let (pid, exit) = self
+            .answer(forked)
             .await
             .map_err(|_| RuntimeError::WorkerTemplateLost)??;
 
@@ -295,6 +335,26 @@ impl TemplateProcess {
             stdin,
             stdout,
         })
+    }
+
+    /// Waits for the template to answer. One that hangs is killed, which
+    /// answers every caller as for any lost template.
+    async fn answer<T>(&self, answer: impl Future<Output = T>) -> T {
+        tokio::pin!(answer);
+        let mut silent_since = lock(&self.state).silent_since();
+        loop {
+            let limit = silent_since + ANSWER_WAIT;
+            if let Ok(answer) = tokio::time::timeout_at(limit, &mut answer).await {
+                return answer;
+            }
+            let last_event = lock(&self.state).last_event;
+            if last_event <= silent_since {
+                self.hung.notify_one();
+
+                return answer.await;
+            }
+            silent_since = last_event;
+        }
     }
 
     /// Asks the template to kill `pid`. A template that is gone has already
@@ -337,10 +397,12 @@ impl ForkedWorker {
     }
 
     pub(crate) async fn kill(&mut self) {
-        if self.try_wait().is_none() {
-            self.template.kill(self.pid);
+        if self.try_wait().is_some() {
+            return;
         }
-        self.wait().await;
+        let template = Arc::clone(&self.template);
+        template.kill(self.pid);
+        template.answer(self.wait()).await;
     }
 }
 
@@ -472,15 +534,25 @@ async fn read_events(
     mut events: OwnedReadHalf,
     mut child: Child,
     state: Arc<Mutex<TemplateState>>,
+    hung: Arc<Notify>,
     losses: Arc<AtomicU64>,
 ) {
     let pid = child.id();
     let mut exits: HashMap<NonZeroU32, watch::Sender<Option<ExitStatus>>> = HashMap::new();
+    let mut hangs = false;
 
-    while let Ok(bytes) = read_frame_bytes(&mut events).await {
-        let Ok(event) = decode_frame::<TemplateEvent>(&bytes) else {
+    loop {
+        let bytes = tokio::select! {
+            () = hung.notified() => {
+                hangs = true;
+                break;
+            }
+            bytes = read_frame_bytes(&mut events) => bytes,
+        };
+        let Ok(event) = bytes.and_then(|bytes| decode_frame::<TemplateEvent>(&bytes)) else {
             break;
         };
+        lock(&state).last_event = Instant::now();
 
         match event {
             TemplateEvent::Forked {
@@ -489,10 +561,10 @@ async fn read_events(
                 pid,
             } => {
                 let (status, exit) = watch::channel(None);
-                let reply = lock(&state).pending.remove(&(slot_id, generation));
+                let fork = lock(&state).pending.remove(&(slot_id, generation));
 
                 // A fork whose caller gave up finds its streams closed and exits.
-                if reply.is_some_and(|reply| reply.send(Ok((pid, exit))).is_ok()) {
+                if fork.is_some_and(|fork| fork.reply.send(Ok((pid, exit))).is_ok()) {
                     exits.insert(pid, status);
                 }
             }
@@ -501,8 +573,10 @@ async fn read_events(
                 generation,
                 error,
             } => {
-                if let Some(reply) = lock(&state).pending.remove(&(slot_id, generation)) {
-                    let _ = reply.send(Err(RuntimeError::WorkerStartupFailed(error)));
+                if let Some(fork) = lock(&state).pending.remove(&(slot_id, generation)) {
+                    let _ = fork
+                        .reply
+                        .send(Err(RuntimeError::WorkerStartupFailed(error)));
                 }
             }
             TemplateEvent::Exited { pid, status } => {
@@ -519,11 +593,12 @@ async fn read_events(
         state.lost = true;
         std::mem::take(&mut state.pending)
     };
-    // A template that closed its socket is exiting; one that broke the
-    // protocol is still running and is killed.
-    if tokio::time::timeout(EXIT_STATUS_WAIT, child.wait())
-        .await
-        .is_err()
+    // A template that closed its socket is exiting; one that hangs or broke
+    // the protocol is still running and is killed.
+    if hangs
+        || tokio::time::timeout(EXIT_STATUS_WAIT, child.wait())
+            .await
+            .is_err()
     {
         let _ = child.start_kill();
     }
@@ -538,11 +613,12 @@ async fn read_events(
             exit_code,
             signal,
             workers = exits.len(),
-            "the worker template exited; its workers end with it and are replaced",
+            "the worker template {}; its workers end with it and are replaced",
+            if hangs { "hung and was killed" } else { "exited" }
         );
     }
-    for reply in pending.into_values() {
-        let _ = reply.send(Err(RuntimeError::WorkerTemplateLost));
+    for fork in pending.into_values() {
+        let _ = fork.reply.send(Err(RuntimeError::WorkerTemplateLost));
     }
     for exit in exits.into_values() {
         exit.send_replace(Some(template_lost_status()));
