@@ -20,7 +20,7 @@ use crate::control::{
 use ripht_php_protocol::WorkerIdentity;
 
 const MAX_MEMORY_RECYCLES: u8 = 3;
-/// Pause before the second start of a slot that takes no request between
+/// Pause before the second start of a slot that completes no request between
 /// starts. Each further start doubles it, up to [`MAX_RESTART_PAUSE`].
 const FIRST_RESTART_PAUSE: Duration = Duration::from_millis(100);
 const MAX_RESTART_PAUSE: Duration = Duration::from_secs(10);
@@ -43,7 +43,7 @@ pub enum WorkerState {
     /// Worker process is still alive after a failed stop or spawn and cannot take requests.
     Unavailable,
     /// No worker process is running; the host starts another after a pause,
-    /// because workers in this slot keep ending before they take a request.
+    /// because workers in this slot keep ending before they complete a request.
     Waiting,
     /// No worker process is running in this slot and none is due to start.
     Dead,
