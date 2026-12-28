@@ -64,6 +64,40 @@ fn an_unreadable_application_names_the_os_error() {
 }
 
 #[test]
+fn a_failed_start_is_reported_whatever_the_log_level() {
+    let temp = tempdir().unwrap();
+    for (arguments, rust_log) in [
+        (&["--log-level", "off"][..], "info"),
+        (&["--log-level", "ripht::access=info"], "info"),
+        (&[], "off"),
+    ] {
+        let output = ripht_command(temp.path())
+            .env("RUST_LOG", rust_log)
+            .args(["serve", "missing"])
+            .args(arguments)
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(1), "{arguments:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "error: Ripht couldn't open 'missing'.\n  [os] No such file or directory (os error 2)\n",
+            "{arguments:?}"
+        );
+    }
+
+    let logged = ripht_command(temp.path())
+        .env_remove("RUST_LOG")
+        .args(["serve", "missing", "--log-format", "json"])
+        .output()
+        .unwrap();
+    let event: serde_json::Value = serde_json::from_slice(&logged.stderr).unwrap();
+    assert_eq!(event["event"], "server.error");
+    assert_eq!(event["error_code"], "serve_failed");
+    assert_eq!(event["reason_code"], "application_unavailable");
+}
+
+#[test]
 fn run_takes_a_project_file_before_or_after_its_name() {
     let temp = tempdir().unwrap();
     fs::write(temp.path().join("other.toml"), "[php]\nbuild = \"cedar\"\n").unwrap();

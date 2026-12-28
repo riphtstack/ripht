@@ -105,11 +105,15 @@ pub(crate) fn run(
         // Interrupted while its workers started: Windows has no signal to end by.
         #[cfg(windows)]
         Ok(Some(_)) => Ok(ExitCode::SUCCESS),
+        // The log level leaves this error out, so `main` prints it.
+        Err(error) if !tracing::enabled!(target: "ripht::server", tracing::Level::ERROR) => {
+            Err(error)
+        }
         Err(error) => {
             tracing::error!(
                 target: "ripht::server",
                 event = "server.error",
-                error_code = "serve_failed",
+                error_code = CliProblemCode::ServeFailed.as_str(),
                 reason_code = error.code(),
                 error = %error.log_message(),
                 "ripht serve failed"
