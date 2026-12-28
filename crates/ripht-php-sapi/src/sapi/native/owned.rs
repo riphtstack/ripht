@@ -153,6 +153,9 @@ impl OwnedFunction {
     /// counts and coerces/validates scalar parameters using the calling file's
     /// `strict_types` rules before invoking `handler`.
     ///
+    /// PHP code a coercion runs, such as an object's `__toString()`, can't
+    /// switch fibers: `Fiber::suspend()` there throws `FiberError`.
+    ///
     /// # Safety
     ///
     /// Same `arg_info` contract as [`OwnedFunction::new`].

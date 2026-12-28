@@ -6,13 +6,15 @@
  * - `php_output_end_all()` runs every active output handler.
  * - `php_register_variable_safe()` can warn, and a warning runs the user error
  *   handler: `$_SERVER` is registered just in time, while a script compiles.
- * Exception constructors are guarded in `ripht_throw.c`. */
+ * Exception constructors and argument conversions are guarded in
+ * `ripht_throw.c`. */
 
 #include <main/php.h>
 #include <main/php_main.h>
 #include <main/php_output.h>
 #include <main/php_variables.h>
 #include <main/SAPI.h>
+#include <Zend/zend_fibers.h>
 
 #include "ripht_bailout.h"
 
@@ -150,6 +152,7 @@ bool ripht_sapi_finish_output(void) {
     if (ripht_bailed) {
         return false;
     }
+    zend_fiber_switch_block();
     zend_try {
         php_output_end_all();
         if (!SG(headers_sent)) {
@@ -158,6 +161,7 @@ bool ripht_sapi_finish_output(void) {
     } zend_catch {
         ripht_bailed = true;
     } zend_end_try();
+    zend_fiber_switch_unblock();
     return !ripht_bailed;
 }
 

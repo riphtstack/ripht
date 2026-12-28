@@ -214,23 +214,6 @@ static bool ripht_parameter_accepts(const zend_function *function, uint32_t posi
     return !ZEND_TYPE_IS_SET(type) || (ZEND_TYPE_FULL_MASK(type) & may_be) != 0;
 }
 
-/* The fiber-switch blocks the named throw below holds; a constructor can throw
- * a named exception of its own, so they nest. PHP resets the block count only
- * when the next request starts (`zend_fiber_init`), so a fatal error inside a
- * block releases it before the bailout continues: the request's shutdown
- * functions still switch fibers. */
-static uint32_t ripht_throw_fiber_blocks = 0;
-
-static void ripht_throw_block_fibers(void) {
-    zend_fiber_switch_block();
-    ripht_throw_fiber_blocks++;
-}
-
-static void ripht_throw_unblock_fibers(void) {
-    ripht_throw_fiber_blocks--;
-    zend_fiber_switch_unblock();
-}
-
 /* An instance of the named class, constructed with `(message, code)`.
  *
  * The lookup never autoloads: running PHP code from inside a native's error
@@ -247,17 +230,10 @@ static void ripht_throw_unblock_fibers(void) {
  *   `string` or `int`;
  * - the constructor throws, in which case its exception is the one thrown.
  *
- * The constructor runs inside the native's open call, so two engine rules
- * hold around it:
- *
- * - Fiber switches are blocked (`zend_fiber_switch_block`) from before the
- *   object is built (property defaults can autoload) until it is thrown or
- *   freed. Ripht's engine entries end in the reverse order they began; PHP code
- *   suspending its fiber mid-call would let two calls finish out of order. A
- *   suspend there throws `FiberError` instead.
- * - `zend_call_function` refuses to run while an exception is pending, so a
- *   pending exception is set aside before the object is built and restored on
- *   every path, where it becomes `previous` of whatever is thrown.
+ * `zend_call_function` refuses to run while an exception is pending, so a
+ * pending exception is set aside before the object is built (property defaults
+ * can autoload) and restored on every path, where it becomes `previous` of
+ * whatever is thrown.
  *
  * A constructor that throws leaves the object as `new` would: its destructor
  * never runs (`zend_object_store_ctor_failed`).
@@ -329,7 +305,6 @@ static int ripht_throw_named_unguarded(
 
     zend_object *pending = EG(exception);
     EG(exception) = NULL;
-    ripht_throw_block_fibers();
 
     zval exception;
     bool built = object_init_ex(&exception, ce) == SUCCESS;
@@ -347,7 +322,6 @@ static int ripht_throw_named_unguarded(
 
     if (built && thrown == NULL) {
         EG(exception) = pending;
-        ripht_throw_unblock_fibers();
         zend_throw_exception_object(&exception);
         return RIPHT_THROW_RAISED;
     }
@@ -363,7 +337,6 @@ static int ripht_throw_named_unguarded(
     }
 
     EG(exception) = pending;
-    ripht_throw_unblock_fibers();
 
     if (thrown == NULL) {
         /* `object_init_ex` failed without throwing; nothing reached PHP. */
@@ -399,19 +372,16 @@ int ripht_throw_named(
         return RIPHT_THROW_BAILED;
     }
 
-    const uint32_t blocks = ripht_throw_fiber_blocks;
     volatile int status = RIPHT_THROW_BAILED;
+    zend_fiber_switch_block();
     zend_try {
         status = ripht_throw_named_unguarded(class_name, class_len, message, len, code);
     } zend_catch {
-        while (ripht_throw_fiber_blocks > blocks) {
-            ripht_throw_unblock_fibers();
-        }
         ripht_bailout_latch();
     } zend_end_try();
+    zend_fiber_switch_unblock();
     return status;
 }
-
 
 static bool ripht_parse_native_argument(zval *arg, uint32_t mask, uint32_t number) {
     if (Z_ISREF_P(arg)) {
@@ -489,6 +459,7 @@ bool ripht_parse_native_arguments(
     }
 
     bool parsed = false;
+    zend_fiber_switch_block();
     zend_try {
         uint32_t given = ZEND_CALL_NUM_ARGS(execute_data);
         uint32_t required = execute_data->func->common.required_num_args;
@@ -509,5 +480,6 @@ bool ripht_parse_native_arguments(
         ripht_bailout_latch();
         parsed = false;
     } zend_end_try();
+    zend_fiber_switch_unblock();
     return parsed;
 }
