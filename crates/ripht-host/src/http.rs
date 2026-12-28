@@ -2083,7 +2083,8 @@ impl<'a> Representation<'a> {
     }
 
     fn selected_range(&self, method: &Method, headers: &HeaderMap) -> SelectedRange {
-        if method != Method::GET || !self.plan.range_enabled() {
+        // An empty file has no byte a range could select.
+        if method != Method::GET || !self.plan.range_enabled() || self.length == 0 {
             return SelectedRange::Full;
         }
 
@@ -2760,6 +2761,24 @@ mod tests {
 
             assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
             assert_eq!(body(response).await.as_ref(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_file_is_sent_whole_whatever_the_range() {
+        let fixture = Fixture::new();
+        fs::write(fixture._temp.path().join("public/assets/app.css"), "").expect("empty file");
+
+        for value in ["bytes=-1", "bytes=0-", "bytes=0-0", "bytes=1-"] {
+            let response =
+                static_response(fixture.plan(""), &Method::GET, &headers(&[(RANGE, value)]))
+                    .await
+                    .expect("response");
+
+            assert_eq!(response.status(), StatusCode::OK, "{value}");
+            assert_eq!(response.headers()[CONTENT_LENGTH], "0", "{value}");
+            assert!(!response.headers().contains_key(CONTENT_RANGE), "{value}");
+            assert!(body(response).await.is_empty(), "{value}");
         }
     }
 
