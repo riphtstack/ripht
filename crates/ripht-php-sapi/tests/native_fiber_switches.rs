@@ -127,7 +127,7 @@ fn interleave(call: &str) -> (String, Result<(), SapiError>) {
             $first->start(); $second->start(); $first->resume(); $second->resume();
             touch({resumed:?});
             for ($i = 0; $i < 10000 && !is_file({answered:?}); $i++) {{ usleep(1000); }}
-            file_put_contents(__DIR__ . '/log', implode(PHP_EOL, $log) . PHP_EOL);"
+            file_put_contents(__DIR__ . '/log', implode(\"\\n\", $log) . \"\\n\");"
         ),
     );
     let log = std::fs::read_to_string(directory.path().join("log"))
@@ -171,7 +171,7 @@ fn a_nested_call_keeps_the_outer_call_blocked() {
             }
         }
         $fiber = new Fiber(function () {
-            try { take_text(new Nested); } catch (FiberError $error) { echo $error->getMessage(), PHP_EOL; }
+            try { take_text(new Nested); } catch (FiberError $error) { echo $error->getMessage(), \"\\n\"; }
         });
         $fiber->start();",
     );
