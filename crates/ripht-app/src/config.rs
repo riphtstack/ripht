@@ -229,13 +229,8 @@ pub struct ConfigOverrides {
     /// Public directory relative to the application root (for example, `public`).
     pub public_root: Option<PathBuf>,
     /// Front controller relative to the application root (for example,
-    /// `public/index.php`). Cannot be combined with `entry_script` in the same
-    /// override layer.
+    /// `public/index.php`).
     pub front_controller: Option<PathBuf>,
-    /// Front controller path relative to the active public root (for example,
-    /// `index.php`), corresponding to a `--entry-script` CLI flag. Cannot be
-    /// combined with `front_controller` in the same override layer.
-    pub entry_script: Option<PathBuf>,
     /// Runtime build store directory (relative to the invocation directory
     /// unless absolute).
     pub build_store: Option<PathBuf>,
