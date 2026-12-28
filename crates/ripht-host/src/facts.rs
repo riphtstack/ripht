@@ -221,7 +221,8 @@ pub struct RequestCompletion {
     pub path: String,
     /// Which route handled the request (static file, PHP front controller, status, etc.).
     pub route: RequestRoute,
-    /// Final HTTP status code sent to the client.
+    /// HTTP status code sent to the client, or `499` when the client disconnected
+    /// before its answer.
     pub status_code: u16,
     /// Total end-to-end request duration observed by the host, in nanoseconds.
     pub duration_ns: u64,

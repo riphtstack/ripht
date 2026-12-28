@@ -18,6 +18,9 @@ use axum::body::Body;
 use http_body::{Body as HttpBody, Frame, SizeHint};
 
 const MAX_LOG_PATH_BYTES: usize = 4096;
+/// The status nginx logs for a client that left before its answer. No client
+/// ever receives it.
+const CLIENT_CLOSED_REQUEST: u16 = 499;
 
 /// Allocates the next nonzero host request identifier.
 pub(crate) fn next_request_id(counter: &AtomicU64) -> Result<RequestId, RuntimeError> {
@@ -75,10 +78,7 @@ impl AccessState {
             method: self.method.clone(),
             path: self.path.clone(),
             route: *lock(&self.route),
-            status_code: match self.status.load(Ordering::Acquire) {
-                0 => 500,
-                status => status,
-            },
+            status_code: self.status.load(Ordering::Acquire),
             duration_ns: u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX),
             response_bytes: self.response_bytes.load(Ordering::Relaxed),
             client_closed,
@@ -110,14 +110,20 @@ impl AccessState {
     }
 }
 
-/// Records a request that never reached its end: the client left, or the
-/// server stopped.
+/// Records a request that never reached its end. One without an answer lost its
+/// client while it waited.
 impl Drop for AccessState {
     fn drop(&mut self) {
-        if !*self.emitted.get_mut() {
-            self.record_failure(RequestOutcome::Canceled);
-            self.emit();
+        if *self.emitted.get_mut() {
+            return;
         }
+        if *self.response_finalized.get_mut() {
+            self.record_failure(RequestOutcome::Canceled);
+        } else {
+            *self.status.get_mut() = CLIENT_CLOSED_REQUEST;
+            self.record_failure(RequestOutcome::ClientClosed);
+        }
+        self.emit();
     }
 }
 
@@ -536,9 +542,13 @@ mod tests {
     }
 
     #[test]
-    fn a_request_dropped_before_its_dispatch_is_recorded_once() {
-        let (observer, mut subscriber) = observer(request_id(14), "GET", "/asset");
-        observer.set_route(RequestRoute::Static);
+    fn a_request_dropped_before_its_answer_is_recorded_once() {
+        let (observer, mut subscriber) = observer(request_id(14), "GET", "/page");
+        observer.set_route(RequestRoute::FrontController);
+        observer.observe_php_event(&PhpResponseEvent::Head {
+            status: 200,
+            headers: Vec::new(),
+        });
         let clone = observer.clone();
         drop(observer);
         assert_eq!(subscriber.try_receive(), Err(FactReceiveError::Empty));
@@ -547,9 +557,27 @@ mod tests {
         assert!(matches!(
             subscriber.try_receive(),
             Ok(HostFact::RequestCompleted(completion))
-                if completion.outcome == RequestOutcome::Canceled
+                if (completion.status_code, completion.client_closed, completion.outcome)
+                    == (499, true, RequestOutcome::ClientClosed)
         ));
         assert_eq!(subscriber.try_receive(), Err(FactReceiveError::Closed));
+    }
+
+    #[test]
+    fn an_answered_request_dropped_before_its_cleanup_is_canceled() {
+        let (observer, mut subscriber) = observer(request_id(16), "GET", "/page");
+        observer.set_route(RequestRoute::FrontController);
+        observer.set_status(200);
+        observer.mark_response_finalized();
+        observer.mark_body_complete();
+        drop(observer);
+
+        assert!(matches!(
+            subscriber.try_receive(),
+            Ok(HostFact::RequestCompleted(completion))
+                if (completion.status_code, completion.client_closed, completion.outcome)
+                    == (200, false, RequestOutcome::Canceled)
+        ));
     }
 
     #[test]

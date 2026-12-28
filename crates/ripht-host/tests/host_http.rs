@@ -4185,7 +4185,7 @@ async fn uploads_share_a_byte_budget() {
 }
 
 #[tokio::test]
-async fn an_upload_its_client_abandons_is_logged_as_client_closed() {
+async fn requests_their_clients_abandon_are_logged_as_client_closed() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
@@ -4273,6 +4273,32 @@ async fn an_upload_its_client_abandons_is_logged_as_client_closed() {
             "{abandoned:?}"
         );
     }
+
+    let mut waiting = connect().await;
+    waiting
+        .write_all(b"GET /await-control HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .expect("request");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while runtime.snapshot().expect("host snapshot").workers()[0].state
+            != ripht_host::WorkerState::Leased
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the script runs");
+    drop(waiting);
+    let abandoned = wait_for_completion("/await-control", |_| true).await;
+    assert_eq!(
+        (
+            abandoned.status_code,
+            abandoned.outcome,
+            abandoned.client_closed
+        ),
+        (499, ripht_host::RequestOutcome::ClientClosed, true),
+        "{abandoned:?}"
+    );
 
     drop(client);
     connection.abort();
