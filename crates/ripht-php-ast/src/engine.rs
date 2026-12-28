@@ -510,16 +510,6 @@ impl ProjectIndex {
         }
     }
 
-    /// Iterates over borrowed declarations matching `query` without cloning records.
-    pub fn declarations_matching<'a>(
-        &'a self,
-        query: &'a DeclarationQuery,
-    ) -> impl Iterator<Item = &'a super::records::DeclarationRecord> + 'a {
-        self.declarations()
-            .iter()
-            .filter(|declaration| query.matches(declaration))
-    }
-
     /// Returns a serializable [`DeclarationQueryPayload`] containing all declarations matching
     /// `query`.
     pub fn query_declarations(&self, query: &DeclarationQuery) -> DeclarationQueryPayload {
@@ -527,7 +517,12 @@ impl ProjectIndex {
             meta: self.metadata(),
             ok: true,
             root: self.root().to_string(),
-            declarations: self.declarations_matching(query).cloned().collect(),
+            declarations: self
+                .declarations()
+                .iter()
+                .filter(|record| query.matches(record))
+                .cloned()
+                .collect(),
             errors: self.errors().to_vec(),
         }
     }
@@ -589,34 +584,20 @@ impl ProjectIndex {
         })
     }
 
-    /// Iterates over borrowed syntax nodes matching `query` without cloning records.
-    pub fn nodes_matching<'a>(
-        &'a self,
-        query: &'a NodeQuery,
-    ) -> impl Iterator<Item = &'a super::records::CodeNodeRecord> + 'a {
-        self.nodes().iter().filter(|node| query.matches(node))
-    }
-
     /// Returns a serializable [`NodeQueryPayload`] containing all syntax nodes matching `query`.
     pub fn query_nodes(&self, query: &NodeQuery) -> NodeQueryPayload {
         NodeQueryPayload {
             meta: self.metadata(),
             ok: true,
             root: self.root().to_string(),
-            nodes: self.nodes_matching(query).cloned().collect(),
+            nodes: self
+                .nodes()
+                .iter()
+                .filter(|record| query.matches(record))
+                .cloned()
+                .collect(),
             errors: self.errors().to_vec(),
         }
-    }
-
-    /// Iterates over borrowed syntactic symbol references matching `query` without cloning
-    /// records.
-    pub fn references_matching<'a>(
-        &'a self,
-        query: &'a ReferenceQuery,
-    ) -> impl Iterator<Item = &'a super::records::ReferenceRecord> + 'a {
-        self.references()
-            .iter()
-            .filter(|reference| query.matches(reference))
     }
 
     /// Returns a serializable [`ReferenceQueryPayload`] containing all syntactic symbol
@@ -626,19 +607,14 @@ impl ProjectIndex {
             meta: self.metadata(),
             ok: true,
             root: self.root().to_string(),
-            references: self.references_matching(query).cloned().collect(),
+            references: self
+                .references()
+                .iter()
+                .filter(|record| query.matches(record))
+                .cloned()
+                .collect(),
             errors: self.errors().to_vec(),
         }
-    }
-
-    /// Iterates over borrowed structural source facts matching `query` without cloning records.
-    pub fn source_facts_matching<'a>(
-        &'a self,
-        query: &'a SourceFactQuery,
-    ) -> impl Iterator<Item = &'a super::records::SourceFactRecord> + 'a {
-        self.source_facts()
-            .iter()
-            .filter(|fact| query.matches(fact))
     }
 
     /// Returns a serializable [`SourceFactQueryPayload`] containing all structural source facts
@@ -648,7 +624,12 @@ impl ProjectIndex {
             meta: self.metadata(),
             ok: true,
             root: self.root().to_string(),
-            source_facts: self.source_facts_matching(query).cloned().collect(),
+            source_facts: self
+                .source_facts()
+                .iter()
+                .filter(|record| query.matches(record))
+                .cloned()
+                .collect(),
             errors: self.errors().to_vec(),
         }
     }

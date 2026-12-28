@@ -560,8 +560,9 @@ fn one_snapshot_serves_multiple_queries_from_one_revision() {
     assert_eq!(methods.declarations[0].name, "run");
     assert_eq!(
         index
-            .declarations_matching(&DeclarationQuery::default())
-            .count(),
+            .query_declarations(&DeclarationQuery::default())
+            .declarations
+            .len(),
         2
     );
     assert!(

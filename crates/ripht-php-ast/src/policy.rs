@@ -86,12 +86,6 @@ impl ProjectSourcePolicy {
         self
     }
 
-    /// Removes a file extension from the set of indexed PHP source files.
-    pub fn excluding_extension(mut self, extension: impl AsRef<OsStr>) -> Self {
-        self.extensions.remove(extension.as_ref());
-        self
-    }
-
     /// Allows traversal into dot-prefixed hidden files and directories unless their name is
     /// explicitly listed in the ignored set. [`common`](Self::common) lists `.git`, `.cache`,
     /// `.tmp`, `.phpunit.cache`, `.phpstan.cache`, `.phpstan-cache`, `.idea`, `.vscode`, `.fleet`,
