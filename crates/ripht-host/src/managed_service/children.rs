@@ -54,7 +54,7 @@ impl Children {
 
         match &launched {
             Ok(_) => {}
-            Err(ProcessRegistryError::Cleanup(_) | ProcessRegistryError::Wait { .. }) => {
+            Err(ProcessRegistryError::Cleanup { .. } | ProcessRegistryError::Wait { .. }) => {
                 self.report(&Err(CleanupError::LaunchRollbackUnverified));
             }
             Err(_) => {
@@ -68,7 +68,12 @@ impl Children {
     /// Ends the group and tells the failure guard the result. May wait for the
     /// group and its output.
     pub(super) fn cleanup(&mut self) -> Result<(), CleanupError> {
-        let result = self.registry().cleanup().map_err(CleanupError::from);
+        let result = self
+            .registry
+            .as_mut()
+            .expect("a blocking call returns the registry before the next use")
+            .cleanup()
+            .map_err(CleanupError::from);
 
         self.report(&result);
 

@@ -6,6 +6,7 @@
 //! has ended; from then on nothing is signaled.
 
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::io;
 #[cfg(target_os = "macos")]
 use std::num::NonZeroU32;
@@ -16,7 +17,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::process::inheritance::ChildDescriptors;
-use crate::process::{ProcessIdentity, ProcessIdentityError, ProcessSignal, ProcessSignalOutcome};
+use crate::process::{
+    ProcessIdentity, ProcessIdentityError, ProcessRegistryError, ProcessSignal,
+    ProcessSignalOutcome,
+};
 
 /// How long `exit` waits for launches that other threads have started.
 const EXIT_LIMIT: Duration = Duration::from_secs(1);
@@ -37,6 +41,7 @@ struct Groups {
 }
 
 pub(super) struct Leader {
+    program: OsString,
     child: Child,
     state: State,
 }
@@ -76,6 +81,8 @@ impl Leader {
             groups.launching += 1;
         }
 
+        let program = command.get_program().to_owned();
+
         prepare_child(&mut command);
 
         #[cfg(target_os = "linux")]
@@ -91,9 +98,23 @@ impl Leader {
         groups.leaders.insert(child.id());
 
         Ok(Self {
+            program,
             child,
             state: State::Unreaped,
         })
+    }
+
+    /// The program as its [`Command`] named it.
+    pub(super) fn program(&self) -> OsString {
+        self.program.clone()
+    }
+
+    pub(super) fn cleanup_error(&self, source: io::Error) -> ProcessRegistryError {
+        ProcessRegistryError::Cleanup {
+            program: self.program(),
+            pid: self.id(),
+            source,
+        }
     }
 
     pub(super) fn id(&self) -> u32 {

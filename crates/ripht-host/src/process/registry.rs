@@ -338,13 +338,9 @@ impl Future for RetainedCleanup {
     type Output = Result<(), ProcessRegistryError>;
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.completed).poll(context).map(|result| {
-            result.unwrap_or_else(|_| {
-                Err(ProcessRegistryError::Cleanup(io::Error::other(
-                    "retained cleanup ended without publishing its result",
-                )))
-            })
-        })
+        Pin::new(&mut self.completed)
+            .poll(context)
+            .map(|result| result.expect("the retirement worker answers for every registry"))
     }
 }
 
@@ -357,7 +353,7 @@ pub enum ProcessRegistryError {
     /// The supplied [`ProcessIdentity`] is neither the current process nor a
     /// child launched by this registry.
     NotOwned(ProcessIdentity),
-    /// Spawning the executable failed.
+    /// Starting the program, or preparing to supervise it, failed.
     Spawn {
         /// Executable path or name passed to [`ProcessLaunchSpec::new`].
         program: OsString,
@@ -366,9 +362,16 @@ pub enum ProcessRegistryError {
     },
     /// Setting up nonblocking stdout/stderr pipes or spawning output reader
     /// threads failed.
-    Capture(io::Error),
+    Capture {
+        /// Program whose output could not be captured.
+        program: OsString,
+        /// Underlying OS error.
+        source: io::Error,
+    },
     /// Checking or reaping a child's exit status failed.
     Wait {
+        /// Program whose status could not be read.
+        program: OsString,
         /// PID of the child whose status could not be read.
         pid: u32,
         /// Underlying OS wait error.
@@ -378,6 +381,8 @@ pub enum ProcessRegistryError {
     ExactSignal(ProcessSignalError),
     /// Signaling an owned child's Unix process group failed.
     GroupSignal {
+        /// Program that leads the group.
+        program: OsString,
         /// Exact identity of the process-group leader.
         identity: ProcessIdentity,
         /// Underlying OS `kill(2)` error.
@@ -385,7 +390,14 @@ pub enum ProcessRegistryError {
     },
     /// Verifying that all processes in an owned child's process group exited
     /// failed or timed out.
-    Cleanup(io::Error),
+    Cleanup {
+        /// Program that leads the group.
+        program: OsString,
+        /// PID of the process-group leader.
+        pid: u32,
+        /// What kept the cleanup from finishing.
+        source: io::Error,
+    },
     /// An internal registry mutex was poisoned by a panic on another thread.
     Poisoned(&'static str),
 }
@@ -402,20 +414,40 @@ impl fmt::Display for ProcessRegistryError {
                     program.to_string_lossy()
                 )
             }
-            Self::Capture(error) => write!(formatter, "could not capture child output: {error}"),
-            Self::Wait { pid, source } => {
-                write!(formatter, "could not collect process {pid}: {source}")
-            }
+            Self::Capture { program, source } => write!(
+                formatter,
+                "could not capture the output of {}: {source}",
+                program.to_string_lossy()
+            ),
+            Self::Wait {
+                program,
+                pid,
+                source,
+            } => write!(
+                formatter,
+                "could not collect {} (process {pid}): {source}",
+                program.to_string_lossy()
+            ),
             Self::ExactSignal(error) => error.fmt(formatter),
-            Self::GroupSignal { identity, source } => {
-                write!(
-                    formatter,
-                    "could not signal owned process group {identity}: {source}"
-                )
-            }
-            Self::Cleanup(error) => {
-                write!(formatter, "could not finish owned group cleanup: {error}")
-            }
+            Self::GroupSignal {
+                program,
+                identity,
+                source,
+            } => write!(
+                formatter,
+                "could not signal {} (process {}): {source}",
+                program.to_string_lossy(),
+                identity.pid()
+            ),
+            Self::Cleanup {
+                program,
+                pid,
+                source,
+            } => write!(
+                formatter,
+                "could not end every process of {} (process {pid}): {source}",
+                program.to_string_lossy()
+            ),
             Self::Poisoned(name) => write!(formatter, "the {name} lock was poisoned"),
         }
     }
@@ -425,10 +457,12 @@ impl std::error::Error for ProcessRegistryError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Identity(error) => Some(error),
-            Self::Spawn { source, .. } | Self::Wait { source, .. } => Some(source),
-            Self::Capture(error) | Self::Cleanup(error) => Some(error),
+            Self::Spawn { source, .. }
+            | Self::Capture { source, .. }
+            | Self::Wait { source, .. }
+            | Self::GroupSignal { source, .. }
+            | Self::Cleanup { source, .. } => Some(source),
             Self::ExactSignal(error) => Some(error),
-            Self::GroupSignal { source, .. } => Some(source),
             _ => None,
         }
     }
@@ -496,7 +530,6 @@ impl From<ProcessIdentityError> for ProcessRegistryError {
 pub struct OwnedProcessRegistry {
     children: Mutex<HashMap<ProcessIdentity, Launched>>,
     sampler: Mutex<ProcessSampler>,
-    cleanup_deadline: OnceLock<Instant>,
     retention: OnceLock<retention::Owner>,
 }
 
@@ -505,7 +538,6 @@ impl Default for OwnedProcessRegistry {
         Self {
             children: Mutex::new(HashMap::new()),
             sampler: Mutex::new(ProcessSampler::default()),
-            cleanup_deadline: OnceLock::new(),
             retention: OnceLock::new(),
         }
     }
@@ -537,7 +569,12 @@ impl OwnedProcessRegistry {
         specification: ProcessLaunchSpec,
         readers: &mut ReaderThreads,
     ) -> Result<ProcessLaunch, ProcessRegistryError> {
-        let retention = self.retention_owner()?;
+        let retention = self
+            .retention_owner()
+            .map_err(|source| ProcessRegistryError::Spawn {
+                program: specification.program.clone(),
+                source,
+            })?;
         let mut command = Command::new(&specification.program);
         let destination = if specification.capture_output {
             Stdio::piped
@@ -555,7 +592,7 @@ impl OwnedProcessRegistry {
         }
 
         let leader = Leader::spawn(command).map_err(|source| ProcessRegistryError::Spawn {
-            program: specification.program,
+            program: specification.program.clone(),
             source,
         })?;
         let mut pending = PendingChild::new(retention::OwnedChild::new(leader, retention));
@@ -568,7 +605,10 @@ impl OwnedProcessRegistry {
             Err(error) => {
                 pending.retire()?;
 
-                return Err(error.into());
+                return Err(ProcessRegistryError::Spawn {
+                    program: specification.program,
+                    source: io::Error::other(error),
+                });
             }
         };
         let capture = if specification.capture_output {
@@ -580,7 +620,10 @@ impl OwnedProcessRegistry {
                     pending.capture = capture;
                     pending.retire()?;
 
-                    return Err(ProcessRegistryError::Capture(source));
+                    return Err(ProcessRegistryError::Capture {
+                        program: specification.program,
+                        source,
+                    });
                 }
             }
         } else {
@@ -601,12 +644,12 @@ impl OwnedProcessRegistry {
         Ok(ProcessLaunch { identity, captured })
     }
 
-    fn retention_owner(&self) -> Result<retention::Owner, ProcessRegistryError> {
+    fn retention_owner(&self) -> io::Result<retention::Owner> {
         if let Some(owner) = self.retention.get() {
             return Ok(owner.clone());
         }
 
-        let prepared = retention::Owner::prepare().map_err(ProcessRegistryError::Cleanup)?;
+        let prepared = retention::Owner::prepare()?;
         let _ = self.retention.set(prepared);
 
         Ok(self
@@ -764,12 +807,18 @@ impl OwnedProcessRegistry {
             .lock()
             .map_err(|_| ProcessRegistryError::Poisoned("child registry"))?;
 
-        children
+        let child = &children
             .get(&identity)
             .ok_or(ProcessRegistryError::NotOwned(identity))?
-            .child
+            .child;
+
+        child
             .signal(recipient, signal)
-            .map_err(|source| ProcessRegistryError::GroupSignal { identity, source })
+            .map_err(|source| ProcessRegistryError::GroupSignal {
+                program: child.program(),
+                identity,
+                source,
+            })
     }
 
     /// Drains up to `max` buffered stdout/stderr lines captured for `identity`.
@@ -871,7 +920,7 @@ impl OwnedProcessRegistry {
         };
 
         if let Some(result) = &launched.retirement {
-            retirement_result(result)?;
+            launched.retirement_result(result)?;
 
             return Ok(launched
                 .exit()
@@ -881,6 +930,7 @@ impl OwnedProcessRegistry {
             .child
             .has_exited()
             .map_err(|source| ProcessRegistryError::Wait {
+                program: launched.child.program(),
                 pid: identity.pid().get(),
                 source,
             })?
@@ -911,31 +961,12 @@ impl OwnedProcessRegistry {
         })
     }
 
-    pub(crate) fn cleanup(&self) -> Result<(), ProcessRegistryError> {
-        // Final cleanup has one budget even if lock admission fails before a
-        // child can record its own sticky result.
-        self.cleanup_until(*self.cleanup_deadline.get_or_init(cleanup::deadline))
-    }
-
-    fn cleanup_until(&self, deadline: Instant) -> Result<(), ProcessRegistryError> {
-        let mut children = loop {
-            match self.children.try_lock() {
-                Ok(children) => break children,
-                Err(std::sync::TryLockError::Poisoned(error)) => break error.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => {}
-            }
-
-            let remaining = deadline.saturating_duration_since(Instant::now());
-
-            if remaining.is_zero() {
-                return Err(ProcessRegistryError::Cleanup(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "owned child registry remained locked at the cleanup deadline",
-                )));
-            }
-
-            thread::sleep(remaining.min(Duration::from_millis(1)));
-        };
+    pub(crate) fn cleanup(&mut self) -> Result<(), ProcessRegistryError> {
+        let deadline = cleanup::deadline();
+        let children = self
+            .children
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner());
         let mut first = None;
 
         for launched in children.values_mut() {
@@ -1022,7 +1053,9 @@ impl PendingChild {
             .as_mut()
             .map_or(Ok(()), |capture| capture.finish(deadline));
 
-        ended.and(captured).map_err(ProcessRegistryError::Cleanup)
+        ended
+            .and(captured)
+            .map_err(|source| self.child().cleanup_error(source))
     }
 }
 
@@ -1038,7 +1071,7 @@ struct Launched {
     child: retention::OwnedChild,
     identity: ProcessIdentity,
     capture: Option<Capture>,
-    retirement: Option<Result<(), Arc<ProcessRegistryError>>>,
+    retirement: Option<Result<(), Arc<io::Error>>>,
     #[cfg(test)]
     retained_cleanup_blocked: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
@@ -1051,17 +1084,18 @@ impl Launched {
         })
     }
 
-    fn finish_retained(&mut self) -> bool {
+    fn finish_retained(&mut self) -> Result<(), ProcessRegistryError> {
         #[cfg(test)]
         if self
             .retained_cleanup_blocked
             .as_ref()
             .is_some_and(|blocked| blocked.load(std::sync::atomic::Ordering::Acquire))
         {
-            return false;
+            return Err(self.child.cleanup_error(io::Error::other("held by a test")));
         }
 
         retention::finish_owned(&mut self.child, self.capture.as_mut())
+            .map_err(|source| self.child.cleanup_error(source))
     }
 
     fn retire(&mut self, deadline: Instant) -> Result<(), ProcessRegistryError> {
@@ -1074,13 +1108,13 @@ impl Launched {
         verify: impl FnOnce(u32, Instant) -> io::Result<()>,
     ) -> Result<(), ProcessRegistryError> {
         if let Some(result) = &self.retirement {
-            return retirement_result(result);
+            return self.retirement_result(result);
         }
 
         // Publish failure before any effect so unwinding cannot acknowledge an
         // incomplete attempt.
-        self.retirement = Some(Err(Arc::new(ProcessRegistryError::Cleanup(
-            io::Error::other("owned retirement was interrupted"),
+        self.retirement = Some(Err(Arc::new(io::Error::other(
+            "owned retirement was interrupted",
         ))));
 
         let ended = self.child.retire(deadline, verify);
@@ -1088,26 +1122,24 @@ impl Launched {
             .capture
             .as_mut()
             .map_or(Ok(()), |capture| capture.finish(deadline));
-        let result = ended
-            .and(captured)
-            .map_err(|error| Arc::new(ProcessRegistryError::Cleanup(error)));
-
-        let returned = retirement_result(&result);
+        let result = ended.and(captured).map_err(Arc::new);
+        let returned = self.retirement_result(&result);
 
         self.retirement = Some(result);
 
         returned
     }
-}
 
-fn retirement_result(
-    result: &Result<(), Arc<ProcessRegistryError>>,
-) -> Result<(), ProcessRegistryError> {
-    match result {
-        Ok(()) => Ok(()),
-        Err(error) => Err(ProcessRegistryError::Cleanup(io::Error::other(
-            error.clone(),
-        ))),
+    fn retirement_result(
+        &self,
+        result: &Result<(), Arc<io::Error>>,
+    ) -> Result<(), ProcessRegistryError> {
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => Err(self
+                .child
+                .cleanup_error(io::Error::new(error.kind(), error.clone()))),
+        }
     }
 }
 

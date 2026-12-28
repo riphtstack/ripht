@@ -13,20 +13,6 @@ fn launched() -> (OwnedProcessRegistry, ProcessIdentity) {
 }
 
 #[test]
-fn registry_contention_cannot_extend_the_cleanup_budget() {
-    let registry = OwnedProcessRegistry::default();
-    let children = registry.children.lock().unwrap();
-    let started = Instant::now();
-    let result = registry.cleanup_until(started);
-
-    drop(children);
-
-    assert!(result.unwrap_err().to_string().contains("remained locked"));
-
-    assert!(started.elapsed() < Duration::from_millis(250));
-}
-
-#[test]
 fn failed_retirement_is_sticky_and_never_restarts_verification() {
     let (registry, identity) = launched();
     let completed = registry.retention.get().unwrap().completion();
@@ -291,9 +277,29 @@ fn a_child_reaped_by_other_code_is_not_signaled_and_ends_its_cleanup() {
         ProcessSignalOutcome::Gone
     );
 
+    assert_eq!(
+        registry.poll(identity).unwrap_err().to_string(),
+        format!("could not collect /bin/sh (process {pid}): No child processes (os error 10)"),
+    );
+
     drop(registry);
 
     finish_worker(completed);
+}
+
+#[test]
+fn a_cleanup_failure_names_the_program_once() {
+    let (registry, identity) = launched();
+
+    registry.inject_cleanup_failure(identity);
+
+    assert_eq!(
+        registry.poll(identity).unwrap_err().to_string(),
+        format!(
+            "could not end every process of /bin/sh (process {}): injected owned cleanup failure",
+            identity.pid(),
+        ),
+    );
 }
 
 /// Linux sends the parent-death signal when the thread that forked ends.
@@ -392,7 +398,7 @@ fn second_reader_spawn_failure_cleans_up_the_partial_launch() {
 
     assert!(matches!(
         error,
-        ProcessRegistryError::Capture(ref source)
+        ProcessRegistryError::Capture { ref source, .. }
             if source.to_string() == "injected reader thread failure"
     ));
 
@@ -459,7 +465,7 @@ fn partial_capture_spawn_failure_retains_the_started_reader_and_child() {
 
 #[test]
 fn poisoned_insertion_retains_the_child_and_failed_cleanup_result() {
-    let registry = OwnedProcessRegistry::default();
+    let mut registry = OwnedProcessRegistry::default();
     let (owner, release) = retention::Owner::paused().unwrap();
     let completed = owner.completion();
 
@@ -487,7 +493,7 @@ fn poisoned_insertion_retains_the_child_and_failed_cleanup_result() {
 
     assert!(matches!(
         registry.insert_until(launched, Instant::now()),
-        Err(ProcessRegistryError::Cleanup(_))
+        Err(ProcessRegistryError::Cleanup { .. })
     ));
 
     assert!(registry.children.is_poisoned());
@@ -518,7 +524,7 @@ fn normal_collection_does_not_accumulate_retirement_workers() {
     let mut completed = Vec::new();
 
     for _ in 0..8 {
-        let (registry, _) = launched();
+        let (mut registry, _) = launched();
 
         completed.push(registry.retention.get().unwrap().completion());
 

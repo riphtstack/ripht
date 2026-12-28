@@ -239,13 +239,10 @@ enum Work {
 impl Work {
     fn advance(&mut self, may_complete: bool) -> Advancement {
         match self {
-            Self::Child(child) => {
-                if finish_owned(&mut child.leader, child.capture.as_mut()) {
-                    Advancement::Finished
-                } else {
-                    Advancement::Pending
-                }
-            }
+            Self::Child(child) => match finish_owned(&mut child.leader, child.capture.as_mut()) {
+                Ok(()) => Advancement::Finished,
+                Err(_) => Advancement::Pending,
+            },
             Self::Registry {
                 registry,
                 completed,
@@ -256,16 +253,22 @@ impl Work {
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
                 let before = children.len();
+                let mut failure = None;
 
-                children.retain(|_, launched| !launched.finish_retained());
+                children.retain(|_, launched| match launched.finish_retained() {
+                    Ok(()) => false,
+                    Err(error) => {
+                        failure.get_or_insert(error);
+
+                        true
+                    }
+                });
 
                 let progressed = children.len() < before;
 
-                if !children.is_empty() {
+                if let Some(failure) = failure {
                     if let Some(result) = result.take() {
-                        let _ = result.send(Err(ProcessRegistryError::Cleanup(io::Error::other(
-                            "retained cleanup recovery round could not verify exact process exit",
-                        ))));
+                        let _ = result.send(Err(failure));
                     }
 
                     return if progressed {
@@ -398,9 +401,8 @@ struct RetainedChild {
     capture: Option<Capture>,
 }
 
-/// Whether the group has ended, its leader is reaped and its output readers
-/// are done.
-pub(super) fn finish_owned(leader: &mut Leader, capture: Option<&mut Capture>) -> bool {
+/// Ends the group, reaps its leader and waits for its output readers.
+pub(super) fn finish_owned(leader: &mut Leader, capture: Option<&mut Capture>) -> io::Result<()> {
     let deadline = cleanup::deadline();
 
     match leader.retire(deadline, cleanup::retire_group) {
@@ -408,16 +410,17 @@ pub(super) fn finish_owned(leader: &mut Leader, capture: Option<&mut Capture>) -
         // Other code in this process reaped the child, so its PID and group
         // number may already name something else.
         Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {}
-        Err(_) => return false,
+        Err(error) => return Err(error),
     }
 
-    if let Some(capture) = capture {
-        let _ = capture.finish(deadline);
+    let Some(capture) = capture else {
+        return Ok(());
+    };
 
-        return capture.readers.is_empty();
+    match capture.finish(deadline) {
+        Err(error) if !capture.readers.is_empty() => Err(error),
+        _ => Ok(()),
     }
-
-    true
 }
 
 #[cfg(test)]
