@@ -43,12 +43,8 @@ pub const MAX_TRACE_PATTERNS: usize = 32;
 /// Bytes available to one parsed pattern segment, including its terminator.
 const TRACE_PATTERN_SEGMENT_CAPACITY: usize = 160;
 
-/// Restores the default name-table ceiling when dropped.
-///
-/// The ceiling is process-global, whichever thread runs the next execution, so
-/// a lowered value that outlives its exclusive test scope silently
-/// truncates later traces. Restoring on drop means a failing assertion cannot
-/// leak it.
+/// Restores the default limit on trace names when dropped. The limit holds for
+/// the whole process.
 #[doc(hidden)]
 #[must_use = "the ceiling is restored when this is dropped"]
 #[cfg(feature = "tracer-test-hooks")]
@@ -65,7 +61,8 @@ impl Drop for NameLimit {
     }
 }
 
-/// A single recorded PHP function or method call inside a [`FunctionTrace`].
+/// A single recorded PHP function or method call inside a [`FunctionTrace`],
+/// or one resume of a generator up to its next `yield`.
 ///
 /// [`parent`](Self::parent) points to the nearest *recorded* ancestor rather
 /// than the raw PHP caller: unselected functions are skipped, and if the node
@@ -140,7 +137,8 @@ impl FunctionTrace {
     }
 
     /// Returns per-function argument and return value type profiles when
-    /// [`TracePatterns::capture_types`] was enabled; empty otherwise.
+    /// [`TracePatterns::capture_types`] was enabled; empty otherwise. A
+    /// generator function's profile records no types.
     #[must_use]
     pub fn types(&self) -> &[FunctionTypes] {
         &self.types
@@ -148,6 +146,9 @@ impl FunctionTrace {
 
     /// Returns the total number of matched calls PHP executed, including any
     /// calls that could not be stored (see [`dropped`](Self::dropped)).
+    ///
+    /// PHP runs a generator once per resume, up to its next `yield`, and each
+    /// resume counts as one call.
     #[must_use]
     pub fn calls(&self) -> u64 {
         self.calls
@@ -303,15 +304,11 @@ impl FunctionTrace {
         Some(trace)
     }
 
-    /// Lowers the ceiling on interned names, so a test can reach the path
-    /// where a frame goes unrecorded because the table is full.
+    /// Lowers the number of names a trace holds, so that a test can fill the
+    /// table without a script declaring thousands of functions.
     ///
-    /// Filling the table honestly needs a fixture declaring thousands of
-    /// functions. The path this reaches decides whether a call nested beneath
-    /// an unrecorded one still joins the tree, which is otherwise unchecked.
-    ///
-    /// Not part of the supported surface. Dropping the returned guard restores
-    /// the default.
+    /// Not part of the supported API. Dropping the returned guard restores the
+    /// default.
     ///
     /// # Safety
     ///
@@ -322,8 +319,8 @@ impl FunctionTrace {
     #[doc(hidden)]
     #[cfg(feature = "tracer-test-hooks")]
     pub unsafe fn set_name_limit(limit: u32) -> NameLimit {
-        // SAFETY: the caller owns exclusive access to the process-global test
-        // seam for the full lifetime of the returned guard.
+        // SAFETY: the caller excludes every concurrent use of the limit until
+        // the returned guard drops.
         unsafe { ffi::ripht_tracer_set_name_limit(limit) };
 
         NameLimit {
@@ -336,8 +333,7 @@ impl FunctionTrace {
     ///
     /// Useful when serializing or streaming a trace prefix so each function
     /// name is sent once and each node references it by index. Entries appear
-    /// in first-seen order and are deduplicated by distinct PHP function
-    /// (so two closures with identical text can have distinct entries).
+    /// in first-seen order.
     #[must_use]
     pub fn interned(&self, count: usize) -> (Vec<Arc<str>>, Vec<u32>) {
         let count = count.min(self.nodes.len());
@@ -776,7 +772,8 @@ impl TypeSet {
     }
 
     /// Returns `true` if no values were recorded here (an argument never
-    /// passed, or a return slot for a function whose every call threw).
+    /// passed, a return slot for a function whose every call threw, or any
+    /// position of a generator function).
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.kinds.is_empty()
@@ -812,7 +809,8 @@ impl TypeSet {
 }
 
 /// Aggregated argument and return value types observed for one PHP function
-/// across a [`FunctionTrace`].
+/// across a [`FunctionTrace`]. Closures PHP gives the same name, such as two
+/// declared on one line, share one profile.
 ///
 /// Populated when [`TracePatterns::capture_types`] is `true`. Keeps the first
 /// eight argument positions separately and folds any later arguments into the
@@ -823,7 +821,8 @@ pub struct FunctionTypes {
     pub name: Arc<str>,
     /// Observed types per argument position, up to the highest position passed.
     pub arguments: Vec<TypeSet>,
-    /// Observed return types (empty if every call threw an exception).
+    /// Observed return types (empty if every call threw an exception, or for a
+    /// generator function).
     pub returns: TypeSet,
 }
 
@@ -1068,12 +1067,6 @@ mod tests {
         ));
     }
 
-    /// The Rust mirror of the C node must agree byte for byte.
-    ///
-    /// Unlike `zend_module_entry`, this layout is ours — declared in our own
-    /// header with no upstream drift — so mirroring it is safe *provided* the
-    /// two stay the same size. A padding difference would silently misread
-    /// every node after the first.
     #[test]
     fn the_node_layout_matches_c() {
         // SAFETY: both read a compile-time `sizeof`.
@@ -1091,11 +1084,6 @@ mod tests {
         }
     }
 
-    /// The whole selection contract, with no PHP boot.
-    ///
-    /// This is the part of the tracer most likely to be subtly wrong and the
-    /// only part that can be tested fast, which is why the matcher's signature
-    /// deliberately omits `zend_string`.
     #[test]
     fn selection_contract() {
         fn selects(scope: Option<&str>, method: &str) -> bool {
@@ -1184,28 +1172,18 @@ mod tests {
             ffi::ripht_tracer_clear_patterns();
         }
     }
-}
 
-/// Rust's mirror of the pattern ceiling matches what the matcher enforces.
-///
-/// The constant exists so a host can report the limit it hit; a mirror that
-/// drifts would report a number the engine does not use. Same reasoning as
-/// the layout self-checks above, and no PHP boot needed for either.
-#[test]
-fn the_pattern_ceiling_matches_the_engine() {
-    // SAFETY: reads a compile-time constant from the shim, touching no
-    // engine state and no request-scoped memory.
-    let engine = unsafe { ffi::ripht_tracer_max_patterns() };
+    #[test]
+    fn the_pattern_limits_match_c() {
+        // SAFETY: both read a compile-time constant.
+        let (patterns, segment) = unsafe {
+            (
+                ffi::ripht_tracer_max_patterns(),
+                ffi::ripht_tracer_pattern_segment_capacity(),
+            )
+        };
 
-    assert_eq!(engine as usize, MAX_TRACE_PATTERNS);
-}
-
-/// Rust's mirror of the segment capacity matches the C parser.
-#[test]
-fn the_pattern_segment_capacity_matches_the_engine() {
-    // SAFETY: reads a compile-time constant from the shim, touching no
-    // engine state and no request-scoped memory.
-    let engine = unsafe { ffi::ripht_tracer_pattern_segment_capacity() };
-
-    assert_eq!(engine as usize, TRACE_PATTERN_SEGMENT_CAPACITY);
+        assert_eq!(patterns as usize, MAX_TRACE_PATTERNS);
+        assert_eq!(segment as usize, TRACE_PATTERN_SEGMENT_CAPACITY);
+    }
 }

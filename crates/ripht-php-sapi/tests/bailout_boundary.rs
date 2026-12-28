@@ -521,7 +521,7 @@ const CASES: &[Case] = &[
         config: plain,
         files: &[(
             "index.php",
-            "<?php ini_set('display_errors', '0'); set_error_handler(function () { eval('function strlen() {}'); }); register_shutdown_function(function () { echo 'body'; error_log('the script went on'); });",
+            "<?php ini_set('display_errors', '0'); set_error_handler(function () { eval('function strlen() {}'); }); echo 'body'; error_log('the script went on');",
         )],
         headers: &[],
         execute: |request| {

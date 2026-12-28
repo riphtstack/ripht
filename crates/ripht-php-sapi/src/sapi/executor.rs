@@ -5,10 +5,11 @@
 //! `php_request_shutdown`.
 
 use std::any::TypeId;
-use std::cell::RefCell;
-use std::ffi::{CString, c_int};
-use std::path::Path;
+use std::cell::{Cell, RefCell};
+use std::ffi::c_int;
 use std::rc::Rc;
+use std::sync::{Mutex, PoisonError};
+use std::thread::ThreadId;
 
 use thiserror::Error;
 
@@ -16,14 +17,15 @@ use thiserror::Error;
 use tracing::{debug, error, trace};
 
 use super::SapiError;
+use super::c_path;
 use super::ffi;
 use super::response::StreamingResponseSink;
 use super::server_context::ServerContext;
 use crate::adapters::cli::{CliCommand, CliCommandMode, CliLineAction, Source};
 use crate::execution::{
     ExecutionContext, ExecutionHooks, ExecutionOptions, ExecutionReport,
-    ExecutionResult, NoOpHooks, OutputAction, ResponseHeader, ResponseSink,
-    SinkResult,
+    ExecutionResult, NoOpHooks, OutputAction, PrimaryScript, ResponseHeader,
+    ResponseSink, SinkResult,
 };
 
 /// Errors returned when a PHP script or CLI command cannot be started or
@@ -113,7 +115,7 @@ pub enum ExecutionError {
 
     /// A `$_SERVER` entry contains a NUL byte in its name or in a value PHP
     /// reads as a C string (`REQUEST_METHOD`, `QUERY_STRING`, `CONTENT_TYPE`,
-    /// or `HTTP_COOKIE`).
+    /// `HTTP_COOKIE`, or a web request's `HTTP_AUTHORIZATION`).
     #[error(
         "server variable {name:?} holds a NUL byte where PHP reads a C string"
     )]
@@ -287,9 +289,6 @@ impl Executor {
 
             Self::apply_ini_overrides(&*ctx_ptr)?;
             Self::register_cli_file_handles();
-            // As php-cli: the exit status starts at 0, and only `exit()`, a
-            // fatal error, or a failed lint sets it.
-            ffi::ripht_sapi_reset_exit_status();
             ffi::ripht_sapi_set_skip_shebang(1);
             ffi::ripht_sapi_disable_script_chdir();
 
@@ -432,7 +431,7 @@ impl Executor {
             return Err(ExecutionError::ScriptNotFound(ctx.script_path));
         }
 
-        let script_cstr = ctx.path_as_cstring()?;
+        let script = ctx.primary_script()?;
         let strings = ctx.take_request_strings()?;
 
         let server_ctx =
@@ -455,10 +454,9 @@ impl Executor {
 
             Self::apply_ini_overrides(&*ctx_ptr)?;
             Self::register_cli_file_handles();
-            ffi::ripht_sapi_reset_exit_status();
-            Self::run_script(&script_cstr, ctx_ptr)?;
+            Self::run_script(&script, &*ctx_ptr)?;
 
-            let (mut server_ctx, exit_status) = guard.finish();
+            let (server_ctx, exit_status) = guard.finish();
             server_ctx.finalize_response();
 
             Ok((*server_ctx).into_result(exit_status, Vec::new()))
@@ -512,7 +510,7 @@ impl Executor {
             return Err(ExecutionError::ScriptNotFound(ctx.script_path));
         }
 
-        let script_cstr = ctx.path_as_cstring()?;
+        let script = ctx.primary_script()?;
         let strings = ctx.take_request_strings()?;
 
         let traces = options.traces();
@@ -553,18 +551,17 @@ impl Executor {
 
             Self::apply_ini_overrides(&*ctx_ptr)?;
             Self::register_cli_file_handles();
-            ffi::ripht_sapi_reset_exit_status();
 
             #[cfg(feature = "tracing")]
             trace!("Executing script");
 
-            Self::run_script(&script_cstr, ctx_ptr)?;
+            Self::run_script(&script, &*ctx_ptr)?;
             (*ctx_ptr).observe_control_state();
 
             #[cfg(feature = "tracing")]
             trace!("Shutting down request");
 
-            let (mut server_ctx, exit_status) = guard.finish();
+            let (server_ctx, exit_status) = guard.finish();
             let success = exit_status == 0;
 
             server_ctx.finalize_response();
@@ -599,22 +596,16 @@ impl Executor {
             return Err(ExecutionError::ScriptNotFound(ctx.script_path));
         }
 
-        let script_cstr = ctx.path_as_cstring()?;
+        let script = ctx.primary_script()?;
         let strings = ctx.take_request_strings()?;
         let script_path = ctx.script_path.clone();
 
-        let hooks = Rc::new(RefCell::new(hooks));
-        hooks
-            .borrow_mut()
-            .on_context_created();
+        let hooks = Rc::new(SharedHooks::new(hooks));
+        hooks.call(H::on_context_created);
 
         let mut server_ctx = ServerContext::from_context(ctx, strings);
         let flush_hooks = Rc::clone(&hooks);
-        server_ctx.set_flush_callback(move || {
-            flush_hooks
-                .borrow_mut()
-                .on_flush();
-        });
+        server_ctx.set_flush_callback(move || flush_hooks.flush());
 
         // SAFETY: Same ownership transfer pattern as execute_streaming. Host
         // hook methods run inside the raw-pointer window; the guard restores
@@ -627,9 +618,7 @@ impl Executor {
             let mut guard = RequestGuard::new(ctx_ptr);
             guard.trace_request(&trace_scope);
 
-            hooks
-                .borrow_mut()
-                .on_request_starting();
+            hooks.call(H::on_request_starting);
 
             #[cfg(feature = "tracing")]
             trace!("Starting PHP request");
@@ -645,27 +634,18 @@ impl Executor {
 
             Self::apply_ini_overrides(&*ctx_ptr)?;
             Self::register_cli_file_handles();
-            ffi::ripht_sapi_reset_exit_status();
 
-            hooks
-                .borrow_mut()
-                .on_request_started();
-            hooks
-                .borrow_mut()
-                .on_script_executing(&script_path);
+            hooks.call(H::on_request_started);
+            hooks.call(|hooks| hooks.on_script_executing(&script_path));
 
             #[cfg(feature = "tracing")]
             trace!("Executing script");
 
-            Self::run_script(&script_cstr, ctx_ptr)?;
+            Self::run_script(&script, &*ctx_ptr)?;
             let success = ffi::ripht_sapi_exit_status() == 0;
-            hooks
-                .borrow_mut()
-                .on_script_executed(success);
+            hooks.call(|hooks| hooks.on_script_executed(success));
 
-            hooks
-                .borrow_mut()
-                .on_request_finishing();
+            hooks.call(H::on_request_finishing);
 
             #[cfg(feature = "tracing")]
             trace!("Shutting down request");
@@ -673,39 +653,34 @@ impl Executor {
             let (mut server_ctx, exit_status) = guard.finish();
             server_ctx.finalize_response();
 
-            let headers: Vec<ResponseHeader> =
-                if TypeId::of::<H>() == TypeId::of::<NoOpHooks>() {
-                    std::mem::take(&mut server_ctx.response_headers)
-                } else {
-                    server_ctx
-                        .response_headers
-                        .iter()
-                        .filter(|h| {
-                            hooks
-                                .borrow_mut()
-                                .on_header(h.name(), h.value())
-                        })
-                        .cloned()
-                        .collect()
-                };
+            let headers: Vec<ResponseHeader> = if TypeId::of::<H>()
+                == TypeId::of::<NoOpHooks>()
+            {
+                server_ctx
+                    .response_headers
+                    .take()
+            } else {
+                server_ctx
+                    .response_headers
+                    .take()
+                    .into_iter()
+                    .filter(|h| {
+                        hooks.call(|hooks| hooks.on_header(h.name(), h.value()))
+                    })
+                    .collect()
+            };
 
             let status = server_ctx.status_code();
-            hooks
-                .borrow_mut()
-                .on_status(status);
+            hooks.call(|hooks| hooks.on_status(status));
 
-            for message in &server_ctx.messages {
-                hooks
-                    .borrow_mut()
-                    .on_php_message(message);
+            let messages = server_ctx.messages.take();
+            for message in &messages {
+                hooks.call(|hooks| hooks.on_php_message(message));
             }
 
             let output = server_ctx.take_response_output();
 
-            let body = match hooks
-                .borrow_mut()
-                .on_output(&output)
-            {
+            let body = match hooks.call(|hooks| hooks.on_output(&output)) {
                 OutputAction::Continue => output,
                 OutputAction::Done => Vec::new(),
             };
@@ -715,7 +690,7 @@ impl Executor {
                 status = status,
                 body_len = body.len(),
                 headers_count = headers.len(),
-                messages_count = server_ctx.messages.len(),
+                messages_count = messages.len(),
                 "{}",
                 if success {
                     "Execution succeeded"
@@ -737,15 +712,17 @@ impl Executor {
                 exit_status,
                 body,
                 headers,
-                server_ctx.messages,
+                messages,
             );
             result.set_callback_panics(callback_panics);
             result.set_trace(trace);
-            result.set_router_declined(server_ctx.router_declined);
+            result.set_router_declined(
+                server_ctx
+                    .router_declined
+                    .get(),
+            );
 
-            hooks
-                .borrow_mut()
-                .on_request_finished(&result);
+            hooks.call(|hooks| hooks.on_request_finished(&result));
 
             Ok(result)
         }
@@ -771,6 +748,15 @@ impl Executor {
             ffi::sapi_globals
                 .request_info
                 .query_string = ctx.query_string_ptr();
+
+            // PHP only reads the path: `php_fopen_primary_script`, the one
+            // function that frees it, isn't called here.
+            ffi::sapi_globals
+                .request_info
+                .path_translated = ctx
+                .path_translated
+                .as_ptr()
+                .cast_mut();
 
             // php-cli starts with no response code, so `http_response_code()`
             // reads false.
@@ -808,22 +794,19 @@ impl Executor {
     /// (`ripht_sapi_change_ini_entry`) and fails the request with
     /// [`ExecutionError::IniOverrideFailed`].
     ///
-    /// The other C calls between `php_request_startup` and
-    /// `php_execute_script` (CLI stream/constant registration, argv
-    /// registration) can in principle raise one too. No `zend_try` target is
-    /// active above these frames — `php_request_startup` pops its own before
-    /// returning, and `php_execute_script` installs its own around script
-    /// execution — so a `zend_bailout` here cannot longjmp across the
-    /// executor's Rust frames; the failure mode is process-fatal, matching
-    /// embed-SAPI norms for out-of-memory during request setup.
+    /// `php_execute_script` and `ripht_sapi_execute_router` catch what a
+    /// script raises. The C calls before them (CLI stream, constant and argv
+    /// registration) run no script and can only run out of memory: PHP then
+    /// ends the process, as every SAPI does, because no `zend_try` is active
+    /// for the error to jump to.
     unsafe fn run_script(
-        script_cstr: &CString,
-        ctx_ptr: *mut ServerContext,
+        script: &PrimaryScript,
+        ctx: &ServerContext,
     ) -> Result<(), ExecutionError> {
         // SAFETY: The caller owns the initialized engine and active request,
-        // and `ctx_ptr` is the request's installed context.
+        // and `ctx` is the request's installed context.
         unsafe {
-            if let Some(router) = (*ctx_ptr).router.clone() {
+            if let Some(router) = &ctx.router {
                 let router_cstr = c_path(&router.script)?;
                 ffi::ripht_sapi_set_skip_shebang(1);
                 ffi::ripht_sapi_disable_script_chdir();
@@ -832,40 +815,45 @@ impl Executor {
                 let declined =
                     ffi::ripht_sapi_execute_router(router_cstr.as_ptr());
                 drop(handoff);
-                (*ctx_ptr).router_declined = declined;
+                // As php -S, which undoes the router's own `chdir()`.
+                let _ = ctx.leave_script_folder();
+                ctx.router_declined
+                    .set(declined);
                 if declined && !router.runs_script_on_decline {
-                    (*ctx_ptr).decline_response();
+                    ctx.decline_response();
                 }
                 if !declined || !router.runs_script_on_decline {
                     return Ok(());
                 }
             }
-            Self::run_primary_script(script_cstr);
+            Self::run_primary_script(script, ctx);
         }
         Ok(())
     }
 
-    /// Runs `script_cstr` as the request's primary script.
-    unsafe fn run_primary_script(script_cstr: &CString) {
+    /// Runs `script` as the request's primary script, in its folder.
+    unsafe fn run_primary_script(script: &PrimaryScript, ctx: &ServerContext) {
         // SAFETY: The caller owns the initialized engine and active request.
-        // `script_cstr` and the stack-local file handle live through every
+        // `script` and the stack-local file handle live through every
         // synchronous PHP call below.
         unsafe {
             let mut file_handle = ffi::zend_file_handle::default();
             ffi::zend_stream_init_filename(
                 &mut file_handle,
-                script_cstr.as_ptr(),
+                script.path.as_ptr(),
             );
             file_handle.primary_script = 1;
             ffi::ripht_sapi_set_skip_shebang(1);
 
-            // Match PHP CLI: execute primary scripts from the caller's directory.
             ffi::ripht_sapi_disable_script_chdir();
-
             ffi::ripht_sapi_script_arming();
+            if let Some(folder) = &script.folder {
+                ctx.enter_script_folder(folder);
+            }
             let handoff = super::EngineHandoff::begin();
             let _ = ffi::php_execute_script(&mut file_handle);
             drop(handoff);
+            let _ = ctx.leave_script_folder();
             ffi::zend_destroy_file_handle(&mut file_handle);
         }
     }
@@ -892,6 +880,18 @@ impl Executor {
             ffi::sapi_globals
                 .request_info
                 .request_method = std::ptr::null();
+
+            ffi::sapi_globals
+                .request_info
+                .path_translated = std::ptr::null_mut();
+
+            ffi::sapi_globals
+                .request_info
+                .argc = 0;
+
+            ffi::sapi_globals
+                .request_info
+                .argv = std::ptr::null_mut();
         }
     }
 
@@ -957,6 +957,68 @@ impl Executor {
     }
 }
 
+/// A request's [`ExecutionHooks`], which PHP reaches again when it flushes.
+///
+/// A hook that changes a setting makes PHP warn, and the script's error handler
+/// can flush: that `on_flush` runs once the hook in progress returns.
+struct SharedHooks<H> {
+    hooks: RefCell<H>,
+    missed_flushes: Cell<u32>,
+}
+
+impl<H: ExecutionHooks> SharedHooks<H> {
+    fn new(hooks: H) -> Self {
+        Self {
+            hooks: RefCell::new(hooks),
+            missed_flushes: Cell::new(0),
+        }
+    }
+
+    fn call<R>(&self, hook: impl FnOnce(&mut H) -> R) -> R {
+        let mut hooks = self.hooks.borrow_mut();
+        let answer = hook(&mut hooks);
+
+        while let Some(left) = self
+            .missed_flushes
+            .get()
+            .checked_sub(1)
+        {
+            self.missed_flushes.set(left);
+            hooks.on_flush();
+        }
+
+        answer
+    }
+
+    fn flush(&self) {
+        let idle = self
+            .hooks
+            .try_borrow_mut()
+            .is_ok();
+        if idle {
+            self.call(H::on_flush);
+        } else {
+            self.missed_flushes
+                .set(self.missed_flushes.get() + 1);
+        }
+    }
+}
+
+/// Whether this thread's request follows one on another thread, or is the
+/// engine's first.
+fn engine_changed_thread() -> bool {
+    // The thread PHP's stack bounds describe; it mirrors the engine, which
+    // keeps one set of them per process.
+    static LAST_THREAD: Mutex<Option<ThreadId>> = Mutex::new(None);
+
+    let current = std::thread::current().id();
+    LAST_THREAD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .replace(current)
+        != Some(current)
+}
+
 /// Owns the boxed [`ServerContext`] while `sapi_globals.server_context`
 /// points at it.
 ///
@@ -994,11 +1056,14 @@ impl RequestGuard {
         // SAFETY: The caller satisfies the pointer contract above and holds
         // exclusive engine access while trace session state is initialized.
         unsafe {
-            // The engine may have moved to this thread since the last request,
-            // and request startup already runs PHP: the stack-limit detector's
-            // bounds must describe this thread before it.
-            ffi::ripht_sapi_refresh_stack_limits();
+            // Before request startup, which already runs PHP: the stack-limit
+            // detector's bounds must describe this thread.
+            ffi::ripht_sapi_refresh_stack_limits(engine_changed_thread());
             ffi::ripht_bailout_clear();
+            // As php-cli: the exit status starts at 0 before request startup,
+            // and only `exit()`, a fatal error, a failed lint or a closed
+            // stdout sets it.
+            ffi::ripht_sapi_reset_exit_status();
             let resolved = super::RESOLVED_CONFIG.get();
             let automatic_trace_sessions =
                 resolved.is_none_or(|config| config.automatic_trace_sessions);
@@ -1007,9 +1072,9 @@ impl RequestGuard {
                 |config| config.automatic_trace_node_limit,
             );
             if automatic_trace_sessions {
-                // Belt-and-braces against a bailout inside a previous request's
-                // shutdown, which can skip ordinary trace release. Reset detaches
-                // every surviving Fiber before freeing any session it inherited.
+                // A fatal error inside the previous request's shutdown can skip
+                // the release of its trace. Reset detaches every surviving Fiber
+                // before it frees the session the Fiber inherited.
                 ffi::ripht_tracer_reset();
             }
             Self {
@@ -1132,6 +1197,8 @@ impl RequestGuard {
                 }
                 RequestEnd::NotStarted => {}
             }
+            // A shutdown function or a destructor can change it once more.
+            let left_script_folder = (*ctx_ptr).leave_script_folder();
             ffi::ripht_tracer_forget_request_fibers();
             debug_assert!(
                 !ffi::ripht_bailout_latched(),
@@ -1148,9 +1215,8 @@ impl RequestGuard {
             // reaches the caller of the execute method.
             let request_state = (*ctx_ptr).take_request_state();
 
-            // Drained *after* `php_request_shutdown`, deliberately. Destructors and
-            // `register_shutdown_function` callbacks remain inside the session, and
-            // finishing detaches every Fiber before the copied storage is released.
+            // Finished after `php_request_shutdown`, so destructors and shutdown
+            // functions are in the trace.
             let trace = trace_session
                 .and_then(crate::execution::FunctionTrace::finish_session);
             if reset_trace_state {
@@ -1165,6 +1231,17 @@ impl RequestGuard {
             Executor::cleanup_globals();
 
             drop(request_state);
+
+            // Last, so that a subscriber finds the engine between requests.
+            #[cfg(feature = "tracing")]
+            if let Err(error) = left_script_folder {
+                error!(
+                    %error,
+                    "the process can't go back to the folder it was in before the request"
+                );
+            }
+            #[cfg(not(feature = "tracing"))]
+            let _ = left_script_folder;
 
             (server_ctx, exit_status)
         }
@@ -1230,13 +1307,6 @@ impl Drop for RequestGuard {
     }
 }
 
-/// `path` as the C string PHP opens.
-fn c_path(path: &Path) -> Result<CString, ExecutionError> {
-    CString::new(super::path_bytes(path)).map_err(|_| {
-        ExecutionError::InvalidPath("Path contains null byte".to_string())
-    })
-}
-
 /// Code as the pointer and length C takes; null for absent code.
 fn code_parts(code: Option<&[u8]>) -> (*const std::ffi::c_char, usize) {
     code.map_or((std::ptr::null(), 0), |code| {
@@ -1249,7 +1319,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cleanup_globals_clears_request_local_method_pointer() {
+    fn no_request_pointer_outlives_its_request() {
+        // SAFETY: no request runs in this test, and every pointer is a static
+        // string.
         unsafe {
             ffi::sapi_globals
                 .request_info
@@ -1263,6 +1335,20 @@ mod tests {
             ffi::sapi_globals
                 .request_info
                 .cookie_data = c"sid=1".as_ptr().cast_mut();
+            ffi::sapi_globals
+                .request_info
+                .path_translated = c"/srv/index.php"
+                .as_ptr()
+                .cast_mut();
+            let mut argv = [c"index.php"
+                .as_ptr()
+                .cast_mut()];
+            ffi::sapi_globals
+                .request_info
+                .argc = 1;
+            ffi::sapi_globals
+                .request_info
+                .argv = argv.as_mut_ptr();
 
             Executor::cleanup_globals();
 
@@ -1293,6 +1379,27 @@ mod tests {
                 ffi::sapi_globals
                     .request_info
                     .cookie_data
+                    .is_null()
+            );
+            assert!(
+                ffi::sapi_globals
+                    .request_info
+                    .path_translated
+                    .is_null()
+            );
+            assert_eq!(
+                std::ptr::addr_of!(
+                    ffi::sapi_globals
+                        .request_info
+                        .argc
+                )
+                .read(),
+                0
+            );
+            assert!(
+                ffi::sapi_globals
+                    .request_info
+                    .argv
                     .is_null()
             );
         }

@@ -437,7 +437,6 @@ fn function_trace_failures_cases_run_in_order() {
     support::run_cases(
         "function_trace_failures",
         ENGINE_CASES,
-        9,
         configure_engine,
     );
 }

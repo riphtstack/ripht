@@ -41,19 +41,9 @@ struct RequestRegistry {
     /// takes it before running a request, which is also exactly the documented
     /// semantics — a selection change takes effect on the next request.
     pending_trace: Option<TraceUpdate>,
-    /// The newest generation seen, whether or not it is still pending.
-    ///
-    /// Separate from `pending_trace` because taking the selection must not
-    /// forget which one it was: a take that reset the comparison to "nothing
-    /// seen" would accept a resend of an older generation and roll the
-    /// selection backwards.
-    ///
-    /// Never cleared, unlike `completed` above, which is scoped to one request.
-    /// This is a process-lifetime high-water mark over a monotonic counter from
-    /// a single producer, so it cannot wrap and has nothing to reset to. The
-    /// cost is that a selection, once applied, can never be re-applied at the
-    /// same or a lower generation — deliberate, and invisible to the host,
-    /// which sees `Ok(())` either way.
+    /// The newest revision seen, pending or taken. The host's revisions only
+    /// grow, so a selection with this one or an older one is a resend and is
+    /// ignored.
     trace_revision: Option<u64>,
 }
 
@@ -172,7 +162,7 @@ pub struct WorkerInput<T> {
     identity: WorkerIdentity,
     registry: Arc<Mutex<RequestRegistry>>,
     requests: Receiver<Result<WorkerExecution<T>, WorkerInputError>>,
-    reader: Option<JoinHandle<()>>,
+    reader: JoinHandle<()>,
 }
 
 impl<T> WorkerInput<T>
@@ -201,7 +191,7 @@ where
             identity,
             registry,
             requests: receiver,
-            reader: Some(reader),
+            reader,
         })
     }
 
@@ -276,12 +266,10 @@ where
 
     /// Waits for the background reader thread to exit after the input pipe
     /// reaches EOF or fails.
-    pub fn join(mut self) -> Result<(), WorkerInputError> {
-        let reader = self
-            .reader
-            .take()
-            .expect("worker input reader is joined at most once");
-        reader.join().map_err(|_| WorkerInputError::ReaderPanicked)
+    pub fn join(self) -> Result<(), WorkerInputError> {
+        self.reader
+            .join()
+            .map_err(|_| WorkerInputError::ReaderPanicked)
     }
 }
 
@@ -941,29 +929,21 @@ mod tests {
         input.join().expect("join reader");
     }
 
-    /// A resent older generation cannot roll an applied selection backwards.
-    ///
-    /// The generation is a watermark, so taking a selection must not forget
-    /// which one it was, or the next frame — however old — would win.
-    ///
-    /// Every wait is a `Request` frame rather than a poll. The reader applies
-    /// frames strictly in sequence and only then hands the request to the
-    /// channel, so `next_request` returning is proof that the `Configure` ahead
-    /// of it on the wire has already been applied.
+    /// The reader applies frames in order, so a request that arrives proves
+    /// that the selection sent before it was applied.
     #[test]
-    fn an_older_configure_generation_is_refused_after_the_newer_one_is_taken() {
+    fn an_older_trace_revision_is_ignored_after_a_newer_one_is_taken() {
         let worker = identity(7);
         let (reader, mut writer) = UnixStream::pair().expect("worker stream");
         let input = WorkerInput::<String>::spawn(reader, worker).expect("input reader");
 
-        let configure =
-            |generation: u64, include: &str| WorkerInputFrame::<String>::ConfigureTrace {
-                revision: generation,
-                identity: worker,
-                include: vec![include.to_string()],
-                exclude: Vec::new(),
-                capture_types: false,
-            };
+        let configure = |revision: u64, include: &str| WorkerInputFrame::<String>::ConfigureTrace {
+            revision,
+            identity: worker,
+            include: vec![include.to_string()],
+            exclude: Vec::new(),
+            capture_types: false,
+        };
         let barrier = |writer: &mut UnixStream, request_id: u64| {
             write_frame(
                 writer,
@@ -976,18 +956,16 @@ mod tests {
                 .expect("complete");
         };
 
-        // Generation 5 arrives and is taken, so nothing is pending any more.
-        write_frame(&mut writer, &configure(5, "App\\*")).expect("generation 5");
+        write_frame(&mut writer, &configure(5, "App\\*")).expect("revision 5");
         barrier(&mut writer, 11);
         let applied = input
             .take_trace_update()
             .expect("take")
-            .expect("generation 5 is pending");
+            .expect("revision 5 is pending");
 
         assert_eq!(applied.patterns.includes(), &["App\\*".to_string()]);
 
-        // Generation 3 is a resend of something older. It must not win.
-        write_frame(&mut writer, &configure(3, "Stale\\*")).expect("generation 3");
+        write_frame(&mut writer, &configure(3, "Stale\\*")).expect("revision 3");
         barrier(&mut writer, 12);
 
         assert!(
@@ -995,16 +973,15 @@ mod tests {
                 .take_trace_update()
                 .expect("take after the stale resend")
                 .is_none(),
-            "an older generation rolled the selection backwards"
+            "an older revision replaced the selection"
         );
 
-        // A newer one still applies.
-        write_frame(&mut writer, &configure(6, "Fresh\\*")).expect("generation 6");
+        write_frame(&mut writer, &configure(6, "Fresh\\*")).expect("revision 6");
         barrier(&mut writer, 13);
         let fresh = input
             .take_trace_update()
             .expect("take")
-            .expect("generation 6 is pending");
+            .expect("revision 6 is pending");
 
         assert_eq!(fresh.patterns.includes(), &["Fresh\\*".to_string()]);
 

@@ -912,7 +912,7 @@ async fn pump_streaming_response<A>(
 
 pub(super) fn project_response_head(
     status: u16,
-    fields: Vec<(String, String)>,
+    fields: Vec<(String, Vec<u8>)>,
 ) -> Result<ProjectedHead, RuntimeError> {
     let status = StatusCode::from_u16(status)
         .map_err(|_| projection_error("worker response status is invalid"))?;
@@ -934,7 +934,7 @@ pub(super) fn project_response_head(
             .map_err(|_| projection_error("worker response header name is invalid"))?;
         if name == RIPHT_STREAM {
             grants.push(
-                HeaderValue::from_str(&value)
+                HeaderValue::from_bytes(&value)
                     .map_err(|_| projection_error("worker response header value is invalid"))?,
             );
             continue;
@@ -944,7 +944,7 @@ pub(super) fn project_response_head(
                 "worker response contains connection metadata",
             ));
         }
-        let value = HeaderValue::from_str(&value)
+        let value = HeaderValue::from_bytes(&value)
             .map_err(|_| projection_error("worker response header value is invalid"))?;
         if name == CONTENT_LENGTH {
             if content_length.is_some() {

@@ -40,19 +40,19 @@ const KEPT: [(&str, &str, &str); 43] = [
         MIRRORS,
     ),
     (
-        "ripht-php-sapi/src/sapi/native/class.rs",
-        "PENDING_CLASSES",
+        "ripht-php-sapi/src/sapi/mod.rs",
+        "REFUSED_INI_DIRECTIVE",
+        MIRRORS,
+    ),
+    (
+        "ripht-php-sapi/src/sapi/executor.rs",
+        "LAST_THREAD",
         MIRRORS,
     ),
     (
         "ripht-php-sapi/src/sapi/native/class.rs",
-        "MINIT_CLASSES",
-        MIRRORS,
-    ),
-    (
-        "ripht-php-sapi/src/sapi/native/class.rs",
-        "RawClasses",
-        "nothing writes through them",
+        "RawClass",
+        "nothing writes through",
     ),
     (
         "ripht-php-sapi/src/sapi/native/startup.rs",

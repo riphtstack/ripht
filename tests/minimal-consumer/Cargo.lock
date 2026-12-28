@@ -1699,7 +1699,6 @@ dependencies = [
  "dunce",
  "http",
  "libc",
- "mime",
  "nix",
  "ripht-php-protocol",
  "ripht-php-sapi",

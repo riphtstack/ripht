@@ -75,8 +75,9 @@ pub trait ExecutionHooks {
     /// Runs whenever PHP flushes output (for example via `flush()`).
     fn on_flush(&mut self) {}
 
-    /// Runs once for each response header PHP sent. Return `false` to omit the
-    /// header from [`ExecutionResult::headers`].
+    /// Runs once for each response header PHP sent, with its value as text
+    /// ([`ResponseHeader::value`](super::ResponseHeader::value)). Return
+    /// `false` to omit the header from [`ExecutionResult::headers`].
     fn on_header(&mut self, name: &str, value: &str) -> bool {
         let _ = (name, value);
         true
