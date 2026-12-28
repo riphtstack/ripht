@@ -57,20 +57,24 @@ fn native_functions() -> &'static [Function] {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    native::configure(SapiConfig::new().sapi_name("cli"), native_functions())?;
+    native::configure(SapiConfig::new(), native_functions())?;
 
-    let script_path = std::env::temp_dir()
-        .join(format!("ripht-native-function-{}.php", std::process::id()));
+    let directory = tempfile::tempdir()?;
+    let script_path = directory
+        .path()
+        .join("hash.php");
     std::fs::write(
         &script_path,
-        "<?php echo 'The rust computed hash is: '.ripht_content_hash('native php bridge');",
+        "<?php echo ripht_content_hash('native php bridge');",
     )?;
 
     let result = Engine::execute(WebRequest::get().build(&script_path)?)?;
 
-    println!("{}", result.text());
+    println!("The Rust computed hash is: {}", result.text());
 
-    std::fs::remove_file(script_path).ok();
+    if result.text() != "4d16e7b6f7c5908f" {
+        return Err("PHP received an unexpected hash".into());
+    }
 
     Ok(())
 }

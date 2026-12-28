@@ -1,14 +1,13 @@
-//! Sends JSON data in POST requests using serde for serialization.
+//! Sends a JSON body in a POST request and reads PHP's JSON reply.
 //!
-//! Run: `cargo run --example post_json --features serde`
+//! Run: `cargo run --example post_json`
 
-#[cfg(feature = "serde")]
+use std::path::PathBuf;
+
+use ripht_php_sapi::{Engine, WebRequest};
+use serde_json::json;
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use std::path::PathBuf;
-
-    use ripht_php_sapi::{Engine, WebRequest};
-    use serde_json::json;
-
     let script_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/php_scripts")
         .join("post_json.php");
@@ -33,18 +32,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("Status: {}", result.status());
 
-    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&result.text())
-    {
-        println!("Response:\n{}", serde_json::to_string_pretty(&json)?);
-    } else {
-        println!("Body: {}", result.text());
+    let reply: serde_json::Value = serde_json::from_slice(result.body())?;
+    println!("Response:\n{reply:#}");
+
+    if reply["json_decoded"] != data {
+        return Err("PHP decoded a different body".into());
     }
 
     Ok(())
-}
-
-#[cfg(not(feature = "serde"))]
-fn main() {
-    eprintln!("This example requires the 'serde' feature");
-    eprintln!("Run with: cargo run --example post_json --features serde");
 }

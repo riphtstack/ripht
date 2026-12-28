@@ -3,8 +3,7 @@
 //! `http` feature).
 //!
 //! This is the recommended path for hosts already speaking `http` types —
-//! no hand-mapping of methods, URIs, or headers. Compare `http_server.rs`,
-//! which parses raw sockets by hand.
+//! no hand-mapping of methods, URIs, or headers.
 //!
 //! Run: `cargo run --example http_interop`
 
@@ -13,7 +12,8 @@ use std::path::PathBuf;
 use ripht_php_sapi::{Engine, from_http_request};
 
 fn script() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/php_scripts/api.php")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/php_scripts/post_json.php")
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -41,7 +41,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     println!("body:    {}", String::from_utf8_lossy(response.body()));
 
-    println!("http interop ok");
+    let echoed: serde_json::Value = serde_json::from_slice(response.body())?;
+    if echoed["json_decoded"]["name"] != "Alice" {
+        return Err("PHP did not receive the request body".into());
+    }
 
     Ok(())
 }

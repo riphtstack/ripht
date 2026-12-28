@@ -1,5 +1,5 @@
-//! Engine configuration with `SapiConfig`: SAPI identity, startup INI, and
-//! how it differs from per-request overrides.
+//! Engine configuration with `SapiConfig`: startup INI, and how it differs
+//! from per-request overrides.
 //!
 //! `SapiConfig` applies once, before the first explicit start, executor
 //! acquisition, or execution — it owns startup-consumed settings
@@ -23,7 +23,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // execution — this is engine startup state.
     Engine::configure(
         SapiConfig::new()
-            .sapi_name("embed")
             .ini_entry("memory_limit", "192M")
             .ignore_php_ini(true),
     )?;
@@ -38,9 +37,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The next request runs without it — overrides are restored.
     let request = WebRequest::get().build(script())?;
     let body = Engine::execute(request)?.text();
-    assert!(body.contains("per-request:   \n"), "override was restored");
-
-    println!("config and ini ok");
+    if !body.contains("per-request:   \n") {
+        return Err("the per-request override outlived its request".into());
+    }
 
     Ok(())
 }

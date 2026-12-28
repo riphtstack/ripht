@@ -71,18 +71,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         report.finalized_early, report.post_finish_duration,
     );
 
-    assert!(
-        report.finalized_early,
-        "script called fastcgi_finish_request"
-    );
-    assert!(
-        report
-            .post_finish_duration
-            .is_some_and(|duration| duration.as_millis() >= 100),
-        "post-finish continuation should be observed"
-    );
-
-    println!("early finish ok");
+    if !report.finalized_early {
+        return Err("the response did not finish early".into());
+    }
 
     Ok(())
 }

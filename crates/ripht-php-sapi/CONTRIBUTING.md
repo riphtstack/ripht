@@ -42,7 +42,7 @@ RUST_TEST_THREADS=1 cargo test
 
 ```bash
 cargo run --example basic_execution
-cargo run --example http_server
+cargo run --example http_interop
 ```
 
 ## Code Style

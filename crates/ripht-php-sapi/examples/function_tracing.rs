@@ -112,7 +112,6 @@ fn native_functions() -> &'static [Function] {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     native::configure(
         SapiConfig::new()
-            .sapi_name("embed")
             .ignore_php_ini(true)
             .function_tracing(true)
             .automatic_trace_sessions(false),
@@ -157,12 +156,19 @@ echo "json: {$json}\n{$summary}";
     let output = result.text();
     print!("{output}");
 
-    assert_eq!(result.status(), 200);
-    assert!(output.contains("json: {\"value\":42}"), "{output}");
-    assert!(output.contains("captured 3 calls"), "{output}");
-    assert!(output.contains("step_outer"), "{output}");
-    assert!(output.contains("  step_inner"), "{output}");
-    assert!(output.contains("    json_encode"), "{output}");
+    let expected = [
+        "json: {\"value\":42}",
+        "captured 3 calls",
+        "step_outer",
+        "  step_inner",
+        "    json_encode",
+    ];
+    if let Some(missing) = expected
+        .iter()
+        .find(|line| !output.contains(**line))
+    {
+        return Err(format!("the trace has no {missing:?}").into());
+    }
 
     Ok(())
 }

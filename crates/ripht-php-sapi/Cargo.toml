@@ -44,6 +44,14 @@ name = "function_trace_failures"
 path = "tests/function_trace_failures.rs"
 required-features = ["tracer-test-hooks"]
 
+[[example]]
+name = "http_interop"
+required-features = ["http"]
+
+[[example]]
+name = "tracing_demo"
+required-features = ["tracing"]
+
 [build-dependencies]
 bindgen = "0.72"
 cc = "1.2"

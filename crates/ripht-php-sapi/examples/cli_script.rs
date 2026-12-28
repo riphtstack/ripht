@@ -29,7 +29,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let result = Engine::execute(request)?;
     print!("{}", result.text());
-    assert_eq!(result.exit_status(), 0);
+    if result.exit_status() != 0 {
+        return Err(format!("PHP exited with {}", result.exit_status()).into());
+    }
 
     // A failing run: exit(3) comes back as an exit status, not an Err.
     let request = CliRequest::new()
@@ -38,9 +40,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let result = Engine::execute(request)?;
     println!("exit status: {}", result.exit_status());
-    assert_eq!(result.exit_status(), 3);
-
-    println!("cli script ok");
+    if result.exit_status() != 3 {
+        return Err("expected exit status 3".into());
+    }
 
     Ok(())
 }

@@ -88,7 +88,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         report.finalized_early,
     );
 
-    println!("sink and control ok");
+    if !report.php_success || report.aborted {
+        return Err("the request did not complete".into());
+    }
 
     Ok(())
 }

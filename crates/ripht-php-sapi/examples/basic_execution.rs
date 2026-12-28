@@ -18,11 +18,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Body: {}", result.text());
     println!("Status: {}", result.status());
 
-    if result.has_errors() {
-        eprintln!("PHP errors occurred:");
-        for error in result.errors() {
-            eprintln!("  {:?}: {}", error.level, error.message);
-        }
+    for error in result.errors() {
+        eprintln!("{}: {}", error.level, error.message);
+    }
+
+    if !result.is_success() || result.has_errors() {
+        return Err("hello.php did not run cleanly".into());
     }
 
     Ok(())
