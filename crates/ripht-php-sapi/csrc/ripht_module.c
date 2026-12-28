@@ -98,7 +98,8 @@ static zend_object *ripht_native_object_create(zend_class_entry *ce) {
 }
 
 /* The engine calls this once per object (`IS_OBJ_FREE_CALLED`), at refcount
- * zero or when request shutdown frees what is left. */
+ * zero or when request shutdown frees what is left, so a latched bailout is
+ * re-raised last. */
 static void ripht_native_object_free(zend_object *std) {
     ripht_native_object *object = ripht_native_object_from(std);
     void *state = object->state;
@@ -108,6 +109,7 @@ static void ripht_native_object_free(zend_object *std) {
         ripht_native_state_drop(state);
     }
     zend_object_std_dtor(std);
+    ripht_bailout_resume();
 }
 
 /* The state slot of `$this` in the active call when it is a native object, or

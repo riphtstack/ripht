@@ -3,10 +3,10 @@
 //! A fatal ends the script with `zend_bailout`, a `longjmp` to the nearest
 //! `zend_try`. Output handlers, the header callback, an exception
 //! constructor, and a user error handler all run PHP code from inside a Ripht
-//! callback or native, and a host that changes a setting from a hook, a sink or
-//! a compile transform runs the error handler too. Each case raises a fatal
-//! there, then proves the engine still serves: another thread executes, this
-//! thread executes, and another thread changes a setting.
+//! callback or native, and a host that changes a setting from a hook, a sink, a
+//! compile transform or a `Drop` runs the error handler too. Each case raises a
+//! fatal there, then proves the engine still serves: another thread executes,
+//! this thread executes, and another thread changes a setting.
 //!
 //! Every case runs in its own child process; a case that wedges the engine
 //! would otherwise wedge every later case.
@@ -18,8 +18,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ripht_php_sapi::native::{
-    self, ArgInfo, Function, NativeType, OwnedFunction, PhpException, PhpValue,
-    ReturnValue, ZvalRef,
+    self, ArgInfo, Function, NativeType, OwnedClass, OwnedFunction,
+    PhpException, PhpValue, ReturnValue, ZvalRef,
 };
 use ripht_php_sapi::{
     AbortReason, CompileTransform, Compiled, Engine, ExecutionContext,
@@ -39,6 +39,7 @@ static TAKES_CLASS: [ArgInfo; 2] = [
     ArgInfo::return_type(NativeType::Null, 1),
     ArgInfo::required(c"class".as_ptr(), NativeType::String),
 ];
+static CONSTRUCTS: [ArgInfo; 1] = [ArgInfo::constructor(0)];
 
 /// `ripht_throw(string $class)`: throws `$class` from a native.
 unsafe extern "C" fn zif_ripht_throw(
@@ -116,6 +117,32 @@ fn owned_functions() -> Vec<OwnedFunction> {
             .expect("owned_change_settings builds"),
         ]
     }
+}
+
+/// `ChangesOnDrop`: an object whose Rust value changes a setting when PHP frees
+/// it.
+fn changes_on_drop() -> OwnedClass {
+    struct Value;
+
+    impl Drop for Value {
+        fn drop(&mut self) {
+            change_setting();
+        }
+    }
+
+    // SAFETY: the table is a static whose only row comes from
+    // `ArgInfo::constructor`.
+    let constructor = unsafe {
+        OwnedFunction::throwing(c"__construct", &CONSTRUCTS, 0, |call| {
+            call.construct_this(|| Ok(Value))?;
+            Ok(PhpValue::Null)
+        })
+    }
+    .expect("the constructor builds");
+
+    OwnedClass::new(c"ChangesOnDrop")
+        .and_then(|class| class.method(constructor))
+        .expect("ChangesOnDrop builds")
 }
 
 fn functions() -> &'static [Function] {
@@ -565,6 +592,80 @@ const CASES: &[Case] = &[
         fatal: "Cannot redeclare",
         after: "",
     },
+    Case {
+        name: "error handler fatal under an unset object changing a setting",
+        config: plain,
+        files: &[(
+            "index.php",
+            "<?php set_error_handler(function () { eval('function strlen() {}'); }); register_shutdown_function(function () { $object = new ChangesOnDrop; unset($object); error_log('the script went on'); });",
+        )],
+        headers: &[],
+        execute: plainly,
+        fatal: "Cannot redeclare",
+        after: "",
+    },
+    Case {
+        name: "error handler fatal under a collected object changing a setting",
+        config: plain,
+        files: &[(
+            "index.php",
+            "<?php set_error_handler(function () { eval('function strlen() {}'); }); register_shutdown_function(function () { foreach (range(1, 9) as $_) { $cycle = new stdClass; $cycle->self = $cycle; $cycle->object = new ChangesOnDrop; } unset($cycle); gc_collect_cycles(); error_log('the script went on'); });",
+        )],
+        headers: &[],
+        execute: plainly,
+        fatal: "Cannot redeclare",
+        after: "",
+    },
+    Case {
+        name: "error handler fatal under a destructor's object changing a setting",
+        config: plain,
+        files: &[(
+            "index.php",
+            "<?php class Holds { public function __construct(private ?ChangesOnDrop $object) {} public function __destruct() { $this->object = null; error_log('the script went on'); } } set_error_handler(function () { eval('function strlen() {}'); }); $holds = new Holds(new ChangesOnDrop);",
+        )],
+        headers: &[],
+        execute: plainly,
+        fatal: "Cannot redeclare",
+        after: "",
+    },
+    Case {
+        name: "error handler fatal under an object changing a setting at the request's end",
+        config: plain,
+        files: &[(
+            "index.php",
+            "<?php set_error_handler(function () { eval('function strlen() {}'); }); $object = new ChangesOnDrop;",
+        )],
+        headers: &[],
+        execute: plainly,
+        fatal: "Cannot redeclare",
+        after: "",
+    },
+    // The object is among the collector's possible roots, and PHP code runs
+    // again after the fatal error.
+    Case {
+        name: "objects work after an error handler fatal while one was freed",
+        config: plain,
+        files: &[(
+            "index.php",
+            "<?php register_shutdown_function(function () { gc_collect_cycles(); $objects = array_map(fn ($n) => new ArrayObject([$n]), range(1, 99)); $cycle = new stdClass; $cycle->self = $cycle; unset($cycle); gc_collect_cycles(); if ($GLOBALS['weak']->get() === null) { error_log('shut down with ' . count($objects)); } }); set_error_handler(function () { eval('function strlen() {}'); }); $object = new ChangesOnDrop; $weak = WeakReference::create($object); $root = [$object]; unset($root); ob_start(function ($b) { unset($GLOBALS['object']); return $b; }); ripht_finish(); error_log('the script went on');",
+        )],
+        headers: &[],
+        execute: plainly,
+        fatal: "Cannot redeclare",
+        after: "shut down with 99",
+    },
+    Case {
+        name: "objects work after an error handler fatal while some were collected",
+        config: plain,
+        files: &[(
+            "index.php",
+            "<?php register_shutdown_function(function () { gc_collect_cycles(); $objects = array_map(fn ($n) => new ArrayObject([$n]), range(1, 99)); error_log('shut down with ' . count($objects)); }); set_error_handler(function () { eval('function strlen() {}'); }); foreach (range(1, 9) as $_) { $cycle = new stdClass; $cycle->self = $cycle; $cycle->list = [$cycle, new ChangesOnDrop]; } unset($cycle); ob_start(function ($b) { gc_collect_cycles(); return $b; }); ripht_finish(); error_log('the script went on');",
+        )],
+        headers: &[],
+        execute: plainly,
+        fatal: "Cannot redeclare",
+        after: "shut down with 99",
+    },
     // PHP unsets the handler while it runs, so it sets itself again.
     Case {
         name: "error handler runs once for a native changing a setting twice",
@@ -624,8 +725,13 @@ fn serves(label: &str, result: Result<ExecutionResult, impl std::fmt::Debug>) {
 /// Runs `case` from files written to `directory`, which the parent owns so it
 /// outlives this process however the case ends.
 fn run_case(case: &Case, directory: &Path) {
-    native::configure_owned((case.config)(), functions(), owned_functions())
-        .expect("configure precedes start");
+    native::configure_owned_classes(
+        (case.config)(),
+        functions(),
+        owned_functions(),
+        vec![changes_on_drop()],
+    )
+    .expect("configure precedes start");
     Engine::start().expect("the engine starts");
 
     for (name, source) in case.files {
