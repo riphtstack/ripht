@@ -13,8 +13,9 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::CString;
+use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,7 @@ use crate::execution::{
     ResponseSink, SinkResult,
 };
 use crate::sapi::ServerVarsCString;
+use crate::sapi::process_folder::ProcessFolder;
 use crate::sapi::response::{BufferedResponseSink, ResponseLifecycle};
 
 /// Bytes a buffered response reserves up front, and has free after it grows.
@@ -221,9 +223,9 @@ pub struct ServerContext {
     /// `getmyinode()`, `get_current_user()`), for
     /// `SG(request_info).path_translated`.
     pub path_translated: CString,
-    /// The folder the process was in when a web request began, to go back to
-    /// when it ends. `None` for a CLI request, or when that folder is gone.
-    pub process_folder: Option<PathBuf>,
+    /// The folder the process was in when a web request began. `None` for a CLI
+    /// request, or when the process could not enter that folder again.
+    process_folder: Option<ProcessFolder>,
     status_code: Cell<u16>,
     response: ResponseLifecycle,
     receiver: RefCell<Receiver>,
@@ -425,6 +427,21 @@ impl ServerContext {
         }
 
         to_copy
+    }
+
+    /// Puts the process in a web request's script folder, if it can come back.
+    pub(crate) fn enter_script_folder(&self, folder: &Path) {
+        if self.process_folder.is_some() {
+            // PHP, too, runs a script whose folder it can't enter.
+            let _ = std::env::set_current_dir(folder);
+        }
+    }
+
+    /// Puts the process back in the folder it was in before a web request.
+    pub(crate) fn leave_script_folder(&self) -> io::Result<()> {
+        self.process_folder
+            .as_ref()
+            .map_or(Ok(()), ProcessFolder::enter)
     }
 
     /// Runs `step`, then the steps PHP took inside it. Returns whether the
@@ -945,7 +962,7 @@ impl ServerContext {
         self.router = ctx.router;
         self.vars = Some(strings.vars);
         if !self.is_cli() {
-            self.process_folder = std::env::current_dir().ok();
+            self.process_folder = ProcessFolder::current().ok();
         }
         self.env_vars = strings.env_vars;
         self.ini_overrides = strings.ini_overrides;

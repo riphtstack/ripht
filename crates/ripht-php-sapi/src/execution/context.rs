@@ -1,6 +1,6 @@
 use std::ffi::CString;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::ExecutionError;
 use crate::sapi::{RequestCStrings, ServerVars, c_path, path_from_bytes};
@@ -249,17 +249,35 @@ impl ExecutionContext {
         })
     }
 
-    /// The script's path as PHP opens it. PHP enters a web request's script
-    /// folder before it opens the script, so that path is absolute.
-    pub(crate) fn script_c_path(&self) -> Result<CString, ExecutionError> {
-        if self.server_vars.is_cli() {
-            return c_path(&self.script_path);
-        }
-        match std::path::absolute(&self.script_path) {
-            Ok(absolute) => c_path(&absolute),
-            // The process's folder is gone, and a relative path with it.
-            Err(_) => c_path(&self.script_path),
-        }
+    pub(crate) fn primary_script(
+        &self,
+    ) -> Result<PrimaryScript, ExecutionError> {
+        let absolute = if self.server_vars.is_cli() {
+            None
+        } else {
+            self.absolute_script_path()
+        };
+
+        Ok(PrimaryScript {
+            path: c_path(
+                absolute
+                    .as_deref()
+                    .unwrap_or(&self.script_path),
+            )?,
+            folder: absolute
+                .as_deref()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf),
+        })
+    }
+
+    /// `None` when only a relative path leads to the script: an absolute one
+    /// can be too long, or pass a folder the process may not enter.
+    fn absolute_script_path(&self) -> Option<PathBuf> {
+        let absolute = std::path::absolute(&self.script_path).ok()?;
+
+        (self.script_path.is_absolute() || absolute.exists())
+            .then_some(absolute)
     }
 
     /// The file PHP reads the script's facts from: a web request's
@@ -274,6 +292,14 @@ impl ExecutionContext {
             ),
         }
     }
+}
+
+/// The script a request runs.
+pub(crate) struct PrimaryScript {
+    /// The path PHP opens.
+    pub(crate) path: CString,
+    /// The folder a web request runs it in; `None` for the process's own.
+    pub(crate) folder: Option<PathBuf>,
 }
 
 /// Each name and value as a C string; `refused` names the first pair holding

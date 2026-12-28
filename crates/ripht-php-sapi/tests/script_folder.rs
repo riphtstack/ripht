@@ -68,6 +68,24 @@ fn process_folder() -> PathBuf {
     std::env::current_dir().expect("the process's folder")
 }
 
+/// Which folder the process is in, whatever its path.
+#[cfg(unix)]
+fn process_folder_inode() -> u64 {
+    use std::os::unix::fs::MetadataExt;
+
+    std::fs::metadata(".")
+        .expect("the process's folder")
+        .ino()
+}
+
+#[cfg(unix)]
+fn set_mode(folder: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode))
+        .expect("set the folder's permissions");
+}
+
 fn printed(request: ExecutionContext) -> String {
     Engine::execute(request)
         .expect("the request runs")
@@ -194,21 +212,129 @@ fn a_router_runs_in_the_processs_folder() {
     assert_eq!(process_folder(), root, "the router ran alone");
 }
 
+/// Windows refuses the new name. Elsewhere the process stays in the folder, and
+/// a new folder under the old name changes nothing.
+#[test]
+fn a_process_folder_renamed_during_a_request_stays_the_processs_folder() {
+    for replaced in [false, true] {
+        for script_is_in_it in [false, true] {
+            let application = Application::new("");
+            let start = application
+                .root()
+                .join("start");
+            let renamed = application
+                .root()
+                .join("renamed");
+            std::fs::create_dir(&start).expect("create the process's folder");
+            std::env::set_current_dir(&start).expect("enter it");
+            let folder = if script_is_in_it {
+                start.clone()
+            } else {
+                application.public()
+            };
+            let script = folder.join("rename.php");
+            std::fs::write(
+                &script,
+                "<?php
+                register_shutdown_function(fn () => print(getcwd()));
+                if (@rename($_GET['start'], $_GET['renamed']) && $_GET['replaced']) {
+                    mkdir($_GET['start']);
+                }",
+            )
+            .expect("write the script");
+            let query = format!(
+                "start={}&renamed={}&replaced={}",
+                start.display(),
+                renamed.display(),
+                u8::from(replaced)
+            );
+            let request = WebRequest::get()
+                .uri(format!("/rename.php?{query}"))
+                .build(&script)
+                .expect("a web request");
+
+            let shutdown_folder = printed(request);
+
+            let expected = if cfg!(windows) { start } else { renamed };
+            assert_eq!(process_folder(), expected);
+            assert_eq!(shutdown_folder, expected.display().to_string());
+        }
+    }
+}
+
+/// Behind a closed folder, or at the end of a path longer than the system takes.
+#[cfg(unix)]
+#[test]
+fn a_process_folder_no_path_leads_to_stays_the_processs_folder() {
+    let long_name = "d".repeat(200);
+
+    for (mode, folders) in [
+        (0o000, vec!["start"]),
+        (0o755, vec![long_name.as_str(); 25]),
+    ] {
+        let application = Application::new("echo include './part.php';");
+        let above = application
+            .root()
+            .join("above");
+        std::fs::create_dir(&above).expect("create the folder above");
+        std::env::set_current_dir(&above).expect("enter it");
+        for folder in folders {
+            std::fs::create_dir(folder).expect("create a folder");
+            std::env::set_current_dir(folder).expect("enter it");
+        }
+        std::fs::create_dir("public").expect("create public");
+        std::fs::write("public/index.php", "<?php echo 'relative';")
+            .expect("write the script");
+        let start = process_folder_inode();
+        set_mode(&above, mode);
+
+        for _ in 0..2 {
+            let relative = WebRequest::get()
+                .build("public/index.php")
+                .expect("a web request");
+            assert_eq!(printed(relative), "relative");
+            assert_eq!(process_folder_inode(), start);
+
+            assert_eq!(printed(application.web_request()), "part");
+            assert_eq!(process_folder_inode(), start);
+        }
+        set_mode(&above, 0o755);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_web_request_stays_in_a_folder_the_process_could_not_enter_again() {
+    // SAFETY: takes no argument.
+    if unsafe { libc::geteuid() } == 0 {
+        return; // A superuser may enter every folder.
+    }
+    let application =
+        Application::new("echo (@include './part.php') ?: 'no part';");
+    let start = application
+        .root()
+        .join("start");
+    std::fs::create_dir(&start).expect("create the process's folder");
+    std::env::set_current_dir(&start).expect("enter it");
+
+    set_mode(&start, 0o000);
+    let text = printed(application.web_request());
+    set_mode(&start, 0o755);
+
+    assert_eq!(text, "no part");
+    assert_eq!(process_folder(), start);
+}
+
 /// A folder that gives no listing still runs its scripts.
 #[cfg(unix)]
 #[test]
 fn a_script_in_an_unlistable_folder_runs() {
-    use std::fs::{Permissions, set_permissions};
-    use std::os::unix::fs::PermissionsExt;
-
     let application = Application::new("echo file_get_contents('part.php');");
     let public = application.public();
 
-    set_permissions(&public, Permissions::from_mode(0o311))
-        .expect("take the listing away");
+    set_mode(&public, 0o311);
     let text = printed(application.web_request());
-    set_permissions(&public, Permissions::from_mode(0o755))
-        .expect("give the listing back");
+    set_mode(&public, 0o755);
 
     assert_eq!(text, "<?php return 'part';");
     assert_eq!(process_folder(), application.root());

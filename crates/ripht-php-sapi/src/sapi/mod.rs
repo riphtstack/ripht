@@ -26,6 +26,7 @@ pub(crate) mod ffi;
 /// Registering native Rust functions, PHP classes, and startup hooks callable from PHP.
 pub mod native;
 pub(crate) mod native_functions;
+mod process_folder;
 mod process_title;
 pub(crate) mod response;
 pub(crate) mod server_context;
