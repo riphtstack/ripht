@@ -48,7 +48,7 @@ fn gallery() -> Vec<Element> {
     vec![
         Element::title("Ripht Console — gallery"),
         Element::section("Report elements"),
-        element::facts(
+        Element::facts(
             Some("build"),
             [
                 ("version", "0.3.0-beta.1"),
@@ -88,11 +88,11 @@ fn gallery() -> Vec<Element> {
         Element::status(Tone::Warn, "1 extension is out of date"),
         Element::status(Tone::Info, "using the coherent Ripht-built prefix"),
         Element::message(Tone::Error, "no runtime generation selected")
-            .hinting("ripht runtime use"),
+            .with_hint("ripht runtime use"),
         Element::status_rule(Tone::Success, "3 checks passed"),
         Element::section("Interactive widgets"),
-        Element::input("project name", "grace", 5, false),
-        Element::input("passphrase", "hunter2", 7, true),
+        Element::input("project name", "grace", 5),
+        Element::password("passphrase", "hunter2", 7),
         Element::confirm("proceed with install?", true),
         Element::choice_list(
             "database driver",

@@ -339,20 +339,20 @@ impl From<String> for Text {
 /// # Examples
 ///
 /// ```rust
-/// use ripht_console::element::{Column, Element, Text, Tone, facts};
+/// use ripht_console::element::{Column, Element, Text, Tone};
 /// use ripht_console::human;
 /// use ripht_console::terminal::Viewport;
 /// use ripht_console::theme::{Brand, Depth, Glyphs, Ground, Theme};
 ///
 /// let elements = vec![
 ///     Element::section("Summary"),
-///     facts(None, [("php", "8.5.14"), ("mode", "embed")]),
+///     Element::facts(None, [("php", "8.5.14"), ("mode", "embed")]),
 ///     Element::Table {
 ///         columns: vec![Column::new("check"), Column::aligned_end("ms")],
 ///         rows: vec![vec![Text::new("opcache"), Text::new("2")]],
 ///         hidden: 0,
 ///     },
-///     Element::message(Tone::Warn, "1 extension outdated").hinting("ripht ext list"),
+///     Element::message(Tone::Warn, "1 extension outdated").with_hint("ripht ext list"),
 /// ];
 ///
 /// let viewport = Viewport {
@@ -647,18 +647,23 @@ impl Element {
         }
     }
 
-    /// A text input with the cursor at a character index; `mask` renders it as a password.
-    pub fn input(
-        label: impl Into<String>,
-        value: impl Into<String>,
-        cursor: usize,
-        mask: bool,
-    ) -> Self {
+    /// A text input with the cursor at a character index.
+    pub fn input(label: impl Into<String>, value: impl Into<String>, cursor: usize) -> Self {
         Self::InputField {
             label: flattened(label.into()),
             value: flattened(value.into()),
             cursor,
-            mask,
+            mask: false,
+        }
+    }
+
+    /// A masked password input with the cursor at a character index.
+    pub fn password(label: impl Into<String>, value: impl Into<String>, cursor: usize) -> Self {
+        Self::InputField {
+            label: flattened(label.into()),
+            value: flattened(value.into()),
+            cursor,
+            mask: true,
         }
     }
 
@@ -701,16 +706,23 @@ impl Element {
         }
     }
 
-    /// The same message or status with the one command that would resolve it.
+    /// Attaches the one command that resolves a [`Self::Message`].
     ///
     /// Offering the exact line to run beats describing what the reader should go and find out.
-    pub fn hinting(self, hint: impl Into<String>) -> Self {
+    pub fn with_hint(self, hint: impl Into<String>) -> Self {
         match self {
             Self::Message { tone, text, .. } => Self::Message {
                 tone,
                 text,
                 hint: Some(flattened(hint.into())),
             },
+            other => other,
+        }
+    }
+
+    /// Attaches muted metadata to a [`Self::Status`] or status [`Self::Rule`].
+    pub fn with_detail(self, detail: impl Into<String>) -> Self {
+        match self {
             Self::Status {
                 tone,
                 emphasis,
@@ -720,7 +732,7 @@ impl Element {
                 tone,
                 emphasis,
                 subject,
-                detail: Some(flattened(hint.into())),
+                detail: Some(flattened(detail.into())),
             },
             Self::Rule {
                 status: Some(status),
@@ -728,10 +740,34 @@ impl Element {
                 status: Some(RuleStatus {
                     tone: status.tone,
                     subject: status.subject,
-                    detail: Some(flattened(hint.into())),
+                    detail: Some(flattened(detail.into())),
                 }),
             },
             other => other,
+        }
+    }
+
+    /// A block of facts, built from pairs.
+    pub fn facts<K, V>(title: Option<&str>, rows: impl IntoIterator<Item = (K, V)>) -> Self
+    where
+        K: Into<String>,
+        V: Into<Text>,
+    {
+        Self::Facts {
+            title: title.map(|title| flattened(title.to_owned())),
+            rows: rows
+                .into_iter()
+                .map(|(key, value)| (flattened(key.into()), value.into()))
+                .collect(),
+        }
+    }
+
+    /// A list, with nothing hidden.
+    pub fn listing<I: Into<Text>>(title: Option<&str>, items: impl IntoIterator<Item = I>) -> Self {
+        Self::Listing {
+            title: title.map(|title| flattened(title.to_owned())),
+            items: items.into_iter().map(Into::into).collect(),
+            hidden: 0,
         }
     }
 
@@ -988,30 +1024,6 @@ impl Element {
     }
 }
 
-/// A block of facts, built from pairs.
-pub fn facts<K, V>(title: Option<&str>, rows: impl IntoIterator<Item = (K, V)>) -> Element
-where
-    K: Into<String>,
-    V: Into<Text>,
-{
-    Element::Facts {
-        title: title.map(|title| flattened(title.to_owned())),
-        rows: rows
-            .into_iter()
-            .map(|(key, value)| (flattened(key.into()), value.into()))
-            .collect(),
-    }
-}
-
-/// A list, with nothing hidden.
-pub fn listing<I: Into<Text>>(title: Option<&str>, items: impl IntoIterator<Item = I>) -> Element {
-    Element::Listing {
-        title: title.map(|title| flattened(title.to_owned())),
-        items: items.into_iter().map(Into::into).collect(),
-        hidden: 0,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1096,14 +1108,33 @@ mod tests {
         }
     }
 
-    /// `hinting` attaches the next step to a message, a status detail, or a status rule.
+    /// `with_hint` attaches the next step to a message.
     #[test]
-    fn hinting_attaches_the_next_step() {
+    fn with_hint_attaches_the_next_step() {
         let Element::Message { hint, .. } =
-            Element::message(Tone::Warn, "stale").hinting("run sync")
+            Element::message(Tone::Warn, "stale").with_hint("run sync")
         else {
             panic!("expected a message");
         };
         assert_eq!(hint.as_deref(), Some("run sync"));
+    }
+
+    /// `with_detail` attaches muted metadata to a status or a status rule.
+    #[test]
+    fn with_detail_attaches_metadata_to_status_and_rule() {
+        let Element::Status { detail, .. } =
+            Element::status(Tone::Success, "ready").with_detail("php 8.5")
+        else {
+            panic!("expected a status");
+        };
+        assert_eq!(detail.as_deref(), Some("php 8.5"));
+
+        let Element::Rule {
+            status: Some(status),
+        } = Element::status_rule(Tone::Success, "checks").with_detail("3 passed")
+        else {
+            panic!("expected a status rule");
+        };
+        assert_eq!(status.detail.as_deref(), Some("3 passed"));
     }
 }

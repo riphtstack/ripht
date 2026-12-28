@@ -12,8 +12,8 @@ keywords = ["terminal", "cli", "theme", "console", "ripht"]
 categories = ["command-line-interface"]
 
 [dependencies]
-# Pinned exactly: `facts::color_from` copies anstream's color precedence and cites these sources.
-# A version bump shows up here, next to that reason. Re-check `facts.rs` against the new source.
+# Pinned exactly: `profile::is_color_enabled` copies anstream's color precedence and cites these sources.
+# A version bump shows up here, next to that reason. Re-check `profile.rs` against the new source.
 anstream = "=1.0.0"
 anstyle.workspace = true
 anstyle-query = "=1.1.5"

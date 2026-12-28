@@ -18,11 +18,11 @@
 //! ready, so terminal control is fixed at open and never rides the coalescing lane.
 //!
 //! Three threads, one terminal owner. Crossterm state is thread-bound, so the thread that calls
-//! [`session`](crate::session::session) is the only one that touches the terminal: it enters raw mode
+//! [`serve_with`](crate::session::serve_with) is the only one that touches the terminal: it enters raw mode
 //! (and the alternate screen), draws, reads input, and restores. It never writes the socket either —
 //! frames for PHP go onto a bounded `Outbox` that a writer thread drains — so a PHP that stops reading
 //! can never freeze the terminal. A reader thread only moves socket frames into a bounded channel. The
-//! terminal side is a [`SessionTerminal`](crate::session::SessionTerminal) parameter so the whole
+//! terminal side is a [`Terminal`](crate::session::Terminal) parameter so the whole
 //! protocol runs headless in tests.
 //!
 //! Teardown is the terminal's `Drop`, never end-of-function cleanup, so ordinary return, error, and panic
@@ -49,10 +49,10 @@ use ripht_terminal::{
 use serde_json::{Map, Value, json};
 
 use crate::element::{Element, Tone};
-use crate::facts::{ENV_NAMES, EnvSnapshot, Facts};
 use crate::human;
+use crate::profile::{ENV_NAMES, EnvSnapshot, TerminalProfile};
 use crate::terminal::Viewport;
-use crate::theme::{Brand, Glyphs, MAX_BRAND_GLYPH_BYTES, brand_glyph_is_valid};
+use crate::theme::{Brand, Glyphs, MAX_BRAND_GLYPH_BYTES, is_valid_brand_glyph};
 use crate::wire;
 
 mod capture;
@@ -116,7 +116,7 @@ pub struct Config {
     /// The brand every frame of this session renders with.
     pub brand: Brand,
     /// The environment values the session's terminal facts resolve from, read by PHP on its own
-    /// thread. The handler never reads the process environment (see [`crate::facts`]).
+    /// thread. The handler never reads the process environment (see [`crate::profile`]).
     pub env: EnvSnapshot,
 }
 
@@ -195,11 +195,13 @@ impl fmt::Display for Refusal {
     }
 }
 
+impl std::error::Error for Refusal {}
+
 /// The terminal a session drives.
 ///
-/// Every method is called on the one thread that runs [`session`]. Dropping the terminal restores
+/// Every method is called on the one thread that runs [`serve_with`]. Dropping the terminal restores
 /// whatever [`Self::open`] entered, in reverse order; that `Drop` is the session's teardown.
-pub trait SessionTerminal {
+pub trait Terminal {
     /// Takes the terminal for `mode`: raw input always, the alternate screen for [`Mode::Alt`].
     ///
     /// # Errors
@@ -221,7 +223,7 @@ pub trait SessionTerminal {
     fn draw(&mut self, rendered: &str) -> Result<(), String>;
 
     /// Returns a thread-safe handle that wakes the current or next input wait.
-    fn waker(&self) -> Result<SessionWaker, String>;
+    fn waker(&self) -> Result<Waker, String>;
 
     /// Waits for one terminal event, an external wake, or the optional deadline.
     ///
@@ -232,26 +234,26 @@ pub trait SessionTerminal {
 }
 
 /// Thread-safe wake action for one session terminal.
-pub type SessionWaker = Arc<dyn Fn() + Send + Sync>;
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
-type SessionWakeSlot = Arc<Mutex<Option<SessionWaker>>>;
+type SessionWakeSlot = Arc<Mutex<Option<Waker>>>;
 
 /// The socket a session is served over: the std stream a duplex endpoint's socket converts into, a Unix
 /// stream socket on Unix.
 #[cfg(unix)]
-pub type SessionSocket = std::os::unix::net::UnixStream;
+pub type Socket = std::os::unix::net::UnixStream;
 
 /// The socket a session is served over: the std stream a duplex endpoint's socket converts into, one
 /// end of the loopback TCP pair on Windows.
 #[cfg(windows)]
-pub type SessionSocket = std::net::TcpStream;
+pub type Socket = std::net::TcpStream;
 
 /// The duplex endpoint handler: serves one console session on the real terminal over `socket`.
 ///
 /// A panic inside the session is contained here, after the terminal guards have restored the terminal
 /// and the socket has been shut down, so it never escapes the handler thread.
-pub fn console_session(socket: SessionSocket) {
-    let _ = panic::catch_unwind(AssertUnwindSafe(|| session(socket, Tty::new())));
+pub fn serve(socket: Socket) {
+    let _ = panic::catch_unwind(AssertUnwindSafe(|| serve_with(socket, Tty::new())));
 }
 
 /// Serves one session over `socket`, driving `terminal`.
@@ -263,7 +265,7 @@ pub fn console_session(socket: SessionSocket) {
 ///
 /// Returns the refusal: a bad config, a terminal that could not be taken or driven, a corrupt socket
 /// stream, or a PHP that stopped reading.
-pub fn session<T: SessionTerminal>(socket: SessionSocket, terminal: T) -> Result<(), Refusal> {
+pub fn serve_with<T: Terminal>(socket: Socket, terminal: T) -> Result<(), Refusal> {
     let broken = |error: io::Error| Refusal::new(RefusalCode::StreamCorrupt, error.to_string());
     wait::prepare(&socket).map_err(broken)?;
     let reader = thread_socket(&socket).map_err(broken)?;
@@ -297,7 +299,7 @@ pub fn session<T: SessionTerminal>(socket: SessionSocket, terminal: T) -> Result
     // Declared last so it drops first: the terminal is restored before anything reaches PHP.
     let mut terminal = terminal;
 
-    let outcome = serve(&queue, &outbox, &wake, &mut terminal);
+    let outcome = run_session(&queue, &outbox, &wake, &mut terminal);
     drop(terminal);
 
     let refusal = outcome.as_ref().err().map(|refusal| {
@@ -316,7 +318,7 @@ pub fn session<T: SessionTerminal>(socket: SessionSocket, terminal: T) -> Result
 
 /// A clone of the session's socket for its reader or writer thread, set up to wait the same way as the
 /// original. On Windows a clone is a separate socket handle with its own blocking mode.
-fn thread_socket(socket: &SessionSocket) -> io::Result<SessionSocket> {
+fn thread_socket(socket: &Socket) -> io::Result<Socket> {
     let clone = socket.try_clone()?;
     wait::prepare(&clone)?;
 
@@ -324,7 +326,7 @@ fn thread_socket(socket: &SessionSocket) -> io::Result<SessionSocket> {
 }
 
 /// The session body: config, ready, then draw and forward until PHP closes.
-fn serve<T: SessionTerminal>(
+fn run_session<T: Terminal>(
     queue: &Receiver<Inbound>,
     outbox: &Outbox,
     wake: &SessionWakeSlot,
@@ -347,7 +349,7 @@ fn serve<T: SessionTerminal>(
     }
 
     // Resolved once, at open: the facts are a snapshot of the environment PHP read, never re-read.
-    let facts = Facts::resolve(&config.env, true);
+    let profile = TerminalProfile::resolve(&config.env, true);
 
     terminal
         .open(config.mode)
@@ -400,7 +402,7 @@ fn serve<T: SessionTerminal>(
                 .any(contains_spinner)
                 .then(|| clock.unwrap_or_else(Instant::now));
             animate(&mut shown, clock);
-            draw(terminal, &shown, facts, brand)?;
+            draw(terminal, &shown, profile, brand)?;
             drawn_at = Instant::now();
         }
 
@@ -410,7 +412,7 @@ fn serve<T: SessionTerminal>(
 
         if clock.is_some() && drawn_at.elapsed() >= SPINNER_TICK {
             animate(&mut shown, clock);
-            draw(terminal, &shown, facts, brand)?;
+            draw(terminal, &shown, profile, brand)?;
             drawn_at = Instant::now();
         }
 
@@ -426,7 +428,7 @@ fn serve<T: SessionTerminal>(
 
         let resize = matches!(event, TerminalEvent::Resize(_));
         if resize && !shown.is_empty() {
-            draw(terminal, &shown, facts, brand)?;
+            draw(terminal, &shown, profile, brand)?;
             drawn_at = Instant::now();
         }
 
@@ -437,13 +439,19 @@ fn serve<T: SessionTerminal>(
     }
 }
 
-fn draw<T: SessionTerminal>(
+fn draw<T: Terminal>(
     terminal: &mut T,
     elements: &[Element],
-    facts: Facts,
+    profile: TerminalProfile,
     brand: Brand,
 ) -> Result<(), Refusal> {
-    let rendered = render_at(elements, facts, brand, terminal.width(), terminal.height());
+    let rendered = render_at(
+        elements,
+        profile,
+        brand,
+        terminal.width(),
+        terminal.height(),
+    );
 
     terminal
         .draw(&rendered)
@@ -490,7 +498,7 @@ fn animate_element(element: &mut Element, frame: usize) {
 /// and the next repaint could not rewind to it.
 fn render_at(
     elements: &[Element],
-    facts: Facts,
+    profile: TerminalProfile,
     brand: Brand,
     width: Option<usize>,
     rows: Option<usize>,
@@ -499,7 +507,7 @@ fn render_at(
 
     human::render(
         elements,
-        Viewport::from_facts(facts, brand, width).with_height(height),
+        Viewport::from_profile(profile, brand, width).with_height(height),
     )
 }
 
@@ -652,7 +660,7 @@ impl Outbox {
 /// owners receive explicit wakes and are joined on ordinary and unwinding paths. On Unix a peer-close
 /// write failure is `EPIPE`, not a fatal `SIGPIPE`, because a Rust host ignores `SIGPIPE` from startup.
 struct Hangup {
-    socket: SessionSocket,
+    socket: Socket,
     outbox: Arc<Outbox>,
     writer: Option<JoinHandle<()>>,
     reader: Option<JoinHandle<()>>,
@@ -685,7 +693,7 @@ impl Drop for Hangup {
 }
 
 /// The writer thread: queued frames onto the socket until the closing drain ends.
-fn write_frames(mut socket: SessionSocket, outbox: &Outbox, mut wait: wait::SocketWait) {
+fn write_frames(mut socket: Socket, outbox: &Outbox, mut wait: wait::SocketWait) {
     while let Some(frame) = outbox.next() {
         if write_resuming(
             &mut socket,
@@ -738,7 +746,7 @@ fn write_resuming<W: Write>(
 /// The reader thread: frames off the socket into the queue until EOF, a fault, or the terminal thread
 /// stops listening.
 fn read_frames(
-    mut socket: SessionSocket,
+    mut socket: Socket,
     frames: SyncSender<Inbound>,
     wake: &SessionWakeSlot,
     mut wait: wait::SocketWait,
@@ -969,7 +977,7 @@ fn decode_glyph(value: Value, name: &str) -> Result<(&'static str, &'static str)
     let path = format!("brand.marks.{name}");
     let mut glyph = object(value, &path)?;
     let mut text = |form: &str, glyphs: Glyphs| match take(&mut glyph, form)? {
-        Value::String(text) if brand_glyph_is_valid(&text, glyphs) => intern(text)
+        Value::String(text) if is_valid_brand_glyph(&text, glyphs) => intern(text)
             .ok_or_else(|| format!("more than {MAX_GLYPHS} distinct brand glyphs in this process")),
         _ if glyphs == Glyphs::Unicode => Err(format!(
             "{path}.{form} must be one printable, one-column grapheme of 1 to {MAX_BRAND_GLYPH_BYTES} bytes"
@@ -1134,7 +1142,7 @@ impl Tty {
 /// must not take raw mode away from the shell that owns the terminal. A status that failed to measure
 /// refuses too. A Windows console has no foreground process group, so there the platform's
 /// `Unsupported` answer is accepted.
-fn require_foreground(status: Option<ForegroundStatus>) -> Result<(), String> {
+fn ensure_foreground(status: Option<ForegroundStatus>) -> Result<(), String> {
     match status {
         Some(ForegroundStatus::Foreground { .. }) => Ok(()),
         #[cfg(not(unix))]
@@ -1146,7 +1154,7 @@ fn require_foreground(status: Option<ForegroundStatus>) -> Result<(), String> {
     }
 }
 
-impl SessionTerminal for Tty {
+impl Terminal for Tty {
     /// Checks both descriptors before a single terminal byte is written. In a serving worker fd 1 is
     /// the host's response transport, and anything written there corrupts it.
     fn open(&mut self, mode: Mode) -> Result<(), String> {
@@ -1154,8 +1162,8 @@ impl SessionTerminal for Tty {
             return Err("stdin and stdout must both be terminals".to_string());
         }
         // The same two descriptors the session reads and draws on, not a controlling-terminal lookup.
-        require_foreground(inspect_terminal(io::stdin(), None, None, false).foreground())?;
-        require_foreground(inspect_terminal(io::stdout(), None, None, false).foreground())?;
+        ensure_foreground(inspect_terminal(io::stdin(), None, None, false).foreground())?;
+        ensure_foreground(inspect_terminal(io::stdout(), None, None, false).foreground())?;
 
         let input = TerminalInput::open(TerminalInputConfig::default(), io::stdout())
             .map_err(|error| format!("terminal input: {error}"))?;
@@ -1211,7 +1219,7 @@ impl SessionTerminal for Tty {
         Ok(())
     }
 
-    fn waker(&self) -> Result<SessionWaker, String> {
+    fn waker(&self) -> Result<Waker, String> {
         let waker = self
             .input
             .as_ref()
@@ -1286,7 +1294,7 @@ mod tests {
         }
     }
 
-    impl SessionTerminal for Scripted {
+    impl Terminal for Scripted {
         fn open(&mut self, mode: Mode) -> Result<(), String> {
             self.mode = Some(mode);
             self.record("enter raw");
@@ -1311,7 +1319,7 @@ mod tests {
             Ok(())
         }
 
-        fn waker(&self) -> Result<SessionWaker, String> {
+        fn waker(&self) -> Result<Waker, String> {
             let wake = Arc::clone(&self.wake);
 
             Ok(Arc::new(move || {
@@ -1377,17 +1385,17 @@ mod tests {
 
     /// A connected pair: the PHP end, then the endpoint end. On Windows, two ends of a loopback TCP
     /// connection, the shape a duplex endpoint is handed there.
-    fn test_pair() -> (SessionSocket, SessionSocket) {
+    fn test_pair() -> (Socket, Socket) {
         #[cfg(unix)]
         {
-            SessionSocket::pair().expect("socketpair")
+            Socket::pair().expect("socketpair")
         }
         #[cfg(windows)]
         {
             let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
                 .expect("loopback listener");
-            let php = SessionSocket::connect(listener.local_addr().expect("listener address"))
-                .expect("connect");
+            let php =
+                Socket::connect(listener.local_addr().expect("listener address")).expect("connect");
             let (endpoint, _) = listener.accept().expect("accept");
 
             (php, endpoint)
@@ -1395,13 +1403,13 @@ mod tests {
     }
 
     /// The PHP end of the pair.
-    struct Php(SessionSocket);
+    struct Php(Socket);
 
     /// A socket read that gives up at `until`. `read_frame` reads again after a receive timeout, so the
     /// socket's own short timeout keeps it retrying; this turns the retries into a failure once the
     /// test's bound has passed, so a stuck session fails the test instead of hanging it.
     struct Deadline<'a> {
-        socket: &'a mut SessionSocket,
+        socket: &'a mut Socket,
         until: Instant,
     }
 
@@ -1464,7 +1472,7 @@ mod tests {
         let (done, outcome) = mpsc::channel();
         thread::spawn(move || {
             let _ = done.send(panic::catch_unwind(AssertUnwindSafe(|| {
-                session(endpoint, terminal)
+                serve_with(endpoint, terminal)
             })));
         });
 
@@ -2314,12 +2322,12 @@ mod tests {
             );
         }
         assert!(
-            handler.contains("Viewport::from_facts"),
+            handler.contains("Viewport::from_profile"),
             "the handler draws through the snapshot path"
         );
     }
 
-    // The session half: `facts::tests` covers how these facts resolve.
+    // The session half: `profile::tests` covers how this profile resolves.
     #[test]
     fn config_env_facts_reach_the_drawn_frame() {
         let log = Log::default();
@@ -2367,23 +2375,23 @@ mod tests {
         let shell = ProcessGroupId::new(200).unwrap();
 
         assert_eq!(
-            require_foreground(Some(ForegroundStatus::Foreground { process_group: own })),
+            ensure_foreground(Some(ForegroundStatus::Foreground { process_group: own })),
             Ok(())
         );
         assert!(
-            require_foreground(Some(ForegroundStatus::Background {
+            ensure_foreground(Some(ForegroundStatus::Background {
                 process_group: own,
                 foreground_process_group: shell,
             }))
             .is_err()
         );
         assert_eq!(
-            require_foreground(Some(ForegroundStatus::Unsupported)).is_ok(),
+            ensure_foreground(Some(ForegroundStatus::Unsupported)).is_ok(),
             cfg!(not(unix)),
             "only a platform without process groups may skip the foreground check"
         );
-        assert!(require_foreground(Some(ForegroundStatus::Unavailable)).is_err());
-        assert!(require_foreground(None).is_err());
+        assert!(ensure_foreground(Some(ForegroundStatus::Unavailable)).is_err());
+        assert!(ensure_foreground(None).is_err());
     }
 
     #[test]

@@ -10,7 +10,7 @@
 use anstyle::Style;
 use ripht_terminal::{TerminalFacts, inspect_terminal};
 
-use crate::facts::Facts;
+use crate::profile::TerminalProfile;
 use crate::report::Stream;
 use crate::theme::{Brand, Theme};
 
@@ -19,8 +19,9 @@ use crate::theme::{Brand, Theme};
 /// Both belong to one destination. A width is a property of a stream, not of a process, so the two
 /// travel together and are resolved together.
 ///
-/// Use [`Viewport::of`] to measure a real terminal stream, [`Viewport::from_facts`] when facts were
-/// already resolved on another thread, or construct a `Viewport` directly for deterministic tests.
+/// Use [`Viewport::of`] to measure a real terminal stream, [`Viewport::from_profile`] when the
+/// profile was already resolved on another thread, or construct a `Viewport` directly for
+/// deterministic tests.
 ///
 /// # Examples
 ///
@@ -72,15 +73,19 @@ impl Viewport {
         }
     }
 
-    /// The viewport for a terminal whose facts were resolved ahead of time — no environment is read.
+    /// The viewport for a terminal whose profile was resolved ahead of time — no environment is read.
     ///
-    /// `device_width` is the terminal's measured column count; a declared `COLUMNS` in `facts` wins over
-    /// it, the same precedence as [`width_of`].
-    pub fn from_facts(facts: Facts, brand: Brand, device_width: Option<usize>) -> Self {
+    /// `device_width` is the terminal's measured column count; a declared `COLUMNS` in `profile` wins
+    /// over it, the same precedence as [`width_of`].
+    pub fn from_profile(
+        profile: TerminalProfile,
+        brand: Brand,
+        device_width: Option<usize>,
+    ) -> Self {
         Self {
-            theme: Theme::new(facts.depth, facts.glyphs, facts.ground, brand),
-            color: facts.color,
-            width: facts.columns.or(device_width),
+            theme: Theme::new(profile.depth, profile.glyphs, profile.ground, brand),
+            color: profile.color,
+            width: profile.columns.or(device_width),
             height: None,
         }
     }

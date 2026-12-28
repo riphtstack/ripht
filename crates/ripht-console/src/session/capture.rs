@@ -28,7 +28,7 @@ use super::{
     encode_frame, render_at, sent,
 };
 use crate::element::Element;
-use crate::facts::Facts;
+use crate::profile::TerminalProfile;
 use crate::theme::{Brand, Depth, Glyphs, Ground};
 use ripht_terminal::{
     TerminalEvent, TerminalKeyCode, TerminalKeyEvent, TerminalKeyEventKind, TerminalKeyEventState,
@@ -39,7 +39,7 @@ use ripht_terminal::{
 pub(super) const MAX_SIZE: u16 = 1000;
 
 /// What every capture session renders with, whatever the environment says.
-const FACTS: Facts = Facts {
+const PROFILE: TerminalProfile = TerminalProfile {
     depth: Depth::Basic,
     glyphs: Glyphs::Ascii,
     ground: Ground::Dark,
@@ -105,7 +105,7 @@ pub(super) fn serve(
             Sent::Control(Control::Flush { id }) => {
                 let text = render_at(
                     &shown,
-                    FACTS,
+                    PROFILE,
                     brand,
                     Some(usize::from(columns)),
                     Some(usize::from(rows)),

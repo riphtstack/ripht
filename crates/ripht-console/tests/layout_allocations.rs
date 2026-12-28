@@ -6,7 +6,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use ripht_console::element::{Direction, Element, Size, listing};
+use ripht_console::element::{Direction, Element, Size};
 use ripht_console::human;
 use ripht_console::terminal::Viewport;
 use ripht_console::theme::{Brand, Depth, Glyphs, Ground, Theme};
@@ -63,7 +63,7 @@ fn allocated_by(render: impl Fn()) -> usize {
 fn screen() -> [Element; 3] {
     [
         Element::line("HINT q quit  a acknowledge"),
-        listing(Some("open"), (0..50).map(|index| format!("item-{index}"))),
+        Element::listing(Some("open"), (0..50).map(|index| format!("item-{index}"))),
         Element::line("FOOT 50 open"),
     ]
 }
@@ -98,11 +98,11 @@ fn layouts_stay_within_their_allocation_budgets() {
 
     // A row draws a fitting child twice, once for the width it wants and once at the width it gets,
     // and solves for those widths once, so its bound is twice a column's.
-    let side = listing(
+    let side = Element::listing(
         Some("queues"),
         (0..12).map(|index| format!("queue-{index}")),
     );
-    let main = listing(Some("open"), (0..12).map(|index| format!("item-{index}")));
+    let main = Element::listing(Some("open"), (0..12).map(|index| format!("item-{index}")));
     let flat = [side.clone(), main.clone()];
     let row = [Element::Layout {
         direction: Direction::Row,

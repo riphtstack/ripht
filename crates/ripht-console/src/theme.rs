@@ -407,7 +407,7 @@ impl Theme {
     /// Selects and validates a caller-supplied mark without changing engine-owned glyph selection.
     fn brand_pick(self, glyph: (&'static str, &'static str)) -> &'static str {
         let selected = self.pick(glyph);
-        if brand_glyph_is_valid(selected, self.glyphs) {
+        if is_valid_brand_glyph(selected, self.glyphs) {
             selected
         } else {
             "?"
@@ -443,7 +443,7 @@ impl Theme {
 }
 
 /// Whether a caller-supplied mark is one printable, one-column glyph for its selected glyph set.
-pub(crate) fn brand_glyph_is_valid(text: &str, glyphs: Glyphs) -> bool {
+pub(crate) fn is_valid_brand_glyph(text: &str, glyphs: Glyphs) -> bool {
     match glyphs {
         Glyphs::Ascii => matches!(text.as_bytes(), [0x21..=0x7e]),
         Glyphs::Unicode => {
@@ -825,8 +825,8 @@ mod tests {
         let over = format!("e{}", "\u{301}".repeat(16));
 
         assert_eq!(within.len(), 31);
-        assert!(brand_glyph_is_valid(&within, Glyphs::Unicode));
+        assert!(is_valid_brand_glyph(&within, Glyphs::Unicode));
         assert_eq!(over.len(), MAX_BRAND_GLYPH_BYTES + 1);
-        assert!(!brand_glyph_is_valid(&over, Glyphs::Unicode));
+        assert!(!is_valid_brand_glyph(&over, Glyphs::Unicode));
     }
 }

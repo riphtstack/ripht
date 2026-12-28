@@ -1,7 +1,7 @@
 //! Event-driven socket readiness waits with explicit cross-thread wakeups.
 //!
 //! The console session's reader and writer threads run non-blocking I/O on
-//! [`SessionSocket`] and block in [`SocketWait::wait`] until the socket becomes
+//! [`Socket`] and block in [`SocketWait::wait`] until the socket becomes
 //! readable/writable, a closing deadline expires, or [`SocketWaker::wake`]
 //! interrupts the wait during teardown (using `select` + a `UnixStream`
 //! self-pipe on Unix, and `WSAPoll` + a loopback `TcpStream` pair on Windows).
@@ -9,7 +9,7 @@
 use std::io;
 use std::time::Instant;
 
-use super::SessionSocket;
+use super::Socket;
 
 /// Which socket readiness direction a [`SocketWait`] monitors.
 #[derive(Clone, Copy)]
@@ -35,10 +35,7 @@ pub(super) struct SocketWait(platform::Wait);
 impl SocketWait {
     /// Creates a readiness waiter and its matching [`SocketWaker`] for
     /// `interest`.
-    pub(super) fn new(
-        socket: &SessionSocket,
-        interest: Interest,
-    ) -> io::Result<(Self, SocketWaker)> {
+    pub(super) fn new(socket: &Socket, interest: Interest) -> io::Result<(Self, SocketWaker)> {
         let (wait, waker) = platform::Wait::new(socket, interest)?;
 
         Ok((Self(wait), SocketWaker(waker)))
@@ -46,17 +43,13 @@ impl SocketWait {
 
     /// Blocks until `socket` is ready for the configured [`Interest`],
     /// [`SocketWaker::wake`] fires, or `deadline` elapses.
-    pub(super) fn wait(
-        &mut self,
-        socket: &SessionSocket,
-        deadline: Option<Instant>,
-    ) -> io::Result<()> {
+    pub(super) fn wait(&mut self, socket: &Socket, deadline: Option<Instant>) -> io::Result<()> {
         self.0.wait(socket, deadline)
     }
 }
 
 /// Switches `socket` into non-blocking mode for event-driven session I/O.
-pub(super) fn prepare(socket: &SessionSocket) -> io::Result<()> {
+pub(super) fn prepare(socket: &Socket) -> io::Result<()> {
     socket.set_nonblocking(true)
 }
 
@@ -72,7 +65,7 @@ mod platform {
         FdSetElement, FdSetIter, Timespec, fd_set_insert, fd_set_num_elements, select,
     };
 
-    use super::{Interest, SessionSocket};
+    use super::{Interest, Socket};
 
     #[derive(Clone)]
     pub(super) struct Waker(Arc<UnixStream>);
@@ -94,10 +87,7 @@ mod platform {
     }
 
     impl Wait {
-        pub(super) fn new(
-            _socket: &SessionSocket,
-            interest: Interest,
-        ) -> io::Result<(Self, Waker)> {
+        pub(super) fn new(_socket: &Socket, interest: Interest) -> io::Result<(Self, Waker)> {
             let (wake, signal) = UnixStream::pair()?;
             wake.set_nonblocking(true)?;
             signal.set_nonblocking(true)?;
@@ -106,7 +96,7 @@ mod platform {
 
         pub(super) fn wait(
             &mut self,
-            socket: &SessionSocket,
+            socket: &Socket,
             deadline: Option<Instant>,
         ) -> io::Result<()> {
             let socket_fd = socket.as_raw_fd();
@@ -222,7 +212,7 @@ mod platform {
         WSAPoll,
     };
 
-    use super::{Interest, SessionSocket};
+    use super::{Interest, Socket};
 
     #[derive(Clone)]
     pub(super) struct Waker(Arc<TcpStream>);
@@ -244,10 +234,7 @@ mod platform {
     }
 
     impl Wait {
-        pub(super) fn new(
-            _socket: &SessionSocket,
-            interest: Interest,
-        ) -> io::Result<(Self, Waker)> {
+        pub(super) fn new(_socket: &Socket, interest: Interest) -> io::Result<(Self, Waker)> {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
             let signal = TcpStream::connect(listener.local_addr()?)?;
             let (wake, _) = listener.accept()?;
@@ -260,7 +247,7 @@ mod platform {
 
         pub(super) fn wait(
             &mut self,
-            socket: &SessionSocket,
+            socket: &Socket,
             deadline: Option<Instant>,
         ) -> io::Result<()> {
             let events: WSAPOLL_EVENT_FLAGS = match self.interest {
