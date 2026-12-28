@@ -3,9 +3,11 @@
 
 #[cfg(unix)]
 mod native {
+    use std::alloc::{GlobalAlloc, Layout, System};
     use std::io::{self, BufRead, BufReader, Read, Write};
     use std::num::NonZeroU64;
     use std::process::{Child, ChildStdout, Command, ExitCode, ExitStatus, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -25,12 +27,54 @@ mod native {
     const REPORTING_TREE: &str = "sh -c 'trap \"echo stopped; exit\" TERM; echo ready; \
         while :; do sleep 0.01; done' & exec sleep 60";
 
+    #[global_allocator]
+    static ALLOCATOR: Allocator = Allocator;
+
+    static REFUSES_ALLOCATIONS: AtomicBool = AtomicBool::new(false);
+
+    /// The system's allocator, until [`refuse_allocations`] runs. From then on
+    /// using it ends the program with a failure.
+    struct Allocator;
+
+    impl Allocator {
+        fn ensure_allowed() {
+            if REFUSES_ALLOCATIONS.load(Ordering::Relaxed) {
+                // SAFETY: ends this program without running any more code.
+                unsafe { libc::_exit(1) };
+            }
+        }
+    }
+
+    // SAFETY: every call goes to the system's allocator unchanged.
+    unsafe impl GlobalAlloc for Allocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            Self::ensure_allowed();
+
+            // SAFETY: the caller keeps `alloc`'s contract.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, memory: *mut u8, layout: Layout) {
+            Self::ensure_allowed();
+
+            // SAFETY: the caller keeps `dealloc`'s contract.
+            unsafe { System.dealloc(memory, layout) }
+        }
+    }
+
+    extern "C" fn refuse_allocations() {
+        REFUSES_ALLOCATIONS.store(true, Ordering::Relaxed);
+    }
+
     #[derive(Clone, Copy, Debug)]
     enum Ending {
         Return,
         Panic,
         /// `exit` runs no destructor.
         Exit,
+        /// `exit` in a signal handler that interrupted the allocator, whose lock
+        /// is never released then.
+        ExitWithoutAllocator,
         /// `exit` while another thread is launching.
         ExitDuringLaunches,
         /// `exit` with a handler that launches after the groups were killed.
@@ -51,6 +95,7 @@ mod native {
             Self::Return,
             Self::Panic,
             Self::Exit,
+            Self::ExitWithoutAllocator,
             Self::ExitDuringLaunches,
             Self::ExitThenLaunch,
             Self::Dropped,
@@ -65,6 +110,7 @@ mod native {
             match self {
                 Self::Return
                 | Self::Exit
+                | Self::ExitWithoutAllocator
                 | Self::ExitDuringLaunches
                 | Self::ExitThenLaunch
                 | Self::Dropped
@@ -91,6 +137,15 @@ mod native {
                 }
                 Self::Exit => {
                     launch(&registry, TREE);
+
+                    std::process::exit(0);
+                }
+                Self::ExitWithoutAllocator => {
+                    launch(&registry, TREE);
+
+                    // SAFETY: handlers run in reverse order, so this one runs
+                    // right before the one that the launch registered.
+                    assert_eq!(unsafe { libc::atexit(refuse_allocations) }, 0);
 
                     std::process::exit(0);
                 }

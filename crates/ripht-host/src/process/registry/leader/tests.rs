@@ -25,9 +25,9 @@ fn a_newer_child_with_the_pid_is_neither_signaled_nor_reaped() {
 
     assert_eq!(retired.unwrap_err().raw_os_error(), Some(libc::ECHILD));
 
-    assert!(!has_exited(newer).unwrap());
-
     child.identity = newer;
+
+    assert!(!child.has_exited().unwrap());
 
     retire(child);
 }

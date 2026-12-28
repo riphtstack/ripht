@@ -62,14 +62,19 @@ impl OwnedGroups {
             return owned;
         }
 
-        // SAFETY: the handler is a function of this program, never unwinds and
-        // takes no lock without a limit.
+        // SAFETY: the handler is a function of this program and never unwinds.
         unsafe { libc::atexit(kill_groups_at_exit) };
 
-        let opened = Box::into_raw(Box::new(Self {
+        let opened = Self {
             process: std::process::id(),
             groups: Mutex::default(),
-        }));
+        };
+
+        // The first lock of a mutex allocates on macOS, which the exit handler
+        // must not do.
+        drop(opened.lock());
+
+        let opened = Box::into_raw(Box::new(opened));
         let owned =
             match GROUPS.compare_exchange(inherited, opened, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => opened,
@@ -210,7 +215,14 @@ impl Leader {
     /// Leaves the child unreaped. Fails with `ECHILD` once other code has reaped
     /// it, also when its PID names a newer child.
     pub(super) fn has_exited(&self) -> io::Result<bool> {
-        has_exited(self.identity)
+        let exited = pid_has_exited(self.id())?;
+        let is_newer = unreaped_identity(self.id()).is_ok_and(|current| current != self.identity);
+
+        if is_newer {
+            return Err(io::Error::from_raw_os_error(libc::ECHILD));
+        }
+
+        Ok(exited)
     }
 
     pub(super) fn signal(
@@ -403,17 +415,6 @@ fn wait_for_exit(pid: u32) {
     }
 }
 
-fn has_exited(child: ProcessIdentity) -> io::Result<bool> {
-    let exited = pid_has_exited(child.pid().get())?;
-    let is_newer = unreaped_identity(child.pid().get()).is_ok_and(|current| current != child);
-
-    if is_newer {
-        return Err(io::Error::from_raw_os_error(libc::ECHILD));
-    }
-
-    Ok(exited)
-}
-
 /// Fails with `ECHILD` when `pid` is no child of this process: other code reaped
 /// it, or this is a forked copy of its parent.
 fn pid_has_exited(pid: u32) -> io::Result<bool> {
@@ -480,6 +481,8 @@ pub(super) fn unreaped_identity(pid: u32) -> Result<ProcessIdentity, ProcessIden
     })
 }
 
+/// `exit` may run in a signal handler that interrupted any code, so nothing
+/// here allocates or waits for a lock without a limit.
 extern "C" fn kill_groups_at_exit() {
     let Some(owned) = OwnedGroups::current() else {
         return;
@@ -497,12 +500,13 @@ extern "C" fn kill_groups_at_exit() {
             groups.exiting = true;
 
             for leader in &groups.leaders {
-                if has_exited(*leader).is_ok() {
-                    let group = leader.pid().get() as libc::pid_t;
+                let leader = leader.pid().get();
 
-                    // SAFETY: the child is unreaped, and `Leader::retire` takes
-                    // it out of `leaders` before it reaps it.
-                    unsafe { libc::kill(-group, libc::SIGKILL) };
+                if pid_has_exited(leader).is_ok() {
+                    // SAFETY: an unreaped child of this program has this PID,
+                    // and `Leader::retire` takes a child out of `leaders`
+                    // before it reaps it.
+                    unsafe { libc::kill(-(leader as libc::pid_t), libc::SIGKILL) };
                 }
             }
 
