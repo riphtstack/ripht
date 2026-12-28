@@ -193,8 +193,6 @@ fn serving_and_worker_types_are_available_from_the_facade() {
         _: ripht::advanced::serve::MountPrefixError,
         _: ripht::advanced::serve::RouteMount,
         _: ripht::advanced::serve::RouteMountError,
-        _: ripht::advanced::extension::MountPrefix,
-        _: ripht::advanced::extension::MountPrefixError,
     ) {
     }
 

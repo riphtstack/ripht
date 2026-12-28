@@ -52,10 +52,10 @@ use std::rc::Rc;
 pub use getopt::{OptionError, OptionErrorKind};
 
 use crate::Engine;
-use crate::advanced::execution::{SinkResult, TracePatterns};
+use crate::advanced::execution::SinkResult;
 use crate::execution::{
     CliCommand, CliLineAction, CliRequest, CliRequestError, ExecutionContext, ExecutionError,
-    ExecutionResult,
+    ExecutionResult, TracePatterns,
 };
 
 /// A parsed `php` CLI invocation (excluding the executable name in `argv[0]`).

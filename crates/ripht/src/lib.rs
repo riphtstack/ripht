@@ -720,7 +720,7 @@ pub mod advanced {
             BufferedResponseSink, CompileTransform, Compiled, ExecutionControl, ExecutionHooks,
             ExecutionOptions, IniDirectiveError, MAX_TRACE_NODES, MAX_TRACE_PATTERNS, NoOpHooks,
             OutputAction, PHP_VERSION_ID, ResponseSink, SapiConfig, SapiError, SinkResult,
-            StreamingResponseSink, TraceError, TracePatterns, validate_ini_directive,
+            StreamingResponseSink, validate_ini_directive,
         };
 
         #[doc(hidden)]
@@ -743,9 +743,9 @@ pub mod advanced {
     ///
     /// Includes the per-capability registries (`HostRegistry`, `PhpRegistry`,
     /// `OffloadRegistry` + `OffloadJob`, `DuplexRegistry` + `DuplexSocket`, and
-    /// `HostCallRegistry` + `HostCall`), routing types (`MountPrefix`,
-    /// `Router`, `routing`, `Bytes`), extraction helpers for custom hosts and
-    /// workers (`native_functions`, `owned_native_functions`, `route_mounts`,
+    /// `HostCallRegistry` + `HostCall`), routing types (`Router`, `routing`,
+    /// `Bytes`), extraction helpers for custom hosts and workers
+    /// (`native_functions`, `owned_native_functions`, `route_mounts`,
     /// `host_calls`, `worker_fingerprint`), and the opt-in built-in extensions
     /// `RuntimeFloorExtension`, `HostControlExtension`, and
     /// `HeldStreamsExtension`.
@@ -817,11 +817,6 @@ pub mod advanced {
             EngineProcess, EngineProcessError, FingerprintSecret, ForkBoot, RuntimeFloorExtension,
             SecretError, SignalShutdown, SignalStop,
         };
-
-        /// The validated route prefix a mount is served under, its error, and
-        /// the prefix-and-router pair the host consumes.
-        #[cfg(feature = "serve")]
-        pub use ripht_host::{MountPrefix, MountPrefixError, RouteMount};
 
         /// The router type and route builders extension routes are made with.
         #[cfg(feature = "serve")]

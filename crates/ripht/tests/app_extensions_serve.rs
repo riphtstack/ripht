@@ -13,7 +13,8 @@ use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use ripht::advanced::extension::{MountPrefix, Router, routing};
+use ripht::advanced::extension::{Router, routing};
+use ripht::advanced::serve::MountPrefix;
 use ripht::extension::{
     Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
     ExtensionRegistry, ExtensionSet, ExtensionVersion, RegisteredExtensions,

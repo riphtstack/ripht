@@ -77,6 +77,10 @@
   `ripht::advanced::serve::worker::ShutdownRelay`, with
   `PhpWorker::shutdown_relay_source` and the `shutdown` fields of
   `PhpResponseEvent`. `ServerControl::snapshot` reports a shutdown's phase.
+- From `ripht::advanced::execution`: `TraceError` and `TracePatterns`. Use
+  `ripht::execution`.
+- From `ripht::advanced::extension`: `MountPrefix`, `MountPrefixError` and
+  `RouteMount`. Use `ripht::advanced::serve`.
 - From `ripht::advanced::extension`: `ForkBoot::autoload_path` and
   `CapabilityEvent`.
 - From `ripht::advanced::serve`: `WorkerPool`, `Job`, `Lease`,
