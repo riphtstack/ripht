@@ -301,6 +301,7 @@ pub enum PhpKey {
     /// Integer array key (for example `$arr[3]`).
     Index(u64),
     /// String array key stored as raw bytes (PHP strings need not be UTF-8).
+    /// PHP stores a decimal integer such as `"42"` as the integer key `42`.
     String(Vec<u8>),
 }
 

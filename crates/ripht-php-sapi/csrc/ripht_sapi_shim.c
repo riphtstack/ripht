@@ -1222,12 +1222,22 @@ int ripht_array_add_index_zval(zval *array, uint64_t index, zval *value) {
     return zend_hash_index_update(Z_ARRVAL_P(array), index, value) != NULL;
 }
 
+/* A decimal integer key such as "42" is stored as the integer, as PHP does for
+ * `$array["42"]`. PHP's test for one reads the byte after the key, so `key`,
+ * which has no NUL after it, is copied into a PHP string first. */
 int ripht_array_add_assoc_zval(zval *array, const char *key, size_t key_len, zval *value) {
+    zend_string *name;
+    bool added;
+
     if (array == NULL || key == NULL || value == NULL || Z_TYPE_P(array) != IS_ARRAY) {
         return 0;
     }
 
-    return zend_hash_str_update(Z_ARRVAL_P(array), key, key_len, value) != NULL;
+    name = zend_string_init(key, key_len, false);
+    added = zend_symtable_update(Z_ARRVAL_P(array), name, value) != NULL;
+    zend_string_release(name);
+
+    return added;
 }
 
 int ripht_data_map_add_zval(
