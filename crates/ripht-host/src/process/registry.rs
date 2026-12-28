@@ -559,21 +559,15 @@ impl OwnedProcessRegistry {
             source,
         })?;
         let mut pending = PendingChild::new(retention::OwnedChild::new(leader, retention));
-        let pid = pending.child().id();
         #[cfg(test)]
         {
-            readers.child_pid = Some(pid);
+            readers.child_pid = Some(pending.child().id());
         }
-        let identity = match ProcessIdentity::read(pid) {
-            Ok(Some(identity)) => identity,
-            Ok(None) => {
-                pending.retire()?;
-                return Err(ProcessRegistryError::Identity(
-                    ProcessIdentityError::IdentityUnavailable(pid),
-                ));
-            }
+        let identity = match pending.child().identity() {
+            Ok(identity) => identity,
             Err(error) => {
                 pending.retire()?;
+
                 return Err(error.into());
             }
         };

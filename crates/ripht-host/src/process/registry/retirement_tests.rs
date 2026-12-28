@@ -326,6 +326,23 @@ fn a_child_outlives_the_thread_that_launched_it() {
 }
 
 #[test]
+fn an_exited_child_keeps_its_identity_until_it_is_reaped() {
+    let mut child = sleeping();
+    let running = ProcessIdentity::read(child.id()).unwrap().unwrap();
+
+    child
+        .signal(Recipient::Leader, ProcessSignal::Kill)
+        .unwrap();
+    ending_signal(child.id());
+
+    assert_eq!(child.identity(), Ok(running));
+
+    child
+        .retire(cleanup::deadline(), cleanup::retire_group)
+        .unwrap();
+}
+
+#[test]
 fn failed_capture_setup_keeps_custody_after_unsuccessful_cleanup() {
     let (owner, release) = retention::Owner::paused().unwrap();
     let completed = owner.completion();

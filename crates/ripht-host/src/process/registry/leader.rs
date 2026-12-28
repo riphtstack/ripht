@@ -7,6 +7,8 @@
 
 use std::collections::BTreeSet;
 use std::io;
+#[cfg(target_os = "macos")]
+use std::num::NonZeroU32;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus};
 use std::sync::{Mutex, MutexGuard, Once, TryLockError};
@@ -14,7 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::process::inheritance::ChildDescriptors;
-use crate::process::{ProcessSignal, ProcessSignalOutcome};
+use crate::process::{ProcessIdentity, ProcessIdentityError, ProcessSignal, ProcessSignalOutcome};
 
 /// How long `exit` waits for launches that other threads have started.
 const EXIT_LIMIT: Duration = Duration::from_secs(1);
@@ -96,6 +98,16 @@ impl Leader {
 
     pub(super) fn id(&self) -> u32 {
         self.child.id()
+    }
+
+    /// Also answers for a child that has exited and isn't reaped, which
+    /// [`ProcessIdentity::read`] reports as missing on macOS.
+    pub(super) fn identity(&self) -> Result<ProcessIdentity, ProcessIdentityError> {
+        #[cfg(target_os = "macos")]
+        return unreaped_identity(self.child.id());
+        #[cfg(not(target_os = "macos"))]
+        ProcessIdentity::read(self.id())?
+            .ok_or(ProcessIdentityError::IdentityUnavailable(self.id()))
     }
 
     pub(super) fn take_output(&mut self) -> io::Result<(ChildStdout, ChildStderr)> {
@@ -322,6 +334,44 @@ fn has_exited(pid: u32) -> io::Result<bool> {
     // SAFETY: the storage started zeroed, and a zero PID is what `WNOHANG`
     // reports for a child that is still running.
     Ok(unsafe { information.assume_init().si_pid() } != 0)
+}
+
+/// Reads `pid` in the form [`ProcessIdentity::read`] gives it: the start time in
+/// microseconds.
+#[cfg(target_os = "macos")]
+fn unreaped_identity(pid: u32) -> Result<ProcessIdentity, ProcessIdentityError> {
+    /// The `arg` of `PROC_PIDTBSDINFO` that also finds exited processes.
+    const INCLUDE_EXITED: u64 = 1;
+
+    let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let mut information = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    // SAFETY: `information` is writable for `size` bytes.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            INCLUDE_EXITED,
+            information.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if written != size {
+        return Err(ProcessIdentityError::Inspect(
+            io::Error::last_os_error().to_string(),
+        ));
+    }
+
+    // SAFETY: the call filled the whole structure.
+    let information = unsafe { information.assume_init() };
+    let start_token = information
+        .pbi_start_tvsec
+        .saturating_mul(1_000_000)
+        .saturating_add(information.pbi_start_tvusec);
+
+    Ok(ProcessIdentity {
+        parent: NonZeroU32::new(information.pbi_ppid),
+        ..ProcessIdentity::from_start_token(pid, start_token)?
+    })
 }
 
 fn groups() -> MutexGuard<'static, Groups> {
