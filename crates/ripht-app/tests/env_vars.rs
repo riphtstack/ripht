@@ -1,4 +1,5 @@
 use std::ffi::{OsStr, OsString};
+use std::time::{Duration, Instant};
 
 use ripht_app::{
     DotenvFile, EnvVarInputError, EnvVarSource, EnvVarValue, EnvVars, EnvVarsBuildError, Redactor,
@@ -241,6 +242,18 @@ fn dotenv_refuses_what_php_refuses_and_names_the_line() {
         assert_eq!(error.to_string(), format!("{path} (line 3): {problem}"));
         assert!(!format!("{error:?}").contains("hunter2"), "{error:?}");
     }
+}
+
+#[test]
+fn a_long_line_of_unclosed_references_is_read_quickly() {
+    let value = "${".repeat(200_000);
+    let started = Instant::now();
+
+    let env_vars = read_dotenv(format!("A=1\nB={value}\nC={value}A}}\n")).expect("env vars");
+
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(env_vars.var("B").expect("B"), value);
+    assert_eq!(env_vars.var("C").expect("C"), format!("{}1", &value[2..]));
 }
 
 #[test]

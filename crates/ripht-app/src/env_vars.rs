@@ -827,7 +827,11 @@ impl DotenvValue {
 /// The `NAME` of a `${NAME}` that `text` starts with.
 fn reference_name(text: &[u8]) -> Option<&str> {
     let text = text.strip_prefix(b"${")?;
-    let length = text.iter().position(|byte| *byte == b'}')?;
+    // Without the `$`, each `${` of an unclosed row would search to the end of the text.
+    let length = text.iter().position(|byte| matches!(byte, b'}' | b'$'))?;
+    if text[length] == b'$' {
+        return None;
+    }
 
     std::str::from_utf8(&text[..length]).ok()
 }
