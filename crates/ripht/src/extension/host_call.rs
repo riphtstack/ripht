@@ -38,7 +38,7 @@ use std::future::Future;
 use axum::body::Bytes;
 use ripht_host::{HostCall, HostCalls};
 
-use super::descriptor::{Capability, ExtensionName, name_problem};
+use super::descriptor::{Capability, ExtensionName};
 use super::error::ExtensionError;
 use super::set::{ExtensionRegistry, RegisteredExtensions};
 
@@ -153,14 +153,6 @@ impl HostCallRegistry<'_> {
         F: Fn(HostCall) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Bytes, String>> + Send + 'static,
     {
-        if let Some(reason) = name_problem(name) {
-            return Err(ExtensionError::InvalidRegistration {
-                extension: self.extension.clone(),
-                capability: Capability::HostCall,
-                reason,
-            });
-        }
-
         if let Some(owner) = self.registrations.owners.get(name) {
             return Err(ExtensionError::RegistrationConflict {
                 extension: self.extension.clone(),
@@ -171,9 +163,16 @@ impl HostCallRegistry<'_> {
         }
 
         self.registrations
+            .calls
+            .register(name, handler)
+            .map_err(|error| ExtensionError::InvalidRegistration {
+                extension: self.extension.clone(),
+                capability: Capability::HostCall,
+                reason: error.reason(),
+            })?;
+        self.registrations
             .owners
             .insert(name.to_string(), self.extension.clone());
-        self.registrations.calls.register(name, handler);
 
         Ok(())
     }

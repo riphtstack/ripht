@@ -40,7 +40,7 @@ use axum::body::Bytes;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, watch};
 
 use crate::host::MaintenanceWake;
-use crate::host_call::HostCalls;
+use crate::host_call::{HostCall, HostCalls};
 
 /// How often an idle held stream writes an SSE comment line, so proxies keep
 /// the connection open.
@@ -455,7 +455,7 @@ impl StreamHub {
     pub(crate) fn serve_publish_call(&self, calls: &mut HostCalls) {
         let hub = self.clone();
 
-        calls.register(PUBLISH_CALL, move |call| {
+        let publish = move |call: HostCall| {
             let published = decode_publish(call.payload())
                 .and_then(|(channel, message)| hub.publish(&channel, message));
 
@@ -464,7 +464,11 @@ impl StreamHub {
                     .map(|count| Bytes::copy_from_slice(&(count as u64).to_le_bytes()))
                     .map_err(|error| error.to_string())
             }
-        });
+        };
+
+        calls
+            .register(PUBLISH_CALL, publish)
+            .expect("PHP can call the publish name");
     }
 
     fn settings(&self) -> HeldStreams {

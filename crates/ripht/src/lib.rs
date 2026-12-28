@@ -759,7 +759,7 @@ pub mod advanced {
         #[cfg(feature = "serve")]
         pub use axum::body::Bytes;
         #[cfg(feature = "serve")]
-        pub use ripht_host::{HostCall, HostCalls};
+        pub use ripht_host::{HostCall, HostCallNameError, HostCalls};
 
         pub use crate::extension::fingerprint::worker_fingerprint;
 
