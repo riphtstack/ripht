@@ -3,9 +3,10 @@
 //! A fatal ends the script with `zend_bailout`, a `longjmp` to the nearest
 //! `zend_try`. Output handlers, the header callback, an exception
 //! constructor, and a user error handler all run PHP code from inside a Ripht
-//! callback or native. Each case raises a fatal there, then proves the engine
-//! still serves: another thread executes, this thread executes, and another
-//! thread changes a setting.
+//! callback or native, and a host that changes a setting from a hook or a sink
+//! runs the error handler too. Each case raises a fatal there, then proves the
+//! engine still serves: another thread executes, this thread executes, and
+//! another thread changes a setting.
 //!
 //! Every case runs in its own child process; a case that wedges the engine
 //! would otherwise wedge every later case.
@@ -20,7 +21,11 @@ use ripht_php_sapi::native::{
     self, ArgInfo, Function, NativeType, OwnedFunction, PhpException, PhpValue,
     ReturnValue, ZvalRef,
 };
-use ripht_php_sapi::{Engine, ExecutionResult, SapiConfig, WebRequest};
+use ripht_php_sapi::{
+    AbortReason, Engine, ExecutionContext, ExecutionHooks, ExecutionMessage,
+    ExecutionResult, ResponseHeader, ResponseSink, SapiConfig, SapiError,
+    SinkResult, WebRequest,
+};
 
 const CASE_ENV: &str = "RIPHT_BAILOUT_BOUNDARY_CASE";
 const DIRECTORY_ENV: &str = "RIPHT_BAILOUT_BOUNDARY_DIRECTORY";
@@ -143,9 +148,91 @@ struct Case {
     config: fn() -> SapiConfig,
     files: &'static [(&'static str, &'static str)],
     headers: &'static [(&'static str, &'static str)],
+    /// Runs the request and returns its output and messages.
+    execute: fn(ExecutionContext) -> String,
     fatal: &'static str,
     /// Output that must follow the fatal error.
     after: &'static str,
+}
+
+fn plainly(request: ExecutionContext) -> String {
+    text(&Engine::execute(request).expect("the fatal request returns"))
+}
+
+/// Sets a time zone PHP doesn't know, whose warning runs the script's error
+/// handler.
+fn change_setting() {
+    let changed = Engine::set_ini("date.timezone", "Nowhere/Land");
+    assert!(
+        matches!(changed, Err(SapiError::IniSetFailed(_))),
+        "{changed:?}"
+    );
+}
+
+fn with_a_hook_changing_a_setting(request: ExecutionContext) -> String {
+    struct Hook;
+
+    impl ExecutionHooks for Hook {
+        fn on_script_executed(&mut self, _success: bool) {
+            change_setting();
+        }
+    }
+
+    text(
+        &Engine::execute_with_hooks(request, Hook)
+            .expect("the fatal request returns"),
+    )
+}
+
+fn with_a_sink_changing_a_setting(request: ExecutionContext) -> String {
+    #[derive(Default)]
+    struct Sink {
+        finished: bool,
+    }
+
+    impl ResponseSink for Sink {
+        fn send_headers(
+            &mut self,
+            _status: u16,
+            _headers: &[ResponseHeader],
+        ) -> SinkResult {
+            SinkResult::Continue
+        }
+
+        fn write(&mut self, _bytes: &[u8]) -> SinkResult {
+            change_setting();
+            SinkResult::Continue
+        }
+
+        fn flush(&mut self) -> SinkResult {
+            SinkResult::Continue
+        }
+
+        fn finish(&mut self) -> SinkResult {
+            self.finished = true;
+            change_setting();
+            SinkResult::Continue
+        }
+
+        fn abort(&mut self, _reason: AbortReason) {}
+
+        fn is_finished(&self) -> bool {
+            self.finished
+        }
+    }
+
+    let report = Engine::execute_with_sink(request, Sink::default())
+        .expect("the fatal request returns");
+    let output = with_messages(String::new(), &report.messages);
+    assert!(
+        report
+            .callback_panics
+            .is_empty(),
+        "the sink panicked"
+    );
+    assert!(!output.contains("the script went on"), "{output}");
+
+    output
 }
 
 fn plain() -> SapiConfig {
@@ -169,6 +256,7 @@ const CASES: &[Case] = &[
             "<?php register_shutdown_function(function () { echo 'body'; eval('function strlen() {}'); });",
         )],
         headers: &[],
+        execute: plainly,
         fatal: "Cannot redeclare",
         after: "",
     },
@@ -180,6 +268,7 @@ const CASES: &[Case] = &[
             "<?php register_shutdown_function(function () { ob_start(function ($b) { ob_start(); return $b; }); echo 'body'; fastcgi_finish_request(); });",
         )],
         headers: &[],
+        execute: plainly,
         fatal: "Cannot use output buffering",
         after: "",
     },
@@ -191,6 +280,7 @@ const CASES: &[Case] = &[
             "<?php ob_start(function ($b) { ob_start(); return $b; }); echo 'body'; fastcgi_finish_request(); echo 'after';",
         )],
         headers: &[],
+        execute: plainly,
         fatal: "Cannot use output buffering",
         after: "",
     },
@@ -202,6 +292,7 @@ const CASES: &[Case] = &[
             "<?php register_shutdown_function(function () { ob_start(function ($b) { $hold = str_repeat('x', 32 * 1024 * 1024); return $b . strlen($hold); }); echo 'body'; fastcgi_finish_request(); });",
         )],
         headers: &[],
+        execute: plainly,
         fatal: "Allowed memory size",
         after: "",
     },
@@ -219,6 +310,7 @@ const CASES: &[Case] = &[
             ),
         ],
         headers: &[],
+        execute: plainly,
         fatal: "Cannot redeclare",
         after: "",
     },
@@ -236,6 +328,7 @@ const CASES: &[Case] = &[
             ),
         ],
         headers: &[],
+        execute: plainly,
         fatal: "Cannot redeclare",
         after: "",
     },
@@ -247,6 +340,7 @@ const CASES: &[Case] = &[
             "<?php class Nest extends Exception { public static int $depth = 0; public function __construct(string $m = '', int $c = 0) { if (++self::$depth === 1) { try { ripht_throw('Nest'); } catch (Nest) {} eval('function strlen() {}'); } } } register_shutdown_function(function () { $fiber = new Fiber(function () { Fiber::suspend(); }); $fiber->start(); echo 'fiber-ok'; }); ripht_throw('Nest');",
         )],
         headers: &[],
+        execute: plainly,
         fatal: "Cannot redeclare",
         after: "fiber-ok",
     },
@@ -258,6 +352,7 @@ const CASES: &[Case] = &[
             "<?php register_shutdown_function(function () { ob_start(function ($b) { ob_start(); return $b; }); echo 'body'; ripht_finish(); });",
         )],
         headers: &[],
+        execute: plainly,
         fatal: "Cannot use output buffering",
         after: "",
     },
@@ -269,6 +364,7 @@ const CASES: &[Case] = &[
             "<?php register_shutdown_function(function () { ob_start(function ($b) { ob_start(); return $b; }); echo 'body'; ripht_finish_then_missing(); });",
         )],
         headers: &[],
+        execute: plainly,
         fatal: "Cannot use output buffering",
         after: "",
     },
@@ -280,6 +376,7 @@ const CASES: &[Case] = &[
             "<?php register_shutdown_function(function () { ob_start(function ($b) { ob_start(); return $b; }); echo 'body'; owned_finish(); });",
         )],
         headers: &[],
+        execute: plainly,
         fatal: "Cannot use output buffering",
         after: "",
     },
@@ -291,6 +388,7 @@ const CASES: &[Case] = &[
             "<?php register_shutdown_function(function () { header_register_callback(function () { eval('function strlen() {}'); }); flush(); });",
         )],
         headers: &[],
+        execute: plainly,
         fatal: "Cannot redeclare",
         after: "",
     },
@@ -302,6 +400,7 @@ const CASES: &[Case] = &[
             "<?php register_shutdown_function(function () { header_register_callback(function () { eval('function strlen() {}'); }); echo 'body'; });",
         )],
         headers: &[],
+        execute: plainly,
         fatal: "Cannot redeclare",
         after: "",
     },
@@ -317,6 +416,43 @@ const CASES: &[Case] = &[
             ("server.php", "<?php echo count($_SERVER);"),
         ],
         headers: &[("Nested[a]", "value")],
+        execute: plainly,
+        fatal: "Cannot redeclare",
+        after: "",
+    },
+    Case {
+        name: "error handler fatal under a hook changing a setting",
+        config: plain,
+        files: &[(
+            "index.php",
+            "<?php register_shutdown_function(function () { try { ripht_throw('Exception'); } catch (Exception) { echo 'shut down'; } }); set_error_handler(function () { eval('function strlen() {}'); });",
+        )],
+        headers: &[],
+        execute: with_a_hook_changing_a_setting,
+        fatal: "Cannot redeclare",
+        after: "shut down",
+    },
+    Case {
+        name: "error handler fatal under a sink write changing a setting",
+        config: plain,
+        files: &[(
+            "index.php",
+            "<?php ini_set('display_errors', '0'); set_error_handler(function () { eval('function strlen() {}'); }); register_shutdown_function(function () { echo 'body'; error_log('the script went on'); });",
+        )],
+        headers: &[],
+        execute: with_a_sink_changing_a_setting,
+        fatal: "Cannot redeclare",
+        after: "",
+    },
+    Case {
+        name: "error handler fatal under a sink finish changing a setting",
+        config: plain,
+        files: &[(
+            "index.php",
+            "<?php ini_set('display_errors', '0'); set_error_handler(function () { eval('function strlen() {}'); }); register_shutdown_function(function () { fastcgi_finish_request(); error_log('the script went on'); });",
+        )],
+        headers: &[],
+        execute: with_a_sink_changing_a_setting,
         fatal: "Cannot redeclare",
         after: "",
     },
@@ -328,8 +464,14 @@ fn hello() -> PathBuf {
 }
 
 fn text(result: &ExecutionResult) -> String {
-    let mut text = result.text();
-    for message in result.messages() {
+    with_messages(result.text(), result.messages())
+}
+
+fn with_messages<'a>(
+    mut text: String,
+    messages: impl IntoIterator<Item = &'a ExecutionMessage>,
+) -> String {
+    for message in messages {
         text.push('\n');
         text.push_str(&message.message);
     }
@@ -367,8 +509,7 @@ fn run_case(case: &Case, directory: &Path) {
         .build(&script)
         .unwrap();
 
-    let failed = Engine::execute(request).expect("the fatal request returns");
-    let output = text(&failed);
+    let output = (case.execute)(request);
     let fatal_at = output
         .find(case.fatal)
         .unwrap_or_else(|| {

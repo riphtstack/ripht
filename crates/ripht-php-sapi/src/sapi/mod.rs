@@ -1194,7 +1194,8 @@ impl Engine {
     /// [`SapiError::WrongThread`] while a script runs or another thread holds
     /// the engine, [`SapiError::InvalidIniKey`] or [`SapiError::InvalidIniValue`]
     /// for embedded NUL bytes, or [`SapiError::IniSetFailed`] if PHP rejects
-    /// the directive.
+    /// the directive or its warning ends in a fatal error in the script's error
+    /// handler.
     pub fn set_ini(
         key: impl Into<Vec<u8>>,
         value: impl Into<Vec<u8>>,
@@ -1225,12 +1226,10 @@ impl Engine {
                 ));
             }
 
-            let result = ffi::zend_alter_ini_entry_chars(
+            let result = ffi::ripht_sapi_change_ini_entry(
                 name,
                 value_cstr.as_ptr(),
                 v_str.len(),
-                ffi::ZEND_INI_USER | ffi::ZEND_INI_SYSTEM,
-                ffi::ZEND_INI_STAGE_RUNTIME,
             );
 
             if result != ffi::SUCCESS {

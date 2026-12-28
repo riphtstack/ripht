@@ -1,7 +1,7 @@
 //! PHP code a native runs can't switch fibers.
 //!
-//! Converting a native's arguments and finishing the response from one both
-//! run PHP code while the native's call is open. The engine's entries end in
+//! Converting a native's arguments, finishing the response and changing a
+//! setting from one all run PHP code while the native's call is open. The engine's entries end in
 //! the reverse order they began, so a switch there throws PHP's `FiberError`.
 //! Fibers switch again once the call has ended.
 
@@ -22,9 +22,15 @@ static TAKES_TEXT: [ArgInfo; 2] = [
     ArgInfo::required(c"text".as_ptr(), NativeType::String),
 ];
 static RETURNS_BOOL: [ArgInfo; 1] = [ArgInfo::return_type(NativeType::Bool, 0)];
+static TAKES_NAME: [ArgInfo; 2] = [
+    ArgInfo::return_type(NativeType::Bool, 1),
+    ArgInfo::required(c"name".as_ptr(), NativeType::String),
+];
 
-/// `take_text(string $text): int` returns the length of `$text`, and
-/// `finish(): bool` finishes the response.
+/// `take_text(string $text): int` returns the length of `$text`,
+/// `finish(): bool` finishes the response, and
+/// `change_time_zone(string $name): bool` sets `date.timezone`, which warns
+/// about a name PHP doesn't know.
 fn start() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
@@ -46,6 +52,16 @@ fn start() {
                     &RETURNS_BOOL,
                     0,
                     |call| Ok(PhpValue::Bool(call.finish_current_request())),
+                ),
+                OwnedFunction::throwing_parsed(
+                    c"change_time_zone",
+                    &TAKES_NAME,
+                    1,
+                    |call| {
+                        let name = call.typed_arg(1, ZvalRef::string)?;
+                        let changed = Engine::set_ini("date.timezone", name);
+                        Ok(PhpValue::Bool(changed.is_ok()))
+                    },
                 ),
             ]
         };
@@ -155,6 +171,22 @@ fn finishing_the_response_keeps_other_threads_out() {
     assert_eq!(log, BLOCKED);
 }
 
+#[test]
+fn changing_a_setting_keeps_other_threads_out() {
+    // PHP unsets an error handler while it runs, so it sets itself again.
+    let (log, answer) = interleave(
+        "$handler = function () use (&$handler) {
+            set_error_handler($handler);
+            Fiber::suspend();
+        };
+        set_error_handler($handler);
+        change_time_zone('Nowhere/Land');",
+    );
+
+    assert!(matches!(answer, Err(SapiError::WrongThread)), "{answer:?}");
+    assert_eq!(log, BLOCKED.repeat(2));
+}
+
 /// The inner call's end leaves the outer call's block in place.
 #[test]
 fn a_nested_call_keeps_the_outer_call_blocked() {
@@ -205,6 +237,10 @@ fn fibers_switch_again_once_the_call_has_ended() {
         (
             "reaches the memory limit",
             "take_text(new Converts(function () { ini_set('memory_limit', '8M'); return str_repeat('x', 32 << 20); }));",
+        ),
+        (
+            "ends in a fatal error while changing a setting",
+            "set_error_handler(function () { eval('function strlen() {}'); }); change_time_zone('Nowhere/Land');",
         ),
         (
             "finishes the response",
