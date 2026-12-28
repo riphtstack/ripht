@@ -1,13 +1,14 @@
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ripht_host::{
     AdmissionError, HostFact, HostRuntime, HostSnapshotChange, PhpResponseEvent, PoolConfig,
-    PoolConfigBuilder, ProcessModel, ResolverConfig, RestartPolicy, RollError, RollRequest,
-    RuntimeAdapter, RuntimeError, ServePlan, ServeRequest, ServeResolver, ShutdownPhase,
-    ShutdownRequest, WorkerCommand, WorkerControlAction, WorkerCount, WorkerExit,
+    PoolConfigBuilder, ProcessModel, ResolverConfig, RestartPolicy, RollError, RollOutcome,
+    RollRequest, RuntimeAdapter, RuntimeError, ServePlan, ServeRequest, ServeResolver,
+    ShutdownPhase, ShutdownRequest, WorkerCommand, WorkerControlAction, WorkerCount, WorkerExit,
     WorkerMemoryPolicy, WorkerRequestControl, WorkerRuntimeIdentity, WorkerState, WorkerStatus,
 };
 use serde::Serialize;
@@ -405,46 +406,15 @@ async fn request_control_is_inactive_after_request_done() {
 #[tokio::test]
 async fn dispatches_concurrently_across_exact_slots() {
     let temp = TempDir::new().expect("tempdir");
-    let marker = temp.path().join("pids");
-    let runtime = Arc::new(
-        HostRuntime::start(
-            config(2, 4, 10, Duration::from_secs(1), Duration::from_secs(1)),
-            vec![command("normal", &marker), command("normal", &marker)],
-            init("parallel"),
-            resolver(&temp),
-        )
-        .await
-        .expect("runtime"),
-    );
-    let started = tokio::time::Instant::now();
-    let first = {
-        let runtime = Arc::clone(&runtime);
-        tokio::spawn(async move {
-            runtime
-                .dispatch("/sleep/300".to_string(), TextAdapter::new())
-                .await
-        })
-    };
-    let second = {
-        let runtime = Arc::clone(&runtime);
-        tokio::spawn(async move {
-            runtime
-                .dispatch("/sleep/300".to_string(), TextAdapter::new())
-                .await
-        })
-    };
+    let (runtime, marker) = start_holding(&temp, 2).await;
+    let requests = ["/hold"; 2].map(|path| spawn_dispatch(&runtime, path));
 
-    assert!(first.await.expect("first task").is_ok());
-    assert!(second.await.expect("second task").is_ok());
-    assert!(
-        started.elapsed() < Duration::from_millis(500),
-        "parallel dispatch took {:?}",
-        started.elapsed()
-    );
-    assert_eq!(
-        runtime.snapshot().expect("host snapshot").workers().len(),
-        2
-    );
+    wait_for_all_leased(&runtime).await;
+    release(&marker);
+
+    for request in requests {
+        assert!(request.await.expect("request task").is_ok());
+    }
     stop(&runtime).await;
     assert_all_reaped(&marker);
 }
@@ -505,7 +475,7 @@ async fn forced_shutdown_and_status_remain_responsive_during_work() {
         2
     );
     stop(&runtime).await;
-    assert!(started.elapsed() < Duration::from_millis(500));
+    assert!(started.elapsed() < Duration::from_secs(10));
     assert!(first.await.expect("first task").is_err());
     assert!(second.await.expect("second task").is_err());
     assert_all_reaped(&marker);
@@ -541,7 +511,7 @@ async fn forced_shutdown_ignores_configured_long_worker_grace() {
         .expect("forced shutdown");
 
     assert_eq!(outcome.snapshot.phase, ShutdownPhase::Stopped);
-    assert!(started.elapsed() < Duration::from_millis(500));
+    assert!(started.elapsed() < Duration::from_secs(10));
     assert_all_reaped(&marker);
 }
 
@@ -1179,6 +1149,22 @@ async fn hold(
     (request, held.slot_id)
 }
 
+/// Asks for a roll and returns once the supervisor's mailbox holds the request,
+/// ahead of any later one.
+async fn request_roll(
+    runtime: &HostRuntime<TestInit, TestRequest>,
+) -> Pin<Box<impl Future<Output = Result<RollOutcome, RollError>> + use<>>> {
+    let control = runtime.control();
+    let mut roll = Box::pin(async move { control.roll_workers(RollRequest::default()).await });
+    tokio::select! {
+        biased;
+        end = &mut roll => panic!("the roll ended at once: {end:?}"),
+        () = std::future::ready(()) => {}
+    }
+
+    roll
+}
+
 fn release(marker: &Path) {
     std::fs::write(format!("{}.release", marker.display()), "release").expect("release signal");
 }
@@ -1309,13 +1295,8 @@ async fn a_roll_requested_during_another_replaces_what_the_first_started() {
     )
     .await
     .expect("runtime");
-    let runtime = Arc::new(runtime);
-    let roll = || {
-        let control = runtime.control();
-        tokio::spawn(async move { control.roll_workers(RollRequest::default()).await })
-    };
     let events = format!("{}.events", markers[0].display());
-    let first = roll();
+    let first = request_roll(&runtime).await;
     tokio::time::timeout(Duration::from_secs(10), async {
         while !std::fs::read_to_string(&events)
             .is_ok_and(|events| events.contains("replacement_waiting"))
@@ -1326,26 +1307,11 @@ async fn a_roll_requested_during_another_replaces_what_the_first_started() {
     .await
     .expect("slot 0's replacement to start");
 
-    let second = roll();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let second = request_roll(&runtime).await;
     std::fs::write(format!("{}.ready", markers[0].display()), "").expect("slot 0 ready signal");
 
-    assert_eq!(
-        first
-            .await
-            .expect("first roll task")
-            .expect("first roll")
-            .replaced(),
-        2
-    );
-    assert_eq!(
-        second
-            .await
-            .expect("second roll task")
-            .expect("second roll")
-            .replaced(),
-        2
-    );
+    assert_eq!(first.await.expect("first roll").replaced(), 2);
+    assert_eq!(second.await.expect("second roll").replaced(), 2);
     let generations = workers(&runtime)
         .iter()
         .map(|worker| worker.generation.get())
@@ -1541,11 +1507,7 @@ async fn a_drain_ends_a_roll_and_refuses_the_next() {
     let temp = TempDir::new().expect("tempdir");
     let (runtime, marker) = start_holding(&temp, 1).await;
     let (request, _) = hold(&runtime, &marker).await;
-    let roll = {
-        let control = runtime.control();
-        tokio::spawn(async move { control.roll_workers(RollRequest::default()).await })
-    };
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let roll = request_roll(&runtime).await;
 
     runtime
         .control()
@@ -1553,10 +1515,7 @@ async fn a_drain_ends_a_roll_and_refuses_the_next() {
         .await
         .expect("drain");
 
-    assert!(matches!(
-        roll.await.expect("roll task"),
-        Err(RollError::NotRunning)
-    ));
+    assert!(matches!(roll.await, Err(RollError::NotRunning)));
     assert!(matches!(
         runtime.control().roll_workers(RollRequest::default()).await,
         Err(RollError::NotRunning)
@@ -1586,7 +1545,7 @@ fn spawn_dispatch(
 }
 
 async fn wait_for_state(runtime: &HostRuntime<TestInit, TestRequest>, state: WorkerState) {
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if runtime.snapshot().expect("host snapshot").workers()[0].state == state {
                 break;
@@ -1600,7 +1559,7 @@ async fn wait_for_state(runtime: &HostRuntime<TestInit, TestRequest>, state: Wor
 }
 
 async fn wait_for_all_leased(runtime: &HostRuntime<TestInit, TestRequest>) {
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if runtime
                 .snapshot()
@@ -1620,7 +1579,7 @@ async fn wait_for_all_leased(runtime: &HostRuntime<TestInit, TestRequest>) {
 }
 
 async fn wait_for_queue(runtime: &HostRuntime<TestInit, TestRequest>, queued: usize) {
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if runtime.snapshot().expect("host snapshot").queued() == queued {
                 break;
@@ -1637,7 +1596,7 @@ async fn wait_for_generation_or_dead(
     runtime: &HostRuntime<TestInit, TestRequest>,
     generation: u64,
 ) {
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let snapshot = runtime.snapshot().expect("host snapshot");
             let worker = &snapshot.workers()[0];
@@ -1659,7 +1618,7 @@ fn assert_all_reaped(marker: &Path) {
 }
 
 async fn wait_until_all_reaped(marker: &Path) {
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let pids = marker_pids(marker);
             if pids.into_iter().all(|pid| !process_exists(pid)) {

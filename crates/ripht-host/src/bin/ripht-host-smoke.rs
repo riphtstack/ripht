@@ -1097,20 +1097,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     )
                     .into_bytes()
                 }
-                path if path.contains("/sleep/") => {
-                    let millis = path
-                        .rsplit_once('/')
-                        .and_then(|(_, millis)| millis.parse::<u64>().ok())
-                        .unwrap_or(250);
-                    std::thread::sleep(std::time::Duration::from_millis(millis));
-
-                    format!(
-                        "pid-{}:generation-{}:{path}",
-                        std::process::id(),
-                        identity.generation().get()
-                    )
-                    .into_bytes()
-                }
                 path => received_control.map_or_else(
                     || format!("generation-{}:{path}", identity.generation().get()).into_bytes(),
                     |action| action.as_bytes().to_vec(),

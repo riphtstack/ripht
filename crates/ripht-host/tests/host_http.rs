@@ -2852,8 +2852,11 @@ async fn production_router_serves_static_and_dynamic_requests_concurrently() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(2, 2, Duration::from_secs(1)),
-            vec![command(&marker), command(&marker)],
+            config(2, 2, Duration::from_secs(10)),
+            vec![
+                command_mode("hold-request", &marker),
+                command_mode("hold-request", &marker),
+            ],
             TestInit {
                 application: "http",
             },
@@ -2888,12 +2891,14 @@ async fn production_router_serves_static_and_dynamic_requests_concurrently() {
     assert!(head_refusal.ends_with("\r\n\r\n"));
     assert_has_date(&head_refusal);
 
-    let started = tokio::time::Instant::now();
-    let (first, second) = tokio::join!(
-        request(address, "/sleep/150"),
-        request(address, "/sleep/150")
+    let (first, second, ()) = tokio::join!(
+        request(address, "/hold"),
+        request(address, "/hold"),
+        async {
+            wait_for_marker_count(&marker, "hold_entered", 2).await;
+            std::fs::write(format!("{}.release", marker.display()), "").expect("release signal");
+        }
     );
-    assert!(started.elapsed() < Duration::from_millis(275));
     assert!(first.starts_with("HTTP/1.1 200"));
     assert!(second.starts_with("HTTP/1.1 200"));
     assert_has_date(&first);

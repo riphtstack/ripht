@@ -597,7 +597,8 @@ async fn a_lost_template_takes_its_workers_and_a_new_one_serves_new_code(root: &
 }
 
 async fn workers_killed_while_compiling_leave_the_cache_whole(root: &Path) -> Outcome {
-    const DURATION: Duration = Duration::from_secs(3);
+    const KILLS: usize = 60;
+    const CORRECT_BODIES: usize = 100;
 
     let served = Arc::new(Pool::forked(2).start(root).await?);
     let expected: String = (0..40)
@@ -606,7 +607,6 @@ async fn workers_killed_while_compiling_leave_the_cache_whole(root: &Path) -> Ou
         .join(",");
     let stop = Arc::new(AtomicBool::new(false));
     let correct = Arc::new(AtomicUsize::new(0));
-    let killed = Arc::new(AtomicUsize::new(0));
     let mut tasks = tokio::task::JoinSet::new();
 
     for client in 0..4 {
@@ -633,53 +633,41 @@ async fn workers_killed_while_compiling_leave_the_cache_whole(root: &Path) -> Ou
             Ok::<_, String>(())
         });
     }
-    {
-        let (served, stop, killed) = (Arc::clone(&served), Arc::clone(&stop), Arc::clone(&killed));
-        tasks.spawn(async move {
-            let mut round = 0_usize;
-            while !stop.load(Ordering::Relaxed) {
-                tokio::time::sleep(Duration::from_millis(40)).await;
-                let Ok(snapshot) = served.runtime.snapshot() else {
-                    continue;
-                };
-                let busy = snapshot
-                    .workers()
-                    .iter()
-                    .filter(|worker| worker.state == WorkerState::Leased)
-                    .find_map(|worker| worker.pid);
-                if let Some(pid) = busy {
-                    round += 1;
-                    // Two segmentation faults among the kills; each costs a
-                    // crash report on macOS.
-                    let fault = if round.is_multiple_of(20) && round <= 40 {
-                        libc::SIGSEGV
-                    } else {
-                        libc::SIGKILL
-                    };
-                    signal(pid, fault);
-                    killed.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            Ok(())
-        });
+    let mut killed = 0_usize;
+    while killed < KILLS {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let busy = served
+            .workers()?
+            .into_iter()
+            .find(|worker| worker.state == WorkerState::Leased)
+            .and_then(|worker| worker.pid);
+        if let Some(pid) = busy {
+            killed += 1;
+            // Two segmentation faults among the kills; each costs a crash
+            // report on macOS.
+            let fault = if matches!(killed, 20 | 40) {
+                libc::SIGSEGV
+            } else {
+                libc::SIGKILL
+            };
+            signal(pid, fault);
+        }
     }
-
-    tokio::time::sleep(DURATION).await;
+    wait_for(
+        || correct.load(Ordering::Relaxed) >= CORRECT_BODIES,
+        "correct bodies between the crashes",
+    )
+    .await?;
     stop.store(true, Ordering::Relaxed);
     while let Some(task) = tasks.join_next().await {
         task??;
     }
     served.idle_pids(&BTreeSet::new()).await?;
     let (status, body) = served.get("/stress.php").await?;
-    let (correct, killed) = (
-        correct.load(Ordering::Relaxed),
-        killed.load(Ordering::Relaxed),
-    );
+    let correct = correct.load(Ordering::Relaxed);
     eprintln!("forked_workers: {killed} workers killed mid-request, {correct} correct bodies");
 
     assert_eq!((status, body), (200, format!("{expected} 0")));
-    assert!(killed >= 10, "only {killed} kills");
-    assert!(correct >= 100, "only {correct} correct bodies");
 
     Arc::into_inner(served)
         .ok_or("the pool is still shared")?
