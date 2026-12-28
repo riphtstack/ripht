@@ -12,14 +12,7 @@ pub struct ProjectRoot(PathBuf);
 
 impl ProjectRoot {
     /// Canonicalizes `path` and verifies that it points to an existing directory.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DiscoveryError::PathContainsNul`],
-    /// [`DiscoveryError::ResolveProjectPath`], or
-    /// [`DiscoveryError::ProjectPathNotDirectory`] if `path` is invalid or does
-    /// not refer to a directory.
-    pub fn try_from_path(path: &Path) -> Result<Self, DiscoveryError> {
+    pub(crate) fn try_from_path(path: &Path) -> Result<Self, DiscoveryError> {
         resolve_directory(path).map(Self)
     }
 

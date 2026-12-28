@@ -109,9 +109,11 @@ pub struct ApplicationPlan {
 }
 
 impl ApplicationPlan {
-    /// Creates a new plan from discovered project metadata, resolved
-    /// environment variables, and the selected PHP runtime identity.
-    pub fn new(descriptor: ProjectDescriptor, env_vars: EnvVars, runtime: RuntimeIdentity) -> Self {
+    pub(crate) fn new(
+        descriptor: ProjectDescriptor,
+        env_vars: EnvVars,
+        runtime: RuntimeIdentity,
+    ) -> Self {
         Self {
             descriptor,
             env_vars,

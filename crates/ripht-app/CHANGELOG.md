@@ -9,6 +9,15 @@
 
 ### Removed
 
+- `ApplicationPlan::new`. Use `App::into_plan`.
+- `ProjectRoot::try_from_path`. `App::discover` and `App::at` return the root in
+  `App::descriptor`.
+- `ComposerProject::declares_requirement`. Search
+  `ComposerProject::requirements`.
+- `DotenvFile::source`, `DotenvFile::is_required`,
+  `EntrypointPolicy::console_candidates` and
+  `EntrypointPolicy::public_root_candidates`, which returned the values passed to
+  the constructor.
 - `discover_from`, `ProjectDiscovery`, `ProjectSelection` and
   `ProjectCandidate`. `App::discover` reads the Composer project at or above a
   directory, and `App::at` reads the one in it.

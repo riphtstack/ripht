@@ -392,16 +392,6 @@ impl DotenvFile {
             required: true,
         }
     }
-
-    /// Returns the source label and path for this `.env` file.
-    pub fn source(&self) -> &EnvVarSource {
-        &self.source
-    }
-
-    /// Returns `true` if a missing file should fail [`EnvVarsBuilder::build`].
-    pub fn is_required(&self) -> bool {
-        self.required
-    }
 }
 
 /// Stacks `.env` files and named in-memory layers into an immutable
