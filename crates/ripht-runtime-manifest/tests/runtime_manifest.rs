@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
-use ripht_runtime_manifest::cargo_selection::{CargoPrefixOrigin, prefix_diagnostic};
+use ripht_runtime_manifest::cargo_selection::{
+    CargoPrefixOrigin, STORE_ENV, managed_php_prefix, prefix_diagnostic,
+};
 use ripht_runtime_manifest::{
     LINK_OWNER_ENV, LINK_PLAN, LINK_PLAN_SCHEMA_VERSION, LINUX_REQUIRED_LINK_DIRECTIVES,
     LinkPlanGenerateError, LinkPlanInput, LinkPlanOutput, LinkPlanSchema,
@@ -94,15 +96,26 @@ fn cargo_recovery_uses_the_rejected_php_branch_when_known() {
 
 #[test]
 fn a_php_below_its_security_floor_asks_for_a_newer_ripht_first() {
-    let error = PrefixSelectionError::ExplicitInvalid {
-        prefix: PathBuf::from("php"),
-        cause: PrefixValidationError::PhpRelease(PrefixReleaseError::Release(
+    let prefix = PathBuf::from("php");
+    let cause = || {
+        PrefixValidationError::PhpRelease(PrefixReleaseError::Release(
             ensure_php_release("8.5.0").unwrap_err(),
-        )),
+        ))
     };
+    let errors = [
+        PrefixSelectionError::ExplicitInvalid {
+            prefix: prefix.clone(),
+            cause: cause(),
+        },
+        PrefixSelectionError::SelectedInvalid {
+            version: "8.5",
+            prefix,
+            cause: cause(),
+        },
+    ];
 
-    for target_os in ["macos", "windows"] {
-        let message = prefix_diagnostic(&error, CargoPrefixOrigin::Managed, target_os, Some("8.5"));
+    for (error, target_os) in errors.iter().zip(["macos", "windows"]) {
+        let message = prefix_diagnostic(error, CargoPrefixOrigin::Managed, target_os, Some("8.5"));
         assert!(
             message.ends_with(
                 "Update Ripht, then run `ripht use 8.5` in this project: each Ripht release installs its own PHP builds."
@@ -1609,14 +1622,85 @@ fn unknown_version_selectors_fail_listing_the_accepted_values() {
 }
 
 #[test]
-fn an_explicit_prefix_wins_over_any_version_selector() {
+fn an_explicit_prefix_must_hold_the_php_version_the_selector_names() {
     let explicit = Path::new("/opt/php");
+    let candidates = |version| prefix_candidates(None, version, Some(explicit));
 
-    for version in [None, Some("8.5"), Some("8.6"), Some("9.9")] {
+    assert_eq!(
+        candidates(None),
+        Ok(PrefixCandidates::Explicit(explicit.to_path_buf()))
+    );
+    for version in PHP_VERSION_SELECTORS {
         assert_eq!(
-            prefix_candidates(Some("/home/dev"), version, Some(explicit)),
-            Ok(PrefixCandidates::Explicit(explicit.to_path_buf())),
-            "{version:?}"
+            candidates(Some(version)),
+            Ok(PrefixCandidates::Selected {
+                version,
+                prefix: explicit.to_path_buf(),
+            })
+        );
+    }
+    assert_eq!(
+        candidates(Some("9.9")),
+        Err(PhpVersionSelectionError::Unsupported("9.9".to_owned()))
+    );
+}
+
+#[test]
+fn a_selected_build_of_another_php_version_names_the_settings_that_disagree() {
+    let (_prefix_dir, prefix) = prefix("selected-build-version");
+    let candidates = prefix_candidates(None, Some("8.4"), Some(&prefix)).unwrap();
+    let error = select_php_prefix("macos", "aarch64", "", &candidates, never_queried).unwrap_err();
+
+    for (origin, recovery) in [
+        (
+            CargoPrefixOrigin::Explicit,
+            "RIPHT_PHP_SAPI_PREFIX selects this prefix. Unset RIPHT_PHP_VERSION to link PHP 8.5.14, or set RIPHT_PHP_SAPI_PREFIX to a PHP 8.4 prefix.",
+        ),
+        (
+            CargoPrefixOrigin::Environment,
+            "RIPHT_PHP_BUILD selects this build. Unset RIPHT_PHP_VERSION to link PHP 8.5.14, or set RIPHT_PHP_BUILD to a PHP 8.4 build.",
+        ),
+        (
+            CargoPrefixOrigin::Managed,
+            "`ripht use` selected this build. Unset RIPHT_PHP_VERSION to link PHP 8.5.14, or run `ripht use 8.4` in this project.",
+        ),
+    ] {
+        for target_os in ["macos", "linux", "windows"] {
+            assert_eq!(
+                prefix_diagnostic(&error, origin, target_os, Some("8.4")),
+                format!(
+                    "Cargo can't link the PHP build at '{}'.\nRIPHT_PHP_VERSION_BRANCH_MISMATCH: the prefix holds PHP 8.5.14, and RIPHT_PHP_VERSION=8.4 selects another branch\n{recovery}",
+                    prefix.display()
+                )
+            );
+        }
+    }
+}
+
+#[test]
+fn a_build_store_setting_that_names_no_folder_is_refused() {
+    let home = TempDir::new().unwrap();
+    let missing = home.path().join("missing");
+    let file = home.path().join("file");
+    fs::write(&file, "").unwrap();
+    let selected = |store: &Path| {
+        managed_php_prefix(
+            Some(home.path()),
+            |name| (name == STORE_ENV).then(|| store.into()),
+            |_| {},
+        )
+        .map(|prefix| prefix.is_some())
+        .map_err(|error| error.to_string())
+    };
+
+    assert_eq!(selected(home.path()), Ok(false));
+    for store in [missing, file] {
+        assert_eq!(
+            selected(&store),
+            Err(format!(
+                "RIPHT_BUILD_STORE must name an existing folder: {}",
+                store.display()
+            ))
         );
     }
 }
