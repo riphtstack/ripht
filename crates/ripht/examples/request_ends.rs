@@ -100,7 +100,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 fn hold(end: &'static str, dir: &Path, port: u16) -> Result<ExecutionReport, Box<dyn Error>> {
     let control = Arc::new(ExecutionControl::default());
     let options = ExecutionOptions::default().control(Arc::clone(&control));
-    let canceller = (end == "cancel").then(|| {
+    let canceler = (end == "cancel").then(|| {
         let dir = dir.to_path_buf();
         thread::spawn(move || -> Result<(), String> {
             wait_for(&dir.join("ready"))?;
@@ -115,8 +115,8 @@ fn hold(end: &'static str, dir: &Path, port: u16) -> Result<ExecutionReport, Box
         BufferedResponseSink::with_capacity(0),
         options,
     )?;
-    if let Some(canceller) = canceller {
-        canceller
+    if let Some(canceler) = canceler {
+        canceler
             .join()
             .map_err(|_| "the canceling thread panicked")??;
     }

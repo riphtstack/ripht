@@ -25,13 +25,14 @@ process = ["dep:ripht-host"]
 terminal = ["dep:ripht-terminal"]
 watch = ["dep:ripht-host", "ripht-host/watch"]
 extension = []
-serve = ["app", "run", "runtime", "process", "php-build", "extension", "ripht-host/http", "dep:axum", "dep:tokio", "tokio/rt-multi-thread", "tokio/signal", "tokio/macros", "dep:ripht-php-worker", "dep:serde", "dep:tracing", "dep:windows-sys"]
+embed = ["app", "run", "dep:ripht-build"]
+serve = ["app", "run", "runtime", "process", "php-build", "embed", "extension", "ripht-host/http", "dep:axum", "dep:tokio", "tokio/rt-multi-thread", "tokio/signal", "tokio/macros", "dep:ripht-php-worker", "dep:serde", "dep:tracing", "dep:windows-sys"]
 php-build = ["runtime", "dep:ripht-build", "dep:ripht-host", "ripht-host/php-build"]
 build-contract = ["runtime"]
-native-functions = ["run", "extension", "process", "ripht-php-sapi/serde-json", "dep:getrandom", "dep:hex", "dep:hmac", "dep:libc", "dep:nix", "dep:polling", "dep:rustix", "dep:sha2", "dep:socket2", "dep:tokio", "dep:windows-sys"]
+native = ["run", "extension", "process", "ripht-php-sapi/serde-json", "dep:getrandom", "dep:hex", "dep:hmac", "dep:libc", "dep:nix", "dep:polling", "dep:rustix", "dep:sha2", "dep:socket2", "dep:tokio", "dep:windows-sys"]
 transform = ["app", "run", "dep:mago-text-edit"]
 private-process-events = ["process"]
-full = ["app", "ast", "env", "extension", "serve", "php-build", "build", "build-contract", "native-functions", "terminal", "transform", "watch"]
+full = ["app", "ast", "embed", "env", "extension", "serve", "php-build", "build", "build-contract", "native", "terminal", "transform", "watch"]
 
 [dependencies]
 thiserror.workspace = true
@@ -129,43 +130,43 @@ required-features = ["serve"]
 [[test]]
 name = "embedded_app"
 path = "tests/embedded_app.rs"
-required-features = ["app", "run", "php-build"]
+required-features = ["embed"]
 
 [[test]]
 name = "embedded_app_serve"
 path = "tests/embedded_app_serve.rs"
 harness = false
-required-features = ["serve", "native-functions"]
+required-features = ["serve", "native"]
 
 [[test]]
 name = "engine_extension_serve"
 path = "tests/engine_extension_serve.rs"
 harness = false
-required-features = ["serve", "native-functions"]
+required-features = ["serve", "native"]
 
 [[test]]
 name = "engine_floor"
 path = "tests/engine_floor.rs"
 harness = false
-required-features = ["native-functions"]
+required-features = ["native"]
 
 [[test]]
 name = "engine_floor_serve"
 path = "tests/engine_floor_serve.rs"
 harness = false
-required-features = ["serve", "native-functions"]
+required-features = ["serve", "native"]
 
 [[test]]
 name = "environment_threads"
 path = "tests/environment_threads.rs"
 harness = false
-required-features = ["serve", "native-functions"]
+required-features = ["serve", "native"]
 
 [[test]]
 name = "engine_host_control"
 path = "tests/engine_host_control.rs"
 harness = false
-required-features = ["serve", "native-functions"]
+required-features = ["serve", "native"]
 
 [[example]]
 name = "discover_app"
@@ -221,15 +222,15 @@ required-features = ["serve"]
 
 [[example]]
 name = "native_php_function"
-required-features = ["native-functions"]
+required-features = ["native"]
 
 [[example]]
 name = "php_functions"
-required-features = ["app", "native-functions"]
+required-features = ["app", "native"]
 
 [[example]]
 name = "php_classes"
-required-features = ["app", "native-functions"]
+required-features = ["app", "native"]
 
 [[example]]
 name = "engine_ini"
@@ -237,7 +238,7 @@ required-features = ["app", "run"]
 
 [[example]]
 name = "serve_functions"
-required-features = ["serve", "native-functions"]
+required-features = ["serve", "native"]
 
 [[example]]
 name = "compile_transform"
@@ -290,7 +291,7 @@ required-features = ["serve"]
 name = "app_php_ini"
 path = "tests/app_php_ini.rs"
 harness = false
-required-features = ["serve", "native-functions"]
+required-features = ["serve", "native"]
 
 [[test]]
 name = "app_worker_roll"
@@ -332,13 +333,13 @@ required-features = ["serve"]
 name = "app_host_calls"
 path = "tests/app_host_calls.rs"
 harness = false
-required-features = ["serve", "native-functions"]
+required-features = ["serve", "native"]
 
 [[test]]
 name = "app_held_streams"
 path = "tests/app_held_streams.rs"
 harness = false
-required-features = ["serve", "native-functions"]
+required-features = ["serve", "native"]
 
 [[test]]
 name = "app_transform"
@@ -350,4 +351,4 @@ required-features = ["transform"]
 name = "app_transform_serve"
 path = "tests/app_transform_serve.rs"
 harness = false
-required-features = ["serve", "native-functions", "transform"]
+required-features = ["serve", "native", "transform"]

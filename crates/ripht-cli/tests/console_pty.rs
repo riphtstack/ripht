@@ -48,6 +48,8 @@ fn run_on_pty(application: &std::path::Path, slave: &OwnedFd, master: OwnedFd) -
     );
     command
         .arg("run")
+        .arg("--child-entry")
+        .arg("TestChild\\Entry::main")
         .arg(application.join("main.php"))
         .stdin(stdio())
         .stdout(stdio())

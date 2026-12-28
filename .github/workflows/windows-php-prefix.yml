@@ -400,7 +400,7 @@ jobs:
       - name: Run the runtime floor unit tests
         if: ${{ !cancelled() }}
         shell: pwsh
-        run: cargo test --locked -p ripht --features native-functions --lib extension::floor -- --test-threads=1
+        run: cargo test --locked -p ripht --features native --lib extension::floor -- --test-threads=1
 
       # The Windows terminal matrix runs even when a PHP step failed, so one
       # dispatch reports both; it doesn't depend on the PHP branch, so it runs once.

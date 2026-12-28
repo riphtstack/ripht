@@ -1,5 +1,5 @@
 //! Async host calls: PHP requests invoking shared Rust handlers on the HTTP
-//! server's Tokio runtime (requires both `serve` and `native-functions` on
+//! server's Tokio runtime (requires both `serve` and `native` on
 //! `ripht` for PHP workers to call them).
 //!
 //! While offload jobs and duplex channels run inside each PHP worker process, a
@@ -44,7 +44,7 @@ use super::set::{ExtensionRegistry, RegisteredExtensions};
 
 /// Registry handle for async Rust handlers that run in the HTTP server process
 /// and are called from PHP via `Ripht\Host\Native\call` (requires both `serve`
-/// and `native-functions` on `ripht`).
+/// and `native` on `ripht`).
 ///
 /// Obtained from [`ExtensionRegistry::host_calls`] by an extension that
 /// declared [`Capability::HostCall`]. See [`HostCalls`] for the server-side
@@ -56,7 +56,7 @@ use super::set::{ExtensionRegistry, RegisteredExtensions};
 /// use ripht::App;
 /// use ripht::advanced::extension::{Bytes, HostCall};
 /// use ripht::extension::{
-///     Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
+///     Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName,
 ///     ExtensionRegistry, ExtensionSet, ExtensionVersion,
 /// };
 ///
@@ -64,7 +64,7 @@ use super::set::{ExtensionRegistry, RegisteredExtensions};
 ///
 /// struct Visits;
 ///
-/// impl EngineExtension for Visits {
+/// impl Extension for Visits {
 ///     fn descriptor(&self) -> ExtensionDescriptor {
 ///         let name = ExtensionName::new("visits").expect("valid name");
 ///         ExtensionDescriptor::new(name, ExtensionVersion::new(1, 0, 0))
@@ -72,7 +72,7 @@ use super::set::{ExtensionRegistry, RegisteredExtensions};
 ///     }
 ///
 ///     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
-///         registry.host_calls()?.handler("visits", |_call: HostCall| async {
+///         registry.host_calls()?.register("visits", |_call: HostCall| async {
 ///             let count = VISITS.fetch_add(1, Ordering::Relaxed) + 1;
 ///             Ok(Bytes::from(count.to_string()))
 ///         })
@@ -81,7 +81,7 @@ use super::set::{ExtensionRegistry, RegisteredExtensions};
 ///
 /// fn main() -> ripht::Result<()> {
 ///     let app = App::discover("hello")?
-///         .extensions(|| ExtensionSet::default().extension(Visits).build());
+///         .extensions(|| ExtensionSet::new().add(Visits).build());
 ///     app.serve("127.0.0.1:8747").workers(4).run()
 /// }
 /// ```
@@ -148,7 +148,7 @@ impl HostCallRegistry<'_> {
     /// Returns [`ExtensionError::InvalidRegistration`] if `name` breaks the
     /// extension-name rule, or [`ExtensionError::RegistrationConflict`] if any
     /// extension (including this one) already registered `name`.
-    pub fn handler<F, Fut>(&mut self, name: &str, handler: F) -> Result<(), ExtensionError>
+    pub fn register<F, Fut>(&mut self, name: &str, handler: F) -> Result<(), ExtensionError>
     where
         F: Fn(HostCall) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Bytes, String>> + Send + 'static,
@@ -195,7 +195,7 @@ impl ExtensionRegistry<'_> {
     /// Returns [`ExtensionError::UndeclaredCapability`] unless the extension
     /// declared [`Capability::HostCall`].
     pub fn host_calls(&mut self) -> Result<HostCallRegistry<'_>, ExtensionError> {
-        self.require(Capability::HostCall)?;
+        self.ensure_declared(Capability::HostCall)?;
 
         let (extension, registrations) = self.host_call_parts();
 
@@ -210,18 +210,18 @@ impl ExtensionRegistry<'_> {
 ///
 /// Use this when wiring a custom [`ripht_host::ServerBuilder`] directly via
 /// [`ServerBuilder::host_calls`](ripht_host::ServerBuilder::host_calls).
-/// `App::serve`, `App::pool`, and `ServeBuilder::extensions` do this
+/// `App::serve`, `App::pool`, and `PhpBuildServer::extensions` do this
 /// automatically.
 #[must_use]
 pub fn host_calls(registered: &RegisteredExtensions) -> HostCalls {
     registered.host_call_registrations().calls.clone()
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 pub(super) use native_call::{NATIVES, failure};
 
 /// `Ripht\Host\Native\call`, the worker side of a host call.
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 mod native_call {
     use std::ffi::c_void;
     use std::time::Duration;
@@ -372,11 +372,11 @@ mod native_call {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::extension::{EngineExtension, ExtensionDescriptor, ExtensionSet, ExtensionVersion};
+    use crate::extension::{Extension, ExtensionDescriptor, ExtensionSet, ExtensionVersion};
 
     struct Calls(&'static str, &'static [&'static str]);
 
-    impl EngineExtension for Calls {
+    impl Extension for Calls {
         fn descriptor(&self) -> ExtensionDescriptor {
             ExtensionDescriptor::new(
                 ExtensionName::new(self.0).expect("a valid name"),
@@ -389,7 +389,7 @@ mod tests {
             let mut calls = registry.host_calls()?;
 
             for name in self.1 {
-                calls.handler(name, |_| async { Ok(Bytes::new()) })?;
+                calls.register(name, |_| async { Ok(Bytes::new()) })?;
             }
 
             Ok(())
@@ -398,9 +398,9 @@ mod tests {
 
     #[test]
     fn a_name_belongs_to_the_first_extension_that_registers_it() {
-        let error = ExtensionSet::default()
-            .extension(Calls("alpha", &["thumbnail"]))
-            .extension(Calls("beta", &["thumbnail"]))
+        let error = ExtensionSet::new()
+            .add(Calls("alpha", &["thumbnail"]))
+            .add(Calls("beta", &["thumbnail"]))
             .build()
             .expect_err("a second registration conflicts");
 
@@ -413,8 +413,8 @@ mod tests {
 
     #[test]
     fn a_name_outside_the_rule_is_refused() {
-        let error = ExtensionSet::default()
-            .extension(Calls("alpha", &["Thumbnail"]))
+        let error = ExtensionSet::new()
+            .add(Calls("alpha", &["Thumbnail"]))
             .build()
             .expect_err("an invalid name");
 
@@ -428,12 +428,12 @@ mod tests {
     }
 
     /// Two extensions that declare host calls share the one native.
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     #[test]
     fn the_native_registers_once_for_every_extension_that_declares_host_calls() {
-        let registered = ExtensionSet::default()
-            .extension(Calls("alpha", &["one"]))
-            .extension(Calls("beta", &["two"]))
+        let registered = ExtensionSet::new()
+            .add(Calls("alpha", &["one"]))
+            .add(Calls("beta", &["two"]))
             .build()
             .expect("the set builds");
         let natives = registered

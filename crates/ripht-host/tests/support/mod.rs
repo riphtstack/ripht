@@ -1,4 +1,4 @@
-//! The runtime generation fixture shared by the `ripht-host` php-build tests.
+//! The PHP build fixture shared by the `ripht-host` php-build tests.
 
 #![allow(
     dead_code,
@@ -159,7 +159,7 @@ pub fn install_generation<E: Debug + Display>(
 }
 
 /// A generation whose tree digest depends on `variant`.
-pub fn write_variant_bundle(root: &Path, variant: &str) {
+pub fn write_variant_build(root: &Path, variant: &str) {
     write_bundle(root);
     fs::write(root.join("variant"), variant).unwrap();
 }

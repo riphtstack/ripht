@@ -6,8 +6,8 @@
 //! `cargo run -p ripht --example engine_extension --no-default-features --features extension --locked --offline`
 
 use ripht::extension::{
-    EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName, ExtensionRegistry,
-    ExtensionSet, ExtensionVersion,
+    Extension, ExtensionDescriptor, ExtensionError, ExtensionName, ExtensionRegistry, ExtensionSet,
+    ExtensionVersion,
 };
 
 struct Named {
@@ -15,7 +15,7 @@ struct Named {
     requires: Option<&'static str>,
 }
 
-impl EngineExtension for Named {
+impl Extension for Named {
     fn descriptor(&self) -> ExtensionDescriptor {
         let descriptor = ExtensionDescriptor::new(
             ExtensionName::new(self.name).expect("the extension name is valid"),
@@ -38,11 +38,11 @@ impl EngineExtension for Named {
 
 fn main() -> Result<(), ExtensionError> {
     let registered = ExtensionSet::default()
-        .extension(Named {
+        .add(Named {
             name: "metrics",
             requires: Some("logging"),
         })
-        .extension(Named {
+        .add(Named {
             name: "logging",
             requires: None,
         })
@@ -62,7 +62,7 @@ fn main() -> Result<(), ExtensionError> {
     assert_eq!(order, ["logging", "metrics"]);
 
     let refused = ExtensionSet::default()
-        .extension(Named {
+        .add(Named {
             name: "metrics",
             requires: Some("logging"),
         })

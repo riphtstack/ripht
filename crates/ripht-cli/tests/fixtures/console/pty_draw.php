@@ -9,7 +9,7 @@ declare(strict_types=1);
  * one `RESULT:` line of JSON once the parent's session has ended, including the terminal's modes as
  * `stty -a` reports them then.
  */
-function write_frame(int $handle, string $body): bool
+function writeFrame(int $handle, string $body): bool
 {
     $frame = pack('N', strlen($body)) . $body;
     while ($frame !== '') {
@@ -24,7 +24,7 @@ function write_frame(int $handle, string $body): bool
 }
 
 /** The next whole frame from a non-blocking duplex handle, or null at EOF or after ~5 s. */
-function next_frame(int $handle, string &$buffer): ?string
+function nextFrame(int $handle, string &$buffer): ?string
 {
     ripht_fd_arm($handle, true, false);
     $deadline = microtime(true) + 5.0;
@@ -61,9 +61,9 @@ $during = null;
 if (($open['ok'] ?? false) === true) {
     $handle = $open['handle'];
     $buffer = '';
-    write_frame($handle, json_encode($config, JSON_THROW_ON_ERROR));
-    $ready = next_frame($handle, $buffer);
-    write_frame($handle, json_encode([
+    writeFrame($handle, json_encode($config, JSON_THROW_ON_ERROR));
+    $ready = nextFrame($handle, $buffer);
+    writeFrame($handle, json_encode([
         'v' => 3,
         'elements' => [['kind' => 'message', 'tone' => 'success', 'text' => 'PTY-PROOF', 'hint' => null]],
     ], JSON_THROW_ON_ERROR));
@@ -76,7 +76,7 @@ if (($open['ok'] ?? false) === true) {
 $child = null;
 $run = ripht_process_run();
 if (($run['ok'] ?? false) === true) {
-    write_frame($run['handle'], 'go');
+    writeFrame($run['handle'], 'go');
     $reply = '';
     while (true) {
         $read = ripht_fd_read($run['handle'], 65536);

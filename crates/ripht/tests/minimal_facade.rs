@@ -164,9 +164,9 @@ fn serving_and_worker_types_are_available_from_the_facade() {
     ) {
     }
     fn accepts_stable_server(
-        _: ripht::advanced::serve::ServeBuilder,
+        _: ripht::advanced::serve::PhpBuildServer,
         _: ripht::RunningServer,
-        _: ripht::ServerControl,
+        _: ripht::HostControl,
         _: ripht::ServeError,
         _: ripht::ApplicationWorkerError,
         _: ripht::ApplicationWorkerErrorKind,
@@ -183,7 +183,7 @@ fn serving_and_worker_types_are_available_from_the_facade() {
     }
     fn accepts_advanced_server<I, F, A>(
         _: ripht::advanced::serve::ServerBuilder<I, F, A>,
-        _: ripht::advanced::serve::ConfiguredServeBuilder<I>,
+        _: ripht::advanced::serve::ConfiguredPhpBuildServer<I>,
         _: ripht::RunningServer,
         _: ripht::ServeError,
     ) {
@@ -210,7 +210,7 @@ fn serving_and_worker_types_are_available_from_the_facade() {
     let _ = accepts_advanced_mounts;
     let _ = accepts_advanced_server::<(), fn() -> (), ()>;
     let _ = TestInit;
-    let _ = ripht::advanced::serve::is_worker_process as fn() -> bool;
+    let _ = ripht::advanced::serve::worker::is_worker_process as fn() -> bool;
     let _ = ripht::advanced::serve::run_application_worker
         as fn() -> Result<(), ripht::ApplicationWorkerError>;
 }
@@ -310,7 +310,7 @@ fn application_bundle_types_are_available_from_the_facade() {
 
 #[cfg(feature = "build")]
 #[test]
-fn runtime_store_types_are_available_from_the_facade() {
+fn build_store_types_are_available_from_the_facade() {
     type Validator = fn(&std::path::Path) -> Result<(), std::io::Error>;
 
     fn accepts_read_values(
@@ -405,7 +405,7 @@ impl Drop for TempDirectory {
 
 #[cfg(all(feature = "build", unix))]
 #[test]
-fn a_runtime_store_installs_selects_and_lists_through_facade_paths() {
+fn a_build_store_installs_selects_and_lists_through_facade_paths() {
     use ripht::advanced::build::{BuildStore, BuildVerificationMode};
     use ripht::build::{BuildSelector, CurrentBuild};
 

@@ -16,7 +16,7 @@ use ripht_runtime_manifest::{BuildId, BuildName};
 use sha2::{Digest, Sha256};
 
 use crate::locations::served_store_path_if_available;
-use crate::problem::Problem;
+use crate::problem::{CliProblemCode, Problem};
 use crate::render_problem;
 
 pub(crate) type StoreError = BuildStoreError<PhpBuildError>;
@@ -24,7 +24,7 @@ pub(crate) type Validator = fn(&Path) -> Result<(), PhpBuildError>;
 
 /// Structural validation callback passed to [`BuildStore::open`]: confirms the
 /// build directory opens as a valid [`PhpBuild`].
-pub(crate) fn load_bundle(path: &Path) -> Result<(), PhpBuildError> {
+pub(crate) fn ensure_php_build(path: &Path) -> Result<(), PhpBuildError> {
     PhpBuild::open(path).map(|_| ())
 }
 
@@ -32,7 +32,7 @@ pub(crate) fn load_bundle(path: &Path) -> Result<(), PhpBuildError> {
 /// stable error code.
 pub(crate) fn store_failure(
     json: bool,
-    label: &'static str,
+    label: crate::problem::CommandName,
     error: &StoreError,
 ) -> Box<dyn std::error::Error> {
     render_problem(json, label, None, Problem::store(error))
@@ -50,11 +50,11 @@ pub(crate) fn install(
     else {
         return Ok(None);
     };
-    if present(&path.join("current"))? {
+    if path_exists(&path.join("current"))? {
         return Ok(None);
     }
 
-    let validator: Validator = load_bundle;
+    let validator: Validator = ensure_php_build;
     let store = BuildStore::open(&path, validator).map_err(|error| failure(&error))?;
     if let Some(lease) = store
         .lease_default_worker()
@@ -136,7 +136,7 @@ pub(crate) fn locate(executable: &Path) -> Result<Option<PathBuf>, Box<Problem>>
         return Ok(None);
     };
     let runtime = release.join("runtime");
-    Ok(present(&runtime)?.then_some(runtime))
+    Ok(path_exists(&runtime)?.then_some(runtime))
 }
 
 pub(crate) fn verify(
@@ -147,7 +147,7 @@ pub(crate) fn verify(
     let bundle = PhpBuild::open(runtime).map_err(|error| {
         Box::new(
             Problem::reported(
-                "bundled_php_failed",
+                CliProblemCode::BundledPhpFailed,
                 format!(
                     "Ripht couldn't verify the PHP build at '{}'. {reinstall}",
                     runtime.display()
@@ -162,7 +162,7 @@ pub(crate) fn verify(
         || metadata.artifact_digests().worker() != digest
     {
         return Err(Box::new(Problem::reported(
-            "bundled_php_mismatch",
+            CliProblemCode::BundledPhpMismatch,
             format!(
                 "The PHP build at '{}' belongs to a different executable. {reinstall}",
                 runtime.display()
@@ -179,7 +179,7 @@ pub(crate) fn executable_digest(executable: &Path) -> io::Result<String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
-fn present(path: &Path) -> Result<bool, Box<Problem>> {
+fn path_exists(path: &Path) -> Result<bool, Box<Problem>> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -189,7 +189,7 @@ fn present(path: &Path) -> Result<bool, Box<Problem>> {
 
 fn failure(error: &dyn std::error::Error) -> Box<Problem> {
     Problem::with_debug(
-        "bundled_php_failed",
+        CliProblemCode::BundledPhpFailed,
         "Ripht couldn't set up the PHP build that came with it.",
         error,
     )

@@ -8,7 +8,7 @@ use std::panic::catch_unwind;
 use ripht::advanced::extension::{Router, route_mounts, routing};
 use ripht::advanced::serve::{MountPrefix, MountPrefixError, RouteMount};
 use ripht::extension::{
-    Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionRegistry,
+    Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionRegistry,
     ExtensionVersion, RegisteredExtensions,
 };
 use support::{inner_code, inspect, name, refusal_of, set_of};
@@ -59,7 +59,7 @@ impl Mounts {
     }
 }
 
-impl EngineExtension for Mounts {
+impl Extension for Mounts {
     fn descriptor(&self) -> ExtensionDescriptor {
         let mut descriptor = ExtensionDescriptor::new(name(self.name), ONE);
 
@@ -134,7 +134,7 @@ fn allows_prefixes_that_only_share_leading_characters() {
 fn a_malformed_prefix_is_wrapped_with_the_extension_that_used_it() {
     let error = refusal([Mounts::new("alpha", &["/alpha", "/a/{id}"])]);
 
-    assert_eq!(error.code(), "extension.registration_failed");
+    assert_eq!(error.code(), "extension_registration_failed");
     assert!(matches!(
         &error,
         ExtensionError::RegistrationFailed { extension, .. } if *extension == name("alpha")
@@ -159,7 +159,7 @@ fn a_prefix_error_converts_into_an_extension_error() {
 
     let error = ExtensionError::from(refused);
 
-    assert_eq!(error.code(), "extension.invalid_mount_prefix");
+    assert_eq!(error.code(), "extension_invalid_mount_prefix");
     assert!(matches!(
         &error,
         ExtensionError::InvalidMountPrefix(refused) if refused.prefix() == "/a?b"
@@ -188,7 +188,7 @@ fn refuses_the_same_prefix_from_two_extensions() {
         Mounts::new("beta", &["/shared"]),
     ]);
 
-    assert_eq!(error.code(), "extension.registration_conflict");
+    assert_eq!(error.code(), "extension_registration_conflict");
     assert!(matches!(
         &error,
         ExtensionError::RegistrationConflict { extension, owner, capability, key, .. }
@@ -300,7 +300,7 @@ fn a_route_mount_is_built_from_its_prefix_and_router() {
 fn refuses_routes_from_an_extension_that_did_not_declare_the_host_capability() {
     let error = refusal([Mounts::new("alpha", &["/alpha"]).undeclared()]);
 
-    assert_eq!(error.code(), "extension.undeclared_capability");
+    assert_eq!(error.code(), "extension_undeclared_capability");
     assert!(matches!(
         &error,
         ExtensionError::UndeclaredCapability { extension, capability, .. }
@@ -332,7 +332,7 @@ fn every_host_error_displays_its_text() {
     let table = [
         (
             refusal([Mounts::new("alpha", &["/alpha"]).undeclared()]),
-            "extension.undeclared_capability",
+            "extension_undeclared_capability",
             "extension alpha used the host capability without declaring it",
         ),
         (
@@ -340,17 +340,17 @@ fn every_host_error_displays_its_text() {
                 Mounts::new("alpha", &["/shared"]),
                 Mounts::new("beta", &["/shared"]),
             ]),
-            "extension.registration_conflict",
+            "extension_registration_conflict",
             r#"extension beta cannot register "/shared" in host: alpha already did"#,
         ),
         (
             ExtensionError::from(MountPrefix::new("/a?b").expect_err("the prefix is invalid")),
-            "extension.invalid_mount_prefix",
+            "extension_invalid_mount_prefix",
             r#"mount prefix "/a?b" is invalid: a mount prefix may contain only A-Z, a-z, 0-9, '-', '.', '_', '~', and '/' (found '?')"#,
         ),
         (
             refusal([Mounts::new("alpha", &["/a/{id}"])]),
-            "extension.registration_failed",
+            "extension_registration_failed",
             r#"extension alpha failed to register: mount prefix "/a/{id}" is invalid: a mount prefix may contain only A-Z, a-z, 0-9, '-', '.', '_', '~', and '/' (found '{')"#,
         ),
     ];
@@ -365,7 +365,7 @@ fn every_host_error_displays_its_text() {
 fn a_wrapped_prefix_error_reports_its_code_through_the_source() {
     let error = refusal([Mounts::new("alpha", &["/a/{id}"])]);
 
-    assert_eq!(inner_code(&error), Some("extension.invalid_mount_prefix"));
+    assert_eq!(inner_code(&error), Some("extension_invalid_mount_prefix"));
 }
 
 /// Every string of at most `length` characters over `alphabet`.

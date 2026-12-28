@@ -90,7 +90,7 @@ pub(super) fn name_problem(name: &str) -> Option<&'static str> {
     None
 }
 
-/// Semantic version of an [`EngineExtension`](super::EngineExtension).
+/// Semantic version of an [`Extension`](super::Extension).
 ///
 /// Compatibility matches Cargo's `^` rules for `0.x` and `>=1.0`: a version
 /// satisfies a `minimum` when it is `>= minimum` and stays within the same
@@ -150,17 +150,17 @@ pub enum Capability {
     /// `serve` feature).
     Host,
     /// Registers native PHP functions in each PHP worker (requires the
-    /// `native-functions` feature).
+    /// `native` feature).
     PhpNative,
     /// Registers named bidirectional byte channels PHP opens with
-    /// `ripht_duplex_open` (requires the `native-functions` feature).
+    /// `ripht_duplex_open` (requires the `native` feature).
     Duplex,
     /// Registers named worker-local background Rust jobs PHP calls with
-    /// `ripht_offload_call` (requires the `native-functions` feature).
+    /// `ripht_offload_call` (requires the `native` feature).
     Offload,
     /// Registers named async handlers running on the HTTP server's Tokio
     /// runtime that PHP calls with `Ripht\Host\Native\call` (requires `serve`
-    /// in the host and `native-functions` in workers).
+    /// in the host and `native` in workers).
     HostCall,
 }
 
@@ -217,7 +217,7 @@ pub struct ExtensionRequirement {
     pub minimum: ExtensionVersion,
 }
 
-/// Metadata returned by [`EngineExtension::descriptor`](super::EngineExtension::descriptor):
+/// Metadata returned by [`Extension::descriptor`](super::Extension::descriptor):
 /// the extension's name, version, declared capabilities, and dependencies.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ExtensionDescriptor {
@@ -240,7 +240,7 @@ impl ExtensionDescriptor {
     }
 
     /// Declares a [`Capability`] that this extension will register inside
-    /// [`EngineExtension::register`](super::EngineExtension::register).
+    /// [`Extension::register`](super::Extension::register).
     #[must_use]
     pub fn declares(mut self, capability: Capability) -> Self {
         self.capabilities.insert(capability);

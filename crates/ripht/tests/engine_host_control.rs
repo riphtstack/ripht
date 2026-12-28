@@ -22,11 +22,11 @@ use std::time::{Duration, Instant};
 use ripht::EnvVars;
 use ripht::advanced::extension::HostControlExtension;
 use ripht::advanced::runtime::RuntimeError;
-use ripht::advanced::serve::{PoolConfig, ServeBuilder, WorkerCount};
+use ripht::advanced::serve::{PhpBuildServer, PoolConfig, WorkerCount};
 use ripht::app::RuntimeIdentity;
 use ripht::extension::{
-    Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
-    ExtensionRegistry, ExtensionSet, ExtensionVersion, RegisteredExtensions,
+    Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName, ExtensionRegistry,
+    ExtensionSet, ExtensionVersion, RegisteredExtensions,
 };
 use ripht::{App, PhpBuild, ServeError, ServeErrorKind, ShutdownPhase};
 use serde_json::{Value, json};
@@ -81,7 +81,7 @@ const ONE: ExtensionVersion = ExtensionVersion::new(1, 0, 0);
 /// expects a worker that links an extension named `hello`.
 struct Hello;
 
-impl EngineExtension for Hello {
+impl Extension for Hello {
     fn descriptor(&self) -> ExtensionDescriptor {
         ExtensionDescriptor::new(
             ExtensionName::new("hello").expect("the extension name is valid"),
@@ -96,17 +96,15 @@ impl EngineExtension for Hello {
 }
 
 fn host_control() -> Result<RegisteredExtensions, ExtensionError> {
-    ExtensionSet::default()
-        .extension(HostControlExtension)
-        .build()
+    ExtensionSet::default().add(HostControlExtension).build()
 }
 
 fn hello() -> Result<RegisteredExtensions, ExtensionError> {
-    ExtensionSet::default().extension(Hello).build()
+    ExtensionSet::new().add(Hello).build()
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    if ripht::advanced::serve::is_worker_process() {
+    if ripht::advanced::serve::worker::is_worker_process() {
         return run_worker();
     }
 
@@ -180,7 +178,7 @@ impl Fixture {
         pool: PoolConfig,
         mode: &str,
         pids: &PidDirectory,
-    ) -> Result<ServeBuilder, Box<dyn Error>> {
+    ) -> Result<PhpBuildServer, Box<dyn Error>> {
         let bundle = PhpBuild::open(&self.runtime_root)?;
         let runtime = RuntimeIdentity::new(PHP_VERSION, self.fingerprint.clone())?;
         let pids_text = pids.path().to_string_lossy().into_owned();
@@ -290,7 +288,7 @@ async fn reports_the_typed_status_array(address: SocketAddr) -> Result<(), Box<d
 
     println!("engine_host_control: status array {status}");
 
-    expect_keys(
+    ensure_keys(
         status,
         &[
             "outcome",
@@ -301,7 +299,7 @@ async fn reports_the_typed_status_array(address: SocketAddr) -> Result<(), Box<d
             "background_failures",
         ],
     )?;
-    expect_keys(
+    ensure_keys(
         &status["workers"],
         &[
             "starting",
@@ -313,15 +311,15 @@ async fn reports_the_typed_status_array(address: SocketAddr) -> Result<(), Box<d
             "dead",
         ],
     )?;
-    expect(status["outcome"] == "status", "outcome is status")?;
-    expect(status["phase"] == "running", "phase is running")?;
-    expect(status["admits_work"] == true, "the host admits work")?;
-    expect(
+    ensure(status["outcome"] == "status", "outcome is status")?;
+    ensure(status["phase"] == "running", "phase is running")?;
+    ensure(status["admits_work"] == true, "the host admits work")?;
+    ensure(
         status["workers"]["leased"].as_u64() >= Some(1),
         "the requesting worker is leased",
     )?;
-    expect(status["queued"].is_u64(), "queued is an integer")?;
-    expect(
+    ensure(status["queued"].is_u64(), "queued is an integer")?;
+    ensure(
         status["background_failures"].is_u64(),
         "background_failures is an integer",
     )?;
@@ -332,18 +330,18 @@ async fn reports_the_typed_status_array(address: SocketAddr) -> Result<(), Box<d
 
     for key in &every_key {
         for forbidden in ["pid", "generation", "slot", "cursor", "identity"] {
-            expect(
+            ensure(
                 !key.contains(forbidden),
                 &format!("the key {key} names {forbidden}"),
             )?;
         }
     }
 
-    expect(
+    ensure(
         reply["parameters"] == 0,
         "ripht_host_status takes no parameters",
     )?;
-    expect(
+    ensure(
         reply["returns"] == "array",
         "ripht_host_status declares an array return type",
     )?;
@@ -376,15 +374,15 @@ async fn stops_short_of_the_execution_time_limit(
     if cfg!(target_os = "macos") {
         // The engine measures the limit in wall time here, so a loop of fast
         // calls reaches the margin before the limit passes.
-        expect(
+        ensure(
             reply["refused"] == unavailable,
             "the status call was refused near the limit",
         )?;
-        expect(
+        ensure(
             reply["recycle"] == unavailable,
             "the recycle was refused near the limit",
         )?;
-        expect(
+        ensure(
             reply["drain"] == unavailable,
             "the drain was refused near the limit",
         )?;
@@ -393,24 +391,24 @@ async fn stops_short_of_the_execution_time_limit(
             .as_f64()
             .ok_or("the script reported no elapsed time")?;
 
-        expect(
+        ensure(
             seconds >= 0.9,
             &format!("the refusal came at {seconds} s, before the 1 s limit was nearly spent"),
         )?;
     }
 
-    expect(
+    ensure(
         reply["calls"].as_u64() > Some(1),
         "the loop polled the host",
     )?;
 
     let after = get_json(address, "/?case=status").await?;
 
-    expect(
+    ensure(
         after["pid"] == reply["pid"],
         "the same worker serves the next request, so no recycle ran",
     )?;
-    expect(
+    ensure(
         after["status"]["phase"] == "running" && after["status"]["admits_work"] == true,
         "the host still admits work, so no drain ran",
     )?;
@@ -432,13 +430,13 @@ async fn refuses_an_argument_and_sends_nothing(address: SocketAddr) -> Result<()
 
     let internal_error = json!({"outcome": "unavailable", "reason": "internal_error"});
 
-    expect(
+    ensure(
         reply["threw"] == false,
         "PHP raised no exception for the extra argument",
     )?;
 
     for function in ["status", "drain", "recycle"] {
-        expect(
+        ensure(
             reply[function] == internal_error,
             &format!("ripht_host_{function}(1) returned the internal_error answer"),
         )?;
@@ -446,11 +444,11 @@ async fn refuses_an_argument_and_sends_nothing(address: SocketAddr) -> Result<()
 
     let after = get_json(address, "/?case=status").await?;
 
-    expect(
+    ensure(
         after["pid"] == before["pid"],
         "the same worker serves the next request, so no recycle ran",
     )?;
-    expect(
+    ensure(
         after["status"]["phase"] == "running" && after["status"]["admits_work"] == true,
         "the host still admits work, so no drain ran",
     )?;
@@ -471,7 +469,7 @@ async fn recycles_only_the_requesting_worker(
 
     println!("engine_host_control: recycle reply {first}");
 
-    expect(
+    ensure(
         first["recycle"] == json!({"outcome": "accepted"}),
         "the recycle was accepted",
     )?;
@@ -486,7 +484,7 @@ async fn recycles_only_the_requesting_worker(
     let replaced_after = started.elapsed();
     let after = pid_of(&second)?;
 
-    expect(
+    ensure(
         after != before,
         "the next request ran in a different process",
     )?;
@@ -518,14 +516,14 @@ async fn drains_the_host_and_leaves_no_worker(fixture: &Fixture) -> Result<(), B
 
     #[cfg(unix)]
     let workers = {
-        expect(started.len() == 1, "one process started PHP")?;
+        ensure(started.len() == 1, "one process started PHP")?;
         let forked = children(started[0])?;
-        expect(forked.len() == 2, "two workers forked from it")?;
+        ensure(forked.len() == 2, "two workers forked from it")?;
         [started, forked].concat()
     };
     #[cfg(windows)]
     let workers = {
-        expect(started.len() == 2, "two workers started")?;
+        ensure(started.len() == 2, "two workers started")?;
         started
     };
 
@@ -534,11 +532,11 @@ async fn drains_the_host_and_leaves_no_worker(fixture: &Fixture) -> Result<(), B
 
     println!("engine_host_control: drain reply {reply}");
 
-    expect(
+    ensure(
         reply["first"] == json!({"outcome": "accepted"}),
         "the first drain was accepted",
     )?;
-    expect(
+    ensure(
         reply["second"] == reply["first"],
         "the repeat returned the first outcome",
     )?;
@@ -553,7 +551,7 @@ async fn drains_the_host_and_leaves_no_worker(fixture: &Fixture) -> Result<(), B
     .map_err(|error| format!("waiting for the drained server: {error}"))?;
     let stopped_after = drained.elapsed();
 
-    expect(
+    ensure(
         outcome.snapshot.phase == ShutdownPhase::Stopped,
         "the drained server reached Stopped",
     )?;
@@ -628,15 +626,15 @@ async fn refuses_the_worker(
 
     println!("engine_host_control: mismatch refused after {elapsed:?}: {error}");
 
-    expect(
+    ensure(
         error.kind() == ServeErrorKind::Host,
         "the refusal is a host error",
     )?;
-    expect(
+    ensure(
         error.to_string().contains("extension mismatch"),
         "the text names the mismatch",
     )?;
-    expect(
+    ensure(
         matches!(
             source_of::<RuntimeError>(&error),
             Some(RuntimeError::ExtensionMismatch { expected: wanted, actual: reported })
@@ -647,7 +645,7 @@ async fn refuses_the_worker(
 
     let workers = pids.pids()?;
 
-    expect(workers.len() == 1, "one worker started before the refusal")?;
+    ensure(workers.len() == 1, "one worker started before the refusal")?;
 
     let gone_after = all_gone(&workers, REAP_BOUND).await?;
 
@@ -779,7 +777,7 @@ fn pid_of(reply: &Value) -> Result<u32, Box<dyn Error>> {
 }
 
 /// Fails unless `value` is an object with exactly `keys`, in that order.
-fn expect_keys(value: &Value, keys: &[&str]) -> Result<(), Box<dyn Error>> {
+fn ensure_keys(value: &Value, keys: &[&str]) -> Result<(), Box<dyn Error>> {
     let found: Vec<&str> = value
         .as_object()
         .ok_or_else(|| format!("{value} is not an object"))?
@@ -787,7 +785,7 @@ fn expect_keys(value: &Value, keys: &[&str]) -> Result<(), Box<dyn Error>> {
         .map(String::as_str)
         .collect();
 
-    expect(
+    ensure(
         found == keys,
         &format!("the keys are {found:?}, expected {keys:?}"),
     )
@@ -807,7 +805,7 @@ fn collect_keys(value: &Value, keys: &mut Vec<String>) {
     }
 }
 
-fn expect(condition: bool, what: &str) -> Result<(), Box<dyn Error>> {
+fn ensure(condition: bool, what: &str) -> Result<(), Box<dyn Error>> {
     if condition {
         Ok(())
     } else {

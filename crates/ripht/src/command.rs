@@ -109,7 +109,7 @@ impl Command {
     /// the scan; modes and their conflicts follow `do_cli`; options end at the
     /// first non-option, a lone `-`, or `--`.
     fn parse_options(args: &[OsString], trace_options: bool) -> Result<Self, CommandParseError> {
-        if names_server(args) {
+        if has_server_flag(args) {
             return Self::parse_server(args);
         }
         let mut startup = CommandStartup::default();
@@ -422,12 +422,12 @@ impl Command {
                 _ => {}
             }
         }
-        let router = args.get(scan.optind() - 1).cloned();
+        let router_script = args.get(scan.optind() - 1).cloned();
         finish(
             CommandAction::Serve {
                 address,
                 document_root,
-                router,
+                router_script,
                 quiet,
             },
             startup,
@@ -437,7 +437,7 @@ impl Command {
 
 /// Whether php's `main` would start the development server: an `-S` among
 /// the options.
-fn names_server(args: &[OsString]) -> bool {
+fn has_server_flag(args: &[OsString]) -> bool {
     let mut scan = getopt::Getopt::new(args);
     loop {
         match scan.next() {
@@ -553,7 +553,7 @@ pub enum CommandAction {
         /// Document root passed with `-t`, or `None` to use the working directory.
         document_root: Option<OsString>,
         /// Optional router script (first positional operand).
-        router: Option<OsString>,
+        router_script: Option<OsString>,
         /// Whether `-q` was passed to suppress request logging.
         quiet: bool,
     },
@@ -937,7 +937,7 @@ impl PreparedCommand {
     /// buffer; if fd 1 is non-blocking and full, writes wait for writability
     /// and fail with `TimedOut` only if 30 seconds pass without progress. On
     /// Windows, chunks flush through `std::io::stdout()`, waiting up to 2
-    /// seconds when `native-functions` is enabled for any pending stdout relay
+    /// seconds when `native` is enabled for any pending stdout relay
     /// bytes to drain first.
     ///
     /// Write failures behave the same as in [`Self::execute_to_writer`].
@@ -1142,7 +1142,7 @@ pub struct CommandStartup {
     pub directives: Vec<OsString>,
     /// Launch-time `--trace` / `--trace-exclude` patterns parsed by
     /// [`Command::parse_with_trace`].
-    pub trace: Option<CommandTraceSelection>,
+    pub trace: Option<CommandTracePatterns>,
     /// Whether `-e` was passed to emit extended debugger/profiler information.
     pub extended_info: bool,
     /// Whether `-a` was passed to run PHP's interactive shell.
@@ -1317,12 +1317,12 @@ impl Error for CommandConfigError {}
 /// [`Command::parse_with_trace`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serve", derive(serde::Serialize, serde::Deserialize))]
-pub struct CommandTraceSelection {
+pub struct CommandTracePatterns {
     include: Vec<String>,
     exclude: Vec<String>,
 }
 
-impl CommandTraceSelection {
+impl CommandTracePatterns {
     /// Converts the parsed `--trace` and `--trace-exclude` flags into
     /// [`TracePatterns`] for the engine.
     #[must_use]
@@ -1375,7 +1375,7 @@ pub enum CommandParseError {
         option: OsString,
     },
     /// A `--trace` or `--trace-exclude` pattern was not valid UTF-8.
-    NonUnicodeTracePattern,
+    NonUtf8TracePattern,
     /// `--trace-exclude` was passed without any `--trace` include pattern.
     TraceRequiresInclude,
     /// `--trace` was passed alongside a non-executing action (such as `-v`, `-i`,
@@ -1396,7 +1396,7 @@ impl fmt::Display for CommandParseError {
                     option.to_string_lossy()
                 )
             }
-            Self::NonUnicodeTracePattern => write!(formatter, "trace pattern is not UTF-8"),
+            Self::NonUtf8TracePattern => write!(formatter, "trace pattern is not UTF-8"),
             Self::TraceRequiresInclude => write!(formatter, "--trace requires an include pattern"),
             Self::UnsupportedTraceAction => {
                 write!(formatter, "function tracing requires a PHP program")
@@ -1410,7 +1410,7 @@ impl Error for CommandParseError {}
 fn parse_trace_option(
     args: &[OsString],
     index: &mut usize,
-    trace: &mut Option<CommandTraceSelection>,
+    trace: &mut Option<CommandTracePatterns>,
 ) -> Result<(), CommandParseError> {
     let token = &args[*index];
     let bytes = token.as_encoded_bytes();
@@ -1441,12 +1441,12 @@ fn parse_trace_option(
 
     let pattern = pattern
         .to_str()
-        .ok_or(CommandParseError::NonUnicodeTracePattern)?;
+        .ok_or(CommandParseError::NonUtf8TracePattern)?;
     if pattern.is_empty() {
         return Err(CommandParseError::MissingOperand { option });
     }
 
-    let trace = trace.get_or_insert_with(|| CommandTraceSelection {
+    let trace = trace.get_or_insert_with(|| CommandTracePatterns {
         include: Vec::new(),
         exclude: Vec::new(),
     });

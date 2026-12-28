@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use ripht::advanced::extension::{Bytes, HostCall, HostControlExtension};
 use ripht::extension::{
-    Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
-    ExtensionRegistry, ExtensionSet, ExtensionVersion, RegisteredExtensions,
+    Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName, ExtensionRegistry,
+    ExtensionSet, ExtensionVersion, RegisteredExtensions,
 };
 use ripht::{App, ProcessModel, ShutdownRequest, tower::Connection};
 use serde_json::Value;
@@ -58,7 +58,7 @@ impl Drop for SleepDropped {
 /// The handlers the PHP application calls.
 struct Calls;
 
-impl EngineExtension for Calls {
+impl Extension for Calls {
     fn descriptor(&self) -> ExtensionDescriptor {
         ExtensionDescriptor::new(
             ExtensionName::new("host-calls").expect("a valid name"),
@@ -70,24 +70,24 @@ impl EngineExtension for Calls {
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
         let mut calls = registry.host_calls()?;
 
-        calls.handler("echo", |call: HostCall| async move {
+        calls.register("echo", |call: HostCall| async move {
             Ok(call.payload().clone())
         })?;
-        calls.handler("fails", |_| async {
+        calls.register("fails", |_| async {
             Err("no thumbnail for you".to_string())
         })?;
-        calls.handler("panics", |_| async { panic!("the handler broke") })?;
-        calls.handler("panics-first", |call: HostCall| {
+        calls.register("panics", |_| async { panic!("the handler broke") })?;
+        calls.register("panics-first", |call: HostCall| {
             assert!(!call.payload().is_empty(), "the handler broke first");
 
             async { Ok(Bytes::new()) }
         })?;
-        calls.handler("count", |_| async {
+        calls.register("count", |_| async {
             let counted = COUNTED.fetch_add(1, Ordering::SeqCst) + 1;
 
             Ok(Bytes::from(counted.to_string()))
         })?;
-        calls.handler("sleep", |call: HostCall| {
+        calls.register("sleep", |call: HostCall| {
             SLEEPS_STARTED.fetch_add(1, Ordering::SeqCst);
             let dropped = SleepDropped;
             let seconds = String::from_utf8_lossy(call.payload()).parse::<u64>();
@@ -101,7 +101,7 @@ impl EngineExtension for Calls {
                 Ok(Bytes::from_static(b"slept"))
             }
         })?;
-        calls.handler("kill", |call: HostCall| async move {
+        calls.register("kill", |call: HostCall| async move {
             let pid = String::from_utf8_lossy(call.payload())
                 .parse::<u32>()
                 .map_err(|error| error.to_string())?;
@@ -116,14 +116,14 @@ impl EngineExtension for Calls {
 }
 
 fn extensions(root: &Path) -> Result<RegisteredExtensions, ExtensionError> {
-    let set = ExtensionSet::default().extension(HostControlExtension);
+    let set = ExtensionSet::new().add(HostControlExtension);
 
     let worker =
         std::env::var(PARENT_PID_ENV).is_ok_and(|parent| parent != std::process::id().to_string());
 
     match worker && root.join(BARE_MARKER).exists() {
         true => set.build(),
-        false => set.extension(Calls).build(),
+        false => set.add(Calls).build(),
     }
 }
 
@@ -459,7 +459,7 @@ async fn a_worker_without_the_extension_is_refused(root: &Path) -> TestResult {
 
 /// (l) PHP run in this process has no host port, so the call throws `no_port`.
 fn in_process_has_no_port(root: &Path) -> TestResult {
-    let registered = ExtensionSet::default().extension(Calls).build()?;
+    let registered = ExtensionSet::new().add(Calls).build()?;
     let process = ripht::advanced::extension::EngineProcess::enter(registered)?;
 
     process.start(ripht::advanced::execution::SapiConfig::new())?;

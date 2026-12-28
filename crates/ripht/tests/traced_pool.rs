@@ -120,11 +120,11 @@ async fn verify(app: App, root: &Path) -> Result<(), Box<dyn Error>> {
     let mut facts = server.control().subscribe_facts();
     let mut pids = std::collections::HashSet::new();
     for _ in 0..6 {
-        all_idle(&server).await?;
+        wait_until_idle(&server).await?;
         let (pid, traced) = request(address, "/", true, &mut facts).await?;
         assert!(traced, "a replaced traced worker still traces");
         pids.insert(pid);
-        all_idle(&server).await?;
+        wait_until_idle(&server).await?;
         let (pid, traced) = request(address, "/", false, &mut facts).await?;
         assert!(!traced);
         pids.insert(pid);
@@ -178,11 +178,11 @@ async fn request(
         .next()
         .ok_or("the response has no body")?
         .to_owned();
-    Ok((pid, traced(facts).await?))
+    Ok((pid, next_request_traced(facts).await?))
 }
 
 /// Whether the next completed request published a trace.
-async fn traced(facts: &mut FactSubscriber) -> Result<bool, Box<dyn Error>> {
+async fn next_request_traced(facts: &mut FactSubscriber) -> Result<bool, Box<dyn Error>> {
     tokio::time::timeout(LIMIT, async {
         let mut traced = false;
         loop {
@@ -219,7 +219,7 @@ async fn hold(
 }
 
 /// Waits until every worker is idle, replacements included.
-async fn all_idle(server: &ripht::RunningServer) -> Result<(), Box<dyn Error>> {
+async fn wait_until_idle(server: &ripht::RunningServer) -> Result<(), Box<dyn Error>> {
     tokio::time::timeout(LIMIT, async {
         loop {
             let snapshot = server.control().snapshot()?;
@@ -246,7 +246,7 @@ async fn release(
     fs::write(root.join("release"), "")?;
     for task in held {
         task.await??;
-        traced(facts).await?;
+        next_request_traced(facts).await?;
     }
     fs::remove_file(root.join("release"))?;
     Ok(())

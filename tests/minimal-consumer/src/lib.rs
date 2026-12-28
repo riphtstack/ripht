@@ -452,7 +452,7 @@ pub fn accepts_watch(
 ) {
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 /// Accepts the opt-in native PHP implementation API.
 pub fn accepts_native_function(
     _: ripht::advanced::execution::native::Function,
@@ -460,7 +460,7 @@ pub fn accepts_native_function(
 ) {
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 /// Converts JSON through the native PHP value adapter.
 pub fn native_value(
     value: serde_json::Value,
@@ -583,7 +583,7 @@ const _: fn() =
 struct Named(&'static str);
 
 #[cfg(feature = "extension")]
-impl ripht::extension::EngineExtension for Named {
+impl ripht::extension::Extension for Named {
     fn descriptor(&self) -> ripht::extension::ExtensionDescriptor {
         ripht::extension::ExtensionDescriptor::new(
             ripht::extension::ExtensionName::new(self.0).expect("the extension name is valid"),
@@ -604,8 +604,8 @@ impl ripht::extension::EngineExtension for Named {
 pub fn registers_two_extensions()
 -> Result<ripht::extension::RegisteredExtensions, ripht::extension::ExtensionError> {
     ripht::extension::ExtensionSet::default()
-        .extension(Named("first"))
-        .extension(Named("second"))
+        .add(Named("first"))
+        .add(Named("second"))
         .build()
 }
 
@@ -649,9 +649,9 @@ const _: fn(
 
 #[cfg(feature = "serve")]
 const _: fn(
-    ripht::advanced::serve::ServeBuilder,
+    ripht::advanced::serve::PhpBuildServer,
     &ripht::extension::RegisteredExtensions,
-) -> ripht::advanced::serve::ServeBuilder = ripht::advanced::serve::ServeBuilder::extensions;
+) -> ripht::advanced::serve::PhpBuildServer = ripht::advanced::serve::PhpBuildServer::extensions;
 
 #[cfg(feature = "serve")]
 const _: fn(
@@ -713,17 +713,17 @@ pub fn announces_extensions(
     ))
 }
 
-#[cfg(all(feature = "serve", feature = "native-functions"))]
+#[cfg(all(feature = "serve", feature = "native"))]
 /// Adds the opt-in host control extension through the advanced extension module.
 ///
 /// This pins the type only. Running a set that holds it links the PHP engine,
 /// which the extension-only test build of this crate does not.
 pub fn host_control_set() -> ripht::extension::ExtensionSet {
     ripht::extension::ExtensionSet::default()
-        .extension(ripht::advanced::extension::HostControlExtension)
+        .add(ripht::advanced::extension::HostControlExtension)
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 /// Registers native functions through the PHP registry of an extension registry.
 pub fn registers_natives(
     registry: &mut ripht::extension::ExtensionRegistry<'_>,
@@ -731,14 +731,14 @@ pub fn registers_natives(
 ) -> Result<(), ripht::extension::ExtensionError> {
     registry
         .php()?
-        .functions(functions)
+        .register_functions(functions)
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 /// Accepts the PHP registry handle without naming an implementation crate.
 pub fn accepts_php_registry(_: &ripht::advanced::extension::PhpRegistry<'_>) {}
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 const _: fn(
     &ripht::extension::RegisteredExtensions,
 ) -> &'static [ripht::advanced::execution::native::Function] =
@@ -753,7 +753,7 @@ pub fn accepts_consumer_contract(
     _: ripht::advanced::extension::EngineProcess,
     _: ripht::advanced::extension::EngineProcessError,
     _: ripht::advanced::extension::FingerprintSecret,
-    _: ripht::advanced::extension::ForkBoot,
+    _: ripht::advanced::extension::ChildBoot,
     _: ripht::advanced::extension::RuntimeFloorExtension,
     _: ripht::advanced::extension::SignalShutdown,
     _: ripht::advanced::extension::SignalStop,
@@ -770,7 +770,7 @@ pub fn accepts_consumer_contract(
 pub fn accepts_consumer_signal_contract(
     _: ripht::advanced::extension::CapabilityError,
     _: ripht::advanced::extension::CapabilityScope,
-    _: ripht::advanced::extension::SignalEndpoint,
+    _: ripht::advanced::extension::SignalEndpointExtension,
     watch: ripht::advanced::extension::SignalWatch,
 ) -> Option<ripht::advanced::extension::SignalStop> {
     watch.settle()

@@ -20,14 +20,14 @@ use ripht::EnvVars;
 use ripht::PhpValue;
 use ripht::advanced::execution::native::{self, ArgInfo, Function, NativeType, ReturnValue};
 use ripht::advanced::extension::{Router, routing};
-use ripht::advanced::serve::ServeBuilder;
+use ripht::advanced::serve::PhpBuildServer;
 use ripht::advanced::serve::{
     HostRouterConfig, MountPrefix, PoolConfig, RouteMountError, WorkerCount,
 };
 use ripht::app::RuntimeIdentity;
 use ripht::extension::{
-    Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
-    ExtensionRegistry, ExtensionSet, ExtensionVersion, RegisteredExtensions,
+    Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName, ExtensionRegistry,
+    ExtensionSet, ExtensionVersion, RegisteredExtensions,
 };
 use ripht::{App, PhpBuild, ServeError, ServeErrorKind};
 use ripht_host::ServeError as HostServeError;
@@ -103,7 +103,7 @@ static FUNCTIONS: [Function; 1] = [
 /// Registers a native function and one route with the host.
 struct Hello;
 
-impl EngineExtension for Hello {
+impl Extension for Hello {
     fn descriptor(&self) -> ExtensionDescriptor {
         ExtensionDescriptor::new(extension_name("hello"), ONE)
             .declares(Capability::Host)
@@ -116,7 +116,7 @@ impl EngineExtension for Hello {
             Router::new().route("/ping", routing::get(|| async { "ext-route-ok" })),
         )?;
 
-        registry.php()?.functions(&FUNCTIONS)
+        registry.php()?.register_functions(&FUNCTIONS)
     }
 }
 
@@ -137,13 +137,13 @@ static COLLIDING_FUNCTIONS: [Function; 1] = [
 /// Registers a native function named like a PHP built-in.
 struct Colliding;
 
-impl EngineExtension for Colliding {
+impl Extension for Colliding {
     fn descriptor(&self) -> ExtensionDescriptor {
         ExtensionDescriptor::new(extension_name("colliding"), ONE).declares(Capability::PhpNative)
     }
 
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
-        registry.php()?.functions(&COLLIDING_FUNCTIONS)
+        registry.php()?.register_functions(&COLLIDING_FUNCTIONS)
     }
 }
 
@@ -164,7 +164,7 @@ impl Mounting {
     }
 }
 
-impl EngineExtension for Mounting {
+impl Extension for Mounting {
     fn descriptor(&self) -> ExtensionDescriptor {
         ExtensionDescriptor::new(extension_name(self.name), ONE).declares(Capability::Host)
     }
@@ -189,24 +189,22 @@ fn fallback_router() -> Router {
 }
 
 fn hello_extensions() -> Result<RegisteredExtensions, ExtensionError> {
-    ExtensionSet::default().extension(Hello).build()
+    ExtensionSet::new().add(Hello).build()
 }
 
 fn mounted(extensions: Vec<Mounting>) -> Result<RegisteredExtensions, ExtensionError> {
     extensions
         .into_iter()
-        .fold(ExtensionSet::default(), |set, extension| {
-            set.extension(extension)
-        })
+        .fold(ExtensionSet::default(), |set, extension| set.add(extension))
         .build()
 }
 
 fn colliding_extensions() -> Result<RegisteredExtensions, ExtensionError> {
-    ExtensionSet::default().extension(Colliding).build()
+    ExtensionSet::new().add(Colliding).build()
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    if ripht::advanced::serve::is_worker_process() {
+    if ripht::advanced::serve::worker::is_worker_process() {
         return run_worker();
     }
 
@@ -283,7 +281,7 @@ impl Fixture {
     }
 
     /// Starts a builder for the fixture application, bound to `address`.
-    fn builder(&self, address: SocketAddr) -> Result<ServeBuilder, Box<dyn Error>> {
+    fn builder(&self, address: SocketAddr) -> Result<PhpBuildServer, Box<dyn Error>> {
         self.builder_with_env_vars(address, [])
     }
 
@@ -293,7 +291,7 @@ impl Fixture {
         &self,
         address: SocketAddr,
         values: [(&str, &str); N],
-    ) -> Result<ServeBuilder, Box<dyn Error>> {
+    ) -> Result<PhpBuildServer, Box<dyn Error>> {
         let bundle = PhpBuild::open(&self.runtime_root)?;
         let runtime = RuntimeIdentity::new(PHP_VERSION, self.fingerprint.clone())?;
         let env_vars = EnvVars::builder().values("test", values);
@@ -413,7 +411,7 @@ async fn refuses_a_mount_on_the_status_path_before_the_listener_binds(
     let probe = TcpListener::bind(loopback())?;
     let builder = fixture
         .builder(probe.local_addr()?)?
-        .router(router)
+        .router_config(router)
         .extensions(&status);
 
     let error = refused(builder).await?;
@@ -571,7 +569,7 @@ async fn written(path: &Path) -> String {
 }
 
 /// Starts `builder` and returns the error that `start` reports.
-async fn refused(builder: ServeBuilder) -> Result<ServeError, Box<dyn Error>> {
+async fn refused(builder: PhpBuildServer) -> Result<ServeError, Box<dyn Error>> {
     match within(REFUSAL_BOUND, "a refused start", builder.start()).await? {
         Ok(_) => Err("start succeeded, but it should have failed".into()),
         Err(error) => Ok(error),

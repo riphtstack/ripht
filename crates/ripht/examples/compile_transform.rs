@@ -70,7 +70,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let result = app.get("/").send()?;
     print!("{}", result.text());
     assert_eq!(result.status(), 200, "{}", result.text());
-    // Without the transforms, `plank_weight('12')` answers `48 kg` and the
+    // Without the transforms, `plankWeight('12')` answers `48 kg` and the
     // plugin runs whatever formula the request sends.
     assert_eq!(
         result.text(),

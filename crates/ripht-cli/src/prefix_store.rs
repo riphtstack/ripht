@@ -33,12 +33,12 @@ const RESERVED_NAMES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT
 /// Checks that an unpacked prefix is one Cargo can link.
 pub(crate) type Validator = fn(&Path) -> Result<(), String>;
 
-pub(crate) struct Store {
+pub(crate) struct PrefixStore {
     root: PathBuf,
     validate: Validator,
 }
 
-impl Store {
+impl PrefixStore {
     /// Opens the store at `root`, creating it. A store that holds builds made on
     /// macOS or Linux is refused: their generation ids are the digest of their
     /// files, which a zip's digest isn't.
@@ -387,7 +387,7 @@ mod tests {
     #[test]
     fn an_installed_prefix_is_unpacked_under_its_id() {
         let root = tempfile::tempdir().unwrap();
-        let store = Store::open(root.path(), has_library).unwrap();
+        let store = PrefixStore::open(root.path(), has_library).unwrap();
 
         store.install(prefix_zip(), &id('a'), ORIGIN_ZIP).unwrap();
 
@@ -413,7 +413,7 @@ mod tests {
     #[test]
     fn a_broken_build_is_unpacked_again() {
         let root = tempfile::tempdir().unwrap();
-        let store = Store::open(root.path(), has_library).unwrap();
+        let store = PrefixStore::open(root.path(), has_library).unwrap();
         store.install(prefix_zip(), &id('a'), ORIGIN_ZIP).unwrap();
         fs::remove_file(store.prefix(&id('a')).join("lib/php8embed.lib")).unwrap();
 
@@ -425,7 +425,7 @@ mod tests {
     #[test]
     fn a_prefix_the_validator_refuses_is_not_installed() {
         let root = tempfile::tempdir().unwrap();
-        let store = Store::open(root.path(), has_library).unwrap();
+        let store = PrefixStore::open(root.path(), has_library).unwrap();
         let zip = archive(&[(&format!("{ROOT}/include/php/main/php_version.h"), b"header")]);
 
         let error = store.install(zip, &id('a'), ORIGIN_ZIP).unwrap_err();
@@ -452,7 +452,7 @@ mod tests {
     #[test]
     fn names_and_the_default_are_recorded() {
         let root = tempfile::tempdir().unwrap();
-        let store = Store::open(root.path(), has_library).unwrap();
+        let store = PrefixStore::open(root.path(), has_library).unwrap();
         let name = BuildName::parse("8.5.14").unwrap();
         let selection = BuildSelection {
             name: name.clone(),
@@ -474,7 +474,7 @@ mod tests {
         fs::create_dir_all(&generation).unwrap();
         fs::write(generation.join("ripht-runtime.json"), "{}").unwrap();
 
-        let error = Store::open(root.path(), has_library).err().unwrap();
+        let error = PrefixStore::open(root.path(), has_library).err().unwrap();
 
         assert!(
             error.to_string().contains("made on macOS or Linux"),
@@ -510,7 +510,7 @@ mod tests {
     #[test]
     fn a_duplicate_path_is_refused() {
         let root = tempfile::tempdir().unwrap();
-        let store = Store::open(root.path(), has_library).unwrap();
+        let store = PrefixStore::open(root.path(), has_library).unwrap();
         let zip = archive(&[
             (&format!("{ROOT}/lib/php8embed.lib"), b"one"),
             (&format!("{ROOT}/LIB/php8embed.lib"), b"two"),
@@ -534,7 +534,7 @@ mod tests {
     #[test]
     fn a_symlink_entry_is_refused() {
         let root = tempfile::tempdir().unwrap();
-        let store = Store::open(root.path(), has_library).unwrap();
+        let store = PrefixStore::open(root.path(), has_library).unwrap();
         let mut file = tempfile::tempfile().unwrap();
         let mut writer = zip::ZipWriter::new(&mut file);
         writer

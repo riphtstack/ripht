@@ -90,14 +90,14 @@
 //! #     "<?php\nnamespace App;\nfunction greet(string $name): string { return $name; }\n",
 //! # )?;
 //! # let project_root = dir.path();
-//! use ripht_php_ast::{DeclarationKind, ProjectSourcePolicy, SourceEngine};
+//! use ripht_php_ast::{DeclarationKind, ProjectSourcePolicy, SourceEngine, VendorScope};
 //!
 //! let engine = SourceEngine::builder()
 //!     .project_policy(ProjectSourcePolicy::common())
 //!     .build()?;
 //!
-//! let index = engine.index(project_root, false, None)?;
-//! let functions = index.declarations(DeclarationKind::Function);
+//! let index = engine.index(project_root, VendorScope::Exclude, None)?;
+//! let functions = index.declarations_of_kind(DeclarationKind::Function);
 //!
 //! assert_eq!(functions.len(), 1);
 //! assert_eq!(functions[0].fqn, "App\\greet");

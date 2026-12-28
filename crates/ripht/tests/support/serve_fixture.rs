@@ -10,7 +10,7 @@ use ripht::runtime::{
     RuntimeLicenseEntry, RuntimeLicenseManifest, RuntimeProfile, RuntimeProfileInput,
     RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
 };
-use ripht::{RunningServer, ServerControl, ShutdownPhase, ShutdownRequest};
+use ripht::{HostControl, RunningServer, ShutdownPhase, ShutdownRequest};
 use ripht_build::{
     BuildSapi, PackageSourcePolicy, ResolvedArtifact, ResolvedArtifactKind, RuntimeBuildLock,
     RuntimeRecipe,
@@ -39,7 +39,7 @@ const PHP: &str = WORKER;
 ///
 /// A graceful shutdown that does not complete is forced, and the timeout is
 /// reported after the forced cleanup.
-pub async fn stop(server: RunningServer, control: ServerControl) -> Result<(), Box<dyn Error>> {
+pub async fn stop(server: RunningServer, control: HostControl) -> Result<(), Box<dyn Error>> {
     let shutdown = ShutdownRequest::graceful()
         .reason("serve test complete")
         .drain(Duration::from_secs(1))

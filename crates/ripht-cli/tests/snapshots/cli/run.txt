@@ -9,3 +9,4 @@ Options:
       --config <PATH>  Configuration file; otherwise discover ripht.toml for this command
 
 Trace one command: place repeatable --trace PATTERN and --trace-exclude PATTERN before the PHP action. Example: ripht run --trace='App\*' script.php
+Child processes: pass --child-entry CLASS::METHOD (for example, App\Task::run) to enable ripht_process_run with the project's vendor/autoload.php.

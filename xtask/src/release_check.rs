@@ -18,7 +18,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::release_package::{
-    acknowledgments, lgpl, php_branch, regular_files, required_statements,
+    acknowledgments, is_lgpl, php_branch, regular_files, required_statements,
 };
 use super::{DynResult, workspace_root};
 
@@ -117,7 +117,7 @@ impl Report {
 
 pub(crate) fn run(args: CheckRelease) -> DynResult<()> {
     let mut report = Report::default();
-    report.record("SHA256SUMS", Ok(verify_sums(&args.dist)?));
+    report.record("SHA256SUMS", Ok(ensure_checksums(&args.dist)?));
 
     let scratch = tempfile::tempdir()?;
     let root = extract(&args.dist, &scratch.path().join("release"))?;
@@ -139,12 +139,12 @@ pub(crate) fn run(args: CheckRelease) -> DynResult<()> {
     );
     report.record(
         "PHP_VERSION",
-        php_r(echo_version).and_then(|printed| expect(printed, pin)),
+        php_r(echo_version).and_then(|printed| ensure_output(printed, pin)),
     );
     report.record(
         "session.upload_progress.enabled",
         php_r(r#"echo ini_get("session.upload_progress.enabled");"#)
-            .and_then(|printed| expect(printed, "0")),
+            .and_then(|printed| ensure_output(printed, "0")),
     );
     report.record(
         "extension_dir",
@@ -153,14 +153,14 @@ pub(crate) fn run(args: CheckRelease) -> DynResult<()> {
             .and_then(|root| {
                 let expected = root.join("lib/php/extensions");
                 php_r(r#"echo ini_get("extension_dir");"#)
-                    .and_then(|printed| expect(printed, &expected.display().to_string()))
+                    .and_then(|printed| ensure_output(printed, &expected.display().to_string()))
             }),
     );
     report.record("PHP_BINARY runs php", php_binary_runs_php(&php, pin));
     report.record(
         "ripht run",
         stdout(Command::new(&ripht).args(["run", "-r", echo_version]))
-            .and_then(|printed| expect(printed, pin)),
+            .and_then(|printed| ensure_output(printed, pin)),
     );
     report.record(
         "pgsql and pdo_pgsql",
@@ -171,7 +171,7 @@ pub(crate) fn run(args: CheckRelease) -> DynResult<()> {
         stdout(Command::new(&ripht).args(["run", "-r", MISSING_POSTGRES_EXTENSIONS]))
             .and_then(all_loaded),
     );
-    report.record("NOTICE", check_notice(&root, &args.dist, pin));
+    report.record("NOTICE", ensure_notice(&root, &args.dist, pin));
     report.record(
         "closed reader",
         closed_reader(
@@ -187,7 +187,7 @@ pub(crate) fn run(args: CheckRelease) -> DynResult<()> {
     report.record(
         "php -d",
         stdout(Command::new(&php).args(["-d", "precision=5", "-r", "echo 1/3;"]))
-            .and_then(|printed| expect(printed, "0.33333")),
+            .and_then(|printed| ensure_output(printed, "0.33333")),
     );
     let linked = scratch.path().join("linked");
     report.record(
@@ -196,7 +196,7 @@ pub(crate) fn run(args: CheckRelease) -> DynResult<()> {
             .map_err(Into::into)
             .and_then(|()| stdout(Command::new(&ripht).args(["setup", "--bin"]).arg(&linked)))
             .and_then(|_| stdout(Command::new(linked.join("php")).args(["-r", echo_version])))
-            .and_then(|printed| expect(printed, pin)),
+            .and_then(|printed| ensure_output(printed, pin)),
     );
     // `ripht use` unpacks a downloaded tarball through the same path, as the
     // user running it, who on a CI runner is not root.
@@ -215,7 +215,7 @@ pub(crate) fn run(args: CheckRelease) -> DynResult<()> {
         std::os::unix::fs::symlink(&ripht, &versioned)
             .map_err(Into::into)
             .and_then(|()| stdout(Command::new(&versioned).args(["-r", echo_version])))
-            .and_then(|printed| expect(printed, pin)),
+            .and_then(|printed| ensure_output(printed, pin)),
     );
     let required = std::env::var("RIPHT_REQUIRE_TOOLS").unwrap_or_default();
     report.record_tool(
@@ -302,7 +302,7 @@ echo 'ripht-ready|', PHP_VERSION, '|', (int) $jit_compiled, '|', (int) $jit_off;
     )?;
 
     let expected = format!("ripht-ready|{pin}|1|1");
-    expect(
+    ensure_output(
         stdout(
             clean_cli(ripht, home)
                 .args(["run", "-d", "opcache.enable_cli=1"])
@@ -320,7 +320,7 @@ echo 'ripht-ready|', PHP_VERSION, '|', (int) $jit_compiled, '|', (int) $jit_off;
         );
     }
 
-    check_http(ripht, home, &app, &expected)?;
+    ensure_http_serves(ripht, home, &app, &expected)?;
     let active = stdout(clean_cli(ripht, home).args(["use", "--json"]))?;
     let reply: Value = serde_json::from_str(&active)?;
     if reply["data"]["source"] != "global"
@@ -331,7 +331,7 @@ echo 'ripht-ready|', PHP_VERSION, '|', (int) $jit_compiled, '|', (int) $jit_off;
             io::Error::other(format!("first use did not select PHP {pin}: {reply}")).into(),
         );
     }
-    check_runtime_profile(ripht, runtime, home, &app, pin)?;
+    ensure_runtime_profile(ripht, runtime, home, &app, pin)?;
 
     let archive = home.join("app.tar");
     stdout(
@@ -357,14 +357,14 @@ fn readonly_php(ripht: &Path, home: &Path, pin: &str) -> DynResult<()> {
     fs::set_permissions(&readonly, fs::Permissions::from_mode(0o500))?;
     let result = stdout(clean_cli(ripht, &readonly).args(["run", "-n", "-r", "echo PHP_VERSION;"]));
     fs::set_permissions(&readonly, fs::Permissions::from_mode(0o700))?;
-    expect(result?, pin)?;
+    ensure_output(result?, pin)?;
     if readonly.join(".ripht").exists() {
         return Err(io::Error::other("ripht run created files in a read-only HOME").into());
     }
     Ok(())
 }
 
-fn check_runtime_profile(
+fn ensure_runtime_profile(
     ripht: &Path,
     runtime: &Path,
     home: &Path,
@@ -384,7 +384,7 @@ fn check_runtime_profile(
     let printed = stdout(clean_cli(ripht, home).args(["doctor", "--json"]).arg(app))?;
     let reply: Value = serde_json::from_str(&printed)?;
     let data = &reply["data"];
-    if data["runtime"]["php_version"] != pin
+    if data["profile"]["php_version"] != pin
         || data["worker_startup"] != "ok"
         || data["application_probe"]["status"] != 200
     {
@@ -407,11 +407,11 @@ impl Drop for ServerProcess {
     }
 }
 
-fn check_http(ripht: &Path, home: &Path, app: &Path, expected: &str) -> DynResult<()> {
+fn ensure_http_serves(ripht: &Path, home: &Path, app: &Path, expected: &str) -> DynResult<()> {
     let log = home.join("serve.log");
     let mut server = ServerProcess(
         clean_cli(ripht, home)
-            .args(["serve", "--log-format", "json", "--addr", "127.0.0.1:0"])
+            .args(["serve", "--log-format", "json", "--address", "127.0.0.1:0"])
             .args(["--workers", "1"])
             .arg(app)
             .stdin(Stdio::null())
@@ -512,7 +512,7 @@ fn clean_cli(ripht: &Path, home: &Path) -> Command {
     command
 }
 
-fn verify_sums(dist: &Path) -> DynResult<String> {
+fn ensure_checksums(dist: &Path) -> DynResult<String> {
     let sums = fs::read_to_string(dist.join("SHA256SUMS"))?;
     let mut listed = Vec::new();
     for line in sums.lines() {
@@ -603,7 +603,7 @@ fn all_loaded(missing: String) -> DynResult<String> {
     Err(io::Error::other(format!("not loaded: {missing}")).into())
 }
 
-fn expect(printed: String, expected: &str) -> DynResult<String> {
+fn ensure_output(printed: String, expected: &str) -> DynResult<String> {
     if printed == expected {
         return Ok(printed);
     }
@@ -614,7 +614,7 @@ fn expect(printed: String, expected: &str) -> DynResult<String> {
 /// states what the shipped license texts ask for: each acknowledgment they
 /// quote, the statement each license `SUMMARY.json` names requires, and for
 /// each LGPL part its released source and the relink offer.
-fn check_notice(root: &Path, dist: &Path, pin: &str) -> DynResult<String> {
+fn ensure_notice(root: &Path, dist: &Path, pin: &str) -> DynResult<String> {
     let notice = fs::read_to_string(root.join("NOTICE"))?;
     let licenses = regular_files(&root.join("THIRD-PARTY/php"))?;
     let summary: Value =
@@ -639,7 +639,7 @@ fn check_notice(root: &Path, dist: &Path, pin: &str) -> DynResult<String> {
     }
     let lgpl_parts = licenses
         .iter()
-        .filter(|(file, bytes)| file.contains('+') && lgpl(bytes))
+        .filter(|(file, bytes)| file.contains('+') && is_lgpl(bytes))
         .map(|(file, _)| file.as_str())
         .collect::<Vec<_>>();
 
@@ -762,7 +762,7 @@ fn php_binary_runs_php(php: &Path, pin: &str) -> DynResult<String> {
         "-r",
         r#"passthru(escapeshellarg(PHP_BINARY) . " -r " . escapeshellarg('echo PHP_VERSION, "|", PHP_BINARY;'), $status); exit($status);"#,
     ]))?;
-    expect(printed, &format!("{pin}|{}", php.display()))
+    ensure_output(printed, &format!("{pin}|{}", php.display()))
 }
 
 /// Composer runs an `@php` script through `PHP_BINARY`, so on `php` as php-cli.
@@ -781,7 +781,7 @@ fn composer_runs_php(php: &Path, composer: &Path, scratch: &Path) -> DynResult<S
             .env("COMPOSER_NO_AUDIT", "1")
             .current_dir(&project),
     )?;
-    expect(printed, &format!("{}|cli", php.display()))
+    ensure_output(printed, &format!("{}|cli", php.display()))
 }
 
 /// PHPUnit runs `#[RunInSeparateProcess]` tests through `PHP_BINARY`.
@@ -844,7 +844,7 @@ fn glibc_iconv(symbols: &str, implementation: String) -> DynResult<String> {
     if !imports(symbols, "iconv_open") {
         return Err(io::Error::other("nm -D lists no undefined iconv_open").into());
     }
-    expect(implementation, "glibc").map(|_| "imports glibc's iconv_open".to_string())
+    ensure_output(implementation, "glibc").map(|_| "imports glibc's iconv_open".to_string())
 }
 
 /// Whether `nm -D --undefined-only` output names `symbol`, with or without
@@ -1025,19 +1025,19 @@ mod tests {
             format!("{:x}  a.tar.gz\n", Sha256::digest("a")),
         )
         .unwrap();
-        assert_eq!(verify_sums(dist.path()).unwrap(), "1 files");
+        assert_eq!(ensure_checksums(dist.path()).unwrap(), "1 files");
 
         fs::write(dist.path().join("b.tar.xz"), "b").unwrap();
-        let error = verify_sums(dist.path()).unwrap_err().to_string();
+        let error = ensure_checksums(dist.path()).unwrap_err().to_string();
         assert!(error.contains("does not list b.tar.xz"), "{error}");
 
         fs::remove_file(dist.path().join("b.tar.xz")).unwrap();
         fs::write(dist.path().join("a.tar.gz"), "changed").unwrap();
-        let error = verify_sums(dist.path()).unwrap_err().to_string();
+        let error = ensure_checksums(dist.path()).unwrap_err().to_string();
         assert!(error.contains("a.tar.gz has sha256"), "{error}");
 
         fs::write(dist.path().join("SHA256SUMS"), "malformed\n").unwrap();
-        assert!(verify_sums(dist.path()).is_err());
+        assert!(ensure_checksums(dist.path()).is_err());
     }
 
     /// A gzip-compressed tar holding `terms` at each of `paths`.
@@ -1171,7 +1171,7 @@ mod tests {
     }
 
     fn notice_error(root: &Path, dist: &Path, pin: &str) -> String {
-        check_notice(root, dist, pin).unwrap_err().to_string()
+        ensure_notice(root, dist, pin).unwrap_err().to_string()
     }
 
     fn edit_notice(root: &Path, from: &str, to: &str) {
@@ -1184,7 +1184,7 @@ mod tests {
     fn a_complete_notice_passes() {
         let (root, dist) = released();
         assert_eq!(
-            check_notice(root.path(), dist.path(), "8.5.12").unwrap(),
+            ensure_notice(root.path(), dist.path(), "8.5.12").unwrap(),
             "4 required texts, 1 LGPL sources, 4 cited paths"
         );
     }
@@ -1267,7 +1267,7 @@ mod tests {
         let (root, dist) = released();
         let php = root.path().join("THIRD-PARTY/php");
         fs::write(php.join("LICENSE-GPL"), "GNU LESSER GENERAL PUBLIC LICENSE").unwrap();
-        assert!(check_notice(root.path(), dist.path(), "8.5.12").is_ok());
+        assert!(ensure_notice(root.path(), dist.path(), "8.5.12").is_ok());
     }
 
     #[test]
@@ -1304,8 +1304,8 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("why"), "{error}");
-        assert_eq!(expect("7".to_string(), "7").unwrap(), "7");
-        assert!(expect("8".to_string(), "7").is_err());
+        assert_eq!(ensure_output("7".to_string(), "7").unwrap(), "7");
+        assert!(ensure_output("8".to_string(), "7").is_err());
     }
 
     #[test]

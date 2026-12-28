@@ -53,7 +53,10 @@ impl PhpRegistry<'_> {
     /// Ripht-reserved name (see [`builtin_function_names`]), or repeats a name
     /// within `functions`; returns [`ExtensionError::RegistrationConflict`] if
     /// another registration already claimed the name.
-    pub fn functions(&mut self, functions: &'static [Function]) -> Result<(), ExtensionError> {
+    pub fn register_functions(
+        &mut self,
+        functions: &'static [Function],
+    ) -> Result<(), ExtensionError> {
         let mut added = Vec::with_capacity(functions.len());
         let mut seen = HashSet::with_capacity(functions.len());
 
@@ -100,10 +103,10 @@ impl PhpRegistry<'_> {
     /// # Errors
     ///
     /// Returns the same validation and conflict errors as
-    /// [`functions`](Self::functions), plus
+    /// [`register_functions`](Self::register_functions), plus
     /// [`ExtensionError::InvalidRegistration`] if `arg_info` is missing its
     /// return-type row or has fewer than `num_args` parameter rows.
-    pub unsafe fn function(
+    pub unsafe fn register_function(
         &mut self,
         name: &'static CStr,
         arg_info: &'static [ArgInfo],
@@ -125,15 +128,15 @@ impl PhpRegistry<'_> {
     /// throws [`PhpException`](crate::PhpException) on `Err` (or PHP `Error` on
     /// panic).
     ///
-    /// Same lifetime, slot, and safety rules as [`function`](Self::function).
+    /// Same lifetime, slot, and safety rules as [`register_function`](Self::register_function).
     ///
     /// # Safety
     ///
-    /// Same `arg_info` layout contract as [`function`](Self::function).
+    /// Same `arg_info` layout contract as [`register_function`](Self::register_function).
     ///
     /// # Errors
     ///
-    /// Same validation and conflict errors as [`function`](Self::function).
+    /// Same validation and conflict errors as [`register_function`](Self::register_function).
     pub unsafe fn function_throwing(
         &mut self,
         name: &'static CStr,
@@ -230,7 +233,7 @@ impl ExtensionRegistry<'_> {
     /// Returns [`ExtensionError::UndeclaredCapability`] unless the extension
     /// declared [`Capability::PhpNative`].
     pub fn php(&mut self) -> Result<PhpRegistry<'_>, ExtensionError> {
-        self.require(Capability::PhpNative)?;
+        self.ensure_declared(Capability::PhpNative)?;
 
         let (extension, registrations) = self.php_parts();
 
@@ -256,7 +259,7 @@ impl ExtensionRegistry<'_> {
             extension,
             registrations,
         }
-        .functions(functions)
+        .register_functions(functions)
     }
 }
 
@@ -272,7 +275,7 @@ impl RegisteredExtensions {
     }
 
     /// The extension that registered a native function PHP keys as `name`.
-    #[cfg(all(feature = "serve", feature = "native-functions"))]
+    #[cfg(all(feature = "serve", feature = "native"))]
     pub(crate) fn php_function_owner(&self, name: &str) -> Option<&ExtensionName> {
         self.php_registrations()
             .owners
