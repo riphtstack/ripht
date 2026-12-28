@@ -14,8 +14,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ripht_terminal::{
-    KeyboardEnhancementFlags, RawMode, TerminalEvent, TerminalFacts, TerminalInput,
-    TerminalInputConfig, TerminalInputError, TerminalInputModes, TerminalInputWait,
+    ColorCapability, KeyboardEnhancementFlags, RawMode, TerminalEvent, TerminalFacts,
+    TerminalInput, TerminalInputConfig, TerminalInputError, TerminalInputModes, TerminalInputWait,
     TerminalKeyCode, TerminalKeyEventKind, TerminalKeyModifiers, TerminalMouseButton,
     TerminalMouseEventKind, UnsupportedInputMode, inspect_terminal,
 };
@@ -183,7 +183,9 @@ fn prove_terminal_facts(handles: &support::windows::ConsoleHandles) -> io::Resul
 
     assert!(input.is_terminal());
     assert_eq!(input.size(), None);
+    assert_eq!(input.color(), ColorCapability::Ansi16);
     assert!(output.is_terminal());
+    assert_eq!(output.color(), ColorCapability::Ansi256);
     assert_eq!(
         output.size().map(|size| (size.columns(), size.rows())),
         Some((columns, rows))

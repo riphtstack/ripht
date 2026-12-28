@@ -31,8 +31,8 @@ use crate::TerminalSize;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ColorCapability {
-    /// Color is disabled (`NO_COLOR`, `TERM=dumb`, unset `TERM`) or the output
-    /// is redirected rather than attached to a terminal.
+    /// Color is disabled (`NO_COLOR`, `TERM=dumb`, unset `TERM` outside Windows) or the
+    /// output is redirected rather than attached to a terminal.
     None,
     /// Standard 16-color ANSI output.
     Ansi16,
@@ -307,7 +307,8 @@ pub fn inspect_terminal<Handle: AsHandle>(
 ///    (case-insensitive) -> [`ColorCapability::TrueColor`].
 /// 3. `TERM` contains `256` -> [`ColorCapability::Ansi256`].
 /// 4. Any other non-empty `TERM` -> [`ColorCapability::Ansi16`].
-/// 5. Unset or empty `TERM` -> [`ColorCapability::None`].
+/// 5. Unset or empty `TERM` -> [`ColorCapability::None`], or [`ColorCapability::Ansi16`] on Windows,
+///    whose consoles set no `TERM`.
 ///
 /// # Examples
 ///
@@ -352,7 +353,7 @@ pub fn resolve_color(
         ColorCapability::TrueColor
     } else if term.contains("256") {
         ColorCapability::Ansi256
-    } else if term.is_empty() {
+    } else if term.is_empty() && !cfg!(windows) {
         ColorCapability::None
     } else {
         ColorCapability::Ansi16
