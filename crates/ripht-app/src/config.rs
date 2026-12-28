@@ -376,14 +376,6 @@ pub enum ConfigError {
         /// Suggested entry with its value quoted as a TOML string.
         quoted: String,
     },
-    /// [`RiphtConfig::to_toml_string`] encountered an absolute, non-UTF-8, or
-    /// backslash-containing path that cannot be written as a portable
-    /// `ripht.toml`.
-    #[error("configuration setting {key:?} cannot be serialized portably")]
-    NotPortable {
-        /// Which path setting could not be serialized portably.
-        key: ConfigKey,
-    },
 }
 
 impl ConfigError {
@@ -399,7 +391,6 @@ impl ConfigError {
         "config_environment_duplicate",
         "config_front_controller_outside_public",
         "config_scripts_conflict",
-        "config_path_not_portable",
         "config_php_ini_not_string",
     ];
 
@@ -415,7 +406,6 @@ impl ConfigError {
             Self::DuplicateEnvironment { .. } => "config_environment_duplicate",
             Self::FrontControllerOutsidePublic { .. } => "config_front_controller_outside_public",
             Self::ConflictingScripts => "config_scripts_conflict",
-            Self::NotPortable { .. } => "config_path_not_portable",
             Self::PhpIniNotString { .. } => "config_php_ini_not_string",
         }
     }
@@ -697,61 +687,6 @@ impl RiphtConfig {
             ConfigKey::TraceExclude => &self.trace_exclude.origin,
             ConfigKey::WriteTimeout => &self.write_timeout.origin,
         }
-    }
-
-    /// Serializes the active settings as a portable `ripht.toml` document,
-    /// excluding machine-specific root paths and source provenance.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ConfigError::NotPortable`] if `public`, `front_controller`,
-    /// or `runtime.store` is absolute, non-UTF-8, or contains Windows
-    /// backslashes or drive prefixes.
-    pub fn to_toml_string(&self) -> Result<String, ConfigError> {
-        let public = portable_path(&self.public.value, ConfigKey::PublicRoot)?;
-        let front_controller =
-            portable_path(&self.front_controller.value, ConfigKey::FrontController)?;
-        let runtime_store = portable_path(&self.runtime_store.value, ConfigKey::BuildStore)?;
-        let trace_include = toml_string_array(&self.trace_include.value);
-        let trace_exclude = toml_string_array(&self.trace_exclude.value);
-        let write_timeout = self
-            .write_timeout
-            .value
-            .map_or_else(String::new, |timeout| {
-                format!(
-                    "write_timeout = {}\n",
-                    Value::from(format_duration(timeout))
-                )
-            });
-
-        let mut config = format!(
-            "[app]\npublic = {}\nfront_controller = {}\n\n[runtime]\nstore = {}\n\n[serve]\naddress = {}\nworkers = {}\n{}\n[serve.trace]\ninclude = {}\nexclude = {}\n",
-            Value::from(public),
-            Value::from(front_controller),
-            Value::from(runtime_store),
-            Value::from(self.address.value.as_str()),
-            self.workers.value,
-            write_timeout,
-            trace_include,
-            trace_exclude,
-        );
-        if let Some(build) = &self.php_build.value {
-            config.push_str(&format!(
-                "\n[php]\nbuild = {}\n",
-                Value::from(build.as_str())
-            ));
-        }
-        if !self.php_ini.is_empty() {
-            config.push_str("\n[php.ini]\n");
-            for (name, setting) in &self.php_ini {
-                config.push_str(&format!(
-                    "{} = {}\n",
-                    Key::new(name.as_str()),
-                    Value::from(setting.value.as_str())
-                ));
-            }
-        }
-        Ok(config)
     }
 }
 
@@ -1592,29 +1527,10 @@ pub fn parse_duration(value: &str) -> Option<Duration> {
 }
 
 /// Writes a whole-millisecond duration in the largest unit that holds it exactly.
-fn format_duration(duration: Duration) -> String {
-    let seconds = duration.as_secs();
-    if duration.subsec_millis() != 0 {
-        format!("{}ms", duration.as_millis())
-    } else if seconds.is_multiple_of(3600) {
-        format!("{}h", seconds / 3600)
-    } else if seconds.is_multiple_of(60) {
-        format!("{}m", seconds / 60)
-    } else {
-        format!("{seconds}s")
-    }
-}
-
 fn valid_trace_patterns(patterns: &[String]) -> bool {
     patterns
         .iter()
         .all(|pattern| !pattern.is_empty() && !pattern.contains('\0'))
-}
-
-fn toml_string_array(patterns: &[String]) -> toml_edit::Array {
-    let mut values = toml_edit::Array::new();
-    values.extend(patterns.iter().map(String::as_str));
-    values
 }
 
 fn valid_relative_path(path: &Path) -> bool {
@@ -1671,14 +1587,6 @@ fn valid_address(address: &str) -> bool {
         && !port.is_empty()
         && port.bytes().all(|byte| byte.is_ascii_digit())
         && port.parse::<u16>().is_ok()
-}
-
-fn portable_path(path: &Path, key: ConfigKey) -> Result<&str, ConfigError> {
-    let bytes = path.as_os_str().as_encoded_bytes();
-    if path.is_absolute() || bytes.contains(&b'\\') || windows_drive_prefix(bytes) {
-        return Err(ConfigError::NotPortable { key });
-    }
-    path.to_str().ok_or(ConfigError::NotPortable { key })
 }
 
 fn windows_drive_prefix(bytes: &[u8]) -> bool {

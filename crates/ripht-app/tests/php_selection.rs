@@ -11,12 +11,6 @@ fn environment_then_project_then_global_then_builtin() {
     let config_file = root.join("ripht.toml");
     fs::write(&config_file, "[php]\nbuild = '8.4'").unwrap();
     let pinned = ConfigBuilder::new(root, root).build().unwrap();
-    assert!(
-        pinned
-            .to_toml_string()
-            .unwrap()
-            .contains("[php]\nbuild = \"8.4\"")
-    );
     let unpinned_root = root.join("unpinned");
     fs::create_dir(&unpinned_root).unwrap();
     let unpinned = ConfigBuilder::new(&unpinned_root, root).build().unwrap();

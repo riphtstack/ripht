@@ -171,11 +171,11 @@ fn with_php_ini_replaces_by_directive_as_a_rust_override() {
 }
 
 #[test]
-fn php_ini_round_trips_through_serialization_without_leaking_values_in_debug() {
+fn debug_output_never_contains_php_ini_values() {
     let root = tempfile::tempdir().expect("root");
     fs::write(
         root.path().join("ripht.toml"),
-        "[php]\nbuild = \"8.5\"\n\n[php.ini]\nmemory_limit = \"64M\"\n\"session.save_path\" = \"/srv/private-sessions\"\n",
+        "[php.ini]\n\"session.save_path\" = \"/srv/private-sessions\"\n",
     )
     .expect("config");
     let config = ConfigBuilder::new(root.path(), root.path())
@@ -183,30 +183,6 @@ fn php_ini_round_trips_through_serialization_without_leaking_values_in_debug() {
         .expect("config");
 
     assert!(!format!("{config:?}").contains("/srv/private-sessions"));
-
-    let serialized = config.to_toml_string().expect("portable TOML");
-    fs::write(root.path().join("ripht.toml"), &serialized).expect("round trip");
-    let reloaded = ConfigBuilder::new(root.path(), root.path())
-        .build()
-        .expect("serialized config is valid");
-
-    assert!(
-        serialized.contains("[php]\nbuild = \"8.5\""),
-        "{serialized}"
-    );
-    assert_eq!(
-        entries(&reloaded)
-            .into_iter()
-            .map(|(name, value, _)| (name, value))
-            .collect::<Vec<_>>(),
-        [
-            ("memory_limit".to_owned(), "64M".to_owned()),
-            (
-                "session.save_path".to_owned(),
-                "/srv/private-sessions".to_owned()
-            ),
-        ]
-    );
 }
 
 #[test]
