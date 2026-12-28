@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path};
 
+use crate::names::short_name;
 use crate::records::VendorScope;
 
 /// Controls which PHP files and directories are visited during project indexing.
@@ -11,10 +12,8 @@ use crate::records::VendorScope;
 /// Project traversal uses these explicit rules instead of reading `.gitignore`, so indexing
 /// behaves consistently whether or not a directory is a Git repository.
 ///
-/// [`ProjectSourcePolicy::common()`] (also [`Default`]) indexes `.php` files, skips dot-prefixed
-/// hidden entries, and skips common dependency, build, cache, and editor directories (`vendor`,
-/// `.git`, `node_modules`, `target`, `dist`, `build`, `var`, `storage`, `cache`, `tmp`,
-/// `coverage`, `.idea`, `.vscode`, and similar).
+/// [`ProjectSourcePolicy::common()`] (also [`Default`]) indexes `.php` files and skips hidden
+/// entries, dependencies, and the build and cache directories below the project root.
 ///
 /// # Example
 ///
@@ -39,6 +38,7 @@ pub struct ProjectSourcePolicy {
     extensions: BTreeSet<OsString>,
     include_hidden: bool,
     ignored_components: BTreeSet<OsString>,
+    ignored_below_root: BTreeSet<OsString>,
     vendor_override: Option<VendorScope>,
 }
 
@@ -52,24 +52,29 @@ impl ProjectSourcePolicy {
             extensions: BTreeSet::new(),
             include_hidden: false,
             ignored_components: BTreeSet::new(),
+            ignored_below_root: BTreeSet::new(),
             vendor_override: None,
         }
     }
 
     /// Creates the default policy for typical PHP projects.
     ///
-    /// Includes `.php` files, skips hidden (dot-prefixed) files and directories, and skips
-    /// common non-source directories such as `.git`, `vendor`, `node_modules`, `target`, `dist`,
-    /// `build`, `var`, `storage`, `cache`, `tmp`, `coverage`, `.phpunit.cache`, `.phpstan.cache`,
-    /// `.idea`, and `.vscode`.
+    /// Includes `.php` files and skips:
     ///
-    /// Unless overridden with [`ignoring`](Self::ignoring) or [`including`](Self::including),
-    /// `vendor` is controlled by the `include_vendor` argument passed to indexing calls.
+    /// - `vendor`, `node_modules`, and `__pycache__` at any depth
+    /// - `build`, `cache`, `coverage`, `dist`, `storage`, `target`, `tmp`, and `var` directly
+    ///   below the project root, so `src/cache/Store.php` is indexed
+    /// - every file and directory whose name starts with a dot
+    ///
+    /// Index a skipped name with [`including`](Self::including) and skip more with
+    /// [`ignoring`](Self::ignoring). Unless one of them names `vendor`, the [`VendorScope`] passed
+    /// to an indexing call decides whether it is skipped.
     pub fn common() -> Self {
         Self {
             extensions: [OsString::from("php")].into_iter().collect(),
             include_hidden: false,
-            ignored_components: COMMON_IGNORED.iter().map(OsString::from).collect(),
+            ignored_components: IGNORED.iter().map(OsString::from).collect(),
+            ignored_below_root: IGNORED_BELOW_ROOT.iter().map(OsString::from).collect(),
             vendor_override: None,
         }
     }
@@ -81,15 +86,11 @@ impl ProjectSourcePolicy {
         self
     }
 
-    /// Removes a file extension from the set of indexed PHP source files.
-    pub fn excluding_extension(mut self, extension: impl AsRef<OsStr>) -> Self {
-        self.extensions.remove(extension.as_ref());
-        self
-    }
-
     /// Allows traversal into dot-prefixed hidden files and directories unless their name is
-    /// explicitly listed in the ignored set (for example, `.git` remains ignored under
-    /// [`common`](Self::common) unless you also call `.including(".git")`).
+    /// explicitly listed in the ignored set. [`common`](Self::common) lists `.git`, `.cache`,
+    /// `.tmp`, `.phpunit.cache`, `.phpstan.cache`, `.phpstan-cache`, `.idea`, `.vscode`, `.fleet`,
+    /// `.next`, `.nuxt`, and `.svelte-kit`, so each of them also needs
+    /// [`including`](Self::including).
     pub fn including_hidden_entries(mut self) -> Self {
         self.include_hidden = true;
         self
@@ -99,7 +100,7 @@ impl ProjectSourcePolicy {
     /// below the project root.
     ///
     /// Passing `"vendor"` forces `vendor/` to be skipped even when a query passes
-    /// `include_vendor = true`. If both `ignoring("vendor")` and `including("vendor")` are
+    /// [`VendorScope::Include`]. If both `ignoring("vendor")` and `including("vendor")` are
     /// called, the last call wins.
     pub fn ignoring(mut self, component: impl Into<OsString>) -> Self {
         let component = component.into();
@@ -110,17 +111,17 @@ impl ProjectSourcePolicy {
         self
     }
 
-    /// Removes `component` from the ignored-component set so files or directories with that name
-    /// can be traversed.
+    /// Indexes files and directories named `component` that the policy would skip.
     ///
     /// Passing `"vendor"` forces `vendor/` to be included even when a query passes
-    /// `include_vendor = false`. If both `ignoring("vendor")` and `including("vendor")` are
+    /// [`VendorScope::Exclude`]. If both `ignoring("vendor")` and `including("vendor")` are
     /// called, the last call wins.
     pub fn including(mut self, component: impl AsRef<OsStr>) -> Self {
         if component.as_ref() == OsStr::new("vendor") {
             self.vendor_override = Some(VendorScope::Include);
         }
         self.ignored_components.remove(component.as_ref());
+        self.ignored_below_root.remove(component.as_ref());
         self
     }
 
@@ -142,7 +143,7 @@ impl ProjectSourcePolicy {
             && self.includes_path(relative, vendor_scope)
     }
 
-    pub(crate) fn includes_component(&self, component: &OsStr, vendor_scope: VendorScope) -> bool {
+    fn includes_component(&self, component: &OsStr, vendor_scope: VendorScope) -> bool {
         if component == OsStr::new("vendor") {
             return self
                 .vendor_override
@@ -171,6 +172,11 @@ impl ProjectSourcePolicy {
             hasher.update(component.as_encoded_bytes());
             hasher.update(&[0]);
         }
+        hasher.update(b"ignored-below-root\0");
+        for component in &self.ignored_below_root {
+            hasher.update(component.as_encoded_bytes());
+            hasher.update(&[0]);
+        }
         if let Some(vendor_scope) = self.vendor_override {
             hasher.update(b"vendor-override\0");
             hasher.update(&[u8::from(vendor_scope.includes_vendor())]);
@@ -180,9 +186,16 @@ impl ProjectSourcePolicy {
     }
 
     fn includes_path(&self, relative: &Path, vendor_scope: VendorScope) -> bool {
+        let mut below_root = true;
+
         relative.components().all(|component| match component {
             Component::CurDir => true,
-            Component::Normal(component) => self.includes_component(component, vendor_scope),
+            Component::Normal(component) => {
+                let ignored = below_root && self.ignored_below_root.contains(component);
+                below_root = false;
+
+                !ignored && self.includes_component(component, vendor_scope)
+            }
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => false,
         })
     }
@@ -203,6 +216,10 @@ impl Default for ProjectSourcePolicy {
 /// [`SourceEngineBuilder::fact_policy`](crate::SourceEngineBuilder::fact_policy) when your tool
 /// also wants Ripht to classify specific attributes or entrypoint signatures during parsing.
 ///
+/// Name an attribute or interface in full, as in `App\Attributes\Inject`, to match that one
+/// however a file imports it. A name without a `\`, as in `Inject`, matches it in every namespace.
+/// Letter case doesn't matter, as in PHP. Write `\Inject` for a class outside any namespace.
+///
 /// # Example
 ///
 /// ```rust
@@ -212,7 +229,7 @@ impl Default for ProjectSourcePolicy {
 ///     .injection_attribute("Inject")
 ///     .executable_method("handleRequest");
 ///
-/// let engine = SourceEngine::builder().fact_policy(policy).build()?;
+/// let engine = SourceEngine::builder().fact_policy(policy).build();
 /// let parsed = engine.parse(
 ///     br#"<?php
 /// namespace App;
@@ -237,7 +254,6 @@ impl Default for ProjectSourcePolicy {
 ///         && fact.name == "handleRequest"
 ///         && fact.return_type.as_deref() == Some("array")
 /// }));
-/// # Ok::<(), ripht_php_ast::SourceError>(())
 /// ```
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SourceFactPolicy {
@@ -251,7 +267,7 @@ pub struct SourceFactPolicy {
 }
 
 impl SourceFactPolicy {
-    /// Marks a PHP attribute name (full or short name) as property dependency injection.
+    /// Marks a PHP attribute (by full or short name) as property dependency injection.
     ///
     /// Properties carrying a matching attribute emit an additional
     /// [`SourceFactRecord`](crate::SourceFactRecord) with `kind == "inject_property"`, including
@@ -262,7 +278,7 @@ impl SourceFactPolicy {
         self
     }
 
-    /// Marks a PHP attribute name (full or short name) as parameter validation metadata.
+    /// Marks a PHP attribute (by full or short name) as parameter validation metadata.
     ///
     /// Function and method parameters carrying a matching attribute emit an additional
     /// [`SourceFactRecord`](crate::SourceFactRecord) with `kind == "validate_parameter"` and the
@@ -282,7 +298,7 @@ impl SourceFactPolicy {
         self
     }
 
-    /// Marks an interface (full or short name) as a dispatchable contract whose implementing
+    /// Marks an interface (by full or short name) as a dispatchable contract whose implementing
     /// classes expose callable verb methods through a dispatch table property.
     ///
     /// Pass `table_property` (without a leading `$`) to name the property holding the dispatch
@@ -324,32 +340,39 @@ impl SourceFactPolicy {
     }
 
     pub(crate) fn is_injection_attribute(&self, name: &str) -> bool {
-        matches_name(&self.injection_attributes, name)
+        self.injection_attributes
+            .iter()
+            .any(|attribute| names_class(attribute, name))
     }
 
     pub(crate) fn is_validation_attribute(&self, name: &str) -> bool {
-        matches_name(&self.validation_attributes, name)
+        self.validation_attributes
+            .iter()
+            .any(|attribute| names_class(attribute, name))
     }
 
     pub(crate) fn is_executable_method(&self, name: &str) -> bool {
         self.executable_methods.contains(name)
     }
 
-    pub(crate) fn dispatch_table_property(&self, interface: &str) -> Option<&str> {
-        policy_value(&self.dispatchable_interfaces, interface).and_then(Option::as_deref)
+    pub(crate) fn dispatch_table_properties(&self, interface: &str) -> impl Iterator<Item = &str> {
+        self.dispatchable_interfaces
+            .iter()
+            .filter(move |(dispatchable, _)| names_class(dispatchable, interface))
+            .filter_map(|(_, property)| property.as_deref())
     }
 
     pub(crate) fn is_dispatchable_interface(&self, interface: &str) -> bool {
-        policy_value(&self.dispatchable_interfaces, interface).is_some()
+        self.dispatchable_interfaces
+            .keys()
+            .any(|dispatchable| names_class(dispatchable, interface))
     }
 
     pub(crate) fn is_table_factory(&self, class: &str, method: &str) -> bool {
-        self.table_class_suffix.as_deref().is_some_and(|suffix| {
-            class
-                .rsplit('\\')
-                .next()
-                .is_some_and(|name| name.ends_with(suffix))
-        }) && self.table_factory_method.as_deref() == Some(method)
+        self.table_class_suffix
+            .as_deref()
+            .is_some_and(|suffix| short_name(class).ends_with(suffix))
+            && self.table_factory_method.as_deref() == Some(method)
     }
 
     pub(crate) fn table_assignment_method_name(&self) -> Option<&str> {
@@ -402,20 +425,13 @@ impl SourceFactPolicy {
     }
 }
 
-const COMMON_IGNORED: &[&str] = &[
-    ".git",
+const IGNORED: &[&str] = &[
     "vendor",
     "node_modules",
-    "target",
-    "dist",
-    "build",
-    "var",
-    "storage",
-    "cache",
+    "__pycache__",
+    ".git",
     ".cache",
-    "tmp",
     ".tmp",
-    "coverage",
     ".phpunit.cache",
     ".phpstan.cache",
     ".phpstan-cache",
@@ -425,24 +441,21 @@ const COMMON_IGNORED: &[&str] = &[
     ".next",
     ".nuxt",
     ".svelte-kit",
-    "__pycache__",
 ];
 
-fn matches_name(names: &BTreeSet<String>, candidate: &str) -> bool {
-    names.contains(candidate)
-        || candidate
-            .rsplit('\\')
-            .next()
-            .is_some_and(|short| names.contains(short))
-}
+/// Ordinary names for a namespace directory, as in `src/cache`, so only the ones below the root
+/// hold generated files.
+const IGNORED_BELOW_ROOT: &[&str] = &[
+    "build", "cache", "coverage", "dist", "storage", "target", "tmp", "var",
+];
 
-fn policy_value<'a, T>(values: &'a BTreeMap<String, T>, candidate: &str) -> Option<&'a T> {
-    values.get(candidate).or_else(|| {
-        candidate
-            .rsplit('\\')
-            .next()
-            .and_then(|short| values.get(short))
-    })
+/// Whether a policy that names `configured` means the class with the full name `class`.
+fn names_class(configured: &str, class: &str) -> bool {
+    match configured.strip_prefix('\\') {
+        Some(full_name) => full_name.eq_ignore_ascii_case(class),
+        None if configured.contains('\\') => configured.eq_ignore_ascii_case(class),
+        None => configured.eq_ignore_ascii_case(short_name(class)),
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

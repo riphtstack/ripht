@@ -99,14 +99,15 @@ pub enum SourceError {
         resource: &'static str,
     },
 
-    /// The monotonic project revision counter reached `u64::MAX` and cannot increment further.
-    #[error("source generation overflow for {}", root.display())]
+    /// The revision counter of the engine reached `u64::MAX`.
+    #[error("reached the maximum revision number for {}", root.display())]
     RevisionOverflow {
-        /// Canonical root of the project whose generation could not advance.
+        /// Canonical root of the project that needed a new revision.
         root: PathBuf,
     },
 
-    /// An OS filesystem call failed while traversing the project directory tree.
+    /// The project root could not be opened or listed. A directory or file below it that can't be
+    /// read is listed in `ProjectIndex::errors()` instead.
     #[error("{operation} {}: {source}", path.display())]
     Io {
         /// Short description of the failing filesystem step.
@@ -116,22 +117,6 @@ pub enum SourceError {
         /// Underlying OS error.
         #[source]
         source: io::Error,
-    },
-
-    /// A path entry contained an interior NUL byte and could not be passed to POSIX `openat`/
-    /// `fstatat` calls.
-    #[error("project path contains a nul byte: {}", path.display())]
-    PathContainsNul {
-        /// Path containing the invalid NUL byte.
-        path: PathBuf,
-    },
-
-    /// A path that looked like a PHP file during directory scanning was no longer a regular file
-    /// when opened (for example, it was replaced by a FIFO or device).
-    #[error("opened PHP source path is not a regular file: {}", path.display())]
-    NotRegularFile {
-        /// Path whose file type changed before reading.
-        path: PathBuf,
     },
 
     /// Reading a PHP source file from disk failed.

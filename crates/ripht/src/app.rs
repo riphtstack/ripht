@@ -37,7 +37,7 @@ use ripht_app::{ApplicationPlan, Config, ConfigError, EnvVars};
 
 pub use ripht_app::{
     ComposerAutoload, ComposerProject, ConsoleEntrypoint, DiscoveryError, DiscoveryFingerprint,
-    Entrypoints, PlanError, Project, ProjectPath, ProjectRoot, Psr0Root, Psr4Root, Requirement,
+    Entrypoints, PlanError, Project, ProjectPath, ProjectRoot, PsrRoot, Requirement,
     RequirementScope, RuntimeIdentity, WebEntrypoint,
 };
 

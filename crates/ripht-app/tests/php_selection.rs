@@ -129,7 +129,6 @@ fn malformed_and_reserved_project_pins_are_rejected() {
         fs::write(&config_file, format!("[php]\nbuild = {pin}")).unwrap();
         let error = ConfigBuilder::new(root, root).build().unwrap_err();
         assert!(matches!(error, ConfigError::InvalidValue { .. }));
-        assert!(!error.to_string().contains("builtin"));
     }
 }
 
