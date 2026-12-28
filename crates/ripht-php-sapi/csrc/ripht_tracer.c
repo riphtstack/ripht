@@ -23,6 +23,8 @@
  */
 
 #include <main/php.h>
+#include <Zend/zend_extensions.h>
+#include <Zend/zend_fibers.h>
 #include <Zend/zend_hrtime.h>
 #include <Zend/zend_observer.h>
 
@@ -61,6 +63,9 @@ static int rt_capability = 0;
 
 /* Written by MINIT; read by Rust after `php_module_startup` returns. */
 static int rt_registered = 0;
+
+/* Index of the `reserved[]` slot that holds a Fiber context's state. */
+static int rt_fiber_slot = -1;
 
 /* ---- clock ---------------------------------------------------------------
  *
@@ -300,8 +305,7 @@ typedef struct rt_trace_session rt_trace_session;
  * State is structural: no session and no arrays is unbound; a session and both
  * arrays is recording; a session and two NULL arrays is failed storage. */
 typedef struct rt_fiber_state {
-    zend_fiber_context *context; /* NULL only for PHP's main Fiber. */
-    uint32_t id;                 /* stable while this Fiber is alive */
+    uint32_t id; /* stable while this Fiber is alive */
     /* One entry per entered frame, holding its node index or -1 when it could
      * not be recorded. The sentinel makes each end an exact pop. */
     int32_t *stack;
@@ -313,6 +317,7 @@ typedef struct rt_fiber_state {
      * here rather than popping a frame that belongs to this Fiber. */
     uint32_t overflow;
     rt_trace_session *session;
+    struct rt_fiber_state *previous;
     struct rt_fiber_state *next;
 } rt_fiber_state;
 
@@ -347,6 +352,7 @@ struct rt_trace_session {
 };
 
 static rt_fiber_state rt_main_fiber;
+/* Every live Fiber's state but the main one's. */
 static rt_fiber_state *rt_fibers = NULL;
 /* NULL means an observer callback named an unknown non-main Fiber. Recording
  * that Fiber as the main one would fabricate parentage, so calls are dropped
@@ -468,19 +474,8 @@ static void rt_fiber_unbind(rt_fiber_state *state, uint64_t now) {
     rt_fiber_release(state);
 }
 
-static rt_fiber_state *rt_fiber_find(zend_fiber_context *context) {
-    rt_fiber_state *state;
-
-    for (state = rt_fibers; state != NULL; state = state->next) {
-        if (state->context == context) {
-            return state;
-        }
-    }
-    return NULL;
-}
-
 static rt_fiber_state *rt_fiber_add(zend_fiber_context *context) {
-    rt_fiber_state *state = rt_fiber_find(context);
+    rt_fiber_state *state = context->reserved[rt_fiber_slot];
 
     if (state != NULL) {
         return state;
@@ -489,25 +484,29 @@ static rt_fiber_state *rt_fiber_add(zend_fiber_context *context) {
     if (state == NULL) {
         return NULL;
     }
-    state->context = context;
     state->id = rt_next_fiber++;
     if (state->id == 0) {
         state->id = rt_next_fiber++;
     }
     rt_fiber_reset(state);
     state->next = rt_fibers;
+    if (rt_fibers != NULL) {
+        rt_fibers->previous = state;
+    }
     rt_fibers = state;
+    context->reserved[rt_fiber_slot] = state;
     return state;
 }
 
 static rt_fiber_state *rt_fiber_for(zend_fiber_context *context) {
     /* The request's main Fiber has no observer init callback. Every other
      * Fiber must have registered itself first; falling back would cross-nest
-     * a failed allocation or an unknown engine context into the main tree. */
+     * a failed allocation or an unknown engine context into the main tree.
+     * PHP zeroes a context's `reserved[]` (`zend_fiber_object_create`). */
     if (context == NULL || context == EG(main_fiber_context)) {
         return &rt_main_fiber;
     }
-    return rt_fiber_find(context);
+    return context->reserved[rt_fiber_slot];
 }
 
 static void rt_fiber_init(zend_fiber_context *initializing) {
@@ -529,22 +528,25 @@ static void rt_fiber_switch(zend_fiber_context *from, zend_fiber_context *to) {
 }
 
 static void rt_fiber_destroy(zend_fiber_context *destroying) {
-    rt_fiber_state **link = &rt_fibers;
+    rt_fiber_state *state = destroying->reserved[rt_fiber_slot];
 
-    while (*link != NULL) {
-        rt_fiber_state *state = *link;
-
-        if (state->context == destroying) {
-            *link = state->next;
-            if (rt_active_fiber == state) {
-                rt_active_fiber = &rt_main_fiber;
-            }
-            rt_fiber_unbind(state, rt_now_ns());
-            free(state);
-            return;
-        }
-        link = &state->next;
+    if (state == NULL) {
+        return;
     }
+    destroying->reserved[rt_fiber_slot] = NULL;
+    if (state->previous != NULL) {
+        state->previous->next = state->next;
+    } else {
+        rt_fibers = state->next;
+    }
+    if (state->next != NULL) {
+        state->next->previous = state->previous;
+    }
+    if (rt_active_fiber == state) {
+        rt_active_fiber = &rt_main_fiber;
+    }
+    rt_fiber_unbind(state, rt_now_ns());
+    free(state);
 }
 
 static rt_trace_session *rt_session_find(uint64_t id) {
@@ -919,6 +921,10 @@ void ripht_tracer_minit(void) {
     if (!rt_capability) {
         return;
     }
+    rt_fiber_slot = zend_get_resource_handle("ripht tracer");
+    if (rt_fiber_slot < 0) {
+        return;
+    }
     rt_main_fiber_init();
     zend_observer_fcall_register(rt_init);
     zend_observer_fiber_init_register(rt_fiber_init);
@@ -937,8 +943,6 @@ void ripht_tracer_mshutdown(void) {
         free(state);
     }
     rt_fiber_release(&rt_main_fiber);
-    rt_main_fiber.context = NULL;
-    rt_main_fiber.next = NULL;
     rt_active_fiber = &rt_main_fiber;
     rt_registered = 0;
 }
@@ -1132,9 +1136,8 @@ uint64_t ripht_tracer_session_unbalanced(uint64_t id) {
 }
 
 /* Every Fiber of a request is dead once its shutdown returns, but a Fiber
- * abandoned by a fatal error never reaches the destroy observer. Its entry
- * would keep a key into freed request memory, which a later Fiber at the same
- * address would inherit. */
+ * abandoned by a fatal error never reaches the destroy observer, which frees
+ * its state. */
 void ripht_tracer_forget_request_fibers(void) {
     uint64_t now = rt_now_ns();
 

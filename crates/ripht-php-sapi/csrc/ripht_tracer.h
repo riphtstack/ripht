@@ -28,7 +28,8 @@ void ripht_tracer_set_capability(int enabled);
  * `zend_error_noreturn(E_CORE_ERROR, ...)`, and with no `zend_try` between
  * `php_module_startup` and its Rust caller the bailout has nowhere to jump, so
  * `_zend_bailout` calls `exit(-1)` and the process dies. A registration refusal
- * is recorded here and read by Rust after `php_module_startup` returns. */
+ * is recorded here and read by Rust after `php_module_startup` returns. The
+ * observer isn't registered when PHP has no reserved slot left for it. */
 void ripht_tracer_minit(void);
 
 /* Called from the module's MSHUTDOWN. Releases the arenas. */
