@@ -674,16 +674,13 @@ pub mod extension;
 /// `SapiConfig`, custom response sinks, raw native registration, filesystem
 /// watchers, worker pools, or static link plans.
 pub mod advanced {
-    /// Filesystem watching, debounced change batches, and content fingerprints.
+    /// Filesystem watching and debounced change batches.
     #[cfg(feature = "watch")]
     pub mod watch {
         pub use ripht_host::watch::{
-            ContentFingerprint, FilesystemEvent, FilesystemKind, FilesystemWatcher, WatchBatch,
-            WatchBatcher, WatchChange, WatchChangeKind, WatchError, WatchMode, relative_watch_path,
+            FilesystemEvent, FilesystemKind, FilesystemWatcher, WatchBatch, WatchBatcher,
+            WatchChange, WatchChangeKind, WatchError, WatchMode,
         };
-
-        #[cfg(unix)]
-        pub use ripht_host::watch::DirectoryIdentity;
     }
 
     /// Caller-ordered environment-variable resolution, selection, and redaction.

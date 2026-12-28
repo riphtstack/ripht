@@ -2022,7 +2022,6 @@ name = "ripht-host"
 version = "0.4.0-beta.12"
 dependencies = [
  "axum",
- "blake3",
  "cap-fs-ext",
  "cap-std",
  "getrandom 0.4.3",

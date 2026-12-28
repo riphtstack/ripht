@@ -44,11 +44,10 @@ http = [
     "dep:tracing",
 ]
 runtime-bundle = ["http", "dep:ripht-build", "dep:sha2"]
-watch = ["dep:blake3", "dep:notify"]
+watch = ["dep:notify"]
 
 [dependencies]
 axum = { workspace = true, features = ["http2"], optional = true }
-blake3 = { workspace = true, optional = true }
 cap-fs-ext = { workspace = true, optional = true }
 cap-std = { workspace = true, optional = true }
 getrandom.workspace = true

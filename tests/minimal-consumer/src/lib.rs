@@ -476,13 +476,8 @@ pub fn inspect_standard_output() -> ripht::terminal::TerminalFacts {
 pub fn accepts_watch(
     _: &ripht::advanced::watch::FilesystemWatcher,
     _: ripht::advanced::watch::WatchBatch,
-    _: ripht::advanced::watch::ContentFingerprint,
 ) {
 }
-
-#[cfg(all(feature = "watch", unix))]
-/// Accepts exact directory identity where the platform provides it.
-pub fn accepts_directory_identity(_: ripht::advanced::watch::DirectoryIdentity) {}
 
 #[cfg(feature = "native-functions")]
 /// Accepts the opt-in native PHP implementation API.
