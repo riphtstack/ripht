@@ -30,7 +30,7 @@ use polling::{Event, Events, PollMode, Poller};
 
 use super::endpoint::DuplexSocket;
 #[cfg(unix)]
-use super::sys::unix::{set_cloexec, suppress_sigpipe};
+use super::sys::unix::suppress_sigpipe;
 use super::sys::{self, Owned};
 
 /// The floor's fd reactor: one per [`Floor`](super::Floor), shared by the natives
@@ -576,19 +576,16 @@ impl Reactor {
     /// Adopts the socket a PHP child inherited and returns its opaque handle, so the
     /// child's PHP reads the init frame and writes its reply through the same
     /// `ripht_fd_*` surface every other handle uses. No process this child spawns in
-    /// turn inherits it: on Unix the end is made `CLOEXEC` here, and on Windows the
-    /// child's socket check already made it non-inheritable. Called once, on the
-    /// PHP thread, after the child consumed its preamble.
+    /// turn inherits it, since the child's socket check made it `CLOEXEC`
+    /// (non-inheritable on Windows). Called once, on the PHP thread, after the child
+    /// consumed its preamble.
     ///
     /// # Errors
     ///
-    /// Returns a reason when the reactor is not open or the `CLOEXEC` change fails.
+    /// Returns a reason when the reactor is not open.
     pub fn adopt(&self, socket: Owned) -> Result<u64, String> {
         #[cfg(unix)]
-        {
-            set_cloexec(&socket)?;
-            suppress_sigpipe(&socket);
-        }
+        suppress_sigpipe(&socket);
 
         self.with_handles(|reactor| {
             let id = reactor.next;

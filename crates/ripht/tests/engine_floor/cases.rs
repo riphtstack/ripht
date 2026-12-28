@@ -198,6 +198,11 @@ const CASES: &[Case] = &[
         "an_autoload_the_prepend_included_still_boots",
         an_autoload_the_prepend_included_still_boots,
     ),
+    #[cfg(unix)]
+    (
+        "a_process_a_preload_script_starts_holds_no_socket",
+        a_process_a_preload_script_starts_holds_no_socket,
+    ),
     (
         "a_broken_autoload_stays_fatal",
         a_broken_autoload_stays_fatal,
@@ -795,6 +800,16 @@ fn crafted_preamble(autoload: &Path, entries: &[(&str, &str)]) -> Result<Vec<u8>
 /// closes the parent end so the child sees EOF after it.
 #[cfg(unix)]
 fn spawn_crafted_child(preamble: &[u8]) -> Result<Finished, Box<dyn Error>> {
+    let (child, parent) = start_crafted_child(preamble)?;
+
+    drop(parent);
+
+    Ok(wait_bounded(child, CASE_BOUND)?)
+}
+
+/// Starts the child of [`spawn_crafted_child`] and returns the parent's end open.
+#[cfg(unix)]
+fn start_crafted_child(preamble: &[u8]) -> Result<(Child, UnixStream), Box<dyn Error>> {
     use std::io::Write;
 
     let (mut parent, child_end) = UnixStream::pair()?;
@@ -811,9 +826,8 @@ fn spawn_crafted_child(preamble: &[u8]) -> Result<Finished, Box<dyn Error>> {
         .spawn()?;
 
     drop(child_end);
-    drop(parent);
 
-    Ok(wait_bounded(child, CASE_BOUND)?)
+    Ok((child, parent))
 }
 
 /// Spawns this binary as a PHP child over a loopback pair carrying `preamble`,
@@ -1421,6 +1435,52 @@ fn a_child_without_its_entry_says_what_is_missing(_process: EngineProcess) -> Ca
     }
 
     Ok(())
+}
+
+/// A process that an `opcache.preload` script leaves running doesn't hold the child's
+/// socket, so the parent reads end-of-file once the child has ended.
+#[cfg(unix)]
+fn a_process_a_preload_script_starts_holds_no_socket(_process: EngineProcess) -> CaseResult {
+    let directory = tempfile::tempdir()?;
+    let script = directory.path().join("preload.php");
+    let pid_file = directory.path().join("pid");
+    fs::write(
+        &script,
+        "<?php file_put_contents(__DIR__ . '/pid', exec('sleep 60 > /dev/null 2>&1 & echo $!'));",
+    )?;
+    let preamble = crafted_preamble(
+        &boot_error_fixture("stand_in.php"),
+        &[
+            ("opcache.enable", "1"),
+            ("opcache.enable_cli", "1"),
+            ("opcache.preload", &script.to_string_lossy()),
+            // Opcache refuses to preload as root without it.
+            ("opcache.preload_user", "root"),
+        ],
+    )?;
+    let (child, mut parent) = start_crafted_child(&preamble)?;
+    // macOS refuses the option once the child has closed its end.
+    parent.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let (status, _, stderr) = wait_bounded(child, CASE_BOUND)?;
+    let left_running: libc::pid_t = fs::read_to_string(&pid_file)
+        .map_err(|error| {
+            format!(
+                "the preload script did not run ({error}); stderr {}",
+                String::from_utf8_lossy(&stderr)
+            )
+        })?
+        .parse()?;
+
+    let read = parent.read(&mut [0]);
+    // SAFETY: `left_running` is the `sleep` this case's own preload script started.
+    unsafe { libc::kill(left_running, libc::SIGKILL) };
+
+    ensure(status == Some(93), || {
+        format!("expected child entry's 93, got {status:?}")
+    })?;
+    ensure(matches!(read, Ok(0)), || {
+        format!("the parent read no end-of-file: {read:?}")
+    })
 }
 
 /// The autoload's return value is not part of the boot contract: one that declares

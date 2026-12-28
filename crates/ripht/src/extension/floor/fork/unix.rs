@@ -14,6 +14,7 @@ use std::time::Instant;
 use super::{
     CHILD_SOCKET_ENV, ChildBootError, Environment, PREAMBLE_TIMEOUT, Preamble, read_preamble,
 };
+use crate::extension::floor::sys::unix::set_cloexec;
 
 /// Where the macOS child finds its socket: the first descriptor after stderr.
 #[cfg(target_os = "macos")]
@@ -447,7 +448,8 @@ fn mark_each_cloexec() {
 }
 
 /// Takes ownership of the descriptor the parent named, after checking it is an open
-/// socket.
+/// socket, and closes it in every program this process starts. An `opcache.preload`
+/// script can start one before the child's own PHP runs.
 pub(super) fn inherited_socket(named: Option<&OsStr>) -> Result<OwnedFd, ChildBootError> {
     let raw = named
         .and_then(|value| value.to_str())
@@ -474,7 +476,10 @@ pub(super) fn inherited_socket(named: Option<&OsStr>) -> Result<OwnedFd, ChildBo
     // SAFETY: `raw` is an open socket (checked above) and is the one descriptor the
     // parent passed this process; nothing else in this freshly exec'd process has
     // claimed it, so this is its only owner.
-    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    let socket = unsafe { OwnedFd::from_raw_fd(raw) };
+    set_cloexec(&socket).map_err(ChildBootError::Descriptor)?;
+
+    Ok(socket)
 }
 
 /// Reads the preamble off `fd` within [`PREAMBLE_TIMEOUT`].
