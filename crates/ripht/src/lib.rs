@@ -925,7 +925,7 @@ pub mod advanced {
             ResolverBuildError, ResolverConfig, RestartPolicy, RouteMount, RouteMountError,
             RuntimeAdapter, ScriptPath, ServeMode, ServePlan, ServeRequest, ServeResolver,
             ServerBuilder, SharedHostRuntime, ShutdownError, StaticFileError, StaticPlan,
-            StatusBody, SymlinkPolicy, TimeoutPhase, TrustedProxies, WorkerControlAction,
+            StatusBody, SymlinkPolicy, TimeoutPhase, TrustedProxies, TryFile, WorkerControlAction,
             WorkerCount, WorkerMemoryPolicy, WorkerMemoryPolicyError, WorkerProtocolError,
             WorkerRequestControl, fact_channel, host_router, project_request, serve_router,
             static_response,

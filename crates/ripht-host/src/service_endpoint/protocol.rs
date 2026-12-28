@@ -31,9 +31,6 @@ pub(super) struct RequestHeader {
 #[derive(Deserialize)]
 pub(super) struct ResponseHeader {
     pub version: u16,
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub sequence: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -214,7 +211,7 @@ pub enum ErrorCode {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Snapshot {
-    /// Service generation number for this endpoint.
+    /// Service run ID for this endpoint.
     pub run_id: u64,
     /// Current lifecycle phase.
     pub phase: Phase,

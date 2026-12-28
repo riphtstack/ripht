@@ -1360,16 +1360,16 @@ mod tests {
 
     use ripht_build::{BuildCleanMode, BuildKeepReason};
 
-    fn load_bundle(path: &Path) -> Result<(), PhpBuildError> {
+    fn load_build(path: &Path) -> Result<(), PhpBuildError> {
         PhpBuild::open(path).map(|_| ())
     }
 
     #[test]
     fn revalidation_keeps_the_lease_of_the_bundle_it_came_from() {
         let temp = support::tempdir().unwrap();
-        let store = BuildStore::open(temp.path(), load_bundle).unwrap();
+        let store = BuildStore::open(temp.path(), load_build).unwrap();
         let leased =
-            support::install_generation(temp.path(), load_bundle, None, support::write_bundle);
+            support::install_generation(temp.path(), load_build, None, support::write_bundle);
         let bundle = PhpBuild::by_id(temp.path(), &leased).unwrap();
 
         let revalidated = bundle.revalidate().unwrap();

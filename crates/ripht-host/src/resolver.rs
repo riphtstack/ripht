@@ -386,38 +386,38 @@ pub enum ResolverBuildError {
     /// The front controller script could not be canonicalized.
     FrontControllerInvalid {
         /// Configured front controller path.
-        entry: PathBuf,
+        front_controller: PathBuf,
         /// Exact filesystem failure.
         source: std::io::Error,
     },
     /// The front controller script resolves outside the public root.
     FrontControllerOutsidePublicRoot {
         /// Configured front controller path.
-        entry: PathBuf,
+        front_controller: PathBuf,
         /// Canonicalized public-root path.
         public_root: PathBuf,
     },
     /// The front controller script failed strict-join validation inside the public root.
     FrontControllerEscapesPublicRoot {
         /// Configured front controller path.
-        entry: PathBuf,
+        front_controller: PathBuf,
         /// Exact boundary validation failure.
         source: StrictPathError,
     },
     /// The front controller script does not resolve to a regular file.
     FrontControllerNotAFile {
         /// Configured front controller path.
-        entry: PathBuf,
+        front_controller: PathBuf,
     },
     /// The front controller script does not use the `php` extension.
     FrontControllerNotPhp {
         /// Configured front controller path.
-        entry: PathBuf,
+        front_controller: PathBuf,
     },
     /// The development-server router script is not an existing file.
     RouterScriptNotAFile {
         /// Configured router script path.
-        router: PathBuf,
+        router_script: PathBuf,
     },
 }
 
@@ -439,36 +439,45 @@ impl std::fmt::Display for ResolverBuildError {
                 "[serve] public-root `{}` could not be opened: {source}",
                 path.display()
             ),
-            Self::FrontControllerInvalid { entry, source } => write!(
+            Self::FrontControllerInvalid {
+                front_controller,
+                source,
+            } => write!(
                 formatter,
                 "[serve] front controller `{}` is invalid: {source}",
-                entry.display()
+                front_controller.display()
             ),
-            Self::FrontControllerOutsidePublicRoot { entry, public_root } => write!(
+            Self::FrontControllerOutsidePublicRoot {
+                front_controller,
+                public_root,
+            } => write!(
                 formatter,
                 "[serve] front controller `{}` must resolve inside public-root `{}`",
-                entry.display(),
+                front_controller.display(),
                 public_root.display()
             ),
-            Self::FrontControllerEscapesPublicRoot { entry, source } => write!(
+            Self::FrontControllerEscapesPublicRoot {
+                front_controller,
+                source,
+            } => write!(
                 formatter,
                 "[serve] front controller `{}` must resolve inside public-root: {source}",
-                entry.display()
+                front_controller.display()
             ),
-            Self::FrontControllerNotAFile { entry } => write!(
+            Self::FrontControllerNotAFile { front_controller } => write!(
                 formatter,
                 "[serve] front controller `{}` must resolve to a PHP file inside public-root",
-                entry.display()
+                front_controller.display()
             ),
-            Self::RouterScriptNotAFile { router } => write!(
+            Self::RouterScriptNotAFile { router_script } => write!(
                 formatter,
                 "[serve] router script `{}` must be an existing file",
-                router.display()
+                router_script.display()
             ),
-            Self::FrontControllerNotPhp { entry } => write!(
+            Self::FrontControllerNotPhp { front_controller } => write!(
                 formatter,
                 "[serve] front controller `{}` must be a PHP file",
-                entry.display()
+                front_controller.display()
             ),
         }
     }
@@ -1232,20 +1241,20 @@ fn validated_entry(
     let entry_relative = entry_relative_to_public_root(project_root, public_root_path, config)?;
     let script = strict_public_path(public_root, &entry_relative).map_err(|source| {
         ResolverBuildError::FrontControllerEscapesPublicRoot {
-            entry: config.front_controller.clone(),
+            front_controller: config.front_controller.clone(),
             source,
         }
     })?;
 
     if !script.is_file() {
         return Err(ResolverBuildError::FrontControllerNotAFile {
-            entry: config.front_controller.clone(),
+            front_controller: config.front_controller.clone(),
         });
     }
 
     if !has_php_extension(Path::new(script.interop_path())) {
         return Err(ResolverBuildError::FrontControllerNotPhp {
-            entry: config.front_controller.clone(),
+            front_controller: config.front_controller.clone(),
         });
     }
 
@@ -1262,7 +1271,7 @@ fn development_router(project_root: &Path, router: &Path) -> Result<PathBuf, Res
         .ok()
         .filter(|path| path.is_file())
         .ok_or_else(|| ResolverBuildError::RouterScriptNotAFile {
-            router: router.to_path_buf(),
+            router_script: router.to_path_buf(),
         })
 }
 
@@ -1314,7 +1323,7 @@ fn entry_relative_to_public_root(
         entry
             .canonicalize()
             .map_err(|source| ResolverBuildError::FrontControllerInvalid {
-                entry: config.front_controller.clone(),
+                front_controller: config.front_controller.clone(),
                 source,
             })?;
     let public_root = public_root_path.canonicalize().map_err(|source| {
@@ -1328,7 +1337,7 @@ fn entry_relative_to_public_root(
         .strip_prefix(&public_root)
         .map(Path::to_path_buf)
         .map_err(|_| ResolverBuildError::FrontControllerOutsidePublicRoot {
-            entry: config.front_controller.clone(),
+            front_controller: config.front_controller.clone(),
             public_root,
         })
 }

@@ -5,7 +5,7 @@
 //! error and needs the host to shut down its process tree immediately, stdout
 //! or an RPC queue might be blocked or full. This module creates a dedicated,
 //! token-authenticated Unix datagram socket in a private `0700` temporary
-//! directory for a single service generation:
+//! directory for a single service run:
 //!
 //! 1. **Supervisor** calls [`FailureListener::bind`] before spawning the child
 //!    and passes [`FailureListener::credentials`] into the child's startup
@@ -57,7 +57,7 @@ const MAGIC: [u8; 8] = *b"RIPHTF01";
 const TOKEN_BYTES: usize = 32;
 const PACKET_BYTES: usize = MAGIC.len() + 8 + TOKEN_BYTES + 1;
 
-/// Socket path, service generation, and 32-byte authentication token needed by
+/// Socket path, service run ID, and 32-byte authentication token needed by
 /// a child process to connect a [`FailureSender`].
 ///
 /// [`fmt::Debug`] intentionally omits the path and token so secrets cannot leak
@@ -66,7 +66,7 @@ const PACKET_BYTES: usize = MAGIC.len() + 8 + TOKEN_BYTES + 1;
 /// user code).
 pub struct FailureCredentials {
     path: PathBuf,
-    generation: NonZeroU64,
+    run_id: NonZeroU64,
     token: [u8; TOKEN_BYTES],
 }
 
@@ -74,14 +74,14 @@ impl fmt::Debug for FailureCredentials {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("FailureCredentials")
-            .field("generation", &self.generation)
+            .field("run_id", &self.run_id)
             .finish_non_exhaustive()
     }
 }
 
 impl FailureCredentials {
     /// Rebuilds [`FailureCredentials`] in the child process from an absolute
-    /// socket `path`, nonzero `generation`, and 64-character lowercase hex
+    /// socket `path`, nonzero `run_id`, and 64-character lowercase hex
     /// `token` string.
     ///
     /// Does not touch the filesystem; call [`FailureSender::connect`] to open
@@ -91,7 +91,7 @@ impl FailureCredentials {
     ///
     /// Returns [`io::ErrorKind::InvalidInput`] if `path` is not absolute or
     /// `token` is not 64 lowercase hexadecimal characters.
-    pub fn from_transport(path: PathBuf, generation: NonZeroU64, token: &str) -> io::Result<Self> {
+    pub fn from_transport(path: PathBuf, run_id: NonZeroU64, token: &str) -> io::Result<Self> {
         if !path.is_absolute() || token.len() != TOKEN_BYTES * 2 {
             return Err(invalid_credentials());
         }
@@ -107,7 +107,7 @@ impl FailureCredentials {
 
         Ok(Self {
             path,
-            generation,
+            run_id,
             token: decoded,
         })
     }
@@ -117,9 +117,9 @@ impl FailureCredentials {
         &self.path
     }
 
-    /// Returns the nonzero service generation bound to these credentials.
+    /// Returns the nonzero service run ID bound to these credentials.
     pub fn run_id(&self) -> NonZeroU64 {
-        self.generation
+        self.run_id
     }
 
     /// Encodes the 32-byte secret token as 64 lowercase hexadecimal characters
@@ -141,7 +141,7 @@ impl FailureCredentials {
         let mut packet = [0; PACKET_BYTES];
 
         packet[..8].copy_from_slice(&MAGIC);
-        packet[8..16].copy_from_slice(&self.generation.get().to_be_bytes());
+        packet[8..16].copy_from_slice(&self.run_id.get().to_be_bytes());
         packet[16..48].copy_from_slice(&self.token);
 
         packet
@@ -179,13 +179,13 @@ pub struct FailureListener {
 impl FailureListener {
     /// Creates a private `0700` temporary directory, generates a 32-byte
     /// random token, and binds a nonblocking close-on-exec Unix datagram
-    /// socket for `generation`.
+    /// socket for `run_id`.
     ///
     /// # Errors
     ///
     /// Returns an [`io::Error`] if creating the directory, setting
     /// permissions, reading OS randomness, or binding the socket fails.
-    pub fn bind(generation: NonZeroU64) -> io::Result<Self> {
+    pub fn bind(run_id: NonZeroU64) -> io::Result<Self> {
         let directory = tempfile::Builder::new().prefix("rf-").tempdir()?;
 
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
@@ -203,7 +203,7 @@ impl FailureListener {
             socket,
             credentials: FailureCredentials {
                 path,
-                generation,
+                run_id,
                 token,
             },
             directory,
@@ -245,7 +245,7 @@ pub enum FailureNotice {
     /// mapping it to a user-facing reason.
     Reported(u8),
     /// Received a datagram with an invalid size, bad header/token, wrong
-    /// generation, or zero failure code.
+    /// run ID, or zero failure code.
     IntegrityFailure,
 }
 

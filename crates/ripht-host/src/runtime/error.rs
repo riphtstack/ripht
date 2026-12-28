@@ -40,7 +40,7 @@ pub enum RuntimeError {
     MissingStdout,
     /// Worker handshake exceeded its deadline.
     StartupTimeout,
-    /// Worker startup was cancelled before the server began accepting traffic.
+    /// Worker startup was canceled before the server began accepting traffic.
     StartupInterrupted,
     /// Worker reported a different static PHP runtime than requested.
     WorkerRuntimeMismatch {
@@ -65,7 +65,7 @@ pub enum RuntimeError {
     WorkerStartupFailed(String),
     /// Request exchange exceeded its deadline.
     RequestTimeout,
-    /// Request execution was cancelled by its caller or host shutdown.
+    /// Request execution was canceled by its caller or host shutdown.
     RequestCanceled,
     /// A lifecycle deadline cannot be represented by Tokio's monotonic clock.
     DeadlineOverflow(TimeoutPhase),
@@ -191,7 +191,7 @@ impl std::fmt::Display for RuntimeError {
                 cut(error, STARTUP_FAILURE_DISPLAY_LEN)
             ),
             Self::RequestTimeout => formatter.write_str("worker request timed out"),
-            Self::RequestCanceled => formatter.write_str("worker request was cancelled"),
+            Self::RequestCanceled => formatter.write_str("worker request was canceled"),
             Self::DeadlineOverflow(phase) => {
                 write!(
                     formatter,
@@ -221,7 +221,7 @@ impl std::fmt::Display for RuntimeError {
             Self::PoolBuild(error) => write!(formatter, "worker pool construction failed: {error}"),
             Self::Pool(error) => write!(formatter, "worker pool transition failed: {error}"),
             Self::Admission(error) => write!(formatter, "worker admission failed: {error}"),
-            Self::Shutdown(error) => write!(formatter, "worker control failed: {error}"),
+            Self::Shutdown(error) => write!(formatter, "host shutdown failed: {error}"),
             Self::MissingCommands => formatter.write_str("at least one worker command is required"),
             Self::TooManyCommands => {
                 formatter.write_str("worker command count exceeds protocol capacity")

@@ -141,7 +141,7 @@ impl ProcessLaunch {
     }
 
     /// Returns `true` if stdout and stderr capture was enabled for this child.
-    pub fn captured(self) -> bool {
+    pub fn captures_output(self) -> bool {
         self.captured
     }
 }

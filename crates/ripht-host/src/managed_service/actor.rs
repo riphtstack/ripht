@@ -69,7 +69,7 @@ pub struct Control {
 }
 
 impl Control {
-    /// Returns the nonzero generation number fixed when this service was
+    /// Returns the nonzero run ID fixed when this service was
     /// launched.
     pub fn run_id(&self) -> NonZeroU64 {
         self.run_id
@@ -306,7 +306,7 @@ impl Service {
             }
         };
         let identity = launched.identity();
-        let captured = launched.captured();
+        let captured = launched.captures_output();
         let output = match registry.subscribe_output(identity) {
             Ok(output) => output,
             Err(error) => {
@@ -337,7 +337,7 @@ impl Service {
             }
         };
         let state = ServiceState::new(
-            configuration.generation,
+            configuration.run_id,
             identity,
             configuration.drain_signal,
             configuration.stop_signal,
@@ -346,7 +346,7 @@ impl Service {
         let (commands, command_rx) = mpsc::channel(configuration.command_capacity.get());
         let (completion_tx, completion) = oneshot::channel();
         let control = Control {
-            run_id: configuration.generation,
+            run_id: configuration.run_id,
             commands,
             status: status.clone(),
             output,

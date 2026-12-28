@@ -46,14 +46,14 @@ pub(super) struct ServiceState {
 
 impl ServiceState {
     pub(super) fn new(
-        generation: std::num::NonZeroU64,
+        run_id: std::num::NonZeroU64,
         root: ProcessIdentity,
         drain_signal: Option<ProcessSignal>,
         stop_signal: ProcessSignal,
     ) -> Self {
         Self {
             status: Status {
-                run_id: generation,
+                run_id,
                 root,
                 phase: Phase::Booting,
                 revision: 0,
@@ -289,7 +289,7 @@ mod tests {
 
     fn state() -> ServiceState {
         ServiceState::new(
-            NonZeroU64::new(7).expect("generation"),
+            NonZeroU64::new(7).expect("run_id"),
             ProcessIdentity::current().expect("current identity"),
             Some(ProcessSignal::Urgent),
             ProcessSignal::Terminate,

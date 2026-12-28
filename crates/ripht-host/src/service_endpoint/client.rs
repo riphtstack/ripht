@@ -97,7 +97,7 @@ impl Observer {
     }
 }
 
-/// Loopback address, random token, and generation number that let a child
+/// Loopback address, random token, and run ID that let a child
 /// process connect to its supervisor's [`super::Endpoint`].
 ///
 /// [`fmt::Debug`] redacts the secret token (`"[REDACTED]"`). Pass credentials
@@ -125,7 +125,7 @@ impl Credentials {
         self.address
     }
 
-    /// Returns the nonzero service generation number.
+    /// Returns the nonzero service run ID.
     pub fn run_id(&self) -> NonZeroU64 {
         self.run_id
     }
@@ -166,7 +166,7 @@ impl Credentials {
     ///
     /// Returns [`ClientError::InvalidEnvironment`] if only a subset of the
     /// three variables is set, the address is not loopback, the token is not
-    /// 64 lowercase hex characters, or the generation is not a nonzero integer.
+    /// 64 lowercase hex characters, or the run ID is not a nonzero integer.
     pub unsafe fn consume_environment() -> Result<Option<Self>, ClientError> {
         let address = std::env::var(ENDPOINT_ADDRESS_ENV).ok();
         let token = std::env::var(ENDPOINT_TOKEN_ENV).ok();
@@ -214,7 +214,7 @@ impl fmt::Debug for Credentials {
             .debug_struct("Credentials")
             .field("address", &self.address)
             .field("token", &"[REDACTED]")
-            .field("generation", &self.run_id)
+            .field("run_id", &self.run_id)
             .finish()
     }
 }
@@ -462,7 +462,7 @@ pub enum ClientError {
     /// An outgoing or incoming JSON frame exceeded the 16 KiB limit.
     FrameTooLarge(usize),
     /// The server's response did not match the request's protocol version,
-    /// generation, or sequence number.
+    /// run ID, or sequence number.
     InvalidResponse,
     /// The previous command failed with an uncertain transport error; retry
     /// that exact command before sending a different one so sequence numbers

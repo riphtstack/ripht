@@ -25,9 +25,9 @@ pub struct WorkerCommand {
     #[cfg(unix)]
     arg0: Option<OsString>,
     /// Explicit environment passed to the worker.
-    env: BTreeMap<OsString, OsString>,
+    pub(super) env: BTreeMap<OsString, OsString>,
     /// Optional application working directory.
-    current_dir: Option<PathBuf>,
+    pub(super) current_dir: Option<PathBuf>,
     /// Optional PHP runtime identity required during the worker handshake.
     pub(super) runtime: Option<WorkerRuntimeIdentity>,
     /// Engine-extension fingerprint the worker must report; empty for none.
@@ -355,7 +355,7 @@ impl ProcessFaultControl {
 }
 
 #[cfg(test)]
-pub(super) fn injected_process_error(operation: &str) -> std::io::Error {
+fn injected_process_error(operation: &str) -> std::io::Error {
     std::io::Error::other(format!("injected process {operation} failure"))
 }
 
@@ -642,7 +642,7 @@ impl WorkerCommand {
     }
 }
 
-fn insert_environment(
+pub(super) fn insert_environment(
     environment: &mut BTreeMap<OsString, OsString>,
     name: OsString,
     value: OsString,

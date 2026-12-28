@@ -25,10 +25,10 @@ use std::time::Duration;
 /// | Field | Default |
 /// |---|---|
 /// | `public_root` | `public` |
-/// | `entry` | `public/index.php` |
+/// | `front_controller` | `public/index.php` |
 /// | `mode` | [`ServeMode::FrontController`] |
 /// | `index` | `["index.php", "index.html"]` |
-/// | `try_files` | `["{path}", "{path}/", "{entry}"]` |
+/// | `try_files` | `[TryFile::Path, TryFile::Directory, TryFile::FrontController]` |
 /// | `hidden_files` | [`HiddenFiles::Deny`] |
 /// | `symlinks` | [`SymlinkPolicy::DenyEscape`] |
 /// | `precompressed` | [`Br`](PrecompressedEncoding::Br), [`Gz`](PrecompressedEncoding::Gz), [`Zst`](PrecompressedEncoding::Zst) |

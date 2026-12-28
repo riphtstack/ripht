@@ -22,11 +22,11 @@ use super::failure_guard::{CleanupError, FailureGuard, FailureRegistration};
 
 /// Launch settings and shutdown policy for one [`super::Service`].
 ///
-/// Built from a [`ProcessLaunchSpec`] and a nonzero generation number that
+/// Built from a [`ProcessLaunchSpec`] and a nonzero run ID that
 /// distinguishes this run from earlier or later restarts of the same service.
 pub struct Config {
     pub(crate) launch: ProcessLaunchSpec,
-    pub(crate) generation: NonZeroU64,
+    pub(crate) run_id: NonZeroU64,
     pub(crate) command_capacity: NonZeroUsize,
     pub(crate) drain_signal: Option<ProcessSignal>,
     pub(crate) stop_signal: ProcessSignal,
@@ -35,17 +35,17 @@ pub struct Config {
 }
 
 impl Config {
-    /// Creates a configuration for `launch` at `generation` with sensible
+    /// Creates a configuration for `launch` at `run_id` with sensible
     /// defaults:
     ///
     /// - command queue capacity of `32`
     /// - no separate drain signal (`None`)
     /// - graceful stop signal [`ProcessSignal::Terminate`] (`SIGTERM`)
     /// - 5-second forced-kill deadline after a startup refusal
-    pub fn new(launch: ProcessLaunchSpec, generation: NonZeroU64) -> Self {
+    pub fn new(launch: ProcessLaunchSpec, run_id: NonZeroU64) -> Self {
         Self {
             launch,
-            generation,
+            run_id,
             command_capacity: NonZeroUsize::new(32).expect("nonzero command capacity"),
             drain_signal: None,
             stop_signal: ProcessSignal::Terminate,

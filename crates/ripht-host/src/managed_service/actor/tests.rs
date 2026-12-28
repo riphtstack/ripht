@@ -23,12 +23,11 @@ fn guarded_tree() -> (Config, FailureGuard, Weak<FailureReceiver>) {
 }
 
 fn guarded_with(launch: ProcessLaunchSpec) -> (Config, FailureGuard, Weak<FailureReceiver>) {
-    let generation = NonZeroU64::new(8).unwrap();
-    let listener = FailureListener::bind(generation).unwrap();
+    let run_id = NonZeroU64::new(8).unwrap();
+    let listener = FailureListener::bind(run_id).unwrap();
     let endpoint = Arc::new(listener.into_async().unwrap());
     let weak = Arc::downgrade(&endpoint);
-    let configuration =
-        Config::new(launch, generation).command_capacity(NonZeroUsize::new(1).unwrap());
+    let configuration = Config::new(launch, run_id).command_capacity(NonZeroUsize::new(1).unwrap());
     let (configuration, guard) =
         configuration.with_failure_guard(endpoint, Duration::from_millis(20));
 
@@ -262,7 +261,7 @@ async fn failed_cleanup_keeps_the_endpoint_and_unreaped_leader_until_worker_comp
     let launched = registry.launch(configuration.launch).unwrap();
     let identity = launched.identity();
     let state = ServiceState::new(
-        configuration.generation,
+        configuration.run_id,
         identity,
         configuration.drain_signal,
         configuration.stop_signal,

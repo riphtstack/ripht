@@ -141,7 +141,7 @@ async fn prove_real_php_trace(events: TraceEvents) -> Result<(), Box<dyn std::er
     prove_armed_worker(root.path()).await?;
     prove_unarmed_worker(root.path(), events).await?;
 
-    eprintln!("php_host_trace: real routed trace and default-unarmed cases passed");
+    eprintln!("host_trace: real routed trace and default-unarmed cases passed");
     Ok(())
 }
 

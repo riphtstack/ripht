@@ -146,7 +146,7 @@ mod native {
                     .after_fork(&receiver, options())
                     .unwrap_err()
                     .reason(),
-                "is_receiver_consumed"
+                "receiver_consumed"
             );
             let duplicate = runtime.clone_sender(&sender).unwrap();
             runtime.notify(&duplicate).unwrap();
@@ -212,7 +212,7 @@ mod native {
             runtime.close(&waiter).unwrap();
             assert_eq!(
                 runtime.after_fork(&second, options()).unwrap_err().reason(),
-                "is_receiver_consumed"
+                "receiver_consumed"
             );
             0
         });
@@ -466,7 +466,7 @@ mod native {
                     .after_fork(&receiver, options())
                     .unwrap_err()
                     .reason(),
-                "is_receiver_consumed"
+                "receiver_consumed"
             );
             owner_control.write_all(&[1]).unwrap();
             owner_control.read_exact(&mut [0]).unwrap();

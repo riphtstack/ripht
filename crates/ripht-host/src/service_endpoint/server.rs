@@ -1,4 +1,4 @@
-//! Loopback TCP server for a single managed-service generation.
+//! Loopback TCP server for a single managed-service run.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -507,20 +507,12 @@ async fn handle_connection(mut stream: TcpStream, context: ConnectionContext) {
 
 async fn wait_for_revision(controller: Control, request: Request, revision: u64) -> Response {
     let run_id = controller.run_id().get();
-    if request.version != PROTOCOL_VERSION {
-        return Response::error(
-            run_id,
-            request.sequence,
-            ErrorCode::WrongVersion,
-            "unsupported managed-service protocol version",
-        );
-    }
     if request.run_id != run_id {
         return Response::error(
             run_id,
             request.sequence,
             ErrorCode::WrongRunId,
-            "managed-service generation does not match this endpoint",
+            "managed-service run_id does not match this endpoint",
         );
     }
     if request.sequence == 0 {
@@ -648,20 +640,12 @@ async fn validate_and_apply(
     commands: &watch::Sender<EndpointCommandActivity>,
 ) -> Response {
     let run_id = controller.run_id().get();
-    if request.version != PROTOCOL_VERSION {
-        return Response::error(
-            run_id,
-            request.sequence,
-            ErrorCode::WrongVersion,
-            "unsupported managed-service protocol version",
-        );
-    }
     if request.run_id != run_id {
         return Response::error(
             run_id,
             request.sequence,
             ErrorCode::WrongRunId,
-            "managed-service generation does not match this endpoint",
+            "managed-service run_id does not match this endpoint",
         );
     }
     if request.sequence == 0 {

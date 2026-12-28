@@ -524,7 +524,7 @@ impl<T> Table<T> {
         }
         if slot.value.is_none() {
             return Err(if slot.consumed {
-                CapabilityError::new("is_receiver_consumed", "receiver was consumed").consumed()
+                CapabilityError::new("receiver_consumed", "receiver was consumed").consumed()
             } else {
                 CapabilityError::new("closed", "capability is closed")
             });

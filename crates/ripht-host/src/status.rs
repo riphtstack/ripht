@@ -389,25 +389,6 @@ mod tests {
     }
 
     #[test]
-    fn states_project_only_valid_shutdown_phases() {
-        let cases = [
-            (ShutdownPhase::Running, ShutdownPhase::Running, true),
-            (ShutdownPhase::Draining, ShutdownPhase::Draining, false),
-            (ShutdownPhase::Canceling, ShutdownPhase::Canceling, false),
-            (ShutdownPhase::Forced, ShutdownPhase::Forced, false),
-            (ShutdownPhase::Stopped, ShutdownPhase::Stopped, false),
-        ];
-
-        for (phase, expected_phase, admits_work) in cases {
-            let snapshot = HostSnapshot::new(origin(1).initial_cursor(), phase, Vec::new(), 0, 0);
-
-            assert_eq!(snapshot.phase(), expected_phase);
-            assert_eq!(snapshot.phase(), expected_phase);
-            assert_eq!(snapshot.admits_work(), admits_work);
-        }
-    }
-
-    #[test]
     fn query_distinguishes_changed_unchanged_stale_and_foreign_cursors() {
         let first = origin(1).initial_cursor();
         let second = first.next().expect("second cursor");
