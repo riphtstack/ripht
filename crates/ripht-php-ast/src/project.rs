@@ -329,21 +329,21 @@ struct ProjectIdentity {
 /// #     "<?php\nnamespace App;\nfinal class UserRepo {\n    public function findByEmail(string $email): ?array { return null; }\n}\n",
 /// # )?;
 /// # let project_root = dir.path();
-/// use ripht_php_ast::{DeclarationKind, SourceEngine};
+/// use ripht_php_ast::{DeclarationKind, SourceEngine, VendorScope};
 ///
 /// let engine = SourceEngine::builder().build()?;
-/// let index = engine.index(project_root, false, None)?;
+/// let index = engine.index(project_root, VendorScope::Exclude, None)?;
 ///
 /// assert_eq!(index.revision(), 1);
 /// assert_eq!(index.files().len(), 1);
 /// assert!(index.errors().is_empty());
 ///
-/// let methods = index.declarations(DeclarationKind::Method);
+/// let methods = index.declarations_of_kind(DeclarationKind::Method);
 /// assert_eq!(methods.len(), 1);
 /// assert_eq!(methods[0].fqn, "App\\UserRepo::findByEmail");
 ///
 /// // Calling `index` again while files are unchanged reuses the same snapshot.
-/// let cached = engine.index(project_root, false, None)?;
+/// let cached = engine.index(project_root, VendorScope::Exclude, None)?;
 /// assert_eq!(cached.revision(), index.revision());
 /// assert_eq!(cached.fingerprint(), index.fingerprint());
 /// # Ok::<(), Box<dyn std::error::Error>>(())
