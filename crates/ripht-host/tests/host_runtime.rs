@@ -1287,6 +1287,7 @@ async fn a_drain_ends_a_roll_and_refuses_the_next() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     runtime
+        .control()
         .request_shutdown(
             ShutdownRequest::graceful()
                 .drain(Duration::from_secs(5))

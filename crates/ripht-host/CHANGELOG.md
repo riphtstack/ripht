@@ -20,6 +20,8 @@
 - `WorkerPool`, `Job`, `Lease`, `CompletionAction`, `ExitAction` and
   `HostControl`. `HostRuntime` runs the pool, `HostRuntime::dispatch` sends it a
   request, and `ServerControl::shutdown` stops it.
+- `HostRuntime::subscribe_facts`, `snapshot_after`, `request_shutdown` and
+  `wait_stopped`. Call them on `HostRuntime::control`.
 - `PhaseDeadline`, `DeadlineError`, `TimeoutPhase::Queue` and
   `TimeoutPhase::Shutdown`. Use `Instant::checked_add` for a deadline.
 - `PoolConfig::recycle_idle_after`. Use `PoolConfigBuilder::idle_timeout`.

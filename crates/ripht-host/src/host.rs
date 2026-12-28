@@ -790,8 +790,8 @@ where
     /// Starts every configured worker slot and also returns a [`FactSubscriber`]
     /// that captures worker startup events.
     ///
-    /// Subscriptions created later with [`Self::subscribe_facts`] start at the
-    /// moment of subscription and do not replay startup events.
+    /// Subscriptions created later with [`ServerControl::subscribe_facts`]
+    /// start at the moment of subscription and do not replay startup events.
     ///
     /// # Errors
     ///
@@ -914,17 +914,12 @@ where
         ))
     }
 
-    /// Subscribes to facts published after this call.
-    #[must_use]
-    pub fn subscribe_facts(&self) -> FactSubscriber {
-        self.server_control.subscribe_facts()
-    }
-
     pub(crate) fn fact_publisher(&self) -> FactPublisher {
         self.server_control.fact_publisher()
     }
 
-    /// Returns payload-independent observation and lifecycle authority.
+    /// Returns the [`ServerControl`] that subscribes to facts, rolls workers and
+    /// stops this host.
     #[must_use]
     pub fn control(&self) -> ServerControl {
         self.server_control.clone()
@@ -1151,33 +1146,6 @@ where
     /// Returns a typed reason when no complete current snapshot is available.
     pub fn snapshot(&self) -> Result<Arc<HostSnapshot>, HostSnapshotUnavailable> {
         self.server_control.snapshot()
-    }
-
-    /// Reports whether the latest complete snapshot is newer than `cursor`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HostSnapshotUnavailable::ForeignCursor`] when the cursor came
-    /// from another host, [`HostSnapshotUnavailable::Stale`] when it is ahead,
-    /// or the same unavailability reported by [`Self::snapshot`].
-    pub fn snapshot_after(
-        &self,
-        cursor: &HostSnapshotCursor,
-    ) -> Result<HostSnapshotChange, HostSnapshotUnavailable> {
-        self.server_control.snapshot_after(cursor)
-    }
-
-    /// Stops attached listener acceptance and begins or tightens shutdown.
-    pub async fn request_shutdown(
-        &self,
-        request: ShutdownRequest,
-    ) -> Result<ControlSnapshot, RuntimeError> {
-        self.server_control.request_shutdown(request).await
-    }
-
-    /// Waits until all exact child processes are reaped.
-    pub async fn wait_stopped(&self) -> Result<ShutdownOutcome, RuntimeError> {
-        self.server_control.wait_stopped().await
     }
 
     /// Requests shutdown and waits until all exact child processes are reaped.

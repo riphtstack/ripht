@@ -83,6 +83,8 @@
   `CompletionAction`, `ExitAction`, `HostControl`, `PhaseDeadline` and
   `DeadlineError`. `ripht-host`'s changelog names what to use instead, and lists
   the methods that are gone.
+- `subscribe_facts`, `snapshot_after`, `request_shutdown` and `wait_stopped` of
+  `ripht::advanced::serve::HostRuntime`. Call them on `HostRuntime::control`.
 - The PHP function `ripht_offload_thread`, which ran a busy loop. Register a
   Rust job and call it with `ripht_offload_call`.
 - `ripht::advanced::extension::signal_subscriber`. The `SignalEndpoint`
