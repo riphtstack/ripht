@@ -1524,11 +1524,13 @@ fn slash_redirect_location(path: &RequestPath) -> String {
         .request_uri
         .split_once('?')
         .unwrap_or((path.request_uri.as_str(), ""));
+    // Browsers read a location that starts with `//` as another host.
+    let raw_path = raw_path.trim_start_matches('/');
 
     if query_string.is_empty() {
-        format!("{raw_path}/")
+        format!("/{raw_path}/")
     } else {
-        format!("{raw_path}/?{query_string}")
+        format!("/{raw_path}/?{query_string}")
     }
 }
 
@@ -2208,6 +2210,35 @@ mod tests {
                 location: "/do%63s/?x=1".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn a_directory_redirect_starts_with_one_slash() {
+        let fixture = Fixture::front_controller();
+
+        for (uri, location) in [
+            ("//docs", "/docs/"),
+            ("///docs?x=1", "/docs/?x=1"),
+            // An encoded slash stays part of the path.
+            ("/%2Fdocs", "/%2Fdocs/"),
+            ("//%2Fdocs", "/%2Fdocs/"),
+        ] {
+            assert_eq!(
+                fixture.get(uri),
+                ServePlan::Redirect {
+                    status: 308,
+                    location: location.to_string(),
+                },
+                "{uri}"
+            );
+        }
+
+        for uri in ["/\\docs", "//\\docs", "/%5Cdocs", "/%5cdocs"] {
+            assert!(
+                matches!(fixture.get(uri), ServePlan::BadRequest(_)),
+                "{uri}"
+            );
+        }
     }
 
     #[test]
