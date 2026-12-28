@@ -1,7 +1,8 @@
 <?php
 
-// What PHP reports about Ripht's own module.
+declare(strict_types=1);
 
+// What PHP reports about Ripht's own module.
 $loaded = extension_loaded('ripht') ? 'yes' : 'no';
 $version = phpversion('ripht');
 

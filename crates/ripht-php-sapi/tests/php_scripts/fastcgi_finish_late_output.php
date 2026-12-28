@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 header('X-Ripht-Before-Finish: yes');
 
 echo json_encode([

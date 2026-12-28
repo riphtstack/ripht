@@ -1,8 +1,9 @@
 <?php
 
+declare(strict_types=1);
+
 // The calls go A, B, C, A. With a name table of two names, C is not recorded,
 // and the second A runs beneath it.
-
 namespace Traced;
 
 class A
