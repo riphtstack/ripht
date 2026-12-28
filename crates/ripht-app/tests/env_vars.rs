@@ -553,6 +553,10 @@ fn redaction_hides_secrets_and_keeps_the_rest_of_the_line() {
             "[auth] => <redacted>",
         ),
         ("auth=('ana', 'hunter2')", "auth=<redacted>"),
+        (
+            "[token] => stdClass Object ( [value] => hunter2 )",
+            "[token] => <redacted>",
+        ),
         // JSON
         (
             r#"[{"db":{"host":"h","password":"hunter2"},"a":1}]"#,
@@ -623,6 +627,10 @@ fn redaction_hides_secrets_and_keeps_the_rest_of_the_line() {
             "$_SERVER['HTTP_COOKIE'] => <redacted>",
         ),
         (
+            "$_SERVER['HTTP_X_API_KEY'] => abc,hunter2",
+            "$_SERVER['HTTP_X_API_KEY'] => <redacted>",
+        ),
+        (
             "headers[Authorization][0]=Bearer hunter2",
             "headers[Authorization][0]=<redacted>",
         ),
@@ -633,6 +641,14 @@ fn redaction_hides_secrets_and_keeps_the_rest_of_the_line() {
         (
             r#"{"request":"POST / HTTP/1.1\r\nhost: x\r\nauthorization: Bearer hunter2\r\n"}"#,
             r#"{"request":"POST / HTTP/1.1\r\nhost: x\r\nauthorization: <redacted>"#,
+        ),
+        (
+            r#"{"request":"X-CSRF-Token: abc\r\nCookie: theme=dark; sid=hunter2\r\n"}"#,
+            r#"{"request":"X-CSRF-Token: <redacted>"#,
+        ),
+        (
+            r#"{"env":"DB_PASSWORD=abc\nMAIL_PASSWORD=\"two hunter2\" APP=x"}"#,
+            r#"{"env":"DB_PASSWORD=<redacted> APP=x"}"#,
         ),
     ];
     let wrong = lines
@@ -661,6 +677,7 @@ fn redaction_leaves_ordinary_text_unchanged() {
         r#"{"author":"ana","keys":[1,2]}"#,
         "[name:protected] => ana",
         "[name:User:private] => ana",
+        r"path\uabcé=ana",
         "log[auth;user=ana",
         "log[auth&user=ana",
         "token[a.b] user=ana",

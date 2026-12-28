@@ -105,6 +105,8 @@ impl Redactor {
     /// - PHP `serialize` output
     /// - a name and a value listed side by side, as in
     ///   `["Authorization", "Bearer ..."]` or `--password ...`
+    /// - a name that goes on after the sensitive word with a dot or a space, as
+    ///   in `credentials.code=...`
     pub fn redact(&self, value: &str) -> String {
         let mut output = String::with_capacity(value.len());
 
@@ -196,8 +198,18 @@ impl Redactor {
         while !name.is_credential_header() && !has_several_words(value) {
             // In `DB_PASSWORD= Authorization: Bearer x`, the secret ends where
             // the value of the second name ends.
-            let Some((inner_name, inner_value)) = self.assignment_in(value) else {
-                return from_word_end(value);
+            let Some((inner_name, inner_value)) = self
+                .assignment_in(value)
+                .or_else(|| self.assignment_on_next_line(value))
+            else {
+                let after = from_word_end(value);
+
+                // `print_r` writes an object as `App\User Object ( ... )`.
+                return if after.trim_start().starts_with("Object ") {
+                    ""
+                } else {
+                    after
+                };
             };
             let quote = opening_quote(inner_value);
 
@@ -216,13 +228,20 @@ impl Redactor {
     /// The sensitive name `value` starts with, as in `$token = 'x'`, and the
     /// value of that name.
     fn assignment_in<'line>(&self, value: &'line str) -> Option<(Name<'line>, &'line str)> {
-        let variable = value.trim_start_matches('$');
+        let name = Name::read(value.trim_start_matches('$'), 0);
+        let value = self.sensitive_value(&name)?;
 
-        if !variable.starts_with(is_name_character) {
-            return None;
-        }
+        Some((name, value))
+    }
 
-        let name = Name::read(variable, 0);
+    /// The sensitive name after the last escaped line break in the first word
+    /// of `value`, as in `x\r\nCookie: sid=y`, and the value of that name.
+    fn assignment_on_next_line<'line>(
+        &self,
+        value: &'line str,
+    ) -> Option<(Name<'line>, &'line str)> {
+        let word = &value[..value.len() - from_word_end(value).len()];
+        let name = Name::read(value, word.rfind("\\n")? + 1);
         let value = self.sensitive_value(&name)?;
 
         Some((name, value))
@@ -350,7 +369,7 @@ impl<'line> Name<'line> {
     fn is_credential_header(&self) -> bool {
         let name = self.text.to_ascii_lowercase();
 
-        ["authorization", "cookie", "x-api-key"]
+        ["authorization", "cookie", "x-api-key", "x_api_key"]
             .iter()
             .any(|header| name.contains(header))
     }
