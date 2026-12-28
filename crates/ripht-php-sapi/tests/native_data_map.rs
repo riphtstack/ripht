@@ -43,7 +43,7 @@ unsafe extern "C" fn zif_ripht_roundtrip_data_value(
     // `invoke` keeps every borrowed zval inside the callback capability.
     let _ = unsafe {
         native::invoke(execute_data, return_value, PhpValue::Null, |call| {
-            call.expect_argc(1)?;
+            call.ensure_arg_count(1)?;
             call.arg_value(1)?
                 .owned_value()
         })
@@ -90,7 +90,9 @@ fn native_functions() -> &'static [Function] {
 
 #[test]
 fn exact_stdclass_maps_roundtrip_and_unsupported_values_are_refused() {
-    native::configure(SapiConfig::new(), native_functions())
+    native::Registrations::new()
+        .functions(native_functions())
+        .configure(SapiConfig::new())
         .expect("configure must precede the first start() in this binary");
 
     let script_path = php_script_path("native_data_map.php");

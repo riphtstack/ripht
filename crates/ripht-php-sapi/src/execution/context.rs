@@ -86,8 +86,8 @@ pub struct ExecutionContext {
 ///
 /// The router runs as the primary script. Returning `false` declines the
 /// request and sets
-/// [`ExecutionResult::router_declined`](crate::ExecutionResult::router_declined).
-/// When [`then_script`](Self::then_script) is `true`, [`ExecutionContext::script_path`]
+/// [`ExecutionResult::is_router_declined`](crate::ExecutionResult::is_router_declined).
+/// When [`runs_script_on_decline`](Self::runs_script_on_decline) is `true`, [`ExecutionContext::script_path`]
 /// then runs in the same PHP request (keeping any state the router left
 /// behind); when `false`, the host handles the request itself (for example,
 /// serving a static file). Any other return value, including `exit()`, means
@@ -98,7 +98,7 @@ pub struct ScriptRouter {
     pub script: PathBuf,
     /// When `true`, execute [`ExecutionContext::script_path`] if the router
     /// returns `false`; when `false`, leave the declined request to the host.
-    pub then_script: bool,
+    pub runs_script_on_decline: bool,
 }
 
 impl ExecutionContext {

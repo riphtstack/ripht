@@ -176,7 +176,7 @@ fn main() {
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     if target_os == "windows"
-        && let Err(error) = require_windows_msvc_static_crt(&target_env)
+        && let Err(error) = ensure_windows_msvc_static_crt(&target_env)
     {
         cargo_error(&error);
         return;
@@ -230,7 +230,7 @@ fn main() {
 
 /// Refuses a Windows target other than MSVC with the static CRT, before any
 /// prefix is read.
-fn require_windows_msvc_static_crt(target_env: &str) -> Result<(), String> {
+fn ensure_windows_msvc_static_crt(target_env: &str) -> Result<(), String> {
     if target_env != "msvc" {
         return Err(format!(
             "RIPHT_STATIC_PHP_TARGET_UNSUPPORTED: static PHP linking on Windows supports MSVC. Cargo selected windows-{target_env}."
@@ -422,6 +422,7 @@ fn compile_sapi_shim(php_prefix: &Path) {
     }
     println!("cargo:rerun-if-changed=csrc/ripht_tracer.h");
     println!("cargo:rerun-if-changed=csrc/ripht_bailout.h");
+    println!("cargo:rerun-if-changed=csrc/ripht_cli_status.h");
     println!("cargo:rerun-if-changed=csrc/vendor");
 
     let mut build = cc::Build::new();
@@ -476,7 +477,7 @@ fn generate_bindgen_validation(php_prefix: &Path, target_os: &str) {
     let output_path = out_dir.join("bindgen_validation.rs");
 
     let Some(include_dir) = php_include_dir(php_prefix) else {
-        if bindgen_required() {
+        if is_bindgen_required() {
             panic!(
                 "{REQUIRE_BINDGEN_ENV}=1: PHP headers not found under {}",
                 php_prefix.display()
@@ -570,7 +571,7 @@ fn generate_bindgen_validation(php_prefix: &Path, target_os: &str) {
             println!("cargo:rustc-cfg=bindgen_available");
         }
         Err(e) => {
-            if bindgen_required() {
+            if is_bindgen_required() {
                 panic!(
                     "{REQUIRE_BINDGEN_ENV}=1: bindgen generation failed: {e}"
                 );
@@ -621,6 +622,6 @@ fn generate_catching_panic(
 }
 
 /// Whether a bindgen failure fails the build instead of warning.
-fn bindgen_required() -> bool {
+fn is_bindgen_required() -> bool {
     env::var(REQUIRE_BINDGEN_ENV).is_ok_and(|value| value == "1")
 }

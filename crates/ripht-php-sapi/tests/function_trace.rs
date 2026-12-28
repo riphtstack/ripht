@@ -79,12 +79,12 @@ fn engine_boots_with_function_tracing_requested() {
 
 /// Runs the tracer fixture and returns the tree.
 fn trace_fixture() -> FunctionTrace {
-    let exec: ExecutionContext = CliRequest::new()
+    let context: ExecutionContext = CliRequest::new()
         .build(php_script_path("trace_target.php"))
         .expect("failed to build CLI request");
 
     let mut result =
-        Engine::execute(exec).expect("trace_target.php execution failed");
+        Engine::execute(context).expect("trace_target.php execution failed");
     assert_eq!(result.status(), 200);
     let trace = result
         .take_trace()

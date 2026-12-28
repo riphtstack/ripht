@@ -34,7 +34,7 @@ pub(crate) mod server_context;
 pub(crate) mod server_vars;
 
 pub use compile_transform::{CompileTransform, Compiled};
-pub use config::{IniDirectiveError, SapiConfig, validate_ini_directive};
+pub use config::{IniDirectiveError, SapiConfig, ensure_valid_ini_directive};
 pub use executor::ExecutionError;
 use executor::Executor;
 pub use process_title::capture_process_title;
@@ -193,7 +193,7 @@ fn trace_table() -> std::sync::MutexGuard<'static, TraceTable> {
 unsafe fn write_trace_table(
     patterns: &crate::TracePatterns,
 ) -> Result<(), crate::TraceError> {
-    let validation = patterns.validate();
+    let validation = patterns.ensure_valid();
     // SAFETY: the caller holds the engine.
     unsafe { ffi::ripht_tracer_clear_patterns() };
     validation?;
@@ -261,13 +261,13 @@ impl TraceScope {
         let Some(patterns) = patterns else {
             return Ok(Self { applied: false });
         };
-        if !Engine::trace_capability() {
+        if !Engine::can_trace_functions() {
             return Err(ExecutionError::Trace(
                 crate::TraceError::NotRegistered,
             ));
         }
         patterns
-            .validate()
+            .ensure_valid()
             .map_err(ExecutionError::Trace)?;
         // SAFETY: the caller holds the engine.
         if let Err(error) = unsafe { write_trace_table(&patterns) } {
@@ -448,7 +448,7 @@ pub(crate) fn enter_engine(kind: EntryKind) -> Result<EngineEntry, SapiError> {
 /// acquiring request-local authority without a live PHP invocation, or held
 /// for one body of a built-in native's C entry.
 fn enter_native_callback() -> Result<EngineEntry, SapiError> {
-    Engine::currently_ready()?;
+    Engine::ensure_ready()?;
     enter_engine(EntryKind::Inner)
 }
 
@@ -618,7 +618,7 @@ pub enum SapiError {
     InvalidIniValue,
 
     /// A startup INI directive failed syntax validation
-    /// ([`validate_ini_directive`]).
+    /// ([`ensure_valid_ini_directive`]).
     #[error(transparent)]
     InvalidIniDirective(#[from] IniDirectiveError),
 
@@ -803,13 +803,6 @@ impl Engine {
         SAPI_CONFIG
             .set(config)
             .map_err(|_| SapiError::AlreadyConfigured)
-    }
-
-    pub(crate) fn configure_with_native_functions(
-        config: SapiConfig,
-        functions: &'static [native::Function],
-    ) -> Result<(), SapiError> {
-        Self::configure(config.with_native_functions(functions))
     }
 
     /// Starts the process-global PHP engine if it is not already running.
@@ -1106,7 +1099,7 @@ impl Engine {
                 } else if let Err(error) =
                     // SAFETY: module startup returned. The slots were bound
                     // inside it, from the post-startup callback MINIT chained.
-                    native::require_native_slot(resolved.wants_native_slot())
+                    native::ensure_native_slot(resolved.wants_native_slot())
                 {
                     // Module startup succeeded, so teardown runs MSHUTDOWN as
                     // above.
@@ -1117,7 +1110,7 @@ impl Engine {
                 } else {
                     // After startup, so opcache's preload request, which runs
                     // inside it, sees no `PHP_CLI_PROCESS_TITLE`, as in php-cli.
-                    ffi::ripht_cli_request_constants(c_int::from(
+                    ffi::ripht_cli_set_request_constants(c_int::from(
                         resolved.cli_functions,
                     ));
                     // After startup, as php-cli's `main` sets it.
@@ -1478,7 +1471,7 @@ impl Engine {
     /// This cannot change after startup because PHP only allows registering
     /// function observers during module MINIT.
     #[must_use]
-    pub fn trace_capability() -> bool {
+    pub fn can_trace_functions() -> bool {
         // SAFETY: reads a C static int; valid before and after boot.
         unsafe { ffi::ripht_tracer_registered() != 0 }
     }
@@ -1510,13 +1503,13 @@ impl Engine {
         patterns: &crate::TracePatterns,
     ) -> Result<(), crate::TraceError> {
         let _entry = Self::enter_settings()?;
-        if !Self::trace_capability() {
+        if !Self::can_trace_functions() {
             return Err(crate::TraceError::NotRegistered);
         }
 
         let mut table = trace_table();
         let written = if table.scoped {
-            patterns.validate()
+            patterns.ensure_valid()
         } else {
             // SAFETY: the settings entry holds the engine for this thread.
             unsafe { write_trace_table(patterns) }
@@ -1544,7 +1537,7 @@ impl Engine {
     /// or [`TraceError::Engine`](crate::TraceError::Engine).
     pub fn clear_trace_patterns() -> Result<(), crate::TraceError> {
         let _entry = Self::enter_settings()?;
-        if !Self::trace_capability() {
+        if !Self::can_trace_functions() {
             return Err(crate::TraceError::NotRegistered);
         }
         let mut table = trace_table();
@@ -1572,7 +1565,7 @@ impl Engine {
     /// or [`TraceError::Engine`](crate::TraceError::Engine).
     pub fn set_trace_enabled(enabled: bool) -> Result<(), crate::TraceError> {
         let _entry = Self::enter_settings()?;
-        if !Self::trace_capability() {
+        if !Self::can_trace_functions() {
             return Err(crate::TraceError::NotRegistered);
         }
         let mut table = trace_table();
@@ -1588,9 +1581,9 @@ impl Engine {
     /// script runs or another thread is inside, joined from this thread's own
     /// span outside script execution (a request hook or a native).
     fn enter_settings() -> Result<EngineEntry, SapiError> {
-        Self::currently_ready()?;
+        Self::ensure_ready()?;
         let entry = enter_engine(EntryKind::Setting)?;
-        Self::currently_ready()?;
+        Self::ensure_ready()?;
         Ok(entry)
     }
 
@@ -1601,16 +1594,16 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// As [`currently_ready`](Self::currently_ready), plus
+    /// As [`ensure_ready`](Self::ensure_ready), plus
     /// [`SapiError::WrongThread`] when another thread is already inside or PHP
     /// is running, and [`SapiError::ReentrantCall`] from inside this thread's
     /// own engine call.
     pub(crate) fn enter_engine_scope() -> Result<EngineEntry, SapiError> {
-        Self::currently_ready()?;
+        Self::ensure_ready()?;
         let entry = enter_engine(EntryKind::Outer)?;
         // Again under the claim: a request that held the engine while this
         // thread waited may have retired it or shut it down.
-        Self::currently_ready()?;
+        Self::ensure_ready()?;
         Ok(entry)
     }
 
@@ -1620,7 +1613,7 @@ impl Engine {
     /// trace sessions. Calling `start` there would be wrong before boot: it
     /// initializes PHP as a side effect instead of reporting that no engine
     /// exists yet.
-    pub(crate) fn currently_ready() -> Result<(), SapiError> {
+    pub(crate) fn ensure_ready() -> Result<(), SapiError> {
         if PHP_INIT_RESULT
             .get()
             .map(Result::is_ok)

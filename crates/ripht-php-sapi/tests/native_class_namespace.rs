@@ -59,7 +59,9 @@ fn run(source: &str) -> ExecutionResult {
 
 #[test]
 fn a_namespaced_host_class_resolves_inside_its_namespace() {
-    native::configure_classes(&CLASSES)
+    native::Registrations::new()
+        .classes(&CLASSES)
+        .configure(SapiConfig::new())
         .expect("classes configured before start");
     Engine::configure(SapiConfig::new())
         .expect("configure before the first start");

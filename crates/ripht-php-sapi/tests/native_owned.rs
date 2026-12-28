@@ -146,12 +146,11 @@ fn engine() -> &'static Arc<AtomicUsize> {
     BETA_CALLS.get_or_init(|| {
         let beta_calls = Arc::new(AtomicUsize::new(0));
 
-        native::configure_owned(
-            SapiConfig::new(),
-            &CLASSIC,
-            owned_functions(Arc::clone(&beta_calls)),
-        )
-        .expect("configure must precede the first start() in this binary");
+        native::Registrations::new()
+            .functions(&CLASSIC)
+            .owned_functions(owned_functions(Arc::clone(&beta_calls)))
+            .configure(SapiConfig::new())
+            .expect("configure must precede the first start() in this binary");
         Engine::start().expect("the engine starts with owned natives");
 
         beta_calls

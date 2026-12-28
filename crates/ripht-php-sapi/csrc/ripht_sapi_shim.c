@@ -1,3 +1,4 @@
+#include "ripht_cli_status.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -196,7 +197,7 @@ static int ripht_sapi_run_source(FILE *input, const char *name, ripht_source_act
     file_handle = calloc(1, sizeof(*file_handle));
     if (file_handle == NULL) {
         fclose(input);
-        return -3;
+        return RIPHT_CLI_PREPARATION_FAILED;
     }
 
     zend_try {
@@ -257,7 +258,7 @@ static int ripht_sapi_run_stdin(ripht_source_action action) {
     FILE *input;
 
     if (input_fd < 0) {
-        return -2;
+        return RIPHT_CLI_INPUT_UNAVAILABLE;
     }
 
 #ifdef PHP_WIN32
@@ -269,18 +270,18 @@ static int ripht_sapi_run_stdin(ripht_source_action action) {
     input = ripht_fdopen(input_fd, "rb");
     if (input == NULL) {
         ripht_close(input_fd);
-        return -2;
+        return RIPHT_CLI_INPUT_UNAVAILABLE;
     }
 
     return ripht_sapi_run_source(input, "Standard input code", action);
 }
 
-/* `path` from the file system; -4 when it cannot be opened. */
+/* `path` from the file system; RIPHT_CLI_SOURCE_OPEN_FAILED when it cannot be opened. */
 static int ripht_sapi_run_file(const char *path, ripht_source_action action) {
     FILE *input = VCWD_FOPEN(path, "rb");
 
     if (input == NULL) {
-        return -4;
+        return RIPHT_CLI_SOURCE_OPEN_FAILED;
     }
     return ripht_sapi_run_source(input, path, action);
 }
@@ -615,11 +616,11 @@ void ripht_sapi_shutdown_failed_request(void) {
     } zend_end_try();
 }
 
-int ripht_php_sapi_exit_status(void) {
+int ripht_sapi_exit_status(void) {
     return EG(exit_status);
 }
 
-void ripht_php_sapi_reset_exit_status(void) {
+void ripht_sapi_reset_exit_status(void) {
     EG(exit_status) = 0;
 }
 
@@ -965,7 +966,7 @@ void ripht_restore_fatal_response_status(void) {
     }
 }
 
-void ripht_cli_shell_writes_for_request(int cli);
+void ripht_cli_set_shell_writes(int cli);
 
 /* Sets up how the next request registers `$argv` and `$_SERVER`, before it
  * starts. php-cli builds `$_SERVER` while the request starts; a web request
@@ -976,7 +977,7 @@ void ripht_cli_shell_writes_for_request(int cli);
  * passes php-cli's shell write hooks. */
 void ripht_sapi_prepare_request_globals(int cli) {
     ripht_web_request = cli == 0;
-    ripht_cli_shell_writes_for_request(cli);
+    ripht_cli_set_shell_writes(cli);
     zend_auto_global *server = zend_hash_str_find_ptr(CG(auto_globals), "_SERVER", sizeof("_SERVER") - 1);
     if (server != NULL) {
         server->jit = cli == 0;

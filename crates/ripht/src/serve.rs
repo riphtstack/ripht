@@ -1018,7 +1018,10 @@ fn configure_worker_engine(
         return ripht_php_sapi::Engine::configure(config);
     }
 
-    ripht_php_sapi::native::configure_owned(config, functions, owned.to_vec())
+    ripht_php_sapi::native::Registrations::new()
+        .functions(functions)
+        .owned_functions(owned.to_vec())
+        .configure(config)
 }
 
 #[cfg(not(feature = "native-functions"))]

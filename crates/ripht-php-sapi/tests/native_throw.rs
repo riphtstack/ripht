@@ -39,8 +39,8 @@ fn report(outcome: Result<(), PhpException>) {
             .expect("reports lock")
             .push(format!(
                 "{} {}: {exception}",
-                exception.raised(),
-                exception.fell_back()
+                exception.is_raised(),
+                exception.is_fallback()
             ));
     }
 }
@@ -54,7 +54,7 @@ unsafe extern "C" fn zif_ripht_throw_slot(
     // SAFETY: PHP supplies both pointers for this active native invocation.
     report(unsafe {
         native::invoke_throwing(execute_data, return_value, |call| {
-            call.expect_argc(2)?;
+            call.ensure_arg_count(2)?;
             let key = call.typed_arg(1, ZvalRef::string)?;
             let limit = call.typed_arg(2, ZvalRef::int)?;
             if limit < 1 {
@@ -241,8 +241,8 @@ fn assert_refused_without_an_engine() {
 
     let exception = outcome.expect_err("an engine that never started refuses");
     assert!(!ran, "the handler must not run without engine authority");
-    assert!(!exception.raised());
-    assert!(!exception.fell_back());
+    assert!(!exception.is_raised());
+    assert!(!exception.is_fallback());
     assert!(matches!(
         exception.native_error(),
         Some(NativeError::EngineUnavailable)
@@ -253,7 +253,9 @@ fn assert_refused_without_an_engine() {
 fn handler_errors_reach_php_as_exceptions() {
     assert_refused_without_an_engine();
 
-    native::configure(SapiConfig::new(), native_functions())
+    native::Registrations::new()
+        .functions(native_functions())
+        .configure(SapiConfig::new())
         .expect("configure must precede the first start() in this binary");
 
     let script = php_script_path("native_throw.php");

@@ -12,12 +12,12 @@ use super::{AbortReason, ExecutionMessage};
 ///
 /// # Reading the flags
 ///
-/// | Scenario | `php_success` | `finalized_early` | `aborted` | `client_closed` | `timed_out` |
+/// | Scenario | `succeeded` | `finalized_early` | `aborted` | `client_closed` | `timed_out` |
 /// |---|---|---|---|---|---|
 /// | Normal completion | `true` | `false` | `false` | `false` | `false` |
 /// | Script called `fastcgi_finish_request()` and kept working | `true` | `true` | `false` | `false` | `false` |
 /// | Sink returned [`SinkResult::Closed`](crate::SinkResult::Closed) or client closed | either | either | `false` | `true` | `false` |
-/// | Host cancelled or deadline passed | either | either | `true` | `false` | `true` on deadline |
+/// | Host canceled or deadline passed | either | either | `true` | `false` | `true` on deadline |
 /// | Fatal error or non-zero `exit()` | `false` | — | — | — | — |
 ///
 /// Flags record independent facts rather than mutually exclusive states — for
@@ -37,7 +37,7 @@ pub struct ExecutionReport {
     /// `exit($n)`, or `255` after a fatal error.
     pub exit_status: i32,
     /// `true` when PHP finished with exit status `0`.
-    pub php_success: bool,
+    pub succeeded: bool,
     /// `true` when the PHP script ended the HTTP response early via
     /// `fastcgi_finish_request()`; see [`post_finish_duration`](Self::post_finish_duration).
     pub finalized_early: bool,

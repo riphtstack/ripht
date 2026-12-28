@@ -64,7 +64,9 @@ fn collided_name(error: Option<SapiError>) -> String {
 
 #[test]
 fn a_native_named_like_a_php_function_fails_engine_startup() {
-    native::configure(SapiConfig::new(), native_functions())
+    native::Registrations::new()
+        .functions(native_functions())
+        .configure(SapiConfig::new())
         .expect("configure must precede the first start() in this binary");
 
     let first = Engine::start().err();
@@ -74,7 +76,9 @@ fn a_native_named_like_a_php_function_fails_engine_startup() {
     assert_eq!(collided_name(second), "strlen");
 
     assert!(matches!(
-        native::configure(SapiConfig::new(), native_functions()),
+        native::Registrations::new()
+            .functions(native_functions())
+            .configure(SapiConfig::new()),
         Err(SapiError::AlreadyInitialized)
     ));
 

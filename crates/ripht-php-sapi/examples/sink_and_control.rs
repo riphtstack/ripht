@@ -73,14 +73,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!(
         "report: php_success={} timed_out={} aborted={} abort_reason={:?} finalized_early={}",
-        report.php_success,
+        report.succeeded,
         report.timed_out,
         report.aborted,
         report.abort_reason,
         report.finalized_early,
     );
 
-    if !report.php_success || report.aborted {
+    if !report.succeeded || report.aborted {
         return Err("the request did not complete".into());
     }
 

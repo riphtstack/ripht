@@ -40,7 +40,7 @@ pub enum AbortReason {
     ClientClosed,
     /// The sink returned [`SinkResult::Abort`].
     SinkFailure,
-    /// The host cancelled the request via
+    /// The host canceled the request via
     /// [`ExecutionControl::cancel`](crate::ExecutionControl::cancel).
     HostAbort,
     /// The cooperative request deadline configured in
@@ -121,7 +121,7 @@ pub trait ResponseSink {
     fn abort(&mut self, reason: AbortReason);
 
     /// Called right after a [`ScriptRouter`](crate::ScriptRouter) returns
-    /// `false` with [`then_script`](crate::ScriptRouter::then_script) disabled.
+    /// `false` with [`runs_script_on_decline`](crate::ScriptRouter::runs_script_on_decline) disabled.
     ///
     /// Signals that the host should answer the request itself (for example by
     /// serving a static file) rather than sending whatever the router emitted.

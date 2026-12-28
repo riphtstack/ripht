@@ -521,7 +521,7 @@ fn apply_control(control: &ExecutionControl, action: WorkerControlAction) {
         WorkerControlAction::DeadlineExceeded => {
             let now = Instant::now();
             control.set_deadline(now);
-            control.deadline_exceeded(now);
+            control.expire_if_past(now);
         }
     }
 }
@@ -725,7 +725,7 @@ mod tests {
             })
         ));
         assert!(!request.control().is_client_closed());
-        assert!(request.control().is_cancelled());
+        assert!(request.control().is_canceled());
         drop(writer);
         input.join().expect("join reader");
     }
@@ -772,7 +772,7 @@ mod tests {
         .expect("control after the replies");
         wait_until(|| request.control().is_client_closed());
 
-        assert!(!request.control().is_cancelled());
+        assert!(!request.control().is_canceled());
         assert!(request.host_port().is_none(), "no writer was attached");
 
         input.complete(11, worker).expect("complete request");
@@ -808,7 +808,7 @@ mod tests {
                 ProtocolError::WorkerIdentity { .. }
             ))
         ));
-        assert!(request.control().is_cancelled());
+        assert!(request.control().is_canceled());
         drop(writer);
         input.join().expect("join reader");
 
@@ -829,7 +829,7 @@ mod tests {
             input.next_request(),
             Err(WorkerInputError::UnexpectedEof)
         ));
-        assert!(request.control().is_cancelled());
+        assert!(request.control().is_canceled());
         input.join().expect("join reader");
     }
 
@@ -857,7 +857,7 @@ mod tests {
             input.next_request(),
             Err(WorkerInputError::Protocol(ProtocolError::Json(_)))
         ));
-        assert!(request.control().is_cancelled());
+        assert!(request.control().is_canceled());
         drop(writer);
         input.join().expect("join reader");
     }
@@ -892,7 +892,7 @@ mod tests {
             .expect("second request");
 
         assert_eq!(second.request_id(), 12);
-        assert!(!second.control().is_cancelled());
+        assert!(!second.control().is_canceled());
 
         input.complete(12, worker).expect("complete second");
         drop(writer);
@@ -936,7 +936,7 @@ mod tests {
 
         assert_eq!(second.request_id(), 12);
         assert!(!second.control().is_client_closed());
-        assert!(!second.control().is_cancelled());
+        assert!(!second.control().is_canceled());
 
         input.complete(12, worker).expect("complete second");
         drop(writer);
@@ -1060,7 +1060,7 @@ mod tests {
             .expect("second request");
 
         assert_eq!(second.request_id(), 12);
-        assert!(!second.control().is_cancelled());
+        assert!(!second.control().is_canceled());
 
         input.complete(12, worker).expect("complete second");
         drop(writer);
@@ -1109,7 +1109,7 @@ mod tests {
             }))
         ));
         assert!(!second.control().is_client_closed());
-        assert!(second.control().is_cancelled());
+        assert!(second.control().is_canceled());
         drop(writer);
         input.join().expect("join reader");
     }

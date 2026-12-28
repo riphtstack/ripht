@@ -307,7 +307,7 @@ impl CompileTransform for AppTransform {
 
         match edited {
             Ok(source) => Compiled::Source(source),
-            Err(Rejection { line, message }) => Compiled::Reject { line, message },
+            Err(Rejection { line, message }) => Compiled::Rejected { line, message },
         }
     }
 }

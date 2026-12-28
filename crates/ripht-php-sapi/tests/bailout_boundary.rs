@@ -734,13 +734,12 @@ fn serves(label: &str, result: Result<ExecutionResult, impl std::fmt::Debug>) {
 /// Runs `case` from files written to `directory`, which the parent owns so it
 /// outlives this process however the case ends.
 fn run_case(case: &Case, directory: &Path) {
-    native::configure_owned_classes(
-        (case.config)(),
-        functions(),
-        owned_functions(),
-        vec![changes_on_drop()],
-    )
-    .expect("configure precedes start");
+    native::Registrations::new()
+        .functions(functions())
+        .owned_functions(owned_functions())
+        .owned_classes(vec![changes_on_drop()])
+        .configure((case.config)())
+        .expect("configure precedes start");
     Engine::start().expect("the engine starts");
 
     for (name, source) in case.files {

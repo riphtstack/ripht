@@ -48,7 +48,7 @@ use ripht_host::process::capabilities::CapabilityRuntime;
 #[cfg(unix)]
 use ripht_host::process::events::WakeStatus;
 use ripht_php_sapi::native::{
-    self, ArgInfo, Call, Function, Handler, NativeResult, NativeType, PhpValue, ReturnValue,
+    self, ArgInfo, Call, Callback, Function, NativeResult, NativeType, PhpValue, ReturnValue,
 };
 
 use super::children::{self, Exit};
@@ -91,13 +91,13 @@ pub static FUNCTIONS: [Function; 3] = [
 /// from the arginfo table so the declared parameter count can never drift from
 /// the rows PHP reads. Row 0 of `arginfo` is the return-type row; every row
 /// after it is one parameter.
-const fn native(name: &'static CStr, handler: Handler, arginfo: &'static [ArgInfo]) -> Function {
+const fn native(name: &'static CStr, handler: Callback, arginfo: &'static [ArgInfo]) -> Function {
     assert!(!arginfo.is_empty(), "arginfo needs its return-type row");
 
     // SAFETY: `name` and `arginfo` are `'static`, so PHP may keep both pointers
     // for the life of the process. `ArgInfo` is `#[repr(C)]` Zend arginfo, and the
     // assert above guarantees the return-type row PHP reads first. `handler` has
-    // the `Handler` type, which is PHP's `zif_handler` signature. `num_args` is
+    // the `Callback` type, which is PHP's `zif_handler` signature. `num_args` is
     // the parameter-row count of that same table. The required count in row 0 is
     // the caller's to keep at or below that parameter-row count — `ArgInfo` exposes
     // no fields to check it here; the ripht-php native-registration test reflects

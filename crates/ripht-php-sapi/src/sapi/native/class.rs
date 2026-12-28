@@ -29,7 +29,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::OnceLock;
 
 use super::{
-    Call, Function, Handler, OwnedFunction, PhpException, PhpResult, ffi,
+    Call, Callback, Function, OwnedFunction, PhpException, PhpResult, ffi,
     is_php_identifier, php_name_problem, zend_function_entry,
 };
 use crate::SapiError;
@@ -71,7 +71,7 @@ impl Function {
     /// must remain valid for the life of the process.
     pub const unsafe fn static_method_unchecked(
         name: *const c_char,
-        handler: super::Handler,
+        handler: super::Callback,
         arg_info: *const c_void,
         num_args: u32,
     ) -> Self {
@@ -457,13 +457,11 @@ fn minit_classes() -> &'static [RawClass] {
 ///
 /// Collisions with classes PHP or statically linked extensions already declare
 /// are caught at engine startup and return [`SapiError::NativeClassCollision`].
-pub fn configure_classes(classes: &'static [Class]) -> Result<(), SapiError> {
-    validate(classes)?;
+pub(super) fn ensure_valid(classes: &[Class]) -> Result<(), SapiError> {
+    validate(classes)
+}
 
-    if crate::sapi::engine_init_attempted() {
-        return Err(SapiError::AlreadyInitialized);
-    }
-
+pub(super) fn install_validated_classes(classes: &'static [Class]) {
     // SAFETY: returns the address of a C function; no state is read.
     let trampoline = unsafe { ffi::ripht_raw_trampoline_handler() };
     let mut methods = Vec::new();
@@ -502,16 +500,14 @@ pub fn configure_classes(classes: &'static [Class]) -> Result<(), SapiError> {
         })
         .collect();
 
-    PENDING_CLASSES
-        .set((RawClasses(raw), methods))
-        .map_err(|_| SapiError::AlreadyConfigured)
+    let _ = PENDING_CLASSES.set((RawClasses(raw), methods));
 }
 
 /// One static method of a [`Class`] and the Rust handler its trampoline calls.
 pub(crate) struct RawMethod {
     pub class: &'static CStr,
     pub name: &'static CStr,
-    pub handler: Handler,
+    pub handler: Callback,
 }
 
 /// The raw class methods whose handlers startup binds.

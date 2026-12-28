@@ -35,7 +35,7 @@ unsafe extern "C" fn zif_ripht_trace_test_begin(
     // `invoke` contains a Rust panic and writes the null fallback.
     let _ = unsafe {
         native::invoke(execute_data, return_value, PhpValue::Null, |call| {
-            call.expect_argc(0)?;
+            call.ensure_arg_count(0)?;
             let session = call
                 .begin_trace_session()
                 .map_err(|_| NativeError::Panic)?;
@@ -58,7 +58,7 @@ unsafe extern "C" fn zif_ripht_trace_test_finish(
             return_value,
             PhpValue::String(Vec::new()),
             |call| {
-                call.expect_argc(1)?;
+                call.ensure_arg_count(1)?;
                 let session = call.arg_value(1)?.int()?;
                 let session = u64::try_from(session).map_err(|_| {
                     NativeError::TypeMismatch {
@@ -102,7 +102,7 @@ unsafe extern "C" fn zif_ripht_trace_test_discard(
             return_value,
             PhpValue::string(b"unexpected"),
             |call| {
-                call.expect_argc(1)?;
+                call.ensure_arg_count(1)?;
                 let session = call.arg_value(1)?.int()?;
                 let session = u64::try_from(session).map_err(|_| {
                     NativeError::TypeMismatch {
@@ -180,13 +180,14 @@ fn begin_case(pattern: &str) -> MutexGuard<'static, ()> {
 }
 
 fn configure_engine() {
-    native::configure(
-        SapiConfig::new()
-            .function_tracing(true)
-            .automatic_trace_sessions(false),
-        trace_native_functions(),
-    )
-    .expect("configuration must precede engine initialization");
+    native::Registrations::new()
+        .functions(trace_native_functions())
+        .configure(
+            SapiConfig::new()
+                .function_tracing(true)
+                .automatic_trace_sessions(false),
+        )
+        .expect("configuration must precede engine initialization");
 }
 
 fn run_fixture(name: &str) -> String {

@@ -57,7 +57,9 @@ fn native_functions() -> &'static [Function] {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    native::configure(SapiConfig::new(), native_functions())?;
+    native::Registrations::new()
+        .functions(native_functions())
+        .configure(SapiConfig::new())?;
 
     let directory = tempfile::tempdir()?;
     let script_path = directory

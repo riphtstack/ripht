@@ -423,7 +423,7 @@ fn host_sink_observes_headers_body_flush_finish_in_order() {
     .expect("execute_with_sink() failed");
 
     assert_eq!(report.status_code, 200);
-    assert!(report.php_success);
+    assert!(report.succeeded);
     assert!(!report.finalized_early);
     assert!(!report.aborted);
     assert!(!report.client_closed);
@@ -517,7 +517,7 @@ fn execute_with_sink_reports_early_finish_and_final_output() {
     )
     .expect("execute_with_sink() failed");
 
-    assert!(report.php_success);
+    assert!(report.succeeded);
     assert!(report.finalized_early);
     assert!(!report.aborted);
     assert!(!report.timed_out);
@@ -610,7 +610,7 @@ fn execute_with_sink_preserves_php_messages() {
     )
     .expect("execute_with_sink() failed");
 
-    assert!(report.php_success);
+    assert!(report.succeeded);
     assert!(!report.messages.is_empty());
     assert!(!report.finalized_early);
     assert!(!report.aborted);
@@ -636,7 +636,7 @@ fn host_sink_closed_write_reports_client_closed_and_aborts_sink() {
     )
     .expect("execute_with_sink_and_options() failed");
 
-    assert!(report.php_success);
+    assert!(report.succeeded);
     assert!(!report.aborted);
     assert!(report.client_closed);
     assert!(!report.timed_out);
@@ -673,7 +673,7 @@ fn reused_execution_control_returns_error_before_sink_delivery() {
     )
     .expect("first execute_with_sink_and_options() failed");
 
-    assert!(first_report.php_success);
+    assert!(first_report.succeeded);
 
     let second_exec = WebRequest::get()
         .build(&script_path)
@@ -729,7 +729,7 @@ fn script_not_found_does_not_consume_execution_control() {
     )
     .expect("valid request should still be able to use control");
 
-    assert!(report.php_success);
+    assert!(report.succeeded);
     assert!(
         valid_events
             .lock()
@@ -754,7 +754,7 @@ fn host_sink_abort_write_reports_sink_failure_and_stops_delivery() {
     )
     .expect("execute_with_sink() failed");
 
-    assert!(report.php_success);
+    assert!(report.succeeded);
     assert!(report.aborted);
     assert!(!report.client_closed);
     assert!(!report.timed_out);
@@ -792,7 +792,7 @@ fn a_deadline_passed_during_a_write_stops_the_next_write() {
     )
     .expect("execute_with_sink_and_options() failed");
 
-    assert!(report.php_success);
+    assert!(report.succeeded);
     assert!(report.aborted);
     assert!(!report.client_closed);
     assert!(report.timed_out);
@@ -838,13 +838,13 @@ fn delivery_callback_can_cancel_request() {
     )
     .expect("execute_with_sink_and_options() failed");
 
-    assert!(report.php_success);
+    assert!(report.succeeded);
     assert!(report.aborted);
     assert!(!report.client_closed);
     assert!(!report.timed_out);
     assert_eq!(report.post_finish_duration, None);
     assert_eq!(report.abort_reason, Some(AbortReason::HostAbort));
-    assert!(control.is_cancelled());
+    assert!(control.is_canceled());
     assert_eq!(
         std::fs::read_to_string(&marker_path)
             .expect("control_probe.php should write shutdown sidecar"),
@@ -887,7 +887,7 @@ fn deadline_exceeded_sets_deadline_abort_reason() {
     )
     .expect("execute_with_sink_and_options() failed");
 
-    assert!(report.php_success);
+    assert!(report.succeeded);
     assert!(report.aborted);
     assert!(!report.client_closed);
     assert!(report.timed_out);
@@ -925,7 +925,7 @@ fn cancel_or_deadline_does_not_skip_request_shutdown() {
     )
     .expect("execute_with_sink_and_options() failed");
 
-    assert!(report.php_success);
+    assert!(report.succeeded);
     assert!(report.aborted);
     assert!(!report.client_closed);
     assert!(report.timed_out);
@@ -968,7 +968,7 @@ fn post_finish_host_cancel_reports_abort_reason() {
     )
     .expect("execute_with_sink_and_options() failed");
 
-    assert!(report.php_success);
+    assert!(report.succeeded);
     assert!(report.finalized_early);
     assert!(report.aborted);
     assert!(!report.client_closed);
@@ -979,7 +979,7 @@ fn post_finish_host_cancel_reports_abort_reason() {
             .is_some()
     );
     assert_eq!(report.abort_reason, Some(AbortReason::HostAbort));
-    assert!(control.is_cancelled());
+    assert!(control.is_canceled());
 
     let marker: serde_json::Value = serde_json::from_slice(
         &std::fs::read(&marker_path)
@@ -1033,7 +1033,7 @@ fn post_finish_deadline_reports_deadline_reason() {
     )
     .expect("execute_with_sink_and_options() failed");
 
-    assert!(report.php_success);
+    assert!(report.succeeded);
     assert!(report.finalized_early);
     assert!(report.aborted);
     assert!(!report.client_closed);
@@ -1091,13 +1091,13 @@ fn client_closed_then_host_cancel_preserves_both_states() {
     )
     .expect("execute_with_sink_and_options() failed");
 
-    assert!(report.php_success);
+    assert!(report.succeeded);
     assert!(report.client_closed);
     assert!(report.aborted);
     assert!(!report.timed_out);
     assert_eq!(report.post_finish_duration, None);
     assert_eq!(report.abort_reason, Some(AbortReason::HostAbort));
-    assert!(control.is_cancelled());
+    assert!(control.is_canceled());
 
     let events = events.lock().unwrap();
     assert!(
@@ -1125,7 +1125,7 @@ fn host_sink_abort_finish_reports_sink_failure_and_aborts_sink() {
     )
     .expect("execute_with_sink() failed");
 
-    assert!(report.php_success);
+    assert!(report.succeeded);
     assert!(report.aborted);
     assert!(!report.client_closed);
     assert!(!report.timed_out);
@@ -1995,7 +1995,7 @@ fn an_environment_variable_holding_a_nul_refuses_the_request() {
         ExecutionOptions::default().control(control),
     )
     .expect("the refused requests left the control unused");
-    assert!(report.php_success);
+    assert!(report.succeeded);
 }
 
 fn nul_free_environment_and_ini_reach_php() {
@@ -2335,7 +2335,7 @@ fn execute_with_sink_reports_shutdown_exit_as_php_failure() {
 
     assert_eq!(report.status_code, 200);
     assert_eq!(report.exit_status, 79);
-    assert!(!report.php_success);
+    assert!(!report.succeeded);
     assert!(!report.aborted);
     assert!(!report.client_closed);
     assert!(!report.timed_out);
@@ -2424,7 +2424,7 @@ fn execute_with_sink_reports_exit_zero_as_php_success() {
     .expect("exit-zero sink request execution failed");
 
     assert_eq!(report.exit_status, 0);
-    assert!(report.php_success);
+    assert!(report.succeeded);
     assert!(!report.aborted);
 }
 
@@ -2505,7 +2505,7 @@ fn execute_with_sink_reports_php_failure_for_fatal_error() {
 
     assert_eq!(report.status_code, 200);
     assert_ne!(report.exit_status, 0);
-    assert!(!report.php_success);
+    assert!(!report.succeeded);
     assert!(!report.aborted);
     assert!(!report.client_closed);
     assert!(!report.timed_out);

@@ -32,8 +32,6 @@ use tracing::debug;
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum WebRequestError {
-    /// No HTTP method was set on the request.
-    MissingMethod,
     /// No PHP script exists at the given path.
     ScriptNotFound(PathBuf),
 }
@@ -41,7 +39,6 @@ pub enum WebRequestError {
 impl std::fmt::Display for WebRequestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::MissingMethod => write!(f, "HTTP method not specified"),
             Self::ScriptNotFound(path) => {
                 write!(f, "Script not found: {}", path.display())
             }
@@ -153,7 +150,7 @@ pub struct WebRequest {
     uri: Option<String>,
     remote_addr: String,
     server_addr: String,
-    method: Option<String>,
+    method: String,
     server_name: String,
     server_protocol: String,
     script_name: Option<String>,
@@ -185,11 +182,11 @@ impl std::fmt::Debug for WebRequest {
     }
 }
 
-impl Default for WebRequest {
-    fn default() -> Self {
+impl WebRequest {
+    fn with_method(method: String) -> Self {
         Self {
             uri: None,
-            method: None,
+            method,
             server_name: "localhost".to_string(),
             server_port: 80,
             server_protocol: "HTTP/1.1".to_string(),
@@ -213,16 +210,11 @@ impl Default for WebRequest {
             ],
         }
     }
-}
 
-impl WebRequest {
     /// Creates a web request with the given HTTP method.
     #[must_use]
     pub fn new(method: Method) -> Self {
-        Self {
-            method: Some(method.as_str().to_string()),
-            ..Default::default()
-        }
+        Self::with_method(method.as_str().to_string())
     }
 
     /// Creates a `GET` request.
@@ -502,15 +494,13 @@ impl WebRequest {
     ///
     /// # Errors
     ///
-    /// Returns [`WebRequestError::MissingMethod`] if no HTTP method was set,
-    /// or [`WebRequestError::ScriptNotFound`] if `script_path` does not exist.
+    /// Returns [`WebRequestError::ScriptNotFound`] if `script_path` does not
+    /// exist.
     pub fn build(
         self,
         script_path: impl AsRef<Path>,
     ) -> Result<ExecutionContext, WebRequestError> {
-        let method = self
-            .method
-            .ok_or(WebRequestError::MissingMethod)?;
+        let method = self.method;
 
         #[cfg(feature = "tracing")]
         debug!(
@@ -636,17 +626,14 @@ impl WebRequest {
     /// skipped.
     #[must_use]
     pub fn from_http_parts(parts: http::request::Parts, body: Vec<u8>) -> Self {
-        let mut request = Self {
-            method: Some(
-                parts
-                    .method
-                    .as_str()
-                    .to_string(),
-            ),
-            uri: Some(parts.uri.to_string()),
-            body,
-            ..Default::default()
-        };
+        let mut request = Self::with_method(
+            parts
+                .method
+                .as_str()
+                .to_string(),
+        );
+        request.uri = Some(parts.uri.to_string());
+        request.body = body;
 
         for (name, value) in &parts.headers {
             if let Ok(value) = value.to_str() {
@@ -766,7 +753,7 @@ pub(crate) mod tests {
 
         assert_eq!(
             format!("{request:?}"),
-            r#"WebRequest { method: Some("POST"), path: Some("/reset"), headers: ["Authorization"], cookies: ["sid"], body_len: 12, env_vars: ["APP_KEY"], ini_overrides: ["session.save_path"], .. }"#
+            r#"WebRequest { method: "POST", path: Some("/reset"), headers: ["Authorization"], cookies: ["sid"], body_len: 12, env_vars: ["APP_KEY"], ini_overrides: ["session.save_path"], .. }"#
         );
     }
 
@@ -788,15 +775,6 @@ pub(crate) mod tests {
                 "{uri}: {request:?}"
             );
         }
-    }
-
-    #[test]
-    fn a_request_without_a_method_is_refused() {
-        let error = WebRequest::default()
-            .build(php_script_path("hello.php"))
-            .expect_err("no method was set");
-
-        assert!(matches!(error, WebRequestError::MissingMethod));
     }
 
     #[cfg(feature = "http")]

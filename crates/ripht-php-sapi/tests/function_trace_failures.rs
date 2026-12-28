@@ -39,7 +39,7 @@ unsafe extern "C" fn zif_ripht_trace_test_begin(
     // `invoke` contains a Rust panic and writes the null fallback.
     let _ = unsafe {
         native::invoke(execute_data, return_value, PhpValue::Null, |call| {
-            call.expect_argc(0)?;
+            call.ensure_arg_count(0)?;
             let session = call
                 .begin_trace_session()
                 .map_err(|_| NativeError::Panic)?;
@@ -62,7 +62,7 @@ unsafe extern "C" fn zif_ripht_trace_test_finish(
             return_value,
             PhpValue::String(Vec::new()),
             |call| {
-                call.expect_argc(1)?;
+                call.ensure_arg_count(1)?;
                 let session = session_arg(call)?;
                 let trace = call
                     .finish_trace_session(session)
@@ -99,7 +99,7 @@ unsafe extern "C" fn zif_ripht_trace_test_discard(
             return_value,
             PhpValue::string(b"unexpected"),
             |call| {
-                call.expect_argc(1)?;
+                call.ensure_arg_count(1)?;
                 let session = session_arg(call)?;
                 let outcome = match call.discard_trace_session(session) {
                     Ok(()) => "released",
@@ -130,7 +130,7 @@ unsafe extern "C" fn zif_ripht_trace_test_fail_stack(
     // Fiber binding allocation in its own process.
     let _ = unsafe {
         native::invoke(execute_data, return_value, PhpValue::Null, |call| {
-            call.expect_argc(0)?;
+            call.ensure_arg_count(0)?;
             ripht_tracer_test_fail_fiber_storage_allocation(1);
             Ok(PhpValue::Null)
         })
@@ -144,7 +144,7 @@ unsafe extern "C" fn zif_ripht_trace_test_fail_ancestor(
     // SAFETY: as above; stage two proves partial allocation cleanup.
     let _ = unsafe {
         native::invoke(execute_data, return_value, PhpValue::Null, |call| {
-            call.expect_argc(0)?;
+            call.ensure_arg_count(0)?;
             ripht_tracer_test_fail_fiber_storage_allocation(2);
             Ok(PhpValue::Null)
         })
@@ -159,7 +159,7 @@ unsafe extern "C" fn zif_ripht_trace_test_reset(
     // tracer state only; it does not invalidate this PHP call frame.
     let _ = unsafe {
         native::invoke(execute_data, return_value, PhpValue::Null, |call| {
-            call.expect_argc(0)?;
+            call.ensure_arg_count(0)?;
             ripht_tracer_reset();
             Ok(PhpValue::Null)
         })
@@ -256,13 +256,14 @@ fn begin_case() -> MutexGuard<'static, ()> {
 }
 
 fn configure_engine() {
-    native::configure(
-        SapiConfig::new()
-            .function_tracing(true)
-            .automatic_trace_sessions(false),
-        trace_native_functions(),
-    )
-    .expect("configuration must precede engine initialization");
+    native::Registrations::new()
+        .functions(trace_native_functions())
+        .configure(
+            SapiConfig::new()
+                .function_tracing(true)
+                .automatic_trace_sessions(false),
+        )
+        .expect("configuration must precede engine initialization");
 }
 
 fn run_fixture(name: &str) -> String {

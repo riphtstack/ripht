@@ -143,7 +143,7 @@ mod tests {
     /// PHP keeps this entry: four parameter rows under the namespaced name.
     #[test]
     fn the_native_declares_four_parameters_under_its_namespace() {
-        assert_eq!(NATIVES[0].required_num_args(), 4);
+        assert_eq!(NATIVES[0].num_args(), 4);
         assert_eq!(
             NATIVES[0].name().map(|name| name.to_bytes()),
             Some(&b"Ripht\\Stream\\Native\\publish"[..])

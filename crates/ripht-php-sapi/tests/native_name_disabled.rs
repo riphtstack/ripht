@@ -50,12 +50,13 @@ fn native_functions() -> &'static [Function] {
 
 #[test]
 fn a_disabled_native_is_skipped_and_the_engine_starts() {
-    native::configure(
-        SapiConfig::new()
-            .ini_entry("disable_functions", "ripht_disabled_probe"),
-        native_functions(),
-    )
-    .expect("configure must precede the first start() in this binary");
+    native::Registrations::new()
+        .functions(native_functions())
+        .configure(
+            SapiConfig::new()
+                .ini_entry("disable_functions", "ripht_disabled_probe"),
+        )
+        .expect("configure must precede the first start() in this binary");
 
     let result = Engine::execute_cli(
         CliRequest::new().build_inline(

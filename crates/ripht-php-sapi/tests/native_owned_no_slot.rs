@@ -43,7 +43,9 @@ fn owned_natives_without_a_free_slot_refuse_startup() {
         )
     }
     .expect("owned_unbound builds");
-    native::configure_owned(SapiConfig::new(), &[], vec![owned])
+    native::Registrations::new()
+        .owned_functions(vec![owned])
+        .configure(SapiConfig::new())
         .expect("configure precedes the first start()");
 
     let error = Engine::start().expect_err("no slot is left for the closure");

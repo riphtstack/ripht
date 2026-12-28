@@ -49,6 +49,25 @@
     `build_*`.
   - Surviving `static-php-cli` APIs re-exported under `ripht::build::static_php_cli`
     (with the repeated `StaticPhpCli` prefix dropped).
+- Engine and worker renames:
+  - `ripht-php-sapi` feature `serde` -> `serde-json`.
+  - `ExecutionControl::{is_cancelled, deadline_exceeded}` -> `{is_canceled,
+    expire_if_past}`; `ExecutionReport::php_success` -> `succeeded`;
+    `ExecutionResult::router_declined` -> `is_router_declined`;
+    `ScriptRouter::then_script` -> `runs_script_on_decline`.
+  - `TracePatterns::validate` -> `ensure_valid`; `TypeSet::overflowed` ->
+    `is_overflowed`; `Engine::trace_capability` -> `can_trace_functions`;
+    `validate_ini_directive` -> `ensure_valid_ini_directive`;
+    `Compiled::Reject` -> `Compiled::Rejected`.
+  - `native::Handler` -> `Callback`; `Function::required_num_args` ->
+    `num_args`; `Call::expect_argc` -> `ensure_arg_count`;
+    `class_declared` -> `is_class_declared`;
+    `PhpException::{raised, fell_back}` -> `{is_raised, is_fallback}`.
+  - Replaced `native::{configure, configure_owned, configure_classes,
+    configure_owned_classes}` with `native::Registrations`.
+  - Removed `Default` for `WebRequest` and `WebRequestError::MissingMethod`.
+  - `HostCallOutcome` -> `HostOutcome`; `HostRequestWriter` -> `HostWriter`;
+    `trace_observer_requested` -> `is_trace_observer_requested`.
 
 ### Removed
 

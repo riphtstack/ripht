@@ -47,7 +47,7 @@ name = "http_interop"
 required-features = ["http"]
 
 [[example]]
-name = "tracing_demo"
+name = "sapi_tracing_logs"
 required-features = ["tracing"]
 
 [build-dependencies]
@@ -56,12 +56,12 @@ cc = "1.2"
 ripht-runtime-manifest.workspace = true
 
 [features]
-default = ["serde", "http"]
-serde = ["dep:serde_json"]
+default = ["serde-json", "http"]
+serde-json = ["dep:serde_json"]
 tracing = ["dep:tracing"]
 http = ["dep:http"]
 tracer-test-hooks = []
 engine-test-hooks = []
 
 [package.metadata.docs.rs]
-features = ["serde", "tracing", "http"]
+features = ["serde-json", "tracing", "http"]

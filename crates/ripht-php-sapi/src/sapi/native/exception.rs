@@ -225,13 +225,13 @@ impl PhpException {
     /// Returns `false` before raising, if the engine refused the callback or
     /// lacked a call frame/return slot, or if `exit()` was already unwinding
     /// the request.
-    pub fn raised(&self) -> bool {
+    pub fn is_raised(&self) -> bool {
         self.outcome != Outcome::NotRaised
     }
 
     /// Returns `true` if PHP received a fallback `Error` (or a constructor
     /// exception) instead of the class requested via [`of_class`](Self::of_class).
-    pub fn fell_back(&self) -> bool {
+    pub fn is_fallback(&self) -> bool {
         matches!(
             self.outcome,
             Outcome::NotThrowable

@@ -49,7 +49,9 @@ fn native_functions() -> &'static [Function] {
 
 #[test]
 fn a_native_named_like_a_php_function_in_another_case_fails_engine_startup() {
-    native::configure(SapiConfig::new(), native_functions())
+    native::Registrations::new()
+        .functions(native_functions())
+        .configure(SapiConfig::new())
         .expect("configure must precede the first start() in this binary");
 
     match Engine::start().err() {

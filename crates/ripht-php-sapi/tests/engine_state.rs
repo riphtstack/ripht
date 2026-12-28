@@ -126,11 +126,10 @@ fn engine_rejects_overlap_and_recovers_on_its_thread() {
                 Some("ripht-php-engine-state")
             );
 
-            native::configure(
-                SapiConfig::default().sapi_name("embed"),
-                park_native(),
-            )
-            .expect("configure should precede the first start");
+            native::Registrations::new()
+                .functions(park_native())
+                .configure(SapiConfig::default().sapi_name("embed"))
+                .expect("configure should precede the first start");
 
             Engine::start().expect("engine should initialize");
             let exec = WebRequest::get()

@@ -78,8 +78,10 @@ fn classes() -> &'static [Class] {
 fn start() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
-        native::configure_classes(classes()).expect("classes precede start");
-        native::configure(SapiConfig::new(), functions())
+        native::Registrations::new()
+            .classes(classes())
+            .functions(functions())
+            .configure(SapiConfig::new())
             .expect("configure precedes start");
         Engine::start().expect("the engine starts");
     });

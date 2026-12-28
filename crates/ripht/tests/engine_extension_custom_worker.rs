@@ -81,11 +81,10 @@ fn a_consumer_that_owns_its_worker_configures_the_sapi_from_the_registry() {
         .build()
         .expect("the extension registers");
 
-    native::configure(
-        SapiConfig::new().sapi_name("cli"),
-        native_functions(&registered),
-    )
-    .expect("the SAPI is configured before the engine starts");
+    native::Registrations::new()
+        .functions(native_functions(&registered))
+        .configure(SapiConfig::new().sapi_name("cli"))
+        .expect("the SAPI is configured before the engine starts");
 
     let directory = TempDir::new().expect("create the script directory");
     let script = directory.path().join("custom_worker.php");

@@ -674,7 +674,7 @@ fn worker_report(report: ExecutionReport) -> Result<WorkerExecutionReport, Worke
     Ok(WorkerExecutionReport {
         status_code: report.status_code,
         exit_status: report.exit_status,
-        succeeded: report.php_success,
+        succeeded: report.succeeded,
         finalized_early: report.finalized_early,
         aborted: report.aborted,
         client_closed: report.client_closed,
@@ -778,7 +778,7 @@ fn wire_type_set(set: &ripht_php_sapi::TypeSet) -> TraceTypeSet {
             })
             .collect(),
         classes: set.classes().iter().map(ToString::to_string).collect(),
-        overflowed: set.overflowed(),
+        overflowed: set.is_overflowed(),
     }
 }
 

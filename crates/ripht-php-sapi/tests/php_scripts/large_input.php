@@ -8,13 +8,13 @@
 header('Content-Type: application/json');
 
 $input = file_get_contents('php://input');
-$input_length = strlen($input);
+$inputLength = strlen($input);
 
 $response = [
     'method' => $_SERVER['REQUEST_METHOD'] ?? 'UNKNOWN',
     'content_length' => $_SERVER['CONTENT_LENGTH'] ?? null,
-    'input_length' => $input_length,
-    'input_received' => $input_length > 0,
+    'input_length' => $inputLength,
+    'input_received' => $inputLength > 0,
 ];
 
 echo json_encode($response, JSON_PRETTY_PRINT);

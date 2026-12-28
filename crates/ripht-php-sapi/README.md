@@ -135,7 +135,7 @@ Every prefix must be non-thread-safe PHP at or above its branch security floor (
 
 | Feature | Default | Adds |
 | --- | --- | --- |
-| `serde` | yes | `TryFrom<serde_json::Value>` for `native::PhpValue` |
+| `serde-json` | yes | `TryFrom<serde_json::Value>` for `native::PhpValue` |
 | `http` | yes | `from_http_parts` / `from_http_request` helpers for the `http` crate |
 | `tracing` | no | Structured spans and events through the `tracing` crate; your program installs the subscriber |
 

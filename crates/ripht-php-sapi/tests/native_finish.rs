@@ -50,7 +50,9 @@ fn functions() -> &'static [Function] {
 fn start() {
     static CONFIGURED: Once = Once::new();
     CONFIGURED.call_once(|| {
-        native::configure(SapiConfig::new(), functions())
+        native::Registrations::new()
+            .functions(functions())
+            .configure(SapiConfig::new())
             .expect("configure precedes start");
     });
     Engine::start().expect("the engine starts");

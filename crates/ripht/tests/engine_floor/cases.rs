@@ -586,11 +586,10 @@ fn ensure(condition: bool, message: impl FnOnce() -> String) -> CaseResult {
 fn process_run_refuses_when_the_entry_is_not_wired() -> CaseResult {
     let set = extensions();
 
-    native::configure_owned(
-        cli_config(),
-        native_functions(&set),
-        owned_native_functions(&set),
-    )?;
+    native::Registrations::new()
+        .functions(native_functions(&set))
+        .owned_functions(owned_native_functions(&set))
+        .configure(cli_config())?;
     Engine::start()?;
 
     let value = run_json("echo json_encode(ripht_process_run());")?;

@@ -190,7 +190,7 @@ unsafe fn respond(
             return_value,
             unavailable(INTERNAL_ERROR),
             |call| {
-                call.expect_argc(0)?;
+                call.ensure_arg_count(0)?;
 
                 Ok(ask(call, kind))
             },

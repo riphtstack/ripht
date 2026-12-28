@@ -28,7 +28,7 @@ unsafe extern "C" fn demo_trace_begin(
     // catches panics and writes the fallback value.
     let _ = unsafe {
         native::invoke(execute_data, return_value, PhpValue::Null, |call| {
-            call.expect_argc(0)?;
+            call.ensure_arg_count(0)?;
             let session = call
                 .begin_trace_session()
                 .map_err(|_| NativeError::Panic)?;
@@ -51,7 +51,7 @@ unsafe extern "C" fn demo_trace_finish(
             return_value,
             PhpValue::String(Vec::new()),
             |call| {
-                call.expect_argc(1)?;
+                call.ensure_arg_count(1)?;
                 let session = call.arg_value(1)?.int()?;
                 let session = u64::try_from(session).map_err(|_| {
                     NativeError::TypeMismatch {
@@ -110,13 +110,14 @@ fn native_functions() -> &'static [Function] {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    native::configure(
-        SapiConfig::new()
-            .ignore_php_ini(true)
-            .function_tracing(true)
-            .automatic_trace_sessions(false),
-        native_functions(),
-    )?;
+    native::Registrations::new()
+        .functions(native_functions())
+        .configure(
+            SapiConfig::new()
+                .ignore_php_ini(true)
+                .function_tracing(true)
+                .automatic_trace_sessions(false),
+        )?;
     Engine::start()?;
     Engine::set_trace_patterns(
         &TracePatterns::new()

@@ -75,13 +75,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("body: {}", String::from_utf8_lossy(&state.body));
     println!(
         "report: php_success={} timed_out={} aborted={}",
-        report.php_success, report.timed_out, report.aborted
+        report.succeeded, report.timed_out, report.aborted
     );
 
     let content_type_seen = state.headers.iter().any(|(name, value)| {
         name.eq_ignore_ascii_case("Content-Type") && value.starts_with("text/plain")
     });
-    if !report.php_success
+    if !report.succeeded
         || state.status != Some(200)
         || !content_type_seen
         || state.flushes != 1

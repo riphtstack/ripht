@@ -60,7 +60,9 @@ fn native_functions() -> &'static [Function] {
 
 #[test]
 fn two_natives_differing_only_in_case_are_refused_at_resolve() {
-    native::configure(SapiConfig::new(), native_functions())
+    native::Registrations::new()
+        .functions(native_functions())
+        .configure(SapiConfig::new())
         .expect("configure must precede the first start() in this binary");
 
     let refused = Engine::start().err();

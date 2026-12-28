@@ -106,7 +106,7 @@ unsafe extern "C" fn zif_ripht_state_label(
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
         native::invoke(execute_data, return_value, PhpValue::Null, |call| {
-            call.expect_argc(0)?;
+            call.ensure_arg_count(0)?;
 
             Ok(PhpValue::string(
                 call.request_state::<Marker>()
@@ -123,7 +123,7 @@ unsafe extern "C" fn zif_ripht_state_unrelated(
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
         native::invoke(execute_data, return_value, PhpValue::Null, |call| {
-            call.expect_argc(0)?;
+            call.ensure_arg_count(0)?;
 
             Ok(PhpValue::string(
                 if call
@@ -146,7 +146,7 @@ unsafe extern "C" fn zif_ripht_state_drops(
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
         native::invoke(execute_data, return_value, PhpValue::Null, |call| {
-            call.expect_argc(0)?;
+            call.ensure_arg_count(0)?;
 
             Ok(PhpValue::from(
                 i64::try_from(MARKER_DROPS.load(Ordering::SeqCst))
@@ -167,7 +167,7 @@ unsafe extern "C" fn zif_ripht_state_panic(
             return_value,
             PhpValue::string("panicked"),
             |call| {
-                call.expect_argc(0)?;
+                call.ensure_arg_count(0)?;
                 let label = call
                     .request_state::<Marker>()
                     .map(|marker| marker.label);
@@ -185,7 +185,7 @@ unsafe extern "C" fn zif_ripht_time_remaining_us(
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
         native::invoke(execute_data, return_value, PhpValue::Null, |call| {
-            call.expect_argc(0)?;
+            call.ensure_arg_count(0)?;
 
             let microseconds = call
                 .execution_time_remaining()
@@ -205,7 +205,7 @@ unsafe extern "C" fn zif_ripht_time_park(
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
         native::invoke(execute_data, return_value, PhpValue::Null, |call| {
-            call.expect_argc(1)?;
+            call.ensure_arg_count(1)?;
 
             let requested = Duration::from_millis(
                 u64::try_from(call.arg_value(1)?.int()?).unwrap_or(0),
@@ -349,7 +349,7 @@ fn state_visible_and_dropped_with_the_request() {
             .request_state(Arc::new(Marker { label: "alpha" })),
     );
 
-    assert!(report.php_success, "{body}");
+    assert!(report.succeeded, "{body}");
     assert_eq!(body["label"], "alpha");
     assert_eq!(body["unrelated"], "none");
     assert_eq!(
@@ -370,7 +370,7 @@ fn state_visible_and_dropped_with_the_request() {
             .request_state(Arc::new(Marker { label: "beta" })),
     );
 
-    assert!(report.php_success, "{body}");
+    assert!(report.succeeded, "{body}");
     assert_eq!(body["label"], "beta", "the next request gets its own state");
     assert_eq!(MARKER_DROPS.load(Ordering::SeqCst), 2);
 }
@@ -449,7 +449,7 @@ fn remaining_time_follows_the_limit_php_armed() {
 
     eprintln!("[timer] max_execution_time=2: {body}");
 
-    assert!(report.php_success, "{body}");
+    assert!(report.succeeded, "{body}");
     assert_armed(
         before,
         1_000_000..=2_000_000,
@@ -480,7 +480,7 @@ fn remaining_time_follows_the_limit_php_armed() {
 
     eprintln!("[timer] max_execution_time=0: {body}");
 
-    assert!(report.php_success, "{body}");
+    assert!(report.succeeded, "{body}");
     assert_eq!(microseconds(&body, "before"), -1, "no limit reads as None");
     assert_eq!(microseconds(&body, "after_sleep"), -1);
     assert_armed(
@@ -517,7 +517,7 @@ fn a_script_after_a_router_has_its_whole_limit() {
         .expect("valid request");
     request.router = Some(ScriptRouter {
         script: php_script_path("native_time_router.php"),
-        then_script: true,
+        runs_script_on_decline: true,
     });
 
     Engine::execute_with_sink(request, sink).expect("execution");
@@ -547,7 +547,7 @@ fn a_limit_php_never_arms_reads_as_none() {
             ExecutionOptions::default(),
         );
 
-        assert!(report.php_success, "{seconds}: {body}");
+        assert!(report.succeeded, "{seconds}: {body}");
         assert_eq!(
             microseconds(&body, "before"),
             -1,
@@ -575,7 +575,7 @@ fn a_parked_native_bounded_by_the_reading_returns_before_the_limit() {
 
     eprintln!("[timer] park(10000) under a 2 s limit: {body}, {elapsed:?}");
 
-    assert!(report.php_success, "PHP must not hit its own limit: {body}");
+    assert!(report.succeeded, "PHP must not hit its own limit: {body}");
     assert!(elapsed < WAIT_CEILING, "{elapsed:?}");
     assert!(
         (900..=1_500).contains(&slept_ms),
@@ -586,7 +586,9 @@ fn a_parked_native_bounded_by_the_reading_returns_before_the_limit() {
 
 #[test]
 fn natives_read_request_state_and_remaining_time() {
-    native::configure(SapiConfig::new(), native_functions())
+    native::Registrations::new()
+        .functions(native_functions())
+        .configure(SapiConfig::new())
         .expect("configure must precede the first start() in this binary");
 
     remaining_time_follows_the_limit_php_armed();

@@ -317,7 +317,7 @@ impl App {
             }
         }
         Engine::start()?;
-        if Engine::trace_capability() {
+        if Engine::can_trace_functions() {
             Ok(())
         } else {
             Err(TraceError::NotRegistered.into())

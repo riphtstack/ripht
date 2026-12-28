@@ -903,7 +903,7 @@ mod tests {
 
         assert_eq!(outcome, HostOutcome::Shutdown);
         assert!(
-            active.control.is_cancelled(),
+            active.control.is_canceled(),
             "the request is canceled after the mailbox closes"
         );
         assert!(matches!(

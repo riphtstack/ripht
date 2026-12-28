@@ -849,7 +849,7 @@ fn require_linked_parent() -> Result<()> {
 fn trace_selection(app: &App) -> Result<Option<TraceSelection>> {
     Ok(match &app.trace {
         Some(patterns) => {
-            patterns.validate()?;
+            patterns.ensure_valid()?;
             Some(
                 TraceSelection::new(patterns.includes().to_vec(), patterns.excludes().to_vec())
                     .capture_types(patterns.captures_types()),

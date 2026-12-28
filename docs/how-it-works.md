@@ -41,5 +41,3 @@ The runtime floor is Ripht's set of low-level `ripht_*` PHP functions, registere
 | `ripht-cli` | the `ripht` command |
 | `ripht-console` | terminal rendering and prompts |
 | `ripht-terminal` | raw terminal input and restoring the terminal |
-
-`ripht-php-sapi` started as a standalone crate; Ripht grew around it.

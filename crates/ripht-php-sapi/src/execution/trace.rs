@@ -533,7 +533,7 @@ fn validate_trace_node_limit(max_nodes: NonZeroU32) -> Result<(), TraceError> {
 ///     .exclude("App\\Internal\\*")
 ///     .capture_types(true);
 ///
-/// assert!(patterns.validate().is_ok());
+/// assert!(patterns.ensure_valid().is_ok());
 /// assert!(patterns.captures_types());
 /// ```
 #[derive(Clone, Debug, Default)]
@@ -606,7 +606,7 @@ impl TracePatterns {
     /// Returns [`TraceError::InvalidPattern`] for an empty, over-long, or
     /// NUL-containing pattern, or [`TraceError::TooManyPatterns`] if either
     /// list exceeds [`MAX_TRACE_PATTERNS`].
-    pub fn validate(&self) -> Result<(), TraceError> {
+    pub fn ensure_valid(&self) -> Result<(), TraceError> {
         validate_pattern_list(&self.include)?;
         validate_pattern_list(&self.exclude)
     }
@@ -771,7 +771,7 @@ impl TypeSet {
     /// Returns `true` if more than four distinct object classes were seen at
     /// this position.
     #[must_use]
-    pub fn overflowed(&self) -> bool {
+    pub fn is_overflowed(&self) -> bool {
         self.overflowed
     }
 
@@ -940,13 +940,13 @@ mod tests {
                 .include(format!("Include{index}"))
                 .exclude(format!("Exclude{index}"));
         }
-        full.validate()
+        full.ensure_valid()
             .expect("each list accepts exactly its own capacity");
 
         let include_error = full
             .clone()
             .include("IncludeOverflow")
-            .validate()
+            .ensure_valid()
             .expect_err("a thirty-third include must be refused");
         assert!(matches!(
             include_error,
@@ -958,7 +958,7 @@ mod tests {
         let exclude_error = full
             .clone()
             .exclude("ExcludeOverflow")
-            .validate()
+            .ensure_valid()
             .expect_err("a thirty-third exclude must be refused");
         assert!(matches!(
             exclude_error,
@@ -969,7 +969,7 @@ mod tests {
 
         let malformed_error = full
             .include("")
-            .validate()
+            .ensure_valid()
             .expect_err("the engine parses a pattern before checking capacity");
         assert!(
             matches!(malformed_error, TraceError::InvalidPattern(text) if text.is_empty())
@@ -982,7 +982,7 @@ mod tests {
             .include("x".repeat(159))
             .include(format!("{}*", "x".repeat(159)))
             .include(format!("Scope::{}", "x".repeat(159)))
-            .validate()
+            .ensure_valid()
             .expect("a parsed 159-byte segment fits");
 
         for pattern in [
@@ -994,7 +994,7 @@ mod tests {
         ] {
             let error = TracePatterns::new()
                 .include(pattern.clone())
-                .validate()
+                .ensure_valid()
                 .expect_err("a parsed 160-byte segment must be refused");
             assert!(
                 matches!(error, TraceError::InvalidPattern(text) if text == pattern)
@@ -1012,7 +1012,7 @@ mod tests {
             .include("Scope::*middle*")
             .include("Scope::method::tail")
             .include("**")
-            .validate()
+            .ensure_valid()
             .expect("optional halves and interior stars follow engine grammar");
     }
 
@@ -1021,7 +1021,7 @@ mod tests {
         for pattern in [String::new(), "Scope\0::method".to_owned()] {
             let error = TracePatterns::new()
                 .include(pattern.clone())
-                .validate()
+                .ensure_valid()
                 .expect_err("empty and NUL patterns must be refused");
             assert!(
                 matches!(error, TraceError::InvalidPattern(text) if text == pattern)
@@ -1030,13 +1030,13 @@ mod tests {
 
         TracePatterns::new()
             .include("路".repeat(53))
-            .validate()
+            .ensure_valid()
             .expect("fifty-three three-byte characters occupy 159 bytes");
 
         let pattern = "路".repeat(54);
         let error = TracePatterns::new()
             .include(pattern.clone())
-            .validate()
+            .ensure_valid()
             .expect_err("the segment limit is bytes, not characters");
         assert!(
             matches!(error, TraceError::InvalidPattern(text) if text == pattern)

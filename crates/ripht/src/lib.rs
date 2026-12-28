@@ -720,7 +720,7 @@ pub mod advanced {
             BufferedResponseSink, CompileTransform, Compiled, ExecutionControl, ExecutionHooks,
             ExecutionOptions, IniDirectiveError, MAX_TRACE_NODES, MAX_TRACE_PATTERNS, NoOpHooks,
             OutputAction, PHP_VERSION_ID, ResponseSink, SapiConfig, SapiError, SinkResult,
-            StreamingResponseSink, validate_ini_directive,
+            StreamingResponseSink, ensure_valid_ini_directive,
         };
 
         #[doc(hidden)]
@@ -730,11 +730,10 @@ pub mod advanced {
         #[cfg(feature = "native-functions")]
         pub mod native {
             pub use ripht_php_sapi::native::{
-                ArgInfo, Call, Class, Function, Handler, NativeError, NativeResult, NativeType,
-                OwnedClass, OwnedFunction, PhpKey, PhpResult, ReturnValue, ZvalRef,
-                builtin_function_names, class_declared, class_name_problem, configure,
-                configure_classes, configure_owned, configure_owned_classes, configure_startup,
-                invoke, invoke_throwing,
+                ArgInfo, Call, Callback, Class, Function, NativeError, NativeResult, NativeType,
+                OwnedClass, OwnedFunction, PhpKey, PhpResult, Registrations, ReturnValue, ZvalRef,
+                builtin_function_names, class_name_problem, configure_startup, invoke,
+                invoke_throwing, is_class_declared,
             };
         }
     }

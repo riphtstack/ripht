@@ -333,7 +333,7 @@ fn step<T: Answer>(
         return Step::Done(HostOutcome::ClientClosed);
     }
 
-    if control.is_cancelled() {
+    if control.is_canceled() {
         return Step::Done(HostOutcome::HostAbort);
     }
 

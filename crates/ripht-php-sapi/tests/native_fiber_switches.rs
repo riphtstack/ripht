@@ -65,15 +65,15 @@ fn start() {
                 ),
             ]
         };
-        native::configure_owned(
-            SapiConfig::new(),
-            &[],
-            owned
-                .into_iter()
-                .collect::<Result<_, _>>()
-                .expect("the natives build"),
-        )
-        .expect("configure precedes start");
+        native::Registrations::new()
+            .owned_functions(
+                owned
+                    .into_iter()
+                    .collect::<Result<_, _>>()
+                    .expect("the natives build"),
+            )
+            .configure(SapiConfig::new())
+            .expect("configure precedes start");
         Engine::start().expect("the engine starts");
     });
 }

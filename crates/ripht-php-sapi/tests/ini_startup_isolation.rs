@@ -3,19 +3,19 @@ use std::process::Command;
 
 use ripht_php_sapi::{
     Engine, ExecutionContext, IniDirectiveError, SapiConfig,
-    validate_ini_directive,
+    ensure_valid_ini_directive,
 };
 
 #[test]
 fn directive_validation_preserves_host_policy_boundary() {
-    assert_eq!(validate_ini_directive("memory_limit", "256M"), Ok(()));
-    assert_eq!(validate_ini_directive("xdebug.mode", "debug"), Ok(()));
+    assert_eq!(ensure_valid_ini_directive("memory_limit", "256M"), Ok(()));
+    assert_eq!(ensure_valid_ini_directive("xdebug.mode", "debug"), Ok(()));
     assert_eq!(
-        validate_ini_directive("bad=key", "value"),
+        ensure_valid_ini_directive("bad=key", "value"),
         Err(IniDirectiveError::InvalidKey("bad=key".to_owned()))
     );
     assert_eq!(
-        validate_ini_directive("memory_limit", "1M\nextension=other"),
+        ensure_valid_ini_directive("memory_limit", "1M\nextension=other"),
         Err(IniDirectiveError::InvalidValue("memory_limit".to_owned()))
     );
 }

@@ -18,14 +18,21 @@ use crate::execution::{AbortReason, ResponseHeader, ResponseSink, SinkResult};
 /// fields here are the source of truth behind every `ExecutionReport` flag:
 /// `finalized_early` records *which* finish happened, `abort_reason`
 /// records *why* an abort happened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DeliveryPhase {
+    #[default]
+    Open,
+    Finished {
+        early: bool,
+    },
+    Aborted(AbortReason),
+    ClientClosed,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct ResponseLifecycle {
     headers_finalized: bool,
-    response_finished: bool,
-    response_aborted: bool,
-    client_closed: bool,
-    finalized_early: bool,
-    abort_reason: Option<AbortReason>,
+    phase: DeliveryPhase,
 }
 
 impl ResponseLifecycle {
@@ -43,11 +50,11 @@ impl ResponseLifecycle {
     }
 
     pub(crate) fn can_write(&self) -> bool {
-        !self.response_finished && !self.response_aborted && !self.client_closed
+        self.phase == DeliveryPhase::Open
     }
 
     pub(crate) fn can_flush(&self) -> bool {
-        !self.response_finished && !self.response_aborted && !self.client_closed
+        self.phase == DeliveryPhase::Open
     }
 
     pub(crate) fn finish(&mut self) -> bool {
@@ -58,59 +65,100 @@ impl ResponseLifecycle {
         self.finish_with_origin(true)
     }
 
-    fn finish_with_origin(&mut self, finalized_early: bool) -> bool {
+    fn finish_with_origin(&mut self, early: bool) -> bool {
         if !self.can_finish() {
             return false;
         }
 
-        self.response_finished = true;
-        self.finalized_early = finalized_early;
+        self.phase = DeliveryPhase::Finished { early };
         true
     }
 
     pub(crate) fn can_finish(&self) -> bool {
-        !self.response_finished && !self.response_aborted && !self.client_closed
+        self.phase == DeliveryPhase::Open
     }
 
     pub(crate) fn abort(&mut self, reason: AbortReason) -> bool {
-        if self.response_finished || self.response_aborted || self.client_closed
-        {
+        if self.phase != DeliveryPhase::Open {
             return false;
         }
 
-        self.response_aborted = true;
-        self.abort_reason = Some(reason);
+        self.phase = DeliveryPhase::Aborted(reason);
         true
     }
 
     pub(crate) fn mark_client_closed(&mut self) -> bool {
-        if self.response_finished || self.response_aborted || self.client_closed
-        {
+        if self.phase != DeliveryPhase::Open {
             return false;
         }
 
-        self.client_closed = true;
+        self.phase = DeliveryPhase::ClientClosed;
         true
     }
 
     pub(crate) fn finalized_early(&self) -> bool {
-        self.finalized_early
+        matches!(self.phase, DeliveryPhase::Finished { early: true })
     }
 
     pub(crate) fn aborted(&self) -> bool {
-        self.response_aborted
+        matches!(self.phase, DeliveryPhase::Aborted(_))
     }
 
     pub(crate) fn client_closed(&self) -> bool {
-        self.client_closed
+        self.phase == DeliveryPhase::ClientClosed
     }
 
     pub(crate) fn abort_reason(&self) -> Option<AbortReason> {
-        self.abort_reason
+        match self.phase {
+            DeliveryPhase::Aborted(reason) => Some(reason),
+            _ => None,
+        }
     }
 
     pub(crate) fn is_finished(&self) -> bool {
-        self.response_finished
+        matches!(self.phase, DeliveryPhase::Finished { .. })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SinkPhase {
+    #[default]
+    Open,
+    Finished,
+    Aborted,
+}
+
+impl SinkPhase {
+    fn status(self) -> SinkResult {
+        match self {
+            Self::Aborted => SinkResult::Abort,
+            Self::Open | Self::Finished => SinkResult::Continue,
+        }
+    }
+
+    fn refuse_write(self) -> Option<SinkResult> {
+        match self {
+            Self::Open => None,
+            Self::Finished => Some(SinkResult::Closed),
+            Self::Aborted => Some(SinkResult::Abort),
+        }
+    }
+
+    fn finish(&mut self) -> SinkResult {
+        match *self {
+            Self::Aborted => SinkResult::Abort,
+            Self::Finished => SinkResult::Closed,
+            Self::Open => {
+                *self = Self::Finished;
+                SinkResult::Continue
+            }
+        }
+    }
+
+    fn abort(&mut self) {
+        if *self == Self::Open {
+            *self = Self::Aborted;
+        }
     }
 }
 
@@ -145,8 +193,7 @@ impl ResponseLifecycle {
 pub struct BufferedResponseSink {
     output: Vec<u8>,
     finalized_output: Vec<u8>,
-    finished: bool,
-    aborted: bool,
+    phase: SinkPhase,
 }
 
 impl BufferedResponseSink {
@@ -155,8 +202,7 @@ impl BufferedResponseSink {
         Self {
             output: Vec::with_capacity(capacity),
             finalized_output: Vec::new(),
-            finished: false,
-            aborted: false,
+            phase: SinkPhase::Open,
         }
     }
 
@@ -185,59 +231,10 @@ impl BufferedResponseSink {
     /// [`finish`](ResponseSink::finish), or the in-progress buffer before it),
     /// leaving the sink empty.
     pub fn take_output(&mut self) -> Vec<u8> {
-        if self.finished {
+        if self.phase == SinkPhase::Finished {
             std::mem::take(&mut self.finalized_output)
         } else {
             std::mem::take(&mut self.output)
-        }
-    }
-}
-
-/// Where a streaming sink is in its delivery, shared by
-/// [`StreamingResponseSink`] and [`FallibleStreamingSink`].
-#[derive(Default)]
-struct StreamState {
-    finished: bool,
-    aborted: bool,
-}
-
-impl StreamState {
-    /// The result for a call that delivers nothing new.
-    fn status(&self) -> SinkResult {
-        if self.aborted {
-            SinkResult::Abort
-        } else {
-            SinkResult::Continue
-        }
-    }
-
-    /// The result that refuses a body chunk, or `None` when it may go out.
-    fn refuse_write(&self) -> Option<SinkResult> {
-        if self.finished {
-            Some(SinkResult::Closed)
-        } else if self.aborted {
-            Some(SinkResult::Abort)
-        } else {
-            None
-        }
-    }
-
-    fn finish(&mut self) -> SinkResult {
-        if self.aborted {
-            return SinkResult::Abort;
-        }
-
-        if self.finished {
-            return SinkResult::Closed;
-        }
-
-        self.finished = true;
-        SinkResult::Continue
-    }
-
-    fn abort(&mut self) {
-        if !self.finished {
-            self.aborted = true;
         }
     }
 }
@@ -246,13 +243,11 @@ impl StreamState {
 /// writes it.
 ///
 /// Headers, flushes, and completion are handled automatically. Used internally
-/// by [`Engine::execute_streaming`](crate::Engine::execute_streaming).
-pub struct StreamingResponseSink<F>
-where
-    F: FnMut(&[u8]),
-{
+/// by [`Engine::execute_streaming`](crate::Engine::execute_streaming) and
+/// [`Engine::execute_streaming_fallible`](crate::Engine::execute_streaming_fallible).
+pub struct StreamingResponseSink<F> {
     output: F,
-    state: StreamState,
+    phase: SinkPhase,
 }
 
 impl<F> StreamingResponseSink<F>
@@ -264,7 +259,19 @@ where
     pub fn new(output: F) -> Self {
         Self {
             output,
-            state: StreamState::default(),
+            phase: SinkPhase::Open,
+        }
+    }
+}
+
+impl<F> StreamingResponseSink<FallibleOutput<F>>
+where
+    F: FnMut(&[u8]) -> SinkResult,
+{
+    pub(crate) fn fallible(output: F) -> Self {
+        Self {
+            output: FallibleOutput(output),
+            phase: SinkPhase::Open,
         }
     }
 }
@@ -278,11 +285,11 @@ where
         _status: u16,
         _headers: &[ResponseHeader],
     ) -> SinkResult {
-        self.state.status()
+        self.phase.status()
     }
 
     fn write(&mut self, bytes: &[u8]) -> SinkResult {
-        if let Some(refused) = self.state.refuse_write() {
+        if let Some(refused) = self.phase.refuse_write() {
             return refused;
         }
 
@@ -291,43 +298,22 @@ where
     }
 
     fn flush(&mut self) -> SinkResult {
-        self.state.status()
+        self.phase.status()
     }
 
     fn finish(&mut self) -> SinkResult {
-        self.state.finish()
+        self.phase.finish()
     }
 
     fn abort(&mut self, _reason: AbortReason) {
-        self.state.abort();
+        self.phase.abort();
     }
 }
 
-/// A [`ResponseSink`] whose closure decides, per body chunk, whether delivery
-/// goes on: what
-/// [`execute_streaming_fallible`](crate::Engine::execute_streaming_fallible)
-/// wraps around your callback.
-pub(crate) struct FallibleStreamingSink<F>
-where
-    F: FnMut(&[u8]) -> SinkResult,
-{
-    output: F,
-    state: StreamState,
-}
+/// Internal adapter wrapping a fallible chunk closure as a [`ResponseSink`].
+pub(crate) struct FallibleOutput<F>(pub(crate) F);
 
-impl<F> FallibleStreamingSink<F>
-where
-    F: FnMut(&[u8]) -> SinkResult,
-{
-    pub(crate) fn new(output: F) -> Self {
-        Self {
-            output,
-            state: StreamState::default(),
-        }
-    }
-}
-
-impl<F> ResponseSink for FallibleStreamingSink<F>
+impl<F> ResponseSink for StreamingResponseSink<FallibleOutput<F>>
 where
     F: FnMut(&[u8]) -> SinkResult,
 {
@@ -336,27 +322,27 @@ where
         _status: u16,
         _headers: &[ResponseHeader],
     ) -> SinkResult {
-        self.state.status()
+        self.phase.status()
     }
 
     fn write(&mut self, bytes: &[u8]) -> SinkResult {
-        if let Some(refused) = self.state.refuse_write() {
+        if let Some(refused) = self.phase.refuse_write() {
             return refused;
         }
 
-        (self.output)(bytes)
+        (self.output.0)(bytes)
     }
 
     fn flush(&mut self) -> SinkResult {
-        self.state.status()
+        self.phase.status()
     }
 
     fn finish(&mut self) -> SinkResult {
-        self.state.finish()
+        self.phase.finish()
     }
 
     fn abort(&mut self, _reason: AbortReason) {
-        self.state.abort();
+        self.phase.abort();
     }
 }
 
@@ -366,20 +352,12 @@ impl ResponseSink for BufferedResponseSink {
         _status: u16,
         _headers: &[ResponseHeader],
     ) -> SinkResult {
-        if self.aborted {
-            return SinkResult::Abort;
-        }
-
-        SinkResult::Continue
+        self.phase.status()
     }
 
     fn write(&mut self, bytes: &[u8]) -> SinkResult {
-        if self.finished {
-            return SinkResult::Closed;
-        }
-
-        if self.aborted {
-            return SinkResult::Abort;
+        if let Some(refused) = self.phase.refuse_write() {
+            return refused;
         }
 
         self.output
@@ -388,34 +366,22 @@ impl ResponseSink for BufferedResponseSink {
     }
 
     fn flush(&mut self) -> SinkResult {
-        if self.aborted {
-            return SinkResult::Abort;
-        }
-
-        SinkResult::Continue
+        self.phase.status()
     }
 
     fn finish(&mut self) -> SinkResult {
-        if self.aborted {
-            return SinkResult::Abort;
+        let result = self.phase.finish();
+        if result == SinkResult::Continue {
+            self.finalized_output = std::mem::take(&mut self.output);
         }
-
-        if self.finished {
-            return SinkResult::Closed;
-        }
-
-        self.finished = true;
-        self.finalized_output = std::mem::take(&mut self.output);
-        SinkResult::Continue
+        result
     }
 
     fn abort(&mut self, _reason: AbortReason) {
-        if self.finished {
-            return;
+        if self.phase == SinkPhase::Open {
+            self.phase = SinkPhase::Aborted;
+            self.output.clear();
         }
-
-        self.aborted = true;
-        self.output.clear();
     }
 }
 

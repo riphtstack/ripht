@@ -64,7 +64,9 @@ extern "C" fn startup_hook() {
 
 #[test]
 fn a_class_named_like_a_core_class_fails_startup() {
-    native::configure_classes(&CLASSES)
+    native::Registrations::new()
+        .classes(&CLASSES)
+        .configure(ripht_php_sapi::SapiConfig::new())
         .expect("classes configured before start");
     native::configure_startup(startup_hook)
         .expect("hook configured before start");

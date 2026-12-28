@@ -561,7 +561,10 @@ pub(crate) fn configure(
         .map(PhpFunction::register)
         .collect::<Result<Vec<_>, _>>()?;
     let owned_classes = register_classes(classes)?;
-    native::configure_owned_classes(worker_config.unwrap_or_default(), &[], owned, owned_classes)?;
+    native::Registrations::new()
+        .owned_functions(owned)
+        .owned_classes(owned_classes)
+        .configure(worker_config.unwrap_or_default())?;
     *installed = Some(Registration::Installed(
         functions.to_vec(),
         classes.to_vec(),

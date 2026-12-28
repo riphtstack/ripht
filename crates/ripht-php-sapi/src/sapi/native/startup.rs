@@ -32,7 +32,7 @@ static STARTUP_HOOK: OnceLock<extern "C" fn()> = OnceLock::new();
 /// To rewrite or reject PHP source, use a
 /// [`CompileTransform`](crate::CompileTransform) instead.
 ///
-/// Inside `hook`, use [`class_declared`] to inspect declared PHP classes. Do
+/// Inside `hook`, use [`is_class_declared`] to inspect declared PHP classes. Do
 /// not unwind out of `hook` (a panic crossing `extern "C"` aborts the process),
 /// and do not call [`configure_classes`](super::configure_classes) or
 /// `configure_startup` from inside it.
@@ -63,7 +63,7 @@ extern "C" fn ripht_startup_hook() -> Option<extern "C" fn()> {
 /// Inside a [`configure_startup`] hook, this sees core PHP classes, statically
 /// linked extensions' classes, and native classes registered with
 /// [`configure_classes`](super::configure_classes). Inside a native callback,
-/// prefer the safe [`Call::class_declared`] method instead.
+/// prefer the safe [`Call::is_class_declared`] method instead.
 ///
 /// # Safety
 ///
@@ -71,7 +71,7 @@ extern "C" fn ripht_startup_hook() -> Option<extern "C" fn()> {
 /// active native callback frame ([`invoke`](super::invoke) or
 /// [`invoke_throwing`](super::invoke_throwing)). Calling elsewhere can read an
 /// uninitialized or concurrently mutated class table.
-pub unsafe fn class_declared(name: &str) -> bool {
+pub unsafe fn is_class_declared(name: &str) -> bool {
     let name = name
         .strip_prefix('\\')
         .unwrap_or(name);
@@ -88,9 +88,9 @@ impl Call<'_> {
     /// Returns `true` if a PHP class named `name` is currently declared (ASCII
     /// case-insensitive; a leading `\` is optional), including core,
     /// extension, native, and script-declared classes.
-    pub fn class_declared(&self, name: &str) -> bool {
+    pub fn is_class_declared(&self, name: &str) -> bool {
         // SAFETY: a `Call` exists only inside a native callback, which holds
         // the engine entry, so the class table is live and not being mutated.
-        unsafe { class_declared(name) }
+        unsafe { is_class_declared(name) }
     }
 }

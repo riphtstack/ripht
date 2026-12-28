@@ -200,7 +200,7 @@ pub fn execution_context(frame: &PhpRequestFrame) -> Result<ExecutionContext, Re
     if let Some(router) = router {
         context.router = Some(ScriptRouter {
             script: dunce::canonicalize(&router.script).map_err(RequestMapError::Script)?,
-            then_script: router.runs_script_on_decline,
+            runs_script_on_decline: router.runs_script_on_decline,
         });
     }
     Ok(context)
@@ -1033,7 +1033,7 @@ mod tests {
             context.router,
             Some(ScriptRouter {
                 script: router_path.clone(),
-                then_script: true,
+                runs_script_on_decline: true,
             })
         );
 
@@ -1057,7 +1057,10 @@ mod tests {
         assert_eq!(context.script_path, router_path);
         assert_eq!(server_var(&context, "DOCUMENT_ROOT"), root_path.to_str());
         assert_eq!(
-            context.router.as_ref().map(|router| router.then_script),
+            context
+                .router
+                .as_ref()
+                .map(|router| router.runs_script_on_decline),
             Some(false)
         );
     }

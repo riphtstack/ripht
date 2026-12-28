@@ -17,7 +17,7 @@ use tracing::{debug, error, trace};
 
 use super::SapiError;
 use super::ffi;
-use super::response::{FallibleStreamingSink, StreamingResponseSink};
+use super::response::StreamingResponseSink;
 use super::server_context::ServerContext;
 use crate::adapters::cli::{CliCommand, CliCommandMode, CliLineAction, Source};
 use crate::execution::{
@@ -172,7 +172,7 @@ pub(super) struct Executor {
 
 impl Executor {
     pub(super) fn new() -> Result<Self, SapiError> {
-        match super::Engine::currently_ready() {
+        match super::Engine::ensure_ready() {
             Ok(()) => {}
             Err(SapiError::NotInitialized) => super::Engine::start()?,
             Err(error) => return Err(error),
@@ -230,7 +230,7 @@ impl Executor {
     {
         self.run_cli(
             command,
-            Some(Box::new(FallibleStreamingSink::new(on_output))),
+            Some(Box::new(StreamingResponseSink::fallible(on_output))),
         )
     }
 
@@ -289,7 +289,7 @@ impl Executor {
             Self::register_cli_file_handles();
             // As php-cli: the exit status starts at 0, and only `exit()`, a
             // fatal error, or a failed lint sets it.
-            ffi::ripht_php_sapi_reset_exit_status();
+            ffi::ripht_sapi_reset_exit_status();
             ffi::ripht_sapi_set_skip_shebang(1);
             ffi::ripht_sapi_disable_script_chdir();
 
@@ -348,23 +348,29 @@ impl Executor {
             };
             drop(handoff);
 
-            if result == -2 {
-                return Err(ExecutionError::InputUnavailable);
-            }
-            if result == -5 {
-                return Err(ExecutionError::InteractiveShellUnavailable);
-            }
-            if result == -3 {
-                return Err(ExecutionError::CommandPreparationFailed);
-            }
-            if result == -4 {
-                let (CliCommandMode::LintFile(path)
-                | CliCommandMode::Strip(Some(path))
-                | CliCommandMode::Highlight(Some(path))) = mode
-                else {
-                    unreachable!("only a named source opens a path")
-                };
-                return Err(ExecutionError::SourceOpenFailed(path));
+            match ffi::CliCommandStatus::try_from(result) {
+                Ok(ffi::CliCommandStatus::InputUnavailable) => {
+                    return Err(ExecutionError::InputUnavailable);
+                }
+                Ok(ffi::CliCommandStatus::InteractiveUnavailable) => {
+                    return Err(ExecutionError::InteractiveShellUnavailable);
+                }
+                Ok(ffi::CliCommandStatus::PreparationFailed) => {
+                    return Err(ExecutionError::CommandPreparationFailed);
+                }
+                Ok(ffi::CliCommandStatus::SourceOpenFailed) => {
+                    let (CliCommandMode::LintFile(path)
+                    | CliCommandMode::Strip(Some(path))
+                    | CliCommandMode::Highlight(Some(path))) = mode
+                    else {
+                        unreachable!("only a named source opens a path")
+                    };
+                    return Err(ExecutionError::SourceOpenFailed(path));
+                }
+                Ok(
+                    ffi::CliCommandStatus::Ok | ffi::CliCommandStatus::Failure,
+                )
+                | Err(_) => {}
             }
 
             let (mut server_ctx, exit_status) = guard.finish();
@@ -399,7 +405,7 @@ impl Executor {
     where
         F: FnMut(&[u8]) -> SinkResult + 'static,
     {
-        self.stream(ctx, Box::new(FallibleStreamingSink::new(on_output)))
+        self.stream(ctx, Box::new(StreamingResponseSink::fallible(on_output)))
     }
 
     fn stream(
@@ -449,7 +455,7 @@ impl Executor {
 
             Self::apply_ini_overrides(&*ctx_ptr)?;
             Self::register_cli_file_handles();
-            ffi::ripht_php_sapi_reset_exit_status();
+            ffi::ripht_sapi_reset_exit_status();
             Self::run_script(&script_cstr, ctx_ptr)?;
 
             let (mut server_ctx, exit_status) = guard.finish();
@@ -547,7 +553,7 @@ impl Executor {
 
             Self::apply_ini_overrides(&*ctx_ptr)?;
             Self::register_cli_file_handles();
-            ffi::ripht_php_sapi_reset_exit_status();
+            ffi::ripht_sapi_reset_exit_status();
 
             #[cfg(feature = "tracing")]
             trace!("Executing script");
@@ -639,7 +645,7 @@ impl Executor {
 
             Self::apply_ini_overrides(&*ctx_ptr)?;
             Self::register_cli_file_handles();
-            ffi::ripht_php_sapi_reset_exit_status();
+            ffi::ripht_sapi_reset_exit_status();
 
             hooks
                 .borrow_mut()
@@ -652,7 +658,7 @@ impl Executor {
             trace!("Executing script");
 
             Self::run_script(&script_cstr, ctx_ptr)?;
-            let success = ffi::ripht_php_sapi_exit_status() == 0;
+            let success = ffi::ripht_sapi_exit_status() == 0;
             hooks
                 .borrow_mut()
                 .on_script_executed(success);
@@ -827,10 +833,10 @@ impl Executor {
                     ffi::ripht_sapi_execute_router(router_cstr.as_ptr());
                 drop(handoff);
                 (*ctx_ptr).router_declined = declined;
-                if declined && !router.then_script {
+                if declined && !router.runs_script_on_decline {
                     (*ctx_ptr).decline_response();
                 }
-                if !declined || !router.then_script {
+                if !declined || !router.runs_script_on_decline {
                     return Ok(());
                 }
             }
@@ -1131,7 +1137,7 @@ impl RequestGuard {
                 !ffi::ripht_bailout_latched(),
                 "every latched bailout is re-raised once Rust returns"
             );
-            let exit_status = ffi::ripht_php_sapi_exit_status();
+            let exit_status = ffi::ripht_sapi_exit_status();
             ffi::sapi_globals.server_context = std::ptr::null_mut();
 
             // Detached here so the host's request state cannot outlive the

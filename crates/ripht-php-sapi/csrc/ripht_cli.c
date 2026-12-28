@@ -6,6 +6,7 @@
  * unchanged. */
 
 #include "php.h"
+#include "ripht_cli_status.h"
 #include "ext/standard/dl.h"
 #include "ext/standard/dl_arginfo.h"
 #include "main/php_main.h"
@@ -98,7 +99,7 @@ static bool ripht_cli_constants;
 
 /* Whether each request defines `PHP_CLI_PROCESS_TITLE`, as php-cli does. Set
  * before the engine starts. */
-void ripht_cli_request_constants(int enabled) {
+void ripht_cli_set_request_constants(int enabled) {
     ripht_cli_constants = enabled != 0;
 }
 
@@ -265,7 +266,7 @@ static bool ripht_cli_shell_writes;
 
 /* Whether the next request's output passes the shell's write callbacks first,
  * as every php-cli write does; CLI requests only. */
-void ripht_cli_shell_writes_for_request(int cli) {
+void ripht_cli_set_shell_writes(int cli) {
     ripht_cli_shell_writes = cli != 0;
 }
 
@@ -294,12 +295,13 @@ bool ripht_sapi_has_interactive_shell(void) {
     return ripht_cli_shell_callbacks.cli_shell_run != NULL;
 }
 
-/* php -a: php's own interactive shell, in this request; -5 without one. */
+/* php -a: php's own interactive shell, in this request;
+ * RIPHT_CLI_INTERACTIVE_UNAVAILABLE without one. */
 int ripht_sapi_interactive(void) {
     int result = SUCCESS;
 
     if (ripht_cli_shell_callbacks.cli_shell_run == NULL) {
-        return -5;
+        return RIPHT_CLI_INTERACTIVE_UNAVAILABLE;
     }
     PG(during_request_startup) = 0;
     zend_try {
