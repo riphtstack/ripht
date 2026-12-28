@@ -29,13 +29,6 @@ use crate::build_contract::{PHP_VERSION_HEADER, php_include_dir, php_version_id}
 /// ```
 pub const PHP_SECURITY_FLOOR: [(&str, &str); 3] =
     [("8.4", "8.4.29"), ("8.5", "8.5.14"), ("8.6", "8.6.1")];
-/// Lowest `PHP_VERSION_ID` (`80400`, PHP 8.4.0) supported by Ripht's C FFI
-/// bindings.
-pub const PHP_MIN_VERSION_ID: u32 = 80_400;
-/// Exclusive upper bound on `PHP_VERSION_ID` (`80700`, PHP 8.7.0) past the
-/// supported branches.
-pub const PHP_VERSION_ID_CEILING: u32 = 80_700;
-
 /// Parsed PHP release number, ordered the same way `php-src` orders release
 /// tags.
 ///
@@ -524,11 +517,9 @@ mod tests {
     }
 
     #[test]
-    fn every_floor_entry_lies_inside_the_version_window() {
+    fn every_floor_entry_names_a_release_of_its_branch() {
         for (branch, floor) in PHP_SECURITY_FLOOR {
-            let floor = release(floor);
-            assert_eq!(floor.branch(), branch);
-            assert!((PHP_MIN_VERSION_ID..PHP_VERSION_ID_CEILING).contains(&floor.version_id()));
+            assert_eq!(release(floor).branch(), branch);
         }
     }
 

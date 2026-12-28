@@ -8,15 +8,15 @@ use tempfile::TempDir;
 use ripht_runtime_manifest::cargo_selection::{CargoPrefixOrigin, prefix_diagnostic};
 use ripht_runtime_manifest::{
     LINK_OWNER_ENV, LINK_PLAN, LINK_PLAN_SCHEMA_VERSION, LINUX_REQUIRED_LINK_DIRECTIVES,
-    LinkPlanGenerateError, LinkPlanInput, LinkPlanSchema, MACOS_REQUIRED_LINK_DIRECTIVES,
-    PHP_CONFIG, PHP_PREFIX_ENV, PHP_VERSION_ENV, PHP_VERSION_SELECTORS, PhpConfigQueryError,
-    PhpRelease, PhpVersionSelectionError, PrefixCandidates, PrefixReleaseError,
-    PrefixSelectionError, PrefixValidationError, REQUIRED_PHP_HEADERS, StaticPhpLinkOwner,
-    archive_name, cargo_plan, cargo_plan_from_bytes, complete_generated_platform_directives,
-    ensure_php_prefix, ensure_php_release, fallback_prefixes, generate_link_plan as generate,
-    inspect_link_plan, invalid_prefix_message, is_docs_rs, libphp_contains_cli_sapi,
-    link_plan_input, link_plan_schema, missing_prefix_message, php_version_id, prefix_candidates,
-    query_libs, sapi_shim_defines, select_php_prefix, selected_prefix_message,
+    LinkPlanGenerateError, LinkPlanInput, LinkPlanOutput, LinkPlanSchema,
+    MACOS_REQUIRED_LINK_DIRECTIVES, PHP_CONFIG, PHP_VERSION_ENV, PHP_VERSION_SELECTORS,
+    PhpConfigQueryError, PhpRelease, PhpVersionSelectionError, PrefixCandidates,
+    PrefixReleaseError, PrefixSelectionError, PrefixValidationError, REQUIRED_PHP_HEADERS,
+    StaticPhpLinkOwner, archive_name, cargo_plan_from_bytes,
+    complete_generated_platform_directives, ensure_php_prefix, ensure_php_release,
+    fallback_prefixes, generate_link_plan as generate, inspect_link_plan, is_docs_rs,
+    libphp_contains_cli_sapi, link_plan_input, link_plan_schema, php_version_id, prefix_candidates,
+    query_libs, sapi_shim_defines, select_php_prefix,
 };
 use ripht_runtime_manifest::{
     WINDOWS_EMBED_LIBRARY, WINDOWS_REQUIRED_LINK_DIRECTIVES, WINDOWS_REQUIRED_PHP_HEADERS,
@@ -34,6 +34,26 @@ fn never_queried(path: &Path) -> Result<String, PhpConfigQueryError> {
 /// The fixture's `php-config --libs`, captured as the build does.
 fn php_config_libs(prefix: &Path) -> String {
     query_libs(&prefix.join(PHP_CONFIG)).expect("php-config --libs")
+}
+
+/// The Cargo directives and archives of the staged plan at `path`.
+fn cargo_plan(
+    target_os: &str,
+    target_arch: &str,
+    target_env: &str,
+    prefix: &Path,
+    path: &Path,
+) -> Result<LinkPlanOutput, String> {
+    let bytes = fs::read(path).expect("plan bytes");
+
+    cargo_plan_from_bytes(
+        target_os,
+        target_arch,
+        target_env,
+        prefix,
+        &bytes,
+        "staged plan",
+    )
 }
 
 /// Fallback candidates searched without a `RIPHT_PHP_VERSION`.
@@ -301,31 +321,6 @@ fn unrecognized_archive_linker_args_are_rejected() {
 }
 
 #[test]
-fn prefix_messages_name_the_fallbacks_and_the_prefix_contract() {
-    let message = missing_prefix_message("macos");
-    assert!(message.contains("~/.ripht/php"));
-    assert!(message.contains("~/.local/php"));
-    assert!(message.contains("/usr/local"));
-    assert!(message.contains("Getting a PHP prefix"));
-    // The message names what a prefix must carry, not who built it.
-    assert!(
-        message.contains(&format!(
-            "- bin/php-config, or a staged schema-{LINK_PLAN_SCHEMA_VERSION} lib/{LINK_PLAN}"
-        )),
-        "{message}"
-    );
-    assert!(message.contains("lib/libphp.a"));
-
-    let invalid = invalid_prefix_message(Path::new("/tmp/bad"), "macos");
-    assert!(invalid.contains("lib/libphp.a"));
-    assert!(
-        invalid.contains("bin/php-config"),
-        "macOS should name its derivation input: {invalid}"
-    );
-    assert!(invalid.contains("Getting a PHP prefix"));
-}
-
-#[test]
 fn link_plan_rejects_target_identity_mismatch() {
     let (_prefix_dir, prefix) = prefix("mismatch");
     let plan = write_plan(&prefix, "linux", "x86_64", None);
@@ -493,10 +488,8 @@ fn prefix_selection_names_an_older_staged_plan() {
 fn prefix_validation_requires_complete_static_php_prefix() {
     let (_prefix_dir, prefix) = prefix("validation");
     assert!(ensure_php_prefix(&prefix, "macos", "aarch64", "", query_libs).is_ok());
-    assert!(invalid_prefix_message(&prefix, "macos").contains(PHP_PREFIX_ENV));
     assert_eq!(LINK_PLAN, "ripht-link-plan.json");
     assert!(is_docs_rs(Some("1")));
-    assert!(missing_prefix_message("linux").contains(LINK_PLAN));
 
     // A macOS prefix without a staged plan is complete when php-config can
     // supply the directives.
@@ -742,16 +735,6 @@ fn the_8_5_selector_skips_a_fallback_of_another_branch() {
             )],
         }
     );
-}
-
-#[test]
-fn the_missing_prefix_message_names_the_security_floor() {
-    for target in ["macos", "linux", "windows"] {
-        let message = missing_prefix_message(target);
-        for (_, floor) in ripht_runtime_manifest::PHP_SECURITY_FLOOR {
-            assert!(message.contains(floor), "{target}: {message}");
-        }
-    }
 }
 
 #[test]
@@ -1456,26 +1439,9 @@ fn plan_accepts_declared_source_identity() {
         inspect_link_plan("macos", "aarch64", "", &prefix, &plan).expect("inspected plan");
 
     assert_eq!(inspected.sha256(), hash(&bytes));
-    assert_eq!(inspected.target().os(), "macos");
-    assert_eq!(inspected.target().arch(), "aarch64");
-    assert_eq!(inspected.target().env(), "");
-    assert_eq!(inspected.archives().len(), 1);
-    assert_eq!(inspected.archives()[0].path(), "lib/libphp.a");
-    assert_eq!(inspected.archives()[0].sha256(), archive_hash(&prefix));
-    assert_eq!(
-        inspected.platform_inputs().compiler_sha256(),
-        hash(b"compiler")
-    );
-    assert_eq!(inspected.platform_inputs().sdk_sha256(), hash(b"sdk"));
     let source = inspected.source_inputs().expect("source identity");
     assert_eq!(source.php_version(), "8.5.9");
-    assert_eq!(source.php_tarball(), "php-8.5.9.tar.xz");
-    assert_eq!(
-        source.php_tarball_hash(),
-        "2e30a7fe5679de1acb776915247bc4bfdf79ef0b"
-    );
     assert_eq!(source.patched_files_sha256(), hash(b"patched sources"));
-    assert_eq!(inspected.resolved_php_version(), Some("8.5.9"));
     assert_eq!(
         inspected.directives_sha256(),
         hash(format!(
@@ -1662,21 +1628,12 @@ fn a_selected_prefix_that_fails_validation_fails_naming_that_prefix() {
             cause: PrefixValidationError::MissingStaticLibrary,
         }
     );
-    let message = selected_prefix_message("8.6", &selected, "macos");
-    assert!(
-        message.contains(&format!("{PHP_VERSION_ENV}=8.6")),
-        "{message}"
-    );
-    assert!(
-        message.contains(&selected.display().to_string()),
-        "{message}"
-    );
-    assert!(message.contains(PHP_PREFIX_ENV), "{message}");
-    assert!(
-        message.contains(&format!(
-            "bin/php-config or a valid schema-{LINK_PLAN_SCHEMA_VERSION} lib/{LINK_PLAN}"
-        )),
-        "{message}"
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "RIPHT_PHP_VERSION=8.6 prefix {} is invalid: lib/libphp.a is not a regular file",
+            selected.display()
+        )
     );
 }
 
@@ -2125,24 +2082,6 @@ fn windows_prefix_requires_its_platform_headers() {
             "the refusal should name {header}: {error}"
         );
     }
-}
-
-#[test]
-fn windows_prefix_messages_name_the_windows_contract() {
-    let missing = missing_prefix_message("windows");
-    let invalid = invalid_prefix_message(Path::new("C:/php"), "windows");
-    let selected = selected_prefix_message("8.5", Path::new("C:/php"), "windows");
-
-    for message in [&missing, &invalid, &selected] {
-        assert!(message.contains("lib/php8embed.lib"), "{message}");
-        assert!(message.contains(LINK_PLAN), "{message}");
-        assert!(message.contains("+crt-static"), "{message}");
-        assert!(message.contains("windows-php-prefix"), "{message}");
-        assert!(!message.contains("libphp.a"), "{message}");
-        assert!(!message.contains("php-config"), "{message}");
-    }
-    assert!(missing.contains("%USERPROFILE%\\.ripht\\php"), "{missing}");
-    assert!(!missing.contains("/usr/local"), "{missing}");
 }
 
 #[test]

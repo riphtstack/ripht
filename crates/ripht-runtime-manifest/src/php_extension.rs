@@ -494,21 +494,6 @@ impl BuiltExtensions {
         Ok(extensions)
     }
 
-    /// Returns the number of compiled extensions.
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    /// Returns `true` if no extensions are recorded.
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// Returns the compiled extensions sorted by canonical name.
-    pub fn as_slice(&self) -> &[BuiltExtension] {
-        &self.0
-    }
-
     /// Iterates over the compiled extensions sorted by canonical name.
     pub fn iter(&self) -> impl Iterator<Item = &BuiltExtension> {
         self.0.iter()

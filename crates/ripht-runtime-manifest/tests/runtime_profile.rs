@@ -40,16 +40,25 @@ fn resolution_is_canonical_and_records_all_sources() {
     };
 
     let resolved = inputs.resolve().expect("valid extension inputs");
-    let names: Vec<_> = resolved.iter().map(|extension| extension.name()).collect();
+    let extensions: Vec<_> = resolved
+        .iter()
+        .map(|extension| (extension.name().as_str(), extension.sources()))
+        .collect();
 
-    assert_eq!(names, ["curl", "mbstring", "pdo_mysql", "redis"]);
     assert_eq!(
-        resolved.as_slice()[0].sources(),
-        &[ExtensionSource::Baseline, ExtensionSource::Explicit]
-    );
-    assert_eq!(
-        resolved.as_slice()[2].sources(),
-        &[ExtensionSource::Baseline, ExtensionSource::Composer]
+        extensions,
+        [
+            (
+                "curl",
+                &[ExtensionSource::Baseline, ExtensionSource::Explicit][..]
+            ),
+            ("mbstring", &[ExtensionSource::Composer]),
+            (
+                "pdo_mysql",
+                &[ExtensionSource::Baseline, ExtensionSource::Composer]
+            ),
+            ("redis", &[ExtensionSource::Explicit]),
+        ]
     );
 }
 
@@ -108,7 +117,8 @@ fn the_composer_name_of_opcache_is_the_opcache_extension() {
     .resolve()
     .unwrap();
 
-    assert_eq!(resolved.as_slice()[0].name(), "opcache");
+    let names: Vec<_> = resolved.iter().map(|extension| extension.name()).collect();
+    assert_eq!(names, ["opcache"]);
 }
 
 #[test]
@@ -554,14 +564,24 @@ fn built_extensions_serialize_provenance_origin_version_and_artifact() {
             r#""version":"8.5.0","artifact":null}]"#,
         )
     );
+    let origins: Vec<_> = extensions
+        .iter()
+        .map(|extension| {
+            (
+                extension.origin(),
+                extension.artifact().map(ExtensionArtifact::location),
+            )
+        })
+        .collect();
     assert_eq!(
-        extensions.as_slice()[0].origin(),
-        ExtensionOrigin::ThirdParty
-    );
-    assert_eq!(extensions.as_slice()[1].origin(), ExtensionOrigin::Builtin);
-    assert_eq!(
-        extensions.as_slice()[0].artifact().unwrap().location(),
-        "https://example.com/igbinary-3.2.16.tgz"
+        origins,
+        [
+            (
+                ExtensionOrigin::ThirdParty,
+                Some("https://example.com/igbinary-3.2.16.tgz")
+            ),
+            (ExtensionOrigin::Builtin, None),
+        ]
     );
     assert_eq!(
         serde_json::from_str::<BuiltExtensions>(&serde_json::to_string(&extensions).unwrap())
@@ -579,8 +599,7 @@ fn built_extensions_are_sorted_and_reject_duplicates() {
         .collect::<Vec<_>>();
 
     assert_eq!(names, ["curl", "mbstring", "zlib"]);
-    assert_eq!(sorted.len(), 3);
-    let curl = built(&["curl"]).as_slice()[0].clone();
+    let curl = built(&["curl"]).iter().next().unwrap().clone();
     assert!(matches!(
         BuiltExtensions::new([curl.clone(), curl]),
         Err(RuntimeProfileError::DuplicateExtension { name }) if name == "curl"

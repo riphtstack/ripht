@@ -8,7 +8,7 @@
 //! - Prefix discovery and selection ([`prefix_candidates`],
 //!   [`select_php_prefix`], [`ensure_php_prefix`])
 //! - Schema-6 `lib/ripht-link-plan.json` parsing, SHA-256 verification, and
-//!   Cargo directive expansion ([`inspect_link_plan`], [`cargo_plan`],
+//!   Cargo directive expansion ([`inspect_link_plan`], [`cargo_plan_from_bytes`],
 //!   [`link_plan_schema`], [`derive_link_plan`])
 //! - Platform-specific compiler defines and linker directive translation
 //!   ([`sapi_shim_defines`], [`propagating_directive_for_target`],
@@ -22,9 +22,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::Deserialize;
 
 use crate::php_config::{PHP_CONFIG, PhpConfigQueryError};
-use crate::php_release::{
-    PHP_SECURITY_FLOOR, PhpRelease, PrefixReleaseError, ensure_prefix_release,
-};
+use crate::php_release::{PhpRelease, PrefixReleaseError, ensure_prefix_release};
 use sha2::{Digest, Sha256};
 
 /// Environment variable pointing directly at a static PHP installation prefix
@@ -275,27 +273,25 @@ pub struct LinkPlanSourceInputs {
     staticphp_builder_sha256: Option<String>,
 }
 
-/// Cargo target triple components (`os`, `arch`, `env`) recorded in a
-/// [`ValidatedLinkPlan`].
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-pub struct LinkPlanTarget {
+/// The Cargo target a link plan is for.
+#[derive(Deserialize)]
+struct LinkPlanTarget {
     os: String,
     arch: String,
     env: String,
 }
 
 /// One static library archive (`lib/*.a` or `lib/*.lib`) and its SHA-256
-/// digest recorded in a [`ValidatedLinkPlan`].
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-pub struct LinkPlanArchive {
+/// digest.
+#[derive(Deserialize)]
+struct LinkPlanArchive {
     path: String,
     sha256: String,
 }
 
-/// Optional compiler and SDK SHA-256 digests recorded in a
-/// [`ValidatedLinkPlan`].
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-pub struct LinkPlanPlatformInputs {
+/// Compiler and SDK SHA-256 digests, each empty when it was not recorded.
+#[derive(Deserialize)]
+struct LinkPlanPlatformInputs {
     compiler_sha256: String,
     sdk_sha256: String,
 }
@@ -305,69 +301,15 @@ pub struct LinkPlanPlatformInputs {
 #[derive(Debug, Eq, PartialEq)]
 pub struct ValidatedLinkPlan {
     sha256: String,
-    target: LinkPlanTarget,
-    archives: Vec<LinkPlanArchive>,
     directives_sha256: String,
-    platform_inputs: LinkPlanPlatformInputs,
     source_inputs: Option<LinkPlanSourceInputs>,
     output: LinkPlanOutput,
-}
-
-impl LinkPlanTarget {
-    /// Returns the target operating system.
-    pub fn os(&self) -> &str {
-        &self.os
-    }
-
-    /// Returns the target architecture.
-    pub fn arch(&self) -> &str {
-        &self.arch
-    }
-
-    /// Returns the target ABI environment, or an empty string when absent.
-    pub fn env(&self) -> &str {
-        &self.env
-    }
-}
-
-impl LinkPlanArchive {
-    /// Returns the archive path relative to the validated prefix.
-    pub fn path(&self) -> &str {
-        &self.path
-    }
-
-    /// Returns the lowercase SHA-256 digest of the archive contents.
-    pub fn sha256(&self) -> &str {
-        &self.sha256
-    }
-}
-
-impl LinkPlanPlatformInputs {
-    /// Returns the compiler digest, or an empty string when it was not recorded.
-    pub fn compiler_sha256(&self) -> &str {
-        &self.compiler_sha256
-    }
-
-    /// Returns the SDK digest, or an empty string when it was not recorded.
-    pub fn sdk_sha256(&self) -> &str {
-        &self.sdk_sha256
-    }
 }
 
 impl LinkPlanSourceInputs {
     /// Returns the resolved PHP version.
     pub fn php_version(&self) -> &str {
         &self.php_version
-    }
-
-    /// Returns the PHP source tarball name.
-    pub fn php_tarball(&self) -> &str {
-        &self.php_tarball
-    }
-
-    /// Returns the upstream PHP source tarball digest.
-    pub fn php_tarball_hash(&self) -> &str {
-        &self.php_tarball_hash
     }
 
     /// Returns the SHA-256 digest of the patched PHP source inputs.
@@ -392,36 +334,14 @@ impl ValidatedLinkPlan {
         &self.sha256
     }
 
-    /// Returns the Cargo target recorded by the plan.
-    pub fn target(&self) -> &LinkPlanTarget {
-        &self.target
-    }
-
-    /// Returns the validated final-prefix archive records.
-    pub fn archives(&self) -> &[LinkPlanArchive] {
-        &self.archives
-    }
-
     /// Returns the digest over the plan's unexpanded Cargo directives.
     pub fn directives_sha256(&self) -> &str {
         &self.directives_sha256
     }
 
-    /// Returns the optional compiler and SDK identities.
-    pub fn platform_inputs(&self) -> &LinkPlanPlatformInputs {
-        &self.platform_inputs
-    }
-
     /// Returns the optional PHP source identity.
     pub fn source_inputs(&self) -> Option<&LinkPlanSourceInputs> {
         self.source_inputs.as_ref()
-    }
-
-    /// Returns the resolved PHP version when source identity was recorded.
-    pub fn resolved_php_version(&self) -> Option<&str> {
-        self.source_inputs
-            .as_ref()
-            .map(|source| source.php_version())
     }
 
     fn into_output(self) -> LinkPlanOutput {
@@ -1124,154 +1044,6 @@ pub fn select_php_prefix(
     }
 }
 
-/// What a Windows prefix carries, shared by every Windows prefix diagnostic.
-const WINDOWS_PREFIX_REQUIREMENTS: &str = "\
-- lib/php8embed.lib (the embed SAPI, core and extensions as one static /MT library)
-- lib/*.lib (the static libraries PHP was linked against)
-- include/php/ (the complete header tree, including win32/ and ext/standard/)
-- a staged lib/ripht-link-plan.json written by this Ripht (no derivation on Windows)
-The windows-php-prefix CI workflow artifact is such a prefix. The Cargo target
-must be x86_64-pc-windows-msvc with -C target-feature=+crt-static.";
-
-/// Builds the diagnostic shown when no fallback prefix is usable.
-pub fn missing_prefix_message(target_os: &str) -> String {
-    let floor = security_floor_requirement();
-    if target_os == "windows" {
-        return format!(
-            "Could not locate a static PHP build to link against.\n\
-             \n\
-             {PHP_PREFIX_ENV} is unset, and no fallback prefix was usable:\n\
-             - %USERPROFILE%\\.ripht\\php\n\
-             - %USERPROFILE%\\.local\\php\n\
-             \n\
-             Set {PHP_PREFIX_ENV} to a prefix containing:\n\
-             {WINDOWS_PREFIX_REQUIREMENTS}\n\
-             {floor}\n\
-             \n\
-             See README.md \"Getting a PHP prefix\"."
-        );
-    }
-
-    let directive_source = match target_os {
-        "macos" => {
-            format!("- {PHP_CONFIG}, or a staged schema-{LINK_PLAN_SCHEMA_VERSION} lib/{LINK_PLAN}")
-        }
-        "linux" => format!("- staged schema-{LINK_PLAN_SCHEMA_VERSION} lib/{LINK_PLAN}"),
-        _ => "- a supported macos or linux Cargo target".to_string(),
-    };
-
-    format!(
-        "Could not locate a static PHP build to link against.\n\
-         \n\
-         {PHP_PREFIX_ENV} is unset, and no fallback prefix was usable:\n\
-         - ~/.ripht/php\n\
-         - ~/.local/php\n\
-         - /usr/local\n\
-         \n\
-         Set {PHP_PREFIX_ENV} to a prefix containing:\n\
-         - lib/libphp.a (embed SAPI built as a static, non-symlink archive)\n\
-         - lib/*.a (the archives PHP was linked against)\n\
-         - include/php/\n\
-         {directive_source}\n\
-         {floor}\n\
-         \n\
-         macOS may derive linker directives from {PHP_CONFIG}. Linux requires\n\
-         the staged current-name schema-{LINK_PLAN_SCHEMA_VERSION} plan.\n\
-         \n\
-         See README.md \"Getting a PHP prefix\"."
-    )
-}
-
-/// The release every prefix must hold, as one requirement line.
-fn security_floor_requirement() -> String {
-    let floors = PHP_SECURITY_FLOOR
-        .iter()
-        .map(|(_, floor)| *floor)
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("- a non-thread-safe PHP at or above its branch's security floor: {floors}")
-}
-
-/// Explains a prefix that was named explicitly but cannot be used.
-pub fn invalid_prefix_message(prefix: &Path, target_os: &str) -> String {
-    if target_os == "windows" {
-        return format!(
-            "{PHP_PREFIX_ENV} points to an unusable PHP prefix: {}\n\
-             Target windows requires:\n\
-             {WINDOWS_PREFIX_REQUIREMENTS}\n\
-             See README.md \"Getting a PHP prefix\".",
-            prefix.display()
-        );
-    }
-
-    let directive_source = match target_os {
-        "macos" => {
-            format!("{PHP_CONFIG} or a valid schema-{LINK_PLAN_SCHEMA_VERSION} lib/{LINK_PLAN}")
-        }
-        "linux" => format!("a valid schema-{LINK_PLAN_SCHEMA_VERSION} lib/{LINK_PLAN}"),
-        _ => "a supported macos or linux Cargo target".to_string(),
-    };
-
-    format!(
-        "{PHP_PREFIX_ENV} points to an unusable PHP prefix: {}\n\
-         ripht-php-sapi requires a non-symlink lib/libphp.a and PHP headers under\n\
-         include/php/. Target {target_os} requires {directive_source}.\n\
-         See README.md \"Getting a PHP prefix\".",
-        prefix.display()
-    )
-}
-
-/// Explains a prefix that a [`PHP_VERSION_ENV`] selector names but cannot be
-/// used.
-pub fn selected_prefix_message(version: &str, prefix: &Path, target_os: &str) -> String {
-    if target_os == "windows" {
-        return format!(
-            "{PHP_VERSION_ENV}={version} selects an unusable PHP prefix: {}\n\
-             No other prefix stands in for PHP {version}; set {PHP_PREFIX_ENV} to\n\
-             link one elsewhere. Target windows requires:\n\
-             {WINDOWS_PREFIX_REQUIREMENTS}\n\
-             See README.md \"Getting a PHP prefix\".",
-            prefix.display()
-        );
-    }
-
-    let directive_source = match target_os {
-        "macos" => {
-            format!("{PHP_CONFIG} or a valid schema-{LINK_PLAN_SCHEMA_VERSION} lib/{LINK_PLAN}")
-        }
-        "linux" => format!("a valid schema-{LINK_PLAN_SCHEMA_VERSION} lib/{LINK_PLAN}"),
-        _ => "a supported macos or linux Cargo target".to_string(),
-    };
-
-    format!(
-        "{PHP_VERSION_ENV}={version} selects an unusable PHP prefix: {}\n\
-         No other prefix stands in for PHP {version}; set {PHP_PREFIX_ENV} to\n\
-         link one elsewhere. ripht-php-sapi requires a non-symlink lib/libphp.a\n\
-         and PHP headers under include/php/. Target {target_os} requires\n\
-         {directive_source}.\n\
-         See README.md \"Getting a PHP prefix\".",
-        prefix.display()
-    )
-}
-
-/// Validates a staged `lib/ripht-link-plan.json` file on disk and returns its
-/// expanded Cargo linker directives and archive paths.
-///
-/// # Errors
-///
-/// Returns an error description if reading, parsing, schema checking, archive
-/// SHA-256 verification, or directive resolution fails.
-pub fn cargo_plan(
-    target_os: &str,
-    target_arch: &str,
-    target_env: &str,
-    prefix: &Path,
-    plan_path: &Path,
-) -> Result<LinkPlanOutput, String> {
-    inspect_link_plan(target_os, target_arch, target_env, prefix, plan_path)
-        .map(ValidatedLinkPlan::into_output)
-}
-
 /// Validates a schema-6 link plan already in memory and returns its expanded
 /// Cargo linker directives and archive paths.
 ///
@@ -1435,10 +1207,7 @@ pub fn inspect_link_plan_from_bytes(
 
     Ok(ValidatedLinkPlan {
         sha256: format!("{:x}", Sha256::digest(bytes)),
-        target: plan.target,
-        archives: plan.archives,
         directives_sha256: plan.directives_sha256,
-        platform_inputs: plan.platform_inputs,
         source_inputs: plan.source_inputs,
         output: LinkPlanOutput {
             directives,
@@ -2011,12 +1780,6 @@ pub fn php_include_dir(php_prefix: &Path) -> Option<PathBuf> {
                 .unwrap_or(false)
         })
     })
-}
-
-/// Returns `<prefix>/lib/ripht-link-plan.json` if it exists as a regular,
-/// non-symlink file.
-pub fn staged_link_plan(prefix: &Path) -> Option<PathBuf> {
-    staged_link_plan_entry(prefix).map(|plan| plan.path)
 }
 
 /// Returns a [`StagedLinkPlan`] for `<prefix>/lib/ripht-link-plan.json` if it

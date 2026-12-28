@@ -238,21 +238,6 @@ impl<'de> Deserialize<'de> for ResolvedExtensions {
 }
 
 impl ResolvedExtensions {
-    /// Returns the number of requested extensions.
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    /// Returns `true` if no extensions were requested.
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// Returns the requested extensions sorted by canonical name.
-    pub fn as_slice(&self) -> &[ResolvedExtension] {
-        &self.0
-    }
-
     /// Iterates over the requested extensions sorted by canonical name.
     pub fn iter(&self) -> impl Iterator<Item = &ResolvedExtension> {
         self.0.iter()

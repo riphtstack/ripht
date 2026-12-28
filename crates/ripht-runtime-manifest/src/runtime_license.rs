@@ -399,12 +399,6 @@ impl RuntimeLicenseManifest {
         &self.provider
     }
 
-    /// Returns the lowercase SHA-256 hex digest of the bound
-    /// [`RuntimeProfile`]'s canonical JSON.
-    pub fn runtime_profile_sha256(&self) -> &str {
-        &self.runtime_profile_sha256
-    }
-
     /// Verifies that this manifest matches `runtime_profile` by comparing
     /// SHA-256 digests.
     ///
