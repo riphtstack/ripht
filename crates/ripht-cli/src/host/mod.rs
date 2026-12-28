@@ -298,16 +298,29 @@ pub(super) fn serve_problem(error: &ServeError, selected: &str) -> Problem {
         .next_build(["ripht", "use"])
         .debug(error);
     }
-    if let Some(startup) =
-        std::iter::successors(error.source(), |error| (*error).source()).find(|error| {
-            matches!(
-                error.downcast_ref::<RuntimeError>(),
-                Some(RuntimeError::WorkerStartupFailed(_) | RuntimeError::WorkerNotStarted { .. })
-            )
-        })
-    {
-        return Problem::reported(CliProblemCode::ServeWorkerFailed, format!("{startup}."))
-            .debug(error);
+    let worker_problem = std::iter::successors(error.source(), |error| (*error).source())
+        .filter_map(|error| error.downcast_ref::<RuntimeError>())
+        .find_map(|error| match error {
+            RuntimeError::WorkerStartupFailed(_) => Some(format!("{error}.")),
+            RuntimeError::WorkerNotStarted {
+                program,
+                missing_dir,
+                source,
+            } => {
+                let folder = missing_dir
+                    .as_ref()
+                    .map(|folder| format!(" in {}", folder.display()))
+                    .unwrap_or_default();
+
+                Some(format!(
+                    "Ripht couldn't start PHP worker {}{folder}: {source}.",
+                    program.display()
+                ))
+            }
+            _ => None,
+        });
+    if let Some(message) = worker_problem {
+        return Problem::reported(CliProblemCode::ServeWorkerFailed, message).debug(error);
     }
     if let Some(source) = std::iter::successors(error.source(), |error| (*error).source())
         .find_map(|error| error.downcast_ref::<io::Error>())

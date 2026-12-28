@@ -1578,7 +1578,7 @@ fn serve_names_the_worker_program_it_cannot_run() {
     assert_eq!(
         failure["error"],
         format!(
-            "cannot run {}: No such file or directory (os error 2).",
+            "Ripht couldn't start PHP worker {}: No such file or directory (os error 2).",
             worker.display()
         ),
     );
