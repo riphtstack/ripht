@@ -1865,21 +1865,32 @@ fn children_start_in_the_directory_php_started_in(process: EngineProcess) -> Cas
     Ok(())
 }
 
-/// A poll without a timeout returns when `max_execution_time` runs out, so PHP
-/// raises its own error instead of being ended by its hard timeout.
+/// A poll without a timeout returns once `max_execution_time` ran out. PHP then raises
+/// its own error where its timer counts the wait, instead of being ended by its hard
+/// timeout.
 fn a_poll_ends_at_the_execution_time_limit(process: EngineProcess) -> CaseResult {
-    process.start(cli_config().ini_entry("display_errors", "0"))?;
+    process.start(cli_config().ini_entry("html_errors", "0"))?;
 
     let started = Instant::now();
-    // PHP's error can end the script at any point after the poll, so no output is
-    // certain. Its hard timeout would end this process.
-    let _ = Engine::execute_cli(CliRequest::new().build_inline(
-        "ripht_fd_open(); ripht_fd_arm(ripht_fd_socketpair()['read'], true, false); set_time_limit(1); ripht_fd_poll(null);",
+    let result = Engine::execute_cli(CliRequest::new().build_inline(
+        "ripht_fd_open(); ripht_fd_arm(ripht_fd_socketpair()['read'], true, false); set_time_limit(1); ripht_fd_poll(null); echo 'went on';",
     ))?;
+    let output = result.text();
+    let counts_waits = cfg!(any(
+        windows,
+        all(target_os = "macos", target_arch = "aarch64")
+    ));
 
     ensure(started.elapsed() < Duration::from_secs(5), || {
         format!("the poll returned after {:?}", started.elapsed())
-    })
+    })?;
+    ensure(output.contains("went on") != counts_waits, || {
+        format!("the script wrote {output:?}")
+    })?;
+    ensure(
+        output.contains("Maximum execution time of 1 second exceeded") == counts_waits,
+        || format!("the script wrote {output:?}"),
+    )
 }
 
 /// A poll without a timeout returns at the deadline the host set for the request.
