@@ -1194,7 +1194,9 @@ impl Engine {
     /// hook, changes the setting for that script. PHP can warn about the value,
     /// and the script's error handler for that warning can't switch fibers:
     /// `Fiber::start()`, `suspend()`, `resume()` and `throw()` there throw
-    /// `FiberError`.
+    /// `FiberError`. A sink or hook whose change PHP warns about on every call
+    /// can keep the request running until its deadline, since the handler's
+    /// output calls it again.
     ///
     /// # Errors
     ///
