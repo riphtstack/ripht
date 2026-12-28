@@ -10,8 +10,8 @@ use ripht::advanced::execution::native::{ArgInfo, Function, NativeType, ReturnVa
 use ripht::advanced::extension::HostControlExtension;
 use ripht::advanced::extension::{native_functions, owned_native_functions, worker_fingerprint};
 use ripht::extension::{
-    Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionRegistry,
-    ExtensionSet, ExtensionVersion, RegisteredExtensions,
+    Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionRegistry, ExtensionSet,
+    ExtensionVersion, RegisteredExtensions,
 };
 use support::{inspect, name, refusal_of, set_of};
 
@@ -79,14 +79,14 @@ impl Natives {
     }
 }
 
-impl EngineExtension for Natives {
+impl Extension for Natives {
     fn descriptor(&self) -> ExtensionDescriptor {
         self.descriptor.clone()
     }
 
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
         for functions in &self.calls {
-            let outcome = registry.php()?.functions(functions);
+            let outcome = registry.php()?.register_functions(functions);
 
             match (outcome, self.ignore_refusal) {
                 (Err(_), true) => {}
@@ -149,8 +149,8 @@ fn a_default_registered_set_offers_no_functions() {
 fn functions_follow_registration_order() {
     let app = declaring("app").requires(name("base"), ExtensionVersion::new(1, 0, 0));
     let registered = ExtensionSet::default()
-        .extension(Natives::new(app, &APP))
-        .extension(Natives::new(declaring("base"), &BASE))
+        .add(Natives::new(app, &APP))
+        .add(Natives::new(declaring("base"), &BASE))
         .build()
         .expect("the natives register");
 
@@ -163,7 +163,7 @@ fn functions_follow_registration_order() {
 #[test]
 fn the_process_lifetime_slice_is_created_once() {
     let registered = ExtensionSet::default()
-        .extension(Natives::new(declaring("base"), &BASE))
+        .add(Natives::new(declaring("base"), &BASE))
         .build()
         .expect("the natives register");
 
@@ -177,7 +177,7 @@ fn the_process_lifetime_slice_is_created_once() {
 fn refuses_a_name_another_extension_owns_ignoring_case() {
     let error = base_then(Natives::new(declaring("other"), &MIXED_CASE));
 
-    assert_eq!(error.code(), "extension.registration_conflict");
+    assert_eq!(error.code(), "extension_registration_conflict");
     assert!(matches!(
         &error,
         ExtensionError::RegistrationConflict { extension, owner, capability, key, .. }
@@ -192,7 +192,7 @@ fn refuses_a_name_another_extension_owns_ignoring_case() {
 fn refuses_a_name_this_extension_registered_in_an_earlier_call() {
     let error = refusal(Natives::new(declaring("twice"), &BASE).then(&MIXED_CASE));
 
-    assert_eq!(error.code(), "extension.registration_conflict");
+    assert_eq!(error.code(), "extension_registration_conflict");
     assert!(matches!(
         &error,
         ExtensionError::RegistrationConflict { extension, owner, key, .. }
@@ -215,7 +215,7 @@ fn refuses_the_same_name_registered_twice_by_one_extension() {
 fn refuses_a_name_reserved_by_ripht() {
     let error = refusal(Natives::new(declaring("base"), &RESERVED));
 
-    assert_eq!(error.code(), "extension.invalid_registration");
+    assert_eq!(error.code(), "extension_invalid_registration");
     assert!(matches!(
         &error,
         ExtensionError::InvalidRegistration { extension, capability, reason, .. }
@@ -239,7 +239,7 @@ fn refuses_a_reserved_name_ignoring_case() {
 fn refuses_an_empty_name() {
     let error = refusal(Natives::new(declaring("base"), &EMPTY));
 
-    assert_eq!(error.code(), "extension.invalid_registration");
+    assert_eq!(error.code(), "extension_invalid_registration");
     assert!(matches!(
         &error,
         ExtensionError::InvalidRegistration { capability, reason, .. }
@@ -261,7 +261,7 @@ fn refuses_a_name_php_could_not_declare() {
 #[test]
 fn registers_a_namespaced_name() {
     let registered = ExtensionSet::default()
-        .extension(Natives::new(declaring("base"), &NAMESPACED))
+        .add(Natives::new(declaring("base"), &NAMESPACED))
         .build()
         .expect("the natives register");
 
@@ -271,7 +271,7 @@ fn registers_a_namespaced_name() {
 #[test]
 fn names_that_differ_only_in_a_non_utf8_byte_do_not_conflict() {
     let registered = ExtensionSet::default()
-        .extension(Natives::new(declaring("base"), &NOT_UTF8))
+        .add(Natives::new(declaring("base"), &NOT_UTF8))
         .build()
         .expect("the natives register");
 
@@ -291,8 +291,8 @@ fn names_that_differ_only_in_a_non_utf8_byte_do_not_conflict() {
 #[test]
 fn a_non_utf8_name_conflicts_with_itself_across_extensions() {
     let error = ExtensionSet::default()
-        .extension(Natives::new(declaring("first"), &NOT_UTF8_SINGLE))
-        .extension(Natives::new(declaring("second"), &NOT_UTF8_SINGLE))
+        .add(Natives::new(declaring("first"), &NOT_UTF8_SINGLE))
+        .add(Natives::new(declaring("second"), &NOT_UTF8_SINGLE))
         .build()
         .expect_err("the natives are refused");
 
@@ -309,7 +309,7 @@ fn a_non_utf8_name_conflicts_with_itself_across_extensions() {
 fn refuses_a_name_repeated_within_one_registration() {
     let error = refusal(Natives::new(declaring("base"), &REPEATED));
 
-    assert_eq!(error.code(), "extension.invalid_registration");
+    assert_eq!(error.code(), "extension_invalid_registration");
     assert!(matches!(
         &error,
         ExtensionError::InvalidRegistration { capability, reason, .. }
@@ -321,8 +321,8 @@ fn refuses_a_name_repeated_within_one_registration() {
 #[test]
 fn a_refused_call_adds_none_of_its_functions() {
     let registered = ExtensionSet::default()
-        .extension(Natives::new(declaring("bad"), &REPEATED).ignoring_refusal())
-        .extension(Natives::new(declaring("good"), &BASE))
+        .add(Natives::new(declaring("bad"), &REPEATED).ignoring_refusal())
+        .add(Natives::new(declaring("good"), &BASE))
         .build()
         .expect("the natives register");
 
@@ -332,8 +332,8 @@ fn a_refused_call_adds_none_of_its_functions() {
 #[test]
 fn a_call_refused_for_a_conflict_adds_none_of_its_functions() {
     let registered = ExtensionSet::default()
-        .extension(Natives::new(declaring("base"), &BASE))
-        .extension(Natives::new(declaring("other"), &NEW_THEN_TAKEN).ignoring_refusal())
+        .add(Natives::new(declaring("base"), &BASE))
+        .add(Natives::new(declaring("other"), &NEW_THEN_TAKEN).ignoring_refusal())
         .build()
         .expect("the natives register");
 
@@ -358,7 +358,7 @@ fn refuses_natives_from_an_extension_that_did_not_declare_them() {
 
     let error = refusal(Natives::new(undeclared, &BASE));
 
-    assert_eq!(error.code(), "extension.undeclared_capability");
+    assert_eq!(error.code(), "extension_undeclared_capability");
     assert!(matches!(
         &error,
         ExtensionError::UndeclaredCapability { extension, capability, .. }
@@ -372,17 +372,17 @@ fn every_native_error_displays_its_text() {
     let table = [
         (
             refusal(Natives::new(undeclared, &BASE)),
-            "extension.undeclared_capability",
+            "extension_undeclared_capability",
             "extension quiet used the php_native capability without declaring it",
         ),
         (
             base_then(Natives::new(declaring("other"), &MIXED_CASE)),
-            "extension.registration_conflict",
+            "extension_registration_conflict",
             r#"extension other cannot register "EXT_Base" in php_native: base already did"#,
         ),
         (
             refusal(Natives::new(declaring("base"), &EMPTY)),
-            "extension.invalid_registration",
+            "extension_invalid_registration",
             "extension base made an invalid php_native registration: the name is empty",
         ),
     ];
@@ -413,7 +413,7 @@ impl Owned {
     }
 }
 
-impl EngineExtension for Owned {
+impl Extension for Owned {
     fn descriptor(&self) -> ExtensionDescriptor {
         self.descriptor.clone()
     }
@@ -424,7 +424,7 @@ impl EngineExtension for Owned {
         // SAFETY: every table these tests pass is a static whose rows come
         // from `ArgInfo::return_type`.
         unsafe {
-            registry.php()?.function(
+            registry.php()?.register_function(
                 self.name,
                 self.rows,
                 self.num_args,
@@ -445,8 +445,8 @@ fn owned_names(registered: &RegisteredExtensions) -> Vec<String> {
 #[test]
 fn closure_natives_are_kept_apart_from_static_tables() {
     let registered = ExtensionSet::default()
-        .extension(Natives::new(declaring("base"), &BASE))
-        .extension(Owned::new(declaring("owned"), c"ext_owned"))
+        .add(Natives::new(declaring("base"), &BASE))
+        .add(Owned::new(declaring("owned"), c"ext_owned"))
         .build()
         .expect("the natives register");
 
@@ -458,8 +458,8 @@ fn closure_natives_are_kept_apart_from_static_tables() {
 fn a_closure_native_conflicts_with_a_static_name_ignoring_case() {
     let error = refusal_of(
         ExtensionSet::default()
-            .extension(Natives::new(declaring("base"), &BASE))
-            .extension(Owned::new(declaring("owned"), c"EXT_BASE")),
+            .add(Natives::new(declaring("base"), &BASE))
+            .add(Owned::new(declaring("owned"), c"EXT_BASE")),
     );
 
     assert!(matches!(
@@ -522,7 +522,7 @@ fn a_closure_native_refuses_arginfo_shorter_than_its_arguments() {
 /// Declares capabilities and registers nothing.
 struct Declared(ExtensionDescriptor);
 
-impl EngineExtension for Declared {
+impl Extension for Declared {
     fn descriptor(&self) -> ExtensionDescriptor {
         self.0.clone()
     }
@@ -673,7 +673,7 @@ mod host_control {
 
     fn host_control() -> RegisteredExtensions {
         ExtensionSet::default()
-            .extension(HostControlExtension)
+            .add(HostControlExtension)
             .build()
             .expect("the host control extension registers")
     }
@@ -728,12 +728,12 @@ mod host_control {
     #[test]
     fn conflicts_with_an_extension_that_registers_one_of_its_names() {
         let error = ExtensionSet::default()
-            .extension(HostControlExtension)
-            .extension(Natives::new(declaring("zeta"), &STATUS_LOOKALIKE))
+            .add(HostControlExtension)
+            .add(Natives::new(declaring("zeta"), &STATUS_LOOKALIKE))
             .build()
             .expect_err("the colliding name is refused");
 
-        assert_eq!(error.code(), "extension.registration_conflict");
+        assert_eq!(error.code(), "extension_registration_conflict");
         assert!(matches!(
             &error,
             ExtensionError::RegistrationConflict { extension, owner, capability, key, .. }
@@ -747,8 +747,8 @@ mod host_control {
     #[test]
     fn an_extension_named_first_makes_the_host_control_the_one_refused() {
         let error = ExtensionSet::default()
-            .extension(HostControlExtension)
-            .extension(Natives::new(declaring("alpha"), &STATUS_LOOKALIKE))
+            .add(HostControlExtension)
+            .add(Natives::new(declaring("alpha"), &STATUS_LOOKALIKE))
             .build()
             .expect_err("the colliding name is refused");
 
@@ -763,8 +763,8 @@ mod host_control {
     fn each_host_function_name_is_refused_to_a_later_extension() {
         for (name_taken, functions) in NAMES.iter().zip(&SAME_NAMES) {
             let error = ExtensionSet::default()
-                .extension(HostControlExtension)
-                .extension(Natives::new(declaring("zeta"), functions))
+                .add(HostControlExtension)
+                .add(Natives::new(declaring("zeta"), functions))
                 .build()
                 .expect_err("the colliding name is refused");
 
@@ -786,8 +786,8 @@ mod host_control {
     fn each_host_function_name_is_refused_to_the_host_control_when_taken_first() {
         for (name_taken, functions) in NAMES.iter().zip(&SAME_NAMES) {
             let error = ExtensionSet::default()
-                .extension(HostControlExtension)
-                .extension(Natives::new(declaring("alpha"), functions))
+                .add(HostControlExtension)
+                .add(Natives::new(declaring("alpha"), functions))
                 .build()
                 .expect_err("the colliding name is refused");
 
@@ -812,9 +812,9 @@ mod host_control {
                 .declares(Capability::Host),
         );
         let registered = ExtensionSet::default()
-            .extension(routes)
-            .extension(HostControlExtension)
-            .extension(native("zeta", 2, 0, 1))
+            .add(routes)
+            .add(HostControlExtension)
+            .add(native("zeta", 2, 0, 1))
             .build()
             .expect("the extensions register");
 
@@ -827,12 +827,12 @@ mod host_control {
     #[test]
     fn a_second_host_control_is_a_duplicate_name() {
         let error = ExtensionSet::default()
-            .extension(HostControlExtension)
-            .extension(HostControlExtension)
+            .add(HostControlExtension)
+            .add(HostControlExtension)
             .build()
             .expect_err("the duplicate is refused");
 
-        assert_eq!(error.code(), "extension.duplicate_name");
+        assert_eq!(error.code(), "extension_duplicate_name");
     }
 }
 

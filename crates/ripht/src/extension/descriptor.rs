@@ -90,7 +90,7 @@ pub(super) fn name_problem(name: &str) -> Option<&'static str> {
     None
 }
 
-/// Semantic version of an [`EngineExtension`](super::EngineExtension).
+/// Semantic version of an [`Extension`](super::Extension).
 ///
 /// Compatibility matches Cargo's `^` rules for `0.x` and `>=1.0`: a version
 /// satisfies a `minimum` when it is `>= minimum` and stays within the same
@@ -217,7 +217,7 @@ pub struct ExtensionRequirement {
     pub minimum: ExtensionVersion,
 }
 
-/// Metadata returned by [`EngineExtension::descriptor`](super::EngineExtension::descriptor):
+/// Metadata returned by [`Extension::descriptor`](super::Extension::descriptor):
 /// the extension's name, version, declared capabilities, and dependencies.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ExtensionDescriptor {
@@ -240,7 +240,7 @@ impl ExtensionDescriptor {
     }
 
     /// Declares a [`Capability`] that this extension will register inside
-    /// [`EngineExtension::register`](super::EngineExtension::register).
+    /// [`Extension::register`](super::Extension::register).
     #[must_use]
     pub fn declares(mut self, capability: Capability) -> Self {
         self.capabilities.insert(capability);

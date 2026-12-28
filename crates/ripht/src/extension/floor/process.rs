@@ -274,7 +274,7 @@ impl EngineProcess {
     ///
     /// Call after [`start`](Self::start) in CLI or standalone processes running
     /// PHP on the main thread (HTTP serve workers leave default signal handling
-    /// intact). Forwarded signals arrive in PHP via [`SignalEndpoint`](super::SignalEndpoint);
+    /// intact). Forwarded signals arrive in PHP via [`SignalEndpointExtension`](super::SignalEndpointExtension);
     /// if no subscriber is connected, a second signal arrives, or the stop
     /// window expires, the process releases floor handles and exits by the
     /// signal. Call [`SignalWatch::settle`] when PHP finishes.

@@ -273,7 +273,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ripht::App;
 use ripht::advanced::extension::{Bytes, HostCall};
 use ripht::extension::{
-    Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
+    Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName,
     ExtensionRegistry, ExtensionSet, ExtensionVersion,
 };
 
@@ -283,7 +283,7 @@ static VISITS: AtomicU64 = AtomicU64::new(0);
 
 struct Visits;
 
-impl EngineExtension for Visits {
+impl Extension for Visits {
     fn descriptor(&self) -> ExtensionDescriptor {
         let name = ExtensionName::new("visits").expect("valid name");
         // Declaring HostCall tells Ripht to wire the worker-to-host RPC bridge.
@@ -292,7 +292,7 @@ impl EngineExtension for Visits {
 
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
         // Runs asynchronously in the host process whenever PHP invokes call('visits').
-        registry.host_calls()?.handler("visits", |_call: HostCall| async {
+        registry.host_calls()?.register("visits", |_call: HostCall| async {
             let count = VISITS.fetch_add(1, Ordering::Relaxed) + 1;
             Ok(Bytes::from(count.to_string()))
         })
@@ -301,7 +301,7 @@ impl EngineExtension for Visits {
 
 fn main() -> ripht::Result<()> {
     // Register the same extension closure before run() so the host and every worker agree.
-    let app = App::discover("app")?.extensions(|| ExtensionSet::default().extension(Visits).build());
+    let app = App::discover("app")?.extensions(|| ExtensionSet::new().add(Visits).build());
     app.serve("127.0.0.1:8747").workers(4).run()
 }
 ```

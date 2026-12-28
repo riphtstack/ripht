@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ripht::advanced::extension::worker_fingerprint;
 use ripht::extension::{
-    Capability, CapabilitySet, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
+    Capability, CapabilitySet, Extension, ExtensionDescriptor, ExtensionError, ExtensionName,
     ExtensionRegistry, ExtensionSet, ExtensionVersion, RegisteredExtensions,
 };
 use support::{inner_code, inspect, name, refusal_of, set_of};
@@ -67,7 +67,7 @@ impl Probe {
     }
 }
 
-impl EngineExtension for Probe {
+impl Extension for Probe {
     fn descriptor(&self) -> ExtensionDescriptor {
         self.descriptor.clone()
     }
@@ -86,14 +86,14 @@ impl EngineExtension for Probe {
 /// Registers an inner set that rejects, and returns the inner failure.
 struct Nesting;
 
-impl EngineExtension for Nesting {
+impl Extension for Nesting {
     fn descriptor(&self) -> ExtensionDescriptor {
         descriptor("outer", 1)
     }
 
     fn register(&self, _registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
         ExtensionSet::default()
-            .extension(Probe::new(descriptor("inner", 1)).rejecting())
+            .add(Probe::new(descriptor("inner", 1)).rejecting())
             .build()
             .map(drop)
     }
@@ -123,7 +123,7 @@ fn refusal(descriptors: impl IntoIterator<Item = ExtensionDescriptor>) -> Extens
 
 /// The failure of a set whose only extension, `alpha`, refuses to register.
 fn rejected_by_alpha() -> ExtensionError {
-    refusal_of(ExtensionSet::default().extension(Probe::new(descriptor("alpha", 1)).rejecting()))
+    refusal_of(ExtensionSet::new().add(Probe::new(descriptor("alpha", 1)).rejecting()))
 }
 
 /// Builds `descriptors` beside a valid extension that sorts first, and returns
@@ -135,10 +135,9 @@ fn build_beside_a_valid_extension(
     let valid = Probe::new(descriptor("aaa", 1)).counting(&registered);
     let outcome = descriptors
         .into_iter()
-        .fold(
-            ExtensionSet::default().extension(valid),
-            |set, descriptor| set.extension(Probe::new(descriptor).counting(&registered)),
-        )
+        .fold(ExtensionSet::new().add(valid), |set, descriptor| {
+            set.add(Probe::new(descriptor).counting(&registered))
+        })
         .build();
 
     (outcome, registered.load(Ordering::SeqCst))
@@ -274,7 +273,7 @@ fn the_reported_failure_does_not_depend_on_the_order_extensions_were_added() {
 fn refuses_duplicate_names() {
     let error = refusal([descriptor("alpha", 1), descriptor("alpha", 2)]);
 
-    assert_eq!(error.code(), "extension.duplicate_name");
+    assert_eq!(error.code(), "extension_duplicate_name");
     assert!(matches!(
         &error,
         ExtensionError::DuplicateName { extension, .. } if *extension == name("alpha")
@@ -285,7 +284,7 @@ fn refuses_duplicate_names() {
 fn refuses_a_missing_dependency() {
     let error = refusal([requiring("alpha", "missing")]);
 
-    assert_eq!(error.code(), "extension.missing_dependency");
+    assert_eq!(error.code(), "extension_missing_dependency");
     assert!(matches!(
         &error,
         ExtensionError::MissingDependency { extension, requires, .. }
@@ -300,7 +299,7 @@ fn refuses_a_dependency_below_its_minimum() {
 
     let error = refusal([alpha, beta]);
 
-    assert_eq!(error.code(), "extension.incompatible_dependency");
+    assert_eq!(error.code(), "extension_incompatible_dependency");
     assert!(matches!(
         &error,
         ExtensionError::IncompatibleDependency { extension, requires, minimum, found, .. }
@@ -341,7 +340,7 @@ fn a_major_series_failure_names_its_series() {
 fn refuses_a_dependency_with_another_major_version() {
     let error = refusal([requiring("alpha", "beta"), descriptor("beta", 2)]);
 
-    assert_eq!(error.code(), "extension.incompatible_dependency");
+    assert_eq!(error.code(), "extension_incompatible_dependency");
 }
 
 #[test]
@@ -414,7 +413,7 @@ fn a_dependency_cycle_names_only_the_extensions_on_the_cycle() {
 fn refuses_the_host_capability_when_serve_is_not_compiled() {
     let error = refusal([descriptor("alpha", 1).declares(Capability::Host)]);
 
-    assert_eq!(error.code(), "extension.capability_not_compiled");
+    assert_eq!(error.code(), "extension_capability_not_compiled");
     assert!(matches!(
         &error,
         ExtensionError::CapabilityNotCompiled { extension, capability, .. }
@@ -427,7 +426,7 @@ fn refuses_the_host_capability_when_serve_is_not_compiled() {
 fn refuses_php_natives_when_native_functions_are_not_compiled() {
     let error = refusal([descriptor("alpha", 1).declares(Capability::PhpNative)]);
 
-    assert_eq!(error.code(), "extension.capability_not_compiled");
+    assert_eq!(error.code(), "extension_capability_not_compiled");
     assert!(matches!(
         &error,
         ExtensionError::CapabilityNotCompiled { extension, capability, .. }
@@ -441,7 +440,7 @@ fn refuses_php_natives_when_native_functions_are_not_compiled() {
 fn refuses_duplex_when_it_is_not_compiled() {
     let error = refusal([descriptor("alpha", 1).declares(Capability::Duplex)]);
 
-    assert_eq!(error.code(), "extension.capability_not_compiled");
+    assert_eq!(error.code(), "extension_capability_not_compiled");
     assert!(matches!(
         &error,
         ExtensionError::CapabilityNotCompiled { extension, capability, .. }
@@ -461,7 +460,7 @@ fn an_uncompiled_duplex_capability_registers_nothing() {
 
     assert_eq!(
         outcome.expect_err("the set is refused").code(),
-        "extension.capability_not_compiled"
+        "extension_capability_not_compiled"
     );
     assert_eq!(registrations, 0);
 }
@@ -472,7 +471,7 @@ fn an_uncompiled_duplex_capability_registers_nothing() {
 fn refuses_offload_when_it_is_not_compiled() {
     let error = refusal([descriptor("alpha", 1).declares(Capability::Offload)]);
 
-    assert_eq!(error.code(), "extension.capability_not_compiled");
+    assert_eq!(error.code(), "extension_capability_not_compiled");
     assert!(matches!(
         &error,
         ExtensionError::CapabilityNotCompiled { extension, capability, .. }
@@ -508,7 +507,7 @@ fn a_duplicate_name_registers_nothing() {
 
     assert_eq!(
         outcome.expect_err("the set is refused").code(),
-        "extension.duplicate_name"
+        "extension_duplicate_name"
     );
     assert_eq!(registrations, 0);
 }
@@ -521,7 +520,7 @@ fn an_uncompiled_host_capability_registers_nothing() {
 
     assert_eq!(
         outcome.expect_err("the set is refused").code(),
-        "extension.capability_not_compiled"
+        "extension_capability_not_compiled"
     );
     assert_eq!(registrations, 0);
 }
@@ -534,7 +533,7 @@ fn an_uncompiled_native_capability_registers_nothing() {
 
     assert_eq!(
         outcome.expect_err("the set is refused").code(),
-        "extension.capability_not_compiled"
+        "extension_capability_not_compiled"
     );
     assert_eq!(registrations, 0);
 }
@@ -545,7 +544,7 @@ fn a_missing_dependency_registers_nothing() {
 
     assert_eq!(
         outcome.expect_err("the set is refused").code(),
-        "extension.missing_dependency"
+        "extension_missing_dependency"
     );
     assert_eq!(registrations, 0);
 }
@@ -559,7 +558,7 @@ fn an_incompatible_dependency_registers_nothing() {
 
     assert_eq!(
         outcome.expect_err("the set is refused").code(),
-        "extension.incompatible_dependency"
+        "extension_incompatible_dependency"
     );
     assert_eq!(registrations, 0);
 }
@@ -571,7 +570,7 @@ fn a_dependency_cycle_registers_nothing() {
 
     assert_eq!(
         outcome.expect_err("the set is refused").code(),
-        "extension.dependency_cycle"
+        "extension_dependency_cycle"
     );
     assert_eq!(registrations, 0);
 }
@@ -590,7 +589,7 @@ fn a_rejection_carries_its_reason() {
 fn a_rejected_registration_names_the_extension() {
     let error = rejected_by_alpha();
 
-    assert_eq!(error.code(), "extension.registration_failed");
+    assert_eq!(error.code(), "extension_registration_failed");
     assert!(matches!(
         &error,
         ExtensionError::RegistrationFailed { extension, .. } if *extension == name("alpha")
@@ -601,7 +600,7 @@ fn a_rejected_registration_names_the_extension() {
 fn a_rejected_registration_keeps_its_reason_as_the_source() {
     let error = rejected_by_alpha();
 
-    assert_eq!(inner_code(&error), Some("extension.rejected"));
+    assert_eq!(inner_code(&error), Some("extension_rejected"));
     assert_eq!(
         error.source().map(ToString::to_string).as_deref(),
         Some("extension refused to register: not today")
@@ -610,17 +609,15 @@ fn a_rejected_registration_keeps_its_reason_as_the_source() {
 
 #[test]
 fn a_name_the_extension_did_not_validate_is_wrapped_with_the_extension() {
-    let error = refusal_of(
-        ExtensionSet::default().extension(Probe::new(descriptor("alpha", 1)).misnaming()),
-    );
+    let error = refusal_of(ExtensionSet::new().add(Probe::new(descriptor("alpha", 1)).misnaming()));
 
-    assert_eq!(error.code(), "extension.registration_failed");
-    assert_eq!(inner_code(&error), Some("extension.invalid_name"));
+    assert_eq!(error.code(), "extension_registration_failed");
+    assert_eq!(inner_code(&error), Some("extension_invalid_name"));
 }
 
 #[test]
 fn a_failure_that_names_its_extension_is_not_wrapped_again() {
-    let error = refusal_of(ExtensionSet::default().extension(Nesting));
+    let error = refusal_of(ExtensionSet::new().add(Nesting));
 
     assert_eq!(
         error.to_string(),
@@ -687,8 +684,8 @@ fn a_registry_debug_names_its_extension() {
 #[test]
 fn an_extension_set_debug_counts_its_extensions() {
     let set = ExtensionSet::default()
-        .extension(Probe::new(descriptor("alpha", 1)))
-        .extension(Probe::new(descriptor("beta", 1)));
+        .add(Probe::new(descriptor("alpha", 1)))
+        .add(Probe::new(descriptor("beta", 1)));
 
     assert_eq!(format!("{set:?}"), "ExtensionSet { extensions: 2 }");
 }
@@ -706,11 +703,11 @@ fn a_registered_set_debug_names_its_extensions() {
 #[test]
 fn a_boxed_extension_registers_through_its_box() {
     let registered = Arc::new(AtomicUsize::new(0));
-    let boxed: Box<dyn EngineExtension> =
+    let boxed: Box<dyn Extension> =
         Box::new(Probe::new(descriptor("alpha", 1)).counting(&registered));
 
     let built = ExtensionSet::default()
-        .extension(boxed)
+        .add(boxed)
         .build()
         .expect("the set builds");
 
@@ -973,7 +970,7 @@ type ErrorRow = (ExtensionError, &'static str, String);
 fn uncompiled_host_error() -> Option<ErrorRow> {
     Some((
         refusal([descriptor("alpha", 1).declares(Capability::Host)]),
-        "extension.capability_not_compiled",
+        "extension_capability_not_compiled",
         "extension alpha declares the host capability, which this build does not compile"
             .to_string(),
     ))
@@ -991,17 +988,17 @@ fn every_graph_error() -> Vec<ErrorRow> {
     let mut errors = vec![
         (
             ExtensionName::new("Bad").expect_err("the name is invalid"),
-            "extension.invalid_name",
+            "extension_invalid_name",
             r#"extension name "Bad" must start with a lowercase ASCII letter"#.to_string(),
         ),
         (
             refusal([descriptor("alpha", 1), descriptor("alpha", 2)]),
-            "extension.duplicate_name",
+            "extension_duplicate_name",
             "extension alpha is registered more than once".to_string(),
         ),
         (
             refusal([requiring("alpha", "missing")]),
-            "extension.missing_dependency",
+            "extension_missing_dependency",
             "extension alpha requires missing, which is not registered".to_string(),
         ),
         (
@@ -1009,22 +1006,22 @@ fn every_graph_error() -> Vec<ErrorRow> {
                 descriptor("alpha", 1).requires(name("beta"), ExtensionVersion::new(1, 2, 0)),
                 ExtensionDescriptor::new(name("beta"), ExtensionVersion::new(1, 1, 0)),
             ]),
-            "extension.incompatible_dependency",
+            "extension_incompatible_dependency",
             "extension alpha requires beta 1.2.0 or a newer 1.x, found 1.1.0".to_string(),
         ),
         (
             refusal([requiring("alpha", "beta"), requiring("beta", "alpha")]),
-            "extension.dependency_cycle",
+            "extension_dependency_cycle",
             "extension dependency cycle: alpha -> beta -> alpha".to_string(),
         ),
         (
             ExtensionError::rejected("not today"),
-            "extension.rejected",
+            "extension_rejected",
             "extension refused to register: not today".to_string(),
         ),
         (
             rejected_by_alpha(),
-            "extension.registration_failed",
+            "extension_registration_failed",
             "extension alpha failed to register: extension refused to register: not today"
                 .to_string(),
         ),

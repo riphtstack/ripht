@@ -16,7 +16,7 @@ use super::descriptor::{Capability, ExtensionDescriptor, ExtensionName, Extensio
 use super::error::ExtensionError;
 use super::host_call::failure;
 use super::host_control::call_timeout;
-use super::set::{EngineExtension, ExtensionRegistry};
+use super::set::{Extension, ExtensionRegistry};
 
 /// Registers `Ripht\Stream\Native\publish`, letting PHP scripts publish SSE
 /// messages to channels held by the server.
@@ -41,15 +41,15 @@ use super::set::{EngineExtension, ExtensionRegistry};
 /// [`AppPool::held_streams`](crate::AppPool::held_streams) register this
 /// extension automatically on linked workers. Add it manually to an
 /// [`ExtensionSet`](super::ExtensionSet) only if you need the function defined
-/// in a custom or CLI engine process. Named `held-streams` (version `1.0.0`),
+/// in a custom or CLI engine process. Named `ripht-held-streams` (version `1.0.0`),
 /// declaring [`Capability::HostCall`](super::Capability::HostCall).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HeldStreamsExtension;
 
-impl EngineExtension for HeldStreamsExtension {
+impl Extension for HeldStreamsExtension {
     fn descriptor(&self) -> ExtensionDescriptor {
         ExtensionDescriptor::new(
-            ExtensionName::new("held-streams").expect("the extension name is valid"),
+            ExtensionName::new("ripht-held-streams").expect("the extension name is valid"),
             ExtensionVersion::new(1, 0, 0),
         )
         .declares(Capability::HostCall)

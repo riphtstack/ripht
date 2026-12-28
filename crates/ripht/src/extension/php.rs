@@ -53,7 +53,10 @@ impl PhpRegistry<'_> {
     /// Ripht-reserved name (see [`builtin_function_names`]), or repeats a name
     /// within `functions`; returns [`ExtensionError::RegistrationConflict`] if
     /// another registration already claimed the name.
-    pub fn functions(&mut self, functions: &'static [Function]) -> Result<(), ExtensionError> {
+    pub fn register_functions(
+        &mut self,
+        functions: &'static [Function],
+    ) -> Result<(), ExtensionError> {
         let mut added = Vec::with_capacity(functions.len());
         let mut seen = HashSet::with_capacity(functions.len());
 
@@ -100,10 +103,10 @@ impl PhpRegistry<'_> {
     /// # Errors
     ///
     /// Returns the same validation and conflict errors as
-    /// [`functions`](Self::functions), plus
+    /// [`register_functions`](Self::register_functions), plus
     /// [`ExtensionError::InvalidRegistration`] if `arg_info` is missing its
     /// return-type row or has fewer than `num_args` parameter rows.
-    pub unsafe fn function(
+    pub unsafe fn register_function(
         &mut self,
         name: &'static CStr,
         arg_info: &'static [ArgInfo],
@@ -230,7 +233,7 @@ impl ExtensionRegistry<'_> {
     /// Returns [`ExtensionError::UndeclaredCapability`] unless the extension
     /// declared [`Capability::PhpNative`].
     pub fn php(&mut self) -> Result<PhpRegistry<'_>, ExtensionError> {
-        self.require(Capability::PhpNative)?;
+        self.ensure_declared(Capability::PhpNative)?;
 
         let (extension, registrations) = self.php_parts();
 
@@ -256,7 +259,7 @@ impl ExtensionRegistry<'_> {
             extension,
             registrations,
         }
-        .functions(functions)
+        .register_functions(functions)
     }
 }
 

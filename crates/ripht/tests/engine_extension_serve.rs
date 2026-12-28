@@ -26,8 +26,8 @@ use ripht::advanced::serve::{
 };
 use ripht::app::RuntimeIdentity;
 use ripht::extension::{
-    Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
-    ExtensionRegistry, ExtensionSet, ExtensionVersion, RegisteredExtensions,
+    Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName, ExtensionRegistry,
+    ExtensionSet, ExtensionVersion, RegisteredExtensions,
 };
 use ripht::{App, PhpBuild, ServeError, ServeErrorKind};
 use ripht_host::ServeError as HostServeError;
@@ -103,7 +103,7 @@ static FUNCTIONS: [Function; 1] = [
 /// Registers a native function and one route with the host.
 struct Hello;
 
-impl EngineExtension for Hello {
+impl Extension for Hello {
     fn descriptor(&self) -> ExtensionDescriptor {
         ExtensionDescriptor::new(extension_name("hello"), ONE)
             .declares(Capability::Host)
@@ -116,7 +116,7 @@ impl EngineExtension for Hello {
             Router::new().route("/ping", routing::get(|| async { "ext-route-ok" })),
         )?;
 
-        registry.php()?.functions(&FUNCTIONS)
+        registry.php()?.register_functions(&FUNCTIONS)
     }
 }
 
@@ -137,13 +137,13 @@ static COLLIDING_FUNCTIONS: [Function; 1] = [
 /// Registers a native function named like a PHP built-in.
 struct Colliding;
 
-impl EngineExtension for Colliding {
+impl Extension for Colliding {
     fn descriptor(&self) -> ExtensionDescriptor {
         ExtensionDescriptor::new(extension_name("colliding"), ONE).declares(Capability::PhpNative)
     }
 
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
-        registry.php()?.functions(&COLLIDING_FUNCTIONS)
+        registry.php()?.register_functions(&COLLIDING_FUNCTIONS)
     }
 }
 
@@ -164,7 +164,7 @@ impl Mounting {
     }
 }
 
-impl EngineExtension for Mounting {
+impl Extension for Mounting {
     fn descriptor(&self) -> ExtensionDescriptor {
         ExtensionDescriptor::new(extension_name(self.name), ONE).declares(Capability::Host)
     }
@@ -189,20 +189,18 @@ fn fallback_router() -> Router {
 }
 
 fn hello_extensions() -> Result<RegisteredExtensions, ExtensionError> {
-    ExtensionSet::default().extension(Hello).build()
+    ExtensionSet::new().add(Hello).build()
 }
 
 fn mounted(extensions: Vec<Mounting>) -> Result<RegisteredExtensions, ExtensionError> {
     extensions
         .into_iter()
-        .fold(ExtensionSet::default(), |set, extension| {
-            set.extension(extension)
-        })
+        .fold(ExtensionSet::default(), |set, extension| set.add(extension))
         .build()
 }
 
 fn colliding_extensions() -> Result<RegisteredExtensions, ExtensionError> {
-    ExtensionSet::default().extension(Colliding).build()
+    ExtensionSet::new().add(Colliding).build()
 }
 
 fn main() -> Result<(), Box<dyn Error>> {

@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "extension")]
 use ripht::extension::{
-    Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
-    ExtensionRegistry, ExtensionSet,
+    Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName, ExtensionRegistry,
+    ExtensionSet,
 };
 
 #[cfg(feature = "serve")]
@@ -35,12 +35,10 @@ pub fn inner_code(error: &ExtensionError) -> Option<&'static str> {
 
 /// Adds `extensions` to one set, in the order given.
 #[cfg(feature = "extension")]
-pub fn set_of<E: EngineExtension>(extensions: impl IntoIterator<Item = E>) -> ExtensionSet {
+pub fn set_of<E: Extension>(extensions: impl IntoIterator<Item = E>) -> ExtensionSet {
     extensions
         .into_iter()
-        .fold(ExtensionSet::default(), |set, extension| {
-            set.extension(extension)
-        })
+        .fold(ExtensionSet::default(), |set, extension| set.add(extension))
 }
 
 /// Builds `set` and returns the error that refuses it.
@@ -79,13 +77,13 @@ struct Inspector {
 }
 
 #[cfg(feature = "extension")]
-impl EngineExtension for Inspector {
+impl Extension for Inspector {
     fn descriptor(&self) -> ExtensionDescriptor {
         self.descriptor.clone()
     }
 
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
-        let declared: Vec<Capability> = registry.declared().iter().collect();
+        let declared: Vec<Capability> = registry.capabilities().iter().collect();
         let registry_debug = format!("{registry:?}");
         let extension = registry.extension().clone();
 
@@ -143,7 +141,7 @@ pub fn inspect(descriptor: ExtensionDescriptor) -> Observation {
     };
 
     ExtensionSet::default()
-        .extension(inspector)
+        .add(inspector)
         .build()
         .expect("the extension registers");
 

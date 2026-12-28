@@ -72,11 +72,7 @@ fn serve(archive: &Path) -> Result<(), Box<dyn Error>> {
     App::embedded(embedded)?
         .load_config()?
         .env_vars(EnvVars::builder().values("app", [("HOME", "/")]).build()?)
-        .extensions(|| {
-            ExtensionSet::default()
-                .extension(RuntimeFloorExtension)
-                .build()
-        })
+        .extensions(|| ExtensionSet::default().add(RuntimeFloorExtension).build())
         .children(ForkBoot::autoload("Task.php").entry("Task::run"))
         .serve(address)
         .workers(1)

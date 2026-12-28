@@ -17,8 +17,8 @@ use ripht::advanced::extension::{EngineProcess, ForkBoot, RuntimeFloorExtension}
 use ripht::advanced::serve::{PoolConfig, WorkerCount};
 use ripht::app::RuntimeIdentity;
 use ripht::extension::{
-    Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
-    ExtensionRegistry, ExtensionSet, ExtensionVersion, RegisteredExtensions,
+    Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName, ExtensionRegistry,
+    ExtensionSet, ExtensionVersion, RegisteredExtensions,
 };
 use ripht::{App, PhpBuild, RunningServer};
 use serde_json::Value;
@@ -147,7 +147,7 @@ fn sigpipe_ignored() -> Option<bool> {
 /// dispositions.
 struct SigpipeProbe;
 
-impl EngineExtension for SigpipeProbe {
+impl Extension for SigpipeProbe {
     fn descriptor(&self) -> ExtensionDescriptor {
         ExtensionDescriptor::new(
             ExtensionName::new("floor-serve-sigpipe").expect("the extension name is valid"),
@@ -157,7 +157,7 @@ impl EngineExtension for SigpipeProbe {
     }
 
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
-        registry.php()?.functions(&SIGPIPE_FUNCTIONS)
+        registry.php()?.register_functions(&SIGPIPE_FUNCTIONS)
     }
 }
 
@@ -165,8 +165,8 @@ impl EngineExtension for SigpipeProbe {
 /// worker's fingerprint of it byte for byte.
 fn extensions() -> RegisteredExtensions {
     ExtensionSet::default()
-        .extension(RuntimeFloorExtension)
-        .extension(SigpipeProbe)
+        .add(RuntimeFloorExtension)
+        .add(SigpipeProbe)
         .build()
         .expect("the test extension set builds")
 }

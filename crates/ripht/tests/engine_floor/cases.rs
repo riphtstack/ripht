@@ -32,8 +32,8 @@ use ripht::advanced::extension::{
 };
 use ripht::execution::CliRequest;
 use ripht::extension::{
-    Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
-    ExtensionRegistry, ExtensionSet, ExtensionVersion, RegisteredExtensions,
+    Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName, ExtensionRegistry,
+    ExtensionSet, ExtensionVersion, RegisteredExtensions,
 };
 use serde_json::Value;
 
@@ -233,7 +233,7 @@ fn linger_after_eof(endpoint: DuplexSocket) {
 /// Declares `Duplex` and serves [`EOF_ENDPOINT`].
 struct EofMarker;
 
-impl EngineExtension for EofMarker {
+impl Extension for EofMarker {
     fn descriptor(&self) -> ExtensionDescriptor {
         ExtensionDescriptor::new(
             ExtensionName::new("floor-test-eof").expect("the extension name is valid"),
@@ -245,8 +245,8 @@ impl EngineExtension for EofMarker {
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
         let mut duplex = registry.duplex()?;
 
-        duplex.endpoint(EOF_ENDPOINT, mark_on_eof)?;
-        duplex.endpoint(LINGER_ENDPOINT, linger_after_eof)
+        duplex.register(EOF_ENDPOINT, mark_on_eof)?;
+        duplex.register(LINGER_ENDPOINT, linger_after_eof)
     }
 }
 
@@ -256,7 +256,7 @@ static OWNED_ARGINFO: [ArgInfo; 1] = [ArgInfo::return_type(NativeType::String, 0
 /// returns a value naming the process that built it.
 struct OwnedNative;
 
-impl EngineExtension for OwnedNative {
+impl Extension for OwnedNative {
     fn descriptor(&self) -> ExtensionDescriptor {
         ExtensionDescriptor::new(
             ExtensionName::new("floor-test-owned").expect("the extension name is valid"),
@@ -271,7 +271,7 @@ impl EngineExtension for OwnedNative {
         // SAFETY: `OWNED_ARGINFO` is a static holding one
         // `ArgInfo::return_type` row.
         unsafe {
-            registry.php()?.function(
+            registry.php()?.register_function(
                 c"floor_test_owned",
                 &OWNED_ARGINFO,
                 0,
@@ -288,7 +288,7 @@ const SECOND_ENDPOINT: &str = "second-only";
 /// Declares `Duplex` and serves [`SECOND_ENDPOINT`].
 struct SecondEndpoint;
 
-impl EngineExtension for SecondEndpoint {
+impl Extension for SecondEndpoint {
     fn descriptor(&self) -> ExtensionDescriptor {
         ExtensionDescriptor::new(
             ExtensionName::new("floor-test-second").expect("the extension name is valid"),
@@ -298,15 +298,15 @@ impl EngineExtension for SecondEndpoint {
     }
 
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
-        registry.duplex()?.endpoint(SECOND_ENDPOINT, drop)
+        registry.duplex()?.register(SECOND_ENDPOINT, drop)
     }
 }
 
 fn extensions() -> RegisteredExtensions {
     ExtensionSet::default()
-        .extension(RuntimeFloorExtension)
-        .extension(EofMarker)
-        .extension(OwnedNative)
+        .add(RuntimeFloorExtension)
+        .add(EofMarker)
+        .add(OwnedNative)
         .build()
         .expect("the test extension set builds")
 }
@@ -977,8 +977,8 @@ fn a_second_enter_is_refused_and_the_natives_keep_the_first_floor(
     }
 
     let second = ExtensionSet::default()
-        .extension(RuntimeFloorExtension)
-        .extension(SecondEndpoint)
+        .add(RuntimeFloorExtension)
+        .add(SecondEndpoint)
         .build()?;
 
     ensure(

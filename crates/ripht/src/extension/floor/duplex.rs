@@ -29,10 +29,10 @@ use super::endpoint::DuplexSocket;
 use super::protocol::UNKNOWN_ENDPOINT;
 use super::reactor::Reactor;
 use super::sys;
-use crate::extension::duplex::DuplexHandler;
+use crate::extension::duplex::DuplexEndpoint;
 
 /// The named endpoints an extension set registered, by name.
-pub(crate) type EndpointTable = BTreeMap<String, DuplexHandler>;
+pub(crate) type EndpointTable = BTreeMap<String, DuplexEndpoint>;
 
 /// The floor's duplex endpoints: the endpoint table and every handler thread spawned
 /// and not yet joined.
@@ -118,7 +118,7 @@ impl DuplexEndpoints {
     /// Opens a duplex channel served by `handler`, as [`open`](Self::open) does once
     /// the name resolved. Returns the PHP end's handle, a socketpair failure reason,
     /// or a thread-spawn failure reason.
-    fn open_handler(&self, reactor: &Reactor, handler: DuplexHandler) -> Result<u64, String> {
+    fn open_handler(&self, reactor: &Reactor, handler: DuplexEndpoint) -> Result<u64, String> {
         reactor.open()?;
         let (handle, endpoint_end) = reactor.duplex_pair()?;
 
@@ -224,7 +224,7 @@ impl DuplexEndpoints {
 /// Runs `handler` with `socket`. A panic stops at `catch_unwind` here: the
 /// handler's socket end drops during the unwind, so the peer reads EOF, and the
 /// panic never reaches the thread boundary or the process.
-fn serve_contained(handler: &DuplexHandler, socket: DuplexSocket) {
+fn serve_contained(handler: &DuplexEndpoint, socket: DuplexSocket) {
     // `AssertUnwindSafe`: the thread owns `socket` outright. What the handler
     // captured is shared with every other endpoint it serves, so a handler must
     // leave its captured state usable after a call that panics partway; a std
@@ -239,11 +239,11 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{DuplexEndpoints, serve_contained};
-    use crate::extension::duplex::DuplexHandler;
+    use crate::extension::duplex::DuplexEndpoint;
 
     /// Runs `handler` on a plain thread, contained as an opened endpoint's is.
     fn spawn_handler(
-        handler: DuplexHandler,
+        handler: DuplexEndpoint,
         socket: DuplexSocket,
     ) -> std::io::Result<std::thread::JoinHandle<()>> {
         std::thread::Builder::new().spawn(move || serve_contained(&handler, socket))
@@ -251,7 +251,7 @@ mod tests {
     use crate::extension::floor::endpoint::DuplexSocket;
     use crate::extension::floor::reactor::Reactor;
     use crate::extension::{
-        Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
+        Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName,
         ExtensionRegistry, ExtensionSet, ExtensionVersion, RegisteredExtensions,
     };
 
@@ -452,7 +452,7 @@ mod tests {
         std::panic::set_hook(Box::new(|_| {}));
         endpoints
             .spawn_tracked(move || {
-                serve_contained(&(Arc::new(panics) as DuplexHandler), endpoint_end)
+                serve_contained(&(Arc::new(panics) as DuplexEndpoint), endpoint_end)
             })
             .expect("spawn");
 
@@ -472,7 +472,7 @@ mod tests {
         beta: Arc<String>,
     }
 
-    impl EngineExtension for Labels {
+    impl Extension for Labels {
         fn descriptor(&self) -> ExtensionDescriptor {
             ExtensionDescriptor::new(
                 ExtensionName::new("labels").expect("the extension name is valid"),
@@ -484,8 +484,8 @@ mod tests {
         fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
             let mut duplex = registry.duplex()?;
 
-            duplex.endpoint("alpha", says(Arc::clone(&self.alpha)))?;
-            duplex.endpoint("beta", says(Arc::clone(&self.beta)))
+            duplex.register("alpha", says(Arc::clone(&self.alpha)))?;
+            duplex.register("beta", says(Arc::clone(&self.beta)))
         }
     }
 
@@ -498,8 +498,8 @@ mod tests {
     }
 
     fn labels(alpha: &str, beta: &str) -> RegisteredExtensions {
-        ExtensionSet::default()
-            .extension(Labels {
+        ExtensionSet::new()
+            .add(Labels {
                 alpha: Arc::new(alpha.to_string()),
                 beta: Arc::new(beta.to_string()),
             })

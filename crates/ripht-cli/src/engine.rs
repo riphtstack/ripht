@@ -7,18 +7,18 @@
 
 use ripht::advanced::extension::RuntimeFloorExtension;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use ripht::advanced::extension::SignalEndpoint;
+use ripht::advanced::extension::SignalEndpointExtension;
 use ripht::extension::{ExtensionError, ExtensionSet, RegisteredExtensions};
 
 /// Builds the CLI's registered extension set: [`RuntimeFloorExtension`], plus
-/// `SignalEndpoint` on macOS/Linux and `ConsoleEndpoint` when the `console`
+/// `SignalEndpointExtension` on macOS/Linux and `ConsoleEndpoint` when the `console`
 /// feature is enabled.
 pub(crate) fn engine_extensions() -> Result<RegisteredExtensions, ExtensionError> {
-    let set = ExtensionSet::default().extension(RuntimeFloorExtension);
+    let set = ExtensionSet::new().add(RuntimeFloorExtension);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    let set = set.extension(SignalEndpoint);
+    let set = set.add(SignalEndpointExtension);
     #[cfg(feature = "console")]
-    let set = set.extension(crate::console::ConsoleEndpoint);
+    let set = set.add(crate::console::ConsoleEndpoint);
 
     set.build()
 }

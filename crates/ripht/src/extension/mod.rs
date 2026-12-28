@@ -2,7 +2,7 @@
 //! byte channels, and native PHP functions to a Ripht server.
 //!
 //! Unlike PHP C extensions compiled into the PHP runtime (see
-//! `ripht::runtime::ExtensionInputs`), a Ripht [`EngineExtension`] is Rust code
+//! `ripht::runtime::ExtensionInputs`), a Ripht [`Extension`] is Rust code
 //! statically linked into your server binary. Each extension declares its name,
 //! version, dependencies, and which [`Capability`] categories it needs, then
 //! registers them through a scoped [`ExtensionRegistry`].
@@ -43,13 +43,13 @@
 //!
 //! ```
 //! use ripht::extension::{
-//!     EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
+//!     Extension, ExtensionDescriptor, ExtensionError, ExtensionName,
 //!     ExtensionRegistry, ExtensionSet, ExtensionVersion,
 //! };
 //!
 //! struct Marker;
 //!
-//! impl EngineExtension for Marker {
+//! impl Extension for Marker {
 //!     fn descriptor(&self) -> ExtensionDescriptor {
 //!         let name = ExtensionName::new("marker").expect("valid extension name");
 //!         ExtensionDescriptor::new(name, ExtensionVersion::new(1, 0, 0))
@@ -60,7 +60,7 @@
 //!     }
 //! }
 //!
-//! let registered = ExtensionSet::default().extension(Marker).build()?;
+//! let registered = ExtensionSet::new().add(Marker).build()?;
 //! assert_eq!(registered.descriptors().len(), 1);
 //! assert_eq!(registered.descriptors()[0].name().as_str(), "marker");
 //! # Ok::<(), ExtensionError>(())
@@ -98,4 +98,4 @@ pub use descriptor::{
     ExtensionVersion,
 };
 pub use error::ExtensionError;
-pub use set::{EngineExtension, ExtensionRegistry, ExtensionSet, RegisteredExtensions};
+pub use set::{Extension, ExtensionRegistry, ExtensionSet, RegisteredExtensions};

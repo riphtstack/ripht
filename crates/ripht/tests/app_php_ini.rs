@@ -12,8 +12,8 @@ use std::path::Path;
 use std::process::Command;
 
 use ripht::extension::{
-    Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
-    ExtensionRegistry, ExtensionSet, ExtensionVersion,
+    Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName, ExtensionRegistry,
+    ExtensionSet, ExtensionVersion,
 };
 use ripht::{App, PhpBuild};
 
@@ -255,7 +255,7 @@ fn serve_with(app: App, build: Option<PhpBuild>) -> Result<String, Box<dyn Error
 /// Registers the offload job `upper`, so the app's workers are extension workers.
 struct Jobs;
 
-impl EngineExtension for Jobs {
+impl Extension for Jobs {
     fn descriptor(&self) -> ExtensionDescriptor {
         ExtensionDescriptor::new(
             ExtensionName::new("jobs").expect("a valid extension name"),
@@ -265,14 +265,14 @@ impl EngineExtension for Jobs {
     }
 
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
-        registry.offload()?.job("upper", |input: &[u8]| {
+        registry.offload()?.register("upper", |input: &[u8]| {
             Ok::<_, String>(input.to_ascii_uppercase())
         })
     }
 }
 
 fn jobs() -> Result<ripht::extension::RegisteredExtensions, ExtensionError> {
-    ExtensionSet::default().extension(Jobs).build()
+    ExtensionSet::new().add(Jobs).build()
 }
 
 fn chain(error: &dyn Error) -> String {

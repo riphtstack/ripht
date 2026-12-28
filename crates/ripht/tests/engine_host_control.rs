@@ -25,8 +25,8 @@ use ripht::advanced::runtime::RuntimeError;
 use ripht::advanced::serve::{PoolConfig, ServeBuilder, WorkerCount};
 use ripht::app::RuntimeIdentity;
 use ripht::extension::{
-    Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
-    ExtensionRegistry, ExtensionSet, ExtensionVersion, RegisteredExtensions,
+    Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName, ExtensionRegistry,
+    ExtensionSet, ExtensionVersion, RegisteredExtensions,
 };
 use ripht::{App, PhpBuild, ServeError, ServeErrorKind, ShutdownPhase};
 use serde_json::{Value, json};
@@ -81,7 +81,7 @@ const ONE: ExtensionVersion = ExtensionVersion::new(1, 0, 0);
 /// expects a worker that links an extension named `hello`.
 struct Hello;
 
-impl EngineExtension for Hello {
+impl Extension for Hello {
     fn descriptor(&self) -> ExtensionDescriptor {
         ExtensionDescriptor::new(
             ExtensionName::new("hello").expect("the extension name is valid"),
@@ -96,13 +96,11 @@ impl EngineExtension for Hello {
 }
 
 fn host_control() -> Result<RegisteredExtensions, ExtensionError> {
-    ExtensionSet::default()
-        .extension(HostControlExtension)
-        .build()
+    ExtensionSet::default().add(HostControlExtension).build()
 }
 
 fn hello() -> Result<RegisteredExtensions, ExtensionError> {
-    ExtensionSet::default().extension(Hello).build()
+    ExtensionSet::new().add(Hello).build()
 }
 
 fn main() -> Result<(), Box<dyn Error>> {

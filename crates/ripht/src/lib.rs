@@ -788,7 +788,7 @@ pub mod advanced {
         #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
         pub use crate::extension::floor::{
             CapabilityError, CapabilityScope, EngineProcess, EngineProcessError, FingerprintSecret,
-            ForkBoot, RuntimeFloorExtension, SecretError, SignalEndpoint, SignalShutdown,
+            ForkBoot, RuntimeFloorExtension, SecretError, SignalEndpointExtension, SignalShutdown,
             SignalShutdownWatch, SignalStop, SignalWatch, exit_by_signal,
         };
 

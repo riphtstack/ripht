@@ -217,9 +217,7 @@ fn app_with_children(transform: Greet) -> Result<App, Box<dyn Error>> {
 }
 
 fn floor() -> Result<RegisteredExtensions, ExtensionError> {
-    ExtensionSet::default()
-        .extension(RuntimeFloorExtension)
-        .build()
+    ExtensionSet::default().add(RuntimeFloorExtension).build()
 }
 
 fn serve(app: App, path: &str) -> Result<String, Box<dyn Error>> {

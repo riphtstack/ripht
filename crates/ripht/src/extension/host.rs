@@ -18,13 +18,13 @@ use super::set::{ExtensionRegistry, RegisteredExtensions};
 /// use ripht::advanced::extension::{Router, routing};
 /// use ripht::advanced::serve::MountPrefix;
 /// use ripht::extension::{
-///     Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
+///     Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName,
 ///     ExtensionRegistry, ExtensionSet, ExtensionVersion,
 /// };
 ///
 /// struct Health;
 ///
-/// impl EngineExtension for Health {
+/// impl Extension for Health {
 ///     fn descriptor(&self) -> ExtensionDescriptor {
 ///         let name = ExtensionName::new("health").expect("valid name");
 ///         ExtensionDescriptor::new(name, ExtensionVersion::new(1, 0, 0))
@@ -39,7 +39,7 @@ use super::set::{ExtensionRegistry, RegisteredExtensions};
 ///
 /// fn main() -> ripht::Result<()> {
 ///     let app = App::discover("hello")?
-///         .extensions(|| ExtensionSet::default().extension(Health).build());
+///         .extensions(|| ExtensionSet::new().add(Health).build());
 ///     app.serve("127.0.0.1:8747").workers(4).run()
 /// }
 /// ```
@@ -117,7 +117,7 @@ impl ExtensionRegistry<'_> {
     /// Returns [`ExtensionError::UndeclaredCapability`] unless the extension
     /// declared [`Capability::Host`].
     pub fn host(&mut self) -> Result<HostRegistry<'_>, ExtensionError> {
-        self.require(Capability::Host)?;
+        self.ensure_declared(Capability::Host)?;
 
         let (extension, registrations) = self.host_parts();
 

@@ -583,7 +583,7 @@ const _: fn() =
 struct Named(&'static str);
 
 #[cfg(feature = "extension")]
-impl ripht::extension::EngineExtension for Named {
+impl ripht::extension::Extension for Named {
     fn descriptor(&self) -> ripht::extension::ExtensionDescriptor {
         ripht::extension::ExtensionDescriptor::new(
             ripht::extension::ExtensionName::new(self.0).expect("the extension name is valid"),
@@ -604,8 +604,8 @@ impl ripht::extension::EngineExtension for Named {
 pub fn registers_two_extensions()
 -> Result<ripht::extension::RegisteredExtensions, ripht::extension::ExtensionError> {
     ripht::extension::ExtensionSet::default()
-        .extension(Named("first"))
-        .extension(Named("second"))
+        .add(Named("first"))
+        .add(Named("second"))
         .build()
 }
 
@@ -720,7 +720,7 @@ pub fn announces_extensions(
 /// which the extension-only test build of this crate does not.
 pub fn host_control_set() -> ripht::extension::ExtensionSet {
     ripht::extension::ExtensionSet::default()
-        .extension(ripht::advanced::extension::HostControlExtension)
+        .add(ripht::advanced::extension::HostControlExtension)
 }
 
 #[cfg(feature = "native")]
@@ -770,7 +770,7 @@ pub fn accepts_consumer_contract(
 pub fn accepts_consumer_signal_contract(
     _: ripht::advanced::extension::CapabilityError,
     _: ripht::advanced::extension::CapabilityScope,
-    _: ripht::advanced::extension::SignalEndpoint,
+    _: ripht::advanced::extension::SignalEndpointExtension,
     watch: ripht::advanced::extension::SignalWatch,
 ) -> Option<ripht::advanced::extension::SignalStop> {
     watch.settle()
