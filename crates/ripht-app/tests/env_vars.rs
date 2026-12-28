@@ -205,6 +205,7 @@ fn sensitive_keys_contain_a_secret_word() {
         "DB_PASSWD",
         "SSH_PASSPHRASE",
         "DB_PWD",
+        "mysqli.default_pw",
         "SENTRY_DSN",
         "credential",
         "credentials",

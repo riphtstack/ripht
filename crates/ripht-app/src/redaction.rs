@@ -68,7 +68,7 @@ impl Redactor {
     /// The name is sensitive when one of these, in any letter case and without
     /// the digits at its end, ends in `password` (as in `PGPASSWORD`) or is
     /// `key`, `apikey`, `token`, `tokens`, `secret`, `secrets`, `pass`,
-    /// `passwd`, `passwords`, `passphrase`, `pwd`, `dsn`, `credential`,
+    /// `passwd`, `passwords`, `passphrase`, `pwd`, `pw`, `dsn`, `credential`,
     /// `credentials`, `private`, `signature`, `auth`, `authorization`, `cookie`,
     /// or `cookies`.
     pub fn is_sensitive_key(&self, key: impl AsRef<OsStr>) -> bool {
@@ -282,6 +282,7 @@ fn is_sensitive_word(word: &[u8]) -> bool {
             b"passwords",
             b"passphrase",
             b"pwd",
+            b"pw",
             b"dsn",
             b"credential",
             b"credentials",

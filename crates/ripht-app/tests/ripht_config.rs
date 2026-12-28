@@ -414,6 +414,179 @@ fn malformed_file_rejects_before_later_overrides() {
 }
 
 #[test]
+fn an_error_names_the_setting_and_where_its_value_came_from() {
+    let temp = tempfile::tempdir().expect("root");
+    let root = temp.path().canonicalize().expect("canonical root");
+    let file = root.join("ripht.toml");
+    let named = file.display();
+    let in_file = |contents: &str| {
+        fs::write(&file, contents).expect("config");
+        let error = ConfigBuilder::new(&root, &root)
+            .build()
+            .expect_err(contents);
+        fs::remove_file(&file).expect("remove config");
+        error.to_string()
+    };
+    let in_variable = |name: &str, value: &str| {
+        ConfigBuilder::new(&root, &root)
+            .environment([pair(name, value)])
+            .build()
+            .expect_err(name)
+            .to_string()
+    };
+
+    let from_files = [
+        (
+            "[serve]\nworkers = 0\n",
+            format!(
+                "[serve] workers from {named} (line 2, column 11) must be a whole number, 1 or higher"
+            ),
+        ),
+        (
+            "[php]\nbuild = 'builtin'\n",
+            format!(
+                "[php] build from {named} (line 2, column 9) must be the name of a PHP build; \"builtin\" is reserved for the PHP inside the program"
+            ),
+        ),
+        (
+            "[serve]\nworker = 4\n",
+            format!("unknown setting [serve] worker in {named} (line 2, column 1)"),
+        ),
+        (
+            "[serve.trace]\nonly = []\n",
+            format!("unknown setting [serve.trace] only in {named} (line 2, column 1)"),
+        ),
+        (
+            "[server]\nworkers = 4\n",
+            format!("unknown setting [server] in {named} (line 1, column 2)"),
+        ),
+        (
+            "app = 'web'\n",
+            format!("[app] in {named} (line 1, column 7) must be a table of settings"),
+        ),
+        (
+            "[serve]\ntrace = 4\n",
+            format!("[serve.trace] in {named} (line 2, column 9) must be a table of settings"),
+        ),
+        (
+            "[serve\n",
+            format!("invalid TOML in {named} (line 1, column 7)"),
+        ),
+        (
+            "[app]\npublic = 'web'\nfront_controller = 'app/index.php'\n",
+            format!(
+                "[app] front_controller from {named} (line 3, column 20) must be inside the public folder, [app] public from {named} (line 2, column 10)"
+            ),
+        ),
+        (
+            "[php.ini]\nopcache.enable = 1\n",
+            format!(
+                "[php.ini] opcache.enable in {named} (line 2, column 18) must be in quotes: opcache.enable = \"1\""
+            ),
+        ),
+    ];
+    for (contents, message) in from_files {
+        assert_eq!(in_file(contents), message);
+    }
+
+    let from_variables = [
+        (
+            "RIPHT_APP_PUBLIC",
+            "../web",
+            "[app] public from the environment variable RIPHT_APP_PUBLIC must be a folder inside the application, such as \"public\"",
+        ),
+        (
+            "RIPHT_APP_FRONT_CONTROLLER",
+            "/index.php",
+            "[app] front_controller from the environment variable RIPHT_APP_FRONT_CONTROLLER must be a PHP file inside the application, such as \"public/index.php\"",
+        ),
+        (
+            "RIPHT_BUILD_STORE",
+            "",
+            "[build] store from the environment variable RIPHT_BUILD_STORE must be the path of a folder",
+        ),
+        (
+            "RIPHT_SERVE_WORKERS",
+            "abc",
+            "[serve] workers from the environment variable RIPHT_SERVE_WORKERS must be a whole number, 1 or higher",
+        ),
+        (
+            "RIPHT_SERVE_WRITE_TIMEOUT",
+            "30",
+            "[serve] write_timeout from the environment variable RIPHT_SERVE_WRITE_TIMEOUT must be a whole number, 1 or higher, with the unit ms, s, m or h, such as \"30s\"",
+        ),
+        (
+            "RIPHT_SERVE_TRACE_INCLUDE",
+            "strlen",
+            "[serve.trace] include from the environment variable RIPHT_SERVE_TRACE_INCLUDE must be a list of names in quotes, such as [\"strlen\"]",
+        ),
+        (
+            "RIPHT_SERVE_TRACE_EXCLUDE",
+            "[1]",
+            "[serve.trace] exclude from the environment variable RIPHT_SERVE_TRACE_EXCLUDE must be a list of names in quotes, such as [\"strlen\"]",
+        ),
+    ];
+    for (name, value, message) in from_variables {
+        assert_eq!(in_variable(name, value), message);
+    }
+
+    let builder = || ConfigBuilder::new(&root, &root);
+    let twice = [
+        pair("RIPHT_SERVE_WORKERS", "2"),
+        pair("RIPHT_SERVE_WORKERS", "3"),
+    ];
+    let missing = root.join("missing");
+    let others = [
+        (
+            builder().cli(overrides(|set| set.workers = Some(0))),
+            "[serve] workers from the command line must be a whole number, 1 or higher".to_string(),
+        ),
+        (
+            builder().overrides(overrides(|set| set.workers = Some(0))),
+            "[serve] workers from the program must be a whole number, 1 or higher".to_string(),
+        ),
+        (
+            builder().overrides(overrides(|set| set.front_controller = Some("app.php".into()))),
+            "[app] front_controller from the program must be inside the public folder, [app] public from Ripht's default".to_string(),
+        ),
+        (
+            builder().environment(twice),
+            "the environment variable RIPHT_SERVE_WORKERS is set more than once".to_string(),
+        ),
+        (
+            ConfigBuilder::new(&missing, &root),
+            format!("the application root {} can't be opened: entity not found", missing.display()),
+        ),
+        (
+            builder().config_file(Some(missing.clone())),
+            format!("{} can't be read: entity not found", missing.display()),
+        ),
+    ];
+    for (builder, message) in others {
+        assert_eq!(builder.build().expect_err(&message).to_string(), message);
+    }
+}
+
+#[test]
+fn an_unquoted_secret_directive_is_refused_without_its_value() {
+    let root = tempfile::tempdir().expect("root");
+    fs::write(
+        root.path().join("ripht.toml"),
+        "[php.ini]\nmysqli.default_pw = 48291\n",
+    )
+    .expect("config");
+    let error = ConfigBuilder::new(root.path(), root.path())
+        .build()
+        .expect_err("a number");
+
+    assert!(
+        error.to_string().ends_with(r#"mysqli.default_pw = "...""#),
+        "{error}"
+    );
+    assert!(!format!("{error:?}").contains("48291"));
+}
+
+#[test]
 fn relative_application_root_is_based_on_invocation_directory() {
     let invocation = tempfile::tempdir().expect("invocation");
     let app = invocation.path().join("relative-app");
@@ -445,7 +618,8 @@ fn duplicate_named_environment_setting_is_rejected() {
     assert!(matches!(
         error,
         ConfigError::DuplicateEnvironment {
-            key: ConfigKey::Workers
+            key: ConfigKey::Workers,
+            ..
         }
     ));
 }

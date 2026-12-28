@@ -13,8 +13,8 @@ use std::time::Duration;
 use thiserror::Error;
 use toml_edit::{Document, Item, Key, Table, TableLike, Value};
 
-use crate::EntrypointPolicy;
 use crate::entrypoint::discover_from_root;
+use crate::{EntrypointPolicy, Redactor};
 
 mod selection;
 
@@ -100,7 +100,7 @@ pub struct SourceLocation {
 /// provenance information without leaking sensitive settings. Formatting a
 /// `ConfigSourceSite` with [`fmt::Display`] produces a short human-readable
 /// label such as `"default"`, `"ripht.toml line 4"`, `"RIPHT_SERVE_WORKERS"`,
-/// `"command line"`, or `"Rust override"`.
+/// `"command line"`, or `"program"`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConfigSourceSite {
     /// The layer that supplied the setting.
@@ -137,6 +137,27 @@ impl ConfigSourceSite {
             variable: None,
         }
     }
+
+    /// Where the value came from, as an error message says it.
+    fn described(&self) -> String {
+        match (self.source, &self.file, &self.variable) {
+            (ConfigSource::File, Some(file), _) => place(file, self.location),
+            (ConfigSource::Environment, _, Some(name)) => {
+                format!("the environment variable {}", name.to_string_lossy())
+            }
+            (ConfigSource::Default, ..) => "Ripht's default".to_string(),
+            (ConfigSource::Cli | ConfigSource::Builder, ..) => format!("the {self}"),
+            (ConfigSource::File | ConfigSource::Environment, ..) => self.to_string(),
+        }
+    }
+}
+
+/// `file` and the position in it, for an error message.
+fn place(file: &Path, location: Option<SourceLocation>) -> String {
+    match location {
+        Some(location) => format!("{} ({location})", file.display()),
+        None => file.display().to_string(),
+    }
 }
 
 impl fmt::Display for ConfigSourceSite {
@@ -158,7 +179,7 @@ impl fmt::Display for ConfigSourceSite {
                 None => f.write_str("process environment"),
             },
             ConfigSource::Cli => f.write_str("command line"),
-            ConfigSource::Builder => f.write_str("Rust override"),
+            ConfigSource::Builder => f.write_str("program"),
         }
     }
 }
@@ -286,15 +307,17 @@ impl fmt::Debug for ConfigOverrides {
 pub enum ConfigError {
     /// The application root or invocation directory does not exist or is not a
     /// directory.
-    #[error("configuration directory cannot be resolved: {kind:?} ({reason})")]
+    #[error("the {kind} {} can't be opened: {reason}", path.display())]
     Directory {
         /// Whether the application root or invocation directory failed.
         kind: ConfigDirectory,
-        /// The I/O error category, omitting raw paths.
+        /// The directory that can't be opened.
+        path: PathBuf,
+        /// The I/O error category.
         reason: io::ErrorKind,
     },
     /// A `ripht.toml` file could not be read from disk.
-    #[error("configuration file {} cannot be read ({reason})", file.display())]
+    #[error("{} can't be read: {reason}", file.display())]
     ReadFile {
         /// Path to the unreadable configuration file.
         file: PathBuf,
@@ -302,7 +325,7 @@ pub enum ConfigError {
         reason: io::ErrorKind,
     },
     /// `ripht.toml` contained a TOML syntax error.
-    #[error("configuration file {} has invalid TOML at {}", file.display(), format_location(location))]
+    #[error("invalid TOML in {}", place(file, *location))]
     MalformedFile {
         /// Path to the malformed configuration file.
         file: PathBuf,
@@ -313,27 +336,31 @@ pub enum ConfigError {
     ///
     /// Unknown keys are rejected rather than silently ignored so typos fail
     /// fast.
-    #[error("configuration file {} has an unknown section or key at {}", file.display(), format_location(location))]
+    #[error("unknown setting {name} in {}", place(file, *location))]
     UnknownKey {
         /// Path to the configuration file.
         file: PathBuf,
         /// Line and column of the unknown key, if available.
         location: Option<SourceLocation>,
+        /// The unknown name with its section, such as `[serve] worker`.
+        name: String,
     },
     /// A top-level section (`[app]`, `[php]`, `[build]`, `[serve]`) or
     /// nested table (`[serve.trace]`, `[php.ini]`) was not written as a TOML
     /// table.
-    #[error("configuration section in {} must be a table at {}", file.display(), format_location(location))]
+    #[error("{name} in {} must be a table of settings", place(file, *location))]
     InvalidSection {
         /// Path to the configuration file.
         file: PathBuf,
         /// Line and column of the invalid section, if available.
         location: Option<SourceLocation>,
+        /// The section, such as `[serve.trace]`.
+        name: String,
     },
     /// A recognized setting had the wrong type or failed validation (for
     /// example, `workers = 0`, an invalid `write_timeout` duration, or a
     /// `public` path containing `..`).
-    #[error("invalid configuration value for {key} from {site}")]
+    #[error("{key} from {} must be {}", site.described(), key.accepts())]
     InvalidValue {
         /// Which setting failed validation.
         key: ConfigKey,
@@ -342,26 +369,34 @@ pub enum ConfigError {
     },
     /// The same `RIPHT_*` environment variable appeared more than once in the
     /// iterator passed to [`ConfigBuilder::environment`].
-    #[error("environment setting for {key} was supplied more than once")]
+    #[error("the environment variable {} is set more than once", variable.display())]
     DuplicateEnvironment {
         /// Which setting was duplicated.
         key: ConfigKey,
+        /// The name of the environment variable.
+        variable: OsString,
     },
     /// The selected front controller does not live inside the selected public
     /// directory.
-    #[error("front controller must be inside the public directory: {front_controller}")]
+    #[error(
+        "{} from {} must be inside the public folder, {} from {}",
+        ConfigKey::FrontController,
+        front_controller.described(),
+        ConfigKey::PublicRoot,
+        public_root.described()
+    )]
     FrontControllerOutsidePublic {
         /// Where the front controller setting came from, without exposing its value.
         front_controller: ConfigSourceSite,
+        /// Where the public directory setting came from, without exposing its value.
+        public_root: Box<ConfigSourceSite>,
     },
     /// A value under `[php.ini]` was written as a bare number, boolean, or
     /// other non-string TOML type instead of a quoted string.
     ///
     /// `quoted` suggests the corrected TOML entry (for example,
     /// `opcache.enable = "1"`).
-    #[error(
-        "configuration file {}: [php.ini] {directive} must be a string at {}; write {quoted}", file.display(), format_location(location)
-    )]
+    #[error("[php.ini] {directive} in {} must be in quotes: {quoted}", place(file, *location))]
     PhpIniNotString {
         /// Path to the configuration file.
         file: PathBuf,
@@ -369,7 +404,8 @@ pub enum ConfigError {
         location: Option<SourceLocation>,
         /// Full INI directive name (including dotted segments).
         directive: String,
-        /// Suggested entry with its value quoted as a TOML string.
+        /// Suggested entry with its value quoted as a TOML string. The value of
+        /// a directive whose name marks a secret is written as `"..."`.
         quoted: String,
     },
 }
@@ -421,9 +457,33 @@ impl fmt::Display for ConfigKey {
     }
 }
 
+impl ConfigKey {
+    /// What the setting takes, for the message about a value it refuses.
+    fn accepts(self) -> &'static str {
+        match self {
+            Self::PublicRoot => r#"a folder inside the application, such as "public""#,
+            Self::FrontController => {
+                r#"a PHP file inside the application, such as "public/index.php""#
+            }
+            Self::BuildStore => "the path of a folder",
+            Self::PhpBuild => {
+                r#"the name of a PHP build; "builtin" is reserved for the PHP inside the program"#
+            }
+            Self::Address => r#"an address and a port, such as "127.0.0.1:8747""#,
+            Self::Workers => "a whole number, 1 or higher",
+            Self::TraceInclude | Self::TraceExclude => {
+                r#"a list of names in quotes, such as ["strlen"]"#
+            }
+            Self::WriteTimeout => {
+                r#"a whole number, 1 or higher, with the unit ms, s, m or h, such as "30s""#
+            }
+        }
+    }
+}
+
 impl fmt::Display for SourceLocation {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}:{}", self.line, self.column)
+        write!(formatter, "line {}, column {}", self.line, self.column)
     }
 }
 
@@ -433,13 +493,6 @@ impl fmt::Display for ConfigDirectory {
             Self::Application => "application root",
             Self::Invocation => "working directory",
         })
-    }
-}
-
-fn format_location(location: &Option<SourceLocation>) -> String {
-    match location {
-        Some(location) => format!("line {location}"),
-        None => "unknown location".to_string(),
     }
 }
 
@@ -1010,7 +1063,10 @@ impl Settings {
                 continue;
             };
             if !seen.insert(key) {
-                return Err(ConfigError::DuplicateEnvironment { key });
+                return Err(ConfigError::DuplicateEnvironment {
+                    key,
+                    variable: name,
+                });
             }
 
             let site = ConfigSourceSite::environment(name);
@@ -1199,6 +1255,7 @@ impl Settings {
         if !script.is_some_and(is_valid_script_path) {
             return Err(ConfigError::FrontControllerOutsidePublic {
                 front_controller: self.front_controller.origin.winner.clone(),
+                public_root: Box::new(self.public.origin.winner.clone()),
             });
         }
 
@@ -1264,11 +1321,13 @@ fn parse_file(
             return Err(ConfigError::UnknownKey {
                 file: path.to_path_buf(),
                 location: key_location(document.as_table(), section, contents),
+                name: format!("[{section}]"),
             });
         }
         let table = item.as_table().ok_or_else(|| ConfigError::InvalidSection {
             file: path.to_path_buf(),
             location: item.span().map(|span| locate(contents, span.start)),
+            name: format!("[{section}]"),
         })?;
         parse_section(
             section,
@@ -1300,6 +1359,7 @@ fn parse_section(
             let trace = item.as_table().ok_or_else(|| ConfigError::InvalidSection {
                 file: path.to_path_buf(),
                 location,
+                name: "[serve.trace]".to_string(),
             })?;
             parse_trace_section(trace, contents, path, settings)?;
             continue;
@@ -1310,6 +1370,7 @@ fn parse_section(
                 .ok_or_else(|| ConfigError::InvalidSection {
                     file: path.to_path_buf(),
                     location,
+                    name: "[php.ini]".to_string(),
                 })?;
             if !php_selection_only {
                 parse_php_ini_table(ini, &[], contents, path, settings)?;
@@ -1329,6 +1390,7 @@ fn parse_section(
                 return Err(ConfigError::UnknownKey {
                     file: path.to_path_buf(),
                     location: key_location(table, name, contents),
+                    name: format!("[{section}] {name}"),
                 });
             }
         };
@@ -1387,6 +1449,7 @@ fn parse_trace_section(
                 return Err(ConfigError::UnknownKey {
                     file: path.to_path_buf(),
                     location: key_location(table, name, contents),
+                    name: format!("[serve.trace] {name}"),
                 });
             }
         };
@@ -1424,10 +1487,14 @@ fn parse_php_ini_table(
             .map(|span| locate(contents, span.start));
         let directive = segments.join(".");
         let Some(value) = item.as_str() else {
-            let written = item.as_value().map_or_else(
-                || item.to_string(),
-                |value| value.clone().decorated("", "").to_string(),
-            );
+            let written = if Redactor::default().is_sensitive_key(&directive) {
+                "...".to_string()
+            } else {
+                item.as_value().map_or_else(
+                    || item.to_string(),
+                    |value| value.clone().decorated("", "").to_string(),
+                )
+            };
             let key = segments
                 .iter()
                 .map(|segment| Key::new(*segment).to_string())
@@ -1627,20 +1694,19 @@ fn has_windows_drive_prefix(bytes: &[u8]) -> bool {
 }
 
 fn resolve_directory(path: &Path, kind: ConfigDirectory) -> Result<PathBuf, ConfigError> {
-    let path = path
+    let unavailable = |reason| ConfigError::Directory {
+        kind,
+        path: path.to_path_buf(),
+        reason,
+    };
+    let directory = path
         .canonicalize()
-        .map_err(|error| ConfigError::Directory {
-            kind,
-            reason: error.kind(),
-        })?;
-    if !path.is_dir() {
-        return Err(ConfigError::Directory {
-            kind,
-            reason: io::ErrorKind::NotADirectory,
-        });
+        .map_err(|error| unavailable(error.kind()))?;
+    if !directory.is_dir() {
+        return Err(unavailable(io::ErrorKind::NotADirectory));
     }
 
-    Ok(path)
+    Ok(directory)
 }
 
 fn discover_config_file(
