@@ -27,7 +27,6 @@ mod native {
     const CONTROL_GO: u8 = b'G';
     const CONTROL_CONSUMED: u8 = b'C';
     const CONTROL_DROPPED: u8 = b'D';
-    const CONTROL_BLOCKING: u8 = b'B';
     const IDLE_SAMPLE_COUNT: usize = 5;
     const IDLE_SAMPLE_WALL: Duration = Duration::from_secs(1);
     const IDLE_CPU_LIMIT: Duration = Duration::from_millis(20);
@@ -666,32 +665,42 @@ mod native {
         RESTORED_SIGNAL_FD.store(signal_pipe.write.as_raw_fd(), Ordering::Release);
         let mut disposition = UserSignalDispositionGuard::install().map_err(text)?;
 
-        let mut case = spawn_observer(
+        let case = spawn_observer(
             "unrelated-signal-eintr",
             disabled_signals(),
-            move |mut waiter, mut control| {
-                let started = Instant::now();
-                let deadline = started
-                    .checked_add(Duration::from_millis(600))
-                    .ok_or_else(|| "EINTR deadline overflowed".to_string())?;
-                send_control(&mut control, CONTROL_BLOCKING)?;
+            move |mut waiter, _control| {
+                // SAFETY: pthread_self only names the calling thread.
+                let waiting = unsafe { libc::pthread_self() } as usize;
+                let returned = Arc::new(AtomicBool::new(false));
+                let interruptions = std::thread::spawn({
+                    let returned = Arc::clone(&returned);
+
+                    move || {
+                        while !returned.load(Ordering::Acquire) {
+                            // SAFETY: the waiting thread joins this one before it ends.
+                            unsafe {
+                                libc::pthread_kill(waiting as libc::pthread_t, libc::SIGUSR1)
+                            };
+
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+                });
+                let deadline = deadline_after(Duration::from_millis(600))?;
+                // A wait that started over after each signal would never return.
                 let batch = waiter.wait_until(Some(deadline)).map_err(text)?;
-                let elapsed = started.elapsed();
+                let early = Instant::now() < deadline;
+
+                returned.store(true, Ordering::Release);
+                interruptions.join().map_err(panic_text)?;
 
                 if batch.as_slice() != [ProcessEvent::DeadlineReached] {
                     return Err(format!(
                         "unrelated signal changed the deadline batch: {batch:?}"
                     ));
                 }
-                if elapsed < Duration::from_millis(540) {
-                    return Err(format!(
-                        "interrupted deadline returned early after {elapsed:?}"
-                    ));
-                }
-                if elapsed > Duration::from_millis(800) {
-                    return Err(format!(
-                        "interruption extended the absolute deadline to {elapsed:?}"
-                    ));
+                if early {
+                    return Err("an interrupted wait returned before its deadline".to_string());
                 }
                 let observed = signal_pipe.read_one(deadline_after(Duration::from_millis(100))?)?;
                 if observed != libc::SIGUSR1 as u8 {
@@ -704,9 +713,6 @@ mod native {
         disposition.restore().map_err(text)?;
         RESTORED_SIGNAL_FD.store(-1, Ordering::Release);
 
-        case.expect_control(CONTROL_BLOCKING)?;
-        std::thread::sleep(Duration::from_millis(300));
-        case.signal(libc::SIGUSR1)?;
         case.finish(CASE_TIMEOUT)
     }
 
