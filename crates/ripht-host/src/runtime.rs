@@ -603,7 +603,7 @@ impl WorkerCommand {
     /// Requires the worker to report exactly this engine-extension fingerprint.
     ///
     /// The worker announces its fingerprint in the handshake
-    /// (`WorkerReady::extensions`), and the host compares it byte for byte with
+    /// (`WorkerReady::extension_fingerprint`), and the host compares it byte for byte with
     /// this value before the worker serves a request. A worker whose
     /// fingerprint differs is stopped and reaped, and the spawn fails with
     /// [`RuntimeError::ExtensionMismatch`]. The string is opaque to the host:
@@ -1529,7 +1529,7 @@ impl ChildWorker {
             }
             let ready = read_handshake(&mut stdout, identity).await?;
             let identity = ready
-                .validate(slot_id, generation, identity.pid())
+                .ensure_valid(slot_id, generation, identity.pid())
                 .map_err(RuntimeError::from_wire_protocol)?;
             let actual_runtime = ready.runtime;
             if let Some(expected) = command.runtime.as_ref()
@@ -1540,10 +1540,10 @@ impl ChildWorker {
                     actual: Box::new(actual_runtime),
                 });
             }
-            if ready.extensions != command.extension_fingerprint {
+            if ready.extension_fingerprint != command.extension_fingerprint {
                 return Err(RuntimeError::ExtensionMismatch {
                     expected: command.extension_fingerprint.clone(),
-                    actual: ready.extensions,
+                    actual: ready.extension_fingerprint,
                 });
             }
 
@@ -1782,16 +1782,14 @@ impl ChildWorker {
                 }
 
                 if let WorkerResponseFrame::TraceSelectionRefused {
-                    generation,
-                    refusal,
-                    ..
+                    revision, refusal, ..
                 } = &frame
                 {
                     validate_trace_refusal(
                         request_id,
                         self.identity,
                         expected_trace_generation,
-                        *generation,
+                        *revision,
                         refusal,
                     )?;
                     continue;
@@ -2446,7 +2444,7 @@ fn validate_trace_refusal(
 ) -> Result<(), RuntimeError> {
     if expected_generation != Some(selection_generation) {
         return Err(RuntimeError::from_wire_protocol(
-            ProtocolError::TraceSelectionGeneration {
+            ProtocolError::TraceSelectionRevision {
                 expected: expected_generation.unwrap_or_default(),
                 actual: selection_generation,
             },
@@ -2679,8 +2677,8 @@ pub(crate) fn encode_trace_configuration(
     capture_types: bool,
 ) -> Result<Vec<u8>, RuntimeError> {
     encode_frame_with_limit(
-        &WorkerInputFrame::<()>::Configure {
-            generation,
+        &WorkerInputFrame::<()>::ConfigureTrace {
+            revision: generation,
             identity,
             include: include.to_vec(),
             exclude: exclude.to_vec(),
@@ -2774,14 +2772,14 @@ async fn read_handshake<R: AsyncRead + Unpin>(
     expected: WorkerIdentity,
 ) -> Result<WorkerReady, RuntimeError> {
     let bytes = read_frame_bytes(reader).await?;
-    if let Ok(failed) = serde_json::from_slice::<WorkerStartupFailed>(&bytes) {
+    if let Ok(failed) = ripht_php_protocol::decode_versioned_frame::<WorkerStartupFailed>(&bytes) {
         failed
-            .validate(expected.slot_id(), expected.generation(), expected.pid())
+            .ensure_valid(expected.slot_id(), expected.generation(), expected.pid())
             .map_err(RuntimeError::from_wire_protocol)?;
         return Err(RuntimeError::WorkerStartupFailed(failed.startup_failure));
     }
 
-    decode_frame(&bytes)
+    ripht_php_protocol::decode_versioned_frame(&bytes).map_err(RuntimeError::from_wire_protocol)
 }
 
 pub(crate) fn decode_frame<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, RuntimeError> {
@@ -3042,7 +3040,7 @@ mod tests {
                 &TraceSelectionRefusal::ObserverNotRegistered,
             ),
             Err(RuntimeError::Protocol(
-                ProtocolError::TraceSelectionGeneration {
+                ProtocolError::TraceSelectionRevision {
                     expected: 8,
                     actual: 7,
                 }
@@ -3497,7 +3495,7 @@ mod tests {
         workers.unavailable = u32::MAX;
         workers.dead = u32::MAX;
         let maximum = HostDecision::Status(ripht_php_protocol::HostStatusFacts {
-            phase: ripht_php_protocol::HostPhase::Cancelling,
+            phase: ripht_php_protocol::HostPhase::Canceling,
             admits_work: false,
             queued: u32::MAX,
             workers,

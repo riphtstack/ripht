@@ -6,6 +6,31 @@
 
 - **Breaking:** `PROTOCOL_VERSION` is 12 and `WORKER_TOKEN` is `worker-v12`; a
   worker or template from protocol 11 is refused at its handshake.
+- **Breaking:** Protocol 12 field and variant renames:
+  - `WorkerReady::extensions` -> `extension_fingerprint` (no longer
+    `#[serde(default)]`); `WorkerReady::validate` -> `ensure_valid`;
+    `WorkerStartupFailed::validate` -> `ensure_valid`.
+  - `WorkerInputFrame::Request::trace` -> `traced`.
+  - `WorkerInputFrame::Configure` (wire `"configure"`, `generation`) ->
+    `WorkerInputFrame::ConfigureTrace` (wire `"configure_trace"`, `revision`).
+  - `WorkerResponseFrame::TraceSelectionRefused::generation` -> `revision`;
+    `ProtocolError::TraceSelectionGeneration` -> `TraceSelectionRevision`.
+  - `WorkerExecutionReport::php_success` -> `succeeded`.
+  - `WireTraceNode` -> `WorkerTraceNode`.
+  - `HostPhase::Cancelling` (wire and `code()` `"cancelling"`) -> `Canceling`
+    (`"canceling"`).
+- **Breaking:** `PHP_REQUEST_FRAME_VERSION` is `4`;
+  `PhpRequestRouter::then_script` -> `runs_script_on_decline`;
+  `PhpRequestFrame::validate` -> `ensure_valid`; `ConnectionMetadata::tls` ->
+  `is_tls` (private field and wire JSON key stay `"tls"`).
+- Size-validation helpers renamed:
+  `validate_worker_body_frame_size_with_limit` ->
+  `ensure_worker_body_frame_size_with_limit`,
+  `validate_worker_request_size_with_limit` ->
+  `ensure_worker_request_size_with_limit`, `validate_host_call_payload` ->
+  `ensure_host_call_payload`.
+- Added `decode_versioned_frame`, `read_versioned_frame_with_limit`, and
+  `read_versioned_frame` to check `protocol` before decoding handshake frames.
 
 ### Removed
 

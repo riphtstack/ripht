@@ -349,7 +349,7 @@ fn apply_frame<T>(
             request_id,
             identity,
             deadline_remaining_ns,
-            trace,
+            traced: trace,
             payload,
         } => {
             let control = request_control(deadline_remaining_ns)?;
@@ -383,8 +383,8 @@ fn apply_frame<T>(
                 }))
                 .map_err(|_| WorkerInputError::ExecutionReceiverClosed)
         }
-        WorkerInputFrame::Configure {
-            generation,
+        WorkerInputFrame::ConfigureTrace {
+            revision: generation,
             include,
             exclude,
             capture_types,
@@ -961,13 +961,14 @@ mod tests {
         let (reader, mut writer) = UnixStream::pair().expect("worker stream");
         let input = WorkerInput::<String>::spawn(reader, worker).expect("input reader");
 
-        let configure = |generation: u64, include: &str| WorkerInputFrame::<String>::Configure {
-            generation,
-            identity: worker,
-            include: vec![include.to_string()],
-            exclude: Vec::new(),
-            capture_types: false,
-        };
+        let configure =
+            |generation: u64, include: &str| WorkerInputFrame::<String>::ConfigureTrace {
+                revision: generation,
+                identity: worker,
+                include: vec![include.to_string()],
+                exclude: Vec::new(),
+                capture_types: false,
+            };
         let barrier = |writer: &mut UnixStream, request_id: u64| {
             write_frame(
                 writer,

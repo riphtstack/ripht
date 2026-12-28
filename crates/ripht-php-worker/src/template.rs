@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 use ripht_php_protocol::{
     FORK_DESCRIPTORS, PROTOCOL_VERSION, ProtocolError, TemplateCommand, TemplateEvent,
     TemplateInit, WORKER_TEMPLATE_ENV, WorkerIdentity, WorkerRuntimeIdentity, read_frame,
-    write_frame,
+    read_versioned_frame, write_frame,
 };
 use serde::de::DeserializeOwned;
 
@@ -77,7 +77,7 @@ where
         socket: UnixStream::from(OwnedFd::from(socket)),
         received: VecDeque::new(),
     };
-    let init: TemplateInit<I> = read_frame(&mut control)
+    let init: TemplateInit<I> = read_versioned_frame(&mut control)
         .map_err(WorkerError::Init)?
         .ok_or(WorkerError::MissingInit)?;
 

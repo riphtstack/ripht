@@ -16,7 +16,7 @@ use crate::frame::ProtocolError;
 
 /// Maximum byte length of a host call's request or reply payload (1 MiB).
 ///
-/// Both host and worker enforce this bound with [`validate_host_call_payload`]
+/// Both host and worker enforce this bound with [`ensure_host_call_payload`]
 /// before encoding and after decoding.
 pub const HOST_CALL_PAYLOAD_LIMIT: usize = 1024 * 1024;
 
@@ -52,7 +52,7 @@ pub const HOST_CALL_FRAME_LIMIT: usize = 4 * HOST_CALL_PAYLOAD_LIMIT + 16 * 1024
 /// | [`Timeout`](Self::Timeout) | `timeout` | `7` | The call's `wait_ms` timeout elapsed and the handler was aborted. |
 /// | [`DeadlineExceeded`](Self::DeadlineExceeded) | `deadline_exceeded` | `8` | The enclosing HTTP request deadline elapsed. |
 /// | [`ClientClosed`](Self::ClientClosed) | `client_closed` | `9` | The HTTP client disconnected. |
-/// | [`HostAbort`](Self::HostAbort) | `host_abort` | `10` | The host cancelled the request. |
+/// | [`HostAbort`](Self::HostAbort) | `host_abort` | `10` | The host canceled the request. |
 /// | [`ShuttingDown`](Self::ShuttingDown) | `shutting_down` | `11` | The host is shutting down or closed the worker pipe. |
 /// | [`Busy`](Self::Busy) | `busy` | `12` | Another host call or host request is already in flight on this request. |
 /// | [`NoPort`](Self::NoPort) | `no_port` | `13` | No host IPC channel exists (for example, in-process or CLI execution). |
@@ -182,7 +182,7 @@ impl HostCallResult {
 /// # Errors
 ///
 /// Returns [`ProtocolError::PayloadTooLarge`] if `payload.len() > HOST_CALL_PAYLOAD_LIMIT`.
-pub fn validate_host_call_payload(payload: &[u8]) -> Result<(), ProtocolError> {
+pub fn ensure_host_call_payload(payload: &[u8]) -> Result<(), ProtocolError> {
     if payload.len() > HOST_CALL_PAYLOAD_LIMIT {
         return Err(ProtocolError::PayloadTooLarge {
             length: payload.len(),
@@ -320,9 +320,9 @@ mod tests {
 
     #[test]
     fn a_payload_one_byte_over_the_limit_is_refused() {
-        assert!(validate_host_call_payload(&vec![0; HOST_CALL_PAYLOAD_LIMIT]).is_ok());
+        assert!(ensure_host_call_payload(&vec![0; HOST_CALL_PAYLOAD_LIMIT]).is_ok());
 
-        let error = validate_host_call_payload(&vec![0; HOST_CALL_PAYLOAD_LIMIT + 1])
+        let error = ensure_host_call_payload(&vec![0; HOST_CALL_PAYLOAD_LIMIT + 1])
             .expect_err("over the limit");
 
         assert!(matches!(

@@ -7,8 +7,8 @@ use std::num::NonZeroU32;
 
 use ripht_php_protocol::{
     HostCallResult, HostRequestKind, PROTOCOL_VERSION, PhpRequestFrame, TraceSelectionRefusal,
-    WireTraceNode, WorkerAbortReason, WorkerControlAction, WorkerExecutionReport, WorkerIdentity,
-    WorkerInit, WorkerInputFrame, WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity,
+    WorkerAbortReason, WorkerControlAction, WorkerExecutionReport, WorkerIdentity, WorkerInit,
+    WorkerInputFrame, WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity, WorkerTraceNode,
     read_frame, write_frame,
 };
 use serde::{Deserialize, Serialize};
@@ -310,7 +310,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             protocol: PROTOCOL_VERSION,
             identity: WorkerIdentity::new(init.slot_id, init.generation, ready_pid),
             runtime,
-            extensions: std::env::var("RIPHT_SMOKE_EXTENSIONS").unwrap_or_default(),
+            extension_fingerprint: std::env::var("RIPHT_SMOKE_EXTENSIONS").unwrap_or_default(),
         },
     )?;
 
@@ -331,8 +331,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     while let Some(frame) = read_frame::<WorkerInputFrame<SmokePayload>>(&mut input)? {
         let (request_id, payload) = match frame {
-            WorkerInputFrame::Configure {
-                generation,
+            WorkerInputFrame::ConfigureTrace {
+                revision: generation,
                 include,
                 exclude,
                 ..
@@ -373,7 +373,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &WorkerResponseFrame::TraceSelectionRefused {
                     request_id,
                     identity,
-                    generation,
+                    revision: generation,
                     refusal: TraceSelectionRefusal::ObserverNotRegistered,
                 },
             )?;
@@ -661,7 +661,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     request_id,
                     identity,
                     names: vec!["App\\Http\\Kernel::handle".to_string()],
-                    nodes: vec![WireTraceNode {
+                    nodes: vec![WorkerTraceNode {
                         parent: None,
                         name: 0,
                         elapsed_ns: 4_200,

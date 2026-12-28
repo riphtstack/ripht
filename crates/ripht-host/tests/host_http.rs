@@ -2655,7 +2655,7 @@ async fn real_tcp_request_projects_listener_and_resolver_facts() {
     assert_eq!(connection.local_addr(), address);
     assert_eq!(connection.remote_addr().ip(), address.ip());
     assert_ne!(connection.remote_addr().port(), 0);
-    assert!(!connection.tls());
+    assert!(!connection.is_tls());
     assert_eq!(
         frame
             .headers()
@@ -3975,7 +3975,7 @@ async fn an_idle_connection_is_not_closed() {
 
         assert_eq!(connection.local_addr(), address);
         assert_eq!(connection.remote_addr(), peer);
-        assert!(!connection.tls());
+        assert!(!connection.is_tls());
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
 

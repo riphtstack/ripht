@@ -29,9 +29,9 @@
 //!
 //! ```text
 //! host → worker   WorkerInit { protocol, slot_id, generation, payload }   (stdin)
-//! worker → host   WorkerReady { protocol, identity, runtime, extensions } (response fd)
+//! worker → host   WorkerReady { protocol, identity, runtime, extension_fingerprint } (response fd)
 //!                 or WorkerStartupFailed { protocol, identity, startup_failure }, then exit
-//! host → worker   WorkerInputFrame::Configure { generation, identity,
+//! host → worker   WorkerInputFrame::ConfigureTrace { revision, identity,
 //!                                               include, exclude, capture_types }*
 //! host → worker   WorkerInputFrame::Request { request_id, identity,
 //!                                             deadline_remaining_ns, trace, payload }
@@ -62,7 +62,7 @@
 //! declines a request, and `ResponseAbort` terminates the response tail on
 //! failure).
 //!
-//! [`WorkerReady::extensions`] carries an opaque fingerprint of Ripht engine
+//! [`WorkerReady::extension_fingerprint`] carries an opaque fingerprint of Ripht engine
 //! extensions linked into the worker (empty when none are linked); the host
 //! compares it against its own fingerprint and rejects mismatches.
 //!
@@ -106,7 +106,7 @@
 //! host → template   TemplateCommand::Fork { slot_id, generation }   (+ FORK_DESCRIPTORS via SCM_RIGHTS)
 //! template → host   TemplateEvent::Forked { slot_id, generation, pid }
 //!                   or TemplateEvent::ForkFailed { slot_id, generation, error }
-//! worker → host     WorkerReady { protocol, identity, runtime, extensions } (response fd)
+//! worker → host     WorkerReady { protocol, identity, runtime, extension_fingerprint } (response fd)
 //! host → template   TemplateCommand::Kill { pid }
 //! template → host   TemplateEvent::Exited { pid, status }                 (once per forked worker)
 //! ```
@@ -138,11 +138,11 @@ pub const PROTOCOL_VERSION: u32 = 12;
 /// Maximum encoded JSON frame size accepted by [`read_frame`] and
 /// [`write_frame`] (128 MiB).
 pub const DEFAULT_FRAME_LIMIT: usize = 128 * 1024 * 1024;
-/// Maximum encoded size of a host-to-worker [`WorkerInputFrame::Configure`]
+/// Maximum encoded size of a host-to-worker [`WorkerInputFrame::ConfigureTrace`]
 /// trace-configuration frame (64 KiB).
 pub const TRACE_CONFIGURATION_FRAME_LIMIT: usize = 64 * 1024;
-/// Maximum byte length of [`WorkerReady::extensions`] accepted by
-/// [`WorkerReady::validate`] (4096 bytes).
+/// Maximum byte length of [`WorkerReady::extension_fingerprint`] accepted by
+/// [`WorkerReady::ensure_valid`] (4096 bytes).
 pub const MAX_EXTENSION_FINGERPRINT_LEN: usize = 4096;
 /// Default maximum response body buffered in memory for non-streaming
 /// responses (matches [`DEFAULT_FRAME_LIMIT`]).
@@ -219,7 +219,7 @@ fn encoded_length<T: Serialize + ?Sized>(value: &T) -> Result<usize, ProtocolErr
     Ok(length.0)
 }
 
-pub(crate) fn validate_frame_size_with_limit<T: Serialize + ?Sized>(
+pub(crate) fn ensure_frame_size_with_limit<T: Serialize + ?Sized>(
     value: &T,
     limit: usize,
 ) -> Result<(), ProtocolError> {
@@ -240,13 +240,13 @@ pub(crate) fn validate_frame_size_with_limit<T: Serialize + ?Sized>(
 /// - [`ProtocolError::FrameTooLarge`] — the encoded body frame exceeds
 ///   `limit`.
 /// - [`ProtocolError::Json`] — JSON encoding failed while measuring the frame.
-pub fn validate_worker_body_frame_size_with_limit(
+pub fn ensure_worker_body_frame_size_with_limit(
     request_id: u64,
     identity: WorkerIdentity,
     bytes: &[u8],
     limit: usize,
 ) -> Result<(), ProtocolError> {
-    validate_frame_size_with_limit(
+    ensure_frame_size_with_limit(
         &BorrowedResponseFrame::Body {
             request_id,
             identity,
@@ -558,12 +558,8 @@ pub struct WorkerReady {
     /// extensions, and any other value is a form the host that spawned the
     /// worker defines and compares itself. Distinct from
     /// [`WorkerRuntimeIdentity::extensions`], which names the PHP extensions
-    /// loaded into the engine. A payload without the field decodes as the
-    /// empty string, so a handshake from a worker on another protocol version
-    /// reaches [`WorkerReady::validate`] and is refused there with
-    /// [`ProtocolError::Version`] instead of failing earlier as malformed JSON.
-    #[serde(default)]
-    pub extensions: String,
+    /// loaded into the engine.
+    pub extension_fingerprint: String,
 }
 
 /// A worker's refusal to start, sent in place of [`WorkerReady`] before it
@@ -580,12 +576,12 @@ pub struct WorkerStartupFailed {
 
 impl WorkerStartupFailed {
     /// Validates protocol, slot, generation, and spawned process identifier,
-    /// as [`WorkerReady::validate`] does.
+    /// as [`WorkerReady::ensure_valid`] does.
     ///
     /// # Errors
     ///
     /// [`ProtocolError::Version`] or [`ProtocolError::WorkerIdentity`].
-    pub fn validate(
+    pub fn ensure_valid(
         &self,
         slot_id: u32,
         generation: NonZeroU64,
@@ -618,11 +614,11 @@ impl WorkerReady {
     ///
     /// - [`ProtocolError::Version`] — the worker reported a protocol other
     ///   than [`PROTOCOL_VERSION`].
-    /// - [`ProtocolError::FieldTooLong`] — [`extensions`](Self::extensions)
+    /// - [`ProtocolError::FieldTooLong`] — [`extension_fingerprint`](Self::extension_fingerprint)
     ///   is longer than [`MAX_EXTENSION_FINGERPRINT_LEN`] bytes.
     /// - [`ProtocolError::WorkerIdentity`] — the reported identity does not
     ///   match the expected slot, generation, and spawned PID.
-    pub fn validate(
+    pub fn ensure_valid(
         &self,
         slot_id: u32,
         generation: NonZeroU64,
@@ -635,10 +631,10 @@ impl WorkerReady {
             });
         }
 
-        if self.extensions.len() > MAX_EXTENSION_FINGERPRINT_LEN {
+        if self.extension_fingerprint.len() > MAX_EXTENSION_FINGERPRINT_LEN {
             return Err(ProtocolError::FieldTooLong {
-                field: "extensions",
-                length: self.extensions.len(),
+                field: "extension_fingerprint",
+                length: self.extension_fingerprint.len(),
                 limit: MAX_EXTENSION_FINGERPRINT_LEN,
             });
         }
@@ -767,7 +763,7 @@ pub enum WorkerInputFrame<T> {
         deadline_remaining_ns: Option<u64>,
         /// Whether a worker that traces records this request. False for a
         /// request the host's sampling left out.
-        trace: bool,
+        traced: bool,
         /// Host-defined execution payload.
         payload: T,
     },
@@ -775,11 +771,11 @@ pub enum WorkerInputFrame<T> {
     ///
     /// Worker-scoped, not request-scoped, which is why this is a frame rather
     /// than a [`WorkerControlAction`] — those are addressed to one in-flight
-    /// `request_id`. `generation` lets a worker ignore an update it has already
+    /// `request_id`. `revision` lets a worker ignore an update it has already
     /// applied, so a resend is harmless.
-    Configure {
+    ConfigureTrace {
         /// Monotonic counter; a worker ignores anything not newer.
-        generation: u64,
+        revision: u64,
         /// Worker generation the frame is addressed to.
         identity: WorkerIdentity,
         /// Patterns selecting functions to observe.
@@ -845,7 +841,7 @@ impl<T> WorkerInputFrame<T> {
             request_id,
             identity,
             deadline_remaining_ns,
-            trace: true,
+            traced: true,
             payload,
         }
     }
@@ -853,8 +849,8 @@ impl<T> WorkerInputFrame<T> {
     /// Marks a request frame as one the worker records no trace for.
     #[must_use]
     pub fn untraced(mut self) -> Self {
-        if let Self::Request { trace, .. } = &mut self {
-            *trace = false;
+        if let Self::Request { traced, .. } = &mut self {
+            *traced = false;
         }
         self
     }
@@ -901,7 +897,7 @@ impl<T> WorkerInputFrame<T> {
     /// Returns the request identifier carried by the frame, when it addresses
     /// one.
     ///
-    /// `Configure` is worker-scoped and has no request, which is why this is an
+    /// `ConfigureTrace` is worker-scoped and has no request, which is why this is an
     /// `Option` rather than a sentinel: a frame that does not belong to a
     /// request should not be able to claim request zero.
     pub fn request_id(&self) -> Option<u64> {
@@ -910,7 +906,7 @@ impl<T> WorkerInputFrame<T> {
             | Self::Control { request_id, .. }
             | Self::HostReply { request_id, .. }
             | Self::HostCallReply { request_id, .. } => Some(*request_id),
-            Self::Configure { .. } => None,
+            Self::ConfigureTrace { .. } => None,
         }
     }
 
@@ -919,7 +915,7 @@ impl<T> WorkerInputFrame<T> {
         match self {
             Self::Request { identity, .. }
             | Self::Control { identity, .. }
-            | Self::Configure { identity, .. }
+            | Self::ConfigureTrace { identity, .. }
             | Self::HostReply { identity, .. }
             | Self::HostCallReply { identity, .. } => *identity,
         }
@@ -929,7 +925,7 @@ impl<T> WorkerInputFrame<T> {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Request { .. } => "request",
-            Self::Configure { .. } => "configure",
+            Self::ConfigureTrace { .. } => "configure_trace",
             Self::Control { .. } => "control",
             Self::HostReply { .. } => "host_reply",
             Self::HostCallReply { .. } => "host_call_reply",
@@ -945,7 +941,7 @@ impl<T> WorkerInputFrame<T> {
 ///
 /// - [`ProtocolError::FrameTooLarge`] — the encoded request exceeds `limit`.
 /// - [`ProtocolError::Json`] — JSON encoding failed while measuring the frame.
-pub fn validate_worker_request_size_with_limit<T: Serialize + ?Sized>(
+pub fn ensure_worker_request_size_with_limit<T: Serialize + ?Sized>(
     payload: &T,
     limit: usize,
 ) -> Result<(), ProtocolError> {
@@ -955,7 +951,7 @@ pub fn validate_worker_request_size_with_limit<T: Serialize + ?Sized>(
         Some(Duration::from_nanos(u64::MAX)),
         payload,
     );
-    validate_frame_size_with_limit(&request, limit)
+    ensure_frame_size_with_limit(&request, limit)
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -967,7 +963,7 @@ pub enum WorkerAbortReason {
     ClientClosed,
     /// Writing response bytes to the downstream sink failed.
     SinkFailure,
-    /// The host explicitly cancelled the request.
+    /// The host explicitly canceled the request.
     HostAbort,
     /// The request deadline elapsed.
     DeadlineExceeded,
@@ -1014,7 +1010,7 @@ pub struct WorkerExecutionReport {
     /// PHP script exit status (`0` on normal exit).
     pub exit_status: i32,
     /// Whether PHP execution finished without a fatal error.
-    pub php_success: bool,
+    pub succeeded: bool,
     /// Whether the HTTP response finished before PHP cleanup ended (for
     /// example, via `fastcgi_finish_request()`).
     pub finalized_early: bool,
@@ -1039,7 +1035,7 @@ impl WorkerExecutionReport {
         Self {
             status_code,
             exit_status: 0,
-            php_success: true,
+            succeeded: true,
             finalized_early: false,
             aborted: false,
             client_closed: false,
@@ -1060,7 +1056,7 @@ impl WorkerExecutionReport {
         Self {
             status_code,
             exit_status: 1,
-            php_success: false,
+            succeeded: false,
             finalized_early: false,
             aborted: false,
             client_closed: false,
@@ -1077,7 +1073,7 @@ impl WorkerExecutionReport {
 /// Function names are stored once in the frame's `names` table and referenced
 /// by index here to keep trace frames compact on the wire.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
-pub struct WireTraceNode {
+pub struct WorkerTraceNode {
     /// Index of the nearest recorded caller in `nodes`, or `None` at a root.
     pub parent: Option<u32>,
     /// Index into [`WorkerResponseFrame::Trace`]'s `names` table.
@@ -1172,8 +1168,8 @@ pub enum WorkerResponseFrame {
         request_id: u64,
         /// Worker generation refusing the selection.
         identity: WorkerIdentity,
-        /// Selection generation that was refused.
-        generation: u64,
+        /// Selection revision that was refused.
+        revision: u64,
         /// Stable refusal classification.
         refusal: TraceSelectionRefusal,
     },
@@ -1189,7 +1185,7 @@ pub enum WorkerResponseFrame {
         /// Distinct function names, indexed by each node's `name`.
         names: Vec<String>,
         /// Recorded calls, in call order. A node's parent precedes it.
-        nodes: Vec<WireTraceNode>,
+        nodes: Vec<WorkerTraceNode>,
         /// Calls the tracer could not record, plus any trimmed to fit
         /// the worker's trace-node bound. Zero means the tree is complete.
         dropped: u64,
@@ -1395,11 +1391,11 @@ pub enum ProtocolError {
         /// Request carried by the frame.
         actual: u64,
     },
-    /// A trace-selection result belongs to a different selection generation.
-    TraceSelectionGeneration {
+    /// A trace-selection result belongs to a different selection revision.
+    TraceSelectionRevision {
         /// Most recent selection sent to the worker.
         expected: u64,
-        /// Selection generation carried by the result.
+        /// Selection revision carried by the result.
         actual: u64,
     },
     /// A response frame violated lifecycle ordering.
@@ -1470,9 +1466,9 @@ impl fmt::Display for ProtocolError {
                 formatter,
                 "response request {actual} does not match active request {expected}"
             ),
-            Self::TraceSelectionGeneration { expected, actual } => write!(
+            Self::TraceSelectionRevision { expected, actual } => write!(
                 formatter,
-                "trace-selection generation {actual} does not match current generation {expected}"
+                "trace-selection revision {actual} does not match current revision {expected}"
             ),
             Self::FrameOrder { expected, actual } => {
                 write!(
@@ -1570,6 +1566,86 @@ pub fn write_frame<T: Serialize>(writer: &mut impl Write, value: &T) -> Result<(
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct ProtocolHeader {
+    protocol: u32,
+}
+
+/// Decodes a handshake frame after checking its `protocol` field equals
+/// [`PROTOCOL_VERSION`].
+///
+/// Checking `protocol` before deserializing `T` ensures a peer from another
+/// protocol version fails with [`ProtocolError::Version`] even when required
+/// fields differ.
+///
+/// # Errors
+///
+/// - [`ProtocolError::Json`] — `bytes` is not valid JSON or lacks a numeric
+///   `protocol` field.
+/// - [`ProtocolError::Version`] — `protocol` does not equal
+///   [`PROTOCOL_VERSION`].
+pub fn decode_versioned_frame<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ProtocolError> {
+    let header: ProtocolHeader = serde_json::from_slice(bytes)?;
+    if header.protocol != PROTOCOL_VERSION {
+        return Err(ProtocolError::Version {
+            expected: PROTOCOL_VERSION,
+            actual: header.protocol,
+        });
+    }
+    Ok(serde_json::from_slice(bytes)?)
+}
+
+/// Reads one length-prefixed JSON handshake frame bounded by `limit`, checking
+/// `protocol` before decoding `T`. Returns `None` only on clean EOF.
+///
+/// # Errors
+///
+/// - [`ProtocolError::Io`] — the stream failed, or ended inside a frame
+///   (`UnexpectedEof`).
+/// - [`ProtocolError::FrameTooLarge`] — the length prefix exceeds `limit`.
+/// - [`ProtocolError::Json`] — the frame bytes are not valid JSON or lack a
+///   numeric `protocol` field.
+/// - [`ProtocolError::Version`] — `protocol` does not equal
+///   [`PROTOCOL_VERSION`].
+pub fn read_versioned_frame_with_limit<T: DeserializeOwned>(
+    reader: &mut impl Read,
+    limit: usize,
+) -> Result<Option<T>, ProtocolError> {
+    let mut length = [0_u8; 4];
+
+    match reader.read(&mut length[..1]) {
+        Ok(0) => return Ok(None),
+        Ok(1) => {}
+        Ok(_) => unreachable!("one-byte buffer cannot accept more than one byte"),
+        Err(error) => return Err(error.into()),
+    }
+
+    reader.read_exact(&mut length[1..])?;
+
+    let length = u32::from_be_bytes(length) as usize;
+
+    if length > limit {
+        return Err(ProtocolError::FrameTooLarge { length, limit });
+    }
+
+    let mut bytes = vec![0_u8; length];
+    reader.read_exact(&mut bytes)?;
+
+    decode_versioned_frame(&bytes).map(Some)
+}
+
+/// Reads one length-prefixed JSON handshake frame bounded by
+/// [`DEFAULT_FRAME_LIMIT`], checking `protocol` before decoding `T`.
+///
+/// # Errors
+///
+/// Same as [`read_versioned_frame_with_limit`].
+pub fn read_versioned_frame<T: DeserializeOwned>(
+    reader: &mut impl Read,
+) -> Result<Option<T>, ProtocolError> {
+    read_versioned_frame_with_limit(reader, DEFAULT_FRAME_LIMIT)
+}
+
 /// Reads one length-prefixed JSON frame, returning `None` only on clean EOF.
 ///
 /// # Errors
@@ -1618,7 +1694,7 @@ mod trace_frame_tests {
         )
     }
 
-    fn frame(nodes: Vec<WireTraceNode>, names: Vec<String>, dropped: u64) -> WorkerResponseFrame {
+    fn frame(nodes: Vec<WorkerTraceNode>, names: Vec<String>, dropped: u64) -> WorkerResponseFrame {
         WorkerResponseFrame::Trace {
             request_id: 9,
             identity: identity(),
@@ -1635,21 +1711,21 @@ mod trace_frame_tests {
     fn a_trace_frame_round_trips() {
         let original = frame(
             vec![
-                WireTraceNode {
+                WorkerTraceNode {
                     parent: None,
                     name: 0,
                     elapsed_ns: 900,
                     depth: 0,
                     started_ns: 0,
                 },
-                WireTraceNode {
+                WorkerTraceNode {
                     parent: Some(0),
                     name: 1,
                     elapsed_ns: 400,
                     depth: 1,
                     started_ns: 100,
                 },
-                WireTraceNode {
+                WorkerTraceNode {
                     parent: Some(0),
                     name: 1,
                     elapsed_ns: 100,
@@ -1756,7 +1832,7 @@ mod trace_frame_tests {
 
         let shared = frame(
             (0..1_000)
-                .map(|_| WireTraceNode {
+                .map(|_| WorkerTraceNode {
                     parent: Some(0),
                     name: 0,
                     elapsed_ns: 1,
@@ -1783,7 +1859,7 @@ mod trace_frame_tests {
         // than the order of magnitude a names-only comparison would suggest.
         let inlined = serde_json::to_vec(&frame(
             (0..1_000)
-                .map(|index| WireTraceNode {
+                .map(|index| WorkerTraceNode {
                     parent: Some(0),
                     name: index,
                     elapsed_ns: 1,
@@ -1804,11 +1880,11 @@ mod trace_frame_tests {
         );
     }
 
-    /// `Configure` is worker-scoped, so it has no request to name.
+    /// `ConfigureTrace` is worker-scoped, so it has no request to name.
     #[test]
     fn configure_carries_no_request_id() {
-        let configure = WorkerInputFrame::<String>::Configure {
-            generation: 3,
+        let configure = WorkerInputFrame::<String>::ConfigureTrace {
+            revision: 3,
             identity: identity(),
             include: vec!["App\\*".to_string()],
             exclude: Vec::new(),
@@ -1828,7 +1904,7 @@ mod trace_frame_tests {
         let refusal = WorkerResponseFrame::TraceSelectionRefused {
             request_id: 41,
             identity: identity(),
-            generation: 7,
+            revision: 7,
             refusal: TraceSelectionRefusal::ObserverNotRegistered,
         };
         let encoded = serde_json::to_vec(&refusal).expect("encode");
@@ -1840,7 +1916,7 @@ mod trace_frame_tests {
         assert!(matches!(
             decoded,
             WorkerResponseFrame::TraceSelectionRefused {
-                generation: 7,
+                revision: 7,
                 refusal: TraceSelectionRefusal::ObserverNotRegistered,
                 ..
             }
@@ -1869,12 +1945,12 @@ mod tests {
             ),
             runtime: WorkerRuntimeIdentity::try_new("sha256:test", "8.5.0", Vec::new())
                 .expect("valid runtime identity"),
-            extensions: String::new(),
+            extension_fingerprint: String::new(),
         };
 
         assert!(
             ready
-                .validate(
+                .ensure_valid(
                     1,
                     NonZeroU64::new(3).expect("generation"),
                     NonZeroU32::new(42).expect("pid"),
@@ -1882,7 +1958,7 @@ mod tests {
                 .is_ok()
         );
         assert!(matches!(
-            ready.validate(
+            ready.ensure_valid(
                 1,
                 NonZeroU64::new(4).expect("generation"),
                 NonZeroU32::new(42).expect("pid"),
@@ -1891,7 +1967,7 @@ mod tests {
         ));
     }
 
-    fn ready(protocol: u32, extensions: &str) -> WorkerReady {
+    fn ready(protocol: u32, extension_fingerprint: &str) -> WorkerReady {
         WorkerReady {
             protocol,
             identity: WorkerIdentity::new(
@@ -1901,12 +1977,12 @@ mod tests {
             ),
             runtime: WorkerRuntimeIdentity::try_new("sha256:test", "8.5.0", Vec::new())
                 .expect("valid runtime identity"),
-            extensions: extensions.to_string(),
+            extension_fingerprint: extension_fingerprint.to_string(),
         }
     }
 
     fn validate_ready(ready: &WorkerReady) -> Result<WorkerIdentity, ProtocolError> {
-        ready.validate(
+        ready.ensure_valid(
             1,
             NonZeroU64::new(3).expect("generation"),
             NonZeroU32::new(42).expect("pid"),
@@ -1958,8 +2034,8 @@ mod tests {
     }
 
     /// A worker on another protocol version writes a handshake without
-    /// `extensions`. It has to reach `validate` and be refused by version, not
-    /// fail earlier as malformed JSON.
+    /// `extension_fingerprint`. Version-first decoding rejects it by version
+    /// before checking the handshake fields.
     #[test]
     fn a_v6_ready_payload_decodes_and_is_refused_by_version() {
         let v6 = serde_json::json!({
@@ -1971,12 +2047,10 @@ mod tests {
                 "extensions": [],
             },
         });
+        let bytes = serde_json::to_vec(&v6).expect("encode v6 handshake");
 
-        let decoded: WorkerReady = serde_json::from_value(v6).expect("v6 handshake decodes");
-
-        assert_eq!(decoded.extensions, "");
         assert!(matches!(
-            validate_ready(&decoded),
+            decode_versioned_frame::<WorkerReady>(&bytes),
             Err(ProtocolError::Version {
                 expected: 12,
                 actual: 6,
@@ -1997,14 +2071,14 @@ mod tests {
         assert!(matches!(
             error,
             ProtocolError::FieldTooLong {
-                field: "extensions",
+                field: "extension_fingerprint",
                 length: 4097,
                 limit: 4096,
             }
         ));
         assert_eq!(
             error.to_string(),
-            "worker handshake field extensions is 4097 bytes; the limit is 4096"
+            "worker handshake field extension_fingerprint is 4097 bytes; the limit is 4096"
         );
     }
 
@@ -2055,7 +2129,7 @@ mod tests {
                 .expect("read ready")
                 .expect("ready frame");
 
-            assert_eq!(decoded.extensions, fingerprint);
+            assert_eq!(decoded.extension_fingerprint, fingerprint);
             assert!(validate_ready(&decoded).is_ok());
         }
 
@@ -2069,7 +2143,7 @@ mod tests {
                     "php_version": "8.5.0",
                     "extensions": [],
                 },
-                "extensions": "a@1",
+                "extension_fingerprint": "a@1",
             })
         );
     }
@@ -2159,8 +2233,8 @@ mod tests {
         );
         let frames = [
             WorkerInputFrame::request(9, identity, None, String::new()),
-            WorkerInputFrame::Configure {
-                generation: 1,
+            WorkerInputFrame::ConfigureTrace {
+                revision: 1,
                 identity,
                 include: Vec::new(),
                 exclude: Vec::new(),
@@ -2272,7 +2346,7 @@ mod tests {
         let report = WorkerExecutionReport {
             status_code: 503,
             exit_status: 17,
-            php_success: false,
+            succeeded: false,
             finalized_early: true,
             aborted: true,
             client_closed: false,
@@ -2368,9 +2442,9 @@ mod tests {
         .expect("count maximum request");
 
         assert!(maximum.0 > actual);
-        assert!(validate_worker_request_size_with_limit(&payload, maximum.0).is_ok());
+        assert!(ensure_worker_request_size_with_limit(&payload, maximum.0).is_ok());
         assert!(matches!(
-            validate_worker_request_size_with_limit(&payload, maximum.0 - 1),
+            ensure_worker_request_size_with_limit(&payload, maximum.0 - 1),
             Err(ProtocolError::FrameTooLarge { length, limit })
                 if length == maximum.0 && limit == maximum.0 - 1
         ));
@@ -2385,10 +2459,10 @@ mod tests {
             worker_body_frame_chunk_capacity_with_limit(9, identity, limit).expect("body capacity");
         let mut body = vec![u8::MAX; capacity];
 
-        assert!(validate_worker_body_frame_size_with_limit(9, identity, &body, limit).is_ok());
+        assert!(ensure_worker_body_frame_size_with_limit(9, identity, &body, limit).is_ok());
         body.push(u8::MAX);
         assert!(matches!(
-            validate_worker_body_frame_size_with_limit(9, identity, &body, limit),
+            ensure_worker_body_frame_size_with_limit(9, identity, &body, limit),
             Err(ProtocolError::FrameTooLarge { length, limit: 256 }) if length > 256
         ));
     }

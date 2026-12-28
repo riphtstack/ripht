@@ -31,7 +31,7 @@ use std::time::Duration;
 use axum::body::Bytes;
 use ripht_php_protocol::{
     HostCallFailure, HostCallResult, HostDecision, HostDeferral, HostPhase, HostRefusal,
-    HostRequestKind, HostStatusFacts, HostWorkerCounts, WorkerIdentity, validate_host_call_payload,
+    HostRequestKind, HostStatusFacts, HostWorkerCounts, WorkerIdentity, ensure_host_call_payload,
 };
 use tokio::sync::{OnceCell, mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
@@ -129,7 +129,7 @@ impl HostRequestPort {
             );
         };
 
-        if let Err(error) = validate_host_call_payload(&payload) {
+        if let Err(error) = ensure_host_call_payload(&payload) {
             return HostCallResult::failed(HostCallFailure::PayloadTooLarge, error.to_string());
         }
 
@@ -154,7 +154,7 @@ impl HostRequestPort {
         let _abort = AbortOnDrop(task.abort_handle());
 
         match timeout_at(bound, task).await {
-            Ok(Ok(Ok(reply))) => match validate_host_call_payload(&reply) {
+            Ok(Ok(Ok(reply))) => match ensure_host_call_payload(&reply) {
                 Ok(()) => HostCallResult::Ok {
                     payload: reply.into(),
                 },
@@ -372,7 +372,7 @@ fn host_phase(phase: ShutdownPhase) -> HostPhase {
     match phase {
         ShutdownPhase::Running => HostPhase::Running,
         ShutdownPhase::Draining => HostPhase::Draining,
-        ShutdownPhase::Cancelling => HostPhase::Cancelling,
+        ShutdownPhase::Cancelling => HostPhase::Canceling,
         ShutdownPhase::Forced => HostPhase::Forced,
         ShutdownPhase::Stopped => HostPhase::Stopped,
     }

@@ -22,9 +22,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use ripht_php_protocol::{
     DEFAULT_FRAME_LIMIT, ProtocolError, TraceFunctionTypes, TraceTypeSet, TraceValueKind,
-    WireTraceNode, WorkerAbortReason, WorkerExecutionMessage, WorkerExecutionReport,
-    WorkerIdentity, WorkerMessageLevel, WorkerResponseFrame, encode_frame_with_limit,
-    validate_worker_body_frame_size_with_limit, worker_body_frame_chunk_capacity_with_limit,
+    WorkerAbortReason, WorkerExecutionMessage, WorkerExecutionReport, WorkerIdentity,
+    WorkerMessageLevel, WorkerResponseFrame, WorkerTraceNode, encode_frame_with_limit,
+    ensure_worker_body_frame_size_with_limit, worker_body_frame_chunk_capacity_with_limit,
     write_frame,
 };
 use ripht_php_sapi::{
@@ -602,7 +602,7 @@ fn body_chunk_length<W>(shared: &Shared<W>, bytes: &[u8]) -> Result<usize, Worke
         shared.frame_limit,
     )?;
     let length = bytes.len().min(capacity);
-    validate_worker_body_frame_size_with_limit(
+    ensure_worker_body_frame_size_with_limit(
         shared.request_id,
         shared.identity,
         &bytes[..length],
@@ -639,7 +639,7 @@ fn worker_report(report: ExecutionReport) -> Result<WorkerExecutionReport, Worke
     Ok(WorkerExecutionReport {
         status_code: report.status_code,
         exit_status: report.exit_status,
-        php_success: report.php_success,
+        succeeded: report.php_success,
         finalized_early: report.finalized_early,
         aborted: report.aborted,
         client_closed: report.client_closed,
@@ -657,7 +657,7 @@ fn worker_report(report: ExecutionReport) -> Result<WorkerExecutionReport, Worke
 /// Sends every node the engine captured without imposing a second cap here.
 pub(crate) fn worker_trace(
     trace: &ripht_php_sapi::FunctionTrace,
-) -> Option<(Vec<String>, Vec<WireTraceNode>)> {
+) -> Option<(Vec<String>, Vec<WorkerTraceNode>)> {
     if trace.nodes().is_empty() {
         return None;
     }
@@ -679,7 +679,7 @@ pub(crate) fn worker_trace(
                     .is_none_or(|parent| u32::try_from(parent).is_ok()),
                 "a node's parent index does not fit the wire"
             );
-            WireTraceNode {
+            WorkerTraceNode {
                 parent: node.parent.and_then(|parent| u32::try_from(parent).ok()),
                 name: *name,
                 elapsed_ns: node.elapsed_ns,
@@ -1167,7 +1167,7 @@ mod tests {
                 assert!(chunks.is_empty(), "ordinary body escaped before finish");
             }
             for chunk in chunks {
-                validate_worker_body_frame_size_with_limit(7, identity(), chunk, 160)
+                ensure_worker_body_frame_size_with_limit(7, identity(), chunk, 160)
                     .expect("bounded body frame");
             }
         }
@@ -1200,7 +1200,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(actual, body);
         for chunk in chunks {
-            validate_worker_body_frame_size_with_limit(7, identity(), chunk, 160)
+            ensure_worker_body_frame_size_with_limit(7, identity(), chunk, 160)
                 .expect("bounded body frame");
         }
         assert!(matches!(
@@ -1258,7 +1258,7 @@ mod tests {
     fn a_trace_at_the_engine_cap_fits_the_frame_limit() {
         let cap = ripht_php_sapi::MAX_TRACE_NODES as usize;
         let nodes = (0..cap)
-            .map(|index| WireTraceNode {
+            .map(|index| WorkerTraceNode {
                 parent: index
                     .checked_sub(1)
                     .and_then(|value| u32::try_from(value).ok()),

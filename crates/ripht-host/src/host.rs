@@ -33,7 +33,7 @@ use crate::{
 };
 use ripht_php_protocol::{
     DEFAULT_FRAME_LIMIT, ProtocolError, TraceFunctionTypes, WorkerIdentity, WorkerResponseFrame,
-    validate_worker_request_size_with_limit,
+    ensure_worker_request_size_with_limit,
 };
 
 /// Reason a PHP response stopped before finishing normally.
@@ -454,7 +454,7 @@ impl PhpExecutionReport {
         Self {
             status_code: value.status_code,
             exit_status: value.exit_status,
-            php_success: value.php_success,
+            php_success: value.succeeded,
             finalized_early: value.finalized_early,
             aborted: value.aborted,
             client_closed: value.client_closed,
@@ -1422,7 +1422,7 @@ fn validate_payload_size<T: Serialize + ?Sized>(
     payload: &T,
     limit: usize,
 ) -> Result<(), RuntimeError> {
-    match validate_worker_request_size_with_limit(payload, limit) {
+    match ensure_worker_request_size_with_limit(payload, limit) {
         Err(ProtocolError::FrameTooLarge { length, limit }) => {
             Err(RuntimeError::RequestPayloadTooLarge { length, limit })
         }

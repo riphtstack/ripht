@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use ripht_php_protocol::{
     HOST_CALL_FRAME_LIMIT, HOST_REQUEST_FRAME_LIMIT, HostCallFailure, HostCallResult, HostDecision,
-    HostRequestKind, WorkerIdentity, WorkerResponseFrame, validate_host_call_payload,
+    HostRequestKind, WorkerIdentity, WorkerResponseFrame, ensure_host_call_payload,
 };
 use ripht_php_sapi::ExecutionControl;
 
@@ -254,7 +254,7 @@ impl HostPort {
     /// Like [`request`](Self::request), this does not clamp `timeout` to PHP's
     /// `max_execution_time`.
     pub fn call(&self, name: &str, payload: &[u8], timeout: Duration) -> HostCallResult {
-        if validate_host_call_payload(payload).is_err() {
+        if ensure_host_call_payload(payload).is_err() {
             return payload_too_large("the call", payload.len());
         }
 
@@ -274,7 +274,7 @@ impl HostPort {
 
         match outcome {
             HostCallOutcome::Reply(HostCallResult::Ok { payload })
-                if validate_host_call_payload(&payload).is_err() =>
+                if ensure_host_call_payload(&payload).is_err() =>
             {
                 payload_too_large("the reply", payload.len())
             }

@@ -123,20 +123,20 @@ pub use worker_response::{
 /// SAPI request builder. Call [`RequestMapError::classification`] to decide
 /// whether to answer with HTTP `400` or `500`.
 pub fn execution_context(frame: &PhpRequestFrame) -> Result<ExecutionContext, RequestMapError> {
-    frame.validate()?;
+    frame.ensure_valid()?;
 
     let method = Method::from_bytes(frame.method().as_bytes())?;
     let uri = frame.request_uri().parse::<Uri>()?;
     let connection = frame
         .connection()
         .ok_or(RequestMapError::MissingConnectionMetadata)?;
-    let projection = project_headers(frame, frame.body().len(), connection.tls())?;
+    let projection = project_headers(frame, frame.body().len(), connection.is_tls())?;
     let development = frame.development_server();
     let router = development.and_then(|development| development.router.as_ref());
     let (document_root, script) = match router {
         // The router runs instead of the script, which php names as
         // `SCRIPT_FILENAME` when the path found one, and the router otherwise.
-        Some(router) if !router.then_script => {
+        Some(router) if !router.runs_script_on_decline => {
             let document_root = canonical_document_root(frame.document_root())?;
             let named = if router.target_found {
                 frame.script_filename()
@@ -173,7 +173,7 @@ pub fn execution_context(frame: &PhpRequestFrame) -> Result<ExecutionContext, Re
         .remote_addr(connection.remote_addr().ip().to_string())
         .remote_port(connection.remote_addr().port())
         .server_protocol(frame.protocol())
-        .https(connection.tls());
+        .https(connection.is_tls());
 
     if !frame.path_info().is_empty() {
         request = request.path_info(frame.path_info());
@@ -200,7 +200,7 @@ pub fn execution_context(frame: &PhpRequestFrame) -> Result<ExecutionContext, Re
     if let Some(router) = router {
         context.router = Some(ScriptRouter {
             script: dunce::canonicalize(&router.script).map_err(RequestMapError::Script)?,
-            then_script: router.then_script,
+            then_script: router.runs_script_on_decline,
         });
     }
     Ok(context)
@@ -1029,7 +1029,7 @@ mod tests {
 
         let mut value = frame_value(&root, &script);
         value["development_server"] = json!({ "router": {
-            "script": router, "then_script": true, "target_found": true
+            "script": router, "runs_script_on_decline": true, "target_found": true
         }});
         let context = execution_context(&serde_json::from_value(value).unwrap()).expect("script");
         assert_eq!(context.script_path, dunce::canonicalize(&script).unwrap());
@@ -1045,7 +1045,7 @@ mod tests {
         // the document root.
         let mut value = frame_value(&root, &router);
         value["development_server"] = json!({ "router": {
-            "script": router, "then_script": true, "target_found": true
+            "script": router, "runs_script_on_decline": true, "target_found": true
         }});
         assert!(matches!(
             execution_context(&serde_json::from_value(value).unwrap()),
@@ -1055,7 +1055,7 @@ mod tests {
         // Nothing found: the router is the script php names.
         let mut value = frame_value(&root, &root);
         value["development_server"] = json!({ "router": {
-            "script": router, "then_script": false, "target_found": false
+            "script": router, "runs_script_on_decline": false, "target_found": false
         }});
         let context = execution_context(&serde_json::from_value(value).unwrap()).expect("router");
         assert_eq!(context.script_path, router_path);

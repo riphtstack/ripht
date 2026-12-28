@@ -14,8 +14,8 @@ use std::path::Path;
 use http::{HeaderMap, Method, Uri, Version};
 use serde::{Deserialize, Serialize};
 
-/// Current schema version for [`PhpRequestFrame`] payloads (`3`).
-pub const PHP_REQUEST_FRAME_VERSION: u32 = 3;
+/// Current schema version for [`PhpRequestFrame`] payloads (`4`).
+pub const PHP_REQUEST_FRAME_VERSION: u32 = 4;
 
 /// Client and listener socket metadata observed on an incoming HTTP connection.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -50,7 +50,7 @@ impl ConnectionMetadata {
     }
 
     /// Returns `true` if the listener terminated TLS for this connection.
-    pub fn tls(self) -> bool {
+    pub fn is_tls(self) -> bool {
         self.tls
     }
 }
@@ -116,7 +116,7 @@ pub struct PhpRequestRouter {
     /// If `true`, execute the resolved PHP script when the router returns
     /// `false`; if `false`, send [`WorkerResponseFrame::RouterDeclined`](crate::WorkerResponseFrame::RouterDeclined)
     /// so the host serves the static file or fallback itself.
-    pub then_script: bool,
+    pub runs_script_on_decline: bool,
     /// Whether the request URI resolved to an existing file on disk. When
     /// `false`, PHP reports the router path as `SCRIPT_FILENAME`.
     pub target_found: bool,
@@ -125,7 +125,7 @@ pub struct PhpRequestRouter {
 /// Validated, versioned HTTP request payload delivered to a PHP worker.
 ///
 /// Built on the host with [`PhpRequestFrame::from_http_parts`] and validated
-/// again on the worker with [`PhpRequestFrame::validate`] before mapping into
+/// again on the worker with [`PhpRequestFrame::ensure_valid`] before mapping into
 /// PHP `$_SERVER` variables and request input.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct PhpRequestFrame {
@@ -159,7 +159,7 @@ impl PhpRequestFrame {
     ///
     /// Returns [`PhpRequestFrameError::UnsupportedHttpVersion`] if
     /// `parts.version` has no CGI `HTTP/x.y` name, or any validation error from
-    /// [`PhpRequestFrame::validate`].
+    /// [`PhpRequestFrame::ensure_valid`].
     pub fn from_http_parts(parts: PhpRequestParts<'_>) -> Result<Self, PhpRequestFrameError> {
         let frame = Self {
             version: PHP_REQUEST_FRAME_VERSION,
@@ -178,7 +178,7 @@ impl PhpRequestFrame {
             connection: parts.connection,
             development_server: parts.development_server,
         };
-        frame.validate()?;
+        frame.ensure_valid()?;
         Ok(frame)
     }
 
@@ -202,7 +202,7 @@ impl PhpRequestFrame {
     ///   start with `/` or contains `?` or `#`.
     /// - [`PhpRequestFrameError::InvalidPathInfo`] — non-empty `path_info` does
     ///   not start with `/` or contains `?` or `#`.
-    pub fn validate(&self) -> Result<(), PhpRequestFrameError> {
+    pub fn ensure_valid(&self) -> Result<(), PhpRequestFrameError> {
         if self.version != PHP_REQUEST_FRAME_VERSION {
             return Err(PhpRequestFrameError::Version {
                 expected: PHP_REQUEST_FRAME_VERSION,
@@ -472,7 +472,7 @@ mod tests {
         frame.development_server = Some(PhpDevelopmentServer {
             router: Some(PhpRequestRouter {
                 script: "/srv/router.php".to_string(),
-                then_script: true,
+                runs_script_on_decline: true,
                 target_found: false,
             }),
             server_name: Some("localhost".to_string()),
@@ -518,7 +518,7 @@ mod tests {
         frame.version += 1;
 
         assert_eq!(
-            frame.validate(),
+            frame.ensure_valid(),
             Err(PhpRequestFrameError::Version {
                 expected: PHP_REQUEST_FRAME_VERSION,
                 actual: PHP_REQUEST_FRAME_VERSION + 1,
@@ -531,31 +531,37 @@ mod tests {
         let mut frame = sample_frame();
         frame.query_string = "different=1".to_string();
         assert_eq!(
-            frame.validate(),
+            frame.ensure_valid(),
             Err(PhpRequestFrameError::InvalidRequestUri)
         );
 
         let mut frame = sample_frame();
         frame.protocol = "HTTP/9".to_string();
-        assert_eq!(frame.validate(), Err(PhpRequestFrameError::InvalidProtocol));
+        assert_eq!(
+            frame.ensure_valid(),
+            Err(PhpRequestFrameError::InvalidProtocol)
+        );
 
         let mut frame = sample_frame();
         frame.target_scheme = Some("ftp".to_string());
         assert_eq!(
-            frame.validate(),
+            frame.ensure_valid(),
             Err(PhpRequestFrameError::InvalidTargetScheme)
         );
 
         let mut frame = sample_frame();
         frame.script_name = "index.php".to_string();
         assert_eq!(
-            frame.validate(),
+            frame.ensure_valid(),
             Err(PhpRequestFrameError::InvalidScriptName)
         );
 
         let mut frame = sample_frame();
         frame.path_info = "users".to_string();
-        assert_eq!(frame.validate(), Err(PhpRequestFrameError::InvalidPathInfo));
+        assert_eq!(
+            frame.ensure_valid(),
+            Err(PhpRequestFrameError::InvalidPathInfo)
+        );
     }
 
     #[test]

@@ -126,7 +126,7 @@ fn development_server(
                 .map_err(|_| RequestProjectionError::NonUtf8ScriptFilename)?;
             Ok(PhpRequestRouter {
                 script,
-                then_script,
+                runs_script_on_decline: then_script,
                 target_found: router.target_found,
             })
         })
@@ -185,7 +185,7 @@ pub fn project_request(
         ConnectionMetadata::new(
             metadata.remote_addr(),
             metadata.local_addr(),
-            metadata.tls(),
+            metadata.is_tls(),
         )
     });
 

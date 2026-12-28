@@ -195,7 +195,7 @@ fn verify_pre_execution_completion() -> Result<(), Box<dyn std::error::Error>> {
     let report = session.complete_without_execution(error_report(400), completed)?;
 
     assert_eq!(report.status_code, 400);
-    assert!(!report.php_success);
+    assert!(!report.succeeded);
     assert!(matches!(
         &writer.frames()?[..],
         [
@@ -205,7 +205,7 @@ fn verify_pre_execution_completion() -> Result<(), Box<dyn std::error::Error>> {
             WorkerResponseFrame::RequestDone { report, .. },
         ] if bytes == b"bad request\n"
             && report.status_code == 400
-            && !report.php_success
+            && !report.succeeded
     ));
 
     let writer = SharedBuffer::default();
@@ -234,7 +234,7 @@ fn error_report(status: u16) -> WorkerExecutionReport {
     WorkerExecutionReport {
         status_code: status,
         exit_status: 1,
-        php_success: false,
+        succeeded: false,
         finalized_early: false,
         aborted: false,
         client_closed: false,

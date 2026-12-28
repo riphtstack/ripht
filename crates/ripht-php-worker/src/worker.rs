@@ -58,7 +58,7 @@ use crate::{
 use ripht_php_protocol::PhpRequestFrame;
 use ripht_php_protocol::{
     PROTOCOL_VERSION, WorkerExecutionReport, WorkerIdentity, WorkerInit, WorkerReady,
-    WorkerRuntimeIdentity, WorkerStartupFailed, read_frame, write_frame,
+    WorkerRuntimeIdentity, WorkerStartupFailed, read_versioned_frame, write_frame,
 };
 
 /// Environment variable that marks a process as a Ripht worker.
@@ -374,7 +374,7 @@ where
         }
         #[cfg(unix)]
         let mut requests = request_stream().map_err(WorkerError::RequestStream)?;
-        let init: WorkerInit<I> = read_frame(&mut requests)
+        let init: WorkerInit<I> = read_versioned_frame(&mut requests)
             .map_err(WorkerError::Init)?
             .ok_or(WorkerError::MissingInit)?;
 
@@ -430,7 +430,7 @@ impl RequestLoop {
                 protocol: PROTOCOL_VERSION,
                 identity,
                 runtime,
-                extensions: self.extensions,
+                extension_fingerprint: self.extensions,
             },
         )
         .map_err(WorkerError::Ready)?;
@@ -465,7 +465,7 @@ impl RequestLoop {
                         &ripht_php_protocol::WorkerResponseFrame::TraceSelectionRefused {
                             request_id: request.request_id(),
                             identity: request.identity(),
-                            generation,
+                            revision: generation,
                             refusal: trace_selection_refusal(error),
                         },
                     )
@@ -1249,7 +1249,7 @@ mod tests {
 
         assert_eq!(report.status_code, 400);
         assert_eq!(report.exit_status, 1);
-        assert!(!report.php_success);
+        assert!(!report.succeeded);
         assert!(!report.aborted, "the response was delivered in full");
         assert!(report.abort_reason.is_none());
     }
