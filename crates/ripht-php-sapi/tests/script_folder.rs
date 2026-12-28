@@ -127,6 +127,18 @@ fn a_cli_request_runs_in_the_processs_folder() {
 }
 
 #[test]
+fn a_cli_scripts_chdir_stays() {
+    let application = Application::new("chdir('public');");
+    let request = CliRequest::new()
+        .build("public/index.php")
+        .expect("a CLI request");
+
+    printed(request);
+
+    assert_eq!(process_folder(), application.public());
+}
+
+#[test]
 fn a_program_the_script_starts_runs_in_the_scripts_folder() {
     let application = Application::new(
         "echo trim(shell_exec(PHP_OS_FAMILY === 'Windows' ? 'cd' : 'pwd -P'));",
@@ -184,32 +196,41 @@ fn shutdown_functions_run_in_the_processs_folder() {
 #[test]
 fn a_router_runs_in_the_processs_folder() {
     let application = Application::new("echo getcwd();");
-    let router = application
-        .root()
-        .join("router.php");
-    std::fs::write(
-        &router,
-        "<?php echo getcwd(), '|'; chdir('/'); return false;",
-    )
-    .expect("write the router");
-    let routed = |runs_script_on_decline| {
+    let root = application.root();
+    let tools = root.join("tools");
+    std::fs::create_dir(&tools).expect("create the router's folder");
+    let routed = |answer: &str| {
+        std::fs::write(
+            tools.join("router.php"),
+            format!(
+                "<?php
+                echo getcwd(), '|';
+                register_shutdown_function(fn () => print('|' . getcwd()));
+                chdir('/');
+                return {answer};"
+            ),
+        )
+        .expect("write the router");
         let mut request = application.web_request();
         request.router = Some(ScriptRouter {
-            script: "router.php".into(),
-            runs_script_on_decline,
+            script: "tools/router.php".into(),
+            runs_script_on_decline: true,
         });
         printed(request)
     };
-    let root = application.root();
+    let (root, public) = (root.display(), application.public());
 
     assert_eq!(
-        routed(true),
-        format!("{}|{}", root.display(), application.public().display())
+        routed("false"),
+        format!("{root}|{}|{root}", public.display()),
+        "the script runs after the router"
     );
-    assert_eq!(process_folder(), root);
-
-    routed(false);
-    assert_eq!(process_folder(), root, "the router ran alone");
+    assert_eq!(
+        routed("true"),
+        format!("{root}||{root}"),
+        "the router runs alone"
+    );
+    assert_eq!(process_folder(), application.root());
 }
 
 /// Windows refuses the new name. Elsewhere the process stays in the folder, and
