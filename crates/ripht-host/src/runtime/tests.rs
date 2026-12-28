@@ -810,12 +810,19 @@ async fn spawn_failure_returns_exact_live_child_without_inline_cleanup() {
         .with_process_fault_control(&faults);
 
     let started = tokio::time::Instant::now();
-    let failure =
-        match ChildWorker::spawn(&command, 0, NonZeroU64::MIN, (), Duration::from_millis(20)).await
-        {
-            Ok(_) => panic!("sleep never emits a worker handshake"),
-            Err(failure) => failure,
-        };
+    let failure = match ChildWorker::spawn(
+        &command,
+        0,
+        NonZeroU64::MIN,
+        (),
+        Duration::from_millis(20),
+        std::future::pending(),
+    )
+    .await
+    {
+        Ok(_) => panic!("sleep never emits a worker handshake"),
+        Err(failure) => failure,
+    };
     assert!(started.elapsed() < Duration::from_millis(250));
     let (error, retained) = failure.into_parts();
     assert!(matches!(error, RuntimeError::StartupTimeout));

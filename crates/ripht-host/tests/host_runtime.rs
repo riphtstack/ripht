@@ -1348,6 +1348,40 @@ async fn a_drain_replaces_a_crashed_worker_while_requests_are_queued() {
 }
 
 #[tokio::test]
+async fn a_shutdown_cancels_a_start_in_progress() {
+    for request in [drain(), ShutdownRequest::forced(None)] {
+        let temp = TempDir::new().expect("tempdir");
+        let marker = temp.path().join("pids");
+        let runtime = HostRuntime::start(
+            config(1, 1, 10, Duration::from_secs(30), Duration::from_secs(30)),
+            vec![command("hang-replacement", &marker)],
+            init("canceled start"),
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime");
+        assert!(
+            runtime
+                .dispatch("/crash".to_string(), TextAdapter::new())
+                .await
+                .is_err()
+        );
+        wait_for_workers(&runtime, "the replacement to start", |_| {
+            marker_pids(&marker).len() == 2
+        })
+        .await;
+
+        let outcome = tokio::time::timeout(Duration::from_secs(5), runtime.shutdown(request))
+            .await
+            .expect("a shutdown that ends before the start limit")
+            .expect("shutdown");
+
+        assert_eq!(outcome.snapshot.phase, ShutdownPhase::Stopped);
+        assert_all_reaped(&marker);
+    }
+}
+
+#[tokio::test]
 async fn a_drain_ends_a_roll_and_refuses_the_next() {
     let temp = TempDir::new().expect("tempdir");
     let (runtime, marker) = start_holding(&temp, 1).await;

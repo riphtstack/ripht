@@ -37,7 +37,7 @@ use ripht_php_protocol::{HostDecision, HostRefusal, WorkerIdentity};
 #[cfg(unix)]
 use {
     super::{Supervisor, cleanup_bootstrap_children},
-    crate::host::slot::{OwnedChild, run_slot},
+    crate::host::slot::{OwnedChild, StartLimits, run_slot},
     crate::host::{TraceConfiguration, TracePatterns},
     crate::runtime::{ChildWorker, WorkerCommand},
     tokio::sync::Mutex,
@@ -374,6 +374,7 @@ fn deadline_runtime(
         idle_since: BTreeMap::new(),
         stopping: BTreeMap::new(),
         pending_spawns: BTreeMap::new(),
+        starts_canceled: watch::channel(false).0,
         stop_failures: FailureLedger::default(),
         retained_exits: BTreeMap::new(),
         retained_failure_ops: BTreeMap::new(),
@@ -831,7 +832,10 @@ fn runtime_with_real_children(
             Arc::clone(&owner),
             command.clone(),
             Arc::new(()),
-            Duration::from_secs(1),
+            StartLimits {
+                timeout: Duration::from_secs(1),
+                canceled: watch::channel(false).1,
+            },
             slot_rx,
             event_tx.clone(),
         ));

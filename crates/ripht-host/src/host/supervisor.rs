@@ -29,8 +29,8 @@ use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use super::slot::{
-    OwnedChild, SharedChild, SlotCommand, SlotEvent, SlotExit, TRACE_CONFIGURATION_TIMEOUT,
-    finish_slot, run_slot,
+    OwnedChild, SharedChild, SlotCommand, SlotEvent, SlotExit, StartLimits,
+    TRACE_CONFIGURATION_TIMEOUT, finish_slot, run_slot,
 };
 use super::{
     AdmissionCapacity, AdmissionCommand, BackgroundFailures, ShutdownCompletion, ShutdownOutcome,
@@ -522,6 +522,8 @@ struct SupervisorRuntime<I, P> {
     idle_since: BTreeMap<u32, tokio::time::Instant>,
     stopping: Stopping,
     pending_spawns: BTreeMap<u32, SpawnIntent>,
+    /// Set once a shutdown has no request left for a starting worker.
+    starts_canceled: watch::Sender<bool>,
     stop_failures: FailureLedger,
     retained_exits: BTreeMap<u32, OwnedChild>,
     retained_failure_ops: BTreeMap<u32, OperationId>,
@@ -590,7 +592,7 @@ where
         let mut children = BTreeMap::new();
         for (slot_id, command) in &self.commands {
             let spawning = tokio::time::Instant::now();
-            match ChildWorker::spawn_until(
+            match ChildWorker::spawn(
                 command,
                 *slot_id,
                 NonZeroU64::MIN,
@@ -656,6 +658,11 @@ where
             }
         }
         let (event_tx, event_rx) = mpsc::channel(event_capacity);
+        let (starts_canceled, canceled) = watch::channel(false);
+        let start_limits = StartLimits {
+            timeout: self.config.startup_timeout(),
+            canceled,
+        };
         let mut slots = BTreeMap::new();
         let mut slot_tasks = JoinSet::new();
         let mut slot_owners = BTreeMap::new();
@@ -677,7 +684,7 @@ where
                 Arc::clone(&owner),
                 command,
                 Arc::clone(&self.init),
-                self.config.startup_timeout(),
+                start_limits.clone(),
                 slot_rx,
                 event_tx.clone(),
             ));
@@ -730,6 +737,7 @@ where
             idle_since,
             stopping: BTreeMap::new(),
             pending_spawns: BTreeMap::new(),
+            starts_canceled,
             stop_failures: FailureLedger::default(),
             retained_exits: BTreeMap::new(),
             retained_failure_ops: BTreeMap::new(),
@@ -1560,6 +1568,7 @@ where
         {
             return;
         }
+        self.starts_canceled.send_replace(true);
         let now = tokio::time::Instant::now();
         let requested_deadline = if self.pool.shutdown_snapshot().phase == ShutdownPhase::Forced {
             now
@@ -1605,9 +1614,9 @@ where
         // and `stop_live_slots` can only address a slot by pid — so a slot whose
         // spawn has not resolved is counted yet unreachable, and the gate waits
         // on a stop that is never sent. Dropping the command sender is the one
-        // stop that reaches such a slot: the actor breaks out at its next
-        // command receive and `finish_slot` stops and reaps whatever child it
-        // ends up holding.
+        // stop that reaches such a slot: its canceled start ends, the actor
+        // breaks out at its next command receive and `finish_slot` stops and
+        // reaps whatever child it ends up holding.
         //
         // No process outlives this: the emptiness checks below, not the pool
         // count, are what prove every actor has joined and surrendered its
@@ -2427,6 +2436,9 @@ fn handle_spawn_failed<P>(
             retry_in = Some(after);
         }
         apply_exit(slot_id, action, pending_spawns, operations);
+    }
+    if matches!(error, RuntimeError::StartupInterrupted) {
+        return Some(error);
     }
     let (exit_code, signal) = match &error {
         RuntimeError::WorkerExitedBeforeReady(status) => exit_fields(*status),

@@ -12,7 +12,7 @@ use std::time::Duration;
 use tokio::sync::{Mutex, mpsc};
 
 #[cfg(unix)]
-use super::{OwnedChild, SlotCommand, SlotEvent, run_slot};
+use super::{OwnedChild, SlotCommand, SlotEvent, StartLimits, run_slot};
 #[cfg(unix)]
 use crate::WorkerExit;
 #[cfg(unix)]
@@ -26,6 +26,14 @@ fn a_stale_identity_is_rejected() {
     let stale = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
 
     assert!(!matches_expected_identity(Some(current), stale));
+}
+
+#[cfg(unix)]
+fn start_limits() -> StartLimits {
+    StartLimits {
+        timeout: Duration::from_secs(1),
+        canceled: tokio::sync::watch::channel(false).1,
+    }
 }
 
 #[cfg(unix)]
@@ -66,7 +74,7 @@ async fn closed_event_channel_returns_live_child_after_cleanup_failure() {
         owner,
         command,
         Arc::new(()),
-        Duration::from_secs(1),
+        start_limits(),
         command_rx,
         events,
     )
@@ -113,7 +121,7 @@ async fn actor_panic_returns_live_child_until_confirmed_reap() {
         owner,
         command,
         Arc::new(()),
-        Duration::from_secs(1),
+        start_limits(),
         command_rx,
         events,
     )
@@ -155,7 +163,7 @@ async fn actor_cancellation_leaves_child_in_supervisor_owner() {
         Arc::clone(&owner),
         command,
         Arc::new(()),
-        Duration::from_secs(1),
+        start_limits(),
         command_rx,
         events,
     ));
@@ -176,7 +184,16 @@ async fn actor_cancellation_leaves_child_in_supervisor_owner() {
 async fn startup_deadline_overflow_precedes_process_spawn() {
     let command =
         WorkerCommand::new(std::path::PathBuf::from("/bin/true")).expect("absolute command");
-    let failure = match ChildWorker::spawn(&command, 0, NonZeroU64::MIN, (), Duration::MAX).await {
+    let failure = match ChildWorker::spawn(
+        &command,
+        0,
+        NonZeroU64::MIN,
+        (),
+        Duration::MAX,
+        std::future::pending(),
+    )
+    .await
+    {
         Ok(_) => panic!("deadline overflow accepted"),
         Err(failure) => failure,
     };

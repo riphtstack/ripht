@@ -553,26 +553,9 @@ impl ChildWorker {
         })
     }
 
-    /// Spawns and validates one exact worker generation handshake.
+    /// Spawns a worker and validates the handshake of its exact generation,
+    /// unless `cancelled` ends first.
     pub(crate) async fn spawn<T: Serialize>(
-        command: &WorkerCommand,
-        slot_id: u32,
-        generation: NonZeroU64,
-        payload: T,
-        timeout: Duration,
-    ) -> Result<Self, Box<SpawnFailure>> {
-        Self::spawn_until(
-            command,
-            slot_id,
-            generation,
-            payload,
-            timeout,
-            std::future::pending(),
-        )
-        .await
-    }
-
-    pub(crate) async fn spawn_until<T: Serialize>(
         command: &WorkerCommand,
         slot_id: u32,
         generation: NonZeroU64,

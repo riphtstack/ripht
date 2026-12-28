@@ -349,6 +349,7 @@ async fn prove_forked_workers() -> Outcome {
     no_template_is_published_when_the_second_fails_to_start(root.path()).await?;
     a_second_template_lost_mid_roll_ends_the_roll(root.path()).await?;
     a_template_still_starting_at_shutdown_is_stopped_unpublished(root.path()).await?;
+    a_shutdown_cancels_the_start_of_a_replacement_template(root.path()).await?;
     an_older_preparation_never_publishes_after_a_newer_roll_fails(root.path()).await?;
 
     eprintln!("forked_workers: passed");
@@ -971,6 +972,38 @@ async fn a_template_still_starting_at_shutdown_is_stopped_unpublished(root: &Pat
     .await?;
     std::fs::remove_file(&slow)?;
     served.stop().await
+}
+
+async fn a_shutdown_cancels_the_start_of_a_replacement_template(root: &Path) -> Outcome {
+    let slow = root.join("slow");
+    let served = Pool {
+        slow_while: Some(slow.clone()),
+        ..Pool::forked(2)
+    }
+    .start(root)
+    .await?;
+    let template = parent(
+        *served
+            .idle_pids(&BTreeSet::new())
+            .await?
+            .first()
+            .ok_or("no worker")?,
+    )?;
+    std::fs::write(&slow, "")?;
+    signal(template, libc::SIGKILL);
+    let starting = starting_template(&slow).await?;
+
+    tokio::time::timeout(Duration::from_secs(5), served.stop())
+        .await
+        .map_err(|_| "the shutdown waited for the starting template")??;
+
+    wait_for(
+        || !is_alive(starting),
+        "the starting template to be stopped",
+    )
+    .await?;
+    std::fs::remove_file(&slow)?;
+    Ok(())
 }
 
 async fn an_older_preparation_never_publishes_after_a_newer_roll_fails(root: &Path) -> Outcome {

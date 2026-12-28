@@ -17,7 +17,7 @@ use serde::Serialize;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
 use super::supervisor::{OperationId, SpawnIntent};
-use super::{TraceConfiguration, Work};
+use super::{TraceConfiguration, Work, startup_cancelled};
 use crate::WorkerExit;
 use crate::access::AccessObserver;
 use crate::pool::{Job, Lease};
@@ -29,9 +29,9 @@ use crate::runtime::{
 use ripht_php_protocol::WORKER_ROLL_ENV;
 use ripht_php_protocol::WorkerIdentity;
 
-// Retry cadence for the three externally-paced operations: respawning
-// after a failed spawn, reaping a child that has not exited yet, and
-// re-sending a stop that could not be delivered.
+// Retry cadence for the three externally-paced operations: reaping the child
+// of a failed spawn, reaping a child that has not exited yet, and re-sending
+// a stop that could not be delivered.
 const FAILED_SPAWN_RETRY_DELAY: Duration = Duration::from_millis(100);
 const CHILD_WAIT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const STOP_RETRY_DELAY: Duration = Duration::from_millis(100);
@@ -182,11 +182,18 @@ enum SlotFlow {
     Break,
 }
 
+/// What ends a worker's start before the worker is ready.
+#[derive(Clone)]
+pub(super) struct StartLimits {
+    pub(super) timeout: Duration,
+    pub(super) canceled: watch::Receiver<bool>,
+}
+
 struct SlotActor<I, P> {
     slot_id: u32,
     command: WorkerCommand,
     init: Arc<I>,
-    startup_timeout: Duration,
+    start_limits: StartLimits,
     commands: mpsc::Receiver<SlotCommand<P>>,
     events: mpsc::Sender<SlotEvent<P>>,
     failed_retry_at: Option<tokio::time::Instant>,
@@ -205,7 +212,7 @@ pub(super) async fn run_slot<I, P>(
     owner: SharedChild,
     command: WorkerCommand,
     init: Arc<I>,
-    startup_timeout: Duration,
+    start_limits: StartLimits,
     commands: mpsc::Receiver<SlotCommand<P>>,
     events: mpsc::Sender<SlotEvent<P>>,
 ) -> SlotExit
@@ -218,7 +225,7 @@ where
         slot_id,
         command,
         init,
-        startup_timeout,
+        start_limits,
         commands,
         events,
         failed_retry_at: None,
@@ -457,7 +464,8 @@ where
             self.slot_id,
             intent.generation,
             self.init.as_ref().clone(),
-            self.startup_timeout,
+            self.start_limits.timeout,
+            startup_cancelled(Some(&mut self.start_limits.canceled)),
         )
         .await
         {
