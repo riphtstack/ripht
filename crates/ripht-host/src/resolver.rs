@@ -2041,7 +2041,7 @@ mod tests {
         ));
         assert_eq!(
             error.to_string(),
-            "[serve] router `absent.php` must be an existing file"
+            "[serve] router script `absent.php` must be an existing file"
         );
         assert!(std::error::Error::source(&error).is_none());
 

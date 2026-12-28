@@ -498,7 +498,7 @@ mod tests {
 
         assert_eq!(
             serde_json::to_string(&request).expect("serialize attach request"),
-            r#"{"version":2,"generation":41,"client":{"pid":72,"start_token":93},"sequence":1,"command":{"kind":"attach","role":"event_worker"}}"#,
+            r#"{"version":3,"run_id":41,"client":{"pid":72,"start_token":93},"sequence":1,"command":{"kind":"attach","role":"event_worker"}}"#,
         );
     }
 
@@ -517,7 +517,7 @@ mod tests {
 
         assert_eq!(
             serde_json::to_string(&request).expect("serialize accept-stop request"),
-            r#"{"version":2,"generation":41,"client":{"pid":72,"start_token":93},"sequence":4,"command":{"kind":"accept_stop"}}"#,
+            r#"{"version":3,"run_id":41,"client":{"pid":72,"start_token":93},"sequence":4,"command":{"kind":"accept_stop"}}"#,
         );
     }
 
@@ -541,14 +541,14 @@ mod tests {
 
         assert_eq!(
             serde_json::to_string(&response).expect("serialize state response"),
-            r#"{"version":2,"generation":41,"sequence":5,"result":{"kind":"state","state":{"generation":41,"phase":"draining","revision":3,"readiness":{"kind":"ready"},"health":{"kind":"healthy"},"stop_after_ms":125,"kill_after_ms":500,"forced":false,"outcome":null}}}"#,
+            r#"{"version":3,"run_id":41,"sequence":5,"result":{"kind":"state","state":{"run_id":41,"phase":"draining","revision":3,"readiness":{"kind":"ready"},"health":{"kind":"healthy"},"stop_after_ms":125,"kill_after_ms":500,"forced":false,"outcome":null}}}"#,
         );
     }
 
     #[test]
     fn snapshot_requires_both_deadline_fields() {
-        let missing_stop = r#"{"generation":41,"phase":"draining","revision":3,"readiness":{"kind":"ready"},"health":{"kind":"healthy"},"kill_after_ms":500,"forced":false,"outcome":null}"#;
-        let missing_kill = r#"{"generation":41,"phase":"draining","revision":3,"readiness":{"kind":"ready"},"health":{"kind":"healthy"},"stop_after_ms":125,"forced":false,"outcome":null}"#;
+        let missing_stop = r#"{"run_id":41,"phase":"draining","revision":3,"readiness":{"kind":"ready"},"health":{"kind":"healthy"},"kill_after_ms":500,"forced":false,"outcome":null}"#;
+        let missing_kill = r#"{"run_id":41,"phase":"draining","revision":3,"readiness":{"kind":"ready"},"health":{"kind":"healthy"},"stop_after_ms":125,"forced":false,"outcome":null}"#;
 
         let stop_error = serde_json::from_str::<Snapshot>(missing_stop)
             .expect_err("snapshot without stop deadline field");
@@ -569,7 +569,7 @@ mod tests {
 
     #[test]
     fn snapshot_refuses_an_unknown_deadline_field() {
-        let unknown_field = r#"{"generation":41,"phase":"draining","revision":3,"readiness":{"kind":"ready"},"health":{"kind":"healthy"},"stop_after_ms":125,"kill_after_ms":500,"deadline_after_ms":125,"forced":false,"outcome":null}"#;
+        let unknown_field = r#"{"run_id":41,"phase":"draining","revision":3,"readiness":{"kind":"ready"},"health":{"kind":"healthy"},"stop_after_ms":125,"kill_after_ms":500,"deadline_after_ms":125,"forced":false,"outcome":null}"#;
 
         let error = serde_json::from_str::<Snapshot>(unknown_field)
             .expect_err("snapshot with unknown deadline field");
