@@ -493,26 +493,42 @@ async fn exhausted_descriptors() {
     tokio::task::spawn_blocking(move || {
         lower_descriptor_limit();
 
-        let mut held = Vec::new();
+        for outage in 1..=2 {
+            let mut held = Vec::new();
 
-        while let Ok(file) = File::open("/dev/null") {
-            held.push(file);
+            while let Ok(file) = File::open("/dev/null") {
+                held.push(file);
+            }
+
+            // The client takes the last descriptor, which leaves none for
+            // `accept`.
+            held.pop();
+
+            let refused =
+                TcpStream::connect(credentials.address()).expect("connect without descriptors");
+
+            wait_until("the endpoint fails to accept", || {
+                failures.count() == outage
+            });
+
+            let before = processor_time();
+
+            // Long enough for several more attempts.
+            std::thread::sleep(Duration::from_millis(500));
+
+            let spent = processor_time() - before;
+
+            drop((held, refused));
+
+            assert!(can_observe(&credentials));
+
+            assert_eq!(failures.count(), outage, "one entry per outage");
+
+            assert!(
+                spent < Duration::from_millis(250),
+                "the endpoint used {spent:?} of processor time to retry"
+            );
         }
-
-        // The client takes the last descriptor, which leaves none for `accept`.
-        held.pop();
-
-        let refused =
-            TcpStream::connect(credentials.address()).expect("connect without descriptors");
-
-        wait_until("the endpoint fails to accept", || failures.count() > 0);
-        // Long enough for several more attempts.
-        std::thread::sleep(Duration::from_millis(500));
-        drop((held, refused));
-
-        assert!(can_observe(&credentials));
-
-        assert_eq!(failures.count(), 1, "the same failure is logged once");
     })
     .await
     .expect("exhaust and release descriptors");
@@ -540,6 +556,27 @@ fn lower_descriptor_limit() {
         unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) },
         0
     );
+}
+
+/// The processor time this program has used.
+fn processor_time() -> Duration {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+
+    // SAFETY: `usage` is a live, writable `rusage`.
+    assert_eq!(
+        unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) },
+        0
+    );
+
+    // SAFETY: the call filled it.
+    let usage = unsafe { usage.assume_init() };
+
+    [usage.ru_utime, usage.ru_stime]
+        .into_iter()
+        .map(|time| {
+            Duration::from_secs(time.tv_sec as u64) + Duration::from_micros(time.tv_usec as u64)
+        })
+        .sum()
 }
 
 #[derive(Clone, Default)]

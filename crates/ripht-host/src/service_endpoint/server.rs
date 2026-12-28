@@ -429,6 +429,9 @@ async fn run_endpoint(
                         continue;
                     }
                 };
+
+                logged.clear();
+
                 if !peer.ip().is_loopback() {
                     continue;
                 }
