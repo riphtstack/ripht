@@ -804,6 +804,69 @@ async fn a_request_delivers_a_report_that_a_canceled_wait_began_to_read() {
     assert_eq!(kinds, ["head", "response_end", "request_done"]);
 }
 
+/// The call ends only once the report was delivered.
+#[tokio::test]
+async fn a_report_during_a_host_call_is_delivered_at_once() {
+    let (mut worker, mut output) = scripted_worker();
+    let (request_id, identity) = (7, worker.identity());
+    worker
+        .input
+        .start_request(
+            request_id,
+            identity,
+            &WorkerInputFrame::request(request_id, identity, None, &()),
+        )
+        .await
+        .expect("the request starts");
+    let reply_to = HostCallReplyTo {
+        request_id,
+        identity,
+        call_id: 1,
+    };
+    let after_reply = WorkerResponseFrame::Flush {
+        request_id,
+        identity,
+    };
+    output
+        .write_all(&prespawned_frame(&worker, 3))
+        .await
+        .expect("report");
+    let delivered = tokio::sync::Notify::new();
+    let call = async {
+        delivered.notified().await;
+        output
+            .write_all(&framed(&serde_json::to_vec(&after_reply).expect("JSON")))
+            .await
+            .expect("frame after the reply");
+
+        HostCallResult::Ok {
+            payload: Vec::new(),
+        }
+    };
+
+    let read = tokio::time::timeout(
+        Duration::from_secs(10),
+        host_call_exchange(
+            call,
+            &mut worker.stdout,
+            &worker.input,
+            reply_to,
+            &|children| {
+                assert_eq!(children, 3);
+                delivered.notify_one();
+
+                std::future::ready(())
+            },
+        ),
+    )
+    .await
+    .expect("the report ends the call")
+    .expect("the exchange");
+
+    let kinds: Vec<_> = read.iter().map(WorkerResponseFrame::kind).collect();
+    assert_eq!(kinds, ["flush"]);
+}
+
 #[tokio::test]
 async fn a_response_frame_from_an_idle_worker_is_a_protocol_error() {
     let (mut worker, mut output) = scripted_worker();
