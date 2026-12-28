@@ -22,7 +22,7 @@ use crate::execution::{
 use crate::sapi::ServerVarsCString;
 use crate::sapi::response::{BufferedResponseSink, ResponseLifecycle};
 
-/// Bytes a buffered response reserves up front, and spares at each growth.
+/// Bytes a buffered response reserves up front, and has free after it grows.
 const OUTPUT_BUFFER_CAPACITY: usize = 64 * 1024;
 const OUTPUT_BUFFER_GROWTH: usize = 4;
 

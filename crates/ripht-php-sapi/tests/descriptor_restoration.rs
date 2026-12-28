@@ -285,7 +285,7 @@ fn cli_family_sapi_child_case() {
 
     let path = php_script_path("descriptor_plain.php");
 
-    // Staged PHP 8.5.10 gives cli and micro the process handles on their first
+    // PHP gives cli and micro the process handles on their first
     // open, then duplicates them. Prove both halves: the direct handles survive
     // the warmup, and later duplicate-backed requests leave the table flat.
     let warmup = execute_cli(&path);
