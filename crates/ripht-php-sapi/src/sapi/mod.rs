@@ -1198,8 +1198,7 @@ impl Engine {
     /// [`SapiError::WrongThread`] while a script runs or another thread holds
     /// the engine, [`SapiError::InvalidIniKey`] or [`SapiError::InvalidIniValue`]
     /// for embedded NUL bytes, or [`SapiError::IniSetFailed`] if PHP rejects
-    /// the directive or its warning ends in a fatal error in the script's error
-    /// handler.
+    /// the directive or a fatal error ends the script's error handler.
     pub fn set_ini(
         key: impl Into<Vec<u8>>,
         value: impl Into<Vec<u8>>,
@@ -1217,6 +1216,8 @@ impl Engine {
         let value_cstr = CString::new(v_str.clone())
             .map_err(|_| SapiError::InvalidIniValue)?;
 
+        // SAFETY: `_entry` holds the started engine, and both strings outlive
+        // the calls that read them.
         unsafe {
             let name = ffi::ripht_sapi_string_init_interned(
                 key_cstr.as_ptr(),
