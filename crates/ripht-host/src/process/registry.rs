@@ -1900,7 +1900,7 @@ mod tests {
                 ProcessLaunchSpec::new("/bin/sh")
                     .arguments([
                         "-c",
-                        "trap 'wait; exit 0' TERM; sleep 30 & printf '%s\\n' \"$!\"; wait",
+                        "trap 'wait; exit 0' TERM; sh -c 'echo $$; exec sleep 30' & wait",
                     ])
                     .capture_output(true),
             )
