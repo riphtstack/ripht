@@ -9,6 +9,7 @@ use std::io::{self, Read, Write};
 use std::net::TcpStream as Stream;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream as Stream;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 
@@ -72,7 +73,12 @@ impl Pool {
         Ok(None)
     }
 
-    pub(super) fn refill(&self, preamble: Vec<u8>, env: &Arc<Environment>) {
+    pub(super) fn refill(
+        &self,
+        preamble: Vec<u8>,
+        env: &Arc<Environment>,
+        directory: Option<PathBuf>,
+    ) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.refilling
             || state.stopped
@@ -88,7 +94,14 @@ impl Pool {
         let inherited = Arc::clone(env);
         let builder = thread::Builder::new().name("ripht-child-refill".into());
         if sys::spawn_masked(builder, move || {
-            refill(&shared, &booted, target, &preamble, &inherited)
+            refill(
+                &shared,
+                &booted,
+                target,
+                &preamble,
+                &inherited,
+                directory.as_deref(),
+            )
         })
         .is_err()
         {
@@ -118,13 +131,14 @@ fn refill(
     target: usize,
     preamble: &[u8],
     inherited: &Environment,
+    directory: Option<&Path>,
 ) {
     loop {
         let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
         if state.stopped {
             return;
         }
-        if let Ok(child) = launch(preamble, super::Launch::Spare, inherited) {
+        if let Ok(child) = launch(preamble, super::Launch::Spare, inherited, directory) {
             let pid = child.pid;
             state.starting = Some(pid);
             drop(state);

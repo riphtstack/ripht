@@ -35,8 +35,9 @@ pub(super) fn child_descriptor(child_end: &OwnedFd) -> RawFd {
     child_end.as_raw_fd()
 }
 
-/// Spawns `program` with `args`, the parent's environment plus `env` and
-/// [`FORK_CHILD_FD`], and returns its pid.
+/// Spawns `program` with `args` in `directory` (the parent's own when `None`), with
+/// the environment `inherited` plus `env` and [`FORK_CHILD_FD`], and returns its
+/// pid.
 ///
 /// The child holds exactly four descriptors: stdin on `/dev/null`, the parent's
 /// stdout and stderr, and `child_end` at [`child_descriptor`]. Every other
@@ -53,6 +54,7 @@ pub(super) fn child_descriptor(child_end: &OwnedFd) -> RawFd {
 pub(super) fn spawn(
     program: &Path,
     args: &[&OsStr],
+    directory: Option<&Path>,
     inherited: &Environment,
     env: &[(&str, &str)],
     child_end: &OwnedFd,
@@ -79,7 +81,10 @@ pub(super) fn spawn(
         .chain(std::iter::once(std::ptr::null_mut()))
         .collect();
 
-    let actions = FileActions::for_child(child_end.as_raw_fd())?;
+    let directory = directory
+        .map(|directory| CString::new(directory.as_os_str().as_bytes()))
+        .transpose()?;
+    let actions = FileActions::for_child(child_end.as_raw_fd(), directory.as_deref())?;
     let attributes = Attributes::closing_by_default()?;
     let mut pid: libc::pid_t = 0;
 
@@ -145,13 +150,21 @@ fn environment(
         .collect()
 }
 
-// Not in `libc`: marks `fd` to stay open in a `POSIX_SPAWN_CLOEXEC_DEFAULT`
-// child, as it is in the parent. macOS 10.7 and later.
+// Not in `libc`.
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
+    /// Marks `fd` to stay open in a `POSIX_SPAWN_CLOEXEC_DEFAULT` child, as it is in
+    /// the parent. macOS 10.7 and later.
     fn posix_spawn_file_actions_addinherit_np(
         actions: *mut libc::posix_spawn_file_actions_t,
         fd: libc::c_int,
+    ) -> libc::c_int;
+
+    /// Starts the child in `path`, which the call copies. macOS 10.15 and later; its
+    /// replacement without `_np` needs macOS 26.
+    fn posix_spawn_file_actions_addchdir_np(
+        actions: *mut libc::posix_spawn_file_actions_t,
+        path: *const libc::c_char,
     ) -> libc::c_int;
 }
 
@@ -164,7 +177,8 @@ impl FileActions {
     /// stdin from `/dev/null`, stdout and stderr kept when open, and `socket` at
     /// [`CHILD_DESCRIPTOR`]. The `dup2` runs first, so the socket is in place
     /// before stdin is opened even when it occupies a standard descriptor number.
-    fn for_child(socket: RawFd) -> io::Result<Self> {
+    /// The child starts in `directory`.
+    fn for_child(socket: RawFd, directory: Option<&std::ffi::CStr>) -> io::Result<Self> {
         let mut actions = Self(std::ptr::null_mut());
 
         // SAFETY: `actions.0` is a valid out pointer; on success the value is
@@ -204,6 +218,14 @@ impl FileActions {
             // SAFETY: `actions` is initialized; the call only records an action.
             ensure_zero(unsafe {
                 posix_spawn_file_actions_addinherit_np(&raw mut actions.0, stream)
+            })?;
+        }
+
+        if let Some(directory) = directory {
+            // SAFETY: `actions` is initialized and `directory` is NUL-terminated; the
+            // call copies it.
+            ensure_zero(unsafe {
+                posix_spawn_file_actions_addchdir_np(&raw mut actions.0, directory.as_ptr())
             })?;
         }
 
@@ -302,8 +324,9 @@ fn is_open(fd: RawFd) -> bool {
     unsafe { libc::fcntl(fd, libc::F_GETFD) >= 0 }
 }
 
-/// Spawns `program` with `args`, the parent's environment plus `env` and
-/// [`FORK_CHILD_FD`], and returns its pid.
+/// Spawns `program` with `args` in `directory` (the parent's own when `None`), with
+/// the environment `inherited` plus `env` and [`FORK_CHILD_FD`], and returns its
+/// pid.
 ///
 /// The child holds exactly four descriptors: stdin on `/dev/null`, the parent's
 /// stdout and stderr, and `child_end` at its own number. Every other descriptor
@@ -319,6 +342,7 @@ fn is_open(fd: RawFd) -> bool {
 pub(super) fn spawn(
     program: &Path,
     args: &[&OsStr],
+    directory: Option<&Path>,
     inherited: &Environment,
     env: &[(&str, &str)],
     child_end: &OwnedFd,
@@ -336,6 +360,9 @@ pub(super) fn spawn(
         .envs(inherited.iter().map(|(key, value)| (key, value)))
         .envs(env.iter().copied())
         .env(FORK_CHILD_FD, child_descriptor(child_end).to_string());
+    if let Some(directory) = directory {
+        command.current_dir(directory);
+    }
 
     // SAFETY: the closure runs in the forked child before `execve`, and makes only
     // async-signal-safe system calls: it allocates nothing and takes no lock.
@@ -630,6 +657,7 @@ mod tests {
             let pid = spawn(
                 Path::new("/bin/sleep"),
                 &[OsStr::new("30")],
+                None,
                 &std::env::vars_os().collect(),
                 &[],
                 &child_end,

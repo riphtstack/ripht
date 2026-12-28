@@ -214,6 +214,10 @@ const CASES: &[Case] = &[
         "any_number_of_children_run_without_a_limit",
         any_number_of_children_run_without_a_limit,
     ),
+    (
+        "children_start_in_the_directory_php_started_in",
+        children_start_in_the_directory_php_started_in,
+    ),
 ];
 
 /// The one case that must run without `EngineProcess::enter`.
@@ -1658,4 +1662,34 @@ fn any_number_of_children_run_without_a_limit(process: EngineProcess) -> CaseRes
     ensure(started == serde_json::json!([9, 9]), || {
         format!("started {started} children")
     })
+}
+
+/// A script's `chdir()` moves neither its own children nor the children of those.
+fn children_start_in_the_directory_php_started_in(process: EngineProcess) -> CaseResult {
+    process.child_boot(tasks_boot())?;
+    process.start(cli_config())?;
+
+    let started_in = env::current_dir()?.canonicalize()?;
+    let value = run_json(&format!(
+        r#"{TASKS_PHP}
+        chdir(sys_get_temp_dir());
+        echo json_encode([
+            'child' => realpath(reply(start('directory'))),
+            'nested' => realpath(reply(start('nested directory'))),
+        ]);
+        "#
+    ))?;
+
+    for child in ["child", "nested"] {
+        let directory = value[child].as_str().unwrap_or_default();
+
+        ensure(Path::new(directory).canonicalize()? == started_in, || {
+            format!(
+                "{child} started in {directory}, not {}",
+                started_in.display()
+            )
+        })?;
+    }
+
+    Ok(())
 }

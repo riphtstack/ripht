@@ -269,6 +269,8 @@ final class Task
         }
         if ($op === 'p') {
             ripht_fd_write($fd, (string) getmypid());
+        } elseif ($op === 'd') {
+            ripht_fd_write($fd, (string) getcwd());
         } else {
             ripht_fd_write($fd, Acme\Text\slugify(CHILD_LABEL));
         }
@@ -402,6 +404,12 @@ final class Task
         fs::remove_file(entered)?;
         previous = pid;
     }
+    let app = root.canonicalize()?.display().to_string();
+    assert_eq!(
+        get(&address, "/directories", &mut warm.0)?,
+        format!("{app} {app}"),
+        "where a ready child and one started by the request start"
+    );
     warm.stop()?;
 
     fs::write(
@@ -820,6 +828,17 @@ if ($path === '/spare') {
     ripht_fd_write($run['handle'], 'p');
     echo read_reply($run['handle']);
     ripht_process_reap($run['pid']);
+    exit;
+}
+if ($path === '/directories') {
+    chdir(sys_get_temp_dir());
+    $directories = [];
+    foreach ([ripht_process_run(), ripht_process_run()] as $run) {
+        ripht_fd_write($run['handle'], 'd');
+        $directories[] = read_reply($run['handle']);
+        ripht_process_reap($run['pid']);
+    }
+    echo implode(' ', $directories);
     exit;
 }
 if ($path === '/fork') {

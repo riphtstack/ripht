@@ -147,6 +147,9 @@ pub(crate) struct ForkState {
     /// then `ripht_process_run` refuses `child_entry_unwired`.
     entry_wired: AtomicBool,
     boot: OnceLock<Program>,
+    /// Where every child starts, whatever directory a script has moved this
+    /// process to.
+    directory: OnceLock<PathBuf>,
     ini: OnceLock<InheritedIni>,
     #[cfg(feature = "serve")]
     spares: OnceLock<spares::Pool>,
@@ -178,9 +181,19 @@ pub(crate) fn recorded_compile_transforms(state: &ForkState) -> bool {
         .is_some_and(|ini| !ini.compile_transforms.is_empty())
 }
 
-/// Records the INI children inherit from `config`. The first call wins.
-pub(crate) fn set_ini(state: &ForkState, config: &SapiConfig) {
+/// Records what children inherit from the PHP that starts now: the INI in
+/// `config`, and the directory this process is in. The first call wins.
+pub(super) fn set_start(state: &ForkState, config: &SapiConfig) {
     let _ = state.ini.set(InheritedIni::of(config));
+    set_directory(state);
+}
+
+/// Records the directory children start in. A process whose directory was deleted
+/// has none, and a child then starts where its parent is.
+fn set_directory(state: &ForkState) {
+    if let Ok(directory) = env::current_dir() {
+        let _ = state.directory.set(directory);
+    }
 }
 
 /// Marks this process's engine entry as wired.
@@ -293,6 +306,7 @@ pub(crate) fn spawn_child(
                 .get()
                 .cloned()
                 .unwrap_or_else(|| std::sync::Arc::new(environment(state))),
+            state.directory.get().map(PathBuf::as_path),
         )?,
     };
     let pid = child.pid;
@@ -325,7 +339,7 @@ pub(super) fn refill(facts: &ProcessFacts) {
         && let Some(env) = state.environment.get()
         && let Ok(bytes) = preamble(state, &facts.fingerprints, program)
     {
-        pool.refill(bytes, env);
+        pool.refill(bytes, env, state.directory.get().cloned());
     }
 }
 
@@ -378,7 +392,12 @@ enum Launch {
     Spare,
 }
 
-fn launch(preamble: &[u8], mode: Launch, inherited: &Environment) -> Result<Child, String> {
+fn launch(
+    preamble: &[u8],
+    mode: Launch,
+    inherited: &Environment,
+    directory: Option<&Path>,
+) -> Result<Child, String> {
     let exe = env::current_exe().map_err(|error| format!("current_exe: {error}"))?;
     let spare = match mode {
         #[cfg(feature = "serve")]
@@ -390,6 +409,7 @@ fn launch(preamble: &[u8], mode: Launch, inherited: &Environment) -> Result<Chil
     let spawned = platform::spawn(
         &exe,
         &[],
+        directory,
         inherited,
         &[
             (FORK_CHILD_MARKER, "1"),
@@ -417,7 +437,15 @@ fn launch(preamble: &[u8], mode: Launch, inherited: &Environment) -> Result<Chil
 
             pid
         }
-        Err(error) => return Err(format!("spawn: {error}")),
+        Err(error) => {
+            let directory = directory.unwrap_or(Path::new("."));
+
+            return Err(format!(
+                "spawn {} in {}: {error}",
+                exe.display(),
+                directory.display()
+            ));
+        }
     };
     Ok(Child { pid, socket })
 }
@@ -982,6 +1010,7 @@ fn boot_child(
     // `auto_prepend_file` names a virtual file the host's compile hook (installed
     // at MINIT by the host's `main`, which a child re-runs) resolves.
     let _ = facts.fork.ini.set(preamble.ini.clone());
+    set_directory(&facts.fork);
     let config = preamble.ini.clone().child_config(config);
 
     process::configure_engine_with(config, registered, functions, classes)

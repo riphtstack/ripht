@@ -249,7 +249,7 @@ impl EngineProcess {
 
         configure_engine_with(config, &self.registered, owned, classes)
             .map_err(EngineProcessError::Engine)?;
-        fork::set_ini(&self.facts.fork, &inherited);
+        fork::set_start(&self.facts.fork, &inherited);
         Engine::start().map_err(EngineProcessError::Engine)?;
         #[cfg(unix)]
         ignore_sigpipe();

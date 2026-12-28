@@ -52,9 +52,9 @@ use super::{
     ChildBootError, Environment, FORK_CHILD_FD, PREAMBLE_TIMEOUT, Preamble, read_preamble,
 };
 
-/// Spawns `program` with `args`, the parent's environment plus `env` and
-/// [`FORK_CHILD_FD`] naming `child_end`'s `SOCKET` value, and returns its pid and
-/// process handle.
+/// Spawns `program` with `args` in `directory` (the parent's own when `None`), with
+/// the environment `inherited` plus `env` and [`FORK_CHILD_FD`] naming
+/// `child_end`'s `SOCKET` value, and returns its pid and process handle.
 ///
 /// The child inherits exactly four handles: stdin on `NUL`, duplicates of the
 /// parent's stdout and stderr (`NUL` for a stream the parent does not have), and
@@ -68,6 +68,7 @@ use super::{
 pub(super) fn spawn(
     program: &Path,
     args: &[&OsStr],
+    directory: Option<&Path>,
     inherited: &Environment,
     env: &[(&str, &str)],
     child_end: &OwnedSocket,
@@ -76,6 +77,8 @@ pub(super) fn spawn(
     let mut command_line = command_line(program.as_os_str(), args)?;
     let socket = child_end.as_raw_socket().to_string();
     let environment = environment(inherited, env, &socket);
+    let directory =
+        directory.map(|directory| wide(ripht_php_sapi::php_path(directory).as_os_str()));
 
     let stdin = open_nul()?;
     let stdout = duplicate_std(STD_OUTPUT_HANDLE)?;
@@ -111,8 +114,8 @@ pub(super) fn spawn(
             return Err(error);
         }
 
-        // SAFETY: every pointer is valid for the call: `application` and
-        // `environment` are NUL-terminated and outlive it, `command_line` is a
+        // SAFETY: every pointer is valid for the call: `application`, `directory`
+        // and `environment` are NUL-terminated and outlive it, `command_line` is a
         // writable NUL-terminated buffer, `startup` names an initialized attribute
         // list whose handle array (`inherited`) outlives the call, and
         // `information` is a valid out pointer.
@@ -125,7 +128,9 @@ pub(super) fn spawn(
                 1,
                 CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
                 environment.as_ptr().cast::<c_void>(),
-                std::ptr::null(),
+                directory
+                    .as_deref()
+                    .map_or(std::ptr::null(), <[u16]>::as_ptr),
                 &raw const startup.StartupInfo,
                 &raw mut information,
             )
@@ -551,15 +556,18 @@ mod tests {
         flags & HANDLE_FLAG_INHERIT != 0
     }
 
-    /// The child runs and is reaped through its handle, and the socket it was
-    /// handed is non-inheritable again in the parent.
+    /// The child runs in the named directory and is reaped through its handle, and
+    /// the socket it was handed is non-inheritable again in the parent.
     #[test]
     fn a_spawned_child_is_reaped_through_its_handle() {
+        let directory = tempfile::tempdir().expect("directory");
+        std::fs::write(directory.path().join("marker"), "").expect("marker");
         let (_parent_end, child_end) = sys::pair("spawn_socketpair", false).expect("pair");
         let comspec = std::env::var_os("ComSpec").expect("ComSpec");
         let (pid, process) = spawn(
             Path::new(&comspec),
-            &[OsStr::new("/c"), OsStr::new("exit 5")],
+            &[OsStr::new("/c"), OsStr::new("if exist marker exit 5")],
+            Some(&directory.path().canonicalize().expect("a verbatim path")),
             &std::env::vars_os().collect(),
             &[],
             &child_end,
