@@ -1,4 +1,4 @@
-# Ripht as your php
+# Ripht as your `php`
 
 The `ripht` CLI carries PHP, so it can be your `php` command too: scripts, `php -r`, the development server and your app's console. On macOS and Linux, inside a project, it runs the PHP build `ripht use` selected for it; on Windows, `php` and `ripht run` run the PHP built into `ripht.exe` ([Limits](limits.md)).
 
@@ -16,7 +16,7 @@ php -r 'echo PHP_SAPI, " ", PHP_VERSION, "\n";'
 cli 8.5.14
 ```
 
-## Use it like php
+## Use it like `php`
 
 Scripts, one-liners and the development server take the arguments you already know:
 
@@ -52,9 +52,40 @@ ripht run --trace=greet --trace='json_*' hello/public/index.php
 
 Pattern matching is case-sensitive prefix matching ending in `*`: `PDO*` captures both `PDO` and `PDOStatement`, and `--trace-exclude` removes matching functions (excludes win over includes). See [Seeing what PHP did](observing.md) for the full pattern table, a multi-fiber nested example, and runnable Rust examples.
 
-## Parse php's command line from Rust
+## Run PHP child processes
 
-A Rust tool can accept php's arguments and act on them. `ripht::command::Command::parse` reads arguments the way php's CLI does, for the modes Ripht's tests cover: `-r`, `-d`, `-n`, `-c`, `-S`, `-B`/`-R`/`-F`/`-E` and the reflection flags. To run a script or `-r` code from your own Rust tool, parse, then `prepare()` the command and execute it. `-S` parses but doesn't prepare; the development server is `ripht::advanced::serve::DevelopmentServer`.
+On macOS and Linux, `ripht_process_run` starts a PHP child process only when `--child-entry <CLASS::METHOD>` is passed to `ripht run`, `ripht serve`, or `ripht doctor`. Without the flag, no child boot is attached and `ripht_process_run` answers `child_boot_unavailable`.
+
+Define a static entry method reachable through the project's `vendor/autoload.php`:
+
+```php
+<?php
+
+declare(strict_types=1);
+
+namespace App;
+
+final class ChildTask
+{
+    public static function run(): void
+    {
+        $handle = getenv('RIPHT_CHILD_HANDLE');
+        // Open $handle to exchange framed messages with the parent script.
+    }
+}
+```
+
+Run the parent script with the entry class and method:
+
+```sh
+ripht run --child-entry 'App\ChildTask::run' parent.php
+```
+
+Inside the child, `RIPHT_CHILD_HANDLE` names the IPC descriptor for talking back to the parent. In the parent, `ripht_process_run` returns the child's handle so both processes can exchange messages and wait for exit.
+
+## Parse `php`'s command line from Rust
+
+A Rust tool can accept `php`'s arguments and act on them. `ripht::command::Command::parse` reads arguments the way `php`'s CLI does, for the modes Ripht's tests cover: `-r`, `-d`, `-n`, `-c`, `-S`, `-B`/`-R`/`-F`/`-E` and the reflection flags. To run a script or `-r` code from your own Rust tool, parse, then `prepare()` the command and execute it. `-S` parses but doesn't prepare; the development server is `ripht::advanced::serve::DevelopmentServer`.
 
 ## Common commands
 
@@ -66,7 +97,7 @@ A Rust tool can accept php's arguments and act on them. `ripht::command::Command
 | List, add or remove PHP builds | `ripht builds` · `ripht add PATH` · `ripht remove NAME` · `ripht clean` |
 | Build PHP with your extensions | `ripht build craft.yml --spc DIR --use` |
 | Add a `php` command (macOS and Linux) | `ripht setup` |
-| Check the app against the PHP build | `ripht doctor hello` · `ripht ext check --app hello`, after the same lock file exists |
+| Check the app against the PHP build | `ripht doctor hello` · `ripht ext check hello`, after the same lock file exists |
 | Pack or unpack an app bundle | `ripht app pack --output FILE APP` · `ripht app unpack --cache DIR FILE` |
 | List the PHP extensions in the selected build | `ripht ext list` |
 | Run an installed static-php-cli 3.x | `ripht spc …` |

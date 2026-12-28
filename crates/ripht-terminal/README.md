@@ -59,7 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Signals & clean shutdown
 
-`ripht-terminal` installs **no global signal handlers** so it never fights your application. Route Ctrl-C or `SIGTERM` to normal thread code (for example via `signal-hook`) and let `RawMode` drop or call `restore()` there—forced exits like `SIGKILL` or `std::process::exit` skip destructors and cannot restore terminal state.
+`ripht-terminal` installs **no global signal handlers** so it never fights your application. Route Ctrl-C or `SIGTERM` to normal thread code (for example via `signal-hook`) and let `RawMode` drop or call `suspend()` there—forced exits like `SIGKILL` or `std::process::exit` skip destructors and cannot restore terminal state.
 
 ---
 

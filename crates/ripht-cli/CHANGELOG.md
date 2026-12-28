@@ -2,15 +2,50 @@
 
 ## [Unreleased]
 
+### Added
+
+- `ripht run`, `ripht serve`, and `ripht doctor` accept
+  `--child-entry <CLASS::METHOD>` to enable `ripht_process_run` children using
+  the project's `vendor/autoload.php`. Without the flag, no child boot is
+  attached and `ripht_process_run` answers `child_boot_unavailable`. Invalid
+  entry names and missing autoload files are refused before PHP or workers
+  start.
+
 ### Changed
 
+- **Breaking:** No PHP child starts without `--child-entry <CLASS::METHOD>`
+  (scripts that relied on `\Ripht\Runtime\ForkChild` now receive
+  `child_boot_unavailable`). Child processes receive their IPC descriptor via
+  `RIPHT_CHILD_HANDLE`; refusal codes are `child_entry_unwired`,
+  `child_boot_unavailable`, `child_ini_unavailable`, `child_ini_too_large`, and
+  `child_preamble_too_large`.
+- **Breaking:** `CLI_SCHEMA_VERSION` bumped from `2` to `3`.
+- **Breaking:** CLI flags renamed:
+  - `--runtime-store` -> `--build-store`
+  - `--document-root` -> `--public`
+  - `--entry-script` -> `--front-controller` (relative to the application root,
+    for example `public/index.php`; a bare value like `index.php` is refused
+    when the public directory is `public`)
+  - `--addr` -> `--address`
+  - `--composer-bin` -> `--composer`
+  - `ripht ext check --app <APP>` -> `ripht ext check [APP]` (positional)
 - **Breaking:** `RIPHT_RUNTIME_STORE` -> `RIPHT_BUILD_STORE` and `[runtime]
   store` -> `[build] store`.
-- **Breaking:** JSON and log field/value renames: `request_trace` ->
-  `request_traced`, `WorkerExit` `recycle` -> `recycled`, `php_success` ->
-  `succeeded`, log field `slot` -> `slot_id`, new `trace_revision` field, and
-  `"cancelling"` / `"cancelled"` -> `"canceling"` / `"canceled"`.
-- **Breaking:** Error codes renamed from `runtime_*` to `build_*`:
+- **Breaking:** CLI JSON report and log field renames:
+  - stored-build `generation` -> `build_id`
+  - `ripht builds --json`: `generations` -> `stored_builds`
+  - `ripht clean --json`: `retired` -> `removed`
+  - `ripht doctor --json`: `runtime` -> `profile`
+  - error `phase`: `"runtime"` -> `"build"`
+  - `ripht::server` log events: `elapsed_ms` -> `duration_ms`
+  - `request_trace` -> `request_traced`, `WorkerExit` `recycle` -> `recycled`,
+    `php_success` -> `succeeded`, log field `slot` -> `slot_id`, new
+    `trace_revision` field, and `"cancelling"` / `"cancelled"` -> `"canceling"`
+    / `"canceled"`.
+- **Breaking:** CLI and library error codes renamed from `runtime_*` to
+  `build_*`: `runtime_load_failed` -> `build_load_failed`,
+  `runtime_store_unavailable` -> `build_store_unavailable`,
+  `global_runtime_store_conflict` -> `global_build_store_conflict`,
   `runtime_not_found` -> `build_not_found`, `runtime_identity_mismatch` ->
   `build_identity_mismatch`, `runtime_invalid` -> `build_invalid`,
   `runtime_not_ready` -> `build_not_ready`, `runtime_tree_invalid` ->
@@ -26,7 +61,12 @@
   `build_changed`, `runtime_target_mismatch` -> `build_target_mismatch`,
   `runtime_host_unsupported` -> `build_host_unsupported`,
   `runtime_php_unsupported` -> `build_php_unsupported`, `runtime_worker_failed`
-  -> `build_worker_failed`.
+  -> `build_worker_failed`; and `php_build_cancelled` -> `php_build_canceled`.
+- `ripht clean` stdout text says `"would remove"`, `"removed"`, and `"nothing
+  to clean"`.
+- CLI help and diagnostics say `static-php-cli` instead of `StaticPHP`, and the
+  invalid log-filter hint cites `--log-level or RUST_LOG`.
+- `BuildStoreError::BuildIsDefault` suggests `ripht use <name> --global`.
 
 ### Fixed
 
@@ -35,8 +75,8 @@
 
 ### Removed
 
-- The `provider_output_invalid` error code. `ripht build` reports a failed PHP
-  build as `php_build_failed`.
+- The `provider_output_invalid` and `config_scripts_conflict` error codes.
+  `ripht build` reports a failed PHP build as `php_build_failed`.
 
 ## [0.4.0-beta.13] - 2026-12-28
 

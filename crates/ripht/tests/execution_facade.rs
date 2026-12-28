@@ -23,7 +23,7 @@ fn overlapping_entry_has_one_facade_reason_code() {
         assert_eq!(error.code(), CODE);
     }
 
-    assert_eq!(CODE, "execution.concurrent_entry");
+    assert_eq!(CODE, "execution_concurrent_entry");
 }
 
 #[test]
@@ -86,7 +86,7 @@ fn run_collects_the_buffered_php_result() {
     );
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 #[test]
 fn native_registration_is_available_from_advanced_execution() {
     fn accepts_function(_: ripht::advanced::execution::native::Function) {}

@@ -26,7 +26,7 @@ use ripht::{
 use tempfile::NamedTempFile;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use crate::problem::Problem;
+use crate::problem::{CliProblemCode, Problem};
 
 #[derive(Debug, Subcommand)]
 #[cfg_attr(
@@ -96,7 +96,7 @@ fn pack(args: PackArgs) -> Result<(), Box<Problem>> {
     match fs::symlink_metadata(&args.output) {
         Ok(_) => {
             return Err(Box::new(Problem::reported(
-                "app_failed",
+                CliProblemCode::AppFailed,
                 format!(
                     "{} already exists. Choose another output file.",
                     args.output.display()
@@ -182,7 +182,7 @@ fn unpack(args: UnpackArgs) -> Result<(), Box<Problem>> {
             .map_err(|error| {
                 Box::new(
                     Problem::reported(
-                        "app_failed",
+                        CliProblemCode::AppFailed,
                         "The unpacked files have changed. Choose a fresh directory with --cache.",
                     )
                     .debug(error),
@@ -201,7 +201,7 @@ fn unpack(args: UnpackArgs) -> Result<(), Box<Problem>> {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn stdout_problem(error: &io::Error) -> Box<Problem> {
     Box::new(Problem::io(
-        "app_failed",
+        CliProblemCode::AppFailed,
         "Ripht couldn't write the application report.",
         error,
     ))
@@ -210,7 +210,7 @@ fn stdout_problem(error: &io::Error) -> Box<Problem> {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn open_problem(action: &str, path: &Path, error: &io::Error) -> Box<Problem> {
     Box::new(Problem::io(
-        "app_failed",
+        CliProblemCode::AppFailed,
         format!("Ripht couldn't {action} '{}'.", path.display()),
         error,
     ))
@@ -235,5 +235,5 @@ fn archive_problem(error: ApplicationBundleError) -> Box<Problem> {
         }
         _ => "Ripht couldn't package or unpack those application files.".into(),
     };
-    Box::new(Problem::reported("app_failed", message).debug(error))
+    Box::new(Problem::reported(CliProblemCode::AppFailed, message).debug(error))
 }

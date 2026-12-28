@@ -27,7 +27,7 @@ fn main() -> ripht::Result<()> {
 | `.process_model(m)` | `Fork`; `Exec` on Windows | `Fork`: workers fork from one process that started PHP once and share its OPcache; not available on Windows. `Exec`: each worker starts PHP itself ([How it works](how-it-works.md#how-the-server-starts-its-workers)) |
 | `.traced_workers(n)` | every worker, when the app traces | Only `n` workers start with the tracer ([Trace part of the pool](observing.md#trace-part-of-the-pool)) |
 | `.trace_sample(s)` | every request | Which requests traced workers record (same section) |
-| `.write_timeout(d)` | off | A connection whose writes stay stuck for `d`, none completing, is closed. Any write that completes starts the clock over, and an idle connection is never touched. `write_timeout = "30s"` under `[serve]` in `ripht.toml` sets it too (`ms`, `s`, `m` or `h`); the method wins |
+| `.write_timeout(d)` | off | A connection whose writes stay stuck for `d`, none completing, is closed. Any write that completes starts the clock over, and an idle connection is never touched. `write_timeout = "30s"` under `[serve]` in `ripht.toml` sets it too (`ms`, `s`, `m` or `h`) when `App::load_config()` is called; the method wins |
 
 A worker that crashes, from a segfault in PHP or a C extension, is replaced while the others keep serving. Ctrl-C or `SIGTERM` starts a graceful drain: the server stops taking requests, gives the ones in flight 5 seconds to finish, then stops the workers still busy, and exits within 10 seconds. A second signal stops at once. On Windows, Ctrl-C and Ctrl-Break drain the same way, and closing the console window gives them 3 seconds, since Windows ends the process after 5.
 
@@ -139,11 +139,11 @@ What holds and what doesn't:
 - A client too slow to keep up, more than the queue behind, loses its stream and reconnects, and the messages in between are lost.
 - A client that stops reading altogether keeps its socket and its `max_streams` slot for as long as its connection stays open; a full queue drops its backlog but not the slot. Set `.write_timeout(d)` and the connection closes once its writes stay stuck for `d`, freeing the slot. Writes only get stuck once the client's and the kernel's buffers are full, which on a quiet channel with only heartbeats can take a very long time. Writes also complete in bursts as that space frees, so a client reading slower than about one socket buffer per `d` is closed too. Behind an `Acceptor`, a write counts as done when the TLS stream takes the bytes, and a TLS flush still sending after `d` counts as stuck. An HTTP/2 connection closes with all its streams; a stream or connection held up by HTTP/2 flow control has nothing pending to write, so it isn't caught.
 - When the server starts draining, it ends every held stream.
-- Workers built from a runtime bundle hold streams too, but only Rust can publish to them.
+- Workers built from a PHP build hold streams too, but only Rust can publish to them.
 
 | `HeldStreams` limit | Default | Past it |
 |---|---|---|
-| `max_streams` | 10,000 | The grant is answered `503` with `Retry-After: 5` instead of PHP's response, and counted in the snapshot's `held_stream_refused` |
+| `max_streams` | 10,000 | The grant is answered `503` with `Retry-After: 5` instead of PHP's response, and counted in the snapshot's `held_stream_refusals` |
 | `queue` | 64 messages per stream, rounded up to a power of two, at most 65,536. Each held channel reserves its whole queue up front, outside `max_buffered_bytes`, so keep it small | That stream ends |
 | `max_message_bytes` | 64 KiB of a message's data, not counting its event or id | The publish is refused (`StreamError::InvalidMessage`) |
 | `max_buffered_bytes` | 256 MiB of queued message bytes for the whole server | The publish is refused (`StreamError::Full`) and delivers nothing |
@@ -295,7 +295,7 @@ It waits for 150 ms without a further change, or at most a second, and then repl
 
 ## Worker memory
 
-A PHP worker that leaks memory is replaced after `max_requests`. `App::serve` keeps the default restart policy and sets no memory ceiling. A ceiling that replaces a worker whose resident memory grows past a limit, and restart policies, are on `ripht::advanced::serve::ServeBuilder` through `PoolConfig`; the [`pool_policy` example](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/pool_policy.rs) shows them.
+A PHP worker that leaks memory is replaced after `max_requests`. `App::serve` keeps the default restart policy and sets no memory ceiling. A ceiling that replaces a worker whose resident memory grows past a limit, and restart policies, are on `ripht::advanced::serve::PhpBuildServer` through `PoolConfig`; the [`pool_policy` example](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/pool_policy.rs) shows them.
 
 ## Related
 

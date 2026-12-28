@@ -6,7 +6,7 @@
 //! ```text
 //! main
 //! -> EngineProcess::enter(registered)    call first; forked PHP children boot and exit here
-//! -> fork_boot / fingerprint_secret      optional host policy (set once each)
+//! -> child_boot / fingerprint_secret     optional host policy (set once each)
 //! -> start(config)                       register natives, start PHP, ignore SIGPIPE on Unix
 //! -> observe_signals*()                  optional Unix SIGINT/SIGTERM delivery to PHP
 //! -> ... execute PHP ...
@@ -164,29 +164,29 @@ impl EngineProcess {
 
     /// Configures how child processes spawned by `ripht_process_run` boot PHP.
     ///
-    /// Until set, `ripht_process_run` refuses with `fork_boot_unavailable`.
+    /// Until set, `ripht_process_run` refuses with `child_boot_unavailable`.
     ///
     /// # Errors
     ///
-    /// Returns [`EngineProcessError::ForkBootAlreadySet`] if already set,
-    /// [`EngineProcessError::ForkIniBound`] if the recorded PHP INI config
-    /// exceeds 2,048 bytes, [`EngineProcessError::ForkCompileTransforms`] if
+    /// Returns [`EngineProcessError::ChildBootAlreadySet`] if already set,
+    /// [`EngineProcessError::ChildIniTooLarge`] if the recorded PHP INI config
+    /// exceeds 2,048 bytes, [`EngineProcessError::ChildCompileTransforms`] if
     /// PHP started with compile transforms, or
-    /// [`EngineProcessError::AutoloadPath`] if any path, entry name, or pool
+    /// [`EngineProcessError::InvalidChildBoot`] if any path, entry name, or pool
     /// limit in `boot` is invalid.
-    pub fn fork_boot(&self, boot: ForkBoot) -> Result<(), EngineProcessError> {
+    pub fn child_boot(&self, boot: ChildBoot) -> Result<(), EngineProcessError> {
         let boot = boot.resolve(Path::new("."), false)?;
 
         if fork::recorded_compile_transforms(&self.facts.fork) {
-            return Err(EngineProcessError::ForkCompileTransforms);
+            return Err(EngineProcessError::ChildCompileTransforms);
         }
 
         if !fork::recorded_ini_fits(&self.facts.fork) {
-            return Err(EngineProcessError::ForkIniBound);
+            return Err(EngineProcessError::ChildIniTooLarge);
         }
 
         if !fork::set_boot(&self.facts.fork, boot) {
-            return Err(EngineProcessError::ForkBootAlreadySet);
+            return Err(EngineProcessError::ChildBootAlreadySet);
         }
 
         Ok(())
@@ -219,14 +219,14 @@ impl EngineProcess {
     ///
     /// # Errors
     ///
-    /// Returns [`EngineProcessError::ForkIniBound`] if a fork boot is set and
+    /// Returns [`EngineProcessError::ChildIniTooLarge`] if a child boot is set and
     /// `config`'s inherited INI data exceeds 2,048 bytes,
-    /// [`EngineProcessError::ForkCompileTransforms`] if a fork boot is set and
+    /// [`EngineProcessError::ChildCompileTransforms`] if a child boot is set and
     /// `config` has compile transforms, or [`EngineProcessError::Engine`] if
     /// PHP configuration or startup fails.
     pub fn start(&self, config: SapiConfig) -> Result<(), EngineProcessError> {
         if fork::boot_is_set(&self.facts.fork) && config.compile_transform_identity().is_some() {
-            return Err(EngineProcessError::ForkCompileTransforms);
+            return Err(EngineProcessError::ChildCompileTransforms);
         }
 
         self.start_with(config, Vec::new(), Vec::new())
@@ -244,7 +244,7 @@ impl EngineProcess {
         let inherited = config.clone();
 
         if fork::boot_is_set(&self.facts.fork) && !fork::InheritedIni::of(&inherited).fits() {
-            return Err(EngineProcessError::ForkIniBound);
+            return Err(EngineProcessError::ChildIniTooLarge);
         }
 
         configure_engine_with(config, &self.registered, owned, classes)
@@ -274,7 +274,7 @@ impl EngineProcess {
     ///
     /// Call after [`start`](Self::start) in CLI or standalone processes running
     /// PHP on the main thread (HTTP serve workers leave default signal handling
-    /// intact). Forwarded signals arrive in PHP via [`SignalEndpoint`](super::SignalEndpoint);
+    /// intact). Forwarded signals arrive in PHP via [`SignalEndpointExtension`](super::SignalEndpointExtension);
     /// if no subscriber is connected, a second signal arrives, or the stop
     /// window expires, the process releases floor handles and exits by the
     /// signal. Call [`SignalWatch::settle`] when PHP finishes.
@@ -476,35 +476,44 @@ impl Drop for EngineProcess {
 ///
 /// Specifies the Composer autoloader path, an optional PHP bootstrap file, an
 /// optional static PHP entry method (`Namespace\Class::method`; defaults to
-/// `\Ripht\Runtime\ForkChild::main()`), concurrency cap (`max_active`), and
+/// optional pre-warmed spare children (`prespawn`).
 /// optional pre-warmed spare children (`prespawn`).
 ///
 /// Paths are resolved against the application root (or current working
-/// directory for standalone [`EngineProcess::fork_boot`]); combined path length
+/// directory for standalone [`EngineProcess::child_boot`]); combined path length
 /// cannot exceed 4,096 bytes.
 #[derive(Clone, Debug)]
-pub struct ForkBoot {
+pub struct ChildBoot {
     pub(super) autoload: PathBuf,
     pub(super) bootstrap: Option<PathBuf>,
-    pub(super) entry: Option<String>,
+    pub(super) entry: String,
     pub(super) max_active: usize,
     pub(super) prespawn: usize,
     /// The directory the parent unpacked its embedded application under.
     pub(crate) embedded_cache: Option<PathBuf>,
 }
 
-impl ForkBoot {
+impl ChildBoot {
     /// Creates a child boot configuration starting from the Composer autoload
-    /// file at `path` (default `max_active = 8`, `prespawn = 0`).
-    pub fn autoload(path: impl Into<PathBuf>) -> Self {
+    /// file at `autoload` and invoking the public static PHP method `entry`
+    /// (`Namespace\Class::method`) for each child task (default `max_active = 8`,
+    /// `prespawn = 0`).
+    pub fn new(autoload: impl Into<PathBuf>, entry: impl Into<String>) -> Self {
         Self {
-            autoload: path.into(),
+            autoload: autoload.into(),
             bootstrap: None,
-            entry: None,
+            entry: entry.into(),
             max_active: 8,
             prespawn: 0,
             embedded_cache: None,
         }
+    }
+
+    /// Returns whether `entry` matches the `Class::method` or
+    /// `Namespace\Class::method` form expected by [`ChildBoot::new`].
+    #[must_use]
+    pub fn is_valid_entry(entry: &str) -> bool {
+        fork::valid_entry(entry)
     }
 
     /// Requires a PHP bootstrap script after loading the autoloader and before
@@ -515,17 +524,8 @@ impl ForkBoot {
         self
     }
 
-    /// Sets the public static PHP method (`Namespace\Class::method`) invoked to
-    /// run each child task.
-    #[must_use]
-    pub fn entry(mut self, method: impl Into<String>) -> Self {
-        self.entry = Some(method.into());
-        self
-    }
-
     /// Keeps `count` pre-booted single-use child processes warm in each linked
-    /// worker (default: `0`). Requires [`entry`](Self::entry) and cannot exceed
-    /// `max_active`.
+    /// worker (default: `0`). Cannot exceed `max_active`.
     #[must_use]
     pub fn prespawn(mut self, count: usize) -> Self {
         self.prespawn = count;
@@ -541,7 +541,7 @@ impl ForkBoot {
     }
 
     pub(crate) fn resolve(mut self, root: &Path, linked: bool) -> Result<Self, EngineProcessError> {
-        let invalid = |reason: &str| EngineProcessError::AutoloadPath(reason.to_owned());
+        let invalid = |reason: &str| EngineProcessError::InvalidChildBoot(reason.to_owned());
         let mut length = 0;
         for file in std::iter::once(&mut self.autoload).chain(self.bootstrap.iter_mut()) {
             if file.as_os_str().is_empty() || file.as_os_str().as_encoded_bytes().contains(&0) {
@@ -561,17 +561,11 @@ impl ForkBoot {
         if self.max_active == 0 || self.max_active > 256 {
             return Err(invalid("max_active must be between 1 and 256"));
         }
-        if self.prespawn > self.max_active || self.prespawn > 0 && self.entry.is_none() {
-            return Err(invalid(
-                "prespawn requires a child entry and cannot exceed max_active",
-            ));
+        if self.prespawn > self.max_active {
+            return Err(invalid("prespawn cannot exceed max_active"));
         }
-        match &self.entry {
-            None if linked => return Err(invalid("child entry is required")),
-            Some(entry) if !fork::valid_entry(entry) => {
-                return Err(invalid("expected Class::method"));
-            }
-            _ => {}
+        if !fork::valid_entry(&self.entry) {
+            return Err(invalid("expected Class::method"));
         }
         Ok(self)
     }
@@ -591,9 +585,7 @@ impl ForkBoot {
             hash.update(inside(file).as_os_str().as_encoded_bytes());
         }
         hash.update([0]);
-        if let Some(entry) = &self.entry {
-            hash.update(entry.as_bytes());
-        }
+        hash.update(self.entry.as_bytes());
         hash.update(self.max_active.to_be_bytes());
         hash.update(self.prespawn.to_be_bytes());
         format!("children:{:x}", hash.finalize())
@@ -607,17 +599,17 @@ impl ForkBoot {
 pub enum EngineProcessError {
     /// [`EngineProcess::enter`] was already called in this process.
     AlreadyEntered,
-    /// [`EngineProcess::fork_boot`] was already called in this process.
-    ForkBootAlreadySet,
+    /// [`EngineProcess::child_boot`] was already called in this process.
+    ChildBootAlreadySet,
     /// Inherited PHP INI entries, identity strings, and the names and cache keys
     /// of compile transforms encode to more than 2,048 bytes, exceeding the
     /// child preamble limit.
-    ForkIniBound,
-    /// The PHP children of a fork boot would compile their files without this
+    ChildIniTooLarge,
+    /// The PHP children of a child boot would compile their files without this
     /// process's compile transforms.
-    ForkCompileTransforms,
-    /// One of the [`ForkBoot`] paths, entry names, or concurrency settings is invalid.
-    AutoloadPath(String),
+    ChildCompileTransforms,
+    /// One of the [`ChildBoot`] paths, entry names, or concurrency settings is invalid.
+    InvalidChildBoot(String),
     /// Installing the HMAC fingerprint secret failed.
     Secret(SecretError),
     /// Configuring or starting the embedded PHP engine failed.
@@ -639,14 +631,14 @@ impl fmt::Display for EngineProcessError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::AlreadyEntered => formatter.write_str("the engine process was already entered"),
-            Self::ForkBootAlreadySet => formatter.write_str("a fork boot is already set"),
-            Self::ForkIniBound => formatter.write_str(
-                "fork_ini_bound: the INI entries, identity strings and compile transforms exceed 2048 bytes",
+            Self::ChildBootAlreadySet => formatter.write_str("a child boot is already set"),
+            Self::ChildIniTooLarge => formatter.write_str(
+                "child_ini_too_large: the INI entries, identity strings and compile transforms exceed 2048 bytes",
             ),
-            Self::ForkCompileTransforms => formatter.write_str(
-                "a fork boot and compile transforms cannot be combined: the PHP children would compile without the transforms",
+            Self::ChildCompileTransforms => formatter.write_str(
+                "a child boot and compile transforms cannot be combined: the PHP children would compile without the transforms",
             ),
-            Self::AutoloadPath(reason) => write!(formatter, "fork boot: {reason}"),
+            Self::InvalidChildBoot(reason) => write!(formatter, "child boot: {reason}"),
             Self::Secret(error) => write!(formatter, "fingerprint secret: {error}"),
             Self::Engine(error) => write!(formatter, "engine: {error}"),
             Self::SignalsObserved => formatter.write_str("signals are already observed"),
@@ -736,11 +728,11 @@ pub(crate) fn ignore_sigpipe() {
 mod windows_tests {
     use std::path::Path;
 
-    use super::ForkBoot;
+    use super::ChildBoot;
 
     #[test]
     fn a_child_loads_its_files_from_a_network_share() {
-        let boot = ForkBoot::autoload("Task.php")
+        let boot = ChildBoot::new("Task.php", "Task::run")
             .resolve(Path::new(r"\\?\UNC\files\app"), false)
             .unwrap();
 
@@ -763,8 +755,7 @@ mod tests {
             std::fs::create_dir_all(root.join("vendor")).expect("vendor");
             std::fs::write(root.join(autoload), "<?php").expect("autoload");
 
-            super::ForkBoot::autoload(autoload)
-                .entry("App\\Child::main")
+            super::ChildBoot::new(autoload, "App\\Child::main")
                 .resolve(&root, true)
                 .expect("boot")
                 .fingerprint(&root)

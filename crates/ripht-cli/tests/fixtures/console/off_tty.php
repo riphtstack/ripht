@@ -10,4 +10,4 @@ require __DIR__ . '/duplex.php';
 
 $config = file_get_contents(__DIR__ . '/session-config.json');
 
-echo json_encode(console_exchange($config === false ? '' : $config), JSON_THROW_ON_ERROR);
+echo json_encode(consoleExchange($config === false ? '' : $config), JSON_THROW_ON_ERROR);

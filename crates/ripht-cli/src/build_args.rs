@@ -7,15 +7,36 @@
     allow(dead_code, reason = "PHP build management requires macOS or Linux")
 )]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::Args;
+use serde::Serialize;
+
+/// Where the active PHP build selection came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SelectionSource {
+    Environment,
+    Project,
+    Global,
+    Builtin,
+}
+
+/// JSON report emitted by `ripht use --json`.
+#[derive(Debug, Serialize)]
+pub(crate) struct UseReport<'a> {
+    pub(crate) version: &'a str,
+    pub(crate) source: SelectionSource,
+    pub(crate) build_id: Option<&'a str>,
+    pub(crate) file: Option<&'a Path>,
+    pub(crate) default: Option<&'a str>,
+}
 
 #[derive(Debug, Args)]
 pub(crate) struct BuildOptions {
     /// Directory containing the installed PHP builds.
     #[arg(long, hide_short_help = true)]
-    pub(crate) runtime_store: Option<PathBuf>,
+    pub(crate) build_store: Option<PathBuf>,
     /// Emit machine-readable output.
     #[arg(long)]
     pub(crate) json: bool,
@@ -23,7 +44,7 @@ pub(crate) struct BuildOptions {
 
 #[derive(Debug, Args)]
 pub(crate) struct BuildArgs {
-    /// StaticPHP craft.yml file.
+    /// static-php-cli craft.yml file.
     #[arg(value_name = "CRAFT")]
     pub(crate) craft: PathBuf,
     /// Name of this PHP build. Defaults to custom-<PHP version>.
@@ -32,7 +53,7 @@ pub(crate) struct BuildArgs {
     /// Select this build after installation.
     #[arg(long = "use")]
     pub(crate) select: bool,
-    /// Supported StaticPHP checkout, or its bin/spc executable.
+    /// Supported static-php-cli checkout, or its bin/spc executable.
     #[arg(long, value_name = "PATH")]
     pub(crate) spc: Option<PathBuf>,
     /// Build without the system-iconv overlay.
@@ -69,8 +90,8 @@ pub(crate) struct AddArgs {
     #[arg(value_name = "PATH")]
     pub(crate) path: PathBuf,
     /// Ripht executable linked against the supplied staged PHP build.
-    #[arg(long = "ripht", hide_short_help = true, value_name = "PATH")]
-    pub(crate) worker: Option<PathBuf>,
+    #[arg(long, hide_short_help = true, value_name = "PATH")]
+    pub(crate) ripht: Option<PathBuf>,
     #[command(flatten)]
     pub(crate) options: BuildOptions,
 }

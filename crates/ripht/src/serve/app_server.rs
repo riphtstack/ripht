@@ -75,7 +75,7 @@ impl From<tokio::net::TcpListener> for ListenAddress {
 ///
 /// Most applications use the default [`WorkerSource::Linked`], where your own
 /// compiled binary re-executes itself as the worker pool. Use
-/// [`WorkerSource::Build`] only when you ship a standalone PHP runtime bundle
+/// [`WorkerSource::Build`] only when you ship a standalone PHP build
 /// separately from the server binary.
 #[derive(Default)]
 pub enum WorkerSource {
@@ -175,7 +175,7 @@ impl From<PhpBuild> for WorkerSource {
 /// | `request_terminate_timeout = 30s` | `.request_timeout(Duration::from_secs(30))` |
 /// | `listen.backlog` | `.queue(n)` (full queue returns `503`) |
 /// | `php.ini` / `php_admin_value` | `PHPRC` env var / `[php.ini]` in `ripht.toml` or [`App::php_ini`] |
-/// | `systemctl reload php-fpm` | `kill -HUP` (Unix) or [`crate::ServerControl::roll_workers`] |
+/// | `systemctl reload php-fpm` | `kill -HUP` (Unix) or [`crate::HostControl::roll_workers`] |
 /// | TLS termination | Reverse proxy (Caddy/nginx/ALB) setting `X-Forwarded-For` and `X-Forwarded-Proto` (configure trusted proxies in your PHP app and restrict direct access to Ripht's port), or terminate TLS directly with [`acceptor`](Self::acceptor) |
 ///
 /// Session cookies, multipart uploads (`$_FILES`), `header()`, and
@@ -410,7 +410,7 @@ impl AppServer {
     /// heartbeat comments every 15 seconds, and forwards messages published to
     /// that channel from:
     ///
-    /// - **PHP** (in any request on linked workers with `native-functions`):
+    /// - **PHP** (in any request on linked workers with `native`):
     ///   `Ripht\Stream\Native\publish(string $channel, string $data, ?string $event = null, ?string $id = null): int`
     ///   (returns receiver count; throws `\RuntimeException` on error).
     /// - **Rust** (from any task): [`RunningServer::streams`] (or
@@ -464,14 +464,17 @@ impl AppServer {
     ///     App::discover("hello")?
     ///         .serve("127.0.0.1:8747")
     ///         .workers(4)
-    ///         .router(|php| php.route("/healthz", routing::get(|| async { "ok" })))
+    ///         .router_transform(|php| php.route("/healthz", routing::get(|| async { "ok" })))
     ///         .run()
     /// }
     /// ```
     ///
     /// If `transform` panics (under `panic = "unwind"`), startup returns the
     /// panic message as an error before binding or spawning workers.
-    pub fn router(mut self, transform: impl FnOnce(Router) -> Router + Send + 'static) -> Self {
+    pub fn router_transform(
+        mut self,
+        transform: impl FnOnce(Router) -> Router + Send + 'static,
+    ) -> Self {
         self.router_transform = Some(Box::new(transform));
         self
     }
@@ -548,7 +551,7 @@ impl AppServer {
     ///   ends the process after 5.
     /// - **Zero-downtime reload:** On Unix, `SIGHUP` (`kill -HUP <pid>`) rolls
     ///   workers one at a time via
-    ///   [`ServerControl::roll_workers`](crate::ServerControl::roll_workers) so PHP
+    ///   [`HostControl::roll_workers`](crate::HostControl::roll_workers) so PHP
     ///   reloads `PHPRC` / `php.ini`, OPcache (including preloading), and the
     ///   realpath cache without dropping connections. Rust code and
     ///   `App::php_ini` / `[php.ini]` entries still require a server restart.
@@ -563,7 +566,7 @@ impl AppServer {
         if is_linked_worker() || is_child() {
             return dispatch_with(&self.app).map(|_| ());
         }
-        require_parent()?;
+        ensure_parent()?;
         if tokio::runtime::Handle::try_current().is_ok() {
             return Err(ServeError::without_source(
                 ServeErrorKind::NestedRuntime,
@@ -586,7 +589,7 @@ impl AppServer {
 
             let first = loop {
                 tokio::select! {
-                    outcome = &mut finished => return check_shutdown(outcome?),
+                    outcome = &mut finished => return ensure_clean_shutdown(outcome?),
                     signal = signals.recv() => break signal,
                     () = roll.recv() => roll_in_background(&control),
                 }
@@ -599,12 +602,12 @@ impl AppServer {
             );
             control.request_shutdown(first.shutdown_request()).await?;
             tokio::select! {
-                outcome = &mut finished => return check_shutdown(outcome?),
+                outcome = &mut finished => return ensure_clean_shutdown(outcome?),
                 _ = signals.recv() => {}
             }
             let forced = ShutdownRequest::forced(Some("second server signal".to_owned()));
             control.request_shutdown(forced).await?;
-            check_shutdown(finished.await?)
+            ensure_clean_shutdown(finished.await?)
         })
     }
 
@@ -643,7 +646,7 @@ impl AppServer {
     /// worker startup fail, or if called from a worker process that was not
     /// dispatched first.
     pub async fn start(mut self) -> Result<RunningServer> {
-        require_linked_parent()?;
+        ensure_linked_parent()?;
         let pool = self.settings.pool(&self.app)?;
         #[cfg(feature = "watch")]
         let reload = reload::Watch::start(
@@ -658,7 +661,7 @@ impl AppServer {
                 error,
             )
         })?;
-        let trace_selection = trace_selection(&self.app)?;
+        let trace_patterns = trace_patterns(&self.app)?;
         let write_timeout = self.write_timeout.or_else(|| {
             self.app
                 .config
@@ -668,7 +671,7 @@ impl AppServer {
 
         match self.source {
             WorkerSource::Linked => {
-                let mut server = linked_builder(&self.app, pool, trace_selection, &self.settings)?
+                let mut server = linked_builder(&self.app, pool, trace_patterns, &self.settings)?
                     .listener(listener);
                 if let Some(timeout) = write_timeout {
                     server = server.write_timeout(timeout);
@@ -688,7 +691,7 @@ impl AppServer {
                 if self.settings.traced_workers.is_some() || self.settings.trace_sample.is_some() {
                     return Err(ServeError::without_source(
                         ServeErrorKind::Pool,
-                        "traced_workers and trace_sample apply to linked workers; a runtime bundle's workers all start traced.",
+                        "traced_workers and trace_sample apply to linked workers; a PHP build's workers all start traced.",
                     )
                     .into());
                 }
@@ -705,7 +708,7 @@ impl AppServer {
                 server.router_transform = self.router_transform;
                 server.app_server = true;
                 server.php_ini = php_ini;
-                if let Some(selection) = trace_selection {
+                if let Some(selection) = trace_patterns {
                     server = server.function_tracing(true).trace_patterns(selection);
                 }
                 if let Some(limits) = self.settings.held_streams {
@@ -800,11 +803,11 @@ impl AppPool {
     /// Returns an error if pool settings, extensions, or worker startup fail,
     /// or if called from an undispatched worker process.
     pub async fn start(self) -> Result<PhpPool> {
-        require_linked_parent()?;
+        ensure_linked_parent()?;
         let pool = self.settings.pool(&self.app)?;
-        let trace_selection = trace_selection(&self.app)?;
+        let trace_patterns = trace_patterns(&self.app)?;
         Ok(
-            linked_builder(&self.app, pool, trace_selection, &self.settings)?
+            linked_builder(&self.app, pool, trace_patterns, &self.settings)?
                 .start_pool()
                 .await
                 .map_err(linked_start_error)?,
@@ -814,7 +817,7 @@ impl AppPool {
 
 /// Replaces every worker one at a time in a task of its own, so the caller
 /// keeps answering signals, and logs how the roll ended.
-fn roll_in_background(control: &super::ServerControl) {
+fn roll_in_background(control: &super::HostControl) {
     let control = control.clone();
     tokio::spawn(async move {
         match control.roll_workers(RollRequest::default()).await {
@@ -824,7 +827,7 @@ fn roll_in_background(control: &super::ServerControl) {
                 replaced = outcome.replaced(),
                 retired = outcome.retired(),
                 stopped_by_policy = outcome.stopped_by_policy(),
-                elapsed_ms = u64::try_from(outcome.elapsed().as_millis()).unwrap_or(u64::MAX),
+                duration_ms = u64::try_from(outcome.elapsed().as_millis()).unwrap_or(u64::MAX),
                 "replaced {} PHP workers",
                 outcome.replaced()
             ),
@@ -838,16 +841,16 @@ fn roll_in_background(control: &super::ServerControl) {
     });
 }
 
-fn require_linked_parent() -> Result<()> {
+fn ensure_linked_parent() -> Result<()> {
     if is_linked_worker() || is_child() {
         let message = "Call ripht::worker::dispatch_with(&app) (or dispatch() for an app \
             without functions, classes, transforms or extensions) in main before starting Tokio.";
         return Err(ServeError::without_source(ServeErrorKind::WorkerNotReady, message).into());
     }
-    require_parent()
+    ensure_parent()
 }
 
-fn trace_selection(app: &App) -> Result<Option<TracePatterns>> {
+fn trace_patterns(app: &App) -> Result<Option<TracePatterns>> {
     Ok(match &app.trace {
         Some(patterns) => {
             patterns.ensure_valid()?;
@@ -878,7 +881,7 @@ type LinkedBuilder =
 fn linked_builder(
     app: &App,
     pool: PoolConfig,
-    trace_selection: Option<TracePatterns>,
+    trace_patterns: Option<TracePatterns>,
     settings: &PoolSettings,
 ) -> Result<LinkedBuilder> {
     let config = project_resolver_config(app.config.as_ref(), app.web())?;
@@ -904,12 +907,12 @@ fn linked_builder(
         Some(extensions) => Some(extensions.build().map_err(ServeError::extension_build)?),
         None => None,
     };
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     let registered = match settings.held_streams {
         Some(_) => Some(with_held_streams(registered).map_err(ServeError::extension_build)?),
         None => registered,
     };
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     if let Some(registered) = &registered
         && let Some((function, extension)) = app.functions.iter().find_map(|function| {
             registered
@@ -917,7 +920,7 @@ fn linked_builder(
                 .map(|extension| (function, extension))
         })
     {
-        return Err(crate::PhpFunctionError::ExtensionDuplicate {
+        return Err(crate::PhpNativeError::ExtensionDuplicate {
             function: function.name().to_owned(),
             extension: extension.to_string(),
         }
@@ -926,9 +929,9 @@ fn linked_builder(
     let fingerprint = linked_registration(Some(app), registered.as_ref())?.fingerprint;
     let count = super::worker_count(pool.workers())?;
     let commands = match settings.traced_workers {
-        None => vec![linked_command(trace_selection.is_some(), &fingerprint)?; count],
+        None => vec![linked_command(trace_patterns.is_some(), &fingerprint)?; count],
         Some(traced) => {
-            let traced = traced_worker_count(traced, count, trace_selection.is_some())?;
+            let traced = traced_worker_count(traced, count, trace_patterns.is_some())?;
             let mut commands = vec![linked_command(false, &fingerprint)?; count - traced];
             commands.extend(vec![linked_command(true, &fingerprint)?; traced]);
             commands
@@ -936,7 +939,7 @@ fn linked_builder(
     };
     #[cfg(windows)]
     let commands = super::one_server(commands);
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     let commands = match settings.held_streams {
         Some(_) => commands
             .into_iter()
@@ -959,12 +962,12 @@ fn linked_builder(
         router,
     );
     if let Some(sample) = settings.trace_sample.clone() {
-        if trace_selection.is_none() {
-            return Err(no_trace_selection("trace_sample"));
+        if trace_patterns.is_none() {
+            return Err(missing_trace_patterns("trace_sample"));
         }
         server = server.trace_sample(sample);
     }
-    if let Some(selection) = trace_selection {
+    if let Some(selection) = trace_patterns {
         server = server.trace_patterns(selection);
     }
     if let Some(registered) = &registered {
@@ -1003,7 +1006,7 @@ impl PoolSettings {
 /// app's trace selection.
 fn traced_worker_count(traced: u32, workers: usize, selected: bool) -> Result<usize> {
     if !selected {
-        return Err(no_trace_selection("traced_workers"));
+        return Err(missing_trace_patterns("traced_workers"));
     }
     match usize::try_from(traced) {
         Ok(traced) if (1..=workers).contains(&traced) => Ok(traced),
@@ -1015,7 +1018,7 @@ fn traced_worker_count(traced: u32, workers: usize, selected: bool) -> Result<us
     }
 }
 
-fn no_trace_selection(setting: &str) -> crate::Error {
+fn missing_trace_patterns(setting: &str) -> crate::Error {
     ServeError::without_source(
         ServeErrorKind::Pool,
         format!(
@@ -1032,7 +1035,7 @@ fn nonzero(name: &str, value: u32) -> Result<super::NonZeroU32> {
     })
 }
 
-fn require_parent() -> Result<()> {
+fn ensure_parent() -> Result<()> {
     if super::is_worker_process() {
         return Err(ServeError::without_source(
             ServeErrorKind::WorkerDispatch,
@@ -1043,7 +1046,7 @@ fn require_parent() -> Result<()> {
     Ok(())
 }
 
-fn check_shutdown(outcome: crate::ShutdownOutcome) -> Result<()> {
+fn ensure_clean_shutdown(outcome: crate::ShutdownOutcome) -> Result<()> {
     if outcome.abandoned_request_ids.is_empty() {
         return Ok(());
     }
@@ -1178,11 +1181,11 @@ fn linked_command(function_tracing: bool, fingerprint: &str) -> Result<WorkerCom
 }
 
 fn is_child() -> bool {
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     {
         crate::extension::floor::is_fork_child()
     }
-    #[cfg(not(feature = "native-functions"))]
+    #[cfg(not(feature = "native"))]
     {
         false
     }
@@ -1237,7 +1240,7 @@ pub fn dispatch_with(app: &App) -> Result<bool> {
 }
 
 fn dispatch_linked(app: Option<&App>) -> Result<bool> {
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     if is_child() {
         let app = app.filter(|app| app.children.is_some()).ok_or_else(|| {
             ServeError::without_source(
@@ -1271,7 +1274,7 @@ fn dispatch_linked(app: Option<&App>) -> Result<bool> {
         return Ok(false);
     }
     let settings = take_worker_markers()?;
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     let held_streams = std::env::var_os(HELD_STREAMS_WORKER_ENV).is_some_and(|value| value == "1");
     crate::process_env::remove_while_single_threaded(&[LINKED_WORKER_ENV, HELD_STREAMS_WORKER_ENV])
         .map_err(ApplicationWorkerError::environment)?;
@@ -1283,7 +1286,7 @@ fn dispatch_linked(app: Option<&App>) -> Result<bool> {
         ),
         None => None,
     };
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     let registered = match held_streams {
         true => Some(with_held_streams(registered).map_err(ApplicationWorkerError::configure)?),
         false => registered,
@@ -1293,11 +1296,11 @@ fn dispatch_linked(app: Option<&App>) -> Result<bool> {
     if let Some(registered) = registered
         && !registered.linked_natives().is_empty()
     {
-        #[cfg(feature = "native-functions")]
+        #[cfg(feature = "native")]
         return extension_worker(app, registered, settings, registration).map(|()| true);
-        #[cfg(not(feature = "native-functions"))]
+        #[cfg(not(feature = "native"))]
         return Err(ApplicationWorkerError::configure(io::Error::other(
-            "extensions that run in the worker need the native-functions feature",
+            "extensions that run in the worker need the native feature",
         ))
         .into());
     }
@@ -1321,7 +1324,7 @@ fn dispatch_linked(app: Option<&App>) -> Result<bool> {
 
 /// A linked worker whose extensions run in it: the runtime floor, duplex
 /// endpoints, offload jobs or extension native functions.
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 fn extension_worker(
     app: Option<&App>,
     registered: crate::extension::RegisteredExtensions,
@@ -1337,7 +1340,7 @@ fn extension_worker(
         .map_err(ApplicationWorkerError::configure)?;
     if let Some(boot) = registration.children {
         process
-            .fork_boot(boot)
+            .child_boot(boot)
             .map_err(ApplicationWorkerError::configure)?;
     }
     let engine = &process;
@@ -1370,7 +1373,7 @@ fn extension_worker(
 
 /// The app's extensions with the built-in one that registers
 /// `Ripht\Stream\Native\publish`.
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 fn with_held_streams(
     registered: Option<crate::extension::RegisteredExtensions>,
 ) -> std::result::Result<crate::extension::RegisteredExtensions, crate::extension::ExtensionError> {
@@ -1415,8 +1418,8 @@ fn linked_start_error(error: ripht_host::ServeError) -> ServeError {
 /// A linked worker boots the child program it announces to the host.
 struct LinkedRegistration {
     fingerprint: String,
-    #[cfg(feature = "native-functions")]
-    children: Option<crate::extension::floor::ForkBoot>,
+    #[cfg(feature = "native")]
+    children: Option<crate::extension::floor::ChildBoot>,
 }
 
 fn linked_registration(
@@ -1424,7 +1427,7 @@ fn linked_registration(
     registered: Option<&crate::extension::RegisteredExtensions>,
 ) -> Result<LinkedRegistration> {
     let mut parts = Vec::new();
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     let children = if let Some(app) = app {
         parts.push(crate::php_function::fingerprint(
             &app.functions,
@@ -1456,7 +1459,7 @@ fn linked_registration(
     if let Some(app) = app {
         parts.push(crate::transform::fingerprint(&app.transforms));
     }
-    #[cfg(not(any(feature = "native-functions", feature = "transform")))]
+    #[cfg(not(any(feature = "native", feature = "transform")))]
     let _ = app;
     if let Some(registered) = registered {
         parts.push(crate::extension::fingerprint::worker_fingerprint(
@@ -1466,7 +1469,7 @@ fn linked_registration(
     parts.retain(|part| !part.is_empty());
     Ok(LinkedRegistration {
         fingerprint: parts.join("|"),
-        #[cfg(feature = "native-functions")]
+        #[cfg(feature = "native")]
         children,
     })
 }
@@ -1539,7 +1542,7 @@ mod reload {
     };
     use tokio::sync::mpsc;
 
-    use super::super::{ServeError, ServeErrorKind, ServerControl, WorkerCount};
+    use super::super::{HostControl, ServeError, ServeErrorKind, WorkerCount};
     use crate::{Result, RollRequest};
 
     const QUIET_WINDOW: Duration = Duration::from_millis(150);
@@ -1598,7 +1601,7 @@ mod reload {
 
         /// Rolls the server's workers after each batch of changes until it
         /// stops.
-        pub(super) fn roll_on_change(self, control: ServerControl) {
+        pub(super) fn roll_on_change(self, control: HostControl) {
             if let Some(running) = self.running {
                 tokio::spawn(running.roll_on_change(control));
             }
@@ -1606,7 +1609,7 @@ mod reload {
     }
 
     impl Running {
-        async fn roll_on_change(mut self, control: ServerControl) {
+        async fn roll_on_change(mut self, control: HostControl) {
             let mut batcher = Batcher::with_windows(QUIET_WINDOW, LONGEST_BATCH);
             let stopped = control.wait_stopped();
             tokio::pin!(stopped);

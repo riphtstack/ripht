@@ -1,4 +1,4 @@
-List extensions recorded in the runtime profile
+List extensions in the selected PHP build
 
 Usage: ripht ext list [OPTIONS]
 

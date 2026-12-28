@@ -14,7 +14,7 @@ use serde_json::Value;
 mod support;
 
 use support::{
-    TempDirectory, install_unselected_generation, json_report, open_store, tempdir,
+    TempDirectory, install_unselected_build, json_report, open_store, tempdir,
     write_bundle_with_worker_binary, write_variant_bundle,
 };
 
@@ -74,12 +74,12 @@ fn add_and_switch_between_the_project_and_global_build() {
     let fixture = Fixture::new();
     let bundle = fixture.bundle();
     let build = fixture.json(&["add", bundle.to_str().unwrap()], true);
-    let expected_id = build["data"]["generation"].as_str().unwrap();
+    let expected_id = build["data"]["build_id"].as_str().unwrap();
     assert_eq!(build["data"]["name"], PHP_VERSION);
     let installed = fixture.json(&["builds", "--verify"], true);
     assert_eq!(installed["data"]["builds"][0]["name"], PHP_VERSION);
     assert_eq!(
-        installed["data"]["generations"][0]["verification"]["outcome"],
+        installed["data"]["stored_builds"][0]["verification"]["outcome"],
         "verified"
     );
     assert_eq!(fixture.json(&["use"], true)["data"]["source"], "builtin");
@@ -110,7 +110,7 @@ fn add_and_switch_between_the_project_and_global_build() {
     let pinned = json_report(&project_use(&["use", branch, "--json"]), "use", true);
     assert_eq!(pinned["data"]["source"], "project");
     assert_eq!(pinned["data"]["default"], "cedar");
-    assert_eq!(pinned["data"]["generation"], expected_id);
+    assert_eq!(pinned["data"]["build_id"], expected_id);
     let contents = fs::read_to_string(&config).unwrap();
     assert!(contents.contains("# App settings\n[serve]\nworkers = 2"));
     assert!(contents.contains(&format!("build = \"{PHP_VERSION}\"")));
@@ -161,7 +161,7 @@ fn a_killed_project_switch_keeps_the_previous_cargo_pin() {
     .unwrap();
 
     let added = fixture.json(&["add", fixture.bundle().to_str().unwrap()], true);
-    let id = ripht::build::BuildId::parse(added["data"]["generation"].as_str().unwrap()).unwrap();
+    let id = ripht::build::BuildId::parse(added["data"]["build_id"].as_str().unwrap()).unwrap();
     open_store(&fixture.store())
         .unwrap()
         .name_build(&BuildName::parse("cedar").unwrap(), &id)
@@ -211,7 +211,7 @@ fn a_killed_project_switch_keeps_the_previous_cargo_pin() {
         .output()
         .unwrap();
     assert_eq!(
-        json_report(&output, "use", true)["data"]["generation"],
+        json_report(&output, "use", true)["data"]["build_id"],
         id.as_str()
     );
     assert_eq!(
@@ -239,7 +239,7 @@ fn a_failed_worker_probe_leaves_the_default_and_project_pin_unchanged() {
             .success()
     );
 
-    let id = install_unselected_generation(&fixture.store(), |tree| {
+    let id = install_unselected_build(&fixture.store(), |tree| {
         write_variant_bundle(tree, "probe-fails")
     });
     let store = open_store(&fixture.store()).unwrap();
@@ -288,17 +288,15 @@ fn add_accepts_a_release_archive_and_reuses_the_same_build() {
     assert_eq!(first["data"]["name"], PHP_VERSION);
     assert_eq!(first["data"]["disposition"], "published");
     assert_eq!(again["data"]["disposition"], "reused");
-    assert_eq!(first["data"]["generation"], again["data"]["generation"]);
+    assert_eq!(first["data"]["build_id"], again["data"]["build_id"]);
 }
 
 #[test]
 fn clean_keeps_named_builds_and_previews_collection() {
     let fixture = Fixture::new();
     let store_path = fixture.store();
-    let named =
-        install_unselected_generation(&store_path, |tree| write_variant_bundle(tree, "named"));
-    let unused =
-        install_unselected_generation(&store_path, |tree| write_variant_bundle(tree, "unused"));
+    let named = install_unselected_build(&store_path, |tree| write_variant_bundle(tree, "named"));
+    let unused = install_unselected_build(&store_path, |tree| write_variant_bundle(tree, "unused"));
     let store = open_store(&store_path).unwrap();
     store
         .name_build(&BuildName::parse("maple").unwrap(), &named)
@@ -306,13 +304,13 @@ fn clean_keeps_named_builds_and_previews_collection() {
     let path = store_path.join("generations").join(unused.as_str());
     let preview = fixture.json(&["clean", "--dry-run"], true);
     assert_eq!(
-        preview["data"]["retired"],
+        preview["data"]["removed"],
         serde_json::json!([unused.as_str()])
     );
     assert!(path.exists());
     assert_eq!(
-        fixture.json(&["clean"], true)["data"]["retired"],
-        preview["data"]["retired"]
+        fixture.json(&["clean"], true)["data"]["removed"],
+        preview["data"]["removed"]
     );
     assert!(!path.exists());
     assert_eq!(
@@ -321,7 +319,7 @@ fn clean_keeps_named_builds_and_previews_collection() {
     );
     fixture.json(&["remove", "maple"], true);
     assert_eq!(
-        fixture.json(&["clean"], true)["data"]["retired"],
+        fixture.json(&["clean"], true)["data"]["removed"],
         serde_json::json!([named.as_str()])
     );
 }
@@ -333,15 +331,15 @@ fn builds_uses_the_configured_store_and_a_flag_can_override_it() {
     let root = fixture.root.path();
     let config = root.join("ripht.toml");
     let custom = root.join("custom");
-    let id = install_unselected_generation(&custom, |tree| write_variant_bundle(tree, "custom"));
+    let id = install_unselected_build(&custom, |tree| write_variant_bundle(tree, "custom"));
     fs::write(&config, "[build]\nstore = 'custom'\n").unwrap();
     let reply = fixture.json(&["builds"], true);
-    assert_eq!(reply["data"]["generations"][0]["id"], id.as_str());
+    assert_eq!(reply["data"]["stored_builds"][0]["build_id"], id.as_str());
     let reply = fixture.json(
-        &["builds", "--runtime-store", default.to_str().unwrap()],
+        &["builds", "--build-store", default.to_str().unwrap()],
         true,
     );
-    assert_eq!(reply["data"]["generations"], serde_json::json!([]));
+    assert_eq!(reply["data"]["stored_builds"], serde_json::json!([]));
     assert!(!default.exists());
 }
 
@@ -368,9 +366,8 @@ fn a_staged_build_requires_a_valid_artifact() {
 fn builds_follows_ripht_home_across_projects() {
     let fixture = Fixture::new();
     let home_store = fixture.root.path().join(".ripht/builds");
-    let default =
-        install_unselected_generation(&home_store, |tree| write_variant_bundle(tree, "home"));
-    let relocated = install_unselected_generation(&fixture.store(), |tree| {
+    let default = install_unselected_build(&home_store, |tree| write_variant_bundle(tree, "home"));
+    let relocated = install_unselected_build(&fixture.store(), |tree| {
         write_variant_bundle(tree, "relocated")
     });
 
@@ -388,7 +385,7 @@ fn builds_follows_ripht_home_across_projects() {
                 None => command.env_remove("RIPHT_HOME"),
             };
             let report = json_report(&command.output().unwrap(), "builds", true);
-            assert_eq!(report["data"]["generations"][0]["id"], id.as_str());
+            assert_eq!(report["data"]["stored_builds"][0]["build_id"], id.as_str());
         }
         assert!(!project.join(".ripht").exists());
     }
@@ -397,7 +394,7 @@ fn builds_follows_ripht_home_across_projects() {
 #[test]
 fn clean_keeps_the_build_serve_is_using_until_serve_exits() {
     let fixture = Fixture::new();
-    let id = install_unselected_generation(&fixture.store(), |tree| {
+    let id = install_unselected_build(&fixture.store(), |tree| {
         write_bundle_with_worker_binary(tree, Path::new(env!("CARGO_BIN_EXE_ripht")), PHP_VERSION);
     });
     let root = fixture.root.path();
@@ -407,7 +404,7 @@ fn clean_keeps_the_build_serve_is_using_until_serve_exits() {
     let log = root.join("server.log");
     let server = fixture
         .command(root)
-        .args(["serve", "--log-format", "json", "--addr", "127.0.0.1:0"])
+        .args(["serve", "--log-format", "json", "--address", "127.0.0.1:0"])
         .arg(app)
         .env("RIPHT_PHP_BUILD", id.as_str())
         .stderr(File::create(&log).unwrap())
@@ -420,7 +417,7 @@ fn clean_keeps_the_build_serve_is_using_until_serve_exits() {
         })
     });
     let held = fixture.json(&["clean"], true);
-    assert_eq!(held["data"]["retired"], serde_json::json!([]));
+    assert_eq!(held["data"]["removed"], serde_json::json!([]));
     assert_eq!(held["data"]["kept"][0]["reason"], "leased");
 
     // SAFETY: the PID names the live child owned by this test.
@@ -439,7 +436,7 @@ fn clean_keeps_the_build_serve_is_using_until_serve_exits() {
     }
     let released = fixture.json(&["clean"], true);
     assert_eq!(
-        released["data"]["retired"],
+        released["data"]["removed"],
         serde_json::json!([id.as_str()])
     );
 }
@@ -447,7 +444,7 @@ fn clean_keeps_the_build_serve_is_using_until_serve_exits() {
 #[test]
 fn builds_verify_reports_that_php_build_files_have_changed() {
     let fixture = Fixture::new();
-    let id = install_unselected_generation(&fixture.store(), |tree| {
+    let id = install_unselected_build(&fixture.store(), |tree| {
         write_variant_bundle(tree, "original")
     });
     let marker = fixture
@@ -463,7 +460,7 @@ fn builds_verify_reports_that_php_build_files_have_changed() {
     let report = fixture.json(&["builds", "--verify"], false);
     assert_eq!(report["error"]["code"], "verification_failed");
     assert_eq!(
-        report["data"]["generations"][0]["verification"]["outcome"],
+        report["data"]["stored_builds"][0]["verification"]["outcome"],
         "identity_mismatch"
     );
     let output = fixture.run(&["builds", "--verify"]);
@@ -589,7 +586,7 @@ fn killing_add_during_its_worker_probe_leaves_installed_builds_unchanged() {
     };
     let fixture = Fixture::new();
     let root = fixture.root.path();
-    install_unselected_generation(&fixture.store(), |tree| {
+    install_unselected_build(&fixture.store(), |tree| {
         write_variant_bundle(tree, "installed")
     });
     let before = fixture.json(&["builds"], true);

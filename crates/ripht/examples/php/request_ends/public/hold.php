@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-function exhaust_memory(): never
+function exhaustMemory(): never
 {
     ini_set('memory_limit', '32M');
     $hoard = [];
@@ -12,7 +12,7 @@ function exhaust_memory(): never
     }
 }
 
-function redeclare_builtin(): void
+function redeclareBuiltin(): void
 {
     function strlen(): int
     {
@@ -20,7 +20,7 @@ function redeclare_builtin(): void
     }
 }
 
-function wait_for(string $path): void
+function waitFor(string $path): void
 {
     $until = microtime(true) + 30;
 
@@ -68,7 +68,7 @@ match ($end) {
     'normal' => null,
     'exit' => exit(),
     'exception' => throw new RuntimeException('Pine Pumps ledger is unavailable'),
-    'redeclare' => redeclare_builtin(),
-    'memory' => exhaust_memory(),
-    'cancel' => wait_for("{$dir}/release"),
+    'redeclare' => redeclareBuiltin(),
+    'memory' => exhaustMemory(),
+    'cancel' => waitFor("{$dir}/release"),
 };

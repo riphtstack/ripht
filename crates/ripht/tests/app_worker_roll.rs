@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use ripht::host::{WorkerState, WorkerStatus};
 use ripht::tower::Connection;
-use ripht::{App, ProcessModel, RollError, RollRequest, ServerControl, ShutdownRequest};
+use ripht::{App, HostControl, ProcessModel, RollError, RollRequest, ShutdownRequest};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -52,7 +52,7 @@ echo implode('|', [
 "#;
 
 fn main() -> Outcome {
-    if ripht::advanced::serve::is_worker_process()
+    if ripht::advanced::serve::worker::is_worker_process()
         && std::env::var_os(FAIL_WHILE_ENV).is_some_and(|path| Path::new(&path).exists())
     {
         std::process::exit(3);
@@ -175,7 +175,7 @@ async fn get(address: SocketAddr, target: &str) -> Outcome<Reply> {
     })
 }
 
-fn workers(control: &ServerControl) -> Outcome<Vec<WorkerStatus>> {
+fn workers(control: &HostControl) -> Outcome<Vec<WorkerStatus>> {
     Ok(control.snapshot()?.workers().to_vec())
 }
 
@@ -184,7 +184,7 @@ fn pids(workers: &[WorkerStatus]) -> BTreeSet<u32> {
 }
 
 async fn wait_for_workers(
-    control: &ServerControl,
+    control: &HostControl,
     what: &str,
     done: impl Fn(&[WorkerStatus]) -> bool,
 ) -> Outcome<Vec<WorkerStatus>> {
@@ -213,7 +213,7 @@ async fn wait_for_file(path: &Path) -> Outcome {
 }
 
 fn roll(
-    control: &ServerControl,
+    control: &HostControl,
     request: RollRequest,
 ) -> tokio::task::JoinHandle<Result<ripht::RollOutcome, RollError>> {
     let control = control.clone();

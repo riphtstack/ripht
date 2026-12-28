@@ -149,13 +149,13 @@ pub enum SourceRequest {
 /// #     "<?php\nnamespace App;\nclass OrderService { public function createOrder(): void {} }\n",
 /// # )?;
 /// # let project_root = dir.path();
-/// use ripht_php_ast::{DeclarationKind, DeclarationQuery, SourceEngine};
+/// use ripht_php_ast::{DeclarationKind, DeclarationQuery, SourceEngine, VendorScope};
 ///
 /// let engine = SourceEngine::builder().build()?;
 /// let index = engine.index(project_root, VendorScope::Exclude, None)?;
 ///
 /// let query = DeclarationQuery {
-///     kind: Some(DeclarationKind::Method.as_str().to_string()),
+///     kind: Some(DeclarationKind::Method),
 ///     name: Some("createOrder".to_string()),
 ///     ..DeclarationQuery::default()
 /// };
@@ -324,7 +324,7 @@ pub struct NodeQuery {
 /// let index = engine.index(project_root, VendorScope::Exclude, None)?;
 ///
 /// let query = ReferenceQuery {
-///     kind: Some(DeclarationKind::Method),
+///     kind: Some(ReferenceKind::Method),
 ///     name: Some("findByEmail".to_string()),
 ///     ..ReferenceQuery::default()
 /// };

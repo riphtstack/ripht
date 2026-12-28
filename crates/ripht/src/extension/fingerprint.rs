@@ -61,7 +61,7 @@ pub(crate) fn render(natives: &LinkedNatives) -> String {
 /// the value to `PhpWorker::extension_fingerprint` in the worker and to
 /// `WorkerCommand::extension_fingerprint` in the host so startup fails fast if
 /// the two sides ever drift out of sync. `App::serve`, `App::pool`,
-/// `ServeBuilder::extensions`, and `run_application_worker_with` handle this
+/// `PhpBuildServer::extensions`, and `run_application_worker_with` handle this
 /// automatically.
 ///
 /// Treat the returned string as opaque and always construct it with this

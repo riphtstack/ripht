@@ -141,7 +141,7 @@ fn trace_pattern_requires_utf8_but_php_argv_does_not() {
     let invalid = OsString::from_vec(vec![b'X', 0xff]);
     assert_eq!(
         Command::parse_with_trace(&["--trace".into(), invalid.clone(), "script.php".into()]),
-        Err(CommandParseError::NonUnicodeTracePattern)
+        Err(CommandParseError::NonUtf8TracePattern)
     );
 
     let command = Command::parse_with_trace(&[
@@ -455,10 +455,10 @@ fn operands_can_look_like_options_and_subcommand_names_are_not_special() {
     );
 }
 
-fn option_error(argument: usize, char: usize, kind: OptionErrorKind) -> CommandParseError {
+fn option_error(argument: usize, column: usize, kind: OptionErrorKind) -> CommandParseError {
     CommandParseError::Option(OptionError {
         argument,
-        char,
+        column,
         kind,
     })
 }
@@ -519,7 +519,7 @@ fn a_server_option_reads_the_rest_as_php_s_development_server_does() {
         CommandAction::Serve {
             address: "localhost:8000".into(),
             document_root: Some("public".into()),
-            router: Some("router.php".into()),
+            router_script: Some("router.php".into()),
             quiet: true,
         }
     );
@@ -537,7 +537,7 @@ fn a_server_option_reads_the_rest_as_php_s_development_server_does() {
         parse(&["-S", "x:1"]).action,
         CommandAction::Serve {
             document_root: None,
-            router: None,
+            router_script: None,
             ..
         }
     ));

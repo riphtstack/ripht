@@ -100,7 +100,7 @@ pub(crate) struct PackageRelease {
     #[arg(long)]
     artifact: PathBuf,
 
-    /// The frozen runtime generation built from this artifact and binary.
+    /// The frozen PHP build built from this artifact and binary.
     #[arg(long)]
     runtime_generation: PathBuf,
 
@@ -135,7 +135,7 @@ pub(crate) struct PackageWindowsRelease {
     #[arg(long)]
     output: PathBuf,
 
-    /// Directory that holds the runtime generation tree while it is assembled;
+    /// Directory that holds the PHP build tree while it is assembled;
     /// defaults to the system temporary directory.
     #[arg(long)]
     scratch: Option<PathBuf>,
@@ -187,16 +187,16 @@ impl Release {
         format!("ripht-{}-source.tar.gz", self.version)
     }
 
-    fn windows(&self) -> bool {
+    fn is_windows(&self) -> bool {
         self.platform == "windows-x86_64"
     }
 
     fn archive_kind(&self) -> &'static str {
-        if self.windows() { "zip" } else { "tarball" }
+        if self.is_windows() { "zip" } else { "tarball" }
     }
 
     fn binary(&self) -> &'static str {
-        if self.windows() {
+        if self.is_windows() {
             "bin/ripht.exe"
         } else {
             "bin/ripht"
@@ -369,7 +369,7 @@ fn notice_entries(
 
 /// Packages a Windows `ripht.exe` and the PHP prefix it links as two zips:
 /// `ripht-<v>-php<ver>-windows-x86_64.zip` with `bin/ripht.exe` and the
-/// runtime generation `runtime/` assembled from the two, and
+/// PHP build `runtime/` assembled from the two, and
 /// `ripht-prefix-<v>-php<ver>-windows-x86_64.zip` with the prefix's `lib/`,
 /// `include/` and `ripht/`, each beside the same notices.
 pub(crate) fn run_windows(args: PackageWindowsRelease) -> DynResult<()> {
@@ -387,7 +387,7 @@ pub(crate) fn run_windows(args: PackageWindowsRelease) -> DynResult<()> {
         licensing: licensing(&workspace, &commit, &metadata)?,
         commit,
     };
-    if !release.windows() {
+    if !release.is_windows() {
         return Err(io::Error::other(format!(
             "{} is a {} prefix, not a Windows one",
             args.artifact.display(),
@@ -461,7 +461,7 @@ pub(crate) fn run_windows(args: PackageWindowsRelease) -> DynResult<()> {
     Ok(())
 }
 
-/// The runtime generation tree `binary` serves from, assembled from the Windows
+/// The PHP build tree `binary` serves from, assembled from the Windows
 /// prefix `artifact` in `scratch`. Assembly runs `binary` to check its PHP, so
 /// it needs Windows.
 #[cfg(windows)]
@@ -477,7 +477,7 @@ fn runtime_tree(_artifact: &Path, _binary: &Path, _scratch: &Path) -> DynResult<
     .into())
 }
 
-/// Appends the runtime generation tree at `tree` as `{root}/runtime`, refusing
+/// Appends the PHP build tree at `tree` as `{root}/runtime`, refusing
 /// one whose `worker.exe` is not a copy of `binary`.
 fn append_runtime(
     entries: &mut Vec<Entry>,
@@ -692,7 +692,7 @@ fn notice(
         .ok_or_else(|| io::Error::other("SUMMARY.json has no artifacts object"))?;
     for (name, entry) in artifacts {
         let license = entry["license"].as_str().unwrap_or_default();
-        if !accepted(name, license) {
+        if !is_accepted_license(name, license) {
             return Err(
                 io::Error::other(format!("{name} has the unaccepted license {license}")).into(),
             );
@@ -708,7 +708,7 @@ fn notice(
     let mut lgpl_parts = Vec::new();
     for (file, bytes) in licenses {
         if let Some((owner, path)) = file.split_once('+')
-            && lgpl(bytes)
+            && is_lgpl(bytes)
         {
             lgpl_parts.push(format!(
                 "{owner} {} (THIRD-PARTY/php/{file}): {}",
@@ -758,7 +758,7 @@ fn notice(
         binary = release.binary(),
         php = release.php_version,
     ));
-    if release.windows() {
+    if release.is_windows() {
         text.push_str(&format!(
             " runtime/worker.exe is a copy of bin/ripht.exe.\n\
              runtime/prefix/ and {prefix}.zip carry its static PHP build\n\
@@ -796,7 +796,7 @@ fn notice(
         for part in &lgpl_parts {
             text.push_str(&format!("  {part}\n"));
         }
-        let recipe = if release.windows() {
+        let recipe = if release.is_windows() {
             format!(
                 "the prefix job of .github/workflows/windows-php-prefix.yml (PHP {})",
                 release.branch()
@@ -878,14 +878,14 @@ pub(crate) fn required_statements(summary: &Value) -> Vec<&'static str> {
 
 /// Whether a license text is the GNU Lesser, or Library, General Public
 /// License.
-pub(crate) fn lgpl(text: &[u8]) -> bool {
+pub(crate) fn is_lgpl(text: &[u8]) -> bool {
     let text = String::from_utf8_lossy(text).to_ascii_uppercase();
     text.contains("GNU LESSER GENERAL PUBLIC LICENSE")
         || text.contains("GNU LIBRARY GENERAL PUBLIC LICENSE")
 }
 
 /// Whether `library`'s `license` is one a release may link.
-fn accepted(library: &str, license: &str) -> bool {
+fn is_accepted_license(library: &str, license: &str) -> bool {
     ACCEPTED_LICENSES.contains(&license)
         || license == "Custom" && CUSTOM_LICENSED.contains(&library)
 }
@@ -1238,7 +1238,7 @@ mod tests {
     #[cfg(unix)]
     const TIMESTAMP: u64 = 1_700_000_000;
 
-    fn artifact(lgpl: bool) -> tempfile::TempDir {
+    fn artifact(is_lgpl: bool) -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join("licenses")).unwrap();
         fs::create_dir(root.path().join("sources")).unwrap();
@@ -1253,7 +1253,7 @@ mod tests {
         )
         .unwrap();
         fs::write(root.path().join("sources/php-8.5.12.tar.xz"), PHP_SOURCE).unwrap();
-        if lgpl {
+        if is_lgpl {
             fs::write(
                 root.path()
                     .join("licenses/php-src+ext+mbstring+libmbfl+LICENSE"),
@@ -1888,9 +1888,9 @@ mod tests {
 
     #[test]
     fn an_lgpl_text_is_named_by_either_title() {
-        assert!(lgpl(b"GNU Lesser General Public License"));
-        assert!(lgpl(b"GNU LIBRARY GENERAL PUBLIC LICENSE"));
-        assert!(!lgpl(b"GNU General Public License"));
+        assert!(is_lgpl(b"GNU Lesser General Public License"));
+        assert!(is_lgpl(b"GNU LIBRARY GENERAL PUBLIC LICENSE"));
+        assert!(!is_lgpl(b"GNU General Public License"));
     }
 
     #[test]

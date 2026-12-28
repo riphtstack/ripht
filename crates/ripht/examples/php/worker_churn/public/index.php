@@ -25,7 +25,7 @@ function pine(string $dir): PDO
     return new PDO("sqlite:{$dir}/pine.sqlite", options: [PDO::ATTR_PERSISTENT => true]);
 }
 
-function exhaust_memory(): never
+function exhaustMemory(): never
 {
     ini_set('memory_limit', '32M');
     $hoard = [];
@@ -35,7 +35,7 @@ function exhaust_memory(): never
     }
 }
 
-function redeclare_builtin(): void
+function redeclareBuiltin(): void
 {
     function strlen(): int
     {
@@ -91,8 +91,8 @@ function hold(string $dir, string $id, string $end, string $shard, string $port)
         'normal' => print 'held',
         'exit' => exit('held'),
         'exception' => throw new RuntimeException('Pine Pumps ledger is unavailable'),
-        'redeclare' => redeclare_builtin(),
-        'memory' => exhaust_memory(),
+        'redeclare' => redeclareBuiltin(),
+        'memory' => exhaustMemory(),
         'disconnect' => stream(),
         'deadline' => sleep(2),
     };

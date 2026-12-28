@@ -1,4 +1,4 @@
-#![cfg(all(feature = "native-functions", feature = "app"))]
+#![cfg(all(feature = "native", feature = "app"))]
 
 use std::fs;
 
@@ -176,7 +176,7 @@ fn typed_functions_reflect_and_execute_their_rust_signatures()
     assert!(matches!(
         ripht::advanced::app::plan(app, ripht::EnvVars::default(), runtime),
         Err(ripht::Error::Native(
-            ripht::PhpFunctionError::LinkedWorkerRequired
+            ripht::PhpNativeError::LinkedWorkerRequired
         ))
     ));
     assert!(App::discover(project.path())?.get("/").send().is_err());

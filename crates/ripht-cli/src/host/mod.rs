@@ -1,0 +1,458 @@
+//! Application host commands: `ripht serve`, `ripht ext`, and `ripht doctor`.
+//!
+//! - [`serve`] runs a Composer PHP application behind a managed worker pool.
+//! - [`ext`] lists compiled extensions and runs `composer check-platform-reqs`.
+//! - [`doctor`] verifies PHP build agreement, Composer requirements, and a
+//!   live probe request (or checks only the Cargo prefix with `--cargo`).
+
+use std::error::Error;
+use std::io;
+use std::num::{NonZeroU32, NonZeroUsize};
+use std::path::Path;
+use std::time::Duration;
+
+use ripht::advanced::build::BuildStoreError;
+use ripht::advanced::runtime::RuntimeError;
+use ripht::advanced::serve::PhpBuildServer;
+use ripht::advanced::serve::{HostRouterConfig, PoolConfig, ResolverConfig, WorkerCount};
+use ripht::config::ConfigOverrides;
+use ripht::extension::RegisteredExtensions;
+use ripht::runtime::RuntimeProfile;
+use ripht::{Config, PhpBuild, PhpBuildError, ServeError, ServeErrorKind};
+
+use crate::composer;
+use crate::handoff::LeasedBuild;
+use crate::locations::{config_builder, home_problem, served_store_path, settings_problem};
+use crate::problem::{CliProblemCode, Problem, ProblemCode, Source};
+use crate::{DoctorArgs, ServeArgs};
+
+pub(crate) mod doctor;
+mod doctor_builds;
+pub(crate) mod ext;
+mod request_log;
+pub(crate) mod serve;
+
+/// Maximum HTTP request body accepted by `ripht serve` (128 MiB).
+///
+/// Kept separate from the response buffer ceiling so upload and response
+/// limits can evolve independently.
+pub(super) const REQUEST_BODY_LIMIT: usize = 128 * 1024 * 1024;
+/// Startup timeout for each worker process (the first launch after installing
+/// a build can be slow on macOS while the OS verifies the binary).
+pub(super) const WORKER_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+impl ServeArgs {
+    pub(crate) fn config_overrides(&self) -> ConfigOverrides {
+        let mut overrides = ConfigOverrides::default();
+        overrides.public_root = self.public.clone();
+        overrides.front_controller = self.front_controller.clone();
+        overrides.build_store = self.build_store.clone();
+        overrides.address = self.address.clone();
+        overrides.workers = self.workers;
+        overrides.write_timeout = self.write_timeout;
+        overrides.trace_include = (!self.trace.is_empty()).then(|| self.trace.clone());
+        overrides.trace_exclude =
+            (!self.trace_exclude.is_empty()).then(|| self.trace_exclude.clone());
+        overrides.php_ini = self.define.clone();
+        overrides
+    }
+}
+
+impl DoctorArgs {
+    pub(crate) fn config_overrides(&self) -> ConfigOverrides {
+        let mut overrides = ConfigOverrides::default();
+        overrides.public_root = self.public.clone();
+        overrides.front_controller = self.front_controller.clone();
+        overrides.build_store = self.build_store.clone();
+        overrides
+    }
+}
+
+pub(crate) fn resolve_config(
+    app_root: &Path,
+    config_file: Option<&Path>,
+    overrides: ConfigOverrides,
+) -> Result<Config, Box<dyn Error>> {
+    Ok(config_builder(app_root, config_file)?
+        .cli(overrides)
+        .build()?)
+}
+
+pub(super) fn application_problem(path: &Path, error: &io::Error) -> Problem {
+    Problem::io(
+        CliProblemCode::ApplicationUnavailable,
+        format!("Ripht couldn't open '{}'.", path.display()),
+        error,
+    )
+}
+
+pub(crate) fn php_build_problem(error: &PhpBuildError) -> Problem {
+    Problem::from_library(error).expect("registered PHP build error")
+}
+
+pub(super) fn missing_build() -> Problem {
+    let branch = ripht_runtime_manifest::PhpRelease::parse(ripht::execution::PHP_VERSION)
+        .expect("the linked PHP release passed the build contract")
+        .branch();
+    Problem::reported(
+        CliProblemCode::BuildLoadFailed,
+        "No PHP build is ready to use.",
+    )
+    .next_build(["ripht", "use", branch.as_str()])
+}
+
+pub(super) fn load_configured_build(
+    config: &Config,
+    announce: bool,
+) -> Result<PhpBuild, Box<Problem>> {
+    use ripht::config::PhpSelection;
+    let selection = crate::handoff::select_php(config)?;
+    let store = served_store_path(config).map_err(|error| Box::new(home_problem(&error)))?;
+    let lease = match selection {
+        PhpSelection::FallbackBuiltin => {
+            let executable = std::env::current_exe()
+                .and_then(|path| path.canonicalize())
+                .map_err(|error| {
+                    Box::new(Problem::io(
+                        CliProblemCode::PhpExecutableMissing,
+                        "Ripht couldn't find its executable.",
+                        &error,
+                    ))
+                })?;
+            crate::bundled::install(&executable, config, announce)?
+        }
+        PhpSelection::ExplicitBuiltin => None,
+        PhpSelection::Environment(lease)
+        | PhpSelection::Project { build: lease, .. }
+        | PhpSelection::GlobalDefault(lease) => Some(lease),
+    };
+    match lease {
+        Some(lease) => PhpBuild::by_id(&store, lease.build_id())
+            .map_err(|error| Box::new(php_build_problem(&error))),
+        None => load_current_build(&store),
+    }
+}
+
+pub(super) fn load_leased_build(build: &LeasedBuild) -> Result<PhpBuild, Box<Problem>> {
+    PhpBuild::by_id(build.store(), build.build_id())
+        .map_err(|error| Box::new(php_build_problem(&error)))
+}
+
+pub(super) fn load_current_build(store: &Path) -> Result<PhpBuild, Box<Problem>> {
+    PhpBuild::current(store).map_err(|error| {
+        let problem = match &error {
+            PhpBuildError::Io { path, source }
+                if path == store && source.kind() == io::ErrorKind::NotFound =>
+            {
+                missing_build()
+            }
+            PhpBuildError::Lease(
+                BuildStoreError::NoCurrentBuild
+                | BuildStoreError::CurrentUnusable { .. }
+                | BuildStoreError::BuildMissing { .. },
+            ) => missing_build(),
+            _ => php_build_problem(&error),
+        };
+        Box::new(problem.debug(&error))
+    })
+}
+
+pub(super) fn application_resolver_config(
+    document_root: &Path,
+    front_controller: &Path,
+) -> Result<ResolverConfig, Box<Problem>> {
+    ensure_relative_cli_path(document_root, "--public")?;
+    let entry_script = front_controller
+        .strip_prefix(document_root)
+        .unwrap_or(front_controller);
+    ensure_relative_cli_path(entry_script, "--front-controller")?;
+
+    let mut config = ResolverConfig::default();
+    config.public_root = document_root.to_path_buf();
+    config.front_controller = front_controller.to_path_buf();
+    config.index = vec![slash_path(entry_script), "index.html".to_string()];
+
+    Ok(config)
+}
+
+pub(super) fn ensure_relative_cli_path(path: &Path, flag: &str) -> Result<(), Box<Problem>> {
+    if path.as_os_str().is_empty() || path.is_absolute() {
+        return Err(Box::new(Problem::reported(
+            CliProblemCode::ApplicationPathInvalid,
+            format!("{flag} needs a path inside the application directory."),
+        )));
+    }
+
+    if path.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::ParentDir | std::path::Component::Prefix(_)
+        )
+    }) {
+        return Err(Box::new(Problem::reported(
+            CliProblemCode::ApplicationPathInvalid,
+            format!("{flag} needs a path inside the application directory."),
+        )));
+    }
+
+    Ok(())
+}
+
+fn slash_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+pub(super) fn application_server(
+    app: &Path,
+    bundle: &PhpBuild,
+    config: &Config,
+    resolver: ResolverConfig,
+    pool: PoolConfig,
+    extensions: &RegisteredExtensions,
+) -> PhpBuildServer {
+    PhpBuildServer::directory(app, bundle.clone())
+        .php_ini(config)
+        .pool(pool)
+        .extensions(extensions)
+        .resolver(resolver)
+        .router_config(HostRouterConfig::new(
+            NonZeroUsize::new(REQUEST_BODY_LIMIT).expect("nonzero body limit"),
+        ))
+}
+
+pub(super) fn ensure_child_autoload(app: &Path, entry: &str) -> Result<(), Box<Problem>> {
+    if crate::run::directory_child_boot(app, entry).is_some() {
+        return Ok(());
+    }
+    Err(Box::new(
+        Problem::reported(
+            CliProblemCode::ChildAutoloadMissing,
+            format!(
+                "No vendor/autoload.php was found for --child-entry {entry}. Run composer install first."
+            ),
+        )
+        .next(["composer", "install"]),
+    ))
+}
+
+/// Verifies on Unix that `[php.ini]` entries fit within the 2,048-byte limit
+/// passed to forked PHP children when `--child-entry` is set.
+#[cfg(unix)]
+pub(super) fn ensure_fork_ini_fits(
+    app: &Path,
+    server: &PhpBuildServer,
+    build: Option<&LeasedBuild>,
+    selected: &str,
+    child_entry: Option<&str>,
+) -> Result<(), Box<Problem>> {
+    let Some(entry) = child_entry else {
+        return Ok(());
+    };
+    if crate::run::directory_child_boot(app, entry).is_none() {
+        return Ok(());
+    }
+    match server.fits_child_ini(build.and_then(LeasedBuild::php_binary)) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Box::new(Problem::reported(
+            CliProblemCode::ServePhpIniTooLong,
+            "The [php.ini] entries are too long: a PHP worker hands them to the processes it forks, and with its own settings they must fit in 2,048 bytes.",
+        ))),
+        Err(error) => Err(Box::new(serve_problem(&error, selected))),
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn ensure_fork_ini_fits(
+    _app: &Path,
+    _server: &PhpBuildServer,
+    _worker: Option<&LeasedBuild>,
+    _selected: &str,
+    _child_entry: Option<&str>,
+) -> Result<(), Box<Problem>> {
+    Ok(())
+}
+
+pub(super) fn host_pool_config(workers: NonZeroU32) -> Result<PoolConfig, Box<dyn Error>> {
+    let builder = PoolConfig::builder(WorkerCount::Fixed(workers))
+        .startup_timeout(WORKER_STARTUP_TIMEOUT)
+        .shutdown_grace(Duration::from_secs(5));
+    // The CLI test worker answers only an executed worker's handshake.
+    #[cfg(feature = "test-support")]
+    let builder = if std::env::var_os("RIPHT_TEST_EXEC_WORKERS").is_some() {
+        builder.process_model(ripht::ProcessModel::Exec)
+    } else {
+        builder
+    };
+    Ok(builder.build()?)
+}
+
+pub(super) fn serve_problem(error: &ServeError, selected: &str) -> Problem {
+    if error.kind() == ServeErrorKind::PhpVersionMismatch {
+        return Problem::reported(
+            CliProblemCode::PhpVersionMismatch,
+            format!(
+                "The selected build uses PHP {selected}. This Ripht executable uses PHP {}.",
+                ripht::execution::PHP_VERSION
+            ),
+        )
+        .next_build(["ripht", "use"])
+        .debug(error);
+    }
+    if let Some(source) = std::iter::successors(error.source(), |error| (*error).source())
+        .find_map(|error| error.downcast_ref::<io::Error>())
+    {
+        let message = if source.kind() == io::ErrorKind::AddrInUse {
+            "That address is already in use. Choose another port with --address."
+        } else {
+            "Ripht couldn't start or keep the web server running."
+        };
+        return Problem::io(CliProblemCode::ServeStartFailed, message, source).debug(error);
+    }
+    if let Some(startup) =
+        std::iter::successors(error.source(), |error| (*error).source()).find(|error| {
+            matches!(
+                error.downcast_ref::<RuntimeError>(),
+                Some(RuntimeError::WorkerStartupFailed(_))
+            )
+        })
+    {
+        return Problem::reported(CliProblemCode::ServeWorkerFailed, format!("{startup}."))
+            .debug(error);
+    }
+    if is_startup_timeout(error) {
+        return Problem::reported(
+            CliProblemCode::ServeWorkerStartupTimeout,
+            format!(
+                "A PHP worker wasn't ready within {} seconds. Start the server again: the first start after installing a PHP build can be slow.",
+                WORKER_STARTUP_TIMEOUT.as_secs()
+            ),
+        )
+        .debug(error);
+    }
+    if error.kind() == ServeErrorKind::WorkerNotReady {
+        let branch = ripht_runtime_manifest::PhpRelease::parse(selected)
+            .map_or_else(|| selected.to_owned(), |release| release.branch());
+        let replacement = if cfg!(windows) {
+            "`ripht setup --from <release-dir> --replace-existing`".to_owned()
+        } else {
+            format!("`ripht use {branch}` or rebuild it with `ripht build`")
+        };
+        return Problem::reported(
+            CliProblemCode::ServeWorkerNotReady,
+            format!(
+                "A PHP worker ended before it was ready. If its PHP build was made by an earlier Ripht, replace it with {replacement}."
+            ),
+        )
+        .debug(error);
+    }
+    let (code, message) = match error.kind() {
+        ServeErrorKind::Application => (
+            CliProblemCode::ServeApplicationInvalid,
+            "Ripht couldn't open the PHP application. Check its public directory and entry script.",
+        ),
+        ServeErrorKind::RuntimeIdentityMismatch => (
+            CliProblemCode::ServeBuildMismatch,
+            "The application expects a different PHP build.",
+        ),
+        ServeErrorKind::Resolver => (
+            CliProblemCode::ServeResolverInvalid,
+            "Check the public directory and the PHP entry script.",
+        ),
+        ServeErrorKind::PhpBuild | ServeErrorKind::PhpBuildPathNotUtf8 => (
+            CliProblemCode::ServeWorkerUnavailable,
+            "Ripht couldn't open the executable for the selected PHP build.",
+        ),
+        ServeErrorKind::MissingBindAddress => (
+            CliProblemCode::ServeAddressInvalid,
+            "Supply a listening address with --address.",
+        ),
+        ServeErrorKind::Extensions => (
+            CliProblemCode::ServeExtensionsInvalid,
+            "Two application routes use the same address.",
+        ),
+        _ => (
+            CliProblemCode::ServeStartFailed,
+            "Ripht couldn't start or keep the web server running.",
+        ),
+    };
+    let problem = Problem::reported(code, message).debug(error);
+    if code == CliProblemCode::ServeBuildMismatch {
+        problem.next_build(["ripht", "use"])
+    } else {
+        problem
+    }
+}
+
+pub(super) fn is_startup_timeout(error: &(dyn Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |error| (*error).source()).any(|error| {
+        matches!(
+            error.downcast_ref::<RuntimeError>(),
+            Some(RuntimeError::StartupTimeout)
+        )
+    })
+}
+
+pub(super) fn elapsed_millis(elapsed: Duration) -> u64 {
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
+
+pub(crate) fn profile_message(profile: &RuntimeProfile) -> String {
+    [
+        format!(
+            "PHP {} ({:?}, {:?})",
+            profile.php_version(),
+            profile.sapi(),
+            profile.thread_model()
+        ),
+        format!("target: {}", profile.target().as_str()),
+        format!("provider: {}", profile.provenance().provider()),
+        format!("fingerprint: {}", profile.runtime_fingerprint()),
+        format!(
+            "extensions: {}",
+            profile
+                .extensions()
+                .iter()
+                .map(|entry| entry.name().as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    ]
+    .join("\n")
+}
+
+pub(super) fn composer_problem(
+    report: &composer::ComposerReport,
+    app: &Path,
+    include_output: bool,
+) -> Problem {
+    use composer::ComposerFailureCode::{
+        ExitNonzero, InvalidJson, LockMissing, NotFound, PathInvalid, SpawnFailed, Timeout,
+    };
+    let code = report.failure_code.unwrap_or(SpawnFailed);
+    let message = match code {
+        LockMissing => {
+            "Generate composer.lock in the application directory before checking its PHP requirements."
+        }
+        NotFound => "Ripht couldn't find Composer. Install Composer or supply it with --composer.",
+        PathInvalid => "Check the Composer executable or PHAR supplied with --composer.",
+        SpawnFailed => "Ripht couldn't start Composer.",
+        ExitNonzero => "This PHP build did not pass the Composer requirements check.",
+        Timeout => "Composer took too long to check the PHP requirements.",
+        InvalidJson => "Composer returned an unreadable requirements report.",
+    };
+    let mut problem = Problem::reported(ProblemCode::Library(code.as_str()), message);
+    if code == ExitNonzero {
+        if let Some(app) = app.to_str() {
+            problem = problem.next(["ripht", "ext", "check", app]);
+        }
+        if include_output
+            && let Some(text) = &report.error
+            && !text.is_empty()
+        {
+            problem = problem.external(Source::Composer, text);
+        }
+    } else if include_output && let Some(error) = &report.error {
+        problem = problem.debug(error);
+    }
+    problem
+}

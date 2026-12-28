@@ -19,7 +19,7 @@ use std::io::{self, Write};
 const STALL_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How long one chunk waits for the stdout relay before it is written anyway.
-#[cfg(all(windows, feature = "native-functions"))]
+#[cfg(all(windows, feature = "native"))]
 const RELAY_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// fd 1, written one whole chunk at a time.
@@ -55,7 +55,7 @@ impl Write for ChunkStdout {
     /// chunk first waits for the relay to deliver what it accepted.
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        #[cfg(all(windows, feature = "native-functions"))]
+        #[cfg(all(windows, feature = "native"))]
         crate::extension::floor::stdout_barrier(RELAY_BOUND);
 
         let mut stdout = io::stdout().lock();

@@ -1,0 +1,15 @@
+Build and install a custom PHP build
+
+Usage: ripht build [OPTIONS] <CRAFT>
+
+Arguments:
+  <CRAFT>  static-php-cli craft.yml file
+
+Options:
+      --config <PATH>     Configuration file; otherwise discover ripht.toml for this command
+      --name <NAME>       Name of this PHP build. Defaults to custom-<PHP version>
+      --use               Select this build after installation
+      --spc <PATH>        Supported static-php-cli checkout, or its bin/spc executable
+      --no-iconv-overlay  Build without the system-iconv overlay
+      --json              Emit machine-readable output
+  -h, --help              Print help (see more with '--help')

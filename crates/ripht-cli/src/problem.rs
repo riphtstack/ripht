@@ -44,7 +44,7 @@ fn catalog_message(code: &str) -> Option<&'static str> {
         "config_value_invalid" => "A project setting has an invalid value.",
         "config_environment_duplicate" => "An environment setting was supplied twice.",
         "config_front_controller_outside_public" => {
-            "The PHP entry script must be inside the public directory."
+            "The front-controller script (relative to the application root, such as public/index.php) must be inside the public directory."
         }
         "config_php_ini_not_string" => "Each [php.ini] value in the project settings is a string.",
         "build_file_unavailable" => "A file needed by the PHP build is missing or unreadable.",
@@ -191,18 +191,390 @@ pub(crate) struct Problem {
     debug_detail: Option<String>,
 }
 
+/// Closed set of CLI command labels emitted in `ripht.cli` JSON responses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[allow(dead_code, reason = "complete closed set of ripht.cli command labels")]
+pub(crate) enum CommandName {
+    #[serde(rename = "cli")]
+    Cli,
+    #[serde(rename = "run")]
+    Run,
+    #[serde(rename = "serve")]
+    Serve,
+    #[serde(rename = "use")]
+    Use,
+    #[serde(rename = "builds")]
+    Builds,
+    #[serde(rename = "add")]
+    Add,
+    #[serde(rename = "remove")]
+    Remove,
+    #[serde(rename = "clean")]
+    Clean,
+    #[serde(rename = "setup")]
+    Setup,
+    #[serde(rename = "spc")]
+    Spc,
+    #[serde(rename = "build")]
+    Build,
+    #[serde(rename = "app")]
+    App,
+    #[serde(rename = "ext.list")]
+    ExtList,
+    #[serde(rename = "ext.check")]
+    ExtCheck,
+    #[serde(rename = "doctor")]
+    Doctor,
+}
+
+impl CommandName {
+    #[cfg(any(test, not(any(target_os = "macos", target_os = "linux"))))]
+    pub(crate) const fn display_name(self) -> &'static str {
+        match self {
+            Self::Cli => "cli",
+            Self::Run => "run",
+            Self::Serve => "serve",
+            Self::Use => "use",
+            Self::Builds => "builds",
+            Self::Add => "add",
+            Self::Remove => "remove",
+            Self::Clean => "clean",
+            Self::Setup => "setup",
+            Self::Spc => "spc",
+            Self::Build => "build",
+            Self::App => "app",
+            Self::ExtList => "ext list",
+            Self::ExtCheck => "ext check",
+            Self::Doctor => "doctor",
+        }
+    }
+}
+
+/// Closed set of failure phases emitted in `ripht.cli` JSON error objects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ProblemPhase {
+    Application,
+    Build,
+    Cargo,
+    Config,
+    Download,
+    Inputs,
+    Link,
+    Probe,
+    ProbePath,
+    Resolver,
+    Tools,
+    Worker,
+}
+
+/// Closed set of error codes originating in `ripht-cli`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(
+    dead_code,
+    reason = "some codes are only constructed on Unix or Windows"
+)]
+pub(crate) enum CliProblemCode {
+    AppFailed,
+    ApplicationPathInvalid,
+    ApplicationUnavailable,
+    BuildInUse,
+    BuildInvalid,
+    BuildLoadFailed,
+    BuildNotFound,
+    BuildStoreUnavailable,
+    BundledPhpFailed,
+    BundledPhpMismatch,
+    CargoCheckInconclusive,
+    CargoCheckUnavailable,
+    CargoMissing,
+    CargoPhpUnavailable,
+    CargoRustflagsConflict,
+    CargoVersionUnavailable,
+    CargoVersionUnsupported,
+    ChildAutoloadMissing,
+    CompilerMissing,
+    CompilerUnavailable,
+    ComposerUnsatisfied,
+    ConfigDirectoryUnavailable,
+    ConfigInvalid,
+    ConfigWriteFailed,
+    CraftInvalid,
+    CraftUnreadable,
+    DoctorFailed,
+    DownloadPhpMismatch,
+    ExternalFailed,
+    GitMissing,
+    GlobalBuildStoreConflict,
+    HandoffTestPauseFailed,
+    InternalUnexplained,
+    LinkExists,
+    LinkFailed,
+    LoggingInvalid,
+    PhpBuildCanceled,
+    PhpBuildFailed,
+    PhpBuildInvalid,
+    PhpBuildSpace,
+    PhpDownloadFailed,
+    PhpDownloadUnavailable,
+    PhpExecFailed,
+    PhpExecutableMissing,
+    PhpHomeUnavailable,
+    PhpInstallFailed,
+    PhpLeaseFailed,
+    PhpLinkFailed,
+    PhpProbeFailed,
+    PhpStartupFailed,
+    PhpVersionMismatch,
+    PreflightFailed,
+    ProbePathInvalid,
+    SelectorInvalid,
+    ServeAddressInvalid,
+    ServeApplicationInvalid,
+    ServeBuildMismatch,
+    ServeExtensionsInvalid,
+    ServeFailed,
+    ServePhpIniTooLong,
+    ServeResolverInvalid,
+    ServeRequestsAbandoned,
+    ServeStartFailed,
+    ServeStopFailed,
+    ServeWorkerFailed,
+    ServeWorkerNotReady,
+    ServeWorkerStartupTimeout,
+    ServeWorkerUnavailable,
+    ServeWorkersInvalid,
+    SetupBinUnsupported,
+    SetupReleaseMissing,
+    SourceArchiveInvalid,
+    SourceDownloadFailed,
+    SpcConfigInvalid,
+    SpcHomeUnavailable,
+    SpcNotFound,
+    SpcSourceInvalid,
+    SpcStartFailed,
+    SpcVersionUnavailable,
+    SpcVersionUnsupported,
+    UnsupportedPlatform,
+    UsageInvalid,
+    VerificationFailed,
+    WorkerBuildFailed,
+}
+
+impl CliProblemCode {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::AppFailed => "app_failed",
+            Self::ApplicationPathInvalid => "application_path_invalid",
+            Self::ApplicationUnavailable => "application_unavailable",
+            Self::BuildInUse => "build_in_use",
+            Self::BuildInvalid => "build_invalid",
+            Self::BuildLoadFailed => "build_load_failed",
+            Self::BuildNotFound => "build_not_found",
+            Self::BuildStoreUnavailable => "build_store_unavailable",
+            Self::BundledPhpFailed => "bundled_php_failed",
+            Self::BundledPhpMismatch => "bundled_php_mismatch",
+            Self::CargoCheckInconclusive => "cargo_check_inconclusive",
+            Self::CargoCheckUnavailable => "cargo_check_unavailable",
+            Self::CargoMissing => "cargo_missing",
+            Self::CargoPhpUnavailable => "cargo_php_unavailable",
+            Self::CargoRustflagsConflict => "cargo_rustflags_conflict",
+            Self::CargoVersionUnavailable => "cargo_version_unavailable",
+            Self::CargoVersionUnsupported => "cargo_version_unsupported",
+            Self::ChildAutoloadMissing => "child_autoload_missing",
+            Self::CompilerMissing => "compiler_missing",
+            Self::CompilerUnavailable => "compiler_unavailable",
+            Self::ComposerUnsatisfied => "composer_unsatisfied",
+            Self::ConfigDirectoryUnavailable => "config_directory_unavailable",
+            Self::ConfigInvalid => "config_invalid",
+            Self::ConfigWriteFailed => "config_write_failed",
+            Self::CraftInvalid => "craft_invalid",
+            Self::CraftUnreadable => "craft_unreadable",
+            Self::DoctorFailed => "doctor_failed",
+            Self::DownloadPhpMismatch => "download_php_mismatch",
+            Self::ExternalFailed => "external_failed",
+            Self::GitMissing => "git_missing",
+            Self::GlobalBuildStoreConflict => "global_build_store_conflict",
+            Self::HandoffTestPauseFailed => "handoff_test_pause_failed",
+            Self::InternalUnexplained => "internal_unexplained",
+            Self::LinkExists => "link_exists",
+            Self::LinkFailed => "link_failed",
+            Self::LoggingInvalid => "logging_invalid",
+            Self::PhpBuildCanceled => "php_build_canceled",
+            Self::PhpBuildFailed => "php_build_failed",
+            Self::PhpBuildInvalid => "php_build_invalid",
+            Self::PhpBuildSpace => "php_build_space",
+            Self::PhpDownloadFailed => "php_download_failed",
+            Self::PhpDownloadUnavailable => "php_download_unavailable",
+            Self::PhpExecFailed => "php_exec_failed",
+            Self::PhpExecutableMissing => "php_executable_missing",
+            Self::PhpHomeUnavailable => "php_home_unavailable",
+            Self::PhpInstallFailed => "php_install_failed",
+            Self::PhpLeaseFailed => "php_lease_failed",
+            Self::PhpLinkFailed => "php_link_failed",
+            Self::PhpProbeFailed => "php_probe_failed",
+            Self::PhpStartupFailed => "php_startup_failed",
+            Self::PhpVersionMismatch => "php_version_mismatch",
+            Self::PreflightFailed => "preflight_failed",
+            Self::ProbePathInvalid => "probe_path_invalid",
+            Self::SelectorInvalid => "selector_invalid",
+            Self::ServeAddressInvalid => "serve_address_invalid",
+            Self::ServeApplicationInvalid => "serve_application_invalid",
+            Self::ServeBuildMismatch => "serve_build_mismatch",
+            Self::ServeExtensionsInvalid => "serve_extensions_invalid",
+            Self::ServeFailed => "serve_failed",
+            Self::ServePhpIniTooLong => "serve_php_ini_too_long",
+            Self::ServeResolverInvalid => "serve_resolver_invalid",
+            Self::ServeRequestsAbandoned => "serve_requests_abandoned",
+            Self::ServeStartFailed => "serve_start_failed",
+            Self::ServeStopFailed => "serve_stop_failed",
+            Self::ServeWorkerFailed => "serve_worker_failed",
+            Self::ServeWorkerNotReady => "serve_worker_not_ready",
+            Self::ServeWorkerStartupTimeout => "serve_worker_startup_timeout",
+            Self::ServeWorkerUnavailable => "serve_worker_unavailable",
+            Self::ServeWorkersInvalid => "serve_workers_invalid",
+            Self::SetupBinUnsupported => "setup_bin_unsupported",
+            Self::SetupReleaseMissing => "setup_release_missing",
+            Self::SourceArchiveInvalid => "source_archive_invalid",
+            Self::SourceDownloadFailed => "source_download_failed",
+            Self::SpcConfigInvalid => "spc_config_invalid",
+            Self::SpcHomeUnavailable => "spc_home_unavailable",
+            Self::SpcNotFound => "spc_not_found",
+            Self::SpcSourceInvalid => "spc_source_invalid",
+            Self::SpcStartFailed => "spc_start_failed",
+            Self::SpcVersionUnavailable => "spc_version_unavailable",
+            Self::SpcVersionUnsupported => "spc_version_unsupported",
+            Self::UnsupportedPlatform => "unsupported_platform",
+            Self::UsageInvalid => "usage_invalid",
+            Self::VerificationFailed => "verification_failed",
+            Self::WorkerBuildFailed => "worker_build_failed",
+        }
+    }
+
+    #[cfg(test)]
+    const ALL: &[Self] = &[
+        Self::AppFailed,
+        Self::ApplicationPathInvalid,
+        Self::ApplicationUnavailable,
+        Self::BuildInUse,
+        Self::BuildInvalid,
+        Self::BuildLoadFailed,
+        Self::BuildNotFound,
+        Self::BuildStoreUnavailable,
+        Self::BundledPhpFailed,
+        Self::BundledPhpMismatch,
+        Self::CargoCheckInconclusive,
+        Self::CargoCheckUnavailable,
+        Self::CargoMissing,
+        Self::CargoPhpUnavailable,
+        Self::CargoRustflagsConflict,
+        Self::CargoVersionUnavailable,
+        Self::CargoVersionUnsupported,
+        Self::ChildAutoloadMissing,
+        Self::CompilerMissing,
+        Self::CompilerUnavailable,
+        Self::ComposerUnsatisfied,
+        Self::ConfigDirectoryUnavailable,
+        Self::ConfigInvalid,
+        Self::ConfigWriteFailed,
+        Self::CraftInvalid,
+        Self::CraftUnreadable,
+        Self::DoctorFailed,
+        Self::DownloadPhpMismatch,
+        Self::ExternalFailed,
+        Self::GitMissing,
+        Self::GlobalBuildStoreConflict,
+        Self::HandoffTestPauseFailed,
+        Self::InternalUnexplained,
+        Self::LinkExists,
+        Self::LinkFailed,
+        Self::LoggingInvalid,
+        Self::PhpBuildCanceled,
+        Self::PhpBuildFailed,
+        Self::PhpBuildInvalid,
+        Self::PhpBuildSpace,
+        Self::PhpDownloadFailed,
+        Self::PhpDownloadUnavailable,
+        Self::PhpExecFailed,
+        Self::PhpExecutableMissing,
+        Self::PhpHomeUnavailable,
+        Self::PhpInstallFailed,
+        Self::PhpLeaseFailed,
+        Self::PhpLinkFailed,
+        Self::PhpProbeFailed,
+        Self::PhpStartupFailed,
+        Self::PhpVersionMismatch,
+        Self::PreflightFailed,
+        Self::ProbePathInvalid,
+        Self::SelectorInvalid,
+        Self::ServeAddressInvalid,
+        Self::ServeApplicationInvalid,
+        Self::ServeBuildMismatch,
+        Self::ServeExtensionsInvalid,
+        Self::ServeFailed,
+        Self::ServePhpIniTooLong,
+        Self::ServeResolverInvalid,
+        Self::ServeRequestsAbandoned,
+        Self::ServeStartFailed,
+        Self::ServeStopFailed,
+        Self::ServeWorkerFailed,
+        Self::ServeWorkerNotReady,
+        Self::ServeWorkerStartupTimeout,
+        Self::ServeWorkerUnavailable,
+        Self::ServeWorkersInvalid,
+        Self::SetupBinUnsupported,
+        Self::SetupReleaseMissing,
+        Self::SourceArchiveInvalid,
+        Self::SourceDownloadFailed,
+        Self::SpcConfigInvalid,
+        Self::SpcHomeUnavailable,
+        Self::SpcNotFound,
+        Self::SpcSourceInvalid,
+        Self::SpcStartFailed,
+        Self::SpcVersionUnavailable,
+        Self::SpcVersionUnsupported,
+        Self::UnsupportedPlatform,
+        Self::UsageInvalid,
+        Self::VerificationFailed,
+        Self::WorkerBuildFailed,
+    ];
+}
+
+/// Error code carried by a CLI problem: either CLI-originated or forwarded from
+/// a Ripht library crate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProblemCode {
+    Cli(CliProblemCode),
+    Library(&'static str),
+}
+
+impl ProblemCode {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cli(code) => code.as_str(),
+            Self::Library(code) => code,
+        }
+    }
+}
+
+impl From<CliProblemCode> for ProblemCode {
+    fn from(code: CliProblemCode) -> Self {
+        Self::Cli(code)
+    }
+}
+
 #[derive(Serialize)]
 pub(crate) struct JsonProblem<'a> {
     pub(crate) code: &'static str,
     source: Source,
     pub(crate) message: Cow<'a, str>,
-    phase: Option<&'static str>,
+    phase: Option<ProblemPhase>,
     next: Option<&'a NextCommand>,
     detail: Option<&'a str>,
 }
 
 impl JsonProblem<'_> {
-    pub(crate) fn phase(mut self, phase: Option<&'static str>) -> Self {
+    pub(crate) fn phase(mut self, phase: Option<ProblemPhase>) -> Self {
         self.phase = phase;
         self
     }
@@ -210,12 +582,12 @@ impl JsonProblem<'_> {
 
 impl JsonProblem<'static> {
     pub(crate) fn reported(
-        code: &'static str,
+        code: impl Into<ProblemCode>,
         message: impl Into<Cow<'static, str>>,
-        phase: Option<&'static str>,
+        phase: Option<ProblemPhase>,
     ) -> Self {
         Self {
-            code,
+            code: code.into().as_str(),
             source: Source::Ripht,
             message: message.into(),
             phase,
@@ -226,9 +598,12 @@ impl JsonProblem<'static> {
 }
 
 impl Problem {
-    pub(crate) fn reported(code: &'static str, message: impl Into<Cow<'static, str>>) -> Self {
+    pub(crate) fn reported(
+        code: impl Into<ProblemCode>,
+        message: impl Into<Cow<'static, str>>,
+    ) -> Self {
         Self {
-            code,
+            code: code.into().as_str(),
             source: Source::Ripht,
             what: message.into(),
             why: None,
@@ -290,26 +665,15 @@ impl Problem {
             ));
         }
 
-        let mut problem = Self::reported("usage_invalid", what);
+        let mut problem = Self::reported(CliProblemCode::UsageInvalid, what);
         problem.why = (!why.is_empty()).then_some(why);
         problem.next = Some(NextCommand::help(arguments));
         problem.debug_detail = Some(error.render().to_string());
         problem
     }
 
-    pub(crate) fn from_os(
-        code: &'static str,
-        message: &'static str,
-        error: &io::Error,
-    ) -> Box<Self> {
-        let mut problem = Self::reported(code, message);
-        problem.source = Source::Os;
-        problem.detail = Some(error.to_string());
-        Box::new(problem)
-    }
-
     pub(crate) fn with_debug(
-        code: &'static str,
+        code: impl Into<ProblemCode>,
         message: &'static str,
         error: &dyn Error,
     ) -> Box<Self> {
@@ -319,7 +683,10 @@ impl Problem {
     }
 
     pub(crate) fn startup(error: &(dyn Error + 'static)) -> Self {
-        let mut problem = Self::reported("php_startup_failed", "Ripht couldn't start PHP.");
+        let mut problem = Self::reported(
+            CliProblemCode::PhpStartupFailed,
+            "Ripht couldn't start PHP.",
+        );
         if let Some(error) = error.downcast_ref::<io::Error>() {
             problem.source = Source::Os;
             problem.detail = Some(error.to_string());
@@ -331,7 +698,8 @@ impl Problem {
 
     pub(crate) fn from_library(error: &(dyn Error + 'static)) -> Option<Self> {
         let code = library_code(error)?;
-        let mut problem = Self::reported(code, catalog_message(code)?).debug(error);
+        let mut problem =
+            Self::reported(ProblemCode::Library(code), catalog_message(code)?).debug(error);
         if let Some(error) = error.downcast_ref::<ConfigError>() {
             problem = config_problem(error, problem);
         }
@@ -342,13 +710,13 @@ impl Problem {
             match bundle {
                 PhpBuildError::Io { path, source } => {
                     problem = Self::io(
-                        code,
+                        ProblemCode::Library(code),
                         format!("Ripht couldn't read '{}'.", path.display()),
                         source,
                     );
                 }
                 PhpBuildError::Lease(source) => {
-                    problem = Self::store(source).with_code(code);
+                    problem = Self::store(source).with_code(ProblemCode::Library(code));
                 }
                 PhpBuildError::UnsupportedLinkPlanSchema { .. } => {
                     problem = Self::other_ripht_build(bundle, &[])?;
@@ -371,7 +739,7 @@ impl Problem {
         let code = error.code();
         if code == "build_from_newer_ripht" {
             let problem = Self::reported(
-                code,
+                ProblemCode::Library(code),
                 format!("PHP {php_version} was made by a newer Ripht. Update Ripht to use it."),
             )
             .debug(error);
@@ -385,7 +753,7 @@ impl Problem {
             .map_or_else(|| php_version.clone(), |release| release.branch());
         Some(
             Self::reported(
-                code,
+                ProblemCode::Library(code),
                 format!("PHP {php_version} was made by an older Ripht."),
             )
             .debug(error)
@@ -426,8 +794,8 @@ impl Problem {
         self
     }
 
-    pub(crate) fn with_code(mut self, code: &'static str) -> Self {
-        self.code = code;
+    pub(crate) fn with_code(mut self, code: impl Into<ProblemCode>) -> Self {
+        self.code = code.into().as_str();
         self
     }
 
@@ -438,14 +806,15 @@ impl Problem {
     pub(crate) fn store<E: Error + 'static>(error: &BuildStoreError<E>) -> Self {
         let code = error.code();
         let problem = Self::reported(
-            code,
+            ProblemCode::Library(code),
             catalog_message(code).expect("registered PHP build error"),
         );
         let problem = match error {
-            BuildStoreError::BuildNotFound { name } => {
-                Self::reported(code, format!("PHP build '{name}' is not installed."))
-                    .next_build(["ripht", "builds"])
-            }
+            BuildStoreError::BuildNotFound { name } => Self::reported(
+                ProblemCode::Library(code),
+                format!("PHP build '{name}' is not installed."),
+            )
+            .next_build(["ripht", "builds"]),
             BuildStoreError::NoCurrentBuild
             | BuildStoreError::CurrentUnusable { .. }
             | BuildStoreError::BuildMissing { .. } => problem.next_build(["ripht", "builds"]),
@@ -453,21 +822,22 @@ impl Problem {
                 problem.next_build(["ripht", "use", name.as_str()])
             }
             BuildStoreError::BuildIsDefault { .. } => {
-                problem.next_build(["ripht", "use", "--global"])
+                problem.next_build(["ripht", "use", "<name>", "--global"])
             }
             BuildStoreError::Storage(BuildPublicationStoreError::Io { source, .. }) => {
                 problem.external(Source::Os, source)
             }
-            BuildStoreError::Validation { source, .. } => {
-                Self::from_library(source).map_or(problem, |failure| failure.with_code(code))
-            }
+            BuildStoreError::Validation { source, .. } => Self::from_library(source)
+                .map_or(problem, |failure| {
+                    failure.with_code(ProblemCode::Library(code))
+                }),
             _ => problem,
         };
         problem.debug(error)
     }
 
     pub(crate) fn io(
-        code: &'static str,
+        code: impl Into<ProblemCode>,
         message: impl Into<Cow<'static, str>>,
         error: &io::Error,
     ) -> Self {
@@ -476,15 +846,17 @@ impl Problem {
 
     pub(crate) fn unexplained(error: &dyn Error, strict: bool) -> Self {
         assert!(!strict, "unreported CLI error: {error}");
-        let mut problem =
-            Self::reported("internal_unexplained", "Ripht couldn't finish the command.");
+        let mut problem = Self::reported(
+            CliProblemCode::InternalUnexplained,
+            "Ripht couldn't finish the command.",
+        );
         problem.debug_detail = Some(error.to_string());
         problem
     }
 
     pub(crate) fn log_message(&self) -> String {
         let mut report = self.message().into_owned();
-        if let Some(detail) = self.detail(enabled("RIPHT_DEBUG")) {
+        if let Some(detail) = self.detail(is_env_enabled("RIPHT_DEBUG")) {
             if self.source == Source::Ripht {
                 report.push_str(&format!(" {detail}"));
             } else {
@@ -499,7 +871,7 @@ impl Problem {
     }
 
     pub(crate) fn print_stderr(&self) {
-        let _ = self.write_to(io::stderr().lock(), enabled("RIPHT_DEBUG"));
+        let _ = self.write_to(io::stderr().lock(), is_env_enabled("RIPHT_DEBUG"));
     }
 
     pub(crate) fn json(&self) -> JsonProblem<'_> {
@@ -509,7 +881,7 @@ impl Problem {
             message: self.message(),
             phase: None,
             next: self.next.as_ref(),
-            detail: self.detail(enabled("RIPHT_DEBUG")),
+            detail: self.detail(is_env_enabled("RIPHT_DEBUG")),
         }
     }
 
@@ -630,11 +1002,11 @@ impl From<ConfigError> for Box<Problem> {
     }
 }
 
-pub(crate) fn enabled(variable: &str) -> bool {
+pub(crate) fn is_env_enabled(variable: &str) -> bool {
     std::env::var_os(variable).as_deref() == Some(OsStr::new("1"))
 }
 
-pub(crate) fn json_requested(arguments: &[OsString]) -> bool {
+pub(crate) fn is_json_requested(arguments: &[OsString]) -> bool {
     arguments
         .iter()
         .skip(1)
@@ -648,6 +1020,23 @@ mod tests {
     use ripht_runtime_manifest::BuildName;
 
     use super::*;
+
+    #[test]
+    fn cli_problem_codes_are_snake_case_and_never_use_runtime_prefix() {
+        for code in CliProblemCode::ALL {
+            let text = code.as_str();
+            assert!(!text.is_empty());
+            assert!(
+                text.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+                "not snake_case: {text}"
+            );
+            assert!(
+                !text.starts_with("runtime_"),
+                "stale runtime_* code: {text}"
+            );
+        }
+    }
 
     #[test]
     fn library_codes_have_a_plain_message() {
@@ -736,12 +1125,12 @@ mod tests {
     #[test]
     fn the_composer_next_command_quotes_application_paths() {
         let command = NextCommand(
-            ["ripht", "ext", "check", "--app", "Cedar Cable"]
+            ["ripht", "ext", "check", "Cedar Cable"]
                 .map(String::from)
                 .into(),
         );
         assert!(Cli::try_parse_from(&command.0).is_ok());
-        assert_eq!(command.shell_text(), "ripht ext check --app 'Cedar Cable'");
+        assert_eq!(command.shell_text(), "ripht ext check 'Cedar Cable'");
     }
 
     #[test]
@@ -753,7 +1142,8 @@ mod tests {
             Source::Composer,
             Source::Cargo,
         ] {
-            let mut problem = Problem::reported("external_failed", "The command stopped.");
+            let mut problem =
+                Problem::reported(CliProblemCode::ExternalFailed, "The command stopped.");
             problem.source = source;
             problem.detail = Some("first line\nsecond  line".into());
             let mut output = Vec::new();

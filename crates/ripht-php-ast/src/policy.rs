@@ -20,19 +20,19 @@ use crate::records::VendorScope;
 ///
 /// ```rust
 /// use std::path::Path;
-/// use ripht_php_ast::ProjectSourcePolicy;
+/// use ripht_php_ast::{ProjectSourcePolicy, VendorScope};
 ///
 /// let policy = ProjectSourcePolicy::common()
 ///     .including_extension("phtml")
 ///     .ignoring("fixtures");
 ///
-/// assert!(policy.includes_source_file(Path::new("src/App.php"), false));
-/// assert!(policy.includes_source_file(Path::new("views/home.phtml"), false));
-/// assert!(!policy.includes_source_file(Path::new("tests/fixtures/Sample.php"), false));
+/// assert!(policy.includes_source_file(Path::new("src/App.php"), VendorScope::Exclude));
+/// assert!(policy.includes_source_file(Path::new("views/home.phtml"), VendorScope::Exclude));
+/// assert!(!policy.includes_source_file(Path::new("tests/fixtures/Sample.php"), VendorScope::Exclude));
 ///
-/// // By default, `vendor/` follows the `include_vendor` flag passed to `index()`.
-/// assert!(!policy.includes_source_file(Path::new("vendor/pkg/Lib.php"), false));
-/// assert!(policy.includes_source_file(Path::new("vendor/pkg/Lib.php"), true));
+/// // By default, `vendor/` follows the `VendorScope` passed to `index()`.
+/// assert!(!policy.includes_source_file(Path::new("vendor/pkg/Lib.php"), VendorScope::Exclude));
+/// assert!(policy.includes_source_file(Path::new("vendor/pkg/Lib.php"), VendorScope::Include));
 /// ```
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProjectSourcePolicy {
@@ -206,7 +206,7 @@ impl Default for ProjectSourcePolicy {
 /// # Example
 ///
 /// ```rust
-/// use ripht_php_ast::{SourceEngine, SourceFactPolicy};
+/// use ripht_php_ast::{SourceEngine, SourceFactKind, SourceFactPolicy};
 ///
 /// let policy = SourceFactPolicy::default()
 ///     .injection_attribute("Inject")
@@ -229,13 +229,13 @@ impl Default for ProjectSourcePolicy {
 ///     Some("src/OrdersHandler.php"),
 /// );
 ///
-/// assert!(parsed.source_facts.iter().any(|f| {
-///     f.kind == "inject_property" && f.property.as_deref() == Some("$orders")
+/// assert!(parsed.source_facts.iter().any(|fact| {
+///     fact.kind == SourceFactKind::InjectProperty && fact.property.as_deref() == Some("$orders")
 /// }));
-/// assert!(parsed.source_facts.iter().any(|f| {
-///     f.kind == "executable_signature"
-///         && f.name == "handleRequest"
-///         && f.return_type.as_deref() == Some("array")
+/// assert!(parsed.source_facts.iter().any(|fact| {
+///     fact.kind == SourceFactKind::ExecutableSignature
+///         && fact.name == "handleRequest"
+///         && fact.return_type.as_deref() == Some("array")
 /// }));
 /// # Ok::<(), ripht_php_ast::SourceError>(())
 /// ```

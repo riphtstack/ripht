@@ -13,12 +13,12 @@ use std::time::Duration;
 use ripht::EnvVars;
 use ripht::PhpValue;
 use ripht::advanced::execution::native::{self, ArgInfo, Function, NativeType, ReturnValue};
-use ripht::advanced::extension::{EngineProcess, ForkBoot, RuntimeFloorExtension};
+use ripht::advanced::extension::{ChildBoot, EngineProcess, RuntimeFloorExtension};
 use ripht::advanced::serve::{PoolConfig, WorkerCount};
 use ripht::app::RuntimeIdentity;
 use ripht::extension::{
-    Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
-    ExtensionRegistry, ExtensionSet, ExtensionVersion, RegisteredExtensions,
+    Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName, ExtensionRegistry,
+    ExtensionSet, ExtensionVersion, RegisteredExtensions,
 };
 use ripht::{App, PhpBuild, RunningServer};
 use serde_json::Value;
@@ -147,7 +147,7 @@ fn sigpipe_ignored() -> Option<bool> {
 /// dispositions.
 struct SigpipeProbe;
 
-impl EngineExtension for SigpipeProbe {
+impl Extension for SigpipeProbe {
     fn descriptor(&self) -> ExtensionDescriptor {
         ExtensionDescriptor::new(
             ExtensionName::new("floor-serve-sigpipe").expect("the extension name is valid"),
@@ -157,7 +157,7 @@ impl EngineExtension for SigpipeProbe {
     }
 
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
-        registry.php()?.functions(&SIGPIPE_FUNCTIONS)
+        registry.php()?.register_functions(&SIGPIPE_FUNCTIONS)
     }
 }
 
@@ -165,8 +165,8 @@ impl EngineExtension for SigpipeProbe {
 /// worker's fingerprint of it byte for byte.
 fn extensions() -> RegisteredExtensions {
     ExtensionSet::default()
-        .extension(RuntimeFloorExtension)
-        .extension(SigpipeProbe)
+        .add(RuntimeFloorExtension)
+        .add(SigpipeProbe)
         .build()
         .expect("the test extension set builds")
 }
@@ -181,7 +181,7 @@ pub(super) fn main() -> ExitCode {
         }
     };
 
-    if ripht::advanced::serve::is_worker_process() {
+    if ripht::advanced::serve::worker::is_worker_process() {
         return match run_worker(&process) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -216,7 +216,7 @@ pub(super) fn main() -> ExitCode {
 /// `SIGPIPE` case proves the worker's own startup ignores it.
 fn run_worker(process: &EngineProcess) -> Result<(), Box<dyn Error>> {
     if let Some(autoload) = env::var_os(FORK_BOOT_ENV) {
-        process.fork_boot(ForkBoot::autoload(autoload))?;
+        process.child_boot(ChildBoot::new(autoload, "TestChild\\Entry::main"))?;
     }
 
     // SAFETY: `signal` only sets this process's SIGPIPE disposition; no thread
@@ -573,7 +573,7 @@ const APPLICATION: &str = r#"<?php
 
 declare(strict_types=1);
 
-function floor_read_exact(int $handle, int $length): ?string
+function floorReadExact(int $handle, int $length): ?string
 {
     $buffer = '';
 
@@ -593,7 +593,7 @@ function floor_read_exact(int $handle, int $length): ?string
 /**
  * @return array<string, mixed>
  */
-function floor_fork_round_trip(): array
+function floorForkRoundTrip(): array
 {
     $run = ripht_process_run();
 
@@ -614,8 +614,8 @@ function floor_fork_round_trip(): array
         $frame = substr($frame, $written['written']);
     }
 
-    $prefix = floor_read_exact($run['handle'], 4);
-    $reply = $prefix === null ? null : floor_read_exact($run['handle'], unpack('N', $prefix)[1]);
+    $prefix = floorReadExact($run['handle'], 4);
+    $reply = $prefix === null ? null : floorReadExact($run['handle'], unpack('N', $prefix)[1]);
 
     ripht_fd_close($run['handle']);
     $status = ripht_process_reap($run['pid']);
@@ -630,7 +630,7 @@ function floor_fork_round_trip(): array
 
 switch ($_GET['case'] ?? '') {
     case 'fork':
-        echo json_encode(floor_fork_round_trip());
+        echo json_encode(floorForkRoundTrip());
         break;
     case 'ping':
         echo 'pong';

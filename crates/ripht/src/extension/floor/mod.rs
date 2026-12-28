@@ -52,13 +52,13 @@ mod sys;
 
 pub use endpoint::{DuplexReadHalf, DuplexSocket, DuplexStdStream, DuplexStream, DuplexWriteHalf};
 pub use mac::{FingerprintSecret, SecretError};
-pub use process::{EngineProcess, EngineProcessError, ForkBoot, SignalShutdown, SignalStop};
+pub use process::{ChildBoot, EngineProcess, EngineProcessError, SignalShutdown, SignalStop};
 #[cfg(unix)]
 pub use ripht_host::process::capabilities::{CapabilityError, CapabilityScope};
 #[cfg(unix)]
 pub(crate) use signals::SignalSubscribers;
 #[cfg(unix)]
-pub use signals::{SignalEndpoint, SignalShutdownWatch, SignalWatch, exit_by_signal};
+pub use signals::{SignalEndpointExtension, SignalShutdownWatch, SignalWatch, exit_by_signal};
 
 use std::fmt;
 use std::sync::Arc;
@@ -66,7 +66,7 @@ use std::time::{Duration, Instant};
 
 use super::descriptor::{Capability, ExtensionDescriptor, ExtensionName, ExtensionVersion};
 use super::error::ExtensionError;
-use super::set::{EngineExtension, ExtensionRegistry, RegisteredExtensions};
+use super::set::{Extension, ExtensionRegistry, RegisteredExtensions};
 use duplex::DuplexEndpoints;
 use offload::OffloadPool;
 use reactor::Reactor;
@@ -234,7 +234,7 @@ impl Floor {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RuntimeFloorExtension;
 
-impl EngineExtension for RuntimeFloorExtension {
+impl Extension for RuntimeFloorExtension {
     fn descriptor(&self) -> ExtensionDescriptor {
         ExtensionDescriptor::new(
             ExtensionName::new("ripht-runtime-floor").expect("the extension name is valid"),
@@ -289,7 +289,7 @@ pub(crate) fn test_globals() -> std::sync::MutexGuard<'static, ()> {
 mod tests {
     use super::reactor::Reactor;
     use super::{Floor, ProcessFacts, RuntimeFloorExtension, fork, test_globals};
-    use crate::extension::{EngineExtension, ExtensionSet};
+    use crate::extension::{Extension, ExtensionSet};
 
     #[test]
     fn process_run_refuses_until_the_entry_is_wired() {
@@ -303,15 +303,15 @@ mod tests {
                 None,
                 None
             ),
-            Err("fork_entry_unwired".to_string())
+            Err("child_entry_unwired".to_string())
         );
     }
 
     #[test]
     fn the_floor_registers_as_a_php_native_extension_and_hands_over_its_parts() {
         let descriptor = RuntimeFloorExtension.descriptor();
-        let mut registered = ExtensionSet::default()
-            .extension(RuntimeFloorExtension)
+        let mut registered = ExtensionSet::new()
+            .add(RuntimeFloorExtension)
             .build()
             .expect("the floor builds");
 

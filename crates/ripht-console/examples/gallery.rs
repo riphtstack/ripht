@@ -87,8 +87,7 @@ fn gallery() -> Vec<Element> {
         Element::child("Cannot call method delete() on App\\Models\\User|null."),
         Element::status(Tone::Warn, "1 extension is out of date"),
         Element::status(Tone::Info, "using the coherent Ripht-built prefix"),
-        Element::message(Tone::Error, "no runtime generation selected")
-            .with_hint("ripht runtime use"),
+        Element::message(Tone::Error, "no PHP build selected").with_hint("ripht use"),
         Element::status_rule(Tone::Success, "3 checks passed"),
         Element::section("Interactive widgets"),
         Element::input("project name", "grace", 5),

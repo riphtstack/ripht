@@ -72,7 +72,7 @@ jobs:
         shell: pwsh
         env:
           DOCS_RS: "1"
-        run: cargo check --locked -p ripht --features native-functions
+        run: cargo check --locked -p ripht --features native
 
       - name: Check the host crate
         shell: pwsh

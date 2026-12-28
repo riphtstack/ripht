@@ -1,5 +1,5 @@
 //! `App::extensions` on a served app: Rust routes beside PHP and, with
-//! `native-functions`, offload jobs, duplex endpoints and extension natives in
+//! `native`, offload jobs, duplex endpoints and extension natives in
 //! the linked workers.
 //!
 //! Each scenario runs in a child process of this binary, because `App::serve`
@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 use ripht::advanced::extension::{Router, routing};
 use ripht::advanced::serve::MountPrefix;
 use ripht::extension::{
-    Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
-    ExtensionRegistry, ExtensionSet, ExtensionVersion, RegisteredExtensions,
+    Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName, ExtensionRegistry,
+    ExtensionSet, ExtensionVersion, RegisteredExtensions,
 };
 use ripht::host::{HostFact, WorkerStatus};
 use ripht::{App, ServeErrorKind};
@@ -40,7 +40,7 @@ fn name(text: &str) -> ExtensionName {
 /// Mounts `/healthz`, answered by Rust.
 struct Health;
 
-impl EngineExtension for Health {
+impl Extension for Health {
     fn descriptor(&self) -> ExtensionDescriptor {
         ExtensionDescriptor::new(name("health"), ONE).declares(Capability::Host)
     }
@@ -56,7 +56,7 @@ impl EngineExtension for Health {
 /// Refuses to register.
 struct Broken;
 
-impl EngineExtension for Broken {
+impl Extension for Broken {
     fn descriptor(&self) -> ExtensionDescriptor {
         ExtensionDescriptor::new(name("broken"), ONE).declares(Capability::Host)
     }
@@ -73,7 +73,7 @@ impl EngineExtension for Broken {
     }
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 mod worker_extensions {
     use std::ffi::c_void;
     use std::io::{Read, Write};
@@ -82,7 +82,7 @@ mod worker_extensions {
     use ripht::advanced::execution::native::{self, ArgInfo, Function, NativeType, ReturnValue};
     use ripht::advanced::extension::DuplexSocket;
     use ripht::extension::{
-        Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionRegistry,
+        Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionRegistry,
     };
 
     use super::{ONE, name};
@@ -94,13 +94,13 @@ mod worker_extensions {
     /// Registers the offload job `upper`.
     pub struct Jobs;
 
-    impl EngineExtension for Jobs {
+    impl Extension for Jobs {
         fn descriptor(&self) -> ExtensionDescriptor {
             ExtensionDescriptor::new(name("jobs"), ONE).declares(Capability::Offload)
         }
 
         fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
-            registry.offload()?.job("upper", upper)
+            registry.offload()?.register("upper", upper)
         }
     }
 
@@ -120,13 +120,13 @@ mod worker_extensions {
     /// read once PHP shuts its write side.
     pub struct Echo;
 
-    impl EngineExtension for Echo {
+    impl Extension for Echo {
         fn descriptor(&self) -> ExtensionDescriptor {
             ExtensionDescriptor::new(name("echo"), ONE).declares(Capability::Duplex)
         }
 
         fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
-            registry.duplex()?.endpoint("echo", echo)
+            registry.duplex()?.register("echo", echo)
         }
     }
 
@@ -159,20 +159,20 @@ mod worker_extensions {
     /// name in upper case.
     pub struct Colliding;
 
-    impl EngineExtension for Colliding {
+    impl Extension for Colliding {
         fn descriptor(&self) -> ExtensionDescriptor {
             ExtensionDescriptor::new(name("colliding"), ONE).declares(Capability::PhpNative)
         }
 
         fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
-            registry.php()?.functions(&COLLIDING)
+            registry.php()?.register_functions(&COLLIDING)
         }
     }
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    #[cfg(feature = "native-functions")]
-    if std::env::var_os("RIPHT_FORK_CHILD").is_some() {
+    #[cfg(feature = "native")]
+    if std::env::var_os("RIPHT_CHILD_PROCESS").is_some() {
         return child("floor", "");
     }
     let args = std::env::args().collect::<Vec<_>>();
@@ -228,13 +228,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     assert!(stdout.contains("retry served: ok from rust"), "{stdout}");
 
     // The worker scenarios fork children and probe them by pid.
-    #[cfg(all(feature = "native-functions", unix))]
+    #[cfg(all(feature = "native", unix))]
     worker_scenarios(project.path())?;
 
     Ok(())
 }
 
-#[cfg(all(feature = "native-functions", unix))]
+#[cfg(all(feature = "native", unix))]
 fn worker_scenarios(project: &Path) -> Result<(), Box<dyn Error>> {
     let root = project.join("app");
     let address = unused_address()?;
@@ -247,7 +247,7 @@ final class Task
 
     public static function run(): int
     {
-        $fd = (int) getenv('RIPHT_FORK_CHILD_HANDLE');
+        $fd = (int) getenv('RIPHT_CHILD_HANDLE');
         if (defined('RECORD_PID')) {
             file_put_contents(__DIR__.'/entered', getmypid());
         }
@@ -287,7 +287,7 @@ final class Task
     let mut plain = spawn(project, "unwired", &address)?;
     assert_eq!(
         get(&address, "/refused", &mut plain.0)?,
-        "fork_entry_unwired"
+        "child_entry_unwired"
     );
     plain.stop()?;
     for kind in ["child-limit", "child-program", "children-mismatch"] {
@@ -369,7 +369,7 @@ final class Task
     assert_exited(orphan);
     let traced = root.join("traced-names");
     let deadline = Instant::now() + Duration::from_secs(8);
-    while !traced.is_file() && Instant::now() < deadline {
+    while fs::read_to_string(&traced).unwrap_or_default().is_empty() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(fs::read_to_string(&traced)?, "Acme\\Text\\slugify");
@@ -495,14 +495,14 @@ final class Task
 /// `send()`, `output()` and the bundled plan refuse an app with extensions,
 /// and a clone keeps them.
 fn in_process_refusals(root: &Path) -> Result<(), Box<dyn Error>> {
-    let app = App::discover(root)?.extensions(|| ExtensionSet::default().extension(Health).build());
+    let app = App::discover(root)?.extensions(|| ExtensionSet::new().add(Health).build());
     let clone = app.clone();
     for refused in [clone.get("/").send(), app.command(["--quiet"]).output()] {
         assert!(
             matches!(
                 &refused,
                 Err(ripht::Error::Request(
-                    ripht::app::AppRequestError::ExtensionsNeedServe
+                    ripht::app::RequestError::ExtensionsNeedServe
                 ))
             ),
             "{refused:?}"
@@ -522,30 +522,30 @@ fn in_process_refusals(root: &Path) -> Result<(), Box<dyn Error>> {
 
 fn extensions_for(kind: &str) -> Result<RegisteredExtensions, ExtensionError> {
     let worker = in_worker();
-    let set = ExtensionSet::default().extension(Health);
+    let set = ExtensionSet::new().add(Health);
     match kind {
-        "parent-build-error" => set.extension(Broken).build(),
-        "worker-build-error" if worker => set.extension(Broken).build(),
-        #[cfg(feature = "native-functions")]
+        "parent-build-error" => set.add(Broken).build(),
+        "worker-build-error" if worker => set.add(Broken).build(),
+        #[cfg(feature = "native")]
         "floor" | "spares" | "pool" | "unwired" | "children-mismatch" | "child-limit"
         | "child-program" => set
-            .extension(ripht::advanced::extension::RuntimeFloorExtension)
-            .extension(worker_extensions::Jobs)
-            .extension(worker_extensions::Echo)
+            .add(ripht::advanced::extension::RuntimeFloorExtension)
+            .add(worker_extensions::Jobs)
+            .add(worker_extensions::Echo)
             .build(),
-        #[cfg(feature = "native-functions")]
+        #[cfg(feature = "native")]
         "mismatch" if worker => set
-            .extension(ripht::advanced::extension::RuntimeFloorExtension)
-            .extension(worker_extensions::Echo)
+            .add(ripht::advanced::extension::RuntimeFloorExtension)
+            .add(worker_extensions::Echo)
             .build(),
-        #[cfg(feature = "native-functions")]
+        #[cfg(feature = "native")]
         "mismatch" => set
-            .extension(ripht::advanced::extension::RuntimeFloorExtension)
-            .extension(worker_extensions::Jobs)
-            .extension(worker_extensions::Echo)
+            .add(ripht::advanced::extension::RuntimeFloorExtension)
+            .add(worker_extensions::Jobs)
+            .add(worker_extensions::Echo)
             .build(),
-        #[cfg(feature = "native-functions")]
-        "collision" => set.extension(worker_extensions::Colliding).build(),
+        #[cfg(feature = "native")]
+        "collision" => set.add(worker_extensions::Colliding).build(),
         _ => set.build(),
     }
 }
@@ -559,7 +559,7 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
     let owned_kind = kind.to_owned();
     let root = std::env::var_os("RIPHT_TEST_APP_ROOT").expect("test app root");
     let app = App::discover(root)?.extensions(move || extensions_for(&owned_kind));
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     let app = if matches!(kind, "floor" | "spares" | "pool" | "collision") {
         let php = ripht::PhpNamespace::new("Acme\\Text")?;
         let slugify = php.function("slugify", ["text"], |text: &str| {
@@ -582,7 +582,7 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
             .map_err(|error| report(error).into());
     }
 
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     let app = if matches!(
         kind,
         "floor" | "spares" | "pool" | "without-floor" | "child-limit" | "child-program"
@@ -600,17 +600,16 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
         } else {
             2
         };
-        let boot = ripht::advanced::extension::ForkBoot::autoload(root.join("autoload.php"))
+        let boot = ripht::advanced::extension::ChildBoot::new(root.join("autoload.php"), entry)
             .bootstrap(root.join("boot.php"));
         app.children(
-            boot.entry(entry)
-                .max_active(max_active)
+            boot.max_active(max_active)
                 .prespawn(usize::from(kind == "spares")),
         )
     } else {
         app
     };
-    if std::env::var_os("RIPHT_FORK_SPARE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+    if std::env::var_os("RIPHT_CHILD_SPARE").as_deref() == Some(std::ffi::OsStr::new("1")) {
         return app.serve(address).run().map_err(Into::into);
     }
     if ripht::worker::dispatch_with(&app)? {
@@ -620,7 +619,7 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
         .enable_all()
         .build()?;
     runtime.block_on(async move {
-        #[cfg(feature = "native-functions")]
+        #[cfg(feature = "native")]
         if kind == "pool" {
             use axum::{
                 body::{Body, to_bytes},
@@ -891,7 +890,7 @@ fn unused_address() -> io::Result<String> {
     Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.to_string())
 }
 
-#[cfg(all(feature = "native-functions", unix))]
+#[cfg(all(feature = "native", unix))]
 fn assert_exited(pid: i32) {
     assert!(pid > 0);
     let end = Instant::now() + Duration::from_secs(2);
