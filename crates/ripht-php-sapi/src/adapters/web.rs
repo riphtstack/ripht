@@ -201,13 +201,7 @@ impl WebRequest {
             document_root: None,
             path_info: None,
             env_vars: Vec::new(),
-            ini_overrides: vec![
-                ("log_errors".to_string(), "1".to_string()),
-                ("html_errors".to_string(), "0".to_string()),
-                ("display_errors".to_string(), "1".to_string()),
-                ("implicit_flush".to_string(), "0".to_string()),
-                ("output_buffering".to_string(), "4096".to_string()),
-            ],
+            ini_overrides: Vec::new(),
         }
     }
 
@@ -741,16 +735,13 @@ pub(crate) mod tests {
 
     #[test]
     fn debug_output_names_request_data_without_its_values() {
-        let request = WebRequest {
-            ini_overrides: Vec::new(),
-            ..WebRequest::post()
-        }
-        .uri("/reset?token=abc")
-        .header("Authorization", "Bearer abc")
-        .cookie("sid", "abc")
-        .body("password=abc")
-        .env("APP_KEY", "abc")
-        .ini("session.save_path", "tcp://cache?auth=abc");
+        let request = WebRequest::post()
+            .uri("/reset?token=abc")
+            .header("Authorization", "Bearer abc")
+            .cookie("sid", "abc")
+            .body("password=abc")
+            .env("APP_KEY", "abc")
+            .ini("session.save_path", "tcp://cache?auth=abc");
 
         assert_eq!(
             format!("{request:?}"),

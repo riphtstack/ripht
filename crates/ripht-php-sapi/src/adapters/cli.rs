@@ -52,10 +52,10 @@ impl std::fmt::Display for CliRequestError {
 ///
 /// Configures `$argv` arguments, `php://input` bytes, environment variables,
 /// and per-request `php.ini` overrides with stock PHP CLI defaults
-/// (`html_errors=0`, `implicit_flush=1`, `output_buffering=0`,
-/// `max_execution_time=0`, `max_input_time=-1`). Call [`build`](Self::build)
-/// for a script file, or one of the `build_*` methods for an interpreter
-/// command executed with [`Engine::execute_cli`](crate::Engine::execute_cli).
+/// (`html_errors=0`, `max_execution_time=0`, `max_input_time=-1`). Call
+/// [`build`](Self::build) for a script file, or one of the `build_*` methods
+/// for an interpreter command executed with
+/// [`Engine::execute_cli`](crate::Engine::execute_cli).
 ///
 /// PHP runs in the host process's current directory.
 ///
@@ -168,9 +168,7 @@ impl Default for CliRequest {
                     REGISTER_ARGC_ARGV.to_string(),
                 ),
                 ("html_errors".to_string(), "0".to_string()),
-                ("implicit_flush".to_string(), "1".to_string()),
                 ("max_input_time".to_string(), "-1".to_string()),
-                ("output_buffering".to_string(), "0".to_string()),
                 ("max_execution_time".to_string(), "0".to_string()),
             ],
         }

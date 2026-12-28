@@ -991,6 +991,28 @@ fn runtime_behavior_matches_stock_php() {
 }
 
 #[test]
+fn a_configured_output_buffer_matches_stock_php() {
+    let directory = tempfile::tempdir().expect("working directory");
+    let home = directory.path().join(".ripht-test-home");
+    let args = [
+        "-d",
+        "output_buffering=4096",
+        "-r",
+        r#"echo ini_get("output_buffering"), "|", ini_get("implicit_flush"), "|", ob_get_level();"#,
+    ]
+    .map(OsString::from);
+    let stock = run_command(
+        isolated_command(stock_php(), &home),
+        &args,
+        directory.path(),
+    );
+    let mut command = isolated_command(ripht(), &home);
+    command.arg("run");
+
+    assert_same_streams(&stock, &run_command(command, &args, directory.path()));
+}
+
+#[test]
 fn cli_functions_match_stock_php() {
     let directory = tempfile::tempdir().expect("working directory");
     let home = directory.path().join(".ripht-test-home");

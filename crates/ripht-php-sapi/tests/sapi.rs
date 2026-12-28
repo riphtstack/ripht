@@ -3029,73 +3029,28 @@ fn test_env_vars_visible_via_getenv() {
 
 fn test_request_scoped_ini_overrides_apply_and_do_not_leak() {
     Engine::start().expect("engine failed to start");
-    let script_path = php_script_path("ini_overrides.php");
+    let display_errors = |request: WebRequest| {
+        let request = request
+            .build(php_script_path("ini_overrides.php"))
+            .expect("INI request");
+        let result = Engine::execute(request).expect("INI request");
+        let json: serde_json::Value =
+            serde_json::from_slice(result.body()).expect("INI JSON");
 
-    let base_exec = WebRequest::get()
-        .build(&script_path)
-        .expect("failed to build baseline INI WebRequest");
-    let base_result = Engine::execute(base_exec)
-        .expect("ini_overrides.php baseline request execution failed");
-
-    let base_json: serde_json::Value =
-        serde_json::from_slice(base_result.body())
-            .expect("failed to parse baseline INI response as JSON");
-
-    let base_display_errors = base_json["display_errors"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
-
-    // Flip the value to exercise request-scoped ini overrides.
-    let override_value = if base_display_errors.is_empty() {
-        "1"
-    } else {
-        "0"
+        json["display_errors"]
+            .as_str()
+            .expect("display_errors")
+            .to_string()
     };
 
-    let exec = WebRequest::get()
-        .ini("display_errors", override_value)
-        .build(&script_path)
-        .expect("failed to build INI override WebRequest");
+    Engine::set_ini("display_errors", "1").expect("set display_errors");
 
-    let result = Engine::execute(exec)
-        .expect("ini_overrides.php override request execution failed");
-
-    let json: serde_json::Value = serde_json::from_slice(result.body())
-        .expect("failed to parse INI override response as JSON");
-
-    let got = json["display_errors"]
-        .as_str()
-        .unwrap_or("");
-    if override_value == "0" {
-        // For boolean directives PHP may report off as an empty string.
-        assert!(
-            got.is_empty() || got == "0",
-            "Expected display_errors to be off, got: {:?}",
-            got
-        );
-    } else {
-        assert_eq!(got, "1");
-    }
-
-    // Verify no leak into subsequent requests.
-    let after_exec = WebRequest::get()
-        .build(&script_path)
-        .expect("failed to build follow-up INI WebRequest");
-    let after_result = Engine::execute(after_exec)
-        .expect("ini_overrides.php follow-up request execution failed");
-
-    let after_json: serde_json::Value =
-        serde_json::from_slice(after_result.body())
-            .expect("failed to parse follow-up INI response as JSON");
-
-    let after_display_errors = after_json["display_errors"]
-        .as_str()
-        .unwrap_or("");
+    assert_eq!(display_errors(WebRequest::get()), "1");
     assert_eq!(
-        after_display_errors, base_display_errors,
-        "display_errors should not leak across requests"
+        display_errors(WebRequest::get().ini("display_errors", "0")),
+        "0"
     );
+    assert_eq!(display_errors(WebRequest::get()), "1");
 }
 
 fn host_hook_panic_unwinds_to_caller_and_engine_recovers() {

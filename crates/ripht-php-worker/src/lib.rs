@@ -180,10 +180,6 @@ pub fn execution_context(frame: &PhpRequestFrame) -> Result<ExecutionContext, Re
     }
 
     let mut context = request.build(script).map_err(RequestMapError::Sapi)?;
-    // The app's php.ini decides error display and logging, as under PHP-FPM.
-    context
-        .ini_overrides
-        .retain(|(name, _)| !matches!(name.as_str(), "display_errors" | "log_errors"));
     if development.is_some() {
         // php's development server names the path info in `PHP_SELF`, and
         // sets `QUERY_STRING` only for a request that has one.
@@ -194,8 +190,6 @@ pub fn execution_context(frame: &PhpRequestFrame) -> Result<ExecutionContext, Re
         if frame.query_string().is_empty() {
             context = context.without_var("QUERY_STRING");
         }
-        // php.ini and `-d` decide, as in php -S; no per-request overrides.
-        context.ini_overrides.clear();
     }
     if let Some(router) = router {
         context.router = Some(ScriptRouter {
@@ -1138,19 +1132,8 @@ mod tests {
             )
         );
         assert_eq!(context.input, b"{}");
-        // Mapping projects the request and nothing else. It contributes no
-        // environment at all, and the ini it carries is the web-request defaults
-        // the SAPI supplies — never a vendor namespace, which is what a consumer
-        // leaking its own configuration through the mapping would look like.
         assert!(context.env_vars.is_empty());
-        assert!(
-            context
-                .ini_overrides
-                .iter()
-                .all(|(name, _)| !name.contains('.')),
-            "request mapping introduced a namespaced ini key: {:?}",
-            context.ini_overrides
-        );
+        assert_eq!(context.ini_overrides, []);
     }
 
     #[test]
