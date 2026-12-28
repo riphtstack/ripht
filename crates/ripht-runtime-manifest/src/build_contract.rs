@@ -27,11 +27,10 @@ use crate::php_release::{PhpRelease, PrefixReleaseError, ensure_prefix_release};
 use sha2::{Digest, Sha256};
 
 /// Environment variable pointing directly at a static PHP installation prefix
-/// (`RIPHT_PHP_SAPI_PREFIX`). Takes precedence over managed builds and version
-/// selectors.
+/// (`RIPHT_PHP_SAPI_PREFIX`). Takes precedence over managed builds.
 pub const PHP_PREFIX_ENV: &str = "RIPHT_PHP_SAPI_PREFIX";
-/// Environment variable selecting a PHP branch prefix (`"8.4"`, `"8.5"`, or
-/// `"8.6"`) when [`PHP_PREFIX_ENV`] is unset (`RIPHT_PHP_VERSION`).
+/// Environment variable naming the PHP branch to link (`"8.4"`, `"8.5"`, or
+/// `"8.6"`), whichever way the prefix is found (`RIPHT_PHP_VERSION`).
 pub const PHP_VERSION_ENV: &str = "RIPHT_PHP_VERSION";
 /// Accepted branch values for [`PHP_VERSION_ENV`].
 pub const PHP_VERSION_SELECTORS: [&str; 3] = ["8.4", "8.5", "8.6"];
@@ -416,20 +415,20 @@ impl StaticPhpLinkOwner {
 #[derive(Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum PrefixSelectionError {
-    /// The prefix named explicitly (for example, by [`PHP_PREFIX_ENV`]) failed
-    /// validation.
+    /// The prefix named explicitly (for example, by [`PHP_PREFIX_ENV`]) without
+    /// a [`PHP_VERSION_ENV`] failed validation.
     ExplicitInvalid {
         /// Explicit prefix path.
         prefix: PathBuf,
         /// Why validation failed.
         cause: PrefixValidationError,
     },
-    /// The prefix chosen by a [`PHP_VERSION_ENV`] branch selector failed
-    /// validation.
+    /// The only prefix to link failed validation, or holds another branch than
+    /// [`PHP_VERSION_ENV`] names.
     SelectedInvalid {
-        /// Accepted branch value (`"8.4"` or `"8.6"`).
+        /// The branch [`PHP_VERSION_ENV`] names, one of [`PHP_VERSION_SELECTORS`].
         version: &'static str,
-        /// Prefix path implied by the selector.
+        /// The prefix path.
         prefix: PathBuf,
         /// Why validation failed.
         cause: PrefixValidationError,
@@ -663,15 +662,16 @@ pub fn fallback_prefixes(home: &str) -> [PathBuf; 3] {
 /// validation failures may fall through to later paths.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PrefixCandidates {
-    /// Exact prefix named by [`PHP_PREFIX_ENV`]. Must validate or the build
-    /// fails.
+    /// Exact prefix named by [`PHP_PREFIX_ENV`] or a managed build, with
+    /// [`PHP_VERSION_ENV`] unset. Must validate or the build fails.
     Explicit(PathBuf),
-    /// Exact prefix named by [`PHP_VERSION_ENV`] (`8.4` -> `~/.ripht/php84`,
-    /// `8.6` -> `~/.ripht/php86`). Must validate and match that branch.
+    /// Exact prefix that must validate and hold the branch [`PHP_VERSION_ENV`]
+    /// names: an explicit one, or the one that branch implies (`8.4` ->
+    /// `~/.ripht/php84`, `8.6` -> `~/.ripht/php86`).
     Selected {
-        /// Accepted branch selector (`"8.4"` or `"8.6"`).
+        /// The branch [`PHP_VERSION_ENV`] names, one of [`PHP_VERSION_SELECTORS`].
         version: &'static str,
-        /// Prefix path implied by the selector.
+        /// The prefix path.
         prefix: PathBuf,
     },
     /// Fallback prefixes searched in order; unusable prefixes are skipped,
@@ -732,51 +732,61 @@ impl std::error::Error for PhpVersionSelectionError {}
 
 /// Resolves which static PHP prefix paths a build should consider.
 ///
-/// An explicit `explicit` path (`RIPHT_PHP_SAPI_PREFIX`) always wins.
-/// Otherwise `version = Some("8.4")` selects `~/.ripht/php84` and
-/// `Some("8.6")` selects `~/.ripht/php86`. `None` searches
-/// [`fallback_prefixes`] (or `/usr/local` alone when `home` is `None`) for any
-/// supported branch, and `Some("8.5")` searches them for PHP 8.5.
+/// An `explicit` path (`RIPHT_PHP_SAPI_PREFIX` or a managed build) is the only
+/// one considered, and with a `version` it must hold that branch. Otherwise
+/// `version = Some("8.4")` selects `~/.ripht/php84` and `Some("8.6")` selects
+/// `~/.ripht/php86`. `None` searches [`fallback_prefixes`] (or `/usr/local`
+/// alone when `home` is `None`) for any supported branch, and `Some("8.5")`
+/// searches them for PHP 8.5.
 ///
 /// # Errors
 ///
-/// Returns [`PhpVersionSelectionError::Unsupported`] for an unknown branch
-/// selector, or [`PhpVersionSelectionError::HomeUnset`] when `8.4` or `8.6` is
-/// requested with `home == None`.
+/// Returns [`PhpVersionSelectionError::Unsupported`] for an unknown `version`,
+/// with or without an `explicit` path, or
+/// [`PhpVersionSelectionError::HomeUnset`] when `8.4` or `8.6` is requested
+/// with neither an `explicit` path nor a `home`.
 pub fn prefix_candidates(
     home: Option<&str>,
     version: Option<&str>,
     explicit: Option<&Path>,
 ) -> Result<PrefixCandidates, PhpVersionSelectionError> {
+    let version = version
+        .map(|requested| {
+            PHP_VERSION_SELECTORS
+                .into_iter()
+                .find(|selector| *selector == requested)
+                .ok_or_else(|| PhpVersionSelectionError::Unsupported(requested.to_string()))
+        })
+        .transpose()?;
+
     if let Some(prefix) = explicit {
-        return Ok(PrefixCandidates::Explicit(prefix.to_path_buf()));
+        let prefix = prefix.to_path_buf();
+
+        return Ok(match version {
+            Some(version) => PrefixCandidates::Selected { version, prefix },
+            None => PrefixCandidates::Explicit(prefix),
+        });
     }
 
-    let fallbacks = |version| PrefixCandidates::Fallbacks {
-        version,
-        prefixes: home.map_or_else(
-            || vec![PathBuf::from("/usr/local")],
-            |home| fallback_prefixes(home).to_vec(),
-        ),
-    };
-
-    match version {
-        None => Ok(fallbacks(None)),
-        Some("8.5") => Ok(fallbacks(Some("8.5"))),
-        Some(selector @ ("8.4" | "8.6")) => {
-            let (version, directory) = if selector == "8.4" {
-                ("8.4", "php84")
-            } else {
-                ("8.6", "php86")
-            };
-            let home = home.ok_or(PhpVersionSelectionError::HomeUnset { version })?;
-            Ok(PrefixCandidates::Selected {
+    let (version, directory) = match version {
+        Some(version @ "8.4") => (version, "php84"),
+        Some(version @ "8.6") => (version, "php86"),
+        _ => {
+            return Ok(PrefixCandidates::Fallbacks {
                 version,
-                prefix: PathBuf::from(home).join(".ripht").join(directory),
-            })
+                prefixes: home.map_or_else(
+                    || vec![PathBuf::from("/usr/local")],
+                    |home| fallback_prefixes(home).to_vec(),
+                ),
+            });
         }
-        Some(other) => Err(PhpVersionSelectionError::Unsupported(other.to_string())),
-    }
+    };
+    let home = home.ok_or(PhpVersionSelectionError::HomeUnset { version })?;
+
+    Ok(PrefixCandidates::Selected {
+        version,
+        prefix: PathBuf::from(home).join(".ripht").join(directory),
+    })
 }
 
 fn validate_php_prefix_result(

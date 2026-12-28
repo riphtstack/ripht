@@ -14,7 +14,8 @@
 //!
 //! Note that setting [`PHP_PREFIX_ENV`] (`RIPHT_PHP_SAPI_PREFIX`) bypasses
 //! managed build lookup entirely and points Cargo directly at a custom PHP
-//! installation prefix.
+//! installation prefix. With [`PHP_VERSION_ENV`] (`RIPHT_PHP_VERSION`) set, the
+//! build stops unless the prefix found either way holds that PHP branch.
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -68,7 +69,11 @@ pub struct ManagedPhpPrefix {
 pub enum CargoPrefixOrigin {
     /// Provided directly via [`PHP_PREFIX_ENV`] (`RIPHT_PHP_SAPI_PREFIX`).
     Explicit,
-    /// Resolved from Ripht's managed build store via [`managed_php_prefix`].
+    /// Resolved via [`managed_php_prefix`] from the build that [`BUILD_ENV`]
+    /// (`RIPHT_PHP_BUILD`) names.
+    Environment,
+    /// Resolved via [`managed_php_prefix`] from the build that `ripht use`
+    /// selected for the project or as the default.
     Managed,
     /// Resolved via [`PHP_VERSION_ENV`] or the default fallback search
     /// directories.
@@ -84,11 +89,12 @@ pub fn prefix_diagnostic(
     requested_version: Option<&str>,
 ) -> String {
     let managed_branch = match (origin, error) {
-        (CargoPrefixOrigin::Managed, PrefixSelectionError::ExplicitInvalid { prefix, .. }) => {
-            php_version(prefix)
-                .and_then(|version| PhpRelease::parse(&version))
-                .map(|release| release.branch())
-        }
+        (
+            CargoPrefixOrigin::Environment | CargoPrefixOrigin::Managed,
+            PrefixSelectionError::ExplicitInvalid { prefix, .. },
+        ) => php_version(prefix)
+            .and_then(|version| PhpRelease::parse(&version))
+            .map(|release| release.branch()),
         _ => None,
     };
     let branch = managed_branch
@@ -120,36 +126,62 @@ pub fn prefix_diagnostic(
             );
         }
     };
-    let recovery = match (origin, target_os) {
-        (CargoPrefixOrigin::Managed, _) if below_security_floor(error) => format!(
+    let recovery = match (origin, only_cause(error), target_os) {
+        (
+            CargoPrefixOrigin::Explicit,
+            Some(PrefixValidationError::BranchMismatch { selected, found }),
+            _,
+        ) => format!(
+            "{PHP_PREFIX_ENV} selects this prefix. Unset {PHP_VERSION_ENV} to link PHP {found}, or set {PHP_PREFIX_ENV} to a PHP {selected} prefix."
+        ),
+        (
+            CargoPrefixOrigin::Environment,
+            Some(PrefixValidationError::BranchMismatch { selected, found }),
+            _,
+        ) => format!(
+            "{BUILD_ENV} selects this build. Unset {PHP_VERSION_ENV} to link PHP {found}, or set {BUILD_ENV} to a PHP {selected} build."
+        ),
+        (
+            CargoPrefixOrigin::Managed,
+            Some(PrefixValidationError::BranchMismatch { selected, found }),
+            _,
+        ) => format!(
+            "`ripht use` selected this build. Unset {PHP_VERSION_ENV} to link PHP {found}, or run `ripht use {selected}` in this project."
+        ),
+        (
+            CargoPrefixOrigin::Environment | CargoPrefixOrigin::Managed,
+            Some(PrefixValidationError::PhpRelease(PrefixReleaseError::Release(
+                PhpReleaseError::BelowSecurityFloor { .. },
+            ))),
+            _,
+        ) => format!(
             "Update Ripht, then run `ripht use {branch}` in this project: each Ripht release installs its own PHP builds."
         ),
-        (_, "windows") => format!(
+        (_, _, "windows") => format!(
             "Run `ripht use {branch}` in this project to install and select a Windows PHP build, or set {PHP_PREFIX_ENV} to a staged Windows PHP prefix for the x86_64-pc-windows-msvc target, then retry Cargo."
         ),
-        (CargoPrefixOrigin::Explicit, _) => format!(
+        (CargoPrefixOrigin::Explicit, _, _) => format!(
             "Correct {PHP_PREFIX_ENV} to point to a supported static PHP prefix, or remove that override to use a build installed by Ripht. Run `ripht doctor --cargo` to check the effective Cargo configuration."
         ),
-        (CargoPrefixOrigin::Managed, _) => format!(
+        (CargoPrefixOrigin::Environment | CargoPrefixOrigin::Managed, _, _) => format!(
             "Run `ripht builds --verify` to check installed builds. Run `ripht use {branch}` to select a supported build for this project. If {BUILD_ENV} selects a build, update that setting as well."
         ),
-        (CargoPrefixOrigin::Fallback, _) => format!(
+        (CargoPrefixOrigin::Fallback, _, _) => format!(
             "Install Ripht from https://github.com/riphtstack/ripht/releases, then retry Cargo. With Ripht installed, run `ripht use {branch} --global` to select PHP and `ripht doctor --cargo` to check it. Clear {PHP_VERSION_ENV} if it still names a legacy prefix."
         ),
     };
     format!("{detail}\n{recovery}")
 }
 
-fn below_security_floor(error: &PrefixSelectionError) -> bool {
-    matches!(
-        error,
-        PrefixSelectionError::ExplicitInvalid {
-            cause: PrefixValidationError::PhpRelease(PrefixReleaseError::Release(
-                PhpReleaseError::BelowSecurityFloor { .. }
-            )),
-            ..
-        }
-    )
+/// Why the only prefix that could be linked was refused.
+fn only_cause(error: &PrefixSelectionError) -> Option<&PrefixValidationError> {
+    match error {
+        PrefixSelectionError::ExplicitInvalid { cause, .. }
+        | PrefixSelectionError::SelectedInvalid { cause, .. } => Some(cause),
+        PrefixSelectionError::FallbackUnverified { .. }
+        | PrefixSelectionError::NoUsableFallback { .. }
+        | PrefixSelectionError::UnsupportedTarget(_) => None,
+    }
 }
 
 /// Formats a user-facing Cargo build error when [`managed_php_prefix`] fails
