@@ -41,7 +41,7 @@ where
     BuildPublicationStore::open(root).unwrap().try_publisher(
         validator,
         Acquisition::Strict,
-        LockWait::Immediate,
+        LockWait::Refuse,
     )
 }
 
@@ -165,6 +165,18 @@ fn competing_publisher_is_refused() {
         error,
         BuildPublicationError::Store(BuildPublicationStoreError::PublisherBusy { .. })
     ));
+}
+
+/// A child process holds a copy of every descriptor until it replaces its image.
+#[test]
+fn the_lock_is_free_once_its_publisher_ends_although_a_copy_is_open() {
+    let root = Scratch::new("lock-copy");
+    let first = publisher(&root.path);
+    let _copy = first.lock.file.try_clone().unwrap();
+
+    drop(first);
+
+    acquire(&root.path, read_build_id).unwrap();
 }
 
 #[test]

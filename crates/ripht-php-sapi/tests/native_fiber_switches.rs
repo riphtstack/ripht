@@ -1,9 +1,9 @@
 //! PHP code a native runs can't switch fibers.
 //!
 //! Converting a native's arguments, finishing the response and changing a
-//! setting from one all run PHP code while the native's call is open. The engine's entries end in
-//! the reverse order they began, so a switch there throws PHP's `FiberError`.
-//! Fibers switch again once the call has ended.
+//! setting from one all run PHP code while the native's call is open. The
+//! engine's entries end in the reverse order they began, so a switch there
+//! throws PHP's `FiberError`. Fibers switch again once the call has ended.
 
 use std::path::Path;
 use std::sync::Once;

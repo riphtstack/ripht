@@ -22,6 +22,8 @@
 
 use std::path::{Path, PathBuf};
 
+use thiserror::Error;
+
 use crate::execution::{ExecutionContext, names};
 use crate::sapi::{ServerVars, path_bytes};
 
@@ -29,35 +31,25 @@ use crate::sapi::{ServerVars, path_bytes};
 use tracing::debug;
 
 /// Error returned when [`CliRequest`] cannot build a request or command.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Error)]
 #[non_exhaustive]
 pub enum CliRequestError {
     /// No file exists at the given script path.
+    #[error("Script not found: {0}")]
     ScriptNotFound(PathBuf),
-}
-
-impl std::error::Error for CliRequestError {}
-
-impl std::fmt::Display for CliRequestError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ScriptNotFound(path) => {
-                write!(f, "Script not found: {}", path.display())
-            }
-        }
-    }
 }
 
 /// Builder for CLI-style PHP script executions and `php`-style CLI commands.
 ///
 /// Configures `$argv` arguments, `php://input` bytes, environment variables,
 /// and per-request `php.ini` overrides with stock PHP CLI defaults
-/// (`html_errors=0`, `implicit_flush=1`, `output_buffering=0`,
-/// `max_execution_time=0`, `max_input_time=-1`). Call [`build`](Self::build)
-/// for a script file, or one of the `build_*` methods for an interpreter
-/// command executed with [`Engine::execute_cli`](crate::Engine::execute_cli).
+/// (`html_errors=0`, `max_execution_time=0`, `max_input_time=-1`). Call
+/// [`build`](Self::build) for a script file, or one of the `build_*` methods
+/// for an interpreter command executed with
+/// [`Engine::execute_cli`](crate::Engine::execute_cli).
 ///
-/// PHP runs in the host process's current directory.
+/// PHP runs in the host process's current directory, and a script's `chdir()`
+/// changes it for the process, as in `php FILE`.
 ///
 /// Its [`Debug`](std::fmt::Debug) output holds names, the input's length, and
 /// the number of arguments, never their values.
@@ -168,9 +160,7 @@ impl Default for CliRequest {
                     REGISTER_ARGC_ARGV.to_string(),
                 ),
                 ("html_errors".to_string(), "0".to_string()),
-                ("implicit_flush".to_string(), "1".to_string()),
                 ("max_input_time".to_string(), "-1".to_string()),
-                ("output_buffering".to_string(), "0".to_string()),
                 ("max_execution_time".to_string(), "0".to_string()),
             ],
         }
@@ -305,10 +295,7 @@ impl CliRequest {
         self,
         path: impl AsRef<Path>,
     ) -> Result<CliCommand, CliRequestError> {
-        let path = path.as_ref().to_path_buf();
-        if !path.exists() {
-            return Err(CliRequestError::ScriptNotFound(path));
-        }
+        let path = existing(path.as_ref())?;
 
         Ok(self.command(CliCommandMode::LintFile(path), false))
     }
@@ -460,23 +447,29 @@ impl CliRequest {
     /// `PHP_SELF`, `SCRIPT_FILENAME` and `$argv[0]`, as [`build`](Self::build)
     /// names a script.
     fn script_command(self, mode: CliCommandMode, path: &Path) -> CliCommand {
+        CliCommand {
+            context: self.script_context(path),
+            mode,
+        }
+    }
+
+    /// The execution of the script at `path`. `$argv[0]` and the script's
+    /// `$_SERVER` entries keep the path as spelled, as php-cli does.
+    fn script_context(self, path: &Path) -> ExecutionContext {
         let name = path_bytes(path);
         let mut vars = ServerVars::cli_defaults();
         vars.cli_script(name.clone(), name.clone())
             .cli_argv(std::iter::once(name).chain(self.argv));
 
-        CliCommand {
-            context: ExecutionContext {
-                script_path: PathBuf::new(),
-                server_vars: vars,
-                input: self.stdin,
-                env_vars: self.env_vars,
-                ini_overrides: self.ini_overrides,
-                log_to_stderr: true,
-                router: None,
-                trace_patterns: None,
-            },
-            mode,
+        ExecutionContext {
+            script_path: path.to_path_buf(),
+            server_vars: vars,
+            input: self.stdin,
+            env_vars: self.env_vars,
+            ini_overrides: self.ini_overrides,
+            log_to_stderr: true,
+            router: None,
+            trace_patterns: None,
         }
     }
 
@@ -526,9 +519,7 @@ impl CliRequest {
         self,
         script_path: impl AsRef<Path>,
     ) -> Result<ExecutionContext, CliRequestError> {
-        let script_path = script_path
-            .as_ref()
-            .to_path_buf();
+        let script_path = script_path.as_ref();
 
         #[cfg(feature = "tracing")]
         debug!(
@@ -537,28 +528,9 @@ impl CliRequest {
             "Building CLI request"
         );
 
-        if !script_path.exists() {
-            return Err(CliRequestError::ScriptNotFound(script_path));
-        }
+        let script_path = existing(script_path)?;
 
-        // PHP CLI preserves the script token supplied by its caller. The resolved
-        // file identity comes from the executor, but argv[0] and the CLI script
-        // globals must retain relative or absolute invocation spelling.
-        let script_invocation = path_bytes(&script_path);
-        let mut vars = ServerVars::cli_defaults();
-        vars.cli_script(script_invocation.clone(), script_invocation.clone())
-            .cli_argv(std::iter::once(script_invocation).chain(self.argv));
-
-        Ok(ExecutionContext {
-            script_path,
-            server_vars: vars,
-            input: self.stdin,
-            env_vars: self.env_vars,
-            ini_overrides: self.ini_overrides,
-            log_to_stderr: true,
-            router: None,
-            trace_patterns: None,
-        })
+        Ok(self.script_context(&script_path))
     }
 }
 
@@ -571,7 +543,7 @@ fn existing(path: &Path) -> Result<PathBuf, CliRequestError> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use crate::php_script_path;
 
@@ -624,32 +596,6 @@ pub(crate) mod tests {
         assert!(
             ctx.log_to_stderr,
             "CLI request should set log_to_stderr to true"
-        );
-    }
-
-    pub(crate) fn test_cli_execution_captures_messages() {
-        use crate::Engine;
-
-        let script_path = php_script_path("error_log_test.php");
-
-        let ctx = CliRequest::new()
-            .build(&script_path)
-            .expect("failed to build CLI request");
-
-        let result = Engine::execute(ctx).expect("execution should succeed");
-
-        assert!(
-            result
-                .messages()
-                .any(|_| true),
-            "CLI execution should capture error_log messages"
-        );
-
-        assert!(
-            result.messages().any(|m| m
-                .message
-                .contains("Test error log message")),
-            "Should contain the error_log message"
         );
     }
 }

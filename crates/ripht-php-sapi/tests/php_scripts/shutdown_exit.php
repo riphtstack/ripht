@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 $markerPath = getenv('RIPHT_SHUTDOWN_EXIT_PATH');
 $code = (int) ($_GET['code'] ?? 77);
 

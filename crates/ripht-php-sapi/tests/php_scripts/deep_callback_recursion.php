@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 function descend(int $depth): array
 {
     return array_map('descend', [$depth + 1]);

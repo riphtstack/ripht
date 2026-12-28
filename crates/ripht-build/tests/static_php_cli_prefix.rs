@@ -17,6 +17,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
+mod support;
+
+use support::{write_archive, write_archive_members, write_member};
+
 const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 /// The extensions PHP reports from `get_loaded_extensions()` beyond a
@@ -178,36 +182,6 @@ impl Fixture {
     }
 }
 
-fn write_archive(path: &Path, members: &[&str]) {
-    let members = members
-        .iter()
-        .map(|member| (*member, b"x".to_vec()))
-        .collect::<Vec<_>>();
-    write_archive_members(path, &members);
-}
-
-/// Writes a GNU archive; a name past 15 bytes goes in the `//` name table.
-fn write_archive_members(path: &Path, members: &[(&str, Vec<u8>)]) {
-    let mut names = Vec::new();
-    let mut headers = Vec::new();
-    for (member, _) in members {
-        if member.len() > 15 {
-            headers.push(format!("/{}", names.len()));
-            names.extend_from_slice(format!("{member}/\n").as_bytes());
-        } else {
-            headers.push(format!("{member}/"));
-        }
-    }
-    let mut archive = fs::File::create(path).unwrap();
-    archive.write_all(b"!<arch>\n").unwrap();
-    if !names.is_empty() {
-        write_member(&mut archive, "//", &names);
-    }
-    for (header, (_, body)) in headers.iter().zip(members) {
-        write_member(&mut archive, header, body);
-    }
-}
-
 /// An x86-64 ELF relocatable object defining `symbol` as a global function.
 fn elf_object(symbol: &str) -> Vec<u8> {
     use object::write::{Object, StandardSection, Symbol, SymbolSection};
@@ -227,24 +201,6 @@ fn elf_object(symbol: &str) -> Vec<u8> {
         flags: SymbolFlags::None,
     });
     object.write().unwrap()
-}
-
-fn write_member(archive: &mut fs::File, name: &str, body: &[u8]) {
-    let header = format!(
-        "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
-        name,
-        "0",
-        "0",
-        "0",
-        "100644",
-        body.len()
-    );
-    assert_eq!(header.len(), 60);
-    archive.write_all(header.as_bytes()).unwrap();
-    archive.write_all(body).unwrap();
-    if body.len() % 2 == 1 {
-        archive.write_all(b"\n").unwrap();
-    }
 }
 
 fn file_digest(path: &Path) -> String {
@@ -300,7 +256,6 @@ fn materializes_macos_prefix_with_relocatable_config_and_source_identity() {
     .unwrap();
 
     assert_eq!(result.path(), destination);
-    assert_eq!(result.php_sha256().len(), 64);
     assert_eq!(result.link_plan_sha256().len(), 64);
     let generated = plan(&destination, "aarch64-apple-darwin");
     let directives = generated["directives"].as_array().unwrap();
@@ -576,6 +531,33 @@ fn rejects_replaced_compiler_rt_before_copy() {
 
 #[test]
 fn proves_runtime_extensions_and_compiled_configuration() {
+    materialize_configured(
+        "'--with-config-file-path=/etc/ripht/php' '--with-config-file-scan-dir=/etc/ripht/php/conf.d'",
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_longer_configuration_path_is_not_the_requested_one() {
+    let error = materialize_configured(
+        "--with-config-file-path=/etc/ripht/php8 --with-config-file-scan-dir=/etc/ripht/php/conf.d",
+    )
+    .unwrap_err();
+
+    assert!(
+        error.to_string().ends_with(
+            "expected --with-config-file-path=/etc/ripht/php, \
+             found --with-config-file-path=/etc/ripht/php8"
+        ),
+        "{error}"
+    );
+}
+
+/// Materializes a prefix for a recipe that reads its settings from
+/// `/etc/ripht/php`, from a PHP configured with `configure_options`.
+fn materialize_configured(
+    configure_options: &str,
+) -> Result<static_php_cli::Prefix, static_php_cli::PrefixError> {
     let fixture = Fixture::new("-Lplaceholder -lphp -lz");
     let buildroot = fixture.workspace.join("buildroot");
     let config = fs::read_to_string(buildroot.join("bin/php-config")).unwrap();
@@ -585,7 +567,7 @@ fn proves_runtime_extensions_and_compiled_configuration() {
             .replace("-Lplaceholder", &format!("-L{}/lib", buildroot.display()))
             .replace(
                 "configure_options=\"\"",
-                "configure_options=\"--with-config-file-path=/etc/ripht/php --with-config-file-scan-dir=/etc/ripht/php/conf.d\"",
+                &format!("configure_options=\"{configure_options}\""),
             ),
     )
     .unwrap();
@@ -625,7 +607,6 @@ fn proves_runtime_extensions_and_compiled_configuration() {
             compiler_rt_sha256,
         },
     )
-    .unwrap();
 }
 
 /// Materializes a Linux prefix for a PHP `version` whose `bin/php` reports

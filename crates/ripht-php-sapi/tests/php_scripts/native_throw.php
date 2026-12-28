@@ -1,10 +1,12 @@
 <?php
 
-// Every refusal a throwing native makes, as [class, message, code] triples.
-//
-// strict_types matters only for user functions; an internal function's
-// arguments arrive untouched either way, so the native's own type check is
-// the one that fires.
+/**
+ * Every refusal a throwing native makes, as [class, message, code] triples.
+ *
+ * strict_types matters only for user functions; an internal function's
+ * arguments arrive untouched either way, so the native's own type check is
+ * the one that fires.
+ */
 
 declare(strict_types=1);
 
@@ -170,8 +172,7 @@ namespace {
 
     echo json_encode($results), "\n";
 
-    // `exit()` is unwinding from here on: the native's exception must not
-    // replace it, and nothing after this line runs.
+    // exit() is unwinding here; the native's exception must not replace it.
     ripht_throw_kind('exit');
     echo "unreachable\n";
 }

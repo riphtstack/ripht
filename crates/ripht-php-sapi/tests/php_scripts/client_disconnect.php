@@ -27,45 +27,37 @@ while (ob_get_level() > 0) {
     ob_end_flush();
 }
 
-switch ($_GET['mode'] ?? 'loop') {
-    case 'loop':
-        for ($step = 1; $step <= 5; $step++) {
-            tick($step);
-        }
-        break;
+$mode = $_GET['mode'] ?? 'loop';
 
-    case 'drain':
-        tick(1);
-        ob_start();
-        echo str_repeat('x', 128 * 1024);
-        finish();
-        break;
-
-    case 'sent':
-        tick(1);
-        finish();
-        break;
-
-    case 'late':
-        echo "body\n";
-        finish();
-        $closed = getenv('RIPHT_DISCONNECT_CLOSED');
-        for ($wait = 0; $closed !== false && !file_exists($closed) && $wait < 10_000; $wait++) {
-            usleep(1_000);
-        }
-        record('late', ['closed' => $closed !== false && file_exists($closed)]);
-        echo "late\n";
-        flush();
-        break;
-
-    case 'buffered':
-        tick(1);
-        ob_start();
-        for ($step = 2; $step <= 5; $step++) {
-            echo "tick {$step}\n";
-            record('iteration', ['step' => $step]);
-        }
-        break;
+if ($mode === 'loop') {
+    for ($step = 1; $step <= 5; $step++) {
+        tick($step);
+    }
+} elseif ($mode === 'drain') {
+    tick(1);
+    ob_start();
+    echo str_repeat('x', 128 * 1024);
+    finish();
+} elseif ($mode === 'sent') {
+    tick(1);
+    finish();
+} elseif ($mode === 'late') {
+    echo "body\n";
+    finish();
+    $closed = getenv('RIPHT_DISCONNECT_CLOSED');
+    for ($wait = 0; $closed !== false && !file_exists($closed) && $wait < 10_000; $wait++) {
+        usleep(1_000);
+    }
+    record('late', ['closed' => $closed !== false && file_exists($closed)]);
+    echo "late\n";
+    flush();
+} elseif ($mode === 'buffered') {
+    tick(1);
+    ob_start();
+    for ($step = 2; $step <= 5; $step++) {
+        echo "tick {$step}\n";
+        record('iteration', ['step' => $step]);
+    }
 }
 
 record('end');

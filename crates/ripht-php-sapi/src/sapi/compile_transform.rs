@@ -163,12 +163,23 @@ impl CompileTransforms {
         });
     }
 
-    /// Every transform's name and cache key in order, or `None` without one.
+    /// Every transform's `name@cache_key` in order, with a NUL between them, or
+    /// `None` without a transform. A backslash marks an `@` or a NUL that is
+    /// part of a name or a key.
     pub(crate) fn identity(&self) -> Option<String> {
+        let escaped = |text: &str| {
+            text.replace('\\', r"\\")
+                .replace('@', r"\@")
+                .replace('\0', r"\0")
+        };
         let identities = self
             .0
             .iter()
-            .map(Registered::to_string)
+            .map(|transform| {
+                let name = escaped(&transform.name);
+                let cache_key = escaped(&transform.cache_key);
+                format!("{name}@{cache_key}")
+            })
             .collect::<Vec<_>>();
 
         (!identities.is_empty()).then(|| identities.join("\0"))
@@ -342,5 +353,42 @@ mod tests {
         assert_eq!(line_count(b"a\nb"), 2);
         assert_eq!(line_count(b"a\r\nb\r\n"), 3);
         assert_eq!(line_count(b"a\rb\r\rc"), 4);
+    }
+
+    struct Named(&'static str, &'static str);
+
+    impl CompileTransform for Named {
+        fn name(&self) -> &str {
+            self.0
+        }
+
+        fn cache_key(&self) -> String {
+            self.1.to_owned()
+        }
+
+        fn transform(&self, _path: &Path, _source: &[u8]) -> Compiled {
+            Compiled::Unchanged
+        }
+    }
+
+    #[test]
+    fn different_transforms_have_different_identities() {
+        let identity = |transforms: Vec<Named>| {
+            let mut configured = CompileTransforms::default();
+            for transform in transforms {
+                configured.push(transform);
+            }
+            configured
+                .identity()
+                .expect("an identity")
+        };
+
+        let two = identity(vec![Named("a", "1"), Named("b", "2")]);
+        assert_eq!(two, "a@1\0b@2");
+        assert_ne!(two, identity(vec![Named("a", "1\0b@2")]));
+        assert_ne!(
+            identity(vec![Named("a@1", "2")]),
+            identity(vec![Named("a", "1@2")])
+        );
     }
 }

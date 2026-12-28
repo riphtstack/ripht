@@ -399,6 +399,12 @@ fn configured_cargo_choice(
         {
             Some(selected) => {
                 generation = Some(selected.build_id);
+                let prefix_origin = match selected.source {
+                    CargoPhpSource::Environment => CargoPrefixOrigin::Environment,
+                    CargoPhpSource::Project(_) | CargoPhpSource::Default => {
+                        CargoPrefixOrigin::Managed
+                    }
+                };
                 let origin = match selected.source {
                     CargoPhpSource::Environment => source(BUILD_ENV),
                     CargoPhpSource::Project(path) => {
@@ -413,7 +419,7 @@ fn configured_cargo_choice(
                     }
                     CargoPhpSource::Default => "from your default".into(),
                 };
-                (Some(selected.prefix), origin, CargoPrefixOrigin::Managed)
+                (Some(selected.prefix), origin, prefix_origin)
             }
             None => (
                 None,

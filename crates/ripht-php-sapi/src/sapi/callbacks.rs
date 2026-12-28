@@ -26,6 +26,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 use std::ffi::{CStr, CString};
+use std::io::Write as _;
 use std::os::raw::{c_char, c_double, c_int, c_void};
 
 #[cfg(feature = "tracing")]
@@ -42,24 +43,24 @@ const HTTP_STATUS_MIN: i32 = 100;
 const HTTP_STATUS_MAX: i32 = 599;
 const HTTP_STATUS_FALLBACK: u16 = 500;
 
-/// Returns the [`ServerContext`] pointer if valid. See module docs for safety.
-#[inline]
-pub(crate) unsafe fn get_context() -> Option<*mut ServerContext> {
-    // SAFETY: The caller holds serialized NTS engine access. PHP only mutates
-    // `server_context` within that same request-owned interval.
+/// The active request's context, or `None` outside a request.
+///
+/// # Safety
+///
+/// The caller runs on the thread that holds the engine, and is done with the
+/// reference when it returns to PHP.
+pub(crate) unsafe fn get_context<'a>() -> Option<&'a ServerContext> {
+    // SAFETY: `sapi_globals.server_context` is null or the boxed context the
+    // executor installed, which teardown takes back only after request
+    // shutdown, when no callback runs. Until then every reference to it is
+    // shared, so a callback inside another callback's call, as when a sink's
+    // setting change makes the script's error handler echo, may use it too:
+    // what callbacks change is in the context's `Cell`s and `RefCell`s.
     unsafe {
-        let ptr = ffi::sapi_globals.server_context as *mut ServerContext;
-        if ptr.is_null() {
-            return None;
-        }
-
-        // Alignment check catches corruption
-        let align = std::mem::align_of::<ServerContext>();
-        if !(ptr as usize).is_multiple_of(align) {
-            return None;
-        }
-
-        Some(ptr)
+        ffi::sapi_globals
+            .server_context
+            .cast::<ServerContext>()
+            .as_ref()
     }
 }
 
@@ -84,8 +85,8 @@ unsafe fn contain_panic<T>(
                 super::forget_panic_or_else(
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                         || {
-                            if let Some(ctx_ptr) = get_context() {
-                                (*ctx_ptr).record_callback_panic(site);
+                            if let Some(ctx) = get_context() {
+                                ctx.record_callback_panic(site);
                             }
                         },
                     )),
@@ -119,9 +120,8 @@ pub extern "C" fn ripht_sapi_finish_request_begin() -> c_int {
     // the active one.
     unsafe {
         contain_panic("finish_current_request", 0, || {
-            get_context().map_or(0, |ctx_ptr| {
-                c_int::from((*ctx_ptr).can_finish_response())
-            })
+            get_context()
+                .map_or(0, |ctx| c_int::from(ctx.can_finish_response()))
         })
     }
 }
@@ -136,9 +136,8 @@ pub extern "C" fn ripht_sapi_finish_request_end() -> c_int {
     // SAFETY: as in `ripht_sapi_finish_request_begin`.
     unsafe {
         contain_panic("finish_current_request", 0, || {
-            get_context().map_or(0, |ctx_ptr| {
-                c_int::from((*ctx_ptr).finalize_response_early())
-            })
+            get_context()
+                .map_or(0, |ctx| c_int::from(ctx.finalize_response_early()))
         })
     }
 }
@@ -159,14 +158,18 @@ pub unsafe extern "C" fn ripht_sapi_shutdown(
     ffi::SUCCESS
 }
 
-/// SAPI `activate` callback invoked at the start of each PHP request.
+/// The `Authorization` header of a web request, or null, for the registered
+/// `activate` (`ripht_sapi_activate`, `csrc/ripht_sapi_shim.c`).
 #[unsafe(no_mangle)]
-pub extern "C" fn ripht_sapi_activate() -> c_int {
-    // SAFETY: stores the current time; PHP runs this callback on the engine's
-    // thread.
-    unsafe { ffi::ripht_sapi_timeout_arming() };
-
-    ffi::SUCCESS
+pub extern "C" fn ripht_sapi_authorization() -> *const c_char {
+    // SAFETY: PHP activates the SAPI while the request whose context owns the
+    // returned string starts, or while modules start, without a context.
+    unsafe {
+        contain_panic("ripht_sapi_authorization", std::ptr::null(), || {
+            get_context()
+                .map_or(std::ptr::null(), |ctx| ctx.authorization_ptr())
+        })
+    }
 }
 
 /// SAPI `deactivate` callback invoked at the end of each PHP request.
@@ -191,7 +194,7 @@ pub unsafe extern "C" fn ripht_sapi_ub_write(
         }
 
         contain_panic("ripht_sapi_ub_write", 0, || {
-            let Some(ctx_ptr) = get_context() else {
+            let Some(ctx) = get_context() else {
                 return 0;
             };
 
@@ -201,7 +204,7 @@ pub unsafe extern "C" fn ripht_sapi_ub_write(
             #[cfg(feature = "tracing")]
             trace!(bytes_written = str_length, "Output captured");
 
-            (*ctx_ptr).write_output(bytes)
+            ctx.write_output(bytes)
         })
     }
 }
@@ -216,7 +219,7 @@ pub extern "C" fn ripht_sapi_take_delivery_refusal() -> c_int {
     unsafe {
         contain_panic("ripht_sapi_take_delivery_refusal", 0, || {
             get_context()
-                .and_then(|ctx_ptr| (*ctx_ptr).take_delivery_refusal())
+                .and_then(|ctx| ctx.take_delivery_refusal())
                 .map_or(0, |refusal| refusal as c_int)
         })
     }
@@ -233,11 +236,11 @@ pub unsafe extern "C" fn ripht_sapi_flush(_server_context: *mut c_void) {
             #[cfg(feature = "tracing")]
             trace!("Flush called");
 
-            let Some(ctx_ptr) = get_context() else {
+            let Some(ctx) = get_context() else {
                 return;
             };
 
-            (*ctx_ptr).flush();
+            ctx.flush();
         });
     }
 }
@@ -256,12 +259,12 @@ pub unsafe extern "C" fn ripht_sapi_header_handler(
     // only the request-owned context is accessed, and it cannot escape.
     unsafe {
         contain_panic("ripht_sapi_header_handler", 0, || {
-            let Some(ctx_ptr) = get_context() else {
+            let Some(ctx) = get_context() else {
                 return ffi::SAPI_HEADER_ADD;
             };
 
             // php-cli keeps no headers (`sapi_cli_header_handler`).
-            if (*ctx_ptr).headers_finalized() || (*ctx_ptr).is_cli() {
+            if ctx.headers_finalized() || ctx.is_cli() {
                 return 0;
             }
 
@@ -287,14 +290,14 @@ pub unsafe extern "C" fn ripht_sapi_send_headers(
             "ripht_sapi_send_headers",
             ffi::SAPI_HEADER_SEND_FAILED,
             || {
-                let Some(ctx_ptr) = get_context() else {
+                let Some(ctx) = get_context() else {
                     return ffi::SAPI_HEADER_SEND_FAILED;
                 };
 
                 let status = (*sapi_headers).http_response_code;
                 // A CLI request starts with no response code, as php-cli's
                 // does; its result still reads 200 unless the script set one.
-                let status = if status == 0 && (*ctx_ptr).is_cli() {
+                let status = if status == 0 && ctx.is_cli() {
                     200
                 } else {
                     status
@@ -306,7 +309,7 @@ pub unsafe extern "C" fn ripht_sapi_send_headers(
                         status as u16
                     };
 
-                if !(*ctx_ptr).start_headers(status_code) {
+                if !ctx.start_headers(status_code) {
                     return ffi::SAPI_HEADER_SENT_SUCCESSFULLY;
                 }
 
@@ -319,7 +322,7 @@ pub unsafe extern "C" fn ripht_sapi_send_headers(
                     elem = (*elem).next;
                 }
 
-                (*ctx_ptr).finalize_headers();
+                ctx.finalize_headers();
 
                 ffi::SAPI_HEADER_SENT_SUCCESSFULLY
             },
@@ -341,7 +344,7 @@ pub unsafe extern "C" fn ripht_sapi_send_header(
         }
 
         contain_panic("ripht_sapi_send_header", (), || {
-            let Some(ctx_ptr) = get_context() else {
+            let Some(ctx) = get_context() else {
                 return;
             };
 
@@ -356,7 +359,7 @@ pub unsafe extern "C" fn ripht_sapi_send_header(
                 std::slice::from_raw_parts(header_ptr.cast::<u8>(), header_len);
 
             if let Some(h) = ResponseHeader::parse(bytes) {
-                (*ctx_ptr).add_header(h);
+                ctx.add_header(h);
             }
         });
     }
@@ -376,7 +379,7 @@ pub unsafe extern "C" fn ripht_sapi_read_post(
         }
 
         contain_panic("ripht_sapi_read_post", 0, || {
-            let Some(ctx_ptr) = get_context() else {
+            let Some(ctx) = get_context() else {
                 return 0;
             };
 
@@ -384,7 +387,7 @@ pub unsafe extern "C" fn ripht_sapi_read_post(
                 buffer.cast::<u8>(),
                 count_bytes,
             );
-            (*ctx_ptr).read_post(slice)
+            ctx.read_post(slice)
         })
     }
 }
@@ -396,10 +399,10 @@ pub unsafe extern "C" fn ripht_sapi_read_cookies() -> *mut c_char {
     // context owns the returned cookie buffer.
     unsafe {
         contain_panic("ripht_sapi_read_cookies", std::ptr::null_mut(), || {
-            let Some(ctx_ptr) = get_context() else {
+            let Some(ctx) = get_context() else {
                 return std::ptr::null_mut();
             };
-            (*ctx_ptr).cookie_data_ptr()
+            ctx.cookie_data_ptr()
         })
     }
 }
@@ -414,14 +417,16 @@ pub unsafe extern "C" fn ripht_sapi_register_server_variables(
     // SAFETY: The null check validates PHP's destination zval. Each name is a
     // C string and each value a byte slice, both owned by the request's
     // context, which outlives this callback; PHP copies `len` bytes of the
-    // value, reading no terminator, before registration returns.
+    // value, reading no terminator, before registration returns. PHP can warn
+    // about a name, and the callbacks the script's error handler then reaches
+    // share `ctx` with this one.
     unsafe {
         if track_vars_array.is_null() {
             return;
         }
 
         contain_panic("ripht_sapi_register_server_variables", (), || {
-            let ctx = get_context().map(|ctx_ptr| &*ctx_ptr);
+            let ctx = get_context();
             let cli = ctx.is_some_and(ServerContext::is_cli);
             if cli
                 || RESOLVED_CONFIG
@@ -495,7 +500,8 @@ pub unsafe extern "C" fn ripht_sapi_apply_ini_defaults(
     }
 }
 
-/// Log message callback (errors, warnings, notices).
+/// Log message callback (errors, warnings, notices), called by
+/// `ripht_sapi_log_message_entry`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ripht_sapi_log_message(
     message: *const c_char,
@@ -512,11 +518,12 @@ pub unsafe extern "C" fn ripht_sapi_log_message(
             let msg = CStr::from_ptr(message).to_string_lossy();
 
             let should_log_to_stderr = get_context()
-                .map(|ctx_ptr| (*ctx_ptr).log_to_stderr)
+                .map(|ctx| ctx.log_to_stderr)
                 .unwrap_or(false);
 
             if should_log_to_stderr {
-                eprintln!("{msg}");
+                // `eprintln!` panics where stderr has no reader.
+                let _ = writeln!(std::io::stderr(), "{msg}");
             }
 
             let message = ExecutionMessage::from_syslog(syslog_type, msg);
@@ -543,8 +550,8 @@ pub unsafe extern "C" fn ripht_sapi_log_message(
                 }
             }
 
-            if let Some(ctx_ptr) = get_context() {
-                (*ctx_ptr).add_message(message);
+            if let Some(ctx) = get_context() {
+                ctx.add_message(message);
             }
         });
     }
@@ -593,8 +600,8 @@ pub unsafe extern "C" fn ripht_sapi_getenv(
             let name_bytes =
                 std::slice::from_raw_parts(name.cast::<u8>(), name_len);
 
-            if let Some(ctx_ptr) = get_context()
-                && let Some(ptr) = (*ctx_ptr).get_env(name_bytes)
+            if let Some(ctx) = get_context()
+                && let Some(ptr) = ctx.get_env(name_bytes)
             {
                 return ptr as *mut c_char;
             }
@@ -605,383 +612,52 @@ pub unsafe extern "C" fn ripht_sapi_getenv(
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    use crate::{Engine, WebRequest, php_script_path};
-
+mod tests {
     use super::*;
 
-    unsafe fn get_context_for_test() -> Option<*mut ServerContext> {
-        // SAFETY: Each caller holds the engine test lock or runs serially and
-        // controls the test-only `server_context` assignment.
-        unsafe {
-            let ptr =
-                super::ffi::sapi_globals.server_context as *mut ServerContext;
-
-            if ptr.is_null() {
-                return None;
-            }
-            let align = std::mem::align_of::<ServerContext>();
-            if !(ptr as usize).is_multiple_of(align) {
-                return None;
-            }
-            Some(ptr)
-        }
-    }
-
     #[test]
-    fn test_ub_write_null_buffer() {
-        unsafe {
-            let result = ripht_sapi_ub_write(std::ptr::null(), 10);
-            assert_eq!(result, 0, "ub_write should return 0 for null buffer");
-        }
-    }
+    fn a_callback_refuses_what_it_cannot_read() {
+        let bytes = b"test".as_ptr().cast();
 
-    #[test]
-    fn test_ub_write_zero_length() {
+        // SAFETY: each callback checks its pointer or its length before it
+        // reads, and no request is active.
         unsafe {
-            let data = b"test";
-            let result = ripht_sapi_ub_write(data.as_ptr() as *const c_char, 0);
-            assert_eq!(result, 0, "ub_write should return 0 for zero length");
-        }
-    }
-
-    #[test]
-    fn test_log_message_all_levels() {
-        unsafe {
-            for level in 0..=7 {
-                let msg = CString::new(format!("Test message level {}", level))
-                    .unwrap();
-
-                ripht_sapi_log_message(msg.as_ptr(), level);
-            }
-        }
-    }
-
-    #[test]
-    fn test_get_request_time_null_pointer() {
-        unsafe {
-            let result = ripht_sapi_get_request_time(std::ptr::null_mut());
+            assert_eq!(ripht_sapi_ub_write(std::ptr::null(), 10), 0);
+            assert_eq!(ripht_sapi_ub_write(bytes, 0), 0);
             assert_eq!(
-                result,
-                super::ffi::FAILURE,
-                "get_request_time should return FAILURE for null pointer"
+                ripht_sapi_get_request_time(std::ptr::null_mut()),
+                ffi::FAILURE
             );
-        }
-    }
-
-    #[test]
-    fn test_get_request_time_valid_pointer() {
-        unsafe {
-            let mut request_time: f64 = 0.0;
-            let result = ripht_sapi_get_request_time(&mut request_time);
-
             assert_eq!(
-                result,
-                super::ffi::SUCCESS,
-                "get_request_time should return SUCCESS for valid pointer"
-            );
-
-            assert!(
-                request_time > 0.0,
-                "request_time should be set to a positive value"
+                ripht_sapi_send_headers(std::ptr::null_mut()),
+                ffi::SAPI_HEADER_SEND_FAILED
             );
         }
-    }
-
-    #[test]
-    fn test_get_context_null_handling() {
-        unsafe {
-            super::ffi::sapi_globals.server_context = std::ptr::null_mut();
-
-            let result = get_context_for_test();
-
-            assert!(
-                result.is_none(),
-                "get_context should return None for null pointer"
-            );
-        }
-    }
-
-    #[test]
-    fn test_get_context_alignment_check() {
-        unsafe {
-            let ctx = Box::new(ServerContext::new());
-            let ctx_ptr = Box::into_raw(ctx);
-
-            super::ffi::sapi_globals.server_context =
-                ctx_ptr as *mut std::ffi::c_void;
-
-            let result = get_context_for_test();
-
-            assert!(
-                result.is_some(),
-                "get_context should return Some for valid aligned pointer"
-            );
-
-            let _ = Box::from_raw(ctx_ptr);
-            super::ffi::sapi_globals.server_context = std::ptr::null_mut();
-        }
-    }
-
-    #[test]
-    fn finish_current_request_without_active_context_is_noop() {
-        unsafe {
-            super::ffi::sapi_globals.server_context = std::ptr::null_mut();
-        }
-
         assert!(!finish_current_request());
     }
 
-    pub(crate) fn test_read_post_bounds() {
-        let script_path = php_script_path("hello.php");
-
-        let post_data = b"test data".to_vec();
-
-        let exec = WebRequest::post()
-            .content_type("application/x-www-form-urlencoded")
-            .body(post_data)
-            .build(&script_path)
-            .expect("failed to build POST WebRequest");
-
-        let _result =
-            Engine::execute(exec).expect("POST request execution failed");
-
-        unsafe {
-            let mut buffer = vec![0u8; 100];
-            let result = ripht_sapi_read_post(
-                buffer.as_mut_ptr() as *mut c_char,
-                buffer.len(),
-            );
-            assert!(
-                result <= buffer.len(),
-                "read_post should not exceed buffer size"
-            );
-        }
-    }
-
     #[test]
-    fn test_send_headers_null_pointer() {
-        unsafe {
-            let result = ripht_sapi_send_headers(std::ptr::null_mut());
-            assert_eq!(
-                result,
-                super::ffi::SAPI_HEADER_SEND_FAILED,
-                "send_headers should return SAPI_HEADER_SEND_FAILED for null pointer"
-            );
-        }
-    }
-
-    pub(crate) fn test_send_headers_invalid_status() {
-        let script_path = php_script_path("hello.php");
-
-        let exec = WebRequest::get()
-            .build(&script_path)
-            .expect("failed to build WebRequest");
-
-        let _result =
-            Engine::execute(exec).expect("hello.php request execution failed");
-
-        unsafe {
-            let ctx = Box::new(ServerContext::new());
-            let ctx_ptr = Box::into_raw(ctx);
-            super::ffi::sapi_globals.server_context =
-                ctx_ptr as *mut std::ffi::c_void;
-
-            let mut headers = super::ffi::sapi_headers_struct {
-                http_response_code: -1,
+    fn a_status_code_outside_http_is_sent_as_500() {
+        for code in [-1, 99_999] {
+            let context = ServerContext::new();
+            let mut headers = ffi::sapi_headers_struct {
+                http_response_code: code,
                 ..Default::default()
             };
-            let result = ripht_sapi_send_headers(&mut headers);
-            assert_eq!(
-                result,
-                super::ffi::SAPI_HEADER_SENT_SUCCESSFULLY,
-                "send_headers should handle invalid status codes gracefully"
-            );
 
-            headers.http_response_code = 99999;
-            let result2 = ripht_sapi_send_headers(&mut headers);
-            assert_eq!(
-                result2,
-                super::ffi::SAPI_HEADER_SENT_SUCCESSFULLY,
-                "send_headers should handle out-of-range status codes gracefully"
-            );
+            // SAFETY: `context` outlives the call, and the pointer to it is
+            // cleared before it drops. The header list is empty.
+            let sent = unsafe {
+                ffi::sapi_globals.server_context =
+                    std::ptr::from_ref(&context) as *mut c_void;
+                let sent = ripht_sapi_send_headers(&mut headers);
+                ffi::sapi_globals.server_context = std::ptr::null_mut();
 
-            let _ = Box::from_raw(ctx_ptr);
-            super::ffi::sapi_globals.server_context = std::ptr::null_mut();
-        }
-    }
+                sent
+            };
 
-    pub(crate) fn test_header_parsing_whitespace() {
-        let script_path = php_script_path("hello.php");
-
-        let exec = WebRequest::get()
-            .build(&script_path)
-            .expect("failed to build WebRequest");
-        let _result =
-            Engine::execute(exec).expect("hello.php request execution failed");
-
-        unsafe {
-            let mut header = super::ffi::sapi_header_struct::default();
-            let header_str = b"Content-Type:   application/json\r\n";
-            header.header = header_str.as_ptr() as *mut c_char;
-            header.header_len = header_str.len();
-
-            ripht_sapi_send_header(&mut header, std::ptr::null_mut());
-
-            let header_str2 = b"X-Custom-Header:  value with spaces  \r\n";
-            header.header = header_str2.as_ptr() as *mut c_char;
-            header.header_len = header_str2.len();
-
-            ripht_sapi_send_header(&mut header, std::ptr::null_mut());
-        }
-    }
-
-    pub(crate) fn test_header_parsing_no_colon() {
-        let script_path = php_script_path("hello.php");
-
-        let exec = WebRequest::get()
-            .build(&script_path)
-            .expect("failed to build WebRequest");
-
-        let _result =
-            Engine::execute(exec).expect("hello.php request execution failed");
-
-        unsafe {
-            let ctx = Box::new(ServerContext::new());
-            let ctx_ptr = Box::into_raw(ctx);
-            super::ffi::sapi_globals.server_context =
-                ctx_ptr as *mut std::ffi::c_void;
-
-            let mut header = super::ffi::sapi_header_struct::default();
-            let header_str = b"InvalidHeaderNoColon\r\n";
-            header.header = header_str.as_ptr() as *mut c_char;
-            header.header_len = header_str.len();
-
-            ripht_sapi_send_header(&mut header, std::ptr::null_mut());
-
-            assert_eq!(
-                (*ctx_ptr)
-                    .response_headers
-                    .len(),
-                0,
-                "Header with no colon should not be added"
-            );
-
-            let _ = Box::from_raw(ctx_ptr);
-            super::ffi::sapi_globals.server_context = std::ptr::null_mut();
-        }
-    }
-
-    pub(crate) fn test_header_parsing_colon_at_start() {
-        let script_path = php_script_path("hello.php");
-
-        let exec = WebRequest::get()
-            .build(&script_path)
-            .expect("failed to build WebRequest");
-
-        let _result =
-            Engine::execute(exec).expect("hello.php request execution failed");
-
-        unsafe {
-            let ctx = Box::new(ServerContext::new());
-            let ctx_ptr = Box::into_raw(ctx);
-            super::ffi::sapi_globals.server_context =
-                ctx_ptr as *mut std::ffi::c_void;
-
-            let mut header = super::ffi::sapi_header_struct::default();
-            let header_str = b": value\r\n";
-            header.header = header_str.as_ptr() as *mut c_char;
-            header.header_len = header_str.len();
-
-            ripht_sapi_send_header(&mut header, std::ptr::null_mut());
-
-            assert_eq!(
-                (*ctx_ptr)
-                    .response_headers
-                    .len(),
-                0,
-                "Header with colon at start (empty name) should not be added"
-            );
-
-            let _ = Box::from_raw(ctx_ptr);
-            super::ffi::sapi_globals.server_context = std::ptr::null_mut();
-        }
-    }
-
-    pub(crate) fn test_header_parsing_empty_value() {
-        let script_path = php_script_path("hello.php");
-
-        let exec = WebRequest::get()
-            .build(&script_path)
-            .expect("failed to build WebRequest");
-
-        let _result =
-            Engine::execute(exec).expect("hello.php request execution failed");
-
-        unsafe {
-            let ctx = Box::new(ServerContext::new());
-            let ctx_ptr = Box::into_raw(ctx);
-            super::ffi::sapi_globals.server_context =
-                ctx_ptr as *mut std::ffi::c_void;
-
-            let mut header = super::ffi::sapi_header_struct::default();
-            let header_str = b"X-Empty-Value:\r\n";
-            header.header = header_str.as_ptr() as *mut c_char;
-            header.header_len = header_str.len();
-
-            ripht_sapi_send_header(&mut header, std::ptr::null_mut());
-
-            let headers_len = (*ctx_ptr)
-                .response_headers
-                .len();
-
-            assert_eq!(
-                headers_len, 1,
-                "Header with empty value should be added"
-            );
-
-            let headers = &(*ctx_ptr).response_headers;
-            assert_eq!(headers[0].name(), "X-Empty-Value");
-            assert_eq!(headers[0].value(), "");
-
-            let _ = Box::from_raw(ctx_ptr);
-            super::ffi::sapi_globals.server_context = std::ptr::null_mut();
-        }
-    }
-
-    pub(crate) fn test_header_parsing_colon_at_end() {
-        let script_path = php_script_path("hello.php");
-
-        let exec = WebRequest::get()
-            .build(&script_path)
-            .expect("failed to build WebRequest");
-
-        let _result =
-            Engine::execute(exec).expect("hello.php request execution failed");
-
-        unsafe {
-            let ctx = Box::new(ServerContext::new());
-            let ctx_ptr = Box::into_raw(ctx);
-            super::ffi::sapi_globals.server_context =
-                ctx_ptr as *mut std::ffi::c_void;
-
-            let mut header = super::ffi::sapi_header_struct::default();
-            let header_str = b"X-Trailing-Colon:\r\n";
-            header.header = header_str.as_ptr() as *mut c_char;
-            header.header_len = header_str.len();
-
-            ripht_sapi_send_header(&mut header, std::ptr::null_mut());
-
-            assert_eq!(
-                (*ctx_ptr)
-                    .response_headers
-                    .len(),
-                1,
-                "Header with colon at end should be added with empty value"
-            );
-
-            let _ = Box::from_raw(ctx_ptr);
-            super::ffi::sapi_globals.server_context = std::ptr::null_mut();
+            assert_eq!(sent, ffi::SAPI_HEADER_SENT_SUCCESSFULLY);
+            assert_eq!(context.status_code(), 500, "{code}");
         }
     }
 }

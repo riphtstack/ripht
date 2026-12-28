@@ -180,7 +180,8 @@ impl ExecutionResult {
         self.headers.iter()
     }
 
-    /// Returns the first header value matching `name` (ASCII case-insensitive).
+    /// Returns the first header value matching `name` (ASCII case-insensitive)
+    /// as text ([`ResponseHeader::value`]).
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -191,8 +192,8 @@ impl ExecutionResult {
             .map(|h| h.value())
     }
 
-    /// Iterates over all header values matching `name` (ASCII case-insensitive),
-    /// useful for multi-value headers such as `Set-Cookie`.
+    /// Iterates over all header values matching `name` (ASCII case-insensitive)
+    /// as text, useful for multi-value headers such as `Set-Cookie`.
     pub fn header_values<'a>(
         &'a self,
         name: &'a str,
@@ -231,16 +232,25 @@ impl Default for ExecutionResult {
 impl ExecutionResult {
     /// Converts this result into an [`http::Response<Vec<u8>>`] carrying the
     /// HTTP status code, headers, and body bytes.
+    ///
+    /// A header the `http` crate refuses, such as one with a space in its
+    /// name, is left out; [`Self::headers`] lists every one.
     pub fn into_http_response(self) -> http::Response<Vec<u8>> {
-        let mut builder = http::Response::builder().status(self.status);
+        let mut response = http::Response::new(self.body);
+        *response.status_mut() = http::StatusCode::from_u16(self.status)
+            .unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
 
-        for h in &self.headers {
-            builder = builder.header(h.name(), h.value());
+        for header in &self.headers {
+            let name = http::HeaderName::from_bytes(header.name().as_bytes());
+            let value = http::HeaderValue::from_bytes(header.value_bytes());
+            if let (Ok(name), Ok(value)) = (name, value) {
+                response
+                    .headers_mut()
+                    .append(name, value);
+            }
         }
 
-        builder
-            .body(self.body)
-            .unwrap_or_else(|_| http::Response::new(Vec::new()))
+        response
     }
 }
 
@@ -280,5 +290,41 @@ mod tests {
         assert_eq!(result.text(), "a\u{fffd}");
         let body = result.into_body();
         assert_eq!(body.as_ptr(), original);
+    }
+
+    #[cfg(feature = "http")]
+    #[test]
+    fn one_unusable_header_leaves_the_rest_of_the_response() {
+        let headers = vec![
+            ResponseHeader::new("Foo Bar", "x"),
+            ResponseHeader::new("X-Split", "a\nb"),
+            ResponseHeader::new("Content-Disposition", "filename=résumé.pdf"),
+            ResponseHeader::new("Set-Cookie", "first=1"),
+            ResponseHeader::new("Set-Cookie", "second=2"),
+        ];
+        let result = ExecutionResult::new(
+            500,
+            255,
+            b"failed".to_vec(),
+            headers,
+            Vec::new(),
+        );
+
+        let response = result.into_http_response();
+
+        assert_eq!(response.status(), 500);
+        assert_eq!(response.body(), b"failed");
+        assert_eq!(
+            response.headers()["content-disposition"].as_bytes(),
+            "filename=résumé.pdf".as_bytes()
+        );
+        assert!(
+            response
+                .headers()
+                .get_all("set-cookie")
+                .iter()
+                .eq(["first=1", "second=2"])
+        );
+        assert_eq!(response.headers().len(), 3);
     }
 }

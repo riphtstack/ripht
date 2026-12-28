@@ -58,7 +58,7 @@
 //! |---|---|
 //! | Only one thread may use PHP at a time | Returns [`SapiError::WrongThread`] or [`ExecutionError::WrongThread`] |
 //! | A new request cannot start while another request is running | From a request hook or native callback on the same thread: [`SapiError::ReentrantCall`] or [`ExecutionError::ReentrantCall`]. While PHP is actively executing a script (such as inside a flush or sink callback): [`SapiError::WrongThread`] |
-//! | INI and trace settings cannot change mid-script | [`Engine::set_ini`] and [`Engine::set_trace_patterns`] refuse calls while a script is running or another thread is inside the engine |
+//! | Another thread cannot change INI or trace settings mid-script | [`Engine::set_ini`] and [`Engine::set_trace_patterns`] refuse calls while another thread is inside the engine; a native, sink or hook on the script's own thread can change them |
 //! | PHP callbacks must stay on the thread running PHP | Ripht records the active thread while PHP runs and rejects callbacks from any other thread with [`SapiError::WrongThread`] |
 //! | Between requests, any thread may run the next request | Each request refreshes PHP's stack bounds for the calling thread |
 //! | Shutdown is permanent for the process | After [`Engine::shutdown`], further calls return [`SapiError::ShutDown`] or [`ExecutionError::ShutDown`] |
@@ -86,6 +86,10 @@
 //!   `memory_limit`, or `memory_limit` plus 1 GiB above 1 GiB), PHP terminates
 //!   the whole process immediately with exit status `137` without running Rust
 //!   destructors. Run PHP in a worker process if the host process must stay up.
+//! - **A web request changes the process's current folder**: The script runs in
+//!   its own folder, and the process goes back when the request ends. Until then
+//!   every relative path in the process starts from the script's folder, so use
+//!   absolute paths in sinks, hooks, native functions and code on other threads.
 //! - **Leave `ZEND_MM_MAX_ALLOCS` unset**: PHP reads this internal test
 //!   environment variable on every request startup.
 //! - **Session upload progress is disabled by default**:
@@ -219,7 +223,10 @@
 //! `use ripht_php_sapi::prelude::*;`.
 
 #![warn(missing_docs)]
-#![allow(static_mut_refs)]
+#![allow(
+    static_mut_refs,
+    reason = "PHP's globals are C statics, used only while the engine is held"
+)]
 
 /// Request builders that turn HTTP or CLI inputs into an [`crate::ExecutionContext`].
 pub mod adapters;
@@ -231,9 +238,6 @@ mod sapi;
 mod php_version {
     include!(concat!(env!("OUT_DIR"), "/php_version.rs"));
 }
-
-#[cfg(test)]
-mod php_case_tests;
 
 pub use adapters::{
     CliCommand, CliLineAction, CliRequest, CliRequestError, InvalidMethod,

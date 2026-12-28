@@ -754,7 +754,7 @@ pub mod advanced {
         #[cfg(feature = "serve")]
         pub use axum::body::Bytes;
         #[cfg(feature = "serve")]
-        pub use ripht_host::{HostCall, HostCalls};
+        pub use ripht_host::{HostCall, HostCallNameError, HostCalls};
 
         pub use crate::extension::fingerprint::worker_fingerprint;
 
@@ -848,20 +848,17 @@ pub mod advanced {
         #[cfg(any(feature = "build-contract", feature = "php-build"))]
         pub use ripht_runtime_manifest::{
             LINK_OWNER_ENV, LINK_PLAN, LINK_PLAN_SCHEMA_VERSION, LINUX_REQUIRED_LINK_DIRECTIVES,
-            LinkPlanArchive, LinkPlanGenerateError, LinkPlanInput, LinkPlanOutput,
-            LinkPlanPlatformInputs, LinkPlanSchema, LinkPlanSourceInputs, LinkPlanTarget,
-            MACOS_REQUIRED_LINK_DIRECTIVES, PHP_CONFIG, PHP_MIN_VERSION_ID, PHP_PREFIX_ENV,
-            PHP_SECURITY_FLOOR, PHP_VERSION_ENV, PHP_VERSION_ID_CEILING, PHP_VERSION_SELECTORS,
-            PhpConfigQueryError, PhpPrefix, PhpRelease, PhpReleaseError, PhpVersionSelectionError,
-            PrefixCandidates, PrefixReleaseError, PrefixSelectionError, PrefixValidationError,
-            REQUIRED_PHP_HEADERS, StagedLinkPlan, StaticPhpLinkOwner, ValidatedLinkPlan,
-            cargo_plan, cargo_plan_from_bytes, complete_generated_platform_directives,
-            derive_link_plan, ensure_php_prefix, ensure_php_release, ensure_prefix_release,
-            fallback_prefixes, generate_link_plan, inspect_link_plan, inspect_link_plan_from_bytes,
-            invalid_prefix_message, is_docs_rs, link_plan_input, link_plan_schema,
-            missing_prefix_message, php_include_dir, php_version, prefix_candidates, query_libs,
-            sapi_shim_defines, security_floor, select_php_prefix, selected_prefix_message,
-            staged_link_plan, staged_link_plan_entry,
+            LinkPlanGenerateError, LinkPlanInput, LinkPlanOutput, LinkPlanSchema,
+            LinkPlanSourceInputs, MACOS_REQUIRED_LINK_DIRECTIVES, PHP_CONFIG, PHP_PREFIX_ENV,
+            PHP_SECURITY_FLOOR, PHP_VERSION_ENV, PHP_VERSION_SELECTORS, PhpConfigQueryError,
+            PhpPrefix, PhpRelease, PhpReleaseError, PhpVersionSelectionError, PrefixCandidates,
+            PrefixReleaseError, PrefixSelectionError, PrefixValidationError, REQUIRED_PHP_HEADERS,
+            StagedLinkPlan, StaticPhpLinkOwner, ValidatedLinkPlan, cargo_plan_from_bytes,
+            complete_generated_platform_directives, derive_link_plan, ensure_php_prefix,
+            ensure_php_release, ensure_prefix_release, fallback_prefixes, generate_link_plan,
+            inspect_link_plan, inspect_link_plan_from_bytes, is_docs_rs, link_plan_input,
+            link_plan_schema, php_include_dir, php_version, prefix_candidates, query_libs,
+            sapi_shim_defines, security_floor, select_php_prefix, staged_link_plan_entry,
         };
     }
 

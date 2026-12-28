@@ -4,8 +4,7 @@ declare(strict_types=1);
 
 namespace TestChild;
 
-// Recorded while this file loads, so a test can tell whether the host's
-// auto_prepend_file ran before the autoload file was required.
+// Set while loading so tests can verify auto_prepend_file ran before this autoload file.
 $GLOBALS['ripht_autoload_saw_prepend'] = defined('RIPHT_TEST_PREPENDED');
 
 /**
@@ -68,8 +67,7 @@ final class Entry
             $snapshot[$name] = ini_get($name);
         }
 
-        // A CLI request overrides `max_execution_time` to 0 for its own run, so the
-        // value the engine started with is only visible as the global value.
+        // A CLI request sets max_execution_time to 0, so only the global value shows the engine's.
         $snapshot['max_execution_time_startup'] = ini_get_all(null, true)['max_execution_time']['global_value'];
 
         return $snapshot;

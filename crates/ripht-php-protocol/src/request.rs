@@ -100,11 +100,9 @@ pub struct PhpDevelopmentServer {
     /// Router script configuration when a router was supplied.
     pub router: Option<PhpRequestRouter>,
     /// Hostname reported as `SERVER_NAME`, when configured.
-    #[serde(default)]
     pub server_name: Option<String>,
     /// Allows a PHP script inside the document root to be a symlink pointing
     /// outside the root, matching `php -S` behavior.
-    #[serde(default)]
     pub links_leave_root: bool,
 }
 
@@ -143,7 +141,6 @@ pub struct PhpRequestFrame {
     authority: Option<String>,
     target_scheme: Option<String>,
     connection: Option<ConnectionMetadata>,
-    #[serde(default)]
     development_server: Option<PhpDevelopmentServer>,
 }
 
@@ -199,9 +196,9 @@ impl PhpRequestFrame {
     /// - [`PhpRequestFrameError::InvalidTargetScheme`] — `target_scheme` is
     ///   `Some` with a value other than `"http"` or `"https"`.
     /// - [`PhpRequestFrameError::InvalidScriptName`] — `script_name` does not
-    ///   start with `/` or contains `?` or `#`.
+    ///   start with `/`.
     /// - [`PhpRequestFrameError::InvalidPathInfo`] — non-empty `path_info` does
-    ///   not start with `/` or contains `?` or `#`.
+    ///   not start with `/`.
     pub fn ensure_valid(&self) -> Result<(), PhpRequestFrameError> {
         if self.version != PHP_REQUEST_FRAME_VERSION {
             return Err(PhpRequestFrameError::Version {
@@ -236,10 +233,10 @@ impl PhpRequestFrame {
         {
             return Err(PhpRequestFrameError::InvalidTargetScheme);
         }
-        if !valid_uri_path(&self.script_name) {
+        if !self.script_name.starts_with('/') {
             return Err(PhpRequestFrameError::InvalidScriptName);
         }
-        if !self.path_info.is_empty() && !valid_uri_path(&self.path_info) {
+        if !self.path_info.is_empty() && !self.path_info.starts_with('/') {
             return Err(PhpRequestFrameError::InvalidPathInfo);
         }
 
@@ -336,10 +333,6 @@ fn request_headers(headers: &HeaderMap) -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
-fn valid_uri_path(value: &str) -> bool {
-    value.starts_with('/') && !value.contains(['?', '#'])
-}
-
 /// Whether the file name in `path` ends in `.php`, in any letter case.
 ///
 /// The host and the worker both ask here, so the worker accepts every script the
@@ -373,9 +366,9 @@ pub enum PhpRequestFrameError {
     InvalidProtocol,
     /// `target_scheme` is neither `"http"` nor `"https"`.
     InvalidTargetScheme,
-    /// `script_name` does not start with `/` or contains `?` or `#`.
+    /// `script_name` does not start with `/`.
     InvalidScriptName,
-    /// Non-empty `path_info` does not start with `/` or contains `?` or `#`.
+    /// Non-empty `path_info` does not start with `/`.
     InvalidPathInfo,
     /// The resolved script path is not valid UTF-8 and cannot be serialized.
     NonUtf8ScriptFilename,
@@ -467,7 +460,7 @@ mod tests {
     }
 
     #[test]
-    fn a_development_server_request_round_trips_and_an_older_frame_reads_without_one() {
+    fn frame_round_trip_preserves_ordered_raw_facts() {
         let mut frame = sample_frame();
         frame.development_server = Some(PhpDevelopmentServer {
             router: Some(PhpRequestRouter {
@@ -481,35 +474,28 @@ mod tests {
         let encoded = serde_json::to_vec(&frame).expect("encoded request frame");
         let decoded: PhpRequestFrame =
             serde_json::from_slice(&encoded).expect("decoded request frame");
-        assert_eq!(decoded.development_server(), frame.development_server());
-
-        let mut value: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
-        value["development_server"]
-            .as_object_mut()
-            .unwrap()
-            .remove("links_leave_root");
-        let decoded: PhpRequestFrame =
-            serde_json::from_value(value.clone()).expect("no links_leave_root field");
-        assert!(!decoded.development_server().unwrap().links_leave_root);
-
-        value.as_object_mut().unwrap().remove("development_server");
-        let decoded: PhpRequestFrame =
-            serde_json::from_value(value).expect("no development_server field");
-        assert_eq!(decoded.development_server(), None);
-    }
-
-    #[test]
-    fn frame_round_trip_preserves_ordered_raw_facts() {
-        let frame = sample_frame();
-        let encoded = serde_json::to_vec(&frame).expect("encoded request frame");
-        let decoded: PhpRequestFrame =
-            serde_json::from_slice(&encoded).expect("decoded request frame");
 
         assert_eq!(decoded, frame);
         assert_eq!(decoded.headers()[0].1, b"first=1");
         assert_eq!(decoded.headers()[1].1, b"second=2");
         assert_eq!(decoded.target_scheme(), Some("http"));
         assert_eq!(decoded.connection(), frame.connection());
+    }
+
+    #[test]
+    fn frame_must_say_whether_links_may_leave_the_root() {
+        let mut frame = sample_frame();
+        frame.development_server = Some(PhpDevelopmentServer::default());
+        let mut encoded = serde_json::to_value(&frame).expect("encoded request frame");
+        encoded["development_server"]
+            .as_object_mut()
+            .expect("development server settings")
+            .remove("links_leave_root");
+
+        let refused = serde_json::from_value::<PhpRequestFrame>(encoded)
+            .expect_err("the frame leaves the field out");
+
+        assert_eq!(refused.to_string(), "missing field `links_leave_root`");
     }
 
     #[test]
@@ -562,6 +548,15 @@ mod tests {
             frame.ensure_valid(),
             Err(PhpRequestFrameError::InvalidPathInfo)
         );
+    }
+
+    #[test]
+    fn paths_may_have_a_decoded_question_mark_or_hash() {
+        let mut frame = sample_frame();
+        frame.script_name = "/why?.php".to_string();
+        frame.path_info = "/users/#1?".to_string();
+
+        assert_eq!(frame.ensure_valid(), Ok(()));
     }
 
     #[test]

@@ -15,6 +15,10 @@ use ripht_runtime_manifest::{
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+mod support;
+
+use support::host;
+
 const PROVIDER_VERSION: &str = "3.0.0-alpha1+ripht.1";
 
 struct Fixture {
@@ -25,7 +29,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let target = RuntimeTargetTriple::new(host_target()).unwrap();
+        let target = RuntimeTargetTriple::new(host().0).unwrap();
         let recipe = RuntimeRecipe::builder(
             "8.5.14",
             target.clone(),
@@ -100,17 +104,6 @@ impl Fixture {
     }
 }
 
-fn host_target() -> &'static str {
-    match (std::env::consts::ARCH, std::env::consts::OS) {
-        ("aarch64", "macos") => "aarch64-apple-darwin",
-        ("x86_64", "macos") => "x86_64-apple-darwin",
-        ("aarch64", "linux") => "aarch64-unknown-linux-gnu",
-        ("x86_64", "linux") => "x86_64-unknown-linux-gnu",
-        ("x86_64", "windows") => "x86_64-pc-windows-msvc",
-        _ => panic!("unsupported test target"),
-    }
-}
-
 fn artifact(name: &str, digest: char) -> ResolvedArtifact {
     ResolvedArtifact::new(
         name,
@@ -162,6 +155,36 @@ fn import_binds_sorted_artifacts_and_copies_only_verified_notices() {
     manifest
         .ensure_notices(&fixture.profile, &fixture.destination())
         .unwrap();
+}
+
+#[test]
+fn several_notices_of_one_artifact_are_joined_in_index_order() {
+    let fixture = Fixture::new();
+    fixture.write_valid_export();
+    fs::remove_file(fixture.provider().join("zlib_LICENSE.txt")).unwrap();
+    let texts = (0..11).map(|index| format!("license {index}\n"));
+    for (index, text) in texts.clone().enumerate() {
+        fs::write(
+            fixture.provider().join(format!("zlib_LICENSE_{index}.txt")),
+            text,
+        )
+        .unwrap();
+    }
+
+    let manifest = static_php_cli::ingest_licenses(
+        &fixture.build_lock,
+        &fixture.profile,
+        &fixture.provider(),
+        &fixture.destination(),
+    )
+    .unwrap();
+
+    let notice = manifest.artifacts()[1].notice().as_str();
+    assert_eq!(notice, "zlib_LICENSE.txt");
+    assert_eq!(
+        fs::read_to_string(fixture.destination().join(notice)).unwrap(),
+        texts.collect::<Vec<_>>().join("\n")
+    );
 }
 
 #[test]
@@ -221,7 +244,7 @@ fn import_rejects_missing_unexpected_and_duplicate_summary_artifacts() {
 }
 
 #[test]
-fn import_rejects_empty_stale_and_multiple_notice_files() {
+fn import_rejects_missing_empty_and_stale_notice_files() {
     let missing = Fixture::new();
     missing.write_valid_export();
     fs::remove_file(missing.provider().join("zlib_LICENSE.txt")).unwrap();
@@ -264,23 +287,39 @@ fn import_rejects_empty_stale_and_multiple_notice_files() {
         static_php_cli::LicenseError::UnexpectedProviderFile { .. }
     ));
 
-    let multiple = Fixture::new();
-    multiple.write_valid_export();
-    fs::remove_file(multiple.provider().join("zlib_LICENSE.txt")).unwrap();
-    fs::write(
-        multiple.provider().join("zlib_LICENSE_0.txt"),
-        b"first license",
+    // static-php-cli numbers the files only when an artifact has several.
+    let incomplete = Fixture::new();
+    incomplete.write_valid_export();
+    fs::rename(
+        incomplete.provider().join("zlib_LICENSE.txt"),
+        incomplete.provider().join("zlib_LICENSE_0.txt"),
     )
     .unwrap();
     assert!(matches!(
         static_php_cli::ingest_licenses(
-            &multiple.build_lock,
-            &multiple.profile,
-            &multiple.provider(),
-            &multiple.destination(),
+            &incomplete.build_lock,
+            &incomplete.profile,
+            &incomplete.provider(),
+            &incomplete.destination(),
         )
         .unwrap_err(),
-        static_php_cli::LicenseError::MultipleNoticesUnsupported { .. }
+        static_php_cli::LicenseError::MissingNotice { path }
+            if path.ends_with("zlib_LICENSE_1.txt")
+    ));
+
+    let repeated = Fixture::new();
+    repeated.write_valid_export();
+    fs::write(repeated.provider().join("zlib_LICENSE_0.txt"), b"stale").unwrap();
+    assert!(matches!(
+        static_php_cli::ingest_licenses(
+            &repeated.build_lock,
+            &repeated.profile,
+            &repeated.provider(),
+            &repeated.destination(),
+        )
+        .unwrap_err(),
+        static_php_cli::LicenseError::UnexpectedProviderFile { path }
+            if path.ends_with("zlib_LICENSE_0.txt")
     ));
 }
 
@@ -354,7 +393,7 @@ fn import_rejects_foreign_profile_and_existing_destination() {
         php_version: "8.5.14".into(),
         sapi: RuntimeSapi::Embed,
         thread_model: ThreadModel::Nts,
-        target: RuntimeTargetTriple::new(host_target()).unwrap(),
+        target: RuntimeTargetTriple::new(host().0).unwrap(),
         extensions: BuiltExtensions::default(),
         artifacts: RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
         artifact_digests: RuntimeArtifactDigests::new("4".repeat(64), "5".repeat(64)).unwrap(),

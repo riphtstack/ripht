@@ -279,7 +279,6 @@ fn function_trace_sessions_cases_run_in_order() {
     support::run_cases(
         "function_trace_sessions",
         ENGINE_CASES,
-        4,
         configure_engine,
     );
 }

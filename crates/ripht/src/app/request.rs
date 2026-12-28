@@ -379,7 +379,7 @@ pub struct AppWebRequest<'app> {
 
 impl AppWebRequest<'_> {
     /// Adds an HTTP request header (exposed to PHP as `$_SERVER['HTTP_*']`).
-    pub fn header(self, name: impl Into<String>, value: impl Into<String>) -> Self {
+    pub fn header(self, name: impl Into<String>, value: impl AsRef<[u8]>) -> Self {
         self.configure(|request| request.header(name, value))
     }
 
@@ -388,7 +388,7 @@ impl AppWebRequest<'_> {
     where
         I: IntoIterator<Item = (K, V)>,
         K: Into<String>,
-        V: Into<String>,
+        V: AsRef<[u8]>,
     {
         self.configure(|request| request.headers(headers))
     }

@@ -5,18 +5,20 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
-use ripht_runtime_manifest::cargo_selection::{CargoPrefixOrigin, prefix_diagnostic};
+use ripht_runtime_manifest::cargo_selection::{
+    CargoPrefixOrigin, STORE_ENV, managed_php_prefix, prefix_diagnostic,
+};
 use ripht_runtime_manifest::{
     LINK_OWNER_ENV, LINK_PLAN, LINK_PLAN_SCHEMA_VERSION, LINUX_REQUIRED_LINK_DIRECTIVES,
-    LinkPlanGenerateError, LinkPlanInput, LinkPlanSchema, MACOS_REQUIRED_LINK_DIRECTIVES,
-    PHP_CONFIG, PHP_PREFIX_ENV, PHP_VERSION_ENV, PHP_VERSION_SELECTORS, PhpConfigQueryError,
-    PhpRelease, PhpVersionSelectionError, PrefixCandidates, PrefixReleaseError,
-    PrefixSelectionError, PrefixValidationError, REQUIRED_PHP_HEADERS, StaticPhpLinkOwner,
-    archive_name, cargo_plan, cargo_plan_from_bytes, complete_generated_platform_directives,
-    ensure_php_prefix, ensure_php_release, fallback_prefixes, generate_link_plan as generate,
-    inspect_link_plan, invalid_prefix_message, is_docs_rs, libphp_contains_cli_sapi,
-    link_plan_input, link_plan_schema, missing_prefix_message, php_version_id, prefix_candidates,
-    query_libs, sapi_shim_defines, select_php_prefix, selected_prefix_message,
+    LinkPlanGenerateError, LinkPlanInput, LinkPlanOutput, LinkPlanSchema,
+    MACOS_REQUIRED_LINK_DIRECTIVES, PHP_CONFIG, PHP_VERSION_ENV, PHP_VERSION_SELECTORS,
+    PhpConfigQueryError, PhpRelease, PhpVersionSelectionError, PrefixCandidates,
+    PrefixReleaseError, PrefixSelectionError, PrefixValidationError, REQUIRED_PHP_HEADERS,
+    StaticPhpLinkOwner, archive_name, cargo_plan_from_bytes,
+    complete_generated_platform_directives, ensure_php_prefix, ensure_php_release,
+    fallback_prefixes, generate_link_plan as generate, inspect_link_plan, is_docs_rs,
+    libphp_contains_cli_sapi, link_plan_input, link_plan_schema, php_version_id, prefix_candidates,
+    query_libs, sapi_shim_defines, select_php_prefix,
 };
 use ripht_runtime_manifest::{
     WINDOWS_EMBED_LIBRARY, WINDOWS_REQUIRED_LINK_DIRECTIVES, WINDOWS_REQUIRED_PHP_HEADERS,
@@ -34,6 +36,34 @@ fn never_queried(path: &Path) -> Result<String, PhpConfigQueryError> {
 /// The fixture's `php-config --libs`, captured as the build does.
 fn php_config_libs(prefix: &Path) -> String {
     query_libs(&prefix.join(PHP_CONFIG)).expect("php-config --libs")
+}
+
+/// The Cargo directives and archives of the staged plan at `path`.
+fn cargo_plan(
+    target_os: &str,
+    target_arch: &str,
+    target_env: &str,
+    prefix: &Path,
+    path: &Path,
+) -> Result<LinkPlanOutput, String> {
+    let bytes = fs::read(path).expect("plan bytes");
+
+    cargo_plan_from_bytes(
+        target_os,
+        target_arch,
+        target_env,
+        prefix,
+        &bytes,
+        "staged plan",
+    )
+}
+
+/// Fallback candidates searched without a `RIPHT_PHP_VERSION`.
+fn any_branch(prefixes: Vec<PathBuf>) -> PrefixCandidates {
+    PrefixCandidates::Fallbacks {
+        version: None,
+        prefixes,
+    }
 }
 
 #[test]
@@ -66,15 +96,26 @@ fn cargo_recovery_uses_the_rejected_php_branch_when_known() {
 
 #[test]
 fn a_php_below_its_security_floor_asks_for_a_newer_ripht_first() {
-    let error = PrefixSelectionError::ExplicitInvalid {
-        prefix: PathBuf::from("php"),
-        cause: PrefixValidationError::PhpRelease(PrefixReleaseError::Release(
+    let prefix = PathBuf::from("php");
+    let cause = || {
+        PrefixValidationError::PhpRelease(PrefixReleaseError::Release(
             ensure_php_release("8.5.0").unwrap_err(),
-        )),
+        ))
     };
+    let errors = [
+        PrefixSelectionError::ExplicitInvalid {
+            prefix: prefix.clone(),
+            cause: cause(),
+        },
+        PrefixSelectionError::SelectedInvalid {
+            version: "8.5",
+            prefix,
+            cause: cause(),
+        },
+    ];
 
-    for target_os in ["macos", "windows"] {
-        let message = prefix_diagnostic(&error, CargoPrefixOrigin::Managed, target_os, Some("8.5"));
+    for (error, target_os) in errors.iter().zip(["macos", "windows"]) {
+        let message = prefix_diagnostic(error, CargoPrefixOrigin::Managed, target_os, Some("8.5"));
         assert!(
             message.ends_with(
                 "Update Ripht, then run `ripht use 8.5` in this project: each Ripht release installs its own PHP builds."
@@ -226,10 +267,9 @@ fn linux_archive_groups_are_refused() {
         "rustc-link-arg=-Wl,--start-group",
         "rustc-link-arg=-Wl,--end-group",
     ] {
-        assert!(
-            propagating_directive_for_target("linux", directive.to_string()).is_err(),
-            "expected rejection: {directive}"
-        );
+        let error =
+            propagating_directive_for_target("linux", directive.to_string()).expect_err(directive);
+        assert!(error.contains("archive group marker"), "{error}");
     }
 }
 
@@ -285,36 +325,14 @@ fn unrecognized_archive_linker_args_are_rejected() {
         "rustc-link-arg=-Wl,--whole-archive,/opt/php/lib/libphp.a,--no-whole-archive,extra",
         "rustc-link-arg=-Wl,/opt/php/lib/extra.a",
     ] {
-        assert!(
-            propagating_directive_for_target("macos", directive.to_string()).is_err(),
-            "expected rejection: {directive}"
+        let argument = directive.trim_start_matches("rustc-link-arg=");
+        assert_eq!(
+            propagating_directive_for_target("macos", directive.to_string()),
+            Err(format!(
+                "unsupported archive-bearing linker argument: {argument}"
+            ))
         );
     }
-}
-
-#[test]
-fn prefix_messages_name_the_fallbacks_and_the_prefix_contract() {
-    let message = missing_prefix_message("macos");
-    assert!(message.contains("~/.ripht/php"));
-    assert!(message.contains("~/.local/php"));
-    assert!(message.contains("/usr/local"));
-    assert!(message.contains("Getting a PHP prefix"));
-    // The message names what a prefix must carry, not who built it.
-    assert!(
-        message.contains(&format!(
-            "- bin/php-config, or a staged schema-{LINK_PLAN_SCHEMA_VERSION} lib/{LINK_PLAN}"
-        )),
-        "{message}"
-    );
-    assert!(message.contains("lib/libphp.a"));
-
-    let invalid = invalid_prefix_message(Path::new("/tmp/bad"), "macos");
-    assert!(invalid.contains("lib/libphp.a"));
-    assert!(
-        invalid.contains("bin/php-config"),
-        "macOS should name its derivation input: {invalid}"
-    );
-    assert!(invalid.contains("Getting a PHP prefix"));
 }
 
 #[test]
@@ -322,7 +340,11 @@ fn link_plan_rejects_target_identity_mismatch() {
     let (_prefix_dir, prefix) = prefix("mismatch");
     let plan = write_plan(&prefix, "linux", "x86_64", None);
 
-    assert!(cargo_plan("macos", "aarch64", "", &prefix, &plan).is_err());
+    let error = cargo_plan("macos", "aarch64", "", &prefix, &plan).unwrap_err();
+    assert_eq!(
+        error,
+        "link plan targets linux/x86_64/musl but Cargo targets macos/aarch64/"
+    );
 }
 
 #[cfg(unix)]
@@ -335,7 +357,11 @@ fn link_plan_rejects_symlinked_archives() {
     std::os::unix::fs::symlink(&outside, prefix.join("lib/libphp.a")).expect("symlink");
     let plan = write_plan(&prefix, "macos", "aarch64", None);
 
-    assert!(cargo_plan("macos", "aarch64", "", &prefix, &plan).is_err());
+    let error = cargo_plan("macos", "aarch64", "", &prefix, &plan).unwrap_err();
+    assert_eq!(
+        error,
+        "link plan archive lib/libphp.a is invalid or unavailable"
+    );
     let _ = fs::remove_file(outside);
 }
 
@@ -344,7 +370,11 @@ fn link_plan_rejects_tampered_directive_identity() {
     let (_prefix_dir, prefix) = prefix("identity");
     let plan = write_plan(&prefix, "macos", "aarch64", Some("0".repeat(64)));
 
-    assert!(cargo_plan("macos", "aarch64", "", &prefix, &plan).is_err());
+    let error = cargo_plan("macos", "aarch64", "", &prefix, &plan).unwrap_err();
+    assert_eq!(
+        error,
+        "link plan has invalid directive or platform identity"
+    );
 }
 
 #[test]
@@ -353,42 +383,52 @@ fn link_plan_rejects_tampered_final_prefix_archive() {
     let plan = write_plan(&prefix, "macos", "aarch64", None);
     fs::write(prefix.join("lib/libphp.a"), b"tampered").expect("tamper archive");
 
-    assert!(cargo_plan("macos", "aarch64", "", &prefix, &plan).is_err());
+    let error = cargo_plan("macos", "aarch64", "", &prefix, &plan).unwrap_err();
+    assert_eq!(
+        error,
+        "link plan archive lib/libphp.a is invalid or unavailable"
+    );
 }
 
 #[test]
 fn link_plan_rejects_host_linker_paths() {
     let (_prefix_dir, prefix) = prefix("host-path");
-    let mut directives = vec!["rustc-link-arg=/private/toolchain/libphp.a".to_string()];
-    directives.extend(MACOS_REQUIRED_LINK_DIRECTIVES.map(str::to_string));
-    let plan = serde_json::json!({
-        "schema_version": LINK_PLAN_SCHEMA_VERSION,
-        "target": {"os": "macos", "arch": "aarch64", "env": ""},
-        "archives": [{"path": "lib/libphp.a", "sha256": archive_hash(&prefix)}],
-        "directives": directives,
-        "directives_sha256": hash("rustc-link-arg=/private/toolchain/libphp.a\n"),
-        "platform_inputs": {"compiler_sha256": "", "sdk_sha256": ""}
-    });
-    let plan_path = prefix.join("lib").join(LINK_PLAN);
-    fs::write(&plan_path, serde_json::to_vec(&plan).expect("json")).expect("plan");
+    let plan = write_directive_plan(&prefix, "rustc-link-arg=/private/toolchain/libphp.a");
 
-    assert!(cargo_plan("macos", "aarch64", "", &prefix, &plan_path).is_err());
+    let error = cargo_plan("macos", "aarch64", "", &prefix, &plan).unwrap_err();
+    assert_eq!(error, "link plan contains a host filesystem path");
 }
 
 #[test]
 fn link_plan_rejects_undeclared_or_escaped_prefix_archives() {
     let (_prefix_dir, prefix) = prefix("archive-operands");
-    let plan = write_directive_plan(&prefix, "rustc-link-arg={prefix}/lib/unlisted.a");
 
-    assert!(cargo_plan("macos", "aarch64", "", &prefix, &plan).is_err());
-    let escaped = write_directive_plan(&prefix, "rustc-link-arg={prefix}escape/lib/libphp.a");
-    assert!(cargo_plan("macos", "aarch64", "", &prefix, &escaped).is_err());
-    let by_name = write_directive_plan(&prefix, "rustc-link-arg=-lunlisted");
-    assert!(cargo_plan("macos", "aarch64", "", &prefix, &by_name).is_err());
-    let static_by_name = write_directive_plan(&prefix, "rustc-link-lib=static=unlisted");
-    assert!(cargo_plan("macos", "aarch64", "", &prefix, &static_by_name).is_err());
-    let bare_by_name = write_directive_plan(&prefix, "rustc-link-lib=unlisted");
-    assert!(cargo_plan("macos", "aarch64", "", &prefix, &bare_by_name).is_err());
+    for (directive, refusal) in [
+        (
+            "rustc-link-arg={prefix}/lib/unlisted.a",
+            "link plan references an undeclared static archive",
+        ),
+        (
+            "rustc-link-arg={prefix}escape/lib/libphp.a",
+            "link plan contains a host filesystem path",
+        ),
+        (
+            "rustc-link-arg=-lunlisted",
+            "link plan contains a host filesystem path",
+        ),
+        (
+            "rustc-link-lib=static=unlisted",
+            "link plan contains a host filesystem path",
+        ),
+        (
+            "rustc-link-lib=unlisted",
+            "link plan contains a host filesystem path",
+        ),
+    ] {
+        let plan = write_directive_plan(&prefix, directive);
+        let error = cargo_plan("macos", "aarch64", "", &prefix, &plan).expect_err(directive);
+        assert_eq!(error, refusal, "{directive}");
+    }
 }
 
 /// Rewrites a staged plan as an older Ripht wrote it: under schema 5, with the
@@ -485,10 +525,8 @@ fn prefix_selection_names_an_older_staged_plan() {
 fn prefix_validation_requires_complete_static_php_prefix() {
     let (_prefix_dir, prefix) = prefix("validation");
     assert!(ensure_php_prefix(&prefix, "macos", "aarch64", "", query_libs).is_ok());
-    assert!(invalid_prefix_message(&prefix, "macos").contains(PHP_PREFIX_ENV));
     assert_eq!(LINK_PLAN, "ripht-link-plan.json");
     assert!(is_docs_rs(Some("1")));
-    assert!(missing_prefix_message("linux").contains(LINK_PLAN));
 
     // A macOS prefix without a staged plan is complete when php-config can
     // supply the directives.
@@ -603,19 +641,55 @@ fn prefix_validation_refuses_thread_safe_php() {
 }
 
 #[test]
+fn a_config_header_that_cannot_be_read_is_named() {
+    let (_prefix_dir, prefix) = prefix("config-header");
+    let main = prefix.join("include").join("php").join("main");
+    let header = main.join("php_config.h");
+    fs::remove_file(&header).unwrap();
+    let missing = ensure_php_prefix(&prefix, "macos", "aarch64", "", never_queried);
+    fs::create_dir(&header).unwrap();
+    let unreadable = ensure_php_prefix(&prefix, "macos", "aarch64", "", never_queried);
+
+    for error in [missing.unwrap_err(), unreadable.unwrap_err()] {
+        assert!(
+            error.starts_with("RIPHT_PHP_CONFIG_HEADER_UNREADABLE")
+                && error.contains(header.to_str().unwrap()),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_config_header_with_text_that_is_not_utf_8_is_still_checked_for_zts() {
+    let (_prefix_dir, prefix) = prefix("zts-latin-1");
+    write_php_config_header_contents(&prefix, b"/* caf\xe9 */\n#define ZTS 1\n");
+
+    let error = ensure_php_prefix(&prefix, "macos", "aarch64", "", never_queried).unwrap_err();
+
+    assert!(error.starts_with("RIPHT_PHP_ZTS_UNSUPPORTED"), "{error}");
+}
+
+#[test]
 fn prefix_validation_refuses_a_release_that_disagrees_with_its_version_id() {
     let (_prefix_dir, prefix) = prefix("version-id-mismatch");
-    fs::write(
-        prefix.join("include/php/main/php_version.h"),
-        b"#define PHP_VERSION \"8.5.14\"\n#define PHP_VERSION_ID 80428\n",
-    )
-    .expect("php_version.h");
-    let error = ensure_php_prefix(&prefix, "macos", "aarch64", "", query_libs)
-        .expect_err("the layout selector must match the release");
-    assert!(
-        error.starts_with("RIPHT_PHP_VERSION_ID_MISMATCH"),
-        "{error}"
-    );
+    for (declared, found) in [
+        ("#define PHP_VERSION_ID 80428", "80428"),
+        ("", "no PHP_VERSION_ID"),
+    ] {
+        fs::write(
+            prefix.join("include/php/main/php_version.h"),
+            format!("#define PHP_VERSION \"8.5.14\"\n{declared}\n"),
+        )
+        .expect("php_version.h");
+        let error = ensure_php_prefix(&prefix, "macos", "aarch64", "", query_libs)
+            .expect_err("the layout selector must match the release");
+        assert_eq!(
+            error,
+            format!(
+                "RIPHT_PHP_VERSION_ID_MISMATCH: PHP_VERSION 8.5.14 requires PHP_VERSION_ID 80514, found {found}"
+            )
+        );
+    }
 }
 
 #[test]
@@ -658,13 +732,47 @@ fn a_version_selector_refuses_a_prefix_of_another_branch() {
 }
 
 #[test]
-fn the_missing_prefix_message_names_the_security_floor() {
-    for target in ["macos", "linux", "windows"] {
-        let message = missing_prefix_message(target);
-        for (_, floor) in ripht_runtime_manifest::PHP_SECURITY_FLOOR {
-            assert!(message.contains(floor), "{target}: {message}");
-        }
+fn the_8_5_selector_skips_a_fallback_of_another_branch() {
+    let home = TempDir::new().unwrap();
+    let home = home.path().to_str().unwrap();
+    let [first, second, _] = fallback_prefixes(home);
+    for (fallback, version) in [(&first, "8.4.29"), (&second, "8.5.14")] {
+        let (_prefix_dir, prefix) = prefix("fallback-branch");
+        write_php_version_header(&prefix, version);
+        fs::create_dir_all(fallback.parent().unwrap()).unwrap();
+        fs::rename(prefix, fallback).unwrap();
     }
+
+    for (version, expected) in [(None, &first), (Some("8.5"), &second)] {
+        let candidates = prefix_candidates(Some(home), version, None).unwrap();
+        let selected =
+            select_php_prefix("macos", "aarch64", "", &candidates, never_queried).unwrap();
+        assert_eq!(selected.path(), expected, "{version:?}");
+    }
+
+    let error = select_php_prefix(
+        "macos",
+        "aarch64",
+        "",
+        &PrefixCandidates::Fallbacks {
+            version: Some("8.5"),
+            prefixes: vec![first.clone()],
+        },
+        never_queried,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        PrefixSelectionError::NoUsableFallback {
+            rejected: vec![(
+                first,
+                PrefixValidationError::BranchMismatch {
+                    selected: "8.5",
+                    found: PhpRelease::parse("8.4.29").unwrap(),
+                }
+            )],
+        }
+    );
 }
 
 #[test]
@@ -691,7 +799,7 @@ fn fallback_selection_skips_incomplete_prefixes() {
         "macos",
         "aarch64",
         "",
-        &PrefixCandidates::Fallbacks(vec![incomplete.clone(), complete.clone()]),
+        &any_branch(vec![incomplete.clone(), complete.clone()]),
         query_libs,
     )
     .expect("complete fallback");
@@ -738,10 +846,9 @@ fn prefix_selection_uses_the_target_specific_plan_source() {
         link_plan_input(&macos_only, "macos"),
         Ok(LinkPlanInput::Derived)
     ));
-    assert!(
-        ensure_php_prefix(&macos_only, "linux", "x86_64", "musl", never_queried).is_err(),
-        "Linux must not treat php-config as a link-plan source"
-    );
+    let error = ensure_php_prefix(&macos_only, "linux", "x86_64", "musl", never_queried)
+        .expect_err("Linux must not treat php-config as a link-plan source");
+    assert!(error.contains(LINK_PLAN), "{error}");
 
     let (_linux_dir, linux) = prefix("target-linux-staged");
     write_plan(&linux, "linux", "x86_64", None);
@@ -749,7 +856,7 @@ fn prefix_selection_uses_the_target_specific_plan_source() {
         "linux",
         "x86_64",
         "musl",
-        &PrefixCandidates::Fallbacks(vec![macos_only.clone(), linux.clone()]),
+        &any_branch(vec![macos_only.clone(), linux.clone()]),
         never_queried,
     )
     .expect("Linux staged fallback");
@@ -847,14 +954,15 @@ fn prefix_validation_requires_usable_headers() {
         serde_json::to_vec(&schema_three_plan).expect("encode schema-3 plan"),
     )
     .expect("write schema-3 plan");
-    assert!(
-        cargo_plan("macos", "aarch64", "", &prefix, &plan).is_err(),
-        "a schema-3 plan must be refused when it is read"
-    );
-    assert!(
-        ensure_php_prefix(&prefix, "macos", "aarch64", "", query_libs).is_err(),
-        "a bad staged plan must make the prefix unusable"
-    );
+    for error in [
+        cargo_plan("macos", "aarch64", "", &prefix, &plan)
+            .map(|_| ())
+            .expect_err("a schema-3 plan must be refused when it is read"),
+        ensure_php_prefix(&prefix, "macos", "aarch64", "", query_libs)
+            .expect_err("a bad staged plan must make the prefix unusable"),
+    ] {
+        assert!(error.contains("RIPHT_LINK_PLAN_OUTDATED"), "{error}");
+    }
     let error = select_php_prefix(
         "macos",
         "aarch64",
@@ -885,11 +993,9 @@ fn prefix_validation_requires_usable_headers() {
         write_plan(&prefix, "macos", "aarch64", None);
         let path = prefix.join("include/php").join(header);
         fs::remove_file(&path).expect("remove header");
-        assert!(
-            ensure_php_prefix(&prefix, "macos", "aarch64", "", query_libs).is_err(),
-            "a prefix missing {header} must be refused by the contract, \
-             not by the C compiler halfway through the build"
-        );
+        let error = ensure_php_prefix(&prefix, "macos", "aarch64", "", query_libs)
+            .expect_err("a prefix without a header the shim needs");
+        assert_eq!(error, "required PHP headers are missing", "{header}");
         fs::write(&path, b"header").expect("restore header");
     }
 }
@@ -903,11 +1009,6 @@ fn prefix_without_a_plan_or_php_config_is_refused() {
     // Accepting this prefix defers the same rejection to the build, past the
     // point where another fallback could have been tried — and past the point
     // where a host has already handed it to a worker.
-    assert!(
-        ensure_php_prefix(&prefix, "macos", "aarch64", "", query_libs).is_err(),
-        "a prefix with neither a staged plan nor bin/php-config carries no \
-         linker directives and no way to derive them"
-    );
     let error = ensure_php_prefix(&prefix, "macos", "aarch64", "", query_libs)
         .expect_err("runtime validation must refuse it too");
     assert!(
@@ -939,7 +1040,7 @@ fn fallback_selection_skips_an_unusable_derived_plan() {
         "macos",
         "aarch64",
         "",
-        &PrefixCandidates::Fallbacks(vec![unusable.clone(), usable.clone()]),
+        &any_branch(vec![unusable.clone(), usable.clone()]),
         query_libs,
     )
     .expect("later derivable fallback");
@@ -971,7 +1072,7 @@ fn explicit_prefix_with_an_unusable_derived_plan_fails_immediately() {
             cause: PrefixValidationError::LinkPlanSource(detail),
         } if prefix == explicit
             && detail.contains("RIPHT_LINK_PLAN_REQUIRED")
-            && detail.contains("exactly one is required")
+            && detail.contains("needs exactly one")
     ));
 }
 
@@ -1059,7 +1160,7 @@ fn an_unrunnable_fallback_query_stops_selection() {
             "macos",
             "aarch64",
             "",
-            &PrefixCandidates::Fallbacks(vec![derived.clone(), staged.clone()]),
+            &any_branch(vec![derived.clone(), staged.clone()]),
             |path: &Path| Err(error(path.to_path_buf())),
         );
         assert!(
@@ -1103,7 +1204,7 @@ fn refused_fallback_query_output_skips_the_candidate() {
             "macos",
             "aarch64",
             "",
-            &PrefixCandidates::Fallbacks(vec![derived.clone(), staged.clone()]),
+            &any_branch(vec![derived.clone(), staged.clone()]),
             |path: &Path| Err(error(path.to_path_buf())),
         )
         .expect("the staged fallback");
@@ -1129,7 +1230,7 @@ fn no_usable_fallback_lists_every_rejected_candidate() {
             "linux",
             "x86_64",
             "musl",
-            &PrefixCandidates::Fallbacks(vec![no_library.clone(), no_headers.clone()]),
+            &any_branch(vec![no_library.clone(), no_headers.clone()]),
             never_queried,
         ),
         Err(PrefixSelectionError::NoUsableFallback {
@@ -1231,11 +1332,13 @@ fn generation_refuses_a_php_config_naming_no_libraries() {
     let error = generate("macos", "aarch64", "", &prefix, &php_config_libs(&prefix))
         .expect_err("empty --libs must be refused");
 
-    assert!(
-        matches!(&error, LinkPlanGenerateError::NoLibs(_)),
-        "expected a refusal naming the prefix: {error}"
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "php-config --libs names no libraries for the PHP prefix at {}. Rebuild the prefix with this Ripht",
+            prefix.display()
+        )
     );
-    assert!(error.to_string().contains(&prefix.display().to_string()));
 }
 
 #[cfg(unix)]
@@ -1367,26 +1470,9 @@ fn plan_accepts_declared_source_identity() {
         inspect_link_plan("macos", "aarch64", "", &prefix, &plan).expect("inspected plan");
 
     assert_eq!(inspected.sha256(), hash(&bytes));
-    assert_eq!(inspected.target().os(), "macos");
-    assert_eq!(inspected.target().arch(), "aarch64");
-    assert_eq!(inspected.target().env(), "");
-    assert_eq!(inspected.archives().len(), 1);
-    assert_eq!(inspected.archives()[0].path(), "lib/libphp.a");
-    assert_eq!(inspected.archives()[0].sha256(), archive_hash(&prefix));
-    assert_eq!(
-        inspected.platform_inputs().compiler_sha256(),
-        hash(b"compiler")
-    );
-    assert_eq!(inspected.platform_inputs().sdk_sha256(), hash(b"sdk"));
     let source = inspected.source_inputs().expect("source identity");
     assert_eq!(source.php_version(), "8.5.9");
-    assert_eq!(source.php_tarball(), "php-8.5.9.tar.xz");
-    assert_eq!(
-        source.php_tarball_hash(),
-        "2e30a7fe5679de1acb776915247bc4bfdf79ef0b"
-    );
     assert_eq!(source.patched_files_sha256(), hash(b"patched sources"));
-    assert_eq!(inspected.resolved_php_version(), Some("8.5.9"));
     assert_eq!(
         inspected.directives_sha256(),
         hash(format!(
@@ -1433,9 +1519,10 @@ fn plan_rejects_incomplete_source_identity() {
     for (index, source) in cases.into_iter().enumerate() {
         let (_prefix_dir, prefix) = prefix(&format!("source-identity-invalid-{index}"));
         let plan = write_source_plan(&prefix, source);
-        assert!(
-            cargo_plan("macos", "aarch64", "", &prefix, &plan).is_err(),
-            "case {index} should be rejected"
+        let error = cargo_plan("macos", "aarch64", "", &prefix, &plan).unwrap_err();
+        assert_eq!(
+            error, "link plan declares invalid source identity",
+            "case {index}"
         );
     }
 }
@@ -1465,22 +1552,17 @@ fn write_source_plan(prefix: &Path, source_inputs: serde_json::Value) -> PathBuf
 
 #[test]
 fn unset_and_8_5_version_selectors_search_the_fallbacks_in_order() {
-    let fallbacks = PrefixCandidates::Fallbacks(fallback_prefixes("/home/dev").to_vec());
-
-    assert_eq!(
-        prefix_candidates(Some("/home/dev"), None, None),
-        Ok(fallbacks.clone())
-    );
-    assert_eq!(
-        prefix_candidates(Some("/home/dev"), Some("8.5"), None),
-        Ok(fallbacks)
-    );
-    assert_eq!(
-        prefix_candidates(None, None, None),
-        Ok(PrefixCandidates::Fallbacks(vec![PathBuf::from(
-            "/usr/local"
-        )]))
-    );
+    for version in [None, Some("8.5")] {
+        for (home, prefixes) in [
+            (Some("/home/dev"), fallback_prefixes("/home/dev").to_vec()),
+            (None, vec![PathBuf::from("/usr/local")]),
+        ] {
+            assert_eq!(
+                prefix_candidates(home, version, None),
+                Ok(PrefixCandidates::Fallbacks { version, prefixes })
+            );
+        }
+    }
 }
 
 #[test]
@@ -1541,14 +1623,85 @@ fn unknown_version_selectors_fail_listing_the_accepted_values() {
 }
 
 #[test]
-fn an_explicit_prefix_wins_over_any_version_selector() {
+fn an_explicit_prefix_must_hold_the_php_version_the_selector_names() {
     let explicit = Path::new("/opt/php");
+    let candidates = |version| prefix_candidates(None, version, Some(explicit));
 
-    for version in [None, Some("8.5"), Some("8.6"), Some("9.9")] {
+    assert_eq!(
+        candidates(None),
+        Ok(PrefixCandidates::Explicit(explicit.to_path_buf()))
+    );
+    for version in PHP_VERSION_SELECTORS {
         assert_eq!(
-            prefix_candidates(Some("/home/dev"), version, Some(explicit)),
-            Ok(PrefixCandidates::Explicit(explicit.to_path_buf())),
-            "{version:?}"
+            candidates(Some(version)),
+            Ok(PrefixCandidates::Selected {
+                version,
+                prefix: explicit.to_path_buf(),
+            })
+        );
+    }
+    assert_eq!(
+        candidates(Some("9.9")),
+        Err(PhpVersionSelectionError::Unsupported("9.9".to_owned()))
+    );
+}
+
+#[test]
+fn a_selected_build_of_another_php_version_names_the_settings_that_disagree() {
+    let (_prefix_dir, prefix) = prefix("selected-build-version");
+    let candidates = prefix_candidates(None, Some("8.4"), Some(&prefix)).unwrap();
+    let error = select_php_prefix("macos", "aarch64", "", &candidates, never_queried).unwrap_err();
+
+    for (origin, recovery) in [
+        (
+            CargoPrefixOrigin::Explicit,
+            "RIPHT_PHP_SAPI_PREFIX selects this prefix. Unset RIPHT_PHP_VERSION to link PHP 8.5.14, or set RIPHT_PHP_SAPI_PREFIX to a PHP 8.4 prefix.",
+        ),
+        (
+            CargoPrefixOrigin::Environment,
+            "RIPHT_PHP_BUILD selects this build. Unset RIPHT_PHP_VERSION to link PHP 8.5.14, or set RIPHT_PHP_BUILD to a PHP 8.4 build.",
+        ),
+        (
+            CargoPrefixOrigin::Managed,
+            "`ripht use` selected this build. Unset RIPHT_PHP_VERSION to link PHP 8.5.14, or run `ripht use 8.4` in this project.",
+        ),
+    ] {
+        for target_os in ["macos", "linux", "windows"] {
+            assert_eq!(
+                prefix_diagnostic(&error, origin, target_os, Some("8.4")),
+                format!(
+                    "Cargo can't link the PHP build at '{}'.\nRIPHT_PHP_VERSION_BRANCH_MISMATCH: the prefix holds PHP 8.5.14, and RIPHT_PHP_VERSION=8.4 selects another branch\n{recovery}",
+                    prefix.display()
+                )
+            );
+        }
+    }
+}
+
+#[test]
+fn a_build_store_setting_that_names_no_directory_is_refused() {
+    let home = TempDir::new().unwrap();
+    let missing = home.path().join("missing");
+    let file = home.path().join("file");
+    fs::write(&file, "").unwrap();
+    let selected = |store: &Path| {
+        managed_php_prefix(
+            Some(home.path()),
+            |name| (name == STORE_ENV).then(|| store.into()),
+            |_| {},
+        )
+        .map(|prefix| prefix.is_some())
+        .map_err(|error| error.to_string())
+    };
+
+    assert_eq!(selected(home.path()), Ok(false));
+    for store in [missing, file] {
+        assert_eq!(
+            selected(&store),
+            Err(format!(
+                "RIPHT_BUILD_STORE must name an existing directory: {}",
+                store.display()
+            ))
         );
     }
 }
@@ -1578,21 +1731,12 @@ fn a_selected_prefix_that_fails_validation_fails_naming_that_prefix() {
             cause: PrefixValidationError::MissingStaticLibrary,
         }
     );
-    let message = selected_prefix_message("8.6", &selected, "macos");
-    assert!(
-        message.contains(&format!("{PHP_VERSION_ENV}=8.6")),
-        "{message}"
-    );
-    assert!(
-        message.contains(&selected.display().to_string()),
-        "{message}"
-    );
-    assert!(message.contains(PHP_PREFIX_ENV), "{message}");
-    assert!(
-        message.contains(&format!(
-            "bin/php-config or a valid schema-{LINK_PLAN_SCHEMA_VERSION} lib/{LINK_PLAN}"
-        )),
-        "{message}"
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "RIPHT_PHP_VERSION=8.6 prefix {} is invalid: lib/libphp.a is not a regular file",
+            selected.display()
+        )
     );
 }
 
@@ -1926,7 +2070,11 @@ fn windows_gnu_is_refused() {
         ))
     );
     let plan = write_windows_plan(&prefix, "gnu", windows_directives());
-    assert!(cargo_plan("windows", "x86_64", "gnu", &prefix, &plan).is_err());
+    let error = cargo_plan("windows", "x86_64", "gnu", &prefix, &plan).unwrap_err();
+    assert_eq!(
+        error,
+        "static PHP link plans are unsupported for target windows/gnu"
+    );
 }
 
 #[test]
@@ -1951,7 +2099,11 @@ fn windows_plan_refuses_each_missing_floor_directive() {
     let mut doubled = windows_directives();
     doubled.push(WINDOWS_REQUIRED_LINK_DIRECTIVES[0].to_string());
     let plan = write_windows_plan(&prefix, "msvc", doubled);
-    assert!(cargo_plan("windows", "x86_64", "msvc", &prefix, &plan).is_err());
+    let error = cargo_plan("windows", "x86_64", "msvc", &prefix, &plan).unwrap_err();
+    assert!(
+        error.contains(WINDOWS_REQUIRED_LINK_DIRECTIVES[0]),
+        "{error}"
+    );
 }
 
 #[test]
@@ -1964,24 +2116,26 @@ fn windows_plan_refuses_unix_and_undeclared_linker_inputs() {
         "the baseline Windows plan must be accepted, so each refusal below is its own"
     );
 
-    for directive in [
-        "rustc-link-arg={prefix}/lib/libphp.a",
-        "rustc-link-arg=-lssl",
-        "rustc-link-arg=-Wl,--whole-archive",
-        "rustc-link-arg={prefix}/lib/unlisted.lib",
-        "rustc-link-arg=/INCLUDE:lxb_url_parse",
-        "rustc-link-arg=C:\\php\\lib\\php8embed.lib",
-        "rustc-link-lib=framework=CoreFoundation",
-        "rustc-link-lib=static=libssl",
+    let refused = "link plan contains a directive the Windows target refuses";
+    for (directive, refusal) in [
+        ("rustc-link-arg={prefix}/lib/libphp.a", refused),
+        ("rustc-link-arg=-lssl", refused),
+        ("rustc-link-arg=-Wl,--whole-archive", refused),
+        (
+            "rustc-link-arg={prefix}/lib/unlisted.lib",
+            "link plan references an undeclared static archive",
+        ),
+        ("rustc-link-arg=/INCLUDE:lxb_url_parse", refused),
+        ("rustc-link-arg=C:\\php\\lib\\php8embed.lib", refused),
+        ("rustc-link-lib=framework=CoreFoundation", refused),
+        ("rustc-link-lib=static=libssl", refused),
     ] {
         let mut directives = windows_directives();
         directives.push(directive.to_string());
         let plan = write_windows_plan(&prefix, "msvc", directives);
 
-        assert!(
-            cargo_plan("windows", "x86_64", "msvc", &prefix, &plan).is_err(),
-            "expected rejection: {directive}"
-        );
+        let error = cargo_plan("windows", "x86_64", "msvc", &prefix, &plan).expect_err(directive);
+        assert_eq!(error, refusal, "{directive}");
     }
 }
 
@@ -2044,24 +2198,6 @@ fn windows_prefix_requires_its_platform_headers() {
 }
 
 #[test]
-fn windows_prefix_messages_name_the_windows_contract() {
-    let missing = missing_prefix_message("windows");
-    let invalid = invalid_prefix_message(Path::new("C:/php"), "windows");
-    let selected = selected_prefix_message("8.5", Path::new("C:/php"), "windows");
-
-    for message in [&missing, &invalid, &selected] {
-        assert!(message.contains("lib/php8embed.lib"), "{message}");
-        assert!(message.contains(LINK_PLAN), "{message}");
-        assert!(message.contains("+crt-static"), "{message}");
-        assert!(message.contains("windows-php-prefix"), "{message}");
-        assert!(!message.contains("libphp.a"), "{message}");
-        assert!(!message.contains("php-config"), "{message}");
-    }
-    assert!(missing.contains("%USERPROFILE%\\.ripht\\php"), "{missing}");
-    assert!(!missing.contains("/usr/local"), "{missing}");
-}
-
-#[test]
 fn windows_archive_directives_propagate_without_a_lib_prefix() {
     assert_eq!(
         propagating_directive_for_target(
@@ -2081,16 +2217,17 @@ fn windows_archive_directives_propagate_without_a_lib_prefix() {
         propagating_directive_for_target("windows", "rustc-link-lib=dylib=ws2_32".to_string()),
         Ok("rustc-link-lib=dylib=ws2_32".to_string())
     );
-    assert!(
-        propagating_directive_for_target("windows", "rustc-link-arg=/x/.lib".to_string()).is_err()
-    );
-    assert!(
-        propagating_directive_for_target(
-            "macos",
-            "rustc-link-arg=-Wl,/opt/php/lib/php8embed.lib".to_string()
-        )
-        .is_err()
-    );
+    for (target, argument) in [
+        ("windows", "/x/.lib"),
+        ("macos", "-Wl,/opt/php/lib/php8embed.lib"),
+    ] {
+        assert_eq!(
+            propagating_directive_for_target(target, format!("rustc-link-arg={argument}")),
+            Err(format!(
+                "unsupported archive-bearing linker argument: {argument}"
+            ))
+        );
+    }
 }
 
 #[test]

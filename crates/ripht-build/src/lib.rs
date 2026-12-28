@@ -64,6 +64,7 @@ mod craft;
 mod directory_sync;
 #[cfg(unix)]
 mod exec_descriptor;
+mod file_snapshot;
 #[cfg(unix)]
 mod platform;
 #[cfg(any(unix, windows))]

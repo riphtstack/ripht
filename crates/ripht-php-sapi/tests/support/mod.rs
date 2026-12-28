@@ -12,7 +12,8 @@ pub type Case = (&'static str, fn());
 
 pub fn php_script_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts")
+        .join("tests")
+        .join("php_scripts")
         .join(name)
 }
 
@@ -48,14 +49,7 @@ impl ResponseSink for DiscardSink {
 /// One engine serves the process, its configuration must precede the first
 /// start, and the cases share process-wide INI and trace state, so they run in
 /// a fixed order rather than as separate tests.
-pub fn run_cases(
-    suite: &'static str,
-    cases: &'static [Case],
-    expected: usize,
-    setup: fn(),
-) {
-    assert_eq!(cases.len(), expected, "{suite} case table is incomplete");
-
+pub fn run_cases(suite: &'static str, cases: &'static [Case], setup: fn()) {
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         setup();
 

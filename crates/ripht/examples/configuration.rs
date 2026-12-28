@@ -1,3 +1,9 @@
+//! Resolve Ripht configuration for an application directory and print the winning values.
+//!
+//! Run from the workspace root (optionally passing an application root directory):
+//! `cargo run -p ripht --example configuration`
+//! `cargo run -p ripht --example configuration -- crates/ripht/examples/project`
+
 use std::error::Error;
 use std::ffi::OsString;
 

@@ -240,7 +240,7 @@ impl Backend {
 /// callback.
 ///
 /// Use [`FilesystemWatcher::native`] for native OS notifications
-/// (`inotify`, `kqueue`/`FSEvents`, or `ReadDirectoryChangesW`), or
+/// (`inotify`, `FSEvents`, or `ReadDirectoryChangesW`), or
 /// [`FilesystemWatcher::polling`] for environments where native watchers are
 /// unreliable (such as networked filesystems or containers).
 ///

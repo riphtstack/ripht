@@ -8,12 +8,15 @@ use super::*;
 /// `Content-Length` header once PHP finishes (or calls `fastcgi_finish_request()`).
 /// Responses with `Content-Type: text/event-stream` stream chunks as PHP
 /// calls `flush()`, and can be handed off to [`StreamHub`] when
-/// [`HostRouterConfig::held_streams`] is enabled.
+/// [`HostRouterConfig::held_streams`] is enabled. `HEAD` on an event stream is
+/// answered as soon as PHP has sent its headers, and the script stops as if its
+/// client had left. An ordinary page answers `HEAD` when it would answer `GET`.
 ///
 /// Pool and routing errors map to clean HTTP status codes: full queue or
 /// draining -> `503`, request timeout -> `504`, oversized request body -> `413`,
-/// worker crash -> `502`. Serve the router with [`serve_router`](crate::serve_router)
-/// or any axum server using `into_make_service_with_connect_info::<Connection>()`.
+/// stalled request body -> `408`, worker crash -> `502`. Serve the router with
+/// [`serve_router`](crate::serve_router) or any axum server using
+/// `into_make_service_with_connect_info::<Connection>()`.
 ///
 /// # Examples
 ///
@@ -42,10 +45,8 @@ where
     A::Response: Send + 'static,
 {
     let status_path = config.status_path.clone();
-    let response_buffer_limit = config.response_buffer_limit;
-    let response_buffer_budget = config
-        .response_buffer_budget
-        .unwrap_or(response_buffer_limit);
+    let request_body_limits = config.request_body_limits();
+    let response_buffer_budget = config.response_budget();
     let streams = match config.held_streams {
         Some(limits) => {
             let streams = runtime.streams();
@@ -58,17 +59,18 @@ where
     let state = HostRouterState {
         runtime,
         adapter_factory,
-        body_limit: config.body_limit,
-        response_buffer_limit,
-        response_buffer_budget: Arc::new(ResponseBufferBudget::new(response_buffer_budget.get())),
+        request_body_limits,
+        response_buffer_limit: config.response_buffer_limit,
+        response_buffer_budget,
         status_body: config.status_body.clone(),
         streams,
+        trusted_proxies: Arc::new(config.trusted_proxies),
     };
     let mut router =
         Router::<HostRouterState<I, P, F>>::new().fallback(route_host_request::<I, P, F, A>);
 
     if let Some(path) = status_path {
-        router = router.route(&path, axum::routing::get(host_status::<I, P, F>));
+        router = router.route(&path, axum::routing::any(host_status::<I, P, F>));
     }
 
     router.with_state(state)
@@ -83,16 +85,28 @@ where
     P: Serialize + Send + Sync + 'static,
     F: Clone + Send + Sync + 'static,
 {
+    let (parts, body) = request.into_parts();
+    let is_head = parts.method == Method::HEAD;
     let request_id = match state.runtime.next_request_id() {
         Ok(request_id) => request_id,
         Err(error) => return runtime_error_response(error),
     };
     let observer = AccessObserver::new(
         request_id,
-        request.method().as_str(),
-        request.uri().path(),
+        parts.method.as_str(),
+        parts.uri.path(),
         state.runtime.fact_publisher(),
     );
+    discard_unread_body(body, &parts.headers).await;
+    if !is_head && parts.method != Method::GET {
+        observer.set_route(RequestRoute::MethodNotAllowed);
+        observer.mark_dispatch_terminal(None);
+        let mut response = text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n");
+        response
+            .headers_mut()
+            .insert(ALLOW, HeaderValue::from_static("GET, HEAD"));
+        return finalize_response(is_head, response, observer);
+    }
     observer.set_route(RequestRoute::Status);
     let (response_status, body) = match state.runtime.snapshot() {
         Ok(snapshot) => {
@@ -137,7 +151,7 @@ where
         .headers_mut()
         .insert(CONTENT_LENGTH, header_value(length.to_string()));
 
-    finalize_response(false, response, observer)
+    finalize_response(is_head, response, observer)
 }
 
 async fn route_host_request<I, P, F, A>(
@@ -163,9 +177,9 @@ where
     parts.headers.remove(TRANSFER_ENCODING);
     let method = parts.method.clone();
     let version = parts.version;
-    let authority = parts.uri.authority().cloned();
-    let target_scheme = parts.uri.scheme().cloned();
-    let connection = parts
+    let mut authority = parts.uri.authority().cloned();
+    let mut target_scheme = parts.uri.scheme().cloned();
+    let mut connection = parts
         .extensions
         .get::<ConnectInfo<Connection>>()
         .and_then(|facts| facts.0.metadata());
@@ -200,16 +214,29 @@ where
     let is_head = method == Method::HEAD;
 
     if parts.headers.contains_key(TRAILER) {
+        let error = RequestBodyError::Trailers;
+        discard_unread_body(body, &parts.headers).await;
+        observer.set_route(RequestRoute::RequestError);
+        observer.record_failure(error.outcome());
+        observer.mark_dispatch_terminal(None);
+        return finalize_response(is_head, error.response(), observer);
+    }
+    if let Err(error) = state.trusted_proxies.project(
+        &mut parts.headers,
+        &mut connection,
+        &mut authority,
+        &mut target_scheme,
+    ) {
+        discard_unread_body(body, &parts.headers).await;
         observer.set_route(RequestRoute::RequestError);
         observer.mark_rejected();
         observer.mark_dispatch_terminal(None);
-        return finalize_response(
-            is_head,
-            request_body_error_response(RequestBodyError::DeclaredTrailers),
-            observer,
-        );
+        let response = text_response(StatusCode::BAD_REQUEST, format!("{error}\n"));
+        return finalize_response(is_head, response, observer);
     }
 
+    // The file lookups stay on this thread, like nginx's: on a local disk,
+    // handing them to a blocking thread costs as much as they do.
     let plan = state.runtime.resolve(&serve_request);
     let development = state.runtime.is_development_server();
     let logged = development.then(|| {
@@ -230,6 +257,12 @@ where
         ServePlan::BadRequest(_) => RequestRoute::BadRequest,
         ServePlan::Forbidden(_) => RequestRoute::Forbidden,
     };
+    let body = if route_kind.needs_php() {
+        body
+    } else {
+        discard_unread_body(body, &parts.headers).await;
+        Body::empty()
+    };
     let response = match plan {
         ServePlan::StaticFile(plan) => {
             observer.set_route(route_kind);
@@ -246,34 +279,21 @@ where
         }
         ServePlan::PhpFrontController(plan) | ServePlan::PhpScriptFile(plan) => {
             observer.set_route(route_kind);
+            let read = read_request_body(body, &parts.headers, &state.request_body_limits).await;
+            let RequestBody { bytes, lease } = match read {
+                Ok(body) => body,
+                Err(error) => {
+                    observer.record_failure(error.outcome());
+                    observer.mark_not_running();
+                    return finalize_response(is_head, error.response(), observer);
+                }
+            };
             let reservation = match state.runtime.try_reserve() {
                 Ok(reservation) => reservation,
                 Err(error) => {
                     observer.mark_runtime_error(&error);
-                    observer.mark_dispatch_terminal(None);
+                    observer.mark_not_running();
                     return finalize_response(is_head, runtime_error_response(error), observer);
-                }
-            };
-            let body = match tokio::time::timeout_at(
-                reservation.deadline(),
-                collect_dynamic_body(body, state.body_limit.get()),
-            )
-            .await
-            {
-                Ok(Ok(body)) => body,
-                Ok(Err(error)) => {
-                    observer.mark_rejected();
-                    observer.mark_dispatch_terminal(None);
-                    return finalize_response(
-                        is_head,
-                        request_body_error_response(error),
-                        observer,
-                    );
-                }
-                Err(_) => {
-                    observer.mark_runtime_error(&RuntimeError::RequestTimeout);
-                    observer.mark_dispatch_terminal(None);
-                    return finalize_response(is_head, body_timeout_response(), observer);
                 }
             };
             // A router that declines leaves the request to the host.
@@ -299,7 +319,7 @@ where
                 uri,
                 path,
                 headers: parts.headers,
-                body,
+                body: bytes,
             };
 
             let dispatch = state
@@ -317,9 +337,11 @@ where
                 .await
                 .map_err(|error| {
                     observer.mark_runtime_error(&error);
-                    observer.mark_dispatch_terminal(None);
+                    observer.mark_not_running();
                     runtime_error_response(error)
                 });
+            // A worker has the body now.
+            drop(lease);
             match dispatch {
                 Ok(dispatch) => {
                     prepare_dynamic_response(
@@ -341,7 +363,7 @@ where
         }
         ServePlan::NotFound if development => {
             observer.set_route(route_kind);
-            php_error_page(StatusCode::NOT_FOUND, &uri.to_string())
+            php_error_page(StatusCode::NOT_FOUND, &uri)
         }
         ServePlan::NotFound => {
             observer.set_route(route_kind);
@@ -350,7 +372,7 @@ where
         ServePlan::MethodNotAllowed { allow } => {
             observer.set_route(route_kind);
             let mut response = if development {
-                php_error_page(StatusCode::METHOD_NOT_ALLOWED, &uri.to_string())
+                php_error_page(StatusCode::METHOD_NOT_ALLOWED, &uri)
             } else {
                 text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n")
             };
@@ -448,26 +470,6 @@ pub fn php_log_time() -> String {
     }
 }
 
-#[derive(Debug)]
-pub(super) enum RequestBodyError {
-    DeclaredTrailers,
-    ActualTrailers,
-    Read(Box<dyn std::error::Error + Send + Sync>),
-}
-
-async fn collect_dynamic_body(body: Body, limit: usize) -> Result<Bytes, RequestBodyError> {
-    let collected = Limited::new(body, limit)
-        .collect()
-        .await
-        .map_err(RequestBodyError::Read)?;
-
-    if collected.trailers().is_some() {
-        return Err(RequestBodyError::ActualTrailers);
-    }
-
-    Ok(collected.to_bytes())
-}
-
 pub(super) struct ProjectedHead {
     pub(super) status: StatusCode,
     pub(super) headers: HeaderMap,
@@ -486,7 +488,7 @@ async fn prepare_dynamic_response<A>(
     mut dispatch: OwnedDispatch<DynamicRequest, A>,
     is_head: bool,
     response_buffer_limit: usize,
-    response_buffer_budget: Arc<ResponseBufferBudget>,
+    response_buffer_budget: Arc<ByteBudget>,
     decline: Option<DeclinedRequest>,
     streams: &StreamGrants,
 ) -> Response
@@ -526,22 +528,21 @@ where
         )
         .await;
     };
-    let mut head = match project_response_head(status, headers) {
+    let head = match project_response_head(status, headers) {
         Ok(head) => head,
         Err(error) => return finalize_failed_dispatch(dispatch, error).await,
     };
 
-    if head.streaming
-        && !is_head
-        && !matches!(
-            head.status,
-            StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
-        )
-    {
-        head.headers.remove(CONTENT_LENGTH);
-        head.content_length = None;
-        let hold = match granted_channel(&head, is_head).and_then(|channel| streams.hold(&channel))
-        {
+    if is_head {
+        // A stream may never end by itself.
+        if head.streaming {
+            send_control(dispatch.control(), WorkerControlAction::ClientClosed).await;
+        }
+        tokio::spawn(complete_background_dispatch(dispatch, None));
+        return response_from_head(head, Body::empty());
+    }
+    if head.streaming && sends_body(head.status) {
+        let hold = match granted_channel(&head).and_then(|channel| streams.hold(&channel)) {
             Some(HoldAttempt::Held(hold, permit)) => Some((hold, permit)),
             Some(HoldAttempt::Refused) => {
                 send_control(dispatch.control(), WorkerControlAction::ClientClosed).await;
@@ -555,7 +556,6 @@ where
     prepare_buffered_response(
         dispatch,
         head,
-        is_head,
         response_buffer_limit,
         response_buffer_budget,
     )
@@ -564,17 +564,16 @@ where
 
 async fn prepare_buffered_response<A>(
     mut dispatch: OwnedDispatch<DynamicRequest, A>,
-    head: ProjectedHead,
-    is_head: bool,
+    mut head: ProjectedHead,
     response_buffer_limit: usize,
-    response_buffer_budget: Arc<ResponseBufferBudget>,
+    response_buffer_budget: Arc<ByteBudget>,
 ) -> Response
 where
     A: RuntimeAdapter<DynamicRequest> + Send + 'static,
     A::Response: Send + 'static,
 {
     let mut body = Vec::new();
-    let mut buffer_lease = ResponseBufferLease::new(response_buffer_budget);
+    let mut buffer_lease = ByteLease::new(response_buffer_budget);
     if let Err(error) = collect_buffered_body(
         &mut dispatch,
         &head,
@@ -595,34 +594,32 @@ where
         };
     }
 
-    if let Err(error) = validate_buffered_body(&head, &body) {
-        return finalize_failed_dispatch(dispatch, error).await;
-    }
-
-    let mut head = head;
-    set_buffered_content_length(&mut head, body.len());
-    let suppress_body = is_head
-        || matches!(
-            head.status,
-            StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
-        );
-    let response_body = if suppress_body {
-        drop(buffer_lease);
+    if !sends_body(head.status) {
         tokio::spawn(complete_background_dispatch(dispatch, None));
-        Body::empty()
-    } else {
-        let (body, incomplete) = OrdinaryResponseBody::with_lease(Bytes::from(body), buffer_lease);
-        tokio::spawn(complete_background_dispatch(dispatch, Some(incomplete)));
-        Body::new(body)
-    };
-    response_from_head(head, response_body)
+        return response_from_head(head, Body::empty());
+    }
+    match head.content_length {
+        Some(length) if length != body.len() => {
+            let error = projection_error("response content-length does not match buffered body");
+            return finalize_failed_dispatch(dispatch, error).await;
+        }
+        Some(_) => {}
+        None => {
+            head.headers
+                .insert(CONTENT_LENGTH, HeaderValue::from(body.len()));
+        }
+    }
+    let (body, incomplete) = OrdinaryResponseBody::with_lease(Bytes::from(body), buffer_lease);
+    tokio::spawn(complete_background_dispatch(dispatch, Some(incomplete)));
+
+    response_from_head(head, Body::new(body))
 }
 
 async fn collect_buffered_body<A>(
     dispatch: &mut OwnedDispatch<DynamicRequest, A>,
     head: &ProjectedHead,
     response_buffer_limit: usize,
-    buffer_lease: &mut ResponseBufferLease,
+    buffer_lease: &mut ByteLease,
     body: &mut Vec<u8>,
 ) -> Result<(), BufferedResponseError>
 where
@@ -652,9 +649,11 @@ where
                         "ordinary response exceeds host buffer limit",
                     )));
                 }
-                buffer_lease
-                    .try_reserve(bytes.len())
-                    .map_err(BufferedResponseError::Projection)?;
+                if !buffer_lease.try_reserve(bytes.len()) {
+                    return Err(BufferedResponseError::Projection(
+                        RuntimeError::ResponseBufferExhausted,
+                    ));
+                }
                 body.extend_from_slice(&bytes);
             }
             WorkerResponseFrame::Flush { .. } if !head.streaming => {
@@ -684,46 +683,11 @@ where
     }
 }
 
-fn validate_buffered_body(head: &ProjectedHead, body: &[u8]) -> Result<(), RuntimeError> {
-    if head.status != StatusCode::NOT_MODIFIED
-        && let Some(length) = head.content_length
-        && length != body.len()
-    {
-        return Err(projection_error(
-            "response content-length does not match buffered body",
-        ));
-    }
-    if matches!(
-        head.status,
-        StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED | StatusCode::RESET_CONTENT
-    ) && !body.is_empty()
-    {
-        return Err(projection_error(
-            "body is forbidden for this response status",
-        ));
-    }
-    Ok(())
-}
-
-fn set_buffered_content_length(head: &mut ProjectedHead, body_length: usize) {
-    if head.content_length.is_none()
-        && !matches!(
-            head.status,
-            StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
-        )
-    {
-        head.headers.insert(
-            CONTENT_LENGTH,
-            HeaderValue::from_str(&body_length.to_string()).expect("response length"),
-        );
-    }
-}
-
 /// The channel `head` grants a hold on, or `None` when it grants none.
 ///
-/// Logs a grant it refuses for its headers; a status or method that can't hold
-/// is refused silently.
-pub(super) fn granted_channel(head: &ProjectedHead, is_head: bool) -> Option<String> {
+/// Logs a grant it refuses for its headers; a status that can't hold is refused
+/// silently.
+pub(super) fn granted_channel(head: &ProjectedHead) -> Option<String> {
     let refused = |reason: &str| {
         tracing::warn!(
             target: "ripht::stream",
@@ -738,7 +702,7 @@ pub(super) fn granted_channel(head: &ProjectedHead, is_head: bool) -> Option<Str
         }
         return None;
     };
-    if is_head || head.status != StatusCode::OK || !head.streaming {
+    if head.status != StatusCode::OK || !head.streaming {
         return None;
     }
     let mut encodings = head.headers.get_all(CONTENT_ENCODING).iter();
@@ -872,8 +836,11 @@ async fn pump_streaming_response<A>(
             WorkerResponseFrame::Body { .. } | WorkerResponseFrame::Flush { .. } => {}
             WorkerResponseFrame::ResponseEnd { .. } => {
                 response_ended = true;
-                if let Some(hold) = hold.take() {
-                    tokio::spawn(hold.serve(body_tx));
+                match hold.take() {
+                    Some(hold) => {
+                        tokio::spawn(hold.serve(body_tx));
+                    }
+                    None => drop(body_tx),
                 }
                 break;
             }
@@ -912,7 +879,7 @@ async fn pump_streaming_response<A>(
 
 pub(super) fn project_response_head(
     status: u16,
-    fields: Vec<(String, String)>,
+    fields: Vec<(String, Vec<u8>)>,
 ) -> Result<ProjectedHead, RuntimeError> {
     let status = StatusCode::from_u16(status)
         .map_err(|_| projection_error("worker response status is invalid"))?;
@@ -934,17 +901,24 @@ pub(super) fn project_response_head(
             .map_err(|_| projection_error("worker response header name is invalid"))?;
         if name == RIPHT_STREAM {
             grants.push(
-                HeaderValue::from_str(&value)
+                HeaderValue::from_bytes(&value)
                     .map_err(|_| projection_error("worker response header value is invalid"))?,
             );
             continue;
         }
-        if is_forbidden_response_header(&name) {
-            return Err(projection_error(
-                "worker response contains connection metadata",
-            ));
+        if name == TRANSFER_ENCODING {
+            return Err(projection_error("worker response has a transfer coding"));
         }
-        let value = HeaderValue::from_str(&value)
+        if is_connection_header(&name) {
+            tracing::debug!(
+                target: "ripht::server",
+                event = "response.header_dropped",
+                header = %name,
+                "PHP response header isn't sent; the server manages the connection",
+            );
+            continue;
+        }
+        let value = HeaderValue::from_bytes(&value)
             .map_err(|_| projection_error("worker response header value is invalid"))?;
         if name == CONTENT_LENGTH {
             if content_length.is_some() {
@@ -979,16 +953,10 @@ pub(super) fn project_response_head(
         .and_then(|value| value.split(';').next())
         .map(str::trim)
         .is_some_and(|value| value.eq_ignore_ascii_case("text/event-stream"));
-    match status {
-        StatusCode::NO_CONTENT if content_length.is_some() => {
-            return Err(projection_error(
-                "204 response cannot declare content-length",
-            ));
-        }
-        StatusCode::RESET_CONTENT if content_length.is_some_and(|length| length != 0) => {
-            return Err(projection_error("205 response content-length must be zero"));
-        }
-        _ => {}
+    if status == StatusCode::RESET_CONTENT {
+        headers.insert(CONTENT_LENGTH, HeaderValue::from(0));
+    } else if status == StatusCode::NO_CONTENT || streaming {
+        headers.remove(CONTENT_LENGTH);
     }
 
     Ok(ProjectedHead {
@@ -1000,16 +968,10 @@ pub(super) fn project_response_head(
     })
 }
 
-fn is_forbidden_response_header(name: &HeaderName) -> bool {
+fn is_connection_header(name: &HeaderName) -> bool {
     matches!(
         name.as_str(),
-        "connection"
-            | "proxy-connection"
-            | "keep-alive"
-            | "transfer-encoding"
-            | "upgrade"
-            | "te"
-            | "trailer"
+        "connection" | "proxy-connection" | "keep-alive" | "upgrade" | "te" | "trailer"
     )
 }
 
@@ -1046,7 +1008,7 @@ async fn send_control(control: Option<crate::WorkerRequestControl>, action: Work
 pub(super) struct OrdinaryResponseBody {
     remaining: Bytes,
     incomplete: Option<tokio::sync::oneshot::Sender<bool>>,
-    buffer_lease: Option<ResponseBufferLease>,
+    buffer_lease: Option<ByteLease>,
 }
 
 impl OrdinaryResponseBody {
@@ -1057,14 +1019,14 @@ impl OrdinaryResponseBody {
 
     pub(super) fn with_lease(
         frame: Bytes,
-        buffer_lease: ResponseBufferLease,
+        buffer_lease: ByteLease,
     ) -> (Self, tokio::sync::oneshot::Receiver<bool>) {
         Self::with_optional_lease(frame, Some(buffer_lease))
     }
 
     fn with_optional_lease(
         frame: Bytes,
-        buffer_lease: Option<ResponseBufferLease>,
+        buffer_lease: Option<ByteLease>,
     ) -> (Self, tokio::sync::oneshot::Receiver<bool>) {
         let (incomplete, receiver) = tokio::sync::oneshot::channel();
 

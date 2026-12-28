@@ -18,8 +18,6 @@ use thiserror::Error;
 use tracing::{error, info, trace};
 
 mod callbacks;
-#[cfg(test)]
-pub(crate) use callbacks::tests as callback_tests;
 mod compile_transform;
 /// SAPI startup configuration ([`SapiConfig`]) and INI directive validation.
 pub mod config;
@@ -28,6 +26,7 @@ pub(crate) mod ffi;
 /// Registering native Rust functions, PHP classes, and startup hooks callable from PHP.
 pub mod native;
 pub(crate) mod native_functions;
+mod process_folder;
 mod process_title;
 pub(crate) mod response;
 pub(crate) mod server_context;
@@ -42,7 +41,9 @@ pub use response::{BufferedResponseSink, StreamingResponseSink};
 pub(crate) use server_context::RequestCStrings;
 #[doc(hidden)]
 pub use server_vars::php_path;
-pub(crate) use server_vars::{ServerVars, ServerVarsCString, path_bytes};
+pub(crate) use server_vars::{
+    ServerVars, ServerVarsCString, c_path, path_bytes, path_from_bytes,
+};
 
 use crate::execution::{
     ExecutionContext, ExecutionHooks, ExecutionOptions, ExecutionReport,
@@ -67,8 +68,8 @@ static ENGINE_SHUT_DOWN: AtomicBool = AtomicBool::new(false);
 static ENGINE_RETIRED: AtomicBool = AtomicBool::new(false);
 /// Set when the first initialization begins, before `php_module_startup`.
 /// `PHP_INIT_RESULT` is written only once startup returns, so this is what
-/// closes the startup-only seams to a call made while modules start, such as
-/// one from a host startup hook.
+/// refuses a configuration given while modules start, as from a host startup
+/// hook.
 /// It mirrors the engine, which starts once per process.
 static ENGINE_STARTUP_BEGUN: AtomicBool = AtomicBool::new(false);
 
@@ -383,19 +384,16 @@ impl Drop for EngineEntry {
 
 /// Which side of the boundary an entry arrives from.
 ///
-/// The distinction is load-bearing. An execution already handed to PHP must
-/// refuse a *new* execution — two would run PHP at once — while still
-/// admitting the callbacks PHP itself makes on the thread running it.
+/// While PHP runs, a new execution is refused, since two would run PHP at once.
+/// The callbacks PHP makes on the thread running it are admitted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum EntryKind {
     /// Starts or ends a span: `start`, the `execute*` family, `shutdown`.
     Outer,
-    /// Arrives from inside PHP: native callbacks and request finalization.
+    /// Joins the calling thread's own span, also when PHP runs in it: a native,
+    /// request finalization, or a setting read or changed by host code. Claims
+    /// an idle engine, and never joins another thread's span.
     Inner,
-    /// Reads or changes engine settings: INI values and trace selection. It
-    /// joins the calling thread's own span, and never another thread's or
-    /// running PHP's.
-    Setting,
 }
 
 /// Claims the engine for the calling thread.
@@ -403,9 +401,9 @@ pub(crate) enum EntryKind {
 /// # Errors
 ///
 /// [`SapiError::WrongThread`] when another thread is inside engine code or
-/// runs PHP, and for an [`EntryKind::Outer`] or [`EntryKind::Setting`] entry
-/// while PHP runs; [`SapiError::ReentrantCall`] for an [`EntryKind::Outer`]
-/// entry made from inside this thread's own span, such as a hook or a native.
+/// runs PHP, and for an [`EntryKind::Outer`] entry while PHP runs;
+/// [`SapiError::ReentrantCall`] for an [`EntryKind::Outer`] entry made from
+/// inside this thread's own span, such as a hook or a native.
 pub(crate) fn enter_engine(kind: EntryKind) -> Result<EngineEntry, SapiError> {
     let current = std::thread::current().id();
     let mut state = occupancy();
@@ -491,8 +489,8 @@ impl Drop for EngineHandoff {
     }
 }
 
-/// Whether the first engine initialization has been attempted, which closes
-/// every startup-only configuration seam.
+/// Whether the first engine initialization has been attempted, after which
+/// nothing can be configured.
 fn engine_init_attempted() -> bool {
     ENGINE_STARTUP_BEGUN.load(Ordering::Acquire)
         || PHP_INIT_RESULT
@@ -546,19 +544,27 @@ unsafe fn foreign_native_function(
     None
 }
 
-/// The first directive in `entries` (the startup INI text) whose value PHP
-/// can't read, or `None` if PHP read every entry.
+/// The first startup INI directive whose value PHP can't read. `None` when PHP
+/// read every entry, or when the host asked to ignore the errors.
 ///
 /// # Safety
 ///
-/// As for [`foreign_native_function`].
-unsafe fn unreadable_ini_directive(entries: &[u8]) -> Option<String> {
-    entries
+/// `php_module_startup` has read the configuration, and no other thread uses
+/// the engine.
+unsafe fn unreadable_ini_directive(
+    resolved: &ResolvedConfig,
+) -> Option<String> {
+    if resolved.ignore_ini_errors {
+        return None;
+    }
+
+    resolved
+        .ini_entries
         .split(|byte| matches!(byte, b'\n' | b'\0'))
         .filter(|line| !line.is_empty())
         .find(|line| {
             // SAFETY: the pointer is valid for the given length, and the
-            // caller guarantees a started engine no other thread uses.
+            // caller guarantees the rest.
             unsafe {
                 !ffi::ripht_sapi_reads_ini_entry(
                     line.as_ptr().cast(),
@@ -571,6 +577,36 @@ unsafe fn unreadable_ini_directive(entries: &[u8]) -> Option<String> {
                 .next()
         })
         .map(|directive| String::from_utf8_lossy(directive).into_owned())
+}
+
+/// The directive [`ripht_startup_ini_accepted`] refused startup for. It mirrors
+/// PHP's one module startup per process, whose C hook takes no context.
+static REFUSED_INI_DIRECTIVE: OnceLock<String> = OnceLock::new();
+
+/// Called by `csrc/ripht_module.c` inside `php_module_startup`, before opcache
+/// preloads. 0 fails the startup: PHP ignores a syntax error and goes on
+/// without the entries after it, `disable_functions` or Ripht's own
+/// `session.upload_progress.enabled=0` among them.
+#[unsafe(no_mangle)]
+extern "C" fn ripht_startup_ini_accepted() -> c_int {
+    forget_panic_or_else(
+        std::panic::catch_unwind(|| {
+            let refused = RESOLVED_CONFIG
+                .get()
+                // SAFETY: `php_module_startup` calls this on the thread that
+                // holds the engine, after `php_init_config`.
+                .and_then(|resolved| unsafe {
+                    unreadable_ini_directive(resolved)
+                });
+            let accepted = refused.is_none();
+            if let Some(directive) = refused {
+                let _ = REFUSED_INI_DIRECTIVE.set(directive);
+            }
+
+            c_int::from(accepted)
+        }),
+        || 0,
+    )
 }
 
 /// Errors returned when configuring, starting, or tuning the PHP engine.
@@ -785,8 +821,9 @@ impl Engine {
     /// Applies startup [`SapiConfig`] before PHP initializes.
     ///
     /// Call once from a single thread during process startup before any
-    /// [`start`](Self::start) or `execute*` call. `configure` isn't synchronized against them: configuration racing
-    /// an initialization path may be ignored without an error.
+    /// [`start`](Self::start) or `execute*` call. `configure` isn't
+    /// synchronized against them: configuration racing an initialization path
+    /// may be ignored without an error.
     ///
     /// # Errors
     ///
@@ -794,10 +831,7 @@ impl Engine {
     /// already attempted (whether it succeeded or failed), or
     /// [`SapiError::AlreadyConfigured`] if `configure` was already called.
     pub fn configure(config: SapiConfig) -> Result<(), SapiError> {
-        if PHP_INIT_RESULT
-            .get()
-            .is_some()
-        {
+        if engine_init_attempted() {
             return Err(SapiError::AlreadyInitialized);
         }
         SAPI_CONFIG
@@ -898,7 +932,7 @@ impl Engine {
                 ffi::sapi_module.shutdown =
                     Some(callbacks::ripht_sapi_shutdown);
                 ffi::sapi_module.activate =
-                    Some(callbacks::ripht_sapi_activate);
+                    Some(ffi::ripht_sapi_activate);
                 ffi::sapi_module.deactivate =
                     Some(callbacks::ripht_sapi_deactivate);
 
@@ -925,7 +959,7 @@ impl Engine {
                     Some(ffi::ripht_sapi_register_server_variables_entry);
 
                 ffi::sapi_module.log_message =
-                    Some(callbacks::ripht_sapi_log_message);
+                    Some(ffi::ripht_sapi_log_message_entry);
                 ffi::sapi_module.get_request_time =
                     Some(callbacks::ripht_sapi_get_request_time);
                 ffi::sapi_module.getenv = Some(callbacks::ripht_sapi_getenv);
@@ -986,13 +1020,8 @@ impl Engine {
                 #[cfg(feature = "tracing")]
                 trace!("Initializing SAPI module");
 
-                // Ripht registers its own module. MINIT runs inside this call,
-                // and it is the only window in which `zend_observer_fcall_register`
-                // is legal — php-src opens observers at `main/main.c:2230` and
-                // freezes handle offsets at `:2380`, with module MINITs at `:2354`
-                // in between. Registered unconditionally so the seam is exercised
-                // by every build and every test run, not only when a caller opts
-                // into something that uses it.
+                // Ripht registers its own module, whose MINIT runs inside this
+                // call (`csrc/ripht_module.c`).
                 let result = ffi::php_module_startup(
                     &mut ffi::sapi_module,
                     ffi::ripht_sapi_module_entry(),
@@ -1002,24 +1031,22 @@ impl Engine {
                     #[cfg(feature = "tracing")]
                     error!("SAPI module startup failed");
 
+                    let refused = REFUSED_INI_DIRECTIVE.get().cloned();
+                    if refused.is_some() {
+                        // Ripht refused the entry after the modules started, so
+                        // teardown runs MSHUTDOWN and closes their files.
+                        ffi::php_module_shutdown();
+                    }
                     ffi::sapi_shutdown();
 
-                    Err(SapiError::InitializationFailed(
-                        "SAPI module initialization failed".to_string(),
+                    Err(refused.map_or_else(
+                        || {
+                            SapiError::InitializationFailed(
+                                "SAPI module initialization failed".to_string(),
+                            )
+                        },
+                        SapiError::UnreadableIniDirective,
                     ))
-                } else if !resolved.ignore_ini_errors
-                    && let Some(directive) =
-                        // SAFETY: module startup succeeded, and `_entry` holds
-                        // the engine for this whole initialization.
-                        unreadable_ini_directive(resolved.ini_entries)
-                {
-                    // PHP ignores the syntax error and starts without the
-                    // entries after it, `disable_functions` or Ripht's own
-                    // `session.upload_progress.enabled=0` among them.
-                    ffi::php_module_shutdown();
-                    ffi::sapi_shutdown();
-
-                    Err(SapiError::UnreadableIniDirective(directive))
                 } else if !resolved.ignore_ini_errors
                     && !resolved.session_upload_progress
                     && ffi::ripht_sapi_session_upload_progress_enabled()
@@ -1033,17 +1060,10 @@ impl Engine {
                             .to_string(),
                     ))
                 } else if ffi::ripht_sapi_minit_calls() != 1 {
-                    // A module can be rejected without `php_module_startup`
-                    // failing — a duplicate name is the documented case — and the
-                    // symptom is simply that nothing registered from MINIT ever
-                    // works, forever, silently. One comparison at boot turns that
-                    // into a typed error.
-                    //
-                    // Unlike the branch above, module startup *succeeded* here:
-                    // MINIT has run and module globals, opcache and the interned
-                    // string table are live. Tearing down with `sapi_shutdown`
-                    // alone would strand all of it and skip MSHUTDOWN, which is
-                    // where module-owned allocations are released.
+                    // PHP can refuse a module, for a duplicate name, without
+                    // `php_module_startup` failing. Module startup succeeded
+                    // here, so `php_module_shutdown` has to release what the
+                    // modules hold.
                     ffi::php_module_shutdown();
                     ffi::sapi_shutdown();
 
@@ -1054,9 +1074,7 @@ impl Engine {
                 } else if resolved.function_tracing
                     && ffi::ripht_tracer_registered() == 0
                 {
-                    // Requested but not registered. Without this the engine
-                    // would run happily and trace nothing, forever, with no
-                    // symptom to notice.
+                    // Without the observer every trace would be empty.
                     ffi::php_module_shutdown();
                     ffi::sapi_shutdown();
 
@@ -1173,24 +1191,28 @@ impl Engine {
     /// down, prefer [`ExecutionContext::ini`] for per-request overrides or
     /// [`SapiConfig::ini_entry`] for permanent startup overrides.
     ///
-    /// PHP can warn about the value. Inside a native, the script's error handler
-    /// for that warning can't switch fibers: `Fiber::start()`, `suspend()`,
-    /// `resume()` and `throw()` there throw `FiberError`.
+    /// Host code PHP calls while a script runs, such as a native, a sink or a
+    /// hook, changes the setting for that script. PHP can warn about the value,
+    /// and the script's error handler for that warning can't switch fibers:
+    /// `Fiber::start()`, `suspend()`, `resume()` and `throw()` there throw
+    /// `FiberError`. A sink or hook whose change PHP warns about on every call
+    /// can keep the request running until its deadline, since the handler's
+    /// output calls it again.
     ///
     /// # Errors
     ///
     /// Returns [`SapiError::NotInitialized`] before [`start`](Self::start),
-    /// [`SapiError::WrongThread`] while a script runs or another thread holds
-    /// the engine, [`SapiError::InvalidIniKey`] or [`SapiError::InvalidIniValue`]
-    /// for embedded NUL bytes, or [`SapiError::IniSetFailed`] if PHP rejects
-    /// the directive or a fatal error ends the script's error handler.
+    /// [`SapiError::WrongThread`] while another thread is using the engine,
+    /// [`SapiError::InvalidIniKey`] or [`SapiError::InvalidIniValue`] for
+    /// embedded NUL bytes, or [`SapiError::IniSetFailed`] if PHP rejects the
+    /// directive or a fatal error ends the script's error handler.
     pub fn set_ini(
         key: impl Into<Vec<u8>>,
         value: impl Into<Vec<u8>>,
     ) -> Result<(), SapiError> {
         // As an associated function this can be reached before the engine is
         // up; the Zend INI calls below would dereference an uninitialized
-        // engine. Refuse a dead engine instead, and a running script.
+        // engine. Refuse a dead engine instead, and one another thread uses.
         let _entry = Self::enter_settings()?;
 
         let k_str = key.into();
@@ -1235,11 +1257,11 @@ impl Engine {
     /// Reads a PHP INI setting's current string value.
     ///
     /// Returns `None` if the key does not exist, the engine has not started,
-    /// or a PHP script is currently executing.
+    /// or another thread is using it.
     pub fn get_ini(key: &str) -> Option<String> {
         // As an associated function this is reachable before the engine is
         // up; a `zend_ini_string` call then would read a dead engine, and
-        // during a script it would race the script's own INI changes.
+        // from another thread it would race a script's own INI changes.
         let _entry = Self::enter_settings().ok()?;
 
         #[cfg(feature = "tracing")]
@@ -1247,6 +1269,8 @@ impl Engine {
 
         let key_cstr = CString::new(key).ok()?;
 
+        // SAFETY: the entry keeps the engine started and other threads out, so
+        // the string PHP returns is copied before anything can change it.
         unsafe {
             let ptr = ffi::zend_ini_string(key_cstr.as_ptr(), key.len(), 0);
             if ptr.is_null() {
@@ -1577,12 +1601,12 @@ impl Engine {
         Ok(())
     }
 
-    /// Claims the engine for one settings read or change: refused while a
-    /// script runs or another thread is inside, joined from this thread's own
-    /// span outside script execution (a request hook or a native).
+    /// Claims the engine for one settings read or change: refused while another
+    /// thread is inside, joined from this thread's own span, as in a native, a
+    /// sink or a request hook.
     fn enter_settings() -> Result<EngineEntry, SapiError> {
         Self::ensure_ready()?;
-        let entry = enter_engine(EntryKind::Setting)?;
+        let entry = enter_engine(EntryKind::Inner)?;
         Self::ensure_ready()?;
         Ok(entry)
     }
@@ -1791,52 +1815,9 @@ mod tests {
         let inner = enter_engine(EntryKind::Inner)
             .expect("inner nests in this thread's span");
         assert!(matches!(*occupancy(), Occupancy::InRipht { depth: 2, .. }));
-        let setting = enter_engine(EntryKind::Setting)
-            .expect("a setting nests in this thread's span");
-        assert!(matches!(*occupancy(), Occupancy::InRipht { depth: 3, .. }));
 
-        drop(setting);
         drop(inner);
         drop(outer);
-        assert_eq!(*occupancy(), Occupancy::Idle);
-    }
-
-    #[test]
-    fn a_setting_is_refused_while_php_runs_and_from_another_thread() {
-        let _test = ENGINE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let outer = enter_engine(EntryKind::Outer)
-            .expect("outer claims an idle engine");
-
-        std::thread::spawn(|| {
-            assert!(matches!(
-                enter_engine(EntryKind::Setting),
-                Err(SapiError::WrongThread)
-            ));
-        })
-        .join()
-        .expect("probe thread");
-
-        let handoff = EngineHandoff::begin();
-        std::thread::spawn(|| {
-            assert!(matches!(
-                enter_engine(EntryKind::Setting),
-                Err(SapiError::WrongThread)
-            ));
-        })
-        .join()
-        .expect("probe thread");
-        assert!(matches!(
-            enter_engine(EntryKind::Setting),
-            Err(SapiError::WrongThread)
-        ));
-
-        drop(handoff);
-        drop(outer);
-        let idle = enter_engine(EntryKind::Setting)
-            .expect("a setting claims an idle engine");
-        drop(idle);
         assert_eq!(*occupancy(), Occupancy::Idle);
     }
 }

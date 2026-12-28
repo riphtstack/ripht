@@ -1,6 +1,11 @@
 <?php
-// CLI-style script: reads $argv, an environment variable, and stdin, then
-// exits non-zero when asked — everything a command-line PHP program does.
+
+declare(strict_types=1);
+
+/**
+ * CLI-style script: reads $argv, an environment variable, and stdin, then
+ * exits non-zero when asked — everything a command-line PHP program does.
+ */
 fwrite(STDOUT, "script: {$argv[0]}\n");
 fwrite(STDOUT, "args:   " . implode(', ', array_slice($argv, 1)) . "\n");
 fwrite(STDOUT, "greeting env: " . (getenv('GREETING') ?: '(unset)') . "\n");

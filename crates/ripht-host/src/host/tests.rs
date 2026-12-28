@@ -142,7 +142,7 @@ fn cancellation_records_state_before_coalesced_maintenance_wake() {
 #[tokio::test]
 async fn cancelled_shutdown_caller_cannot_cancel_delivery() {
     let initial_status = HostSnapshotPublication::Snapshot(Arc::new(HostSnapshot::new(
-        HostSnapshotOrigin::test(std::process::id(), NonZeroU64::MIN).initial_cursor(),
+        HostSnapshotOrigin::allocate().initial_cursor(),
         ShutdownPhase::Running,
         Vec::new(),
         0,
@@ -209,7 +209,7 @@ async fn encoded_request_size_is_rejected_before_queue_or_worker_use() {
         last_request_id: Some(11),
     };
     let initial_status = HostSnapshotPublication::Snapshot(Arc::new(HostSnapshot::new(
-        HostSnapshotOrigin::test(std::process::id(), NonZeroU64::MIN).initial_cursor(),
+        HostSnapshotOrigin::allocate().initial_cursor(),
         ShutdownPhase::Running,
         vec![worker],
         0,
