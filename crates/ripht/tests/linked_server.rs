@@ -174,7 +174,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         let deadline = Instant::now() + Duration::from_secs(8);
         // The child subscribes just after it starts listening, so an early
         // request can finish before the subscription exists.
-        while !traced.is_file() && Instant::now() < deadline {
+        while fs::read_to_string(&traced).unwrap_or_default().is_empty()
+            && Instant::now() < deadline
+        {
             assert!(response(address, &mut child.0)?.ends_with(expected));
             std::thread::sleep(Duration::from_millis(50));
         }

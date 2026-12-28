@@ -367,7 +367,7 @@ final class Task
     assert_exited(orphan);
     let traced = root.join("traced-names");
     let deadline = Instant::now() + Duration::from_secs(8);
-    while !traced.is_file() && Instant::now() < deadline {
+    while fs::read_to_string(&traced).unwrap_or_default().is_empty() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(fs::read_to_string(&traced)?, "Acme\\Text\\slugify");
