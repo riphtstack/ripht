@@ -719,6 +719,25 @@ fn a_stray_file_that_appears_during_an_activation_is_ignored() {
 }
 
 #[test]
+fn a_names_file_that_links_to_another_file_in_the_store_is_refused() {
+    let scratch = TestDirectory::new("linked-names");
+    let root = scratch.path().join("store");
+    let store = store(&root);
+    store
+        .install_named(
+            &source(&scratch, "cedar"),
+            &BuildName::parse("custom-cedar").unwrap(),
+        )
+        .unwrap();
+    fs::rename(root.join("names.toml"), root.join("other.toml")).unwrap();
+    std::os::unix::fs::symlink("other.toml", root.join("names.toml")).unwrap();
+
+    let error = store.named_builds().unwrap_err();
+
+    assert_eq!(error.code(), "store_failed");
+}
+
+#[test]
 fn listing_and_leasing_work_while_a_publisher_holds_the_lock() {
     let scratch = TestDirectory::new("read-while-locked");
     let root = scratch.path().join("store");
