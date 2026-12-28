@@ -1072,7 +1072,6 @@ where
             GENERATIONS_DIRECTORY.as_ref(),
             &generations_path,
         )?;
-        let generations_identity = directory_snapshot(&generations, &generations_path)?;
         let generation_path = self.build_path(&generation);
         let generation_directory =
             open_child_directory(&generations, generation.as_str().as_ref(), &generation_path)?;
@@ -1084,7 +1083,6 @@ where
             generation_identity,
             generation_path: generation_path.clone(),
             generations,
-            generations_identity,
             generations_path,
             pointer_identity,
             pointer_path: current,
@@ -1668,7 +1666,6 @@ struct CurrentGenerationBinding {
     generation_identity: FileSnapshot,
     generation_path: PathBuf,
     generations: Dir,
-    generations_identity: FileSnapshot,
     generations_path: PathBuf,
     pointer_identity: FileSnapshot,
     pointer_path: PathBuf,
@@ -1699,13 +1696,13 @@ impl CurrentGenerationBinding {
         )
     }
 
+    /// Another program may add a file to `generations/` at any moment.
     fn verify_generations(&self, root: &Dir) -> Result<(), BuildPublicationStoreError> {
-        verify_directory_snapshot(
+        verify_opened_directory(
             root,
             GENERATIONS_DIRECTORY.as_ref(),
             &self.generations_path,
             &self.generations,
-            self.generations_identity,
             "generations directory",
         )
     }
