@@ -370,12 +370,10 @@ pub mod env_vars {
     //! Immutable, layered environment variables with source tracking and `.env` support.
     //!
     //! Build a variable set with [`EnvVars::builder`](crate::EnvVars::builder) and
-    //! pass it to PHP via `App::env_vars`. Each variable records which layer set it
-    //! and any earlier values it overrode.
+    //! pass it to PHP via `App::env_vars`. Each variable records which layer set it.
 
     pub use ripht_app::{
-        EnvVar, EnvVarInputError, EnvVarIssue, EnvVarIssueKind, EnvVarIssueSeverity, EnvVarKey,
-        EnvVarSource, EnvVarValue, EnvVarsBuildError, VarError,
+        EnvVar, EnvVarInputError, EnvVarKey, EnvVarSource, EnvVarValue, EnvVarsBuildError, VarError,
     };
 }
 
@@ -683,13 +681,10 @@ pub mod advanced {
         };
     }
 
-    /// Caller-ordered environment-variable resolution, selection, and redaction.
+    /// Caller-ordered environment-variable resolution and redaction.
     #[cfg(feature = "env")]
     pub mod env_vars {
-        pub use ripht_app::{
-            DotenvFile, DuplicateKeyPolicy, EnvVarPattern, EnvVarSelection, EnvVarsBuilder,
-            EnvVarsView, Redactor,
-        };
+        pub use ripht_app::{DotenvFile, EnvVarsBuilder, Redactor};
     }
 
     /// Configurable source indexing, structural policy, and compatibility adapters.

@@ -34,15 +34,10 @@ fn source_intelligence_types_are_available_from_the_facade() {
 #[test]
 fn env_var_types_are_available_from_the_facade() {
     fn accepts_env_vars(_: ripht::EnvVars) {}
-    fn accepts_stable(
-        _: ripht::env_vars::EnvVar,
-        _: ripht::env_vars::EnvVarIssue,
-        _: ripht::env_vars::EnvVarInputError,
-    ) {
-    }
+    fn accepts_stable(_: ripht::env_vars::EnvVar, _: ripht::env_vars::EnvVarInputError) {}
     fn accepts_advanced(
         _: ripht::advanced::env_vars::EnvVarsBuilder,
-        _: ripht::advanced::env_vars::EnvVarSelection,
+        _: ripht::advanced::env_vars::DotenvFile,
         _: ripht::advanced::env_vars::Redactor,
     ) {
     }

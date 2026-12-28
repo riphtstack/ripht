@@ -11,7 +11,7 @@
 //! |---|---|---|
 //! | Inspect a Composer project | [`App::discover`] | Walks up to `composer.json`, parses PSR-4 / PSR-0 / classmap / files autoload rules and requirements, detects web (`public/index.php`) and console (`artisan`, `bin/console`) entrypoints, and computes a [`DiscoveryFingerprint`]. |
 //! | Load `ripht.toml` settings | [`RiphtConfig`], [`ConfigBuilder`] | Merges defaults, `ripht.toml`, `RIPHT_*` env vars, CLI flags, and Rust overrides, plus `[php.ini]` startup directives—recording which layer won (`origin(key).winner()`) and every layer it replaced. |
-//! | Layer `.env` variables | [`EnvVars`], [`EnvVarsBuilder`] | Stacks `.env` files and named in-memory layers without modifying the parent process environment. Tracks override history, reports dotenv lint warnings, filters views for child processes ([`EnvVarsView`]), and redacts values in `Debug`. |
+//! | Layer `.env` variables | [`EnvVars`], [`EnvVarsBuilder`] | Stacks `.env` files and named in-memory layers without modifying the parent process environment. Records which layer set each value and redacts values in `Debug`. |
 //! | Scrub secrets from logs | [`Redactor`] | Flags sensitive variable names (`DB_PASSWORD`, `API_KEY`, ...) and redacts credentials in URLs, HTTP headers, and `key=value` lines. |
 //! | Pick a PHP build | [`PhpSelection::resolve`] | Resolves `RIPHT_PHP_BUILD`, `[php] build`, a per-user default, or the built-in PHP in precedence order. |
 //! | Bundle pre-flight facts | [`ApplicationPlan`] | Combines a [`ProjectDescriptor`], [`EnvVars`], [`RuntimeIdentity`], and an optional [`RiphtConfig`] verified against the same canonical project root. |
@@ -110,9 +110,8 @@ pub use entrypoint::{
     ConsoleEntrypoint, EntrypointPolicy, Entrypoints, WebEntrypoint, discover_entrypoints,
 };
 pub use env_vars::{
-    DotenvFile, DuplicateKeyPolicy, EnvVar, EnvVarInputError, EnvVarIssue, EnvVarIssueKind,
-    EnvVarIssueSeverity, EnvVarKey, EnvVarPattern, EnvVarSelection, EnvVarSource, EnvVarValue,
-    EnvVars, EnvVarsBuildError, EnvVarsBuilder, EnvVarsView, VarError,
+    DotenvFile, EnvVar, EnvVarInputError, EnvVarKey, EnvVarSource, EnvVarValue, EnvVars,
+    EnvVarsBuildError, EnvVarsBuilder, VarError,
 };
 pub use error::DiscoveryError;
 pub use fingerprint::DiscoveryFingerprint;

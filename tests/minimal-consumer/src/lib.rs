@@ -128,15 +128,14 @@ pub fn accepts_source_policy(
 pub fn accepts_env_vars(
     _: ripht::EnvVars,
     _: ripht::env_vars::EnvVar,
-    _: ripht::env_vars::EnvVarIssue,
 ) {
 }
 
 #[cfg(feature = "env")]
-/// Accepts caller-owned environment-variable resolution and selection controls.
+/// Accepts caller-owned environment-variable resolution controls.
 pub fn accepts_env_var_controls(
     _: ripht::advanced::env_vars::EnvVarsBuilder,
-    _: ripht::advanced::env_vars::EnvVarSelection,
+    _: ripht::advanced::env_vars::DotenvFile,
     _: ripht::advanced::env_vars::Redactor,
 ) {
 }

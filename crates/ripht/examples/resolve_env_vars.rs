@@ -15,7 +15,6 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     println!("mode={}", mode.value().as_os_str().to_string_lossy());
     println!("source={}", mode.source().name());
-    println!("history={}", env_vars.history("APP_ENV").len());
 
     Ok(())
 }

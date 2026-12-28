@@ -1,11 +1,6 @@
 use std::ffi::{OsStr, OsString};
-use std::process::Command;
-use std::sync::Arc;
 
-use ripht_app::{
-    DotenvFile, DuplicateKeyPolicy, EnvVarInputError, EnvVarIssueKind, EnvVarIssueSeverity,
-    EnvVarPattern, EnvVarSelection, EnvVarSource, EnvVarValue, EnvVars, Redactor,
-};
+use ripht_app::{DotenvFile, EnvVarInputError, EnvVarSource, EnvVarValue, EnvVars, Redactor};
 use static_assertions::assert_impl_all;
 
 assert_impl_all!(EnvVars: Send, Sync);
@@ -19,92 +14,68 @@ fn value<'env_vars>(env_vars: &'env_vars EnvVars, key: &str) -> &'env_vars OsStr
 }
 
 #[test]
-fn later_layers_win_without_losing_provenance() {
+fn later_layers_win_and_name_their_source() {
     let builder = EnvVars::builder()
         .values("defaults", [("MODE", "base"), ("PORT", "8080")])
         .values("process", [("MODE", "prod")]);
     let env_vars = builder.build().expect("env vars");
 
     assert_eq!(value(&env_vars, "MODE"), OsStr::new("prod"));
-    assert_eq!(env_vars.history("MODE").len(), 2);
-    assert_eq!(env_vars.history("MODE")[0].source().name(), "defaults");
-    assert_eq!(env_vars.history("MODE")[1].source().name(), "process");
+    assert_eq!(env_vars.get("MODE").unwrap().source().name(), "process");
+    assert_eq!(env_vars.get("PORT").unwrap().source().name(), "defaults");
     assert_eq!(env_vars.sources().len(), 2);
 }
 
 #[test]
-fn composing_env_vars_preserves_sources_history_and_issues() {
-    let directory = tempfile::tempdir().expect("directory");
-    let path = directory.path().join(".env");
-    std::fs::write(&path, b"MODE=base\nMODE=local\n").expect("dotenv");
-
+fn composed_env_vars_keep_their_sources_and_values() {
     let first = EnvVars::builder()
-        .duplicate_keys(DuplicateKeyPolicy::Warning)
-        .dotenv_file(DotenvFile::required(EnvVarSource::named(".env"), &path));
-    let first = first.build().expect("env vars");
-
+        .values("defaults", [("MODE", "base"), ("PORT", "8080")])
+        .build()
+        .expect("env vars");
     let combined = EnvVars::builder()
         .env_vars(&first)
-        .values("process", [("MODE", "prod")]);
-    let combined = combined.build().expect("env vars");
+        .values("process", [("MODE", "prod")])
+        .build()
+        .expect("env vars");
 
     assert_eq!(combined.sources().len(), 2);
-    assert_eq!(combined.history("MODE").len(), 3);
-    assert!(
-        combined
-            .issues()
-            .iter()
-            .any(|issue| issue.kind() == &EnvVarIssueKind::DuplicateKey)
-    );
+    assert_eq!(value(&combined, "MODE"), OsStr::new("prod"));
+    assert_eq!(value(&combined, "PORT"), OsStr::new("8080"));
 }
 
 #[test]
-fn dotenv_diagnostics_are_typed_and_value_free() {
+fn dotenv_keeps_the_last_valid_assignment_of_each_name() {
     let directory = tempfile::tempdir().expect("directory");
     let path = directory.path().join(".env");
     std::fs::write(
         &path,
-        b"\xef\xbb\xbfBAD=first\r\nFLAG=true\nFLAG=\"false\" \nBAD LINE\n",
+        "# NOTE=skipped\r\nFLAG=true\r\n  FLAG = no\nFLAG=\"false\" \nBAD LINE\n1BAD=skipped\n\u{2003}MODE='it''s'\u{2003}\nQUOTE=\"\nEMPTY=\n",
     )
     .expect("dotenv");
-    let builder = EnvVars::builder()
-        .duplicate_keys(DuplicateKeyPolicy::Error)
-        .dotenv_file(DotenvFile::required(EnvVarSource::named("fixture"), &path));
-    let env_vars = builder.build().expect("env vars");
-    let kinds = env_vars
-        .issues()
-        .iter()
-        .map(|issue| issue.kind())
+    let env_vars = EnvVars::builder()
+        .dotenv_file(DotenvFile::required(EnvVarSource::named("fixture"), &path))
+        .build()
+        .expect("env vars");
+    let entries = env_vars
+        .entries()
+        .map(|entry| {
+            (
+                entry.key().as_os_str().to_str().unwrap(),
+                entry.value().as_os_str().to_str().unwrap(),
+                entry.line(),
+            )
+        })
         .collect::<Vec<_>>();
 
-    assert!(kinds.contains(&&EnvVarIssueKind::BomPrefix));
-    assert!(kinds.contains(&&EnvVarIssueKind::CrlfLineEnding));
-    assert!(kinds.contains(&&EnvVarIssueKind::MalformedKey));
-    assert!(kinds.contains(&&EnvVarIssueKind::StringBoolean));
-    assert!(kinds.contains(&&EnvVarIssueKind::DuplicateKey));
-    assert!(kinds.contains(&&EnvVarIssueKind::QuotedValue));
-    assert!(kinds.contains(&&EnvVarIssueKind::TrailingWhitespace));
-    assert!(kinds.contains(&&EnvVarIssueKind::MalformedLine));
-    assert!(env_vars.issues().iter().any(|issue| {
-        issue.severity() == EnvVarIssueSeverity::Error
-            && issue.kind().code() == "duplicate-key"
-            && issue.line() == Some(3)
-    }));
-}
-
-#[test]
-fn unicode_whitespace_is_trimmed_from_utf8_dotenv_values() {
-    let directory = tempfile::tempdir().expect("directory");
-    let path = directory.path().join(".env");
-    std::fs::write(&path, "\u{2003}MODE=value\u{2003}\n").expect("dotenv");
-    let builder =
-        EnvVars::builder().dotenv_file(DotenvFile::required(EnvVarSource::named("fixture"), &path));
-    let env_vars = builder.build().expect("env vars");
-
-    assert_eq!(value(&env_vars, "MODE"), OsStr::new("value"));
-    assert!(env_vars.issues().iter().any(|issue| {
-        issue.kind() == &EnvVarIssueKind::TrailingWhitespace && issue.line() == Some(1)
-    }));
+    assert_eq!(
+        entries,
+        [
+            ("EMPTY", "", Some(9)),
+            ("FLAG", "false", Some(4)),
+            ("MODE", "it''s", Some(7)),
+            ("QUOTE", "\"", Some(8)),
+        ]
+    );
 }
 
 #[test]
@@ -202,105 +173,6 @@ fn dotenv_values_preserve_non_utf8_bytes() {
     let source = env_vars.get("OPAQUE").unwrap();
     assert_eq!(source.source().path(), Some(path.as_path()));
     assert_eq!(source.line(), Some(1));
-
-    let view = env_vars.select(&EnvVarSelection::all());
-    let mut command = Command::new("/usr/bin/env");
-    view.replace_command(&mut command);
-    let output = command.output().expect("child environment");
-
-    assert!(output.status.success());
-    assert!(
-        output
-            .stdout
-            .split(|byte| *byte == b'\n')
-            .any(|line| line == b"OPAQUE=before-\xff-after")
-    );
-}
-
-#[test]
-fn exact_and_prefix_selection_return_borrowed_values() {
-    let builder = EnvVars::builder().values(
-        "fixture",
-        [("PATH", "/bin"), ("LC_ALL", "C"), ("SECRET", "hidden")],
-    );
-    let env_vars = builder.build().expect("env vars");
-    let selection = EnvVarSelection::none()
-        .include(EnvVarPattern::exact("PATH").expect("exact"))
-        .include(EnvVarPattern::prefix("LC_").expect("prefix"));
-    let view = env_vars.select(&selection);
-    let pairs = view.iter().collect::<Vec<_>>();
-
-    assert_eq!(pairs.len(), 2);
-    assert!(pairs.iter().any(|(key, _)| *key == OsStr::new("PATH")));
-    assert!(pairs.iter().any(|(key, _)| *key == OsStr::new("LC_ALL")));
-}
-
-#[test]
-fn selection_patterns_reject_invalid_inputs() {
-    for prefix in [OsString::new(), OsString::from("BAD=PREFIX")] {
-        assert!(matches!(
-            EnvVarPattern::prefix(prefix),
-            Err(EnvVarInputError::InvalidPattern { .. })
-        ));
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStringExt;
-
-        assert!(matches!(
-            EnvVarPattern::prefix(OsString::from_vec(b"BAD\0PREFIX".to_vec())),
-            Err(EnvVarInputError::InvalidPattern { .. })
-        ));
-    }
-}
-
-#[test]
-fn command_projection_distinguishes_replacement_from_overlay() {
-    let builder = EnvVars::builder().values("fixture", [("ONLY", "selected")]);
-    let env_vars = builder.build().expect("env vars");
-    let view = env_vars.select(&EnvVarSelection::all());
-
-    let mut replacement = Command::new("program");
-    replacement.env("EXISTING", "value");
-    view.replace_command(&mut replacement);
-    let replacement = replacement.get_envs().collect::<Vec<_>>();
-
-    assert_eq!(replacement.len(), 1);
-    assert_eq!(
-        replacement[0],
-        (OsStr::new("ONLY"), Some(OsStr::new("selected")))
-    );
-
-    let mut overlay = Command::new("program");
-    overlay.env("EXISTING", "value");
-    view.overlay_command(&mut overlay);
-    let overlay = overlay.get_envs().collect::<Vec<_>>();
-
-    assert_eq!(overlay.len(), 2);
-    assert!(overlay.contains(&(OsStr::new("EXISTING"), Some(OsStr::new("value")))));
-    assert!(overlay.contains(&(OsStr::new("ONLY"), Some(OsStr::new("selected")))));
-}
-
-#[cfg(unix)]
-#[test]
-fn selected_values_reach_only_the_child_process() {
-    let before = std::env::vars_os().collect::<Vec<_>>();
-    let builder = EnvVars::builder().values("fixture", [("RIPHT_ENV_CHILD_PROOF", "visible")]);
-    let env_vars = builder.build().expect("env vars");
-    let view = env_vars.select(&EnvVarSelection::all());
-    let mut command = Command::new("/usr/bin/env");
-    view.replace_command(&mut command);
-    let output = command.output().expect("child environment");
-
-    assert!(output.status.success());
-    assert!(
-        output
-            .stdout
-            .split(|byte| *byte == b'\n')
-            .any(|line| line == b"RIPHT_ENV_CHILD_PROOF=visible")
-    );
-    assert_eq!(std::env::vars_os().collect::<Vec<_>>(), before);
 }
 
 #[test]
@@ -313,29 +185,7 @@ fn debug_output_never_contains_environment_values() {
     assert!(!format!("{env_vars:?}").contains(secret));
     assert!(!format!("{:?}", env_vars.get("API_KEY")).contains(secret));
     assert!(!format!("{:?}", EnvVarValue::new(secret).expect("value")).contains(secret));
-    assert!(!format!("{:?}", env_vars.select(&EnvVarSelection::all())).contains(secret));
     assert!(!format!("{:?}", Redactor::new(secret)).contains(secret));
-}
-
-#[test]
-fn immutable_env_vars_support_concurrent_selection() {
-    let builder = EnvVars::builder().values("fixture", [("MODE", "prod")]);
-    let env_vars = Arc::new(builder.build().expect("env vars"));
-    let threads = (0..8)
-        .map(|_| {
-            let env_vars = Arc::clone(&env_vars);
-
-            std::thread::spawn(move || {
-                let view = env_vars.select(&EnvVarSelection::all());
-                assert_eq!(view.iter().count(), 1);
-                assert_eq!(value(&env_vars, "MODE"), OsStr::new("prod"));
-            })
-        })
-        .collect::<Vec<_>>();
-
-    for thread in threads {
-        thread.join().expect("selection thread");
-    }
 }
 
 #[test]
@@ -446,7 +296,6 @@ fn windows_names_compare_case_insensitively_and_preserve_later_spelling() {
         ],
     );
     let env_vars = builder.build().expect("env vars");
-    let selection = EnvVarSelection::none().include(EnvVarPattern::prefix("pä").expect("prefix"));
 
     assert_eq!(env_vars.entries().len(), 2);
     assert_eq!(value(&env_vars, "pÄth"), OsStr::new("second"));
@@ -454,13 +303,6 @@ fn windows_names_compare_case_insensitively_and_preserve_later_spelling() {
         env_vars.get("PÄTH").expect("entry").key().as_os_str(),
         OsStr::new("PÄTH")
     );
-    assert_eq!(env_vars.select(&selection).iter().count(), 1);
-    let (history_key, history) = env_vars
-        .histories()
-        .find(|(key, _)| key.as_os_str() == OsStr::new("PÄTH"))
-        .expect("case-insensitive history");
-    assert_eq!(history_key.as_os_str(), OsStr::new("PÄTH"));
-    assert_eq!(history.len(), 2);
     assert_eq!(
         env_vars
             .get(&later_surrogate)
