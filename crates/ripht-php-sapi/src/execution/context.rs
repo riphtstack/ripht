@@ -1,9 +1,11 @@
 use std::ffi::CString;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::ExecutionError;
-use crate::sapi::{RequestCStrings, ServerVars, path_bytes};
+use crate::sapi::{
+    RequestCStrings, ServerVars, c_path, path_from_bytes, php_path,
+};
 
 /// All inputs needed to run a single PHP script request.
 ///
@@ -94,7 +96,8 @@ pub struct ExecutionContext {
 /// the router handled the request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptRouter {
-    /// Path to the router PHP script.
+    /// Path to the router PHP script, which runs in the process's current
+    /// folder.
     pub script: PathBuf,
     /// When `true`, execute [`ExecutionContext::script_path`] if the router
     /// returns `false`; when `false`, leave the declined request to the host.
@@ -109,6 +112,7 @@ impl ExecutionContext {
     /// [`WebRequest::build`](crate::WebRequest::build) or
     /// [`CliRequest::build`](crate::CliRequest::build) to validate the script
     /// path up front and populate standard `$_SERVER` defaults.
+    #[must_use]
     pub fn script(path: impl Into<PathBuf>) -> Self {
         Self {
             input: Vec::new(),
@@ -126,9 +130,10 @@ impl ExecutionContext {
     ///
     /// Accepts strings or raw byte slices (PHP strings are arbitrary bytes, so
     /// embedded NUL bytes are allowed in ordinary values). A NUL byte in `key`,
-    /// or in `REQUEST_METHOD`, `QUERY_STRING`, `CONTENT_TYPE`, or
-    /// `HTTP_COOKIE` (which PHP reads as C strings), fails the request with
-    /// [`ExecutionError::InvalidServerVariable`].
+    /// or in `REQUEST_METHOD`, `QUERY_STRING`, `CONTENT_TYPE`, `HTTP_COOKIE`, or
+    /// a web request's `HTTP_AUTHORIZATION` (which PHP reads as C strings),
+    /// fails the request with [`ExecutionError::InvalidServerVariable`].
+    #[must_use]
     pub fn var(
         mut self,
         key: impl Into<String>,
@@ -144,12 +149,14 @@ impl ExecutionContext {
     /// Request metadata PHP derives from SAPI fields still applies — for
     /// example, removing `QUERY_STRING` from `$_SERVER` does not stop PHP from
     /// populating `$_GET` from the request's query string.
+    #[must_use]
     pub fn without_var(mut self, key: &str) -> Self {
         self.server_vars.remove(key);
         self
     }
 
     /// Sets multiple `$_SERVER` entries at once. See [`var`](Self::var).
+    #[must_use]
     pub fn vars<I, K, V>(mut self, iter: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
@@ -169,6 +176,7 @@ impl ExecutionContext {
     }
 
     /// Sets the raw request body bytes exposed through `php://input`.
+    #[must_use]
     pub fn input(mut self, bytes: impl Into<Vec<u8>>) -> Self {
         self.input = bytes.into();
         self
@@ -176,6 +184,7 @@ impl ExecutionContext {
 
     /// Adds one environment variable exposed to PHP via `getenv()` and `$_ENV`.
     /// See [`env_vars`](Self::env_vars).
+    #[must_use]
     pub fn env(
         mut self,
         key: impl Into<String>,
@@ -187,6 +196,7 @@ impl ExecutionContext {
     }
 
     /// Adds multiple environment variables at once. See [`env`](Self::env).
+    #[must_use]
     pub fn envs<I, K, V>(mut self, iter: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
@@ -203,6 +213,7 @@ impl ExecutionContext {
     /// Adds a per-request `php.ini` override. See
     /// [`ini_overrides`](Self::ini_overrides) for which settings can change
     /// per request.
+    #[must_use]
     pub fn ini(
         mut self,
         key: impl Into<String>,
@@ -213,11 +224,12 @@ impl ExecutionContext {
         self
     }
 
-    /// The server variables, environment variables and INI overrides as PHP
-    /// takes them, leaving none here.
+    /// The script's translated path, and the server variables, environment
+    /// variables and INI overrides as PHP takes them, leaving none here.
     ///
     /// # Errors
     ///
+    /// [`ExecutionError::InvalidPath`],
     /// [`ExecutionError::InvalidServerVariable`],
     /// [`ExecutionError::InvalidEnvironmentVariable`] or
     /// [`ExecutionError::InvalidIniOverride`] for a NUL byte PHP would read as
@@ -226,6 +238,7 @@ impl ExecutionContext {
         &mut self,
     ) -> Result<RequestCStrings, ExecutionError> {
         Ok(RequestCStrings {
+            path_translated: self.path_translated()?,
             vars: std::mem::take(&mut self.server_vars).into_cstring_pairs()?,
             env_vars: c_string_pairs(
                 std::mem::take(&mut self.env_vars),
@@ -238,17 +251,57 @@ impl ExecutionContext {
         })
     }
 
-    /// Converts [`script_path`](Self::script_path) into a nul-terminated
-    /// [`CString`] for PHP's file loader.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExecutionError::InvalidPath`] if the path contains a NUL byte.
-    pub(crate) fn path_as_cstring(&self) -> Result<CString, ExecutionError> {
-        CString::new(path_bytes(&self.script_path)).map_err(|_| {
-            ExecutionError::InvalidPath("Path contains null byte".to_string())
+    pub(crate) fn primary_script(
+        &self,
+    ) -> Result<PrimaryScript, ExecutionError> {
+        let absolute = if self.server_vars.is_cli() {
+            None
+        } else {
+            self.absolute_script_path()
+        };
+
+        Ok(PrimaryScript {
+            path: c_path(
+                absolute
+                    .as_deref()
+                    .unwrap_or(&self.script_path),
+            )?,
+            folder: absolute
+                .as_deref()
+                .and_then(Path::parent)
+                .map(|folder| php_path(folder).into_owned()),
         })
     }
+
+    /// `None` when only a relative path leads to the script: an absolute one
+    /// can be too long, or pass a folder the process may not enter.
+    fn absolute_script_path(&self) -> Option<PathBuf> {
+        let absolute = std::path::absolute(&self.script_path).ok()?;
+
+        (self.script_path.is_absolute() || absolute.exists())
+            .then_some(absolute)
+    }
+
+    /// The file PHP reads the script's facts from: a web request's
+    /// `SCRIPT_FILENAME`, as in PHP-FPM, else the script's real path, as in
+    /// php-cli. Empty for a command that runs no file.
+    fn path_translated(&self) -> Result<CString, ExecutionError> {
+        match self.server_vars.web_script() {
+            Some(path) => c_path(&path_from_bytes(path)),
+            None => c_path(
+                &dunce::canonicalize(&self.script_path)
+                    .unwrap_or_else(|_| self.script_path.clone()),
+            ),
+        }
+    }
+}
+
+/// The script a request runs.
+pub(crate) struct PrimaryScript {
+    /// The path PHP opens.
+    pub(crate) path: CString,
+    /// The folder a web request runs it in; `None` for the process's own.
+    pub(crate) folder: Option<PathBuf>,
 }
 
 /// Each name and value as a C string; `refused` names the first pair holding
@@ -296,7 +349,7 @@ impl fmt::Debug for ExecutionContext {
 }
 
 /// The name in each `(name, value)` pair, for debug output.
-pub(crate) fn names(pairs: &[(String, String)]) -> Vec<&str> {
+pub(crate) fn names<V>(pairs: &[(String, V)]) -> Vec<&str> {
     pairs
         .iter()
         .map(|(name, _)| name.as_str())
@@ -319,6 +372,17 @@ mod tests {
             format!("{context:?}"),
             r#"ExecutionContext { script_path: "index.php", server_vars: ["HTTP_COOKIE"], input_len: 12, env_vars: ["APP_KEY"], ini_overrides: ["session.save_path"], log_to_stderr: false, router: None, trace_patterns: None }"#
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_script_on_a_network_share_runs_in_a_directory_php_can_read() {
+        let script = ExecutionContext::script(r"\\?\UNC\files\app\index.php")
+            .primary_script()
+            .expect("the script");
+
+        assert_eq!(script.path.as_bytes(), br"\\files\app\index.php");
+        assert_eq!(script.folder.as_deref(), Some(Path::new(r"\\files\app")));
     }
 
     #[test]

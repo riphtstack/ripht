@@ -89,7 +89,7 @@ fn host_call(
         request_id,
         identity,
         status: 200,
-        headers: vec![("content-type".to_string(), content_type.to_string())],
+        headers: vec![("content-type".to_string(), content_type.into())],
     };
     let body = |bytes: Vec<u8>| WorkerResponseFrame::Body {
         request_id,
@@ -541,7 +541,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     request_id,
                     identity,
                     status: 200,
-                    headers: vec![("content-type".to_string(), "application/json".to_string())],
+                    headers: vec![("content-type".to_string(), b"application/json".to_vec())],
                 },
             )?;
             write_frame(
@@ -654,7 +654,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         request_id,
                         identity,
                         status: 200,
-                        headers: vec![("content-type".to_string(), "text/plain".to_string())],
+                        headers: vec![("content-type".to_string(), b"text/plain".to_vec())],
                     },
                 )?;
                 write_frame(
@@ -714,11 +714,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "/sse-304-flush" => 304,
                 _ => 200,
             };
-            let mut headers = vec![("content-type".to_string(), "text/event-stream".to_string())];
+            let mut headers = vec![("content-type".to_string(), b"text/event-stream".to_vec())];
             if status == 205 {
-                headers.push(("content-length".to_string(), "0".to_string()));
+                headers.push(("content-length".to_string(), b"0".to_vec()));
             } else if status == 304 {
-                headers.push(("content-length".to_string(), "42".to_string()));
+                headers.push(("content-length".to_string(), b"42".to_vec()));
             }
             write_frame(
                 &mut output,
@@ -781,8 +781,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     identity,
                     status: 200,
                     headers: vec![
-                        ("content-type".to_string(), "text/event-stream".to_string()),
-                        ("ripht-stream".to_string(), channel.to_string()),
+                        ("content-type".to_string(), b"text/event-stream".to_vec()),
+                        ("ripht-stream".to_string(), channel.into()),
                     ],
                 },
             )?;
@@ -830,7 +830,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     request_id,
                     identity,
                     status: 200,
-                    headers: vec![("content-type".to_string(), "text/plain".to_string())],
+                    headers: vec![("content-type".to_string(), b"text/plain".to_vec())],
                 },
             )?;
             write_frame(
@@ -868,7 +868,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     request_id,
                     identity,
                     status: 200,
-                    headers: vec![("content-type".to_string(), "text/event-stream".to_string())],
+                    headers: vec![("content-type".to_string(), b"text/event-stream".to_vec())],
                 },
             )?;
             write_frame(
@@ -961,10 +961,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         request_id,
                         identity,
                         status: 200,
-                        headers: vec![(
-                            "content-type".to_string(),
-                            "text/event-stream".to_string(),
-                        )],
+                        headers: vec![("content-type".to_string(), b"text/event-stream".to_vec())],
                     },
                 )?;
             }
@@ -978,7 +975,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     request_id,
                     identity,
                     status: 200,
-                    headers: vec![("content-type".to_string(), "text/event-stream".to_string())],
+                    headers: vec![("content-type".to_string(), b"text/event-stream".to_vec())],
                 },
             )?;
             write_frame(
@@ -1035,7 +1032,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     status: 200,
                     headers: vec![(
                         "content-type".to_string(),
-                        "application/octet-stream".to_string(),
+                        b"application/octet-stream".to_vec(),
                     )],
                 },
             )?;
@@ -1105,47 +1102,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         };
 
-        let (status, headers, emit_body) = match path {
+        let (status, headers) = match path {
             "/ordinary" => (
                 201,
                 vec![
-                    ("content-type".to_string(), "text/plain".to_string()),
-                    ("content-length".to_string(), "8".to_string()),
-                    ("set-cookie".to_string(), "one=1".to_string()),
-                    ("set-cookie".to_string(), "two=2".to_string()),
+                    ("content-type".to_string(), b"text/plain".to_vec()),
+                    ("content-length".to_string(), b"8".to_vec()),
+                    ("set-cookie".to_string(), b"one=1".to_vec()),
+                    ("set-cookie".to_string(), b"two=2".to_vec()),
                 ],
-                true,
             ),
-            "/content-length-mismatch" => (
+            "/connection-headers" => (
                 200,
-                vec![("content-length".to_string(), "1".to_string())],
-                true,
+                [
+                    ("Connection", "close"),
+                    ("Keep-Alive", "timeout=5"),
+                    ("Proxy-Connection", "close"),
+                    ("TE", "trailers"),
+                    ("Trailer", "X-Sum"),
+                    ("Upgrade", "h2c"),
+                    ("X-Name", "caf\u{e9}"),
+                ]
+                .map(|(name, value)| (name.to_string(), value.as_bytes().to_vec()))
+                .to_vec(),
             ),
-            "/status-204-empty" => (204, Vec::new(), false),
-            "/status-204-body" => (204, Vec::new(), true),
-            "/status-205-empty" => (
-                205,
-                vec![("content-length".to_string(), "0".to_string())],
-                false,
+            "/content-length-mismatch" => {
+                (200, vec![("content-length".to_string(), b"1".to_vec())])
+            }
+            "/transfer-encoding" => (
+                200,
+                vec![("transfer-encoding".to_string(), b"chunked".to_vec())],
             ),
-            "/status-205-body" => (205, Vec::new(), true),
-            "/status-304-empty" => (
-                304,
-                vec![("content-length".to_string(), "42".to_string())],
-                false,
+            "/status-204" => (204, vec![("content-length".to_string(), b"0".to_vec())]),
+            "/status-205" => (205, vec![("content-length".to_string(), b"9".to_vec())]),
+            "/status-304" => (304, vec![("content-length".to_string(), b"42".to_vec())]),
+            "/sse-end-barrier" => (
+                200,
+                vec![("content-type".to_string(), b"text/event-stream".to_vec())],
             ),
-            "/status-304-body" => (
-                304,
-                vec![("content-length".to_string(), "42".to_string())],
-                true,
-            ),
-            "/status-404" => (404, Vec::new(), true),
-            "/status-500" => (500, Vec::new(), true),
-            "/status-mismatch" => (200, Vec::new(), true),
+            "/status-404" => (404, Vec::new()),
+            "/status-500" => (500, Vec::new()),
+            "/status-mismatch" => (200, Vec::new()),
             _ => (
                 200,
-                vec![("content-type".to_string(), "text/plain".to_string())],
-                true,
+                vec![("content-type".to_string(), b"text/plain".to_vec())],
             ),
         };
         let body = match path {
@@ -1162,16 +1162,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 headers,
             },
         )?;
-        if emit_body {
-            write_frame(
-                &mut output,
-                &WorkerResponseFrame::Body {
-                    request_id,
-                    identity,
-                    bytes: body,
-                },
-            )?;
-        }
+        write_frame(
+            &mut output,
+            &WorkerResponseFrame::Body {
+                request_id,
+                identity,
+                bytes: body,
+            },
+        )?;
         if path == "/ordinary-barrier" {
             marker_event(marker.as_ref(), "ordinary_body")?;
             wait_for_signal(marker.as_ref(), "ordinary_end")?;
@@ -1183,7 +1181,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 identity,
             },
         )?;
-        if path == "/response-end-barrier" {
+        if matches!(path, "/response-end-barrier" | "/sse-end-barrier") {
             marker_event(marker.as_ref(), "response_end")?;
             wait_for_signal(marker.as_ref(), "done")?;
         }

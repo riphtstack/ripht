@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 echo "FOO env: " . getenv('FOO') . "\n";
 echo "HELLO env: " . getenv('HELLO') . "\n";
 echo "memory_limit: " . ini_get('memory_limit') . "\n";

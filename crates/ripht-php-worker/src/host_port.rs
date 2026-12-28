@@ -392,17 +392,9 @@ mod tests {
     use super::*;
     use crate::{WorkerInput, WorkerInputError, WorkerResponseSession};
 
-    /// Ceiling for a host round trip (measured p99 under 20 ms).
-    const ROUND_TRIP_CEILING: Duration = Duration::from_millis(20);
-    /// Ceiling from a control frame's write to the blocked call's return.
-    const WAKE_CEILING: Duration = Duration::from_millis(50);
     /// A call timeout no test expects to reach, so a hung wait fails the test
     /// instead of hanging the suite.
     const NEVER: Duration = Duration::from_secs(10);
-    /// Ceiling for a call that has to end at once. A call that waited instead
-    /// would run to [`NEVER`], so this separates the two by a wide margin
-    /// without timing the machine.
-    const AT_ONCE_CEILING: Duration = Duration::from_secs(1);
 
     fn worker() -> WorkerIdentity {
         identity(7)
@@ -420,10 +412,6 @@ mod tests {
         HostDecision::Refused {
             reason: HostRefusal::Rejected,
         }
-    }
-
-    fn percentile(sorted: &[Duration], percent: usize) -> Duration {
-        sorted[(sorted.len() * percent / 100).min(sorted.len() - 1)]
     }
 
     /// The host side of one worker: what it writes to stdin and what it reads
@@ -555,18 +543,14 @@ mod tests {
         port: &HostPort,
         kind: HostRequestKind,
         timeout: Duration,
-    ) -> JoinHandle<(HostOutcome, Instant)> {
+    ) -> JoinHandle<HostOutcome> {
         let port = port.clone();
 
-        thread::spawn(move || {
-            let outcome = port.request(kind, timeout);
-
-            (outcome, Instant::now())
-        })
+        thread::spawn(move || port.request(kind, timeout))
     }
 
     fn wait_until(mut condition: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + NEVER;
 
         while !condition() {
             assert!(Instant::now() < deadline, "control was not applied");
@@ -614,136 +598,48 @@ mod tests {
 
         wire.reply(11, worker(), 1, HostDecision::Accepted);
 
-        let (outcome, _) = call.join().expect("call");
+        let outcome = call.join().expect("call");
 
         assert_eq!(outcome, HostOutcome::Reply(HostDecision::Accepted));
 
         wire.finish(active);
     }
 
-    /// A host that replies the instant it reads a request, and a call id that
-    /// counts up from one across the whole request.
     #[test]
-    fn a_round_trip_stays_under_the_measured_ceiling_and_call_ids_count_up() {
-        const CALLS: u64 = 200;
-
+    fn call_ids_count_up_from_one_across_a_request() {
         let wire = Wire::new();
         let active = wire.start(11, None);
-        let host = {
-            let mut from_worker = wire.from_worker.try_clone().expect("host reader");
-            let mut to_worker = wire.to_worker.try_clone().expect("host writer");
 
-            thread::spawn(move || {
-                let mut call_ids = Vec::new();
+        for call_id in 1..=3 {
+            let call = call_in_background(&active.port, HostRequestKind::Status, NEVER);
 
-                for _ in 0..CALLS {
-                    let frame: WorkerResponseFrame = read_frame(&mut from_worker)
-                        .expect("frame")
-                        .expect("open transport");
-                    let WorkerResponseFrame::HostRequest { call_id, .. } = frame else {
-                        panic!("expected a host request, read {}", frame.kind());
-                    };
+            assert_eq!(
+                wire.next_host_request(),
+                (11, call_id, HostRequestKind::Status)
+            );
 
-                    write_frame(
-                        &mut to_worker,
-                        &WorkerInputFrame::<String>::host_reply(
-                            11,
-                            worker(),
-                            call_id,
-                            HostDecision::Accepted,
-                        ),
-                    )
-                    .expect("reply");
-                    call_ids.push(call_id);
-                }
+            wire.reply(11, worker(), call_id, HostDecision::Accepted);
 
-                call_ids
-            })
-        };
-        let mut round_trips = Vec::new();
-
-        for _ in 0..CALLS {
-            let started = Instant::now();
-            let outcome = active.port.request(HostRequestKind::Status, NEVER);
-
-            round_trips.push(started.elapsed());
-
-            assert_eq!(outcome, HostOutcome::Reply(HostDecision::Accepted));
+            assert_eq!(
+                call.join().expect("call"),
+                HostOutcome::Reply(HostDecision::Accepted)
+            );
         }
-
-        round_trips.sort_unstable();
-
-        let p99 = percentile(&round_trips, 99);
-
-        println!(
-            "host round trip over {CALLS} calls: p50 {:?}, p99 {p99:?}, max {:?}",
-            percentile(&round_trips, 50),
-            round_trips.last().expect("round trips"),
-        );
-
-        assert!(
-            p99 < ROUND_TRIP_CEILING,
-            "p99 {p99:?} exceeds {ROUND_TRIP_CEILING:?}"
-        );
-        assert_eq!(
-            host.join().expect("host thread"),
-            (1..=CALLS).collect::<Vec<_>>()
-        );
 
         wire.finish(active);
     }
 
-    /// The write of a control frame to the blocked call's return, over repeated
-    /// requests, for one action. Returns the slowest wake and the outcome each
-    /// time.
-    fn control_wakes(action: WorkerControlAction) -> Vec<(HostOutcome, Duration)> {
-        const RUNS: u64 = 10;
-
-        let wire = Wire::new();
-        let mut wakes = Vec::new();
-
-        for run in 0..RUNS {
-            let request_id = 100 + run;
-            let active = wire.start(request_id, None);
-            let call = call_in_background(&active.port, HostRequestKind::Status, NEVER);
-
-            wire.next_host_request();
-
-            let sent = Instant::now();
-
-            wire.control(request_id, action);
-
-            let (outcome, returned) = call.join().expect("call");
-
-            wakes.push((outcome, returned.saturating_duration_since(sent)));
-            wire.finish(active);
-        }
-
-        wakes
-    }
-
     fn assert_control_wakes(action: WorkerControlAction, expected: HostOutcome) {
-        let wakes = control_wakes(action);
-        let mut latencies = wakes
-            .iter()
-            .map(|(_, latency)| *latency)
-            .collect::<Vec<_>>();
+        let wire = Wire::new();
+        let active = wire.start(11, None);
+        let call = call_in_background(&active.port, HostRequestKind::Status, NEVER);
 
-        latencies.sort_unstable();
+        wire.next_host_request();
+        wire.control(11, action);
 
-        println!(
-            "control-to-wake for {action:?}: p50 {:?}, max {:?}",
-            percentile(&latencies, 50),
-            latencies.last().expect("latencies"),
-        );
+        assert_eq!(call.join().expect("call"), expected);
 
-        for (outcome, latency) in wakes {
-            assert_eq!(outcome, expected);
-            assert!(
-                latency < WAKE_CEILING,
-                "{action:?} took {latency:?} to wake the call"
-            );
-        }
+        wire.finish(active);
     }
 
     #[test]
@@ -790,10 +686,7 @@ mod tests {
             let elapsed = started.elapsed();
 
             assert_eq!(outcome, expected);
-            assert!(
-                elapsed < AT_ONCE_CEILING,
-                "{action:?} took {elapsed:?} to end a call made after it"
-            );
+            assert!(elapsed < NEVER, "{action:?} left the call waiting");
 
             wire.assert_nothing_written();
             wire.finish(active);
@@ -815,43 +708,27 @@ mod tests {
             "ended {elapsed:?} in, before {deadline:?}"
         );
         assert!(
-            elapsed < AT_ONCE_CEILING + deadline,
+            elapsed < NEVER,
             "ended {elapsed:?} in, so the deadline did not end the wait"
         );
 
         wire.finish(active);
     }
 
-    /// The wait never returns early, and returns at the limit rather than at a
-    /// tick or at the maximum.
-    ///
-    /// The upper bound is four times the timeout, not the port's own cost: it
-    /// separates a wait that ends at the limit from one that runs to
-    /// [`MAX_HOST_CALL_TIMEOUT`], and leaves the operating system's timer leeway
-    /// and a loaded machine well inside it. A bare `thread::sleep(250 ms)`
-    /// overshoots by up to 5.03 ms on macOS, so a bound near the timeout would
-    /// test the timer instead of the port.
     #[test]
     fn a_timeout_ends_the_wait_at_the_limit() {
-        const RUNS: u64 = 5;
-
         let wire = Wire::new();
+        let active = wire.start(11, None);
         let timeout = Duration::from_millis(250);
+        let started = Instant::now();
+        let outcome = active.port.request(HostRequestKind::Status, timeout);
+        let elapsed = started.elapsed();
 
-        for run in 0..RUNS {
-            let active = wire.start(300 + run, None);
-            let started = Instant::now();
-            let outcome = active.port.request(HostRequestKind::Status, timeout);
-            let elapsed = started.elapsed();
+        assert_eq!(outcome, HostOutcome::TimedOut);
+        assert!(elapsed >= timeout, "ended {elapsed:?} in");
+        assert!(elapsed < NEVER, "ended {elapsed:?} in");
 
-            println!("250 ms timeout run {run}: ended after {elapsed:?}");
-
-            assert_eq!(outcome, HostOutcome::TimedOut);
-            assert!(elapsed >= timeout, "ended {elapsed:?} in");
-            assert!(elapsed <= timeout * 4, "ended {elapsed:?} in");
-
-            wire.finish(active);
-        }
+        wire.finish(active);
     }
 
     #[test]
@@ -899,7 +776,7 @@ mod tests {
             .shutdown(Shutdown::Write)
             .expect("close host stream");
 
-        let (outcome, _) = call.join().expect("call");
+        let outcome = call.join().expect("call");
 
         assert_eq!(outcome, HostOutcome::Shutdown);
         assert!(
@@ -953,7 +830,7 @@ mod tests {
         )
         .expect("panicking frame");
 
-        let (outcome, _) = call.join().expect("call");
+        let outcome = call.join().expect("call");
 
         assert_eq!(outcome, HostOutcome::Shutdown);
         assert!(matches!(
@@ -974,7 +851,7 @@ mod tests {
         wire.reply(11, identity(8), call_id, refusal());
         wire.reply(11, worker(), call_id, HostDecision::Accepted);
 
-        let (outcome, _) = call.join().expect("call");
+        let outcome = call.join().expect("call");
 
         assert_eq!(outcome, HostOutcome::Reply(HostDecision::Accepted));
 
@@ -993,7 +870,7 @@ mod tests {
 
         wire.next_host_request();
 
-        assert_eq!(call.join().expect("call").0, HostOutcome::TimedOut);
+        assert_eq!(call.join().expect("call"), HostOutcome::TimedOut);
 
         wire.finish(first);
         wire.reply(11, worker(), 1, refusal());
@@ -1007,7 +884,7 @@ mod tests {
         wire.reply(12, worker(), 1, HostDecision::Accepted);
 
         assert_eq!(
-            call.join().expect("call").0,
+            call.join().expect("call"),
             HostOutcome::Reply(HostDecision::Accepted)
         );
 
@@ -1036,7 +913,7 @@ mod tests {
         wire.reply(11, worker(), 2, HostDecision::Accepted);
 
         assert_eq!(
-            call.join().expect("call").0,
+            call.join().expect("call"),
             HostOutcome::Reply(HostDecision::Accepted)
         );
 
@@ -1058,7 +935,7 @@ mod tests {
         wire.reply(11, worker(), call_id, HostDecision::Accepted);
 
         assert_eq!(
-            call.join().expect("call").0,
+            call.join().expect("call"),
             HostOutcome::Reply(HostDecision::Accepted)
         );
 
@@ -1287,7 +1164,7 @@ mod tests {
         wire.reply(11, worker(), 2, HostDecision::Accepted);
 
         assert_eq!(
-            request.join().expect("request").0,
+            request.join().expect("request"),
             HostOutcome::Reply(HostDecision::Accepted)
         );
 

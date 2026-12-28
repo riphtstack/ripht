@@ -200,7 +200,7 @@ mod private_echo_worker {
                     request_id,
                     identity,
                     status: 200,
-                    headers: vec![("content-type".to_string(), "application/json".to_string())],
+                    headers: vec![("content-type".to_string(), b"application/json".to_vec())],
                 },
             )?;
             write_frame(

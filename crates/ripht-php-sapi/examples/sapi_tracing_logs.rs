@@ -3,7 +3,7 @@
 //! sessions), see `function_tracing.rs`.
 //!
 //! To see logs, run with `RUST_LOG` set to a level (info, debug, trace):
-//! `RUST_LOG=debug cargo run --example sapi_tracing_logs --features tracing`
+//! `RUST_LOG=debug cargo run -p ripht-php-sapi --example sapi_tracing_logs --features tracing`
 
 use std::path::PathBuf;
 

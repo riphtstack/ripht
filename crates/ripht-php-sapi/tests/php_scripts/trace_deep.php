@@ -1,13 +1,8 @@
 <?php
 
-// Drives the tracer past its depth cap, which is the only way to exercise the
-// path where a `begin` is dropped but its matching `end` still fires.
-//
-// Without a guard, that `end` pops whatever is on top of the shadow stack —
-// closing a node that belongs to a different frame. The resulting tree still
-// has plausible names in a plausible order, which is exactly why this needs a
-// test rather than a reading.
+declare(strict_types=1);
 
+// A recursion deeper than the tracer records.
 namespace Deep;
 
 class Recur

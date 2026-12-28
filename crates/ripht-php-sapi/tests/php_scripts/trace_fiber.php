@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 namespace FiberTrace;
 
+use Fiber;
+
 function lane_child(): void
 {
-    \Fiber::suspend();
+    Fiber::suspend();
 }
 
 function lane_after(): void
@@ -27,7 +29,7 @@ function main_between(): void
 
 function root(): void
 {
-    $fiber = new \Fiber(lane_root(...));
+    $fiber = new Fiber(lane_root(...));
     $fiber->start();
     main_between();
     $fiber->resume();

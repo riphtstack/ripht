@@ -1,4 +1,7 @@
 //! Register and execute a Rust native function from PHP through the facade.
+//!
+//! Run from the workspace root:
+//! `cargo run -p ripht --example native_php_function --features native`
 
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -55,7 +58,7 @@ fn native_functions() -> &'static [Function] {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     native::Registrations::new()
         .functions(native_functions())
-        .configure(SapiConfig::new().sapi_name("cli"))?;
+        .configure(SapiConfig::new())?;
 
     let result = Engine::execute(WebRequest::get().build(example_script("native_function.php"))?)?;
     let body = result.text();

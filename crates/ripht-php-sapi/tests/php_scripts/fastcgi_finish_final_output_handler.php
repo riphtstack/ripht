@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 ob_start(static function (string $body): string {
     return "{$body}|final";
 });

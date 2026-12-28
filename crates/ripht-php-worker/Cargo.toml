@@ -14,7 +14,6 @@ readme = "README.md"
 [dependencies]
 dunce.workspace = true
 http.workspace = true
-mime.workspace = true
 ripht-php-sapi.workspace = true
 ripht-php-protocol.workspace = true
 serde.workspace = true

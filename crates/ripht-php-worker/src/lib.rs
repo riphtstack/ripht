@@ -79,7 +79,7 @@ mod worker_response;
 use std::path::{Component, Path, PathBuf};
 
 use http::header::{
-    AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST, PROXY_AUTHORIZATION, TE,
+    AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, PROXY_AUTHORIZATION, TE,
     TRAILER, TRANSFER_ENCODING, UPGRADE,
 };
 use http::{HeaderName, HeaderValue, Method, Request, Uri};
@@ -180,10 +180,6 @@ pub fn execution_context(frame: &PhpRequestFrame) -> Result<ExecutionContext, Re
     }
 
     let mut context = request.build(script).map_err(RequestMapError::Sapi)?;
-    // The app's php.ini decides error display and logging, as under PHP-FPM.
-    context
-        .ini_overrides
-        .retain(|(name, _)| !matches!(name.as_str(), "display_errors" | "log_errors"));
     if development.is_some() {
         // php's development server names the path info in `PHP_SELF`, and
         // sets `QUERY_STRING` only for a request that has one.
@@ -194,8 +190,6 @@ pub fn execution_context(frame: &PhpRequestFrame) -> Result<ExecutionContext, Re
         if frame.query_string().is_empty() {
             context = context.without_var("QUERY_STRING");
         }
-        // php.ini and `-d` decide, as in php -S; no per-request overrides.
-        context.ini_overrides.clear();
     }
     if let Some(router) = router {
         context.router = Some(ScriptRouter {
@@ -265,7 +259,7 @@ struct HeaderProjection {
 
 struct FieldLines {
     name: HeaderName,
-    values: Vec<String>,
+    values: Vec<HeaderValue>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -303,26 +297,16 @@ fn project_headers(
             continue;
         }
 
-        let value = if field.name == CONTENT_TYPE {
-            if field.values.len() != 1 {
-                return Err(RequestMapError::AmbiguousSingletonHeader(field.name));
-            }
-            field.values[0]
-                .parse::<mime::Mime>()
-                .map_err(|_| RequestMapError::InvalidContentType)?;
-            field.values[0].clone()
-        } else if field.name == AUTHORIZATION || field.name == PROXY_AUTHORIZATION {
-            if field.values.len() != 1 {
-                return Err(RequestMapError::AmbiguousSingletonHeader(field.name));
-            }
-            field.values[0].clone()
-        } else if field.name == COOKIE {
-            field.values.join("; ")
-        } else {
-            field.values.join(", ")
-        };
-
-        headers.insert(field.name, HeaderValue::from_str(&value)?);
+        if matches!(
+            field.name,
+            CONTENT_TYPE | AUTHORIZATION | PROXY_AUTHORIZATION
+        ) && field.values.len() != 1
+        {
+            return Err(RequestMapError::AmbiguousSingletonHeader(field.name));
+        }
+        for value in field.values {
+            headers.append(&field.name, value);
+        }
     }
 
     if let Some(authority) = &authority {
@@ -464,16 +448,13 @@ fn field_lines(headers: &[(String, Vec<u8>)]) -> Result<Vec<FieldLines>, Request
     for (name, value) in headers {
         let name = HeaderName::from_bytes(name.as_bytes())?;
         let value = HeaderValue::from_bytes(value)?;
-        let value = value
-            .to_str()
-            .map_err(|_| RequestMapError::NonTextHeader(name.clone()))?;
 
         if let Some(field) = fields.iter_mut().find(|field| field.name == name) {
-            field.values.push(value.to_string());
+            field.values.push(value);
         } else {
             fields.push(FieldLines {
                 name,
-                values: vec![value.to_string()],
+                values: vec![value],
             });
         }
     }
@@ -494,8 +475,7 @@ fn host_authority(
         return Err(RequestMapError::EmptyAuthority);
     }
 
-    host.values[0]
-        .parse()
+    http::uri::Authority::try_from(host.values[0].as_bytes())
         .map(Some)
         .map_err(RequestMapError::Authority)
 }
@@ -569,8 +549,9 @@ fn excluded_headers(
             if let Some(transfer_encoding) = transfer_encoding
                 && (transfer_encoding.values.len() != 1
                     || !transfer_encoding.values[0]
-                        .trim()
-                        .eq_ignore_ascii_case("chunked"))
+                        .as_bytes()
+                        .trim_ascii()
+                        .eq_ignore_ascii_case(b"chunked"))
             {
                 return Err(RequestMapError::InvalidTransferEncoding);
             }
@@ -589,32 +570,33 @@ fn excluded_headers(
     ];
 
     if let Some(connection) = field(fields, &CONNECTION) {
-        for value in &connection.values {
-            for option in value.split(',').map(str::trim) {
-                let option = HeaderName::from_bytes(option.as_bytes())
-                    .map_err(|_| RequestMapError::InvalidConnectionOption(option.to_string()))?;
-                if is_protected_connection_option(&option) {
-                    return Err(RequestMapError::ProtectedConnectionOption(option));
-                }
-                excluded.push(option);
+        for option in list_members(&connection.values).filter(|option| !option.is_empty()) {
+            let option = HeaderName::from_bytes(option).map_err(|_| {
+                RequestMapError::InvalidConnectionOption(
+                    String::from_utf8_lossy(option).into_owned(),
+                )
+            })?;
+            if is_protected_connection_option(&option) {
+                return Err(RequestMapError::ProtectedConnectionOption(option));
             }
+            excluded.push(option);
         }
     }
 
     Ok(excluded)
 }
 
-fn only_trailers(values: &[String]) -> bool {
-    let mut members = values
+/// The comma-separated members of a list field, over all its lines. Some may
+/// be empty, which RFC 9110 (section 5.6.1.2) has a recipient ignore.
+fn list_members(values: &[HeaderValue]) -> impl Iterator<Item = &[u8]> {
+    values
         .iter()
-        .flat_map(|value| value.split(','))
-        .map(str::trim);
-    let Some(first) = members.next() else {
-        return false;
-    };
+        .flat_map(|value| value.as_bytes().split(|&byte| byte == b','))
+        .map(<[u8]>::trim_ascii)
+}
 
-    first.eq_ignore_ascii_case("trailers")
-        && members.all(|member| member.eq_ignore_ascii_case("trailers"))
+fn only_trailers(values: &[HeaderValue]) -> bool {
+    list_members(values).all(|member| member.is_empty() || member.eq_ignore_ascii_case(b"trailers"))
 }
 
 fn is_protected_connection_option(name: &HeaderName) -> bool {
@@ -665,29 +647,28 @@ fn ensure_no_cgi_collisions(
 }
 
 fn cgi_name(name: &HeaderName) -> String {
-    let name = name.as_str().to_uppercase().replace('-', "_");
+    let name = name.as_str().to_ascii_uppercase().replace('-', "_");
     match name.as_str() {
         "CONTENT_LENGTH" | "CONTENT_TYPE" => name,
         _ => format!("HTTP_{name}"),
     }
 }
 
-fn ensure_content_length(values: &[String], body_length: usize) -> Result<(), RequestMapError> {
+fn ensure_content_length(
+    values: &[HeaderValue],
+    body_length: usize,
+) -> Result<(), RequestMapError> {
     let mut declared = None;
-    for value in values {
-        for member in value.split(',').map(str::trim) {
-            if member.is_empty() || !member.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err(RequestMapError::InvalidContentLength);
-            }
-
-            let length = member
-                .parse::<usize>()
-                .map_err(|_| RequestMapError::InvalidContentLength)?;
-            if declared.is_some_and(|declared| declared != length) {
-                return Err(RequestMapError::AmbiguousContentLength);
-            }
-            declared = Some(length);
+    for member in list_members(values) {
+        let length = std::str::from_utf8(member)
+            .ok()
+            .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|digits| digits.parse::<usize>().ok())
+            .ok_or(RequestMapError::InvalidContentLength)?;
+        if declared.is_some_and(|declared| declared != length) {
+            return Err(RequestMapError::AmbiguousContentLength);
         }
+        declared = Some(length);
     }
 
     if declared != Some(body_length) {
@@ -723,9 +704,6 @@ pub enum RequestMapError {
     /// A header value is invalid.
     #[error(transparent)]
     HeaderValue(#[from] http::header::InvalidHeaderValue),
-    /// A header cannot be represented as a CGI string.
-    #[error("request header `{0}` is not valid text")]
-    NonTextHeader(HeaderName),
     /// An HTTP/1.1 request omitted its required Host field.
     #[error("HTTP/1.1 request is missing its Host field")]
     MissingHost,
@@ -790,9 +768,6 @@ pub enum RequestMapError {
     /// A singleton request header was repeated.
     #[error("singleton request header `{0}` was repeated")]
     AmbiguousSingletonHeader(HeaderName),
-    /// A Content-Type field was not a valid media type.
-    #[error("request Content-Type is invalid")]
-    InvalidContentType,
     /// A Content-Length field was not a decimal length.
     #[error("request Content-Length is invalid")]
     InvalidContentLength,
@@ -874,7 +849,6 @@ impl RequestMapError {
             | Self::Uri(_)
             | Self::HeaderName(_)
             | Self::HeaderValue(_)
-            | Self::NonTextHeader(_)
             | Self::MissingHost
             | Self::AmbiguousHost
             | Self::AuthorityHostMismatch
@@ -895,7 +869,6 @@ impl RequestMapError {
             | Self::InvalidConnectionOption(_)
             | Self::ProtectedConnectionOption(_)
             | Self::AmbiguousSingletonHeader(_)
-            | Self::InvalidContentType
             | Self::InvalidContentLength
             | Self::AmbiguousContentLength
             | Self::ContentLengthMismatch { .. }
@@ -1011,7 +984,7 @@ mod tests {
         let router_path = dunce::canonicalize(&router).unwrap();
 
         let mut value = frame_value(&root, &script);
-        value["development_server"] = json!({ "router": null });
+        value["development_server"] = json!({ "router": null, "links_leave_root": false });
         let context = execution_context(&serde_json::from_value(value).unwrap()).expect("plain");
         // PHP registers the variables in order, so the last `PHP_SELF` is the one
         // the script sees.
@@ -1024,7 +997,7 @@ mod tests {
         assert_eq!(context.router, None);
 
         let mut value = frame_value(&root, &script);
-        value["development_server"] = json!({ "router": {
+        value["development_server"] = json!({ "links_leave_root": false, "router": {
             "script": router, "runs_script_on_decline": true, "target_found": true
         }});
         let context = execution_context(&serde_json::from_value(value).unwrap()).expect("script");
@@ -1040,7 +1013,7 @@ mod tests {
         // A router that hands on to a script still needs that script inside
         // the document root.
         let mut value = frame_value(&root, &router);
-        value["development_server"] = json!({ "router": {
+        value["development_server"] = json!({ "links_leave_root": false, "router": {
             "script": router, "runs_script_on_decline": true, "target_found": true
         }});
         assert!(matches!(
@@ -1050,7 +1023,7 @@ mod tests {
 
         // Nothing found: the router is the script php names.
         let mut value = frame_value(&root, &root);
-        value["development_server"] = json!({ "router": {
+        value["development_server"] = json!({ "links_leave_root": false, "router": {
             "script": router, "runs_script_on_decline": false, "target_found": false
         }});
         let context = execution_context(&serde_json::from_value(value).unwrap()).expect("router");
@@ -1159,19 +1132,8 @@ mod tests {
             )
         );
         assert_eq!(context.input, b"{}");
-        // Mapping projects the request and nothing else. It contributes no
-        // environment at all, and the ini it carries is the web-request defaults
-        // the SAPI supplies — never a vendor namespace, which is what a consumer
-        // leaking its own configuration through the mapping would look like.
         assert!(context.env_vars.is_empty());
-        assert!(
-            context
-                .ini_overrides
-                .iter()
-                .all(|(name, _)| !name.contains('.')),
-            "request mapping introduced a namespaced ini key: {:?}",
-            context.ini_overrides
-        );
+        assert_eq!(context.ini_overrides, []);
     }
 
     #[test]
@@ -1313,23 +1275,46 @@ mod tests {
     }
 
     #[test]
+    fn header_values_reach_php_byte_for_byte() {
+        let temp = tempdir().expect("temporary app");
+        let root = temp.path().join("public");
+        fs::create_dir(&root).expect("public directory");
+        let script = root.join("index.php");
+        fs::write(&script, "<?php").expect("PHP script");
+        let mut value = frame_value(&root, &script);
+        value["headers"][5][1] = json!(b"not a media type; \xe9");
+        for (name, bytes) in [
+            ("x-binary", b"\xff".as_slice()),
+            ("cookie", "city=Orléans".as_bytes()),
+            ("authorization", b"Basic \xe9"),
+        ] {
+            add_header(&mut value, name, bytes);
+        }
+
+        let context =
+            execution_context(&serde_json::from_value(value).unwrap()).expect("execution context");
+
+        for expected in [
+            ("CONTENT_TYPE", b"not a media type; \xe9".as_slice()),
+            ("HTTP_X_BINARY", b"\xff"),
+            ("HTTP_COOKIE", "first=1; second=2; city=Orléans".as_bytes()),
+            ("HTTP_AUTHORIZATION", b"Basic \xe9"),
+        ] {
+            assert!(
+                context.server_vars().any(|variable| variable == expected),
+                "{}",
+                expected.0
+            );
+        }
+    }
+
+    #[test]
     fn rejects_invalid_headers_host_cardinality_and_missing_connection() {
         let temp = tempdir().expect("temporary app");
         let root = temp.path().join("public");
         fs::create_dir(&root).expect("public directory");
         let script = root.join("index.php");
         fs::write(&script, "<?php").expect("PHP script");
-
-        let mut value = frame_value(&root, &script);
-        value["headers"]
-            .as_array_mut()
-            .expect("headers")
-            .push(json!(["x-binary", [255]]));
-        let frame = serde_json::from_value(value).expect("request frame");
-        assert!(matches!(
-            execution_context(&frame),
-            Err(RequestMapError::NonTextHeader(_))
-        ));
 
         let mut value = frame_value(&root, &script);
         value["headers"]
@@ -1760,6 +1745,24 @@ mod tests {
             assert_eq!(server_var(&context, name), None);
         }
 
+        for (protocol, name, bytes) in [
+            ("HTTP/1.1", "connection", b"close,".as_slice()),
+            ("HTTP/1.1", "connection", b", x-remove ,, close"),
+            ("HTTP/1.1", "connection", b""),
+            ("HTTP/2.0", "te", b"trailers, "),
+            ("HTTP/2.0", "te", b""),
+        ] {
+            let mut value = if protocol == "HTTP/2.0" {
+                modern_frame_value(&root, &script, protocol)
+            } else {
+                frame_value(&root, &script)
+            };
+            add_header(&mut value, name, bytes);
+            let frame = serde_json::from_value(value).expect("request frame");
+            let mapped = execution_context(&frame);
+            assert!(mapped.is_ok(), "{name}: {mapped:?}");
+        }
+
         let mut value = frame_value(&root, &script);
         add_header(&mut value, "connection", b"bad option");
         let frame = serde_json::from_value(value).expect("request frame");
@@ -1840,16 +1843,6 @@ mod tests {
         assert!(matches!(
             execution_context(&frame),
             Err(RequestMapError::AmbiguousSingletonHeader(name)) if name == CONTENT_TYPE
-        ));
-
-        let mut value = frame_value(&root, &script);
-        value["headers"][5][1] = json!([
-            110, 111, 116, 32, 97, 32, 109, 101, 100, 105, 97, 32, 116, 121, 112, 101
-        ]);
-        let frame = serde_json::from_value(value).expect("request frame");
-        assert!(matches!(
-            execution_context(&frame),
-            Err(RequestMapError::InvalidContentType)
         ));
 
         let mut value = frame_value(&root, &script);

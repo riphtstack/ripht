@@ -57,10 +57,11 @@ impl StaticFileError {
 /// conditional checks (`304 Not Modified`, `412 Precondition Failed`), single
 /// byte ranges (`206 Partial Content`, `416 Range Not Satisfiable`), and
 /// `Content-Encoding` / `Vary: Accept-Encoding` headers for precompressed
-/// `.br`, `.gz`, and `.zst` siblings. Opens files relative to the `public/`
-/// directory handle so paths cannot escape via symlinks unless
+/// `.br`, `.gz`, and `.zst` siblings. Opens the file the resolver checked, below
+/// the `public/` directory handle and through no symlink. Only
 /// [`ServeMode::DevelopmentServer`](crate::ServeMode::DevelopmentServer) with
-/// [`SymlinkPolicy::Allow`] explicitly permits it.
+/// [`SymlinkPolicy::Allow`](crate::SymlinkPolicy::Allow) opens the requested
+/// path as it is.
 ///
 /// # Errors
 ///
@@ -161,41 +162,13 @@ pub(super) fn runtime_error_response(error: RuntimeError) -> Response {
     }
 }
 
-pub(super) fn request_body_error_response(error: RequestBodyError) -> Response {
-    let RequestBodyError::Read(error) = error else {
-        return text_response(
-            StatusCode::BAD_REQUEST,
-            "request trailers are not supported\n",
-        );
-    };
-    let status = body_read_error_status(error.as_ref());
-
-    if status == StatusCode::PAYLOAD_TOO_LARGE {
-        text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large\n")
-    } else {
-        text_response(StatusCode::BAD_REQUEST, "invalid request body\n")
-    }
-}
-
-pub(super) fn body_timeout_response() -> Response {
-    text_response(StatusCode::REQUEST_TIMEOUT, "request body timed out\n")
-}
-
-pub(super) fn body_read_error_status(error: &(dyn std::error::Error + 'static)) -> StatusCode {
-    if error.is::<LengthLimitError>() {
-        StatusCode::PAYLOAD_TOO_LARGE
-    } else {
-        StatusCode::BAD_REQUEST
-    }
-}
-
 pub(super) fn redirect_response(status: u16, location: &str) -> Response {
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::FOUND);
     let mut response = Response::builder()
         .status(status)
         .body(Body::empty())
         .expect("redirect response status and body are valid");
-    let Ok(location) = HeaderValue::from_str(location) else {
+    let Ok(location) = HeaderValue::from_bytes(location.as_bytes()) else {
         return text_response(StatusCode::BAD_REQUEST, "invalid redirect location\n");
     };
 
@@ -314,14 +287,8 @@ fn open_static_file(source: &StaticSource) -> io::Result<std::fs::File> {
         StaticSource::PublicRoot {
             public_dir,
             relative_path,
-            symlinks: SymlinkPolicy::Deny,
             ..
         } => open_without_symlinks(public_dir, relative_path)?,
-        StaticSource::PublicRoot {
-            public_dir,
-            relative_path,
-            ..
-        } => public_dir.open(relative_path)?,
         StaticSource::Linked(path) => return std::fs::File::open(path),
     };
 
@@ -341,20 +308,39 @@ fn open_without_symlinks(public_dir: &Dir, relative_path: &Path) -> io::Result<c
         };
 
         if components.peek().is_some() {
-            current = current.open_dir_nofollow(name)?;
+            current = current
+                .open_dir_nofollow(name)
+                .map_err(|error| link_refusal(&current, name, error))?;
             continue;
         }
 
         let mut options = OpenOptions::new();
         options.read(true).follow(FollowSymlinks::No);
 
-        return current.open_with(name, &options);
+        return current
+            .open_with(name, &options)
+            .map_err(|error| link_refusal(&current, name, error));
     }
 
     Err(io::Error::new(
         io::ErrorKind::InvalidInput,
         "static path does not name a file",
     ))
+}
+
+/// Platforms report an unfollowed link with different errors.
+fn link_refusal(folder: &Dir, name: &OsStr, error: io::Error) -> io::Error {
+    if folder
+        .symlink_metadata(name)
+        .is_ok_and(|metadata| metadata.is_symlink())
+    {
+        return io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "a symlink took the place of the checked path",
+        );
+    }
+
+    error
 }
 
 struct Representation<'a> {

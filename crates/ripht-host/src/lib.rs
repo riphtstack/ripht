@@ -226,7 +226,7 @@ pub use host::{
     ShutdownOutcome, TracePatterns,
 };
 #[cfg(feature = "http")]
-pub use host_call::{HostCall, HostCalls};
+pub use host_call::{HostCall, HostCallNameError, HostCalls};
 #[cfg(feature = "http")]
 pub use http::{
     Connection, DynamicRequest, HostRouterConfig, HostRouterConfigError, StaticFileError,

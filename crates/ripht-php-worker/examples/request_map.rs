@@ -1,3 +1,8 @@
+//! Map a `PhpRequestFrame` into SAPI execution-context server variables and print them.
+//!
+//! Run from the workspace root with `<document-root>` and `<script>` arguments:
+//! `cargo run -p ripht-php-worker --example request_map -- crates/ripht/examples/project/public crates/ripht/examples/project/public/index.php`
+
 use std::error::Error;
 use std::path::PathBuf;
 

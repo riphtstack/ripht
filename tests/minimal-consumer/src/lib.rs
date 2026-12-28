@@ -233,8 +233,8 @@ pub fn accepts_runtime_build(
 }
 
 #[cfg(feature = "build")]
-/// Accepts the runtime store read values through facade-owned paths.
-pub fn accepts_runtime_store_read_values(
+/// Accepts the build store read values through facade-owned paths.
+pub fn accepts_build_store_read_values(
     _: ripht::build::CurrentBuild,
     _: ripht::build::BuildEntry,
     _: ripht::build::BuildSelector,
@@ -246,8 +246,8 @@ pub fn accepts_runtime_store_read_values(
 }
 
 #[cfg(feature = "build")]
-/// Accepts the runtime store selection and collection values.
-pub fn accepts_runtime_store_write_values(
+/// Accepts the build store selection and collection values.
+pub fn accepts_build_store_write_values(
     _: ripht::build::BuildKeepReason,
     _: ripht::build::KeptBuild,
     _: ripht::build::CleanLeftover,
@@ -259,8 +259,8 @@ pub fn accepts_runtime_store_write_values(
 }
 
 #[cfg(feature = "build")]
-/// Accepts the runtime store, its lease, options, and error.
-pub fn accepts_runtime_store(
+/// Accepts the build store, its lease, options, and error.
+pub fn accepts_build_store(
     _: ripht::advanced::build::BuildLease,
     _: ripht::advanced::build::BuildCleanMode,
     _: ripht::advanced::build::BuildStore<fn(&std::path::Path) -> Result<(), std::io::Error>>,

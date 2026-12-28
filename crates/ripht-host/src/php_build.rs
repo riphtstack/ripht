@@ -1101,7 +1101,7 @@ pub enum PhpBuildError {
     /// A worker or PHP file is not executable: it has no execute permission on
     /// Unix, or no `.exe` name on Windows.
     NotExecutable(PathBuf),
-    /// The requested store generation could not be leased.
+    /// The build store or the requested build could not be opened.
     Lease(BuildStoreError<Infallible>),
     /// The generation's runtime profile changed after this bundle was loaded.
     BuildChanged(PathBuf),
@@ -1296,7 +1296,7 @@ impl fmt::Display for PhpBuildError {
                 "runtime artifact is not executable: {}",
                 path.display()
             ),
-            Self::Lease(error) => write!(formatter, "PHP build could not be leased: {error}"),
+            Self::Lease(error) => write!(formatter, "the PHP build isn't available: {error}"),
             Self::BuildChanged(path) => write!(
                 formatter,
                 "PHP build changed after validation: {}",

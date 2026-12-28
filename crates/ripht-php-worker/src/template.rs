@@ -24,7 +24,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::error::Error as StdError;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write as _};
 use std::num::NonZeroU32;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -453,7 +453,11 @@ impl Template {
         match self.worker_setup(identity, descriptors) {
             Ok(worker) => worker,
             Err(error) => {
-                eprintln!("ripht worker: forked worker setup failed: {error}");
+                // `eprintln!` panics where stderr has no reader.
+                let _ = writeln!(
+                    io::stderr(),
+                    "ripht worker: forked worker setup failed: {error}"
+                );
                 // SAFETY: ends this forked process without running the
                 // template's exit handlers.
                 unsafe { libc::_exit(1) }
@@ -530,22 +534,11 @@ fn watch_lifeline(lifeline: File) -> io::Result<()> {
     Ok(())
 }
 
+/// The read end, then the write end, both close-on-exec.
 fn pipe() -> io::Result<[OwnedFd; 2]> {
-    let mut ends = [0; 2];
-    // SAFETY: pipe writes two descriptors into the array.
-    if unsafe { libc::pipe(ends.as_mut_ptr()) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: both descriptors were just created and nothing else owns them.
-    let ends = unsafe { [OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])] };
-    for end in &ends {
-        // SAFETY: fcntl changes only this descriptor's flags.
-        if unsafe { libc::fcntl(end.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
+    let (read, write) = io::pipe()?;
 
-    Ok(ends)
+    Ok([read.into(), write.into()])
 }
 
 /// Every descriptor open in this process.

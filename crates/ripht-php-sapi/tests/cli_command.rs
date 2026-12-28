@@ -5,11 +5,15 @@ mod support;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::io::Write;
-use std::os::fd::FromRawFd;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-use ripht_php_sapi::{CliRequest, Engine, SapiConfig};
+use ripht_php_sapi::{
+    CliLineAction, CliRequest, Engine, ExecutionResult, SapiConfig, WebRequest,
+};
 use support::php_script_path;
 
 fn engine() {
@@ -27,41 +31,37 @@ fn engine() {
 }
 
 struct StdinReplacement {
-    original: i32,
+    original: OwnedFd,
 }
 
 impl StdinReplacement {
     fn with_source(source: &[u8]) -> Self {
-        // SAFETY: pipe returns two owned descriptors; File owns the write end,
-        // and dup2 installs the read end only until this guard restores fd 0.
-        unsafe {
-            let original = libc::dup(libc::STDIN_FILENO);
-            assert!(original >= 0, "test process stdin must be open");
+        let original = std::io::stdin()
+            .as_fd()
+            .try_clone_to_owned()
+            .expect("test process stdin must be open");
+        let (reader, mut writer) = std::io::pipe().expect("create a pipe");
+        writer
+            .write_all(source)
+            .expect("pipe write must succeed");
+        // SAFETY: `reader` is open, and fd 0 is this process's stdin, which
+        // `drop` puts back.
+        let replaced =
+            unsafe { libc::dup2(reader.as_raw_fd(), libc::STDIN_FILENO) };
+        assert_eq!(replaced, 0);
 
-            let mut pipe = [-1; 2];
-            assert_eq!(libc::pipe(pipe.as_mut_ptr()), 0);
-            let mut writer = std::fs::File::from_raw_fd(pipe[1]);
-            writer
-                .write_all(source)
-                .expect("pipe write must succeed");
-            drop(writer);
-
-            assert_eq!(libc::dup2(pipe[0], libc::STDIN_FILENO), 0);
-            assert_eq!(libc::close(pipe[0]), 0);
-
-            Self { original }
-        }
+        Self { original }
     }
 }
 
 impl Drop for StdinReplacement {
     fn drop(&mut self) {
-        // SAFETY: `original` is the duplicate this guard created, and no PHP
-        // request remains active when the guard drops.
-        unsafe {
-            assert_eq!(libc::dup2(self.original, libc::STDIN_FILENO), 0);
-            assert_eq!(libc::close(self.original), 0);
-        }
+        // SAFETY: `original` is open, and no PHP request remains active when
+        // the guard drops.
+        let restored = unsafe {
+            libc::dup2(self.original.as_raw_fd(), libc::STDIN_FILENO)
+        };
+        assert_eq!(restored, 0);
     }
 }
 
@@ -199,5 +199,100 @@ fn stdin_source_and_lint_preserve_host_descriptor() {
 
         // SAFETY: F_GETFD only reads descriptor flags.
         assert!(unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_GETFD) } >= 0);
+    }
+}
+
+#[test]
+fn a_program_a_stdin_script_starts_inherits_no_copy_of_its_source() {
+    engine();
+    let list = "echo shell_exec('ls /dev/fd');";
+
+    let _stdin =
+        StdinReplacement::with_source(format!("<?php {list}").as_bytes());
+    let from_stdin = Engine::execute_cli(CliRequest::new().build_stdin())
+        .expect("stdin source must execute");
+    let inline = Engine::execute_cli(CliRequest::new().build_inline(list))
+        .expect("inline command must execute");
+
+    assert_eq!(from_stdin.text(), inline.text());
+}
+
+/// What the script at `path` reads about its own file, as JSON.
+fn file_facts(path: &Path) -> String {
+    let file = path.metadata().unwrap();
+    let owner = std::process::Command::new("id")
+        .args(["-un", &file.uid().to_string()])
+        .output()
+        .expect("id names the owner");
+    let owner = String::from_utf8(owner.stdout).unwrap();
+    format!(
+        "[{},{},{},\"{}\"]",
+        file.mtime(),
+        file.ino(),
+        file.uid(),
+        owner.trim_end()
+    )
+}
+
+#[test]
+fn a_script_reads_the_facts_of_its_own_file() {
+    engine();
+
+    // Relative, and the script changes the directory first.
+    let script = Path::new("tests/php_scripts/script_file_facts.php");
+    let directory = tempfile::tempdir().unwrap();
+    let copy = directory
+        .path()
+        .join("copy.php");
+    std::fs::copy(script, &copy).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&copy)
+        .unwrap()
+        .set_modified(
+            std::time::UNIX_EPOCH
+                + std::time::Duration::from_secs(1_577_934_245),
+        )
+        .unwrap();
+    // SAFETY: getuid only reads the process's user.
+    let no_file = format!("[false,false,{},\"\"]", unsafe { libc::getuid() });
+    let code = std::fs::read(script).unwrap();
+
+    // The script's `chdir()` moves this process.
+    let caller_directory = std::env::current_dir().unwrap();
+    let text = |result: Result<ExecutionResult, _>| {
+        std::env::set_current_dir(&caller_directory).unwrap();
+        result.unwrap().text()
+    };
+    let run = |context| text(Engine::execute(context));
+    let command = |command| text(Engine::execute_cli(command));
+
+    assert_eq!(
+        run(CliRequest::new()
+            .build(script)
+            .unwrap()),
+        file_facts(script)
+    );
+    assert_eq!(
+        run(WebRequest::get()
+            .build(&copy)
+            .unwrap()),
+        file_facts(&copy)
+    );
+    assert_eq!(
+        command(CliRequest::new().build_inline(code["<?php".len()..].to_vec())),
+        no_file
+    );
+    {
+        let _stdin = StdinReplacement::with_source(&code);
+        assert_eq!(command(CliRequest::new().build_stdin()), no_file);
+    }
+    {
+        let _stdin = StdinReplacement::with_source(b"line");
+        let each = CliLineAction::Script(copy.clone());
+        assert_eq!(
+            command(CliRequest::new().build_line_loop(None, Some(each), None)),
+            file_facts(&copy)
+        );
     }
 }

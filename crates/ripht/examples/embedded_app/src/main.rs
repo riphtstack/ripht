@@ -1,10 +1,12 @@
 //! Serves the PHP application in `hello/`, which `build.rs` puts inside this
 //! executable, so the executable runs without that directory.
 //!
-//! The first argument is the directory the application is unpacked under. Run
-//! from the workspace root with `RIPHT_PHP_SAPI_PREFIX` set:
-//! `cargo run -p ripht-embedded-app -- target/embedded-app`, then
-//! `curl 'http://127.0.0.1:8747/hello?name=Rust'`.
+//! The first argument is the directory the application is unpacked under, and
+//! the optional second argument is the bind address (`127.0.0.1:8747` by
+//! default). Run from the workspace root with `RIPHT_PHP_SAPI_PREFIX` set:
+//! `cargo run -p ripht-embedded-app -- target/embedded-app`
+//! `cargo run -p ripht-embedded-app -- target/embedded-app 127.0.0.1:9000`
+//! Then `curl 'http://127.0.0.1:8747/hello?name=Rust'`.
 
 use std::error::Error;
 

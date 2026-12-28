@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 final class MagicObject
 {
     public static int $calls = 0;

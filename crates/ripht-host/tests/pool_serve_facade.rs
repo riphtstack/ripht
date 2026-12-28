@@ -557,31 +557,37 @@ async fn a_host_call_survives_a_split_read_and_a_client_close_on_one_worker() {
     let held = Arc::clone(&dropped);
     let mut calls = HostCalls::default();
 
-    calls.register("after-split", |_| async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
+    calls
+        .register("after-split", |_| async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
 
-        Ok(Bytes::from_static(b"after split"))
-    });
-    calls.register("hold", move |_| {
-        let flag = DropFlag(Arc::clone(&held));
+            Ok(Bytes::from_static(b"after split"))
+        })
+        .expect("a callable name");
+    calls
+        .register("hold", move |_| {
+            let flag = DropFlag(Arc::clone(&held));
 
-        async move {
-            let _flag = flag;
+            async move {
+                let _flag = flag;
 
-            tokio::time::sleep(Duration::from_secs(3_600)).await;
+                tokio::time::sleep(Duration::from_secs(3_600)).await;
 
-            Ok(Bytes::new())
-        }
-    });
-    calls.register("echo", |call: HostCall| async move {
-        Ok(call
-            .payload()
-            .iter()
-            .rev()
-            .copied()
-            .collect::<Vec<u8>>()
-            .into())
-    });
+                Ok(Bytes::new())
+            }
+        })
+        .expect("a callable name");
+    calls
+        .register("echo", |call: HostCall| async move {
+            Ok(call
+                .payload()
+                .iter()
+                .rev()
+                .copied()
+                .collect::<Vec<u8>>()
+                .into())
+        })
+        .expect("a callable name");
 
     let server = ServerBuilder::new(
         "127.0.0.1:0".parse().expect("listener address"),
@@ -674,11 +680,13 @@ async fn a_third_trace_during_a_host_call_ends_the_request() {
     let marker = temp.path().join("pids");
     let mut calls = HostCalls::default();
 
-    calls.register("hold", |_| async {
-        tokio::time::sleep(Duration::from_secs(3_600)).await;
+    calls
+        .register("hold", |_| async {
+            tokio::time::sleep(Duration::from_secs(3_600)).await;
 
-        Ok(Bytes::new())
-    });
+            Ok(Bytes::new())
+        })
+        .expect("a callable name");
 
     let server = ServerBuilder::new(
         "127.0.0.1:0".parse().expect("listener address"),

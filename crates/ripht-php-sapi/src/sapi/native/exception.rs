@@ -293,9 +293,24 @@ impl PhpException {
                 Kind::MissingArgument { index } => {
                     ffi::ripht_throw_missing_argument(arg_number(*index), code)
                 }
-                Kind::Type => ffi::ripht_throw_message(0, message, len, code),
-                Kind::Value => ffi::ripht_throw_message(1, message, len, code),
-                Kind::Error => ffi::ripht_throw_message(2, message, len, code),
+                Kind::Type => ffi::ripht_throw_message(
+                    ffi::RIPHT_THROW_KIND_TYPE_ERROR,
+                    message,
+                    len,
+                    code,
+                ),
+                Kind::Value => ffi::ripht_throw_message(
+                    ffi::RIPHT_THROW_KIND_VALUE_ERROR,
+                    message,
+                    len,
+                    code,
+                ),
+                Kind::Error => ffi::ripht_throw_message(
+                    ffi::RIPHT_THROW_KIND_ERROR,
+                    message,
+                    len,
+                    code,
+                ),
                 Kind::Class(class) => {
                     let class = class
                         .strip_prefix('\\')

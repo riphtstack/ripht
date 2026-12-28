@@ -5,9 +5,12 @@
 //! PHP class definition file. Every registered native class is `final` and
 //! refuses dynamic properties, cloning, and serialization:
 //!
-//! - [`Class`] (registered with [`configure_classes`]): `final abstract` class
-//!   holding static C-ABI [`Function`] methods only (`new` is refused by PHP).
-//! - [`OwnedClass`] (registered with [`configure_owned_classes`](super::configure_owned_classes)):
+//! - [`Class`] (registered with
+//!   [`Registrations::classes`](super::Registrations::classes)): `final
+//!   abstract` class holding static C-ABI [`Function`] methods only (`new` is
+//!   refused by PHP).
+//! - [`OwnedClass`] (registered with
+//!   [`Registrations::owned_classes`](super::Registrations::owned_classes)):
 //!   methods are Rust closures ([`OwnedFunction`]). Adding a `__construct`
 //!   method makes the class instantiable — each PHP object holds one Rust
 //!   value stored by [`Call::construct_this`], borrowed by instance methods
@@ -26,7 +29,6 @@ use std::ffi::CStr;
 use std::fmt;
 use std::os::raw::{c_char, c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::OnceLock;
 
 use super::{
     Call, Callback, Function, OwnedFunction, PhpException, PhpResult, ffi,
@@ -59,6 +61,46 @@ pub struct Class {
     pub name: &'static CStr,
     /// Public static methods terminated by [`Function::end`].
     pub methods: &'static [Function],
+}
+
+impl Class {
+    /// Each method's name and the Rust handler its trampoline calls.
+    pub(super) fn handlers(
+        &self,
+    ) -> impl Iterator<Item = (&'static CStr, Callback)> + use<> {
+        self.methods
+            .iter()
+            .filter_map(|method| {
+                method
+                    .name()
+                    .zip(method.entry.handler)
+            })
+    }
+
+    /// This class as MINIT reads it, each method behind the raw trampoline,
+    /// which re-raises a fatal error once the Rust handler has returned.
+    /// Leaks the method table, which PHP keeps for the life of the process;
+    /// called once per class.
+    pub(crate) fn raw(&self) -> RawClass {
+        // SAFETY: returns the address of a C function; no state is read.
+        let trampoline = unsafe { ffi::ripht_raw_trampoline_handler() };
+        let methods = self
+            .methods
+            .iter()
+            .map(|method| {
+                let mut entry = method.entry;
+                entry.handler = entry.handler.and(trampoline);
+                entry
+            })
+            .collect::<Box<[_]>>();
+
+        RawClass {
+            name: self.name.as_ptr(),
+            name_len: self.name.to_bytes().len(),
+            methods: Box::leak(methods).as_ptr(),
+            instantiable: 0,
+        }
+    }
 }
 
 impl Function {
@@ -220,7 +262,7 @@ impl OwnedClass {
 
     /// This class as MINIT reads it. Leaks the method table, which PHP keeps
     /// for the life of the process; called once per class.
-    fn raw(&self) -> RawClass {
+    pub(crate) fn raw(&self) -> RawClass {
         let methods = self
             .methods
             .iter()
@@ -381,126 +423,30 @@ extern "C" fn ripht_native_state_drop(state: *mut c_void) {
 
 /// One class as MINIT reads it. The layout matches `ripht_class_def` in
 /// `csrc/ripht_module.c`.
-#[derive(Clone, Copy)]
 #[repr(C)]
-struct RawClass {
+pub(crate) struct RawClass {
     name: *const c_char,
     name_len: usize,
     methods: *const zend_function_entry,
     instantiable: c_int,
 }
 
-struct RawClasses(Vec<RawClass>);
+// SAFETY: every pointer refers to `'static` data that nothing writes through:
+// the class's name, and the method table `Class::raw` or `OwnedClass::raw`
+// leaked.
+unsafe impl Send for RawClass {}
+// SAFETY: as above: the data is `'static` and nothing writes through a pointer.
+unsafe impl Sync for RawClass {}
 
-// SAFETY: every pointer refers to `'static` data: the host's `Class::name`,
-// the copy of `Class::methods` `configure_classes` leaked, an owned class's
-// `'static` name, or the method table `OwnedClass::raw` leaked;
-// nothing writes through them, and the vector is never mutated once stored.
-unsafe impl Send for RawClasses {}
-// SAFETY: as above: the pointers are `'static` and nothing writes through them.
-unsafe impl Sync for RawClasses {}
-
-/// The classes [`Registrations::classes`](super::Registrations::classes) took, with the raw methods startup binds
-/// behind the trampoline. It mirrors PHP's one module startup
-/// per process: [`Registrations::classes`](super::Registrations::classes) takes no handle to hold them, and MINIT's
-/// C entry `ripht_pending_classes(size_t *)` (`csrc/ripht_module.c`) takes no
-/// context.
-static PENDING_CLASSES: OnceLock<(RawClasses, Vec<RawMethod>)> =
-    OnceLock::new();
-
-/// The classes MINIT registers: [`PENDING_CLASSES`], then the owned classes of
-/// the resolved configuration. Built on MINIT's first read; it mirrors PHP's
-/// one module startup per process.
-static MINIT_CLASSES: OnceLock<RawClasses> = OnceLock::new();
-
-fn minit_classes() -> &'static [RawClass] {
-    let classes = MINIT_CLASSES.get_or_init(|| {
-        let configured = PENDING_CLASSES
-            .get()
-            .map_or(&[][..], |(raw, _)| raw.0.as_slice());
-        let owned = crate::sapi::RESOLVED_CONFIG
-            .get()
-            .map_or(&[][..], |resolved| resolved.owned_classes);
-
-        RawClasses(
-            configured
-                .iter()
-                .copied()
-                .chain(
-                    owned
-                        .iter()
-                        .map(OwnedClass::raw),
-                )
-                .collect(),
-        )
-    });
-
-    classes.0.as_slice()
-}
-
-/// Validates static-method [`Class`] tables before registration via
-/// [`Registrations::configure`](super::Registrations::configure).
-pub(super) fn ensure_valid(classes: &[Class]) -> Result<(), SapiError> {
-    validate(classes)
-}
-
-pub(super) fn install_validated_classes(classes: &'static [Class]) {
-    // SAFETY: returns the address of a C function; no state is read.
-    let trampoline = unsafe { ffi::ripht_raw_trampoline_handler() };
-    let mut methods = Vec::new();
-    let raw = classes
-        .iter()
-        .map(|class| {
-            // Each method registers behind the raw trampoline, which re-raises a
-            // fatal error once the Rust handler has returned.
-            let table: Vec<zend_function_entry> = class
-                .methods
-                .iter()
-                .map(|method| {
-                    let mut entry = method.entry;
-                    if let Some(handler) = entry.handler {
-                        // SAFETY: `validate` checked that every method before
-                        // the terminator has a name, which
-                        // `static_method_unchecked` requires to be a
-                        // process-lifetime nul-terminated string.
-                        let name = unsafe { CStr::from_ptr(entry.fname) };
-                        methods.push(RawMethod {
-                            class: class.name,
-                            name,
-                            handler,
-                        });
-                        entry.handler = trampoline;
-                    }
-                    entry
-                })
-                .collect();
-            RawClass {
-                name: class.name.as_ptr(),
-                name_len: class.name.to_bytes().len(),
-                methods: Box::leak(table.into_boxed_slice()).as_ptr(),
-                instantiable: 0,
-            }
-        })
-        .collect();
-
-    let _ = PENDING_CLASSES.set((RawClasses(raw), methods));
-}
-
-/// One static method of a [`Class`] and the Rust handler its trampoline calls.
-pub(crate) struct RawMethod {
-    pub class: &'static CStr,
-    pub name: &'static CStr,
-    pub handler: Callback,
-}
-
-/// The raw class methods whose handlers startup binds.
-pub(crate) fn raw_methods() -> &'static [RawMethod] {
-    PENDING_CLASSES
+fn configured_classes() -> &'static [RawClass] {
+    crate::sapi::RESOLVED_CONFIG
         .get()
-        .map_or(&[], |(_, methods)| methods.as_slice())
+        .map_or(&[], |resolved| resolved.classes)
 }
 
-fn validate(classes: &[Class]) -> Result<(), SapiError> {
+/// Checks the [`Class`] tables
+/// [`Registrations::configure`](super::Registrations::configure) takes.
+pub(super) fn ensure_valid(classes: &[Class]) -> Result<(), SapiError> {
     for (position, class) in classes.iter().enumerate() {
         let name = class.name.to_bytes();
         let repeated = classes[..position]
@@ -516,13 +462,7 @@ fn validate(classes: &[Class]) -> Result<(), SapiError> {
             .or_else(|| methods_problem(class.methods));
 
         if let Some(reason) = problem {
-            return Err(SapiError::InvalidNativeClass {
-                name: class
-                    .name
-                    .to_string_lossy()
-                    .into_owned(),
-                reason,
-            });
+            return Err(invalid_class(class.name, reason));
         }
     }
 
@@ -617,7 +557,7 @@ fn method_names_equal(a: &Function, b: &Function) -> bool {
 pub(in crate::sapi) fn refused_class() -> Option<String> {
     // SAFETY: reads a C static MINIT wrote; module startup has finished.
     let position = unsafe { ffi::ripht_native_class_refused() };
-    let class = minit_classes().get(position.checked_sub(1)?)?;
+    let class = configured_classes().get(position.checked_sub(1)?)?;
 
     // SAFETY: `name` and `name_len` came from a `'static` `CStr`.
     let name = unsafe {
@@ -630,7 +570,7 @@ pub(in crate::sapi) fn refused_class() -> Option<String> {
 /// Read by `csrc/ripht_module.c` during MINIT.
 #[unsafe(no_mangle)]
 extern "C" fn ripht_pending_classes(count: *mut usize) -> *const c_void {
-    let classes = minit_classes();
+    let classes = configured_classes();
 
     if !count.is_null() {
         // SAFETY: the C caller passes a writable `size_t`.
@@ -765,7 +705,7 @@ mod tests {
     ];
 
     fn reason(classes: &[Class]) -> &'static str {
-        match validate(classes) {
+        match ensure_valid(classes) {
             Err(SapiError::InvalidNativeClass { reason, .. }) => reason,
             other => panic!("expected InvalidNativeClass, got {other:?}"),
         }
@@ -788,7 +728,7 @@ mod tests {
             },
         ];
 
-        assert!(validate(&classes).is_ok());
+        assert!(ensure_valid(&classes).is_ok());
     }
 
     #[test]

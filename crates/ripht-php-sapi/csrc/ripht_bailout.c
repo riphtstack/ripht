@@ -44,6 +44,7 @@ void ripht_bailout_resume(void) {
 size_t ripht_sapi_ub_write(const char *str, size_t str_length);
 size_t ripht_cli_shell_write(const char *str, size_t str_length);
 void ripht_sapi_flush(void *server_context);
+void ripht_sapi_log_message(const char *message, int syslog_type);
 int ripht_sapi_send_headers(sapi_headers_struct *sapi_headers);
 void ripht_sapi_register_server_variables(zval *track_vars_array);
 int ripht_sapi_finish_request_begin(void);
@@ -65,25 +66,33 @@ enum {
  *   write sets exit status 255 first (`sapi_cli_ub_write`); a failed flush
  *   leaves it (`sapi_cli_flush`).
  * - Web, client closed before the response finished: php-fpm's failed write
- *   to the web server (`sapi_cgibin_ub_write`, `sapi_cgibin_flush`). Before
- *   the script starts, a startup diagnostic's write records the abort without
- *   bailing out: a bailout there fails request startup, which retires the
- *   engine. */
+ *   to the web server (`sapi_cgibin_ub_write`, `sapi_cgibin_flush`).
+ *
+ * While the request starts, a startup diagnostic's write records the abort
+ * without bailing out: a bailout there fails request startup, which retires
+ * the engine. */
+static void ripht_sapi_abort_connection(bool request_starting) {
+    if (request_starting) {
+        PG(connection_status) = PHP_CONNECTION_ABORTED;
+        php_output_set_status(PHP_OUTPUT_DISABLED);
+    } else {
+        php_handle_aborted_connection();
+    }
+}
+
 static void ripht_sapi_abort_refused_output(bool write_failed) {
     switch (ripht_sapi_take_delivery_refusal()) {
     case RIPHT_REFUSAL_CLI:
         if (write_failed) {
             EG(exit_status) = 255;
         }
-        php_handle_aborted_connection();
+        /* Set as `php_request_startup` ends. A write after that, for a warning
+         * about one of the request's own settings, refuses the request. */
+        ripht_sapi_abort_connection(!PG(modules_activated));
         break;
     case RIPHT_REFUSAL_CLIENT_CLOSED:
-        if (PG(during_request_startup)) {
-            PG(connection_status) = PHP_CONNECTION_ABORTED;
-            php_output_set_status(PHP_OUTPUT_DISABLED);
-        } else {
-            php_handle_aborted_connection();
-        }
+        /* PHP clears this as the script starts. */
+        ripht_sapi_abort_connection(PG(during_request_startup));
         break;
     default:
         break;
@@ -125,6 +134,17 @@ int ripht_sapi_send_headers_entry(sapi_headers_struct *sapi_headers) {
     int sent = ripht_sapi_send_headers(sapi_headers);
     ripht_bailout_resume();
     return sent;
+}
+
+/* The registered `log_message`. PHP drops every message while `in_error_log` is
+ * set, and clears it only once this returns (main/main.c,
+ * `php_log_err_with_severity`). */
+void ripht_sapi_log_message_entry(const char *message, int syslog_type) {
+    ripht_sapi_log_message(message, syslog_type);
+    if (ripht_bailed) {
+        PG(in_error_log) = 0;
+    }
+    ripht_bailout_resume();
 }
 
 /* Registers one variable for Rust; nothing once a bailout is latched. */

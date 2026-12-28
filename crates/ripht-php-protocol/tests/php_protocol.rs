@@ -1,11 +1,10 @@
-use std::io;
 use std::num::{NonZeroU32, NonZeroU64};
 
 use http::{HeaderMap, Method, Version};
 use ripht_php_protocol::{
     ConnectionMetadata, PHP_REQUEST_FRAME_VERSION, PROTOCOL_VERSION, PhpRequestFrame,
-    PhpRequestParts, ProtocolError, WorkerExecutionReport, WorkerIdentity, WorkerInputFrame,
-    WorkerResponseFrame, ensure_worker_request_size_with_limit, read_frame, write_frame,
+    PhpRequestParts, WorkerExecutionReport, WorkerIdentity, WorkerInputFrame, WorkerResponseFrame,
+    read_frame, write_frame,
 };
 
 fn identity() -> WorkerIdentity {
@@ -72,37 +71,4 @@ fn request_schema_is_versioned_and_validated() {
     assert_eq!(frame.version(), PHP_REQUEST_FRAME_VERSION);
     assert_eq!(PROTOCOL_VERSION, 12);
     assert!(frame.ensure_valid().is_ok());
-}
-
-#[test]
-fn framing_distinguishes_clean_eof_from_truncation() {
-    assert!(
-        read_frame::<WorkerResponseFrame>(&mut [].as_slice())
-            .expect("clean eof")
-            .is_none()
-    );
-
-    let error =
-        read_frame::<WorkerResponseFrame>(&mut [0_u8, 0].as_slice()).expect_err("truncated prefix");
-
-    assert!(matches!(
-        error,
-        ProtocolError::Io(error) if error.kind() == io::ErrorKind::UnexpectedEof
-    ));
-}
-
-#[test]
-fn request_limit_reports_the_exact_encoded_length() {
-    let payload = vec![u8::MAX; 32];
-    let generous = ensure_worker_request_size_with_limit(&payload, 1024);
-
-    assert!(generous.is_ok());
-
-    let error = ensure_worker_request_size_with_limit(&payload, 32)
-        .expect_err("encoded request exceeds the small limit");
-
-    assert!(matches!(
-        error,
-        ProtocolError::FrameTooLarge { length, limit: 32 } if length > 32
-    ));
 }

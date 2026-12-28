@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 ob_start();
 echo "First buffered content\n";
 $first = ob_get_contents();

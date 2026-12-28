@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 $before = ripht_time_remaining_us();
 usleep(300000);
 $after_sleep = ripht_time_remaining_us();

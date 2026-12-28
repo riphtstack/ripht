@@ -61,8 +61,8 @@ pub fn serve(application: ApplicationPlan, runtime: PhpBuild) -> PhpBuildServer 
 /// Starts configuring an HTTP server for a PHP application directory using a
 /// standalone [`PhpBuild`], without Composer discovery.
 ///
-/// Workers run with `root` as their working directory and receive no
-/// application environment variables. Requests resolve using
+/// Workers start in `root`, run each script in the script's own folder, and
+/// receive no application environment variables. Requests resolve using
 /// [`ResolverConfig::default`] (relative to `root`) unless overridden with
 /// [`PhpBuildServer::resolver`]. Worker validation checks against `runtime`'s own
 /// identity. Everything else matches [`serve`].

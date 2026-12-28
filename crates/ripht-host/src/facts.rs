@@ -8,7 +8,9 @@
 //! These are plain, serializable data types suited for access logging,
 //! metrics, and OpenTelemetry-style span export. Request paths are stripped of
 //! query strings, fragments, and control characters so secrets in query
-//! parameters cannot leak into access logs.
+//! parameters cannot leak into access logs. PHP's own messages
+//! ([`PhpExecutionReport::messages`]) keep their text, which can quote request
+//! data, as in PHP's error log.
 
 use std::fmt;
 use std::num::NonZeroU64;
@@ -141,7 +143,8 @@ pub enum RequestOutcome {
     ServerError,
     /// The HTTP client disconnected before the full response was delivered.
     ClientClosed,
-    /// Request exceeded the configured request timeout (`504` before headers, or cut stream).
+    /// Request exceeded the configured request timeout (`504` before headers, or cut stream),
+    /// or its body stopped arriving (`408`).
     Timeout,
     /// Stopped by host shutdown or explicit request cancellation.
     Canceled,
@@ -151,7 +154,10 @@ pub enum RequestOutcome {
     WorkerError,
     /// Request or response framing/validation failed between host and worker.
     ProjectionError,
-    /// Response exceeded the host router's ordinary-response buffer limit or aggregate budget.
+    /// The request bodies on this server filled the budget they share (`503`).
+    RequestBodyBudgetExhausted,
+    /// The buffered responses on this server filled the budget they share (`503`).
+    /// One response over its own limit is a [`Self::ProjectionError`].
     ResponseBufferExhausted,
     /// Cleaning up or reaping the worker after the request failed.
     CleanupError,
@@ -171,6 +177,7 @@ impl RequestOutcome {
             Self::SinkFailure => "sink_failure",
             Self::WorkerError => "worker_error",
             Self::ProjectionError => "projection_error",
+            Self::RequestBodyBudgetExhausted => "request_body_budget_exhausted",
             Self::ResponseBufferExhausted => "response_buffer_exhausted",
             Self::CleanupError => "cleanup_error",
         }
@@ -184,7 +191,9 @@ impl RequestOutcome {
             Self::ClientClosed => 3,
             Self::WorkerError => 4,
             Self::ProjectionError => 5,
-            Self::ResponseBufferExhausted | Self::ServerError => 6,
+            Self::RequestBodyBudgetExhausted
+            | Self::ResponseBufferExhausted
+            | Self::ServerError => 6,
             Self::SinkFailure => 7,
             Self::CleanupError => 8,
             Self::Timeout => 9,
@@ -212,7 +221,8 @@ pub struct RequestCompletion {
     pub path: String,
     /// Which route handled the request (static file, PHP front controller, status, etc.).
     pub route: RequestRoute,
-    /// Final HTTP status code sent to the client.
+    /// HTTP status code sent to the client, or `499` when the client disconnected
+    /// before its answer.
     pub status_code: u16,
     /// Total end-to-end request duration observed by the host, in nanoseconds.
     pub duration_ns: u64,

@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 $first = new Fiber(static fn (): int => 1);
 $second = new Fiber(static fn (): int => 2);
 
