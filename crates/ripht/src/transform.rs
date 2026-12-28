@@ -346,7 +346,7 @@ impl App {
     /// one after anything else started PHP with
     /// [`TransformError::PhpAlreadyStarted`].
     ///
-    /// Workers run them from this program, not from a runtime bundle or an
+    /// Workers run them from this program, not from a standalone PHP build or an
     /// application plan, which refuse the app with
     /// [`TransformError::LinkedWorkerRequired`].
     #[must_use]

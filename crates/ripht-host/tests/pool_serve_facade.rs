@@ -257,7 +257,7 @@ async fn canceled_startup_reaps_ready_and_booting_workers_before_returning() {
         .arg("--worker")
         .arg("hang-ready")
         .arg(marker.as_os_str());
-    let (cancel, cancelled) = tokio::sync::watch::channel(false);
+    let (cancel, canceled) = tokio::sync::watch::channel(false);
     let startup = ServerBuilder::new(
         "127.0.0.1:0".parse().expect("listener address"),
         flood_config(),
@@ -267,7 +267,7 @@ async fn canceled_startup_reaps_ready_and_booting_workers_before_returning() {
         || TestAdapter,
         router(),
     )
-    .start_with_cancellation(cancelled);
+    .start_with_cancellation(canceled);
     let interrupt = async {
         tokio::time::timeout(Duration::from_secs(5), async {
             while marker_pids(&marker).len() < 2 {

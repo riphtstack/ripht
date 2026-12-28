@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace Ripht\Runtime;
+namespace TestChild;
 
 /**
  * A stand-in for the runtime library's fork-child entry, installed as a test
@@ -10,11 +10,11 @@ namespace Ripht\Runtime;
  * Composer or that library. It reads one length-prefixed init frame from the
  * inherited handle and replies with one JSON frame describing what the child saw.
  */
-final class ForkChild
+final class Entry
 {
     public static function main(): int
     {
-        $handle = getenv('RIPHT_FORK_CHILD_HANDLE');
+        $handle = getenv('RIPHT_CHILD_HANDLE');
 
         if ($handle === false) {
             return 96;
@@ -31,8 +31,8 @@ final class ForkChild
         $wire = json_decode($init, true, 8, JSON_THROW_ON_ERROR);
         $reply = json_encode([
             'secret_env_absent' => getenv('RIPHT_FP_SECRET') === false,
-            'marker_absent' => getenv('RIPHT_FORK_CHILD') === false,
-            'fd_absent' => getenv('RIPHT_FORK_CHILD_FD') === false,
+            'marker_absent' => getenv('RIPHT_CHILD_PROCESS') === false,
+            'fd_absent' => getenv('RIPHT_CHILD_FD') === false,
             'verify' => ripht_fingerprint_verify($wire['body'], $wire['fp']),
         ], JSON_THROW_ON_ERROR);
 

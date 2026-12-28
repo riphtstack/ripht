@@ -9,7 +9,7 @@ use ripht_php_worker::{
 
 use super::descriptor::{Capability, ExtensionDescriptor, ExtensionName, ExtensionVersion};
 use super::error::ExtensionError;
-use super::set::{EngineExtension, ExtensionRegistry};
+use super::set::{Extension, ExtensionRegistry};
 
 /// Reason reported when the request carries no host port.
 const NO_PORT: &str = "no_port";
@@ -96,7 +96,7 @@ const EXECUTION_TIME_MARGIN: Duration = Duration::from_millis(50);
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HostControlExtension;
 
-impl EngineExtension for HostControlExtension {
+impl Extension for HostControlExtension {
     fn descriptor(&self) -> ExtensionDescriptor {
         ExtensionDescriptor::new(
             ExtensionName::new("ripht-host-control").expect("the extension name is valid"),
@@ -106,7 +106,7 @@ impl EngineExtension for HostControlExtension {
     }
 
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
-        registry.php()?.functions(&FUNCTIONS)
+        registry.php()?.register_functions(&FUNCTIONS)
     }
 }
 

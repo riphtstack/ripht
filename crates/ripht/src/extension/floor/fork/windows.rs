@@ -591,7 +591,7 @@ mod tests {
     fn the_environment_block_is_sorted_and_overridden() {
         let block = environment(
             &std::env::vars_os().collect(),
-            &[("RIPHT_FORK_CHILD", "1")],
+            &[("RIPHT_CHILD_PROCESS", "1")],
             "1234",
         );
         let text = String::from_utf16(&block).expect("utf-16");
@@ -611,12 +611,12 @@ mod tests {
         assert_eq!(
             entries
                 .iter()
-                .filter(|entry| entry.starts_with("RIPHT_FORK_CHILD_FD="))
+                .filter(|entry| entry.starts_with("RIPHT_CHILD_FD="))
                 .count(),
             1
         );
-        assert!(entries.contains(&"RIPHT_FORK_CHILD_FD=1234"));
-        assert!(entries.contains(&"RIPHT_FORK_CHILD=1"));
+        assert!(entries.contains(&"RIPHT_CHILD_FD=1234"));
+        assert!(entries.contains(&"RIPHT_CHILD_PROCESS=1"));
     }
 
     #[test]

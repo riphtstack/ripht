@@ -689,9 +689,7 @@ async fn a_worker_given_no_app_holds_and_publishes(root: &Path) -> TestResult {
 /// (p) PHP run in this process has no host port, so publishing throws
 /// `no_port`.
 fn a_cli_run_has_no_port(root: &Path) -> TestResult {
-    let registered = ExtensionSet::default()
-        .extension(HeldStreamsExtension)
-        .build()?;
+    let registered = ExtensionSet::default().add(HeldStreamsExtension).build()?;
     let process = ripht::advanced::extension::EngineProcess::enter(registered)?;
 
     process.start(ripht::advanced::execution::SapiConfig::new())?;

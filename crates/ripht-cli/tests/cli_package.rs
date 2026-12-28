@@ -15,18 +15,18 @@ mod support;
 
 #[cfg(unix)]
 use support::{
-    install_current_generation, write_bundle, write_bundle_with_baseline,
+    install_current_build, write_bundle, write_bundle_with_baseline,
     write_bundle_with_trace_markers, write_bundle_with_worker_marker,
 };
 use support::{json_report, tempdir};
 
 #[cfg(unix)]
-struct ExactChild {
+struct ChildGuard {
     child: Option<std::process::Child>,
 }
 
 #[cfg(unix)]
-impl ExactChild {
+impl ChildGuard {
     fn new(child: std::process::Child) -> Self {
         Self { child: Some(child) }
     }
@@ -65,7 +65,7 @@ impl ExactChild {
 }
 
 #[cfg(unix)]
-impl Drop for ExactChild {
+impl Drop for ChildGuard {
     fn drop(&mut self) {
         if self.child.is_some() {
             let _ = self.terminate(Duration::from_secs(2));
@@ -78,14 +78,14 @@ impl Drop for ExactChild {
 fn extension_list_json_uses_a_leaf_local_flag() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
-    install_current_generation(&store, write_bundle);
+    install_current_build(&store, write_bundle);
 
     let output = support::ripht_command(temp.path())
         .args([
             "ext",
             "list",
             "--json",
-            "--runtime-store",
+            "--build-store",
             store.to_str().unwrap(),
         ])
         .output()
@@ -102,13 +102,13 @@ fn extension_list_json_uses_a_leaf_local_flag() {
 fn extension_list_renders_the_typed_records() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
-    install_current_generation(&store, |generation| {
+    install_current_build(&store, |generation| {
         write_bundle_with_baseline(generation, &["mbstring", "curl"])
     });
     let store = store.to_str().unwrap();
 
     let text = support::ripht_command(temp.path())
-        .args(["ext", "list", "--runtime-store", store])
+        .args(["ext", "list", "--build-store", store])
         .output()
         .unwrap();
     assert!(text.status.success());
@@ -120,7 +120,7 @@ fn extension_list_renders_the_typed_records() {
     );
 
     let json = support::ripht_command(temp.path())
-        .args(["ext", "list", "--json", "--runtime-store", store])
+        .args(["ext", "list", "--json", "--build-store", store])
         .output()
         .unwrap();
     let report = json_report(&json, "ext.list", true);
@@ -162,7 +162,7 @@ fn json_command_load_failures_use_the_versioned_error_envelope() {
 
     let ext_list = || {
         let mut command = support::ripht_command(temp.path());
-        command.args(["ext", "list", "--runtime-store"]);
+        command.args(["ext", "list", "--build-store"]);
         command.arg(&missing_store);
         command
     };
@@ -171,7 +171,7 @@ fn json_command_load_failures_use_the_versioned_error_envelope() {
     assert!(!extension_output.status.success());
     let extension_report = json_report(&extension_output, "ext.list", false);
     assert!(extension_report["data"].is_null());
-    assert_eq!(extension_report["error"]["code"], "runtime_load_failed");
+    assert_eq!(extension_report["error"]["code"], "build_load_failed");
     assert_eq!(extension_report["error"]["message"], message);
     assert_eq!(extension_report["error"]["next"], next);
 
@@ -189,7 +189,7 @@ fn json_command_load_failures_use_the_versioned_error_envelope() {
 fn doctor_json_reports_a_missing_lock_file() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
-    install_current_generation(&store, write_bundle);
+    install_current_build(&store, write_bundle);
     let app = temp.path().join("app");
     fs::create_dir(&app).unwrap();
     fs::write(app.join("composer.json"), r#"{"require":{"ext-curl":"*"}}"#).unwrap();
@@ -198,7 +198,7 @@ fn doctor_json_reports_a_missing_lock_file() {
         .args([
             "doctor",
             "--json",
-            "--runtime-store",
+            "--build-store",
             store.to_str().unwrap(),
             app.to_str().unwrap(),
         ])
@@ -216,7 +216,7 @@ fn doctor_json_reports_a_missing_lock_file() {
 fn doctor_human_failures_use_stderr_without_profile_stdout() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
-    install_current_generation(&store, write_bundle);
+    install_current_build(&store, write_bundle);
     let app = temp.path().join("app");
     fs::create_dir(&app).unwrap();
     fs::write(app.join("composer.json"), r#"{"require":{"ext-curl":"*"}}"#).unwrap();
@@ -224,7 +224,7 @@ fn doctor_human_failures_use_stderr_without_profile_stdout() {
     let output = support::ripht_command(temp.path())
         .args([
             "doctor",
-            "--runtime-store",
+            "--build-store",
             store.to_str().unwrap(),
             app.to_str().unwrap(),
         ])
@@ -244,7 +244,7 @@ fn doctor_human_failures_use_stderr_without_profile_stdout() {
 fn doctor_json_executes_the_application_probe() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
-    install_current_generation(&store, write_bundle);
+    install_current_build(&store, write_bundle);
 
     let app = temp.path().join("app");
     fs::create_dir_all(app.join("public")).unwrap();
@@ -255,7 +255,7 @@ fn doctor_json_executes_the_application_probe() {
         .args([
             "doctor",
             "--json",
-            "--runtime-store",
+            "--build-store",
             store.to_str().unwrap(),
             app.to_str().unwrap(),
         ])
@@ -283,7 +283,7 @@ fn doctor_reports_cargo_config_and_checks_exact_php_builds() {
     use ripht::build::BuildName;
     use std::path::Path;
     use support::{
-        install_unselected_generation, open_store, provider_execution_target_triple, ripht_command,
+        install_unselected_build, open_store, provider_execution_target_triple, ripht_command,
         write_bundle_with_worker_binary_for_target,
     };
 
@@ -299,8 +299,8 @@ fn doctor_reports_cargo_config_and_checks_exact_php_builds() {
         );
         fs::write(root.join("variant"), variant).unwrap();
     };
-    let first = install_current_generation(&store, |root| bundle(root, "cedar"));
-    let second = install_unselected_generation(&store, |root| bundle(root, "maple"));
+    let first = install_current_build(&store, |root| bundle(root, "cedar"));
+    let second = install_unselected_build(&store, |root| bundle(root, "maple"));
     let typed_store = open_store(&store).unwrap();
     typed_store
         .name_build(&BuildName::parse("cedar").unwrap(), &first)
@@ -337,7 +337,7 @@ fn doctor_reports_cargo_config_and_checks_exact_php_builds() {
     assert_eq!(choices["cargo"]["source"], "from .cargo/config.toml");
     for name in ["run", "serve", "cargo"] {
         assert_eq!(choices[name]["php_version"], PHP_VERSION);
-        assert_eq!(choices[name]["generation"], first.as_str());
+        assert_eq!(choices[name]["build_id"], first.as_str());
     }
 
     fs::write(&projection, format!(
@@ -350,7 +350,7 @@ fn doctor_reports_cargo_config_and_checks_exact_php_builds() {
         PHP_VERSION
     );
     assert_eq!(
-        refused["data"]["builds"]["cargo"]["generation"],
+        refused["data"]["builds"]["cargo"]["build_id"],
         second.as_str()
     );
 }
@@ -360,7 +360,7 @@ fn doctor_reports_cargo_config_and_checks_exact_php_builds() {
 fn doctor_uses_project_config_then_environment_then_one_run_flag() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
-    install_current_generation(&store, write_bundle);
+    install_current_build(&store, write_bundle);
 
     let project = temp.path().join("project");
     let app = project.join("app");
@@ -388,7 +388,7 @@ fn doctor_uses_project_config_then_environment_then_one_run_flag() {
             command.env("RIPHT_APP_FRONT_CONTROLLER", entry);
         }
         if let Some(entry) = flag_entry {
-            command.args(["--entry-script", entry]);
+            command.args(["--front-controller", entry]);
         }
 
         let output = command.output().unwrap();
@@ -460,7 +460,7 @@ fn doctor_json_reports_preflight_failures_as_json() {
         .args([
             "doctor",
             "--json",
-            "--runtime-store",
+            "--build-store",
             temp.path().join("missing").to_str().unwrap(),
             app.to_str().unwrap(),
         ])
@@ -471,7 +471,7 @@ fn doctor_json_reports_preflight_failures_as_json() {
     let report = json_report(&output, "doctor", false);
     assert!(report["data"].is_null());
     assert_eq!(report["error"]["code"], "preflight_failed");
-    assert_eq!(report["error"]["phase"], "runtime");
+    assert_eq!(report["error"]["phase"], "build");
     assert!(!report["error"]["message"].as_str().unwrap().is_empty());
 }
 
@@ -480,7 +480,7 @@ fn doctor_json_reports_preflight_failures_as_json() {
 fn doctor_uses_custom_document_root_entry_and_accepts_application_error_status() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
-    install_current_generation(&store, write_bundle);
+    install_current_build(&store, write_bundle);
 
     let app = temp.path().join("app");
     fs::create_dir_all(app.join("web")).unwrap();
@@ -491,13 +491,13 @@ fn doctor_uses_custom_document_root_entry_and_accepts_application_error_status()
         .args([
             "doctor",
             "--json",
-            "--document-root",
+            "--public",
             "web",
-            "--entry-script",
+            "--front-controller",
             "web/app.php",
             "--probe-path",
             "/status-500",
-            "--runtime-store",
+            "--build-store",
             store.to_str().unwrap(),
             app.to_str().unwrap(),
         ])
@@ -521,7 +521,7 @@ fn doctor_uses_custom_document_root_entry_and_accepts_application_error_status()
 fn doctor_rejects_a_php_status_projection_mismatch() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
-    install_current_generation(&store, write_bundle);
+    install_current_build(&store, write_bundle);
 
     let app = temp.path().join("app");
     fs::create_dir_all(app.join("public")).unwrap();
@@ -533,7 +533,7 @@ fn doctor_rejects_a_php_status_projection_mismatch() {
             "--json",
             "--probe-path",
             "/status-mismatch",
-            "--runtime-store",
+            "--build-store",
             store.to_str().unwrap(),
             app.to_str().unwrap(),
         ])
@@ -554,7 +554,7 @@ fn doctor_rejects_a_php_status_projection_mismatch() {
 fn ext_check_runs_composer_through_the_runtime_php_artifact() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
-    install_current_generation(&store, write_bundle);
+    install_current_build(&store, write_bundle);
 
     let app = temp.path().join("app");
     fs::create_dir(&app).unwrap();
@@ -576,11 +576,10 @@ fn ext_check_runs_composer_through_the_runtime_php_artifact() {
             "ext",
             "check",
             "--json",
-            "--runtime-store",
+            "--build-store",
             store.to_str().unwrap(),
-            "--app",
             app.to_str().unwrap(),
-            "--composer-bin",
+            "--composer",
             composer.to_str().unwrap(),
         ])
         .env("RIPHT_TEST_PHP_ARGS", &php_args)
@@ -610,11 +609,10 @@ fn ext_check_runs_composer_through_the_runtime_php_artifact() {
             "ext",
             "check",
             "--dev",
-            "--runtime-store",
+            "--build-store",
             store.to_str().unwrap(),
-            "--app",
             app.to_str().unwrap(),
-            "--composer-bin",
+            "--composer",
             composer.to_str().unwrap(),
         ])
         .env("RIPHT_TEST_PHP_ARGS", &php_args)
@@ -652,12 +650,11 @@ fn ext_check_runs_composer_from_path_on_the_selected_build() {
     }
     let php_that_ran_composer = |store: &str, baseline: &[&str]| {
         let store = temp.path().join(store);
-        install_current_generation(&store, |root| write_bundle_with_baseline(root, baseline));
+        install_current_build(&store, |root| write_bundle_with_baseline(root, baseline));
         let output = support::ripht_command(temp.path())
             .args(["ext", "check", "--json"])
-            .arg("--runtime-store")
+            .arg("--build-store")
             .arg(&store)
-            .arg("--app")
             .arg(&app)
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
             .env("RIPHT_TEST_PHP_ARGS", temp.path().join("php-args.log"))
@@ -679,7 +676,7 @@ fn ext_check_runs_composer_from_path_on_the_selected_build() {
 fn ext_check_without_composer_metadata_is_not_applicable() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
-    install_current_generation(&store, write_bundle);
+    install_current_build(&store, write_bundle);
     let app = temp.path().join("app");
     fs::create_dir(&app).unwrap();
 
@@ -688,9 +685,8 @@ fn ext_check_without_composer_metadata_is_not_applicable() {
             "ext",
             "check",
             "--json",
-            "--runtime-store",
+            "--build-store",
             store.to_str().unwrap(),
-            "--app",
             app.to_str().unwrap(),
         ])
         .output()
@@ -707,7 +703,7 @@ fn ext_check_without_composer_metadata_is_not_applicable() {
 fn ext_check_json_reports_a_missing_lock() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
-    install_current_generation(&store, write_bundle);
+    install_current_build(&store, write_bundle);
 
     let app = temp.path().join("app");
     fs::create_dir(&app).unwrap();
@@ -718,9 +714,8 @@ fn ext_check_json_reports_a_missing_lock() {
             "ext",
             "check",
             "--json",
-            "--runtime-store",
+            "--build-store",
             store.to_str().unwrap(),
-            "--app",
             app.to_str().unwrap(),
         ])
         .output()
@@ -740,7 +735,7 @@ fn serve_json_redacts_external_composer_diagnostics() {
 
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
-    install_current_generation(&store, write_bundle);
+    install_current_build(&store, write_bundle);
 
     let app = temp.path().join("app");
     fs::create_dir_all(&app).unwrap();
@@ -761,11 +756,11 @@ fn serve_json_redacts_external_composer_diagnostics() {
             "serve",
             "--log-format",
             "json",
-            "--runtime-store",
+            "--build-store",
             store.to_str().unwrap(),
-            "--composer-bin",
+            "--composer",
             composer.to_str().unwrap(),
-            "--addr",
+            "--address",
             "127.0.0.1:0",
             app.to_str().unwrap(),
         ])
@@ -794,11 +789,10 @@ fn serve_json_redacts_external_composer_diagnostics() {
             "ext",
             "check",
             "--json",
-            "--runtime-store",
+            "--build-store",
             store.to_str().unwrap(),
-            "--app",
             app.to_str().unwrap(),
-            "--composer-bin",
+            "--composer",
             composer.to_str().unwrap(),
         ])
         .output()
@@ -811,13 +805,7 @@ fn serve_json_redacts_external_composer_diagnostics() {
     );
     assert_eq!(
         report["error"]["next"],
-        serde_json::json!([
-            "ripht",
-            "ext",
-            "check",
-            "--app",
-            app.canonicalize().unwrap()
-        ])
+        serde_json::json!(["ripht", "ext", "check", app.canonicalize().unwrap()])
     );
 }
 
@@ -826,7 +814,7 @@ fn serve_json_redacts_external_composer_diagnostics() {
 fn serve_rejects_a_missing_lock_before_binding() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
-    install_current_generation(&store, write_bundle);
+    install_current_build(&store, write_bundle);
 
     let app = temp.path().join("app");
     fs::create_dir(&app).unwrap();
@@ -835,9 +823,9 @@ fn serve_rejects_a_missing_lock_before_binding() {
     let output = support::ripht_command(temp.path())
         .args([
             "serve",
-            "--runtime-store",
+            "--build-store",
             store.to_str().unwrap(),
-            "--addr",
+            "--address",
             "127.0.0.1:0",
             app.to_str().unwrap(),
         ])
@@ -854,9 +842,9 @@ fn serve_rejects_a_missing_lock_before_binding() {
             "serve",
             "--log-format",
             "json",
-            "--runtime-store",
+            "--build-store",
             store.to_str().unwrap(),
-            "--addr",
+            "--address",
             "127.0.0.1:0",
             app.to_str().unwrap(),
         ])
@@ -887,7 +875,7 @@ fn serve_binds_before_starting_workers() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
     let worker_marker = temp.path().join("worker-started.log");
-    install_current_generation(&store, |generation| {
+    install_current_build(&store, |generation| {
         write_bundle_with_worker_marker(generation, Some(&worker_marker))
     });
 
@@ -900,9 +888,9 @@ fn serve_binds_before_starting_workers() {
     let output = support::ripht_command(temp.path())
         .args([
             "serve",
-            "--runtime-store",
+            "--build-store",
             store.to_str().unwrap(),
-            "--addr",
+            "--address",
             &address,
             app.to_str().unwrap(),
         ])
@@ -920,7 +908,7 @@ fn serve_trace_flags_override_config_and_reach_an_armed_worker_in_order() {
     let store = temp.path().join("runtime/default");
     let observer_marker = temp.path().join("trace-observer.log");
     let config_marker = temp.path().join("trace-config.jsonl");
-    install_current_generation(&store, |generation| {
+    install_current_build(&store, |generation| {
         write_bundle_with_trace_markers(generation, &observer_marker, &config_marker)
     });
 
@@ -949,7 +937,7 @@ fn serve_trace_flags_override_config_and_reach_an_armed_worker_in_order() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut child = ExactChild::new(child);
+    let mut child = ChildGuard::new(child);
     let stderr = child.child_mut().stderr.take().unwrap();
     let (ready_tx, ready_rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -1013,7 +1001,7 @@ fn serve_uses_project_config_and_handles_sigterm_with_graceful_worker_shutdown()
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
     let worker_marker = temp.path().join("worker-started.log");
-    install_current_generation(&store, |generation| {
+    install_current_build(&store, |generation| {
         write_bundle_with_worker_marker(generation, Some(&worker_marker))
     });
 
@@ -1066,7 +1054,7 @@ fn serve_uses_project_config_and_handles_sigterm_with_graceful_worker_shutdown()
 fn serve_starts_shutdown_before_an_active_request_finishes() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
-    install_current_generation(&store, write_bundle);
+    install_current_build(&store, write_bundle);
 
     let app = temp.path().join("app");
     fs::create_dir_all(app.join("public")).unwrap();
@@ -1075,9 +1063,9 @@ fn serve_starts_shutdown_before_an_active_request_finishes() {
     let mut child = support::test_worker_command(temp.path())
         .args([
             "serve",
-            "--runtime-store",
+            "--build-store",
             store.to_str().unwrap(),
-            "--addr",
+            "--address",
             "127.0.0.1:0",
             app.to_str().unwrap(),
         ])

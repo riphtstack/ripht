@@ -63,7 +63,7 @@ fn runtime_store_flag_is_in_long_help_only() {
             assert_eq!(
                 String::from_utf8(output.stdout)
                     .unwrap()
-                    .contains("--runtime-store"),
+                    .contains("--build-store"),
                 visible,
                 "{command:?} {flag}"
             );
@@ -137,7 +137,7 @@ fn a_usage_error_in_json_mode_uses_the_problem_contract() {
     assert!(output.stderr.is_empty(), "{:?}", output.stderr);
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["schema"], "ripht.cli");
-    assert_eq!(report["schema_version"], 2);
+    assert_eq!(report["schema_version"], 3);
     assert_eq!(report["command"], "cli");
     assert_eq!(report["ok"], false);
     assert_eq!(report["error"]["code"], "usage_invalid");

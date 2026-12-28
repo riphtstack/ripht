@@ -10,16 +10,16 @@ use ripht::App;
 fn main() -> Result<(), Box<dyn Error>> {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/project");
     let app = App::discover(fixture)?;
-    let descriptor = app.project();
+    let project = app.project();
 
     println!(
         "package={}",
-        descriptor.composer().package().unwrap_or("<unnamed>")
+        project.composer().package().unwrap_or("<unnamed>")
     );
-    if let Some(console) = descriptor.entrypoints().console() {
+    if let Some(console) = project.entrypoints().console() {
         println!("console={}", console.script().declared().display());
     }
-    if let Some(web) = descriptor.entrypoints().web() {
+    if let Some(web) = project.entrypoints().web() {
         println!("public={}", web.public_root().declared().display());
     }
 

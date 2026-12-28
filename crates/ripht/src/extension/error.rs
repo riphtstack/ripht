@@ -8,7 +8,7 @@ use super::descriptor::{Capability, ExtensionName, ExtensionVersion};
 
 /// Error returned when validating an [`ExtensionName`], building an
 /// [`ExtensionSet`](super::ExtensionSet), or registering capabilities inside
-/// [`EngineExtension::register`](super::EngineExtension::register).
+/// [`Extension::register`](super::Extension::register).
 ///
 /// Descriptor and dependency errors are returned by
 /// [`ExtensionSet::build`](super::ExtensionSet::build) before any extension's
@@ -33,7 +33,7 @@ pub enum ExtensionError {
         extension: ExtensionName,
     },
     /// An extension declared a capability whose Cargo feature (`serve` or
-    /// `native-functions`) is disabled in this build.
+    /// `native`) is disabled in this build.
     #[non_exhaustive]
     CapabilityNotCompiled {
         /// The extension that declared the capability.
@@ -131,7 +131,7 @@ pub enum ExtensionError {
 
 impl ExtensionError {
     /// Creates a custom rejection error to return from
-    /// [`EngineExtension::register`](super::EngineExtension::register).
+    /// [`Extension::register`](super::Extension::register).
     #[must_use]
     pub fn rejected(reason: impl Into<String>) -> Self {
         Self::Rejected {
@@ -140,23 +140,23 @@ impl ExtensionError {
     }
 
     /// Returns a machine-readable error code identifying this failure variant
-    /// (for example, `"extension.registration_conflict"`).
+    /// (for example, `"extension_registration_conflict"`).
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
-            Self::InvalidName { .. } => "extension.invalid_name",
-            Self::DuplicateName { .. } => "extension.duplicate_name",
-            Self::CapabilityNotCompiled { .. } => "extension.capability_not_compiled",
-            Self::UndeclaredCapability { .. } => "extension.undeclared_capability",
-            Self::MissingDependency { .. } => "extension.missing_dependency",
-            Self::IncompatibleDependency { .. } => "extension.incompatible_dependency",
-            Self::DependencyCycle { .. } => "extension.dependency_cycle",
-            Self::RegistrationConflict { .. } => "extension.registration_conflict",
-            Self::InvalidRegistration { .. } => "extension.invalid_registration",
+            Self::InvalidName { .. } => "extension_invalid_name",
+            Self::DuplicateName { .. } => "extension_duplicate_name",
+            Self::CapabilityNotCompiled { .. } => "extension_capability_not_compiled",
+            Self::UndeclaredCapability { .. } => "extension_undeclared_capability",
+            Self::MissingDependency { .. } => "extension_missing_dependency",
+            Self::IncompatibleDependency { .. } => "extension_incompatible_dependency",
+            Self::DependencyCycle { .. } => "extension_dependency_cycle",
+            Self::RegistrationConflict { .. } => "extension_registration_conflict",
+            Self::InvalidRegistration { .. } => "extension_invalid_registration",
             #[cfg(feature = "serve")]
-            Self::InvalidMountPrefix(_) => "extension.invalid_mount_prefix",
-            Self::Rejected { .. } => "extension.rejected",
-            Self::RegistrationFailed { .. } => "extension.registration_failed",
+            Self::InvalidMountPrefix(_) => "extension_invalid_mount_prefix",
+            Self::Rejected { .. } => "extension_rejected",
+            Self::RegistrationFailed { .. } => "extension_registration_failed",
         }
     }
 

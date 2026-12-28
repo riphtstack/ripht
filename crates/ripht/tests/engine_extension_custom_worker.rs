@@ -1,4 +1,4 @@
-#![cfg(all(feature = "serve", feature = "native-functions"))]
+#![cfg(all(feature = "serve", feature = "native"))]
 
 //! The recipe for an application that owns its worker: it configures the SAPI
 //! itself from the registry instead of calling `run_application_worker_with`.
@@ -17,8 +17,8 @@ use ripht::advanced::extension::{Router, native_functions, route_mounts};
 use ripht::advanced::serve::MountPrefix;
 use ripht::execution::WebRequest;
 use ripht::extension::{
-    Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
-    ExtensionRegistry, ExtensionSet, ExtensionVersion,
+    Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName, ExtensionRegistry,
+    ExtensionSet, ExtensionVersion,
 };
 use tempfile::TempDir;
 
@@ -52,7 +52,7 @@ static FUNCTIONS: [Function; 1] = [
 
 struct Both;
 
-impl EngineExtension for Both {
+impl Extension for Both {
     fn descriptor(&self) -> ExtensionDescriptor {
         ExtensionDescriptor::new(
             ExtensionName::new("both").expect("the extension name is valid"),
@@ -70,14 +70,14 @@ impl EngineExtension for Both {
             .host()?
             .mount(MountPrefix::new("/both/two")?, Router::new())?;
 
-        registry.php()?.functions(&FUNCTIONS)
+        registry.php()?.register_functions(&FUNCTIONS)
     }
 }
 
 #[test]
 fn a_consumer_that_owns_its_worker_configures_the_sapi_from_the_registry() {
     let registered = ExtensionSet::default()
-        .extension(Both)
+        .add(Both)
         .build()
         .expect("the extension registers");
 

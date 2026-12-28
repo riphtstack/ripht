@@ -1,11 +1,11 @@
-#![cfg(feature = "native-functions")]
+#![cfg(feature = "native")]
 
 mod support;
 
 use ripht::advanced::extension::{DuplexSocket, worker_fingerprint};
 use ripht::extension::{
-    Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
-    ExtensionRegistry, ExtensionVersion,
+    Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName, ExtensionRegistry,
+    ExtensionVersion,
 };
 use support::{inspect, name, refusal_of, set_of};
 
@@ -19,7 +19,7 @@ struct Claiming {
     endpoints: Vec<String>,
 }
 
-impl EngineExtension for Claiming {
+impl Extension for Claiming {
     fn descriptor(&self) -> ExtensionDescriptor {
         self.descriptor.clone()
     }
@@ -32,7 +32,7 @@ impl EngineExtension for Claiming {
         let mut duplex = registry.duplex()?;
 
         for endpoint in &self.endpoints {
-            duplex.endpoint(endpoint, close)?;
+            duplex.register(endpoint, close)?;
         }
 
         Ok(())
@@ -53,7 +53,7 @@ fn declaring(text: &str, capability: Capability) -> Claiming {
 /// Declares `Duplex` and asks for the native-function registry instead.
 struct AsksForPhp;
 
-impl EngineExtension for AsksForPhp {
+impl Extension for AsksForPhp {
     fn descriptor(&self) -> ExtensionDescriptor {
         ExtensionDescriptor::new(name("streams"), ONE).declares(Capability::Duplex)
     }
@@ -97,7 +97,7 @@ fn duplex_and_native_extensions_share_one_name_ordered_fingerprint() {
 fn a_duplex_only_extension_calling_php_is_refused() {
     let error = refusal_of(set_of([AsksForPhp]));
 
-    assert_eq!(error.code(), "extension.undeclared_capability");
+    assert_eq!(error.code(), "extension_undeclared_capability");
     assert!(matches!(
         &error,
         ExtensionError::UndeclaredCapability { extension, capability, .. }
@@ -113,7 +113,7 @@ fn a_php_native_only_extension_calling_duplex_is_refused() {
         &["probe"],
     )]));
 
-    assert_eq!(error.code(), "extension.undeclared_capability");
+    assert_eq!(error.code(), "extension_undeclared_capability");
     assert!(matches!(
         &error,
         ExtensionError::UndeclaredCapability { extension, capability, .. }
@@ -140,7 +140,7 @@ fn a_repeated_endpoint_is_a_conflict_in_either_order() {
     ]));
 
     for error in [&alpha_then_beta, &beta_then_alpha] {
-        assert_eq!(error.code(), "extension.registration_conflict");
+        assert_eq!(error.code(), "extension_registration_conflict");
         assert!(matches!(
             error,
             ExtensionError::RegistrationConflict { extension, owner, capability, key, .. }
@@ -206,7 +206,7 @@ fn an_invalid_endpoint_name_is_refused_with_the_extension_name_rule() {
 
         assert_eq!(
             error.code(),
-            "extension.invalid_registration",
+            "extension_invalid_registration",
             "{endpoint:?}"
         );
         assert!(

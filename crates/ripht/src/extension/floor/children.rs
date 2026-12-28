@@ -312,7 +312,7 @@ fn signal(table: &Table, pid: i64) -> Result<Kill, String> {
 
             // Without a process handle, reject an already collected child and
             // keep exclusive ownership of the wait until the signal is sent.
-            if let Err(error) = check_child(raw, libc::WNOHANG) {
+            if let Err(error) = wait_child_nowait(raw, libc::WNOHANG) {
                 return match error.raw_os_error() {
                     Some(libc::ECHILD) => Ok(Kill::AlreadyReaped),
                     _ => Err(format!("kill: {error}")),
@@ -445,11 +445,11 @@ fn reap_fd(key: u32, fd: &Arc<OwnedFd>) -> Result<Option<Exit>, String> {
 /// Blocks until the child `pid` has ended, leaving it waitable.
 #[cfg(unix)]
 fn wait_until_waitable(pid: libc::pid_t) -> io::Result<()> {
-    check_child(pid, 0)
+    wait_child_nowait(pid, 0)
 }
 
 #[cfg(unix)]
-fn check_child(pid: libc::pid_t, options: libc::c_int) -> io::Result<()> {
+fn wait_child_nowait(pid: libc::pid_t, options: libc::c_int) -> io::Result<()> {
     let id = pid.unsigned_abs();
 
     loop {

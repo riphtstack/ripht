@@ -168,7 +168,7 @@ fn main() -> ExitCode {
         assert!(worker.status.success(), "{worker:?}");
     }
 
-    let child = [("RIPHT_FORK_CHILD", "1"), ("RIPHT_FORK_CHILD_FD", "999")];
+    let child = [("RIPHT_CHILD_PROCESS", "1"), ("RIPHT_CHILD_FD", "999")];
     let parked = run("fork-parked", &child);
     let stderr = String::from_utf8_lossy(&parked.stderr);
     assert_eq!(parked.status.code(), Some(98), "{stderr}");

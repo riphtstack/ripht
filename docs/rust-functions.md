@@ -1,6 +1,6 @@
 # Rust functions in PHP
 
-Giving PHP a function written in Rust usually means building a PHP extension. With Ripht you register a closure on the `App`, and PHP calls it like any function, with PHP's own type checks. This needs the `native-functions` feature.
+Giving PHP a function written in Rust usually means building a PHP extension. With Ripht you register a closure on the `App`, and PHP calls it like any function, with PHP's own type checks. This needs the `native` feature.
 
 ## Register a closure
 

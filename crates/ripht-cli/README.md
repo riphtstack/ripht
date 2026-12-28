@@ -112,8 +112,8 @@ ripht run --trace='Acme\TraceDemo\*' --trace='PDO*' --trace='json_encode' --trac
 
 | Command | What it does |
 | --- | --- |
-| `ripht run` | Run PHP code or scripts (`-r`, `-d`, `-a`), trace calls (`--trace`), or start the dev server (`-S`) |
-| `ripht serve` | Serve a Composer app on a PHP worker pool |
+| `ripht run` | Run PHP code or scripts (`-r`, `-d`, `-a`), trace calls (`--trace`), start PHP children (`--child-entry`), or start the dev server (`-S`) |
+| `ripht serve` | Serve a Composer app on a PHP worker pool (optional `--child-entry`) |
 | `ripht use` | Show or select the PHP build (`8.4`, `8.5`, `8.6`, or exact version) |
 | `ripht doctor` | Verify the selected PHP build matches an app's Composer lock file |
 | `ripht ext` | List built-in PHP extensions or check them against an app |
@@ -122,7 +122,7 @@ ripht run --trace='Acme\TraceDemo\*' --trace='PDO*' --trace='json_encode' --trac
 | `ripht build`, `spc` | Build a custom static PHP runtime via `static-php-cli` |
 | `ripht app` | Pack or unpack deterministic PHP app bundles |
 
-Every command supports `--help`, and most support `--json` for scripting. Full walkthrough: [Ripht as your php →](https://github.com/riphtstack/ripht/blob/main/docs/php-command.md).
+Every command supports `--help`, and most support `--json` for scripting. Full walkthrough: [Ripht as your `php` →](https://github.com/riphtstack/ripht/blob/main/docs/php-command.md).
 
 ---
 

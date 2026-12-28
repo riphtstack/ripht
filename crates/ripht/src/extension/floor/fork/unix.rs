@@ -170,23 +170,23 @@ impl FileActions {
         // SAFETY: `actions.0` is a valid out pointer; on success the value is
         // destroyed by `Drop`, and on failure `Drop` destroys a null value, which
         // macOS refuses with `EINVAL` and nothing else.
-        check(unsafe { libc::posix_spawn_file_actions_init(&raw mut actions.0) })?;
+        ensure_zero(unsafe { libc::posix_spawn_file_actions_init(&raw mut actions.0) })?;
 
         if socket == CHILD_DESCRIPTOR {
             // SAFETY: `actions` is initialized; the call only records an action.
-            check(unsafe {
+            ensure_zero(unsafe {
                 posix_spawn_file_actions_addinherit_np(&raw mut actions.0, CHILD_DESCRIPTOR)
             })?;
         } else {
             // SAFETY: `actions` is initialized; the call only records an action.
-            check(unsafe {
+            ensure_zero(unsafe {
                 libc::posix_spawn_file_actions_adddup2(&raw mut actions.0, socket, CHILD_DESCRIPTOR)
             })?;
         }
 
         // SAFETY: `actions` is initialized and the path is a NUL-terminated
         // literal; the call copies it.
-        check(unsafe {
+        ensure_zero(unsafe {
             libc::posix_spawn_file_actions_addopen(
                 &raw mut actions.0,
                 libc::STDIN_FILENO,
@@ -202,7 +202,9 @@ impl FileActions {
             }
 
             // SAFETY: `actions` is initialized; the call only records an action.
-            check(unsafe { posix_spawn_file_actions_addinherit_np(&raw mut actions.0, stream) })?;
+            ensure_zero(unsafe {
+                posix_spawn_file_actions_addinherit_np(&raw mut actions.0, stream)
+            })?;
         }
 
         Ok(actions)
@@ -236,7 +238,7 @@ impl Attributes {
         let mut attributes = Self(std::ptr::null_mut());
 
         // SAFETY: `attributes.0` is a valid out pointer; `Drop` destroys it.
-        check(unsafe { libc::posix_spawnattr_init(&raw mut attributes.0) })?;
+        ensure_zero(unsafe { libc::posix_spawnattr_init(&raw mut attributes.0) })?;
 
         let flags = libc::POSIX_SPAWN_CLOEXEC_DEFAULT
             | libc::POSIX_SPAWN_SETSIGMASK
@@ -249,16 +251,16 @@ impl Attributes {
         // is initialized; each setter copies what it is given.
         unsafe {
             libc::sigemptyset(&raw mut signals);
-            check(libc::posix_spawnattr_setsigmask(
+            ensure_zero(libc::posix_spawnattr_setsigmask(
                 &raw mut attributes.0,
                 &raw const signals,
             ))?;
             libc::sigaddset(&raw mut signals, libc::SIGPIPE);
-            check(libc::posix_spawnattr_setsigdefault(
+            ensure_zero(libc::posix_spawnattr_setsigdefault(
                 &raw mut attributes.0,
                 &raw const signals,
             ))?;
-            check(libc::posix_spawnattr_setflags(
+            ensure_zero(libc::posix_spawnattr_setflags(
                 &raw mut attributes.0,
                 flags as libc::c_short,
             ))?;
@@ -285,7 +287,7 @@ impl Drop for Attributes {
 
 /// A `posix_spawn*` return value as a result: zero, or an errno.
 #[cfg(target_os = "macos")]
-fn check(returned: libc::c_int) -> io::Result<()> {
+pub(crate) fn ensure_zero(returned: libc::c_int) -> io::Result<()> {
     if returned == 0 {
         Ok(())
     } else {

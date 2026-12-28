@@ -10,7 +10,7 @@ use ripht_php_sapi::native::{
 
 use crate::App;
 use crate::php_function::{
-    Argument, ArgumentType, Handler, PhpFunction, PhpFunctionError, PhpNamespace, Return,
+    Argument, ArgumentType, Callable, PhpFunction, PhpNamespace, PhpNativeError, Return,
     process_name,
 };
 
@@ -44,7 +44,7 @@ use crate::php_function::{
 ///
 /// assert_eq!(wallet.name(), "Acme\\Billing\\Native\\Wallet");
 /// assert!(wallet.php_declaration().contains("public function addCents(int $amount): void {}"));
-/// # Ok::<(), ripht::PhpFunctionError>(())
+/// # Ok::<(), ripht::PhpNativeError>(())
 /// ```
 ///
 /// # Lifecycle and rules
@@ -106,12 +106,12 @@ impl PhpNamespace {
     ///
     /// # Errors
     ///
-    /// Returns [`PhpFunctionError::Class`] if `name` contains `\` or is not a
+    /// Returns [`PhpNativeError::InvalidClass`] if `name` contains `\` or is not a
     /// valid PHP class name.
-    pub fn class<T: 'static>(&self, name: &str) -> Result<PhpClass<T>, PhpFunctionError> {
+    pub fn class<T: 'static>(&self, name: &str) -> Result<PhpClass<T>, PhpNativeError> {
         let qualified = self.qualify(name);
         if name.contains('\\') || native::class_name_problem(qualified.as_bytes()).is_some() {
-            return Err(PhpFunctionError::Class(name.to_owned()));
+            return Err(PhpNativeError::InvalidClass(name.to_owned()));
         }
         Ok(PhpClass {
             class: NativeClass {
@@ -124,6 +124,42 @@ impl PhpNamespace {
 }
 
 impl<T: 'static> PhpClass<T> {
+    /// Starts a new `final` PHP class named `name` (global or qualified, such
+    /// as `"Wallet"` or `"Acme\\Billing\\Native\\Wallet"`), where each PHP
+    /// object holds one Rust value of type `T`.
+    ///
+    /// A single leading `\` is stripped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PhpNativeError::InvalidClass`] if `name` is not a valid PHP
+    /// class name.
+    pub fn new(name: impl Into<String>) -> Result<Self, PhpNativeError> {
+        let mut name = name.into();
+        if name.starts_with('\\') {
+            name.remove(0);
+        }
+        if native::class_name_problem(name.as_bytes()).is_some() {
+            return Err(PhpNativeError::InvalidClass(name));
+        }
+        Ok(Self {
+            class: NativeClass {
+                name,
+                methods: Vec::new(),
+            },
+            _state: PhantomData,
+        })
+    }
+
+    /// Returns the namespace prefix of this class without leading or trailing
+    /// backslashes, or `None` for a global class.
+    pub fn namespace(&self) -> Option<&str> {
+        self.class
+            .name
+            .rsplit_once('\\')
+            .map(|(namespace, _)| namespace)
+    }
+
     /// Adds the PHP `__construct` method for this class.
     ///
     /// The closure accepts up to 4 typed PHP parameters (named by `names`) and
@@ -133,14 +169,14 @@ impl<T: 'static> PhpClass<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`PhpFunctionError`] if `names` does not match the closure
+    /// Returns [`PhpNativeError`] if `names` does not match the closure
     /// parameter count, a parameter name is invalid or repeated, or a
     /// constructor was already added.
     pub fn constructor<S, const N: usize>(
         self,
         names: [&str; N],
         constructor: impl Constructor<T, S>,
-    ) -> Result<Self, PhpFunctionError> {
+    ) -> Result<Self, PhpNativeError> {
         let arguments = constructor.arguments();
         let function = PhpFunction::build(
             "__construct".to_owned(),
@@ -165,7 +201,7 @@ impl<T: 'static> PhpClass<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`PhpFunctionError`] if `name` is invalid or already declared
+    /// Returns [`PhpNativeError`] if `name` is invalid or already declared
     /// (case-insensitively), or if parameter names are invalid or do not match
     /// the closure's parameter count.
     pub fn method<S, const N: usize>(
@@ -173,7 +209,7 @@ impl<T: 'static> PhpClass<T> {
         name: &str,
         names: [&str; N],
         method: impl Method<T, S>,
-    ) -> Result<Self, PhpFunctionError> {
+    ) -> Result<Self, PhpNativeError> {
         let arguments = method.arguments();
         let returns = Some(method.returns());
         let function = PhpFunction::build(
@@ -194,15 +230,15 @@ impl<T: 'static> PhpClass<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`PhpFunctionError`] if `name` is invalid or already declared
+    /// Returns [`PhpNativeError`] if `name` is invalid or already declared
     /// (case-insensitively), or if parameter names are invalid or do not match
     /// the closure's parameter count.
     pub fn static_method<S, const N: usize>(
         self,
         name: &str,
         names: [&str; N],
-        function: impl Handler<S>,
-    ) -> Result<Self, PhpFunctionError> {
+        function: impl Callable<S>,
+    ) -> Result<Self, PhpNativeError> {
         let arguments = function.arguments();
         let returns = Some(function.returns());
         let function = PhpFunction::build(
@@ -223,21 +259,21 @@ impl<T: 'static> PhpClass<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`PhpFunctionError::Method`] if no method named `method` exists,
-    /// [`PhpFunctionError::DefaultNull`] if a parameter is unknown or not
-    /// nullable, or [`PhpFunctionError::DefaultOrder`] if a required parameter
+    /// Returns [`PhpNativeError::InvalidMethod`] if no method named `method` exists,
+    /// [`PhpNativeError::DefaultNull`] if a parameter is unknown or not
+    /// nullable, or [`PhpNativeError::DefaultOrder`] if a required parameter
     /// follows an optional one.
     pub fn default_null<const N: usize>(
         mut self,
         method: &str,
         names: [&str; N],
-    ) -> Result<Self, PhpFunctionError> {
+    ) -> Result<Self, PhpNativeError> {
         let position = self
             .class
             .methods
             .iter()
             .position(|(_, function)| function.name().eq_ignore_ascii_case(method))
-            .ok_or_else(|| PhpFunctionError::Method(method.to_owned()))?;
+            .ok_or_else(|| PhpNativeError::InvalidMethod(method.to_owned()))?;
         let (kind, function) = self.class.methods.remove(position);
         let function = function.default_null(names)?;
         self.class.methods.insert(position, (kind, function));
@@ -282,14 +318,14 @@ impl<T: 'static> PhpClass<T> {
         format!("final class {short}\n{{\n{methods}}}")
     }
 
-    fn add(mut self, kind: MethodKind, function: PhpFunction) -> Result<Self, PhpFunctionError> {
+    fn add(mut self, kind: MethodKind, function: PhpFunction) -> Result<Self, PhpNativeError> {
         if self
             .class
             .methods
             .iter()
             .any(|(_, existing)| existing.name().eq_ignore_ascii_case(function.name()))
         {
-            return Err(PhpFunctionError::DuplicateMethod {
+            return Err(PhpNativeError::DuplicateMethod {
                 class: self.class.name,
                 method: function.name().to_owned(),
             });
@@ -299,12 +335,12 @@ impl<T: 'static> PhpClass<T> {
     }
 }
 
-fn method_name(name: &str) -> Result<String, PhpFunctionError> {
+fn method_name(name: &str) -> Result<String, PhpNativeError> {
     if name.contains('\\')
         || name.starts_with("__")
         || native::php_name_problem(name.as_bytes()).is_some()
     {
-        return Err(PhpFunctionError::Method(name.to_owned()));
+        return Err(PhpNativeError::InvalidMethod(name.to_owned()));
     }
     Ok(name.to_owned())
 }
@@ -357,11 +393,11 @@ impl App {
     ///
     /// # Errors
     ///
-    /// Returns [`PhpFunctionError::DuplicateClass`] if a class with the same
+    /// Returns [`PhpNativeError::DuplicateClass`] if a class with the same
     /// case-insensitive PHP name is already registered on this `App`, or
-    /// [`PhpFunctionError::MissingConstructor`] if the class declares instance
+    /// [`PhpNativeError::MissingConstructor`] if the class declares instance
     /// methods without a constructor.
-    pub fn class<T>(self, class: PhpClass<T>) -> Result<Self, PhpFunctionError> {
+    pub fn class<T>(self, class: PhpClass<T>) -> Result<Self, PhpNativeError> {
         let mut app = self;
         let class = class.class;
         if app
@@ -369,13 +405,13 @@ impl App {
             .iter()
             .any(|existing| existing.name.eq_ignore_ascii_case(&class.name))
         {
-            return Err(PhpFunctionError::DuplicateClass(class.name));
+            return Err(PhpNativeError::DuplicateClass(class.name));
         }
         let kinds = || class.methods.iter().map(|(kind, _)| *kind);
         if kinds().any(|kind| kind == MethodKind::Instance)
             && !kinds().any(|kind| kind == MethodKind::Constructor)
         {
-            return Err(PhpFunctionError::MissingConstructor(class.name));
+            return Err(PhpNativeError::MissingConstructor(class.name));
         }
         app.classes.push(class);
         Ok(app)
@@ -389,18 +425,18 @@ impl App {
     ///
     /// # Errors
     ///
-    /// Returns the first [`PhpFunctionError`] produced by [`App::class`].
+    /// Returns the first [`PhpNativeError`] produced by [`App::class`].
     pub fn classes<T>(
         self,
         classes: impl IntoIterator<Item = PhpClass<T>>,
-    ) -> Result<Self, PhpFunctionError> {
+    ) -> Result<Self, PhpNativeError> {
         classes.into_iter().try_fold(self, Self::class)
     }
 }
 
 /// Implemented automatically for Rust closures that construct a [`PhpClass`] state `T`
 /// from up to 4 PHP arguments.
-// As for `Handler`: the signature marker makes Rust infer the arguments, and
+// As for `Callable`: the signature marker makes Rust infer the arguments, and
 // the higher-ranked bound proves borrowed arguments valid for every call.
 pub trait Constructor<T, Signature>: Send + Sync + 'static {
     /// Returns the PHP parameter types expected by this constructor.
