@@ -15,7 +15,7 @@ mod support;
 
 #[cfg(unix)]
 use support::{
-    install_current_build, write_bundle, write_bundle_with_baseline,
+    external_tool, install_current_build, write_bundle, write_bundle_with_baseline,
     write_bundle_with_trace_markers, write_bundle_with_worker_marker,
 };
 use support::{json_report, tempdir};
@@ -600,6 +600,7 @@ fn ext_check_runs_composer_through_the_runtime_php_artifact() {
     let args = fs::read_to_string(&php_args).unwrap();
     assert!(args.contains(composer.to_str().unwrap()));
     assert!(args.contains("check-platform-reqs"));
+    assert!(args.contains("--no-plugins"));
     assert!(args.contains("--lock"));
     assert!(args.contains("--format=json"));
     assert!(args.contains("--no-dev"));
@@ -669,6 +670,61 @@ fn ext_check_runs_composer_from_path_on_the_selected_build() {
         "the selected build"
     );
     assert_eq!(php_that_ran_composer("without-phar", &[]), "php on PATH");
+}
+
+/// Composer refuses to start when neither `HOME` nor `COMPOSER_HOME` is set, and
+/// loads the plugins it finds there.
+#[cfg(unix)]
+#[test]
+fn ext_check_runs_composer_without_a_home_or_its_plugins() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(phar) = external_tool("RIPHT_COMPOSER", "composer") else {
+        return;
+    };
+    let temp = tempdir().unwrap();
+    let store = temp.path().join("builds");
+    install_current_build(&store, write_bundle);
+    let composer = temp.path().join("composer");
+    fs::write(
+        &composer,
+        format!(
+            "#!/bin/sh\nexec '{}' '{}' \"$@\"\n",
+            support::stock_php().display(),
+            phar.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&composer, fs::Permissions::from_mode(0o755)).unwrap();
+    let app = temp.path().join("app");
+    fs::create_dir(&app).unwrap();
+    fs::write(app.join("composer.json"), r#"{"require":{"php":">=8.4"}}"#).unwrap();
+    fs::write(
+        app.join("composer.lock"),
+        r#"{"packages":[],"packages-dev":[],"platform":{"php":">=8.4"},"platform-dev":{}}"#,
+    )
+    .unwrap();
+    let composer_home = temp.path().join("composer-home");
+    fs::create_dir(&composer_home).unwrap();
+    fs::write(composer_home.join("composer.json"), "not JSON").unwrap();
+    for home in [None, Some(&composer_home)] {
+        let mut command = support::ripht_command(temp.path());
+        command
+            .args(["ext", "check", "--json", "--build-store"])
+            .arg(&store)
+            .arg(&app)
+            .arg("--composer")
+            .arg(&composer)
+            .env("RIPHT_HOME", temp.path().join("ripht-home"))
+            .env_remove("HOME")
+            .env_remove("COMPOSER_HOME");
+        if let Some(home) = home {
+            command.env("COMPOSER_HOME", home);
+        }
+        let report = json_report(&command.output().unwrap(), "ext.check", true);
+
+        assert_eq!(report["data"]["composer"]["status"], "passed");
+    }
 }
 
 #[cfg(unix)]

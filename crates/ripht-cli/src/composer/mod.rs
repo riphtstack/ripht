@@ -287,9 +287,15 @@ pub(crate) fn check(
             .args
             .push(format!("--working-dir={}", app.display()));
     }
-    invocation
-        .args
-        .extend(["check-platform-reqs", "--lock", "--format=json"].map(str::to_owned));
+    invocation.args.extend(
+        [
+            "check-platform-reqs",
+            "--no-plugins",
+            "--lock",
+            "--format=json",
+        ]
+        .map(str::to_owned),
+    );
     if !dev {
         invocation.args.push("--no-dev".to_string());
     }
@@ -306,7 +312,7 @@ pub(crate) fn check(
         Err(error) => ComposerReport::error(
             dev,
             ComposerFailureCode::SpawnFailed,
-            format!("failed to execute Composer through the runtime: {error}"),
+            format!("Composer did not run: {error}"),
         ),
     }
 }
@@ -332,9 +338,12 @@ async fn run_composer_with_timeout(
     dev: bool,
     timeout: Duration,
 ) -> Result<ComposerReport, std::io::Error> {
+    // Composer refuses to start without a home. An empty one holds no plugins or settings.
+    let home = tempfile::tempdir()?;
     command
         .args(args)
         .current_dir(app)
+        .env("COMPOSER_HOME", home.path())
         // Unset, Composer runs git, hg, fossil and svn to guess a version this check never reads.
         .env("COMPOSER_ROOT_VERSION", "1.0.0")
         .stdin(Stdio::null())
