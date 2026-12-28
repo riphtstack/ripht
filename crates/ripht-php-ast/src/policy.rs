@@ -12,10 +12,8 @@ use crate::records::VendorScope;
 /// Project traversal uses these explicit rules instead of reading `.gitignore`, so indexing
 /// behaves consistently whether or not a directory is a Git repository.
 ///
-/// [`ProjectSourcePolicy::common()`] (also [`Default`]) indexes `.php` files, skips dot-prefixed
-/// hidden entries, and skips common dependency, build, cache, and editor directories (`vendor`,
-/// `.git`, `node_modules`, `target`, `dist`, `build`, `var`, `storage`, `cache`, `tmp`,
-/// `coverage`, `.idea`, `.vscode`, and similar).
+/// [`ProjectSourcePolicy::common()`] (also [`Default`]) indexes `.php` files and skips hidden
+/// entries, dependencies, and the build and cache directories below the project root.
 ///
 /// # Example
 ///
@@ -40,6 +38,7 @@ pub struct ProjectSourcePolicy {
     extensions: BTreeSet<OsString>,
     include_hidden: bool,
     ignored_components: BTreeSet<OsString>,
+    ignored_below_root: BTreeSet<OsString>,
     vendor_override: Option<VendorScope>,
 }
 
@@ -53,24 +52,29 @@ impl ProjectSourcePolicy {
             extensions: BTreeSet::new(),
             include_hidden: false,
             ignored_components: BTreeSet::new(),
+            ignored_below_root: BTreeSet::new(),
             vendor_override: None,
         }
     }
 
     /// Creates the default policy for typical PHP projects.
     ///
-    /// Includes `.php` files, skips hidden (dot-prefixed) files and directories, and skips
-    /// common non-source directories such as `.git`, `vendor`, `node_modules`, `target`, `dist`,
-    /// `build`, `var`, `storage`, `cache`, `tmp`, `coverage`, `.phpunit.cache`, `.phpstan.cache`,
-    /// `.idea`, and `.vscode`.
+    /// Includes `.php` files and skips:
     ///
-    /// Unless overridden with [`ignoring`](Self::ignoring) or [`including`](Self::including),
-    /// `vendor` is controlled by the `include_vendor` argument passed to indexing calls.
+    /// - `vendor`, `node_modules`, and `__pycache__` at any depth
+    /// - `build`, `cache`, `coverage`, `dist`, `storage`, `target`, `tmp`, and `var` directly
+    ///   below the project root, so `src/cache/Store.php` is indexed
+    /// - every file and directory whose name starts with a dot
+    ///
+    /// Index a skipped name with [`including`](Self::including) and skip more with
+    /// [`ignoring`](Self::ignoring). Unless one of them names `vendor`, the [`VendorScope`] passed
+    /// to an indexing call decides whether it is skipped.
     pub fn common() -> Self {
         Self {
             extensions: [OsString::from("php")].into_iter().collect(),
             include_hidden: false,
-            ignored_components: COMMON_IGNORED.iter().map(OsString::from).collect(),
+            ignored_components: IGNORED.iter().map(OsString::from).collect(),
+            ignored_below_root: IGNORED_BELOW_ROOT.iter().map(OsString::from).collect(),
             vendor_override: None,
         }
     }
@@ -89,8 +93,10 @@ impl ProjectSourcePolicy {
     }
 
     /// Allows traversal into dot-prefixed hidden files and directories unless their name is
-    /// explicitly listed in the ignored set (for example, `.git` remains ignored under
-    /// [`common`](Self::common) unless you also call `.including(".git")`).
+    /// explicitly listed in the ignored set. [`common`](Self::common) lists `.git`, `.cache`,
+    /// `.tmp`, `.phpunit.cache`, `.phpstan.cache`, `.phpstan-cache`, `.idea`, `.vscode`, `.fleet`,
+    /// `.next`, `.nuxt`, and `.svelte-kit`, so each of them also needs
+    /// [`including`](Self::including).
     pub fn including_hidden_entries(mut self) -> Self {
         self.include_hidden = true;
         self
@@ -100,7 +106,7 @@ impl ProjectSourcePolicy {
     /// below the project root.
     ///
     /// Passing `"vendor"` forces `vendor/` to be skipped even when a query passes
-    /// `include_vendor = true`. If both `ignoring("vendor")` and `including("vendor")` are
+    /// [`VendorScope::Include`]. If both `ignoring("vendor")` and `including("vendor")` are
     /// called, the last call wins.
     pub fn ignoring(mut self, component: impl Into<OsString>) -> Self {
         let component = component.into();
@@ -111,17 +117,17 @@ impl ProjectSourcePolicy {
         self
     }
 
-    /// Removes `component` from the ignored-component set so files or directories with that name
-    /// can be traversed.
+    /// Indexes files and directories named `component` that the policy would skip.
     ///
     /// Passing `"vendor"` forces `vendor/` to be included even when a query passes
-    /// `include_vendor = false`. If both `ignoring("vendor")` and `including("vendor")` are
+    /// [`VendorScope::Exclude`]. If both `ignoring("vendor")` and `including("vendor")` are
     /// called, the last call wins.
     pub fn including(mut self, component: impl AsRef<OsStr>) -> Self {
         if component.as_ref() == OsStr::new("vendor") {
             self.vendor_override = Some(VendorScope::Include);
         }
         self.ignored_components.remove(component.as_ref());
+        self.ignored_below_root.remove(component.as_ref());
         self
     }
 
@@ -143,7 +149,7 @@ impl ProjectSourcePolicy {
             && self.includes_path(relative, vendor_scope)
     }
 
-    pub(crate) fn includes_component(&self, component: &OsStr, vendor_scope: VendorScope) -> bool {
+    fn includes_component(&self, component: &OsStr, vendor_scope: VendorScope) -> bool {
         if component == OsStr::new("vendor") {
             return self
                 .vendor_override
@@ -172,6 +178,11 @@ impl ProjectSourcePolicy {
             hasher.update(component.as_encoded_bytes());
             hasher.update(&[0]);
         }
+        hasher.update(b"ignored-below-root\0");
+        for component in &self.ignored_below_root {
+            hasher.update(component.as_encoded_bytes());
+            hasher.update(&[0]);
+        }
         if let Some(vendor_scope) = self.vendor_override {
             hasher.update(b"vendor-override\0");
             hasher.update(&[u8::from(vendor_scope.includes_vendor())]);
@@ -181,9 +192,16 @@ impl ProjectSourcePolicy {
     }
 
     fn includes_path(&self, relative: &Path, vendor_scope: VendorScope) -> bool {
+        let mut below_root = true;
+
         relative.components().all(|component| match component {
             Component::CurDir => true,
-            Component::Normal(component) => self.includes_component(component, vendor_scope),
+            Component::Normal(component) => {
+                let ignored = below_root && self.ignored_below_root.contains(component);
+                below_root = false;
+
+                !ignored && self.includes_component(component, vendor_scope)
+            }
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => false,
         })
     }
@@ -414,20 +432,13 @@ impl SourceFactPolicy {
     }
 }
 
-const COMMON_IGNORED: &[&str] = &[
-    ".git",
+const IGNORED: &[&str] = &[
     "vendor",
     "node_modules",
-    "target",
-    "dist",
-    "build",
-    "var",
-    "storage",
-    "cache",
+    "__pycache__",
+    ".git",
     ".cache",
-    "tmp",
     ".tmp",
-    "coverage",
     ".phpunit.cache",
     ".phpstan.cache",
     ".phpstan-cache",
@@ -437,7 +448,12 @@ const COMMON_IGNORED: &[&str] = &[
     ".next",
     ".nuxt",
     ".svelte-kit",
-    "__pycache__",
+];
+
+/// Ordinary names for a namespace folder, as in `src/cache`, so only the ones below the root hold
+/// generated files.
+const IGNORED_BELOW_ROOT: &[&str] = &[
+    "build", "cache", "coverage", "dist", "storage", "target", "tmp", "var",
 ];
 
 /// Whether a policy that names `configured` means the class with the full name `class`.

@@ -73,8 +73,9 @@ pub struct SourceEngine {
 impl SourceEngine {
     /// Starts building a [`SourceEngine`] with default settings.
     ///
-    /// Defaults skip common non-source directories (`vendor/`, `.git/`, `node_modules/`, caches,
-    /// and hidden paths), enable no custom [`SourceFactPolicy`] conventions, retain up to 8
+    /// Defaults skip the directories [`ProjectSourcePolicy::common`](crate::ProjectSourcePolicy::common) lists (`vendor/`,
+    /// `node_modules/`, hidden ones, and `build/`, `cache/`, `storage/` and similar ones below the
+    /// root), enable no custom [`SourceFactPolicy`] conventions, retain up to 8
     /// cached project snapshots, and size the worker pool to available CPU parallelism.
     pub fn builder() -> SourceEngineBuilder {
         SourceEngineBuilder::default()
@@ -143,7 +144,7 @@ impl SourceEngine {
 
     /// Indexes all PHP files under `root`, or returns a cached [`ProjectIndex`] when unchanged.
     ///
-    /// Set `include_vendor` to `false` to skip the `vendor/` directory (useful when inspecting a
+    /// Pass [`VendorScope::Exclude`] to skip the `vendor/` directory (useful when inspecting a
     /// project before running `composer install`, or to focus only on application code). Files
     /// are filtered by the engine's [`ProjectSourcePolicy`].
     ///

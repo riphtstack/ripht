@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::num::NonZeroUsize;
+use std::path::Path;
 
 use ripht_php_ast::{
     DeclarationKind, DeclarationQuery, JsonSourceAdapter, ProjectSourcePolicy, SourceEngine,
@@ -227,6 +228,40 @@ fn explicit_vendor_policy_overrides_query_selection() {
             expected,
             "include_vendor={include_vendor}",
         );
+    }
+}
+
+#[test]
+fn build_and_cache_folders_are_skipped_only_directly_below_the_root() {
+    let included = |policy: &ProjectSourcePolicy, path: &str| {
+        policy.includes_source_file(Path::new(path), VendorScope::Exclude)
+    };
+    let common = ProjectSourcePolicy::common();
+
+    for folder in [
+        "build", "cache", "coverage", "dist", "storage", "target", "tmp", "var",
+    ] {
+        let below_root = format!("{folder}/Store.php");
+        let deeper = format!("src/{folder}/Store.php");
+
+        assert!(!included(&common, &below_root), "{below_root}");
+        assert!(included(&common, &deeper), "{deeper}");
+        assert!(
+            included(&common.clone().including(folder), &below_root),
+            "{below_root}"
+        );
+        assert!(
+            !included(&common.clone().ignoring(folder), &deeper),
+            "{deeper}"
+        );
+    }
+
+    for path in [
+        "packages/a/vendor/B.php",
+        "packages/a/node_modules/B.php",
+        "src/.cache/B.php",
+    ] {
+        assert!(!included(&common, path), "{path}");
     }
 }
 
