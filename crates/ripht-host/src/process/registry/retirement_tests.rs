@@ -278,9 +278,24 @@ fn a_signal_reaches_the_group_of_an_exited_leader() {
 
 #[test]
 fn a_child_reaped_by_other_code_is_not_signaled_and_ends_its_cleanup() {
-    let (registry, identity) = launched();
+    let registry = OwnedProcessRegistry::default();
     let completed = registry.retention.completion();
+    let identity = registry
+        .launch(
+            ProcessLaunchSpec::new("/bin/sh")
+                .arguments([
+                    "-c",
+                    "sh -c 'trap \"echo stopped; exit\" TERM; echo $$; while :; do sleep 0.01; done' & exec sleep 30",
+                ])
+                .capture_output(true),
+        )
+        .unwrap()
+        .identity();
     let pid = identity.pid().get() as libc::pid_t;
+    let member = String::from_utf8(next_line(&registry, identity))
+        .unwrap()
+        .parse::<libc::pid_t>()
+        .unwrap();
 
     // SAFETY: `pid` is this fixture's unreaped child.
     unsafe {
@@ -292,6 +307,11 @@ fn a_child_reaped_by_other_code_is_not_signaled_and_ends_its_cleanup() {
         registry.signal(identity, ProcessSignal::Kill).unwrap(),
         ProcessSignalOutcome::Gone
     );
+
+    // SAFETY: the member runs until this signal ends it.
+    assert_eq!(unsafe { libc::kill(member, libc::SIGTERM) }, 0);
+
+    assert_eq!(next_line(&registry, identity), b"stopped");
 
     assert_eq!(
         registry.poll(identity).unwrap_err().to_string(),

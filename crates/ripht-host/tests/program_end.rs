@@ -5,11 +5,13 @@
 mod native {
     use std::io::{self, BufRead, BufReader, Read, Write};
     use std::num::NonZeroU64;
-    use std::process::{Child, Command, ExitCode, Stdio};
+    use std::process::{Child, ChildStdout, Command, ExitCode, ExitStatus, Stdio};
     use std::sync::mpsc;
     use std::time::Duration;
 
     use ripht_host::managed_service::{Config, Service};
+    #[cfg(target_os = "linux")]
+    use ripht_host::managed_service::{Phase, Stop};
     use ripht_host::process::{
         OwnedProcessRegistry, ProcessLaunchSpec, ProcessSignal, ProcessWait,
     };
@@ -19,6 +21,10 @@ mod native {
     /// A leader with a second process in its group.
     const TREE: &str = "sleep 60 & echo ready; exec sleep 60";
 
+    /// A leader with a second process that reports the signal that ends it.
+    const REPORTING_TREE: &str = "sh -c 'trap \"echo stopped; exit\" TERM; echo ready; \
+        while :; do sleep 0.01; done' & exec sleep 60";
+
     #[derive(Clone, Copy, Debug)]
     enum Ending {
         Return,
@@ -27,7 +33,14 @@ mod native {
         Exit,
         /// `exit` while another thread is launching.
         ExitDuringLaunches,
+        /// `exit` with a handler that launches after the groups were killed.
+        ExitThenLaunch,
+        /// `_exit` right after the registry is dropped.
+        Dropped,
         Service,
+        /// A registry and a service end when no thread can start.
+        #[cfg(target_os = "linux")]
+        NoThreadLeft,
         /// Linux ends the child itself, and nothing below it.
         #[cfg(target_os = "linux")]
         Killed,
@@ -39,16 +52,38 @@ mod native {
             Self::Panic,
             Self::Exit,
             Self::ExitDuringLaunches,
+            Self::ExitThenLaunch,
+            Self::Dropped,
             Self::Service,
+            #[cfg(target_os = "linux")]
+            Self::NoThreadLeft,
             #[cfg(target_os = "linux")]
             Self::Killed,
         ];
+
+        fn is_success(self) -> bool {
+            match self {
+                Self::Return
+                | Self::Exit
+                | Self::ExitDuringLaunches
+                | Self::ExitThenLaunch
+                | Self::Dropped
+                | Self::Service => true,
+                Self::Panic => false,
+                #[cfg(target_os = "linux")]
+                Self::NoThreadLeft => true,
+                #[cfg(target_os = "linux")]
+                Self::Killed => false,
+            }
+        }
 
         fn run(self) {
             let registry = OwnedProcessRegistry::default();
 
             match self {
-                Self::Return => launch(&registry, TREE),
+                Self::Return => {
+                    launch(&registry, TREE);
+                }
                 Self::Panic => {
                     launch(&registry, TREE);
 
@@ -71,7 +106,39 @@ mod native {
                     std::thread::sleep(Duration::from_millis(20));
                     std::process::exit(0);
                 }
+                Self::ExitThenLaunch => {
+                    // SAFETY: handlers run in reverse order, so this one runs
+                    // after the one that the first launch registers.
+                    assert_eq!(unsafe { libc::atexit(launch_at_exit) }, 0);
+
+                    launch(&registry, TREE);
+
+                    std::process::exit(0);
+                }
+                Self::Dropped => {
+                    launch(&registry, TREE);
+                    drop(registry);
+
+                    // SAFETY: ends this program without running any more code.
+                    unsafe { libc::_exit(0) };
+                }
                 Self::Service => launch_service(),
+                #[cfg(target_os = "linux")]
+                Self::NoThreadLeft => {
+                    let leader = launch(&registry, TREE);
+
+                    refuse_threads();
+                    drop(registry);
+
+                    // SAFETY: only asks whether `leader` still is a child.
+                    assert_eq!(
+                        unsafe { libc::waitpid(leader, std::ptr::null_mut(), libc::WNOHANG) },
+                        -1,
+                        "the leader was not reaped"
+                    );
+
+                    stop_service();
+                }
                 #[cfg(target_os = "linux")]
                 Self::Killed => {
                     launch(&registry, "echo ready; exec sleep 60");
@@ -99,10 +166,14 @@ mod native {
                 return ExitCode::SUCCESS;
             }
             Some("--forked-copy") => return end_a_forked_copy(),
+            Some("--reaped-leader") => return end_after_reaping_the_leader(),
             _ => {}
         }
 
-        let mut results = vec![("a forked copy".to_string(), leaves_its_parent_the_group())];
+        let mut results = vec![
+            ("a forked copy".to_string(), leaves_its_parent_the_group()),
+            ("a reaped leader".to_string(), leaves_a_reaped_group_alone()),
+        ];
 
         for ending in Ending::ALL {
             results.push((format!("{ending:?}"), leaves_nothing_behind(*ending)));
@@ -181,19 +252,58 @@ mod native {
         ))
     }
 
+    /// Nothing reserves the group's number once the program itself has reaped
+    /// the leader, so `exit` must not signal it.
+    fn leaves_a_reaped_group_alone() -> io::Result<()> {
+        let (mut program, mut group, leader) = start(&["--reaped-leader"])?;
+        let mut rest = String::new();
+
+        end(&mut program)?;
+
+        // SAFETY: the group's second process runs until this signal ends it.
+        unsafe { libc::kill(-leader, libc::SIGTERM) };
+
+        group.read_to_string(&mut rest)?;
+
+        if rest.contains("stopped") {
+            return Ok(());
+        }
+
+        Err(io::Error::other(format!(
+            "`exit` killed process group {leader}"
+        )))
+    }
+
+    fn end_after_reaping_the_leader() -> ExitCode {
+        let registry = OwnedProcessRegistry::default();
+        let leader = launch(&registry, REPORTING_TREE);
+
+        // SAFETY: `leader` is this program's own child.
+        unsafe {
+            assert_eq!(libc::kill(leader, libc::SIGKILL), 0);
+            assert_eq!(libc::waitpid(leader, std::ptr::null_mut(), 0), leader);
+        }
+
+        std::process::exit(0);
+    }
+
+    extern "C" fn launch_at_exit() {
+        let registry = OwnedProcessRegistry::default();
+        let _ = registry.launch(ProcessLaunchSpec::new("/bin/sh").arguments(["-c", TREE]));
+
+        std::mem::forget(registry);
+    }
+
     /// Every process of the group holds the program's output pipe, so the pipe
     /// closes when the last one has ended.
     fn leaves_nothing_behind(ending: Ending) -> io::Result<()> {
-        let mut program = Command::new(std::env::current_exe()?)
-            .args(["--end-by", &format!("{ending:?}")])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let mut group = BufReader::new(program.stdout.take().expect("piped stdout"));
-        let leader = started_leader(&mut group)?;
+        let (mut program, mut group, leader) = start(&["--end-by", &format!("{ending:?}")])?;
 
-        end(&mut program)?;
+        let status = end(&mut program)?;
+
+        if status.success() != ending.is_success() {
+            return Err(io::Error::other(format!("the program ended with {status}")));
+        }
 
         let (closed, all_ended) = mpsc::channel();
 
@@ -210,6 +320,20 @@ mod native {
         Err(io::Error::other(format!(
             "process group {leader} outlived the program"
         )))
+    }
+
+    /// Starts this program with `arguments` and waits until its group runs.
+    fn start(arguments: &[&str]) -> io::Result<(Child, BufReader<ChildStdout>, libc::pid_t)> {
+        let mut program = Command::new(std::env::current_exe()?)
+            .args(arguments)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut group = BufReader::new(program.stdout.take().expect("piped stdout"));
+        let leader = started_leader(&mut group)?;
+
+        Ok((program, group, leader))
     }
 
     /// Reads the leader's PID from the program and `ready` from its group.
@@ -233,22 +357,34 @@ mod native {
         Ok(leader.expect("read above"))
     }
 
-    fn end(program: &mut Child) -> io::Result<()> {
+    fn end(program: &mut Child) -> io::Result<ExitStatus> {
         drop(program.stdin.take());
 
-        program.wait().map(|_| ())
+        program.wait()
     }
 
-    fn launch(registry: &OwnedProcessRegistry, script: &str) {
+    fn launch(registry: &OwnedProcessRegistry, script: &str) -> libc::pid_t {
         let launched = registry
             .launch(ProcessLaunchSpec::new("/bin/sh").arguments(["-c", script]))
             .expect("launch the group");
 
-        wait_for_the_end(launched.identity().pid().get());
+        let leader = launched.identity().pid().get();
+
+        wait_for_the_end(leader);
+
+        leader as libc::pid_t
     }
 
     /// Ends the runtime, and the service with it, while its handles are alive.
     fn launch_service() {
+        let (runtime, service) = started_service();
+        let leader = service.status.borrow().root.pid().get();
+
+        wait_for_the_end(leader);
+        drop(runtime);
+    }
+
+    fn started_service() -> (tokio::runtime::Runtime, Service) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -260,10 +396,47 @@ mod native {
         let service = runtime
             .block_on(Service::launch(configuration))
             .expect("launch the service");
-        let leader = service.status.borrow().root.pid().get();
 
-        wait_for_the_end(leader);
-        drop(runtime);
+        (runtime, service)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn stop_service() {
+        let (runtime, service) = started_service();
+        let completion = runtime.block_on(async {
+            service
+                .control
+                .request_stop(Stop::Forced)
+                .await
+                .expect("stop the service");
+            service.completion.await.expect("the service completes")
+        });
+
+        assert_eq!(completion.status.phase, Phase::Stopped);
+    }
+
+    /// Leaves this program less memory than the stack of one more thread needs.
+    #[cfg(target_os = "linux")]
+    fn refuse_threads() {
+        let used = std::fs::read_to_string("/proc/self/statm")
+            .expect("read the memory in use")
+            .split(' ')
+            .next()
+            .and_then(|pages| pages.parse::<libc::rlim_t>().ok())
+            .expect("pages in use");
+        // SAFETY: only reads a constant of the system.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as libc::rlim_t;
+        let limit = libc::rlimit {
+            rlim_cur: used * page + (1 << 20),
+            rlim_max: libc::RLIM_INFINITY,
+        };
+
+        // SAFETY: `limit` is a live `rlimit`.
+        assert_eq!(
+            unsafe { libc::setrlimit(libc::RLIMIT_AS, &raw const limit) },
+            0
+        );
+        assert!(std::thread::Builder::new().spawn(|| {}).is_err());
     }
 
     fn wait_for_the_end(leader: u32) {
