@@ -104,16 +104,6 @@ impl Viewport {
     }
 }
 
-/// How big a stream's device is, in rows and columns, if it is a terminal at all.
-///
-/// `None` for a pipe or a file: there is nothing to fit into. The selected stream is measured directly,
-/// preserving the distinction between an answer pipe and commentary still attached to a terminal.
-pub fn size_of(stream: Stream) -> Option<(usize, usize)> {
-    let size = terminal_facts(stream).size()?;
-
-    Some((usize::from(size.rows()), usize::from(size.columns())))
-}
-
 /// How many columns to lay out a stream for.
 ///
 /// `COLUMNS` wins over the device when it names a usable width — that is the variable's purpose: it makes
@@ -148,32 +138,11 @@ pub(crate) fn width_from(declared: Option<&std::ffi::OsStr>) -> Option<usize> {
         .filter(|columns| *columns > 0)
 }
 
-/// Whether a stream is a terminal.
-///
-/// Per stream, and about the device rather than the person: in a run with a piped answer and a terminal
-/// for its commentary, the two streams differ.
-pub fn is_terminal(stream: Stream) -> bool {
-    terminal_facts(stream).is_terminal()
-}
-
 fn terminal_facts(stream: Stream) -> TerminalFacts {
     match stream {
         Stream::Answer => inspect_terminal(std::io::stdout(), None, None, false),
         Stream::Commentary => inspect_terminal(std::io::stderr(), None, None, false),
     }
-}
-
-/// Whether a person is on the other end to answer a prompt or watch a redraw.
-///
-/// Both ends of the interaction, not just one: input must be a terminal to type
-/// an answer, and commentary must be a terminal to draw it. `CI` set means a job
-/// is driving, so nothing waits on an answer that will never come — the check a
-/// live region and a prompt share to decide whether to redraw or fall back to a
-/// pipe-safe transcript.
-pub fn attended() -> bool {
-    std::io::IsTerminal::is_terminal(&std::io::stdin())
-        && is_terminal(Stream::Commentary)
-        && std::env::var_os("CI").is_none()
 }
 
 fn color_enabled(stream: Stream) -> bool {

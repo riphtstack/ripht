@@ -77,8 +77,6 @@ pub mod human;
 /// Schema-stamped JSON document assembly for `--json` command output.
 pub mod json;
 mod layout;
-/// Replaceable live status card on a commentary terminal, with pipe-safe fallback.
-pub mod live;
 /// Command reports, verbosity (`Detail`), output mode (`Mode`), and stdout/stderr stream split.
 pub mod report;
 /// Stable schema name and version identity for machine-readable output.
@@ -87,7 +85,7 @@ pub mod schema;
 pub mod session;
 /// Stream-aware output surfaces (`stdout` data and `stderr` notes) that write bytes to the terminal.
 pub mod surface;
-/// Per-stream viewport measurement, width resolution, and attended-terminal checks.
+/// Per-stream viewport measurement and width resolution.
 pub mod terminal;
 /// Injected [`Brand`](theme::Brand), resolved [`Theme`](theme::Theme), color depth, and glyphs.
 pub mod theme;
