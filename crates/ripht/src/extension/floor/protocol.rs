@@ -166,7 +166,7 @@ mod tests {
         );
     }
 
-    /// `Native\Duplex::tryOpen` reads exactly this reason as an absent endpoint.
+    /// PHP tells an absent endpoint from a failed one by exactly this reason.
     #[test]
     fn an_absent_endpoint_is_refused_unknown_endpoint() {
         assert_eq!(UNKNOWN_ENDPOINT, "unknown_endpoint");

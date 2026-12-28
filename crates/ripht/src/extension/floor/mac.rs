@@ -342,8 +342,6 @@ mod tests {
 
     #[test]
     fn distinct_bodies_produce_distinct_tags() {
-        // The MAC does not collide two distinct inputs (injectivity is PHP's canon,
-        // but the MAC must not erase the distinction it is handed).
         let a = mint_with(Some(KEY), b"body-a").expect("secret present");
         let b = mint_with(Some(KEY), b"body-b").expect("secret present");
         assert_ne!(a, b);
