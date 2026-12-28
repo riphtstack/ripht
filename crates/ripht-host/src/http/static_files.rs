@@ -162,34 +162,6 @@ pub(super) fn runtime_error_response(error: RuntimeError) -> Response {
     }
 }
 
-pub(super) fn request_body_error_response(error: RequestBodyError) -> Response {
-    let RequestBodyError::Read(error) = error else {
-        return text_response(
-            StatusCode::BAD_REQUEST,
-            "request trailers are not supported\n",
-        );
-    };
-    let status = body_read_error_status(error.as_ref());
-
-    if status == StatusCode::PAYLOAD_TOO_LARGE {
-        text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large\n")
-    } else {
-        text_response(StatusCode::BAD_REQUEST, "invalid request body\n")
-    }
-}
-
-pub(super) fn body_timeout_response() -> Response {
-    text_response(StatusCode::REQUEST_TIMEOUT, "request body timed out\n")
-}
-
-pub(super) fn body_read_error_status(error: &(dyn std::error::Error + 'static)) -> StatusCode {
-    if error.is::<LengthLimitError>() {
-        StatusCode::PAYLOAD_TOO_LARGE
-    } else {
-        StatusCode::BAD_REQUEST
-    }
-}
-
 pub(super) fn redirect_response(status: u16, location: &str) -> Response {
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::FOUND);
     let mut response = Response::builder()

@@ -141,7 +141,8 @@ pub enum RequestOutcome {
     ServerError,
     /// The HTTP client disconnected before the full response was delivered.
     ClientClosed,
-    /// Request exceeded the configured request timeout (`504` before headers, or cut stream).
+    /// Request exceeded the configured request timeout (`504` before headers, or cut stream),
+    /// or its body stopped arriving (`408`).
     Timeout,
     /// Stopped by host shutdown or explicit request cancellation.
     Canceled,
@@ -151,6 +152,8 @@ pub enum RequestOutcome {
     WorkerError,
     /// Request or response framing/validation failed between host and worker.
     ProjectionError,
+    /// The request bodies on this server filled the budget they share (`503`).
+    BodyBudgetExhausted,
     /// Response exceeded the host router's ordinary-response buffer limit or aggregate budget.
     ResponseBufferExhausted,
     /// Cleaning up or reaping the worker after the request failed.
@@ -171,6 +174,7 @@ impl RequestOutcome {
             Self::SinkFailure => "sink_failure",
             Self::WorkerError => "worker_error",
             Self::ProjectionError => "projection_error",
+            Self::BodyBudgetExhausted => "body_budget_exhausted",
             Self::ResponseBufferExhausted => "response_buffer_exhausted",
             Self::CleanupError => "cleanup_error",
         }
@@ -184,7 +188,7 @@ impl RequestOutcome {
             Self::ClientClosed => 3,
             Self::WorkerError => 4,
             Self::ProjectionError => 5,
-            Self::ResponseBufferExhausted | Self::ServerError => 6,
+            Self::BodyBudgetExhausted | Self::ResponseBufferExhausted | Self::ServerError => 6,
             Self::SinkFailure => 7,
             Self::CleanupError => 8,
             Self::Timeout => 9,

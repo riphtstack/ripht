@@ -12,7 +12,7 @@ use super::*;
 ///
 /// Pool and routing errors map to clean HTTP status codes: full queue or
 /// draining -> `503`, request timeout -> `504`, oversized request body -> `413`,
-/// worker crash -> `502`. Serve the router with [`serve_router`](crate::serve_router)
+/// stalled request body -> `408`, worker crash -> `502`. Serve the router with [`serve_router`](crate::serve_router)
 /// or any axum server using `into_make_service_with_connect_info::<Connection>()`.
 ///
 /// # Examples
@@ -42,10 +42,8 @@ where
     A::Response: Send + 'static,
 {
     let status_path = config.status_path.clone();
-    let response_buffer_limit = config.response_buffer_limit;
-    let response_buffer_budget = config
-        .response_buffer_budget
-        .unwrap_or(response_buffer_limit);
+    let body_limits = config.body_limits();
+    let response_buffer_budget = config.response_budget();
     let streams = match config.held_streams {
         Some(limits) => {
             let streams = runtime.streams();
@@ -58,9 +56,9 @@ where
     let state = HostRouterState {
         runtime,
         adapter_factory,
-        body_limit: config.body_limit,
-        response_buffer_limit,
-        response_buffer_budget: Arc::new(ResponseBufferBudget::new(response_buffer_budget.get())),
+        body_limits,
+        response_buffer_limit: config.response_buffer_limit,
+        response_buffer_budget,
         status_body: config.status_body.clone(),
         streams,
     };
@@ -201,14 +199,12 @@ where
     let is_head = method == Method::HEAD;
 
     if parts.headers.contains_key(TRAILER) {
+        let error = RequestBodyError::Trailers;
+        discard_unread_body(body, &parts.headers);
         observer.set_route(RequestRoute::RequestError);
-        observer.mark_rejected();
+        observer.record_failure(error.outcome());
         observer.mark_dispatch_terminal(None);
-        return finalize_response(
-            is_head,
-            request_body_error_response(RequestBodyError::DeclaredTrailers),
-            observer,
-        );
+        return finalize_response(is_head, error.response(), observer);
     }
 
     let plan = state.runtime.resolve(&serve_request);
@@ -231,6 +227,12 @@ where
         ServePlan::BadRequest(_) => RequestRoute::BadRequest,
         ServePlan::Forbidden(_) => RequestRoute::Forbidden,
     };
+    let body = if route_kind.needs_php() {
+        body
+    } else {
+        discard_unread_body(body, &parts.headers);
+        Body::empty()
+    };
     let response = match plan {
         ServePlan::StaticFile(plan) => {
             observer.set_route(route_kind);
@@ -247,34 +249,21 @@ where
         }
         ServePlan::PhpFrontController(plan) | ServePlan::PhpScriptFile(plan) => {
             observer.set_route(route_kind);
+            let read = read_request_body(body, &parts.headers, &state.body_limits).await;
+            let RequestBody { bytes, lease } = match read {
+                Ok(body) => body,
+                Err(error) => {
+                    observer.record_failure(error.outcome());
+                    observer.mark_dispatch_terminal(None);
+                    return finalize_response(is_head, error.response(), observer);
+                }
+            };
             let reservation = match state.runtime.try_reserve() {
                 Ok(reservation) => reservation,
                 Err(error) => {
                     observer.mark_runtime_error(&error);
                     observer.mark_dispatch_terminal(None);
                     return finalize_response(is_head, runtime_error_response(error), observer);
-                }
-            };
-            let body = match tokio::time::timeout_at(
-                reservation.deadline(),
-                collect_dynamic_body(body, state.body_limit.get()),
-            )
-            .await
-            {
-                Ok(Ok(body)) => body,
-                Ok(Err(error)) => {
-                    observer.mark_rejected();
-                    observer.mark_dispatch_terminal(None);
-                    return finalize_response(
-                        is_head,
-                        request_body_error_response(error),
-                        observer,
-                    );
-                }
-                Err(_) => {
-                    observer.mark_runtime_error(&RuntimeError::RequestTimeout);
-                    observer.mark_dispatch_terminal(None);
-                    return finalize_response(is_head, body_timeout_response(), observer);
                 }
             };
             // A router that declines leaves the request to the host.
@@ -300,7 +289,7 @@ where
                 uri,
                 path,
                 headers: parts.headers,
-                body,
+                body: bytes,
             };
 
             let dispatch = state
@@ -321,6 +310,8 @@ where
                     observer.mark_dispatch_terminal(None);
                     runtime_error_response(error)
                 });
+            // The queue is over: a worker has the body.
+            drop(lease);
             match dispatch {
                 Ok(dispatch) => {
                     prepare_dynamic_response(
@@ -449,26 +440,6 @@ pub fn php_log_time() -> String {
     }
 }
 
-#[derive(Debug)]
-pub(super) enum RequestBodyError {
-    DeclaredTrailers,
-    ActualTrailers,
-    Read(Box<dyn std::error::Error + Send + Sync>),
-}
-
-async fn collect_dynamic_body(body: Body, limit: usize) -> Result<Bytes, RequestBodyError> {
-    let collected = Limited::new(body, limit)
-        .collect()
-        .await
-        .map_err(RequestBodyError::Read)?;
-
-    if collected.trailers().is_some() {
-        return Err(RequestBodyError::ActualTrailers);
-    }
-
-    Ok(collected.to_bytes())
-}
-
 pub(super) struct ProjectedHead {
     pub(super) status: StatusCode,
     pub(super) headers: HeaderMap,
@@ -487,7 +458,7 @@ async fn prepare_dynamic_response<A>(
     mut dispatch: OwnedDispatch<DynamicRequest, A>,
     is_head: bool,
     response_buffer_limit: usize,
-    response_buffer_budget: Arc<ResponseBufferBudget>,
+    response_buffer_budget: Arc<ByteBudget>,
     decline: Option<DeclinedRequest>,
     streams: &StreamGrants,
 ) -> Response
@@ -560,14 +531,14 @@ async fn prepare_buffered_response<A>(
     mut head: ProjectedHead,
     is_head: bool,
     response_buffer_limit: usize,
-    response_buffer_budget: Arc<ResponseBufferBudget>,
+    response_buffer_budget: Arc<ByteBudget>,
 ) -> Response
 where
     A: RuntimeAdapter<DynamicRequest> + Send + 'static,
     A::Response: Send + 'static,
 {
     let mut body = Vec::new();
-    let mut buffer_lease = ResponseBufferLease::new(response_buffer_budget);
+    let mut buffer_lease = ByteLease::new(response_buffer_budget);
     if let Err(error) = collect_buffered_body(
         &mut dispatch,
         &head,
@@ -613,7 +584,7 @@ async fn collect_buffered_body<A>(
     dispatch: &mut OwnedDispatch<DynamicRequest, A>,
     head: &ProjectedHead,
     response_buffer_limit: usize,
-    buffer_lease: &mut ResponseBufferLease,
+    buffer_lease: &mut ByteLease,
     body: &mut Vec<u8>,
 ) -> Result<(), BufferedResponseError>
 where
@@ -643,9 +614,11 @@ where
                         "ordinary response exceeds host buffer limit",
                     )));
                 }
-                buffer_lease
-                    .try_reserve(bytes.len())
-                    .map_err(BufferedResponseError::Projection)?;
+                if !buffer_lease.try_reserve(bytes.len()) {
+                    return Err(BufferedResponseError::Projection(
+                        RuntimeError::ResponseBufferExhausted,
+                    ));
+                }
                 body.extend_from_slice(&bytes);
             }
             WorkerResponseFrame::Flush { .. } if !head.streaming => {
@@ -1000,7 +973,7 @@ async fn send_control(control: Option<crate::WorkerRequestControl>, action: Work
 pub(super) struct OrdinaryResponseBody {
     remaining: Bytes,
     incomplete: Option<tokio::sync::oneshot::Sender<bool>>,
-    buffer_lease: Option<ResponseBufferLease>,
+    buffer_lease: Option<ByteLease>,
 }
 
 impl OrdinaryResponseBody {
@@ -1011,14 +984,14 @@ impl OrdinaryResponseBody {
 
     pub(super) fn with_lease(
         frame: Bytes,
-        buffer_lease: ResponseBufferLease,
+        buffer_lease: ByteLease,
     ) -> (Self, tokio::sync::oneshot::Receiver<bool>) {
         Self::with_optional_lease(frame, Some(buffer_lease))
     }
 
     fn with_optional_lease(
         frame: Bytes,
-        buffer_lease: Option<ResponseBufferLease>,
+        buffer_lease: Option<ByteLease>,
     ) -> (Self, tokio::sync::oneshot::Receiver<bool>) {
         let (incomplete, receiver) = tokio::sync::oneshot::channel();
 

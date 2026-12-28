@@ -12,8 +12,10 @@ pub type StatusBody = Arc<dyn Fn(&HostSnapshot) -> serde_json::Value + Send + Sy
 /// Controls:
 ///
 /// - Maximum incoming request body size (required by [`Self::new`]).
-/// - Per-response and aggregate memory limits for buffered PHP responses
-///   (default 128 MiB).
+/// - Memory for all request bodies together ([`Self::body_budget`]), and how
+///   long to wait for a client that stops sending one ([`Self::body_timeout`]).
+/// - Memory for one buffered PHP response ([`Self::response_buffer_limit`]) and
+///   for all of them together ([`Self::response_buffer_budget`]).
 /// - Optional built-in status endpoint ([`Self::with_status_path`], [`Self::status_body`]).
 /// - Optional held Server-Sent Events streams ([`Self::held_streams`]).
 ///
@@ -33,8 +35,10 @@ pub type StatusBody = Arc<dyn Fn(&HostSnapshot) -> serde_json::Value + Send + Sy
 #[derive(Clone)]
 pub struct HostRouterConfig {
     pub(super) body_limit: NonZeroUsize,
+    body_budget: Option<NonZeroUsize>,
+    body_timeout: Duration,
     pub(super) response_buffer_limit: NonZeroUsize,
-    pub(super) response_buffer_budget: Option<NonZeroUsize>,
+    response_buffer_budget: Option<NonZeroUsize>,
     pub(super) status_path: Option<String>,
     pub(super) status_body: Option<StatusBody>,
     pub(super) held_streams: Option<HeldStreams>,
@@ -45,6 +49,8 @@ impl std::fmt::Debug for HostRouterConfig {
         formatter
             .debug_struct("HostRouterConfig")
             .field("body_limit", &self.body_limit)
+            .field("body_budget", &self.body_budget)
+            .field("body_timeout", &self.body_timeout)
             .field("response_buffer_limit", &self.response_buffer_limit)
             .field("response_buffer_budget", &self.response_buffer_budget)
             .field("status_path", &self.status_path)
@@ -56,10 +62,13 @@ impl std::fmt::Debug for HostRouterConfig {
 
 impl HostRouterConfig {
     /// Creates router settings with a maximum request-body size (`body_limit`)
-    /// and a default 128 MiB limit and aggregate budget for buffered PHP responses.
+    /// and the default of every other setting. A larger body gets
+    /// `413 Content Too Large`.
     pub fn new(body_limit: NonZeroUsize) -> Self {
         Self {
             body_limit,
+            body_budget: None,
+            body_timeout: Duration::from_secs(60),
             response_buffer_limit: NonZeroUsize::new(DEFAULT_RESPONSE_BUFFER_LIMIT)
                 .expect("default response buffer limit"),
             response_buffer_budget: None,
@@ -67,6 +76,51 @@ impl HostRouterConfig {
             status_body: None,
             held_streams: None,
         }
+    }
+
+    /// Sets the byte budget all request bodies share, from a body's first byte
+    /// until a worker has it (default: four times the size limit).
+    ///
+    /// A request is read whole before it takes a worker or a place in the
+    /// queue. One whose next bytes don't fit gets `503 Service Unavailable` with
+    /// `Retry-After`, so the uploads already here can finish. A budget under the
+    /// size limit counts as the size limit.
+    #[must_use]
+    pub fn body_budget(mut self, budget: NonZeroUsize) -> Self {
+        self.body_budget = Some(budget);
+        self
+    }
+
+    /// Sets how long the server waits for the next bytes of a request body
+    /// (default 60 seconds) before it answers `408 Request Timeout`.
+    ///
+    /// The time PHP takes counts from the end of the body, against
+    /// [`PoolConfigBuilder::request_timeout`](crate::PoolConfigBuilder::request_timeout).
+    #[must_use]
+    pub fn body_timeout(mut self, timeout: Duration) -> Self {
+        self.body_timeout = timeout;
+        self
+    }
+
+    pub(super) fn body_limits(&self) -> RequestBodyLimits {
+        let limit = self.body_limit.get();
+        let budget = self
+            .body_budget
+            .map_or(limit.saturating_mul(4), |budget| budget.get().max(limit));
+
+        RequestBodyLimits {
+            size: limit,
+            timeout: self.body_timeout,
+            budget: Arc::new(ByteBudget::new(budget)),
+        }
+    }
+
+    pub(super) fn response_budget(&self) -> Arc<ByteBudget> {
+        let budget = self
+            .response_buffer_budget
+            .unwrap_or(self.response_buffer_limit);
+
+        Arc::new(ByteBudget::new(budget.get()))
     }
 
     /// Sets the maximum buffered body size in bytes for a single non-streaming
@@ -218,9 +272,9 @@ pub struct DynamicRequest {
 pub(super) struct HostRouterState<I, P, F> {
     pub(super) runtime: SharedHostRuntime<I, P>,
     pub(super) adapter_factory: F,
-    pub(super) body_limit: NonZeroUsize,
+    pub(super) body_limits: RequestBodyLimits,
     pub(super) response_buffer_limit: NonZeroUsize,
-    pub(super) response_buffer_budget: Arc<ResponseBufferBudget>,
+    pub(super) response_buffer_budget: Arc<ByteBudget>,
     pub(super) status_body: Option<StatusBody>,
     pub(super) streams: StreamGrants,
 }
@@ -258,7 +312,7 @@ impl<I, P, F: Clone> Clone for HostRouterState<I, P, F> {
         Self {
             runtime: self.runtime.clone(),
             adapter_factory: self.adapter_factory.clone(),
-            body_limit: self.body_limit,
+            body_limits: self.body_limits.clone(),
             response_buffer_limit: self.response_buffer_limit,
             response_buffer_budget: self.response_buffer_budget.clone(),
             status_body: self.status_body.clone(),
@@ -267,12 +321,13 @@ impl<I, P, F: Clone> Clone for HostRouterState<I, P, F> {
     }
 }
 
-pub(super) struct ResponseBufferBudget {
-    limit: usize,
+/// Bytes that every body of one kind on this server may take together.
+pub(super) struct ByteBudget {
+    pub(super) limit: usize,
     pub(super) used: AtomicUsize,
 }
 
-impl ResponseBufferBudget {
+impl ByteBudget {
     pub(super) fn new(limit: usize) -> Self {
         Self {
             limit,
@@ -280,7 +335,7 @@ impl ResponseBufferBudget {
         }
     }
 
-    pub(super) fn try_reserve(&self, bytes: usize) -> bool {
+    fn try_reserve(&self, bytes: usize) -> bool {
         bytes == 0
             || self
                 .used
@@ -292,32 +347,29 @@ impl ResponseBufferBudget {
     }
 }
 
-pub(super) struct ResponseBufferLease {
-    budget: Arc<ResponseBufferBudget>,
+/// One body's share of a [`ByteBudget`], given back on drop.
+pub(super) struct ByteLease {
+    budget: Arc<ByteBudget>,
     held: usize,
 }
 
-impl ResponseBufferLease {
-    pub(super) fn new(budget: Arc<ResponseBufferBudget>) -> Self {
+impl ByteLease {
+    pub(super) fn new(budget: Arc<ByteBudget>) -> Self {
         Self { budget, held: 0 }
     }
 
-    pub(super) fn try_reserve(&mut self, bytes: usize) -> Result<(), RuntimeError> {
-        let held = self
-            .held
-            .checked_add(bytes)
-            .ok_or(RuntimeError::ResponseBufferExhausted)?;
-        if !self.budget.try_reserve(bytes) {
-            return Err(RuntimeError::ResponseBufferExhausted);
+    /// Whether `bytes` more fit in the budget; if so, this lease holds them.
+    pub(super) fn try_reserve(&mut self, bytes: usize) -> bool {
+        let reserved = self.budget.try_reserve(bytes);
+        if reserved {
+            self.held += bytes;
         }
 
-        self.held = held;
-
-        Ok(())
+        reserved
     }
 }
 
-impl Drop for ResponseBufferLease {
+impl Drop for ByteLease {
     fn drop(&mut self) {
         if self.held == 0 {
             return;

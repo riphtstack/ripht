@@ -212,7 +212,7 @@ impl AccessObserver {
         self.try_emit();
     }
 
-    fn record_failure(&self, failure: RequestOutcome) {
+    pub(crate) fn record_failure(&self, failure: RequestOutcome) {
         let mut current = lock(&self.0.failure);
         if current.is_none_or(|existing| failure.rank() > existing.rank()) {
             *current = Some(failure);

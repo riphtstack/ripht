@@ -1,3 +1,4 @@
+use super::router::*;
 use super::*;
 
 use std::fs;
@@ -79,42 +80,34 @@ fn status_path_must_be_one_absolute_origin_path() {
 fn response_buffer_budget_follows_limit_unless_overridden() {
     let config = HostRouterConfig::new(NonZeroUsize::new(8).expect("body limit"))
         .response_buffer_limit(NonZeroUsize::new(4).expect("response limit"));
-    assert_eq!(
-        config
-            .response_buffer_budget
-            .unwrap_or(config.response_buffer_limit),
-        NonZeroUsize::new(4).expect("response limit")
-    );
+    assert_eq!(config.response_budget().limit, 4);
 
     let config = config.response_buffer_budget(NonZeroUsize::new(12).expect("budget"));
-    assert_eq!(config.response_buffer_budget, NonZeroUsize::new(12));
+    assert_eq!(config.response_budget().limit, 12);
 }
 
 #[test]
 fn response_buffer_budget_rejects_oversubscription_and_releases() {
-    let budget = Arc::new(ResponseBufferBudget::new(4));
-    let mut first = ResponseBufferLease::new(budget.clone());
-    let mut second = ResponseBufferLease::new(budget.clone());
+    let budget = Arc::new(ByteBudget::new(4));
+    let mut first = ByteLease::new(budget.clone());
+    let mut second = ByteLease::new(budget.clone());
 
-    assert!(first.try_reserve(2).is_ok());
-    assert!(second.try_reserve(2).is_ok());
-    assert!(matches!(
-        second.try_reserve(1),
-        Err(RuntimeError::ResponseBufferExhausted)
-    ));
+    assert!(first.try_reserve(2));
+    assert!(second.try_reserve(2));
+    assert!(!second.try_reserve(1));
 
     drop(first);
 
-    assert!(second.try_reserve(2).is_ok());
+    assert!(second.try_reserve(2));
     drop(second);
     assert_eq!(budget.used.load(Ordering::Acquire), 0);
 }
 
 #[tokio::test]
 async fn response_buffer_lease_releases_after_body_drain() {
-    let budget = Arc::new(ResponseBufferBudget::new(4));
-    let mut lease = ResponseBufferLease::new(budget.clone());
-    lease.try_reserve(4).expect("budget reservation");
+    let budget = Arc::new(ByteBudget::new(4));
+    let mut lease = ByteLease::new(budget.clone());
+    assert!(lease.try_reserve(4));
     let (mut body, dropped) = OrdinaryResponseBody::with_lease(Bytes::from_static(b"body"), lease);
 
     assert_eq!(budget.used.load(Ordering::Acquire), 4);
@@ -298,23 +291,6 @@ fn response_head_requires_one_canonical_content_length() {
             ],
         )
         .is_err()
-    );
-}
-
-#[tokio::test]
-async fn body_read_errors_distinguish_limit_from_transport() {
-    let limit_error = to_bytes(Body::from("too large"), 1)
-        .await
-        .expect_err("body limit");
-    let limit_source = std::error::Error::source(&limit_error).expect("limit source");
-
-    assert_eq!(
-        body_read_error_status(limit_source),
-        StatusCode::PAYLOAD_TOO_LARGE
-    );
-    assert_eq!(
-        body_read_error_status(&io::Error::new(io::ErrorKind::UnexpectedEof, "truncated")),
-        StatusCode::BAD_REQUEST
     );
 }
 
