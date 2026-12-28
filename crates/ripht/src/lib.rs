@@ -440,7 +440,7 @@ mod php_function;
 #[cfg(all(feature = "app", feature = "native"))]
 pub use php_class::PhpClass;
 #[cfg(all(feature = "app", feature = "native"))]
-pub use php_function::{PhpFunction, PhpFunctionError, PhpNamespace};
+pub use php_function::{PhpFunction, PhpNamespace, PhpNativeError};
 
 #[cfg(feature = "native")]
 pub use ripht_php_sapi::native::{PhpException, PhpValue};
@@ -554,7 +554,7 @@ pub mod runtime {
 /// `ripht::PhpBuild`, which represents a validated PHP runtime build.
 #[cfg(feature = "build")]
 pub mod build {
-    pub use crate::embedded::{EmbedApp, EmbedAppError, embed_app};
+    pub use crate::embedded::{AppEmbedder, EmbedError, embed_app};
     pub use ripht_app::{ConfigError, DiscoveryError};
 
     #[cfg(unix)]

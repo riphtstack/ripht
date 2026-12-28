@@ -857,7 +857,7 @@ fn a_failed_typed_registration_leaves_plain_apps_usable() -> Result<(), Box<dyn 
         })?)?;
     assert!(matches!(
         typed.get("/").send(),
-        Err(ripht::Error::Native(ripht::PhpFunctionError::Engine(_)))
+        Err(ripht::Error::Native(ripht::PhpNativeError::Engine(_)))
     ));
     assert_eq!(app.get("/").send()?.body(), b"ready");
     Ok(())

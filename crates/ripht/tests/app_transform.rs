@@ -161,7 +161,7 @@ fn refusal(app: &App) -> Result<String, Box<dyn Error>> {
     match app.get("/").send() {
         Ok(result) => Err(format!("PHP served the app: {}", result.text()).into()),
         Err(error) => {
-            assert_eq!(error.code(), "transform.failed");
+            assert_eq!(error.code(), "transform_failed");
             Ok(error.to_string())
         }
     }

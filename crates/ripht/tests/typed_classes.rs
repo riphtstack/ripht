@@ -4,7 +4,7 @@ use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ripht::{App, PhpClass, PhpException, PhpFunctionError, PhpNamespace};
+use ripht::{App, PhpClass, PhpException, PhpNamespace, PhpNativeError};
 
 struct Quote {
     customer: String,
@@ -18,7 +18,7 @@ impl Drop for Quote {
     }
 }
 
-fn quote(drops: &Arc<AtomicUsize>) -> Result<PhpClass<Quote>, PhpFunctionError> {
+fn quote(drops: &Arc<AtomicUsize>) -> Result<PhpClass<Quote>, PhpNativeError> {
     let php = PhpNamespace::new("Pine\\Pumps\\Native")?;
     let created = Arc::clone(drops);
     let counted = Arc::clone(drops);
@@ -190,42 +190,42 @@ fn classes_are_refused_when_built() -> Result<(), Box<dyn std::error::Error>> {
 
     assert!(matches!(
         php.class::<()>("Int"),
-        Err(PhpFunctionError::Class(_))
+        Err(PhpNativeError::InvalidClass(_))
     ));
     assert!(matches!(
         php.class::<()>("Pumps\\Quote"),
-        Err(PhpFunctionError::Class(_))
+        Err(PhpNativeError::InvalidClass(_))
     ));
     for name in ["__get", "list", "Native\\total"] {
         assert!(
             matches!(
                 php.class::<()>("Quote")?.static_method(name, [], || ()),
-                Err(PhpFunctionError::Method(_))
+                Err(PhpNativeError::InvalidMethod(_))
             ),
             "{name}"
         );
     }
     assert!(matches!(
         quote(&drops)?.method("TOTAL", [], |_: &Quote| ()),
-        Err(PhpFunctionError::DuplicateMethod { method, .. }) if method == "TOTAL"
+        Err(PhpNativeError::DuplicateMethod { method, .. }) if method == "TOTAL"
     ));
     assert!(matches!(
         quote(&drops)?.constructor([], || -> Result<Quote, PhpException> {
             Err(PhpException::error("unused"))
         }),
-        Err(PhpFunctionError::DuplicateMethod { method, .. }) if method == "__construct"
+        Err(PhpNativeError::DuplicateMethod { method, .. }) if method == "__construct"
     ));
     assert!(matches!(
         php.class::<Quote>("Quote")?
             .method("add", ["part"], |_: &mut Quote, _: &str, _: i64| ()),
-        Err(PhpFunctionError::Arity {
+        Err(PhpNativeError::ParameterCountMismatch {
             names: 1,
             arguments: 2
         })
     ));
     assert!(matches!(
         php.class::<Quote>("Quote")?.default_null("total", ["part"]),
-        Err(PhpFunctionError::Method(_))
+        Err(PhpNativeError::InvalidMethod(_))
     ));
 
     let project = tempfile::tempdir()?;
@@ -236,11 +236,11 @@ fn classes_are_refused_when_built() -> Result<(), Box<dyn std::error::Error>> {
             php.class::<Quote>("Draft")?
                 .method("total", [], |_: &Quote| ())?
         ),
-        Err(PhpFunctionError::MissingConstructor(_))
+        Err(PhpNativeError::MissingConstructor(_))
     ));
     assert!(matches!(
         app.class(quote(&drops)?)?.class(php.class::<()>("QUOTE")?),
-        Err(PhpFunctionError::DuplicateClass(_))
+        Err(PhpNativeError::DuplicateClass(_))
     ));
     Ok(())
 }

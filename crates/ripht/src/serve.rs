@@ -1996,7 +1996,7 @@ enum ApplicationWorkerBootstrapError {
     App(crate::Error),
     EngineStartup(ripht_php_sapi::SapiError),
     EngineConfig(crate::command::CommandConfigError),
-    PhpIni(crate::app::AppRequestError),
+    PhpIni(crate::app::RequestError),
     #[cfg(feature = "native")]
     EngineProcess(crate::extension::floor::EngineProcessError),
     ExecutableMismatch {
@@ -2054,8 +2054,8 @@ impl Error for ApplicationWorkerBootstrapError {
     }
 }
 
-impl From<crate::app::AppRequestError> for ApplicationWorkerBootstrapError {
-    fn from(error: crate::app::AppRequestError) -> Self {
+impl From<crate::app::RequestError> for ApplicationWorkerBootstrapError {
+    fn from(error: crate::app::RequestError) -> Self {
         Self::PhpIni(error)
     }
 }

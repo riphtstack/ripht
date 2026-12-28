@@ -74,7 +74,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             matches!(
                 without_functions,
                 Err(ripht::Error::Native(
-                    ripht::PhpFunctionError::DifferentRegistration
+                    ripht::PhpNativeError::DifferentRegistration
                 ))
             ),
             "{without_functions:?}"

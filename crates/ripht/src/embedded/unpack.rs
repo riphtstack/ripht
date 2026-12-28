@@ -17,7 +17,7 @@ use crate::App;
 ///
 /// Expands to an [`EmbeddedApp`](crate::app::EmbeddedApp) for
 /// [`App::embedded`](crate::App::embedded). The package's `build.rs` must call
-/// `ripht::build::embed_app` or `ripht::build::EmbedApp`.
+/// `ripht::build::embed_app` or `ripht::build::AppEmbedder`.
 #[macro_export]
 macro_rules! include_app {
     () => {

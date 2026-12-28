@@ -379,7 +379,7 @@ PHP host runtime failed: worker extension mismatch: expected "ripht-runtime-floo
 
 Outside the server, the function runs before Tokio, before the app's `env_vars` apply and before PHP starts, so it must start no threads, write nothing to stdout, and not depend on the app's environment variables.
 
-Extensions apply to the served app: `send()` and `output()` on an app with extensions return `AppRequestError::ExtensionsNeedServe`.
+Extensions apply to the served app: `send()` and `output()` on an app with extensions return `RequestError::ExtensionsNeedServe`.
 
 ## Your own worker binary
 

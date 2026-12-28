@@ -49,7 +49,7 @@ mod request;
 #[cfg(feature = "serve")]
 pub(crate) use request::configure_linked_worker;
 #[cfg(feature = "run")]
-pub use request::{AppCommand, AppRequestError, AppWebRequest};
+pub use request::{AppCommand, AppWebRequest, RequestError};
 
 #[cfg(all(feature = "embed", any(target_os = "linux", target_os = "macos")))]
 pub use crate::embedded::{EmbeddedApp, EmbeddedAppError};
@@ -80,7 +80,8 @@ pub use index::IndexRefresh;
 ///   extensions and start a multi-process HTTP server.
 ///
 /// Cloning an `App` is cheap and shares its discovered project metadata and
-/// any registered Rust closures.
+/// any registered Rust closures. `ripht::App` is the application you configure
+/// and run; `ripht_app::Project` is what is on disk.
 #[derive(Clone, Debug)]
 pub struct App {
     project: ripht_app::Project,
@@ -337,7 +338,7 @@ impl App {
     ///
     /// Extensions work only with [`App::serve`] using linked workers:
     /// - Calling `send()` or `output()` returns
-    ///   [`AppRequestError::ExtensionsNeedServe`].
+    ///   [`RequestError::ExtensionsNeedServe`].
     /// - Using a separate bundled worker source fails with
     ///   [`ServeErrorKind::Extensions`](crate::ServeErrorKind::Extensions).
     /// - In an async binary with Tokio, build the same `App` in synchronous
@@ -392,7 +393,7 @@ impl App {
     ) -> crate::Result<ApplicationPlan> {
         #[cfg(feature = "native")]
         if !self.functions.is_empty() || !self.classes.is_empty() {
-            return Err(crate::PhpFunctionError::LinkedWorkerRequired.into());
+            return Err(crate::PhpNativeError::LinkedWorkerRequired.into());
         }
         #[cfg(feature = "transform")]
         if !self.transforms.is_empty() {

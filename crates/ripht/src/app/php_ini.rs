@@ -5,7 +5,7 @@ use std::error::Error;
 use ripht_app::{Config, ConfigSource};
 use ripht_php_sapi::{Engine, SapiConfig, SapiError};
 
-use super::AppRequestError;
+use super::RequestError;
 use crate::command::define_value;
 
 /// One startup PHP INI entry together with the layer that defined it.
@@ -79,7 +79,7 @@ pub(crate) fn first_difference<'a>(
 pub(crate) fn check<E: Error + 'static>(
     entries: &[PhpIniEntry],
     started: &Result<(), E>,
-) -> Result<(), AppRequestError> {
+) -> Result<(), RequestError> {
     match started {
         Ok(()) => check_known(entries),
         Err(error) => unreadable(entries, error).map_or(Ok(()), Err),
@@ -90,25 +90,25 @@ pub(crate) fn check<E: Error + 'static>(
 pub(crate) fn unreadable(
     entries: &[PhpIniEntry],
     error: &(dyn Error + 'static),
-) -> Option<AppRequestError> {
+) -> Option<RequestError> {
     let mut causes = std::iter::successors(Some(error), |&error| error.source());
     let directive = causes.find_map(|error| match error.downcast_ref() {
         Some(SapiError::UnreadableIniDirective(directive)) => Some(directive),
         _ => None,
     })?;
     let entry = entries.iter().find(|entry| entry.name == *directive)?;
-    Some(AppRequestError::UnreadableIniDirective {
+    Some(RequestError::UnreadableIniDirective {
         directive: entry.name.clone(),
         origin: entry.origin.clone(),
     })
 }
 
-fn check_known(entries: &[PhpIniEntry]) -> Result<(), AppRequestError> {
+fn check_known(entries: &[PhpIniEntry]) -> Result<(), RequestError> {
     match entries
         .iter()
         .find(|entry| Engine::get_ini(&entry.name).is_none())
     {
-        Some(entry) => Err(AppRequestError::UnknownIniDirective {
+        Some(entry) => Err(RequestError::UnknownIniDirective {
             directive: entry.name.clone(),
             origin: entry.origin.clone(),
         }),

@@ -14,7 +14,7 @@ const LIMITS: ApplicationBundleLimits = ApplicationBundleLimits {
 #[cfg(feature = "build")]
 mod pack;
 #[cfg(feature = "build")]
-pub use pack::{EmbedApp, EmbedAppError, embed_app};
+pub use pack::{AppEmbedder, EmbedError, embed_app};
 
 #[cfg(all(feature = "embed", any(target_os = "linux", target_os = "macos")))]
 mod unpack;

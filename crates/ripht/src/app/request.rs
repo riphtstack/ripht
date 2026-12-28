@@ -53,7 +53,7 @@ impl EngineSetup {
 
     fn ensure_same(&self, engine: &Self) -> crate::Result<()> {
         if let Some(directive) = php_ini::first_difference(&self.ini, &engine.ini) {
-            return Err(AppRequestError::PhpIniConflict {
+            return Err(RequestError::PhpIniConflict {
                 directive: directive.to_owned(),
             }
             .into());
@@ -75,7 +75,7 @@ fn already_configured(error: &crate::Error) -> bool {
     let error = match error {
         crate::Error::Initialization(error) => error,
         #[cfg(feature = "native")]
-        crate::Error::Native(crate::PhpFunctionError::Engine(error)) => error,
+        crate::Error::Native(crate::PhpNativeError::Engine(error)) => error,
         _ => return false,
     };
     matches!(
@@ -96,7 +96,7 @@ fn configure_php(
         let functions = app.map_or(&[][..], |app| &app.functions);
         let classes = app.map_or(&[][..], |app| &app.classes);
         match crate::php_function::configure(functions, classes, config) {
-            Err(crate::PhpFunctionError::Engine(error))
+            Err(crate::PhpNativeError::Engine(error))
                 if functions.is_empty() && classes.is_empty() =>
             {
                 return Err(error.into());
@@ -203,7 +203,7 @@ impl App {
     pub(crate) fn request_env_vars(
         &self,
         vars: &mut Vec<(String, String)>,
-    ) -> Result<(), AppRequestError> {
+    ) -> Result<(), RequestError> {
         let Some(env_vars) = &self.env_vars else {
             return Ok(());
         };
@@ -211,7 +211,7 @@ impl App {
             let name = entry.key().as_os_str();
             let key = name
                 .to_str()
-                .ok_or_else(|| AppRequestError::EnvVarKey(name.to_owned()))?;
+                .ok_or_else(|| RequestError::EnvVarKey(name.to_owned()))?;
             if vars.iter().any(|(name, _)| name == key) {
                 continue;
             }
@@ -219,7 +219,7 @@ impl App {
                 .value()
                 .as_os_str()
                 .to_str()
-                .ok_or_else(|| AppRequestError::EnvVarValue(key.to_owned()))?;
+                .ok_or_else(|| RequestError::EnvVarValue(key.to_owned()))?;
             vars.push((key.to_owned(), value.to_owned()));
         }
 
@@ -231,7 +231,7 @@ impl App {
     fn execute(&self, mut context: ExecutionContext) -> crate::Result<ExecutionResult> {
         #[cfg(feature = "serve")]
         if self.needs_linked_extensions() {
-            return Err(AppRequestError::ExtensionsNeedServe.into());
+            return Err(RequestError::ExtensionsNeedServe.into());
         }
         self.configure_engine()?;
         if let Some(patterns) = &self.trace {
@@ -328,16 +328,16 @@ impl App {
         &self,
         relative: &Path,
         directory: bool,
-    ) -> Result<PathBuf, AppRequestError> {
+    ) -> Result<PathBuf, RequestError> {
         let path = self.root().join(relative);
         let resolved = path
             .canonicalize()
-            .map_err(|source| AppRequestError::Entrypoint {
+            .map_err(|source| RequestError::Entrypoint {
                 path: path.clone(),
                 source,
             })?;
         if !resolved.starts_with(self.root()) {
-            return Err(AppRequestError::Entrypoint {
+            return Err(RequestError::Entrypoint {
                 path,
                 source: io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -346,13 +346,13 @@ impl App {
             });
         }
         if directory && !resolved.is_dir() {
-            return Err(AppRequestError::Entrypoint {
+            return Err(RequestError::Entrypoint {
                 path,
                 source: io::Error::new(io::ErrorKind::NotADirectory, "expected a public directory"),
             });
         }
         if !directory && !resolved.is_file() {
-            return Err(AppRequestError::Entrypoint {
+            return Err(RequestError::Entrypoint {
                 path,
                 source: io::Error::new(io::ErrorKind::InvalidInput, "expected a PHP script"),
             });
@@ -499,7 +499,7 @@ impl AppWebRequest<'_> {
             .request
             .document_root(public_directory)
             .build(script)
-            .map_err(AppRequestError::Web)?;
+            .map_err(RequestError::Web)?;
         self.app.request_env_vars(&mut context.env_vars)?;
         self.app.execute(context)
     }
@@ -560,7 +560,7 @@ impl AppCommand<'_> {
     /// # Errors
     ///
     /// - [`Error::Request`](crate::Error::Request) (with
-    ///   [`AppRequestError::MissingConsole`]) if no console script was found
+    ///   [`RequestError::MissingConsole`]) if no console script was found
     ///   in the application, or if entrypoint resolution, UTF-8 env checks,
     ///   or startup INI validation fail.
     /// - [`Error::ConcurrentEntry`](crate::Error::ConcurrentEntry) if another
@@ -573,11 +573,11 @@ impl AppCommand<'_> {
         let console = self
             .app
             .console()
-            .ok_or_else(|| AppRequestError::MissingConsole(self.app.root().to_owned()))?;
+            .ok_or_else(|| RequestError::MissingConsole(self.app.root().to_owned()))?;
         let script = self
             .app
             .resolve_entrypoint(console.script().declared(), false)?;
-        let mut context = self.request.build(script).map_err(AppRequestError::Cli)?;
+        let mut context = self.request.build(script).map_err(RequestError::Cli)?;
         self.app.request_env_vars(&mut context.env_vars)?;
         self.app.execute(context)
     }
@@ -586,7 +586,7 @@ impl AppCommand<'_> {
 /// Reason an in-process [`App`] request or console command could not be prepared.
 #[derive(Debug)]
 #[non_exhaustive]
-pub enum AppRequestError {
+pub enum RequestError {
     /// The front controller, console script, or public directory could not be
     /// resolved inside [`App::root`].
     Entrypoint {
@@ -637,7 +637,7 @@ pub enum AppRequestError {
     },
 }
 
-impl fmt::Display for AppRequestError {
+impl fmt::Display for RequestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Entrypoint { path, source } => write!(f, "{}: {source}", path.display()),
@@ -669,7 +669,7 @@ impl fmt::Display for AppRequestError {
     }
 }
 
-impl Error for AppRequestError {
+impl Error for RequestError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Entrypoint { source, .. } => Some(source),

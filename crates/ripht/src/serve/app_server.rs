@@ -915,7 +915,7 @@ fn linked_builder(
                 .map(|extension| (function, extension))
         })
     {
-        return Err(crate::PhpFunctionError::ExtensionDuplicate {
+        return Err(crate::PhpNativeError::ExtensionDuplicate {
             function: function.name().to_owned(),
             extension: extension.to_string(),
         }

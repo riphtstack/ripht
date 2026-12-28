@@ -94,10 +94,10 @@ Keep the app in a directory of its own, as `hello` is here. In the directory tha
 `.git` and `vendor/bin` stay out of the executable. The build stops at `.env`, `.env.*` (`.env.example` and `.env.dist` are fine) and Composer's `auth.json`, since anyone who has the executable can read them. It stops at symlinks such as `public/storage` too. To leave a path out, or to embed a `.env` anyway, use the builder in `build.rs`:
 
 ```rust,no_run
-use ripht::build::EmbedApp;
+use ripht::build::AppEmbedder;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    EmbedApp::new("hello")
+    AppEmbedder::new("hello")
         .exclude("public/storage")
         .include(".env")
         .write()?;

@@ -30,27 +30,27 @@ use super::LIMITS;
 /// }
 /// ```
 ///
-/// [`EmbedApp`] describes what is embedded, and can leave paths out.
+/// [`AppEmbedder`] describes what is embedded, and can leave paths out.
 ///
 /// # Errors
 ///
-/// Returns the same errors as [`EmbedApp::write`].
+/// Returns the same errors as [`AppEmbedder::write`].
 ///
 /// # Panics
 ///
 /// Panics outside a build script, where Cargo sets no `OUT_DIR`.
-pub fn embed_app(dir: impl Into<PathBuf>) -> Result<(), EmbedAppError> {
-    EmbedApp::new(dir).write()
+pub fn embed_app(dir: impl Into<PathBuf>) -> Result<(), EmbedError> {
+    AppEmbedder::new(dir).write()
 }
 
 /// Builder for the PHP application a build script puts inside its executable.
 ///
 /// ```no_run
 /// // build.rs
-/// use ripht::build::EmbedApp;
+/// use ripht::build::AppEmbedder;
 ///
 /// fn main() -> Result<(), Box<dyn std::error::Error>> {
-///     EmbedApp::new("hello")
+///     AppEmbedder::new("hello")
 ///         .exclude(".env")
 ///         .exclude("public/storage")
 ///         .write()?;
@@ -69,13 +69,13 @@ pub fn embed_app(dir: impl Into<PathBuf>) -> Result<(), EmbedAppError> {
 /// one whose files are older: touch a file in the directory after either.
 #[derive(Clone, Debug)]
 #[must_use = "`write` embeds the application"]
-pub struct EmbedApp {
+pub struct AppEmbedder {
     dir: PathBuf,
     excluded: Vec<String>,
     included: Vec<String>,
 }
 
-impl EmbedApp {
+impl AppEmbedder {
     /// Embeds the Composer project in `dir`, which is relative to the package.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self {
@@ -108,7 +108,7 @@ impl EmbedApp {
     ///
     /// # Errors
     ///
-    /// Returns [`EmbedAppError`] when the directory has no valid `composer.json`
+    /// Returns [`EmbedError`] when the directory has no valid `composer.json`
     /// or nothing to run, when it holds a file that usually has secrets, and when
     /// `exclude` or `include` names a path it can't apply to. A symlink, a file
     /// with several hard links, a non-ASCII name and a path over 255 bytes are
@@ -118,14 +118,14 @@ impl EmbedApp {
     /// # Panics
     ///
     /// Panics outside a build script, where Cargo sets no `OUT_DIR`.
-    pub fn write(self) -> Result<(), EmbedAppError> {
+    pub fn write(self) -> Result<(), EmbedError> {
         let out_dir = env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR for a build script");
 
         self.pack(Path::new(&out_dir), io::stdout())
     }
 
     /// Writes the files `include_app!` reads, and `cargo`'s instructions.
-    fn pack(&self, out_dir: &Path, mut cargo: impl Write) -> Result<(), EmbedAppError> {
+    fn pack(&self, out_dir: &Path, mut cargo: impl Write) -> Result<(), EmbedError> {
         writeln!(cargo, "cargo:rerun-if-changed={}", self.dir.display())
             .map_err(|error| io_error(Path::new("stdout"), error))?;
 
@@ -149,7 +149,7 @@ impl EmbedApp {
 
     /// Every path to leave out, once `exclude` and `include` have each found
     /// theirs and nothing else usually holds secrets.
-    fn left_out(&self) -> Result<Vec<String>, EmbedAppError> {
+    fn left_out(&self) -> Result<Vec<String>, EmbedError> {
         let mut left_out = Vec::new();
         let mut included = Vec::new();
         let mut pending = vec![String::new()];
@@ -170,7 +170,7 @@ impl EmbedApp {
 
                 if holds_secrets(&directory, &name) {
                     if !self.included.contains(&path) {
-                        return Err(EmbedAppError::Secrets {
+                        return Err(EmbedError::Secrets {
                             dir: self.dir.clone(),
                             path,
                         });
@@ -194,23 +194,23 @@ impl EmbedApp {
                 _ => continue,
             };
 
-            return Err(EmbedAppError::Exclude {
+            return Err(EmbedError::Exclude {
                 path: path.clone(),
                 reason,
             });
         }
 
         match self.included.iter().find(|path| !included.contains(path)) {
-            Some(path) => Err(EmbedAppError::Include { path: path.clone() }),
+            Some(path) => Err(EmbedError::Include { path: path.clone() }),
             None => Ok(left_out),
         }
     }
 
     /// The file that shows the application can run: its web front controller,
     /// or its console script.
-    fn entrypoint(&self, app: &Project, left_out: &[String]) -> Result<String, EmbedAppError> {
+    fn entrypoint(&self, app: &Project, left_out: &[String]) -> Result<String, EmbedError> {
         let embedded = |path: &&Path| !left_out.iter().any(|left_out| path.starts_with(left_out));
-        let nothing_to_run = || EmbedAppError::NothingToRun {
+        let nothing_to_run = || EmbedError::NothingToRun {
             dir: self.dir.clone(),
         };
         let found = app.entrypoints();
@@ -235,7 +235,7 @@ impl EmbedApp {
 }
 
 /// Each name in `directory`, and whether it is a directory itself.
-fn sorted_entries(directory: &Path) -> Result<Vec<(String, bool)>, EmbedAppError> {
+fn sorted_entries(directory: &Path) -> Result<Vec<(String, bool)>, EmbedError> {
     let mut entries = fs::read_dir(directory)
         .and_then(|entries| {
             entries
@@ -267,7 +267,7 @@ fn holds_secrets(directory: &Path, name: &str) -> bool {
 /// returns the error.
 #[derive(thiserror::Error)]
 #[non_exhaustive]
-pub enum EmbedAppError {
+pub enum EmbedError {
     /// The directory is not a Composer project, or its `composer.json` is
     /// invalid.
     #[error(transparent)]
@@ -285,7 +285,7 @@ pub enum EmbedAppError {
     },
     /// A file that usually holds secrets is neither excluded nor included.
     #[error(
-        "{path:?} usually holds secrets, and anyone who has the executable could read them: leave it out with EmbedApp::new({dir:?}).exclude({path:?}).write(), or embed it with .include({path:?})"
+        "{path:?} usually holds secrets, and anyone who has the executable could read them: leave it out with AppEmbedder::new({dir:?}).exclude({path:?}).write(), or embed it with .include({path:?})"
     )]
     Secrets {
         /// The application's directory.
@@ -293,17 +293,17 @@ pub enum EmbedAppError {
         /// The file, relative to that directory.
         path: String,
     },
-    /// [`EmbedApp::exclude`] can't leave the path out.
-    #[error("EmbedApp::exclude({path:?}): {reason}")]
+    /// [`AppEmbedder::exclude`] can't leave the path out.
+    #[error("AppEmbedder::exclude({path:?}): {reason}")]
     Exclude {
         /// The path as it was given.
         path: String,
         /// Why it can't be left out.
         reason: &'static str,
     },
-    /// [`EmbedApp::include`] names something the build doesn't refuse.
+    /// [`AppEmbedder::include`] names something the build doesn't refuse.
     #[error(
-        "EmbedApp::include({path:?}): the build doesn't stop at this path; include takes only a .env, .env.* or auth.json file it would stop at"
+        "AppEmbedder::include({path:?}): the build doesn't stop at this path; include takes only a .env, .env.* or auth.json file it would stop at"
     )]
     Include {
         /// The path as it was given.
@@ -322,7 +322,7 @@ pub enum EmbedAppError {
     },
 }
 
-impl fmt::Debug for EmbedAppError {
+impl fmt::Debug for EmbedError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self, formatter)
     }
@@ -330,13 +330,13 @@ impl fmt::Debug for EmbedAppError {
 
 fn exclusion_hint(error: &ApplicationBundleError) -> &'static str {
     match error {
-        ApplicationBundleError::Tree(_) => "; EmbedApp::exclude leaves a path out",
+        ApplicationBundleError::Tree(_) => "; AppEmbedder::exclude leaves a path out",
         _ => "",
     }
 }
 
-fn io_error(path: &Path, source: io::Error) -> EmbedAppError {
-    EmbedAppError::Io {
+fn io_error(path: &Path, source: io::Error) -> EmbedError {
+    EmbedError::Io {
         path: path.to_owned(),
         source,
     }
@@ -366,7 +366,7 @@ mod tests {
     }
 
     /// The files `app` embeds, or the message a build script stops with.
-    fn embedded(app: &EmbedApp) -> Result<Vec<String>, String> {
+    fn embedded(app: &AppEmbedder) -> Result<Vec<String>, String> {
         let out_dir = tempfile::tempdir().unwrap();
         let mut cargo = Vec::new();
         let packed = app.pack(out_dir.path(), &mut cargo);
@@ -422,7 +422,7 @@ mod tests {
         symlink("tool", dir.path().join("vendor/bin/alias")).unwrap();
 
         assert_eq!(
-            embedded(&EmbedApp::new(dir.path())).unwrap(),
+            embedded(&AppEmbedder::new(dir.path())).unwrap(),
             [
                 ".env.example",
                 ".env.prod.dist",
@@ -438,7 +438,7 @@ mod tests {
     fn a_file_that_usually_holds_secrets_waits_for_a_choice() {
         for file in [".env", ".env.local", "auth.json", "packages/api/.env"] {
             let dir = application(&[file]);
-            let app = EmbedApp::new(dir.path());
+            let app = AppEmbedder::new(dir.path());
 
             let message = embedded(&app).unwrap_err();
             for choice in [
@@ -459,11 +459,11 @@ mod tests {
     fn an_excluded_symlink_does_not_stop_the_build() {
         let dir = application(&[]);
         symlink("../storage", dir.path().join("public/storage")).unwrap();
-        let app = EmbedApp::new(dir.path());
+        let app = AppEmbedder::new(dir.path());
 
         assert_eq!(
             embedded(&app).unwrap_err(),
-            "unsupported symbolic link at \"public/storage\"; EmbedApp::exclude leaves a path out"
+            "unsupported symbolic link at \"public/storage\"; AppEmbedder::exclude leaves a path out"
         );
         assert_eq!(
             embedded(&app.exclude("public/storage")).unwrap(),
@@ -474,19 +474,19 @@ mod tests {
     #[test]
     fn an_exclusion_or_inclusion_without_effect_stops_the_build() {
         let dir = application(&["vendor/bin/tool", ".git/config"]);
-        let app = EmbedApp::new(dir.path());
+        let app = AppEmbedder::new(dir.path());
 
         for path in ["vendor/bin/", "./public", "missing", "", "composer.json"] {
             let message = embedded(&app.clone().exclude(path)).unwrap_err();
             assert!(
-                message.starts_with(&format!("EmbedApp::exclude({path:?}): ")),
+                message.starts_with(&format!("AppEmbedder::exclude({path:?}): ")),
                 "{message}"
             );
         }
         for path in [".env", ".git", "public/index.php"] {
             let message = embedded(&app.clone().include(path)).unwrap_err();
             assert!(
-                message.starts_with(&format!("EmbedApp::include({path:?}): ")),
+                message.starts_with(&format!("AppEmbedder::include({path:?}): ")),
                 "{message}"
             );
         }
@@ -497,20 +497,20 @@ mod tests {
         let outer = application(&["app/public/index.php"]);
         let inner = outer.path().join("app");
         assert!(
-            embedded(&EmbedApp::new(&inner))
+            embedded(&AppEmbedder::new(&inner))
                 .unwrap_err()
                 .contains("app/composer.json")
         );
 
         write(&outer, "app/composer.json", "{");
         assert!(
-            embedded(&EmbedApp::new(&inner))
+            embedded(&AppEmbedder::new(&inner))
                 .unwrap_err()
                 .starts_with("invalid ")
         );
 
         write(&outer, "app/composer.json", "{}");
-        let without_web = EmbedApp::new(&inner).exclude("public");
+        let without_web = AppEmbedder::new(&inner).exclude("public");
         assert!(
             embedded(&without_web)
                 .unwrap_err()
@@ -531,7 +531,7 @@ mod tests {
         );
         assert!(
             embedded(
-                &EmbedApp::new(without_config.path())
+                &AppEmbedder::new(without_config.path())
                     .exclude("public")
                     .exclude("ripht.toml")
             )
@@ -549,6 +549,6 @@ mod tests {
             "[app]\npublic = \"html\"\nfront_controller = \"html/app.php\"\n",
         );
 
-        assert!(embedded(&EmbedApp::new(dir.path()).exclude("public")).is_ok());
+        assert!(embedded(&AppEmbedder::new(dir.path()).exclude("public")).is_ok());
     }
 }

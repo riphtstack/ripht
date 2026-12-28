@@ -23,7 +23,7 @@ fn overlapping_entry_has_one_facade_reason_code() {
         assert_eq!(error.code(), CODE);
     }
 
-    assert_eq!(CODE, "execution.concurrent_entry");
+    assert_eq!(CODE, "execution_concurrent_entry");
 }
 
 #[test]

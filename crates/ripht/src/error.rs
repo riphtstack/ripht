@@ -29,7 +29,7 @@ pub enum Error {
     /// Preparing an in-process `App` web request or console command failed.
     #[cfg(all(feature = "app", feature = "run"))]
     #[error("{0}")]
-    Request(#[from] crate::app::AppRequestError),
+    Request(#[from] crate::app::RequestError),
     /// The application inside this executable could not be unpacked, or its
     /// unpacked files are damaged.
     #[cfg(all(feature = "embed", any(target_os = "linux", target_os = "macos")))]
@@ -54,7 +54,7 @@ pub enum Error {
     /// Building or registering a `PhpFunction`, `PhpClass`, or `PhpNamespace` failed.
     #[cfg(all(feature = "app", feature = "native"))]
     #[error("{0}")]
-    Native(#[from] crate::PhpFunctionError),
+    Native(#[from] crate::PhpNativeError),
     /// The application's transforms cannot apply to PHP in this process.
     #[cfg(feature = "transform")]
     #[error("{0}")]
@@ -102,28 +102,28 @@ pub enum Error {
 
 impl Error {
     /// Returns a stable, dotted machine-readable reason code for this error
-    /// category (for example, `"discovery.failed"`, `"request.invalid"`, or
-    /// `"execution.concurrent_entry"`).
+    /// category (for example, `"discovery_failed"`, `"request_invalid"`, or
+    /// `"execution_concurrent_entry"`).
     pub const fn code(&self) -> &'static str {
         match self {
             #[cfg(feature = "app")]
-            Self::Discovery(_) => "discovery.failed",
+            Self::Discovery(_) => "discovery_failed",
             #[cfg(feature = "app")]
-            Self::Config(_) => "config.failed",
+            Self::Config(_) => "config_failed",
             #[cfg(feature = "app")]
-            Self::Plan(_) => "app.invalid_plan",
+            Self::Plan(_) => "app_invalid_plan",
             #[cfg(all(feature = "app", feature = "run"))]
-            Self::Request(_) => "request.invalid",
+            Self::Request(_) => "request_invalid",
             #[cfg(all(feature = "embed", any(target_os = "linux", target_os = "macos")))]
-            Self::Embedded(_) => "embedded_app.failed",
+            Self::Embedded(_) => "embedded_app_failed",
             #[cfg(feature = "serve")]
-            Self::Worker(_) => "worker.failed",
+            Self::Worker(_) => "worker_failed",
             #[cfg(feature = "serve")]
-            Self::Serve(_) => "serve.failed",
+            Self::Serve(_) => "serve_failed",
             #[cfg(feature = "env")]
-            Self::EnvVars(_) => "env_vars.invalid",
+            Self::EnvVars(_) => "env_vars_invalid",
             #[cfg(feature = "env")]
-            Self::EnvVarValue(_) => "env_vars.invalid_value",
+            Self::EnvVarValue(_) => "env_vars_invalid_value",
             #[cfg(not(any(
                 feature = "app",
                 feature = "env",
@@ -133,25 +133,25 @@ impl Error {
             )))]
             _ => match *self {},
             #[cfg(all(feature = "app", feature = "native"))]
-            Self::Native(_) => "native.registration_failed",
+            Self::Native(_) => "native_registration_failed",
             #[cfg(feature = "transform")]
-            Self::Transform(_) => "transform.failed",
+            Self::Transform(_) => "transform_failed",
             #[cfg(feature = "ast")]
-            Self::Source(_) => "source.index_failed",
+            Self::Source(_) => "source_index_failed",
             #[cfg(feature = "run")]
-            Self::ConcurrentEntry => "execution.concurrent_entry",
+            Self::ConcurrentEntry => "execution_concurrent_entry",
             #[cfg(feature = "run")]
-            Self::Retired => "execution.retired",
+            Self::Retired => "execution_retired",
             #[cfg(feature = "run")]
-            Self::Reentrant => "execution.reentrant_call",
+            Self::Reentrant => "execution_reentrant_call",
             #[cfg(feature = "run")]
-            Self::Execution(_) => "execution.failed",
+            Self::Execution(_) => "execution_failed",
             #[cfg(feature = "run")]
-            Self::Initialization(_) => "execution.initialization_failed",
+            Self::Initialization(_) => "execution_initialization_failed",
             #[cfg(feature = "run")]
-            Self::Command(_) => "execution.command_failed",
+            Self::Command(_) => "execution_command_failed",
             #[cfg(feature = "run")]
-            Self::Trace(_) => "trace.failed",
+            Self::Trace(_) => "trace_failed",
         }
     }
 }
@@ -220,11 +220,11 @@ mod tests {
         let refused = Error::from(SapiExecutionError::Trace(TraceError::InvalidPattern(
             "A".to_owned(),
         )));
-        assert_eq!(refused.code(), "trace.failed");
+        assert_eq!(refused.code(), "trace_failed");
         let busy = Error::from(SapiExecutionError::Trace(TraceError::Engine(
             SapiError::WrongThread,
         )));
-        assert_eq!(busy.code(), "execution.concurrent_entry");
+        assert_eq!(busy.code(), "execution_concurrent_entry");
     }
 
     #[test]
@@ -236,7 +236,7 @@ mod tests {
                 SapiExecutionError::ReentrantCall,
             )),
         ] {
-            assert_eq!(error.code(), "execution.reentrant_call", "{error:?}");
+            assert_eq!(error.code(), "execution_reentrant_call", "{error:?}");
             assert!(
                 error.to_string().contains("inside an engine call"),
                 "{error}"
@@ -254,7 +254,7 @@ mod tests {
                 SapiExecutionError::EngineRetired,
             )),
         ] {
-            assert_eq!(error.code(), "execution.retired", "{error:?}");
+            assert_eq!(error.code(), "execution_retired", "{error:?}");
             assert!(error.to_string().contains("retired"), "{error}");
         }
     }

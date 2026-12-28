@@ -12,7 +12,7 @@ use std::process::Command;
 use ripht::advanced::extension::{ForkBoot, RuntimeFloorExtension};
 use ripht::extension::{ExtensionError, ExtensionSet, RegisteredExtensions};
 use ripht::{
-    App, AppServer, Edit, PhpBuild, PhpFunction, PhpFunctionError, ProcessModel, Rejection,
+    App, AppServer, Edit, PhpBuild, PhpFunction, PhpNativeError, ProcessModel, Rejection,
     SourceFile, Transform,
 };
 
@@ -188,7 +188,7 @@ fn send_then_transform(app: App) -> Result<String, Box<dyn Error>> {
     refusal(serve(app.transform(HELLO), "/"))
 }
 
-fn visitor() -> Result<PhpFunction, PhpFunctionError> {
+fn visitor() -> Result<PhpFunction, PhpNativeError> {
     PhpFunction::new("visitor", [], || "Ana".to_owned())
 }
 

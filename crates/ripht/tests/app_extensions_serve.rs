@@ -492,7 +492,7 @@ fn in_process_refusals(root: &Path) -> Result<(), Box<dyn Error>> {
             matches!(
                 &refused,
                 Err(ripht::Error::Request(
-                    ripht::app::AppRequestError::ExtensionsNeedServe
+                    ripht::app::RequestError::ExtensionsNeedServe
                 ))
             ),
             "{refused:?}"
