@@ -127,15 +127,15 @@ pub(super) struct WorkerInputWriter {
 
 /// Exact-worker handle for writing trace configuration while PHP is busy.
 ///
-/// The shared generation lock orders each configuration frame against the
-/// next request frame on the same input writer. A generation belongs to at
+/// The shared revision lock orders each configuration frame against the
+/// next request frame on the same input writer. A revision belongs to at
 /// most one request boundary: `ChildWorker::execute` takes it only after its
 /// request frame has been written.
 #[derive(Clone)]
 pub(crate) struct WorkerTraceConfigurator {
     pub(super) identity: WorkerIdentity,
     input: WorkerInputWriter,
-    pending_generation: Arc<Mutex<Option<u64>>>,
+    pending_revision: Arc<Mutex<Option<u64>>>,
 }
 
 impl WorkerTraceConfigurator {
@@ -152,7 +152,7 @@ impl WorkerTraceConfigurator {
             });
         }
 
-        let mut pending = self.pending_generation.lock().await;
+        let mut pending = self.pending_revision.lock().await;
         self.input.configure(bytes).await?;
         *pending = Some(revision);
 
@@ -160,8 +160,8 @@ impl WorkerTraceConfigurator {
     }
 
     #[cfg(all(test, unix))]
-    pub(crate) async fn pending_generation(&self) -> Option<u64> {
-        *self.pending_generation.lock().await
+    pub(crate) async fn pending_revision(&self) -> Option<u64> {
+        *self.pending_revision.lock().await
     }
 }
 
@@ -566,19 +566,19 @@ impl ChildWorker {
     }
 
     /// Spawns a worker and validates the handshake of its exact generation,
-    /// unless `cancelled` ends first.
+    /// unless `canceled` ends first.
     pub(crate) async fn spawn<T: Serialize>(
         command: &WorkerCommand,
         slot_id: u32,
         generation: NonZeroU64,
         payload: T,
         timeout: Duration,
-        cancelled: impl std::future::Future<Output = ()>,
+        canceled: impl std::future::Future<Output = ()>,
     ) -> Result<Self, Box<SpawnFailure>> {
-        tokio::pin!(cancelled);
+        tokio::pin!(canceled);
         tokio::select! {
             biased;
-            () = &mut cancelled => return Err(Box::new(SpawnFailure {
+            () = &mut canceled => return Err(Box::new(SpawnFailure {
                 error: RuntimeError::StartupInterrupted,
                 retained: None,
             })),
@@ -600,7 +600,7 @@ impl ChildWorker {
         if let Some(template) = command.template.as_ref() {
             let forked = tokio::select! {
                 biased;
-                () = &mut cancelled => Err(RuntimeError::StartupInterrupted),
+                () = &mut canceled => Err(RuntimeError::StartupInterrupted),
                 result = tokio::time::timeout_at(
                     deadline,
                     template.fork(command, slot_id, generation, &payload),
@@ -618,8 +618,7 @@ impl ChildWorker {
                 init: None,
             };
 
-            return Self::handshake(command, slot_id, generation, launch, deadline, cancelled)
-                .await;
+            return Self::handshake(command, slot_id, generation, launch, deadline, canceled).await;
         }
 
         #[cfg(unix)]
@@ -627,7 +626,7 @@ impl ChildWorker {
         #[cfg(windows)]
         let launch = Self::launch_windows(command, payload).await?;
 
-        Self::handshake(command, slot_id, generation, launch, deadline, cancelled).await
+        Self::handshake(command, slot_id, generation, launch, deadline, canceled).await
     }
 
     /// Executes the worker with frames on its stdin and stdout, and the host's
@@ -719,7 +718,7 @@ impl ChildWorker {
         generation: NonZeroU64,
         launch: Launch<T>,
         deadline: tokio::time::Instant,
-        mut cancelled: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+        mut canceled: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
     ) -> Result<Self, Box<SpawnFailure>> {
         let Launch {
             mut child,
@@ -762,7 +761,7 @@ impl ChildWorker {
         };
         let setup = tokio::select! {
             biased;
-            () = &mut cancelled => Err(RuntimeError::StartupInterrupted),
+            () = &mut canceled => Err(RuntimeError::StartupInterrupted),
             result = tokio::time::timeout_at(deadline, setup) =>
                 result.map_err(|_| RuntimeError::StartupTimeout).and_then(|result| result),
         };
@@ -835,7 +834,7 @@ impl ChildWorker {
         WorkerTraceConfigurator {
             identity: self.identity,
             input: self.input.clone(),
-            pending_generation: Arc::clone(&self.trace_state),
+            pending_revision: Arc::clone(&self.trace_state),
         }
     }
 
@@ -860,14 +859,14 @@ impl ChildWorker {
         read_descendants(&mut self.descendants, self.identity.pid()).await;
     }
 
-    /// Sends one worker-scoped trace selection to this exact generation.
+    /// Sends one worker-scoped trace selection to this exact worker.
     pub(crate) async fn configure_trace(
         &mut self,
-        generation: u64,
+        revision: u64,
         bytes: Vec<u8>,
     ) -> Result<(), RuntimeError> {
         self.trace_configurator()
-            .configure(self.identity, generation, bytes)
+            .configure(self.identity, revision, bytes)
             .await
     }
 
@@ -897,7 +896,7 @@ impl ChildWorker {
         payload: &T,
         trace: bool,
         deadline: tokio::time::Instant,
-        mut cancelled: watch::Receiver<bool>,
+        mut canceled: watch::Receiver<bool>,
         sinks: RequestSinks<'_, R>,
     ) -> Result<(), RuntimeError>
     where
@@ -916,7 +915,7 @@ impl ChildWorker {
             WorkerInputFrame::request(request_id, self.identity, Some(remaining), payload);
         let request = if trace { request } else { request.untraced() };
         let exchange = async {
-            let expected_trace_generation = {
+            let expected_trace_revision = {
                 let mut pending = self.trace_state.lock().await;
                 self.input
                     .start_request(request_id, self.identity, &request)
@@ -1025,7 +1024,7 @@ impl ChildWorker {
                     validate_trace_refusal(
                         request_id,
                         self.identity,
-                        expected_trace_generation,
+                        expected_trace_revision,
                         *revision,
                         refusal,
                     )?;
@@ -1043,7 +1042,7 @@ impl ChildWorker {
             result = tokio::time::timeout_at(deadline, exchange) => {
                 result.map_err(|_| RuntimeError::RequestTimeout).and_then(|result| result)
             }
-            changed = cancelled.changed() => {
+            changed = canceled.changed() => {
                 let _ = changed;
 
                 Err(RuntimeError::RequestCanceled)

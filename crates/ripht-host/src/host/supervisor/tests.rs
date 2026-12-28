@@ -180,7 +180,7 @@ fn trace_test_worker(slot_id: u32) -> ChildWorker {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn trace_fanout_attempts_later_slots_and_retains_a_valid_desired_generation() {
+async fn trace_fanout_attempts_later_slots_and_retains_a_valid_desired_revision() {
     let count = NonZeroU32::new(3).expect("workers");
     let config = PoolConfig::builder(WorkerCount::Fixed(count))
         .queue(NonZeroU32::MIN)
@@ -218,18 +218,18 @@ async fn trace_fanout_attempts_later_slots_and_retains_a_valid_desired_generatio
         } if failed_slots == &[1]
     ));
     assert_eq!(
-        workers[0].trace_configurator().pending_generation().await,
+        workers[0].trace_configurator().pending_revision().await,
         Some(1)
     );
     assert_eq!(
-        workers[2].trace_configurator().pending_generation().await,
+        workers[2].trace_configurator().pending_revision().await,
         Some(1)
     );
 
     let desired = runtime
         .trace_configuration
         .as_ref()
-        .expect("valid desired generation");
+        .expect("valid desired revision");
     assert_eq!(desired.revision, 1);
     assert!(
         desired
@@ -285,7 +285,7 @@ async fn failed_final_trace_sync_removes_a_starting_worker_from_service() {
             operation,
             identity,
             template_epoch: None,
-            trace_generation: Some(1),
+            trace_revision: Some(1),
             trace_configurator,
         })
         .await;
@@ -346,7 +346,7 @@ async fn draining_worker_receives_trace_selection_before_leasing_queued_work() {
         .expect("queued work");
     assert_eq!(lease.worker, identity);
     assert_eq!(lease.job.request_id, 7);
-    assert_eq!(configurator.pending_generation().await, Some(1));
+    assert_eq!(configurator.pending_revision().await, Some(1));
     worker.stop(Duration::ZERO).await.expect("stop worker");
 }
 
@@ -427,14 +427,14 @@ struct DeadlineSenders {
 fn deadline_work(deadline: tokio::time::Instant) -> Work<()> {
     let capacity = AdmissionCapacity::new(1);
     let (frames, _frame_rx) = mpsc::channel(1);
-    let (cancel_tx, cancelled) = watch::channel(false);
+    let (cancel_tx, canceled) = watch::channel(false);
     let (completion, _completed) = oneshot::channel();
 
     Work {
         payload: (),
         frames,
         cancel_tx,
-        cancelled,
+        canceled,
         completion,
         worker_control: None,
         host_port: None,
@@ -1540,7 +1540,7 @@ async fn stale_run_rejection_never_mutates_replacement() {
     let capacity = AdmissionCapacity::new(1);
     let permit = capacity.try_acquire().expect("admission permit");
     let (frames, _frame_rx) = mpsc::channel(1);
-    let (cancel_tx, cancelled) = watch::channel(false);
+    let (cancel_tx, canceled) = watch::channel(false);
     let (completion, completed) = oneshot::channel();
     let lease = Lease {
         worker: stale,
@@ -1550,7 +1550,7 @@ async fn stale_run_rejection_never_mutates_replacement() {
                 payload: (),
                 frames,
                 cancel_tx,
-                cancelled,
+                canceled,
                 completion,
                 worker_control: None,
                 host_port: None,

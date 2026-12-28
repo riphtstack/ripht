@@ -220,7 +220,7 @@ fn runtime_mismatch_names_the_field_that_diverged() {
 }
 
 #[test]
-fn trace_refusal_requires_the_current_selection_generation() {
+fn trace_refusal_requires_the_current_selection_revision() {
     let identity = WorkerIdentity::new(
         2,
         NonZeroU64::new(3).expect("generation"),
@@ -385,7 +385,7 @@ async fn queued_control_after_deactivation_emits_no_frame() {
 }
 
 #[tokio::test]
-async fn cancelled_request_send_finishes_frame_and_preserves_reuse() {
+async fn canceled_request_send_finishes_frame_and_preserves_reuse() {
     let (mut child, mut stdout, input, owner) = input_process(true);
     let identity = input_identity();
     let request = WorkerInputFrame::request(7, identity, None, vec![u8::MAX; 1024 * 1024]);
@@ -394,7 +394,7 @@ async fn cancelled_request_send_finishes_frame_and_preserves_reuse() {
         tokio::spawn(async move { request_input.start_request(7, identity, &request).await });
     tokio::time::sleep(Duration::from_millis(20)).await;
     send.abort();
-    assert!(send.await.expect_err("send task cancelled").is_cancelled());
+    assert!(send.await.expect_err("send task canceled").is_cancelled());
 
     let decoded: WorkerInputFrame<Vec<u8>> = read_required(&mut stdout)
         .await
@@ -403,7 +403,7 @@ async fn cancelled_request_send_finishes_frame_and_preserves_reuse() {
     input
         .deactivate(7, identity)
         .await
-        .expect("deactivate cancelled caller request");
+        .expect("deactivate canceled caller request");
 
     let next = WorkerInputFrame::request(8, identity, None, vec![2_u8]);
     input
@@ -424,7 +424,7 @@ async fn cancelled_request_send_finishes_frame_and_preserves_reuse() {
 }
 
 #[tokio::test]
-async fn cancelled_control_send_finishes_frame_and_preserves_reuse() {
+async fn canceled_control_send_finishes_frame_and_preserves_reuse() {
     let (mut child, mut stdout, input, owner) = input_process(false);
     let identity = input_identity();
     let request = WorkerInputFrame::request(7, identity, None, vec![1_u8]);
@@ -447,7 +447,7 @@ async fn cancelled_control_send_finishes_frame_and_preserves_reuse() {
     }
 
     send.abort();
-    assert!(send.await.expect_err("send task cancelled").is_cancelled());
+    assert!(send.await.expect_err("send task canceled").is_cancelled());
     release.send(()).expect("release input owner");
 
     let decoded: WorkerInputFrame<()> = read_required(&mut stdout)
@@ -628,7 +628,7 @@ async fn a_host_request_without_a_port_is_refused_as_not_supported() {
     let mut worker =
         ChildWorker::from_test_child(child, 0, NonZeroU64::MIN, &command).expect("worker");
     let (frames, mut forwarded) = mpsc::channel(8);
-    let (_cancel, cancelled) = watch::channel(false);
+    let (_cancel, canceled) = watch::channel(false);
 
     worker
         .execute(
@@ -636,7 +636,7 @@ async fn a_host_request_without_a_port_is_refused_as_not_supported() {
             &(),
             true,
             tokio::time::Instant::now() + Duration::from_secs(5),
-            cancelled,
+            canceled,
             RequestSinks {
                 frames,
                 control: None,
@@ -774,7 +774,7 @@ async fn a_request_delivers_a_report_that_a_canceled_wait_began_to_read() {
     output.write_all(&rest).await.expect("the rest");
 
     let (frames, mut forwarded) = mpsc::channel(8);
-    let (_cancel, cancelled) = watch::channel(false);
+    let (_cancel, canceled) = watch::channel(false);
     let reported = std::sync::Mutex::new(Vec::new());
     worker
         .execute(
@@ -782,7 +782,7 @@ async fn a_request_delivers_a_report_that_a_canceled_wait_began_to_read() {
             &(),
             true,
             tokio::time::Instant::now() + Duration::from_secs(5),
-            cancelled,
+            canceled,
             RequestSinks {
                 frames,
                 control: None,

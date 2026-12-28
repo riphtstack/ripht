@@ -17,7 +17,7 @@ use serde::Serialize;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
 use super::supervisor::{OperationId, SpawnIntent};
-use super::{TraceConfiguration, Work, startup_cancelled};
+use super::{TraceConfiguration, Work, startup_canceled};
 use crate::WorkerExit;
 use crate::access::AccessObserver;
 use crate::pool::{Job, Lease};
@@ -75,7 +75,7 @@ pub(super) enum SlotEvent<P> {
         identity: WorkerIdentity,
         /// Roll epoch of the template the worker was forked from.
         template_epoch: Option<u64>,
-        trace_generation: Option<u64>,
+        trace_revision: Option<u64>,
         trace_configurator: WorkerTraceConfigurator,
     },
     SpawnFailed {
@@ -357,7 +357,7 @@ where
             payload,
             frames,
             cancel_tx,
-            cancelled,
+            canceled,
             completion,
             worker_control,
             host_port,
@@ -379,7 +379,7 @@ where
                                 payload,
                                 frames,
                                 cancel_tx,
-                                cancelled,
+                                canceled,
                                 completion,
                                 worker_control,
                                 host_port,
@@ -401,7 +401,7 @@ where
                 &payload,
                 trace,
                 deadline,
-                cancelled,
+                canceled,
                 RequestSinks {
                     frames,
                     control: worker_control,
@@ -476,14 +476,14 @@ where
             intent.generation,
             self.init.as_ref().clone(),
             self.start_limits.timeout,
-            startup_cancelled(Some(&mut self.start_limits.canceled)),
+            startup_canceled(Some(&mut self.start_limits.canceled)),
         )
         .await
         {
             Ok(mut spawned) => {
                 let identity = spawned.identity();
 
-                let trace_generation = trace_configuration
+                let trace_revision = trace_configuration
                     .as_ref()
                     .map(|configuration| configuration.revision);
                 if let Some(configuration) = trace_configuration {
@@ -519,7 +519,7 @@ where
                     operation: intent.operation,
                     identity,
                     template_epoch,
-                    trace_generation,
+                    trace_revision,
                     trace_configurator,
                 })
                 .await

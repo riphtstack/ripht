@@ -34,7 +34,7 @@ use super::slot::{
 };
 use super::{
     AdmissionCapacity, AdmissionCommand, BackgroundFailures, ShutdownCompletion, ShutdownOutcome,
-    TraceConfiguration, TracePatterns, Work, startup_cancelled,
+    TraceConfiguration, TracePatterns, Work, startup_canceled,
 };
 use crate::access::AccessObserver;
 use crate::pool::{
@@ -437,7 +437,7 @@ impl Rolls {
     }
 
     /// Reports whether `prepared` answers the preparation in flight, and
-    /// clears it if so. A cancelled or superseded one does not.
+    /// clears it if so. A canceled or superseded one does not.
     fn answer(&mut self, prepared: &Prepared) -> bool {
         let current = self
             .preparing
@@ -576,9 +576,9 @@ where
                     failed,
                 } = *failure;
                 let retained = bootstrap_owned_children(ready, failed);
-                if let Some(cancelled) = startup_cancel {
+                if let Some(canceled) = startup_cancel {
                     cleanup_bootstrap_children(retained).await;
-                    let error = if *cancelled.borrow() {
+                    let error = if *canceled.borrow() {
                         RuntimeError::StartupInterrupted
                     } else {
                         error
@@ -608,7 +608,7 @@ where
                 NonZeroU64::MIN,
                 self.init.as_ref().clone(),
                 self.config.startup_timeout(),
-                startup_cancelled(startup_cancel.as_mut()),
+                startup_canceled(startup_cancel.as_mut()),
             )
             .await
             {
@@ -1137,13 +1137,13 @@ where
     }
 
     async fn configure_trace(&mut self, selection: TracePatterns) -> Result<u64, RuntimeError> {
-        let generation = self.trace_configuration.as_ref().map_or(Ok(1), |current| {
+        let revision = self.trace_configuration.as_ref().map_or(Ok(1), |current| {
             current
                 .revision
                 .checked_add(1)
                 .ok_or(RuntimeError::TraceRevisionExhausted)
         })?;
-        let configuration = TraceConfiguration::new(generation, selection)?;
+        let configuration = TraceConfiguration::new(revision, selection)?;
 
         let deliveries = self
             .pool
@@ -1166,7 +1166,7 @@ where
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        // From this point the desired generation is valid and durable even if
+        // From this point the desired revision is valid and durable even if
         // one live worker disappears during fanout. Replacements replay it;
         // the result below names every slot that did not confirm delivery.
         self.trace_configuration = Some(configuration);
@@ -1181,12 +1181,12 @@ where
             deliveries_in_progress.spawn(async move {
                 let result = tokio::time::timeout(
                     TRACE_CONFIGURATION_TIMEOUT,
-                    configurator.configure(identity, generation, bytes),
+                    configurator.configure(identity, revision, bytes),
                 )
                 .await
                 .unwrap_or_else(|_| {
                     Err(RuntimeError::TraceDelivery {
-                        revision: generation,
+                        revision,
                         failed_slots: vec![identity.slot_id()],
                     })
                 });
@@ -1222,12 +1222,12 @@ where
             .collect::<Vec<_>>();
         if !failed_slots.is_empty() {
             return Err(RuntimeError::TraceDelivery {
-                revision: generation,
+                revision,
                 failed_slots,
             });
         }
 
-        Ok(generation)
+        Ok(revision)
     }
 
     async fn quarantine_trace_delivery_failures(&mut self, failed: &[WorkerIdentity]) {
@@ -1700,12 +1700,12 @@ where
         if let SlotEvent::Spawned {
             operation,
             identity,
-            trace_generation,
+            trace_revision,
             trace_configurator,
             ..
         } = &event
             && let Some(configuration) = self.trace_configuration.as_ref()
-            && *trace_generation != Some(configuration.revision)
+            && *trace_revision != Some(configuration.revision)
             && self.traced_slots.receives_selection(identity.slot_id())
         {
             let synchronized = async {
@@ -2222,7 +2222,7 @@ async fn apply_slot_event<P: Serialize + Send + Sync + 'static>(
             operation,
             identity,
             template_epoch,
-            trace_generation: _,
+            trace_revision: _,
             trace_configurator: _,
         } => {
             if handle_spawned(

@@ -985,16 +985,16 @@ where
 
     /// Replaces the trace selection applied at every worker's next request.
     ///
-    /// The returned generation is monotonic for this host. A newly spawned or
+    /// The returned revision is monotonic for this host. A newly spawned or
     /// recycled worker receives the latest selection before it can serve. A
     /// successful delivery confirms that the complete frame was written to
     /// every live worker's input pipe. PHP applies the frame before the next
     /// request frame that follows it and reports a typed refusal at that
     /// request boundary when its observer was not armed.
     ///
-    /// Selection validation failures preserve the preceding generation. A
-    /// delivery failure leaves the new generation durable, removes every
-    /// unconfirmed worker from service, and applies that generation to each
+    /// Selection validation failures preserve the preceding revision. A
+    /// delivery failure leaves the new revision durable, removes every
+    /// unconfirmed worker from service, and applies that revision to each
     /// replacement before it becomes available.
     pub async fn set_trace_patterns(&self, selection: TracePatterns) -> Result<u64, RuntimeError> {
         self.server_control.set_trace_patterns(selection).await
@@ -1094,7 +1094,7 @@ where
                 payload,
                 frames: frames_tx,
                 cancel_tx: cancel_tx.clone(),
-                cancelled: cancel_rx,
+                canceled: cancel_rx,
                 completion: completion_tx,
                 worker_control: worker_control_tx,
                 host_port: Some(self.host_port.clone()),
@@ -1236,7 +1236,7 @@ impl HostControl {
 
     /// Replaces the trace selection applied at every worker's next request.
     ///
-    /// The returned generation is monotonic for this host. A newly spawned or
+    /// The returned revision is monotonic for this host. A newly spawned or
     /// recycled worker receives the latest selection before it can serve.
     ///
     /// # Errors
@@ -1385,9 +1385,9 @@ fn stop_listener(listener_stop: &Mutex<Option<ListenerStop>>, reason: ListenerSt
     }
 }
 
-pub(crate) async fn startup_cancelled(cancellation: Option<&mut watch::Receiver<bool>>) {
+pub(crate) async fn startup_canceled(cancellation: Option<&mut watch::Receiver<bool>>) {
     if let Some(cancellation) = cancellation
-        && cancellation.wait_for(|cancelled| *cancelled).await.is_ok()
+        && cancellation.wait_for(|canceled| *canceled).await.is_ok()
     {
         return;
     }
@@ -1611,7 +1611,7 @@ struct Work<P> {
     payload: P,
     frames: mpsc::Sender<WorkerResponseFrame>,
     cancel_tx: watch::Sender<bool>,
-    cancelled: watch::Receiver<bool>,
+    canceled: watch::Receiver<bool>,
     completion: oneshot::Sender<Result<(), RuntimeError>>,
     worker_control: Option<oneshot::Sender<WorkerRequestControl>>,
     /// Answers the worker's host requests; a request without one is refused

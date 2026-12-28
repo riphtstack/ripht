@@ -337,14 +337,14 @@ pub(super) fn describe_runtime_mismatch(
 pub(super) fn validate_trace_refusal(
     request_id: u64,
     identity: WorkerIdentity,
-    expected_generation: Option<u64>,
+    expected_revision: Option<u64>,
     trace_revision: u64,
     refusal: &TraceSelectionRefusal,
 ) -> Result<(), RuntimeError> {
-    if expected_generation != Some(trace_revision) {
+    if expected_revision != Some(trace_revision) {
         return Err(RuntimeError::from_wire_protocol(
             ProtocolError::TraceSelectionRevision {
-                expected: expected_generation.unwrap_or_default(),
+                expected: expected_revision.unwrap_or_default(),
                 actual: trace_revision,
             },
         ));

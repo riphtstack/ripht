@@ -157,7 +157,7 @@ fn cancellation_records_state_before_coalesced_maintenance_wake() {
 }
 
 #[tokio::test]
-async fn cancelled_shutdown_caller_cannot_cancel_delivery() {
+async fn canceled_shutdown_caller_cannot_cancel_delivery() {
     let initial_status = HostSnapshotPublication::Snapshot(Arc::new(HostSnapshot::new(
         HostSnapshotOrigin::test(std::process::id(), NonZeroU64::MIN).initial_cursor(),
         ShutdownPhase::Running,

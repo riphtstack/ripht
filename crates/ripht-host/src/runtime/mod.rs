@@ -220,7 +220,7 @@ fn encode_host_reply(
 }
 
 pub(crate) fn encode_trace_configuration(
-    generation: u64,
+    revision: u64,
     identity: WorkerIdentity,
     include: &[String],
     exclude: &[String],
@@ -228,7 +228,7 @@ pub(crate) fn encode_trace_configuration(
 ) -> Result<Vec<u8>, RuntimeError> {
     encode_frame_with_limit(
         &WorkerInputFrame::<()>::ConfigureTrace {
-            revision: generation,
+            revision,
             identity,
             include: include.to_vec(),
             exclude: exclude.to_vec(),
