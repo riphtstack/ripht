@@ -1,7 +1,7 @@
 //! Content elements (headings, facts, tables, statuses, and interactive prompts) without styling.
 //!
 //! Callers describe *what* to display—never color, width, or TTY detection—so one value can render
-//! as styled terminal text or as JSON, and PHP prompts can send an `Element` tree for Rust to draw.
+//! as styled or as plain text, and a PHP script can send an `Element` tree for Rust to draw.
 //!
 //! The list of variants is meant to stay deliberate. When something does not fit, it is usually a
 //! table; `Child` exists only for subordinate body text under the element that names it.
@@ -76,7 +76,7 @@ pub struct RuleStatus {
     pub detail: Option<String>,
 }
 
-/// One visible row of a [`Element::Tree`] — the interactive prompt loop flattens the tree (honoring the expanded set)
+/// One visible row of a [`Element::Tree`] — the caller flattens the tree (honoring the expanded set)
 /// into these; the engine draws the indent and the expand/leaf marker from `depth`/`expandable`/
 /// `expanded`.
 #[derive(Clone, Debug)]
@@ -487,13 +487,13 @@ pub enum Element {
     /// A single-choice list: a label, the (already-filtered) visible items, the active index, and the
     /// current filter text.
     ///
-    /// The reducer owns *which* items match the typed filter and the active index into them (that is
+    /// The caller supplies *which* items match the typed filter and the active index into them (that is
     /// interaction state); the engine owns the marker, the highlight, and the layout. `items` is what
     /// to show; `active` indexes into it; `filter` is shown in the header when present.
     ChoiceList {
         /// The prompt label.
         label: String,
-        /// The visible items (already narrowed by the prompt loop's filter).
+        /// The visible items (already narrowed by the filter).
         items: Vec<String>,
         /// The highlighted item, indexed into `items`.
         active: usize,
@@ -502,12 +502,12 @@ pub enum Element {
     },
     /// A multi-choice list: like [`Element::ChoiceList`] but each visible item carries a checkbox.
     ///
-    /// The reducer owns the visible items, the active index, and which are selected; the engine owns
+    /// The caller supplies the visible items, the active index, and which are selected; the engine owns
     /// the checkbox glyphs, the marker, and the highlight.
     MultiChoiceList {
         /// The prompt label.
         label: String,
-        /// The visible items (already narrowed by the prompt loop's filter).
+        /// The visible items (already narrowed by any filter).
         items: Vec<String>,
         /// The highlighted item, indexed into `items`.
         active: usize,
@@ -516,12 +516,12 @@ pub enum Element {
     },
     /// A number field: a label and the value as entered, with optional bounds shown as a hint.
     ///
-    /// The reducer owns the value text and stepping/validation against the bounds; the engine draws
-    /// the label, the value, and a muted bounds hint.
+    /// The caller supplies the value text and steps and validates it against the bounds; the engine
+    /// draws the label, the value, and a muted bounds hint.
     NumberField {
         /// The prompt label.
         label: String,
-        /// The current value, as text (the prompt loop parses/steps it).
+        /// The current value, as text (the caller parses/steps it).
         value: String,
         /// An optional lower bound, shown in the hint.
         min: Option<f64>,
@@ -538,13 +538,13 @@ pub enum Element {
         value: String,
         /// The cursor's character index into `value`.
         cursor: usize,
-        /// Completion suggestions to show beneath the field (reducer-computed).
+        /// Completion suggestions to show beneath the field.
         completions: Vec<String>,
     },
-    /// A navigable tree: the visible nodes (flattened by the prompt loop) and the active row.
+    /// A navigable tree: the visible nodes (flattened by the caller) and the active row.
     ///
     /// The engine owns the indent, the expand/collapse and leaf markers, and the highlight; the
-    /// reducer owns which nodes are visible (the expanded set) and the cursor.
+    /// caller supplies which nodes are visible (the expanded set) and the cursor.
     Tree {
         /// The visible nodes, in display order.
         nodes: Vec<TreeNode>,

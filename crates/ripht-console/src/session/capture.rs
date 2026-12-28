@@ -235,7 +235,7 @@ fn key(body: &mut Map<String, Value>) -> Result<TerminalEvent, String> {
     )))
 }
 
-/// The key a PHP `KeyCode` name stands for: the inverse of the names a key event is sent with.
+/// The key a `code` stands for: the inverse of the names a key event is sent with.
 fn named(name: &str) -> Option<TerminalKeyCode> {
     if let Some(number) = (1..=12).find(|number: &u8| name == format!("f{number}")) {
         return Some(TerminalKeyCode::Function(number));
