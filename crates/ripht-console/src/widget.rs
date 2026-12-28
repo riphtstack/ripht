@@ -337,6 +337,11 @@ pub(crate) fn render_multi_choice_list(
     window.below(out, items.len(), viewport);
 }
 
+/// The signs in a number field's bounds hint.
+const RANGE: (&str, &str) = ("\u{2013}", "-");
+const AT_LEAST: (&str, &str) = ("\u{2265}", ">=");
+const AT_MOST: (&str, &str) = ("\u{2264}", "<=");
+
 /// A number field: `> label  value  (min–max, step N)` — the bounds hint is muted and only shows the
 /// bounds that are set.
 pub(crate) fn render_number(
@@ -355,9 +360,18 @@ pub(crate) fn render_number(
 
     let mut hint = String::new();
     match (min, max) {
-        (Some(lo), Some(hi)) => hint.push_str(&format!("{lo}\u{2013}{hi}")),
-        (Some(lo), None) => hint.push_str(&format!("\u{2265}{lo}")),
-        (None, Some(hi)) => hint.push_str(&format!("\u{2264}{hi}")),
+        (Some(lo), Some(hi)) => {
+            let to = pick(viewport, RANGE.0, RANGE.1);
+            hint.push_str(&format!("{lo}{to}{hi}"));
+        }
+        (Some(lo), None) => {
+            let at_least = pick(viewport, AT_LEAST.0, AT_LEAST.1);
+            hint.push_str(&format!("{at_least}{lo}"));
+        }
+        (None, Some(hi)) => {
+            let at_most = pick(viewport, AT_MOST.0, AT_MOST.1);
+            hint.push_str(&format!("{at_most}{hi}"));
+        }
         (None, None) => {}
     }
     if let Some(step) = step {
@@ -733,7 +747,7 @@ mod tests {
             Some(1.0),
             viewport(Glyphs::Ascii, false),
         );
-        assert_eq!(out, "  > count  5  (0\u{2013}10, step 1)\n");
+        assert_eq!(out, "  > count  5  (0-10, step 1)\n");
 
         let mut bare = String::new();
         render_number(
@@ -746,6 +760,22 @@ mod tests {
             viewport(Glyphs::Ascii, false),
         );
         assert_eq!(bare, "  > n  42\n");
+    }
+
+    #[test]
+    fn a_bounds_hint_uses_the_terminals_glyph_set() {
+        for (min, max, unicode, ascii) in [
+            (Some(1.0), Some(9.0), "1\u{2013}9", "1-9"),
+            (Some(1.0), None, "\u{2265}1", ">=1"),
+            (None, Some(9.0), "\u{2264}9", "<=9"),
+        ] {
+            for (glyphs, hint) in [(Glyphs::Unicode, unicode), (Glyphs::Ascii, ascii)] {
+                let mut out = String::new();
+                render_number(&mut out, "n", "5", min, max, None, viewport(glyphs, false));
+
+                assert!(out.ends_with(&format!("  5  ({hint})\n")), "{out:?}");
+            }
+        }
     }
 
     #[test]
