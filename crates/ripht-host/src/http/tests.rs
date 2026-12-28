@@ -152,20 +152,13 @@ fn response_head_preserves_repeated_end_to_end_headers() {
 fn response_head_rejects_unsafe_final_metadata() {
     assert!(project_response_head(103, Vec::new()).is_err());
     assert!(project_response_head(999, Vec::new()).is_err());
-    for name in [
-        "connection",
-        "proxy-connection",
-        "keep-alive",
-        "transfer-encoding",
-        "upgrade",
-        "te",
-        "trailer",
-    ] {
-        assert!(
-            project_response_head(200, vec![(name.to_string(), "value".to_string())]).is_err(),
-            "{name} must be rejected"
-        );
-    }
+    assert!(
+        project_response_head(
+            200,
+            vec![("transfer-encoding".to_string(), "chunked".to_string())]
+        )
+        .is_err()
+    );
     assert!(
         project_response_head(
             200,

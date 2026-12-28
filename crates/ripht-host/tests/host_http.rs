@@ -3885,6 +3885,64 @@ async fn every_response_leaves_its_connection_ready_for_the_next_request() {
         .expect("runtime shutdown");
 }
 
+/// The connection belongs to the server, so a script can't close it or
+/// describe it.
+#[tokio::test]
+async fn a_scripts_connection_headers_are_not_sent() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        start_runtime(
+            config(1, 1, Duration::from_secs(5)),
+            vec![command(&marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+    let mut stream = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("connect");
+
+    stream
+        .write_all(b"GET /connection-headers HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .expect("request");
+    let (head, mut body) = read_head(&mut stream).await;
+    let received = body.len();
+    body.resize(content_length(&head).expect("content length"), 0);
+    stream
+        .read_exact(&mut body[received..])
+        .await
+        .expect("response body");
+
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert!(head.contains("x-name: café"), "{head}");
+    for dropped in [
+        "\nconnection:",
+        "keep-alive",
+        "proxy-connection",
+        "\nte:",
+        "trailer",
+        "upgrade",
+    ] {
+        assert!(!head.contains(dropped), "{dropped}: {head}");
+    }
+    wait_for_worker_idle(runtime.as_ref()).await;
+    keep_alive_request(&mut stream, "/follow-up").await;
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
 /// The stalled client holds its stream's permit only until the timeout: the
 /// slot frees and a replacement is granted while the stalled socket is still
 /// unread, and the stalled client then sees the connection end.

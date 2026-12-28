@@ -894,10 +894,17 @@ pub(super) fn project_response_head(
             );
             continue;
         }
-        if is_forbidden_response_header(&name) {
-            return Err(projection_error(
-                "worker response contains connection metadata",
-            ));
+        if name == TRANSFER_ENCODING {
+            return Err(projection_error("worker response has a transfer coding"));
+        }
+        if is_connection_header(&name) {
+            tracing::debug!(
+                target: "ripht::server",
+                event = "response.header_dropped",
+                header = %name,
+                "PHP response header isn't sent; the server manages the connection",
+            );
+            continue;
         }
         let value = HeaderValue::from_str(&value)
             .map_err(|_| projection_error("worker response header value is invalid"))?;
@@ -949,16 +956,10 @@ pub(super) fn project_response_head(
     })
 }
 
-fn is_forbidden_response_header(name: &HeaderName) -> bool {
+fn is_connection_header(name: &HeaderName) -> bool {
     matches!(
         name.as_str(),
-        "connection"
-            | "proxy-connection"
-            | "keep-alive"
-            | "transfer-encoding"
-            | "upgrade"
-            | "te"
-            | "trailer"
+        "connection" | "proxy-connection" | "keep-alive" | "upgrade" | "te" | "trailer"
     )
 }
 
