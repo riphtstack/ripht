@@ -164,11 +164,11 @@ impl std::fmt::Display for ProxyNetworkError {
 
         write!(
             f,
-            "the prefix of {} must be from {} to {}, not {}",
+            "{}/{}: prefix length must be {} to {}",
             self.addr,
+            self.prefix,
             allowed.start(),
-            allowed.end(),
-            self.prefix
+            allowed.end()
         )
     }
 }
@@ -995,7 +995,7 @@ mod tests {
         assert_eq!(network.as_cidr(), "10.0.0.0/8");
         assert_eq!(
             mapped(95).expect_err("a wider network").to_string(),
-            "the prefix of ::ffff:10.0.0.0 must be from 96 to 128, not 95"
+            "::ffff:10.0.0.0/95: prefix length must be 96 to 128"
         );
     }
 

@@ -12,8 +12,8 @@ pub type StatusBody = Arc<dyn Fn(&HostSnapshot) -> serde_json::Value + Send + Sy
 /// Controls:
 ///
 /// - Maximum incoming request body size (required by [`Self::new`]).
-/// - Memory for all request bodies together ([`Self::body_budget`]), and how
-///   long to wait for a client that stops sending one ([`Self::body_timeout`]).
+/// - Memory for all request bodies together ([`Self::request_body_budget`]), and how
+///   long to wait for a client that stops sending one ([`Self::request_body_timeout`]).
 /// - Memory for one buffered PHP response ([`Self::response_buffer_limit`]) and
 ///   for all of them together ([`Self::response_buffer_budget`]).
 /// - Optional built-in status endpoint ([`Self::with_status_path`], [`Self::status_body`]).
@@ -36,9 +36,9 @@ pub type StatusBody = Arc<dyn Fn(&HostSnapshot) -> serde_json::Value + Send + Sy
 /// ```
 #[derive(Clone)]
 pub struct HostRouterConfig {
-    pub(super) body_limit: NonZeroUsize,
-    body_budget: Option<NonZeroUsize>,
-    body_timeout: Duration,
+    pub(super) request_body_limit: NonZeroUsize,
+    request_body_budget: Option<NonZeroUsize>,
+    request_body_timeout: Duration,
     pub(super) response_buffer_limit: NonZeroUsize,
     response_buffer_budget: Option<NonZeroUsize>,
     pub(super) status_path: Option<String>,
@@ -51,9 +51,9 @@ impl std::fmt::Debug for HostRouterConfig {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("HostRouterConfig")
-            .field("body_limit", &self.body_limit)
-            .field("body_budget", &self.body_budget)
-            .field("body_timeout", &self.body_timeout)
+            .field("request_body_limit", &self.request_body_limit)
+            .field("request_body_budget", &self.request_body_budget)
+            .field("request_body_timeout", &self.request_body_timeout)
             .field("response_buffer_limit", &self.response_buffer_limit)
             .field("response_buffer_budget", &self.response_buffer_budget)
             .field("status_path", &self.status_path)
@@ -65,14 +65,14 @@ impl std::fmt::Debug for HostRouterConfig {
 }
 
 impl HostRouterConfig {
-    /// Creates router settings with a maximum request-body size (`body_limit`)
+    /// Creates router settings with a maximum request-body size (`request_body_limit`)
     /// and the default of every other setting. A larger body gets
     /// `413 Content Too Large`.
-    pub fn new(body_limit: NonZeroUsize) -> Self {
+    pub fn new(request_body_limit: NonZeroUsize) -> Self {
         Self {
-            body_limit,
-            body_budget: None,
-            body_timeout: Duration::from_secs(60),
+            request_body_limit,
+            request_body_budget: None,
+            request_body_timeout: Duration::from_secs(60),
             response_buffer_limit: NonZeroUsize::new(DEFAULT_RESPONSE_BUFFER_LIMIT)
                 .expect("default response buffer limit"),
             response_buffer_budget: None,
@@ -91,8 +91,8 @@ impl HostRouterConfig {
     /// `Retry-After`, so the uploads already here can finish. A budget under the
     /// size limit counts as the size limit.
     #[must_use]
-    pub fn body_budget(mut self, budget: NonZeroUsize) -> Self {
-        self.body_budget = Some(budget);
+    pub fn request_body_budget(mut self, budget: NonZeroUsize) -> Self {
+        self.request_body_budget = Some(budget);
         self
     }
 
@@ -102,20 +102,20 @@ impl HostRouterConfig {
     /// The time PHP takes counts from the end of the body, against
     /// [`PoolConfigBuilder::request_timeout`](crate::PoolConfigBuilder::request_timeout).
     #[must_use]
-    pub fn body_timeout(mut self, timeout: Duration) -> Self {
-        self.body_timeout = timeout;
+    pub fn request_body_timeout(mut self, timeout: Duration) -> Self {
+        self.request_body_timeout = timeout;
         self
     }
 
-    pub(super) fn body_limits(&self) -> RequestBodyLimits {
-        let limit = self.body_limit.get();
+    pub(super) fn request_body_limits(&self) -> RequestBodyLimits {
+        let limit = self.request_body_limit.get();
         let budget = self
-            .body_budget
+            .request_body_budget
             .map_or(limit.saturating_mul(4), |budget| budget.get().max(limit));
 
         RequestBodyLimits {
             size: limit,
-            timeout: self.body_timeout,
+            timeout: self.request_body_timeout,
             budget: Arc::new(ByteBudget::new(budget)),
         }
     }
@@ -292,7 +292,7 @@ pub struct DynamicRequest {
 pub(super) struct HostRouterState<I, P, F> {
     pub(super) runtime: SharedHostRuntime<I, P>,
     pub(super) adapter_factory: F,
-    pub(super) body_limits: RequestBodyLimits,
+    pub(super) request_body_limits: RequestBodyLimits,
     pub(super) response_buffer_limit: NonZeroUsize,
     pub(super) response_buffer_budget: Arc<ByteBudget>,
     pub(super) status_body: Option<StatusBody>,
@@ -333,7 +333,7 @@ impl<I, P, F: Clone> Clone for HostRouterState<I, P, F> {
         Self {
             runtime: self.runtime.clone(),
             adapter_factory: self.adapter_factory.clone(),
-            body_limits: self.body_limits.clone(),
+            request_body_limits: self.request_body_limits.clone(),
             response_buffer_limit: self.response_buffer_limit,
             response_buffer_budget: self.response_buffer_budget.clone(),
             status_body: self.status_body.clone(),

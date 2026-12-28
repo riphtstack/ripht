@@ -43,7 +43,7 @@ where
     A::Response: Send + 'static,
 {
     let status_path = config.status_path.clone();
-    let body_limits = config.body_limits();
+    let request_body_limits = config.request_body_limits();
     let response_buffer_budget = config.response_budget();
     let streams = match config.held_streams {
         Some(limits) => {
@@ -57,7 +57,7 @@ where
     let state = HostRouterState {
         runtime,
         adapter_factory,
-        body_limits,
+        request_body_limits,
         response_buffer_limit: config.response_buffer_limit,
         response_buffer_budget,
         status_body: config.status_body.clone(),
@@ -266,7 +266,7 @@ where
         }
         ServePlan::PhpFrontController(plan) | ServePlan::PhpScriptFile(plan) => {
             observer.set_route(route_kind);
-            let read = read_request_body(body, &parts.headers, &state.body_limits).await;
+            let read = read_request_body(body, &parts.headers, &state.request_body_limits).await;
             let RequestBody { bytes, lease } = match read {
                 Ok(body) => body,
                 Err(error) => {

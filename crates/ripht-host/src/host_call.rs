@@ -196,7 +196,7 @@ impl HostCallNameError {
     /// The rule the name breaks.
     #[must_use]
     pub const fn reason(&self) -> &'static str {
-        "must be 1 to 64 lowercase ASCII letters, digits, '-', and '_', starting with a letter"
+        "must be 1 to 64 characters (a-z, 0-9, '-' or '_') and start with a-z"
     }
 }
 
@@ -242,7 +242,7 @@ mod tests {
             register("Send-Mail")
                 .expect_err("capital letters")
                 .to_string(),
-            "host call name \"Send-Mail\" must be 1 to 64 lowercase ASCII letters, digits, '-', and '_', starting with a letter"
+            "host call name \"Send-Mail\" must be 1 to 64 characters (a-z, 0-9, '-' or '_') and start with a-z"
         );
     }
 }

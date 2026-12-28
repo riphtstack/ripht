@@ -155,7 +155,7 @@ pub enum RequestOutcome {
     /// Request or response framing/validation failed between host and worker.
     ProjectionError,
     /// The request bodies on this server filled the budget they share (`503`).
-    BodyBudgetExhausted,
+    RequestBodyBudgetExhausted,
     /// The buffered responses on this server filled the budget they share (`503`).
     /// One response over its own limit is a [`Self::ProjectionError`].
     ResponseBufferExhausted,
@@ -177,7 +177,7 @@ impl RequestOutcome {
             Self::SinkFailure => "sink_failure",
             Self::WorkerError => "worker_error",
             Self::ProjectionError => "projection_error",
-            Self::BodyBudgetExhausted => "body_budget_exhausted",
+            Self::RequestBodyBudgetExhausted => "request_body_budget_exhausted",
             Self::ResponseBufferExhausted => "response_buffer_exhausted",
             Self::CleanupError => "cleanup_error",
         }
@@ -191,7 +191,9 @@ impl RequestOutcome {
             Self::ClientClosed => 3,
             Self::WorkerError => 4,
             Self::ProjectionError => 5,
-            Self::BodyBudgetExhausted | Self::ResponseBufferExhausted | Self::ServerError => 6,
+            Self::RequestBodyBudgetExhausted
+            | Self::ResponseBufferExhausted
+            | Self::ServerError => 6,
             Self::SinkFailure => 7,
             Self::CleanupError => 8,
             Self::Timeout => 9,

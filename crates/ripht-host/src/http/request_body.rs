@@ -34,7 +34,7 @@ impl RequestBodyError {
     pub(super) fn outcome(&self) -> RequestOutcome {
         match self {
             Self::Trailers | Self::TooLarge | Self::Read => RequestOutcome::Rejected,
-            Self::BudgetExhausted => RequestOutcome::BodyBudgetExhausted,
+            Self::BudgetExhausted => RequestOutcome::RequestBodyBudgetExhausted,
             Self::TimedOut => RequestOutcome::Timeout,
         }
     }
@@ -48,7 +48,7 @@ impl RequestBodyError {
             Self::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "request body too large\n"),
             Self::BudgetExhausted => (
                 StatusCode::SERVICE_UNAVAILABLE,
-                "too many uploads in progress\n",
+                "server busy reading request bodies\n",
             ),
             Self::TimedOut => (StatusCode::REQUEST_TIMEOUT, "request body timed out\n"),
             Self::Read => (StatusCode::BAD_REQUEST, "invalid request body\n"),

@@ -3991,8 +3991,8 @@ async fn uploads_share_a_byte_budget() {
     let (address, shutdown, task) = server_with_config(
         Arc::clone(&runtime),
         HostRouterConfig::new(limit)
-            .body_budget(limit)
-            .body_timeout(Duration::from_secs(2)),
+            .request_body_budget(limit)
+            .request_body_timeout(Duration::from_secs(2)),
     )
     .await;
     let small_upload = async |status: u16| {
@@ -4024,7 +4024,7 @@ async fn uploads_share_a_byte_budget() {
 
         let refused = small_upload(503).await;
         assert!(refused.to_lowercase().contains("\r\nretry-after: 5\r\n"));
-        assert!(refused.ends_with("too many uploads in progress\n"));
+        assert!(refused.ends_with("server busy reading request bodies\n"));
 
         match ending {
             "finished" => {
@@ -4049,7 +4049,7 @@ async fn uploads_share_a_byte_budget() {
     wait_for_completion("/small-upload", |completion| {
         completion.path == "/small-upload"
             && completion.status_code == 503
-            && completion.outcome == ripht_host::RequestOutcome::BodyBudgetExhausted
+            && completion.outcome == ripht_host::RequestOutcome::RequestBodyBudgetExhausted
     })
     .await;
 
