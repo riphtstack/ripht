@@ -92,7 +92,7 @@ pub use host_port::{
 pub use ripht_php_protocol::*;
 pub use worker::{
     PhpWorker, WORKER_APPLICATION_STDOUT_FD, WORKER_ENV, WORKER_TOKEN, WorkerEngine, WorkerError,
-    is_trace_observer_requested, is_worker_process,
+    WorkerReporter, is_trace_observer_requested, is_worker_process,
 };
 pub use worker_input::{
     CompletedRequest, TraceUpdate, WorkerExecution, WorkerInput, WorkerInputError,

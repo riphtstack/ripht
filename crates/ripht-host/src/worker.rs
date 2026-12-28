@@ -78,10 +78,16 @@ impl ResponseSequence {
         &mut self,
         frame: &WorkerResponseFrame,
     ) -> Result<ResponsePhase, ProtocolError> {
-        if frame.request_id() != self.request_id {
+        let Some(request_id) = frame.request_id() else {
+            return Err(ProtocolError::FrameOrder {
+                expected: expected_frame(self.phase),
+                actual: frame.kind(),
+            });
+        };
+        if request_id != self.request_id {
             return Err(ProtocolError::RequestIdentity {
                 expected: self.request_id,
-                actual: frame.request_id(),
+                actual: request_id,
             });
         }
 

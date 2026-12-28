@@ -152,7 +152,7 @@ async fn host_call_exchange(
             }
             frame = &mut next => {
                 let frame = frame?;
-                let still_waiting = frame.request_id() == request_id
+                let still_waiting = frame.request_id() == Some(request_id)
                     && frame.identity() == identity
                     && matches!(
                         frame,

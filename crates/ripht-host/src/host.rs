@@ -389,7 +389,9 @@ impl PhpResponseEvent {
             WorkerResponseFrame::TraceSelectionRefused { .. } => {
                 unreachable!("trace-selection refusals are consumed by the worker transport")
             }
-            WorkerResponseFrame::HostRequest { .. } | WorkerResponseFrame::HostCall { .. } => {
+            WorkerResponseFrame::HostRequest { .. }
+            | WorkerResponseFrame::HostCall { .. }
+            | WorkerResponseFrame::Prespawned { .. } => {
                 return Err(ProtocolError::UnsupportedFrame { kind: frame.kind() });
             }
             WorkerResponseFrame::Head {

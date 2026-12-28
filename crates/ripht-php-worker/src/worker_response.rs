@@ -274,11 +274,8 @@ where
     ) -> Result<HostFrameWrite, WorkerResponseError> {
         let body = encode_frame_with_limit(frame, limit)?;
 
-        // `write_frame` is a prefix write, a body write, and a flush. Sending
-        // the prefix and the body as one buffer is what keeps the frame whole
-        // for a reader that sees the bytes in write order, and holding the
-        // writer lock for that one write is what keeps it out of the middle of
-        // a response frame.
+        // One buffer, written under the writer lock, keeps the frame whole and
+        // out of the middle of a response frame.
         let mut frame = Vec::with_capacity(body.len() + 4);
 
         // The body is at most a host frame limit, far below `u32::MAX`.
@@ -1628,6 +1625,6 @@ mod tests {
             })
             .count();
 
-        assert_eq!(whole_frames, FRAMES, "each host request is one write");
+        assert_eq!(whole_frames, 2 * FRAMES, "each frame is one write");
     }
 }

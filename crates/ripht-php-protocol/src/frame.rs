@@ -11,7 +11,7 @@
 //!   `host_reply`, `host_call_reply`.
 //! - Worker -> host (`WorkerResponseFrame`): `trace_selection_refused`, `head`,
 //!   `body`, `flush`, `response_end`, `router_declined`, `response_abort`,
-//!   `trace`, `host_request`, `host_call`, `request_done`.
+//!   `trace`, `host_request`, `host_call`, `request_done`, `prespawned`.
 //!
 //! Two details matter when writing or debugging a protocol peer:
 //!
@@ -52,6 +52,9 @@
 //!                                                 wait_ms }*
 //! host → worker   WorkerInputFrame::HostCallReply { request_id, identity,    (stdin)
 //!                                                   call_id, result }
+//!
+//! worker → host   WorkerResponseFrame::Prespawned { identity, children }?    (any time after
+//!                                                                            WorkerReady)
 //! ```
 //!
 //! [`WorkerReady::protocol`] must match [`PROTOCOL_VERSION`], and every
@@ -60,7 +63,8 @@
 //! `TraceSelectionRefused? -> Head -> (Body | Flush)* -> ResponseEnd -> Trace? -> RequestDone`
 //! (`RouterDeclined` replaces `Head..ResponseEnd` when a `php -S` router
 //! declines a request, and `ResponseAbort` terminates the response tail on
-//! failure).
+//! failure). `Prespawned` belongs to no request and arrives in any of these
+//! places, between requests too.
 //!
 //! [`WorkerReady::extension_fingerprint`] carries an opaque fingerprint of Ripht engine
 //! extensions linked into the worker (empty when none are linked); the host
@@ -1300,11 +1304,20 @@ pub enum WorkerResponseFrame {
         /// Serializable execution outcome produced after PHP cleanup.
         report: WorkerExecutionReport,
     },
+    /// Reports that every PHP child the worker starts ahead of requests has
+    /// booted.
+    Prespawned {
+        /// Worker generation whose children are ready.
+        identity: WorkerIdentity,
+        /// How many children it holds.
+        children: u32,
+    },
 }
 
 impl WorkerResponseFrame {
-    /// Returns the request identifier carried by the frame.
-    pub fn request_id(&self) -> u64 {
+    /// Returns the request identifier carried by the frame, or `None` for
+    /// [`Prespawned`](Self::Prespawned), which belongs to the worker.
+    pub fn request_id(&self) -> Option<u64> {
         match self {
             Self::TraceSelectionRefused { request_id, .. }
             | Self::Head { request_id, .. }
@@ -1316,7 +1329,8 @@ impl WorkerResponseFrame {
             | Self::Trace { request_id, .. }
             | Self::HostRequest { request_id, .. }
             | Self::HostCall { request_id, .. }
-            | Self::RequestDone { request_id, .. } => *request_id,
+            | Self::RequestDone { request_id, .. } => Some(*request_id),
+            Self::Prespawned { .. } => None,
         }
     }
 
@@ -1333,7 +1347,8 @@ impl WorkerResponseFrame {
             | Self::Trace { identity, .. }
             | Self::HostRequest { identity, .. }
             | Self::HostCall { identity, .. }
-            | Self::RequestDone { identity, .. } => *identity,
+            | Self::RequestDone { identity, .. }
+            | Self::Prespawned { identity, .. } => *identity,
         }
     }
 
@@ -1351,6 +1366,7 @@ impl WorkerResponseFrame {
             Self::HostRequest { .. } => "host_request",
             Self::HostCall { .. } => "host_call",
             Self::RequestDone { .. } => "request_done",
+            Self::Prespawned { .. } => "prespawned",
         }
     }
 }
@@ -1548,7 +1564,8 @@ pub fn encode_frame_with_limit<T: Serialize + ?Sized>(
     Ok(bytes)
 }
 
-/// Writes one length-prefixed JSON frame and flushes the stream.
+/// Writes one length-prefixed JSON frame with a single `write_all` and flushes
+/// the stream.
 ///
 /// # Errors
 ///
@@ -1557,10 +1574,19 @@ pub fn encode_frame_with_limit<T: Serialize + ?Sized>(
 ///   [`DEFAULT_FRAME_LIMIT`].
 /// - [`ProtocolError::Io`] — writing or flushing the stream failed.
 pub fn write_frame<T: Serialize>(writer: &mut impl Write, value: &T) -> Result<(), ProtocolError> {
-    let bytes = encode_frame_with_limit(value, DEFAULT_FRAME_LIMIT)?;
+    let mut frame = vec![0_u8; 4];
+    serde_json::to_writer(&mut frame, value)?;
+    let length = frame.len() - 4;
 
-    writer.write_all(&(bytes.len() as u32).to_be_bytes())?;
-    writer.write_all(&bytes)?;
+    if length > DEFAULT_FRAME_LIMIT {
+        return Err(ProtocolError::FrameTooLarge {
+            length,
+            limit: DEFAULT_FRAME_LIMIT,
+        });
+    }
+
+    frame[..4].copy_from_slice(&(length as u32).to_be_bytes());
+    writer.write_all(&frame)?;
     writer.flush()?;
 
     Ok(())
@@ -1743,7 +1769,7 @@ mod trace_frame_tests {
         let encoded = serde_json::to_vec(&original).expect("encode");
         let decoded: WorkerResponseFrame = serde_json::from_slice(&encoded).expect("decode");
 
-        assert_eq!(decoded.request_id(), 9);
+        assert_eq!(decoded.request_id(), Some(9));
         assert_eq!(decoded.identity(), identity());
         assert_eq!(decoded.kind(), "trace");
 
@@ -1900,6 +1926,28 @@ mod trace_frame_tests {
     }
 
     #[test]
+    fn a_report_of_prespawned_children_names_no_request() {
+        let report = WorkerResponseFrame::Prespawned {
+            identity: identity(),
+            children: 3,
+        };
+        let encoded = serde_json::to_value(&report).expect("encode");
+
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "kind": "prespawned",
+                "identity": {"slot_id": 1, "generation": 1, "pid": 77},
+                "children": 3,
+            })
+        );
+        let decoded: WorkerResponseFrame = serde_json::from_value(encoded).expect("decode");
+        assert_eq!(decoded.request_id(), None);
+        assert_eq!(decoded.identity(), identity());
+        assert_eq!(decoded.kind(), "prespawned");
+    }
+
+    #[test]
     fn trace_selection_refusal_round_trips_with_request_identity() {
         let refusal = WorkerResponseFrame::TraceSelectionRefused {
             request_id: 41,
@@ -1910,7 +1958,7 @@ mod trace_frame_tests {
         let encoded = serde_json::to_vec(&refusal).expect("encode");
         let decoded: WorkerResponseFrame = serde_json::from_slice(&encoded).expect("decode");
 
-        assert_eq!(decoded.request_id(), 41);
+        assert_eq!(decoded.request_id(), Some(41));
         assert_eq!(decoded.identity(), identity());
         assert_eq!(decoded.kind(), "trace_selection_refused");
         assert!(matches!(
@@ -2180,7 +2228,7 @@ mod tests {
             .expect("read request")
             .expect("request frame");
 
-        assert_eq!(decoded.request_id(), 9);
+        assert_eq!(decoded.request_id(), Some(9));
         assert_eq!(decoded.identity().pid().get(), 77);
         assert_eq!(decoded.kind(), "host_request");
         assert!(matches!(
@@ -2289,7 +2337,7 @@ mod tests {
             .expect("read frame")
             .expect("frame");
 
-        assert_eq!(decoded.request_id(), 9);
+        assert_eq!(decoded.request_id(), Some(9));
         assert_eq!(decoded.identity().pid().get(), 77);
         assert_eq!(decoded.kind(), "response_end");
     }

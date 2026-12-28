@@ -238,7 +238,7 @@ mod tests {
             .expect("call frame");
 
         assert_eq!(decoded.kind(), "host_call");
-        assert_eq!(decoded.request_id(), 9);
+        assert_eq!(decoded.request_id(), Some(9));
         assert_eq!(decoded.identity(), identity());
         assert!(matches!(
             decoded,
