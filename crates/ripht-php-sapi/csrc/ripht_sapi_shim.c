@@ -48,7 +48,7 @@
 #define ripht_fdopen _fdopen
 #define ripht_close _close
 #else
-#define ripht_dup dup
+#define ripht_dup(fd) fcntl((fd), F_DUPFD_CLOEXEC, 0)
 #define ripht_fdopen fdopen
 #define ripht_close close
 #endif
@@ -251,8 +251,9 @@ static int ripht_sapi_run_source(FILE *input, const char *name, ripht_source_act
     return result;
 }
 
-/* The source reader gets a duplicate of fd 0. Zend owns and closes that
- * duplicate; the host's stdin remains open after execution or a parse error. */
+/* The source reader gets a duplicate of fd 0, which a process the script starts
+ * doesn't inherit. Zend owns and closes that duplicate; the host's stdin remains
+ * open after execution or a parse error. */
 static int ripht_sapi_run_stdin(ripht_source_action action) {
     int input_fd = ripht_dup(STDIN_FILENO);
     FILE *input;
@@ -265,6 +266,7 @@ static int ripht_sapi_run_stdin(ripht_source_action action) {
     /* A duplicate keeps the source descriptor's text mode, which would turn
      * CRLF into LF and stop at a Ctrl-Z byte in the script source. */
     (void) _setmode(input_fd, _O_BINARY);
+    (void) SetHandleInformation((HANDLE) _get_osfhandle(input_fd), HANDLE_FLAG_INHERIT, 0);
 #endif
 
     input = ripht_fdopen(input_fd, "rb");
