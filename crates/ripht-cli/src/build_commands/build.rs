@@ -25,6 +25,7 @@ use ripht::build::{BuildName, BuildSapi};
 use ripht::config::PhpSelection;
 use ripht::process::ObservedSignal;
 use ripht_build::{BuildPublicationOutcome, BuildStore, BuildTree, RuntimeRecipe, static_php_cli};
+use ripht_runtime_manifest::{PHP_PREFIX_ENV, PHP_VERSION_ENV, PhpRelease, php_version};
 use tempfile::TempDir;
 
 use super::{Session, StoreError, add::extract_release_source, download::source_archive};
@@ -315,7 +316,6 @@ impl Session {
     }
 
     fn ensure_new_name(&self, name: &BuildName, version: &str) -> Result<(), Box<dyn Error>> {
-        use ripht_runtime_manifest::PhpRelease;
         if PhpRelease::parse(&format!("{name}.0")).is_some() {
             return Err(self.fail(&StoreError::BuildNameReserved { name: name.clone() }));
         }
@@ -415,6 +415,9 @@ impl Session {
             self.problem(Some(crate::problem::ProblemPhase::Worker), problem)
         };
         let target = workspace.join("target");
+        let php = php_version(prefix)
+            .and_then(|version| PhpRelease::parse(&version))
+            .ok_or_else(|| failed(None))?;
         let file = OpenOptions::new()
             .append(true)
             .open(log)
@@ -426,7 +429,8 @@ impl Session {
             .args(["--locked", "--release", "-p", "ripht-cli", "--bin", "ripht"])
             .current_dir(release)
             .env("CARGO_TARGET_DIR", &target)
-            .env("RIPHT_PHP_SAPI_PREFIX", prefix)
+            .env(PHP_PREFIX_ENV, prefix)
+            .env(PHP_VERSION_ENV, php.branch())
             .env_remove("CARGO_BUILD_TARGET")
             .stdout(StdioMode::Piped)
             .stderr(StdioMode::Piped)
@@ -715,6 +719,7 @@ async fn platform_tools(
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::ExitStatusExt;
     use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
     use std::sync::LazyLock;
@@ -722,6 +727,7 @@ mod tests {
     use std::time::Instant;
 
     use ripht_build::BuildPublicationDisposition;
+    use ripht_runtime_manifest::{PHP_VERSION_HEADER, REQUIRED_PHP_HEADERS};
 
     use super::*;
 
@@ -907,7 +913,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cargo_is_told_the_version_of_the_new_php_build() {
+        let root = TempDir::new().unwrap();
+        let cargo = root.path().join("cargo");
+        fs::write(
+            &cargo,
+            "#!/bin/sh\nmkdir -p \"$CARGO_TARGET_DIR/release\" && printf '%s' \"$RIPHT_PHP_VERSION\" > \"$CARGO_TARGET_DIR/release/ripht\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+        let prefix = root.path().join("prefix");
+        for header in REQUIRED_PHP_HEADERS.into_iter().chain([PHP_VERSION_HEADER]) {
+            let header = prefix.join("include/php").join(header);
+            fs::create_dir_all(header.parent().unwrap()).unwrap();
+            fs::write(header, "#define PHP_VERSION \"8.4.29\"\n").unwrap();
+        }
+        let log = root.path().join("build.log");
+        fs::write(&log, "").unwrap();
+        let session = Session {
+            label: CommandName::Build,
+            json: true,
+            config: None,
+            store: store_with_a_build(root.path()),
+        };
+
+        let worker = session
+            .link_worker(
+                &cargo,
+                root.path(),
+                &prefix,
+                root.path(),
+                &log,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(fs::read_to_string(worker).unwrap(), "8.4");
+    }
+
+    #[tokio::test]
     async fn a_canceled_install_whose_turn_comes_leaves_no_files() {
+        let deadline = Instant::now() + Duration::from_secs(20);
         let root = TempDir::new().unwrap();
         let store = store_with_a_build(root.path());
         let scratch = TempDir::new_in(root.path()).unwrap();
@@ -918,6 +965,10 @@ mod tests {
         let other = lock(&store);
         let other = thread::spawn(move || {
             while work.exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the canceled install kept its files"
+                );
                 thread::sleep(Duration::from_millis(1));
             }
             drop(other);
