@@ -469,8 +469,10 @@ impl BlockingDispatch {
                         }
                     }
                     Err(_) => {
+                        // The dispatch ignored its cancellation, so a join
+                        // could wait forever.
                         self.result.take();
-                        self.join_thread()?;
+                        self.thread.take();
 
                         Err(BlockingDispatchError::CancellationTimedOut)
                     }
