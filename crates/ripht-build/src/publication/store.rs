@@ -390,8 +390,8 @@ pub struct KeptBuild {
     pub reason: BuildKeepReason,
 }
 
-/// What happened to a `.retired-*` entry that an earlier collection left behind.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// What happened to an entry whose build is gone.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CleanLeftoverOutcome {
     /// It was thawed and deleted.
     Removed,
@@ -405,23 +405,39 @@ pub enum CleanLeftoverOutcome {
     /// `worker.exe`, or another program holding its folder open also keeps it;
     /// a later collection retries.
     Leased,
+
+    /// The operating system refused to remove it. A later collection retries.
+    NotRemoved {
+        /// What the operating system answered.
+        reason: String,
+    },
 }
 
 impl CleanLeftoverOutcome {
     /// The stable snake_case name `ripht` emits as a leftover's `outcome`.
-    pub fn code(self) -> &'static str {
+    pub fn code(&self) -> &'static str {
         match self {
             Self::Removed => "removed",
             Self::WouldRemove => "would_remove",
             Self::Leased => "leased",
+            Self::NotRemoved { .. } => "not_removed",
+        }
+    }
+
+    /// Why the entry could not be removed.
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Removed | Self::WouldRemove | Self::Leased => None,
+            Self::NotRemoved { reason } => Some(reason),
         }
     }
 }
 
-/// A `.retired-*` entry left by an interrupted collection.
+/// An entry whose build is gone: a `.retired-*` directory left by an
+/// interrupted collection, or a PHP link that could not be removed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CleanLeftover {
-    /// The directory name inside `generations/`.
+    /// The directory name inside `generations/`, or `php/<id>` for a PHP link.
     pub name: String,
 
     /// What the collection did with it.
@@ -443,7 +459,8 @@ pub struct BuildCleanReport {
     /// Generations kept, with the reason.
     pub kept: Vec<KeptBuild>,
 
-    /// `.retired-*` entries from an interrupted collection.
+    /// `.retired-*` entries from an interrupted collection, and PHP links that
+    /// could not be removed.
     pub leftovers: Vec<CleanLeftover>,
 
     /// Transactions in `transactions/` at the time of a dry run; always 0 after a real

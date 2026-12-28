@@ -161,6 +161,12 @@ where
         &generations_path,
     )?;
 
+    #[cfg(unix)]
+    let php_links = open_optional_child(
+        &root_dir,
+        PHP_LINKS_DIRECTORY,
+        &root.join(PHP_LINKS_DIRECTORY),
+    )?;
     let names = managed_entries(&generations, &generations_path, RETIRED_PREFIX)?;
 
     for name in &names.created {
@@ -213,8 +219,13 @@ where
     }
 
     #[cfg(unix)]
-    if !dry_run {
-        remove_unused_php_links(&root_dir, root, &generations, &generations_path)?;
+    if !dry_run && let Some(links) = php_links {
+        report.leftovers.extend(remove_unused_php_links(
+            &links,
+            root,
+            &generations,
+            &generations_path,
+        )?);
     }
 
     drop(publisher);
@@ -222,34 +233,36 @@ where
     Ok(report)
 }
 
-/// Removes `php/<id>` for every generation that is gone. A process that uses the
-/// link leases its generation, so the generation is still there.
+/// Removes `php/<id>` for every generation that is gone, and returns the ones
+/// that stay because the operating system refused. A process that uses the link
+/// leases its generation, so the generation is still there.
 #[cfg(unix)]
 fn remove_unused_php_links(
-    root_dir: &Dir,
+    links: &Dir,
     root: &Path,
     generations: &Dir,
     generations_path: &Path,
-) -> Result<(), BuildPublicationStoreError> {
-    let path = root.join(PHP_LINKS_DIRECTORY);
-    let Some(links) = open_optional_child(root_dir, PHP_LINKS_DIRECTORY, &path)? else {
-        return Ok(());
-    };
+) -> Result<Vec<CleanLeftover>, BuildPublicationStoreError> {
+    let mut leftovers = Vec::new();
 
-    for name in read_directory_names(&links, &path)? {
+    for name in read_directory_names(links, &root.join(PHP_LINKS_DIRECTORY))? {
         if parse_generation_name(&name).is_some()
             && links
                 .symlink_metadata(&name)
                 .is_ok_and(|entry| entry.is_dir())
             && !cap_path_exists(generations, &name, &generations_path.join(&name))?
+            && let Err(error) = links.remove_dir_all(&name)
         {
-            links
-                .remove_dir_all(&name)
-                .map_err(|source| io_error("remove PHP link", &path.join(&name), source))?;
+            leftovers.push(CleanLeftover {
+                name: format!("{PHP_LINKS_DIRECTORY}/{}", name.to_string_lossy()),
+                outcome: CleanLeftoverOutcome::NotRemoved {
+                    reason: error.to_string(),
+                },
+            });
         }
     }
 
-    Ok(())
+    Ok(leftovers)
 }
 
 enum Collection {
