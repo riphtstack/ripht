@@ -1,5 +1,5 @@
-//! The temporary directory, the recipe source and the child process shared by
-//! the `ripht-build` integration tests.
+//! The temporary directory, the host target, the recipe source, the static
+//! archives and the child process shared by the `ripht-build` integration tests.
 
 #![allow(
     dead_code,
@@ -17,6 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ripht_build::RuntimeRecipe;
+use sha2::{Digest, Sha256};
 
 /// A temporary directory removed on drop, even after it held read-only content.
 ///
@@ -93,6 +94,93 @@ pub fn make_tree_writable(path: &Path) -> io::Result<()> {
     }
 
     Ok(())
+}
+
+pub fn sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+pub fn target_environment() -> &'static str {
+    if cfg!(target_env = "musl") {
+        "musl"
+    } else if cfg!(target_env = "gnu") {
+        "gnu"
+    } else {
+        ""
+    }
+}
+
+/// The host's target triple, and static-php-cli's name for its platform.
+pub fn host() -> (&'static str, &'static str) {
+    match (
+        std::env::consts::ARCH,
+        std::env::consts::OS,
+        target_environment(),
+    ) {
+        ("aarch64", "macos", _) => ("aarch64-apple-darwin", "macos-aarch64"),
+        ("x86_64", "macos", _) => ("x86_64-apple-darwin", "macos-x86_64"),
+        ("aarch64", "linux", "musl") => ("aarch64-unknown-linux-musl", "linux-aarch64"),
+        ("x86_64", "linux", "musl") => ("x86_64-unknown-linux-musl", "linux-x86_64"),
+        ("aarch64", "linux", _) => ("aarch64-unknown-linux-gnu", "linux-aarch64"),
+        ("x86_64", "linux", _) => ("x86_64-unknown-linux-gnu", "linux-x86_64"),
+        ("x86_64", "windows", _) => ("x86_64-pc-windows-msvc", "windows-x86_64"),
+        _ => panic!("unsupported test target"),
+    }
+}
+
+/// Writes a static archive holding a one-byte object for each of `members`.
+pub fn write_archive(path: &Path, members: &[&str]) {
+    let members = members
+        .iter()
+        .map(|member| (*member, b"x".to_vec()))
+        .collect::<Vec<_>>();
+
+    write_archive_members(path, &members);
+}
+
+/// Writes a GNU archive; a name past 15 bytes goes in the `//` name table.
+pub fn write_archive_members(path: &Path, members: &[(&str, Vec<u8>)]) {
+    let mut names = Vec::new();
+    let mut headers = Vec::new();
+
+    for (member, _) in members {
+        if member.len() > 15 {
+            headers.push(format!("/{}", names.len()));
+            names.extend_from_slice(format!("{member}/\n").as_bytes());
+        } else {
+            headers.push(format!("{member}/"));
+        }
+    }
+
+    let mut archive = fs::File::create(path).unwrap();
+    archive.write_all(b"!<arch>\n").unwrap();
+
+    if !names.is_empty() {
+        write_member(&mut archive, "//", &names);
+    }
+
+    for (header, (_, body)) in headers.iter().zip(members) {
+        write_member(&mut archive, header, body);
+    }
+}
+
+pub fn write_member(archive: &mut fs::File, name: &str, body: &[u8]) {
+    let header = format!(
+        "{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+        "0",
+        "0",
+        "0",
+        "100644",
+        body.len()
+    );
+
+    assert_eq!(header.len(), 60);
+    archive.write_all(header.as_bytes()).unwrap();
+    archive.write_all(body).unwrap();
+
+    if !body.len().is_multiple_of(2) {
+        archive.write_all(b"\n").unwrap();
+    }
 }
 
 /// `recipe` with the source archive of `artifact` pinned, as a recipe file pins it.

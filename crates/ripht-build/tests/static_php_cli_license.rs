@@ -15,6 +15,10 @@ use ripht_runtime_manifest::{
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+mod support;
+
+use support::host;
+
 const PROVIDER_VERSION: &str = "3.0.0-alpha1+ripht.1";
 
 struct Fixture {
@@ -25,7 +29,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let target = RuntimeTargetTriple::new(host_target()).unwrap();
+        let target = RuntimeTargetTriple::new(host().0).unwrap();
         let recipe = RuntimeRecipe::builder(
             "8.5.14",
             target.clone(),
@@ -97,17 +101,6 @@ impl Fixture {
         )
         .unwrap();
         fs::write(self.provider().join("zlib_LICENSE.txt"), b"zlib license\n").unwrap();
-    }
-}
-
-fn host_target() -> &'static str {
-    match (std::env::consts::ARCH, std::env::consts::OS) {
-        ("aarch64", "macos") => "aarch64-apple-darwin",
-        ("x86_64", "macos") => "x86_64-apple-darwin",
-        ("aarch64", "linux") => "aarch64-unknown-linux-gnu",
-        ("x86_64", "linux") => "x86_64-unknown-linux-gnu",
-        ("x86_64", "windows") => "x86_64-pc-windows-msvc",
-        _ => panic!("unsupported test target"),
     }
 }
 
@@ -400,7 +393,7 @@ fn import_rejects_foreign_profile_and_existing_destination() {
         php_version: "8.5.14".into(),
         sapi: RuntimeSapi::Embed,
         thread_model: ThreadModel::Nts,
-        target: RuntimeTargetTriple::new(host_target()).unwrap(),
+        target: RuntimeTargetTriple::new(host().0).unwrap(),
         extensions: BuiltExtensions::default(),
         artifacts: RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
         artifact_digests: RuntimeArtifactDigests::new("4".repeat(64), "5".repeat(64)).unwrap(),

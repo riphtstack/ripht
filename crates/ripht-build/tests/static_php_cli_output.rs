@@ -13,37 +13,10 @@ use tempfile::tempdir;
 
 mod support;
 
-use support::with_source;
+use support::{host, target_environment, with_source};
 
 const WINDOWS_TARGET: &str = "x86_64-pc-windows-msvc";
 const SPC_COMMIT: &str = "47643b0d7cb79e875d82b77706671ea1cdfcc3c4";
-
-fn target_environment() -> &'static str {
-    if cfg!(target_env = "musl") {
-        "musl"
-    } else if cfg!(target_env = "gnu") {
-        "gnu"
-    } else {
-        ""
-    }
-}
-
-fn host() -> (&'static str, &'static str) {
-    match (
-        std::env::consts::ARCH,
-        std::env::consts::OS,
-        target_environment(),
-    ) {
-        ("aarch64", "macos", _) => ("aarch64-apple-darwin", "macos-aarch64"),
-        ("x86_64", "macos", _) => ("x86_64-apple-darwin", "macos-x86_64"),
-        ("aarch64", "linux", "musl") => ("aarch64-unknown-linux-musl", "linux-aarch64"),
-        ("x86_64", "linux", "musl") => ("x86_64-unknown-linux-musl", "linux-x86_64"),
-        ("aarch64", "linux", _) => ("aarch64-unknown-linux-gnu", "linux-aarch64"),
-        ("x86_64", "linux", _) => ("x86_64-unknown-linux-gnu", "linux-x86_64"),
-        ("x86_64", "windows", _) => (WINDOWS_TARGET, "windows-x86_64"),
-        _ => panic!("unsupported test target"),
-    }
-}
 
 fn zlib_extensions() -> ripht_runtime_manifest::ResolvedExtensions {
     ExtensionInputs {

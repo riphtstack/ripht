@@ -17,6 +17,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
+mod support;
+
+use support::{write_archive, write_archive_members, write_member};
+
 const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 /// The extensions PHP reports from `get_loaded_extensions()` beyond a
@@ -178,36 +182,6 @@ impl Fixture {
     }
 }
 
-fn write_archive(path: &Path, members: &[&str]) {
-    let members = members
-        .iter()
-        .map(|member| (*member, b"x".to_vec()))
-        .collect::<Vec<_>>();
-    write_archive_members(path, &members);
-}
-
-/// Writes a GNU archive; a name past 15 bytes goes in the `//` name table.
-fn write_archive_members(path: &Path, members: &[(&str, Vec<u8>)]) {
-    let mut names = Vec::new();
-    let mut headers = Vec::new();
-    for (member, _) in members {
-        if member.len() > 15 {
-            headers.push(format!("/{}", names.len()));
-            names.extend_from_slice(format!("{member}/\n").as_bytes());
-        } else {
-            headers.push(format!("{member}/"));
-        }
-    }
-    let mut archive = fs::File::create(path).unwrap();
-    archive.write_all(b"!<arch>\n").unwrap();
-    if !names.is_empty() {
-        write_member(&mut archive, "//", &names);
-    }
-    for (header, (_, body)) in headers.iter().zip(members) {
-        write_member(&mut archive, header, body);
-    }
-}
-
 /// An x86-64 ELF relocatable object defining `symbol` as a global function.
 fn elf_object(symbol: &str) -> Vec<u8> {
     use object::write::{Object, StandardSection, Symbol, SymbolSection};
@@ -227,24 +201,6 @@ fn elf_object(symbol: &str) -> Vec<u8> {
         flags: SymbolFlags::None,
     });
     object.write().unwrap()
-}
-
-fn write_member(archive: &mut fs::File, name: &str, body: &[u8]) {
-    let header = format!(
-        "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
-        name,
-        "0",
-        "0",
-        "0",
-        "100644",
-        body.len()
-    );
-    assert_eq!(header.len(), 60);
-    archive.write_all(header.as_bytes()).unwrap();
-    archive.write_all(body).unwrap();
-    if body.len() % 2 == 1 {
-        archive.write_all(b"\n").unwrap();
-    }
 }
 
 fn file_digest(path: &Path) -> String {
