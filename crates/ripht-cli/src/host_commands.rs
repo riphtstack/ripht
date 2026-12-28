@@ -929,7 +929,9 @@ fn ensure_child_autoload(app: &Path, entry: &str) -> Result<(), Box<Problem>> {
     Err(Box::new(
         Problem::reported(
             "child_autoload_missing",
-            format!("No vendor/autoload.php was found for --child-entry {entry}."),
+            format!(
+                "No vendor/autoload.php was found for --child-entry {entry}. Run composer install first."
+            ),
         )
         .next(["composer", "install"]),
     ))

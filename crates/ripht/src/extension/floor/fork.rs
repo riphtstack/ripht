@@ -951,12 +951,10 @@ fn boot_child(
         floor.ok_or_else(|| ChildBootError::Reactor("the set has no runtime floor".to_string()))?;
     let facts = floor.facts();
 
-    // Only the default engine entry supports nested children.
+    // Allow nested children to inherit the same boot program and INI.
     floor.install(registered);
-    if preamble.program.entry.is_empty() {
-        wire_entry(&facts.fork);
-        let _ = facts.fork.boot.set(preamble.program.clone());
-    }
+    wire_entry(&facts.fork);
+    let _ = facts.fork.boot.set(preamble.program.clone());
 
     if let Some(secret) = preamble.secret {
         let _ = facts
@@ -1050,12 +1048,10 @@ fn boot_code(program: &Program, spare: bool) -> Vec<u8> {
     push_php_literal(&mut code, program.entry.as_bytes());
     code.extend_from_slice(
         format!(
-            "; file_put_contents('php://stderr', 'ripht: child entry is not callable'.PHP_EOL); exit({BOOT_REFUSED});"
+            ")) {{ file_put_contents('php://stderr', 'ripht: child entry is not callable'.PHP_EOL); exit({BOOT_REFUSED}); }} "
         )
-        .replace("; ", ") { ")
         .as_bytes(),
     );
-    code.extend_from_slice(b" } ");
     if spare {
         code.extend_from_slice(
             b"ripht_fd_write((int) getenv('RIPHT_CHILD_HANDLE'), 'R'); if ((ripht_fd_read((int) getenv('RIPHT_CHILD_HANDLE'), 1)['data'] ?? '') !== 'L') { exit(98); } ",

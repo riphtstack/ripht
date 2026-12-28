@@ -1330,28 +1330,28 @@ fn serve_without_child_entry_refuses_child_boot_unavailable_and_ignores_env() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command.spawn().expect("ripht serve starts");
-    let stdout = child.stdout.take().expect("stdout pipe");
     let stderr = child.stderr.take().expect("stderr pipe");
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            let _ = tx.send(line);
-        }
-    });
-    let (etx, _erx) = mpsc::channel();
+    let (etx, erx) = mpsc::channel();
     thread::spawn(move || {
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            let _ = etx.send(line);
+            if etx.send(line).is_err() {
+                return;
+            }
         }
     });
     let deadline = Instant::now() + READY_BOUND;
+    let mut seen = Vec::new();
     let address = loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let line = rx
-            .recv_timeout(remaining)
-            .expect("ripht serve reported its listener");
-        if let Ok(event) = serde_json::from_str::<Value>(&line)
-            && event["event"] == "server.started"
+        let Ok(line) = erx.recv_timeout(remaining) else {
+            panic!(
+                "ripht serve reported no listener; stderr:\n{}",
+                seen.join("\n")
+            );
+        };
+        let event = serde_json::from_str::<Value>(&line).unwrap_or(Value::Null);
+        seen.push(line);
+        if event["event"] == "server.ready"
             && let Some(addr) = event["address"].as_str()
         {
             break addr.to_owned();
@@ -1360,7 +1360,7 @@ fn serve_without_child_entry_refuses_child_boot_unavailable_and_ignores_env() {
     let server = Server {
         child,
         address,
-        stderr: _erx,
+        stderr: erx,
     };
 
     let report = server.get_json("/?case=child");

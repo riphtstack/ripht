@@ -288,9 +288,6 @@ struct ExtListArgs {
     /// Runtime store containing `current`.
     #[arg(long, hide_short_help = true)]
     runtime_store: Option<PathBuf>,
-    /// Static method called in PHP child processes (for example, App\Task::run).
-    #[arg(long, value_name = "CLASS::METHOD", value_parser = child_entry)]
-    child_entry: Option<String>,
     /// Emit machine-readable output.
     #[arg(long)]
     json: bool,
@@ -310,9 +307,6 @@ struct ExtCheckArgs {
     /// Composer executable or PHAR used for the application platform check.
     #[arg(long = "composer-bin", value_name = "PATH")]
     composer_bin: Option<PathBuf>,
-    /// Static method called in PHP child processes (for example, App\Task::run).
-    #[arg(long, value_name = "CLASS::METHOD", value_parser = child_entry)]
-    child_entry: Option<String>,
     /// Emit machine-readable output.
     #[arg(long)]
     json: bool,
