@@ -13,5 +13,4 @@ final class Entry
     }
 }
 
-// An autoload file's return value is not part of the boot contract.
 return false;
