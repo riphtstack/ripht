@@ -307,12 +307,12 @@ fn publish_only(release: &Release<'_>, destination: &Path) -> Result<(), Box<dyn
         if published.already_installed {
             writeln!(
                 stdout,
-                "PHP {name} from this release is already installed as build {generation}."
+                "PHP {name} from this release is already installed as build {build_id}."
             )?;
         } else if !published.kept_existing {
             writeln!(
                 stdout,
-                "PHP {name} from this release is installed as build {generation}."
+                "PHP {name} from this release is installed as build {build_id}."
             )?;
         }
         write_outcome(stdout, &name, published.replaced, published.kept_existing)?;
