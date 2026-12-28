@@ -3,7 +3,9 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::ExecutionError;
-use crate::sapi::{RequestCStrings, ServerVars, c_path, path_from_bytes};
+use crate::sapi::{
+    RequestCStrings, ServerVars, c_path, path_from_bytes, php_path,
+};
 
 /// All inputs needed to run a single PHP script request.
 ///
@@ -267,7 +269,7 @@ impl ExecutionContext {
             folder: absolute
                 .as_deref()
                 .and_then(Path::parent)
-                .map(Path::to_path_buf),
+                .map(|folder| php_path(folder).into_owned()),
         })
     }
 
@@ -370,6 +372,17 @@ mod tests {
             format!("{context:?}"),
             r#"ExecutionContext { script_path: "index.php", server_vars: ["HTTP_COOKIE"], input_len: 12, env_vars: ["APP_KEY"], ini_overrides: ["session.save_path"], log_to_stderr: false, router: None, trace_patterns: None }"#
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_script_on_a_network_share_runs_in_a_directory_php_can_read() {
+        let script = ExecutionContext::script(r"\\?\UNC\files\app\index.php")
+            .primary_script()
+            .expect("the script");
+
+        assert_eq!(script.path.as_bytes(), br"\\files\app\index.php");
+        assert_eq!(script.folder.as_deref(), Some(Path::new(r"\\files\app")));
     }
 
     #[test]
