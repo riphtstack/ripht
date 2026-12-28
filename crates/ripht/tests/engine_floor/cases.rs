@@ -183,12 +183,8 @@ const CASES: &[Case] = &[
         child_with_a_missing_prepend_exits_fatal,
     ),
     (
-        "a_child_whose_autoload_lacks_fork_child_reports_it",
-        a_child_whose_autoload_lacks_fork_child_reports_it,
-    ),
-    (
-        "a_child_with_a_missing_autoload_reports_it",
-        a_child_with_a_missing_autoload_reports_it,
+        "a_child_without_its_entry_says_what_is_missing",
+        a_child_without_its_entry_says_what_is_missing,
     ),
     (
         "an_autoload_returning_false_still_boots",
@@ -203,8 +199,8 @@ const CASES: &[Case] = &[
         a_broken_autoload_stays_fatal,
     ),
     (
-        "a_child_without_fork_child_sends_no_reply",
-        a_child_without_fork_child_sends_no_reply,
+        "a_child_without_its_entry_sends_no_reply",
+        a_child_without_its_entry_sends_no_reply,
     ),
     (
         "a_child_that_ended_frees_its_place_before_it_is_reaped",
@@ -1338,39 +1334,41 @@ fn child_with_a_missing_prepend_exits_fatal(process: EngineProcess) -> CaseResul
     })
 }
 
-/// An autoload that loads without defining a callable child entry ends the child
-/// with the boot-refused status and a stderr diagnostic naming the refusal.
-fn a_child_whose_autoload_lacks_fork_child_reports_it(_process: EngineProcess) -> CaseResult {
-    let autoload = boot_error_fixture("no_fork_child.php");
-    let (status, stdout, stderr) = spawn_crafted_child(&crafted_preamble(&autoload, &[])?)?;
-    let stderr = String::from_utf8_lossy(&stderr);
+/// A child that can't call its entry ends with the boot-refused status before the
+/// bootstrap or the entry runs, and its stderr names the entry, the autoload file
+/// and what is missing.
+fn a_child_without_its_entry_says_what_is_missing(_process: EngineProcess) -> CaseResult {
+    for (autoload, missing) in [
+        ("missing.php", "its autoload file FILE does not exist"),
+        (
+            "no_class.php",
+            "class TestChild\\Entry is not found; the autoload file is FILE",
+        ),
+        (
+            "no_method.php",
+            "class TestChild\\Entry has no public static method main; the autoload file is FILE",
+        ),
+    ] {
+        let autoload = boot_error_fixture(autoload);
+        let (status, stdout, stderr) = spawn_crafted_child(&crafted_preamble(&autoload, &[])?)?;
+        let stderr = String::from_utf8_lossy(&stderr);
+        let line = format!(
+            "ripht: cannot run the PHP child entry TestChild\\Entry::main: {}",
+            missing.replace("FILE", &autoload.display().to_string())
+        );
 
-    ensure(status == Some(98), || {
-        format!("expected exit 98, got {status:?}; stderr {stderr}")
-    })?;
-    ensure(stdout.is_empty(), || {
-        format!("stdout was {:?}", String::from_utf8_lossy(&stdout))
-    })?;
-    ensure(stderr.contains("child entry is not callable"), || {
-        format!("stderr names no non-callable entry diagnostic: {stderr}")
-    })?;
+        ensure(status == Some(98), || {
+            format!("expected exit 98, got {status:?}; stderr {stderr}")
+        })?;
+        ensure(stdout.is_empty(), || {
+            format!("stdout was {:?}", String::from_utf8_lossy(&stdout))
+        })?;
+        ensure(stderr.trim_end() == line, || {
+            format!("expected {line:?}, got {stderr:?}")
+        })?;
+    }
 
     Ok(())
-}
-
-/// A missing autoload file ends the child with the boot-refused status and a stderr
-/// diagnostic naming the refusal, not a fatal error.
-fn a_child_with_a_missing_autoload_reports_it(_process: EngineProcess) -> CaseResult {
-    let autoload = boot_error_fixture("missing.php");
-    let (status, _stdout, stderr) = spawn_crafted_child(&crafted_preamble(&autoload, &[])?)?;
-    let stderr = String::from_utf8_lossy(&stderr);
-
-    ensure(status == Some(98), || {
-        format!("expected exit 98, got {status:?}; stderr {stderr}")
-    })?;
-    ensure(stderr.contains("child entry is not callable"), || {
-        format!("stderr names no non-callable entry diagnostic: {stderr}")
-    })
 }
 
 /// The autoload's return value is not part of the boot contract: one that declares
@@ -1418,16 +1416,16 @@ fn a_broken_autoload_stays_fatal(_process: EngineProcess) -> CaseResult {
     ensure(output.contains("syntax error"), || {
         format!("no parse error reported: {output}")
     })?;
-    ensure(!output.contains("did not provide"), || {
+    ensure(!output.contains("PHP child entry"), || {
         format!("a parse error was reported as a missing entry: {output}")
     })
 }
 
 /// Through `ripht_process_run`, a child whose autoload lacks the entry exits with the
 /// boot-refused status and sends no reply.
-fn a_child_without_fork_child_sends_no_reply(process: EngineProcess) -> CaseResult {
+fn a_child_without_its_entry_sends_no_reply(process: EngineProcess) -> CaseResult {
     process.child_boot(ChildBoot::new(
-        boot_error_fixture("no_fork_child.php"),
+        boot_error_fixture("no_class.php"),
         "TestChild\\Entry::main",
     ))?;
     process.fingerprint_secret(FingerprintSecret::ephemeral()?)?;

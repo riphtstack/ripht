@@ -1059,10 +1059,8 @@ fn run_boot_php(program: &Program, handle: u64, spare: bool) -> i32 {
     }
 }
 
-/// `if ((string) ini_get('auto_prepend_file') !== '') { require (string)
-/// ini_get('auto_prepend_file'); } include_once '<autoload>';`, optional
-/// bootstrap `require`, then checks `is_callable('<entry>')` and calls
-/// `exit(('<entry>')());`.
+/// The PHP a child runs: it requires `auto_prepend_file`, the autoload file and the
+/// bootstrap file, then calls the entry and exits with what it returns.
 ///
 /// PHP runs `auto_prepend_file` only around a primary script, never around inline
 /// code, and a child boots inline. The child therefore asks the engine for the value
@@ -1075,40 +1073,70 @@ fn run_boot_php(program: &Program, handle: u64, spare: bool) -> i32 {
 /// the child entry, so the parent's channel reads end-of-file.
 /// `auto_append_file` is not replayed.
 ///
-/// If the entry is not callable after loading the autoload (and optional bootstrap),
-/// the child writes one diagnostic line to stderr and exits [`BOOT_REFUSED`]. A
-/// parse error or an uncaught throw in the autoload stays PHP's fatal error.
+/// Without the autoload file, the entry's class or its method, the child writes one
+/// line that names all of them to stderr and exits [`BOOT_REFUSED`]. A parse error or
+/// an uncaught throw in the autoload stays PHP's fatal error.
 fn boot_code(program: &Program, spare: bool) -> Vec<u8> {
-    let autoload = &program.autoload;
-    let mut code = Vec::with_capacity(2 * autoload.len() + 400);
+    let entry = &program.entry;
+    let (class, method) = entry.split_once("::").unwrap_or((entry, ""));
+    let autoload = String::from_utf8_lossy(&program.autoload);
+    let mut code = Vec::with_capacity(6 * program.autoload.len() + 1024);
 
     code.extend_from_slice(
-        b"if ((string) ini_get('auto_prepend_file') !== '') { require (string) ini_get('auto_prepend_file'); } ",
+        b"if ((string) ini_get('auto_prepend_file') !== '') { require (string) ini_get('auto_prepend_file'); } if (!is_file(",
+    );
+    push_php_literal(&mut code, &program.autoload);
+    code.extend_from_slice(b")) ");
+    push_refusal(
+        &mut code,
+        entry,
+        &format!("its autoload file {autoload} does not exist"),
     );
     code.extend_from_slice(b"include_once ");
-    push_php_literal(&mut code, autoload);
+    push_php_literal(&mut code, &program.autoload);
     if !program.bootstrap.is_empty() {
         code.extend_from_slice(b"; require ");
         push_php_literal(&mut code, &program.bootstrap);
     }
     code.extend_from_slice(b"; if (!is_callable(");
-    push_php_literal(&mut code, program.entry.as_bytes());
-    code.extend_from_slice(
-        format!(
-            ")) {{ file_put_contents('php://stderr', 'ripht: child entry is not callable'.PHP_EOL); exit({BOOT_REFUSED}); }} "
-        )
-        .as_bytes(),
+    push_php_literal(&mut code, entry.as_bytes());
+    code.extend_from_slice(b")) { if (!class_exists(");
+    push_php_literal(&mut code, class.as_bytes());
+    code.extend_from_slice(b")) ");
+    push_refusal(
+        &mut code,
+        entry,
+        &format!("class {class} is not found; the autoload file is {autoload}"),
     );
+    push_refusal(
+        &mut code,
+        entry,
+        &format!(
+            "class {class} has no public static method {method}; the autoload file is {autoload}"
+        ),
+    );
+    code.extend_from_slice(b"} ");
     if spare {
         code.extend_from_slice(
             b"ripht_fd_write((int) getenv('RIPHT_CHILD_HANDLE'), 'R'); if ((ripht_fd_read((int) getenv('RIPHT_CHILD_HANDLE'), 1)['data'] ?? '') !== 'L') { exit(98); } ",
         );
     }
     code.extend_from_slice(b"exit((");
-    push_php_literal(&mut code, program.entry.as_bytes());
+    push_php_literal(&mut code, entry.as_bytes());
     code.extend_from_slice(b")());");
 
     code
+}
+
+/// A PHP block that writes why `entry` can't run to stderr and exits
+/// [`BOOT_REFUSED`].
+fn push_refusal(code: &mut Vec<u8>, entry: &str, missing: &str) {
+    code.extend_from_slice(b"{ file_put_contents('php://stderr', ");
+    push_php_literal(
+        code,
+        format!("ripht: cannot run the PHP child entry {entry}: {missing}").as_bytes(),
+    );
+    code.extend_from_slice(format!(".PHP_EOL); exit({BOOT_REFUSED}); }} ").as_bytes());
 }
 
 fn push_php_literal(code: &mut Vec<u8>, text: &[u8]) {
