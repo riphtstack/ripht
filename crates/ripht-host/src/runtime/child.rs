@@ -642,7 +642,7 @@ impl ChildWorker {
         })?;
         let child = worker_stdout.spawn(&mut process);
         let mut child = child.map_err(|error| SpawnFailure {
-            error: RuntimeError::from(error),
+            error: command.not_started(error),
             retained: None,
         })?;
         let (stdin, stdout) = match (child.stdin.take(), child.stdout.take()) {
@@ -680,11 +680,13 @@ impl ChildWorker {
         command: &WorkerCommand,
         payload: T,
     ) -> Result<Launch<T>, Box<SpawnFailure>> {
-        let failure = |error: std::io::Error| SpawnFailure {
-            error: RuntimeError::from(error),
+        let failure = |error| SpawnFailure {
+            error,
             retained: None,
         };
-        let pipes = FramePipes::create().await.map_err(failure)?;
+        let pipes = FramePipes::create()
+            .await
+            .map_err(|error| failure(error.into()))?;
         let mut env = command.env.clone();
         insert_environment(
             &mut env,
@@ -697,7 +699,8 @@ impl ChildWorker {
             env: &env,
             current_dir: command.current_dir.as_deref(),
         };
-        let child = JobProcess::spawn(&launch, &pipes.client_handles()).map_err(failure)?;
+        let child = JobProcess::spawn(&launch, &pipes.client_handles())
+            .map_err(|error| failure(command.not_started(error)))?;
         // The host's copies of the client ends close here, so a worker that
         // exits ends both streams.
         let (requests, responses) = pipes.into_host_ends();

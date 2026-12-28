@@ -13,6 +13,15 @@ pub enum RuntimeError {
     ProgramMustBeAbsolute,
     /// The executable path no longer refers to the pinned worker.
     WorkerExecutableChanged(PathBuf),
+    /// The worker's program could not be run.
+    WorkerNotStarted {
+        /// Worker executable path.
+        program: PathBuf,
+        /// The folder the worker runs in, if it is missing.
+        missing_dir: Option<PathBuf>,
+        /// Why the system refused the start.
+        source: std::io::Error,
+    },
     /// Process or transport I/O failed.
     Io(std::io::Error),
     /// The host could not duplicate stdout for worker application output.
@@ -143,6 +152,17 @@ pub enum RuntimeError {
 impl std::fmt::Display for RuntimeError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::WorkerNotStarted {
+                program,
+                missing_dir,
+                source,
+            } => {
+                write!(formatter, "cannot run {}", program.display())?;
+                if let Some(missing_dir) = missing_dir {
+                    write!(formatter, " in {}", missing_dir.display())?;
+                }
+                write!(formatter, ": {source}")
+            }
             Self::Io(error) => write!(formatter, "worker I/O failed: {error}"),
             Self::WorkerApplicationStdout(error) => {
                 write!(
@@ -367,9 +387,10 @@ pub(super) fn validate_trace_refusal(
 impl std::error::Error for RuntimeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io(error) | Self::WorkerApplicationStdout(error) | Self::Serve(error) => {
-                Some(error)
-            }
+            Self::Io(error)
+            | Self::WorkerNotStarted { source: error, .. }
+            | Self::WorkerApplicationStdout(error)
+            | Self::Serve(error) => Some(error),
             Self::Protocol(error) => Some(error),
             Self::RequestFrame(error) => Some(error),
             Self::PoolBuild(error) => Some(error),

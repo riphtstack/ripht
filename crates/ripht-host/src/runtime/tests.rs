@@ -1016,6 +1016,42 @@ async fn a_host_reply_reaches_only_the_active_request() {
 }
 
 #[tokio::test]
+async fn a_start_that_fails_names_the_missing_program_or_folder() {
+    let missing = "No such file or directory (os error 2)";
+    let program = WorkerCommand::new(PathBuf::from("/ripht/missing-worker")).expect("command");
+    let folder = WorkerCommand::new(PathBuf::from("/bin/sleep"))
+        .expect("command")
+        .current_dir(PathBuf::from("/ripht/missing-app"));
+    let forked = program
+        .clone()
+        .fork_from(Arc::new(WorkerTemplate::default()));
+
+    for (command, expected) in [
+        (program, "cannot run /ripht/missing-worker: "),
+        (forked, "cannot run /ripht/missing-worker: "),
+        (folder, "cannot run /bin/sleep in /ripht/missing-app: "),
+    ] {
+        let started = ChildWorker::spawn(
+            &command,
+            0,
+            NonZeroU64::MIN,
+            (),
+            Duration::from_secs(10),
+            std::future::pending(),
+        )
+        .await;
+        let Err(failure) = started else {
+            panic!("{expected} a worker started")
+        };
+
+        assert_eq!(
+            failure.into_parts().0.to_string(),
+            format!("{expected}{missing}")
+        );
+    }
+}
+
+#[tokio::test]
 async fn spawn_failure_returns_exact_live_child_without_inline_cleanup() {
     let faults = ProcessFaultControl::default();
     faults.fail_persistently(false, true, true);

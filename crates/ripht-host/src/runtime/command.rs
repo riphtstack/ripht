@@ -596,6 +596,15 @@ impl WorkerCommand {
         Ok(())
     }
 
+    /// Why the process of this command did not start.
+    pub(crate) fn not_started(&self, source: std::io::Error) -> RuntimeError {
+        RuntimeError::WorkerNotStarted {
+            program: self.program.clone(),
+            missing_dir: self.current_dir.clone().filter(|dir| !dir.is_dir()),
+            source,
+        }
+    }
+
     /// The template this command's workers fork from, if any.
     #[cfg(unix)]
     pub(crate) fn template(&self) -> Option<&Arc<WorkerTemplate>> {

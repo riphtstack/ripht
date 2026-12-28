@@ -195,7 +195,9 @@ impl TemplateProcess {
             });
         }
         let spawned = std::time::Instant::now();
-        let mut child = process.spawn()?;
+        let mut child = process
+            .spawn()
+            .map_err(|error| command.not_started(error))?;
         drop(process);
         let pid = child.id();
 
