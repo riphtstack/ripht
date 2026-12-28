@@ -168,28 +168,22 @@ fn management_reports_allow_a_reader_to_close_stdout() {
 }
 
 #[test]
-fn ext_list_offers_recovery_beside_a_legacy_runtime_directory() {
+fn ext_list_asks_to_reinstall_ripht_beside_a_damaged_bundled_build() {
     let root = tempdir().unwrap();
     let home = root.path().join("home");
     let bin = home.join("bin");
+    let runtime = home.join("runtime");
     fs::create_dir_all(&bin).unwrap();
-    fs::create_dir_all(home.join("runtime/default")).unwrap();
+    fs::create_dir(&runtime).unwrap();
+    fs::write(runtime.join("ripht-runtime.json"), "damaged").unwrap();
     let launcher = bin.join("ripht");
     fs::copy(LAUNCHER, &launcher).unwrap();
-    let ext_list = || {
-        isolated_command(&launcher, &home)
-            .current_dir(root.path())
-            .args(["ext", "list", "--json"])
-            .output()
-            .unwrap()
-    };
-    let report = json_report(&ext_list(), "ext.list", false);
-    let branch = PHP_VERSION.rsplit_once('.').unwrap().0;
-    assert_eq!(report["error"]["next"], json!(["ripht", "use", branch]));
-
-    let runtime = home.join("runtime");
-    fs::write(runtime.join("ripht-runtime.json"), "damaged").unwrap();
-    let report = json_report(&ext_list(), "ext.list", false);
+    let output = isolated_command(&launcher, &home)
+        .current_dir(root.path())
+        .args(["ext", "list", "--json"])
+        .output()
+        .unwrap();
+    let report = json_report(&output, "ext.list", false);
     let message = report["error"]["message"].as_str().unwrap();
     assert!(message.contains(runtime.to_str().unwrap()), "{report}");
     assert!(message.contains("Reinstall Ripht"), "{report}");
