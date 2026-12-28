@@ -34,13 +34,13 @@ use std::time::{Duration, Instant};
 use ripht_php_protocol::{
     FORK_DESCRIPTORS, PROTOCOL_VERSION, ProtocolError, TemplateCommand, TemplateEvent,
     TemplateInit, WORKER_TEMPLATE_ENV, WorkerIdentity, WorkerRuntimeIdentity, read_frame,
-    read_versioned_frame, write_frame,
+    write_frame,
 };
 use serde::de::DeserializeOwned;
 
 use crate::WorkerEngine;
 use crate::threads::spawn_masked;
-use crate::worker::{WorkerError, ensure_protocol, request_stream};
+use crate::worker::{WorkerError, read_init_frame, request_stream};
 
 /// A worker this template forked, with what its request loop needs.
 pub(crate) struct ForkedWorker {
@@ -77,11 +77,7 @@ where
         socket: UnixStream::from(OwnedFd::from(socket)),
         received: VecDeque::new(),
     };
-    let init: TemplateInit<I> = read_versioned_frame(&mut control)
-        .map_err(WorkerError::Init)?
-        .ok_or(WorkerError::MissingInit)?;
-
-    ensure_protocol(init.protocol)?;
+    let init: TemplateInit<I> = read_init_frame(&mut control)?;
 
     let engine = match bootstrap(init.payload) {
         Ok(engine) => engine,

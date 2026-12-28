@@ -374,11 +374,7 @@ where
         }
         #[cfg(unix)]
         let mut requests = request_stream().map_err(WorkerError::RequestStream)?;
-        let init: WorkerInit<I> = read_versioned_frame(&mut requests)
-            .map_err(WorkerError::Init)?
-            .ok_or(WorkerError::MissingInit)?;
-
-        ensure_protocol(init.protocol)?;
+        let init: WorkerInit<I> = read_init_frame(&mut requests)?;
 
         let pid = NonZeroU32::new(std::process::id()).ok_or(WorkerError::ProcessIdentity)?;
         let identity = WorkerIdentity::new(init.slot_id, init.generation, pid);
@@ -984,35 +980,54 @@ fn defer_shutdown_to_host() -> io::Result<()> {
     Ok(())
 }
 
-/// Refuses a host whose init frame, to a worker or a template, names another
-/// protocol version.
-pub(crate) fn ensure_protocol(protocol: u32) -> Result<(), WorkerError> {
-    if protocol != PROTOCOL_VERSION {
-        return Err(WorkerError::ProtocolVersion {
-            expected: PROTOCOL_VERSION,
-            actual: protocol,
-        });
-    }
-
-    Ok(())
+/// Reads a versioned init frame for a worker or a template, turning a protocol
+/// mismatch into [`WorkerError::ProtocolVersion`].
+pub(crate) fn read_init_frame<T: DeserializeOwned>(
+    reader: &mut impl io::Read,
+) -> Result<T, WorkerError> {
+    read_versioned_frame(reader)
+        .map_err(|error| match error {
+            ripht_php_protocol::ProtocolError::Version { expected, actual } => {
+                WorkerError::ProtocolVersion { expected, actual }
+            }
+            other => WorkerError::Init(other),
+        })?
+        .ok_or(WorkerError::MissingInit)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A worker or a template built before host calls is refused by its init
-    /// frame, so a mixed pair never meets an unknown frame mid-request.
+    /// A worker or a template built for another protocol refuses the init frame
+    /// and names both versions.
     #[test]
     fn an_init_from_the_previous_protocol_is_refused() {
-        assert!(ensure_protocol(PROTOCOL_VERSION).is_ok());
+        let wrong = PROTOCOL_VERSION - 1;
+        let body = serde_json::json!({
+            "protocol": wrong,
+            "slot_id": 0,
+            "generation": 1,
+            "payload": null,
+        })
+        .to_string();
+        let mut frame = (body.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(body.as_bytes());
+
+        let error = read_init_frame::<WorkerInit<()>>(&mut io::Cursor::new(frame))
+            .expect_err("wrong protocol version must be refused");
+
         assert!(matches!(
-            ensure_protocol(PROTOCOL_VERSION - 1),
-            Err(WorkerError::ProtocolVersion {
-                expected: 12,
-                actual: 11
-            })
+            error,
+            WorkerError::ProtocolVersion { expected, actual }
+                if expected == PROTOCOL_VERSION && actual == wrong
         ));
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains(&PROTOCOL_VERSION.to_string()),
+            "{rendered}"
+        );
+        assert!(rendered.contains(&wrong.to_string()), "{rendered}");
     }
 
     #[cfg(unix)]
