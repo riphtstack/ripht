@@ -18,6 +18,8 @@ set -euo pipefail
 
 api=repos/$GITHUB_REPOSITORY
 runs_url=https://github.com/$GITHUB_REPOSITORY/actions/runs
+# GitHub may report a job that hit its time limit as cancelled.
+cancelled_as_failure_minutes=150
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -80,8 +82,15 @@ compare() {
   reviewed=$(tr -d '[:space:]' < "$reviewed_file")
   selected=$(tr -d '[:space:]' < "$selected_file")
   say '' "### $title"
-  gh api "$api/actions/workflows/$workflow/runs?per_page=100" \
-    --jq '.workflow_runs[] | [.id, .head_sha, (if .status == "completed" then .conclusion else "running" end)] | @tsv' > "$work/runs"
+  gh api "$api/actions/workflows/$workflow/runs?per_page=100" --jq "
+    .workflow_runs[]
+    | [.id, .head_sha,
+        if .status != \"completed\" then \"running\"
+        elif .conclusion == \"cancelled\"
+          and (.updated_at | fromdateiso8601) - (.run_started_at | fromdateiso8601) >= $cancelled_as_failure_minutes * 60
+        then \"overran\"
+        else .conclusion end]
+    | @tsv" > "$work/runs" || fail "GitHub's answer about the runs of $workflow can't be read."
   grep -q "^$selected"$'\t' "$work/runs" ||
     fail "GitHub lists no run '$selected' of $workflow, the one $selected_file names."
   while IFS=$'\t' read -r id commit state <&3; do
@@ -139,9 +148,11 @@ compare() {
           *) fail "GitHub's answer about the packages of run $id can't be read." ;;
         esac
         ;;
-      failure | timed_out | startup_failure)
-        # A failed smoke of another run's packages says nothing about building them.
-        built=$(gh api "$api/actions/runs/$id/jobs?per_page=100" \
+      overran | failure | timed_out | startup_failure)
+        built=true
+        # A failed smoke of another run's packages says nothing about building
+        # them. No smoke lasts long enough to overrun.
+        [ "$state" = overran ] || built=$(gh api "$api/actions/runs/$id/jobs?per_page=100" \
           --jq 'any(.jobs[]; (.name | startswith("smoke") | not) and .conclusion != "skipped")')
         case $built in
           true)
