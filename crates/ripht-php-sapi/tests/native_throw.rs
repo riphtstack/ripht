@@ -8,9 +8,10 @@
 //! because the point of the API is that a native's refusal reads the way a
 //! built-in function's does.
 
+mod support;
+
 use std::mem::MaybeUninit;
 use std::os::raw::{c_char, c_void};
-use std::path::PathBuf;
 use std::sync::Mutex;
 
 use ripht_php_sapi::native::{
@@ -18,6 +19,7 @@ use ripht_php_sapi::native::{
     ReturnValue, ZvalRef,
 };
 use ripht_php_sapi::{CliRequest, Engine, SapiConfig};
+use support::php_script_path;
 
 unsafe extern "C" {
     /// `Zend/zend.h`; a null class entry throws `Error`.
@@ -254,8 +256,7 @@ fn handler_errors_reach_php_as_exceptions() {
     native::configure(SapiConfig::new(), native_functions())
         .expect("configure must precede the first start() in this binary");
 
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts/native_throw.php");
+    let script = php_script_path("native_throw.php");
     let result = Engine::execute(
         CliRequest::new()
             .build(&script)
@@ -534,8 +535,7 @@ fn handler_errors_reach_php_as_exceptions() {
 /// A constructor that calls `exit(3)` ends the request with status 3: the exit
 /// is not turned into a catchable `Error`, and nothing after it runs.
 fn assert_constructor_exit_stands() {
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts/native_throw_exit.php");
+    let script = php_script_path("native_throw_exit.php");
     let result = Engine::execute(
         CliRequest::new()
             .build(&script)

@@ -14,10 +14,12 @@
 
 #![cfg(unix)]
 
+mod support;
+
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -27,6 +29,7 @@ use ripht_php_sapi::{
     ExecutionOptions, ExecutionReport, WebRequest,
 };
 use serde_json::Value;
+use support::php_script_path;
 
 const CYCLES: usize = 50;
 const MARKERS: [&str; 4] = ["shutdown", "destructor", "ready", "release"];
@@ -43,19 +46,13 @@ const ENDS: [&str; 9] = [
     "finish",
 ];
 
-fn script(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts")
-        .join(name)
-}
-
 fn hold(end: &'static str, dir: &Path, port: u16) -> ExecutionReport {
     let ctx = WebRequest::get()
         .uri(format!(
             "/request_end_hold.php?end={end}&dir={}&port={port}",
             dir.display()
         ))
-        .build(script("request_end_hold.php"))
+        .build(php_script_path("request_end_hold.php"))
         .expect("hold request");
     let control = Arc::new(ExecutionControl::default());
     let mut options = ExecutionOptions::default().control(Arc::clone(&control));
@@ -96,7 +93,7 @@ fn hold(end: &'static str, dir: &Path, port: u16) -> ExecutionReport {
 fn probe(dir: &Path) -> Value {
     let ctx = WebRequest::get()
         .uri(format!("/request_end_probe.php?dir={}", dir.display()))
-        .build(script("request_end_probe.php"))
+        .build(php_script_path("request_end_probe.php"))
         .expect("probe request");
     let result = Engine::execute(ctx).expect("probe executes");
 

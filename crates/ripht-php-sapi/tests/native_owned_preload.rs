@@ -11,13 +11,15 @@
 //! opcache calling the callback it replaced (`accel_post_startup`,
 //! `ext/opcache/ZendAccelerator.c:3452`) before it preloads (`:3672`).
 
+mod support;
+
 use std::os::raw::c_void;
-use std::path::PathBuf;
 
 use ripht_php_sapi::native::{
     self, ArgInfo, Function, NativeType, OwnedFunction, PhpValue, ReturnValue,
 };
 use ripht_php_sapi::{CliRequest, Engine, SapiConfig};
+use support::php_script_path;
 
 static NO_ARGS: [ArgInfo; 1] = [ArgInfo::return_type(NativeType::Mixed, 0)];
 
@@ -59,8 +61,7 @@ fn preload_runs_before_natives_answer_and_both_kinds_answer_after() {
     let out = directory
         .path()
         .join("preload.json");
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts/owned_preload.php");
+    let script = php_script_path("owned_preload.php");
 
     // SAFETY: the engine has not started and this binary runs one test, so no
     // other thread reads the environment.

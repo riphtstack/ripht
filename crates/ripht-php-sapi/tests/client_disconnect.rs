@@ -5,6 +5,8 @@
 //! `client_disconnect.php` appends one JSON record per checkpoint; the sink
 //! and the request's [`ExecutionControl`] decide when the client goes.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -15,6 +17,7 @@ use ripht_php_sapi::{
     AbortReason, Engine, ExecutionControl, ExecutionOptions, ExecutionReport,
     ResponseHeader, ResponseSink, SinkResult, WebRequest,
 };
+use support::php_script_path;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Event {
@@ -168,8 +171,7 @@ impl Run {
 }
 
 fn script() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts/client_disconnect.php")
+    php_script_path("client_disconnect.php")
 }
 
 /// Closes `control` once the script recorded its finish, then tells the

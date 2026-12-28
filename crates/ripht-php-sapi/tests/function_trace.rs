@@ -8,20 +8,15 @@
 
 mod support;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
 use ripht_php_sapi::{
-    AbortReason, CliRequest, Engine, ExecutionContext, ExecutionError,
-    ExecutionHooks, FunctionTrace, MAX_TRACE_PATTERNS, ResponseHeader,
-    ResponseSink, SapiConfig, SinkResult, TraceError, TracePatterns, ValueKind,
+    CliRequest, Engine, ExecutionContext, ExecutionError, ExecutionHooks,
+    FunctionTrace, MAX_TRACE_PATTERNS, SapiConfig, TraceError, TracePatterns,
+    ValueKind,
 };
-
-fn php_script_path(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts")
-        .join(name)
-}
+use support::{DiscardSink, php_script_path};
 
 /// The engine, configured once for this binary.
 ///
@@ -49,12 +44,8 @@ fn engine() -> TestEngine {
 }
 
 fn configure_engine() {
-    Engine::configure(
-        SapiConfig::new()
-            .sapi_name("embed")
-            .function_tracing(true),
-    )
-    .expect("configuration must precede engine initialization");
+    Engine::configure(SapiConfig::new().function_tracing(true))
+        .expect("configuration must precede engine initialization");
 }
 
 /// Booting with tracing requested succeeds, which is itself the proof.
@@ -836,33 +827,6 @@ fn a_request_selection_is_restored_after_a_php_error() {
     assert_eq!(names(&trace_fixture()), ["Other\\untraced_helper"]);
 }
 
-/// A response sink that keeps nothing.
-struct DiscardingSink;
-
-impl ResponseSink for DiscardingSink {
-    fn send_headers(
-        &mut self,
-        _status: u16,
-        _headers: &[ResponseHeader],
-    ) -> SinkResult {
-        SinkResult::Continue
-    }
-
-    fn write(&mut self, _bytes: &[u8]) -> SinkResult {
-        SinkResult::Continue
-    }
-
-    fn flush(&mut self) -> SinkResult {
-        SinkResult::Continue
-    }
-
-    fn finish(&mut self) -> SinkResult {
-        SinkResult::Continue
-    }
-
-    fn abort(&mut self, _reason: AbortReason) {}
-}
-
 /// Response-sink execution honors a request's selection too.
 fn a_sink_request_honors_its_selection() {
     let _engine = engine();
@@ -871,7 +835,7 @@ fn a_sink_request_honors_its_selection() {
         .expect("patterns");
     let mut report = Engine::execute_with_sink(
         scoped_fixture(TracePatterns::new().include("Traced\\Outer::*")),
-        DiscardingSink,
+        DiscardSink,
     )
     .expect("sink request");
     let trace = report

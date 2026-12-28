@@ -10,6 +10,8 @@
 //! Every case runs in its own child process; a case that wedges the engine
 //! would otherwise wedge every later case.
 
+mod support;
+
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -21,6 +23,7 @@ use ripht_php_sapi::native::{
     ReturnValue, ZvalRef,
 };
 use ripht_php_sapi::{Engine, ExecutionResult, SapiConfig, WebRequest};
+use support::php_script_path;
 
 const CASE_ENV: &str = "RIPHT_BAILOUT_BOUNDARY_CASE";
 const DIRECTORY_ENV: &str = "RIPHT_BAILOUT_BOUNDARY_DIRECTORY";
@@ -323,8 +326,7 @@ const CASES: &[Case] = &[
 ];
 
 fn hello() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts/hello.php")
+    php_script_path("hello.php")
 }
 
 fn text(result: &ExecutionResult) -> String {

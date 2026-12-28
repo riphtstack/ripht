@@ -5,10 +5,13 @@
 //! `cargo test -p ripht-php-sapi --release --test request_floor -- --test-threads=1`.
 #![cfg(all(php_linked, not(debug_assertions)))]
 
+mod support;
+
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use ripht_php_sapi::{Engine, WebRequest};
+use support::php_script_path;
 
 const WARM_UP: usize = 50;
 const RUNS: usize = 200;
@@ -16,8 +19,7 @@ const FLOOR: Duration = Duration::from_micros(500);
 
 #[test]
 fn one_line_script_p50_stays_under_half_a_millisecond() {
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts/hello.php");
+    let script = php_script_path("hello.php");
     let run = || {
         let request = WebRequest::get()
             .build(&script)

@@ -1,12 +1,14 @@
 //! Exact `stdClass` data maps stay distinct from PHP arrays at the native edge.
 
+mod support;
+
 use std::os::raw::c_void;
-use std::path::PathBuf;
 
 use ripht_php_sapi::native::{
     ArgInfo, Function, NativeType, PhpValue, ReturnValue,
 };
 use ripht_php_sapi::{CliRequest, Engine, SapiConfig, native};
+use support::php_script_path;
 
 unsafe extern "C" fn zif_ripht_make_data_map(
     execute_data: *mut c_void,
@@ -91,8 +93,7 @@ fn exact_stdclass_maps_roundtrip_and_unsupported_values_are_refused() {
     native::configure(SapiConfig::new(), native_functions())
         .expect("configure must precede the first start() in this binary");
 
-    let script_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts/native_data_map.php");
+    let script_path = php_script_path("native_data_map.php");
     let exec = CliRequest::new()
         .build(&script_path)
         .expect("failed to build CLI request");

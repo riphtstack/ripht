@@ -3,10 +3,12 @@
 //! The request never started, so its teardown must not run PHP's request
 //! shutdown.
 
+mod support;
+
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
 
 use ripht_php_sapi::{Engine, ExecutionHooks, WebRequest};
+use support::php_script_path;
 
 struct PanicsBeforeStartup;
 
@@ -19,8 +21,7 @@ impl ExecutionHooks for PanicsBeforeStartup {
 #[test]
 fn a_panic_before_request_startup_skips_request_shutdown() {
     Engine::start().expect("the engine starts");
-    let hello = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts/hello.php");
+    let hello = php_script_path("hello.php");
 
     let panicked = catch_unwind(AssertUnwindSafe(|| {
         Engine::execute_with_hooks(

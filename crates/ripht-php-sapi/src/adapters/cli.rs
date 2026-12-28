@@ -573,13 +573,7 @@ fn existing(path: &Path) -> Result<PathBuf, CliRequestError> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::path::PathBuf;
-
-    fn php_script_path(name: &str) -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/php_scripts")
-            .join(name)
-    }
+    use crate::php_script_path;
 
     #[test]
     fn test_cli_request_sets_log_to_stderr() {

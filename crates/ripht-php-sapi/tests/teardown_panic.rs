@@ -15,7 +15,8 @@
 //!
 //! Own binary, because the unguarded form is one bad `Drop` away from aborting.
 
-use std::path::Path;
+mod support;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(feature = "tracing")]
@@ -27,6 +28,7 @@ use ripht_php_sapi::{
     AbortReason, CliRequest, Engine, ExecutionError, ResponseHeader,
     ResponseSink, SinkResult,
 };
+use support::php_script_path;
 
 static PAYLOAD_DROPS: AtomicUsize = AtomicUsize::new(0);
 static SINK_DROPS: AtomicUsize = AtomicUsize::new(0);
@@ -95,14 +97,6 @@ where
         TRACE_EVENTS.fetch_add(1, Ordering::Relaxed);
         panic!("tracing subscriber rejected the teardown diagnostic");
     }
-}
-
-fn php_script_path(name: &str) -> String {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts")
-        .join(name)
-        .to_string_lossy()
-        .into_owned()
 }
 
 /// The caller learns why execution failed, not that a destructor misbehaved.

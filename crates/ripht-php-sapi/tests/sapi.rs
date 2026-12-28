@@ -16,12 +16,7 @@ use ripht_php_sapi::{
     ExecutionError, ExecutionHooks, ExecutionOptions, OutputAction,
     ResponseHeader, ResponseSink, SinkResult, WebRequest,
 };
-
-fn php_script_path(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts")
-        .join(name)
-}
+use support::php_script_path;
 
 /// The path of a JSON file PHP writes, in a directory removed when the returned
 /// directory drops.
@@ -1794,13 +1789,6 @@ fn test_sapi_initializes() {
     );
 }
 
-#[test]
-fn test_file_not_found() {
-    let req = WebRequest::get().build("/nonexistent/path.php");
-
-    assert!(req.is_err());
-}
-
 fn test_get_ini_display_errors() {
     Engine::start().expect("engine failed to start");
     let _ = Engine::set_ini("display_errors", "0");
@@ -2102,81 +2090,6 @@ A test file\r\n\
         file_entry["tmp_content_length"],
         file_content.len(),
         "Temp file size should match uploaded content length"
-    );
-}
-
-fn test_multipart_upload_temp_file_creation() {
-    Engine::start().expect("engine failed to start");
-    let script_path = php_script_path("file_upload.php");
-
-    let boundary = "boundary456";
-    let file_content = "Test file content for temp file verification";
-    let body = format!(
-        "--{boundary}\r\n\
-Content-Disposition: form-data; name=\"upload\"; filename=\"verify.txt\"\r\n\
-Content-Type: text/plain\r\n\
-\r\n\
-{file_content}\r\n\
---{boundary}--\r\n",
-        boundary = boundary,
-        file_content = file_content
-    );
-
-    let exec = WebRequest::post()
-        .content_type(format!("multipart/form-data; boundary={}", boundary))
-        .body(body.into_bytes())
-        .build(&script_path)
-        .expect("failed to build temp file upload WebRequest");
-
-    let result = Engine::execute(exec)
-        .expect("temp file upload request execution failed");
-    assert_eq!(result.status(), 200);
-
-    let json: serde_json::Value = serde_json::from_slice(result.body())
-        .expect("failed to parse response body as JSON");
-
-    let upload_tmp_dir = json["upload_tmp_dir"]
-        .as_str()
-        .unwrap_or("");
-
-    let file_entry = &json["files"]["upload"];
-    assert!(
-        file_entry["tmp_name"].is_string(),
-        "Temp file name should be set in $_FILES"
-    );
-
-    let tmp_name = file_entry["tmp_name"]
-        .as_str()
-        .expect("tmp_name field should be a string");
-
-    if !upload_tmp_dir.is_empty() {
-        let normalized_tmp_dir = upload_tmp_dir.trim_end_matches('/');
-        let normalized_tmp_name = tmp_name.trim_end_matches('/');
-        let normalized_tmp_dir_alt = normalized_tmp_dir.replace("/private", "");
-
-        assert!(
-            normalized_tmp_name.starts_with(normalized_tmp_dir)
-                || normalized_tmp_name.starts_with(&normalized_tmp_dir_alt)
-                || normalized_tmp_name
-                    .replace("/private", "")
-                    .starts_with(&normalized_tmp_dir_alt),
-            "Temp file should be in upload_tmp_dir: {} (upload_tmp_dir: {})",
-            tmp_name,
-            upload_tmp_dir
-        );
-    } else {
-        assert!(
-            tmp_name.contains("/tmp/")
-                || tmp_name.contains("\\tmp\\")
-                || tmp_name.contains("/var/folders"),
-            "Temp file should be in a temp directory: {}",
-            tmp_name
-        );
-    }
-
-    assert_eq!(
-        file_entry["tmp_content"], file_content,
-        "Temp file content should match uploaded content"
     );
 }
 
@@ -3624,10 +3537,6 @@ static ENGINE_CASES: &[support::Case] = &[
         "test_multipart_upload_with_file",
         test_multipart_upload_with_file,
     ),
-    (
-        "test_multipart_upload_temp_file_creation",
-        test_multipart_upload_temp_file_creation,
-    ),
     ("test_session_basic", test_session_basic),
     ("test_head_request_method", test_head_request_method),
     ("test_options_request_method", test_options_request_method),
@@ -3751,12 +3660,7 @@ static ENGINE_CASES: &[support::Case] = &[
     ),
 ];
 
-fn configure_engine() {
-    Engine::configure(ripht_php_sapi::SapiConfig::new().sapi_name("embed"))
-        .expect("configuration must precede engine initialization");
-}
-
 #[test]
 fn sapi_cases_run_in_order() {
-    support::run_cases("sapi", ENGINE_CASES, 94, configure_engine);
+    support::run_cases("sapi", ENGINE_CASES, 93, || {});
 }

@@ -1,13 +1,15 @@
 //! A caught native panic never drops untrusted payload code across Zend.
 
+mod support;
+
 use std::ffi::c_void;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ripht_php_sapi::native::{
     self, ArgInfo, Function, NativeType, PhpValue, ReturnValue,
 };
 use ripht_php_sapi::{CliRequest, Engine, SapiConfig};
+use support::php_script_path;
 
 static PAYLOAD_DROPS: AtomicUsize = AtomicUsize::new(0);
 static RECOVERY_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -91,8 +93,7 @@ fn recursively_panicking_payload_is_abandoned_and_php_continues() {
 
     native::configure(SapiConfig::new(), native_functions())
         .expect("configure must precede the first start() in this binary");
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts/native_panic_payload.php");
+    let script = php_script_path("native_panic_payload.php");
     let request = CliRequest::new()
         .build(script)
         .expect("valid request");

@@ -13,14 +13,16 @@
 //! count before touching arguments or invoking a side effect because they read
 //! arguments directly instead of calling `zend_parse_parameters`.
 
+mod support;
+
 use std::os::raw::c_void;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ripht_php_sapi::native::{
     ArgInfo, Function, NativeType, PhpValue, ReturnValue,
 };
 use ripht_php_sapi::{CliRequest, Engine, SapiConfig, SapiError, native};
+use support::php_script_path;
 
 static NONE_CALLS: AtomicUsize = AtomicUsize::new(0);
 static TWO_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -104,8 +106,7 @@ fn php_reports_the_declared_required_argument_count() {
         Err(SapiError::AlreadyConfigured)
     ));
 
-    let script_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts/native_arity.php");
+    let script_path = php_script_path("native_arity.php");
     let exec = CliRequest::new()
         .build(&script_path)
         .expect("failed to build CLI request");

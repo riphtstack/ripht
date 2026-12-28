@@ -1,6 +1,6 @@
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
-use crate::{Engine, SapiConfig};
+use crate::Engine;
 
 type Case = (&'static str, fn());
 
@@ -48,9 +48,6 @@ fn php_cases_run_in_order() {
     assert_eq!(CASES.len(), 9, "the PHP unit-case table is incomplete");
 
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        Engine::configure(SapiConfig::new().sapi_name("embed"))
-            .expect("configuration must precede engine initialization");
-
         for &(name, case) in CASES {
             eprintln!("[php-unit] {name}");
             case();

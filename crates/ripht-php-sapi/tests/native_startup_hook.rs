@@ -5,8 +5,9 @@
 //! Its own test binary: the hook is configured before the first `start()`,
 //! and PHP boots once per process.
 
+mod support;
+
 use std::os::raw::{c_int, c_void};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -14,6 +15,7 @@ use ripht_php_sapi::native::{
     self, ArgInfo, Class, Function, NativeType, PhpValue, ReturnValue,
 };
 use ripht_php_sapi::{CliRequest, Engine, SapiError};
+use support::php_script_path;
 
 /// `zend_op_array *(*)(zend_file_handle *, int)`; both pointers stay opaque.
 type CompileFile =
@@ -165,8 +167,7 @@ fn the_startup_hook_installs_an_engine_hook_from_rust() {
         "the hook sees its own classes and finds the startup seams closed"
     );
 
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts/native_startup_hook.php");
+    let script = php_script_path("native_startup_hook.php");
     let result = Engine::execute(
         CliRequest::new()
             .build(&script)
