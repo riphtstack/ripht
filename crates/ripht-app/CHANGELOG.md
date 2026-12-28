@@ -12,8 +12,8 @@
 
 - `Redactor` hides the value of every name `is_sensitive_key` recognizes, in
   assignments, JSON, SQL, HTTP headers, query strings and PHP output, and every
-  URL password on a line. It missed names such as `REDIS_PASSWORD` and
-  `APP_KEY`, and all JSON.
+  URL password on a line. Previously, it missed names such as `REDIS_PASSWORD`
+  and `APP_KEY`, and all JSON values.
 
 ## [0.4.0-beta.12] - 2026-12-27
 

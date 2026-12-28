@@ -4,14 +4,15 @@
 
 ### Added
 
-- `SapiConfig::ignore_ini_errors` starts PHP without the startup INI entries it
-  can't read, as PHP's own command line does.
+- `SapiConfig::ignore_ini_errors` starts PHP even if it can't read a startup INI
+  entry, as PHP's own command line does. PHP then ignores every entry after it.
 - `SapiError::UnreadableIniDirective` names the startup INI entry PHP can't read.
 
 ### Changed
 
-- `Engine::start` fails when PHP can't read the value of a startup INI entry. PHP
-  dropped every entry after it, `disable_functions` among them, and started.
+- `Engine::start` fails when PHP can't read the value of a startup INI entry.
+  Previously, PHP dropped every entry after it, `disable_functions` among them,
+  and started anyway.
 - `Debug` output of `ExecutionContext`, `WebRequest`, `CliRequest` and
   `ResponseHeader` shows names and lengths instead of values, `CliCommand` and
   `CliLineAction` show the length of inline code, and `WebRequest` shows the path
@@ -25,9 +26,9 @@
 ### Security
 
 - PHP code that runs while a Rust function reads its arguments, throws, or
-  finishes the response can't switch fibers; PHP throws a `FiberError`. Two
-  fibers suspended there let a second thread start PHP while the first was
-  running it.
+  finishes the response can't switch fibers; PHP throws a `FiberError`.
+  Previously, two fibers suspended there could let a second thread start PHP
+  while the first was running it.
 
 ## [0.4.0-beta.12] - 2026-12-27
 

@@ -78,7 +78,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Run log text through `Redactor` before you print it: it hides URL credentials, `Authorization` and `Cookie` headers, and the values of names such as `DB_PASSWORD` or `api_key`. It goes by the name, so a secret under any other name still prints. Full config guide: [Configuration →](https://github.com/riphtstack/ripht/blob/main/docs/configuration.md)
+Run log text through `Redactor` before you print it: it hides URL credentials, `Authorization` and `Cookie` headers, and the values of names such as `DB_PASSWORD` or `api_key`. It matches on key names, so a secret stored under an unrecognized name still prints. Full config guide: [Configuration →](https://github.com/riphtstack/ripht/blob/main/docs/configuration.md)
 
 ---
 

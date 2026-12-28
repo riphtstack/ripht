@@ -9,7 +9,7 @@
 ### Changed
 
 - `ServeResolver` serves an absolute symlink that leads inside `public/`. It
-  used to refuse every absolute one.
+  used to refuse every absolute symlink.
 - The configured entry script runs wherever its file is inside `public/`.
 - On Windows, a path with a colon never names a file, so it goes to the front
   controller.
@@ -17,14 +17,15 @@
 ### Security
 
 - A PHP file runs whatever the letter case of its extension. `/legacy.PHP`, and
-  on macOS and Windows `/index.PHP`, answered with the PHP source.
+  on macOS and Windows `/index.PHP`, used to answer with the PHP source.
 - A symlink is treated as the file it leads to. One to a PHP file runs, and one
-  to a hidden file such as `.env` answers 403. Both answered with the content.
-- On Windows, a short name such as `/ENV~1` is treated as the file it names. It
-  answered with the content of `.env`.
+  to a hidden file such as `.env` answers 403. Previously, a symlink to a PHP
+  file sent its source and a symlink to `.env` sent its content.
+- On Windows, a short name such as `/ENV~1` is resolved to the file it names.
+  Previously, it answered with the content of `.env`.
 - On Windows, the development server treats `/index.php::$DATA` as a missing
-  file. It answered with the PHP source.
-- The file sent is the one that was checked, also through a path with more
+  file. Previously, it answered with the PHP source.
+- The file sent is the same one that was checked, even through a path with more
   symlinks than the system follows.
 
 ### Fixed
