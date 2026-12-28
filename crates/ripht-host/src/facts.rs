@@ -8,7 +8,9 @@
 //! These are plain, serializable data types suited for access logging,
 //! metrics, and OpenTelemetry-style span export. Request paths are stripped of
 //! query strings, fragments, and control characters so secrets in query
-//! parameters cannot leak into access logs.
+//! parameters cannot leak into access logs. PHP's own messages
+//! ([`PhpExecutionReport::messages`]) keep their text, which can quote request
+//! data, as in PHP's error log.
 
 use std::fmt;
 use std::num::NonZeroU64;
@@ -154,7 +156,8 @@ pub enum RequestOutcome {
     ProjectionError,
     /// The request bodies on this server filled the budget they share (`503`).
     BodyBudgetExhausted,
-    /// Response exceeded the host router's ordinary-response buffer limit or aggregate budget.
+    /// The buffered responses on this server filled the budget they share (`503`).
+    /// One response over its own limit is a [`Self::ProjectionError`].
     ResponseBufferExhausted,
     /// Cleaning up or reaping the worker after the request failed.
     CleanupError,

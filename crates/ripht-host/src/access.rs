@@ -596,7 +596,7 @@ mod tests {
     }
 
     #[test]
-    fn php_completion_preserves_report_without_message_text() {
+    fn a_completion_keeps_the_report_php_sent() {
         let (observer, mut subscriber) = observer(request_id(8), "GET", "/");
         observer.set_route(RequestRoute::FrontController);
         observer.observe_php_event(&PhpResponseEvent::Head {
@@ -616,7 +616,7 @@ mod tests {
                 abort_reason: None,
                 messages: vec![PhpExecutionMessage {
                     level: PhpMessageLevel::Warning,
-                    message: "secret=do-not-log".to_string(),
+                    message: "Undefined variable $name".to_string(),
                 }],
             },
         });
@@ -627,7 +627,7 @@ mod tests {
 
         assert!(php.succeeded);
         assert_eq!(php.post_finish_duration_ns, Some(2_500));
-        assert_eq!(php.messages.len(), 1);
+        assert_eq!(php.messages[0].message, "Undefined variable $name");
     }
 
     #[test]
