@@ -12,6 +12,8 @@
 # run's. Empty the file when pinning a newer run.
 set -euo pipefail
 
+. .github/scripts/prefix-staging.sh
+
 platform=$1
 pin=$2
 run_id=$(cat .github/prefix-run-id)
@@ -36,18 +38,16 @@ staging_inputs=(
   "crates/ripht-runtime-manifest/src/**"
   "crates/ripht-runtime-manifest/Cargo.toml"
 )
-since=$head_sha
 reviewed=$(tr -d '[:space:]' < .github/prefix-staging-reviewed)
-if [ -n "$reviewed" ]; then
-  if ! git merge-base --is-ancestor "$head_sha" "$reviewed" 2> /dev/null ||
-    ! git merge-base --is-ancestor "$reviewed" HEAD 2> /dev/null; then
-    echo ".github/prefix-staging-reviewed names $reviewed, which is not a commit between PHP prefix run $run_id's $head_sha and this checkout. Empty it, or name a commit on this branch."
-    exit 1
-  fi
-  since=$reviewed
+status=0
+changed=$(staging_changes "$head_sha" "$reviewed" "${staging_inputs[@]}") || status=$?
+if [ "$status" = 2 ]; then
+  echo ".github/prefix-staging-reviewed names $reviewed, which is not a commit between PHP prefix run $run_id's $head_sha and this checkout. Empty it, or name a commit on this branch."
+  exit 1
 fi
-if ! git diff --quiet "$since" HEAD -- "${staging_inputs[@]}"; then
+if [ "$status" != 0 ] || [ -n "$changed" ]; then
   echo "PHP prefix run $run_id built $head_sha; its staging inputs have changed since ${reviewed:-then}. Name a newer run in .github/prefix-run-id."
+  echo "$changed"
   exit 1
 fi
 
@@ -62,9 +62,6 @@ if [ ! -f "$recorded" ]; then
   echo "PHP prefix run $run_id records no ripht-prefix.deps. Name a newer run in .github/prefix-run-id."
   exit 1
 fi
-# A workspace crate's own version label changes with every release and no
-# byte of the built PHP with it; its source is a staging input, checked above.
-unversioned() { sed -E 's/^(ripht-[a-z-]+) v[^ ]+ /\1 /' "$@"; }
 resolved=$(.github/scripts/build-php-prefix.sh --staging-deps | unversioned)
 if ! changed=$(diff <(unversioned "$recorded") - <<< "$resolved"); then
   echo "PHP prefix run $run_id staged with other ripht-prefix dependencies than this checkout resolves (< the run, > this checkout):"
