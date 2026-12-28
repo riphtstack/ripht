@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use tokio::signal::unix::{Signal, SignalKind};
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::JoinError;
 
 use crate::process::{
     OwnedProcessRegistry, ProcessIdentity, ProcessOutputActivity, ProcessOutputBatch, ProcessWait,
@@ -256,16 +255,23 @@ impl Service {
     /// # Errors
     ///
     /// Returns [`LaunchError::ChildEvents`] if Tokio cannot
-    /// listen for `SIGCHLD`, or [`LaunchError::Process`] if the
-    /// child could not be launched or registered.
+    /// listen for `SIGCHLD`, [`LaunchError::Process`] if the
+    /// child could not be launched or registered, or
+    /// [`LaunchError::RuntimeStopped`] if the runtime has shut down.
     pub async fn launch(configuration: Config) -> Result<Self, LaunchError> {
         let children = Children::new(OwnedProcessRegistry::default(), configuration.failure);
         let child_events =
             tokio::signal::unix::signal(SignalKind::child()).map_err(LaunchError::ChildEvents)?;
         let specification = configuration.launch;
-        let (children, launched) =
-            on_blocking_thread(children, |children| children.launch(specification)).await;
-        let Launched { identity, output } = launched?;
+        let Launched { identity, output } = match children.launch(specification) {
+            Ok(launched) => launched,
+            Err(failed) => {
+                let (_, error) =
+                    on_own_thread(children, |children| children.roll_back(failed)).await;
+
+                return Err(error.into());
+            }
+        };
         let state = ServiceState::new(
             configuration.run_id,
             identity,
@@ -295,7 +301,15 @@ impl Service {
             commands_open: true,
         };
 
-        tokio::spawn(actor.run());
+        let (started, runs) = oneshot::channel();
+
+        tokio::spawn(async move {
+            let _ = started.send(());
+
+            actor.run().await;
+        });
+
+        runs.await.map_err(|_| LaunchError::RuntimeStopped)?;
 
         Ok(Self {
             control,
@@ -305,25 +319,42 @@ impl Service {
     }
 }
 
-/// Runs `work`, which may wait for processes to end, away from the runtime's
-/// own threads. A canceled caller leaves `children` to be dropped, and with
+/// Runs `work`, which may wait for processes to end, on a thread of its own: it
+/// would hold up the runtime's threads, and the runtime's blocking pool may be
+/// full or stopped. A canceled caller leaves `children` to be dropped, and with
 /// that cleaned up, once `work` returns.
-async fn on_blocking_thread<T: Send + 'static>(
-    mut children: Children,
-    work: impl FnOnce(&mut Children) -> T + Send + 'static,
-) -> (Children, T) {
-    let finished = tokio::task::spawn_blocking(move || {
+async fn on_own_thread<T, W>(mut children: Children, work: W) -> (Children, T)
+where
+    T: Send + 'static,
+    W: FnOnce(&mut Children) -> T + Send + 'static,
+{
+    let (hand_over, handed_over) = std::sync::mpsc::channel::<(Children, W)>();
+    let (finished, result) = oneshot::channel();
+    let thread = std::thread::Builder::new()
+        .name("service-cleanup".to_owned())
+        .spawn(move || {
+            let (mut children, work) = handed_over.recv().expect("sent once this thread runs");
+            let result = work(&mut children);
+            let _ = finished.send((children, result));
+        });
+    let Ok(thread) = thread else {
+        // The system has no thread left, so the work has to run here.
         let result = work(&mut children);
 
-        (children, result)
-    })
-    .await;
+        return (children, result);
+    };
 
-    match finished.map_err(JoinError::try_into_panic) {
+    hand_over
+        .send((children, work))
+        .expect("the thread waits for its work");
+
+    match result.await {
         Ok(finished) => finished,
-        Err(Ok(panic)) => std::panic::resume_unwind(panic),
-        // The runtime is shutting down and drops this task next.
-        Err(Err(_)) => std::future::pending().await,
+        Err(_) => std::panic::resume_unwind(
+            thread
+                .join()
+                .expect_err("only a panic drops the result unsent"),
+        ),
     }
 }
 
@@ -475,7 +506,7 @@ impl ServiceActor {
 
         let identity = self.identity;
         let (children, result) =
-            on_blocking_thread(std::mem::take(&mut self.children), move |children| {
+            on_own_thread(std::mem::take(&mut self.children), move |children| {
                 children.registry().poll(identity)
             })
             .await;
@@ -511,7 +542,7 @@ impl ServiceActor {
 
     async fn complete(mut self) {
         let (mut children, cleanup) =
-            on_blocking_thread(std::mem::take(&mut self.children), Children::cleanup).await;
+            on_own_thread(std::mem::take(&mut self.children), Children::cleanup).await;
         let (output, retained) = match cleanup {
             Ok(()) if self.captured => (
                 children

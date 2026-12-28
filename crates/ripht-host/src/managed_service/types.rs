@@ -332,6 +332,9 @@ pub enum LaunchError {
     /// Spawning the child process, reading its exact identity, or starting
     /// output capture failed.
     Process(ProcessRegistryError),
+    /// The Tokio runtime has shut down, so nothing can supervise the child. Its
+    /// process group is killed.
+    RuntimeStopped,
 }
 
 impl fmt::Display for LaunchError {
@@ -339,6 +342,9 @@ impl fmt::Display for LaunchError {
         match self {
             Self::ChildEvents(error) => write!(formatter, "could not observe child exits: {error}"),
             Self::Process(error) => error.fmt(formatter),
+            Self::RuntimeStopped => {
+                formatter.write_str("the Tokio runtime has shut down and can't supervise a child")
+            }
         }
     }
 }
@@ -348,6 +354,7 @@ impl std::error::Error for LaunchError {
         match self {
             Self::ChildEvents(error) => Some(error),
             Self::Process(error) => Some(error),
+            Self::RuntimeStopped => None,
         }
     }
 }

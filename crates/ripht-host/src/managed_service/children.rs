@@ -2,7 +2,7 @@
 //! to stay open until the child's group is gone.
 
 use crate::process::{
-    OwnedProcessRegistry, ProcessIdentity, ProcessLaunchSpec, ProcessOutputActivity,
+    FailedLaunch, OwnedProcessRegistry, ProcessIdentity, ProcessLaunchSpec, ProcessOutputActivity,
     ProcessRegistryError, RetainedCleanup,
 };
 
@@ -10,7 +10,7 @@ use tokio::sync::watch;
 
 use super::failure_guard::{CleanupError, FailureRegistration};
 
-/// Empty after [`Self::retain`] or while a blocking call has it.
+/// Empty after [`Self::retain`] or while its own thread has it.
 #[derive(Default)]
 pub(super) struct Children {
     registry: Option<OwnedProcessRegistry>,
@@ -36,33 +36,39 @@ impl Children {
     pub(super) fn registry(&self) -> &OwnedProcessRegistry {
         self.registry
             .as_ref()
-            .expect("a blocking call returns the registry before the next use")
+            .expect("the work on it returns the registry before the next use")
     }
 
-    /// Launches the service's child, or reports how rolling it back went.
+    /// Launches the service's child from the caller's thread, without waiting
+    /// for any process.
     pub(super) fn launch(
-        &mut self,
+        &self,
         specification: ProcessLaunchSpec,
-    ) -> Result<Launched, ProcessRegistryError> {
+    ) -> Result<Launched, FailedLaunch> {
         let registry = self.registry();
-        let launched = registry.launch(specification).and_then(|launch| {
-            Ok(Launched {
-                identity: launch.identity(),
-                output: registry.subscribe_output(launch.identity())?,
-            })
-        });
+        let identity = registry.start(specification)?.identity();
 
-        match &launched {
-            Ok(_) => {}
-            Err(ProcessRegistryError::Cleanup { .. } | ProcessRegistryError::Wait { .. }) => {
+        Ok(Launched {
+            identity,
+            output: registry.subscribe_output(identity)?,
+        })
+    }
+
+    /// Ends what a failed launch started and tells the failure guard the
+    /// result. May wait for the group and its output.
+    pub(super) fn roll_back(&mut self, launch: FailedLaunch) -> ProcessRegistryError {
+        let error = launch.roll_back();
+
+        match &error {
+            ProcessRegistryError::Cleanup { .. } | ProcessRegistryError::Wait { .. } => {
                 self.report(&Err(CleanupError::LaunchRollbackUnverified));
             }
-            Err(_) => {
+            _ => {
                 let _ = self.cleanup();
             }
         }
 
-        launched
+        error
     }
 
     /// Ends the group and tells the failure guard the result. May wait for the
@@ -71,7 +77,7 @@ impl Children {
         let result = self
             .registry
             .as_mut()
-            .expect("a blocking call returns the registry before the next use")
+            .expect("the work on it returns the registry before the next use")
             .cleanup()
             .map_err(CleanupError::from);
 

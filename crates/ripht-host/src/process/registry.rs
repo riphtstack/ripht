@@ -561,6 +561,14 @@ impl OwnedProcessRegistry {
         &self,
         specification: ProcessLaunchSpec,
     ) -> Result<ProcessLaunch, ProcessRegistryError> {
+        self.start(specification).map_err(FailedLaunch::roll_back)
+    }
+
+    /// Launches without waiting for any process, also when it fails.
+    pub(crate) fn start(
+        &self,
+        specification: ProcessLaunchSpec,
+    ) -> Result<ProcessLaunch, FailedLaunch> {
         let mut command = Command::new(&specification.program);
         let destination = if specification.capture_output {
             Stdio::piped
@@ -586,11 +594,12 @@ impl OwnedProcessRegistry {
         let identity = match pending.child().identity() {
             Ok(identity) => identity,
             Err(error) => {
-                pending.retire()?;
-
-                return Err(ProcessRegistryError::Spawn {
-                    program: specification.program,
-                    source: io::Error::other(error),
+                return Err(FailedLaunch {
+                    started: Some(pending),
+                    error: ProcessRegistryError::Spawn {
+                        program: specification.program,
+                        source: io::Error::other(error),
+                    },
                 });
             }
         };
@@ -601,11 +610,13 @@ impl OwnedProcessRegistry {
                     let CaptureStartError { source, capture } = error;
 
                     pending.capture = capture;
-                    pending.retire()?;
 
-                    return Err(ProcessRegistryError::Capture {
-                        program: specification.program,
-                        source,
+                    return Err(FailedLaunch {
+                        started: Some(pending),
+                        error: ProcessRegistryError::Capture {
+                            program: specification.program,
+                            source,
+                        },
                     });
                 }
             }
@@ -1031,6 +1042,31 @@ impl PendingChild {
         ended
             .and(captured)
             .map_err(|source| self.child().cleanup_error(source))
+    }
+}
+
+/// A launch that failed, with what it had started.
+pub(crate) struct FailedLaunch {
+    started: Option<PendingChild>,
+    error: ProcessRegistryError,
+}
+
+impl FailedLaunch {
+    /// Ends what the launch started, which may wait for processes to end, and
+    /// returns why the launch failed or why the rollback did.
+    pub(crate) fn roll_back(self) -> ProcessRegistryError {
+        self.started
+            .and_then(|mut started| started.retire().err())
+            .unwrap_or(self.error)
+    }
+}
+
+impl From<ProcessRegistryError> for FailedLaunch {
+    fn from(error: ProcessRegistryError) -> Self {
+        Self {
+            started: None,
+            error,
+        }
     }
 }
 

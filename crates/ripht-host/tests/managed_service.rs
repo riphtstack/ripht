@@ -4,7 +4,7 @@ use std::num::NonZeroU64;
 use std::time::Duration;
 
 use ripht_host::managed_service::{
-    Config, Drain, Health, Outcome, Phase, Readiness, Refusal, Service, Stop,
+    Config, Drain, Health, LaunchError, Outcome, Phase, Readiness, Refusal, Service, Stop,
 };
 use ripht_host::process::{ProcessLaunchSpec, ProcessSignal};
 
@@ -294,4 +294,64 @@ async fn stable_idle_has_no_state_cadence() {
         .await
         .expect("force stop");
     service.completion.await.expect("forced completion");
+}
+
+#[test]
+fn a_service_stops_while_the_blocking_pool_is_full() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .expect("runtime");
+    let (release, held) = std::sync::mpsc::channel::<()>();
+
+    runtime.spawn_blocking(move || held.recv());
+
+    let completion = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let service = Service::launch(configuration("exec sleep 30"))
+                .await
+                .expect("launch managed service");
+
+            service
+                .control
+                .request_stop(Stop::Forced)
+                .await
+                .expect("stop managed service");
+            service
+                .completion
+                .await
+                .expect("managed service completion")
+        })
+        .await
+    });
+
+    drop(release);
+
+    assert_eq!(
+        completion.expect("the service stops").status.phase,
+        Phase::Stopped
+    );
+}
+
+#[test]
+fn a_stopped_runtime_refuses_to_launch() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let handle = runtime.handle().clone();
+
+    drop(runtime);
+
+    let (launched, launch) = std::sync::mpsc::channel();
+
+    std::thread::spawn(move || {
+        launched.send(handle.block_on(Service::launch(configuration("exec sleep 30"))))
+    });
+
+    assert!(matches!(
+        launch.recv_timeout(Duration::from_secs(10)),
+        Ok(Err(LaunchError::RuntimeStopped))
+    ));
 }

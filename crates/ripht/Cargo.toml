@@ -336,6 +336,12 @@ harness = false
 required-features = ["serve", "native"]
 
 [[test]]
+name = "app_owned_programs"
+path = "tests/app_owned_programs.rs"
+harness = false
+required-features = ["serve", "native"]
+
+[[test]]
 name = "app_held_streams"
 path = "tests/app_held_streams.rs"
 harness = false

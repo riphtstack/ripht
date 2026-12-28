@@ -61,7 +61,7 @@ mod registry;
 mod topology;
 
 #[cfg(unix)]
-pub(crate) use registry::RetainedCleanup;
+pub(crate) use registry::{FailedLaunch, RetainedCleanup};
 #[cfg(unix)]
 pub use registry::{
     OwnedProcessRegistry, ProcessLaunch, ProcessLaunchSpec, ProcessOutputActivity,
