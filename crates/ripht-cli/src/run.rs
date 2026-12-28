@@ -55,18 +55,9 @@ pub(super) struct RunArgs {
 
 pub(super) fn execute(
     args: RunArgs,
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))] config_file: Option<&Path>,
     process: &EngineProcess,
     php_binary: Option<&Path>,
 ) -> Result<ExitCode, Box<dyn Error>> {
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    if config_file.is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "ripht run accepts PHP -c for php.ini; Ripht --config applies to application commands",
-        )
-        .into());
-    }
     let argv0 = std::env::args_os().next().unwrap_or_default();
     execute_arguments(
         &args.arguments,
@@ -237,21 +228,14 @@ pub(super) fn execute_arguments(
     php_binary: Option<&Path>,
 ) -> Result<ExitCode, Box<dyn Error>> {
     let program = invocation.program();
-    if matches!(invocation, Invocation::Run(_))
-        && arguments.first().is_some_and(|first| {
-            first == "--config" || first.as_encoded_bytes().starts_with(b"--config=")
-        })
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "ripht run accepts PHP -c for php.ini; Ripht --config applies to application commands",
-        )
-        .into());
-    }
-    // Ripht's trace and child-entry options belong to `ripht run`; php does not know them.
+    // Ripht's own options belong to `ripht run`; php does not know them.
     let (child_entry, remaining);
     let parsed = match invocation {
         Invocation::Run(_) => {
+            let Some((_, arguments)) = split_config(arguments) else {
+                report("Missing value for --config: expected the path of a ripht.toml.");
+                return Ok(ExitCode::from(1));
+            };
             match extract_child_entry(arguments) {
                 Ok((entry, rest)) => {
                     child_entry = entry;
@@ -628,6 +612,26 @@ impl fmt::Display for SignalExit {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Error for SignalExit {}
+
+/// Splits `--config PATH` from the start of `ripht run`'s arguments. `None`
+/// when its path is missing.
+pub(super) fn split_config(arguments: &[OsString]) -> Option<(Option<&OsStr>, &[OsString])> {
+    let Some((first, rest)) = arguments.split_first() else {
+        return Some((None, arguments));
+    };
+    if first == "--config" {
+        let (path, rest) = rest.split_first()?;
+        return Some((Some(path), rest));
+    }
+    let Some(path) = first.as_encoded_bytes().strip_prefix(b"--config=") else {
+        return Some((None, arguments));
+    };
+    // SAFETY: the bytes follow an ASCII prefix of a valid `OsStr`.
+    Some((
+        Some(unsafe { OsStr::from_encoded_bytes_unchecked(path) }),
+        rest,
+    ))
+}
 
 /// Extracts `--child-entry <CLASS::METHOD>` / `--child-entry=<CLASS::METHOD>`
 /// before PHP argument parsing, stopping at `--`.

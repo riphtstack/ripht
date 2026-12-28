@@ -19,7 +19,7 @@
 use std::convert::Infallible;
 #[cfg(unix)]
 use std::ffi::CString;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -295,14 +295,20 @@ struct Startup {
 }
 
 fn application(arguments: &[OsString]) -> Option<Startup> {
-    let argv0 = arguments.first()?;
-    if run::is_php_name(argv0) || arguments.get(1).is_some_and(|arg| arg == "run") {
-        return Some(Startup {
-            app: None,
-            config_file: None,
-            overrides: ConfigOverrides::default(),
-            announce: false,
-        });
+    let (argv0, rest) = arguments.split_first()?;
+    let php = |config_file: Option<&OsStr>| Startup {
+        app: None,
+        config_file: config_file.map(PathBuf::from),
+        overrides: ConfigOverrides::default(),
+        announce: false,
+    };
+    if run::is_php_name(argv0) {
+        return Some(php(None));
+    }
+    if let Some((command, rest)) = rest.split_first()
+        && command == "run"
+    {
+        return Some(php(run::split_config(rest).and_then(|(file, _)| file)));
     }
     let cli = Cli::try_parse_from(arguments).ok()?;
     let (app, overrides, announce) = match cli.command {
@@ -319,7 +325,7 @@ fn application(arguments: &[OsString]) -> Option<Startup> {
             let overrides = args.config_overrides();
             (Some(args.app), overrides, !args.json)
         }
-        CommandKind::Run(_) => (None, ConfigOverrides::default(), false),
+        CommandKind::Run(_) => return Some(php(cli.config.as_deref().map(Path::as_os_str))),
         _ => return None,
     };
     Some(Startup {

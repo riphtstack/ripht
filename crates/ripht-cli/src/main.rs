@@ -43,7 +43,7 @@ use std::process::ExitCode;
 
 use clap::builder::{OsStringValueParser, TypedValueParser};
 use clap::error::ErrorKind;
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Arg, Args, Parser, Subcommand, ValueEnum};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use ripht::advanced::extension::exit_by_signal;
 use ripht::advanced::extension::{EngineProcess, FingerprintSecret};
@@ -107,6 +107,15 @@ struct Cli {
     command: CommandKind,
 }
 
+/// `--config` left out of the help of a command that reads no project.
+fn unused_config() -> Arg {
+    Arg::new("config")
+        .long("config")
+        .global(true)
+        .hide(true)
+        .value_parser(clap::value_parser!(PathBuf))
+}
+
 #[derive(Debug, Subcommand)]
 enum CommandKind {
     /// Run PHP code or a PHP script.
@@ -142,6 +151,7 @@ enum CommandKind {
     )]
     Clean(build_args::CleanArgs),
     /// Set up the php command.
+    #[command(arg(unused_config()))]
     #[cfg_attr(
         not(any(target_os = "macos", target_os = "linux")),
         command(about = "Install the PHP build of an unpacked release")
@@ -158,7 +168,11 @@ enum CommandKind {
     ///   ripht spc --version
     ///
     /// Run ripht spc --help for static-php-cli's commands and options.
-    #[command(override_usage = "ripht spc [ARGS]...", verbatim_doc_comment)]
+    #[command(
+        override_usage = "ripht spc [ARGS]...",
+        verbatim_doc_comment,
+        arg(unused_config())
+    )]
     #[cfg_attr(
         not(any(target_os = "macos", target_os = "linux")),
         command(about = "Run an installed static-php-cli (not available on this platform)")
@@ -171,7 +185,7 @@ enum CommandKind {
     )]
     Build(build_args::BuildArgs),
     /// Pack or unpack a PHP application bundle.
-    #[command(subcommand, arg_required_else_help = true)]
+    #[command(subcommand, arg_required_else_help = true, arg(unused_config()))]
     #[cfg_attr(
         not(any(target_os = "macos", target_os = "linux")),
         allow(dead_code, reason = "application bundles require macOS or Linux"),
@@ -761,9 +775,7 @@ fn run(cli: Cli, context: CommandContext<'_>) -> Result<ExitCode, Box<dyn Error>
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn run(cli: Cli, context: CommandContext<'_>) -> Result<ExitCode, Box<dyn Error>> {
     match cli.command {
-        CommandKind::Run(args) => {
-            run::execute(args, cli.config.as_deref(), context.process, None).map_err(php_diagnostic)
-        }
+        CommandKind::Run(args) => run::execute(args, context.process, None).map_err(php_diagnostic),
         CommandKind::Serve(args) => host::serve::run(
             args,
             cli.config.as_deref(),

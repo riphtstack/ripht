@@ -62,3 +62,56 @@ fn an_unreadable_application_names_the_os_error() {
     assert!(report["error"]["detail"].is_string());
     assert_eq!(report["error"]["message"], "Ripht couldn't open 'missing'.");
 }
+
+#[test]
+fn run_takes_a_project_file_before_or_after_its_name() {
+    let temp = tempdir().unwrap();
+    fs::write(temp.path().join("other.toml"), "[php]\nbuild = \"cedar\"\n").unwrap();
+    fs::write(temp.path().join("plain.toml"), "").unwrap();
+    let run = |arguments: &[&str]| {
+        let output = ripht_command(temp.path())
+            .args(arguments)
+            .args(["-r", "echo 'ran';"])
+            .output()
+            .unwrap();
+        (
+            output.status.code(),
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+
+    for arguments in [
+        &["--config", "other.toml", "run"][..],
+        &["run", "--config", "other.toml"],
+        &["run", "--config=other.toml"],
+    ] {
+        let (code, stdout, stderr) = run(arguments);
+
+        assert_eq!((code, stdout.as_str()), (Some(1), ""), "{arguments:?}");
+        assert_eq!(
+            stderr, "error: PHP build 'cedar' is not installed.\n  next: ripht builds\n",
+            "{arguments:?}"
+        );
+    }
+    for arguments in [
+        &["--config", "plain.toml", "run"][..],
+        &["run", "--config", "plain.toml"],
+    ] {
+        assert_eq!(
+            run(arguments),
+            (Some(0), "ran".to_owned(), String::new()),
+            "{arguments:?}"
+        );
+    }
+
+    let output = ripht_command(temp.path())
+        .args(["run", "--config"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "Missing value for --config: expected the path of a ripht.toml.\n"
+    );
+}

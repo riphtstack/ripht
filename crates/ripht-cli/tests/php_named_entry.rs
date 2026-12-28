@@ -201,42 +201,15 @@ fn phpunit_runs_separate_process_tests_on_ripht() {
 }
 
 #[test]
-fn ripht_config_precedes_the_run_command_and_php_options_follow_it() {
+fn php_takes_no_project_file() {
     let directory = tempfile::tempdir().expect("directory");
-    let explanation = "Ripht --config applies to application commands";
-    for args in [
-        &["run", "--config", "ripht.toml", "-r", "echo 1;"][..],
-        &["run", "--config=ripht.toml", "-r", "echo 1;"],
-    ] {
-        let output = run(&ripht(), args, directory.path());
-        assert!(!output.status.success(), "{args:?}");
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains(explanation),
-            "{args:?}: {output:?}"
-        );
-    }
-
-    std::fs::write(
-        directory.path().join("ripht.toml"),
-        "[serve]\nworkers = 2\n",
-    )
-    .unwrap();
-    let output = run(
-        &ripht(),
-        &["--config", "ripht.toml", "run", "-r", "echo 1;"],
-        directory.path(),
-    );
-    assert_eq!(stdout(&output), "1");
     let php = link(directory.path(), "php");
-    let output = run(
-        &php,
-        &["--config=ripht.toml", "-r", "echo 1;"],
-        directory.path(),
-    );
-    assert!(
-        !String::from_utf8_lossy(&output.stderr).contains(explanation),
-        "{output:?}"
-    );
+    let args = ["--config=ripht.toml", "-r", "echo 1;"];
+
+    let output = run(&php, &args, directory.path());
+    let stock = run(&support::stock_php(), &args, directory.path());
+
+    assert_eq!(output, stock);
 }
 
 #[test]
