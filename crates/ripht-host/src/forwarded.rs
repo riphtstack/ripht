@@ -32,7 +32,8 @@
 //! and RFC 7239.
 
 use std::collections::BTreeSet;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::num::NonZeroU16;
 use std::ops::RangeInclusive;
 
 use axum::http::HeaderMap;
@@ -51,7 +52,8 @@ pub enum ForwardedHeader {
     Host,
     /// `x-forwarded-proto` — whether the client's leg was TLS.
     Proto,
-    /// `x-forwarded-port` — the port the client connected to.
+    /// `x-forwarded-port` — the port the client connected to, for `SERVER_PORT`
+    /// and `HTTP_HOST`.
     Port,
 }
 
@@ -331,10 +333,7 @@ impl TrustedProxies {
         let forwarded_port = self
             .read(headers, ForwardedHeader::Port)?
             .map(|value| {
-                single(value, ForwardedHeader::Port)?
-                    .parse::<u16>()
-                    .ok()
-                    .filter(|port| *port != 0)
+                port_number(single(value, ForwardedHeader::Port)?)
                     .ok_or_else(|| ForwardedHeaderError::new("invalid x-forwarded-port header"))
             })
             .transpose()?;
@@ -343,15 +342,15 @@ impl TrustedProxies {
             forwarded_for.unwrap_or_else(|| observed.remote_addr().ip()),
             observed.remote_addr().port(),
         );
+        let local_addr = SocketAddr::new(
+            observed.local_addr().ip(),
+            forwarded_port.unwrap_or_else(|| observed.local_addr().port()),
+        );
         let tls = forwarded_proto
             .as_ref()
             .map_or(observed.is_tls(), |scheme| *scheme == Scheme::HTTPS);
 
-        *connection = Some(ConnectionMetadata::new(
-            remote_addr,
-            observed.local_addr(),
-            tls,
-        ));
+        *connection = Some(ConnectionMetadata::new(remote_addr, local_addr, tls));
 
         if let Some(projected) = forwarded_host {
             set_authority(headers, authority, projected)?;
@@ -444,11 +443,25 @@ impl TrustedProxies {
     }
 }
 
-/// The address of one hop, which some proxies write with its port.
+/// The address of one hop, which some proxies write with its port or, for
+/// IPv6, in brackets.
 fn hop_address(hop: &str) -> Option<IpAddr> {
+    if let Some(bracketed) = hop.strip_prefix('[').and_then(|hop| hop.strip_suffix(']')) {
+        return bracketed.parse::<Ipv6Addr>().ok().map(IpAddr::V6);
+    }
+
     hop.parse::<IpAddr>()
         .or_else(|_| hop.parse::<SocketAddr>().map(|hop| hop.ip()))
         .ok()
+}
+
+fn port_number(port: &str) -> Option<u16> {
+    // `parse` takes a leading `+`.
+    if !port.starts_with(|first: char| first.is_ascii_digit()) {
+        return None;
+    }
+
+    port.parse().ok().map(NonZeroU16::get)
 }
 
 /// The single value of a header that carries exactly one.
@@ -475,14 +488,20 @@ fn single(value: &str, header: ForwardedHeader) -> Result<&str, ForwardedHeaderE
 /// one header, two different hosts, and an application that validates the
 /// first builds links to the second.
 fn forwarded_authority(value: &str) -> Result<Authority, ForwardedHeaderError> {
+    let invalid = || ForwardedHeaderError::new("invalid x-forwarded-host header");
     let authority = single(value, ForwardedHeader::Host)?
         .parse::<Authority>()
-        .map_err(|_| ForwardedHeaderError::new("invalid x-forwarded-host header"))?;
+        .map_err(|_| invalid())?;
 
     if authority.as_str().contains('@') {
         return Err(ForwardedHeaderError::new(
             "x-forwarded-host header carries userinfo",
         ));
+    }
+
+    let port = authority.as_str()[authority.host().len()..].strip_prefix(':');
+    if authority.host().is_empty() || port.is_some_and(|port| port_number(port).is_none()) {
+        return Err(invalid());
     }
 
     Ok(authority)
@@ -662,6 +681,10 @@ mod tests {
 
         assert_eq!(projected.remote_addr().ip().to_string(), "203.0.113.10");
         assert!(projected.is_tls());
+        assert_eq!(
+            projected.local_addr(),
+            "127.0.0.1:9443".parse().expect("server address")
+        );
         assert_eq!(headers[HOST], "forwarded.test:9443");
         assert_eq!(
             authority.expect("authority").as_str(),
@@ -774,7 +797,13 @@ mod tests {
         for (name, value) in [
             ("x-forwarded-for", "not-an-ip"),
             ("x-forwarded-host", "not a host"),
+            ("x-forwarded-host", "a.test:"),
+            ("x-forwarded-host", "a.test:0"),
+            ("x-forwarded-host", "a.test:+80"),
+            ("x-forwarded-host", "[2001:db8::7]:99999"),
+            ("x-forwarded-host", ":80"),
             ("x-forwarded-port", "0"),
+            ("x-forwarded-port", "+443"),
             ("x-forwarded-proto", "ftp"),
         ] {
             let mut headers = HeaderMap::new();
@@ -794,7 +823,7 @@ mod tests {
                     &mut authority,
                     &mut target_scheme,
                 )
-                .expect_err("a trusted malformed header must be refused");
+                .expect_err(value);
         }
     }
 
@@ -911,6 +940,7 @@ mod tests {
             (["1.2.3.4, 203.0.113.10", "127.0.0.1"], "203.0.113.10"),
             (["1.2.3.4", "203.0.113.10:51320"], "203.0.113.10"),
             (["1.2.3.4", "[2001:db8::7]:51320"], "2001:db8::7"),
+            (["1.2.3.4", "[2001:db8::7]"], "2001:db8::7"),
         ] {
             let mut headers = HeaderMap::new();
             for line in lines {

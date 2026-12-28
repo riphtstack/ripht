@@ -187,9 +187,9 @@ impl HostRouterConfig {
     /// (default: none).
     ///
     /// For a request from one of them, PHP sees the client the headers name in
-    /// `REMOTE_ADDR`, `HTTPS` and `HTTP_HOST` instead of the proxy. A header
-    /// that can't be read, such as `X-Forwarded-Proto: gopher`, gets
-    /// `400 Bad Request`, because the request would otherwise count as the
+    /// `REMOTE_ADDR`, `HTTPS`, `HTTP_HOST` and `SERVER_PORT` instead of the
+    /// proxy. A header that can't be read, such as `X-Forwarded-Proto: gopher`,
+    /// gets `400 Bad Request`, because the request would otherwise count as the
     /// proxy's own.
     #[must_use]
     pub fn trusted_proxies(mut self, proxies: TrustedProxies) -> Self {
