@@ -1321,7 +1321,7 @@ void ripht_sapi_watch_timeout(void) {
 /* What is left of the timeout timer PHP actually armed, in microseconds.
  *
  * `max_execution_time` is not a deadline stored anywhere: `zend_set_timeout_ex`
- * (Zend/zend_execute_API.c, 8.5.10) arms an interval timer, and every
+ * (Zend/zend_execute_API.c) arms an interval timer, and every
  * `ini_set('max_execution_time')`, `set_time_limit()` and per-request INI
  * override re-arms it from zero. Reading the timer is the only answer that
  * stays true after any of those, where "INI value minus elapsed" does not.

@@ -1017,13 +1017,8 @@ impl Engine {
                 #[cfg(feature = "tracing")]
                 trace!("Initializing SAPI module");
 
-                // Ripht registers its own module. MINIT runs inside this call,
-                // and it is the only window in which `zend_observer_fcall_register`
-                // is legal — php-src opens observers at `main/main.c:2230` and
-                // freezes handle offsets at `:2380`, with module MINITs at `:2354`
-                // in between. Registered unconditionally so the seam is exercised
-                // by every build and every test run, not only when a caller opts
-                // into something that uses it.
+                // Ripht registers its own module, whose MINIT runs inside this
+                // call (`csrc/ripht_module.c`).
                 let result = ffi::php_module_startup(
                     &mut ffi::sapi_module,
                     ffi::ripht_sapi_module_entry(),
