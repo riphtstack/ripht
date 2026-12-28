@@ -315,6 +315,32 @@ fn console_detection_uses_order_and_bounded_php_evidence() {
 }
 
 #[test]
+fn console_scripts_are_php_whatever_their_encoding_or_letter_case() {
+    // The two bytes of "é" are at offsets 255 and 256.
+    let split = format!("#!/usr/bin/env php\n<?php // {}é\n", "x".repeat(227));
+    assert_eq!(split.find('é'), Some(255));
+
+    for (name, contents) in [
+        ("console", split.as_bytes()),
+        ("console", b"#!/usr/bin/env php\n<?php // caf\xe9\n"),
+        ("console", b"\n<?PHP echo 1;"),
+        ("console.PHP", b"any contents"),
+    ] {
+        let root = project("{}");
+        file(root.path(), name, contents);
+        let policy =
+            EntrypointPolicy::try_new(vec![PathBuf::from(name)], Vec::new()).expect("policy");
+        let entrypoints = discover_entrypoints(root.path(), &policy).expect("entrypoints");
+
+        assert!(
+            entrypoints.console().is_some(),
+            "{name}: {}",
+            contents.escape_ascii()
+        );
+    }
+}
+
+#[test]
 fn php_extension_is_sufficient_and_directories_are_not_scripts() {
     let root = project("{");
     directory(&root.path().join("artisan"));
