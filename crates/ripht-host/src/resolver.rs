@@ -142,7 +142,6 @@ pub(crate) enum StaticSource {
         path: StrictPath<PublicRoot>,
         public_dir: Arc<Dir>,
         relative_path: PathBuf,
-        symlinks: SymlinkPolicy,
     },
     /// The development server's path under the root, which a link may lead
     /// out of.
@@ -156,20 +155,14 @@ impl PartialEq for StaticSource {
                 Self::PublicRoot {
                     path,
                     relative_path,
-                    symlinks,
                     ..
                 },
                 Self::PublicRoot {
                     path: other_path,
                     relative_path: other_relative_path,
-                    symlinks: other_symlinks,
                     ..
                 },
-            ) => {
-                path == other_path
-                    && relative_path == other_relative_path
-                    && symlinks == other_symlinks
-            }
+            ) => path == other_path && relative_path == other_relative_path,
             (Self::Linked(path), Self::Linked(other)) => path == other,
             _ => false,
         }
@@ -1037,7 +1030,6 @@ impl ServeResolver {
                 .to_path_buf(),
             path,
             public_dir: Arc::clone(&self.public_dir),
-            symlinks: self.symlinks,
         }
     }
 

@@ -10,6 +10,7 @@
 //! - [`Connection`] carries client/local socket addresses and TLS status into
 //!   request handlers so PHP receives `REMOTE_ADDR`, `SERVER_PORT`, and `HTTPS`.
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs::Metadata;
 use std::io;
@@ -54,7 +55,7 @@ use crate::stream::{HeldStreams, Hold, HoldAttempt, HoldPermit, StreamHub, is_ch
 use crate::write_deadline::WriteDeadlineListener;
 use crate::{
     AdmissionError, HostSnapshot, PhpPlan, RequestRoute, RouterDecline, RuntimeAdapter,
-    RuntimeError, ServePlan, ServeRequest, SharedHostRuntime, StaticPlan, SymlinkPolicy,
+    RuntimeError, ServePlan, ServeRequest, SharedHostRuntime, StaticPlan,
 };
 use ripht_php_protocol::{DEFAULT_RESPONSE_BUFFER_LIMIT, WorkerControlAction, WorkerResponseFrame};
 

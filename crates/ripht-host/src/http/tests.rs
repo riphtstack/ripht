@@ -6,7 +6,7 @@ use axum::body::to_bytes;
 use http_body_util::BodyExt;
 use tempfile::TempDir;
 
-use crate::{ResolverConfig, ServePlan, ServeRequest, ServeResolver};
+use crate::{ResolverConfig, ServePlan, ServeRequest, ServeResolver, SymlinkPolicy};
 
 #[tokio::test]
 async fn ordinary_body_drop_after_final_frame_is_complete() {
@@ -889,59 +889,37 @@ async fn a_path_through_many_links_sends_the_file_that_was_checked() {
     }
 }
 
+/// The link may lead to a file the resolver refuses, such as `.env`.
 #[cfg(unix)]
 #[tokio::test]
-async fn replacement_symlink_cannot_escape_public_root() {
+async fn a_link_put_in_place_after_the_check_is_not_followed() {
     for policy in [SymlinkPolicy::Deny, SymlinkPolicy::DenyEscape] {
-        let fixture = Fixture::with_symlink_policy(policy);
-        let plan = fixture.plan("");
-        let public_file = fixture._temp.path().join("public/assets/app.css");
-        let outside_file = fixture._temp.path().join("outside-secret.txt");
+        for (replaced, target) in [
+            ("assets/app.css", "../.env"),
+            ("assets/app.css", "../../outside.txt"),
+            ("assets", ".git"),
+        ] {
+            let fixture = Fixture::with_symlink_policy(policy);
+            let plan = fixture.plan("");
+            let public = fixture._temp.path().join("public");
+            fs::create_dir(public.join(".git")).expect("hidden folder");
+            fs::write(public.join(".git/app.css"), "secret").expect("hidden file");
+            fs::write(public.join(".env"), "secret").expect("hidden file");
+            fs::write(public.join("../outside.txt"), "secret").expect("outside file");
+            fs::rename(public.join(replaced), public.join("moved")).expect("move away");
+            std::os::unix::fs::symlink(target, public.join(replaced)).expect("link");
 
-        fs::write(&outside_file, "outside secret").expect("outside file");
-        fs::remove_file(&public_file).expect("remove selected file");
-        std::os::unix::fs::symlink(&outside_file, &public_file).expect("replacement symlink");
+            let error = static_response(plan, &Method::GET, &HeaderMap::new())
+                .await
+                .expect_err("a link isn't followed");
 
-        let error = static_response(plan, &Method::GET, &HeaderMap::new())
-            .await
-            .expect_err("capability open must reject escape");
-
-        assert!(matches!(error, StaticFileError::Open(_)));
+            assert_eq!(
+                static_error_response(error).status(),
+                StatusCode::FORBIDDEN,
+                "{policy:?} {replaced}"
+            );
+        }
     }
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn replacement_internal_symlink_obeys_policy() {
-    let allowed = Fixture::with_symlink_policy(SymlinkPolicy::DenyEscape);
-    let allowed_plan = allowed.plan("");
-    let allowed_assets = allowed._temp.path().join("public/assets");
-
-    fs::write(allowed_assets.join("other.css"), "inside").expect("inside file");
-    fs::remove_file(allowed_assets.join("app.css")).expect("remove selected file");
-    std::os::unix::fs::symlink("other.css", allowed_assets.join("app.css"))
-        .expect("internal symlink");
-
-    let response = static_response(allowed_plan, &Method::GET, &HeaderMap::new())
-        .await
-        .expect("internal symlink remains beneath root");
-
-    assert_eq!(body(response).await.as_ref(), b"inside");
-
-    let denied = Fixture::with_symlink_policy(SymlinkPolicy::Deny);
-    let denied_plan = denied.plan("");
-    let denied_assets = denied._temp.path().join("public/assets");
-
-    fs::write(denied_assets.join("other.css"), "inside").expect("inside file");
-    fs::remove_file(denied_assets.join("app.css")).expect("remove selected file");
-    std::os::unix::fs::symlink("other.css", denied_assets.join("app.css"))
-        .expect("internal symlink");
-
-    let error = static_response(denied_plan, &Method::GET, &HeaderMap::new())
-        .await
-        .expect_err("deny policy must reject internal symlink");
-
-    assert!(matches!(error, StaticFileError::Open(_)));
 }
 
 fn headers(values: &[(axum::http::header::HeaderName, &str)]) -> HeaderMap {
