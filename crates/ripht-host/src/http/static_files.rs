@@ -195,7 +195,7 @@ pub(super) fn redirect_response(status: u16, location: &str) -> Response {
         .status(status)
         .body(Body::empty())
         .expect("redirect response status and body are valid");
-    let Ok(location) = HeaderValue::from_str(location) else {
+    let Ok(location) = HeaderValue::from_bytes(location.as_bytes()) else {
         return text_response(StatusCode::BAD_REQUEST, "invalid redirect location\n");
     };
 

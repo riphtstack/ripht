@@ -889,7 +889,7 @@ pub(super) fn project_response_head(
             .map_err(|_| projection_error("worker response header name is invalid"))?;
         if name == RIPHT_STREAM {
             grants.push(
-                HeaderValue::from_str(&value)
+                HeaderValue::from_bytes(value.as_bytes())
                     .map_err(|_| projection_error("worker response header value is invalid"))?,
             );
             continue;
@@ -906,7 +906,7 @@ pub(super) fn project_response_head(
             );
             continue;
         }
-        let value = HeaderValue::from_str(&value)
+        let value = HeaderValue::from_bytes(value.as_bytes())
             .map_err(|_| projection_error("worker response header value is invalid"))?;
         if name == CONTENT_LENGTH {
             if content_length.is_some() {
