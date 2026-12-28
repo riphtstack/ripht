@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- `PhpWorker` runs a script whose `.php` extension has any letter case.
+
 ## [0.4.0-beta.12] - 2026-12-27
 
 ### Changed

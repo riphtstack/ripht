@@ -1,5 +1,38 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- `RouterDecline::Forbidden`.
+
+### Changed
+
+- `ServeResolver` serves an absolute symlink that leads inside `public/`. It
+  used to refuse every absolute one.
+- The configured entry script runs wherever its file is inside `public/`.
+- On Windows, a path with a colon never names a file, so it goes to the front
+  controller.
+
+### Security
+
+- A PHP file runs whatever the letter case of its extension. `/legacy.PHP`, and
+  on macOS and Windows `/index.PHP`, answered with the PHP source.
+- A symlink is treated as the file it leads to. One to a PHP file runs, and one
+  to a hidden file such as `.env` answers 403. Both answered with the content.
+- On Windows, a short name such as `/ENV~1` is treated as the file it names. It
+  answered with the content of `.env`.
+- On Windows, the development server treats `/index.php::$DATA` as a missing
+  file. It answered with the PHP source.
+- The file sent is the one that was checked, also through a path with more
+  symlinks than the system follows.
+
+### Fixed
+
+- A folder redirect starts with exactly one `/`. Browsers read the `//docs/`
+  sent for `//docs` as another website.
+- A range request for an empty file answers 200 with an empty body.
+
 ## [0.4.0-beta.12] - 2026-12-27
 
 ### Changed

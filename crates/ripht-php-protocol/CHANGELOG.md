@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- `has_php_extension` reports whether a path ends in `.php`, in any letter case.
+
 ## [0.4.0-beta.12] - 2026-12-27
 
 ### Changed

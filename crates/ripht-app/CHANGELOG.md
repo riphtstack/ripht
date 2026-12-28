@@ -1,5 +1,20 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- `Redactor::is_sensitive_key` recognizes camelCase names such as `accessToken`,
+  names that end in `password`, such as `PGPASSWORD`, and `passwd`,
+  `passphrase` and `cookies`.
+
+### Security
+
+- `Redactor` hides the value of every name `is_sensitive_key` recognizes, in
+  assignments, JSON, SQL, HTTP headers, query strings and PHP output, and every
+  URL password on a line. It missed names such as `REDIS_PASSWORD` and
+  `APP_KEY`, and all JSON.
+
 ## [0.4.0-beta.12] - 2026-12-27
 
 ### Changed
