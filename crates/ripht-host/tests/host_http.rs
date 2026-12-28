@@ -2163,8 +2163,9 @@ async fn quiet_sse_disconnect_controls_cleanup_and_restores_exact_capacity() {
         .expect("runtime shutdown");
 }
 
-/// `HEAD` has its whole answer once PHP sent the headers. The script runs on,
-/// but an event stream may never end, so it stops as if its client had left.
+/// `HEAD` has its whole answer once the worker sent the headers. An ordinary
+/// script runs on, but an event stream may never end, so it stops as if its
+/// client had left.
 #[tokio::test]
 async fn a_head_request_is_answered_by_the_headers() {
     let temp = TempDir::new().expect("tempdir");

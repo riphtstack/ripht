@@ -8,9 +8,9 @@ use super::*;
 /// `Content-Length` header once PHP finishes (or calls `fastcgi_finish_request()`).
 /// Responses with `Content-Type: text/event-stream` stream chunks as PHP
 /// calls `flush()`, and can be handed off to [`StreamHub`] when
-/// [`HostRouterConfig::held_streams`] is enabled. `HEAD` is answered as soon as
-/// PHP has sent its headers: an ordinary script runs to its end, and an event
-/// stream stops as if its client had left.
+/// [`HostRouterConfig::held_streams`] is enabled. `HEAD` on an event stream is
+/// answered as soon as PHP has sent its headers, and the script stops as if its
+/// client had left. An ordinary page answers `HEAD` when it would answer `GET`.
 ///
 /// Pool and routing errors map to clean HTTP status codes: full queue or
 /// draining -> `503`, request timeout -> `504`, oversized request body -> `413`,
