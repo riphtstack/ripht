@@ -986,11 +986,19 @@ impl<'frame> Call<'frame> {
     ///
     /// # Bounding blocking waits in native functions
     ///
-    /// PHP continues counting `max_execution_time` while a native function
-    /// blocks; exceeding `max_execution_time + hard_timeout` (default 2 s)
-    /// causes PHP to terminate the process with `_exit(124)`. Clamp any
-    /// blocking wait inside a native function to stay below both this value
-    /// and [`ExecutionControl::deadline_remaining`](crate::ExecutionControl::deadline_remaining).
+    /// PHP can't interrupt a native function, and what its timer counts depends
+    /// on the platform:
+    ///
+    /// | Platform | Counts | Past `max_execution_time` plus `hard_timeout` (default 2 s) |
+    /// |---|---|---|
+    /// | Linux, Intel macOS | CPU time: a native that sleeps or waits uses none | PHP ends the process with `_exit(124)` |
+    /// | Apple Silicon | wall-clock time | PHP ends the process with `_exit(124)` |
+    /// | Windows | wall-clock time | the native keeps running |
+    ///
+    /// On Linux a native that waits forever is therefore never stopped by PHP,
+    /// and this value is only an upper bound for a wait. Bound every blocking
+    /// wait by both this value and
+    /// [`ExecutionControl::deadline_remaining`](crate::ExecutionControl::deadline_remaining).
     pub fn execution_time_remaining(&self) -> Option<Duration> {
         let mut microseconds = 0_u64;
 
