@@ -84,7 +84,5 @@ pub use input::{
     TerminalInputModes, TerminalInputState, TerminalInputWait, TerminalInputWaker,
     UnsupportedInputMode,
 };
-#[cfg(unix)]
-pub use output::DRAIN_BOUND;
 pub use output::TerminalOutput;
 pub use raw_mode::{RawMode, TerminalControlError};

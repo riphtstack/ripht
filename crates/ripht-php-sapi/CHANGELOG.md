@@ -4,11 +4,28 @@
 
 ### Removed
 
-- `AdapterError::ScriptNotFound`, `MissingConfiguration` and
-  `InvalidConfiguration`, and the `PhpSapiAdapter` methods that returned them:
-  `validate_script_path`, `validate_non_empty` and `validate_field`. A missing
-  script is a `WebRequestError::ScriptNotFound` in `AdapterError::Web`, or a
-  `CliRequestError::ScriptNotFound` in `AdapterError::Cli`.
+- `PhpSapiAdapter` and `AdapterError`. Call `WebRequest::build` or
+  `CliRequest::build`, which return `WebRequestError` and `CliRequestError`.
+- `Executor` and `Engine::executor`. `Engine` has the same `execute*` methods
+  and starts PHP on the first call.
+- `StreamingCallback`, which got the whole body at the end of the request. Use
+  `Engine::execute_streaming` for chunks, or read `ExecutionResult::body`.
+- `CliRequest::build_interpreter_probe`. Run `php -v` and the like through
+  `Engine::execute_cli`.
+- `WebRequest::raw_cookie_header`. Use `header("Cookie", value)`.
+- `ExecutionResult::is_redirect`, `is_client_error` and `is_server_error`.
+  Compare `status()`.
+- `ExecutionResult::has_message_level` and `ExecutionMessage::is_warning`.
+  Compare the `level` of each of `ExecutionResult::messages`.
+- `ExecutionMessage::from_syslog` and `SyslogLevel::from_raw`. Use
+  `SyslogLevel::from`.
+- `ExecutionContext::path_as_cstring`. Read `script_path`.
+- `Call::current_trace_context` and `TraceContext`. `begin_trace_session`
+  returns the session, and each `TraceNode` has its `fiber`.
+- `native::zend_string`, `native::ZendType`, and the methods of
+  `native::ReturnValue` (`set_long`, `set_bool`, `set_string`, `set_null`,
+  `ztype`, `as_long` and `as_str`). Return a `PhpValue` from `native::invoke`.
+- `SapiError::LibraryNotFound`, which nothing returned.
 - `WebRequestError::InvalidMethod`, which nothing returned. `Method::try_from`
   returns the `InvalidMethod` struct for an unknown method.
 - `ExecutionHooks::is_connection_alive` and `ResponseSink::is_finished`, which

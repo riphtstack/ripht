@@ -88,16 +88,6 @@ pub struct TraceNode {
     pub fiber: u32,
 }
 
-/// Active trace session token and logical Zend Fiber identifier for the
-/// currently executing PHP stack, returned by [`Call::current_trace_context`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TraceContext {
-    /// Opaque token identifying the active trace session.
-    pub session: u64,
-    /// Process-local logical Fiber identifier for the active PHP call stack.
-    pub fiber: u32,
-}
-
 /// Per-function call tree recorded during a single PHP request or manual trace
 /// session.
 ///
@@ -504,32 +494,6 @@ impl<'frame> Call<'frame> {
         }
 
         Ok(())
-    }
-
-    /// Returns the [`TraceContext`] (session token and logical Fiber ID) bound
-    /// to the currently running Zend Fiber, or `None` if no session is active.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TraceError::NotRegistered`] if tracing was not enabled at
-    /// startup.
-    pub fn current_trace_context(
-        &self,
-    ) -> Result<Option<TraceContext>, TraceError> {
-        // SAFETY: `Call` holds callback-scoped engine authority.
-        if unsafe { ffi::ripht_tracer_registered() } == 0 {
-            return Err(TraceError::NotRegistered);
-        }
-        // SAFETY: as above. Both fields belong to the active Fiber and are read
-        // together without retaining a C pointer.
-        let context = unsafe {
-            TraceContext {
-                session: ffi::ripht_tracer_active_session(),
-                fiber: ffi::ripht_tracer_active_fiber(),
-            }
-        };
-
-        Ok((context.session != 0 && context.fiber != 0).then_some(context))
     }
 }
 

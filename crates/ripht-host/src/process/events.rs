@@ -448,8 +448,6 @@ impl EventBatch {
 /// [`ProcessEventError::TokenExhausted`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TokenKind {
-    /// Waiter identity counter.
-    Waiter,
     /// [`WatchToken`] generation counter.
     Watch,
     /// [`WorkToken`] generation counter.
@@ -459,7 +457,6 @@ pub enum TokenKind {
 impl fmt::Display for TokenKind {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Waiter => formatter.write_str("waiter"),
             Self::Watch => formatter.write_str("watch"),
             Self::Work => formatter.write_str("work"),
         }

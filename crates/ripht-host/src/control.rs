@@ -4,12 +4,15 @@
 //! [`ShutdownRequest::forced`]) and pass it to
 //! [`RunningServer::shutdown`](crate::RunningServer::shutdown),
 //! [`PhpPool::shutdown`](crate::PhpPool::shutdown), or
-//! [`ServerControl::shutdown`](crate::ServerControl::shutdown). Internally,
-//! [`HostControl`] moves the host forward through [`ShutdownPhase`] stages:
+//! [`ServerControl::shutdown`](crate::ServerControl::shutdown). The host then
+//! moves forward through [`ShutdownPhase`] stages:
 //!
 //! ```text
 //! Running -> Draining -> Cancelling -> Forced -> Stopped
 //! ```
+//!
+//! This crate does not install OS signal handlers; wire `SIGINT`/`SIGTERM` in
+//! your binary.
 
 use std::time::{Duration, Instant};
 
@@ -253,7 +256,7 @@ impl std::fmt::Display for ShutdownRequestError {
 impl std::error::Error for ShutdownRequestError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Error returned when a [`HostControl`] transition cannot be applied.
+/// Error returned when a shutdown request cannot be applied.
 #[non_exhaustive]
 pub enum ControlError {
     /// The `u64` shutdown generation counter reached `u64::MAX`.
@@ -271,17 +274,10 @@ impl std::error::Error for ControlError {}
 #[derive(Debug)]
 /// Pure state machine tracking host shutdown phases and deadlines.
 ///
-/// [`WorkerPool`](crate::WorkerPool) embeds a `HostControl`, so most hosts
-/// drive it indirectly through [`RunningServer::shutdown`](crate::RunningServer::shutdown)
-/// or [`ServerControl::shutdown`](crate::ServerControl::shutdown). You can
-/// also construct one directly with [`Self::running`] if you drive a
-/// [`WorkerPool`](crate::WorkerPool) yourself.
-///
 /// Phases only move forward (`Running` -> `Draining` -> `Cancelling` ->
 /// `Forced` -> `Stopped`), and repeated shutdown requests can tighten deadlines
-/// or escalate to `Forced`, never relax them. This crate does not install OS
-/// signal handlers; wire `SIGINT`/`SIGTERM` in your binary.
-pub struct HostControl {
+/// or escalate to `Forced`, never relax them.
+pub(crate) struct HostControl {
     generation: u64,
     phase: ShutdownPhase,
     reason: Option<String>,
@@ -320,13 +316,6 @@ impl HostControl {
     ///
     /// Returns [`ControlError::GenerationExhausted`] if the `u64` generation
     /// counter would overflow.
-    pub fn request_shutdown(
-        &mut self,
-        request: ShutdownRequest,
-    ) -> Result<ControlSnapshot, ControlError> {
-        self.request_shutdown_at(request, Instant::now())
-    }
-
     pub(crate) fn request_shutdown_at(
         &mut self,
         request: ShutdownRequest,
@@ -449,7 +438,10 @@ mod tests {
             .expect("ordered deadlines");
 
         assert_eq!(
-            control.request_shutdown(request).expect("shutdown").phase,
+            control
+                .request_shutdown_at(request, Instant::now())
+                .expect("shutdown")
+                .phase,
             ShutdownPhase::Draining
         );
         assert_eq!(
@@ -467,7 +459,9 @@ mod tests {
         let mut control = HostControl::running(0);
         let request = ShutdownRequest::graceful().build().expect("valid request");
 
-        control.request_shutdown(request).expect("shutdown");
+        control
+            .request_shutdown_at(request, Instant::now())
+            .expect("shutdown");
 
         assert_eq!(
             control.advance(Duration::ZERO, 0).phase,
@@ -480,7 +474,10 @@ mod tests {
         let mut control = HostControl::running(0);
 
         control
-            .request_shutdown(ShutdownRequest::forced(Some("urgent".to_string())))
+            .request_shutdown_at(
+                ShutdownRequest::forced(Some("urgent".to_string())),
+                Instant::now(),
+            )
             .expect("forced shutdown");
         let graceful = ShutdownRequest::graceful()
             .drain(Duration::from_secs(10))
@@ -488,7 +485,7 @@ mod tests {
             .build()
             .expect("graceful shutdown");
         let snapshot = control
-            .request_shutdown(graceful)
+            .request_shutdown_at(graceful, Instant::now())
             .expect("repeated shutdown");
 
         assert_eq!(snapshot.phase, ShutdownPhase::Forced);

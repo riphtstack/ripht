@@ -282,17 +282,6 @@ impl CapabilityScope {
         self.runtime.create_recoverable_channel()
     }
 
-    /// Duplicates a sender handle for use on another thread or in another
-    /// component.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`CapabilityError`] if `sender` is invalid/closed or OS
-    /// descriptor duplication fails.
-    pub fn clone_sender(&self, sender: &str) -> Result<String, CapabilityError> {
-        self.runtime.clone_sender(sender)
-    }
-
     /// Sends a wake notification on `sender` after writing durable work.
     ///
     /// # Errors
@@ -301,66 +290,6 @@ impl CapabilityScope {
     /// receiver has closed, or the OS socket send fails.
     pub fn notify(&self, sender: &str) -> Result<WakeStatus, CapabilityError> {
         self.runtime.notify(sender)
-    }
-
-    /// Claims `receiver` inside a forked child process and returns a new
-    /// waiter handle configured with `options`.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`CapabilityError`] if called in the parent process, if
-    /// another child already claimed `receiver`, or if setting up the OS wait
-    /// set fails.
-    pub fn after_fork(
-        &self,
-        receiver: &str,
-        options: ProcessEventOptions,
-    ) -> Result<String, CapabilityError> {
-        self.runtime.after_fork(receiver, options)
-    }
-
-    /// Registers an exact [`ProcessIdentity`] on `waiter` for one-shot exit
-    /// notification, returning a watch-token handle.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`CapabilityError`] if `waiter` is invalid, `process` is
-    /// already gone/reused/watched, or OS watch registration fails.
-    pub fn watch(&self, waiter: &str, process: ProcessIdentity) -> Result<String, CapabilityError> {
-        self.runtime.watch(waiter, process)
-    }
-
-    /// Cancels an active watch registration identified by `token` on `waiter`.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`CapabilityError`] if `waiter` or `token` is invalid,
-    /// foreign, or stale, or if OS unregistration fails.
-    pub fn unwatch(&self, waiter: &str, token: &str) -> Result<(), CapabilityError> {
-        self.runtime.unwatch(waiter, token)
-    }
-
-    /// Blocks `waiter` for up to `timeout` nanoseconds (`None` waits
-    /// indefinitely) and returns the resulting [`Event`] batch.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`CapabilityError`] if `waiter` is invalid, `timeout` is
-    /// negative or overflows, a previous work token was not consumed yet, or
-    /// the OS wait fails.
-    pub fn wait(&self, waiter: &str, timeout: Option<i64>) -> Result<Vec<Event>, CapabilityError> {
-        self.runtime.wait(waiter, timeout)
-    }
-
-    /// Consumes a [`Event::WorkReady`] `token` on `waiter` before draining the
-    /// durable work source.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`CapabilityError`] if `waiter` or `token` is invalid,
-    /// foreign, or stale, or if draining the wake socket fails.
-    pub fn consume_work(&self, waiter: &str, token: &str) -> Result<(), CapabilityError> {
-        self.runtime.consume_work(waiter, token)
     }
 
     /// Closes a live sender, receiver, or waiter handle.
@@ -408,81 +337,8 @@ impl Drop for CapabilityScope {
     }
 }
 
-/// Rollback guard that automatically closes newly minted handles (or a mutated
-/// waiter) if converting the result into a PHP return value fails or unwinds.
-///
-/// Construct with [`DeliveryGuard::new`], register up to two handle IDs via
-/// [`Self::protect`] or [`Self::protect_owned`], and call [`Self::commit`]
-/// only after the PHP return value has been written. If dropped uncommitted,
-/// every protected handle is closed automatically.
-#[must_use]
-pub struct DeliveryGuard {
-    runtime: CapabilityRuntime,
-    ids: [Option<String>; 2],
-    committed: bool,
-    _thread_bound: PhantomData<Rc<()>>,
-}
-
-impl DeliveryGuard {
-    /// Creates an empty rollback guard without heap allocation.
-    pub fn new(runtime: &CapabilityRuntime) -> Self {
-        Self {
-            runtime: runtime.clone(),
-            ids: [None, None],
-            committed: false,
-            _thread_bound: PhantomData,
-        }
-    }
-
-    /// Adds an existing handle ID to the rollback list before mutating it.
-    pub fn protect(&mut self, id: &str) {
-        self.protect_owned(id.to_owned());
-    }
-
-    /// Moves a newly created handle ID into rollback protection without
-    /// cloning, returning its slot index (`0` or `1`) for [`Self::id`].
-    ///
-    /// # Panics
-    ///
-    /// Panics if more than two handles are protected in the same guard.
-    pub fn protect_owned(&mut self, id: String) -> usize {
-        let index = self
-            .ids
-            .iter()
-            .position(Option::is_none)
-            .expect("at most two delivery capabilities");
-        self.ids[index] = Some(id);
-        index
-    }
-
-    /// Borrows the handle ID stored at `index` (from [`Self::protect_owned`]).
-    ///
-    /// # Panics
-    ///
-    /// Panics if `index` does not refer to a previously protected slot.
-    pub fn id(&self, index: usize) -> &str {
-        self.ids[index].as_deref().expect("protected capability")
-    }
-
-    /// Disarms rollback after the return value has been delivered to PHP,
-    /// keeping the protected handles open.
-    pub fn commit(mut self) {
-        self.committed = true;
-    }
-}
-
-impl Drop for DeliveryGuard {
-    fn drop(&mut self) {
-        if !self.committed {
-            for id in self.ids.iter().flatten() {
-                let _ = self.runtime.close(id);
-            }
-        }
-    }
-}
-
 /// String-handle equivalent of [`ProcessEvent`] returned by
-/// [`CapabilityRuntime::wait`] and [`CapabilityScope::wait`].
+/// [`CapabilityRuntime::wait`].
 #[derive(Debug)]
 pub enum Event {
     /// A wake notification arrived; pass `token` to

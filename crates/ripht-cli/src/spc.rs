@@ -154,7 +154,7 @@ fn is_executable(path: &Path) -> bool {
 }
 
 fn require_version(program: &Path) -> Result<(), Box<Problem>> {
-    let output = version_output(program, Duration::from_secs(10))?;
+    let output = version_output(program)?;
     if output.outcome() != Outcome::Exited(0) || output.truncated() {
         let mut problem = Problem::reported(
             "spc_version_unavailable",
@@ -193,20 +193,17 @@ pub(crate) fn installed_version(program: &Path) -> Option<String> {
     if !is_executable(program) {
         return None;
     }
-    let output = version_output(program, Duration::from_secs(10)).ok()?;
+    let output = version_output(program).ok()?;
     if output.outcome() == Outcome::Exited(0) && !output.truncated() {
         return version_from_output(&String::from_utf8_lossy(output.stdout())).map(str::to_owned);
     }
     None
 }
 
-fn version_output(
-    program: &Path,
-    timeout: Duration,
-) -> Result<ProcessResult<Vec<u8>>, Box<Problem>> {
+fn version_output(program: &Path) -> Result<ProcessResult<Vec<u8>>, Box<Problem>> {
     let command = Command::new(program)
         .arg("--version")
-        .timeout(timeout)
+        .timeout(crate::FIRST_START_TIMEOUT)
         .timeout_grace(Duration::from_secs(1))
         .output_buffer(OutputBufferPolicy::unbounded().with_max_bytes(4096));
     let runtime = tokio::runtime::Builder::new_current_thread()

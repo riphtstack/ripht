@@ -202,7 +202,6 @@ mod private_echo_worker {
                     identity,
                     status: 200,
                     headers: vec![("content-type".to_string(), "application/json".to_string())],
-                    shutdown: None,
                 },
             )?;
             write_frame(
@@ -218,7 +217,6 @@ mod private_echo_worker {
                 &WorkerResponseFrame::ResponseEnd {
                     request_id,
                     identity,
-                    shutdown: None,
                 },
             )?;
             write_frame(
@@ -227,7 +225,6 @@ mod private_echo_worker {
                     request_id,
                     identity,
                     report: WorkerExecutionReport::success(200),
-                    shutdown: None,
                 },
             )?;
         }

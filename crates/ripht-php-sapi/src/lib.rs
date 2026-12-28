@@ -25,7 +25,7 @@
 //!
 //! Calling [`Engine::execute`] starts the PHP engine automatically on first use.
 //! Startup-only settings must be applied with [`Engine::configure`] before the
-//! first [`Engine::start`], [`Engine::executor`], or execution call. Runtime
+//! first [`Engine::start`] or execution call. Runtime
 //! controls such as [`Engine::set_ini`] and [`Engine::set_trace_patterns`] do
 //! not boot PHP automatically — call `Engine::start()?` first.
 //!
@@ -116,7 +116,7 @@
 //! Enable tracing at boot with [`SapiConfig::function_tracing`]. PHP only
 //! allows registering its function observer during module startup (MINIT), so
 //! this choice is **off by default and boot-time only**: configure it before
-//! the first start, executor acquisition, or execution:
+//! the first start or execution:
 //!
 //! ```rust,no_run
 //! use ripht_php_sapi::{Engine, SapiConfig};
@@ -236,13 +236,13 @@ mod php_version {
 mod php_case_tests;
 
 pub use adapters::{
-    AdapterError, CliCommand, CliLineAction, CliRequest, CliRequestError,
-    InvalidMethod, Method, PhpSapiAdapter, WebRequest, WebRequestError,
+    CliCommand, CliLineAction, CliRequest, CliRequestError, InvalidMethod,
+    Method, WebRequest, WebRequestError,
 };
 
 pub use sapi::{
     BufferedResponseSink, CompileTransform, Compiled, Engine, ExecutionError,
-    Executor, IniDirectiveError, SapiConfig, SapiError, StreamingResponseSink,
+    IniDirectiveError, SapiConfig, SapiError, StreamingResponseSink,
     capture_process_title, native, validate_ini_directive,
 };
 
@@ -254,8 +254,8 @@ pub use execution::{
     ExecutionMessage, ExecutionOptions, ExecutionReport, ExecutionResult,
     FunctionTrace, FunctionTypes, MAX_TRACE_NODES, MAX_TRACE_PATTERNS,
     NoOpHooks, OutputAction, ResponseHeader, ResponseSink, ScriptRouter,
-    SinkResult, StreamingCallback, SyslogLevel, TraceContext, TraceError,
-    TraceNode, TracePatterns, TypeSet, ValueKind,
+    SinkResult, SyslogLevel, TraceError, TraceNode, TracePatterns, TypeSet,
+    ValueKind,
 };
 
 /// Numeric `PHP_VERSION_ID` of the statically linked PHP build (for example,
@@ -284,17 +284,16 @@ pub const PHP_VERSION: &str = php_version::LINKED_VERSION;
 /// ```
 pub mod prelude {
     pub use crate::{
-        AbortReason, AdapterError, BufferedResponseSink, CliCommand,
-        CliRequest, CliRequestError, Engine, ExecutionContext,
-        ExecutionControl, ExecutionHooks, ExecutionMessage, ExecutionOptions,
-        ExecutionReport, ExecutionResult, Executor, Method, NoOpHooks,
-        OutputAction, PhpSapiAdapter, ResponseHeader, ResponseSink, SapiConfig,
-        SapiError, SinkResult, StreamingCallback, StreamingResponseSink,
+        AbortReason, BufferedResponseSink, CliCommand, CliRequest,
+        CliRequestError, Engine, ExecutionContext, ExecutionControl,
+        ExecutionHooks, ExecutionMessage, ExecutionOptions, ExecutionReport,
+        ExecutionResult, Method, NoOpHooks, OutputAction, ResponseHeader,
+        ResponseSink, SapiConfig, SapiError, SinkResult, StreamingResponseSink,
         SyslogLevel, WebRequest, WebRequestError,
     };
     pub use crate::{
-        FunctionTrace, MAX_TRACE_NODES, MAX_TRACE_PATTERNS, TraceContext,
-        TraceError, TraceNode, TracePatterns,
+        FunctionTrace, MAX_TRACE_NODES, MAX_TRACE_PATTERNS, TraceError,
+        TraceNode, TracePatterns,
     };
 
     #[cfg(feature = "http")]

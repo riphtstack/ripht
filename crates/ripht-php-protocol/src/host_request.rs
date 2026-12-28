@@ -13,11 +13,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::frame::{
-    ProtocolError, WorkerIdentity, WorkerInputFrame, WorkerResponseFrame,
-    validate_frame_size_with_limit,
-};
-
 /// Maximum `call_id` allowed on a host request or host call (`2^48 - 1`).
 ///
 /// Kept within 48 bits so workers can pass call IDs to PHP as signed 64-bit
@@ -183,7 +178,7 @@ impl HostRefusal {
     }
 }
 
-/// Host's reply to a [`WorkerResponseFrame::HostRequest`].
+/// Host's reply to a [`WorkerResponseFrame::HostRequest`](crate::WorkerResponseFrame::HostRequest).
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum HostDecision {
@@ -203,51 +198,6 @@ pub enum HostDecision {
     Status(HostStatusFacts),
 }
 
-/// Checks that an encoded [`WorkerResponseFrame::HostRequest`] fits within
-/// [`HOST_REQUEST_FRAME_LIMIT`].
-///
-/// # Errors
-///
-/// - [`ProtocolError::FrameTooLarge`] — the encoded JSON exceeds
-///   [`HOST_REQUEST_FRAME_LIMIT`].
-/// - [`ProtocolError::Json`] — JSON encoding failed while measuring the frame.
-pub fn validate_host_request_frame_size(
-    request_id: u64,
-    identity: WorkerIdentity,
-    call_id: u64,
-    request: HostRequestKind,
-) -> Result<(), ProtocolError> {
-    validate_frame_size_with_limit(
-        &WorkerResponseFrame::HostRequest {
-            request_id,
-            identity,
-            call_id,
-            request,
-        },
-        HOST_REQUEST_FRAME_LIMIT,
-    )
-}
-
-/// Checks that an encoded [`WorkerInputFrame::HostReply`] fits within
-/// [`HOST_REPLY_FRAME_LIMIT`].
-///
-/// # Errors
-///
-/// - [`ProtocolError::FrameTooLarge`] — the encoded JSON exceeds
-///   [`HOST_REPLY_FRAME_LIMIT`].
-/// - [`ProtocolError::Json`] — JSON encoding failed while measuring the frame.
-pub fn validate_host_reply_frame_size(
-    request_id: u64,
-    identity: WorkerIdentity,
-    call_id: u64,
-    decision: HostDecision,
-) -> Result<(), ProtocolError> {
-    validate_frame_size_with_limit(
-        &WorkerInputFrame::<()>::host_reply(request_id, identity, call_id, decision),
-        HOST_REPLY_FRAME_LIMIT,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use std::num::{NonZeroU32, NonZeroU64};
@@ -255,7 +205,10 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::frame::{read_frame, write_frame};
+    use crate::frame::{
+        ProtocolError, WorkerIdentity, WorkerInputFrame, WorkerResponseFrame, read_frame,
+        validate_frame_size_with_limit, write_frame,
+    };
 
     const KINDS: [HostRequestKind; 3] = [
         HostRequestKind::Status,
@@ -524,33 +477,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_size_validators_accept_every_maximum_frame() {
-        for request in KINDS {
-            assert!(
-                validate_host_request_frame_size(
-                    u64::MAX,
-                    maximum_identity(),
-                    MAX_HOST_CALL_ID,
-                    request,
-                )
-                .is_ok()
-            );
-        }
-        for decision in every_decision() {
-            assert!(
-                validate_host_reply_frame_size(
-                    u64::MAX,
-                    maximum_identity(),
-                    MAX_HOST_CALL_ID,
-                    decision,
-                )
-                .is_ok()
-            );
-        }
-    }
-
-    /// The validators report the exact encoded length and refuse one byte over.
     #[test]
     fn the_size_gate_refuses_one_byte_over_the_bound() {
         let request = WorkerResponseFrame::HostRequest {

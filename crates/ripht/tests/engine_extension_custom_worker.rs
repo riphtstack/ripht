@@ -13,7 +13,8 @@ use ripht::Engine;
 use ripht::PhpValue;
 use ripht::advanced::execution::SapiConfig;
 use ripht::advanced::execution::native::{self, ArgInfo, Function, NativeType, ReturnValue};
-use ripht::advanced::extension::{MountPrefix, Router, native_functions, route_mounts};
+use ripht::advanced::extension::{Router, native_functions, route_mounts};
+use ripht::advanced::serve::MountPrefix;
 use ripht::execution::WebRequest;
 use ripht::extension::{
     Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,

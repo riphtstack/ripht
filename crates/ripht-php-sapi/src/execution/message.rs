@@ -2,8 +2,8 @@
 /// severe).
 ///
 /// Note that PHP's `error_log()` writes at [`SyslogLevel::Notice`] (syslog
-/// level 5 on Unix, 6 on Windows — see [`ExecutionMessage::from_syslog`]), so
-/// [`ExecutionMessage::is_error`] returns `false` for `error_log()` calls.
+/// level 5 on Unix, 6 on Windows), so [`ExecutionMessage::is_error`] returns
+/// `false` for `error_log()` calls.
 /// Check [`ExecutionMessage::is_warning_or_worse`] or inspect `level` directly
 /// when triaging diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,24 +27,6 @@ pub enum SyslogLevel {
 }
 
 impl SyslogLevel {
-    /// Converts a raw syslog priority integer to [`SyslogLevel`], clamping
-    /// values below `0` to [`Emergency`](Self::Emergency) and above `7` to
-    /// [`Debug`](Self::Debug).
-    pub fn from_raw(level: i32) -> Self {
-        match level {
-            0 => Self::Emergency,
-            1 => Self::Alert,
-            2 => Self::Critical,
-            3 => Self::Error,
-            4 => Self::Warning,
-            5 => Self::Notice,
-            6 => Self::Info,
-            7 => Self::Debug,
-            _ if level < 0 => Self::Emergency,
-            _ => Self::Debug,
-        }
-    }
-
     /// Returns `true` for [`Error`](Self::Error), [`Critical`](Self::Critical),
     /// [`Alert`](Self::Alert), or [`Emergency`](Self::Emergency).
     pub fn is_error_or_worse(&self) -> bool {
@@ -81,9 +63,20 @@ impl std::fmt::Display for SyslogLevel {
     }
 }
 
+/// Values below `0` become [`Emergency`](SyslogLevel::Emergency) and values
+/// above `7` become [`Debug`](SyslogLevel::Debug).
 impl From<i32> for SyslogLevel {
     fn from(level: i32) -> Self {
-        Self::from_raw(level)
+        match level {
+            ..=0 => Self::Emergency,
+            1 => Self::Alert,
+            2 => Self::Critical,
+            3 => Self::Error,
+            4 => Self::Warning,
+            5 => Self::Notice,
+            6 => Self::Info,
+            7.. => Self::Debug,
+        }
     }
 }
 
@@ -124,7 +117,10 @@ impl ExecutionMessage {
     /// On Unix this is a standard syslog priority; on Windows it maps PHP's
     /// `win32/syslog.h` constants (`LOG_ERR` = 4, `LOG_WARNING` = 5,
     /// `LOG_NOTICE`/`LOG_INFO`/`LOG_DEBUG` = 6, `LOG_EMERG`/`LOG_ALERT`/`LOG_CRIT` = 1).
-    pub fn from_syslog(syslog_level: i32, message: impl Into<String>) -> Self {
+    pub(crate) fn from_syslog(
+        syslog_level: i32,
+        message: impl Into<String>,
+    ) -> Self {
         Self::new(php_log_level(syslog_level), message)
     }
 
@@ -133,11 +129,6 @@ impl ExecutionMessage {
     /// [`SyslogLevel::Notice`]).
     pub fn is_error(&self) -> bool {
         self.level.is_error_or_worse()
-    }
-
-    /// Returns `true` when [`level`](Self::level) is [`SyslogLevel::Warning`].
-    pub fn is_warning(&self) -> bool {
-        matches!(self.level, SyslogLevel::Warning)
     }
 
     /// Returns `true` when [`level`](Self::level) is [`SyslogLevel::Warning`]
@@ -168,7 +159,7 @@ fn php_log_level(raw: i32) -> SyslogLevel {
 /// The level PHP's `log_message` value names on this platform.
 #[cfg(not(windows))]
 fn php_log_level(raw: i32) -> SyslogLevel {
-    SyslogLevel::from_raw(raw)
+    SyslogLevel::from(raw)
 }
 
 #[cfg(test)]

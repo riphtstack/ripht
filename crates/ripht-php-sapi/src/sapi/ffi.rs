@@ -25,7 +25,6 @@ pub const IS_TRUE: u32 = 3;
 pub const IS_LONG: u32 = 4;
 pub const IS_DOUBLE: u32 = 5;
 pub const IS_STRING: u32 = 6;
-pub const IS_STRING_EX: u32 = 6 | (1 << 2);
 pub const IS_ARRAY: u32 = 7;
 pub const IS_OBJECT: u32 = 8;
 pub const IS_RESOURCE: u32 = 9;
@@ -116,104 +115,6 @@ pub struct zval {
     pub type_info: u32,
     /// Auxiliary Zend metadata slot (`u2` in PHP's `zval` layout).
     pub _u2: u32,
-}
-
-impl zval {
-    /// Writes a PHP `int` into this `zval` slot.
-    ///
-    /// # Safety
-    ///
-    /// `self` must be an uninitialized or already-released `zval` slot; this
-    /// overwrites `value` and `type_info` without decrementing any prior
-    /// refcounted value.
-    pub unsafe fn set_long(&mut self, val: i64) {
-        self.value.lval = val;
-        self.type_info = IS_LONG;
-    }
-
-    /// Writes a PHP `bool` into this `zval` slot.
-    ///
-    /// # Safety
-    ///
-    /// `self` must be an uninitialized or already-released `zval` slot; this
-    /// overwrites `type_info` without decrementing any prior refcounted value.
-    pub unsafe fn set_bool(&mut self, val: bool) {
-        self.type_info = if val { IS_TRUE } else { IS_FALSE };
-    }
-
-    /// Writes a PHP `string` pointer into this `zval` slot, transferring
-    /// ownership of one reference count on `s` to the `zval`.
-    ///
-    /// # Safety
-    ///
-    /// `s` must point to a valid PHP [`zend_string`] allocated by PHP's
-    /// allocator, and `self` must not hold a live refcounted value that would
-    /// leak when overwritten.
-    pub unsafe fn set_string(&mut self, s: *mut zend_string) {
-        self.value.str = s;
-        self.type_info = IS_STRING_EX;
-    }
-
-    /// Writes PHP `null` into this `zval` slot.
-    ///
-    /// # Safety
-    ///
-    /// `self` must be an uninitialized or already-released `zval` slot; this
-    /// overwrites `type_info` without decrementing any prior refcounted value.
-    pub unsafe fn set_null(&mut self) {
-        self.type_info = IS_NULL;
-    }
-
-    /// Returns the low-byte Zend type tag (`Z_TYPE_P`) for this value.
-    pub fn ztype(&self) -> u32 {
-        self.type_info & 0xFF
-    }
-
-    /// Returns the integer value if this `zval` holds a PHP `int`, or `None`
-    /// for any other type.
-    ///
-    /// # Safety
-    ///
-    /// `self` must be a properly initialized PHP `zval` whose `type_info`
-    /// matches the active field of `self.value`.
-    pub unsafe fn as_long(&self) -> Option<i64> {
-        // SAFETY: The type-tag check proves the active union field is `lval`.
-        unsafe {
-            if self.ztype() == IS_LONG {
-                Some(self.value.lval)
-            } else {
-                None
-            }
-        }
-    }
-
-    /// Borrows the raw bytes of a PHP `string` value, or returns `None` if
-    /// this `zval` does not hold a non-null string.
-    ///
-    /// # Safety
-    ///
-    /// `self` must be a valid PHP `zval` whose `zend_string` remains live and
-    /// unmodified for the lifetime of the returned slice.
-    pub unsafe fn as_str(&self) -> Option<&[u8]> {
-        // SAFETY: The type-tag and null checks prove the active union field is
-        // a live zend_string whose buffer remains tied to this zval borrow.
-        unsafe {
-            if self.ztype() != 6 {
-                return None;
-            }
-
-            let s = self.value.str;
-
-            if s.is_null() {
-                return None;
-            }
-
-            let len = (*s).len;
-            let ptr = (*s).val.as_ptr().cast::<u8>();
-
-            Some(std::slice::from_raw_parts(ptr, len))
-        }
-    }
 }
 
 pub unsafe fn call_num_args(execute_data: *mut c_void) -> u32 {
@@ -677,8 +578,7 @@ pub struct zend_refcounted_h {
     pub type_info: u32,
 }
 
-/// PHP's variable-length binary-safe string allocation (`zend_string`),
-/// returned as a raw pointer by [`native::zend_string`](crate::native::zend_string).
+/// PHP's variable-length binary-safe string allocation (`zend_string`).
 ///
 /// PHP strings store their byte length explicitly alongside a trailing NUL
 /// terminator, so they may contain embedded NUL bytes.
@@ -692,38 +592,6 @@ pub struct zend_string {
     pub len: usize,
     /// Flexible trailing byte buffer (`len + 1` bytes, NUL-terminated).
     pub val: [c_char; 1],
-}
-
-// SAFETY: zend_string is variable-length (val extends past the struct).
-// Allocate with emalloc(_ZSTR_STRUCT_SIZE(len)), then memcpy.
-pub const GC_STRING: u32 = 6;
-
-pub unsafe fn zend_string_init_rust(s: &[u8]) -> *mut zend_string {
-    // SAFETY: The caller guarantees PHP's allocator is initialized. `emalloc`
-    // returns storage for the computed variable-length string, and the source
-    // slice remains live through the non-overlapping copy.
-    unsafe {
-        let struct_size = std::mem::size_of::<zend_string>() - 1 + s.len() + 1;
-        let aligned = (struct_size + 7) & !7;
-        let ptr = ripht_sapi_emalloc(aligned) as *mut zend_string;
-
-        (*ptr).gc.refcount = 1;
-        (*ptr).gc.type_info = GC_STRING | (1 << 8);
-        (*ptr).h = 0;
-        (*ptr).len = s.len();
-
-        std::ptr::copy_nonoverlapping(
-            s.as_ptr(),
-            (*ptr).val.as_mut_ptr().cast(),
-            s.len(),
-        );
-        *((*ptr)
-            .val
-            .as_mut_ptr()
-            .add(s.len())) = 0;
-
-        ptr
-    }
 }
 
 /// Pattern registration outcomes, mirroring `csrc/ripht_tracer.h`. Any other
@@ -1035,9 +903,6 @@ unsafe extern "C" {
         table: *mut *const ripht_trace_name,
     ) -> i32;
 
-    pub fn ripht_tracer_active_session() -> u64;
-    pub fn ripht_tracer_active_fiber() -> u32;
-
     /// Releases every live trace session. Recovery-only: normal execution
     /// releases one completed session at its request boundary.
     pub fn ripht_tracer_reset();
@@ -1277,14 +1142,9 @@ unsafe extern "C" {
         name_length: usize,
         orig: c_int,
     ) -> *mut c_char;
-    /// `emalloc`, called from C. The engine's `_emalloc` is ZEND_FASTCALL,
-    /// which `extern "C"` cannot call under MSVC. Must run while the engine's
-    /// allocator is initialized.
-    pub fn ripht_sapi_emalloc(size: usize) -> *mut c_void;
-
     /// Calls the engine's `zend_string_init_interned` function pointer from C,
-    /// for the same ZEND_FASTCALL reason as [`ripht_sapi_emalloc`]. Must run
-    /// after module startup, which installs the pointer.
+    /// because it is ZEND_FASTCALL, which `extern "C"` cannot call under MSVC.
+    /// Must run after module startup, which installs the pointer.
     pub fn ripht_sapi_string_init_interned(
         str: *const c_char,
         size: usize,

@@ -5,7 +5,8 @@ mod support;
 use std::error::Error;
 use std::panic::catch_unwind;
 
-use ripht::advanced::extension::{MountPrefix, MountPrefixError, Router, route_mounts, routing};
+use ripht::advanced::extension::{Router, route_mounts, routing};
+use ripht::advanced::serve::{MountPrefix, MountPrefixError, RouteMount};
 use ripht::extension::{
     Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionRegistry,
     ExtensionVersion, RegisteredExtensions,
@@ -286,8 +287,8 @@ fn an_empty_registration_offers_no_mounts() {
 }
 
 #[test]
-fn routes_are_built_from_the_advanced_extension_module_alone() {
-    let mount = ripht::advanced::extension::RouteMount::new(
+fn a_route_mount_is_built_from_its_prefix_and_router() {
+    let mount = RouteMount::new(
         MountPrefix::new("/built").expect("the prefix is valid"),
         owning_a_route(),
     );

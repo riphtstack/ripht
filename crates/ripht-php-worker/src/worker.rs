@@ -37,8 +37,7 @@
 //! - a **bootstrap** closure that configures `php.ini`, starts [`Engine`],
 //!   registers native functions/extensions, and returns a [`WorkerEngine`],
 //! - optional **response buffer limit**, **extension fingerprint**,
-//!   **shutdown relay source**, **on-ready**, **request scope**, and
-//!   **after-request** hooks.
+//!   **on-ready**, **request scope**, and **after-request** hooks.
 
 use std::any::Any;
 use std::error::Error as StdError;
@@ -58,8 +57,8 @@ use crate::{
 };
 use ripht_php_protocol::PhpRequestFrame;
 use ripht_php_protocol::{
-    PROTOCOL_VERSION, ShutdownRelay, WorkerExecutionReport, WorkerIdentity, WorkerInit,
-    WorkerReady, WorkerRuntimeIdentity, WorkerStartupFailed, read_frame, write_frame,
+    PROTOCOL_VERSION, WorkerExecutionReport, WorkerIdentity, WorkerInit, WorkerReady,
+    WorkerRuntimeIdentity, WorkerStartupFailed, read_frame, write_frame,
 };
 
 /// Environment variable that marks a process as a Ripht worker.
@@ -224,13 +223,10 @@ pub struct PhpWorker<I, B> {
 struct RequestLoop {
     buffer_limit: usize,
     extensions: String,
-    relay: Option<RelaySource>,
     request_scope: Option<RequestScopeFactory>,
     on_ready: Option<Box<dyn FnOnce() + Send + Sync>>,
     after_request: Option<AfterRequest>,
 }
-
-type RelaySource = Arc<dyn Fn() -> io::Result<Option<ShutdownRelay>> + Send + Sync>;
 
 type RequestScope = Box<dyn Any>;
 
@@ -254,7 +250,6 @@ where
             requests: RequestLoop {
                 buffer_limit: DEFAULT_RESPONSE_BUFFER_LIMIT,
                 extensions: String::new(),
-                relay: None,
                 request_scope: None,
                 on_ready: None,
                 after_request: None,
@@ -338,20 +333,6 @@ where
                 .map(|scope| Box::new(scope) as RequestScope)
                 .map_err(|error| Box::new(error) as Box<dyn StdError + Send + Sync>)
         }));
-        self
-    }
-
-    /// Attaches a callback that reads the worker's local shutdown state for
-    /// each response frame that carries shutdown metadata.
-    ///
-    /// Sampled on every `Head`, `ResponseEnd`, and `RequestDone` frame so a
-    /// shutdown requested from PHP reaches the host promptly.
-    #[must_use]
-    pub fn shutdown_relay_source(
-        mut self,
-        source: impl Fn() -> io::Result<Option<ShutdownRelay>> + Send + Sync + 'static,
-    ) -> Self {
-        self.requests.relay = Some(Arc::new(source));
         self
     }
 
@@ -500,11 +481,6 @@ impl RequestLoop {
                 request_identity,
                 self.buffer_limit,
             );
-
-            if let Some(relay) = &self.relay {
-                let relay = Arc::clone(relay);
-                session = session.with_shutdown_relay_source(move || relay())?;
-            }
 
             // The port writes through the session's writer, so it is attached
             // once the session is fully configured. The request drops it when
@@ -1041,8 +1017,8 @@ mod tests {
         assert!(matches!(
             check_protocol(PROTOCOL_VERSION - 1),
             Err(WorkerError::ProtocolVersion {
-                expected: 11,
-                actual: 10
+                expected: 12,
+                actual: 11
             })
         ));
     }

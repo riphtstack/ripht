@@ -18,6 +18,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::access::{AccessObserver, ObserverLease, next_request_id};
 use crate::host_call::HostCalls;
+use crate::pool::WorkerPool;
 use crate::runtime::{
     RuntimeError, WorkerCommand, WorkerRequestControl, encode_trace_configuration,
 };
@@ -27,30 +28,13 @@ use crate::traced_slots::TraceSample;
 use crate::{
     ControlSnapshot, FactPublisher, FactSubscriber, HOST_FACT_CAPACITY, HostSnapshot,
     HostSnapshotChange, HostSnapshotCursor, HostSnapshotUnavailable, PoolConfig, RequestId,
-    ServePlan, ServeRequest, ServeResolver, ShutdownRequest, WorkerCount, WorkerPool, WorkerState,
+    ServePlan, ServeRequest, ServeResolver, ShutdownRequest, WorkerCount, WorkerState,
     fact_channel,
 };
 use ripht_php_protocol::{
     DEFAULT_FRAME_LIMIT, ProtocolError, TraceFunctionTypes, WorkerIdentity, WorkerResponseFrame,
     validate_worker_request_size_with_limit,
 };
-
-/// Shutdown progress reported by a PHP worker while a request is finishing.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-pub struct PhpShutdownState {
-    /// Human-readable reason for the shutdown, if supplied.
-    pub reason: Option<String>,
-    /// Origin of the shutdown notice reported by the worker.
-    pub source: Option<String>,
-    /// Remaining nanoseconds until graceful cancellation begins.
-    pub graceful_remaining_ns: Option<u64>,
-    /// Remaining nanoseconds until forced termination begins.
-    pub hard_remaining_ns: Option<u64>,
-    /// `true` when active PHP execution is being cancelled.
-    pub cancel: bool,
-    /// `true` when the worker must terminate immediately.
-    pub force: bool,
-}
 
 /// Reason a PHP response stopped before finishing normally.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -343,8 +327,6 @@ pub enum PhpResponseEvent {
         status: u16,
         /// Response headers in the order PHP emitted them.
         headers: Vec<(String, String)>,
-        /// Shutdown notice relayed by the worker, if any.
-        shutdown: Option<PhpShutdownState>,
     },
     /// One chunk of response body bytes written by PHP.
     Body {
@@ -354,10 +336,7 @@ pub enum PhpResponseEvent {
     /// Flush barrier triggered by PHP `flush()` on a streamed response.
     Flush,
     /// End of the HTTP response body (PHP may continue running after `fastcgi_finish_request()`).
-    ResponseEnd {
-        /// Shutdown notice relayed by the worker, if any.
-        shutdown: Option<PhpShutdownState>,
-    },
+    ResponseEnd,
     /// A development-server router script returned `false`, asking the host to
     /// serve the target file or error page directly.
     RouterDeclined,
@@ -377,8 +356,6 @@ pub enum PhpResponseEvent {
     RequestDone {
         /// Execution summary for the request.
         report: PhpExecutionReport,
-        /// Shutdown notice relayed by the worker, if any.
-        shutdown: Option<PhpShutdownState>,
     },
 }
 
@@ -398,22 +375,16 @@ impl PhpResponseEvent {
                 return Err(ProtocolError::UnsupportedFrame { kind: frame.kind() });
             }
             WorkerResponseFrame::Head {
-                status,
-                headers,
-                shutdown,
-                ..
+                status, headers, ..
             } => Self::Head {
                 status: *status,
                 headers: headers.clone(),
-                shutdown: shutdown.as_ref().map(PhpShutdownState::from_wire),
             },
             WorkerResponseFrame::Body { bytes, .. } => Self::Body {
                 bytes: bytes.clone(),
             },
             WorkerResponseFrame::Flush { .. } => Self::Flush,
-            WorkerResponseFrame::ResponseEnd { shutdown, .. } => Self::ResponseEnd {
-                shutdown: shutdown.as_ref().map(PhpShutdownState::from_wire),
-            },
+            WorkerResponseFrame::ResponseEnd { .. } => Self::ResponseEnd,
             WorkerResponseFrame::RouterDeclined { .. } => Self::RouterDeclined,
             WorkerResponseFrame::ResponseAbort { reason, .. } => Self::ResponseAbort {
                 reason: PhpAbortReason::from_wire(*reason),
@@ -445,26 +416,10 @@ impl PhpResponseEvent {
                     types: types.clone(),
                 },
             },
-            WorkerResponseFrame::RequestDone {
-                report, shutdown, ..
-            } => Self::RequestDone {
+            WorkerResponseFrame::RequestDone { report, .. } => Self::RequestDone {
                 report: PhpExecutionReport::from_wire(report),
-                shutdown: shutdown.as_ref().map(PhpShutdownState::from_wire),
             },
         })
-    }
-}
-
-impl PhpShutdownState {
-    pub(crate) fn from_wire(value: &ripht_php_protocol::ShutdownRelay) -> Self {
-        Self {
-            reason: value.reason.clone(),
-            source: value.source.clone(),
-            graceful_remaining_ns: value.graceful_remaining_ns,
-            hard_remaining_ns: value.hard_remaining_ns,
-            cancel: value.cancel,
-            force: value.force,
-        }
     }
 }
 
@@ -835,8 +790,8 @@ where
     /// Starts every configured worker slot and also returns a [`FactSubscriber`]
     /// that captures worker startup events.
     ///
-    /// Subscriptions created later with [`Self::subscribe_facts`] start at the
-    /// moment of subscription and do not replay startup events.
+    /// Subscriptions created later with [`ServerControl::subscribe_facts`]
+    /// start at the moment of subscription and do not replay startup events.
     ///
     /// # Errors
     ///
@@ -959,17 +914,12 @@ where
         ))
     }
 
-    /// Subscribes to facts published after this call.
-    #[must_use]
-    pub fn subscribe_facts(&self) -> FactSubscriber {
-        self.server_control.subscribe_facts()
-    }
-
     pub(crate) fn fact_publisher(&self) -> FactPublisher {
         self.server_control.fact_publisher()
     }
 
-    /// Returns payload-independent observation and lifecycle authority.
+    /// Returns the [`ServerControl`] that subscribes to facts, rolls workers and
+    /// stops this host.
     #[must_use]
     pub fn control(&self) -> ServerControl {
         self.server_control.clone()
@@ -1196,33 +1146,6 @@ where
     /// Returns a typed reason when no complete current snapshot is available.
     pub fn snapshot(&self) -> Result<Arc<HostSnapshot>, HostSnapshotUnavailable> {
         self.server_control.snapshot()
-    }
-
-    /// Reports whether the latest complete snapshot is newer than `cursor`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HostSnapshotUnavailable::ForeignCursor`] when the cursor came
-    /// from another host, [`HostSnapshotUnavailable::Stale`] when it is ahead,
-    /// or the same unavailability reported by [`Self::snapshot`].
-    pub fn snapshot_after(
-        &self,
-        cursor: &HostSnapshotCursor,
-    ) -> Result<HostSnapshotChange, HostSnapshotUnavailable> {
-        self.server_control.snapshot_after(cursor)
-    }
-
-    /// Stops attached listener acceptance and begins or tightens shutdown.
-    pub async fn request_shutdown(
-        &self,
-        request: ShutdownRequest,
-    ) -> Result<ControlSnapshot, RuntimeError> {
-        self.server_control.request_shutdown(request).await
-    }
-
-    /// Waits until all exact child processes are reaped.
-    pub async fn wait_stopped(&self) -> Result<ShutdownOutcome, RuntimeError> {
-        self.server_control.wait_stopped().await
     }
 
     /// Requests shutdown and waits until all exact child processes are reaped.
@@ -1513,8 +1436,9 @@ fn reserve_admission(
     timeout: Duration,
 ) -> Result<AdmissionReservation, RuntimeError> {
     let permit = capacity.try_acquire()?;
-    let deadline = crate::lifecycle::tokio_deadline_after(tokio::time::Instant::now(), timeout)
-        .map_err(|_| RuntimeError::DeadlineOverflow(crate::TimeoutPhase::Request))?;
+    let deadline = tokio::time::Instant::now()
+        .checked_add(timeout)
+        .ok_or(RuntimeError::DeadlineOverflow(crate::TimeoutPhase::Request))?;
 
     Ok(AdmissionReservation { permit, deadline })
 }

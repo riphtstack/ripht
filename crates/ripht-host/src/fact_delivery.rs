@@ -1,8 +1,7 @@
 //! Live event stream published by a running host.
 //!
 //! Subscribe through [`ServerControl::subscribe_facts`](crate::ServerControl::subscribe_facts)
-//! or [`HostRuntime::subscribe_facts`](crate::HostRuntime::subscribe_facts) to
-//! receive [`HostFact`] values as requests finish, PHP call trees arrive,
+//! to receive [`HostFact`] values as requests finish, PHP call trees arrive,
 //! workers change state or exit, and shutdown progresses.
 //!
 //! Publishing never blocks request handling. Each subscriber gets a bounded

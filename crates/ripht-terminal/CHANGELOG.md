@@ -5,6 +5,7 @@
 ### Removed
 
 - `TerminalInput::restore`. Use `TerminalInput::suspend`, which does the same.
+- `DRAIN_BOUND`. `TerminalOutput::write_all` waits up to one second.
 
 ## [0.4.0-beta.13] - 2026-12-28
 

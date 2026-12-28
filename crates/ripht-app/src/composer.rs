@@ -99,7 +99,6 @@ pub struct ComposerProject {
     autoload: ComposerAutoload,
     development_autoload: ComposerAutoload,
     requirements: Vec<Requirement>,
-    requirement_names: Vec<(String, RequirementScope)>,
 }
 
 impl ComposerProject {
@@ -131,7 +130,7 @@ impl ComposerProject {
             .map(str::to_owned);
         let autoload = parse_autoload(root, manifest.get("autoload"));
         let development_autoload = parse_autoload(root, manifest.get("autoload-dev"));
-        let (requirements, requirement_names) = parse_requirements(&manifest);
+        let requirements = parse_requirements(&manifest);
 
         Ok((
             Self {
@@ -141,7 +140,6 @@ impl ComposerProject {
                 autoload,
                 development_autoload,
                 requirements,
-                requirement_names,
             },
             contents.into_bytes(),
         ))
@@ -178,15 +176,6 @@ impl ComposerProject {
     /// `"require-dev"`.
     pub fn requirements(&self) -> &[Requirement] {
         &self.requirements
-    }
-
-    /// Reports whether `package` appears as a key in `require`
-    /// ([`RequirementScope::Production`]) or `require-dev`
-    /// ([`RequirementScope::Development`]).
-    pub fn declares_requirement(&self, package: &str, scope: RequirementScope) -> bool {
-        self.requirement_names
-            .iter()
-            .any(|(name, declared_scope)| name == package && *declared_scope == scope)
     }
 }
 
@@ -259,9 +248,8 @@ fn strings(value: &Value) -> Vec<&str> {
     }
 }
 
-fn parse_requirements(manifest: &Value) -> (Vec<Requirement>, Vec<(String, RequirementScope)>) {
+fn parse_requirements(manifest: &Value) -> Vec<Requirement> {
     let mut requirements = Vec::new();
-    let mut names = Vec::new();
 
     for (key, scope) in [
         ("require", RequirementScope::Production),
@@ -271,7 +259,6 @@ fn parse_requirements(manifest: &Value) -> (Vec<Requirement>, Vec<(String, Requi
             continue;
         };
 
-        names.extend(entries.keys().cloned().map(|package| (package, scope)));
         requirements.extend(entries.iter().filter_map(|(package, value)| {
             value
                 .as_str()
@@ -279,5 +266,5 @@ fn parse_requirements(manifest: &Value) -> (Vec<Requirement>, Vec<(String, Requi
         }));
     }
 
-    (requirements, names)
+    requirements
 }

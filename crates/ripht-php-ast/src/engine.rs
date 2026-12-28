@@ -79,11 +79,6 @@ impl SourceEngine {
         SourceEngineBuilder::default()
     }
 
-    /// Returns the OS process ID that created this engine.
-    pub fn process_id(&self) -> u32 {
-        self.process_id
-    }
-
     /// Returns `true` if this engine was created by the current OS process.
     ///
     /// When `false` (for example, in a child process after `fork`), project indexing calls return
@@ -525,19 +520,6 @@ impl ProjectIndex {
         }
     }
 
-    /// Returns borrowed PHP type records matching `query` without cloning them.
-    ///
-    /// Relationship filters such as [`TypeQuery::implements`] walk `implements` and `extends`
-    /// chains across every type in this snapshot.
-    pub fn types_matching(&self, query: &TypeQuery) -> Vec<&super::records::TypeRecord> {
-        let types_by_fqn = self.types_by_fqn();
-
-        self.types()
-            .iter()
-            .filter(|record| query.matches(record, &types_by_fqn))
-            .collect()
-    }
-
     /// Returns a serializable [`TypeQueryPayload`] containing all PHP types matching `query`.
     ///
     /// When no types match and a relationship filter (`extends`, `implements`, `trait_name`, or
@@ -681,18 +663,12 @@ impl<'a> JsonSourceAdapter<'a> {
     /// Parses `request_json` as a [`SourceRequest`], runs it against the engine, and returns the
     /// serialized JSON response.
     ///
-    /// Malformed requests and runtime failures are returned as JSON [`ErrorPayload`] envelopes
-    /// with `"ok": false` rather than panicking.
+    /// A malformed request or a failure returns a JSON object with `"ok": false` and a
+    /// `"message"`.
     pub fn dispatch(self, request_json: &str) -> String {
-        self.dispatch_named("source query", request_json)
-    }
-
-    /// Same as [`dispatch`](Self::dispatch), but prefixes JSON parse error messages with `label`
-    /// (producing `"invalid <label> request: ..."`).
-    pub fn dispatch_named(self, label: &str, request_json: &str) -> String {
         let request = match serde_json::from_str::<SourceRequest>(request_json) {
             Ok(request) => request,
-            Err(error) => return error_json(format!("invalid {label} request: {error}")),
+            Err(error) => return error_json(format!("invalid source query request: {error}")),
         };
 
         match self.engine.dispatch(request) {
@@ -813,19 +789,8 @@ impl Default for SourceEngineBuilder {
     }
 }
 
-/// Runs a single JSON-encoded [`SourceRequest`] using a fresh default [`SourceEngine`].
-///
-/// For repeated queries against the same project, build one [`SourceEngine`] and reuse
-/// [`JsonSourceAdapter`] so cached project indexes are shared across requests.
-pub fn dispatch_query_json(request_json: &str) -> String {
-    match SourceEngine::builder().build() {
-        Ok(engine) => JsonSourceAdapter::new(&engine).dispatch(request_json),
-        Err(error) => error_json(error.to_string()),
-    }
-}
-
 /// Encodes `message` as a JSON [`ErrorPayload`] with `"ok": false`.
-pub fn error_json(message: impl Into<String>) -> String {
+pub(crate) fn error_json(message: impl Into<String>) -> String {
     serde_json::to_string(&ErrorPayload {
         meta: SourceMetadata::source("error".to_string()),
         ok: false,

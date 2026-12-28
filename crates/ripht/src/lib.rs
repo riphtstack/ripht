@@ -387,14 +387,12 @@ pub mod ast {
 
     pub use ripht_php_ast::{
         CodeNodeRecord, DeclarationKind, DeclarationQuery, DeclarationQueryPayload,
-        DeclarationRecord, DiagnosticLocation, DiagnosticLocationError, DiagnosticProvenance,
-        DiagnosticRecord, DiagnosticRecordError, DiagnosticRecordField, DiagnosticSeverity,
-        DiagnosticSource, DiagnosticSpan, InvalidRootReason, NodeQuery, NodeQueryPayload,
-        ParseErrorRecord, ParsePayload, ProjectIndexPayload, ReferenceQuery, ReferenceQueryPayload,
-        ReferenceRecord, SignatureParameterRecord, SourceError, SourceFactQuery,
-        SourceFactQueryPayload, SourceFactRecord, SourceFileIdentityRecord, SourceFileRecord,
-        SourceInputError, SourceMetadata, SpanRecord, TokenQuery, TokenQueryPayload, TokenRecord,
-        TypeQuery, TypeQueryPayload, TypeQueryWarningRecord, TypeRecord,
+        DeclarationRecord, InvalidRootReason, NodeQuery, NodeQueryPayload, ParseErrorRecord,
+        ParsePayload, ProjectIndexPayload, ReferenceQuery, ReferenceQueryPayload, ReferenceRecord,
+        SignatureParameterRecord, SourceError, SourceFactQuery, SourceFactQueryPayload,
+        SourceFactRecord, SourceFileIdentityRecord, SourceFileRecord, SourceInputError,
+        SourceMetadata, SpanRecord, TokenQuery, TokenQueryPayload, TokenRecord, TypeQuery,
+        TypeQueryPayload, TypeQueryWarningRecord, TypeRecord,
     };
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -413,9 +411,9 @@ pub mod execution {
     pub use ripht_php_sapi::{
         AbortReason, CliCommand, CliLineAction, CliRequest, CliRequestError, ExecutionContext,
         ExecutionError, ExecutionMessage, ExecutionReport, ExecutionResult, FunctionTrace,
-        FunctionTypes, InvalidMethod, Method, PHP_VERSION, ResponseHeader, SyslogLevel,
-        TraceContext, TraceError, TraceNode, TracePatterns, TypeSet, ValueKind, WebRequest,
-        WebRequestError, from_http_parts, from_http_request,
+        FunctionTypes, InvalidMethod, Method, PHP_VERSION, ResponseHeader, SyslogLevel, TraceError,
+        TraceNode, TracePatterns, TypeSet, ValueKind, WebRequest, WebRequestError, from_http_parts,
+        from_http_request,
     };
 }
 
@@ -646,10 +644,10 @@ pub mod host {
     pub use ripht_host::{
         ControlSnapshot, FactReceiveError, FactSubscriber, HostFact, HostSnapshot,
         HostSnapshotChange, HostSnapshotCursor, HostSnapshotState, HostSnapshotUnavailable,
-        PhpAbortReason, PhpExecutionMessage, PhpExecutionReport, PhpMessageLevel, PhpShutdownState,
-        PhpTrace, PhpTraceNode, RequestCompletion, RequestId, RequestOutcome, RequestRoute,
-        RequestTrace, TraceFunctionTypes, TraceTypeSet, TraceValueKind, WorkerExit, WorkerIdentity,
-        WorkerState, WorkerStatus,
+        PhpAbortReason, PhpExecutionMessage, PhpExecutionReport, PhpMessageLevel, PhpTrace,
+        PhpTraceNode, RequestCompletion, RequestId, RequestOutcome, RequestRoute, RequestTrace,
+        TraceFunctionTypes, TraceTypeSet, TraceValueKind, WorkerExit, WorkerIdentity, WorkerState,
+        WorkerStatus,
     };
 
     #[cfg(unix)]
@@ -688,7 +686,7 @@ pub mod advanced {
     pub mod ast {
         pub use ripht_php_ast::{
             JsonSourceAdapter, ProjectSourcePolicy, SourceEngineBuilder, SourceFactPolicy,
-            SourceRequest, dispatch_query_json, error_json, final_expression_range,
+            SourceRequest, final_expression_range,
         };
 
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -719,11 +717,10 @@ pub mod advanced {
     #[cfg(feature = "run")]
     pub mod execution {
         pub use ripht_php_sapi::{
-            AdapterError, BufferedResponseSink, CompileTransform, Compiled, ExecutionControl,
-            ExecutionHooks, ExecutionOptions, Executor, IniDirectiveError, MAX_TRACE_NODES,
-            MAX_TRACE_PATTERNS, NoOpHooks, OutputAction, PHP_VERSION_ID, PhpSapiAdapter,
-            ResponseSink, SapiConfig, SapiError, SinkResult, StreamingCallback,
-            StreamingResponseSink, TraceError, TracePatterns, validate_ini_directive,
+            BufferedResponseSink, CompileTransform, Compiled, ExecutionControl, ExecutionHooks,
+            ExecutionOptions, IniDirectiveError, MAX_TRACE_NODES, MAX_TRACE_PATTERNS, NoOpHooks,
+            OutputAction, PHP_VERSION_ID, ResponseSink, SapiConfig, SapiError, SinkResult,
+            StreamingResponseSink, validate_ini_directive,
         };
 
         #[doc(hidden)]
@@ -734,10 +731,10 @@ pub mod advanced {
         pub mod native {
             pub use ripht_php_sapi::native::{
                 ArgInfo, Call, Class, Function, Handler, NativeError, NativeResult, NativeType,
-                OwnedClass, OwnedFunction, PhpKey, PhpResult, ReturnValue, ZendType, ZvalRef,
+                OwnedClass, OwnedFunction, PhpKey, PhpResult, ReturnValue, ZvalRef,
                 builtin_function_names, class_declared, class_name_problem, configure,
                 configure_classes, configure_owned, configure_owned_classes, configure_startup,
-                invoke, invoke_throwing, zend_string,
+                invoke, invoke_throwing,
             };
         }
     }
@@ -746,9 +743,9 @@ pub mod advanced {
     ///
     /// Includes the per-capability registries (`HostRegistry`, `PhpRegistry`,
     /// `OffloadRegistry` + `OffloadJob`, `DuplexRegistry` + `DuplexSocket`, and
-    /// `HostCallRegistry` + `HostCall`), routing types (`MountPrefix`,
-    /// `Router`, `routing`, `Bytes`), extraction helpers for custom hosts and
-    /// workers (`native_functions`, `owned_native_functions`, `route_mounts`,
+    /// `HostCallRegistry` + `HostCall`), routing types (`Router`, `routing`,
+    /// `Bytes`), extraction helpers for custom hosts and workers
+    /// (`native_functions`, `owned_native_functions`, `route_mounts`,
     /// `host_calls`, `worker_fingerprint`), and the opt-in built-in extensions
     /// `RuntimeFloorExtension`, `HostControlExtension`, and
     /// `HeldStreamsExtension`.
@@ -803,9 +800,9 @@ pub mod advanced {
             any(target_os = "linux", target_os = "macos")
         ))]
         pub use crate::extension::floor::{
-            CapabilityError, CapabilityEvent, CapabilityScope, EngineProcess, EngineProcessError,
-            FingerprintSecret, ForkBoot, RuntimeFloorExtension, SecretError, SignalEndpoint,
-            SignalShutdown, SignalShutdownWatch, SignalStop, SignalWatch, exit_by_signal,
+            CapabilityError, CapabilityScope, EngineProcess, EngineProcessError, FingerprintSecret,
+            ForkBoot, RuntimeFloorExtension, SecretError, SignalEndpoint, SignalShutdown,
+            SignalShutdownWatch, SignalStop, SignalWatch, exit_by_signal,
         };
 
         /// The offload job registry handle and the job type it registers.
@@ -820,11 +817,6 @@ pub mod advanced {
             EngineProcess, EngineProcessError, FingerprintSecret, ForkBoot, RuntimeFloorExtension,
             SecretError, SignalShutdown, SignalStop,
         };
-
-        /// The validated route prefix a mount is served under, its error, and
-        /// the prefix-and-router pair the host consumes.
-        #[cfg(feature = "serve")]
-        pub use ripht_host::{MountPrefix, MountPrefixError, RouteMount};
 
         /// The router type and route builders extension routes are made with.
         #[cfg(feature = "serve")]
@@ -937,20 +929,18 @@ pub mod advanced {
         };
         pub use ripht_host::ListenerSource;
         pub use ripht_host::{
-            AdmissionError, CompletionAction, ConnectionMetadata, ControlError, DeadlineError,
-            DynamicRequest, ExitAction, FactChannelError, FactPublishOutcome, FactPublisher,
-            ForwardedHeader, HOST_FACT_CAPACITY, HiddenFiles, HostControl, HostRouterConfig,
-            HostRouterConfigError, HostRuntime, Job, Lease, MAX_FACT_CAPACITY, MountPrefix,
-            MountPrefixError, PhaseDeadline, PhpPlan, PhpRequestPayload, PhpResponseEvent,
-            PoolBuildError, PoolConfig, PoolConfigBuilder, PoolConfigError, PoolError,
-            PrecompressedEncoding, ProxyNetwork, ProxyNetworkError, PublicRoot,
-            RequestProjectionError, ResolverBuildError, ResolverConfig, RestartPolicy, RouteMount,
-            RouteMountError, RuntimeAdapter, ScriptPath, ServeMode, ServePlan, ServeRequest,
-            ServeResolver, ServerBuilder, SharedHostRuntime, StaticFileError, StaticPlan,
-            StatusBody, SymlinkPolicy, TimeoutPhase, TrustedProxies, WorkerControlAction,
-            WorkerCount, WorkerMemoryPolicy, WorkerMemoryPolicyError, WorkerPool,
-            WorkerProtocolError, WorkerRequestControl, fact_channel, host_router, project_request,
-            serve_router, static_response,
+            AdmissionError, ConnectionMetadata, ControlError, DynamicRequest, FactChannelError,
+            FactPublishOutcome, FactPublisher, ForwardedHeader, HOST_FACT_CAPACITY, HiddenFiles,
+            HostRouterConfig, HostRouterConfigError, HostRuntime, MAX_FACT_CAPACITY, MountPrefix,
+            MountPrefixError, PhpPlan, PhpRequestPayload, PhpResponseEvent, PoolBuildError,
+            PoolConfig, PoolConfigBuilder, PoolConfigError, PoolError, PrecompressedEncoding,
+            ProxyNetwork, ProxyNetworkError, PublicRoot, RequestProjectionError,
+            ResolverBuildError, ResolverConfig, RestartPolicy, RouteMount, RouteMountError,
+            RuntimeAdapter, ScriptPath, ServeMode, ServePlan, ServeRequest, ServeResolver,
+            ServerBuilder, SharedHostRuntime, StaticFileError, StaticPlan, StatusBody,
+            SymlinkPolicy, TimeoutPhase, TrustedProxies, WorkerControlAction, WorkerCount,
+            WorkerMemoryPolicy, WorkerMemoryPolicyError, WorkerProtocolError, WorkerRequestControl,
+            fact_channel, host_router, project_request, serve_router, static_response,
         };
 
         /// Generic child-service lifecycle.
@@ -989,9 +979,8 @@ pub mod advanced {
         /// Ordinary PHP worker bootstrap.
         pub mod worker {
             pub use ripht_php_worker::{
-                DEFAULT_RESPONSE_BUFFER_LIMIT, PhpWorker, ShutdownRelay, WORKER_ENV, WORKER_TOKEN,
-                WorkerEngine, WorkerError, WorkerInputError, WorkerResponseError,
-                trace_observer_requested,
+                DEFAULT_RESPONSE_BUFFER_LIMIT, PhpWorker, WORKER_ENV, WORKER_TOKEN, WorkerEngine,
+                WorkerError, WorkerInputError, WorkerResponseError, trace_observer_requested,
             };
         }
     }

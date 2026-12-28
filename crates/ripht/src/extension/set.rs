@@ -1,9 +1,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use super::descriptor::{
-    Capability, CapabilitySet, ExtensionDescriptor, ExtensionName, REGISTRY_API,
-};
+use super::descriptor::{Capability, CapabilitySet, ExtensionDescriptor, ExtensionName};
 #[cfg(feature = "native-functions")]
 use super::duplex::DuplexRegistrations;
 use super::error::ExtensionError;
@@ -402,14 +400,6 @@ fn check_unique_names(entries: &[Entry]) -> Result<(), ExtensionError> {
 }
 
 fn check_descriptor(descriptor: &ExtensionDescriptor) -> Result<(), ExtensionError> {
-    if descriptor.registry_api() != REGISTRY_API {
-        return Err(ExtensionError::IncompatibleRegistryApi {
-            extension: descriptor.name().clone(),
-            declared: descriptor.registry_api(),
-            supported: REGISTRY_API,
-        });
-    }
-
     for capability in descriptor.capabilities().iter() {
         check_capability(descriptor.name(), capability)?;
     }
@@ -427,12 +417,6 @@ fn check_capability(
         Capability::Duplex => cfg!(feature = "native-functions"),
         Capability::Offload => cfg!(feature = "native-functions"),
         Capability::HostCall => cfg!(feature = "serve"),
-        Capability::Commands | Capability::Build => {
-            return Err(ExtensionError::UnsupportedCapability {
-                extension: extension.clone(),
-                capability,
-            });
-        }
     };
 
     if compiled {

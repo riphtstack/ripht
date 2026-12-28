@@ -1,9 +1,5 @@
 //! Streams PHP output chunk-by-chunk using `execute_streaming`.
 //!
-//! This is the direct streaming path. (`StreamingCallback` + hooks exists
-//! too, but its closure runs once with the full buffered output — prefer
-//! this API when you want real chunks.)
-//!
 //! Run: `cargo run --example streaming_output`
 
 use std::path::PathBuf;

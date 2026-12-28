@@ -2,8 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// A JSON-serializable command accepted by [`JsonSourceAdapter`](crate::JsonSourceAdapter) and
-/// [`dispatch_query_json`](crate::dispatch_query_json).
+/// A JSON command accepted by [`JsonSourceAdapter`](crate::JsonSourceAdapter).
 ///
 /// Serializes with an `"op"` tag in `snake_case` (for example, `{"op": "parse_source", ...}` or
 /// `{"op": "query_declarations", ...}`).

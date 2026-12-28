@@ -134,7 +134,7 @@ pub(crate) enum FailedSpawnOwnership {
 }
 
 /// One queued request waiting to be leased to an idle worker.
-pub struct Job<T> {
+pub(crate) struct Job<T> {
     /// Host-unique request identifier.
     pub request_id: u64,
     /// Request payload handed to the worker transport.
@@ -142,7 +142,7 @@ pub struct Job<T> {
 }
 
 /// Exclusive assignment of one [`Job`] to one exact worker process generation.
-pub struct Lease<T> {
+pub(crate) struct Lease<T> {
     /// Slot, generation, and PID of the worker executing this request.
     pub worker: WorkerIdentity,
     /// Assigned request.
@@ -150,7 +150,7 @@ pub struct Lease<T> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Reason [`WorkerPool::admit`] refused a new request (mapped to `503 Service Unavailable` by [`host_router`](crate::host_router)).
+/// Reason the host refused a new request (mapped to `503 Service Unavailable` by [`host_router`](crate::host_router)).
 #[non_exhaustive]
 pub enum AdmissionError {
     /// The host is draining or shutting down and no longer accepts new requests.
@@ -228,7 +228,7 @@ impl std::error::Error for PoolError {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// What the host should do with a worker process after a request finishes.
 #[non_exhaustive]
-pub enum CompletionAction {
+pub(crate) enum CompletionAction {
     /// Keep the worker alive and lease the next request to it.
     Reuse,
     /// Stop this worker and spawn a fresh replacement (for example `max_requests`
@@ -243,7 +243,7 @@ pub enum CompletionAction {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Whether the host should spawn a replacement after a worker process exits.
-pub enum ExitAction {
+pub(crate) enum ExitAction {
     /// Spawn a new worker process assigned `generation`.
     Restart {
         /// Next monotonic generation number for this slot.
@@ -272,7 +272,7 @@ pub enum WorkerExit {
 ///
 /// Typical lifecycle for one request:
 ///
-/// 1. [`Self::admit`] — enqueue the request (fails with [`AdmissionError::QueueFull`]
+/// 1. [`Self::admit_reserved`] — enqueue the request (fails with [`AdmissionError::QueueFull`]
 ///    when the queue is full or [`AdmissionError::Draining`] during shutdown).
 /// 2. [`Self::mark_ready`] — mark a starting slot idle once its worker handshake succeeds.
 /// 3. [`Self::lease_next`] — hand the oldest queued request to an idle slot.
@@ -280,7 +280,7 @@ pub enum WorkerExit {
 ///    [`CompletionAction`] (`Reuse`, `Recycle`, `Retire`, or `Stop`).
 /// 5. [`Self::worker_exited`] — record a worker process exit (at any time,
 ///    including a mid-request crash) and inspect [`ExitAction`].
-pub struct WorkerPool<T> {
+pub(crate) struct WorkerPool<T> {
     config: PoolConfig,
     queue: VecDeque<Job<T>>,
     slots: Vec<WorkerSlot>,
@@ -355,28 +355,14 @@ impl<T> WorkerPool<T> {
         }
     }
 
-    /// Admits a job when the host is running and queue capacity remains.
+    /// Admits a job when the host is running and a worker or queue place remains.
     ///
     /// # Errors
     ///
     /// - [`AdmissionError::Draining`] — shutdown has been requested, so new
     ///   admission is refused.
-    /// - [`AdmissionError::QueueFull`] — the queue already holds the
-    ///   configured capacity.
-    pub fn admit(&mut self, job: Job<T>) -> Result<(), AdmissionError> {
-        if !self.control.snapshot().admits_work() {
-            return Err(AdmissionError::Draining);
-        }
-
-        if self.queue.len() >= self.config.queue().get() as usize {
-            return Err(AdmissionError::QueueFull);
-        }
-
-        self.queue.push_back(job);
-
-        Ok(())
-    }
-
+    /// - [`AdmissionError::QueueFull`] — active and queued jobs already fill
+    ///   every serviceable worker and the configured queue.
     pub(crate) fn admit_reserved(&mut self, job: Job<T>) -> Result<(), AdmissionError> {
         if !self.control.snapshot().admits_work() {
             return Err(AdmissionError::Draining);
@@ -765,13 +751,6 @@ impl<T> WorkerPool<T> {
     ///
     /// - [`ControlError::GenerationExhausted`] — the `u64` shutdown-request
     ///   generation would overflow.
-    pub fn request_shutdown(
-        &mut self,
-        request: ShutdownRequest,
-    ) -> Result<ControlSnapshot, ControlError> {
-        self.request_shutdown_at(request, std::time::Instant::now())
-    }
-
     pub(crate) fn request_shutdown_at(
         &mut self,
         request: ShutdownRequest,
@@ -1198,11 +1177,6 @@ impl<T> WorkerPool<T> {
         self.queue.drain(..).collect()
     }
 
-    /// Returns the oldest admitted request identifier without leasing it.
-    pub fn next_request_id(&self) -> Option<u64> {
-        self.queue.front().map(|job| job.request_id)
-    }
-
     /// Returns the current shutdown control state.
     pub fn control_snapshot(&self) -> ControlSnapshot {
         self.control.snapshot()
@@ -1261,10 +1235,11 @@ fn validate_owned_lease(
 mod tests {
     use super::*;
     use std::num::{NonZeroU32, NonZeroU64};
+    use std::time::Instant;
 
-    use crate::config::WorkerCount;
+    use crate::config::{PoolConfigBuilder, WorkerCount};
 
-    fn config(max_requests: u32) -> PoolConfig {
+    fn config_builder(max_requests: u32) -> PoolConfigBuilder {
         PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::new(1).expect("one")))
             .queue(NonZeroU32::new(1).expect("one"))
             .max_requests(NonZeroU32::new(max_requests).expect("nonzero"))
@@ -1272,8 +1247,10 @@ mod tests {
             .startup_timeout(Duration::from_secs(2))
             .shutdown_grace(Duration::from_secs(1))
             .restart(RestartPolicy::OnCrash)
-            .build()
-            .expect("pool config")
+    }
+
+    fn config(max_requests: u32) -> PoolConfig {
+        config_builder(max_requests).build().expect("pool config")
     }
 
     fn ready(pool: &mut WorkerPool<&'static str>) -> WorkerIdentity {
@@ -1282,25 +1259,6 @@ mod tests {
         pool.mark_ready(identity).expect("ready");
 
         identity
-    }
-
-    #[test]
-    fn admission_is_bounded() {
-        let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
-
-        pool.admit(Job {
-            request_id: 1,
-            payload: "one",
-        })
-        .expect("first job");
-
-        assert_eq!(
-            pool.admit(Job {
-                request_id: 2,
-                payload: "two",
-            }),
-            Err(AdmissionError::QueueFull)
-        );
     }
 
     #[test]
@@ -1358,7 +1316,7 @@ mod tests {
         let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
         let identity = ready(&mut pool);
 
-        pool.admit(Job {
+        pool.admit_reserved(Job {
             request_id: 7,
             payload: "job",
         })
@@ -1385,7 +1343,7 @@ mod tests {
         let mut pool = WorkerPool::from_fixed(config(1)).expect("fixed pool");
         let identity = ready(&mut pool);
 
-        pool.admit(Job {
+        pool.admit_reserved(Job {
             request_id: 7,
             payload: "job",
         })
@@ -1405,7 +1363,7 @@ mod tests {
     fn memory_breach_defers_until_request_completion() {
         let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
         let identity = ready(&mut pool);
-        pool.admit(Job {
+        pool.admit_reserved(Job {
             request_id: 7,
             payload: "job",
         })
@@ -1423,19 +1381,22 @@ mod tests {
     fn pending_memory_action_precedes_drain_reuse() {
         let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
         let identity = ready(&mut pool);
-        pool.admit(Job {
+        pool.admit_reserved(Job {
             request_id: 7,
             payload: "active",
         })
         .expect("active job");
         pool.lease_next(0).expect("lease").expect("active job");
-        pool.admit(Job {
+        pool.admit_reserved(Job {
             request_id: 8,
             payload: "queued",
         })
         .expect("queued job");
-        pool.request_shutdown(ShutdownRequest::graceful().build().expect("shutdown"))
-            .expect("shutdown");
+        pool.request_shutdown_at(
+            ShutdownRequest::graceful().build().expect("shutdown"),
+            Instant::now(),
+        )
+        .expect("shutdown");
 
         assert_eq!(
             pool.worker_memory_exceeded(identity),
@@ -1470,19 +1431,22 @@ mod tests {
             pool.mark_ready(identity).expect("replacement ready");
         }
 
-        pool.admit(Job {
+        pool.admit_reserved(Job {
             request_id: 7,
             payload: "active",
         })
         .expect("active job");
         pool.lease_next(0).expect("lease").expect("active job");
-        pool.admit(Job {
+        pool.admit_reserved(Job {
             request_id: 8,
             payload: "queued",
         })
         .expect("queued job");
-        pool.request_shutdown(ShutdownRequest::graceful().build().expect("shutdown"))
-            .expect("shutdown");
+        pool.request_shutdown_at(
+            ShutdownRequest::graceful().build().expect("shutdown"),
+            Instant::now(),
+        )
+        .expect("shutdown");
 
         assert_eq!(
             pool.worker_memory_exceeded(identity),
@@ -1644,9 +1608,10 @@ mod tests {
 
     #[test]
     fn configured_idle_timeout_marks_only_expired_idle_workers() {
-        let config = config(10)
-            .recycle_idle_after(Duration::from_secs(5))
-            .expect("idle timeout");
+        let config = config_builder(10)
+            .idle_timeout(Duration::from_secs(5))
+            .build()
+            .expect("pool config");
         let mut pool = WorkerPool::from_fixed(config).expect("fixed pool");
         let identity = ready(&mut pool);
 
@@ -1666,7 +1631,7 @@ mod tests {
         let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
         let identity = ready(&mut pool);
 
-        pool.admit(Job {
+        pool.admit_reserved(Job {
             request_id: 7,
             payload: "job",
         })
@@ -1674,10 +1639,11 @@ mod tests {
         pool.lease_next(0).expect("lease").expect("job");
         let request = ShutdownRequest::graceful().build().expect("shutdown");
 
-        pool.request_shutdown(request).expect("shutdown");
+        pool.request_shutdown_at(request, Instant::now())
+            .expect("shutdown");
 
         assert_eq!(
-            pool.admit(Job {
+            pool.admit_reserved(Job {
                 request_id: 8,
                 payload: "other",
             }),
@@ -1702,13 +1668,13 @@ mod tests {
         let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
         let identity = ready(&mut pool);
 
-        pool.admit(Job {
+        pool.admit_reserved(Job {
             request_id: 7,
             payload: "job",
         })
         .expect("job");
         pool.lease_next(0).expect("lease").expect("job");
-        pool.request_shutdown(ShutdownRequest::forced(None))
+        pool.request_shutdown_at(ShutdownRequest::forced(None), Instant::now())
             .expect("shutdown");
         assert_eq!(
             pool.advance_shutdown(Duration::ZERO).phase,
@@ -1733,13 +1699,13 @@ mod tests {
         let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
         let identity = ready(&mut pool);
 
-        pool.admit(Job {
+        pool.admit_reserved(Job {
             request_id: 7,
             payload: "job",
         })
         .expect("job");
         pool.lease_next(0).expect("lease").expect("job");
-        pool.request_shutdown(ShutdownRequest::forced(None))
+        pool.request_shutdown_at(ShutdownRequest::forced(None), Instant::now())
             .expect("shutdown");
         pool.advance_shutdown(Duration::ZERO);
 
@@ -1752,20 +1718,21 @@ mod tests {
         let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
         let identity = ready(&mut pool);
 
-        pool.admit(Job {
+        pool.admit_reserved(Job {
             request_id: 7,
             payload: "active",
         })
         .expect("active job");
         pool.lease_next(0).expect("lease").expect("active job");
-        pool.admit(Job {
+        pool.admit_reserved(Job {
             request_id: 8,
             payload: "queued",
         })
         .expect("queued job");
         let request = ShutdownRequest::graceful().build().expect("shutdown");
 
-        pool.request_shutdown(request).expect("shutdown");
+        pool.request_shutdown_at(request, Instant::now())
+            .expect("shutdown");
 
         assert_eq!(pool.complete(identity, 7), Ok(CompletionAction::Reuse));
         assert_eq!(
@@ -1790,14 +1757,15 @@ mod tests {
         let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
         let identity = ready(&mut pool);
 
-        pool.admit(Job {
+        pool.admit_reserved(Job {
             request_id: 7,
             payload: "queued",
         })
         .expect("queued job");
         let request = ShutdownRequest::graceful().build().expect("shutdown");
 
-        pool.request_shutdown(request).expect("shutdown");
+        pool.request_shutdown_at(request, Instant::now())
+            .expect("shutdown");
 
         assert_eq!(
             pool.worker_exited(identity, WorkerExit::Crash),
@@ -1811,12 +1779,12 @@ mod tests {
     fn forced_stop_returns_jobs_that_could_not_be_drained() {
         let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
 
-        pool.admit(Job {
+        pool.admit_reserved(Job {
             request_id: 7,
             payload: "queued",
         })
         .expect("queued job");
-        pool.request_shutdown(ShutdownRequest::forced(None))
+        pool.request_shutdown_at(ShutdownRequest::forced(None), Instant::now())
             .expect("forced shutdown");
 
         let (snapshot, abandoned) = pool.finish_shutdown();
@@ -1879,7 +1847,7 @@ mod tests {
     }
 
     fn lease(pool: &mut WorkerPool<&'static str>, request_id: u64) {
-        pool.admit(Job {
+        pool.admit_reserved(Job {
             request_id,
             payload: "job",
         })
@@ -1980,8 +1948,11 @@ mod tests {
         lease(&mut pool, 7);
         pool.recycle_after_request(identity, 7)
             .expect("recycle mark");
-        pool.request_shutdown(ShutdownRequest::graceful().build().expect("shutdown"))
-            .expect("shutdown");
+        pool.request_shutdown_at(
+            ShutdownRequest::graceful().build().expect("shutdown"),
+            Instant::now(),
+        )
+        .expect("shutdown");
 
         assert_eq!(pool.complete(identity, 7), Ok(CompletionAction::Recycle));
         assert_eq!(
@@ -2052,7 +2023,7 @@ mod tests {
     }
 
     fn lease_slot(pool: &mut WorkerPool<&'static str>, slot_id: u32, request_id: u64) {
-        pool.admit(Job {
+        pool.admit_reserved(Job {
             request_id,
             payload: "job",
         })

@@ -20,16 +20,16 @@ use crate::host::{
     ShutdownCompletion, ShutdownOutcome, Work,
 };
 use crate::host_call::HostCalls;
-use crate::pool::FailedSpawnOwnership;
+use crate::pool::{CompletionAction, ExitAction, FailedSpawnOwnership, Job, Lease, WorkerPool};
 use crate::runtime::RuntimeError;
 use crate::status::HostSnapshotPublication;
 use crate::stream::StreamHub;
 use crate::traced_slots::TracedSlots;
 use crate::worker_memory::WorkerMemoryProbe;
 use crate::{
-    ExitAction, FactPublisher, HostSnapshot, HostSnapshotCursor, HostSnapshotUnavailable, Job,
-    Lease, PoolConfig, RestartPolicy, ShutdownPhase, ShutdownRequest, WorkerCount, WorkerExit,
-    WorkerMemoryPolicy, WorkerPool, WorkerState, fact_channel,
+    FactPublisher, HostSnapshot, HostSnapshotCursor, HostSnapshotUnavailable, PoolConfig,
+    PoolConfigBuilder, RestartPolicy, ShutdownPhase, ShutdownRequest, WorkerCount, WorkerExit,
+    WorkerMemoryPolicy, WorkerState, fact_channel,
 };
 use ripht_php_protocol::{HostDecision, HostRefusal, WorkerIdentity};
 #[cfg(unix)]
@@ -109,7 +109,7 @@ fn operation_allocator_never_reuses_terminal_identifier() {
     assert!(operations.is_exhausted());
 }
 
-fn test_config() -> PoolConfig {
+fn test_config_builder() -> PoolConfigBuilder {
     PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
         .queue(NonZeroU32::MIN)
         .max_requests(NonZeroU32::MIN)
@@ -117,8 +117,10 @@ fn test_config() -> PoolConfig {
         .startup_timeout(Duration::from_secs(1))
         .shutdown_grace(Duration::from_secs(1))
         .restart(RestartPolicy::Never)
-        .build()
-        .expect("pool config")
+}
+
+fn test_config() -> PoolConfig {
+    test_config_builder().build().expect("pool config")
 }
 
 fn memory_policy() -> WorkerMemoryPolicy {
@@ -277,13 +279,16 @@ async fn draining_worker_receives_trace_selection_before_leasing_queued_work() {
     let mut worker = trace_test_worker(0);
     let identity = worker.identity();
     pool.mark_ready(identity).expect("ready worker");
-    pool.admit(Job {
+    pool.admit_reserved(Job {
         request_id: 7,
         payload: deadline_work(tokio::time::Instant::now() + Duration::from_secs(1)),
     })
     .expect("queued work");
-    pool.request_shutdown(ShutdownRequest::graceful().build().expect("shutdown"))
-        .expect("draining pool");
+    pool.request_shutdown_at(
+        ShutdownRequest::graceful().build().expect("shutdown"),
+        std::time::Instant::now(),
+    )
+    .expect("draining pool");
     assert_eq!(
         pool.status().next().expect("worker status").state,
         WorkerState::Draining
@@ -517,8 +522,11 @@ fn revision_exhaustion_replaces_the_cached_snapshot_with_a_typed_failure() {
     );
     let (status_tx, status) =
         watch::channel(HostSnapshotPublication::Snapshot(Arc::new(exhausted)));
-    pool.request_shutdown(ShutdownRequest::graceful().build().expect("shutdown"))
-        .expect("shutdown transition");
+    pool.request_shutdown_at(
+        ShutdownRequest::graceful().build().expect("shutdown"),
+        std::time::Instant::now(),
+    )
+    .expect("shutdown transition");
 
     publish_status_if_changed(
         &status_tx,
@@ -560,10 +568,11 @@ fn changed_worker_and_shutdown_facts_follow_supervisor_order() {
     };
     assert_eq!(worker.state, WorkerState::Idle);
 
-    pool.request_shutdown(
+    pool.request_shutdown_at(
         ShutdownRequest::graceful()
             .build()
             .expect("graceful shutdown"),
+        std::time::Instant::now(),
     )
     .expect("shutdown");
     publish_status_if_changed(
@@ -864,9 +873,10 @@ async fn runtime_without_deadlines_stays_quiescent_until_explicit_wake() {
 #[tokio::test(start_paused = true)]
 async fn expired_idle_deadline_becomes_inert_during_shutdown() {
     let idle_timeout = Duration::from_secs(5);
-    let config = test_config()
-        .recycle_idle_after(idle_timeout)
-        .expect("idle timeout");
+    let config = test_config_builder()
+        .idle_timeout(idle_timeout)
+        .build()
+        .expect("pool config");
     let mut pool = WorkerPool::from_fixed(config.clone()).expect("fixed pool");
     pool.mark_ready(WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN))
         .expect("ready worker");
@@ -1032,7 +1042,7 @@ async fn next_deadline_selects_every_source_and_the_earliest_candidate() {
     let config = test_config();
     let mut pool = WorkerPool::from_fixed(config.clone()).expect("fixed pool");
     let queued = started + Duration::from_secs(7);
-    pool.admit(Job {
+    pool.admit_reserved(Job {
         request_id: 1,
         payload: deadline_work(queued),
     })
@@ -1041,9 +1051,10 @@ async fn next_deadline_selects_every_source_and_the_earliest_candidate() {
     assert_eq!(runtime.next_deadline(), Some(queued));
 
     let idle_timeout = Duration::from_secs(9);
-    let config = test_config()
-        .recycle_idle_after(idle_timeout)
-        .expect("idle timeout");
+    let config = test_config_builder()
+        .idle_timeout(idle_timeout)
+        .build()
+        .expect("pool config");
     let pool = WorkerPool::from_fixed(config.clone()).expect("fixed pool");
     let (mut runtime, _maintenance) = deadline_runtime(config, pool);
     runtime.idle_since.insert(0, started);
@@ -1101,7 +1112,7 @@ async fn next_deadline_selects_every_source_and_the_earliest_candidate() {
     runtime.idle_since.insert(0, started);
     runtime
         .pool
-        .admit(Job {
+        .admit_reserved(Job {
             request_id: 2,
             payload: deadline_work(started + Duration::from_secs(6)),
         })
@@ -1109,13 +1120,14 @@ async fn next_deadline_selects_every_source_and_the_earliest_candidate() {
     assert_eq!(runtime.next_deadline(), Some(retained));
 
     let mixed_started = tokio::time::Instant::now();
-    let config = test_config()
-        .recycle_idle_after(Duration::from_secs(11))
-        .expect("idle timeout");
+    let config = test_config_builder()
+        .idle_timeout(Duration::from_secs(11))
+        .build()
+        .expect("pool config");
     let mut pool = WorkerPool::from_fixed(config.clone()).expect("fixed pool");
     pool.mark_ready(WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN))
         .expect("ready worker");
-    pool.admit(Job {
+    pool.admit_reserved(Job {
         request_id: 3,
         payload: deadline_work(mixed_started + Duration::from_secs(12)),
     })
@@ -2205,7 +2217,7 @@ async fn failed_shutdown_finalizes_after_later_successful_reap() {
     let mut pool = WorkerPool::<Work<()>>::from_fixed(config).expect("fixed pool");
     let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
     pool.mark_ready(identity).expect("ready worker");
-    pool.request_shutdown(ShutdownRequest::forced(None))
+    pool.request_shutdown_at(ShutdownRequest::forced(None), std::time::Instant::now())
         .expect("forced shutdown");
 
     let failures = vec![(0, "stop failed".to_string())];
@@ -2254,8 +2266,11 @@ async fn graceful_shutdown_publishes_after_control_already_reaches_stopped() {
     let mut pool = WorkerPool::<Work<()>>::from_fixed(config).expect("fixed pool");
     let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
     pool.mark_ready(identity).expect("ready worker");
-    pool.request_shutdown(ShutdownRequest::graceful().build().expect("shutdown"))
-        .expect("graceful shutdown");
+    pool.request_shutdown_at(
+        ShutdownRequest::graceful().build().expect("shutdown"),
+        std::time::Instant::now(),
+    )
+    .expect("graceful shutdown");
     pool.worker_exited_during_shutdown(identity, WorkerExit::Clean)
         .expect("worker reap");
 
@@ -2349,7 +2364,7 @@ async fn terminal_snapshot_seals_the_background_failure_aggregate() {
 async fn draining_shutdown_still_waits_for_a_worker_that_has_no_process_yet() {
     let config = test_config();
     let mut pool = WorkerPool::from_fixed(config.clone()).expect("fixed pool");
-    pool.admit(Job {
+    pool.admit_reserved(Job {
         request_id: 1,
         payload: deadline_work(tokio::time::Instant::now() + Duration::from_secs(30)),
     })
@@ -2395,7 +2410,7 @@ fn leased_runtime() -> (SupervisorRuntime<(), ()>, DeadlineSenders, WorkerIdenti
     let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
 
     pool.mark_ready(identity).expect("ready worker");
-    pool.admit(Job {
+    pool.admit_reserved(Job {
         request_id: 7,
         payload: deadline_work(tokio::time::Instant::now() + Duration::from_secs(1)),
     })
@@ -2481,7 +2496,7 @@ async fn a_recycle_request_for_a_stale_worker_or_request_is_refused_and_marks_no
 
     assert_eq!(
         runtime.pool.complete(identity, 7),
-        Ok(crate::CompletionAction::Reuse),
+        Ok(CompletionAction::Reuse),
         "the refused requests left no recycle mark"
     );
 }
@@ -2595,7 +2610,7 @@ async fn queued_work_holding_a_host_port_does_not_keep_the_control_channel_open(
     work.host_port = Some(port);
     runtime
         .pool
-        .admit(Job {
+        .admit_reserved(Job {
             request_id: 1,
             payload: work,
         })

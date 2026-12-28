@@ -15,7 +15,8 @@ use super::set::{ExtensionRegistry, RegisteredExtensions};
 ///
 /// ```rust,no_run
 /// use ripht::App;
-/// use ripht::advanced::extension::{MountPrefix, Router, routing};
+/// use ripht::advanced::extension::{Router, routing};
+/// use ripht::advanced::serve::MountPrefix;
 /// use ripht::extension::{
 ///     Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
 ///     ExtensionRegistry, ExtensionSet, ExtensionVersion,

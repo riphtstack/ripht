@@ -11,18 +11,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use ripht::advanced::extension::worker_fingerprint;
 use ripht::extension::{
     Capability, CapabilitySet, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
-    ExtensionRegistry, ExtensionSet, ExtensionVersion, REGISTRY_API, RegisteredExtensions,
+    ExtensionRegistry, ExtensionSet, ExtensionVersion, RegisteredExtensions,
 };
 use support::{inner_code, inspect, name, refusal_of, set_of};
 
 const ONE: ExtensionVersion = ExtensionVersion::new(1, 0, 0);
 
 /// Every capability, in declaration order.
-const IN_ORDER: [Capability; 7] = [
+const IN_ORDER: [Capability; 5] = [
     Capability::Host,
     Capability::PhpNative,
-    Capability::Commands,
-    Capability::Build,
     Capability::Duplex,
     Capability::Offload,
     Capability::HostCall,
@@ -284,37 +282,6 @@ fn refuses_duplicate_names() {
 }
 
 #[test]
-fn refuses_an_incompatible_registry_api() {
-    let error = refusal([descriptor("alpha", 1).targeting_registry_api(REGISTRY_API + 1)]);
-
-    assert_eq!(error.code(), "extension.incompatible_registry_api");
-    assert!(matches!(
-        &error,
-        ExtensionError::IncompatibleRegistryApi { extension, declared, supported, .. }
-            if *extension == name("alpha")
-                && *declared == REGISTRY_API + 1
-                && *supported == REGISTRY_API
-    ));
-}
-
-#[test]
-fn refuses_an_older_registry_api_too() {
-    let error = refusal([descriptor("alpha", 1).targeting_registry_api(REGISTRY_API - 1)]);
-
-    assert!(matches!(
-        &error,
-        ExtensionError::IncompatibleRegistryApi { declared, .. } if *declared == REGISTRY_API - 1
-    ));
-}
-
-#[test]
-fn accepts_the_current_registry_api() {
-    let alpha = descriptor("alpha", 1).targeting_registry_api(REGISTRY_API);
-
-    assert!(build([alpha]).is_ok());
-}
-
-#[test]
 fn refuses_a_missing_dependency() {
     let error = refusal([requiring("alpha", "missing")]);
 
@@ -442,23 +409,6 @@ fn a_dependency_cycle_names_only_the_extensions_on_the_cycle() {
     }
 }
 
-#[test]
-fn refuses_reserved_capabilities() {
-    for capability in [Capability::Commands, Capability::Build] {
-        let error = refusal([descriptor("alpha", 1).declares(capability)]);
-
-        assert_eq!(error.code(), "extension.unsupported_capability");
-        assert!(
-            matches!(
-                &error,
-                ExtensionError::UnsupportedCapability { extension, capability: refused, .. }
-                    if *extension == name("alpha") && *refused == capability
-            ),
-            "{capability}"
-        );
-    }
-}
-
 #[cfg(not(feature = "serve"))]
 #[test]
 fn refuses_the_host_capability_when_serve_is_not_compiled() {
@@ -561,33 +511,6 @@ fn a_duplicate_name_registers_nothing() {
         "extension.duplicate_name"
     );
     assert_eq!(registrations, 0);
-}
-
-#[test]
-fn an_incompatible_registry_api_registers_nothing() {
-    let (outcome, registrations) = build_beside_a_valid_extension([
-        descriptor("alpha", 1).targeting_registry_api(REGISTRY_API + 1)
-    ]);
-
-    assert_eq!(
-        outcome.expect_err("the set is refused").code(),
-        "extension.incompatible_registry_api"
-    );
-    assert_eq!(registrations, 0);
-}
-
-#[test]
-fn a_reserved_capability_registers_nothing() {
-    for capability in [Capability::Commands, Capability::Build] {
-        let (outcome, registrations) =
-            build_beside_a_valid_extension([descriptor("alpha", 1).declares(capability)]);
-
-        assert_eq!(
-            outcome.expect_err("the set is refused").code(),
-            "extension.unsupported_capability"
-        );
-        assert_eq!(registrations, 0, "{capability}");
-    }
 }
 
 #[cfg(not(feature = "serve"))]
@@ -722,8 +645,8 @@ fn a_registry_of_an_extension_that_declares_nothing_lists_no_capabilities() {
     assert!(inspect(descriptor("alpha", 1)).declared.is_empty());
 }
 
-/// Every declaration this build compiles: `Commands` and `Build` are reserved
-/// and refused, so `Host` needs `serve` and `PhpNative` needs `native-functions`.
+/// Every declaration this build compiles: `Host` needs `serve` and `PhpNative`
+/// needs `native-functions`.
 #[cfg(any(feature = "serve", feature = "native-functions"))]
 fn assert_lists_declared(declared: &[Capability]) {
     let extension = declared
@@ -796,11 +719,6 @@ fn a_boxed_extension_registers_through_its_box() {
 }
 
 #[test]
-fn a_new_descriptor_targets_the_current_registry_api() {
-    assert_eq!(descriptor("alpha", 1).registry_api(), REGISTRY_API);
-}
-
-#[test]
 fn a_new_descriptor_declares_and_requires_nothing() {
     let alpha = descriptor("alpha", 1);
 
@@ -853,8 +771,8 @@ fn equal_descriptors_hash_alike() {
 
 #[test]
 fn equal_capability_sets_hash_alike() {
-    let declared = descriptor("alpha", 1).declares(Capability::Commands);
-    let same = descriptor("beta", 1).declares(Capability::Commands);
+    let declared = descriptor("alpha", 1).declares(Capability::Host);
+    let same = descriptor("beta", 1).declares(Capability::Host);
 
     assert_eq!(hashed(declared.capabilities()), hashed(same.capabilities()));
 }
@@ -881,10 +799,10 @@ fn a_capability_declared_twice_is_listed_once() {
 
 #[test]
 fn a_capability_set_contains_only_what_was_declared() {
-    let declared = descriptor("alpha", 1).declares(Capability::Commands);
+    let declared = descriptor("alpha", 1).declares(Capability::Host);
 
-    assert!(declared.capabilities().contains(Capability::Commands));
-    assert!(!declared.capabilities().contains(Capability::Build));
+    assert!(declared.capabilities().contains(Capability::Host));
+    assert!(!declared.capabilities().contains(Capability::PhpNative));
 }
 
 /// The documented order holds for `Capability`'s `Ord` and for the order
@@ -913,8 +831,6 @@ fn capabilities_have_stable_lowercase_names() {
     let table = [
         (Capability::Host, "host"),
         (Capability::PhpNative, "php_native"),
-        (Capability::Commands, "commands"),
-        (Capability::Build, "build"),
         (Capability::Duplex, "duplex"),
         (Capability::Offload, "offload"),
         (Capability::HostCall, "host_call"),
@@ -1082,20 +998,6 @@ fn every_graph_error() -> Vec<ErrorRow> {
             refusal([descriptor("alpha", 1), descriptor("alpha", 2)]),
             "extension.duplicate_name",
             "extension alpha is registered more than once".to_string(),
-        ),
-        (
-            refusal([descriptor("alpha", 1).targeting_registry_api(REGISTRY_API + 1)]),
-            "extension.incompatible_registry_api",
-            format!(
-                "extension alpha targets registry API {}; this build offers {REGISTRY_API}",
-                REGISTRY_API + 1
-            ),
-        ),
-        (
-            refusal([descriptor("alpha", 1).declares(Capability::Commands)]),
-            "extension.unsupported_capability",
-            "extension alpha declares the commands capability, which has no registry yet"
-                .to_string(),
         ),
         (
             refusal([requiring("alpha", "missing")]),

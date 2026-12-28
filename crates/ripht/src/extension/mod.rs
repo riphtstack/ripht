@@ -95,7 +95,7 @@ pub(crate) mod php;
 
 pub use descriptor::{
     Capability, CapabilitySet, ExtensionDescriptor, ExtensionName, ExtensionRequirement,
-    ExtensionVersion, REGISTRY_API,
+    ExtensionVersion,
 };
 pub use error::ExtensionError;
 pub use set::{EngineExtension, ExtensionRegistry, ExtensionSet, RegisteredExtensions};

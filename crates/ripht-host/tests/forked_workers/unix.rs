@@ -926,6 +926,7 @@ async fn a_template_still_starting_at_shutdown_is_stopped_unpublished(root: &Pat
 
     served
         .runtime
+        .control()
         .request_shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await?;
     let ended = roll.await?;

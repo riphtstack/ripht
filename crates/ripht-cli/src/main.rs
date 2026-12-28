@@ -78,6 +78,10 @@ mod windows_use;
 use problem::{JsonProblem, Problem};
 
 const DEFAULT_PROBE_PATH: &str = "/";
+/// Time limit for a program that may be starting for the first time, when macOS
+/// checks its file before it runs.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const FIRST_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Counts Rust heap allocations so `ripht_process_memory()` can report Rust
 /// memory alongside process RSS. Must be a `static` for `#[global_allocator]`.

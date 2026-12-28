@@ -23,7 +23,6 @@ fn request_and_report_frames_round_trip_through_one_contract() {
         request_id: 11,
         identity: identity(),
         report: WorkerExecutionReport::success(204),
-        shutdown: None,
     };
     let mut bytes = Vec::new();
 
@@ -71,7 +70,7 @@ fn request_schema_is_versioned_and_validated() {
     .expect("valid request frame");
 
     assert_eq!(frame.version(), PHP_REQUEST_FRAME_VERSION);
-    assert_eq!(PROTOCOL_VERSION, 11);
+    assert_eq!(PROTOCOL_VERSION, 12);
     assert!(frame.validate().is_ok());
 }
 

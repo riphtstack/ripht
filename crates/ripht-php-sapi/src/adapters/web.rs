@@ -352,13 +352,6 @@ impl WebRequest {
         self.header("Content-Type", ct)
     }
 
-    /// Sets a preassembled `Cookie` header string instead of calling
-    /// [`WebRequest::cookie`] for each pair.
-    #[must_use]
-    pub fn raw_cookie_header(self, cookie_string: impl Into<String>) -> Self {
-        self.header("Cookie", cookie_string)
-    }
-
     /// Sets `$_SERVER['SERVER_NAME']` (default: `"localhost"`).
     #[must_use]
     pub fn server_name(mut self, name: impl Into<String>) -> Self {

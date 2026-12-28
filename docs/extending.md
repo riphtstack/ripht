@@ -8,7 +8,8 @@ An extension that declares `Capability::Host` mounts an axum `Router` under a pa
 
 ```rust,no_run
 use ripht::App;
-use ripht::advanced::extension::{MountPrefix, Router, routing};
+use ripht::advanced::extension::{Router, routing};
+use ripht::advanced::serve::MountPrefix;
 use ripht::extension::{
     Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
     ExtensionRegistry, ExtensionSet, ExtensionVersion,

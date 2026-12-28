@@ -2,12 +2,43 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** Worker protocol 12: the host refuses a worker or template from
+  protocol 11.
+
 ### Removed
 
+- `PhpShutdownState`, and the `shutdown` field of `PhpResponseEvent::Head`,
+  `ResponseEnd` and `RequestDone`, which leaves `ResponseEnd` with no fields.
+  `ServerControl::snapshot` reports a shutdown's phase.
 - `ExtensionPreset`. List the extensions in `ExtensionInputs::baseline`.
-- `RuntimeError::NoQueuedRequest` and `RuntimeError::StartupCleanup`, which
-  nothing returned. `RuntimeError::Cleanup` reports a worker that could not be
-  stopped after a failure.
+- `RuntimeError::{InvalidRuntimeProfile, MissingChild, NoIdleWorker,
+  NoQueuedRequest, StartupCleanup}`, which nothing returned.
+  `RuntimeError::Cleanup` reports a worker that could not be stopped after a
+  failure.
+- `WorkerPool`, `Job`, `Lease`, `CompletionAction`, `ExitAction` and
+  `HostControl`. `HostRuntime` runs the pool, `HostRuntime::dispatch` sends it a
+  request, and `ServerControl::shutdown` stops it.
+- `HostRuntime::subscribe_facts`, `snapshot_after`, `request_shutdown` and
+  `wait_stopped`. Call them on `HostRuntime::control`.
+- `PhaseDeadline`, `DeadlineError`, `TimeoutPhase::Queue` and
+  `TimeoutPhase::Shutdown`. Use `Instant::checked_add` for a deadline.
+- `PoolConfig::recycle_idle_after`. Use `PoolConfigBuilder::idle_timeout`.
+- `ManagedServiceController::refresh_child`. `ManagedServiceController::subscribe`
+  reports the child's state.
+- `service_endpoint::Endpoint::bind`. Use `Endpoint::reserve`, then
+  `EndpointReservation::start`.
+- `ProcessTopology::merge` and `ProcessTopologyError::RootMismatch`.
+  `ProcessTopology::refresh_descendants` adds new descendants.
+- `OwnedProcessRegistry::identity`. Use `ProcessLaunch::identity`.
+- `process::capabilities::DeliveryGuard`, and `CapabilityScope::clone_sender`,
+  `after_fork`, `watch`, `unwatch`, `wait` and `consume_work`. Use the
+  `CapabilityRuntime` methods with the same names.
+- `process::events::TokenKind::Waiter`, which no token had.
+- `FilesystemEvent::with_rescan`, `WatchError::missing_path`,
+  `WatchError::other`, `WatchBatcher::extend_pending` and `WatchBatcher::clear`.
+  Set the event's `rescan` field, and empty a batch with `WatchBatcher::finish`.
 - `FilesystemWatcher::watch_verified`, `watch::DirectoryIdentity`,
   `watch::ContentFingerprint` and `watch::relative_watch_path`.
   `FilesystemWatcher::watch` watches a path, and a watcher from

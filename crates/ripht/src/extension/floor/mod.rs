@@ -54,9 +54,7 @@ pub use endpoint::{DuplexReadHalf, DuplexSocket, DuplexStdStream, DuplexStream, 
 pub use mac::{FingerprintSecret, SecretError};
 pub use process::{EngineProcess, EngineProcessError, ForkBoot, SignalShutdown, SignalStop};
 #[cfg(unix)]
-pub use ripht_host::process::capabilities::{
-    CapabilityError, CapabilityScope, Event as CapabilityEvent,
-};
+pub use ripht_host::process::capabilities::{CapabilityError, CapabilityScope};
 #[cfg(unix)]
 pub(crate) use signals::SignalSubscribers;
 #[cfg(unix)]

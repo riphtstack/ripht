@@ -172,12 +172,6 @@ int32_t ripht_tracer_session_types(uint64_t id, const uint16_t **kinds,
 int32_t ripht_tracer_session_classes(uint64_t id, const char **arena,
                                      const ripht_trace_name **table);
 
-/* The active session and logical Fiber are host correlation points. Both are
- * zero outside an active trace, so a host can bind its own request or task
- * identifier without owning observer state. */
-uint64_t ripht_tracer_active_session(void);
-uint32_t ripht_tracer_active_fiber(void);
-
 /* Releases every live session and detaches every Fiber. The normal boundary
  * releases one completed session; this is the recovery path after a request
  * shutdown bailout skipped ordinary cleanup. */

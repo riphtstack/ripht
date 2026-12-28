@@ -318,16 +318,14 @@ fn policy_fingerprints_are_independent_of_builder_insertion_order() {
 }
 
 #[test]
-fn preserves_named_json_errors_and_default_source_names() {
+fn reports_json_errors_and_uses_the_default_source_name() {
     let engine = SourceEngine::builder()
         .worker_count(NonZeroUsize::MIN)
         .default_source_name("consumer://inline.php")
         .build()
         .expect("build source engine");
-    let malformed: Value = serde_json::from_str(
-        &JsonSourceAdapter::new(&engine).dispatch_named("consumer query", "{"),
-    )
-    .expect("decode error envelope");
+    let malformed: Value = serde_json::from_str(&JsonSourceAdapter::new(&engine).dispatch("{"))
+        .expect("decode error envelope");
     let parsed: Value = serde_json::from_str(
         &JsonSourceAdapter::new(&engine)
             .dispatch(r#"{"op":"parse_source","source":"class Example {}"}"#),
@@ -337,7 +335,7 @@ fn preserves_named_json_errors_and_default_source_names() {
     assert!(
         malformed["message"]
             .as_str()
-            .is_some_and(|message| message.starts_with("invalid consumer query request:"))
+            .is_some_and(|message| message.starts_with("invalid source query request:"))
     );
     assert_eq!(parsed["file"]["name"], "consumer://inline.php");
 }

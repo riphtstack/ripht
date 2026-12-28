@@ -32,26 +32,6 @@ pub enum ExtensionError {
         /// The repeated extension name.
         extension: ExtensionName,
     },
-    /// An extension targets a [`REGISTRY_API`](super::REGISTRY_API) revision
-    /// other than the one compiled into this build.
-    #[non_exhaustive]
-    IncompatibleRegistryApi {
-        /// The extension with the mismatched revision.
-        extension: ExtensionName,
-        /// The revision declared by the extension.
-        declared: u32,
-        /// The revision supported by this build.
-        supported: u32,
-    },
-    /// An extension declared a reserved capability (`Commands` or `Build`) that
-    /// has no registry implementation.
-    #[non_exhaustive]
-    UnsupportedCapability {
-        /// The extension that declared the capability.
-        extension: ExtensionName,
-        /// The unsupported capability.
-        capability: Capability,
-    },
     /// An extension declared a capability whose Cargo feature (`serve` or
     /// `native-functions`) is disabled in this build.
     #[non_exhaustive]
@@ -166,8 +146,6 @@ impl ExtensionError {
         match self {
             Self::InvalidName { .. } => "extension.invalid_name",
             Self::DuplicateName { .. } => "extension.duplicate_name",
-            Self::IncompatibleRegistryApi { .. } => "extension.incompatible_registry_api",
-            Self::UnsupportedCapability { .. } => "extension.unsupported_capability",
             Self::CapabilityNotCompiled { .. } => "extension.capability_not_compiled",
             Self::UndeclaredCapability { .. } => "extension.undeclared_capability",
             Self::MissingDependency { .. } => "extension.missing_dependency",
@@ -191,8 +169,6 @@ impl ExtensionError {
             #[cfg(feature = "serve")]
             Self::InvalidMountPrefix(_) => true,
             Self::DuplicateName { .. }
-            | Self::IncompatibleRegistryApi { .. }
-            | Self::UnsupportedCapability { .. }
             | Self::CapabilityNotCompiled { .. }
             | Self::UndeclaredCapability { .. }
             | Self::MissingDependency { .. }
@@ -232,21 +208,6 @@ impl fmt::Display for ExtensionError {
                     "extension {extension} is registered more than once"
                 )
             }
-            Self::IncompatibleRegistryApi {
-                extension,
-                declared,
-                supported,
-            } => write!(
-                formatter,
-                "extension {extension} targets registry API {declared}; this build offers {supported}"
-            ),
-            Self::UnsupportedCapability {
-                extension,
-                capability,
-            } => write!(
-                formatter,
-                "extension {extension} declares the {capability} capability, which has no registry yet"
-            ),
             Self::CapabilityNotCompiled {
                 extension,
                 capability,

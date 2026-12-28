@@ -472,7 +472,6 @@ pub fn native_value(
 /// Accepts the private Process Events implementation API.
 pub fn accepts_private_process_events(
     _: ripht::internals::process_events::capabilities::CapabilityScope,
-    _: ripht::internals::process_events::capabilities::DeliveryGuard,
     _: ripht::internals::process_events::capabilities::Event,
     _: ripht::process::ProcessEventOptions,
     _: ripht::process::WakeStatus,
@@ -622,16 +621,16 @@ pub fn extension_router() -> ripht::advanced::extension::Router {
 
 #[cfg(feature = "serve")]
 const _: fn(
-    ripht::advanced::extension::MountPrefix,
+    ripht::advanced::serve::MountPrefix,
     ripht::advanced::extension::Router,
-) -> ripht::advanced::extension::RouteMount =
-    ripht::advanced::extension::RouteMount::new;
+) -> ripht::advanced::serve::RouteMount =
+    ripht::advanced::serve::RouteMount::new;
 
 #[cfg(feature = "serve")]
 /// Mounts one router through the host registry of an extension registry.
 pub fn mounts_a_route(
     registry: &mut ripht::extension::ExtensionRegistry<'_>,
-    prefix: ripht::advanced::extension::MountPrefix,
+    prefix: ripht::advanced::serve::MountPrefix,
 ) -> Result<(), ripht::extension::ExtensionError> {
     registry
         .host()?
@@ -646,7 +645,7 @@ pub fn accepts_host_registry(_: &ripht::advanced::extension::HostRegistry<'_>) {
 #[cfg(feature = "serve")]
 const _: fn(
     &ripht::extension::RegisteredExtensions,
-) -> Vec<ripht::advanced::extension::RouteMount> =
+) -> Vec<ripht::advanced::serve::RouteMount> =
     ripht::advanced::extension::route_mounts;
 
 #[cfg(feature = "serve")]

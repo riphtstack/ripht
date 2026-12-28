@@ -2354,7 +2354,7 @@ impl RuntimeAdapter<&'static str> for EventLog {
                 "body"
             }
             PhpResponseEvent::Flush => "flush",
-            PhpResponseEvent::ResponseEnd { .. } => "response_end",
+            PhpResponseEvent::ResponseEnd => "response_end",
             PhpResponseEvent::RouterDeclined => "router_declined",
             PhpResponseEvent::ResponseAbort { .. } => "response_abort",
             PhpResponseEvent::Trace { .. } => "trace",
@@ -3110,6 +3110,7 @@ async fn production_router_maps_overload_and_drain_to_service_unavailable() {
     assert_eq!(runtime.snapshot().expect("host snapshot").queued(), 1);
 
     runtime
+        .control()
         .request_shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
         .expect("request shutdown");
@@ -3123,7 +3124,7 @@ async fn production_router_maps_overload_and_drain_to_service_unavailable() {
     assert!(head_draining.starts_with("HTTP/1.1 503"));
     assert!(head_draining.contains("content-length: 29"));
     assert!(head_draining.ends_with("\r\n\r\n"));
-    runtime.wait_stopped().await.expect("stopped");
+    runtime.control().wait_stopped().await.expect("stopped");
     let active_response = active.await.expect("active task");
     let queued_response = queued.await.expect("queued task");
     assert!(active_response.starts_with("HTTP/1.1 503"));
@@ -3678,6 +3679,7 @@ async fn a_head_after_shutdown_is_requested_holds_nothing() {
 
     wait_for_marker(&marker, "held_head").await;
     runtime
+        .control()
         .request_shutdown(
             ShutdownRequest::graceful()
                 .drain(Duration::from_secs(5))
@@ -3705,7 +3707,7 @@ async fn a_head_after_shutdown_is_requested_holds_nothing() {
 
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task").expect("server");
-    runtime.wait_stopped().await.expect("drained");
+    runtime.control().wait_stopped().await.expect("drained");
 }
 
 /// A server that closes a connection whose writes stall for `timeout`,

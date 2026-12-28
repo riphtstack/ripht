@@ -56,6 +56,40 @@
   `StaticPhpCliPrefixError` that `ripht-build`'s changelog lists.
 - Error codes: `provider_output_invalid` from `RuntimeAssemblyError`, and
   `selector_invalid` from `BuildStoreError`.
+- From `ripht::ast`: `DiagnosticRecord` and the eight other `Diagnostic` types.
+  From `ripht::advanced::ast`: `dispatch_query_json` and `error_json`. Use
+  `JsonSourceAdapter::dispatch`.
+- Methods of `ApplicationPlan`, `ProjectRoot`, `ComposerProject`, `DotenvFile`
+  and `EntrypointPolicy` that `ripht-app`'s changelog lists, and methods of
+  `ProjectIndex`, `SourceEngine`, `SourceMetadata` and the source records that
+  `ripht-php-ast`'s changelog lists.
+- From `ripht::execution`: `TraceContext`. From `ripht::advanced::execution`:
+  `AdapterError`, `Executor`, `PhpSapiAdapter`, `StreamingCallback`,
+  `native::zend_string` and `native::ZendType`. `ripht-php-sapi`'s changelog
+  names what to use instead, and lists the methods that are gone.
+- From `ripht::extension`: `Capability::Commands` and `Capability::Build`, which
+  every build refused, with `ExtensionError::UnsupportedCapability`; and
+  `REGISTRY_API`, `ExtensionDescriptor::registry_api`,
+  `ExtensionDescriptor::targeting_registry_api` and
+  `ExtensionError::IncompatibleRegistryApi`. Error codes:
+  `extension.unsupported_capability` and `extension.incompatible_registry_api`.
+- `ripht::host::PhpShutdownState` and
+  `ripht::advanced::serve::worker::ShutdownRelay`, with
+  `PhpWorker::shutdown_relay_source` and the `shutdown` fields of
+  `PhpResponseEvent`. `ServerControl::snapshot` reports a shutdown's phase.
+- From `ripht::advanced::execution`: `TraceError` and `TracePatterns`. Use
+  `ripht::execution`.
+- From `ripht::advanced::extension`: `MountPrefix`, `MountPrefixError` and
+  `RouteMount`. Use `ripht::advanced::serve`.
+- From `ripht::advanced::extension`: `ForkBoot::autoload_path` and
+  `CapabilityEvent`.
+- From `ripht::advanced::serve`: `WorkerPool`, `Job`, `Lease`,
+  `CompletionAction`, `ExitAction`, `HostControl`, `PhaseDeadline`,
+  `DeadlineError`, `TimeoutPhase::Queue` and `TimeoutPhase::Shutdown`.
+  `ripht-host`'s changelog names what to use instead, and lists the methods that
+  are gone.
+- `subscribe_facts`, `snapshot_after`, `request_shutdown` and `wait_stopped` of
+  `ripht::advanced::serve::HostRuntime`. Call them on `HostRuntime::control`.
 - The PHP function `ripht_offload_thread`, which ran a busy loop. Register a
   Rust job and call it with `ripht_offload_call`.
 - `ripht::advanced::extension::signal_subscriber`. The `SignalEndpoint`
@@ -66,8 +100,7 @@
   `ripht::advanced::app::{discover_from, ComposerManifestMatch}`. Use
   `App::discover`, or `ripht::advanced::app::locate_composer_from`, which takes
   only the directory.
-- `ripht::app::SourceIdentity`, with the `ApplicationPlan` methods and
-  `PlanError` variants that used it.
+- `ripht::app::SourceIdentity`, with the `PlanError` variants that used it.
 - `EnvVars::history`, `histories`, `issues` and `select`, with
   `ripht::env_vars::{EnvVarIssue, EnvVarIssueKind, EnvVarIssueSeverity}` and
   `ripht::advanced::env_vars::{DuplicateKeyPolicy, EnvVarPattern,
@@ -77,12 +110,10 @@
 - `FilesystemWatcher::watch_verified` and
   `ripht::advanced::watch::{ContentFingerprint, DirectoryIdentity,
   relative_watch_path}`. Use `FilesystemWatcher::watch`.
-- `AdapterError::ScriptNotFound`, `MissingConfiguration` and
-  `InvalidConfiguration`. A missing script is in `AdapterError::Web` or
-  `AdapterError::Cli`.
-- `WebRequestError::InvalidMethod`, `RuntimeError::NoQueuedRequest`,
-  `RuntimeError::StartupCleanup`, `ExecutionHooks::is_connection_alive` and
-  `ResponseSink::is_finished`, which Ripht never returned or called.
+- `WebRequestError::InvalidMethod`, `RuntimeError::{InvalidRuntimeProfile,
+  MissingChild, NoIdleWorker, NoQueuedRequest, StartupCleanup}`,
+  `ExecutionHooks::is_connection_alive` and `ResponseSink::is_finished`, which
+  Ripht never returned or called.
 - `TerminalInput::restore`. Use `TerminalInput::suspend`.
 - The `SAPI_INIT_BUF` and `SAPI_BUF_GROWTH` environment variables. A buffered
   response starts at 64 KiB and grows fourfold.

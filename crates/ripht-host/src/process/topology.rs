@@ -62,7 +62,7 @@ impl std::error::Error for ProcessSignalError {
     }
 }
 
-/// Error returned when capturing, refreshing, or merging a [`ProcessTopology`].
+/// Error returned when capturing or refreshing a [`ProcessTopology`].
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ProcessTopologyError {
@@ -75,14 +75,6 @@ pub enum ProcessTopologyError {
         root_pid: u32,
         /// PID that did not descend from `root_pid`.
         pid: u32,
-    },
-    /// [`ProcessTopology::merge`] was called with two topologies rooted at
-    /// different exact processes.
-    RootMismatch {
-        /// Root identity of the destination topology.
-        expected: ProcessIdentity,
-        /// Root identity of the incoming topology.
-        actual: ProcessIdentity,
     },
     /// An advertised descendant exited before its [`ProcessIdentity`] could be
     /// recorded.
@@ -99,12 +91,6 @@ impl fmt::Display for ProcessTopologyError {
                 write!(
                     formatter,
                     "process {pid} is not owned by root process {root_pid}"
-                )
-            }
-            Self::RootMismatch { expected, actual } => {
-                write!(
-                    formatter,
-                    "topology root {actual} does not match {expected}"
                 )
             }
             Self::MemberMissing(pid) => {
@@ -217,25 +203,6 @@ impl ProcessTopology {
         };
 
         identity.is_current().map_err(Into::into)
-    }
-
-    /// Combines captured members from another `ProcessTopology` that shares
-    /// the same exact root process.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProcessTopologyError::RootMismatch`] if the two topologies
-    /// have different root identities.
-    pub fn merge(&mut self, other: Self) -> Result<(), ProcessTopologyError> {
-        if self.root != other.root {
-            return Err(ProcessTopologyError::RootMismatch {
-                expected: self.root,
-                actual: other.root,
-            });
-        }
-        self.processes.extend(other.processes);
-
-        Ok(())
     }
 
     /// Scans the OS process table and adds any new descendants that spawned

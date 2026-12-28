@@ -357,7 +357,7 @@ fn probe_worker(lease: &BuildLease, version: &str) -> Result<(), Box<Problem>> {
     let command = Command::new(lease.worker())
         .args(["run", "-n", "-r", "echo PHP_VERSION;"])
         .env("RIPHT_PHP_BUILD", "builtin")
-        .timeout(Duration::from_secs(5))
+        .timeout(crate::FIRST_START_TIMEOUT)
         .timeout_grace(Duration::from_secs(1))
         .output_buffer(OutputBufferPolicy::unbounded().with_max_bytes(4096));
     let code = "php_probe_failed";

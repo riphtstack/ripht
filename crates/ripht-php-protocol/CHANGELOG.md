@@ -1,5 +1,21 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- **Breaking:** `PROTOCOL_VERSION` is 12 and `WORKER_TOKEN` is `worker-v12`; a
+  worker or template from protocol 11 is refused at its handshake.
+
+### Removed
+
+- `ShutdownRelay`, and the `shutdown` field of `WorkerResponseFrame::Head`,
+  `ResponseEnd` and `RequestDone`. A worker asks its host to stop with
+  `HostRequestKind::Drain`.
+- `validate_host_request_frame_size` and `validate_host_reply_frame_size`. Both
+  frames hold only fixed-width fields, and their largest encodings fit
+  `HOST_REQUEST_FRAME_LIMIT` and `HOST_REPLY_FRAME_LIMIT`.
+
 ## [0.4.0-beta.13] - 2026-12-28
 
 ### Added

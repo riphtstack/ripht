@@ -1,5 +1,5 @@
 use super::header::ResponseHeader;
-use super::message::{ExecutionMessage, SyslogLevel};
+use super::message::ExecutionMessage;
 
 /// Completed response from a PHP execution: HTTP status, headers, body, exit
 /// status, diagnostics, and optional function trace.
@@ -102,10 +102,10 @@ impl ExecutionResult {
         self.exit_status
     }
 
-    /// Returns `true` if any captured diagnostic reached [`SyslogLevel::Error`]
+    /// Returns `true` if any captured diagnostic reached [`SyslogLevel::Error`](crate::SyslogLevel::Error)
     /// severity or worse.
     ///
-    /// Note that `error_log()` messages arrive at [`SyslogLevel::Notice`] and
+    /// Note that `error_log()` messages arrive at [`SyslogLevel::Notice`](crate::SyslogLevel::Notice) and
     /// do not make this return `true`.
     pub fn has_errors(&self) -> bool {
         self.messages
@@ -113,14 +113,7 @@ impl ExecutionResult {
             .any(|m| m.is_error())
     }
 
-    /// Returns `true` if any captured diagnostic has exactly `level`.
-    pub fn has_message_level(&self, level: SyslogLevel) -> bool {
-        self.messages
-            .iter()
-            .any(|m| m.level == level)
-    }
-
-    /// Iterates over captured diagnostics at [`SyslogLevel::Error`] severity
+    /// Iterates over captured diagnostics at [`SyslogLevel::Error`](crate::SyslogLevel::Error) severity
     /// or worse.
     pub fn errors(&self) -> impl Iterator<Item = &ExecutionMessage> {
         self.messages
@@ -216,21 +209,6 @@ impl ExecutionResult {
     /// Returns `true` when [`status`](Self::status) is in `200..300`.
     pub fn is_success(&self) -> bool {
         (200..300).contains(&self.status)
-    }
-
-    /// Returns `true` when [`status`](Self::status) is in `300..400`.
-    pub fn is_redirect(&self) -> bool {
-        (300..400).contains(&self.status)
-    }
-
-    /// Returns `true` when [`status`](Self::status) is in `400..500`.
-    pub fn is_client_error(&self) -> bool {
-        (400..500).contains(&self.status)
-    }
-
-    /// Returns `true` when [`status`](Self::status) is in `500..600`.
-    pub fn is_server_error(&self) -> bool {
-        (500..600).contains(&self.status)
     }
 }
 

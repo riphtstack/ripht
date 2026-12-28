@@ -227,7 +227,6 @@ fn composer_source_maps_and_requirements_are_typed() {
     assert_eq!(composer.development_autoload().psr0().len(), 1);
     assert_eq!(composer.development_autoload().files().len(), 1);
     assert_eq!(composer.requirements().len(), 2);
-    assert!(composer.declares_requirement("ext-json", RequirementScope::Production));
     assert!(composer.requirements().iter().any(|requirement| {
         requirement.package() == "php"
             && requirement.constraint() == ">=8.4"

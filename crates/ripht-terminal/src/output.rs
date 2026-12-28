@@ -9,7 +9,7 @@
 //!
 //! [`TerminalOutput`] bypasses `std`'s line buffer on Unix and resumes short or
 //! `WouldBlock` writes from the exact byte reached, polling until stdout is
-//! writable again up to [`DRAIN_BOUND`]. On Windows, console handles do not
+//! writable again for up to a second. On Windows, console handles do not
 //! have a non-blocking mode, so writes go straight to `stdout` and flush.
 
 use std::io::{self, Stdout, Write};
@@ -26,7 +26,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 /// Maximum time a single Unix write waits for a full terminal buffer to drain
 /// before failing with [`io::ErrorKind::TimedOut`].
 #[cfg(unix)]
-pub const DRAIN_BOUND: Duration = Duration::from_secs(1);
+const DRAIN_BOUND: Duration = Duration::from_secs(1);
 
 /// Unbuffered stdout writer for terminal control sequences and repaints.
 ///
@@ -46,13 +46,13 @@ impl Default for TerminalOutput {
 }
 
 impl TerminalOutput {
-    /// Writes every byte of `bytes` to stdout, waiting up to [`DRAIN_BOUND`]
+    /// Writes every byte of `bytes` to stdout, waiting up to one second
     /// if a non-blocking terminal buffer is full.
     ///
     /// # Errors
     ///
     /// Returns the underlying I/O error, or [`io::ErrorKind::TimedOut`] if the
-    /// terminal does not become writable within [`DRAIN_BOUND`].
+    /// terminal does not become writable within one second.
     #[cfg(unix)]
     pub fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         write_fully(&mut RawFd1(&self.stdout), bytes, DRAIN_BOUND)

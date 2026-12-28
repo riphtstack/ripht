@@ -691,36 +691,6 @@ impl OwnedProcessRegistry {
         cleanup
     }
 
-    /// Looks up the live [`ProcessIdentity`] for `pid`, returning `Ok(Some(_))`
-    /// only if `pid` is either the current host process or a live child
-    /// launched by this registry.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProcessRegistryError`] if revalidating the identity fails or
-    /// the registry lock is poisoned.
-    pub fn identity(&self, pid: u32) -> Result<Option<ProcessIdentity>, ProcessRegistryError> {
-        if pid == std::process::id() {
-            return Ok(Some(ProcessIdentity::current()?));
-        }
-        let candidates = self
-            .children
-            .lock()
-            .map_err(|_| ProcessRegistryError::Poisoned("child registry"))?
-            .keys()
-            .copied()
-            .filter(|identity| identity.pid().get() == pid)
-            .collect::<Vec<_>>();
-
-        for identity in candidates {
-            if identity.is_current()? {
-                return Ok(Some(identity));
-            }
-        }
-
-        Ok(None)
-    }
-
     /// Measures memory, CPU, and process count for `identity` and all of its
     /// descendants, verifying that `identity` belongs to this host or one of
     /// its registered children.

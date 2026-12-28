@@ -245,25 +245,6 @@ impl Endpoint {
         })
     }
 
-    /// Convenience wrapper that reserves a listener and immediately starts
-    /// serving for an already-launched `controller`.
-    ///
-    /// When the child process needs the endpoint credentials in its startup
-    /// environment, use [`Self::reserve`] followed by
-    /// [`EndpointReservation::start`] instead.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same [`EndpointError`] variants as [`Self::reserve`].
-    pub async fn bind(
-        controller: ManagedServiceController,
-        config: EndpointConfig,
-    ) -> Result<Self, EndpointError> {
-        Self::reserve(controller.generation(), config)
-            .await?
-            .start(controller)
-    }
-
     /// Returns a clone of this endpoint's [`Credentials`].
     pub fn credentials(&self) -> Credentials {
         self.credentials.clone()

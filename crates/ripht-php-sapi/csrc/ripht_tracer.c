@@ -1114,18 +1114,6 @@ uint64_t ripht_tracer_session_unbalanced(uint64_t id) {
     return session != NULL && session->finished ? session->unbalanced : 0;
 }
 
-uint64_t ripht_tracer_active_session(void) {
-    return rt_active_fiber != NULL && rt_active_fiber->session != NULL
-        ? rt_active_fiber->session->id
-        : 0;
-}
-
-uint32_t ripht_tracer_active_fiber(void) {
-    return rt_active_fiber != NULL && rt_active_fiber->session != NULL
-        ? rt_active_fiber->id
-        : 0;
-}
-
 /* Every Fiber of a request is dead once its shutdown returns, but a Fiber
  * abandoned by a fatal error never reaches the destroy observer. Its entry
  * would keep a key into freed request memory, which a later Fiber at the same

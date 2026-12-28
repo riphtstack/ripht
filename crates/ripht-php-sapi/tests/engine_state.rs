@@ -174,9 +174,6 @@ fn engine_rejects_overlap_and_recovers_on_its_thread() {
                 .expect("execute after the overlap probe should succeed");
             assert!(result.text().contains("Hello"));
 
-            let executor = Engine::executor()
-                .expect("executor should be available before shutdown");
-
             Engine::shutdown();
             assert!(
                 !Engine::is_initialized(),
@@ -186,8 +183,7 @@ fn engine_rejects_overlap_and_recovers_on_its_thread() {
             let exec = WebRequest::get()
                 .build(php_script_path("hello.php"))
                 .expect("failed to build post-shutdown WebRequest");
-            let error = executor
-                .execute(exec)
+            let error = Engine::execute(exec)
                 .expect_err("execute after shutdown should fail");
             assert!(
                 matches!(error, ExecutionError::ShutDown),

@@ -2,7 +2,6 @@ use std::io::{self, Write};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,8 +17,8 @@ use ripht_php_sapi::{
     ResponseSink, SapiConfig, SinkResult,
 };
 use ripht_php_worker::{
-    PhpRequestFrame, PhpWorker, ShutdownRelay, WorkerAbortReason, WorkerControlAction,
-    WorkerEngine, WorkerExecutionReport, WorkerIdentity, WorkerInputFrame, WorkerResponseFrame,
+    PhpRequestFrame, PhpWorker, WorkerAbortReason, WorkerControlAction, WorkerEngine,
+    WorkerExecutionReport, WorkerIdentity, WorkerInputFrame, WorkerResponseFrame,
     WorkerRuntimeIdentity, WorkerRuntimeIdentityError, read_frame, write_frame,
 };
 use ripht_php_worker::{
@@ -72,7 +71,7 @@ pub(super) fn main() -> Result<(), Box<dyn std::error::Error>> {
         return worker();
     }
 
-    const MANUAL_CASE_COUNT: usize = 6;
+    const MANUAL_CASE_COUNT: usize = 5;
 
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -84,9 +83,6 @@ pub(super) fn main() -> Result<(), Box<dyn std::error::Error>> {
             completed_cases += 1;
 
             verify_worker_response_bridge()?;
-            completed_cases += 1;
-
-            verify_dynamic_shutdown_relay_bridge()?;
             completed_cases += 1;
 
             verify_pre_execution_completion()?;
@@ -134,10 +130,10 @@ echo 'late';
     assert!(matches!(
         &frames[..],
         [
-            WorkerResponseFrame::Head { status: 200, headers, shutdown: None, .. },
+            WorkerResponseFrame::Head { status: 200, headers, .. },
             WorkerResponseFrame::Body { bytes, .. },
-            WorkerResponseFrame::ResponseEnd { shutdown: None, .. },
-            WorkerResponseFrame::RequestDone { report, shutdown: None, .. },
+            WorkerResponseFrame::ResponseEnd { .. },
+            WorkerResponseFrame::RequestDone { report, .. },
         ] if headers.windows(2).any(|headers| headers == [
             ("X-Order".to_string(), "first".to_string()),
             ("X-Order".to_string(), "second".to_string()),
@@ -179,108 +175,6 @@ echo 'late';
     Ok(())
 }
 
-fn verify_dynamic_shutdown_relay_bridge() -> Result<(), Box<dyn std::error::Error>> {
-    let temp = tempdir()?;
-    let early = temp.path().join("relay-early.php");
-    std::fs::write(
-        &early,
-        "<?php echo 'before'; fastcgi_finish_request(); echo 'late';",
-    )?;
-    let identity = WorkerIdentity::new(
-        0,
-        std::num::NonZeroU64::MIN,
-        NonZeroU32::new(std::process::id()).ok_or("zero PID")?,
-    );
-    let writer = SharedBuffer::default();
-    let samples = Arc::new(AtomicUsize::new(0));
-    let source_samples = Arc::clone(&samples);
-    let mut session = WorkerResponseSession::new(writer.clone(), 10, identity)
-        .with_shutdown_relay_source(move || {
-            let sample = source_samples.fetch_add(1, Ordering::SeqCst) + 1;
-
-            Ok(Some(shutdown_relay(format!("sample-{sample}"))))
-        })?;
-    let sink = session.take_sink()?;
-    let report = Engine::execute_with_sink(ripht_php_sapi::ExecutionContext::script(&early), sink)?;
-    let completed = completed_request(10, identity)?;
-    session.complete(report, completed)?;
-
-    let frames = writer.frames()?;
-    assert_eq!(samples.load(Ordering::SeqCst), 3);
-    assert!(matches!(
-        &frames[..],
-        [
-            WorkerResponseFrame::Head {
-                shutdown: Some(head),
-                ..
-            },
-            WorkerResponseFrame::Body { bytes, .. },
-            WorkerResponseFrame::ResponseEnd {
-                shutdown: Some(end),
-                ..
-            },
-            WorkerResponseFrame::RequestDone {
-                shutdown: Some(done),
-                report,
-                ..
-            },
-        ] if head.reason.as_deref() == Some("sample-1")
-            && head.source.as_deref() == Some("source-sample-1")
-            && end.reason.as_deref() == Some("sample-2")
-            && end.source.as_deref() == Some("source-sample-2")
-            && done.reason.as_deref() == Some("sample-3")
-            && done.source.as_deref() == Some("source-sample-3")
-            && bytes == b"before"
-            && report.finalized_early
-    ));
-
-    let writer = SharedBuffer::default();
-    let samples = Arc::new(AtomicUsize::new(0));
-    let source_samples = Arc::clone(&samples);
-    let mut session = WorkerResponseSession::new(writer.clone(), 11, identity)
-        .with_shutdown_relay_source(move || {
-            let sample = source_samples.fetch_add(1, Ordering::SeqCst) + 1;
-            if sample == 3 {
-                Err(io::Error::other("injected terminal relay failure"))
-            } else {
-                Ok(Some(shutdown_relay(format!("sample-{sample}"))))
-            }
-        })?;
-    let sink = session.take_sink()?;
-    let report = Engine::execute_with_sink(ripht_php_sapi::ExecutionContext::script(&early), sink)?;
-    let completed = completed_request(11, identity)?;
-    let error = session.complete(report, completed).unwrap_err();
-
-    assert!(matches!(
-        error,
-        WorkerResponseError::ShutdownRelaySource(error)
-            if error.to_string() == "injected terminal relay failure"
-    ));
-    assert_eq!(samples.load(Ordering::SeqCst), 3);
-    assert!(matches!(
-        &writer.frames()?[..],
-        [
-            WorkerResponseFrame::Head { .. },
-            WorkerResponseFrame::Body { bytes, .. },
-            WorkerResponseFrame::ResponseEnd { .. },
-        ] if bytes == b"before"
-    ));
-
-    Ok(())
-}
-
-fn shutdown_relay(reason: String) -> ShutdownRelay {
-    let source = format!("source-{reason}");
-    ShutdownRelay {
-        reason: Some(reason),
-        source: Some(source),
-        graceful_remaining_ns: Some(1_000),
-        hard_remaining_ns: Some(2_000),
-        cancel: false,
-        force: false,
-    }
-}
-
 fn verify_pre_execution_completion() -> Result<(), Box<dyn std::error::Error>> {
     let identity = WorkerIdentity::new(
         0,
@@ -288,14 +182,7 @@ fn verify_pre_execution_completion() -> Result<(), Box<dyn std::error::Error>> {
         NonZeroU32::new(std::process::id()).ok_or("zero PID")?,
     );
     let writer = SharedBuffer::default();
-    let samples = Arc::new(AtomicUsize::new(0));
-    let source_samples = Arc::clone(&samples);
-    let mut session = WorkerResponseSession::new(writer.clone(), 12, identity)
-        .with_shutdown_relay_source(move || {
-            let sample = source_samples.fetch_add(1, Ordering::SeqCst) + 1;
-
-            Ok(Some(shutdown_relay(format!("pre-execution-{sample}"))))
-        })?;
+    let mut session = WorkerResponseSession::new(writer.clone(), 12, identity);
     let mut sink = session.take_sink()?;
 
     assert_eq!(
@@ -309,29 +196,14 @@ fn verify_pre_execution_completion() -> Result<(), Box<dyn std::error::Error>> {
 
     assert_eq!(report.status_code, 400);
     assert!(!report.php_success);
-    assert_eq!(samples.load(Ordering::SeqCst), 3);
     assert!(matches!(
         &writer.frames()?[..],
         [
-            WorkerResponseFrame::Head {
-                status: 400,
-                shutdown: Some(head),
-                ..
-            },
+            WorkerResponseFrame::Head { status: 400, .. },
             WorkerResponseFrame::Body { bytes, .. },
-            WorkerResponseFrame::ResponseEnd {
-                shutdown: Some(end),
-                ..
-            },
-            WorkerResponseFrame::RequestDone {
-                report,
-                shutdown: Some(done),
-                ..
-            },
+            WorkerResponseFrame::ResponseEnd { .. },
+            WorkerResponseFrame::RequestDone { report, .. },
         ] if bytes == b"bad request\n"
-            && head.reason.as_deref() == Some("pre-execution-1")
-            && end.reason.as_deref() == Some("pre-execution-2")
-            && done.reason.as_deref() == Some("pre-execution-3")
             && report.status_code == 400
             && !report.php_success
     ));
@@ -353,71 +225,6 @@ fn verify_pre_execution_completion() -> Result<(), Box<dyn std::error::Error>> {
     assert!(matches!(
         session.complete_without_execution(error_report(500), completed),
         Err(WorkerResponseError::CompletionIdentity)
-    ));
-
-    let writer = SharedBuffer::default();
-    let samples = Arc::new(AtomicUsize::new(0));
-    let source_samples = Arc::clone(&samples);
-    let mut session = WorkerResponseSession::new(writer.clone(), 16, identity)
-        .with_shutdown_relay_source(move || {
-            let sample = source_samples.fetch_add(1, Ordering::SeqCst) + 1;
-            if sample == 3 {
-                Err(io::Error::other("injected pre-execution relay failure"))
-            } else {
-                Ok(None)
-            }
-        })?;
-    let mut sink = session.take_sink()?;
-    assert_eq!(sink.finish(), SinkResult::Continue);
-    let completed = completed_request(16, identity)?;
-    let error = session
-        .complete_without_execution(error_report(500), completed)
-        .unwrap_err();
-    assert!(matches!(
-        error,
-        WorkerResponseError::ShutdownRelaySource(error)
-            if error.to_string() == "injected pre-execution relay failure"
-    ));
-    assert_eq!(samples.load(Ordering::SeqCst), 3);
-    assert!(matches!(
-        &writer.frames()?[..],
-        [
-            WorkerResponseFrame::Head { .. },
-            WorkerResponseFrame::ResponseEnd { .. },
-        ]
-    ));
-
-    let writer = SharedBuffer::default();
-    let samples = Arc::new(AtomicUsize::new(0));
-    let source_samples = Arc::clone(&samples);
-    let mut session = WorkerResponseSession::new(writer.clone(), 17, identity)
-        .with_shutdown_relay_source(move || {
-            let sample = source_samples.fetch_add(1, Ordering::SeqCst) + 1;
-            if sample == 2 {
-                Err(io::Error::other("injected sink relay failure"))
-            } else {
-                Ok(None)
-            }
-        })?;
-    let mut sink = session.take_sink()?;
-    assert_eq!(sink.write(b"failed"), SinkResult::Continue);
-    assert_eq!(sink.finish(), SinkResult::Abort);
-    let completed = completed_request(17, identity)?;
-    let error = session
-        .complete_without_execution(error_report(500), completed)
-        .unwrap_err();
-    assert!(matches!(
-        error,
-        WorkerResponseError::ShutdownRelaySource(error)
-            if error.to_string() == "injected sink relay failure"
-    ));
-    assert_eq!(samples.load(Ordering::SeqCst), 2);
-    assert!(matches!(
-        &writer.frames()?[..],
-        [
-            WorkerResponseFrame::Head { .. },
-            WorkerResponseFrame::Body { bytes, .. },
-        ] if bytes == b"failed"
     ));
 
     Ok(())

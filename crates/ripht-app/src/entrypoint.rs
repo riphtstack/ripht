@@ -49,16 +49,6 @@ impl EntrypointPolicy {
             public_root_candidates: validate_candidates(public_root_candidates)?,
         })
     }
-
-    /// Returns the candidate console script paths in the order they are checked.
-    pub fn console_candidates(&self) -> &[PathBuf] {
-        &self.console_candidates
-    }
-
-    /// Returns the candidate public-directory paths in the order they are checked.
-    pub fn public_root_candidates(&self) -> &[PathBuf] {
-        &self.public_root_candidates
-    }
 }
 
 impl Default for EntrypointPolicy {

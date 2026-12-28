@@ -11,6 +11,7 @@
 - `terminal::{attended, is_terminal, size_of}`. `std::io::IsTerminal` tells
   whether a stream is a terminal, and `terminal::width_of` measures its width.
 - `Element::tone`.
+- `facts::color_from`. `Facts::resolve` decides about color.
 
 ## [0.4.0-beta.13] - 2026-12-28
 
