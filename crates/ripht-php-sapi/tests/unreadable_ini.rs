@@ -14,9 +14,18 @@ const CHILD: &str = "RIPHT_UNREADABLE_INI_CASE";
 
 struct Case {
     entries: &'static [(&'static str, &'static str)],
-    /// The `user_agent` and `max_input_vars` PHP starts with, or the directive
-    /// startup refuses.
-    outcome: Result<(&'static str, &'static str), &'static str>,
+    /// `session.upload_progress.enabled` in php.ini.
+    upload_progress: &'static str,
+    outcome: Outcome,
+}
+
+enum Outcome {
+    Starts {
+        user_agent: &'static str,
+        max_input_vars: &'static str,
+    },
+    RefusesDirective(&'static str),
+    RefusesUploadProgress,
 }
 
 const fn refused(
@@ -25,7 +34,18 @@ const fn refused(
 ) -> Case {
     Case {
         entries,
-        outcome: Err(directive),
+        upload_progress: "1",
+        outcome: Outcome::RefusesDirective(directive),
+    }
+}
+
+/// The entry names the directive the check for unreadable entries looks for
+/// after each one, so only the check for upload progress refuses it.
+const fn refused_for_upload_progress(upload_progress: &'static str) -> Case {
+    Case {
+        entries: &[("user_agent", "''\tripht.next=it's")],
+        upload_progress,
+        outcome: Outcome::RefusesUploadProgress,
     }
 }
 
@@ -35,7 +55,11 @@ const fn starts(
 ) -> Case {
     Case {
         entries,
-        outcome: Ok((user_agent, "77")),
+        upload_progress: "1",
+        outcome: Outcome::Starts {
+            user_agent,
+            max_input_vars: "77",
+        },
     }
 }
 
@@ -45,7 +69,11 @@ const fn starts_without_the_rest(
 ) -> Case {
     Case {
         entries,
-        outcome: Ok((user_agent, "1000")),
+        upload_progress: "1",
+        outcome: Outcome::Starts {
+            user_agent,
+            max_input_vars: "1000",
+        },
     }
 }
 
@@ -84,6 +112,12 @@ const REFUSING: &[Case] = &[
         ],
         "date.timezone",
     ),
+    refused_for_upload_progress("1"),
+    refused_for_upload_progress("\"1\""),
+    refused_for_upload_progress("On"),
+    refused_for_upload_progress("\"On\""),
+    refused_for_upload_progress("\"yes\""),
+    refused_for_upload_progress("\"true\""),
     starts(&[("user_agent", "'/logs/a~1'")], "/logs/a~1"),
     starts(&[("user_agent", "\"/logs/a(1)\"")], "/logs/a(1)"),
     starts(&[("user_agent", "\"C:\\logs\\\"")], "C:\\logs\\"),
@@ -156,7 +190,12 @@ fn run(test: &str, cases: &[Case], ignore_ini_errors: bool) {
             String::from_utf8_lossy(&output.stderr)
         );
 
-        assert!(output.status.success(), "{:?}\n{printed}", case.entries);
+        assert!(
+            output.status.success(),
+            "{:?} over {}\n{printed}",
+            case.entries,
+            case.upload_progress
+        );
         // PHP reports it on stderr as it starts.
         assert!(
             printed
@@ -178,7 +217,10 @@ fn check(case: &Case, ignore_ini_errors: bool) {
         .join("php.ini");
     std::fs::write(
         &ini,
-        "precision=7\ndate.timezone=UTC\nsession.upload_progress.enabled=1\n",
+        format!(
+            "precision=7\ndate.timezone=UTC\nsession.upload_progress.enabled={}\n",
+            case.upload_progress
+        ),
     )
     .expect("write php.ini");
     let config = SapiConfig::new()
@@ -201,11 +243,18 @@ fn check(case: &Case, ignore_ini_errors: bool) {
     let started = Engine::start();
 
     match case.outcome {
-        Err(directive) => assert!(
+        Outcome::RefusesDirective(directive) => assert!(
             matches!(&started, Err(SapiError::UnreadableIniDirective(name)) if name == directive),
             "{started:?}"
         ),
-        Ok((user_agent, max_input_vars)) => {
+        Outcome::RefusesUploadProgress => assert!(
+            matches!(&started, Err(SapiError::InitializationFailed(reason)) if reason.starts_with("session.upload_progress.enabled is on")),
+            "{started:?}"
+        ),
+        Outcome::Starts {
+            user_agent,
+            max_input_vars,
+        } => {
             started.expect("PHP starts");
             let script = directory
                 .path()

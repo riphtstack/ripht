@@ -3,10 +3,10 @@
 //! A fatal ends the script with `zend_bailout`, a `longjmp` to the nearest
 //! `zend_try`. Output handlers, the header callback, an exception
 //! constructor, and a user error handler all run PHP code from inside a Ripht
-//! callback or native, and a host that changes a setting from a hook or a sink
-//! runs the error handler too. Each case raises a fatal there, then proves the
-//! engine still serves: another thread executes, this thread executes, and
-//! another thread changes a setting.
+//! callback or native, and a host that changes a setting from a hook, a sink, a
+//! compile transform or a `Drop` runs the error handler too. Each case raises a
+//! fatal there, then proves the engine still serves: another thread executes,
+//! this thread executes, and another thread changes a setting.
 //!
 //! Every case runs in its own child process; a case that wedges the engine
 //! would otherwise wedge every later case.
@@ -20,13 +20,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ripht_php_sapi::native::{
-    self, ArgInfo, Function, NativeType, OwnedFunction, PhpException, PhpValue,
-    ReturnValue, ZvalRef,
+    self, ArgInfo, Function, NativeType, OwnedClass, OwnedFunction,
+    PhpException, PhpValue, ReturnValue, ZvalRef,
 };
 use ripht_php_sapi::{
-    AbortReason, Engine, ExecutionContext, ExecutionHooks, ExecutionMessage,
-    ExecutionResult, ResponseHeader, ResponseSink, SapiConfig, SapiError,
-    SinkResult, WebRequest,
+    AbortReason, CompileTransform, Compiled, Engine, ExecutionContext,
+    ExecutionHooks, ExecutionMessage, ExecutionResult, ResponseHeader,
+    ResponseSink, SapiConfig, SapiError, SinkResult, WebRequest,
 };
 use support::php_script_path;
 
@@ -42,6 +42,7 @@ static TAKES_CLASS: [ArgInfo; 2] = [
     ArgInfo::return_type(NativeType::Null, 1),
     ArgInfo::required(c"class".as_ptr(), NativeType::String),
 ];
+static CONSTRUCTS: [ArgInfo; 1] = [ArgInfo::constructor(0)];
 
 /// `ripht_throw(string $class)`: throws `$class` from a native.
 unsafe extern "C" fn zif_ripht_throw(
@@ -105,8 +106,46 @@ fn owned_functions() -> Vec<OwnedFunction> {
                 |call| Ok(PhpValue::Bool(call.finish_current_request())),
             )
             .expect("owned_finish builds"),
+            OwnedFunction::new(
+                c"owned_change_settings",
+                &RETURNS_MIXED,
+                0,
+                PhpValue::Null,
+                |_| {
+                    change_setting();
+                    change_setting();
+                    Ok(PhpValue::Null)
+                },
+            )
+            .expect("owned_change_settings builds"),
         ]
     }
+}
+
+/// `ChangesOnDrop`: an object whose Rust value changes a setting when PHP frees
+/// it.
+fn changes_on_drop() -> OwnedClass {
+    struct Value;
+
+    impl Drop for Value {
+        fn drop(&mut self) {
+            change_setting();
+        }
+    }
+
+    // SAFETY: the table is a static whose only row comes from
+    // `ArgInfo::constructor`.
+    let constructor = unsafe {
+        OwnedFunction::throwing(c"__construct", &CONSTRUCTS, 0, |call| {
+            call.construct_this(|| Ok(Value))?;
+            Ok(PhpValue::Null)
+        })
+    }
+    .expect("the constructor builds");
+
+    OwnedClass::new(c"ChangesOnDrop")
+        .and_then(|class| class.method(constructor))
+        .expect("ChangesOnDrop builds")
 }
 
 fn functions() -> &'static [Function] {
@@ -187,8 +226,32 @@ fn with_a_hook_changing_a_setting(request: ExecutionContext) -> String {
     )
 }
 
-fn with_a_sink_changing_a_setting(request: ExecutionContext) -> String {
-    struct Sink;
+/// The sink call that changes a setting.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SinkCall {
+    /// The sink panics after the change.
+    SendHeaders,
+    Write,
+    Flush,
+    Finish,
+}
+
+fn with_a_sink_changing_a_setting(
+    request: ExecutionContext,
+    changing: SinkCall,
+) -> String {
+    struct Sink {
+        changing: SinkCall,
+    }
+
+    impl Sink {
+        fn receive(&self, call: SinkCall) -> SinkResult {
+            if call == self.changing {
+                change_setting();
+            }
+            SinkResult::Continue
+        }
+    }
 
     impl ResponseSink for Sink {
         fn send_headers(
@@ -196,42 +259,68 @@ fn with_a_sink_changing_a_setting(request: ExecutionContext) -> String {
             _status: u16,
             _headers: &[ResponseHeader],
         ) -> SinkResult {
-            SinkResult::Continue
+            let result = self.receive(SinkCall::SendHeaders);
+            assert!(self.changing != SinkCall::SendHeaders, "after the change");
+            result
         }
 
         fn write(&mut self, _bytes: &[u8]) -> SinkResult {
-            change_setting();
-            SinkResult::Continue
+            self.receive(SinkCall::Write)
         }
 
         fn flush(&mut self) -> SinkResult {
-            SinkResult::Continue
+            self.receive(SinkCall::Flush)
         }
 
         fn finish(&mut self) -> SinkResult {
-            change_setting();
-            SinkResult::Continue
+            self.receive(SinkCall::Finish)
         }
 
         fn abort(&mut self, _reason: AbortReason) {}
     }
 
-    let report = Engine::execute_with_sink(request, Sink)
+    let report = Engine::execute_with_sink(request, Sink { changing })
         .expect("the fatal request returns");
-    let output = with_messages(String::new(), &report.messages);
-    assert!(
-        report
-            .callback_panics
-            .is_empty(),
-        "the sink panicked"
-    );
-    assert!(!output.contains("the script went on"), "{output}");
+    let panics: &[&str] = match changing {
+        SinkCall::SendHeaders => &["ripht_sapi_send_headers"],
+        SinkCall::Write | SinkCall::Flush | SinkCall::Finish => &[],
+    };
+    assert_eq!(report.callback_panics, panics);
 
-    output
+    with_messages(String::new(), &report.messages)
+}
+
+/// Changes a setting for `unchanged.php` and `rewritten.php`, and rewrites the
+/// second.
+struct ChangesASetting;
+
+impl CompileTransform for ChangesASetting {
+    fn name(&self) -> &str {
+        "changes-a-setting"
+    }
+
+    fn cache_key(&self) -> String {
+        "1".into()
+    }
+
+    fn transform(&self, path: &Path, source: &[u8]) -> Compiled {
+        if path.ends_with("unchanged.php") {
+            change_setting();
+        }
+        if path.ends_with("rewritten.php") {
+            change_setting();
+            return Compiled::Source([source, b" "].concat());
+        }
+        Compiled::Unchanged
+    }
 }
 
 fn plain() -> SapiConfig {
     SapiConfig::new()
+}
+
+fn with_a_transform() -> SapiConfig {
+    SapiConfig::new().compile_transform(ChangesASetting)
 }
 
 fn small_memory() -> SapiConfig {
@@ -435,7 +524,9 @@ const CASES: &[Case] = &[
             "<?php ini_set('display_errors', '0'); set_error_handler(function () { eval('function strlen() {}'); }); register_shutdown_function(function () { echo 'body'; error_log('the script went on'); });",
         )],
         headers: &[],
-        execute: with_a_sink_changing_a_setting,
+        execute: |request| {
+            with_a_sink_changing_a_setting(request, SinkCall::Write)
+        },
         fatal: "Cannot redeclare",
         after: "",
     },
@@ -447,7 +538,164 @@ const CASES: &[Case] = &[
             "<?php ini_set('display_errors', '0'); set_error_handler(function () { eval('function strlen() {}'); }); register_shutdown_function(function () { fastcgi_finish_request(); error_log('the script went on'); });",
         )],
         headers: &[],
-        execute: with_a_sink_changing_a_setting,
+        execute: |request| {
+            with_a_sink_changing_a_setting(request, SinkCall::Finish)
+        },
+        fatal: "Cannot redeclare",
+        after: "",
+    },
+    Case {
+        name: "error handler fatal under a sink flush changing a setting",
+        config: plain,
+        files: &[(
+            "index.php",
+            "<?php ini_set('display_errors', '0'); set_error_handler(function () { eval('function strlen() {}'); }); register_shutdown_function(function () { flush(); error_log('the script went on'); });",
+        )],
+        headers: &[],
+        execute: |request| {
+            with_a_sink_changing_a_setting(request, SinkCall::Flush)
+        },
+        fatal: "Cannot redeclare",
+        after: "",
+    },
+    Case {
+        name: "error handler fatal under a sink sending headers, which then panics",
+        config: plain,
+        files: &[(
+            "index.php",
+            "<?php ini_set('display_errors', '0'); set_error_handler(function () { eval('function strlen() {}'); }); register_shutdown_function(function () { echo 'body'; error_log('the script went on'); });",
+        )],
+        headers: &[],
+        execute: |request| {
+            with_a_sink_changing_a_setting(request, SinkCall::SendHeaders)
+        },
+        fatal: "Cannot redeclare",
+        after: "",
+    },
+    Case {
+        name: "error handler fatal under a transform changing a setting",
+        config: with_a_transform,
+        files: &[
+            (
+                "index.php",
+                "<?php set_error_handler(function () { eval('function strlen() {}'); }); register_shutdown_function(function () { include __DIR__ . '/unchanged.php'; error_log('the script went on'); });",
+            ),
+            ("unchanged.php", "<?php"),
+        ],
+        headers: &[],
+        execute: plainly,
+        fatal: "Cannot redeclare",
+        after: "",
+    },
+    Case {
+        name: "error handler fatal under a transform changing a setting and the source",
+        config: with_a_transform,
+        files: &[
+            (
+                "index.php",
+                "<?php set_error_handler(function () { eval('function strlen() {}'); }); register_shutdown_function(function () { include __DIR__ . '/rewritten.php'; error_log('the script went on'); });",
+            ),
+            ("rewritten.php", "<?php"),
+        ],
+        headers: &[],
+        execute: plainly,
+        fatal: "Cannot redeclare",
+        after: "",
+    },
+    Case {
+        name: "error handler fatal under an unset object changing a setting",
+        config: plain,
+        files: &[(
+            "index.php",
+            "<?php set_error_handler(function () { eval('function strlen() {}'); }); register_shutdown_function(function () { $object = new ChangesOnDrop; unset($object); error_log('the script went on'); });",
+        )],
+        headers: &[],
+        execute: plainly,
+        fatal: "Cannot redeclare",
+        after: "",
+    },
+    Case {
+        name: "error handler fatal under a collected object changing a setting",
+        config: plain,
+        files: &[(
+            "index.php",
+            "<?php set_error_handler(function () { eval('function strlen() {}'); }); register_shutdown_function(function () { foreach (range(1, 9) as $_) { $cycle = new stdClass; $cycle->self = $cycle; $cycle->object = new ChangesOnDrop; } unset($cycle); gc_collect_cycles(); error_log('the script went on'); });",
+        )],
+        headers: &[],
+        execute: plainly,
+        fatal: "Cannot redeclare",
+        after: "",
+    },
+    Case {
+        name: "error handler fatal under a destructor's object changing a setting",
+        config: plain,
+        files: &[(
+            "index.php",
+            "<?php class Holds { public function __construct(private ?ChangesOnDrop $object) {} public function __destruct() { $this->object = null; error_log('the script went on'); } } set_error_handler(function () { eval('function strlen() {}'); }); $holds = new Holds(new ChangesOnDrop);",
+        )],
+        headers: &[],
+        execute: plainly,
+        fatal: "Cannot redeclare",
+        after: "",
+    },
+    Case {
+        name: "error handler fatal under an object changing a setting at the request's end",
+        config: plain,
+        files: &[(
+            "index.php",
+            "<?php set_error_handler(function () { eval('function strlen() {}'); }); $object = new ChangesOnDrop;",
+        )],
+        headers: &[],
+        execute: plainly,
+        fatal: "Cannot redeclare",
+        after: "",
+    },
+    // The object is among the collector's possible roots, and PHP code runs
+    // again after the fatal error.
+    Case {
+        name: "objects work after an error handler fatal while one was freed",
+        config: plain,
+        files: &[(
+            "index.php",
+            "<?php register_shutdown_function(function () { gc_collect_cycles(); $objects = array_map(fn ($n) => new ArrayObject([$n]), range(1, 99)); $cycle = new stdClass; $cycle->self = $cycle; unset($cycle); gc_collect_cycles(); if ($GLOBALS['weak']->get() === null) { error_log('shut down with ' . count($objects)); } }); set_error_handler(function () { eval('function strlen() {}'); }); $object = new ChangesOnDrop; $weak = WeakReference::create($object); $root = [$object]; unset($root); ob_start(function ($b) { unset($GLOBALS['object']); return $b; }); ripht_finish(); error_log('the script went on');",
+        )],
+        headers: &[],
+        execute: plainly,
+        fatal: "Cannot redeclare",
+        after: "shut down with 99",
+    },
+    Case {
+        name: "objects work after an error handler fatal while some were collected",
+        config: plain,
+        files: &[(
+            "index.php",
+            "<?php register_shutdown_function(function () { gc_collect_cycles(); $objects = array_map(fn ($n) => new ArrayObject([$n]), range(1, 99)); error_log('shut down with ' . count($objects)); }); set_error_handler(function () { eval('function strlen() {}'); }); foreach (range(1, 9) as $_) { $cycle = new stdClass; $cycle->self = $cycle; $cycle->list = [$cycle, new ChangesOnDrop]; } unset($cycle); ob_start(function ($b) { gc_collect_cycles(); return $b; }); ripht_finish(); error_log('the script went on');",
+        )],
+        headers: &[],
+        execute: plainly,
+        fatal: "Cannot redeclare",
+        after: "shut down with 99",
+    },
+    // PHP unsets the handler while it runs, so it sets itself again.
+    Case {
+        name: "error handler runs once for a native changing a setting twice",
+        config: plain,
+        files: &[(
+            "index.php",
+            "<?php ini_set('display_errors', '0'); $handler = function () { set_error_handler($GLOBALS['handler']); error_log('handled'); eval('function strlen() {}'); }; set_error_handler($handler); register_shutdown_function(function () { owned_change_settings(); error_log('the script went on'); });",
+        )],
+        headers: &[],
+        execute: |request| {
+            let output = plainly(request);
+            assert_eq!(
+                output
+                    .matches("handled")
+                    .count(),
+                1,
+                "{output}"
+            );
+            output
+        },
         fatal: "Cannot redeclare",
         after: "",
     },
@@ -486,8 +734,13 @@ fn serves(label: &str, result: Result<ExecutionResult, impl std::fmt::Debug>) {
 /// Runs `case` from files written to `directory`, which the parent owns so it
 /// outlives this process however the case ends.
 fn run_case(case: &Case, directory: &Path) {
-    native::configure_owned((case.config)(), functions(), owned_functions())
-        .expect("configure precedes start");
+    native::configure_owned_classes(
+        (case.config)(),
+        functions(),
+        owned_functions(),
+        vec![changes_on_drop()],
+    )
+    .expect("configure precedes start");
     Engine::start().expect("the engine starts");
 
     for (name, source) in case.files {
@@ -514,6 +767,11 @@ fn run_case(case: &Case, directory: &Path) {
         "{}: {:?} did not follow the fatal:\n{output}",
         case.name,
         case.after,
+    );
+    assert!(
+        !output.contains("the script went on"),
+        "{}:\n{output}",
+        case.name
     );
 
     probe(case.name, &hello());

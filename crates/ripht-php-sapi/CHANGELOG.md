@@ -58,6 +58,8 @@
 - A fatal error in the script's error handler while `Engine::set_ini` changes a
   setting makes the change fail, or ends the script when PHP code called it.
   Previously, it could end the process or make the engine refuse later requests.
+  This includes a change made in a response sink, a compile transform or the
+  `Drop` of a value that an `OwnedClass` object holds.
 - A request whose INI override warns after its CLI reader closed fails with
   `IniOverrideFailed`. Previously, the process exited.
 

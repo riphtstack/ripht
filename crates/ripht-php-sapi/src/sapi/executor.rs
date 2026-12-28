@@ -802,10 +802,14 @@ impl Executor {
     ///
     /// # Bailout audit
     ///
-    /// The C calls between `php_request_startup` and `php_execute_script`
-    /// (INI alters, CLI stream/constant registration, argv registration) can
-    /// in principle raise a fatal error. No `zend_try` target is active
-    /// above these frames — `php_request_startup` pops its own before
+    /// A fatal error in an INI change is caught in C
+    /// (`ripht_sapi_change_ini_entry`) and fails the request with
+    /// [`ExecutionError::IniOverrideFailed`].
+    ///
+    /// The other C calls between `php_request_startup` and
+    /// `php_execute_script` (CLI stream/constant registration, argv
+    /// registration) can in principle raise one too. No `zend_try` target is
+    /// active above these frames — `php_request_startup` pops its own before
     /// returning, and `php_execute_script` installs its own around script
     /// execution — so a `zend_bailout` here cannot longjmp across the
     /// executor's Rust frames; the failure mode is process-fatal, matching
@@ -1129,7 +1133,7 @@ impl RequestGuard {
             ffi::ripht_tracer_forget_request_fibers();
             debug_assert!(
                 !ffi::ripht_bailout_latched(),
-                "every latched bailout is re-raised by its native's trampoline"
+                "every latched bailout is re-raised once Rust returns"
             );
             let exit_status = ffi::ripht_php_sapi_exit_status();
             ffi::sapi_globals.server_context = std::ptr::null_mut();
