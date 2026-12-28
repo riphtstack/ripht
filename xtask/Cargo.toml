@@ -12,7 +12,6 @@ ctrlc.workspace = true
 flate2.workspace = true
 getrandom.workspace = true
 httparse.workspace = true
-ripht-host = { workspace = true, features = ["http"] }
 ripht-build.workspace = true
 ripht-php-protocol.workspace = true
 ripht-runtime-manifest.workspace = true
@@ -20,7 +19,6 @@ serde.workspace = true
 serde_json.workspace = true
 socket2.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["process", "rt", "signal", "time"] }
 toml_edit.workspace = true
 sha2.workspace = true
 tar.workspace = true
