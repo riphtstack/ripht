@@ -132,8 +132,8 @@ pub enum TerminalInputState {
     /// Saved terminal modes have been restored; call [`TerminalInput::resume`]
     /// to re-enter raw input.
     Suspended,
-    /// A restoration step failed; call [`TerminalInput::restore`] or
-    /// [`TerminalInput::suspend`] again to retry cleanup.
+    /// A restoration step failed; call [`TerminalInput::suspend`] again to
+    /// retry cleanup.
     RestorationPending,
 }
 
@@ -453,7 +453,7 @@ impl TerminalInput {
             }
 
             let event = match crossterm::event::read() {
-                Ok(event) => normalize_event(event)?,
+                Ok(event) => normalize_event(event),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {
                     return Ok(TerminalInputWait::Woken);
                 }
@@ -476,8 +476,8 @@ impl TerminalInput {
     ///
     /// Every cleanup step is attempted even if an earlier step fails. On
     /// failure, the session enters [`TerminalInputState::RestorationPending`]
-    /// so you can retry cleanup by calling `suspend` or [`Self::restore`]
-    /// again.
+    /// so you can retry cleanup by calling `suspend` again. Dropping a session
+    /// after `suspend` succeeds performs no further terminal I/O.
     ///
     /// When suspending your own process on Unix after `suspend()`, raise
     /// `SIGTSTP` or `SIGSTOP` on the calling thread (`raise`), not
@@ -494,7 +494,7 @@ impl TerminalInput {
             return Ok(());
         }
 
-        let result = self.restore_inner();
+        let result = self.restore_modes();
         self.state = if result.is_ok() {
             TerminalInputState::Suspended
         } else {
@@ -504,20 +504,7 @@ impl TerminalInput {
         result
     }
 
-    /// Explicitly restores all terminal modes while keeping the session open
-    /// and resumable via [`Self::resume`].
-    ///
-    /// Dropping a session after `restore` succeeds performs no further terminal
-    /// I/O. Equivalent to [`Self::suspend`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the first error encountered after attempting all cleanup steps.
-    pub fn restore(&mut self) -> Result<(), TerminalInputError> {
-        self.suspend()
-    }
-
-    fn restore_inner(&mut self) -> Result<(), TerminalInputError> {
+    fn restore_modes(&mut self) -> Result<(), TerminalInputError> {
         #[cfg(unix)]
         let mode_error = self.modes.restore(self.control.as_mut()).err();
         #[cfg(windows)]
@@ -532,7 +519,7 @@ impl TerminalInput {
     }
 
     /// Re-enables raw mode and requested reporting modes after a successful
-    /// [`Self::suspend`] or [`Self::restore`].
+    /// [`Self::suspend`].
     ///
     /// If re-enabling a reporting mode fails on Unix, this method rolls back
     /// the partial activation so the session returns to
@@ -580,7 +567,7 @@ impl TerminalInput {
 
 impl Drop for TerminalInput {
     fn drop(&mut self) {
-        let restored = self.restore_inner().is_ok();
+        let restored = self.restore_modes().is_ok();
 
         self.raw.complete_owner_drop(restored);
     }

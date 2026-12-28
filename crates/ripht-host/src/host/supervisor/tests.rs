@@ -25,6 +25,7 @@ use crate::runtime::RuntimeError;
 use crate::status::HostSnapshotPublication;
 use crate::stream::StreamHub;
 use crate::traced_slots::TracedSlots;
+use crate::worker_memory::WorkerMemoryProbe;
 use crate::{
     ExitAction, FactPublisher, HostSnapshot, HostSnapshotCursor, HostSnapshotUnavailable, Job,
     Lease, PoolConfig, RestartPolicy, ShutdownPhase, ShutdownRequest, WorkerCount, WorkerExit,
@@ -74,10 +75,25 @@ fn stop_record(intent: StopIntent) -> StopRecord {
     StopRecord { intent, deadline }
 }
 
-impl super::WorkerMemoryProbe for FakeMemoryProbe {
+impl WorkerMemoryProbe for FakeMemoryProbe {
     fn observe(&mut self, _workers: &[WorkerIdentity]) -> Vec<super::WorkerMemoryObservation> {
         std::mem::take(&mut self.0)
     }
+}
+
+/// Samples worker memory once and applies `observation`.
+async fn observe_one_sample(
+    runtime: &mut SupervisorRuntime<(), ()>,
+    observation: super::WorkerMemoryObservation,
+) {
+    let sampler = super::MemorySampler::spawn(Box::new(FakeMemoryProbe(vec![observation])));
+    let sampled = sampler.wake();
+    runtime.memory_sampler = Some(sampler);
+    runtime.next_memory_sample = Some(tokio::time::Instant::now());
+
+    runtime.observe_worker_memory().await;
+    sampled.notified().await;
+    runtime.observe_worker_memory().await;
 }
 
 #[test]
@@ -304,7 +320,7 @@ fn deadline_runtime(
     let (admission, admission_rx) = mpsc::unbounded_channel();
     let (maintenance, maintenance_rx) = MaintenanceWake::channel();
     let background_failures = BackgroundFailures::new(maintenance.clone());
-    let (control, control_rx) = mpsc::channel(1);
+    let (control, control_rx) = mpsc::channel(8);
     let (events, event_rx) = mpsc::channel(1);
     let (status_tx, _status) = watch::channel(host_status(&pool));
     let runtime = SupervisorRuntime {
@@ -316,7 +332,6 @@ fn deadline_runtime(
         maintenance_rx,
         control_rx,
         event_rx,
-        memory_probe: Some(Box::new(super::SystemWorkerMemoryProbe::default())),
         memory_sampler: None,
         memory_unavailable: BTreeMap::new(),
         next_memory_sample: None,
@@ -356,18 +371,18 @@ fn deadline_runtime(
     (
         runtime,
         DeadlineSenders {
-            _admission: admission,
+            admission,
             maintenance,
-            _control: control,
+            control,
             _events: events,
         },
     )
 }
 
 struct DeadlineSenders {
-    _admission: mpsc::UnboundedSender<AdmissionCommand<()>>,
+    admission: mpsc::UnboundedSender<AdmissionCommand<()>>,
     maintenance: MaintenanceWake,
-    _control: mpsc::Sender<ControlCommand>,
+    control: mpsc::Sender<ControlCommand>,
     _events: mpsc::Sender<SlotEvent<()>>,
 }
 
@@ -799,63 +814,26 @@ fn runtime_with_real_children(
         slot_owners.insert(slot_id, owner);
     }
     drop(event_tx);
-    let (admission_tx, admission_rx) = mpsc::unbounded_channel();
-    let (maintenance_tx, maintenance_rx) = MaintenanceWake::channel();
-    let (control_tx, control_rx) = mpsc::channel(8);
-    let (status_tx, status_rx) = watch::channel(host_status(&pool));
+    let (runtime, senders) = deadline_runtime(config, pool);
     let runtime = SupervisorRuntime {
-        config,
-        pool,
-        init: Arc::new(()),
-        rolls: Rolls::new(&BTreeMap::new()),
-        admission_rx,
-        maintenance_rx,
-        control_rx,
         event_rx,
-        memory_probe: Some(Box::new(super::SystemWorkerMemoryProbe::default())),
-        memory_sampler: None,
-        memory_unavailable: BTreeMap::new(),
-        next_memory_sample: None,
-        status_tx,
-        facts: test_fact_publisher(),
-        background_failures: test_background_failures(),
-        snapshot_origin: test_snapshot_origin(),
-        streams: test_streams(),
         capacity: AdmissionCapacity::new(count.get() as usize + 1),
         slots,
-        trace_configurators: BTreeMap::new(),
         slot_tasks,
         slot_owners,
         task_slots,
-        operations: OperationAllocator::default(),
-        active_cancellations: BTreeMap::new(),
         idle_since: (0..count.get())
             .map(|slot_id| (slot_id, tokio::time::Instant::now()))
             .collect(),
-        stopping: BTreeMap::new(),
-        pending_spawns: BTreeMap::new(),
-        stop_failures: FailureLedger::default(),
-        retained_exits: BTreeMap::new(),
-        retained_failure_ops: BTreeMap::new(),
-        retained_retry_at: None,
-        shutdown_started: None,
-        shutdown_cleanup_deadline: None,
-        shutdown_waiters: Vec::new(),
-        completed_shutdown: None,
-        abandoned_request_ids: Vec::new(),
-        trace_configuration: None,
-        traced_slots: TracedSlots::new(&BTreeMap::new()),
-        admission_open: true,
-        maintenance_open: true,
-        control_open: true,
-        event_open: true,
+        ..runtime
     };
+    let status = runtime.status_tx.subscribe();
     TestRuntimeFixture {
         runtime,
-        control: control_tx,
-        admission: admission_tx,
-        _maintenance: maintenance_tx,
-        status: status_rx,
+        control: senders.control,
+        admission: senders.admission,
+        _maintenance: senders.maintenance,
+        status,
         aborts,
     }
 }
@@ -1205,15 +1183,14 @@ async fn memory_sample_recycles_exact_idle_worker() {
     let (mut runtime, _senders) = deadline_runtime(config, pool);
     let (slot_tx, mut slot_rx) = mpsc::channel(1);
     runtime.slots.insert(0, slot_tx);
-    runtime.next_memory_sample = Some(tokio::time::Instant::now());
-    runtime.memory_probe = Some(Box::new(FakeMemoryProbe(vec![
+    observe_one_sample(
+        &mut runtime,
         super::WorkerMemoryObservation::Measured {
             identity,
             rss_bytes: 2048,
         },
-    ])));
-
-    runtime.observe_worker_memory().await;
+    )
+    .await;
 
     assert_eq!(
         runtime.pool.status().next().expect("status").state,
@@ -1244,17 +1221,16 @@ async fn unavailable_memory_sample_is_fail_open() {
     let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
     pool.mark_ready(identity).expect("ready");
     let (mut runtime, _senders) = deadline_runtime(config, pool);
-    runtime.next_memory_sample = Some(tokio::time::Instant::now());
-    runtime.memory_probe = Some(Box::new(FakeMemoryProbe(vec![
+    observe_one_sample(
+        &mut runtime,
         super::WorkerMemoryObservation::Unavailable {
             identity,
             reason: super::WorkerMemoryUnavailableReason::MemoryReadFailed(
                 "test observation failure".to_string(),
             ),
         },
-    ])));
-
-    runtime.observe_worker_memory().await;
+    )
+    .await;
 
     assert_eq!(
         runtime.pool.status().next().expect("status").state,
@@ -1485,7 +1461,6 @@ async fn stale_stop_rejection_never_mutates_or_commands_replacement() {
         SlotEvent::StopRejected {
             operation: intent.operation,
             expected: stale,
-            actual: Some(replacement),
         },
         SlotEventContext {
             pool: &mut pool,
@@ -1567,7 +1542,6 @@ async fn stale_run_rejection_never_mutates_replacement() {
     handle_slot_event(
         SlotEvent::RunRejected {
             expected: stale,
-            actual: Some(replacement),
             lease,
         },
         SlotEventContext {
@@ -1763,64 +1737,15 @@ async fn matching_spawn_rejection_reconciles_different_live_generation() {
     let pending_spawns = BTreeMap::from([(0, intent)]);
     let (slot, mut commands) = mpsc::channel(1);
     let slots = BTreeMap::from([(0, slot)]);
-    let stopping = BTreeMap::new();
-    let cancellations = BTreeMap::new();
-    let idle_since = BTreeMap::new();
-    let failures = FailureLedger::default();
-    let operations = OperationAllocator {
-        last: intent.operation.0,
-        exhausted: false,
-    };
-
-    let (_admission_tx, admission_rx) = mpsc::unbounded_channel();
-    let (_maintenance_tx, maintenance_rx) = MaintenanceWake::channel();
-    let (_control_tx, control_rx) = mpsc::channel(1);
-    let (_event_tx, event_rx) = mpsc::channel(1);
-    let (status_tx, _status_rx) = watch::channel(host_status(&pool));
-    let mut runtime = SupervisorRuntime::<(), ()> {
-        config,
-        pool,
-        init: Arc::new(()),
-        rolls: Rolls::new(&BTreeMap::new()),
-        admission_rx,
-        maintenance_rx,
-        control_rx,
-        event_rx,
-        memory_probe: Some(Box::new(super::SystemWorkerMemoryProbe::default())),
-        memory_sampler: None,
-        memory_unavailable: BTreeMap::new(),
-        next_memory_sample: None,
-        status_tx,
-        facts: test_fact_publisher(),
-        background_failures: test_background_failures(),
-        snapshot_origin: test_snapshot_origin(),
-        streams: test_streams(),
-        capacity: AdmissionCapacity::new(1),
+    let (runtime, _senders) = deadline_runtime(config, pool);
+    let mut runtime = SupervisorRuntime {
         slots,
-        trace_configurators: BTreeMap::new(),
-        slot_tasks: JoinSet::new(),
-        slot_owners: BTreeMap::new(),
-        task_slots: HashMap::new(),
-        operations,
-        active_cancellations: cancellations,
-        idle_since,
-        stopping,
+        operations: OperationAllocator {
+            last: intent.operation.0,
+            exhausted: false,
+        },
         pending_spawns,
-        stop_failures: failures,
-        retained_exits: BTreeMap::new(),
-        retained_failure_ops: BTreeMap::new(),
-        retained_retry_at: None,
-        shutdown_started: None,
-        shutdown_cleanup_deadline: None,
-        shutdown_waiters: Vec::new(),
-        completed_shutdown: None,
-        abandoned_request_ids: Vec::new(),
-        trace_configuration: None,
-        traced_slots: TracedSlots::new(&BTreeMap::new()),
-        admission_open: true,
-        maintenance_open: true,
-        control_open: true,
-        event_open: true,
+        ..runtime
     };
 
     runtime
@@ -2659,7 +2584,7 @@ async fn queued_work_holding_a_host_port_does_not_keep_the_control_channel_open(
     let listener_stop = Arc::new(std::sync::Mutex::new(None));
     let (_status_tx, status) = watch::channel(host_status(&runtime.pool));
     let port = HostRequestPort::new(
-        &senders._control,
+        &senders.control,
         &listener_stop,
         status,
         Duration::from_secs(1),
@@ -2676,8 +2601,8 @@ async fn queued_work_holding_a_host_port_does_not_keep_the_control_channel_open(
         })
         .expect("queued request");
 
-    drop(senders._control);
-    drop(senders._admission);
+    drop(senders.control);
+    drop(senders.admission);
 
     for _ in 0..2 {
         tokio::time::timeout(Duration::from_secs(1), runtime.receive_once())

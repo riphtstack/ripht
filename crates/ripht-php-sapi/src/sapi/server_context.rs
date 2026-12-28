@@ -11,19 +11,20 @@
 use std::any::Any;
 use std::cell::Cell;
 use std::ffi::CString;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::execution::{
     AbortReason, ExecutionContext, ExecutionControl, ExecutionMessage,
-    ExecutionReport, ExecutionReportParts, ExecutionResult, RequestState,
-    ResponseHeader, ResponseSink, SinkResult,
+    ExecutionReport, ExecutionResult, RequestState, ResponseHeader,
+    ResponseSink, SinkResult,
 };
 use crate::sapi::ServerVarsCString;
 use crate::sapi::response::{BufferedResponseSink, ResponseLifecycle};
 
-const MIN_BUFFER_SIZE: usize = 4096;
-const DEFAULT_BUFFER_SIZE: usize = 65536;
+/// Bytes a buffered response reserves up front, and has free after it grows.
+const OUTPUT_BUFFER_CAPACITY: usize = 64 * 1024;
+const OUTPUT_BUFFER_GROWTH: usize = 4;
 
 /// What a request hands PHP as C strings, converted before the request
 /// starts.
@@ -34,48 +35,6 @@ pub(crate) struct RequestCStrings {
     pub env_vars: Vec<(CString, CString)>,
     /// Per-request INI `(directive, value)` overrides applied before execution.
     pub ini_overrides: Vec<(CString, CString)>,
-}
-
-/// Output buffer configuration. Set via `SAPI_INIT_BUF` and `SAPI_BUF_GROWTH` env vars.
-#[derive(Clone, Copy)]
-struct BufferPolicy {
-    initial_cap: usize,
-    strategy: Growth,
-}
-
-/// Buffer growth strategy when output exceeds capacity.
-#[derive(Clone, Copy)]
-enum Growth {
-    X4,
-    X2,
-    Fixed(usize),
-}
-
-/// Read from the environment once; mirrors the process environment the engine starts in.
-static BUFFER_POLICY: OnceLock<BufferPolicy> = OnceLock::new();
-
-fn buffer_policy() -> &'static BufferPolicy {
-    BUFFER_POLICY.get_or_init(|| {
-        let initial_cap = std::env::var("SAPI_INIT_BUF")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&n| n >= MIN_BUFFER_SIZE)
-            .unwrap_or(DEFAULT_BUFFER_SIZE);
-
-        let strategy = match std::env::var("SAPI_BUF_GROWTH")
-            .ok()
-            .as_deref()
-        {
-            Some("x2") | Some("X2") => Growth::X2,
-            Some("fixed32k") => Growth::Fixed(32 * 1024),
-            _ => Growth::X4,
-        };
-
-        BufferPolicy {
-            initial_cap,
-            strategy,
-        }
-    })
 }
 
 type FlushCallback = Box<dyn FnMut()>;
@@ -117,23 +76,20 @@ impl ResponseTarget {
         Self::Host(sink)
     }
 
-    fn capacity(&self) -> Option<usize> {
-        match self {
-            Self::Buffered(sink) => Some(sink.capacity()),
-            Self::Host(_) => None,
-        }
-    }
+    /// Makes room in a buffered response for `additional` more bytes.
+    fn make_room(&mut self, additional: usize) {
+        let Self::Buffered(sink) = self else {
+            return;
+        };
+        let required = sink.len() + additional;
 
-    fn len(&self) -> usize {
-        match self {
-            Self::Buffered(sink) => sink.len(),
-            Self::Host(_) => 0,
-        }
-    }
+        if required > sink.capacity() {
+            let grown = sink
+                .capacity()
+                .saturating_mul(OUTPUT_BUFFER_GROWTH)
+                .max(required + OUTPUT_BUFFER_CAPACITY);
 
-    fn reserve(&mut self, additional: usize) {
-        if let Self::Buffered(sink) = self {
-            sink.reserve(additional);
+            sink.reserve(grown - sink.len());
         }
     }
 
@@ -189,13 +145,6 @@ impl ResponseSink for ResponseTarget {
         match self {
             Self::Buffered(sink) => sink.abort(reason),
             Self::Host(sink) => sink.abort(reason),
-        }
-    }
-
-    fn is_finished(&self) -> bool {
-        match self {
-            Self::Buffered(sink) => sink.is_finished(),
-            Self::Host(sink) => sink.is_finished(),
         }
     }
 }
@@ -274,7 +223,7 @@ impl ServerContext {
     /// output buffer sizing, and no request metadata attached yet.
     pub fn new() -> Self {
         Self::with_response_target(
-            ResponseTarget::buffered(buffer_policy().initial_cap),
+            ResponseTarget::buffered(OUTPUT_BUFFER_CAPACITY),
             Arc::new(ExecutionControl::default()),
             RequestState::default(),
         )
@@ -411,8 +360,7 @@ impl ServerContext {
     /// buffered or streaming response sink.
     ///
     /// Respects request deadlines, host cancellation, and client disconnect
-    /// state, and grows buffered storage according to the configured buffer
-    /// policy. Returns the number of bytes reported to PHP as written.
+    /// state. Returns the number of bytes reported to PHP as written.
     pub fn write_output(&mut self, data: &[u8]) -> usize {
         if self.stop_delivery_if_controlled() {
             return data.len();
@@ -422,39 +370,9 @@ impl ServerContext {
             return data.len();
         }
 
-        let Some(actual_buffer_length) = self.sink.capacity() else {
-            return self.write_to_sink(data);
-        };
+        self.sink
+            .make_room(data.len());
 
-        let required_buffer_length = self.sink.len() + data.len();
-
-        if required_buffer_length > actual_buffer_length {
-            let policy = buffer_policy();
-
-            let new_cap = match policy.strategy {
-                Growth::X4 => actual_buffer_length
-                    .saturating_mul(4)
-                    .max(required_buffer_length + policy.initial_cap),
-                Growth::X2 => actual_buffer_length
-                    .saturating_mul(2)
-                    .max(required_buffer_length + policy.initial_cap),
-                Growth::Fixed(step) => {
-                    let mut cap = actual_buffer_length;
-                    while cap < required_buffer_length {
-                        cap = cap.saturating_add(step);
-                    }
-                    cap
-                }
-            };
-
-            self.sink
-                .reserve(new_cap - self.sink.len());
-        }
-
-        self.write_to_sink(data)
-    }
-
-    fn write_to_sink(&mut self, data: &[u8]) -> usize {
         let result = self.sink.write(data);
 
         self.apply_sink_result(result);
@@ -667,8 +585,6 @@ impl ServerContext {
             self.post_finish_started_at = Some(Instant::now());
         }
 
-        debug_assert!(self.sink.is_finished());
-
         true
     }
 
@@ -854,7 +770,7 @@ impl ServerContext {
         exit_status: i32,
         php_success: bool,
     ) -> ExecutionReport {
-        ExecutionReport::new(ExecutionReportParts {
+        ExecutionReport {
             trace: self.trace.take(),
             status_code: self.status_code.get(),
             exit_status,
@@ -867,7 +783,7 @@ impl ServerContext {
             abort_reason: self.report_abort_reason(),
             messages: self.messages,
             callback_panics: self.callback_panics,
-        })
+        }
     }
 
     /// A buffered request for `ctx`, whose C strings are `strings`.

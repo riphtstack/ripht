@@ -57,10 +57,6 @@ impl ResponseSink for TransportSink {
     fn abort(&mut self, reason: AbortReason) {
         self.state.borrow_mut().aborted = Some(reason);
     }
-
-    fn is_finished(&self) -> bool {
-        self.state.borrow().finished
-    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

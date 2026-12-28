@@ -10,6 +10,9 @@
 //! the replacement. A host abort stops delivery and the script runs to its
 //! end. A worker recycled after `max_requests` hands the probe to its
 //! replacement.
+//!
+//! A script that calls `fastcgi_finish_request()` keeps the worker until it
+//! ends, and a request sent meanwhile waits.
 
 #[cfg(unix)]
 #[path = "request_end_resources/unix.rs"]

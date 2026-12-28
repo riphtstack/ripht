@@ -1,14 +1,16 @@
 #![cfg(unix)]
 
+mod support;
+
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::os::fd::FromRawFd;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
 use ripht_php_sapi::{CliRequest, Engine, SapiConfig};
+use support::php_script_path;
 
 fn engine() {
     static CONFIGURED: OnceLock<()> = OnceLock::new();
@@ -148,8 +150,7 @@ fn native_cli_modes_use_real_php_sources() {
             .contains("\n[Zend Modules]\n")
     );
 
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts/hello.php");
+    let path = php_script_path("hello.php");
     let lint = Engine::execute_cli(
         CliRequest::new()
             .build_lint(&path)

@@ -7,6 +7,8 @@
 //!
 //! Its own binary: the startup hook is configured before the first `start()`.
 
+mod support;
+
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -17,6 +19,7 @@ use ripht_php_sapi::native::{
 use ripht_php_sapi::{
     Engine, ExecutionError, ExecutionHooks, SapiError, WebRequest, native,
 };
+use support::php_script_path;
 
 static STARTUP_START: Mutex<Option<String>> = Mutex::new(None);
 static HOOK_RESULTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -24,8 +27,7 @@ static RETURNS_STRING: [ArgInfo; 1] =
     [ArgInfo::return_type(NativeType::String, 0)];
 
 fn hello() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts/hello.php")
+    php_script_path("hello.php")
 }
 
 fn describe<T>(result: Result<T, impl std::fmt::Debug>) -> String {

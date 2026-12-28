@@ -34,8 +34,6 @@ use tracing::debug;
 pub enum WebRequestError {
     /// No HTTP method was set on the request.
     MissingMethod,
-    /// The HTTP method string could not be parsed.
-    InvalidMethod(String),
     /// No PHP script exists at the given path.
     ScriptNotFound(PathBuf),
 }
@@ -44,7 +42,6 @@ impl std::fmt::Display for WebRequestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::MissingMethod => write!(f, "HTTP method not specified"),
-            Self::InvalidMethod(m) => write!(f, "Invalid HTTP method: {}", m),
             Self::ScriptNotFound(path) => {
                 write!(f, "Script not found: {}", path.display())
             }
@@ -748,13 +745,7 @@ pub use http_compat::{from_http_parts, from_http_request};
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::path::PathBuf;
-
-    fn php_script_path(name: &str) -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/php_scripts")
-            .join(name)
-    }
+    use crate::php_script_path;
 
     fn server_var<'a>(
         context: &'a ExecutionContext,
@@ -804,6 +795,15 @@ pub(crate) mod tests {
                 "{uri}: {request:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_request_without_a_method_is_refused() {
+        let error = WebRequest::default()
+            .build(php_script_path("hello.php"))
+            .expect_err("no method was set");
+
+        assert!(matches!(error, WebRequestError::MissingMethod));
     }
 
     #[cfg(feature = "http")]

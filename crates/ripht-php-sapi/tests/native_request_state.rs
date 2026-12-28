@@ -10,9 +10,10 @@
 //! is clamped to the reading under test and to [`WAIT_CEILING`], which sits
 //! below that sum for the 2 s limit the cases use.
 
+mod support;
+
 use std::ffi::c_void;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,7 @@ use ripht_php_sapi::{
     AbortReason, Engine, ExecutionOptions, ExecutionReport, ResponseHeader,
     ResponseSink, SapiConfig, ScriptRouter, SinkResult, WebRequest,
 };
+use support::php_script_path;
 
 /// Drops of [`Marker`] since the last reset.
 static MARKER_DROPS: AtomicUsize = AtomicUsize::new(0);
@@ -66,7 +68,6 @@ struct Unrelated;
 #[derive(Clone, Default)]
 struct CollectingSink {
     body: Arc<Mutex<Vec<u8>>>,
-    finished: Arc<AtomicBool>,
 }
 
 impl ResponseSink for CollectingSink {
@@ -92,18 +93,10 @@ impl ResponseSink for CollectingSink {
     }
 
     fn finish(&mut self) -> SinkResult {
-        self.finished
-            .store(true, Ordering::SeqCst);
-
         SinkResult::Continue
     }
 
     fn abort(&mut self, _reason: AbortReason) {}
-
-    fn is_finished(&self) -> bool {
-        self.finished
-            .load(Ordering::SeqCst)
-    }
 }
 
 unsafe extern "C" fn zif_ripht_state_label(
@@ -307,12 +300,6 @@ fn native_functions() -> &'static [Function] {
     &FUNCTIONS
 }
 
-fn script(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts")
-        .join(name)
-}
-
 /// One request through the options path: the parsed body and the report.
 fn run(
     script_name: &str,
@@ -329,7 +316,7 @@ fn run(
     let body = Arc::clone(&sink.body);
     let report = Engine::execute_with_sink_and_options(
         request
-            .build(script(script_name))
+            .build(php_script_path(script_name))
             .expect("valid request"),
         sink,
         options,
@@ -415,7 +402,7 @@ fn state_is_absent_when_not_set_or_another_type() {
 
     Engine::execute_with_sink(
         WebRequest::get()
-            .build(script("native_request_state.php"))
+            .build(php_script_path("native_request_state.php"))
             .expect("valid request"),
         sink,
     )
@@ -526,10 +513,10 @@ fn a_script_after_a_router_has_its_whole_limit() {
     let mut request = WebRequest::get()
         .ini("max_execution_time", "3")
         .ini("max_input_time", "60")
-        .build(script("native_time_limit.php"))
+        .build(php_script_path("native_time_limit.php"))
         .expect("valid request");
     request.router = Some(ScriptRouter {
-        script: script("native_time_router.php"),
+        script: php_script_path("native_time_router.php"),
         then_script: true,
     });
 

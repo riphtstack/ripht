@@ -21,15 +21,7 @@ use crate::host::supervisor::OperationId;
 use crate::runtime::{ChildWorker, RuntimeError, WorkerCommand};
 
 #[test]
-fn stale_run_identity_is_rejected() {
-    let current = WorkerIdentity::new(0, NonZeroU64::new(2).expect("generation"), NonZeroU32::MIN);
-    let stale = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
-
-    assert!(!matches_expected_identity(Some(current), stale));
-}
-
-#[test]
-fn stale_stop_identity_is_rejected() {
+fn a_stale_identity_is_rejected() {
     let current = WorkerIdentity::new(0, NonZeroU64::new(2).expect("generation"), NonZeroU32::MIN);
     let stale = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
 

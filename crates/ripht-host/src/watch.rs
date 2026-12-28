@@ -1,9 +1,8 @@
-//! Watch project directories for file edits, debounce bursts of changes, and
-//! detect real content modifications.
+//! Watch project directories for file edits and debounce bursts of changes.
 //!
 //! Development servers and reloaders often need to react when PHP source files
 //! or configuration files change on disk without triggering a dozen reloads
-//! for a single editor save. This module provides the four building blocks for
+//! for a single editor save. This module provides the two building blocks for
 //! that workflow (enabled via the `watch` Cargo feature):
 //!
 //! - [`FilesystemWatcher`]: wraps the OS filesystem notification backend (or a
@@ -13,16 +12,6 @@
 //! - [`WatchBatcher`]: coalesces rapid bursts of filesystem notifications into
 //!   a sorted, path-deduplicated [`WatchBatch`] using a trailing quiet window
 //!   capped by a hard maximum deadline.
-//! - [`ContentFingerprint`]: computes a BLAKE3 content hash (for files and
-//!   symlinks) or metadata snapshot so callers can ignore noisy OS events that
-//!   did not actually change file contents.
-//! - [`relative_watch_path`]: normalizes event paths relative to a watched
-//!   root directory while rejecting paths that escape above it.
-//!
-//! On Unix platforms, `DirectoryIdentity` and
-//! `FilesystemWatcher::watch_verified` additionally verify a directory's exact
-//! device and inode before and after registration to guard against symlink or
-//! rename races.
 //!
 //! # Example: debouncing a burst of edits
 //!
@@ -61,16 +50,12 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, File, Metadata};
-use std::io::{self, Read};
+use std::io;
 use std::marker::PhantomData;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, UNIX_EPOCH};
-
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
+use std::time::{Duration, Instant};
 
 use notify::{Config, EventKind, PollWatcher, RecommendedWatcher, RecursiveMode, Watcher};
 
@@ -160,7 +145,6 @@ enum WatchErrorKind {
     Backend,
     MissingPath,
     Closed,
-    DirectoryIdentity,
 }
 
 /// Error returned when creating, configuring, or receiving from a
@@ -205,15 +189,6 @@ impl WatchError {
             kind: WatchErrorKind::Closed,
             message: "filesystem watcher is closed".to_string(),
             paths: Vec::new(),
-        }
-    }
-
-    #[cfg(unix)]
-    fn directory_identity(message: impl Into<String>, path: &Path) -> Self {
-        Self {
-            kind: WatchErrorKind::DirectoryIdentity,
-            message: message.into(),
-            paths: vec![path.to_path_buf()],
         }
     }
 }
@@ -407,50 +382,6 @@ impl FilesystemWatcher {
             .map_err(WatchError::from)
     }
 
-    /// Starts watching a canonical directory while verifying that its device
-    /// and inode still match `expected` both before and after registration.
-    ///
-    /// This prevents watching the wrong directory if the path is swapped for a
-    /// symlink or another directory while registration is in progress. If
-    /// verification fails, the watcher is closed before the error is returned.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`WatchError`] if the watcher is closed, registration fails,
-    /// or the directory's device/inode changed.
-    #[cfg(unix)]
-    pub fn watch_verified(
-        &mut self,
-        path: &Path,
-        expected: DirectoryIdentity,
-        mode: WatchMode,
-    ) -> Result<(), WatchError> {
-        self.watch_verified_with(path, expected, mode, || {})
-    }
-
-    #[cfg(unix)]
-    fn watch_verified_with(
-        &mut self,
-        path: &Path,
-        expected: DirectoryIdentity,
-        mode: WatchMode,
-        after_registration: impl FnOnce(),
-    ) -> Result<(), WatchError> {
-        let result = expected
-            .verify(path)
-            .and_then(|()| self.watch(path, mode))
-            .and_then(|()| {
-                after_registration();
-
-                expected.verify(path)
-            });
-        if result.is_err() {
-            self.close();
-        }
-
-        result
-    }
-
     /// Stops delivering events, waits for any in-flight callback to return,
     /// and releases the underlying OS watcher backend.
     ///
@@ -488,119 +419,6 @@ fn event_handler(
             callback(event.map(FilesystemEvent::from).map_err(WatchError::from));
         }
     }
-}
-
-/// Device and inode pair identifying one concrete directory on Unix.
-///
-/// Capture a directory's identity with [`DirectoryIdentity::capture`] before
-/// calling [`FilesystemWatcher::watch_verified`] to ensure the directory was
-/// not replaced or turned into a symlink during watcher registration.
-#[cfg(unix)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DirectoryIdentity {
-    device: u64,
-    inode: u64,
-}
-
-#[cfg(unix)]
-impl DirectoryIdentity {
-    /// Records the device and inode of a real, canonical directory.
-    ///
-    /// Rejects non-directories, symlinks, and paths that are not already
-    /// canonical (for example, paths containing `..` or symlinked parents).
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`WatchError`] if the path cannot be inspected, is a symlink,
-    /// is not a directory, or differs from its canonicalized path.
-    pub fn capture(path: &Path) -> Result<Self, WatchError> {
-        let metadata = fs::symlink_metadata(path).map_err(|error| {
-            WatchError::directory_identity(
-                format!("failed to inspect directory {}: {error}", path.display()),
-                path,
-            )
-        })?;
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return Err(WatchError::directory_identity(
-                format!(
-                    "watch path must be a directory without a symlink: {}",
-                    path.display()
-                ),
-                path,
-            ));
-        }
-
-        let canonical = path.canonicalize().map_err(|error| {
-            WatchError::directory_identity(
-                format!("failed to resolve directory {}: {error}", path.display()),
-                path,
-            )
-        })?;
-        if canonical != path {
-            return Err(WatchError::directory_identity(
-                format!("watch directory must remain canonical: {}", path.display()),
-                path,
-            ));
-        }
-
-        Ok(Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        })
-    }
-
-    /// Checks that `path` still refers to the same canonical directory (same
-    /// device and inode, still not a symlink).
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`WatchError`] if the directory moved, vanished, was replaced,
-    /// or became a symlink.
-    pub fn verify(self, path: &Path) -> Result<(), WatchError> {
-        if Self::capture(path)? != self {
-            return Err(WatchError::directory_identity(
-                format!("watch directory identity changed: {}", path.display()),
-                path,
-            ));
-        }
-
-        Ok(())
-    }
-}
-
-/// Converts an absolute or rooted event `path` into a clean relative path
-/// under `root`.
-///
-/// Removes `.` components and returns `None` if `path` is outside `root` or
-/// contains `..`, root, or prefix components after stripping `root`.
-///
-/// # Example
-///
-/// ```rust
-/// use std::path::{Path, PathBuf};
-/// use ripht_host::watch::relative_watch_path;
-///
-/// let root = Path::new("/srv/app");
-/// assert_eq!(
-///     relative_watch_path(root, Path::new("/srv/app/src/./Index.php")),
-///     Some(PathBuf::from("src/Index.php"))
-/// );
-/// assert_eq!(relative_watch_path(root, Path::new("/etc/passwd")), None);
-/// assert_eq!(relative_watch_path(root, Path::new("/srv/app/../secret")), None);
-/// ```
-pub fn relative_watch_path(root: &Path, path: &Path) -> Option<PathBuf> {
-    let relative = path.strip_prefix(root).ok()?;
-    let mut result = PathBuf::new();
-
-    for component in relative.components() {
-        match component {
-            Component::CurDir => {}
-            Component::Normal(component) => result.push(component),
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
-        }
-    }
-
-    Some(result)
 }
 
 /// Normalized change kind stored inside a [`WatchChange`] and [`WatchBatch`].
@@ -803,98 +621,9 @@ fn saturating_instant_add(start: Instant, duration: Duration) -> Instant {
     start.checked_add(accepted).unwrap_or(start)
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum FingerprintValue {
-    Missing,
-    File(blake3::Hash),
-    Symlink(blake3::Hash),
-    Directory {
-        modified_ns: Option<u128>,
-        entries: usize,
-    },
-    Other {
-        modified_ns: Option<u128>,
-        len: u64,
-    },
-}
-
-/// Snapshot of a path's content or metadata used to check whether a file
-/// actually changed between two observations.
-///
-/// Regular files are hashed with BLAKE3 (streamed in 64 KiB chunks), symlinks
-/// hash their link target, directories compare modification time and entry
-/// count, and missing paths produce a distinct missing fingerprint. Comparing
-/// two `ContentFingerprint` values with `==` lets reloaders skip spurious OS
-/// events where a file was touched or rewritten with identical bytes.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ContentFingerprint(FingerprintValue);
-
-impl ContentFingerprint {
-    /// Reads `path` and computes its current [`ContentFingerprint`].
-    ///
-    /// Never fails: a missing path returns a distinct missing fingerprint, and
-    /// unreadable files or symlinks fall back to metadata (modification time
-    /// and byte length).
-    pub fn capture(path: &Path) -> Self {
-        let Ok(metadata) = path.symlink_metadata() else {
-            return Self(FingerprintValue::Missing);
-        };
-        if metadata.file_type().is_symlink() {
-            let value = fs::read_link(path)
-                .map(|target| {
-                    FingerprintValue::Symlink(blake3::hash(target.as_os_str().as_encoded_bytes()))
-                })
-                .unwrap_or_else(|_| other_fingerprint(&metadata));
-
-            return Self(value);
-        }
-        if metadata.is_file() {
-            let Ok(mut file) = File::open(path) else {
-                return Self(other_fingerprint(&metadata));
-            };
-            let mut hasher = blake3::Hasher::new();
-            let mut buffer = [0; 64 * 1024];
-            loop {
-                match file.read(&mut buffer) {
-                    Ok(0) => return Self(FingerprintValue::File(hasher.finalize())),
-                    Ok(read) => {
-                        hasher.update(&buffer[..read]);
-                    }
-                    Err(_) => return Self(other_fingerprint(&metadata)),
-                }
-            }
-        }
-        if metadata.is_dir() {
-            return Self(FingerprintValue::Directory {
-                modified_ns: modified_ns(&metadata),
-                entries: fs::read_dir(path)
-                    .map(|entries| entries.count())
-                    .unwrap_or_default(),
-            });
-        }
-
-        Self(other_fingerprint(&metadata))
-    }
-}
-
-fn other_fingerprint(metadata: &Metadata) -> FingerprintValue {
-    FingerprintValue::Other {
-        modified_ns: modified_ns(metadata),
-        len: metadata.len(),
-    }
-}
-
-fn modified_ns(metadata: &Metadata) -> Option<u128> {
-    metadata
-        .modified()
-        .ok()?
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|duration| duration.as_nanos())
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::thread;
@@ -942,18 +671,6 @@ mod tests {
                 .is_missing_path()
         );
         assert!(!WatchError::other("backend failed", Vec::new()).is_missing_path());
-    }
-
-    #[test]
-    fn relative_paths_stay_below_root() {
-        let root = Path::new("/app");
-
-        assert_eq!(
-            relative_watch_path(root, Path::new("/app/src/./A.php")),
-            Some(PathBuf::from("src/A.php"))
-        );
-        assert_eq!(relative_watch_path(root, Path::new("/other/A.php")), None);
-        assert_eq!(relative_watch_path(root, Path::new("/app/../other")), None);
     }
 
     #[test]
@@ -1041,83 +758,6 @@ mod tests {
                 .is_some_and(|deadline| deadline > start)
         );
         assert!(!batcher.is_due(start));
-    }
-
-    #[test]
-    fn fingerprints_distinguish_file_content_and_missing_paths() {
-        let directory = tempfile::tempdir().expect("temporary directory");
-        let file = directory.path().join("A.php");
-        assert_eq!(
-            ContentFingerprint::capture(&file),
-            ContentFingerprint::capture(&file)
-        );
-
-        fs::write(&file, b"first").expect("write first content");
-        let first = ContentFingerprint::capture(&file);
-        fs::write(&file, b"other").expect("write second content");
-
-        assert_ne!(first, ContentFingerprint::capture(&file));
-        fs::remove_file(&file).expect("remove file");
-        assert_eq!(
-            ContentFingerprint::capture(&file),
-            ContentFingerprint(FingerprintValue::Missing)
-        );
-    }
-
-    #[test]
-    fn fingerprint_streams_changes_beyond_the_first_buffer() {
-        use std::io::{Seek, SeekFrom, Write};
-
-        let directory = tempfile::tempdir().expect("temporary directory");
-        let path = directory.path().join("large.php");
-        let mut file = File::create(&path).expect("create file");
-        file.set_len(4 * 64 * 1024).expect("size file");
-        let before = ContentFingerprint::capture(&path);
-
-        file.seek(SeekFrom::End(-1)).expect("seek to end");
-        file.write_all(b"x").expect("change last byte");
-        file.sync_all().expect("flush changed byte");
-
-        assert_ne!(before, ContentFingerprint::capture(&path));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn directory_identity_rejects_replacement_during_registration() {
-        let parent = tempfile::tempdir().expect("temporary directory");
-        let canonical_parent = parent.path().canonicalize().expect("canonical parent");
-        let root = canonical_parent.join("root");
-        let moved = canonical_parent.join("moved");
-        fs::create_dir(&root).expect("create root");
-        let identity = DirectoryIdentity::capture(&root).expect("directory identity");
-
-        let mut watcher =
-            FilesystemWatcher::polling(Duration::from_secs(1), |_| {}).expect("polling watcher");
-        let error = watcher
-            .watch_verified_with(&root, identity, WatchMode::NonRecursive, || {
-                fs::rename(&root, &moved).expect("move root");
-                fs::create_dir(&root).expect("replace root");
-            })
-            .expect_err("replacement must fail verification");
-
-        assert_eq!(error.paths, vec![root.clone()]);
-        assert!(watcher.watch(&root, WatchMode::NonRecursive).is_err());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn directory_identity_rejects_symlink_and_noncanonical_path() {
-        use std::os::unix::fs::symlink;
-
-        let parent = tempfile::tempdir().expect("temporary directory");
-        let canonical_parent = parent.path().canonicalize().expect("canonical parent");
-        let root = canonical_parent.join("root");
-        let alias = canonical_parent.join("alias");
-        fs::create_dir(&root).expect("create root");
-        symlink(&root, &alias).expect("create symlink");
-
-        assert!(DirectoryIdentity::capture(&alias).is_err());
-        assert!(DirectoryIdentity::capture(&root.join("../root")).is_err());
     }
 
     #[test]

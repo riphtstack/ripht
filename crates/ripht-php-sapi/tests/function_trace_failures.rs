@@ -3,7 +3,6 @@
 mod support;
 
 use std::ffi::c_void;
-use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
 use ripht_php_sapi::native::{
@@ -12,6 +11,7 @@ use ripht_php_sapi::native::{
 use ripht_php_sapi::{
     CliRequest, Engine, SapiConfig, TraceError, TracePatterns, native,
 };
+use support::php_script_path;
 
 unsafe extern "C" {
     fn ripht_tracer_reset();
@@ -258,7 +258,6 @@ fn begin_case() -> MutexGuard<'static, ()> {
 fn configure_engine() {
     native::configure(
         SapiConfig::new()
-            .sapi_name("embed")
             .function_tracing(true)
             .automatic_trace_sessions(false),
         trace_native_functions(),
@@ -267,9 +266,7 @@ fn configure_engine() {
 }
 
 fn run_fixture(name: &str) -> String {
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts")
-        .join(name);
+    let script = php_script_path(name);
     let mut result = Engine::execute(
         CliRequest::new()
             .build(script)

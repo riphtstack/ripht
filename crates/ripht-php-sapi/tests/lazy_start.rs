@@ -1,13 +1,15 @@
+mod support;
+
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use ripht_php_sapi::{
-    AbortReason, CliRequest, Engine, ExecutionContext, ExecutionError,
-    ExecutionOptions, NoOpHooks, ResponseHeader, ResponseSink, SapiConfig,
-    SapiError, SinkResult, WebRequest,
+    CliRequest, Engine, ExecutionContext, ExecutionError, ExecutionOptions,
+    NoOpHooks, SapiConfig, SapiError, WebRequest,
 };
+use support::{DiscardSink, php_script_path};
 
 const CASE_ENV: &str = "RIPHT_LAZY_START_CASE";
 const TEST_NAME: &str = "lazy_start_cases";
@@ -27,39 +29,8 @@ const CASES: &[&str] = &[
     "cached_startup_error",
 ];
 
-struct DiscardSink;
-
-impl ResponseSink for DiscardSink {
-    fn send_headers(
-        &mut self,
-        _status: u16,
-        _headers: &[ResponseHeader],
-    ) -> SinkResult {
-        SinkResult::Continue
-    }
-
-    fn write(&mut self, _bytes: &[u8]) -> SinkResult {
-        SinkResult::Continue
-    }
-
-    fn flush(&mut self) -> SinkResult {
-        SinkResult::Continue
-    }
-
-    fn finish(&mut self) -> SinkResult {
-        SinkResult::Continue
-    }
-
-    fn abort(&mut self, _reason: AbortReason) {}
-
-    fn is_finished(&self) -> bool {
-        false
-    }
-}
-
 fn script_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts/hello.php")
+    php_script_path("hello.php")
 }
 
 fn web_context() -> ExecutionContext {
@@ -110,8 +81,7 @@ fn run_case(case: &str) {
             assert_eq!(result.body(), b"Hello from PHP!");
         }
         "missing_script" => {
-            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/php_scripts/lazy_start_missing.php");
+            let path = php_script_path("lazy_start_missing.php");
             assert!(!path.exists());
 
             let error = Engine::execute(ExecutionContext::script(&path))

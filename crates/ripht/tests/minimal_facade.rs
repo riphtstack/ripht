@@ -34,15 +34,10 @@ fn source_intelligence_types_are_available_from_the_facade() {
 #[test]
 fn env_var_types_are_available_from_the_facade() {
     fn accepts_env_vars(_: ripht::EnvVars) {}
-    fn accepts_stable(
-        _: ripht::env_vars::EnvVar,
-        _: ripht::env_vars::EnvVarIssue,
-        _: ripht::env_vars::EnvVarInputError,
-    ) {
-    }
+    fn accepts_stable(_: ripht::env_vars::EnvVar, _: ripht::env_vars::EnvVarInputError) {}
     fn accepts_advanced(
         _: ripht::advanced::env_vars::EnvVarsBuilder,
-        _: ripht::advanced::env_vars::EnvVarSelection,
+        _: ripht::advanced::env_vars::DotenvFile,
         _: ripht::advanced::env_vars::Redactor,
     ) {
     }
@@ -56,7 +51,7 @@ fn env_var_types_are_available_from_the_facade() {
 #[test]
 fn application_plan_is_available_from_the_facade() {
     fn accepts_plan(_: ripht::advanced::app::ApplicationPlan) {}
-    fn accepts_identity(_: ripht::app::RuntimeIdentity, _: ripht::app::SourceIdentity) {}
+    fn accepts_identity(_: ripht::app::RuntimeIdentity) {}
     fn accepts_error(_: ripht::app::PlanError) {}
 
     let _ = accepts_plan;
@@ -74,60 +69,6 @@ fn typed_configuration_is_available_from_the_facade() {
     let _ = accepts_config;
     let _ = accepts_builder;
     let _ = accepts_error;
-}
-
-#[cfg(all(
-    feature = "app",
-    feature = "ast",
-    any(target_os = "linux", target_os = "macos")
-))]
-#[test]
-fn indexed_source_identity_attaches_to_application_plan() {
-    use std::num::NonZeroUsize;
-    use std::path::Path;
-
-    use ripht::EnvVars;
-    use ripht::app::{RuntimeIdentity, SourceIdentity};
-    use ripht::{App, SourceEngine};
-
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/project");
-    let app = App::discover(&fixture).expect("project discovery");
-    let root = app.descriptor().root().clone();
-    let engine = SourceEngine::builder()
-        .worker_count(NonZeroUsize::MIN)
-        .build()
-        .expect("source engine");
-    let index = engine
-        .index(
-            root.path(),
-            false,
-            Some(app.descriptor().fingerprint().as_str()),
-        )
-        .expect("source index");
-    let source = SourceIdentity::from_blake3(root, index.fingerprint(), index.generation())
-        .expect("source identity");
-    let runtime = RuntimeIdentity::new(
-        "8.5",
-        "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    )
-    .expect("runtime fixture");
-    let plan = ripht::advanced::app::plan(
-        app,
-        EnvVars::builder().build().expect("environment"),
-        runtime,
-    )
-    .expect("application plan")
-    .with_source(source)
-    .expect("application plan");
-
-    assert_eq!(
-        plan.source().expect("source identity").fingerprint(),
-        format!("blake3:{}", index.fingerprint())
-    );
-    assert_eq!(
-        plan.source().expect("source identity").generation(),
-        index.generation()
-    );
 }
 
 #[cfg(feature = "runtime")]

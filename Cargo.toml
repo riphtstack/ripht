@@ -10,7 +10,6 @@ members = [
     "crates/ripht-php-ast",
     "xtask",
     "crates/ripht-php-sapi",
-    "crates/ripht-php-sapi/gauntlets",
     "crates/ripht-php-worker",
     "crates/ripht-php-protocol",
     "crates/ripht-runtime-manifest",
@@ -42,9 +41,7 @@ repository = "https://github.com/riphtstack/ripht"
 homepage = "https://github.com/riphtstack/ripht"
 
 [workspace.dependencies]
-anstream = "1.0"
 anstyle = "1.0"
-anstyle-query = "1.1"
 ar_archive_writer = "0.5.3"
 axum = "0.8"
 bitflags = "2.10"
@@ -53,9 +50,7 @@ cap-fs-ext = "4.0"
 cap-std = "4.0.3"
 cargo_metadata = "0.23"
 command-group = { version = "5.0.1", features = ["with-tokio"] }
-console = "0.16"
 clap = { version = "4.5", features = ["derive"] }
-ctrlc = "3.5"
 crossterm = { package = "clack-crossterm", version = "=0.30.0", default-features = false, features = ["bracketed-paste", "events", "poll-waker", "windows"] }
 dunce = "1.0.5"
 flate2 = "1.1.2"
@@ -67,14 +62,11 @@ http-body = "1.0"
 http-body-util = "0.1"
 http-range = "0.1"
 httpdate = "1.0"
-httparse = "1.10"
 libc = "0.2"
 mime = "0.3"
 mime_guess = "2.0"
 mago-allocator = "=1.43.0"
 mago-database = "=1.43.0"
-mago-php-version = "=1.43.0"
-mago-reporting = "=1.43.0"
 mago-span = "=1.43.0"
 mago-syntax = "=1.43.0"
 mago-syntax-core = "=1.43.0"

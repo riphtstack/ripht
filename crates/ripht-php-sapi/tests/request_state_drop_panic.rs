@@ -8,15 +8,15 @@
 //! Own binary, because a state destructor that panics is one mistake from
 //! taking the process down.
 
+mod support;
+
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ripht_php_sapi::{
-    AbortReason, Engine, ExecutionError, ExecutionOptions, ResponseHeader,
-    ResponseSink, SinkResult, WebRequest,
-};
+use ripht_php_sapi::{Engine, ExecutionError, ExecutionOptions, WebRequest};
+use support::{DiscardSink, php_script_path};
 
 static STATE_DROPS: AtomicUsize = AtomicUsize::new(0);
 
@@ -31,43 +31,12 @@ impl Drop for PanicOnDrop {
     }
 }
 
-struct DiscardSink;
-
-impl ResponseSink for DiscardSink {
-    fn send_headers(
-        &mut self,
-        _status: u16,
-        _headers: &[ResponseHeader],
-    ) -> SinkResult {
-        SinkResult::Continue
-    }
-
-    fn write(&mut self, _bytes: &[u8]) -> SinkResult {
-        SinkResult::Continue
-    }
-
-    fn flush(&mut self) -> SinkResult {
-        SinkResult::Continue
-    }
-
-    fn finish(&mut self) -> SinkResult {
-        SinkResult::Continue
-    }
-
-    fn abort(&mut self, _reason: AbortReason) {}
-
-    fn is_finished(&self) -> bool {
-        false
-    }
-}
-
 fn request() -> WebRequest {
     WebRequest::get()
 }
 
 fn script() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts/hello.php")
+    php_script_path("hello.php")
 }
 
 fn options() -> ExecutionOptions {

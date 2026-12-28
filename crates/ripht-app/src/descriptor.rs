@@ -10,8 +10,7 @@ use crate::project::ProjectRoot;
 
 /// Immutable metadata captured from a Composer project on disk.
 ///
-/// Produced by [`App::discover`](crate::App::discover) and
-/// [`discover_from`](crate::discover_from), a `ProjectDescriptor` bundles:
+/// Produced by [`App::discover`](crate::App::discover), a `ProjectDescriptor` bundles:
 /// - the canonical project root directory ([`root`](Self::root)),
 /// - parsed `composer.json` autoload maps and dependencies
 ///   ([`composer`](Self::composer)),

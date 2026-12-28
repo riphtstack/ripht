@@ -127,16 +127,6 @@ pub trait ExecutionHooks {
         let _ = message;
     }
 
-    /// Reserved hook for connection checks; not invoked by the engine.
-    ///
-    /// To notify PHP that a client disconnected, call
-    /// [`ExecutionControl::mark_client_closed`](crate::ExecutionControl::mark_client_closed)
-    /// or return [`SinkResult::Closed`](crate::SinkResult::Closed) from a
-    /// [`ResponseSink`](crate::ResponseSink).
-    fn is_connection_alive(&self) -> bool {
-        true
-    }
-
     /// Runs right before `php_request_shutdown`.
     fn on_request_finishing(&mut self) {}
 

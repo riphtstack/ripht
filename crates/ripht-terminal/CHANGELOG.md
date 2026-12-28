@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Removed
+
+- `TerminalInput::restore`. Use `TerminalInput::suspend`, which does the same.
+
 ## [0.4.0-beta.13] - 2026-12-28
 
 ### Changed

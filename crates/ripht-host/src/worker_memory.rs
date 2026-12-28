@@ -124,16 +124,10 @@ impl ProcessMemoryReader for SysinfoMemoryReader {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ProcessFingerprint {
-    parent: u32,
-    start_token: u64,
-}
-
 #[derive(Clone, Copy)]
 struct RegisteredWorker {
     identity: WorkerIdentity,
-    fingerprint: ProcessFingerprint,
+    evidence: ProcessEvidence,
 }
 
 #[derive(Clone)]
@@ -205,13 +199,7 @@ impl SystemWorkerMemoryProbe {
         }
         self.registrations.insert(
             identity.slot_id(),
-            RegistrationState::Registered(RegisteredWorker {
-                identity,
-                fingerprint: ProcessFingerprint {
-                    parent: evidence.parent,
-                    start_token: evidence.start_token,
-                },
-            }),
+            RegistrationState::Registered(RegisteredWorker { identity, evidence }),
         );
     }
 }
@@ -303,11 +291,7 @@ impl WorkerMemoryProbe for SystemWorkerMemoryProbe {
                         reason: WorkerMemoryUnavailableReason::IdentityUnavailableBefore,
                     };
                 };
-                let before_fingerprint = ProcessFingerprint {
-                    parent: before.parent,
-                    start_token: before.start_token,
-                };
-                if before_fingerprint != expected.fingerprint {
+                if before != expected.evidence {
                     let reason = WorkerMemoryUnavailableReason::IdentityChangedBefore;
                     self.registrations.insert(
                         identity.slot_id(),
@@ -341,11 +325,7 @@ impl WorkerMemoryProbe for SystemWorkerMemoryProbe {
                         reason: WorkerMemoryUnavailableReason::IdentityUnavailableAfter,
                     };
                 };
-                let after_fingerprint = ProcessFingerprint {
-                    parent: after.parent,
-                    start_token: after.start_token,
-                };
-                if after_fingerprint != expected.fingerprint {
+                if after != expected.evidence {
                     let reason = WorkerMemoryUnavailableReason::IdentityChangedAfter;
                     self.registrations.insert(
                         identity.slot_id(),
@@ -630,7 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn fingerprint_registry_replaces_generations_and_prunes_dead_slots() {
+    fn a_registration_replaces_older_generations_and_prunes_dead_slots() {
         let mut probe = SystemWorkerMemoryProbe::default();
         for generation in 1..=100 {
             let worker = identity(7, generation, generation as u32);
@@ -638,7 +618,7 @@ mod tests {
                 worker.slot_id(),
                 RegistrationState::Registered(RegisteredWorker {
                     identity: worker,
-                    fingerprint: ProcessFingerprint {
+                    evidence: ProcessEvidence {
                         parent: 1,
                         start_token: generation,
                     },
@@ -651,7 +631,7 @@ mod tests {
             8,
             RegistrationState::Registered(RegisteredWorker {
                 identity: identity(8, 1, 101),
-                fingerprint: ProcessFingerprint {
+                evidence: ProcessEvidence {
                     parent: 1,
                     start_token: 1,
                 },

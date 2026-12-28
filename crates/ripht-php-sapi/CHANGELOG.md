@@ -1,5 +1,27 @@
 # Changelog
 
+## [Unreleased]
+
+### Removed
+
+- `AdapterError::ScriptNotFound`, `MissingConfiguration` and
+  `InvalidConfiguration`, and the `PhpSapiAdapter` methods that returned them:
+  `validate_script_path`, `validate_non_empty` and `validate_field`. A missing
+  script is a `WebRequestError::ScriptNotFound` in `AdapterError::Web`, or a
+  `CliRequestError::ScriptNotFound` in `AdapterError::Cli`.
+- `WebRequestError::InvalidMethod`, which nothing returned. `Method::try_from`
+  returns the `InvalidMethod` struct for an unknown method.
+- `ExecutionHooks::is_connection_alive` and `ResponseSink::is_finished`, which
+  the engine never called. To tell PHP that the client is gone, call
+  `ExecutionControl::mark_client_closed` or return `SinkResult::Closed` from a
+  sink.
+- The `SAPI_INIT_BUF` and `SAPI_BUF_GROWTH` environment variables. A buffered
+  response starts at 64 KiB and grows fourfold.
+- `LINK_PLAN`, `REQUIRED_PHP_HEADERS`, `LinkPlanOutput`, `GenerateError`,
+  `PhpConfigQueryError`, `generate_link_plan`, `staged_link_plan`, `cargo_plan`,
+  `cargo_plan_from_bytes`, `query_libs` and `validate_runtime_prefix` from the
+  crate root. `ripht-runtime-manifest` and `ripht::advanced::build` export them.
+
 ## [0.4.0-beta.13] - 2026-12-28
 
 ### Added

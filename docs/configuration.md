@@ -58,6 +58,6 @@ X-App-Env: production
 X-App-Env: preview
 ```
 
-`origin(key).winner()` names the layer that set a value: default, the file, the environment, the command line, or your code. `EnvVars` stacks named sources, and later ones win; each value keeps its source and history, and `.dotenv()` reads a `.env` file into a layer. `.env(name, value)` on a request overrides one variable for that request only. The `hello` app reports `APP_ENV` in its `X-App-Env` header, which is how the output shows the difference.
+`origin(key).winner()` names the layer that set a value: default, the file, the environment, the command line, or your code. `EnvVars` stacks named sources, and later ones win; each value keeps its source, and `.dotenv()` reads a `.env` file into a layer. `.env(name, value)` on a request overrides one variable for that request only. The `hello` app reports `APP_ENV` in its `X-App-Env` header, which is how the output shows the difference.
 
 Give a served app its variables with `App::env_vars` before `serve()`, and every worker starts with them.

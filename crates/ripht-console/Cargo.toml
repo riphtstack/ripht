@@ -10,9 +10,6 @@ homepage.workspace = true
 documentation = "https://docs.rs/ripht-console"
 keywords = ["terminal", "cli", "theme", "console", "ripht"]
 categories = ["command-line-interface"]
-# The standalone renderer is a test artifact: the repository builds and tests it, the package
-# ships the library only.
-exclude = ["src/bin/ripht-console-render.rs", "tests/standalone_renderer.rs"]
 
 [dependencies]
 # Pinned exactly: `facts::color_from` copies anstream's color precedence and cites these sources.
@@ -20,7 +17,6 @@ exclude = ["src/bin/ripht-console-render.rs", "tests/standalone_renderer.rs"]
 anstream = "=1.0.0"
 anstyle.workspace = true
 anstyle-query = "=1.1.5"
-console.workspace = true
 ripht-terminal.workspace = true
 serde_json.workspace = true
 # Pinned exactly: the layout container's boxes come from taffy's flexbox solver.

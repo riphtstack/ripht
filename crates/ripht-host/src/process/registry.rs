@@ -82,7 +82,7 @@ impl ProcessLaunchSpec {
     /// Sets or overrides one environment variable for the child process only.
     #[must_use]
     pub fn environment(mut self, name: impl Into<OsString>, value: impl Into<OsString>) -> Self {
-        insert_environment(&mut self.environment, name.into(), value.into());
+        self.environment.insert(name.into(), value.into());
         self
     }
 
@@ -95,7 +95,7 @@ impl ProcessLaunchSpec {
         V: Into<OsString>,
     {
         for (name, value) in values {
-            insert_environment(&mut self.environment, name.into(), value.into());
+            self.environment.insert(name.into(), value.into());
         }
 
         self
@@ -108,14 +108,6 @@ impl ProcessLaunchSpec {
         self.capture_output = capture;
         self
     }
-}
-
-fn insert_environment(
-    environment: &mut BTreeMap<OsString, OsString>,
-    name: OsString,
-    value: OsString,
-) {
-    environment.insert(name, value);
 }
 
 impl fmt::Debug for ProcessLaunchSpec {
@@ -933,7 +925,7 @@ impl OwnedProcessRegistry {
 
     pub(crate) fn cleanup(&self) -> Result<(), ProcessRegistryError> {
         // Final cleanup has one budget even if lock admission fails before a
-        // child can record its own sticky result. Drop inherits this deadline.
+        // child can record its own sticky result.
         self.cleanup_until(*self.cleanup_deadline.get_or_init(cleanup::deadline))
     }
 
@@ -1004,13 +996,6 @@ impl OwnedProcessRegistry {
         } else {
             Err(ProcessRegistryError::NotOwned(identity))
         }
-    }
-}
-
-impl Drop for OwnedProcessRegistry {
-    fn drop(&mut self) {
-        // Owned child fields transfer custody to the prepared worker.
-        // Destruction never starts or waits for another cleanup budget.
     }
 }
 
@@ -1118,8 +1103,8 @@ impl Launched {
             return retirement_result(result);
         }
 
-        // Publish failure before any effect so unwinding cannot start another
-        // cleanup budget in Drop or acknowledge an incomplete attempt.
+        // Publish failure before any effect so unwinding cannot acknowledge an
+        // incomplete attempt.
         self.retirement = Some(Err(Arc::new(ProcessRegistryError::Cleanup(
             io::Error::other("owned retirement was interrupted"),
         ))));

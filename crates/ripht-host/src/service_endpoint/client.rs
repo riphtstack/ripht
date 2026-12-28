@@ -406,13 +406,7 @@ impl Client {
         self.sequence = sequence;
         self.pending = None;
 
-        match response.result {
-            ResponseResult::State { state } => Ok(state),
-            ResponseResult::Error { code, message } => Err(ClientError::Remote {
-                code: format!("{code:?}"),
-                message,
-            }),
-        }
+        response_state(response)
     }
 
     fn exchange(&self, request: &Request) -> Result<Response, ClientError> {

@@ -27,29 +27,6 @@ fn registry_contention_cannot_extend_the_cleanup_budget() {
 }
 
 #[test]
-fn cleanup_lock_failure_does_not_grant_drop_another_budget() {
-    let registry = OwnedProcessRegistry::default();
-    let deadline = Instant::now();
-
-    registry.cleanup_deadline.set(deadline).unwrap();
-
-    let children = registry.children.lock().unwrap();
-    let result = registry.cleanup();
-
-    drop(children);
-
-    assert!(result.is_err());
-
-    assert_eq!(registry.cleanup_deadline.get(), Some(&deadline));
-
-    let started = Instant::now();
-
-    drop(registry);
-
-    assert!(started.elapsed() < Duration::from_millis(250));
-}
-
-#[test]
 fn a_live_child_cannot_extend_an_expired_collection_budget() {
     let (registry, identity) = launched();
     let started = Instant::now();

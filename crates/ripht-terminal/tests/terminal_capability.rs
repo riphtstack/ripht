@@ -734,7 +734,7 @@ fn events() -> io::Result<()> {
 
     loop {
         if signals.pending().next().is_some() {
-            input.restore().map_err(io::Error::other)?;
+            input.suspend().map_err(io::Error::other)?;
 
             return Ok(());
         }
@@ -837,7 +837,7 @@ fn signal_exit() -> io::Result<()> {
 
     loop {
         if let Some(signal) = signals.pending().next() {
-            input.restore().map_err(io::Error::other)?;
+            input.suspend().map_err(io::Error::other)?;
             println!("SIGNAL {signal}");
             io::stdout().flush()?;
 

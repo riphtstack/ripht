@@ -3,14 +3,15 @@
 //!
 //! Its own binary: retirement is permanent for the process.
 
+mod support;
+
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use ripht_php_sapi::{
-    AbortReason, Engine, ExecutionError, ExecutionOptions, ResponseHeader,
-    ResponseSink, SapiConfig, SinkResult, WebRequest,
+    Engine, ExecutionError, ExecutionOptions, SapiConfig, WebRequest,
 };
+use support::{DiscardSink, php_script_path};
 
 /// Request state whose destructor misbehaves, like host code with a broken `Drop`.
 struct PanicOnDrop;
@@ -18,36 +19,6 @@ struct PanicOnDrop;
 impl Drop for PanicOnDrop {
     fn drop(&mut self) {
         panic!("request state destructor panicked");
-    }
-}
-
-struct DiscardSink;
-
-impl ResponseSink for DiscardSink {
-    fn send_headers(
-        &mut self,
-        _status: u16,
-        _headers: &[ResponseHeader],
-    ) -> SinkResult {
-        SinkResult::Continue
-    }
-
-    fn write(&mut self, _bytes: &[u8]) -> SinkResult {
-        SinkResult::Continue
-    }
-
-    fn flush(&mut self) -> SinkResult {
-        SinkResult::Continue
-    }
-
-    fn finish(&mut self) -> SinkResult {
-        SinkResult::Continue
-    }
-
-    fn abort(&mut self, _reason: AbortReason) {}
-
-    fn is_finished(&self) -> bool {
-        false
     }
 }
 
@@ -70,8 +41,7 @@ fn a_panicking_teardown_still_retires_the_engine() {
         ));
     }
     body.push_str(&format!("--{boundary}--\r\n"));
-    let hello = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts/hello.php");
+    let hello = php_script_path("hello.php");
     let request = WebRequest::post()
         .content_type(format!("multipart/form-data; boundary={boundary}"))
         .body(body.into_bytes())

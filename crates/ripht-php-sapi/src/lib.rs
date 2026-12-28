@@ -221,13 +221,6 @@
 #![warn(missing_docs)]
 #![allow(static_mut_refs)]
 
-pub use ripht_runtime_manifest::generate_link_plan;
-pub use ripht_runtime_manifest::{
-    GenerateError, LINK_PLAN, LinkPlanOutput, PhpConfigQueryError,
-    REQUIRED_PHP_HEADERS, cargo_plan, cargo_plan_from_bytes, query_libs,
-    staged_link_plan, validate_runtime_prefix,
-};
-
 /// Request builders that turn HTTP or CLI inputs into an [`crate::ExecutionContext`].
 pub mod adapters;
 /// Request execution contexts, results, reports, streaming sinks, lifecycle hooks, and tracing.

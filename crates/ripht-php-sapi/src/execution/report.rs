@@ -76,37 +76,3 @@ pub struct ExecutionReport {
     /// non-empty means the delivered response may be incomplete.
     pub callback_panics: Vec<&'static str>,
 }
-
-impl ExecutionReport {
-    pub(crate) fn new(parts: ExecutionReportParts) -> Self {
-        Self {
-            status_code: parts.status_code,
-            exit_status: parts.exit_status,
-            php_success: parts.php_success,
-            finalized_early: parts.finalized_early,
-            aborted: parts.aborted,
-            client_closed: parts.client_closed,
-            timed_out: parts.timed_out,
-            post_finish_duration: parts.post_finish_duration,
-            abort_reason: parts.abort_reason,
-            messages: parts.messages,
-            trace: parts.trace,
-            callback_panics: parts.callback_panics,
-        }
-    }
-}
-
-pub(crate) struct ExecutionReportParts {
-    pub(crate) trace: Option<super::FunctionTrace>,
-    pub(crate) status_code: u16,
-    pub(crate) exit_status: i32,
-    pub(crate) php_success: bool,
-    pub(crate) finalized_early: bool,
-    pub(crate) aborted: bool,
-    pub(crate) client_closed: bool,
-    pub(crate) timed_out: bool,
-    pub(crate) post_finish_duration: Option<Duration>,
-    pub(crate) abort_reason: Option<AbortReason>,
-    pub(crate) messages: Vec<ExecutionMessage>,
-    pub(crate) callback_panics: Vec<&'static str>,
-}

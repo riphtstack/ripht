@@ -1,12 +1,11 @@
-//! Layered `.env` and environment-variable resolution with source history,
-//! dotenv lint diagnostics, filtered views, and secret-safe `Debug` output.
+//! Layered `.env` and environment-variable resolution with secret-safe
+//! `Debug` output.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 
 /// Immutable, layered environment variables for a PHP application, tracking
@@ -18,8 +17,7 @@ use std::sync::Arc;
 ///
 /// Build an `EnvVars` with [`EnvVars::builder`], stacking `.env` files and
 /// named in-memory layers in order. Later layers override earlier ones for the
-/// same variable name, while every key keeps its winning [`EnvVarSource`] and
-/// full assignment [`history`](Self::history).
+/// same variable name, while every key keeps its winning [`EnvVarSource`].
 ///
 /// Cloning an `EnvVars` is cheap (reference-counted), and its [`fmt::Debug`]
 /// output prints only source names and counts—never variable values.
@@ -28,7 +26,7 @@ use std::sync::Arc;
 ///
 /// ```rust
 /// use std::fs;
-/// use ripht_app::{EnvVarPattern, EnvVarSelection, EnvVars};
+/// use ripht_app::EnvVars;
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let dir = tempfile::tempdir()?;
@@ -44,15 +42,9 @@ use std::sync::Arc;
 /// assert_eq!(env_vars.var("APP_ENV")?, "production");
 /// assert_eq!(env_vars.var("DB_HOST")?, "127.0.0.1");
 ///
-/// // Ask which layer won and inspect its override history:
+/// // Ask which layer won:
 /// let app_env = env_vars.get("APP_ENV").expect("APP_ENV is set");
 /// assert_eq!(app_env.source().name(), "deploy");
-/// assert_eq!(env_vars.history("APP_ENV").len(), 2);
-///
-/// // Filter to a subset before passing to a child process:
-/// let selection = EnvVarSelection::none().include(EnvVarPattern::prefix("APP_")?);
-/// let app_only = env_vars.select(&selection);
-/// assert_eq!(app_only.entries().len(), 2);
 /// # Ok(())
 /// # }
 /// ```
@@ -64,10 +56,7 @@ pub struct EnvVars {
 #[derive(Default)]
 struct EnvVarsData {
     sources: Vec<EnvVarSource>,
-    assignments: Vec<EnvVar>,
     entries: BTreeMap<EnvVarKey, EnvVar>,
-    history: BTreeMap<EnvVarKey, Vec<EnvVar>>,
-    issues: Vec<EnvVarIssue>,
 }
 
 impl EnvVars {
@@ -119,47 +108,6 @@ impl EnvVars {
             .find(|(candidate, _)| compare_key_bytes(candidate.as_os_str(), key).is_eq())
             .map(|(_, entry)| entry)
     }
-
-    /// Returns every assignment made to `key` across all layers, oldest first
-    /// (the last element is the active winner). Returns an empty slice if `key`
-    /// was never set.
-    pub fn history(&self, key: impl AsRef<OsStr>) -> &[EnvVar] {
-        let key = key.as_ref();
-        self.data
-            .history
-            .iter()
-            .find(|(candidate, _)| compare_key_bytes(candidate.as_os_str(), key).is_eq())
-            .map_or(&[], |(_, entries)| entries.as_slice())
-    }
-
-    /// Iterates over every variable name and its complete oldest-to-newest
-    /// assignment history, in sorted key order.
-    pub fn histories(&self) -> impl ExactSizeIterator<Item = (&EnvVarKey, &[EnvVar])> {
-        self.data
-            .history
-            .iter()
-            .map(|(key, entries)| (key, entries.as_slice()))
-    }
-
-    /// Returns all dotenv lint warnings and errors recorded while building
-    /// these variables (such as BOM prefixes, CRLF endings, duplicate keys, or
-    /// malformed lines).
-    pub fn issues(&self) -> &[EnvVarIssue] {
-        &self.data.issues
-    }
-
-    /// Filters active variables using `selection`, returning a borrowed
-    /// [`EnvVarsView`] ready to inspect or apply to a [`std::process::Command`].
-    pub fn select(&self, selection: &EnvVarSelection) -> EnvVarsView<'_> {
-        let entries = self
-            .data
-            .entries
-            .values()
-            .filter(|entry| selection.matches(entry.key()))
-            .collect();
-
-        EnvVarsView { entries }
-    }
 }
 
 impl fmt::Debug for EnvVars {
@@ -168,7 +116,6 @@ impl fmt::Debug for EnvVars {
             .debug_struct("EnvVars")
             .field("sources", &self.data.sources)
             .field("entry_count", &self.data.entries.len())
-            .field("issue_count", &self.data.issues.len())
             .finish()
     }
 }
@@ -418,163 +365,6 @@ impl fmt::Debug for EnvVar {
     }
 }
 
-/// Severity level of an [`EnvVarIssue`] diagnostic.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum EnvVarIssueSeverity {
-    /// The file or assignment was still accepted, with a caution worth
-    /// reviewing (for example, trailing whitespace or CRLF line endings).
-    Warning,
-    /// A line or duplicate key violated strict `.env` syntax or policy.
-    Error,
-}
-
-/// Machine-readable category of an [`EnvVarIssue`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum EnvVarIssueKind {
-    /// A `.env` file starts with a UTF-8 byte-order mark (`0xEF 0xBB 0xBF`).
-    BomPrefix,
-    /// A `.env` line ends with `\r\n` instead of `\n`.
-    CrlfLineEnding,
-    /// A non-blank, non-comment `.env` line has no `=` separator.
-    MalformedLine,
-    /// A `.env` variable name does not match `[A-Za-z_][A-Za-z0-9_]*`.
-    MalformedKey,
-    /// The same variable name appears more than once in a single `.env` file.
-    DuplicateKey,
-    /// A `.env` value has trailing whitespace (Unicode whitespace for UTF-8
-    /// lines, ASCII whitespace otherwise).
-    TrailingWhitespace,
-    /// A `.env` value is empty after trimming surrounding whitespace.
-    EmptyValue,
-    /// A `.env` value was wrapped in matching `"` or `'` quotes (which are
-    /// stripped from the stored value).
-    QuotedValue,
-    /// A `.env` value contains curly/typographic quotes (`“`, `”`, `‘`, `’`).
-    SmartQuotes,
-    /// A `.env` value is `"true"`, `"false"`, `"TRUE"`, or `"FALSE"`, which
-    /// PHP receives as a string rather than a boolean.
-    StringBoolean,
-    /// A custom diagnostic category supplied via [`EnvVarsBuilder::issue`].
-    Custom(String),
-}
-
-impl EnvVarIssueKind {
-    /// Returns the stable kebab-case code for this diagnostic category (for
-    /// example, `"duplicate-key"` or `"smart-quotes"`).
-    pub fn code(&self) -> &str {
-        match self {
-            Self::BomPrefix => "bom-prefix",
-            Self::CrlfLineEnding => "crlf-line-ending",
-            Self::MalformedLine => "malformed-line",
-            Self::MalformedKey => "malformed-key",
-            Self::DuplicateKey => "duplicate-key",
-            Self::TrailingWhitespace => "trailing-whitespace",
-            Self::EmptyValue => "empty-value",
-            Self::QuotedValue => "quoted-value",
-            Self::SmartQuotes => "smart-quotes",
-            Self::StringBoolean => "string-boolean",
-            Self::Custom(code) => code,
-        }
-    }
-}
-
-/// A lint warning or syntax diagnostic recorded while reading `.env` files.
-///
-/// Issues never store variable values, so they can be printed or logged without
-/// exposing secrets.
-#[derive(Clone, Eq, PartialEq)]
-pub struct EnvVarIssue {
-    severity: EnvVarIssueSeverity,
-    kind: EnvVarIssueKind,
-    message: String,
-    key: Option<EnvVarKey>,
-    source: Option<EnvVarSource>,
-    line: Option<u32>,
-}
-
-impl EnvVarIssue {
-    /// Creates a custom diagnostic (without storing any variable value) to
-    /// attach with [`EnvVarsBuilder::issue`].
-    pub fn new(
-        severity: EnvVarIssueSeverity,
-        kind: EnvVarIssueKind,
-        message: impl Into<String>,
-        key: Option<EnvVarKey>,
-        source: Option<EnvVarSource>,
-        line: Option<u32>,
-    ) -> Self {
-        Self {
-            severity,
-            kind,
-            message: message.into(),
-            key,
-            source,
-            line,
-        }
-    }
-
-    /// Returns whether this diagnostic is a warning or an error.
-    pub fn severity(&self) -> EnvVarIssueSeverity {
-        self.severity
-    }
-
-    /// Returns the diagnostic category.
-    pub fn kind(&self) -> &EnvVarIssueKind {
-        &self.kind
-    }
-
-    /// Returns the human-readable description of the diagnostic.
-    pub fn message(&self) -> &str {
-        &self.message
-    }
-
-    /// Returns the affected variable name, if the line had a valid key.
-    pub fn key(&self) -> Option<&EnvVarKey> {
-        self.key.as_ref()
-    }
-
-    /// Returns the source layer where the issue was found, if known.
-    pub fn source(&self) -> Option<&EnvVarSource> {
-        self.source.as_ref()
-    }
-
-    /// Returns the one-based line number inside a `.env` file, if applicable.
-    pub fn line(&self) -> Option<u32> {
-        self.line
-    }
-}
-
-impl fmt::Debug for EnvVarIssue {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("EnvVarIssue")
-            .field("severity", &self.severity)
-            .field("kind", &self.kind)
-            .field("key", &self.key)
-            .field("source", &self.source)
-            .field("line", &self.line)
-            .finish()
-    }
-}
-
-/// Controls how [`EnvVarsBuilder`] reports a variable defined more than once
-/// inside the same `.env` file.
-///
-/// Regardless of policy, the later line in the file becomes the active value.
-/// Overriding a key across *different* layers is normal and never triggers a
-/// duplicate-key diagnostic.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum DuplicateKeyPolicy {
-    /// Record an [`EnvVarIssueSeverity::Warning`] and keep the later value.
-    #[default]
-    Warning,
-    /// Record an [`EnvVarIssueSeverity::Error`] and keep the later value.
-    Error,
-    /// Keep the later value without recording any diagnostic.
-    Silent,
-}
-
 /// Describes a `.env` file input with a custom [`EnvVarSource`] label and
 /// whether a missing file is an error or skipped silently.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -618,25 +408,23 @@ impl DotenvFile {
 /// [`EnvVars`].
 ///
 /// Layers are applied in the exact order you add them—later layers override
-/// earlier ones, and every variable records its full history. Validation and
-/// file-read errors are deferred until [`build`](Self::build), which returns
-/// the first failing layer wrapped in [`EnvVarsBuildError`].
+/// earlier ones. Validation and file-read errors are deferred until
+/// [`build`](Self::build), which returns the first failing layer wrapped in
+/// [`EnvVarsBuildError`].
 ///
 /// # Examples
 ///
 /// ```rust
-/// use ripht_app::{DuplicateKeyPolicy, EnvVarsBuilder};
+/// use ripht_app::EnvVarsBuilder;
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let env_vars = EnvVarsBuilder::default()
-///     .duplicate_keys(DuplicateKeyPolicy::Warning)
 ///     .values("defaults", [("APP_ENV", "local"), ("LOG_LEVEL", "debug")])
 ///     .values("staging", [("APP_ENV", "staging")])
 ///     .build()?;
 ///
 /// assert_eq!(env_vars.var("APP_ENV")?, "staging");
 /// assert_eq!(env_vars.var("LOG_LEVEL")?, "debug");
-/// assert_eq!(env_vars.history("APP_ENV").len(), 2);
 /// assert_eq!(env_vars.sources().len(), 2);
 /// # Ok(())
 /// # }
@@ -644,38 +432,24 @@ impl DotenvFile {
 #[derive(Default)]
 pub struct EnvVarsBuilder {
     error: Option<EnvVarsBuildError>,
-    duplicate_keys: DuplicateKeyPolicy,
     sources: Vec<EnvVarSource>,
-    assignments: Vec<EnvVar>,
     entries: BTreeMap<EnvVarKey, EnvVar>,
-    history: BTreeMap<EnvVarKey, Vec<EnvVar>>,
-    issues: Vec<EnvVarIssue>,
 }
 
 impl fmt::Debug for EnvVarsBuilder {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("EnvVarsBuilder")
-            .field("duplicate_keys", &self.duplicate_keys)
             .field("sources", &self.sources)
-            .field("assignment_count", &self.assignments.len())
-            .field("issue_count", &self.issues.len())
+            .field("entry_count", &self.entries.len())
             .finish()
     }
 }
 
 impl EnvVarsBuilder {
-    /// Sets how duplicate keys inside subsequently added `.env` files are
-    /// reported. Defaults to [`DuplicateKeyPolicy::Warning`].
-    pub fn duplicate_keys(mut self, policy: DuplicateKeyPolicy) -> Self {
-        self.duplicate_keys = policy;
-        self
-    }
-
     /// Adds a named layer of `(key, value)` pairs.
     ///
-    /// Later layers replace earlier effective values for the same key while
-    /// keeping the previous assignment in [`EnvVars::history`]. If any key or
+    /// Later layers replace earlier values for the same key. If any key or
     /// value is invalid (empty key, `=` in key, or NUL byte), the error is
     /// recorded and returned by [`build`](Self::build).
     pub fn values<I, K, V>(mut self, source: impl Into<EnvVarSource>, values: I) -> Self
@@ -722,7 +496,7 @@ impl EnvVarsBuilder {
     }
 
     /// Reads an optional `.env` file at `path`, skipping it if it does not
-    /// exist.
+    /// exist. Lines that are not `KEY=value` are ignored.
     ///
     /// The file's display path is used as its [`EnvVarSource::name`]. To give
     /// the layer a custom label, use [`dotenv_file`](Self::dotenv_file).
@@ -780,28 +554,20 @@ impl EnvVarsBuilder {
                 });
             }
         };
-        let parsed = parse_dotenv(&bytes, &file.source, self.duplicate_keys)?;
+        let entries = parse_dotenv(&bytes, &file.source)?;
 
         self.sources.push(file.source.clone());
-        self.issues.extend(parsed.issues);
-        self.extend_entries(parsed.entries);
+        self.extend_entries(entries);
 
         Ok(())
     }
 
-    /// Appends every layer, assignment history, and diagnostic from an
-    /// existing [`EnvVars`] on top of this builder.
+    /// Adds the layers and values of an existing [`EnvVars`] on top of this
+    /// builder.
     pub fn env_vars(mut self, env_vars: &EnvVars) -> Self {
         self.sources.extend(env_vars.data.sources.iter().cloned());
-        self.issues.extend(env_vars.data.issues.iter().cloned());
-        self.extend_entries(env_vars.data.assignments.iter().cloned());
+        self.extend_entries(env_vars.entries().cloned());
 
-        self
-    }
-
-    /// Records a custom [`EnvVarIssue`] alongside any dotenv lint diagnostics.
-    pub fn issue(mut self, issue: EnvVarIssue) -> Self {
-        self.issues.push(issue);
         self
     }
 
@@ -819,195 +585,43 @@ impl EnvVarsBuilder {
         Ok(EnvVars {
             data: Arc::new(EnvVarsData {
                 sources: self.sources,
-                assignments: self.assignments,
                 entries: self.entries,
-                history: self.history,
-                issues: self.issues,
             }),
         })
     }
 
     fn extend_entries(&mut self, entries: impl IntoIterator<Item = EnvVar>) {
         for entry in entries {
-            self.assignments.push(entry.clone());
-            let mut history = self.history.remove(&entry.key).unwrap_or_default();
-            history.push(entry.clone());
-            self.history.insert(entry.key.clone(), history);
             self.entries.remove(&entry.key);
             self.entries.insert(entry.key.clone(), entry);
         }
     }
 }
 
-struct ParsedDotenv {
-    entries: Vec<EnvVar>,
-    issues: Vec<EnvVarIssue>,
-}
-
-fn parse_dotenv(
-    bytes: &[u8],
-    source: &EnvVarSource,
-    duplicate_keys: DuplicateKeyPolicy,
-) -> Result<ParsedDotenv, EnvVarInputError> {
+/// Reads the `KEY=value` lines of a `.env` file. Comments and malformed lines
+/// are skipped.
+fn parse_dotenv(bytes: &[u8], source: &EnvVarSource) -> Result<Vec<EnvVar>, EnvVarInputError> {
     let mut entries = Vec::new();
-    let mut issues = Vec::new();
-    let mut seen = BTreeSet::new();
 
-    if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
-        issues.push(issue(
-            EnvVarIssueSeverity::Warning,
-            EnvVarIssueKind::BomPrefix,
-            "file starts with a UTF-8 BOM",
-            None,
-            source,
-            Some(1),
-        ));
-    }
-
-    for (index, raw_line) in bytes.split(|byte| *byte == b'\n').enumerate() {
-        let line_number = u32::try_from(index + 1).unwrap_or(u32::MAX);
-        let (line, crlf) = raw_line
-            .strip_suffix(b"\r")
-            .map_or((raw_line, false), |line| (line, true));
-
-        if crlf {
-            issues.push(issue(
-                EnvVarIssueSeverity::Warning,
-                EnvVarIssueKind::CrlfLineEnding,
-                "line uses CRLF line ending",
-                None,
-                source,
-                Some(line_number),
-            ));
-        }
-
-        let content = trim_start(line);
-        if trim_end(content).is_empty() || content.starts_with(b"#") {
-            continue;
-        }
-
-        let Some(separator) = content.iter().position(|byte| *byte == b'=') else {
-            issues.push(issue(
-                EnvVarIssueSeverity::Error,
-                EnvVarIssueKind::MalformedLine,
-                "line is not KEY=value",
-                None,
-                source,
-                Some(line_number),
-            ));
-
+    for (index, line) in bytes.split(|byte| *byte == b'\n').enumerate() {
+        let line = trim_start(line);
+        let Some(separator) = line.iter().position(|byte| *byte == b'=') else {
             continue;
         };
-        let key_bytes = &content[..separator];
-        if !valid_dotenv_key(key_bytes) {
-            issues.push(issue(
-                EnvVarIssueSeverity::Error,
-                EnvVarIssueKind::MalformedKey,
-                "line contains an invalid environment name",
-                os_string(key_bytes)
-                    .ok()
-                    .and_then(|key| EnvVarKey::new(key).ok()),
-                source,
-                Some(line_number),
-            ));
-
+        let (key, value) = (&line[..separator], &line[separator + 1..]);
+        if !valid_dotenv_key(key) {
             continue;
-        }
-
-        let key = EnvVarKey::new(os_string(key_bytes)?)?;
-        if !seen.insert(key.clone()) {
-            let severity = match duplicate_keys {
-                DuplicateKeyPolicy::Warning => Some(EnvVarIssueSeverity::Warning),
-                DuplicateKeyPolicy::Error => Some(EnvVarIssueSeverity::Error),
-                DuplicateKeyPolicy::Silent => None,
-            };
-
-            if let Some(severity) = severity {
-                issues.push(issue(
-                    severity,
-                    EnvVarIssueKind::DuplicateKey,
-                    "environment name is defined more than once in this file",
-                    Some(key.clone()),
-                    source,
-                    Some(line_number),
-                ));
-            }
-        }
-
-        let original = &content[separator + 1..];
-        let trimmed = trim(original);
-        if original != trim_end(original) {
-            issues.push(issue(
-                EnvVarIssueSeverity::Warning,
-                EnvVarIssueKind::TrailingWhitespace,
-                "environment value has trailing whitespace",
-                Some(key.clone()),
-                source,
-                Some(line_number),
-            ));
-        }
-        if trimmed.is_empty() {
-            issues.push(issue(
-                EnvVarIssueSeverity::Warning,
-                EnvVarIssueKind::EmptyValue,
-                "environment value is empty",
-                Some(key.clone()),
-                source,
-                Some(line_number),
-            ));
-        }
-        if quoted(trimmed) {
-            issues.push(issue(
-                EnvVarIssueSeverity::Warning,
-                EnvVarIssueKind::QuotedValue,
-                "environment value is quoted",
-                Some(key.clone()),
-                source,
-                Some(line_number),
-            ));
-        }
-        if std::str::from_utf8(trimmed).is_ok_and(|value| value.contains(['“', '”', '‘', '’']))
-        {
-            issues.push(issue(
-                EnvVarIssueSeverity::Warning,
-                EnvVarIssueKind::SmartQuotes,
-                "environment value uses smart quotes",
-                Some(key.clone()),
-                source,
-                Some(line_number),
-            ));
-        }
-        if matches!(trimmed, b"true" | b"false" | b"TRUE" | b"FALSE") {
-            issues.push(issue(
-                EnvVarIssueSeverity::Warning,
-                EnvVarIssueKind::StringBoolean,
-                "environment value looks like a string boolean",
-                Some(key.clone()),
-                source,
-                Some(line_number),
-            ));
         }
 
         entries.push(EnvVar {
-            key,
-            value: EnvVarValue::new(os_string(strip_quotes(trimmed))?)?,
+            key: EnvVarKey::new(os_string(key)?)?,
+            value: EnvVarValue::new(os_string(strip_quotes(trim(value)))?)?,
             source: source.clone(),
-            line: Some(line_number),
+            line: Some(u32::try_from(index + 1).unwrap_or(u32::MAX)),
         });
     }
 
-    Ok(ParsedDotenv { entries, issues })
-}
-
-fn issue(
-    severity: EnvVarIssueSeverity,
-    kind: EnvVarIssueKind,
-    message: &str,
-    key: Option<EnvVarKey>,
-    source: &EnvVarSource,
-    line: Option<u32>,
-) -> EnvVarIssue {
-    EnvVarIssue::new(severity, kind, message, key, Some(source.clone()), line)
+    Ok(entries)
 }
 
 fn valid_dotenv_key(key: &[u8]) -> bool {
@@ -1028,30 +642,14 @@ fn trim_start(value: &[u8]) -> &[u8] {
     )
 }
 
-fn trim_end(value: &[u8]) -> &[u8] {
-    std::str::from_utf8(value).map_or_else(
-        |_| value.trim_ascii_end(),
-        |value| value.trim_end().as_bytes(),
-    )
-}
-
 fn trim(value: &[u8]) -> &[u8] {
     std::str::from_utf8(value).map_or_else(|_| value.trim_ascii(), |value| value.trim().as_bytes())
 }
 
-fn quoted(value: &[u8]) -> bool {
-    value.len() >= 2
-        && matches!(
-            (value.first(), value.last()),
-            (Some(b'\"'), Some(b'\"')) | (Some(b'\''), Some(b'\''))
-        )
-}
-
 fn strip_quotes(value: &[u8]) -> &[u8] {
-    if quoted(value) {
-        &value[1..value.len() - 1]
-    } else {
-        value
+    match value {
+        [b'"', inner @ .., b'"'] | [b'\'', inner @ .., b'\''] => inner,
+        _ => value,
     }
 }
 
@@ -1069,61 +667,6 @@ fn os_string(bytes: &[u8]) -> Result<OsString, EnvVarInputError> {
         .map_err(|_| EnvVarInputError::InvalidFileEncoding)
 }
 
-/// A validated exact-name or prefix rule used by [`EnvVarSelection`] to pick
-/// variables out of an [`EnvVars`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct EnvVarPattern {
-    kind: EnvVarPatternKind,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum EnvVarPatternKind {
-    Exact(EnvVarKey),
-    Prefix(OsString),
-}
-
-impl EnvVarPattern {
-    /// Matches one exact variable name (case-sensitive on Unix,
-    /// case-insensitive on Windows).
-    ///
-    /// # Errors
-    ///
-    /// Returns an [`EnvVarInputError`] if `key` is empty or contains `=` or a
-    /// NUL byte.
-    pub fn exact(key: impl Into<OsString>) -> Result<Self, EnvVarInputError> {
-        EnvVarKey::new(key).map(|key| Self {
-            kind: EnvVarPatternKind::Exact(key),
-        })
-    }
-
-    /// Matches every variable whose name starts with `prefix` (for example,
-    /// `"APP_"` or `"DB_"`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EnvVarInputError::InvalidPattern`] if `prefix` is empty or
-    /// contains `=` or a NUL byte.
-    pub fn prefix(prefix: impl Into<OsString>) -> Result<Self, EnvVarInputError> {
-        let prefix = prefix.into();
-        let bytes = prefix.as_encoded_bytes();
-
-        if bytes.is_empty() || bytes.contains(&b'=') || bytes.contains(&0) {
-            return Err(EnvVarInputError::InvalidPattern { pattern: prefix });
-        }
-
-        Ok(Self {
-            kind: EnvVarPatternKind::Prefix(prefix),
-        })
-    }
-
-    fn matches(&self, key: &EnvVarKey) -> bool {
-        match &self.kind {
-            EnvVarPatternKind::Exact(expected) => expected == key,
-            EnvVarPatternKind::Prefix(prefix) => key_has_prefix(key.as_os_str(), prefix),
-        }
-    }
-}
-
 #[cfg(not(windows))]
 fn compare_key_bytes(left: &OsStr, right: &OsStr) -> std::cmp::Ordering {
     left.as_encoded_bytes().cmp(right.as_encoded_bytes())
@@ -1137,22 +680,6 @@ fn compare_key_bytes(left: &OsStr, right: &OsStr) -> std::cmp::Ordering {
         &left.encode_wide().collect::<Vec<_>>(),
         &right.encode_wide().collect::<Vec<_>>(),
     )
-}
-
-#[cfg(not(windows))]
-fn key_has_prefix(key: &OsStr, prefix: &OsStr) -> bool {
-    key.as_encoded_bytes()
-        .starts_with(prefix.as_encoded_bytes())
-}
-
-#[cfg(windows)]
-fn key_has_prefix(key: &OsStr, prefix: &OsStr) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-
-    let key = key.encode_wide().collect::<Vec<_>>();
-    let prefix = prefix.encode_wide().collect::<Vec<_>>();
-
-    key.len() >= prefix.len() && compare_windows_key_units(&key[..prefix.len()], &prefix).is_eq()
 }
 
 #[cfg(windows)]
@@ -1182,93 +709,7 @@ fn compare_windows_key_units(left: &[u16], right: &[u16]) -> std::cmp::Ordering 
     }
 }
 
-/// Filter describing which variables from [`EnvVars`] to expose in an
-/// [`EnvVarsView`].
-///
-/// Start from [`EnvVarSelection::all`] to expose everything, or from
-/// [`EnvVarSelection::none`] and chain [`include`](Self::include) with
-/// [`EnvVarPattern::exact`] / [`EnvVarPattern::prefix`] rules.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct EnvVarSelection {
-    all: bool,
-    patterns: Vec<EnvVarPattern>,
-}
-
-impl EnvVarSelection {
-    /// Matches every active variable in [`EnvVars`].
-    pub fn all() -> Self {
-        Self {
-            all: true,
-            patterns: Vec::new(),
-        }
-    }
-
-    /// Starts with an empty allowlist; add rules with [`include`](Self::include).
-    pub fn none() -> Self {
-        Self {
-            all: false,
-            patterns: Vec::new(),
-        }
-    }
-
-    /// Adds an exact-name or prefix rule to this selection.
-    pub fn include(mut self, pattern: EnvVarPattern) -> Self {
-        self.patterns.push(pattern);
-        self
-    }
-
-    fn matches(&self, key: &EnvVarKey) -> bool {
-        self.all || self.patterns.iter().any(|pattern| pattern.matches(key))
-    }
-}
-
-/// A filtered, read-only view over [`EnvVars`] ready to inspect or pass to a
-/// child [`std::process::Command`].
-///
-/// Created by [`EnvVars::select`]. Its [`fmt::Debug`] output prints only the
-/// number of selected variables, never their values.
-pub struct EnvVarsView<'env_vars> {
-    entries: Vec<&'env_vars EnvVar>,
-}
-
-impl<'env_vars> EnvVarsView<'env_vars> {
-    /// Returns the selected [`EnvVar`] entries in sorted key order.
-    pub fn entries(&self) -> &[&'env_vars EnvVar] {
-        &self.entries
-    }
-
-    /// Iterates over the selected `(name, value)` pairs as OS-native strings.
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&'env_vars OsStr, &'env_vars OsStr)> {
-        self.entries
-            .iter()
-            .map(|entry| (entry.key().as_os_str(), entry.value().as_os_str()))
-    }
-
-    /// Clears `command`'s inherited environment and sets only the variables in
-    /// this view.
-    pub fn replace_command(&self, command: &mut Command) {
-        command.env_clear();
-        command.envs(self.iter());
-    }
-
-    /// Adds or overwrites the variables in this view on `command` while
-    /// keeping `command`'s other inherited variables intact.
-    pub fn overlay_command(&self, command: &mut Command) {
-        command.envs(self.iter());
-    }
-}
-
-impl fmt::Debug for EnvVarsView<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("EnvVarsView")
-            .field("entry_count", &self.entries.len())
-            .finish()
-    }
-}
-
-/// Validation or file-read error produced while assembling [`EnvVars`] or
-/// constructing an [`EnvVarPattern`].
+/// Validation or file-read error produced while assembling [`EnvVars`].
 ///
 /// Its [`fmt::Debug`] implementation omits variable names and values that
 /// might contain sensitive input.
@@ -1293,13 +734,6 @@ pub enum EnvVarInputError {
     /// An environment variable value contained an embedded NUL (`\0`) byte.
     #[error("environment value contains a NUL byte")]
     ValueContainsNul,
-    /// A prefix passed to [`EnvVarPattern::prefix`] was empty or contained `=`
-    /// or a NUL byte.
-    #[error("invalid environment selection pattern")]
-    InvalidPattern {
-        /// The rejected prefix pattern.
-        pattern: OsString,
-    },
     /// A file added via [`EnvVarsBuilder::dotenv_required`] or
     /// [`DotenvFile::required`] did not exist on disk.
     #[error("required environment file does not exist: {path}")]
@@ -1330,7 +764,6 @@ impl fmt::Debug for EnvVarInputError {
             Self::KeyContainsEquals { .. } => formatter.write_str("KeyContainsEquals"),
             Self::KeyContainsNul { .. } => formatter.write_str("KeyContainsNul"),
             Self::ValueContainsNul => formatter.write_str("ValueContainsNul"),
-            Self::InvalidPattern { .. } => formatter.write_str("InvalidPattern"),
             Self::RequiredFileMissing { path } => formatter
                 .debug_struct("RequiredFileMissing")
                 .field("path", path)

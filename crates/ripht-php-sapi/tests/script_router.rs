@@ -15,7 +15,6 @@ use ripht_php_sapi::{
 
 struct DeclineRecorder {
     declined: std::rc::Rc<std::cell::Cell<bool>>,
-    finished: bool,
 }
 
 impl ResponseSink for DeclineRecorder {
@@ -33,13 +32,9 @@ impl ResponseSink for DeclineRecorder {
         SinkResult::Continue
     }
     fn finish(&mut self) -> SinkResult {
-        self.finished = true;
         SinkResult::Continue
     }
     fn abort(&mut self, _reason: AbortReason) {}
-    fn is_finished(&self) -> bool {
-        self.finished
-    }
     fn decline(&mut self) {
         self.declined.set(true);
     }
@@ -143,7 +138,6 @@ fn a_router_handles_or_declines_each_request() {
             context,
             DeclineRecorder {
                 declined: std::rc::Rc::clone(&heard),
-                finished: false,
             },
         )
         .unwrap();

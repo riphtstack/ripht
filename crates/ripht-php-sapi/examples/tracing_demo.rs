@@ -5,12 +5,12 @@
 //! To see logs, run with `RUST_LOG` set to a level (info, debug, trace):
 //! `RUST_LOG=debug cargo run --example tracing_demo --features tracing`
 
-#[cfg(feature = "tracing")]
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use ripht_php_sapi::{Engine, WebRequest};
-    use std::path::PathBuf;
-    use tracing::info;
+use std::path::PathBuf;
 
+use ripht_php_sapi::{Engine, WebRequest};
+use tracing::info;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. Initialize a tracing subscriber.
     // This is required to actually see any output. The `fmt` subscriber
     // reads the RUST_LOG environment variable.
@@ -31,11 +31,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!("Done. Status: {}", result.status());
 
-    Ok(())
-}
+    if !result.is_success() {
+        return Err(format!("status {}", result.status()).into());
+    }
 
-#[cfg(not(feature = "tracing"))]
-fn main() {
-    println!("This example requires the 'tracing' feature.");
-    println!("Run with: cargo run --example tracing_demo --features tracing");
+    Ok(())
 }

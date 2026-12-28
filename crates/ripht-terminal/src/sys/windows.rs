@@ -468,7 +468,7 @@ mod tests {
         FAIL_NEXT_SET_MODE.store(true, Ordering::SeqCst);
 
         assert!(matches!(
-            input.restore(),
+            input.suspend(),
             Err(crate::TerminalInputError::Backend(_))
         ));
         assert_eq!(input.state(), crate::TerminalInputState::RestorationPending);
@@ -478,7 +478,7 @@ mod tests {
         );
         assert_ne!(console.mode().unwrap(), console.baseline_mode);
 
-        input.restore().expect("explicit retry should restore");
+        input.suspend().expect("explicit retry should restore");
         assert_eq!(input.state(), crate::TerminalInputState::Suspended);
         assert_eq!(console.mode().unwrap(), console.baseline_mode);
         assert_eq!(
@@ -489,8 +489,8 @@ mod tests {
 
         crate::TerminalInput::open(crate::TerminalInputConfig::default(), io::stdout())
             .expect("successful retry must release the terminal lease")
-            .restore()
-            .expect("verification session should restore");
+            .suspend()
+            .expect("verification session should suspend");
     }
 
     #[test]

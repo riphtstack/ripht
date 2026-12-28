@@ -1395,10 +1395,7 @@ fn linked_start_error(error: ripht_host::ServeError) -> ServeError {
     let cleanup_failed = matches!(
         &error,
         ripht_host::ServeError::Cleanup { .. }
-            | ripht_host::ServeError::Runtime(
-                ripht_host::RuntimeError::StartupCleanup { .. }
-                    | ripht_host::RuntimeError::Cleanup { .. }
-            )
+            | ripht_host::ServeError::Runtime(ripht_host::RuntimeError::Cleanup { .. })
     );
     if !cleanup_failed && observed_protocol_failure(&error) {
         return ServeError::with_source(
@@ -1499,12 +1496,10 @@ mod start_error_tests {
 
     #[test]
     fn a_mismatch_with_failed_cleanup_stays_a_cleanup_error() {
-        let error = linked_start_error(ripht_host::ServeError::Runtime(
-            RuntimeError::StartupCleanup {
-                startup: Box::new(mismatch()),
-                cleanup: Box::new(RuntimeError::UnexpectedEof),
-            },
-        ));
+        let error = linked_start_error(ripht_host::ServeError::Runtime(RuntimeError::Cleanup {
+            operation: Box::new(mismatch()),
+            cleanup: Box::new(RuntimeError::UnexpectedEof),
+        }));
         assert_eq!(error.kind(), ServeErrorKind::WorkerCleanup);
     }
 
@@ -1518,12 +1513,10 @@ mod start_error_tests {
 
     #[test]
     fn a_worker_exit_with_failed_cleanup_stays_a_cleanup_error() {
-        let error = linked_start_error(ripht_host::ServeError::Runtime(
-            RuntimeError::StartupCleanup {
-                startup: Box::new(RuntimeError::UnexpectedEof),
-                cleanup: Box::new(RuntimeError::UnexpectedEof),
-            },
-        ));
+        let error = linked_start_error(ripht_host::ServeError::Runtime(RuntimeError::Cleanup {
+            operation: Box::new(RuntimeError::UnexpectedEof),
+            cleanup: Box::new(RuntimeError::UnexpectedEof),
+        }));
         assert_eq!(error.kind(), ServeErrorKind::WorkerCleanup);
         assert!(error.to_string().contains("cleanup"), "{error}");
     }

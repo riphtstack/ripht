@@ -8,8 +8,9 @@
 //! The libtest thread only attempts a concurrent entry while that thread is
 //! parked inside a native function.
 
+mod support;
+
 use std::ffi::c_void;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -20,6 +21,7 @@ use ripht_php_sapi::native::{
 use ripht_php_sapi::{
     Engine, ExecutionError, SapiConfig, SapiError, WebRequest, native,
 };
+use support::php_script_path;
 
 /// Set by the parking native once it holds the engine.
 static PARKED: AtomicBool = AtomicBool::new(false);
@@ -108,12 +110,6 @@ fn park_native() -> &'static [Function] {
     ];
 
     &FUNCTIONS
-}
-
-fn php_script_path(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts")
-        .join(name)
 }
 
 #[test]

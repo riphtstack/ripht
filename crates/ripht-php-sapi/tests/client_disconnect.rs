@@ -5,6 +5,8 @@
 //! `client_disconnect.php` appends one JSON record per checkpoint; the sink
 //! and the request's [`ExecutionControl`] decide when the client goes.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -15,6 +17,7 @@ use ripht_php_sapi::{
     AbortReason, Engine, ExecutionControl, ExecutionOptions, ExecutionReport,
     ResponseHeader, ResponseSink, SinkResult, WebRequest,
 };
+use support::php_script_path;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Event {
@@ -51,7 +54,6 @@ struct DisconnectSink {
     disconnect: Disconnect,
     writes: usize,
     flushes: usize,
-    finished: bool,
 }
 
 impl DisconnectSink {
@@ -98,7 +100,6 @@ impl ResponseSink for DisconnectSink {
     }
 
     fn finish(&mut self) -> SinkResult {
-        self.finished = true;
         self.push(Event::Finish);
         if self.disconnect == Disconnect::DuringFinish {
             self.control
@@ -109,10 +110,6 @@ impl ResponseSink for DisconnectSink {
 
     fn abort(&mut self, reason: AbortReason) {
         self.push(Event::Abort(reason));
-    }
-
-    fn is_finished(&self) -> bool {
-        self.finished
     }
 }
 
@@ -174,8 +171,7 @@ impl Run {
 }
 
 fn script() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts/client_disconnect.php")
+    php_script_path("client_disconnect.php")
 }
 
 /// Closes `control` once the script recorded its finish, then tells the
@@ -234,7 +230,6 @@ fn run(query: &str, disconnect: Disconnect) -> Run {
             disconnect,
             writes: 0,
             flushes: 0,
-            finished: false,
         },
         ExecutionOptions::default().control(Arc::clone(&control)),
     )
@@ -404,7 +399,6 @@ fn a_client_gone_during_request_startup_leaves_the_engine_serving() {
             disconnect: Disconnect::ClosedHeaders,
             writes: 0,
             flushes: 0,
-            finished: false,
         },
         ExecutionOptions::default().control(control),
     )

@@ -1,7 +1,9 @@
+mod support;
+
 use std::num::NonZeroU32;
-use std::path::PathBuf;
 
 use ripht_php_sapi::{CliRequest, Engine, SapiConfig, TracePatterns};
+use support::php_script_path;
 
 #[test]
 fn custom_automatic_trace_limit_reaches_the_execute_boundary() {
@@ -21,8 +23,7 @@ fn custom_automatic_trace_limit_reaches_the_execute_boundary() {
     )
     .expect("patterns");
 
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts/trace_automatic_limit.php");
+    let script = php_script_path("trace_automatic_limit.php");
     let mut result = Engine::execute(
         CliRequest::new()
             .build(script)

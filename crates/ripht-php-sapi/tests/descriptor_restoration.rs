@@ -1,201 +1,225 @@
-//! **`execute()` returns the descriptor table to its pre-request state.**
+//! Descriptor ownership under the SAPI name used by the serving host.
 //!
-//! `ripht_sapi_register_cli_file_handles` asks for `php://stdin`,
-//! `php://stdout` and `php://stderr`, and `php_stream_url_wrap_php` answers
-//! each with a descriptor of its own — `dup(0)`, `dup(1)`, `dup(2)`. Every
-//! request must release all three.
+//! `php_stream_url_wrap_php` gives the embed SAPI duplicates of descriptors
+//! 0, 1, and 2 for the request constants, and every way a request can end must
+//! release all three while leaving the process's own descriptors open.
 //!
-//! php-cli marks these streams `PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE`, which is
-//! correct there: under the `cli` SAPI name the wrapper hands back
-//! `STDIN_FILENO`/`STDOUT_FILENO`/`STDERR_FILENO` themselves, so closing the
-//! stream would close the process's own standard streams. Under every other
-//! name — ours is `embed`, the SAPI Ripht is — the wrapper returns a `dup`,
-//! and that flag would keep the duplicate from ever being released.
-//!
-//! A leak here is invisible in a process that runs one script and exits. In a
-//! worker it is fatal: three per request, linear, no plateau, a 245,760-entry
-//! table gone in roughly 80,000 requests (measured), and the failure arriving
-//! as an `EMFILE` in unrelated code.
-//!
-//! **This file is a guard, not a measurement.** It fails when a request leaks
-//! descriptors, and it fails against an over-eager reclamation that closes a
-//! descriptor the engine still owns — the second is the more dangerous
-//! direction, so the
-//! process's own standard streams and a script's own open file are both checked
-//! explicitly rather than assumed.
+//! This guard lives in one test binary and one test because configuration
+//! is process-global.
 
 #![cfg(unix)]
 
-use std::collections::BTreeSet;
-use std::path::PathBuf;
-
-use ripht_php_sapi::prelude::*;
-
 mod support;
 
-/// Every descriptor this process holds right now.
-///
-/// The census must not pollute what it counts, and it does so in two ways if
-/// written naively. `read_dir` opens its own descriptor, so the handle is
-/// dropped before anything is confirmed. And any subprocess allocates and frees
-/// descriptors of its own, which makes a later identity read report a different
-/// file than the one counted — so nothing here spawns anything.
+use std::collections::BTreeSet;
+use std::mem::MaybeUninit;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use tempfile::TempDir;
+
+use ripht_php_sapi::prelude::*;
+use support::{DiscardSink, php_script_path};
+
+const REQUESTS: usize = 200;
+const CLI_FAMILY_SAPI_ENV: &str = "RIPHT_TEST_CLI_FAMILY_SAPI";
+const STDOUT_WARMUP_MARKER: &[u8] = b"ripht-stdout-warmup\n";
+const STDERR_WARMUP_MARKER: &[u8] = b"ripht-stderr-warmup\n";
+const STDOUT_LOOP_MARKER: &[u8] = b"ripht-stdout-loop\n";
+const STDERR_LOOP_MARKER: &[u8] = b"ripht-stderr-loop\n";
+
+unsafe extern "C" {
+    fn ripht_sapi_register_cli_file_handles();
+}
+
 fn census() -> BTreeSet<i32> {
-    let mut seen = Vec::new();
-
-    if let Ok(entries) = std::fs::read_dir("/dev/fd") {
-        for entry in entries.flatten() {
-            if let Some(number) = entry
+    let listed: Vec<i32> = std::fs::read_dir("/dev/fd")
+        .expect("the fd directory is listable")
+        .filter_map(|entry| {
+            entry
+                .ok()?
                 .file_name()
-                .to_str()
-                .and_then(|name| name.parse::<i32>().ok())
-            {
-                seen.push(number);
-            }
-        }
-    }
+                .to_str()?
+                .parse()
+                .ok()
+        })
+        .collect();
 
-    seen.into_iter()
-        // SAFETY: querying flags on a descriptor number; an invalid one returns
-        // -1 rather than doing anything.
+    // The directory handle is gone by here, so the census cannot count itself.
+    listed
+        .into_iter()
+        // SAFETY: F_GETFD reads one flag and fails with EBADF on a closed fd.
         .filter(|fd| unsafe { libc::fcntl(*fd, libc::F_GETFD) } != -1)
         .collect()
 }
 
-fn script(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts")
-        .join(name)
-}
-
-fn engine() {
-    Engine::start().expect("engine failed to start");
-}
-
-/// The count is the whole point, so it is asserted at a scale where a leak
-/// cannot hide in noise: at three descriptors per request, two hundred requests
-/// of a script that does nothing would leave six hundred behind.
-fn two_hundred_requests_leave_the_table_where_they_found_it() {
-    engine();
-    let path = script("descriptor_plain.php");
-    let booted = census();
-
-    for round in 1..=200 {
-        let request = CliRequest::new()
-            .build(&path)
-            .expect("build failed");
-        let result = Engine::execute(request).expect("execute failed");
-
-        assert_eq!(result.status(), 200, "request {round} failed");
+/// A FILE* cast script, in a directory removed when the returned directory
+/// drops. A directory holds no descriptor, so the census stays unchanged.
+fn file_cast_script() -> (TempDir, PathBuf) {
+    let directory = tempfile::Builder::new()
+        .prefix("ripht-stdio-file-cast-")
+        .tempdir()
+        .unwrap();
+    let path = directory
+        .path()
+        .join("file_cast.php");
+    std::fs::write(
+        &path,
+        r#"<?php
+$filter = null;
+if (PHP_OS_FAMILY === 'Linux') {
+    $filter = stream_filter_append(STDOUT, 'string.toupper');
+    if ($filter === false) {
+        exit(91);
     }
+}
 
-    let after = census();
+$curl = curl_init();
+if ($curl === false || !curl_setopt($curl, CURLOPT_STDERR, STDOUT)) {
+    exit(92);
+}
 
-    println!("\n  booted {:?}\n  after  {:?}\n", booted, after);
+echo 'file-cast-ok';
+"#,
+    )
+    .expect("failed to write FILE* cast fixture");
+
+    (directory, path)
+}
+
+fn execute_cli(path: impl AsRef<Path>) -> ExecutionResult {
+    let request = CliRequest::new()
+        .build(path)
+        .expect("build failed");
+
+    Engine::execute(request).expect("execute failed")
+}
+
+fn assert_table_unchanged(expected: &BTreeSet<i32>, after: &str) {
+    let actual = census();
 
     assert_eq!(
-        after, booted,
-        "200 requests moved the descriptor set. A leak here grows by three \
-         per request, linearly, with no plateau."
+        &actual, expected,
+        "descriptor table moved after {after}: {expected:?} became {actual:?}"
     );
 }
 
-/// Every way a request can end, not only the way it ends when nothing goes
-/// wrong. A reclamation that only runs on the happy path is a reclamation that
-/// does not run.
-fn every_ending_leaves_the_table_where_it_found_it() {
-    engine();
-    let booted = census();
+fn duplicate_fd(fd: RawFd) -> OwnedFd {
+    // SAFETY: `dup` creates an independently owned descriptor on success.
+    let duplicate = unsafe { libc::dup(fd) };
+    assert!(
+        duplicate >= 0,
+        "failed to duplicate fd {fd}: {}",
+        std::io::Error::last_os_error()
+    );
 
-    // A fatal needs a limit it can actually reach; the default would take far
-    // too long to exhaust.
-    let endings: [(&str, &str); 5] = [
-        ("descriptor_plain.php", "an ordinary request"),
-        (
-            "descriptor_closes_std.php",
-            "a script that closes STDIN, STDOUT and STDERR",
-        ),
-        (
-            "descriptor_own_file.php",
-            "a script that leaves its own file open",
-        ),
-        ("descriptor_exit.php", "exit() with a non-zero status"),
-        ("descriptor_fatal.php", "a fatal: memory exhausted"),
-    ];
+    // SAFETY: `duplicate` is a new descriptor owned by this function.
+    unsafe { OwnedFd::from_raw_fd(duplicate) }
+}
 
-    for (name, what) in endings {
-        let path = script(name);
+fn fd_identity(fd: RawFd) -> (libc::dev_t, libc::ino_t) {
+    let mut stat = MaybeUninit::<libc::stat>::uninit();
 
-        for _ in 0..20 {
-            let request = CliRequest::new()
-                .ini("memory_limit", "8M")
-                .build(&path)
-                .expect("build failed");
-            let _ = Engine::execute(request);
+    // SAFETY: `stat` points to writable storage for one `libc::stat`.
+    let status = unsafe { libc::fstat(fd, stat.as_mut_ptr()) };
+    assert_eq!(
+        status,
+        0,
+        "failed to inspect fd {fd}: {}",
+        std::io::Error::last_os_error()
+    );
+
+    // SAFETY: a successful `fstat` initialized the full structure.
+    let stat = unsafe { stat.assume_init() };
+    (stat.st_dev, stat.st_ino)
+}
+
+struct ProcessStandardIdentity {
+    stdin: OwnedFd,
+    stdout: OwnedFd,
+    stderr: OwnedFd,
+}
+
+impl ProcessStandardIdentity {
+    fn capture() -> Self {
+        Self {
+            stdin: duplicate_fd(libc::STDIN_FILENO),
+            stdout: duplicate_fd(libc::STDOUT_FILENO),
+            stderr: duplicate_fd(libc::STDERR_FILENO),
+        }
+    }
+
+    fn assert_unchanged(&self, after: &str) {
+        for (process_fd, saved_fd, name) in [
+            (libc::STDIN_FILENO, self.stdin.as_raw_fd(), "stdin"),
+            (libc::STDOUT_FILENO, self.stdout.as_raw_fd(), "stdout"),
+            (libc::STDERR_FILENO, self.stderr.as_raw_fd(), "stderr"),
+        ] {
+            assert_eq!(
+                fd_identity(process_fd),
+                fd_identity(saved_fd),
+                "{after} replaced process {name}"
+            );
+        }
+    }
+}
+
+fn write_all(fd: RawFd, mut bytes: &[u8]) {
+    while !bytes.is_empty() {
+        // SAFETY: `bytes` is readable for its full length, and `write` does not
+        // retain the pointer after returning.
+        let written =
+            unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+        if written < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+
+            panic!("failed to write marker to fd {fd}: {error}");
         }
 
-        let after = census();
-
-        assert_eq!(
-            after, booted,
-            "20 requests of {what} ({name}) moved the descriptor set: \
-             {booted:?} became {after:?}"
-        );
+        assert_ne!(written, 0, "write to fd {fd} made no progress");
+        bytes = &bytes[written as usize..];
     }
 }
 
-/// The dangerous direction.
-///
-/// Releasing the request's copies is only correct because they *are* copies. If
-/// the wrapper ever stops duplicating — a SAPI name change is all it would take
-/// — this same code would close the process's real standard streams, and the
-/// symptom would be output silently vanishing rather than an error.
-fn the_process_keeps_its_own_standard_streams() {
-    engine();
-    let path = script("descriptor_closes_std.php");
+fn write_output_markers(stdout: &[u8], stderr: &[u8]) {
+    write_all(libc::STDOUT_FILENO, stdout);
+    write_all(libc::STDERR_FILENO, stderr);
+}
 
-    let request = CliRequest::new()
-        .build(&path)
-        .expect("build failed");
-    let result = Engine::execute(request).expect("execute failed");
-
-    assert_eq!(result.text(), "closed");
-
-    for (fd, name) in [(0, "stdin"), (1, "stdout"), (2, "stderr")] {
-        // SAFETY: querying flags on a descriptor this process owns.
-        let alive = unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1;
-
-        assert!(
-            alive,
-            "a script closing {name} closed the process's own {name}. The \
-             request's streams are supposed to be duplicates."
-        );
-    }
-
-    // And the engine still works afterwards, which is the part a descriptor
-    // check alone would not catch.
-    let request = CliRequest::new()
-        .build(script("descriptor_plain.php"))
-        .expect("build failed");
-    let result = Engine::execute(request).expect("execute failed");
-
-    assert_eq!(
-        result.text(),
-        "plain",
-        "the engine stopped producing output after a script closed its streams"
+fn assert_contains_marker(actual: &[u8], marker: &[u8], stream: &str) {
+    assert!(
+        actual
+            .windows(marker.len())
+            .any(|window| window == marker),
+        "{stream} did not reach its inherited pipe; output was {:?}",
+        String::from_utf8_lossy(actual)
     );
 }
 
-/// Counts bytes and nothing else. Deliberately not the recording sink from
-/// `sapi.rs`: the question here is whether the *sink* entry point restores the
-/// table, and a sink that does more is a sink that could be doing the restoring.
-#[derive(Default)]
-struct CountingSink {
-    bytes: usize,
-    finished: bool,
+#[derive(Clone, Copy)]
+enum DeliveryStop {
+    Cancel,
+    ClientClose,
 }
 
-impl ResponseSink for CountingSink {
+struct StoppingSink {
+    stop: DeliveryStop,
+    control: Arc<ExecutionControl>,
+}
+
+impl StoppingSink {
+    fn new(stop: DeliveryStop, control: Arc<ExecutionControl>) -> Self {
+        Self { stop, control }
+    }
+}
+
+impl ResponseSink for StoppingSink {
     fn send_headers(
         &mut self,
         _status: u16,
@@ -204,9 +228,14 @@ impl ResponseSink for CountingSink {
         SinkResult::Continue
     }
 
-    fn write(&mut self, bytes: &[u8]) -> SinkResult {
-        self.bytes += bytes.len();
-        SinkResult::Continue
+    fn write(&mut self, _bytes: &[u8]) -> SinkResult {
+        match self.stop {
+            DeliveryStop::Cancel => {
+                self.control.cancel();
+                SinkResult::Continue
+            }
+            DeliveryStop::ClientClose => SinkResult::Closed,
+        }
     }
 
     fn flush(&mut self) -> SinkResult {
@@ -214,105 +243,236 @@ impl ResponseSink for CountingSink {
     }
 
     fn finish(&mut self) -> SinkResult {
-        self.finished = true;
         SinkResult::Continue
     }
 
     fn abort(&mut self, _reason: AbortReason) {}
+}
 
-    fn is_finished(&self) -> bool {
-        self.finished
+struct DuplicateRegistrationHooks {
+    attempted: Arc<AtomicBool>,
+}
+
+impl DuplicateRegistrationHooks {
+    fn new(attempted: Arc<AtomicBool>) -> Self {
+        Self { attempted }
     }
 }
 
-/// The path the worker actually runs.
-///
-/// `ripht-php-worker` serves every request through
-/// `execute_with_sink_and_options`, and each of the three public entry points
-/// registers the standard streams separately. A guard that only exercises
-/// `execute` would prove nothing about the path a long-lived worker takes.
-fn the_sink_path_the_worker_uses_leaves_the_table_where_it_found_it() {
-    engine();
-    let path = script("descriptor_plain.php");
+impl ExecutionHooks for DuplicateRegistrationHooks {
+    fn on_request_started(&mut self) {
+        if !self
+            .attempted
+            .swap(true, Ordering::SeqCst)
+        {
+            // SAFETY: this hook runs synchronously on the engine thread during
+            // an active request. Its existing constants force the shim's
+            // rejected-registration cleanup path before the script runs.
+            unsafe { ripht_sapi_register_cli_file_handles() };
+        }
+    }
+}
+
+fn cli_family_sapi_child_case() {
+    let Ok(sapi_name) = std::env::var(CLI_FAMILY_SAPI_ENV) else {
+        return;
+    };
+
+    assert!(matches!(sapi_name.as_str(), "cli" | "micro"));
+    let standard_identity = ProcessStandardIdentity::capture();
+    Engine::configure(SapiConfig::new().sapi_name(sapi_name.clone()))
+        .expect("configure must precede the first start() in this process");
+
+    let path = php_script_path("descriptor_plain.php");
+
+    // PHP gives cli and micro the process handles on their first
+    // open, then duplicates them. Prove both halves: the direct handles survive
+    // the warmup, and later duplicate-backed requests leave the table flat.
+    let warmup = execute_cli(&path);
+    assert_eq!(warmup.text(), "plain");
+
+    standard_identity.assert_unchanged("the direct-handle request");
+    write_output_markers(STDOUT_WARMUP_MARKER, STDERR_WARMUP_MARKER);
+
     let booted = census();
-
-    for round in 1..=200 {
-        let request = WebRequest::get()
-            .build(&path)
-            .expect("build failed");
-        let report =
-            Engine::execute_with_sink(request, CountingSink::default())
-                .expect("execute_with_sink failed");
-
-        assert_eq!(report.status_code, 200, "request {round} failed");
+    for round in 1..=REQUESTS {
+        let result = execute_cli(&path);
+        assert_eq!(result.status(), 200, "request {round} failed");
     }
-
-    let after = census();
-
-    println!(
-        "\n  sink path: booted {:?}\n             after  {:?}\n",
-        booted, after
+    assert_table_unchanged(
+        &booted,
+        &format!("{REQUESTS} duplicate-backed {sapi_name} requests"),
     );
-
-    assert_eq!(
-        after, booted,
-        "200 requests through the worker's own entry point moved the \
-         descriptor set"
-    );
-}
-
-/// A script's own stream must live for the whole request and no longer. The
-/// first half is what an over-eager reclamation would break, and it would break
-/// it in the middle of user code.
-fn a_scripts_own_file_is_usable_for_the_whole_request() {
-    engine();
-    let request = CliRequest::new()
-        .build(script("descriptor_own_file.php"))
-        .expect("build failed");
-    let result = Engine::execute(request).expect("execute failed");
-
-    assert_eq!(
-        result.text(),
-        "own-file-ok",
-        "a script could not read back what it had just written to its own \
-         open file"
-    );
-}
-
-static ENGINE_CASES: &[support::Case] = &[
-    (
-        "two_hundred_requests_leave_the_table_where_they_found_it",
-        two_hundred_requests_leave_the_table_where_they_found_it,
-    ),
-    (
-        "every_ending_leaves_the_table_where_it_found_it",
-        every_ending_leaves_the_table_where_it_found_it,
-    ),
-    (
-        "the_process_keeps_its_own_standard_streams",
-        the_process_keeps_its_own_standard_streams,
-    ),
-    (
-        "the_sink_path_the_worker_uses_leaves_the_table_where_it_found_it",
-        the_sink_path_the_worker_uses_leaves_the_table_where_it_found_it,
-    ),
-    (
-        "a_scripts_own_file_is_usable_for_the_whole_request",
-        a_scripts_own_file_is_usable_for_the_whole_request,
-    ),
-];
-
-fn configure_engine() {
-    Engine::configure(SapiConfig::new().sapi_name("embed"))
-        .expect("configuration must precede engine initialization");
+    standard_identity.assert_unchanged("the duplicate-backed requests");
+    write_output_markers(STDOUT_LOOP_MARKER, STDERR_LOOP_MARKER);
 }
 
 #[test]
-fn descriptor_restoration_cases_run_in_order() {
-    support::run_cases(
-        "descriptor-restoration",
-        ENGINE_CASES,
-        5,
-        configure_engine,
+fn cli_family_sapi_child() {
+    if std::env::var(CLI_FAMILY_SAPI_ENV).is_err() {
+        return;
+    }
+
+    static CASES: &[support::Case] =
+        &[("cli_family_sapi_child", cli_family_sapi_child_case)];
+
+    support::run_cases("descriptor-cli-family", CASES, 1, || {});
+}
+
+fn assert_cli_family_sapi_ownership(sapi_name: &str) {
+    let output = Command::new(
+        std::env::current_exe().expect("test executable path is available"),
+    )
+    .args(["--exact", "cli_family_sapi_child", "--nocapture"])
+    .env(CLI_FAMILY_SAPI_ENV, sapi_name)
+    .output()
+    .expect("failed to start cli-family SAPI child");
+
+    assert!(
+        output.status.success(),
+        "{sapi_name} child moved descriptors or replaced a standard stream: {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
+    assert_contains_marker(
+        &output.stdout,
+        STDOUT_WARMUP_MARKER,
+        "warmup stdout",
+    );
+    assert_contains_marker(
+        &output.stderr,
+        STDERR_WARMUP_MARKER,
+        "warmup stderr",
+    );
+    assert_contains_marker(&output.stdout, STDOUT_LOOP_MARKER, "loop stdout");
+    assert_contains_marker(&output.stderr, STDERR_LOOP_MARKER, "loop stderr");
+}
+
+fn serving_sapi_releases_only_invocation_owned_descriptors_case() {
+    assert_cli_family_sapi_ownership("cli");
+    assert_cli_family_sapi_ownership("micro");
+
+    // Boot the engine before the baseline census: the descriptors PHP opens at
+    // module startup belong to the booted table, not to the requests below.
+    Engine::start().expect("engine failed to start");
+    let booted = census();
+
+    for round in 1..=REQUESTS {
+        let result = execute_cli(php_script_path("descriptor_plain.php"));
+        assert_eq!(result.status(), 200, "request {round} failed");
+    }
+    assert_table_unchanged(&booted, "200 ordinary requests");
+
+    for round in 1..=REQUESTS {
+        let request = WebRequest::get()
+            .build(php_script_path("descriptor_plain.php"))
+            .expect("build failed");
+        let report = Engine::execute_with_sink(request, DiscardSink)
+            .expect("execute_with_sink failed");
+        assert_eq!(report.status_code, 200, "sink request {round} failed");
+    }
+    assert_table_unchanged(&booted, "200 requests through a host sink");
+
+    let duplicate_registration_attempted = Arc::new(AtomicBool::new(false));
+    let request = CliRequest::new()
+        .build(php_script_path("sink_events.php"))
+        .expect("build failed");
+    let duplicate_registration = Engine::execute_with_hooks(
+        request,
+        DuplicateRegistrationHooks::new(Arc::clone(
+            &duplicate_registration_attempted,
+        )),
+    )
+    .expect("duplicate registration execution failed");
+    assert_eq!(duplicate_registration.exit_status(), 0);
+    assert!(duplicate_registration_attempted.load(Ordering::SeqCst));
+    assert_table_unchanged(&booted, "rejected duplicate stdio constants");
+
+    let closed = execute_cli(php_script_path("descriptor_closes_std.php"));
+    assert_eq!(closed.text(), "closed");
+    assert_table_unchanged(&booted, "a script closed its standard streams");
+
+    for (fd, name) in [(0, "stdin"), (1, "stdout"), (2, "stderr")] {
+        // SAFETY: querying flags on the process-owned standard descriptor.
+        let alive = unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1;
+        assert!(alive, "the request closed process {name}");
+    }
+
+    let own_file = execute_cli(php_script_path("descriptor_own_file.php"));
+    assert_eq!(own_file.text(), "own-file-ok");
+    assert_table_unchanged(&booted, "a request left its own file open");
+
+    // cURL requests a FILE* from STDOUT. Linux adds a filter first so PHP must
+    // use its FOPENCOOKIE cast path; Darwin exercises the direct stdio cast.
+    // Both paths depend on the original php_stream_ops pointer and on Zend's
+    // ordinary cast cleanup.
+    let (cast_directory, cast_script) = file_cast_script();
+    let file_cast = execute_cli(&cast_script);
+    cast_directory
+        .close()
+        .expect("failed to remove FILE* cast fixture");
+    assert_eq!(file_cast.exit_status(), 0);
+    assert_eq!(
+        file_cast
+            .text()
+            .to_ascii_lowercase(),
+        "file-cast-ok"
+    );
+    assert_table_unchanged(&booted, "a FILE* cast of request stdout");
+
+    let exited = execute_cli(php_script_path("descriptor_exit.php"));
+    assert_eq!(exited.exit_status(), 3);
+    assert_table_unchanged(&booted, "a request called exit(3)");
+
+    let request = CliRequest::new()
+        .ini("memory_limit", "8M")
+        .build(php_script_path("descriptor_fatal.php"))
+        .expect("build failed");
+    let fatal = Engine::execute(request).expect("fatal execution failed");
+    assert_eq!(fatal.status(), 200);
+    assert_ne!(fatal.exit_status(), 0);
+    assert_table_unchanged(&booted, "a contained fatal bailout");
+
+    let control = Arc::new(ExecutionControl::default());
+    let request = WebRequest::get()
+        .build(php_script_path("sink_events.php"))
+        .expect("build failed");
+    let cancelled = Engine::execute_with_sink_and_options(
+        request,
+        StoppingSink::new(DeliveryStop::Cancel, Arc::clone(&control)),
+        ExecutionOptions::default().control(control),
+    )
+    .expect("cancelled execution failed");
+    assert!(cancelled.aborted);
+    assert_eq!(cancelled.abort_reason, Some(AbortReason::HostAbort));
+    assert_table_unchanged(&booted, "host cancellation");
+
+    let control = Arc::new(ExecutionControl::default());
+    let request = WebRequest::get()
+        .build(php_script_path("sink_events.php"))
+        .expect("build failed");
+    let self_closed = Engine::execute_with_sink_and_options(
+        request,
+        StoppingSink::new(DeliveryStop::ClientClose, Arc::clone(&control)),
+        ExecutionOptions::default().control(control),
+    )
+    .expect("client-closed execution failed");
+    assert!(self_closed.client_closed);
+    assert!(!self_closed.aborted);
+    assert_table_unchanged(&booted, "the sink reported a closed client");
+
+    let recovered = execute_cli(php_script_path("descriptor_plain.php"));
+    assert_eq!(recovered.text(), "plain");
+    assert_table_unchanged(&booted, "the recovery request");
+}
+
+#[test]
+fn serving_sapi_releases_only_invocation_owned_descriptors() {
+    static CASES: &[support::Case] = &[(
+        "serving_sapi_releases_only_invocation_owned_descriptors",
+        serving_sapi_releases_only_invocation_owned_descriptors_case,
+    )];
+
+    support::run_cases("descriptor-embed", CASES, 1, || {});
 }

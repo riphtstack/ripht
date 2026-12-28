@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 const MIRRORS: &str = "mirrors";
 
 /// `(file, static or type, a phrase its comment must carry)`.
-const KEPT: [(&str, &str, &str); 44] = [
+const KEPT: [(&str, &str, &str); 43] = [
     // The engine: PHP keeps one engine per process.
     ("ripht-php-sapi/src/sapi/mod.rs", "PHP_INIT_RESULT", MIRRORS),
     ("ripht-php-sapi/src/sapi/mod.rs", "SAPI_CONFIG", MIRRORS),
@@ -57,11 +57,6 @@ const KEPT: [(&str, &str, &str); 44] = [
     (
         "ripht-php-sapi/src/sapi/native/startup.rs",
         "STARTUP_HOOK",
-        MIRRORS,
-    ),
-    (
-        "ripht-php-sapi/src/sapi/server_context.rs",
-        "BUFFER_POLICY",
         MIRRORS,
     ),
     ("ripht/src/extension/floor/process.rs", "ENTERED", MIRRORS),

@@ -4,9 +4,10 @@
 //! Its own test binary: classes are configured before the first `start()`,
 //! and PHP boots once per process.
 
+mod support;
+
 use std::collections::HashMap;
 use std::os::raw::c_void;
-use std::path::PathBuf;
 use std::sync::Mutex;
 
 use ripht_php_sapi::native::{
@@ -14,6 +15,7 @@ use ripht_php_sapi::native::{
     ZvalRef,
 };
 use ripht_php_sapi::{CliRequest, Engine, SapiConfig, SapiError, native};
+use support::php_script_path;
 
 /// Slots held per key. In a real host this lives in the host process and is
 /// shared by every worker.
@@ -130,8 +132,7 @@ fn php_calls_static_methods_on_a_class_the_host_registered() {
     Engine::configure(SapiConfig::new())
         .expect("configure before the first start");
 
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts/native_class_static.php");
+    let script = php_script_path("native_class_static.php");
     let result = Engine::execute(
         CliRequest::new()
             .build(&script)

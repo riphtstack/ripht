@@ -38,7 +38,7 @@ impl ControlSnapshot {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 /// Lifecycle stage of a running or stopping host.
 #[non_exhaustive]
 #[serde(rename_all = "snake_case")]
@@ -351,7 +351,7 @@ impl HostControl {
         } else {
             ShutdownPhase::Draining
         };
-        self.phase = later_phase(self.phase, requested_phase);
+        self.phase = self.phase.max(requested_phase);
 
         Ok(self.snapshot())
     }
@@ -393,24 +393,6 @@ fn earlier_deadline(current: Option<Duration>, requested: Option<Duration>) -> O
         (Some(current), Some(requested)) => Some(current.min(requested)),
         (Some(current), None) => Some(current),
         (None, requested) => requested,
-    }
-}
-
-fn later_phase(current: ShutdownPhase, requested: ShutdownPhase) -> ShutdownPhase {
-    if phase_rank(current) >= phase_rank(requested) {
-        current
-    } else {
-        requested
-    }
-}
-
-fn phase_rank(phase: ShutdownPhase) -> u8 {
-    match phase {
-        ShutdownPhase::Running => 0,
-        ShutdownPhase::Draining => 1,
-        ShutdownPhase::Cancelling => 2,
-        ShutdownPhase::Forced => 3,
-        ShutdownPhase::Stopped => 4,
     }
 }
 

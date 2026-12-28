@@ -2,9 +2,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
 
-use ripht_app::{
-    App, ApplicationPlan, EnvVars, PlanError, ProjectRoot, RuntimeIdentity, SourceIdentity,
-};
+use ripht_app::{App, ApplicationPlan, EnvVars, PlanError, RuntimeIdentity};
 use static_assertions::{assert_impl_all, assert_not_impl_any};
 use tempfile::TempDir;
 
@@ -13,8 +11,6 @@ assert_impl_all!(ApplicationPlan: Send, Sync);
 
 const RUNTIME_DIGEST: &str =
     "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-const SOURCE_DIGEST: &str =
-    "blake3:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
 
 fn project(console: bool, web: bool) -> TempDir {
     let fixture = tempfile::tempdir().expect("fixture");
@@ -57,7 +53,6 @@ fn plan_captures_project_env_vars_and_runtime_without_php() {
     );
     assert!(plan.require_console().is_ok());
     assert!(plan.require_web().is_ok());
-    assert!(plan.source().is_none());
     assert!(!format!("{plan:?}").contains("private-value-48291"));
 }
 
@@ -123,63 +118,6 @@ fn invalid_runtime_identities_fail_before_plan_construction() {
             Err(PlanError::InvalidRuntimeFingerprint)
         );
     }
-}
-
-#[test]
-fn source_identity_requires_matching_root_valid_digest_and_positive_generation() {
-    let fixture = project(false, false);
-    let other = project(false, false);
-    let root = ProjectRoot::try_from_path(fixture.path()).expect("root");
-
-    assert_eq!(
-        SourceIdentity::new(root.clone(), "blake3:short", 1),
-        Err(PlanError::InvalidSourceFingerprint)
-    );
-    assert_eq!(
-        SourceIdentity::from_blake3(root.clone(), "blake3:short", 1),
-        Err(PlanError::InvalidSourceFingerprint)
-    );
-    assert_eq!(
-        SourceIdentity::from_blake3(root.clone(), &"g".repeat(64), 1),
-        Err(PlanError::InvalidSourceFingerprint)
-    );
-    assert_eq!(
-        SourceIdentity::new(root.clone(), SOURCE_DIGEST, 0),
-        Err(PlanError::InvalidSourceGeneration)
-    );
-    assert!(SourceIdentity::new(root.clone(), RUNTIME_DIGEST, 1).is_ok());
-    assert_eq!(
-        SourceIdentity::from_blake3(root.clone(), &"A".repeat(64), 1)
-            .expect("bare BLAKE3 fingerprint")
-            .fingerprint(),
-        format!("blake3:{}", "a".repeat(64))
-    );
-
-    let source = SourceIdentity::new(root, SOURCE_DIGEST, 1).expect("source");
-    let attached_plan = plan(fixture.path()).with_source(source).expect("attached");
-    assert_eq!(attached_plan.source().expect("source").generation(), 1);
-
-    let duplicate = SourceIdentity::new(
-        ProjectRoot::try_from_path(fixture.path()).expect("root"),
-        SOURCE_DIGEST,
-        2,
-    )
-    .expect("second source");
-    assert!(matches!(
-        attached_plan.clone().with_source(duplicate),
-        Err(PlanError::SourceAlreadyAttached)
-    ));
-
-    let foreign = SourceIdentity::new(
-        ProjectRoot::try_from_path(other.path()).expect("foreign root"),
-        SOURCE_DIGEST,
-        1,
-    )
-    .expect("foreign source");
-    assert!(matches!(
-        plan(fixture.path()).with_source(foreign),
-        Err(PlanError::SourceRootMismatch)
-    ));
 }
 
 #[test]

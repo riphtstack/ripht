@@ -686,7 +686,6 @@ impl WorkerCommand {
             .kill_on_drop(true)
             .stderr(Stdio::inherit());
 
-        #[cfg(unix)]
         if let Some(arg0) = &self.arg0 {
             process.arg0(arg0);
         }
@@ -1782,17 +1781,14 @@ impl ChildWorker {
                 }
 
                 if let WorkerResponseFrame::TraceSelectionRefused {
-                    request_id: refusal_request,
-                    identity,
                     generation,
                     refusal,
+                    ..
                 } = &frame
                 {
                     validate_trace_refusal(
                         request_id,
                         self.identity,
-                        *refusal_request,
-                        *identity,
                         expected_trace_generation,
                         *generation,
                         refusal,
@@ -2232,8 +2228,6 @@ pub enum RuntimeError {
     MissingChild(u32),
     /// No idle worker is available for immediate dispatch.
     NoIdleWorker,
-    /// No queued request is available for dispatch.
-    NoQueuedRequest,
     /// Host request identifiers are exhausted.
     RequestIdExhausted,
     /// Trace-selection generations cannot advance without wrapping.
@@ -2244,13 +2238,6 @@ pub enum RuntimeError {
         generation: u64,
         /// Every live slot that did not confirm delivery.
         failed_slots: Vec<u32>,
-    },
-    /// Startup failed and one or more previously started children could not be reaped.
-    StartupCleanup {
-        /// Original slot startup failure.
-        startup: Box<RuntimeError>,
-        /// Exact cleanup failure.
-        cleanup: Box<RuntimeError>,
     },
     /// An operation failed and exact child cleanup also failed.
     Cleanup {
@@ -2363,7 +2350,6 @@ impl std::fmt::Display for RuntimeError {
             Self::MissingCommand(slot) => write!(formatter, "worker slot {slot} has no command"),
             Self::MissingChild(slot) => write!(formatter, "worker slot {slot} has no live child"),
             Self::NoIdleWorker => formatter.write_str("no idle worker is available"),
-            Self::NoQueuedRequest => formatter.write_str("no queued request is available"),
             Self::RequestIdExhausted => {
                 formatter.write_str("host request identifiers are exhausted")
             }
@@ -2380,10 +2366,6 @@ impl std::fmt::Display for RuntimeError {
                      {failed_slots:?}"
                 )
             }
-            Self::StartupCleanup { startup, cleanup } => write!(
-                formatter,
-                "worker startup failed ({startup}) and cleanup failed ({cleanup})"
-            ),
             Self::Cleanup { operation, cleanup } => write!(
                 formatter,
                 "worker operation failed ({operation}) and cleanup failed ({cleanup})"
@@ -2466,32 +2448,12 @@ fn describe_runtime_mismatch(
 }
 
 fn validate_trace_refusal(
-    expected_request: u64,
-    expected_identity: WorkerIdentity,
-    actual_request: u64,
-    actual_identity: WorkerIdentity,
+    request_id: u64,
+    identity: WorkerIdentity,
     expected_generation: Option<u64>,
     selection_generation: u64,
     refusal: &TraceSelectionRefusal,
 ) -> Result<(), RuntimeError> {
-    if actual_request != expected_request {
-        return Err(RuntimeError::from_wire_protocol(
-            ProtocolError::RequestIdentity {
-                expected: expected_request,
-                actual: actual_request,
-            },
-        ));
-    }
-
-    if actual_identity != expected_identity {
-        return Err(RuntimeError::from_wire_protocol(
-            ProtocolError::WorkerIdentity {
-                expected: expected_identity,
-                actual: actual_identity,
-            },
-        ));
-    }
-
     if expected_generation != Some(selection_generation) {
         return Err(RuntimeError::from_wire_protocol(
             ProtocolError::TraceSelectionGeneration {
@@ -2504,10 +2466,10 @@ fn validate_trace_refusal(
     tracing::warn!(
         target: "ripht::trace",
         event = "trace.selection_refused",
-        request_id = expected_request,
-        slot_id = expected_identity.slot_id(),
-        generation = expected_identity.generation().get(),
-        pid = expected_identity.pid().get(),
+        request_id,
+        slot_id = identity.slot_id(),
+        generation = identity.generation().get(),
+        pid = identity.pid().get(),
         selection_generation,
         refusal = ?refusal,
     );
@@ -2528,7 +2490,6 @@ impl std::error::Error for RuntimeError {
             Self::Pool(error) => Some(error),
             Self::Admission(error) => Some(error),
             Self::Control(error) => Some(error),
-            Self::StartupCleanup { startup, .. } => Some(startup),
             Self::Cleanup { operation, .. } => Some(operation),
             _ => None,
         }
@@ -2850,13 +2811,6 @@ mod tests {
         decode_frame(&read_frame_bytes(reader).await?)
     }
 
-    const FD_CLOEXEC: std::ffi::c_int = 1;
-    const F_GETFD: std::ffi::c_int = 1;
-
-    unsafe extern "C" {
-        fn fcntl(descriptor: std::ffi::c_int, command: std::ffi::c_int, ...) -> std::ffi::c_int;
-    }
-
     #[test]
     fn worker_environment_bulk_operations_are_explicit_and_value_free() {
         let secret = "worker-debug-secret";
@@ -2902,7 +2856,7 @@ mod tests {
     fn descriptor_flags(descriptor: RawFd) -> std::ffi::c_int {
         // SAFETY: F_GETFD reads flags from `descriptor` without a variadic
         // argument. Callers pass a live owned descriptor.
-        unsafe { fcntl(descriptor, F_GETFD) }
+        unsafe { libc::fcntl(descriptor, libc::F_GETFD) }
     }
 
     fn wait_for_readable(descriptor: RawFd, timeout: Duration) {
@@ -2945,7 +2899,7 @@ mod tests {
         let descriptor = prepared.descriptor.as_raw_fd();
 
         assert_ne!(descriptor, WORKER_APPLICATION_STDOUT_FD);
-        assert_ne!(descriptor_flags(descriptor) & FD_CLOEXEC, 0);
+        assert_ne!(descriptor_flags(descriptor) & libc::FD_CLOEXEC, 0);
     }
 
     #[tokio::test]
@@ -3084,8 +3038,6 @@ mod tests {
             validate_trace_refusal(
                 5,
                 identity,
-                5,
-                identity,
                 Some(7),
                 7,
                 &TraceSelectionRefusal::ObserverNotRegistered,
@@ -3094,8 +3046,6 @@ mod tests {
         );
         assert!(matches!(
             validate_trace_refusal(
-                5,
-                identity,
                 5,
                 identity,
                 Some(8),

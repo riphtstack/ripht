@@ -19,12 +19,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("Executing PHP script with streaming output...\n");
 
-    let _result = Engine::execute_streaming(exec, |chunk| {
+    let result = Engine::execute_streaming(exec, |chunk| {
         print!("{}", String::from_utf8_lossy(chunk));
         std::io::Write::flush(&mut std::io::stdout()).ok();
     })?;
 
-    println!("\n\nStreaming complete");
+    if !result.is_success() {
+        return Err(format!("status {}", result.status()).into());
+    }
 
     Ok(())
 }

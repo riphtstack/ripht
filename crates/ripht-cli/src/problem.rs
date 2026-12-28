@@ -47,7 +47,6 @@ fn catalog_message(code: &str) -> Option<&'static str> {
             "The PHP entry script must be inside the public directory."
         }
         "config_scripts_conflict" => "Choose one PHP entry script.",
-        "config_path_not_portable" => "Use a relative UTF-8 path in the project settings.",
         "config_php_ini_not_string" => "Each [php.ini] value in the project settings is a string.",
         "runtime_file_unavailable" => "A file needed by the PHP build is missing or unreadable.",
         "runtime_manifest_invalid" => "The PHP build information is missing or invalid.",

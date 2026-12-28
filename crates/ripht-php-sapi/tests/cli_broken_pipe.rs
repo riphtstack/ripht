@@ -186,10 +186,6 @@ impl ResponseSink for RefusesFlush {
     fn abort(&mut self, _: AbortReason) {
         self.aborted = true;
     }
-
-    fn is_finished(&self) -> bool {
-        false
-    }
 }
 
 #[test]
@@ -248,10 +244,6 @@ impl ResponseSink for RefusesHeaders {
     }
 
     fn abort(&mut self, _: AbortReason) {}
-
-    fn is_finished(&self) -> bool {
-        false
-    }
 }
 
 #[test]

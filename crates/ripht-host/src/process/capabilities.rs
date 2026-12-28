@@ -1133,10 +1133,6 @@ impl CapabilityRuntime {
         })
     }
 
-    fn token_id(state: &State, value: &str, kind: Kind) -> Result<Id, CapabilityError> {
-        state.validate(value, Some(kind))
-    }
-
     fn token_error(error: CapabilityError) -> CapabilityError {
         if matches!(error.reason(), "closed" | "stale_handle") {
             CapabilityError::new("stale_token", "token is no longer active")
@@ -1164,7 +1160,7 @@ impl CapabilityRuntime {
     pub fn unwatch(&self, waiter: &str, token: &str) -> Result<(), CapabilityError> {
         self.with_state(|state| {
             let id = state.validate(waiter, Some(Kind::Waiter))?;
-            let token_id = Self::token_id(state, token, Kind::Watch)?;
+            let token_id = state.validate(token, Some(Kind::Watch))?;
             let waiter = state.waiters.get(id)?;
             Self::check_token_owner(token_id, waiter)?;
             let token = waiter
@@ -1258,7 +1254,7 @@ impl CapabilityRuntime {
     pub fn consume_work(&self, waiter: &str, token: &str) -> Result<(), CapabilityError> {
         self.with_state(|state| {
             let id = state.validate(waiter, Some(Kind::Waiter))?;
-            let token_id = Self::token_id(state, token, Kind::Work)?;
+            let token_id = state.validate(token, Some(Kind::Work))?;
             let waiter = state.waiters.get(id)?;
             Self::check_token_owner(token_id, waiter)?;
             let token = waiter

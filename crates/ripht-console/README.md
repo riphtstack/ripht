@@ -4,22 +4,21 @@
 [![docs.rs](https://docs.rs/ripht-console/badge.svg)](https://docs.rs/ripht-console)
 ![Status: Beta](https://img.shields.io/badge/status-beta-orange)
 
-**Produce your command's output once—`ripht-console` renders styled colors and glyphs on a terminal, plain ASCII down a pipe, or versioned JSON for `--json`.**
+**Produce your command's output once—`ripht-console` renders styled colors and glyphs on a terminal, or plain ASCII down a pipe.**
 
-No duplicate print statements per format and no drift between human and machine output. Inject your own `Brand` colors and glyphs without forking the renderer.
+No duplicate print statements per format and no drift between terminal and piped output. Inject your own `Brand` colors and glyphs without forking the renderer.
 
 > Built on [`ripht-terminal`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-terminal), which handles low-level terminal detection and raw mode. Pre-1.0 beta.
 
 ---
 
-## One value, three outputs
+## One value, two outputs
 
 ```mermaid
 flowchart LR
     val["Your command data"] --> decide{"Output target"}
     decide -->|"interactive TTY"| tty["Styled colors & glyphs"]
     decide -->|"piped / NO_COLOR"| plain["Clean plain / ASCII text"]
-    decide -->|"--json"| json["Versioned JSON document"]
 ```
 
 ---
@@ -40,8 +39,7 @@ cargo run -p ripht-console --example gallery -- ascii   # force plain no-color f
 | Area | Main types | What it does |
 | --- | --- | --- |
 | **Content model** | `Element`, `Column`, `Text`, `Tone`, `TreeNode` | Titles, sections, facts, aligned tables, trees, status lines, spinners, progress bars, and prompt inputs |
-| **Live output & sessions** | `live::LiveRegion`, `session` module | Replaceable live status cards (with pipe-safe fallback) and interactive terminal render sessions |
-| **Unified contract** | `Project` trait | Implement `schema()`, `human()`, and `json()` once per command |
+| **Sessions** | `session` module | Interactive terminal render sessions |
 | **Theming & detection** | `Viewport`, `Theme`, `Brand` | Automatic color depth, glyph depth, and width detection with env overrides |
 
 ---

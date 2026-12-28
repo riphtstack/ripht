@@ -66,9 +66,6 @@ pub enum AbortReason {
 /// abort(reason)           once on early stop          ─┘ delivery
 /// ```
 ///
-/// `is_finished` is a read-only check that the engine may query after delivery
-/// ends.
-///
 /// Panics inside `send_headers`, `write`, or `flush` (which PHP calls directly)
 /// are contained before crossing back into C and recorded in
 /// [`ExecutionReport::callback_panics`](crate::ExecutionReport::callback_panics).
@@ -85,7 +82,6 @@ pub enum AbortReason {
 /// #[derive(Default)]
 /// struct Counter {
 ///     bytes: usize,
-///     done: bool,
 /// }
 ///
 /// impl ResponseSink for Counter {
@@ -97,9 +93,8 @@ pub enum AbortReason {
 ///         SinkResult::Continue
 ///     }
 ///     fn flush(&mut self) -> SinkResult { SinkResult::Continue }
-///     fn finish(&mut self) -> SinkResult { self.done = true; SinkResult::Continue }
+///     fn finish(&mut self) -> SinkResult { SinkResult::Continue }
 ///     fn abort(&mut self, _reason: AbortReason) {}
-///     fn is_finished(&self) -> bool { self.done }
 /// }
 /// ```
 pub trait ResponseSink {
@@ -124,9 +119,6 @@ pub trait ResponseSink {
     /// Called once when delivery terminates early for `reason`. No further
     /// body chunks are delivered afterwards.
     fn abort(&mut self, reason: AbortReason);
-
-    /// Returns `true` once this sink has finished its response.
-    fn is_finished(&self) -> bool;
 
     /// Called right after a [`ScriptRouter`](crate::ScriptRouter) returns
     /// `false` with [`then_script`](crate::ScriptRouter::then_script) disabled.

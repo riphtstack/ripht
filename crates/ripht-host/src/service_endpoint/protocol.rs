@@ -181,7 +181,8 @@ pub(super) enum ErrorCode {
 /// Reflects the current state of the backing
 /// [`crate::managed_service::ManagedService`] without exposing PIDs, start
 /// tokens, or process-control handles.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Snapshot {
     /// Service generation number for this endpoint.
     pub generation: u64,
@@ -198,67 +199,17 @@ pub struct Snapshot {
     pub health: Health,
     /// Approximate milliseconds left before drain escalates to the graceful
     /// stop signal, or `None` if no soft stop timer is armed.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub stop_after_ms: Option<u64>,
     /// Approximate milliseconds left before the supervisor force-kills the
     /// child's process group, or `None` if no kill timer is armed.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub kill_after_ms: Option<u64>,
     /// `true` if teardown has escalated to `SIGKILL`.
     pub forced: bool,
     /// Final outcome once [`phase`](Self::phase) reaches [`Phase::Stopped`] or
     /// [`Phase::Failed`].
     pub outcome: Option<Outcome>,
-}
-
-impl<'de> Deserialize<'de> for Snapshot {
-    fn deserialize<Deserializer>(deserializer: Deserializer) -> Result<Self, Deserializer::Error>
-    where
-        Deserializer: serde::Deserializer<'de>,
-    {
-        let wire = SnapshotWire::deserialize(deserializer)?;
-        let stop_after_ms = wire
-            .stop_after_ms
-            .ok_or_else(|| serde::de::Error::missing_field("stop_after_ms"))?;
-        let kill_after_ms = wire
-            .kill_after_ms
-            .ok_or_else(|| serde::de::Error::missing_field("kill_after_ms"))?;
-
-        Ok(Self {
-            generation: wire.generation,
-            phase: wire.phase,
-            revision: wire.revision,
-            readiness: wire.readiness,
-            health: wire.health,
-            stop_after_ms,
-            kill_after_ms,
-            forced: wire.forced,
-            outcome: wire.outcome,
-        })
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SnapshotWire {
-    generation: u64,
-    phase: Phase,
-    revision: u64,
-    readiness: Readiness,
-    health: Health,
-    #[serde(default, deserialize_with = "deserialize_present_millis")]
-    stop_after_ms: Option<Option<u64>>,
-    #[serde(default, deserialize_with = "deserialize_present_millis")]
-    kill_after_ms: Option<Option<u64>>,
-    forced: bool,
-    outcome: Option<Outcome>,
-}
-
-fn deserialize_present_millis<'de, Deserializer>(
-    deserializer: Deserializer,
-) -> Result<Option<Option<u64>>, Deserializer::Error>
-where
-    Deserializer: serde::Deserializer<'de>,
-{
-    Option::<u64>::deserialize(deserializer).map(Some)
 }
 
 impl Snapshot {

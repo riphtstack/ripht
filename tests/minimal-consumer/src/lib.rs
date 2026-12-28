@@ -95,9 +95,9 @@ pub fn app_error_source(
 #[cfg(feature = "app")]
 /// Accepts lower-level application discovery controls.
 pub fn accepts_app_discovery(
-    _: ripht::app::ProjectDiscovery,
+    _: ripht::app::ProjectDescriptor,
     _: ripht::advanced::app::EntrypointPolicy,
-    _: ripht::advanced::app::ComposerManifestMatch,
+    _: ripht::advanced::app::ComposerLocation,
 ) {
 }
 
@@ -128,15 +128,14 @@ pub fn accepts_source_policy(
 pub fn accepts_env_vars(
     _: ripht::EnvVars,
     _: ripht::env_vars::EnvVar,
-    _: ripht::env_vars::EnvVarIssue,
 ) {
 }
 
 #[cfg(feature = "env")]
-/// Accepts caller-owned environment-variable resolution and selection controls.
+/// Accepts caller-owned environment-variable resolution controls.
 pub fn accepts_env_var_controls(
     _: ripht::advanced::env_vars::EnvVarsBuilder,
-    _: ripht::advanced::env_vars::EnvVarSelection,
+    _: ripht::advanced::env_vars::DotenvFile,
     _: ripht::advanced::env_vars::Redactor,
 ) {
 }
@@ -450,13 +449,8 @@ pub fn inspect_standard_output() -> ripht::terminal::TerminalFacts {
 pub fn accepts_watch(
     _: &ripht::advanced::watch::FilesystemWatcher,
     _: ripht::advanced::watch::WatchBatch,
-    _: ripht::advanced::watch::ContentFingerprint,
 ) {
 }
-
-#[cfg(all(feature = "watch", unix))]
-/// Accepts exact directory identity where the platform provides it.
-pub fn accepts_directory_identity(_: ripht::advanced::watch::DirectoryIdentity) {}
 
 #[cfg(feature = "native-functions")]
 /// Accepts the opt-in native PHP implementation API.

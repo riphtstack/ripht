@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use super::release_package::{
     acknowledgments, lgpl, php_branch, regular_files, required_statements,
 };
-use super::{ChildGuard, DynResult, workspace_root};
+use super::{DynResult, workspace_root};
 
 const ICONV_ROUND_TRIP: &str =
     include_str!("../../crates/ripht-cli/tests/fixtures/iconv_round_trip.php");
@@ -398,27 +398,38 @@ fn check_runtime_profile(
     Ok(())
 }
 
+/// Kills the server when a check returns before stopping it.
+struct ServerProcess(Child);
+
+impl Drop for ServerProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn check_http(ripht: &Path, home: &Path, app: &Path, expected: &str) -> DynResult<()> {
     let log = home.join("serve.log");
-    let mut server = ChildGuard::spawn(
+    let mut server = ServerProcess(
         clean_cli(ripht, home)
             .args(["serve", "--log-format", "json", "--addr", "127.0.0.1:0"])
             .args(["--workers", "1"])
             .arg(app)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(fs::File::create(&log)?),
-    )?;
+            .stderr(fs::File::create(&log)?)
+            .spawn()?,
+    );
 
-    let response = read_http(&mut server, &log, expected);
-    let shutdown = stop_server(&mut server);
+    let response = read_http(&mut server.0, &log, expected);
+    let shutdown = stop_server(&mut server.0);
     response?;
     shutdown?;
 
     Ok(())
 }
 
-fn read_http(server: &mut ChildGuard, log: &Path, expected: &str) -> DynResult<()> {
+fn read_http(server: &mut Child, log: &Path, expected: &str) -> DynResult<()> {
     let deadline = Instant::now() + FIRST_SERVE_DEADLINE;
     let address = loop {
         let contents = fs::read_to_string(log)?;
@@ -468,13 +479,13 @@ fn ready_address(line: &str) -> Option<SocketAddr> {
     address.ip().is_loopback().then_some(address)
 }
 
-fn stop_server(server: &mut ChildGuard) -> DynResult<()> {
-    let Some(child) = server.child.as_mut() else {
+fn stop_server(server: &mut Child) -> DynResult<()> {
+    if server.try_wait()?.is_some() {
         return Ok(());
-    };
+    }
 
     let signal = Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
+        .args(["-TERM", &server.id().to_string()])
         .status()?;
     if !signal.success() {
         return Err(
@@ -482,7 +493,7 @@ fn stop_server(server: &mut ChildGuard) -> DynResult<()> {
         );
     }
 
-    match exit_before(child, Instant::now() + SERVER_DEADLINE)? {
+    match exit_before(server, Instant::now() + SERVER_DEADLINE)? {
         Some(status) if status.success() => Ok(()),
         Some(status) => {
             Err(io::Error::other(format!("ripht serve exited with {status} after SIGTERM")).into())

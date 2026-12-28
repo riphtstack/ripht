@@ -1,8 +1,6 @@
 //! Returns a `String` rather than writing, so the layout is testable without a
-//! terminal and the `surface` module remains the one place that emits bytes.
-//! The viewport determines whether the destination accepts styling, so native
-//! callers receive the same plain bytes as `surface`'s `anstream`-backed
-//! writers.
+//! terminal. The viewport says whether the destination accepts styling, so a
+//! pipe receives plain text.
 //!
 //! The look is a rule down the left with the content indented past it: legible
 //! at a glance, cheap to scan, and the same layout the interactive prompts

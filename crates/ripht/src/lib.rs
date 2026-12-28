@@ -370,12 +370,10 @@ pub mod env_vars {
     //! Immutable, layered environment variables with source tracking and `.env` support.
     //!
     //! Build a variable set with [`EnvVars::builder`](crate::EnvVars::builder) and
-    //! pass it to PHP via `App::env_vars`. Each variable records which layer set it
-    //! and any earlier values it overrode.
+    //! pass it to PHP via `App::env_vars`. Each variable records which layer set it.
 
     pub use ripht_app::{
-        EnvVar, EnvVarInputError, EnvVarIssue, EnvVarIssueKind, EnvVarIssueSeverity, EnvVarKey,
-        EnvVarSource, EnvVarValue, EnvVarsBuildError, VarError,
+        EnvVar, EnvVarInputError, EnvVarKey, EnvVarSource, EnvVarValue, EnvVarsBuildError, VarError,
     };
 }
 
@@ -670,25 +668,19 @@ pub mod extension;
 /// `SapiConfig`, custom response sinks, raw native registration, filesystem
 /// watchers, worker pools, or static link plans.
 pub mod advanced {
-    /// Filesystem watching, debounced change batches, and content fingerprints.
+    /// Filesystem watching and debounced change batches.
     #[cfg(feature = "watch")]
     pub mod watch {
         pub use ripht_host::watch::{
-            ContentFingerprint, FilesystemEvent, FilesystemKind, FilesystemWatcher, WatchBatch,
-            WatchBatcher, WatchChange, WatchChangeKind, WatchError, WatchMode, relative_watch_path,
+            FilesystemEvent, FilesystemKind, FilesystemWatcher, WatchBatch, WatchBatcher,
+            WatchChange, WatchChangeKind, WatchError, WatchMode,
         };
-
-        #[cfg(unix)]
-        pub use ripht_host::watch::DirectoryIdentity;
     }
 
-    /// Caller-ordered environment-variable resolution, selection, and redaction.
+    /// Caller-ordered environment-variable resolution and redaction.
     #[cfg(feature = "env")]
     pub mod env_vars {
-        pub use ripht_app::{
-            DotenvFile, DuplicateKeyPolicy, EnvVarPattern, EnvVarSelection, EnvVarsBuilder,
-            EnvVarsView, Redactor,
-        };
+        pub use ripht_app::{DotenvFile, EnvVarsBuilder, Redactor};
     }
 
     /// Configurable source indexing, structural policy, and compatibility adapters.
@@ -718,8 +710,8 @@ pub mod advanced {
         }
 
         pub use ripht_app::{
-            ComposerLocation, ComposerManifestMatch, EntrypointPolicy, discover_entrypoints,
-            discover_from, locate_composer_from, parse_composer,
+            ComposerLocation, EntrypointPolicy, discover_entrypoints, locate_composer_from,
+            parse_composer,
         };
     }
 
@@ -815,13 +807,6 @@ pub mod advanced {
             FingerprintSecret, ForkBoot, RuntimeFloorExtension, SecretError, SignalEndpoint,
             SignalShutdown, SignalShutdownWatch, SignalStop, SignalWatch, exit_by_signal,
         };
-
-        #[doc(hidden)]
-        #[cfg(all(
-            feature = "native-functions",
-            any(target_os = "linux", target_os = "macos")
-        ))]
-        pub use crate::extension::floor::signal_subscriber;
 
         /// The offload job registry handle and the job type it registers.
         #[cfg(all(feature = "native-functions", windows))]
@@ -1006,7 +991,7 @@ pub mod advanced {
             pub use ripht_php_worker::{
                 DEFAULT_RESPONSE_BUFFER_LIMIT, PhpWorker, ShutdownRelay, WORKER_ENV, WORKER_TOKEN,
                 WorkerEngine, WorkerError, WorkerInputError, WorkerResponseError,
-                is_worker_process, trace_observer_requested,
+                trace_observer_requested,
             };
         }
     }

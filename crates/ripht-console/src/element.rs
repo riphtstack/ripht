@@ -267,7 +267,7 @@ impl Text {
 
     /// Whether flattening this text would leave it unchanged.
     fn is_flattened(&self) -> bool {
-        if self.text.chars().any(is_control) {
+        if self.text.chars().any(char::is_control) {
             return false;
         }
 
@@ -303,7 +303,7 @@ impl Text {
 /// derived from a developer's own source. The replacements are plain ASCII: this runs before the theme
 /// is applied, so it cannot assume the terminal draws anything a plain terminal would not.
 pub(crate) fn flattened(text: String) -> String {
-    if !text.chars().any(is_control) {
+    if !text.chars().any(char::is_control) {
         return text;
     }
 
@@ -311,14 +311,10 @@ pub(crate) fn flattened(text: String) -> String {
         .map(|character| match character {
             // Whitespace that would move the cursor becomes whitespace that does not.
             '\n' | '\r' | '\t' => ' ',
-            other if is_control(other) => '?',
+            other if other.is_control() => '?',
             other => other,
         })
         .collect()
-}
-
-fn is_control(character: char) -> bool {
-    character.is_control() || character == '\u{7f}'
 }
 
 impl From<&str> for Text {
@@ -741,8 +737,8 @@ impl Element {
 
     /// The same element with every string it carries safe to print.
     ///
-    /// Called when an element enters a report or crosses the render-intent wire. The render boundary
-    /// applies it as a backstop for a direct Rust struct literal. Idempotent and cheap on clean text.
+    /// Called when an element crosses the render-intent wire. The render boundary applies it as a
+    /// backstop for a direct Rust struct literal. Idempotent and cheap on clean text.
     pub(crate) fn flattened(self) -> Self {
         fn text(value: Text) -> Text {
             value.flattened()
@@ -921,7 +917,7 @@ impl Element {
         &self,
         layout_depth: usize,
     ) -> Result<bool, LayoutDepthExceeded> {
-        let clean = |value: &str| !value.chars().any(is_control);
+        let clean = |value: &str| !value.chars().any(char::is_control);
         let clean_text = |value: &Text| value.is_flattened();
 
         Ok(match self {
@@ -990,20 +986,6 @@ impl Element {
             Self::Tree { nodes, .. } => nodes.iter().any(|node| !clean(&node.label)),
         })
     }
-
-    /// How this element reads, for the variants that carry an opinion about that.
-    ///
-    /// A heading or a table is neither good news nor bad, so this returns a value only for the
-    /// variants that carry a tone.
-    pub fn tone(&self) -> Option<Tone> {
-        match self {
-            Self::Status { tone, .. } | Self::Message { tone, .. } => Some(*tone),
-            Self::Rule {
-                status: Some(status),
-            } => Some(status.tone),
-            _ => None,
-        }
-    }
 }
 
 /// A block of facts, built from pairs.
@@ -1054,15 +1036,64 @@ mod tests {
         assert_eq!(text, "one two");
     }
 
-    /// Only the tone-bearing variants report a tone.
     #[test]
-    fn tone_is_reported_only_where_it_exists() {
-        assert_eq!(
-            Element::status(Tone::Success, "ok").tone(),
-            Some(Tone::Success)
-        );
-        assert_eq!(Element::title("heading").tone(), None);
-        assert_eq!(Element::rule().tone(), None);
+    fn flattening_reaches_the_text_of_an_element_built_field_by_field() {
+        let broken = "a\nb";
+        let elements = [
+            Element::Heading {
+                text: broken.to_owned(),
+                level: Level::Section,
+            },
+            Element::Facts {
+                title: Some(broken.to_owned()),
+                rows: vec![(broken.to_owned(), Text::new("c"))],
+            },
+            Element::Listing {
+                title: Some(broken.to_owned()),
+                items: vec![Text::new("c")],
+                hidden: 0,
+            },
+            Element::Status {
+                tone: Tone::Warn,
+                emphasis: StatusEmphasis::Marker,
+                subject: broken.to_owned(),
+                detail: Some(broken.to_owned()),
+            },
+            Element::Rule {
+                status: Some(RuleStatus {
+                    tone: Tone::Error,
+                    subject: broken.to_owned(),
+                    detail: Some(broken.to_owned()),
+                }),
+            },
+            Element::Message {
+                tone: Tone::Error,
+                text: broken.to_owned(),
+                hint: Some(broken.to_owned()),
+            },
+            Element::Table {
+                columns: vec![Column {
+                    label: broken.to_owned(),
+                    align: Align::Start,
+                }],
+                rows: vec![vec![Text::new("c")]],
+                hidden: 0,
+            },
+            Element::Child {
+                text: Text {
+                    text: broken.to_owned(),
+                    muted: false,
+                    spans: Vec::new(),
+                },
+            },
+        ];
+
+        for element in elements {
+            let flattened = format!("{:?}", element.flattened());
+
+            assert!(!flattened.contains("\\n"), "{flattened}");
+            assert!(flattened.contains("a b"), "{flattened}");
+        }
     }
 
     /// `hinting` attaches the next step to a message, a status detail, or a status rule.

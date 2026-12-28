@@ -930,10 +930,6 @@ int ripht_tracer_registered(void) {
     return rt_registered;
 }
 
-uint64_t ripht_tracer_session_begin(void) {
-    return ripht_tracer_session_begin_limited(RT_MAX_NODES);
-}
-
 uint64_t ripht_tracer_session_begin_limited(uint32_t max_nodes) {
     /* A host starts a session from inside its native callback, after Zend has
      * switched into that callback's Fiber. Observer switch notifications happen

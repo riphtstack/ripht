@@ -107,7 +107,7 @@ fn conpty_fixture() -> io::Result<()> {
     )
     .map_err(io::Error::other)?;
     assert!(input.is_active());
-    input.restore().map_err(io::Error::other)?;
+    input.suspend().map_err(io::Error::other)?;
     assert_eq!(current_input_mode()?, baseline);
 
     println!("RIPHT_CONPTY_OK");
@@ -363,7 +363,7 @@ fn prove_input_events_and_resize(
     assert_eq!(current_input_mode()?, baseline);
     input.resume().map_err(io::Error::other)?;
     assert!(input.is_active());
-    input.restore().map_err(io::Error::other)?;
+    input.suspend().map_err(io::Error::other)?;
     assert_eq!(current_input_mode()?, baseline);
     Ok(())
 }
@@ -407,7 +407,7 @@ fn prove_unrequested_focus_is_filtered(
         read_terminal_event(&mut input)?,
         TerminalEvent::Key(_)
     ));
-    input.restore().map_err(io::Error::other)?;
+    input.suspend().map_err(io::Error::other)?;
     assert_eq!(current_input_mode()?, baseline);
     Ok(())
 }
@@ -466,7 +466,7 @@ fn prove_alt_codes_reach_the_reader_as_presses(
             event => panic!("expected a key, got {event:?}"),
         }
     }
-    input.restore().map_err(io::Error::other)?;
+    input.suspend().map_err(io::Error::other)?;
 
     assert_eq!(
         keys,

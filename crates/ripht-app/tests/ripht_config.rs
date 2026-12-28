@@ -222,7 +222,7 @@ fn all_five_layers_keep_winning_and_overridden_sources() {
 }
 
 #[test]
-fn a_write_timeout_follows_the_serve_order_and_round_trips() {
+fn a_write_timeout_follows_the_serve_order() {
     let root = tempfile::tempdir().expect("root");
     let path = root.path().join("ripht.toml");
     let unset = ConfigBuilder::new(root.path(), root.path())
@@ -230,12 +230,6 @@ fn a_write_timeout_follows_the_serve_order_and_round_trips() {
         .expect("defaults");
 
     assert_eq!(unset.write_timeout(), None);
-    assert!(
-        !unset
-            .to_toml_string()
-            .expect("TOML")
-            .contains("write_timeout")
-    );
 
     fs::write(&path, "[serve]\nwrite_timeout = \"30s\"\n").expect("config");
     let file = ConfigBuilder::new(root.path(), root.path())
@@ -276,24 +270,12 @@ fn a_write_timeout_follows_the_serve_order_and_round_trips() {
         ]
     );
 
-    let serialized = config.to_toml_string().expect("portable TOML");
-    assert!(
-        serialized.contains("write_timeout = \"1500ms\""),
-        "{serialized}"
-    );
-    fs::write(&path, &serialized).expect("round-trip TOML");
     for (written, expected) in [
-        (serialized.as_str(), Duration::from_millis(1500)),
-        (
-            "[serve]\nwrite_timeout = \"2m\"\n",
-            Duration::from_secs(120),
-        ),
-        (
-            "[serve]\nwrite_timeout = \"1h\"\n",
-            Duration::from_secs(3600),
-        ),
+        ("1500ms", Duration::from_millis(1500)),
+        ("2m", Duration::from_secs(120)),
+        ("1h", Duration::from_secs(3600)),
     ] {
-        fs::write(&path, written).expect("config");
+        fs::write(&path, format!("[serve]\nwrite_timeout = \"{written}\"\n")).expect("config");
         let reloaded = ConfigBuilder::new(root.path(), root.path())
             .build()
             .expect("valid write timeout");
@@ -573,62 +555,19 @@ fn explicit_file_and_runtime_override_use_the_correct_directories() {
 }
 
 #[test]
-fn serialization_omits_local_roots_and_provenance() {
+fn debug_output_never_contains_setting_values() {
     let root = tempfile::tempdir().expect("root");
-    let invocation = tempfile::tempdir().expect("invocation");
-    let config = ConfigBuilder::new(root.path(), invocation.path())
+    let config = ConfigBuilder::new(root.path(), root.path())
         .environment([pair("RIPHT_SERVE_ADDRESS", "localhost:9090")])
         .overrides(overrides(|set| {
-            set.trace_include = Some(vec!["App\\*".to_string(), "Domain\\Service::*".to_string()]);
-            set.trace_exclude = Some(vec!["App\\Hidden::*".to_string()]);
+            set.trace_include = Some(vec!["Domain\\Service::*".to_string()]);
         }))
         .build()
         .expect("config");
-    let serialized = config.to_toml_string().expect("portable TOML");
+    let debug = format!("{config:?}");
 
-    assert!(serialized.contains("workers = 1"));
-    assert!(serialized.contains("address = \"localhost:9090\""));
-    assert!(!serialized.contains(&root.path().display().to_string()));
-    assert!(!serialized.contains(&invocation.path().display().to_string()));
-    assert!(!format!("{config:?}").contains("localhost:9090"));
-    assert!(!format!("{config:?}").contains("Domain\\Service"));
-
-    fs::write(root.path().join("ripht.toml"), &serialized).expect("round-trip TOML");
-    let reloaded = ConfigBuilder::new(root.path(), invocation.path())
-        .build()
-        .expect("serialized config is valid");
-    assert_eq!(reloaded.address(), "localhost:9090");
-    assert_eq!(reloaded.trace_includes(), ["App\\*", "Domain\\Service::*"]);
-    assert_eq!(reloaded.trace_excludes(), ["App\\Hidden::*"]);
-
-    let absolute = ConfigBuilder::new(root.path(), invocation.path())
-        .overrides(overrides(|set| {
-            set.runtime_store = Some(root.path().join("private-runtime"))
-        }))
-        .build()
-        .expect("absolute store is usable");
-    assert!(matches!(
-        absolute.to_toml_string(),
-        Err(ConfigError::NotPortable {
-            key: ConfigKey::BuildStore
-        })
-    ));
-
-    #[cfg(unix)]
-    for path in ["C:/private/runtime", r"..\private-runtime"] {
-        let config = ConfigBuilder::new(root.path(), invocation.path())
-            .overrides(overrides(|set| {
-                set.runtime_store = Some(PathBuf::from(path))
-            }))
-            .build()
-            .expect("Unix-relative runtime path");
-        assert!(matches!(
-            config.to_toml_string(),
-            Err(ConfigError::NotPortable {
-                key: ConfigKey::BuildStore
-            })
-        ));
-    }
+    assert!(!debug.contains("localhost:9090"));
+    assert!(!debug.contains("Domain\\Service"));
 }
 
 #[test]

@@ -18,7 +18,6 @@ use ripht_php_sapi::{
 #[derive(Default)]
 struct EarlySink {
     body: Vec<u8>,
-    finished: bool,
 }
 
 impl ResponseSink for EarlySink {
@@ -42,7 +41,6 @@ impl ResponseSink for EarlySink {
     }
 
     fn finish(&mut self) -> SinkResult {
-        self.finished = true;
         println!(
             "response finished early with {} body bytes; script still running",
             self.body.len()
@@ -51,10 +49,6 @@ impl ResponseSink for EarlySink {
     }
 
     fn abort(&mut self, _reason: AbortReason) {}
-
-    fn is_finished(&self) -> bool {
-        self.finished
-    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -71,18 +65,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         report.finalized_early, report.post_finish_duration,
     );
 
-    assert!(
-        report.finalized_early,
-        "script called fastcgi_finish_request"
-    );
-    assert!(
-        report
-            .post_finish_duration
-            .is_some_and(|duration| duration.as_millis() >= 100),
-        "post-finish continuation should be observed"
-    );
-
-    println!("early finish ok");
+    if !report.finalized_early {
+        return Err("the response did not finish early".into());
+    }
 
     Ok(())
 }

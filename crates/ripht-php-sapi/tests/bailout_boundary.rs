@@ -11,6 +11,8 @@
 //! Every case runs in its own child process; a case that wedges the engine
 //! would otherwise wedge every later case.
 
+mod support;
+
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -26,6 +28,7 @@ use ripht_php_sapi::{
     ExecutionResult, ResponseHeader, ResponseSink, SapiConfig, SapiError,
     SinkResult, WebRequest,
 };
+use support::php_script_path;
 
 const CASE_ENV: &str = "RIPHT_BAILOUT_BOUNDARY_CASE";
 const DIRECTORY_ENV: &str = "RIPHT_BAILOUT_BOUNDARY_DIRECTORY";
@@ -185,10 +188,7 @@ fn with_a_hook_changing_a_setting(request: ExecutionContext) -> String {
 }
 
 fn with_a_sink_changing_a_setting(request: ExecutionContext) -> String {
-    #[derive(Default)]
-    struct Sink {
-        finished: bool,
-    }
+    struct Sink;
 
     impl ResponseSink for Sink {
         fn send_headers(
@@ -209,19 +209,14 @@ fn with_a_sink_changing_a_setting(request: ExecutionContext) -> String {
         }
 
         fn finish(&mut self) -> SinkResult {
-            self.finished = true;
             change_setting();
             SinkResult::Continue
         }
 
         fn abort(&mut self, _reason: AbortReason) {}
-
-        fn is_finished(&self) -> bool {
-            self.finished
-        }
     }
 
-    let report = Engine::execute_with_sink(request, Sink::default())
+    let report = Engine::execute_with_sink(request, Sink)
         .expect("the fatal request returns");
     let output = with_messages(String::new(), &report.messages);
     assert!(
@@ -459,8 +454,7 @@ const CASES: &[Case] = &[
 ];
 
 fn hello() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts/hello.php")
+    php_script_path("hello.php")
 }
 
 fn text(result: &ExecutionResult) -> String {

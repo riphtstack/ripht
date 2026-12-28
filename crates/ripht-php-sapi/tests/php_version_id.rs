@@ -1,8 +1,9 @@
 #![cfg(php_linked)]
 
-use std::path::PathBuf;
+mod support;
 
 use ripht_php_sapi::{CliRequest, Engine, PHP_VERSION_ID};
+use support::php_script_path;
 
 /// A linked build carries a real version, checked the way a dependent crate checks it.
 const _: () = assert!(PHP_VERSION_ID >= 80_000);
@@ -11,8 +12,7 @@ const _: () = assert!(PHP_VERSION_ID >= 80_000);
 /// `PHP_VERSION_ID` from inside a script.
 #[test]
 fn the_constant_matches_the_linked_engine() {
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts/php_version_id.php");
+    let script = php_script_path("php_version_id.php");
     let result = Engine::execute(
         CliRequest::new()
             .build(&script)

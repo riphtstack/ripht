@@ -24,19 +24,6 @@ use crate::ExecutionContext;
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum AdapterError {
-    /// No PHP script exists at the given path.
-    ScriptNotFound(std::path::PathBuf),
-    /// A required request setting was omitted or left empty.
-    MissingConfiguration(String),
-    /// A request setting failed validation.
-    InvalidConfiguration {
-        /// Name of the invalid setting.
-        field: String,
-        /// The rejected value formatted as text.
-        value: String,
-        /// Why the value was rejected.
-        reason: String,
-    },
     /// An error produced by [`WebRequest`].
     Web(WebRequestError),
     /// An error produced by [`CliRequest`].
@@ -46,23 +33,6 @@ pub enum AdapterError {
 impl std::fmt::Display for AdapterError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::ScriptNotFound(path) => {
-                write!(f, "Script not found: {}", path.display())
-            }
-            Self::MissingConfiguration(field) => {
-                write!(f, "Missing required configuration: {}", field)
-            }
-            Self::InvalidConfiguration {
-                field,
-                value,
-                reason,
-            } => {
-                write!(
-                    f,
-                    "Invalid configuration for '{}' = '{}': {}",
-                    field, value, reason
-                )
-            }
             Self::Web(err) => write!(f, "Web adapter error: {}", err),
             Self::Cli(err) => write!(f, "CLI adapter error: {}", err),
         }
@@ -74,7 +44,6 @@ impl std::error::Error for AdapterError {
         match self {
             Self::Web(err) => Some(err),
             Self::Cli(err) => Some(err),
-            _ => None,
         }
     }
 }
@@ -94,8 +63,7 @@ impl From<CliRequestError> for AdapterError {
 /// Converts a request builder into an [`ExecutionContext`] for a PHP script.
 ///
 /// Both [`WebRequest`] and [`CliRequest`] implement this trait so generic code
-/// can accept either request style through a single bound. Custom adapters
-/// implement [`build`](Self::build) and map their errors into [`AdapterError`].
+/// can accept either request style through a single bound.
 ///
 /// # Examples
 ///
@@ -122,87 +90,13 @@ pub trait PhpSapiAdapter {
     ///
     /// # Errors
     ///
-    /// Returns [`AdapterError::ScriptNotFound`] if `script_path` does not exist,
-    /// or another [`AdapterError`] variant if required request settings are
-    /// missing or invalid.
+    /// Returns [`AdapterError::Web`] or [`AdapterError::Cli`] with the builder's
+    /// own error, such as [`WebRequestError::ScriptNotFound`] or
+    /// [`CliRequestError::ScriptNotFound`] when `script_path` does not exist.
     fn build(
         self,
         script_path: impl AsRef<Path>,
     ) -> Result<ExecutionContext, AdapterError>;
-
-    /// Checks that `script_path` exists on disk and canonicalizes it when
-    /// possible, stripping Windows verbatim (`\\?\`) prefixes so PHP sees a
-    /// normal path in `__FILE__`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AdapterError::ScriptNotFound`] when `script_path` does not exist.
-    fn validate_script_path(
-        script_path: impl AsRef<Path>,
-    ) -> Result<std::path::PathBuf, AdapterError>
-    where
-        Self: Sized,
-    {
-        let path = script_path
-            .as_ref()
-            .to_path_buf();
-
-        if !path.exists() {
-            return Err(AdapterError::ScriptNotFound(path));
-        }
-
-        // Try to canonicalize, but fall back to original path if it fails.
-        // `dunce` strips the `\\?\` verbatim prefix Windows canonicalization
-        // adds, which PHP would otherwise see in `__FILE__`.
-        Ok(dunce::canonicalize(&path).unwrap_or(path))
-    }
-
-    /// Checks that a string configuration field is not empty.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AdapterError::MissingConfiguration`] when `value` is empty.
-    fn validate_non_empty(
-        field_name: &str,
-        value: &str,
-    ) -> Result<(), AdapterError>
-    where
-        Self: Sized,
-    {
-        if value.is_empty() {
-            Err(AdapterError::MissingConfiguration(field_name.to_string()))
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Checks a configuration field against `predicate`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AdapterError::InvalidConfiguration`] with `error_reason` when
-    /// `predicate(value)` returns `false`.
-    fn validate_field<T, F>(
-        field_name: &str,
-        value: &T,
-        predicate: F,
-        error_reason: &str,
-    ) -> Result<(), AdapterError>
-    where
-        Self: Sized,
-        T: std::fmt::Display,
-        F: FnOnce(&T) -> bool,
-    {
-        if predicate(value) {
-            Ok(())
-        } else {
-            Err(AdapterError::InvalidConfiguration {
-                field: field_name.to_string(),
-                value: value.to_string(),
-                reason: error_reason.to_string(),
-            })
-        }
-    }
 }
 
 // Implementations for the built-in adapters

@@ -8,7 +8,8 @@
 //! host/process-supervision concern (for example `ripht-host`'s
 //! request-level timeout), not an embed-level guarantee.
 
-use std::path::PathBuf;
+mod support;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -17,12 +18,12 @@ use ripht_php_sapi::{
     AbortReason, Engine, ExecutionOptions, ResponseHeader, ResponseSink,
     SinkResult, WebRequest,
 };
+use support::php_script_path;
 
 #[derive(Clone, Default)]
 struct CollectingSink {
     body: Arc<Mutex<Vec<u8>>>,
     aborted: Arc<AtomicBool>,
-    finished: Arc<AtomicBool>,
 }
 
 impl ResponseSink for CollectingSink {
@@ -47,8 +48,6 @@ impl ResponseSink for CollectingSink {
     }
 
     fn finish(&mut self) -> SinkResult {
-        self.finished
-            .store(true, Ordering::SeqCst);
         SinkResult::Continue
     }
 
@@ -56,17 +55,6 @@ impl ResponseSink for CollectingSink {
         self.aborted
             .store(true, Ordering::SeqCst);
     }
-
-    fn is_finished(&self) -> bool {
-        self.finished
-            .load(Ordering::SeqCst)
-    }
-}
-
-fn script(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts")
-        .join(name)
 }
 
 #[test]
@@ -76,7 +64,7 @@ fn deadline_is_cooperative_not_preemptive() {
     let aborted = Arc::clone(&sink.aborted);
 
     let ctx = WebRequest::get()
-        .build(script("busy_no_output.php"))
+        .build(php_script_path("busy_no_output.php"))
         .expect("request");
 
     let started = Instant::now();

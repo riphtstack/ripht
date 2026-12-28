@@ -7,17 +7,12 @@
 //!
 //! Its own binary: retirement is permanent for the process.
 
-use std::path::PathBuf;
+mod support;
 
 use ripht_php_sapi::{
     Engine, ExecutionError, SapiConfig, SapiError, TracePatterns, WebRequest,
 };
-
-fn php_script_path(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts")
-        .join(name)
-}
+use support::php_script_path;
 
 /// A multipart body whose parsed fields exceed a 2 MiB `memory_limit`.
 fn oversized_multipart() -> (String, Vec<u8>) {
