@@ -14,7 +14,7 @@
 //! | Layer `.env` variables | [`EnvVars`], [`EnvVarsBuilder`] | Stacks `.env` files and named in-memory layers without modifying the parent process environment. Tracks override history, reports dotenv lint warnings, filters views for child processes ([`EnvVarsView`]), and redacts values in `Debug`. |
 //! | Scrub secrets from logs | [`Redactor`] | Flags sensitive variable names (`DB_PASSWORD`, `API_KEY`, ...) and redacts credentials in URLs, HTTP headers, and `key=value` lines. |
 //! | Pick a PHP build | [`PhpSelection::resolve`] | Resolves `RIPHT_PHP_BUILD`, `[php] build`, a per-user default, or the built-in PHP in precedence order. |
-//! | Bundle pre-flight facts | [`ApplicationPlan`] | Combines a [`ProjectDescriptor`], [`EnvVars`], [`RuntimeIdentity`], and optional [`RiphtConfig`] or [`SourceIdentity`] verified against the same canonical project root. |
+//! | Bundle pre-flight facts | [`ApplicationPlan`] | Combines a [`ProjectDescriptor`], [`EnvVars`], [`RuntimeIdentity`], and an optional [`RiphtConfig`] verified against the same canonical project root. |
 //!
 //! ## Two kinds of configuration
 //!
@@ -116,7 +116,7 @@ pub use env_vars::{
 };
 pub use error::DiscoveryError;
 pub use fingerprint::DiscoveryFingerprint;
-pub use plan::{ApplicationPlan, PlanError, RuntimeIdentity, SourceIdentity};
+pub use plan::{ApplicationPlan, PlanError, RuntimeIdentity};
 pub use project::{ComposerLocation, ProjectRoot, locate_composer_from};
 pub use project_path::ProjectPath;
 pub use redaction::Redactor;
@@ -220,8 +220,7 @@ impl App {
     /// Bundles this discovered project with resolved [`EnvVars`] and a
     /// [`RuntimeIdentity`] into an [`ApplicationPlan`].
     ///
-    /// Attach [`RiphtConfig`] or [`SourceIdentity`] afterward with
-    /// [`ApplicationPlan::with_config`] and [`ApplicationPlan::with_source`].
+    /// Attach a [`RiphtConfig`] afterward with [`ApplicationPlan::with_config`].
     pub fn into_plan(self, env_vars: EnvVars, runtime: RuntimeIdentity) -> ApplicationPlan {
         ApplicationPlan::new(self.descriptor, env_vars, runtime)
     }

@@ -5,9 +5,7 @@ use std::path::Path;
 
 use thiserror::Error;
 
-use crate::{
-    ConsoleEntrypoint, EnvVars, ProjectDescriptor, ProjectRoot, RiphtConfig, WebEntrypoint,
-};
+use crate::{ConsoleEntrypoint, EnvVars, ProjectDescriptor, RiphtConfig, WebEntrypoint};
 
 /// Identifies the PHP build selected to run an application.
 ///
@@ -67,88 +65,11 @@ impl RuntimeIdentity {
     }
 }
 
-/// Identifies a specific indexed snapshot of a project's PHP source tree.
-///
-/// Attach one to an [`ApplicationPlan`] via [`ApplicationPlan::with_source`]
-/// when a watcher or source indexer tracks file generations alongside the plan.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SourceIdentity {
-    root: ProjectRoot,
-    fingerprint: String,
-    generation: u64,
-}
-
-impl SourceIdentity {
-    /// Creates a source identity from a raw 64-character hex BLAKE3 digest
-    /// (without the `"blake3:"` prefix) and a positive `generation` counter.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PlanError::InvalidSourceFingerprint`] if `digest` is not 64
-    /// hexadecimal characters, or [`PlanError::InvalidSourceGeneration`] if
-    /// `generation == 0`.
-    pub fn from_blake3(
-        root: ProjectRoot,
-        digest: &str,
-        generation: u64,
-    ) -> Result<Self, PlanError> {
-        if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(PlanError::InvalidSourceFingerprint);
-        }
-
-        Self::new(root, format!("blake3:{digest}"), generation)
-    }
-
-    /// Validates a prefixed source fingerprint (`blake3:<64 hex>` or
-    /// `sha256:<64 hex>`) and a positive `generation` counter.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PlanError::InvalidSourceFingerprint`] or
-    /// [`PlanError::InvalidSourceGeneration`] on invalid input.
-    pub fn new(
-        root: ProjectRoot,
-        fingerprint: impl Into<String>,
-        generation: u64,
-    ) -> Result<Self, PlanError> {
-        let mut fingerprint = fingerprint.into();
-        if !valid_fingerprint(&fingerprint, "blake3") && !valid_fingerprint(&fingerprint, "sha256")
-        {
-            return Err(PlanError::InvalidSourceFingerprint);
-        }
-        fingerprint.make_ascii_lowercase();
-        if generation == 0 {
-            return Err(PlanError::InvalidSourceGeneration);
-        }
-
-        Ok(Self {
-            root,
-            fingerprint,
-            generation,
-        })
-    }
-
-    /// Returns the canonical project root covered by this source snapshot.
-    pub fn root(&self) -> &ProjectRoot {
-        &self.root
-    }
-
-    /// Returns the lowercase prefixed source digest (`blake3:...` or `sha256:...`).
-    pub fn fingerprint(&self) -> &str {
-        &self.fingerprint
-    }
-
-    /// Returns the positive generation counter (starting at `1`).
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
-}
-
 /// Everything known about a PHP application before starting the PHP engine.
 ///
 /// An `ApplicationPlan` bundles a discovered [`ProjectDescriptor`], layered
-/// [`EnvVars`], and a [`RuntimeIdentity`], plus optional [`RiphtConfig`] and
-/// [`SourceIdentity`] checked against the exact same canonical project root.
+/// [`EnvVars`], and a [`RuntimeIdentity`], plus an optional [`RiphtConfig`]
+/// checked against the exact same canonical project root.
 ///
 /// Entrypoint paths inside the plan are snapshots from discovery time. If
 /// project files can change on disk (for example, during watch mode),
@@ -184,7 +105,6 @@ pub struct ApplicationPlan {
     descriptor: ProjectDescriptor,
     env_vars: EnvVars,
     runtime: RuntimeIdentity,
-    source: Option<SourceIdentity>,
     config: Option<RiphtConfig>,
 }
 
@@ -196,29 +116,8 @@ impl ApplicationPlan {
             descriptor,
             env_vars,
             runtime,
-            source: None,
             config: None,
         }
-    }
-
-    /// Attaches a [`SourceIdentity`] for the same canonical project root.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PlanError::SourceAlreadyAttached`] if a source identity was
-    /// already attached, or [`PlanError::SourceRootMismatch`] if `source`
-    /// belongs to a different project directory.
-    pub fn with_source(mut self, source: SourceIdentity) -> Result<Self, PlanError> {
-        if self.source.is_some() {
-            return Err(PlanError::SourceAlreadyAttached);
-        }
-        if source.root != *self.descriptor.root() {
-            return Err(PlanError::SourceRootMismatch);
-        }
-
-        self.source = Some(source);
-
-        Ok(self)
     }
 
     /// Attaches a [`RiphtConfig`] loaded for the same canonical project root.
@@ -254,12 +153,6 @@ impl ApplicationPlan {
     /// Returns the selected PHP runtime identity.
     pub fn runtime(&self) -> &RuntimeIdentity {
         &self.runtime
-    }
-
-    /// Returns the attached source-index identity, if one was provided via
-    /// [`with_source`](Self::with_source).
-    pub fn source(&self) -> Option<&SourceIdentity> {
-        self.source.as_ref()
     }
 
     /// Returns the attached `ripht.toml` configuration, if one was provided
@@ -314,19 +207,6 @@ pub enum PlanError {
     /// The runtime fingerprint was not `sha256:<64 hex>` or `blake3:<64 hex>`.
     #[error("runtime fingerprint must be sha256:<64 hex> or blake3:<64 hex>")]
     InvalidRuntimeFingerprint,
-    /// The source fingerprint was not `blake3:<64 hex>` or `sha256:<64 hex>`.
-    #[error("source fingerprint must be blake3:<64 hex> or sha256:<64 hex>")]
-    InvalidSourceFingerprint,
-    /// The source-index generation was `0`; generations start at `1`.
-    #[error("source generation must be positive")]
-    InvalidSourceGeneration,
-    /// The attached [`SourceIdentity`] points to a different project root than
-    /// the plan's [`ProjectDescriptor`].
-    #[error("source index root does not match the application project root")]
-    SourceRootMismatch,
-    /// [`ApplicationPlan::with_source`] was called more than once.
-    #[error("application plan already has a source index identity")]
-    SourceAlreadyAttached,
     /// The attached [`RiphtConfig`] points to a different canonical project
     /// root than the plan's [`ProjectDescriptor`].
     #[error("configuration root does not match the application project root")]

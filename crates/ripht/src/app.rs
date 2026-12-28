@@ -38,7 +38,7 @@ use ripht_app::{ApplicationPlan, ConfigError, EnvVars, RiphtConfig};
 pub use ripht_app::{
     ComposerAutoload, ComposerProject, ConsoleEntrypoint, DiscoveryError, DiscoveryFingerprint,
     Entrypoints, PlanError, ProjectDescriptor, ProjectPath, ProjectRoot, Psr0Root, Psr4Root,
-    Requirement, RequirementScope, RuntimeIdentity, SourceIdentity, WebEntrypoint,
+    Requirement, RequirementScope, RuntimeIdentity, WebEntrypoint,
 };
 
 #[cfg(feature = "run")]
