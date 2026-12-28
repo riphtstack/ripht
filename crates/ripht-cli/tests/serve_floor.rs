@@ -1252,6 +1252,42 @@ fn doctor_probes_a_ripht_worker() {
 /// in the parent environment, never leaks it into PHP, and `ripht_process_run`
 /// answers `child_boot_unavailable`.
 #[test]
+fn serve_and_doctor_name_the_variables_ripht_does_not_read() {
+    let fixture = Fixture::new();
+    let run = |command: &str, flags: &[&str]| {
+        let mut command = fixture.ripht(command, flags);
+        command.env("RIPHT_SERVE_WORKER", "4");
+        output_within(&mut command, EXIT_BOUND)
+    };
+    let warning = "Ripht does not read RIPHT_SERVE_WORKER. Check the name of that variable.";
+
+    let doctor = run("doctor", &[]);
+    assert!(doctor.status.success(), "{doctor:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&doctor.stderr),
+        format!("Warning: {warning}\n")
+    );
+
+    let doctor = run("doctor", &["--json"]);
+    assert_eq!(
+        json_report(&doctor, "doctor", true)["data"]["unknown_variables"],
+        serde_json::json!(["RIPHT_SERVE_WORKER"])
+    );
+    assert!(doctor.stderr.is_empty(), "{doctor:?}");
+
+    let serve = run("serve", &["--log-format", "json", "--public", "missing"]);
+    let log = String::from_utf8_lossy(&serve.stderr);
+    let event: Value = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|error| panic!("{error}: {log}")))
+        .find(|event: &Value| event["event"] == "server.variable_unknown")
+        .unwrap_or_else(|| panic!("no warning in {log}"));
+    assert_eq!(event["level"], "WARN");
+    assert_eq!(event["variable"], "RIPHT_SERVE_WORKER");
+    assert_eq!(event["message"], warning);
+}
+
+#[test]
 fn serve_without_child_entry_refuses_child_boot_unavailable_and_ignores_env() {
     let fixture = Fixture::new();
     let mut command = fixture.ripht(

@@ -1,5 +1,6 @@
 //! Implementation of `ripht doctor` and `ripht doctor --cargo`.
 
+use std::borrow::Cow;
 use std::error::Error;
 use std::fmt::Display;
 use std::io::{self, Write};
@@ -22,6 +23,7 @@ use super::{
     application_problem, application_resolver_config, application_server, composer_problem,
     elapsed_millis, ensure_child_autoload, ensure_fork_ini_fits, host_pool_config,
     load_current_build, load_leased_build, profile_message, resolve_config, serve_problem,
+    unknown_variable_warning, unknown_variables,
 };
 use crate::handoff::LeasedBuild;
 use crate::locations::{home_problem, served_store_path, settings_problem};
@@ -71,6 +73,8 @@ struct DoctorReport<'a> {
     worker_startup: WorkerStartupStatus,
     worker_error: Option<&'a str>,
     application_probe: ApplicationProbeReport<'a>,
+    /// Environment variables that start like a setting and set none.
+    unknown_variables: Vec<Cow<'a, str>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -171,6 +175,16 @@ pub(crate) fn run(
     })?;
     let config = resolve_config(&app, config_file, args.config_overrides())
         .map_err(|error| failed(ProblemPhase::Config, settings_problem(error.as_ref())))?;
+    let unknown_variables = unknown_variables(&config);
+    if !args.json {
+        for variable in &unknown_variables {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Warning: {}",
+                unknown_variable_warning(variable)
+            );
+        }
+    }
     let bundle = match build {
         Some(build) => load_leased_build(build),
         None => {
@@ -246,6 +260,7 @@ pub(crate) fn run(
         worker_startup,
         worker_error,
         application_probe,
+        unknown_variables,
     };
     let failure = if !composer.is_satisfied() {
         Some(composer_problem(&composer, &app, true).with_code(CliProblemCode::DoctorFailed))

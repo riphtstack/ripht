@@ -5,6 +5,7 @@
 //! - [`doctor`] verifies PHP build agreement, Composer requirements, and a
 //!   live probe request (or checks only the Cargo prefix with `--cargo`).
 
+use std::borrow::Cow;
 use std::error::Error;
 use std::io;
 use std::num::{NonZeroU32, NonZeroUsize};
@@ -80,6 +81,19 @@ pub(crate) fn resolve_config(
             .cli(overrides)
             .build()?,
     )
+}
+
+/// The names of the variables that start like a setting and set none.
+pub(super) fn unknown_variables(config: &Config) -> Vec<Cow<'_, str>> {
+    config
+        .unknown_variables()
+        .iter()
+        .map(|name| name.to_string_lossy())
+        .collect()
+}
+
+pub(super) fn unknown_variable_warning(name: &str) -> String {
+    format!("Ripht does not read {name}. Check the name of that variable.")
 }
 
 pub(super) fn application_problem(path: &Path, error: &io::Error) -> Problem {

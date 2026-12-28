@@ -17,7 +17,8 @@ use super::request_log;
 use super::{
     application_problem, application_resolver_config, application_server, composer_problem,
     elapsed_millis, ensure_child_autoload, ensure_fork_ini_fits, host_pool_config,
-    load_current_build, load_leased_build, resolve_config, serve_problem,
+    load_current_build, load_leased_build, resolve_config, serve_problem, unknown_variable_warning,
+    unknown_variables,
 };
 use crate::handoff::LeasedBuild;
 use crate::locations::{home_problem, served_store_path, settings_problem};
@@ -136,6 +137,15 @@ fn run_serve(
         .map_err(|error| Box::new(application_problem(&args.app, &error)))?;
     let config = resolve_config(&app, config_file, args.config_overrides())
         .map_err(|error| Box::new(settings_problem(error.as_ref())))?;
+    for variable in unknown_variables(&config) {
+        tracing::warn!(
+            target: "ripht::server",
+            event = "server.variable_unknown",
+            variable = %variable,
+            "{}",
+            unknown_variable_warning(&variable)
+        );
+    }
     // The bundle holds the generation's lease, so it must stay in scope until
     // the server has stopped.
     let bundle = match build {
