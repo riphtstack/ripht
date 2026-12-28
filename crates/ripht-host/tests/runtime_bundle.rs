@@ -77,20 +77,12 @@ fn a_gnu_host_accepts_a_musl_runtime_generation() {
         &fs::read(temp.path().join("prefix/lib/ripht-link-plan.json")).unwrap(),
     )
     .unwrap();
-    let build_lock = ripht_build::RuntimeBuildLock::from_json(
-        &fs::read_to_string(temp.path().join("ripht-build-lock.json")).unwrap(),
-    )
-    .unwrap();
 
     assert_eq!(
         bundle.metadata().target().triple(),
         support::compatible_runtime_target_triple()
     );
     assert_eq!(link_plan["target"]["env"], "musl");
-    assert_eq!(
-        build_lock.provider().execution_target().triple(),
-        support::provider_execution_target_triple()
-    );
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]

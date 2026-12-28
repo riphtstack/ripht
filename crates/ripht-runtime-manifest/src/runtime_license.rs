@@ -101,11 +101,6 @@ impl ProviderPin {
         &self.version
     }
 
-    /// Returns the target triple this builder executable runs on.
-    pub fn execution_target(&self) -> &RuntimeTargetTriple {
-        &self.execution_target
-    }
-
     /// Returns the lowercase SHA-256 hex digest of the builder executable.
     pub fn executable_sha256(&self) -> &str {
         &self.executable_sha256
