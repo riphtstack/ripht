@@ -5,8 +5,6 @@
 //! into the types in this module so callers never depend directly on a specific
 //! terminal backend's event types.
 
-use std::io;
-
 /// One normalized terminal input or window-resize event.
 ///
 /// Returned inside [`TerminalInputWait::Event`](crate::TerminalInputWait::Event)
@@ -393,19 +391,17 @@ impl TerminalSize {
     }
 }
 
-pub(crate) fn normalize_event(event: crossterm::event::Event) -> io::Result<TerminalEvent> {
+pub(crate) fn normalize_event(event: crossterm::event::Event) -> TerminalEvent {
     use crossterm::event::Event;
 
-    let event = match event {
+    match event {
         Event::FocusGained => TerminalEvent::FocusGained,
         Event::FocusLost => TerminalEvent::FocusLost,
         Event::Key(event) => TerminalEvent::Key(normalize_key_event(event)),
         Event::Mouse(event) => TerminalEvent::Mouse(normalize_mouse_event(event)),
         Event::Paste(text) => TerminalEvent::Paste(text),
         Event::Resize(columns, rows) => TerminalEvent::Resize(TerminalSize::new(rows, columns)),
-    };
-
-    Ok(event)
+    }
 }
 
 fn normalize_key_event(event: crossterm::event::KeyEvent) -> TerminalKeyEvent {

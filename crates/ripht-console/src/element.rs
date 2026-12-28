@@ -267,7 +267,7 @@ impl Text {
 
     /// Whether flattening this text would leave it unchanged.
     fn is_flattened(&self) -> bool {
-        if self.text.chars().any(is_control) {
+        if self.text.chars().any(char::is_control) {
             return false;
         }
 
@@ -303,7 +303,7 @@ impl Text {
 /// derived from a developer's own source. The replacements are plain ASCII: this runs before the theme
 /// is applied, so it cannot assume the terminal draws anything a plain terminal would not.
 pub(crate) fn flattened(text: String) -> String {
-    if !text.chars().any(is_control) {
+    if !text.chars().any(char::is_control) {
         return text;
     }
 
@@ -311,14 +311,10 @@ pub(crate) fn flattened(text: String) -> String {
         .map(|character| match character {
             // Whitespace that would move the cursor becomes whitespace that does not.
             '\n' | '\r' | '\t' => ' ',
-            other if is_control(other) => '?',
+            other if other.is_control() => '?',
             other => other,
         })
         .collect()
-}
-
-fn is_control(character: char) -> bool {
-    character.is_control() || character == '\u{7f}'
 }
 
 impl From<&str> for Text {
@@ -921,7 +917,7 @@ impl Element {
         &self,
         layout_depth: usize,
     ) -> Result<bool, LayoutDepthExceeded> {
-        let clean = |value: &str| !value.chars().any(is_control);
+        let clean = |value: &str| !value.chars().any(char::is_control);
         let clean_text = |value: &Text| value.is_flattened();
 
         Ok(match self {
