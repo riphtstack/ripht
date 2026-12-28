@@ -151,6 +151,69 @@ fn standalone_spc_reports_its_version_and_checkout_setup() {
 }
 
 #[test]
+fn an_older_checkout_is_updated_in_place_with_the_same_build_options() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = &fixture.path().canonicalize().unwrap();
+    fs::write(root.join("my craft.yml"), "php-version: 8.5.14\n").unwrap();
+    fs::create_dir_all(root.join("static-php-cli/.git")).unwrap();
+    fs::create_dir(root.join("app")).unwrap();
+    fs::write(root.join("app/ripht.toml"), "").unwrap();
+    let bin = fake_build_tools(root, "echo 'cargo 1.96.0'");
+    let found = "1".repeat(40);
+    write_script(&bin.join("git"), &format!("echo {found}"));
+    let output = ripht(root)
+        .args([
+            "--config",
+            "app/ripht.toml",
+            "build",
+            "my craft.yml",
+            "--json",
+        ])
+        .args(["--spc", "static-php-cli", "--name", "nightly"])
+        .args(["--no-iconv-overlay", "--runtime-store", "php builds"])
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let checkout = root.join("static-php-cli");
+    let commit = ripht_build::static_php_cli::source_commit();
+    assert_eq!(report["error"]["code"], "spc_source_invalid", "{report}");
+    assert_eq!(
+        report["error"]["message"],
+        format!(
+            "The static-php-cli checkout at '{}' is at commit {found}. Ripht builds PHP with commit {commit}.",
+            checkout.display()
+        )
+    );
+
+    for tool in ["git", "composer", "ripht"] {
+        write_script(
+            &bin.join(tool),
+            &format!("printf '%s|' {tool} \"$@\" >> calls; echo >> calls"),
+        );
+    }
+    let next: Vec<String> = serde_json::from_value(report["error"]["next"].clone()).unwrap();
+    assert!(
+        Command::new("/bin/sh")
+            .args(&next[1..])
+            .current_dir(root)
+            .env("PATH", &bin)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let checkout = checkout.display();
+    assert_eq!(
+        fs::read_to_string(root.join("calls")).unwrap(),
+        format!(
+            "git|-C|{checkout}|fetch|--|https://github.com/crazywhalecc/static-php-cli.git|{commit}|\n\
+             git|-C|{checkout}|checkout|{commit}|\n\
+             composer|--working-dir|{checkout}|install|--no-dev|\n\
+             ripht|build|--spc|{checkout}|--config|app/ripht.toml|--name|nightly|--runtime-store|php builds|--no-iconv-overlay|--|my craft.yml|\n"
+        )
+    );
+}
+
+#[test]
 fn a_checkout_git_refuses_to_read_shows_what_git_says() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();

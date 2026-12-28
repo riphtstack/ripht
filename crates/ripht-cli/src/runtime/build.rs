@@ -54,11 +54,11 @@ pub(crate) fn build(args: BuildArgs, config: Option<&Path>) -> Result<(), Box<dy
         config,
         false,
     )?;
-    session.build_php(args)
+    session.build_php(args, config)
 }
 
 impl Session {
-    fn build_php(&self, args: BuildArgs) -> Result<(), Box<dyn Error>> {
+    fn build_php(&self, args: BuildArgs, config: Option<&Path>) -> Result<(), Box<dyn Error>> {
         let inputs = |problem| self.problem(Some("inputs"), problem);
         let target = static_php_cli::execution_target().map_err(|error| {
             inputs(
@@ -129,7 +129,7 @@ impl Session {
                 Err(problem) if problem.code() == "spc_not_found" => {
                     return Err(inputs(source_problem(
                         &static_php_cli::SourceError::Checkout(PathBuf::from("spc")),
-                        &args.craft,
+                        &build_arguments(&args, config),
                         None,
                     )));
                 }
@@ -193,7 +193,11 @@ impl Session {
                 } else {
                     None
                 };
-                inputs(source_problem(&error, &args.craft, found.as_deref()))
+                inputs(source_problem(
+                    &error,
+                    &build_arguments(&args, config),
+                    found.as_deref(),
+                ))
             })?;
         if !craft.added_sapis.is_empty() {
             let names = craft
@@ -500,7 +504,7 @@ impl Session {
 
 fn source_problem(
     error: &static_php_cli::SourceError,
-    craft: &Path,
+    build_arguments: &[String],
     found: Option<&str>,
 ) -> Problem {
     let message = match found {
@@ -514,13 +518,36 @@ fn source_problem(
             _ => problem.external(Source::Git, source),
         };
     }
-    if let Some(next) = error.next_command(
-        StaticPhpSettings::default().repository,
-        &craft.to_string_lossy(),
-    ) {
+    if let Some(next) = error.next_command(StaticPhpSettings::default().repository, build_arguments)
+    {
         problem = problem.next(next);
     }
     problem
+}
+
+/// The arguments that repeat this build with another `--spc`.
+fn build_arguments(args: &BuildArgs, config: Option<&Path>) -> Vec<String> {
+    let text = |path: &Path| path.to_string_lossy().into_owned();
+    let mut arguments = Vec::new();
+
+    if let Some(config) = config {
+        arguments.extend(["--config".to_owned(), text(config)]);
+    }
+    if let Some(name) = &args.name {
+        arguments.extend(["--name".to_owned(), name.clone()]);
+    }
+    if let Some(store) = &args.options.runtime_store {
+        arguments.extend(["--runtime-store".to_owned(), text(store)]);
+    }
+    if args.select {
+        arguments.push("--use".to_owned());
+    }
+    if args.no_iconv_overlay {
+        arguments.push("--no-iconv-overlay".to_owned());
+    }
+    arguments.extend(["--".to_owned(), text(&args.craft)]);
+
+    arguments
 }
 
 fn read_craft(path: &Path) -> io::Result<String> {
