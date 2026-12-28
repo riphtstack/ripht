@@ -13,6 +13,7 @@ use super::{
     reserve_admission,
 };
 use crate::host_call::HostCalls;
+use crate::pool::StopReason;
 use crate::status::{HostSnapshotOrigin, HostSnapshotPublication};
 use crate::traced_slots::TraceSample;
 use crate::{
@@ -147,12 +148,12 @@ fn a_stopped_listener_finds_its_stop_reason_delivered() {
 #[test]
 fn cancellation_records_state_before_coalesced_maintenance_wake() {
     let (maintenance, mut maintenance_rx) = super::MaintenanceWake::channel();
-    let (sender, receiver) = watch::channel(false);
+    let (sender, receiver) = watch::channel(None);
     let guard = super::CancellationGuard::new(sender, maintenance);
 
     drop(guard);
 
-    assert!(*receiver.borrow());
+    assert_eq!(*receiver.borrow(), Some(StopReason::ClientLeft));
     assert_eq!(maintenance_rx.try_recv(), Ok(()));
 }
 

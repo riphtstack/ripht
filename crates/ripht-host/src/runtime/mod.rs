@@ -43,6 +43,7 @@ use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use crate::TimeoutPhase;
 use crate::host::HostRequestPort;
 use crate::http::Connection;
+use crate::pool::StopReason;
 #[cfg(unix)]
 use crate::process::inheritance::ChildDescriptors;
 use crate::process::{ProcessSignal, ProcessTopology};

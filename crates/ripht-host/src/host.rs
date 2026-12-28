@@ -18,7 +18,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::access::{AccessObserver, ObserverLease, next_request_id};
 use crate::host_call::HostCalls;
-use crate::pool::WorkerPool;
+use crate::pool::{StopReason, WorkerPool};
 use crate::runtime::{
     RuntimeError, WorkerCommand, WorkerRequestControl, encode_trace_configuration,
 };
@@ -1086,7 +1086,7 @@ where
         } else {
             (None, None)
         };
-        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (cancel_tx, cancel_rx) = watch::channel(None);
         let (admitted_tx, admitted_rx) = oneshot::channel();
         let command = AdmissionCommand {
             request_id,
@@ -1129,7 +1129,7 @@ where
             if adapter.accepts_control()
                 && let Err(operation) = adapter.control(worker_control.clone())
             {
-                cancellation.cancel();
+                cancellation.refuse_response();
                 let cleanup = completion_rx
                     .await
                     .map_err(|_| RuntimeError::SupervisorClosed);
@@ -1460,14 +1460,28 @@ fn reserve_admission(
     Ok(AdmissionReservation { permit, deadline })
 }
 
+/// Holds why the host cancels a request, once it does.
+type Cancellation = watch::Sender<Option<StopReason>>;
+
+/// Cancels a request, unless it is canceled already.
+fn cancel_request(cancellation: &Cancellation, reason: StopReason) {
+    cancellation.send_if_modified(|canceled| {
+        let first = canceled.is_none();
+        canceled.get_or_insert(reason);
+
+        first
+    });
+}
+
+/// Cancels its request when the client's side of it goes away.
 struct CancellationGuard {
-    sender: watch::Sender<bool>,
+    sender: Cancellation,
     maintenance: MaintenanceWake,
     armed: bool,
 }
 
 impl CancellationGuard {
-    fn new(sender: watch::Sender<bool>, maintenance: MaintenanceWake) -> Self {
+    fn new(sender: Cancellation, maintenance: MaintenanceWake) -> Self {
         Self {
             sender,
             maintenance,
@@ -1475,8 +1489,9 @@ impl CancellationGuard {
         }
     }
 
-    fn cancel(&mut self) {
-        let _ = self.sender.send(true);
+    /// Cancels the request because the host can't use its response.
+    fn refuse_response(&mut self) {
+        cancel_request(&self.sender, StopReason::ResponseRefused);
         self.maintenance.notify();
         self.armed = false;
     }
@@ -1489,7 +1504,7 @@ impl CancellationGuard {
 impl Drop for CancellationGuard {
     fn drop(&mut self) {
         if self.armed {
-            let _ = self.sender.send(true);
+            cancel_request(&self.sender, StopReason::ClientLeft);
             self.maintenance.notify();
         }
     }
@@ -1583,7 +1598,7 @@ where
     }
 
     pub(crate) async fn abort_cleanup(mut self, operation: RuntimeError) -> RuntimeError {
-        self.cancellation.cancel();
+        self.cancellation.refuse_response();
         let result = match self.await_completion().await {
             Ok(()) => operation,
             Err(cleanup) => RuntimeError::Cleanup {
@@ -1610,8 +1625,8 @@ where
 struct Work<P> {
     payload: P,
     frames: mpsc::Sender<WorkerResponseFrame>,
-    cancel_tx: watch::Sender<bool>,
-    canceled: watch::Receiver<bool>,
+    cancel_tx: Cancellation,
+    canceled: watch::Receiver<Option<StopReason>>,
     completion: oneshot::Sender<Result<(), RuntimeError>>,
     worker_control: Option<oneshot::Sender<WorkerRequestControl>>,
     /// Answers the worker's host requests; a request without one is refused

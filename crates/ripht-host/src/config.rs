@@ -578,7 +578,8 @@ impl Default for ProcessModel {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Whether the pool replaces a worker that exits on its own, whatever its exit
-/// status. A worker the host recycles is replaced under every policy.
+/// status, or that the host stops during a request. A worker the host recycles
+/// between requests is replaced under every policy.
 pub enum RestartPolicy {
     /// Leave the slot without a worker.
     Never,

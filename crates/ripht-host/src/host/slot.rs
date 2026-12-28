@@ -18,7 +18,6 @@ use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
 use super::supervisor::{OperationId, SpawnIntent};
 use super::{TraceConfiguration, Work, startup_canceled};
-use crate::WorkerExit;
 use crate::access::AccessObserver;
 use crate::pool::{Job, Lease};
 use crate::runtime::{
@@ -50,7 +49,6 @@ pub(super) enum SlotCommand<P> {
         operation: OperationId,
         expected: WorkerIdentity,
         deadline: watch::Receiver<tokio::time::Instant>,
-        exit: WorkerExit,
     },
     #[cfg(all(test, unix))]
     Panic,
@@ -95,14 +93,12 @@ pub(super) enum SlotEvent<P> {
     Stopped {
         operation: Option<OperationId>,
         identity: WorkerIdentity,
-        exit: WorkerExit,
         result: Result<(), RuntimeError>,
         /// How the process ended; `None` while it runs.
         status: Option<ExitStatus>,
     },
     Exited {
         identity: WorkerIdentity,
-        exit: WorkerExit,
         status: ExitStatus,
     },
     /// Every PHP child the worker starts ahead of requests has booted.
@@ -329,12 +325,11 @@ where
                 operation,
                 expected,
                 deadline,
-                exit,
             } => {
                 if let Some(retry_at) = self.stop_retry_at.take() {
                     tokio::time::sleep_until(retry_at).await;
                 }
-                self.stop(operation, expected, deadline, exit, child).await
+                self.stop(operation, expected, deadline, child).await
             }
             #[cfg(all(test, unix))]
             SlotCommand::Panic => panic!("injected slot actor panic"),
@@ -583,7 +578,6 @@ where
         operation: OperationId,
         expected: WorkerIdentity,
         deadline: watch::Receiver<tokio::time::Instant>,
-        exit: WorkerExit,
         child: &mut Option<OwnedChild>,
     ) -> SlotFlow {
         let actual = child.as_ref().and_then(OwnedChild::identity);
@@ -615,7 +609,6 @@ where
         self.send(SlotEvent::Stopped {
             operation: Some(operation),
             identity,
-            exit,
             result,
             status,
         })
@@ -665,19 +658,9 @@ where
                     .await
             }
             Ok(IdleEvent::Exited(status)) => {
-                let exit = if status.success() {
-                    WorkerExit::Clean
-                } else {
-                    WorkerExit::Crash
-                };
                 *child = None;
                 self.clear_child_retry_state();
-                self.send(SlotEvent::Exited {
-                    identity,
-                    exit,
-                    status,
-                })
-                .await
+                self.send(SlotEvent::Exited { identity, status }).await
             }
             Err(operation) => {
                 let cleanup = current.stop(Duration::ZERO).await.map(|_| ());
@@ -699,7 +682,6 @@ where
                 self.send(SlotEvent::Stopped {
                     operation: None,
                     identity,
-                    exit: WorkerExit::Crash,
                     result,
                     status,
                 })

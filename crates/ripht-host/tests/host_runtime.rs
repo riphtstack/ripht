@@ -14,6 +14,8 @@ use ripht_host::{
 use serde::Serialize;
 use sysinfo::{Pid as SystemPid, ProcessesToUpdate, System};
 use tempfile::TempDir;
+use tracing_subscriber::layer::{Context, Layer};
+use tracing_subscriber::prelude::*;
 
 #[derive(Clone, Serialize)]
 struct TestInit {
@@ -1525,6 +1527,227 @@ async fn a_shutdown_reports_its_workers_as_retired() {
     }
     assert_eq!(exits, [WorkerExit::Retired; 2]);
     assert_all_reaped(&marker);
+}
+
+/// The lines logged for workers that ended: level, message, and the fields
+/// that are the same in every run.
+#[derive(Clone, Default)]
+struct ExitLines(Arc<Mutex<Vec<String>>>);
+
+impl<S: tracing::Subscriber> Layer<S> for ExitLines {
+    fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+        let mut line = ExitLine::default();
+        event.record(&mut line);
+        if line.event == "worker.exited" {
+            self.0.lock().expect("exit lines").push(format!(
+                "{} {}{}",
+                event.metadata().level(),
+                line.message,
+                line.fields
+            ));
+        }
+    }
+}
+
+#[derive(Default)]
+struct ExitLine {
+    event: String,
+    message: String,
+    fields: String,
+}
+
+impl tracing::field::Visit for ExitLine {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        match field.name() {
+            "message" => self.message = format!("{value:?}"),
+            "slot_id" | "generation" | "pid" | "exit_code" | "signal" | "rss_bytes" => {}
+            name => self.fields += &format!(" {name}={value:?}"),
+        }
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        match field.name() {
+            "event" => self.event = value.to_string(),
+            name => self.fields += &format!(" {name}={value}"),
+        }
+    }
+}
+
+/// Runs `act` against one worker and returns the first `count` exit lines.
+async fn exit_lines(
+    count: usize,
+    config: PoolConfigBuilder,
+    mode: &str,
+    act: impl AsyncFnOnce(&Arc<HostRuntime<TestInit, TestRequest>>, &Path),
+) -> Vec<String> {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let lines = ExitLines::default();
+    let _guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(lines.clone()));
+    let runtime = Arc::new(
+        HostRuntime::<TestInit, TestRequest>::start(
+            config.build().expect("pool config"),
+            vec![command(mode, &marker)],
+            init("exit lines"),
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+
+    act(&runtime, &marker).await;
+    let logged = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(logged) = lines.0.lock().expect("exit lines").get(..count) {
+                break logged.to_vec();
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("exit line");
+    stop(&runtime).await;
+    assert_all_reaped(&marker);
+
+    logged
+}
+
+/// Refuses every response.
+struct RefusingAdapter;
+
+impl RuntimeAdapter<String> for RefusingAdapter {
+    type Payload = TestRequest;
+    type Response = ();
+
+    fn project(&mut self, path: String) -> Result<Self::Payload, RuntimeError> {
+        Ok(TestRequest { path })
+    }
+
+    fn emit(&mut self, _frame: &PhpResponseEvent) -> Result<(), RuntimeError> {
+        Err(RuntimeError::ResponseProjection("refused"))
+    }
+
+    fn finish(self) -> Result<Self::Response, RuntimeError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn the_exit_line_of_a_worker_says_why_the_host_stopped_it() {
+    let pool = || config_builder(1, 1, 10, Duration::from_secs(5), Duration::from_secs(5));
+    let timed = config_builder(1, 1, 10, Duration::from_millis(100), Duration::from_secs(5));
+    let single = config_builder(1, 1, 1, Duration::from_secs(5), Duration::from_secs(5));
+    let limited = || {
+        pool().worker_memory(
+            WorkerMemoryPolicy::new(NonZeroU64::MIN, Duration::from_millis(10))
+                .expect("memory policy"),
+        )
+    };
+    let request = async |runtime: &Arc<HostRuntime<TestInit, TestRequest>>, path: &str| {
+        runtime
+            .dispatch(path.to_string(), TextAdapter::new())
+            .await
+            .map(drop)
+    };
+
+    let crashed = exit_lines(1, pool(), "normal", async |runtime, _| {
+        request(runtime, "/crash").await.expect_err("a crash");
+    });
+    assert_eq!(crashed.await, ["WARN worker 0 exited"]);
+
+    let timed_out = exit_lines(1, timed, "normal", async |runtime, _| {
+        request(runtime, "/hang").await.expect_err("a timeout");
+    });
+    assert_eq!(
+        timed_out.await,
+        ["WARN worker 0 stopped reason=request_timeout"]
+    );
+
+    let left = exit_lines(1, pool(), "normal", async |runtime, _| {
+        let client = spawn_dispatch(runtime, "/hang");
+        wait_for_state(runtime, WorkerState::Leased).await;
+        client.abort();
+    });
+    assert_eq!(left.await, ["INFO worker 0 stopped reason=client_left"]);
+
+    let refused = exit_lines(1, pool(), "normal", async |runtime, _| {
+        runtime
+            .dispatch("/refused".to_string(), RefusingAdapter)
+            .await
+            .expect_err("a refused response");
+    });
+    assert_eq!(
+        refused.await,
+        ["WARN worker 0 stopped reason=response_refused"]
+    );
+
+    let malformed = exit_lines(1, pool(), "normal", async |runtime, _| {
+        request(runtime, "/malformed").await.expect_err("bad frame");
+    });
+    assert_eq!(
+        malformed.await,
+        ["WARN worker 0 stopped reason=protocol_error \
+          error=worker protocol failed: response frame request_done arrived while expecting trace_selection_refused_head_or_router_declined"]
+    );
+
+    let used_up = exit_lines(1, single, "normal", async |runtime, _| {
+        request(runtime, "/last").await.expect("the last request");
+    });
+    assert_eq!(used_up.await, ["INFO worker 0 stopped reason=max_requests"]);
+
+    let asked = exit_lines(1, pool(), "host-request", async |runtime, _| {
+        request(runtime, "/host-request/recycle")
+            .await
+            .expect("a request that asks for a new worker");
+    });
+    assert_eq!(asked.await, ["INFO worker 0 stopped reason=asked_by_php"]);
+
+    let idle = pool().idle_timeout(Duration::from_millis(25));
+    let idle = exit_lines(1, idle, "normal", async |_, _| {});
+    assert_eq!(idle.await, ["INFO worker 0 stopped reason=idle_timeout"]);
+
+    let large = exit_lines(1, limited(), "hold-request", async |runtime, marker| {
+        let (held, _) = hold(runtime, marker).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        release(marker);
+        held.await.expect("request task").expect("the held request");
+    });
+    assert_eq!(
+        large.await,
+        ["WARN worker 0 stopped reason=memory_limit rss_limit_bytes=1"]
+    );
+
+    let unused = exit_lines(2, limited(), "normal", async |_, _| {});
+    assert_eq!(
+        unused.await,
+        [
+            "WARN worker 0 stopped reason=memory_limit rss_limit_bytes=1",
+            "WARN worker 0 stopped reason=memory_limit rss_limit_bytes=1 retry_in_ms=100",
+        ]
+    );
+
+    let rolled = exit_lines(1, pool(), "normal", async |runtime, _| {
+        runtime
+            .control()
+            .roll_workers(RollRequest::default())
+            .await
+            .expect("roll");
+    });
+    assert_eq!(rolled.await, ["INFO worker 0 stopped reason=roll"]);
+
+    let drained = exit_lines(1, pool(), "normal", async |runtime, _| {
+        runtime.shutdown(drain()).await.expect("shutdown");
+    });
+    assert_eq!(drained.await, ["INFO worker 0 stopped reason=shutdown"]);
+
+    let canceled = exit_lines(1, pool(), "normal", async |runtime, _| {
+        let held = spawn_dispatch(runtime, "/hang");
+        wait_for_state(runtime, WorkerState::Leased).await;
+        stop(runtime).await;
+        held.await.expect("request task").expect_err("canceled");
+    });
+    assert_eq!(canceled.await, ["INFO worker 0 stopped reason=shutdown"]);
 }
 
 #[tokio::test]

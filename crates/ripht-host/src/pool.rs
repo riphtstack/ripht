@@ -91,11 +91,8 @@ struct WorkerSlot {
     status: WorkerStatus,
     requests_in_generation: u32,
     active_request: Option<u64>,
-    memory_recycle_pending: bool,
-    configuration_recycle_pending: bool,
-    /// Set by the worker's own request through the host request port; consumed
-    /// when that request completes.
-    host_recycle_pending: bool,
+    /// Why a leased worker stops once its request completes.
+    stop_pending: Option<StopReason>,
     /// Replacements started since this slot last took a request.
     restarts: u32,
     /// Roll epoch the current generation was started in.
@@ -280,11 +277,8 @@ impl std::error::Error for PoolError {}
 pub(crate) enum CompletionAction {
     /// Keep the worker alive and lease the next request to it.
     Reuse,
-    /// Stop this worker and spawn a fresh replacement (for example `max_requests`
-    /// reached, soft memory limit exceeded, or a rolling reload).
-    Recycle,
-    /// Stop this worker without spawning a replacement (for example during shutdown).
-    Stop,
+    /// Stop this worker.
+    Stop(StopReason),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -308,6 +302,16 @@ pub(crate) enum ExitAction {
     Stop,
 }
 
+impl ExitAction {
+    /// The pause before the next start in milliseconds, if there is one.
+    pub(crate) fn pause_ms(self) -> Option<u64> {
+        match self {
+            Self::Retry { after, .. } => Some(u64::try_from(after.as_millis()).unwrap_or(u64::MAX)),
+            Self::Restart { .. } | Self::Stop => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 /// Classification of why a worker process exited.
 #[non_exhaustive]
@@ -315,12 +319,99 @@ pub(crate) enum ExitAction {
 pub enum WorkerExit {
     /// The worker exited with status `0` without being asked to recycle.
     Clean,
-    /// The worker crashed (non-zero exit, fatal signal, segfault, or hard memory limit).
+    /// The worker crashed (non-zero exit, fatal signal, segfault, or hard memory
+    /// limit), or the host stopped it during its start or a request.
     Crash,
     /// The host stopped the worker to replace it with a fresh process.
     Recycled,
     /// The host stopped the worker for its own shutdown and starts no other.
     Retired,
+}
+
+/// Why the host stopped a worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StopReason {
+    /// Its request ran past the request timeout.
+    RequestTimeout,
+    /// The client left before its request completed.
+    ClientLeft,
+    /// The host couldn't send its response on.
+    ResponseRefused,
+    /// It sent something the worker protocol doesn't allow.
+    ProtocolError,
+    /// It ran as many requests as one worker may.
+    MaxRequests,
+    /// It used more memory than one worker may.
+    MemoryLimit { rss_bytes: u64, limit_bytes: u64 },
+    /// It waited longer for a request than one worker may.
+    IdleTimeout,
+    /// Its own request asked for a new worker.
+    AskedByPhp,
+    /// It didn't confirm the trace selection.
+    TraceSelection,
+    /// Its process ran, but its start failed.
+    StartFailed,
+    /// A roll replaces it.
+    Roll,
+    /// The host shuts down.
+    Shutdown,
+}
+
+impl StopReason {
+    /// The name `worker.exited` log lines give the reason.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::RequestTimeout => "request_timeout",
+            Self::ClientLeft => "client_left",
+            Self::ResponseRefused => "response_refused",
+            Self::ProtocolError => "protocol_error",
+            Self::MaxRequests => "max_requests",
+            Self::MemoryLimit { .. } => "memory_limit",
+            Self::IdleTimeout => "idle_timeout",
+            Self::AskedByPhp => "asked_by_php",
+            Self::TraceSelection => "trace_selection",
+            Self::StartFailed => "start_failed",
+            Self::Roll => "roll",
+            Self::Shutdown => "shutdown",
+        }
+    }
+
+    /// Whether something went wrong with the worker.
+    pub(crate) const fn is_fault(self) -> bool {
+        match self {
+            Self::RequestTimeout
+            | Self::ResponseRefused
+            | Self::ProtocolError
+            | Self::MemoryLimit { .. }
+            | Self::TraceSelection
+            | Self::StartFailed => true,
+            Self::ClientLeft
+            | Self::MaxRequests
+            | Self::IdleTimeout
+            | Self::AskedByPhp
+            | Self::Roll
+            | Self::Shutdown => false,
+        }
+    }
+
+    /// How a worker stopped for this reason counts: as a crash when the host
+    /// cut its request or its start short.
+    pub(crate) const fn exit(self) -> WorkerExit {
+        match self {
+            Self::RequestTimeout
+            | Self::ClientLeft
+            | Self::ResponseRefused
+            | Self::ProtocolError
+            | Self::StartFailed => WorkerExit::Crash,
+            Self::MaxRequests
+            | Self::MemoryLimit { .. }
+            | Self::IdleTimeout
+            | Self::AskedByPhp
+            | Self::TraceSelection
+            | Self::Roll
+            | Self::Shutdown => WorkerExit::Recycled,
+        }
+    }
 }
 
 /// Fixed-size worker pool state machine with bounded FIFO queueing.
@@ -332,7 +423,7 @@ pub enum WorkerExit {
 /// 2. [`Self::mark_ready`] — mark a starting slot idle once its worker handshake succeeds.
 /// 3. [`Self::lease_next`] — hand the oldest queued request to an idle slot.
 /// 4. [`Self::complete`] — finish the request and inspect the returned
-///    [`CompletionAction`] (`Reuse`, `Recycle`, or `Stop`).
+///    [`CompletionAction`] (`Reuse` or `Stop`).
 /// 5. [`Self::worker_exited`] — record a worker process exit (at any time,
 ///    including a mid-request crash) and inspect [`ExitAction`].
 pub(crate) struct WorkerPool<T> {
@@ -390,9 +481,7 @@ impl<T> WorkerPool<T> {
                 },
                 requests_in_generation: 0,
                 active_request: None,
-                memory_recycle_pending: false,
-                configuration_recycle_pending: false,
-                host_recycle_pending: false,
+                stop_pending: None,
                 restarts: 0,
                 epoch: 0,
                 roll_pending: false,
@@ -469,9 +558,7 @@ impl<T> WorkerPool<T> {
 
         slot.status.pid = Some(identity.pid().get());
         slot.status.state = WorkerState::Idle;
-        slot.memory_recycle_pending = false;
-        slot.configuration_recycle_pending = false;
-        slot.host_recycle_pending = false;
+        slot.stop_pending = None;
         slot.epoch = epoch;
 
         Ok(())
@@ -552,31 +639,22 @@ impl<T> WorkerPool<T> {
         slot.requests_in_generation = slot.requests_in_generation.saturating_add(1);
 
         let action = if slot.status.state == WorkerState::Stopping {
-            CompletionAction::Stop
-        } else if slot.configuration_recycle_pending {
-            slot.configuration_recycle_pending = false;
+            CompletionAction::Stop(StopReason::Shutdown)
+        } else if let Some(reason) = slot.stop_pending.take() {
             slot.status.state = WorkerState::Stopping;
-            CompletionAction::Recycle
-        } else if slot.memory_recycle_pending {
-            slot.memory_recycle_pending = false;
-            slot.status.state = WorkerState::Stopping;
-            CompletionAction::Recycle
-        } else if slot.host_recycle_pending {
-            slot.host_recycle_pending = false;
-            slot.status.state = WorkerState::Stopping;
-            CompletionAction::Recycle
+            CompletionAction::Stop(reason)
         } else if roll_pending && roll_room {
             slot.status.state = WorkerState::Stopping;
-            CompletionAction::Recycle
+            CompletionAction::Stop(StopReason::Roll)
         } else if draining && queue_empty {
             slot.status.state = WorkerState::Draining;
-            CompletionAction::Stop
+            CompletionAction::Stop(StopReason::Shutdown)
         } else if draining {
             slot.status.state = WorkerState::Draining;
             CompletionAction::Reuse
         } else if slot.requests_in_generation >= max_requests {
             slot.status.state = WorkerState::Stopping;
-            CompletionAction::Recycle
+            CompletionAction::Stop(StopReason::MaxRequests)
         } else {
             slot.status.state = WorkerState::Idle;
             CompletionAction::Reuse
@@ -615,9 +693,7 @@ impl<T> WorkerPool<T> {
         slot.status.prespawned_children = 0;
         slot.active_request = None;
         slot.requests_in_generation = 0;
-        slot.memory_recycle_pending = false;
-        slot.configuration_recycle_pending = false;
-        slot.host_recycle_pending = false;
+        slot.stop_pending = None;
         slot.roll_pending = false;
 
         let may_restart = match phase {
@@ -639,7 +715,7 @@ impl<T> WorkerPool<T> {
     /// Marks the exact leased worker for replacement once its request completes.
     ///
     /// Nothing is stopped here: [`Self::complete`] consumes the mark and returns
-    /// [`CompletionAction::Recycle`], so the request that asked still finishes
+    /// [`CompletionAction::Stop`], so the request that asked still finishes
     /// on the worker it is running on.
     ///
     /// # Errors
@@ -657,7 +733,7 @@ impl<T> WorkerPool<T> {
         let slot = self.slot_mut(worker.slot_id())?;
 
         ensure_lease(slot, worker, request_id)?;
-        slot.host_recycle_pending = true;
+        slot.stop_pending.get_or_insert(StopReason::AskedByPhp);
 
         Ok(())
     }
@@ -894,6 +970,7 @@ impl<T> WorkerPool<T> {
     pub(crate) fn worker_memory_exceeded(
         &mut self,
         worker: WorkerIdentity,
+        reason: StopReason,
     ) -> Result<MemoryAction, PoolError> {
         let slot = self.slot_mut(worker.slot_id())?;
 
@@ -909,7 +986,7 @@ impl<T> WorkerPool<T> {
                 Ok(MemoryAction::Recycle)
             }
             WorkerState::Leased => {
-                slot.memory_recycle_pending = true;
+                slot.stop_pending = Some(reason);
                 Ok(MemoryAction::Deferred)
             }
             WorkerState::Stopping => Ok(MemoryAction::Deferred),
@@ -935,7 +1012,7 @@ impl<T> WorkerPool<T> {
                 Ok(ConfigurationFailureAction::Recycle)
             }
             WorkerState::Leased => {
-                slot.configuration_recycle_pending = true;
+                slot.stop_pending.get_or_insert(StopReason::TraceSelection);
                 Ok(ConfigurationFailureAction::Deferred)
             }
             WorkerState::Stopping | WorkerState::Unavailable => {
@@ -1416,7 +1493,10 @@ mod tests {
         .expect("job");
         pool.lease_next(0).expect("lease").expect("job");
 
-        assert_eq!(pool.complete(identity, 7), Ok(CompletionAction::Recycle));
+        assert_eq!(
+            pool.complete(identity, 7),
+            Ok(CompletionAction::Stop(StopReason::MaxRequests))
+        );
         assert_eq!(
             pool.worker_exited(identity, WorkerExit::Recycled),
             Ok(ExitAction::Restart {
@@ -1424,6 +1504,11 @@ mod tests {
             })
         );
     }
+
+    const OVER_LIMIT: StopReason = StopReason::MemoryLimit {
+        rss_bytes: 2048,
+        limit_bytes: 1024,
+    };
 
     #[test]
     fn memory_breach_defers_until_request_completion() {
@@ -1437,10 +1522,15 @@ mod tests {
         pool.lease_next(0).expect("lease").expect("job");
 
         assert_eq!(
-            pool.worker_memory_exceeded(identity),
+            pool.worker_memory_exceeded(identity, OVER_LIMIT),
             Ok(MemoryAction::Deferred)
         );
-        assert_eq!(pool.complete(identity, 7), Ok(CompletionAction::Recycle));
+        pool.recycle_after_request(identity, 7)
+            .expect("recycle mark");
+        assert_eq!(
+            pool.complete(identity, 7),
+            Ok(CompletionAction::Stop(OVER_LIMIT))
+        );
     }
 
     #[test]
@@ -1465,10 +1555,13 @@ mod tests {
         .expect("shutdown");
 
         assert_eq!(
-            pool.worker_memory_exceeded(identity),
+            pool.worker_memory_exceeded(identity, OVER_LIMIT),
             Ok(MemoryAction::Deferred)
         );
-        assert_eq!(pool.complete(identity, 7), Ok(CompletionAction::Recycle));
+        assert_eq!(
+            pool.complete(identity, 7),
+            Ok(CompletionAction::Stop(OVER_LIMIT))
+        );
         assert_eq!(
             pool.status().next().expect("slot").state,
             WorkerState::Stopping
@@ -1494,10 +1587,13 @@ mod tests {
         for generation in 2..=6 {
             lease(&mut pool, 7);
             assert_eq!(
-                pool.worker_memory_exceeded(identity),
+                pool.worker_memory_exceeded(identity, OVER_LIMIT),
                 Ok(MemoryAction::Deferred)
             );
-            assert_eq!(pool.complete(identity, 7), Ok(CompletionAction::Recycle));
+            assert_eq!(
+                pool.complete(identity, 7),
+                Ok(CompletionAction::Stop(OVER_LIMIT))
+            );
             assert_eq!(
                 pool.worker_exited(identity, WorkerExit::Recycled),
                 Ok(restart(generation.into()))
@@ -1513,7 +1609,7 @@ mod tests {
 
         for (generation, pause) in (2..).zip([0, 100, 200, 400, 800]) {
             assert_eq!(
-                pool.worker_memory_exceeded(identity),
+                pool.worker_memory_exceeded(identity, OVER_LIMIT),
                 Ok(MemoryAction::Recycle)
             );
             let next = u64::from(generation);
@@ -1561,7 +1657,7 @@ mod tests {
         );
 
         assert_eq!(
-            pool.worker_memory_exceeded(stale),
+            pool.worker_memory_exceeded(stale, OVER_LIMIT),
             Err(PoolError::InvalidWorkerIdentity)
         );
         assert_eq!(pool.status().next().expect("slot").state, WorkerState::Idle);
@@ -1573,7 +1669,7 @@ mod tests {
         let identity = ready(&mut pool);
 
         assert_eq!(
-            pool.worker_memory_exceeded(identity),
+            pool.worker_memory_exceeded(identity, OVER_LIMIT),
             Ok(MemoryAction::Recycle)
         );
         assert_eq!(
@@ -1656,7 +1752,10 @@ mod tests {
             }),
             Err(AdmissionError::Draining)
         );
-        assert_eq!(pool.complete(identity, 7), Ok(CompletionAction::Stop));
+        assert_eq!(
+            pool.complete(identity, 7),
+            Ok(CompletionAction::Stop(StopReason::Shutdown))
+        );
         assert_eq!(
             pool.advance_shutdown(Duration::ZERO).phase,
             ShutdownPhase::Draining,
@@ -1688,7 +1787,10 @@ mod tests {
             ShutdownPhase::Forced
         );
 
-        assert_eq!(pool.complete(identity, 7), Ok(CompletionAction::Stop));
+        assert_eq!(
+            pool.complete(identity, 7),
+            Ok(CompletionAction::Stop(StopReason::Shutdown))
+        );
         assert!(!pool.has_active_leases());
         assert_eq!(
             pool.status().next().expect("slot").state,
@@ -1750,7 +1852,10 @@ mod tests {
                 .request_id,
             8
         );
-        assert_eq!(pool.complete(identity, 8), Ok(CompletionAction::Stop));
+        assert_eq!(
+            pool.complete(identity, 8),
+            Ok(CompletionAction::Stop(StopReason::Shutdown))
+        );
         pool.worker_exited(identity, WorkerExit::Clean)
             .expect("worker stopped");
         assert_eq!(
@@ -1872,7 +1977,10 @@ mod tests {
             WorkerState::Leased,
             "the mark stops nothing while the request runs"
         );
-        assert_eq!(pool.complete(identity, 7), Ok(CompletionAction::Recycle));
+        assert_eq!(
+            pool.complete(identity, 7),
+            Ok(CompletionAction::Stop(StopReason::AskedByPhp))
+        );
         assert_eq!(
             pool.status().next().expect("slot").state,
             WorkerState::Stopping
@@ -1957,7 +2065,10 @@ mod tests {
         )
         .expect("shutdown");
 
-        assert_eq!(pool.complete(identity, 7), Ok(CompletionAction::Recycle));
+        assert_eq!(
+            pool.complete(identity, 7),
+            Ok(CompletionAction::Stop(StopReason::AskedByPhp))
+        );
         assert_eq!(
             pool.worker_exited(identity, WorkerExit::Recycled),
             Ok(ExitAction::Stop),
@@ -2272,7 +2383,10 @@ mod tests {
             "a leased worker is marked, not stopped"
         );
         assert_eq!(state(&pool, 0), WorkerState::Leased);
-        assert_eq!(pool.complete(workers[0], 7), Ok(CompletionAction::Recycle));
+        assert_eq!(
+            pool.complete(workers[0], 7),
+            Ok(CompletionAction::Stop(StopReason::Roll))
+        );
         assert_eq!(state(&pool, 0), WorkerState::Stopping);
     }
 
@@ -2291,7 +2405,7 @@ mod tests {
             .iter()
             .zip(10..)
             .map(|(worker, request_id)| pool.complete(*worker, request_id))
-            .filter(|action| *action == Ok(CompletionAction::Recycle))
+            .filter(|action| *action == Ok(CompletionAction::Stop(StopReason::Roll)))
             .count();
 
         assert_eq!(recycled, 1, "three marked requests end, one worker stops");

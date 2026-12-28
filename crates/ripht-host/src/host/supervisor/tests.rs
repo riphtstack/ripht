@@ -12,7 +12,7 @@ use tracing_subscriber::prelude::*;
 use super::{
     ControlCommand, FailureLedger, FailureSubject, OperationAllocator, OperationId,
     RETAINED_RETRY_DELAY, Rolls, ShutdownScope, SlotEventContext, SpawnIntent, StopIntent,
-    StopRecord, SupervisorRuntime, finalize_shutdown_lifecycle, flush_pending_spawns,
+    StopRecord, Stopping, SupervisorRuntime, finalize_shutdown_lifecycle, flush_pending_spawns,
     handle_slot_event, host_status, publish_status_if_changed, publish_terminal_shutdown,
     send_stop, test_snapshot_origin,
 };
@@ -23,7 +23,7 @@ use crate::host::{
     ShutdownCompletion, ShutdownOutcome, Work,
 };
 use crate::host_call::HostCalls;
-use crate::pool::{CompletionAction, ExitAction, Job, Lease, WorkerPool};
+use crate::pool::{CompletionAction, ExitAction, Job, Lease, StopReason, WorkerPool};
 use crate::runtime::RuntimeError;
 use crate::status::HostSnapshotPublication;
 use crate::stream::StreamHub;
@@ -96,6 +96,10 @@ fn exit_status(code: u8) -> ExitStatus {
 fn stop_record(intent: StopIntent) -> StopRecord {
     let (deadline, _receiver) = watch::channel(tokio::time::Instant::now() + intent.grace);
     StopRecord { intent, deadline }
+}
+
+fn stop_reason(stopping: &Stopping, identity: WorkerIdentity) -> Option<StopReason> {
+    stopping.get(&identity.into())?.intent.reason
 }
 
 impl WorkerMemoryProbe for FakeMemoryProbe {
@@ -296,8 +300,12 @@ async fn failed_final_trace_sync_removes_a_starting_worker_from_service() {
     assert!(!runtime.pending_spawns.contains_key(&0));
     assert!(matches!(
         commands.try_recv(),
-        Ok(SlotCommand::Stop { expected, exit: WorkerExit::Crash, .. }) if expected == identity
+        Ok(SlotCommand::Stop { expected, .. }) if expected == identity
     ));
+    assert_eq!(
+        stop_reason(&runtime.stopping, identity),
+        Some(StopReason::StartFailed)
+    );
 }
 
 #[cfg(unix)]
@@ -427,7 +435,7 @@ struct DeadlineSenders {
 fn deadline_work(deadline: tokio::time::Instant) -> Work<()> {
     let capacity = AdmissionCapacity::new(1);
     let (frames, _frame_rx) = mpsc::channel(1);
-    let (cancel_tx, canceled) = watch::channel(false);
+    let (cancel_tx, canceled) = watch::channel(None);
     let (completion, _completed) = oneshot::channel();
 
     Work {
@@ -1240,12 +1248,16 @@ async fn memory_sample_recycles_exact_idle_worker() {
         WorkerState::Stopping
     );
     match slot_rx.recv().await.expect("stop command") {
-        SlotCommand::Stop { expected, exit, .. } => {
-            assert_eq!(expected, identity);
-            assert_eq!(exit, WorkerExit::Recycled);
-        }
+        SlotCommand::Stop { expected, .. } => assert_eq!(expected, identity),
         _ => panic!("unexpected command"),
     }
+    assert_eq!(
+        stop_reason(&runtime.stopping, identity),
+        Some(StopReason::MemoryLimit {
+            rss_bytes: 2048,
+            limit_bytes: 1024,
+        })
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1484,7 +1496,7 @@ async fn stale_stop_rejection_never_mutates_or_commands_replacement() {
         operation: OperationId(1),
         expected: stale,
         grace: Duration::ZERO,
-        exit: WorkerExit::Crash,
+        reason: None,
     };
     let mut stopping = BTreeMap::from([(stale.into(), stop_record(intent))]);
     let mut cancellations = BTreeMap::new();
@@ -1507,6 +1519,7 @@ async fn stale_stop_rejection_never_mutates_or_commands_replacement() {
             pending_spawns: &mut pending_spawns,
             stop_failures: &mut failures,
             operations: &mut operations,
+            facts: &test_fact_publisher(),
             accepted_spawn: None,
         },
     )
@@ -1540,7 +1553,7 @@ async fn stale_run_rejection_never_mutates_replacement() {
     let capacity = AdmissionCapacity::new(1);
     let permit = capacity.try_acquire().expect("admission permit");
     let (frames, _frame_rx) = mpsc::channel(1);
-    let (cancel_tx, canceled) = watch::channel(false);
+    let (cancel_tx, canceled) = watch::channel(None);
     let (completion, completed) = oneshot::channel();
     let lease = Lease {
         worker: stale,
@@ -1584,6 +1597,7 @@ async fn stale_run_rejection_never_mutates_replacement() {
             pending_spawns: &mut pending_spawns,
             stop_failures: &mut failures,
             operations: &mut operations,
+            facts: &test_fact_publisher(),
             accepted_spawn: None,
         },
     )
@@ -1649,6 +1663,7 @@ async fn stale_spawn_rejection_never_mutates_replacement() {
             pending_spawns: &mut pending_spawns,
             stop_failures: &mut failures,
             operations: &mut operations,
+            facts: &test_fact_publisher(),
             accepted_spawn: None,
         },
     )
@@ -1713,6 +1728,7 @@ async fn matching_spawn_rejection_preserves_and_reconciles_actual_child() {
             pending_spawns: &mut pending_spawns,
             stop_failures: &mut failures,
             operations: &mut operations,
+            facts: &test_fact_publisher(),
             accepted_spawn: None,
         },
     )
@@ -1795,7 +1811,6 @@ async fn matching_spawn_rejection_reconciles_different_live_generation() {
     runtime
         .handle_slot_event(SlotEvent::Exited {
             identity: actual,
-            exit: WorkerExit::Crash,
             status: exit_status(1),
         })
         .await;
@@ -1822,7 +1837,7 @@ async fn confirmed_exact_exit_resolves_prior_stop_failure() {
         operation,
         expected: identity,
         grace: Duration::ZERO,
-        exit: WorkerExit::Crash,
+        reason: None,
     };
     let mut stopping = BTreeMap::from([(identity.into(), stop_record(intent))]);
     let mut failures = FailureLedger::default();
@@ -1840,7 +1855,6 @@ async fn confirmed_exact_exit_resolves_prior_stop_failure() {
     handle_slot_event::<()>(
         SlotEvent::Exited {
             identity,
-            exit: WorkerExit::Crash,
             status: exit_status(1),
         },
         SlotEventContext {
@@ -1852,6 +1866,7 @@ async fn confirmed_exact_exit_resolves_prior_stop_failure() {
             pending_spawns: &mut pending_spawns,
             stop_failures: &mut failures,
             operations: &mut operations,
+            facts: &test_fact_publisher(),
             accepted_spawn: None,
         },
     )
@@ -1880,7 +1895,6 @@ async fn exact_worker_exit_fact_precedes_the_resulting_status_fact() {
     runtime
         .handle_slot_event(SlotEvent::Exited {
             identity,
-            exit: WorkerExit::Crash,
             status: exit_status(1),
         })
         .await;
@@ -1984,6 +1998,7 @@ async fn failed_spawn_cleanup_success_resolves_only_its_operation() {
             pending_spawns: &mut pending_spawns,
             stop_failures: &mut failures,
             operations: &mut operations,
+            facts: &test_fact_publisher(),
             accepted_spawn: None,
         },
     )
@@ -2013,12 +2028,20 @@ async fn a_recycled_worker_that_a_shutdown_does_not_replace_is_reported_as_retir
     let (mut runtime, _senders) = deadline_runtime(config, pool);
     let mut facts = runtime.facts.subscribe();
     let _ = runtime.transition_shutdown(ShutdownRequest::forced(None));
+    let intent = StopIntent {
+        operation: OperationId(1),
+        expected: identity,
+        grace: Duration::ZERO,
+        reason: Some(StopReason::Shutdown),
+    };
+    runtime
+        .stopping
+        .insert(identity.into(), stop_record(intent));
 
     runtime
         .handle_slot_event(SlotEvent::Stopped {
-            operation: None,
+            operation: Some(intent.operation),
             identity,
-            exit: WorkerExit::Recycled,
             result: Ok(()),
             status: Some(exit_status(0)),
         })
@@ -2041,7 +2064,6 @@ async fn full_stop_channel_remains_retryable() {
             operation: OperationId(99),
             expected: identity,
             deadline: immediate_stop_deadline(),
-            exit: WorkerExit::Recycled,
         })
         .expect("fill channel");
     let slots = BTreeMap::from([(0, sender)]);
@@ -2050,7 +2072,7 @@ async fn full_stop_channel_remains_retryable() {
         operation: OperationId(1),
         expected: identity,
         grace: Duration::ZERO,
-        exit: WorkerExit::Recycled,
+        reason: None,
     };
 
     assert!(
@@ -2084,14 +2106,13 @@ async fn later_force_shortens_an_in_flight_stop_without_replacing_its_attributio
         operation: OperationId(1),
         expected: identity,
         grace: Duration::from_secs(30),
-        exit: WorkerExit::Recycled,
+        reason: Some(StopReason::Roll),
     };
     send_stop(first, &slots, &mut stopping)
         .await
         .expect("initial stop");
     let SlotCommand::Stop {
         operation,
-        exit,
         deadline,
         ..
     } = receiver.recv().await.expect("stop command")
@@ -2105,7 +2126,7 @@ async fn later_force_shortens_an_in_flight_stop_without_replacing_its_attributio
             operation: OperationId(2),
             expected: identity,
             grace: Duration::ZERO,
-            exit: WorkerExit::Crash,
+            reason: Some(StopReason::Shutdown),
         },
         &slots,
         &mut stopping,
@@ -2115,7 +2136,7 @@ async fn later_force_shortens_an_in_flight_stop_without_replacing_its_attributio
 
     let record = stopping.get(&identity.into()).expect("original stop");
     assert_eq!(record.intent.operation, operation);
-    assert_eq!(record.intent.exit, exit);
+    assert_eq!(record.intent.reason, first.reason);
     assert!(*deadline.borrow() < initial_deadline);
 
     let forced_deadline = *deadline.borrow();
@@ -2139,7 +2160,7 @@ async fn closed_stop_channel_records_one_terminal_failure_without_stranding_retr
             operation: OperationId(operation),
             expected: identity,
             grace: Duration::ZERO,
-            exit: WorkerExit::Recycled,
+            reason: None,
         };
         let error = send_stop(intent, &slots, &mut stopping)
             .await
@@ -2164,7 +2185,6 @@ async fn full_spawn_channel_remains_pending_until_capacity_returns() {
             operation: OperationId(99),
             expected: identity,
             deadline: immediate_stop_deadline(),
-            exit: WorkerExit::Recycled,
         })
         .expect("fill slot mailbox");
     let slots = BTreeMap::from([(0, sender)]);
@@ -2230,7 +2250,6 @@ async fn crashed_runtime() -> (
     runtime
         .handle_slot_event(SlotEvent::Exited {
             identity,
-            exit: WorkerExit::Crash,
             status: exit_status(42),
         })
         .await;
@@ -2703,7 +2722,6 @@ async fn a_recycle_request_is_answered_while_the_slot_channel_is_full() {
         operation: OperationId(99),
         expected: identity,
         deadline: immediate_stop_deadline(),
-        exit: WorkerExit::Recycled,
     })
     .expect("fill the slot channel");
     runtime.slots.insert(0, slot);
@@ -2805,7 +2823,6 @@ async fn a_recycle_request_finishing_stops_the_worker_and_reports_the_recycle_ex
     let Some(SlotCommand::Stop {
         operation,
         expected,
-        exit,
         ..
     }) = commands.recv().await
     else {
@@ -2813,13 +2830,15 @@ async fn a_recycle_request_finishing_stops_the_worker_and_reports_the_recycle_ex
     };
 
     assert_eq!(expected, identity);
-    assert_eq!(exit, WorkerExit::Recycled);
+    assert_eq!(
+        stop_reason(&runtime.stopping, identity),
+        Some(StopReason::AskedByPhp)
+    );
 
     runtime
         .handle_slot_event(SlotEvent::Stopped {
             operation: Some(operation),
             identity,
-            exit,
             result: Ok(()),
             status: Some(exit_status(0)),
         })

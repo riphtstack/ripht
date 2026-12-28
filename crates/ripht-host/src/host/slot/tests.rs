@@ -14,7 +14,6 @@ use tokio::sync::{Mutex, mpsc};
 #[cfg(unix)]
 use super::{OwnedChild, SlotCommand, SlotEvent, StartLimits, run_slot};
 #[cfg(unix)]
-use crate::WorkerExit;
 #[cfg(unix)]
 use crate::host::supervisor::OperationId;
 #[cfg(unix)]
@@ -64,7 +63,6 @@ async fn closed_event_channel_returns_live_child_after_cleanup_failure() {
             operation: OperationId(1),
             expected: identity,
             deadline: tokio::sync::watch::channel(tokio::time::Instant::now()).1,
-            exit: WorkerExit::Crash,
         })
         .await
         .expect("stop command");

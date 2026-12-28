@@ -899,7 +899,7 @@ impl ChildWorker {
         payload: &T,
         trace: bool,
         deadline: tokio::time::Instant,
-        mut canceled: watch::Receiver<bool>,
+        mut canceled: watch::Receiver<Option<StopReason>>,
         sinks: RequestSinks<'_, R>,
     ) -> Result<(), RuntimeError>
     where
