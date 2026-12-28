@@ -569,7 +569,7 @@ fn existing(path: &Path) -> Result<PathBuf, CliRequestError> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use crate::php_script_path;
 
@@ -622,32 +622,6 @@ pub(crate) mod tests {
         assert!(
             ctx.log_to_stderr,
             "CLI request should set log_to_stderr to true"
-        );
-    }
-
-    pub(crate) fn test_cli_execution_captures_messages() {
-        use crate::Engine;
-
-        let script_path = php_script_path("error_log_test.php");
-
-        let ctx = CliRequest::new()
-            .build(&script_path)
-            .expect("failed to build CLI request");
-
-        let result = Engine::execute(ctx).expect("execution should succeed");
-
-        assert!(
-            result
-                .messages()
-                .any(|_| true),
-            "CLI execution should capture error_log messages"
-        );
-
-        assert!(
-            result.messages().any(|m| m
-                .message
-                .contains("Test error log message")),
-            "Should contain the error_log message"
         );
     }
 }

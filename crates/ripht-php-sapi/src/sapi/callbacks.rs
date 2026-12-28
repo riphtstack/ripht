@@ -608,389 +608,52 @@ pub unsafe extern "C" fn ripht_sapi_getenv(
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    use crate::{Engine, WebRequest, php_script_path};
-
+mod tests {
     use super::*;
 
-    unsafe fn get_context_for_test() -> Option<*mut ServerContext> {
-        // SAFETY: Each caller holds the engine test lock or runs serially and
-        // controls the test-only `server_context` assignment.
-        unsafe {
-            let ptr =
-                super::ffi::sapi_globals.server_context as *mut ServerContext;
-
-            if ptr.is_null() {
-                return None;
-            }
-            let align = std::mem::align_of::<ServerContext>();
-            if !(ptr as usize).is_multiple_of(align) {
-                return None;
-            }
-            Some(ptr)
-        }
-    }
-
     #[test]
-    fn test_ub_write_null_buffer() {
-        unsafe {
-            let result = ripht_sapi_ub_write(std::ptr::null(), 10);
-            assert_eq!(result, 0, "ub_write should return 0 for null buffer");
-        }
-    }
+    fn a_callback_refuses_what_it_cannot_read() {
+        let bytes = b"test".as_ptr().cast();
 
-    #[test]
-    fn test_ub_write_zero_length() {
+        // SAFETY: each callback checks its pointer or its length before it
+        // reads, and no request is active.
         unsafe {
-            let data = b"test";
-            let result = ripht_sapi_ub_write(data.as_ptr() as *const c_char, 0);
-            assert_eq!(result, 0, "ub_write should return 0 for zero length");
-        }
-    }
-
-    #[test]
-    fn test_log_message_all_levels() {
-        unsafe {
-            for level in 0..=7 {
-                let msg = CString::new(format!("Test message level {}", level))
-                    .unwrap();
-
-                ripht_sapi_log_message(msg.as_ptr(), level);
-            }
-        }
-    }
-
-    #[test]
-    fn test_get_request_time_null_pointer() {
-        unsafe {
-            let result = ripht_sapi_get_request_time(std::ptr::null_mut());
+            assert_eq!(ripht_sapi_ub_write(std::ptr::null(), 10), 0);
+            assert_eq!(ripht_sapi_ub_write(bytes, 0), 0);
             assert_eq!(
-                result,
-                super::ffi::FAILURE,
-                "get_request_time should return FAILURE for null pointer"
+                ripht_sapi_get_request_time(std::ptr::null_mut()),
+                ffi::FAILURE
             );
-        }
-    }
-
-    #[test]
-    fn test_get_request_time_valid_pointer() {
-        unsafe {
-            let mut request_time: f64 = 0.0;
-            let result = ripht_sapi_get_request_time(&mut request_time);
-
             assert_eq!(
-                result,
-                super::ffi::SUCCESS,
-                "get_request_time should return SUCCESS for valid pointer"
-            );
-
-            assert!(
-                request_time > 0.0,
-                "request_time should be set to a positive value"
+                ripht_sapi_send_headers(std::ptr::null_mut()),
+                ffi::SAPI_HEADER_SEND_FAILED
             );
         }
-    }
-
-    #[test]
-    fn test_get_context_null_handling() {
-        unsafe {
-            super::ffi::sapi_globals.server_context = std::ptr::null_mut();
-
-            let result = get_context_for_test();
-
-            assert!(
-                result.is_none(),
-                "get_context should return None for null pointer"
-            );
-        }
-    }
-
-    #[test]
-    fn test_get_context_alignment_check() {
-        unsafe {
-            let ctx = Box::new(ServerContext::new());
-            let ctx_ptr = Box::into_raw(ctx);
-
-            super::ffi::sapi_globals.server_context =
-                ctx_ptr as *mut std::ffi::c_void;
-
-            let result = get_context_for_test();
-
-            assert!(
-                result.is_some(),
-                "get_context should return Some for valid aligned pointer"
-            );
-
-            let _ = Box::from_raw(ctx_ptr);
-            super::ffi::sapi_globals.server_context = std::ptr::null_mut();
-        }
-    }
-
-    #[test]
-    fn finish_current_request_without_active_context_is_noop() {
-        unsafe {
-            super::ffi::sapi_globals.server_context = std::ptr::null_mut();
-        }
-
         assert!(!finish_current_request());
     }
 
-    pub(crate) fn test_read_post_bounds() {
-        let script_path = php_script_path("hello.php");
-
-        let post_data = b"test data".to_vec();
-
-        let exec = WebRequest::post()
-            .content_type("application/x-www-form-urlencoded")
-            .body(post_data)
-            .build(&script_path)
-            .expect("failed to build POST WebRequest");
-
-        let _result =
-            Engine::execute(exec).expect("POST request execution failed");
-
-        unsafe {
-            let mut buffer = vec![0u8; 100];
-            let result = ripht_sapi_read_post(
-                buffer.as_mut_ptr() as *mut c_char,
-                buffer.len(),
-            );
-            assert!(
-                result <= buffer.len(),
-                "read_post should not exceed buffer size"
-            );
-        }
-    }
-
     #[test]
-    fn test_send_headers_null_pointer() {
-        unsafe {
-            let result = ripht_sapi_send_headers(std::ptr::null_mut());
-            assert_eq!(
-                result,
-                super::ffi::SAPI_HEADER_SEND_FAILED,
-                "send_headers should return SAPI_HEADER_SEND_FAILED for null pointer"
-            );
-        }
-    }
-
-    pub(crate) fn test_send_headers_invalid_status() {
-        let script_path = php_script_path("hello.php");
-
-        let exec = WebRequest::get()
-            .build(&script_path)
-            .expect("failed to build WebRequest");
-
-        let _result =
-            Engine::execute(exec).expect("hello.php request execution failed");
-
-        unsafe {
-            let ctx = Box::new(ServerContext::new());
-            let ctx_ptr = Box::into_raw(ctx);
-            super::ffi::sapi_globals.server_context =
-                ctx_ptr as *mut std::ffi::c_void;
-
-            let mut headers = super::ffi::sapi_headers_struct {
-                http_response_code: -1,
+    fn a_status_code_outside_http_is_sent_as_500() {
+        for code in [-1, 99_999] {
+            let context = ServerContext::new();
+            let mut headers = ffi::sapi_headers_struct {
+                http_response_code: code,
                 ..Default::default()
             };
-            let result = ripht_sapi_send_headers(&mut headers);
-            assert_eq!(
-                result,
-                super::ffi::SAPI_HEADER_SENT_SUCCESSFULLY,
-                "send_headers should handle invalid status codes gracefully"
-            );
 
-            headers.http_response_code = 99999;
-            let result2 = ripht_sapi_send_headers(&mut headers);
-            assert_eq!(
-                result2,
-                super::ffi::SAPI_HEADER_SENT_SUCCESSFULLY,
-                "send_headers should handle out-of-range status codes gracefully"
-            );
+            // SAFETY: `context` outlives the call, and the pointer to it is
+            // cleared before it drops. The header list is empty.
+            let sent = unsafe {
+                ffi::sapi_globals.server_context =
+                    std::ptr::from_ref(&context) as *mut c_void;
+                let sent = ripht_sapi_send_headers(&mut headers);
+                ffi::sapi_globals.server_context = std::ptr::null_mut();
 
-            let _ = Box::from_raw(ctx_ptr);
-            super::ffi::sapi_globals.server_context = std::ptr::null_mut();
-        }
-    }
+                sent
+            };
 
-    pub(crate) fn test_header_parsing_whitespace() {
-        let script_path = php_script_path("hello.php");
-
-        let exec = WebRequest::get()
-            .build(&script_path)
-            .expect("failed to build WebRequest");
-        let _result =
-            Engine::execute(exec).expect("hello.php request execution failed");
-
-        unsafe {
-            let mut header = super::ffi::sapi_header_struct::default();
-            let header_str = b"Content-Type:   application/json\r\n";
-            header.header = header_str.as_ptr() as *mut c_char;
-            header.header_len = header_str.len();
-
-            ripht_sapi_send_header(&mut header, std::ptr::null_mut());
-
-            let header_str2 = b"X-Custom-Header:  value with spaces  \r\n";
-            header.header = header_str2.as_ptr() as *mut c_char;
-            header.header_len = header_str2.len();
-
-            ripht_sapi_send_header(&mut header, std::ptr::null_mut());
-        }
-    }
-
-    pub(crate) fn test_header_parsing_no_colon() {
-        let script_path = php_script_path("hello.php");
-
-        let exec = WebRequest::get()
-            .build(&script_path)
-            .expect("failed to build WebRequest");
-
-        let _result =
-            Engine::execute(exec).expect("hello.php request execution failed");
-
-        unsafe {
-            let ctx = Box::new(ServerContext::new());
-            let ctx_ptr = Box::into_raw(ctx);
-            super::ffi::sapi_globals.server_context =
-                ctx_ptr as *mut std::ffi::c_void;
-
-            let mut header = super::ffi::sapi_header_struct::default();
-            let header_str = b"InvalidHeaderNoColon\r\n";
-            header.header = header_str.as_ptr() as *mut c_char;
-            header.header_len = header_str.len();
-
-            ripht_sapi_send_header(&mut header, std::ptr::null_mut());
-
-            assert_eq!(
-                (*ctx_ptr)
-                    .response_headers
-                    .borrow()
-                    .len(),
-                0,
-                "Header with no colon should not be added"
-            );
-
-            let _ = Box::from_raw(ctx_ptr);
-            super::ffi::sapi_globals.server_context = std::ptr::null_mut();
-        }
-    }
-
-    pub(crate) fn test_header_parsing_colon_at_start() {
-        let script_path = php_script_path("hello.php");
-
-        let exec = WebRequest::get()
-            .build(&script_path)
-            .expect("failed to build WebRequest");
-
-        let _result =
-            Engine::execute(exec).expect("hello.php request execution failed");
-
-        unsafe {
-            let ctx = Box::new(ServerContext::new());
-            let ctx_ptr = Box::into_raw(ctx);
-            super::ffi::sapi_globals.server_context =
-                ctx_ptr as *mut std::ffi::c_void;
-
-            let mut header = super::ffi::sapi_header_struct::default();
-            let header_str = b": value\r\n";
-            header.header = header_str.as_ptr() as *mut c_char;
-            header.header_len = header_str.len();
-
-            ripht_sapi_send_header(&mut header, std::ptr::null_mut());
-
-            assert_eq!(
-                (*ctx_ptr)
-                    .response_headers
-                    .borrow()
-                    .len(),
-                0,
-                "Header with colon at start (empty name) should not be added"
-            );
-
-            let _ = Box::from_raw(ctx_ptr);
-            super::ffi::sapi_globals.server_context = std::ptr::null_mut();
-        }
-    }
-
-    pub(crate) fn test_header_parsing_empty_value() {
-        let script_path = php_script_path("hello.php");
-
-        let exec = WebRequest::get()
-            .build(&script_path)
-            .expect("failed to build WebRequest");
-
-        let _result =
-            Engine::execute(exec).expect("hello.php request execution failed");
-
-        unsafe {
-            let ctx = Box::new(ServerContext::new());
-            let ctx_ptr = Box::into_raw(ctx);
-            super::ffi::sapi_globals.server_context =
-                ctx_ptr as *mut std::ffi::c_void;
-
-            let mut header = super::ffi::sapi_header_struct::default();
-            let header_str = b"X-Empty-Value:\r\n";
-            header.header = header_str.as_ptr() as *mut c_char;
-            header.header_len = header_str.len();
-
-            ripht_sapi_send_header(&mut header, std::ptr::null_mut());
-
-            let headers_len = (*ctx_ptr)
-                .response_headers
-                .borrow()
-                .len();
-
-            assert_eq!(
-                headers_len, 1,
-                "Header with empty value should be added"
-            );
-
-            let headers = (*ctx_ptr)
-                .response_headers
-                .take();
-            assert_eq!(headers[0].name(), "X-Empty-Value");
-            assert_eq!(headers[0].value(), "");
-
-            let _ = Box::from_raw(ctx_ptr);
-            super::ffi::sapi_globals.server_context = std::ptr::null_mut();
-        }
-    }
-
-    pub(crate) fn test_header_parsing_colon_at_end() {
-        let script_path = php_script_path("hello.php");
-
-        let exec = WebRequest::get()
-            .build(&script_path)
-            .expect("failed to build WebRequest");
-
-        let _result =
-            Engine::execute(exec).expect("hello.php request execution failed");
-
-        unsafe {
-            let ctx = Box::new(ServerContext::new());
-            let ctx_ptr = Box::into_raw(ctx);
-            super::ffi::sapi_globals.server_context =
-                ctx_ptr as *mut std::ffi::c_void;
-
-            let mut header = super::ffi::sapi_header_struct::default();
-            let header_str = b"X-Trailing-Colon:\r\n";
-            header.header = header_str.as_ptr() as *mut c_char;
-            header.header_len = header_str.len();
-
-            ripht_sapi_send_header(&mut header, std::ptr::null_mut());
-
-            assert_eq!(
-                (*ctx_ptr)
-                    .response_headers
-                    .borrow()
-                    .len(),
-                1,
-                "Header with colon at end should be added with empty value"
-            );
-
-            let _ = Box::from_raw(ctx_ptr);
-            super::ffi::sapi_globals.server_context = std::ptr::null_mut();
+            assert_eq!(sent, ffi::SAPI_HEADER_SENT_SUCCESSFULLY);
+            assert_eq!(context.status_code(), 500, "{code}");
         }
     }
 }

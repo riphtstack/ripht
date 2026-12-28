@@ -232,9 +232,6 @@ mod php_version {
     include!(concat!(env!("OUT_DIR"), "/php_version.rs"));
 }
 
-#[cfg(test)]
-mod php_case_tests;
-
 pub use adapters::{
     CliCommand, CliLineAction, CliRequest, CliRequestError, InvalidMethod,
     Method, WebRequest, WebRequestError,

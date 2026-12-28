@@ -1264,24 +1264,43 @@ fn execute_streaming_sink_events_flush_does_not_finish() {
     assert_eq!(String::from_utf8_lossy(&body), "alphaomega");
 }
 
-fn post_request_works() {
+fn a_post_request_fills_the_superglobals() {
     Engine::start().expect("engine failed to start");
-    let script_path = php_script_path("post_form.php");
-
-    let exec = WebRequest::post()
+    let request = WebRequest::post()
+        .uri("/form?foo=bar&baz=qux")
         .content_type("application/x-www-form-urlencoded")
-        .body(b"name=Jane%20Doe&email=jane%40example.com".to_vec())
-        .build(&script_path)
-        .expect("failed to build WebRequest");
+        .header("Cookie", "session=abc123")
+        .body("name=Jane%20Doe&email=jane%40example.com")
+        .build(php_script_path("superglobals.php"))
+        .expect("form request");
 
-    let result = Engine::execute(exec).expect("POST request execution failed");
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("a time after 1970")
+        .as_secs();
+
+    let result = Engine::execute(request).expect("form request");
+    let globals: serde_json::Value =
+        serde_json::from_slice(result.body()).expect("superglobals JSON");
 
     assert_eq!(result.status(), 200);
-
-    let json: serde_json::Value = serde_json::from_str(&result.text())
-        .expect("failed to parse response body as JSON");
-
-    assert_eq!(json["method"], "POST");
+    assert_eq!(globals["SERVER"]["REQUEST_METHOD"], "POST");
+    assert!(
+        globals["SERVER"]["REQUEST_TIME"].as_u64() >= Some(started),
+        "{globals}"
+    );
+    assert_eq!(
+        globals["GET"],
+        serde_json::json!({ "foo": "bar", "baz": "qux" })
+    );
+    assert_eq!(
+        globals["POST"],
+        serde_json::json!({ "name": "Jane Doe", "email": "jane@example.com" })
+    );
+    assert_eq!(
+        globals["COOKIE"],
+        serde_json::json!({ "session": "abc123" })
+    );
 }
 
 fn utf8_arrives_intact_in_a_query_a_form_and_json() {
@@ -1646,24 +1665,6 @@ fn test_context_isolation_between_requests() {
     }
 }
 
-fn test_cstring_pointer_validity_during_execution() {
-    Engine::start().expect("engine failed to start");
-    let script_path = php_script_path("post_form.php");
-
-    let query_string = "foo=bar&baz=qux";
-    let exec = WebRequest::post()
-        .uri(format!("/test?{}", query_string))
-        .content_type("application/x-www-form-urlencoded")
-        .body(b"name=test".to_vec())
-        .header("Cookie", "session=abc123")
-        .build(&script_path)
-        .expect("failed to build WebRequest");
-
-    let result = Engine::execute(exec).expect("POST request execution failed");
-
-    assert_eq!(result.status(), 200);
-}
-
 fn test_post_data_bounds_with_real_script() {
     Engine::start().expect("engine failed to start");
     let script_path = php_script_path("large_input.php");
@@ -1721,75 +1722,47 @@ fn responses_do_not_announce_the_php_version() {
     );
 }
 
-fn test_header_parsing_with_real_php_headers() {
+fn headers_a_script_sets_reach_the_host() {
     Engine::start().expect("engine failed to start");
-    let script_path = php_script_path("headers.php");
+    let request = WebRequest::get()
+        .build(php_script_path("headers.php"))
+        .expect("headers request");
 
-    let exec = WebRequest::get()
-        .build(&script_path)
-        .expect("failed to build WebRequest");
-
-    let result =
-        Engine::execute(exec).expect("headers.php request execution failed");
+    let result = Engine::execute(request).expect("headers request");
 
     assert_eq!(result.status(), 200);
-
-    let content_type = result.header("Content-Type");
-    if content_type.is_some() {
-        assert_eq!(
-            content_type,
-            Some("application/json"),
-            "Content-Type should be application/json if present"
-        );
-    }
-
-    let has_custom_header = result
-        .header("X-Custom-Header")
-        .is_some()
-        || result
-            .header("x-custom-header")
-            .is_some();
-
-    if has_custom_header {
-        assert_eq!(
-            result
-                .header("X-Custom-Header")
-                .or_else(|| result.header("x-custom-header")),
-            Some("test-value"),
-            "X-Custom-Header should be set if headers are captured"
-        );
-    }
+    assert_eq!(result.header("Content-Type"), Some("application/json"));
+    assert_eq!(result.header("X-Custom-Header"), Some("test-value"));
+    assert_eq!(result.header("X-Another-Header"), Some("another-value"));
 }
 
-fn test_error_handling_with_errors_script() {
+fn error_log_lines_are_kept_as_messages() {
     Engine::start().expect("engine failed to start");
-    let script_path = php_script_path("errors.php");
+    let script = php_script_path("errors.php");
 
-    let exec = WebRequest::get()
-        .build(&script_path)
-        .expect("failed to build WebRequest");
+    for request in [
+        WebRequest::get()
+            .build(&script)
+            .expect("web request"),
+        CliRequest::new()
+            .build(&script)
+            .expect("CLI request"),
+    ] {
+        let result = Engine::execute(request).expect("errors.php");
 
-    let result =
-        Engine::execute(exec).expect("errors.php request execution failed");
-
-    assert_eq!(result.status(), 200);
-
-    assert!(
-        result
-            .messages()
-            .any(|_| true),
-        "Response should contain messages from error_log() and trigger_error()"
-    );
-
-    let has_error = result.messages().any(|e| {
-        e.message
-            .contains("Sending an error log")
-    });
-
-    assert!(
-        has_error,
-        "Response should contain error message from error_log()"
-    );
+        assert_eq!(result.status(), 200);
+        assert!(
+            result
+                .messages()
+                .any(|message| message
+                    .message
+                    .contains("Sending an error log")),
+            "{:?}",
+            result
+                .messages()
+                .collect::<Vec<_>>()
+        );
+    }
 }
 
 fn test_state_isolation_after_errors() {
@@ -2025,42 +1998,6 @@ fn test_execution_error_script_not_found() {
     );
 }
 
-fn test_multipart_upload_basic() {
-    Engine::start().expect("engine failed to start");
-    let script_path = php_script_path("file_upload.php");
-
-    let boundary = "boundary123";
-    let body = format!(
-        "--{boundary}\r\n\
-Content-Disposition: form-data; name=\"field\"\r\n\r\n\
-test_value\r\n\
---{boundary}--\r\n",
-        boundary = boundary
-    );
-
-    let exec = WebRequest::post()
-        .content_type(format!("multipart/form-data; boundary={}", boundary))
-        .body(body.into_bytes())
-        .build(&script_path)
-        .expect("failed to build multipart WebRequest");
-
-    let result =
-        Engine::execute(exec).expect("multipart POST request execution failed");
-    assert_eq!(result.status(), 200);
-
-    let try_text = result.text();
-    let json: serde_json::Value = serde_json::from_str(&try_text)
-        .unwrap_or_else(|_| {
-            panic!("failed to parse JSON response: {}", try_text)
-        });
-
-    assert_eq!(
-        json["post_data"]["field"], "test_value",
-        "POST field should be 'test_value': {}",
-        try_text
-    );
-}
-
 fn test_multipart_upload_with_file() {
     Engine::start().expect("engine failed to start");
     let script_path = php_script_path("file_upload.php");
@@ -2133,89 +2070,56 @@ A test file\r\n\
     );
 }
 
-fn test_session_basic() {
+fn a_session_cookie_continues_the_session() {
     Engine::start().expect("engine failed to start");
-    let script_path = php_script_path("session.php");
+    let visit = |request: WebRequest| {
+        let request = request
+            .build(php_script_path("session.php"))
+            .expect("session request");
+        let result = Engine::execute(request).expect("session request");
+        let body: serde_json::Value =
+            serde_json::from_slice(result.body()).expect("session JSON");
 
-    let exec1 = WebRequest::get()
-        .build(&script_path)
-        .expect("failed to build first session WebRequest");
-    let result1 =
-        Engine::execute(exec1).expect("first session request execution failed");
-    assert_eq!(result1.status(), 200);
+        (result, body)
+    };
 
-    let body1 = result1.text();
-    assert!(
-        body1.contains("session_id"),
-        "Response should contain session_id: {}",
-        body1
-    );
-    assert!(
-        body1.contains("\"visit_count\":1")
-            || body1.contains("\"visit_count\": 1"),
-        "First request should have visit_count=1: {}",
-        body1
-    );
+    let (first, started) = visit(WebRequest::get());
+    let cookie = first
+        .header("Set-Cookie")
+        .and_then(|cookie| cookie.split(';').next())
+        .expect("a session cookie");
+    let (_, continued) = visit(WebRequest::get().header("Cookie", cookie));
 
-    let session_cookie = result1
-        .headers()
-        .find(|h| {
-            h.name()
-                .eq_ignore_ascii_case("Set-Cookie")
-        })
-        .and_then(|h| {
-            if h.value()
-                .starts_with("PHPSESSID=")
-            {
-                h.value()
-                    .split(';')
-                    .next()
-                    .map(|s| s.to_string())
-            } else {
-                None
-            }
-        });
-
-    if let Some(cookie_val) = session_cookie {
-        let exec2 = WebRequest::get()
-            .header("Cookie", &cookie_val)
-            .build(&script_path)
-            .expect("failed to build second session WebRequest");
-        let result2 = Engine::execute(exec2)
-            .expect("second session request execution failed");
-
-        let body2 = result2.text();
-        assert!(
-            body2.contains("\"visit_count\":2")
-                || body2.contains("\"visit_count\": 2"),
-            "Second request should have visit_count=2: {}",
-            body2
-        );
-    }
+    assert_eq!(started["visit_count"], 1);
+    assert_eq!(continued["visit_count"], 2);
+    assert_eq!(continued["session_id"], started["session_id"]);
 }
 
-fn test_head_request_method() {
+fn a_head_request_answers_without_a_body() {
     Engine::start().expect("engine failed to start");
-    let script_path = php_script_path("hello.php");
+    let request = WebRequest::head()
+        .build(php_script_path("headers.php"))
+        .expect("HEAD request");
 
-    let exec = WebRequest::head()
-        .build(&script_path)
-        .expect("failed to build HEAD WebRequest");
-    let result = Engine::execute(exec).expect("HEAD request execution failed");
+    let result = Engine::execute(request).expect("HEAD request");
 
     assert_eq!(result.status(), 200);
+    assert_eq!(result.header("X-Custom-Header"), Some("test-value"));
+    assert!(result.body().is_empty(), "{}", result.text());
 }
 
-fn test_options_request_method() {
+fn a_script_reads_an_options_request() {
     Engine::start().expect("engine failed to start");
-    let script_path = php_script_path("hello.php");
+    let request = WebRequest::options()
+        .build(php_script_path("headers.php"))
+        .expect("OPTIONS request");
 
-    let exec = WebRequest::options()
-        .build(&script_path)
-        .expect("failed to build OPTIONS WebRequest");
-    let result =
-        Engine::execute(exec).expect("OPTIONS request execution failed");
+    let result = Engine::execute(request).expect("OPTIONS request");
+    let body: serde_json::Value =
+        serde_json::from_slice(result.body()).expect("headers JSON");
+
     assert_eq!(result.status(), 200);
+    assert_eq!(body["method"], "OPTIONS");
 }
 
 fn test_streaming_sse_output() {
@@ -2269,19 +2173,36 @@ fn test_streaming_sse_output() {
     );
 }
 
-fn exit_status_reports_php_exit_code() {
+fn shutdown_functions_and_destructors_run_after_every_ending() {
     Engine::start().expect("engine failed to start");
-    let script_path = php_script_path("shutdown_behavior.php");
 
-    let exec = WebRequest::get()
-        .uri("/shutdown_behavior.php?action=exit_code")
-        .build(&script_path)
-        .expect("failed to build exit-code WebRequest");
-    let result =
-        Engine::execute(exec).expect("exit-code request execution failed");
+    for (action, exit_status) in [
+        ("return", 0),
+        ("exit_code", 42),
+        ("die_message", 0),
+        ("fatal", 255),
+    ] {
+        let (_directory, marker_path) = sidecar("shutdown-behavior");
+        let request = WebRequest::get()
+            .uri(format!("/shutdown_behavior.php?action={action}"))
+            .env(
+                "RIPHT_SHUTDOWN_MARKER_PATH",
+                marker_path
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+            .build(php_script_path("shutdown_behavior.php"))
+            .expect("shutdown request");
 
-    assert_eq!(result.status(), 200);
-    assert_eq!(result.exit_status(), 42);
+        let result = Engine::execute(request).expect("shutdown request");
+
+        assert_eq!(result.exit_status(), exit_status, "{action}");
+        assert_eq!(
+            std::fs::read_to_string(&marker_path).unwrap_or_default(),
+            "shutdown destructor ",
+            "{action}"
+        );
+    }
 }
 
 fn exit_status_reports_shutdown_exit_code() {
@@ -3494,7 +3415,10 @@ static ENGINE_CASES: &[support::Case] = &[
         "execute_streaming_sink_events_flush_does_not_finish",
         execute_streaming_sink_events_flush_does_not_finish,
     ),
-    ("post_request_works", post_request_works),
+    (
+        "a_post_request_fills_the_superglobals",
+        a_post_request_fills_the_superglobals,
+    ),
     (
         "utf8_arrives_intact_in_a_query_a_form_and_json",
         utf8_arrives_intact_in_a_query_a_form_and_json,
@@ -3531,10 +3455,6 @@ static ENGINE_CASES: &[support::Case] = &[
         test_context_isolation_between_requests,
     ),
     (
-        "test_cstring_pointer_validity_during_execution",
-        test_cstring_pointer_validity_during_execution,
-    ),
-    (
         "test_post_data_bounds_with_real_script",
         test_post_data_bounds_with_real_script,
     ),
@@ -3543,12 +3463,12 @@ static ENGINE_CASES: &[support::Case] = &[
         responses_do_not_announce_the_php_version,
     ),
     (
-        "test_header_parsing_with_real_php_headers",
-        test_header_parsing_with_real_php_headers,
+        "headers_a_script_sets_reach_the_host",
+        headers_a_script_sets_reach_the_host,
     ),
     (
-        "test_error_handling_with_errors_script",
-        test_error_handling_with_errors_script,
+        "error_log_lines_are_kept_as_messages",
+        error_log_lines_are_kept_as_messages,
     ),
     (
         "test_state_isolation_after_errors",
@@ -3584,18 +3504,26 @@ static ENGINE_CASES: &[support::Case] = &[
         "nul_free_environment_and_ini_reach_php",
         nul_free_environment_and_ini_reach_php,
     ),
-    ("test_multipart_upload_basic", test_multipart_upload_basic),
     (
         "test_multipart_upload_with_file",
         test_multipart_upload_with_file,
     ),
-    ("test_session_basic", test_session_basic),
-    ("test_head_request_method", test_head_request_method),
-    ("test_options_request_method", test_options_request_method),
+    (
+        "a_session_cookie_continues_the_session",
+        a_session_cookie_continues_the_session,
+    ),
+    (
+        "a_head_request_answers_without_a_body",
+        a_head_request_answers_without_a_body,
+    ),
+    (
+        "a_script_reads_an_options_request",
+        a_script_reads_an_options_request,
+    ),
     ("test_streaming_sse_output", test_streaming_sse_output),
     (
-        "exit_status_reports_php_exit_code",
-        exit_status_reports_php_exit_code,
+        "shutdown_functions_and_destructors_run_after_every_ending",
+        shutdown_functions_and_destructors_run_after_every_ending,
     ),
     (
         "exit_status_reports_shutdown_exit_code",

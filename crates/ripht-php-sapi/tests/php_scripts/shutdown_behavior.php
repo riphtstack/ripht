@@ -4,21 +4,29 @@ header('Content-Type: application/json');
 
 $action = $_GET['action'] ?? 'normal';
 
-$shutdown_ran = false;
-$destructor_ran = false;
+$record = static function (string $step): void {
+    $marker = getenv('RIPHT_SHUTDOWN_MARKER_PATH');
 
-register_shutdown_function(function () use (&$shutdown_ran) {
-    $shutdown_ran = true;
-    file_put_contents('/tmp/php_shutdown_test.txt', 'shutdown');
-});
+    if ($marker !== false) {
+        file_put_contents($marker, "{$step} ", FILE_APPEND);
+    }
+};
 
-class TestObject {
-    public function __destruct() {
-        file_put_contents('/tmp/php_destructor_test.txt', 'destructor');
+register_shutdown_function($record, 'shutdown');
+
+class TestObject
+{
+    public function __construct(private readonly Closure $record)
+    {
+    }
+
+    public function __destruct()
+    {
+        ($this->record)('destructor');
     }
 }
 
-$obj = new TestObject();
+$obj = new TestObject($record);
 
 switch ($action) {
     case 'exit_code':

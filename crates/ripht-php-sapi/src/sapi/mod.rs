@@ -18,8 +18,6 @@ use thiserror::Error;
 use tracing::{error, info, trace};
 
 mod callbacks;
-#[cfg(test)]
-pub(crate) use callbacks::tests as callback_tests;
 mod compile_transform;
 /// SAPI startup configuration ([`SapiConfig`]) and INI directive validation.
 pub mod config;

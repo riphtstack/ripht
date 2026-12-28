@@ -718,7 +718,7 @@ mod http_compat {
 pub use http_compat::{from_http_parts, from_http_request};
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use crate::php_script_path;
 
@@ -910,32 +910,6 @@ pub(crate) mod tests {
         assert!(
             !ctx.log_to_stderr,
             "Web request should set log_to_stderr to false"
-        );
-    }
-
-    pub(crate) fn test_web_execution_captures_messages() {
-        use crate::Engine;
-
-        let script_path = php_script_path("error_log_test.php");
-
-        let ctx = WebRequest::get()
-            .build(&script_path)
-            .expect("failed to build Web request");
-
-        let result = Engine::execute(ctx).expect("execution should succeed");
-
-        assert!(
-            result
-                .messages()
-                .any(|_| true),
-            "Web execution should capture error_log messages"
-        );
-
-        assert!(
-            result.messages().any(|m| m
-                .message
-                .contains("Test error log message")),
-            "Should contain the error_log message"
         );
     }
 }
