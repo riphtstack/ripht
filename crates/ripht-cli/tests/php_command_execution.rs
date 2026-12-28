@@ -68,6 +68,84 @@ fn pair(args: &[OsString], input: Option<&[u8]>, cwd: Option<&Path>) -> (Output,
 }
 
 #[test]
+fn a_deleted_working_directory_runs_what_php_runs() {
+    let scripts = tempfile::tempdir().expect("script directory");
+    let script = scripts.path().join("answer.php");
+    fs::write(
+        &script,
+        "<?php var_dump(getcwd()); echo $argv[1] ?? 'none';",
+    )
+    .expect("script");
+    let script = script.to_str().expect("UTF-8 script path");
+
+    for args in [
+        &["-r", "var_dump(getcwd()); exit(3);"][..],
+        &["-n", script, "one"],
+        &["-n", "-f", script],
+        &["answer.php"],
+        &["-l", script],
+        &["-l", "answer.php"],
+        &["-B", "echo 'begin';", "-f", "answer.php"],
+        &["-v"],
+    ] {
+        let stock = run_in_a_deleted_directory(&stock_php(), &[], args);
+        let ripht = run_in_a_deleted_directory(&ripht(), &["run"], args);
+
+        assert_eq!(
+            ripht.status.code(),
+            stock.status.code(),
+            "{args:?}: {ripht:?}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&ripht.stderr),
+            String::from_utf8_lossy(&stock.stderr),
+            "{args:?}"
+        );
+        if args != ["-v"] {
+            assert_eq!(
+                String::from_utf8_lossy(&ripht.stdout),
+                String::from_utf8_lossy(&stock.stdout),
+                "{args:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn what_needs_the_working_directory_says_when_it_is_gone() {
+    for args in [
+        &["-S", "127.0.0.1:0"][..],
+        &["--child-entry", "App\\Task::run", "-r", "1;"],
+    ] {
+        let output = run_in_a_deleted_directory(&ripht(), &["run"], args);
+
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "error: Ripht couldn't open the working directory.\n  [os] No such file or directory (os error 2)\n",
+            "{args:?}"
+        );
+    }
+}
+
+/// `program`'s output when its working directory is gone before it starts.
+fn run_in_a_deleted_directory(program: &Path, command: &[&str], args: &[&str]) -> Output {
+    let home = tempfile::tempdir().expect("temporary home");
+    let directory = home.path().join("deleted");
+    fs::create_dir(&directory).expect("working directory");
+    let mut shell = isolated_command("/bin/sh", home.path());
+    shell
+        .args(["-c", "rmdir \"$PWD\" && exec \"$@\"", "sh"])
+        .arg(program)
+        .args(command)
+        .args(args)
+        .current_dir(&directory)
+        .stdin(Stdio::null());
+
+    output_within(&mut shell, CASE_DEADLINE)
+}
+
+#[test]
 fn selected_command_trace_uses_stderr_without_changing_php_output_or_exit() {
     let directory = tempfile::tempdir().expect("fixture directory");
     let script = directory.path().join("trace.php");

@@ -674,6 +674,9 @@ fn php_diagnostic(error: Box<dyn Error>) -> Box<dyn Error> {
     if error.is::<run::SignalExit>() {
         return error;
     }
+    if error.is::<Problem>() {
+        return error;
+    }
     Box::new(PhpDiagnostic(error))
 }
 

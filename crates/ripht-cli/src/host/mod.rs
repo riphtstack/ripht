@@ -75,9 +75,11 @@ pub(crate) fn resolve_config(
     config_file: Option<&Path>,
     overrides: ConfigOverrides,
 ) -> Result<Config, Box<dyn Error>> {
-    Ok(config_builder(app_root, config_file)?
-        .cli(overrides)
-        .build()?)
+    Ok(
+        config_builder(app_root, std::env::current_dir()?, config_file)
+            .cli(overrides)
+            .build()?,
+    )
 }
 
 pub(super) fn application_problem(path: &Path, error: &io::Error) -> Problem {

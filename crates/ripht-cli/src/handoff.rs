@@ -33,9 +33,7 @@ use ripht::config::{ConfigOverrides, PhpSelection};
 use ripht_runtime_manifest::{BuildId, BuildName};
 
 use crate::host::{php_build_problem, resolve_config};
-use crate::locations::{
-    resolve_php_config, served_store_path_if_available, uses_global_build_store,
-};
+use crate::locations::{config_builder, served_store_path_if_available, uses_global_build_store};
 use crate::older_ripht::{older_php_version, php_branch};
 use crate::problem::CliProblemCode;
 use crate::{Cli, CommandKind, Problem, run};
@@ -136,8 +134,12 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<LeasedBuild>, Box<P
             Err(_) => return Ok(None),
         }
     } else {
-        resolve_php_config(Path::new("."), config_file, overrides)
-            .map_err(|error| invalid_php_config(error.as_ref()))?
+        // php runs from a deleted directory too. No project chooses its build there.
+        let directory = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+        config_builder(Path::new("."), directory, config_file)
+            .cli(overrides)
+            .build_php_selection()
+            .map_err(|error| invalid_php_config(&error))?
     };
     let lease = match select_php(&config)? {
         PhpSelection::FallbackBuiltin if app.is_some() => {

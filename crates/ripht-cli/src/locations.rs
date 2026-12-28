@@ -19,20 +19,22 @@ pub(crate) fn resolve_php_config(
     config_file: Option<&Path>,
     overrides: ConfigOverrides,
 ) -> Result<Config, Box<dyn Error>> {
-    Ok(config_builder(app_root, config_file)?
-        .cli(overrides)
-        .build_php_selection()?)
+    Ok(
+        config_builder(app_root, std::env::current_dir()?, config_file)
+            .cli(overrides)
+            .build_php_selection()?,
+    )
 }
 
 pub(crate) fn config_builder(
     app_root: &Path,
+    invocation_dir: PathBuf,
     config_file: Option<&Path>,
-) -> io::Result<ConfigBuilder> {
-    let invocation_dir = std::env::current_dir()?;
-    Ok(ConfigBuilder::new(app_root, invocation_dir)
+) -> ConfigBuilder {
+    ConfigBuilder::new(app_root, invocation_dir)
         .discover_ancestor_config(std::env::home_dir())
         .config_file(config_file.map(Path::to_path_buf))
-        .environment(std::env::vars_os()))
+        .environment(std::env::vars_os())
 }
 
 pub(crate) fn build_store_path(config: &Config) -> io::Result<PathBuf> {

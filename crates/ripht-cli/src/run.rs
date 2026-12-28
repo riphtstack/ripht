@@ -34,6 +34,9 @@ use ripht::command::{
 };
 use ripht::execution::{CliRequestError, ExecutionError, FunctionTrace};
 
+use crate::Problem;
+use crate::locations::settings_problem;
+
 const MAX_DISPLAY_NODES: usize = 200;
 const MAX_DISPLAY_DEPTH: u32 = 32;
 
@@ -326,19 +329,14 @@ pub(super) fn execute_arguments(
     // SAFETY: `ripht` read its arguments in `dispatch` and reads none after.
     let _ = unsafe { process.capture_process_title() };
 
-    let working_dir = std::env::current_dir()?;
-    let script = match &action {
-        CommandAction::Script { path, .. } => Some(working_dir.join(path)),
-        _ => None,
-    };
-
     // Validate --child-entry autoload before starting PHP.
     let pending_child_boot = if let Some(entry) = child_entry.as_deref() {
-        let base = match &script {
-            Some(path) => path.parent().unwrap_or(working_dir.as_path()),
-            None => working_dir.as_path(),
+        let working_dir = working_directory()?;
+        let script = match &action {
+            CommandAction::Script { path, .. } => working_dir.join(path),
+            _ => PathBuf::new(),
         };
-        match directory_child_boot(base, entry) {
+        match directory_child_boot(script.parent().unwrap_or(&working_dir), entry) {
             Some(boot) => Some(boot),
             None => {
                 report(format_args!(
@@ -382,7 +380,7 @@ pub(super) fn execute_arguments(
         }
     }
     if let Some(path) = &checked_script
-        && std::fs::File::open(working_dir.join(path)).is_err()
+        && std::fs::File::open(path).is_err()
     {
         return Ok(could_not_open(path.as_encoded_bytes()));
     }
@@ -473,7 +471,7 @@ fn serve_development(
                 Ok(_) => std::fs::canonicalize(root)?,
             }
         }
-        None => std::env::current_dir()?,
+        None => working_directory()?,
     };
     let given = address.to_string_lossy();
     let Some((host, port)) = server_address(&given) else {
@@ -665,6 +663,10 @@ fn extract_child_entry(arguments: &[OsString]) -> Result<(Option<String>, Vec<Os
         }
     }
     Ok((entry, rest))
+}
+
+fn working_directory() -> Result<PathBuf, Problem> {
+    std::env::current_dir().map_err(|error| settings_problem(&error))
 }
 
 /// Discovers the Composer `vendor/autoload.php` governing `directory` for
