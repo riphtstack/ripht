@@ -163,7 +163,7 @@ impl SourceEngine {
     /// Returns [`SourceError::ForeignProcess`] if called after `fork` on an inherited engine,
     /// [`SourceError::InvalidRoot`] if `root` cannot be resolved to a directory,
     /// [`SourceError::Io`] if it cannot be read, or [`SourceError::NonUtf8Path`] if its path is not
-    /// UTF-8. A folder or file below `root` that cannot be read is listed in
+    /// UTF-8. A directory or file below `root` that cannot be read is listed in
     /// [`ProjectIndex::errors`], and the rest of the project is indexed.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn index(

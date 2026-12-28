@@ -443,8 +443,8 @@ const IGNORED: &[&str] = &[
     ".svelte-kit",
 ];
 
-/// Ordinary names for a namespace folder, as in `src/cache`, so only the ones below the root hold
-/// generated files.
+/// Ordinary names for a namespace directory, as in `src/cache`, so only the ones below the root
+/// hold generated files.
 const IGNORED_BELOW_ROOT: &[&str] = &[
     "build", "cache", "coverage", "dist", "storage", "target", "tmp", "var",
 ];

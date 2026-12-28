@@ -69,7 +69,7 @@ fn defaults_and_file_discovery_keep_path_bases_distinct() {
 }
 
 #[test]
-fn an_unset_public_folder_is_the_one_with_a_front_controller() {
+fn an_unset_public_directory_is_the_one_with_a_front_controller() {
     let root = tempfile::tempdir().expect("root");
     let paths = |set: fn(&mut ConfigOverrides)| {
         let config = ConfigBuilder::new(root.path(), root.path())
@@ -80,14 +80,14 @@ fn an_unset_public_folder_is_the_one_with_a_front_controller() {
         (public, config.front_controller().to_path_buf(), config)
     };
 
-    for folder in ["www", "htdocs", "web"] {
-        fs::create_dir(root.path().join(folder)).expect("public folder");
-        fs::write(root.path().join(folder).join("index.php"), "<?php").expect("script");
+    for directory in ["www", "htdocs", "web"] {
+        fs::create_dir(root.path().join(directory)).expect("public directory");
+        fs::write(root.path().join(directory).join("index.php"), "<?php").expect("script");
         fs::write(root.path().join("ripht.toml"), "[serve]\nworkers = 4\n").expect("config");
 
         let (public, front_controller, config) = paths(|_| {});
-        assert_eq!(public, Path::new(folder));
-        assert_eq!(front_controller, Path::new(folder).join("index.php"));
+        assert_eq!(public, Path::new(directory));
+        assert_eq!(front_controller, Path::new(directory).join("index.php"));
         for key in [ConfigKey::PublicRoot, ConfigKey::FrontController] {
             assert_eq!(config.origin(key).winner().source, ConfigSource::Default);
         }
@@ -609,7 +609,7 @@ fn misspelled_environment_settings_are_listed() {
         .environment([
             pair("RIPHT_SERVE_WORKER", "4"),
             pair("RIPHT_SERVE_WORKERS", "4"),
-            pair("RIPHT_APP_FOLDER", "web"),
+            pair("RIPHT_APP_DIRECTORY", "web"),
             pair("RIPHT_PHP_BUILT", "8.5"),
             pair("RIPHT_PHP_BUILD", "8.5"),
             pair("RIPHT_PHP_VERSION", "8.5"),
@@ -621,7 +621,11 @@ fn misspelled_environment_settings_are_listed() {
 
     assert_eq!(
         config.unknown_variables(),
-        ["RIPHT_SERVE_WORKER", "RIPHT_APP_FOLDER", "RIPHT_PHP_BUILT"]
+        [
+            "RIPHT_SERVE_WORKER",
+            "RIPHT_APP_DIRECTORY",
+            "RIPHT_PHP_BUILT"
+        ]
     );
     assert!(!format!("{config:?}").contains("web"));
 }

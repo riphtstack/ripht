@@ -504,8 +504,8 @@ fn json_requests_name_an_unknown_field_and_list_the_known_ones() {
 #[test]
 fn a_whole_file_parses_the_same_from_memory_and_from_disk() {
     let engine = engine();
-    let folder = TempDir::new().expect("folder");
-    let file = folder.path().join("page.php");
+    let directory = TempDir::new().expect("directory");
+    let file = directory.path().join("page.php");
     let whole_files = [
         "\u{feff}<?php function page() {}",
         "#!/usr/bin/env php\n<?php function page() {}",

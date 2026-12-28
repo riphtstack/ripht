@@ -24,7 +24,7 @@ const _: () = assert!(size_of::<usize>() <= size_of::<u64>());
 /// - the byte contents of those entrypoint scripts.
 ///
 /// It deliberately excludes the absolute path to the project directory, so two
-/// identical checkouts in different folders (or on different machines) produce
+/// identical checkouts in different directories (or on different machines) produce
 /// the same fingerprint.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct DiscoveryFingerprint(String);
