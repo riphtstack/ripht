@@ -14,6 +14,7 @@
 //!   selection.toml                   default build name and generation id
 //!   generations/<id>/                frozen, read-only PHP runtime tree
 //!   generations/.retired-<id>-<n>/   generation being deleted by gc
+//!   php/<id>/php                     link to the generation's `worker` (Unix)
 //!   staging/  transactions/  .publication.lock
 //! ```
 //!
@@ -815,6 +816,7 @@ impl<E> BuildStoreError<E> {
 ///   selection.toml                   default build name and generation id
 ///   generations/<id>/                frozen, read-only runtime tree
 ///   generations/.retired-<id>-<n>/   generation being deleted by gc
+///   php/<id>/php                     link to the generation's `worker` (Unix)
 ///   staging/  transactions/  .publication.lock
 /// ```
 ///
@@ -1215,7 +1217,8 @@ where
     /// A real collection takes the publisher lock, finishes pending transactions,
     /// then retires each candidate by renaming it to
     /// `generations/.retired-<id>-<n>`, thaws it, and deletes it. It also
-    /// finishes any `.retired-*` entry an interrupted collection left. It never
+    /// finishes any `.retired-*` entry an interrupted collection left, and
+    /// removes the `php/<id>` link of every generation that is gone. It never
     /// touches the generation `current` names, even when that generation is
     /// damaged, and never touches a generation whose lease is held. A pending
     /// transaction that cannot be resumed stops the collection with the storage

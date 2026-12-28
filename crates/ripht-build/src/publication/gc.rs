@@ -47,6 +47,8 @@ use super::{
     managed_entries, open_child_directory, read_directory_names, sync_cap_directory, unsafe_path,
     verify_opened_directory,
 };
+#[cfg(unix)]
+use super::{PHP_LINKS_DIRECTORY, cap_path_exists};
 
 /// The deepest directory nesting collection will thaw and delete.
 const COLLECTION_DEPTH_LIMIT: usize = 512;
@@ -210,9 +212,44 @@ where
         }
     }
 
+    #[cfg(unix)]
+    if !dry_run {
+        remove_unused_php_links(&root_dir, root, &generations, &generations_path)?;
+    }
+
     drop(publisher);
 
     Ok(report)
+}
+
+/// Removes `php/<id>` for every generation that is gone. A process that uses the
+/// link leases its generation, so the generation is still there.
+#[cfg(unix)]
+fn remove_unused_php_links(
+    root_dir: &Dir,
+    root: &Path,
+    generations: &Dir,
+    generations_path: &Path,
+) -> Result<(), BuildPublicationStoreError> {
+    let path = root.join(PHP_LINKS_DIRECTORY);
+    let Some(links) = open_optional_child(root_dir, PHP_LINKS_DIRECTORY, &path)? else {
+        return Ok(());
+    };
+
+    for name in read_directory_names(&links, &path)? {
+        if parse_generation_name(&name).is_some()
+            && links
+                .symlink_metadata(&name)
+                .is_ok_and(|entry| entry.is_dir())
+            && !cap_path_exists(generations, &name, &generations_path.join(&name))?
+        {
+            links
+                .remove_dir_all(&name)
+                .map_err(|source| io_error("remove PHP link", &path.join(&name), source))?;
+        }
+    }
+
+    Ok(())
 }
 
 enum Collection {

@@ -86,6 +86,8 @@ const GENERATIONS_DIRECTORY: &str = "generations";
 const INTENT_FILE: &str = "intent.json";
 const LOCK_FILE: &str = ".publication.lock";
 const PUBLICATION_INTENT_BYTE_LIMIT: u64 = 64 * 1024;
+#[cfg(unix)]
+const PHP_LINKS_DIRECTORY: &str = "php";
 const RUNTIME_TREE_DEPTH_LIMIT: usize = 128;
 const RUNTIME_TREE_ENTRY_LIMIT: usize = 16_384;
 const STAGED_INTENT_FILE: &str = ".intent.json.tmp";

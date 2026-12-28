@@ -1696,6 +1696,28 @@ fn store_with_one_stale_build(label: &str) -> (TestDirectory, PathBuf, Store, Bu
 }
 
 #[test]
+fn collection_removes_the_php_link_with_its_build() {
+    let (scratch, root, store, stale, current) = store_with_one_stale_build("php-links");
+    let leased = install_unselected(&store, &source(&scratch, "leased"));
+    let lease = store.lease_build_worker(&leased).unwrap();
+    let link = |id: &BuildId| store.lease_build_worker(id).unwrap().php_entry().unwrap();
+    let links = [&stale, &current, &leased].map(link);
+    fs::write(root.join("php").join(stale.as_str()).join(".DS_Store"), "").unwrap();
+    let stray = "0".repeat(64);
+    fs::write(root.join("php").join(&stray), "kept").unwrap();
+
+    store.clean(BuildCleanMode::DryRun).unwrap();
+    assert!(links.iter().all(|link| link.exists()));
+
+    store.clean(BuildCleanMode::default()).unwrap();
+    let mut kept = vec![current.as_str(), leased.as_str(), stray.as_str()];
+    kept.sort_unstable();
+    assert_eq!(directory_names(&root.join("php")), kept);
+    assert!(links[1].exists() && links[2].exists());
+    drop(lease);
+}
+
+#[test]
 fn an_interrupted_retirement_is_finished_by_the_next_collection() {
     for state in ["renamed", "thawed", "partly-deleted"] {
         let (scratch, root, store, stale, current) = store_with_one_stale_build(state);
