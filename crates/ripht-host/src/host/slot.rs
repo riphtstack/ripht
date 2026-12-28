@@ -65,7 +65,6 @@ pub(super) enum SlotEvent<P> {
     },
     RunRejected {
         expected: WorkerIdentity,
-        actual: Option<WorkerIdentity>,
         lease: Lease<Work<P>>,
     },
     Spawned {
@@ -104,7 +103,6 @@ pub(super) enum SlotEvent<P> {
     StopRejected {
         operation: OperationId,
         expected: WorkerIdentity,
-        actual: Option<WorkerIdentity>,
     },
     FailedSpawnReaped {
         operation: OperationId,
@@ -332,13 +330,7 @@ where
     ) -> SlotFlow {
         let actual = child.as_ref().and_then(OwnedChild::identity);
         if !matches_expected_identity(actual, expected) || lease.worker != expected {
-            return self
-                .send(SlotEvent::RunRejected {
-                    expected,
-                    actual,
-                    lease,
-                })
-                .await;
+            return self.send(SlotEvent::RunRejected { expected, lease }).await;
         }
         let identity = lease.worker;
         let request_id = lease.job.request_id;
@@ -360,7 +352,6 @@ where
             return self
                 .send(SlotEvent::RunRejected {
                     expected,
-                    actual,
                     lease: Lease {
                         worker: identity,
                         job: Job {
@@ -570,7 +561,6 @@ where
                 .send(SlotEvent::StopRejected {
                     operation,
                     expected,
-                    actual,
                 })
                 .await;
         };
@@ -579,7 +569,6 @@ where
                 .send(SlotEvent::StopRejected {
                     operation,
                     expected,
-                    actual,
                 })
                 .await;
         }

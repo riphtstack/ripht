@@ -116,7 +116,6 @@ impl AccessObserver {
             }
             RuntimeError::ResponseBufferExhausted => RequestOutcome::ResponseBufferExhausted,
             RuntimeError::Cleanup { .. }
-            | RuntimeError::StartupCleanup { .. }
             | RuntimeError::StopFailures(_)
             | RuntimeError::SpawnCleanup(_) => RequestOutcome::CleanupError,
             RuntimeError::Admission(_) | RuntimeError::NoIdleWorker => RequestOutcome::Rejected,

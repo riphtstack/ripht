@@ -769,15 +769,7 @@ impl<T> WorkerPool<T> {
         &mut self,
         request: ShutdownRequest,
     ) -> Result<ControlSnapshot, ControlError> {
-        let snapshot = self.control.request_shutdown(request)?;
-
-        for slot in &mut self.slots {
-            if slot.status.state == WorkerState::Idle {
-                slot.status.state = WorkerState::Draining;
-            }
-        }
-
-        Ok(snapshot)
+        self.request_shutdown_at(request, std::time::Instant::now())
     }
 
     pub(crate) fn request_shutdown_at(

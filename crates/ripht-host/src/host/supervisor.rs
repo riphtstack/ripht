@@ -44,8 +44,6 @@ use crate::runtime::{
 use crate::status::{HostSnapshotOrigin, HostSnapshotPublication};
 use crate::stream::StreamHub;
 use crate::traced_slots::TracedSlots;
-#[cfg(test)]
-use crate::worker_memory::WorkerMemoryProbe;
 use crate::worker_memory::{
     MemorySampler, MemorySamplerFailure, MemorySamplerPoll, MemorySamplerRequestStatus,
     MemorySamplerShutdown, SystemWorkerMemoryProbe, WorkerMemoryObservation,
@@ -276,14 +274,7 @@ impl FailureSubject {
     fn slot_id(self) -> u32 {
         match self {
             Self::Worker(identity) => identity.slot_id(),
-            Self::FailedSpawn {
-                slot_id,
-                generation,
-            } => {
-                let _ = generation;
-                slot_id
-            }
-            Self::SlotTask(slot_id) => slot_id,
+            Self::FailedSpawn { slot_id, .. } | Self::SlotTask(slot_id) => slot_id,
         }
     }
 }
@@ -502,8 +493,6 @@ struct SupervisorRuntime<I, P> {
     maintenance_rx: mpsc::Receiver<()>,
     control_rx: mpsc::Receiver<ControlCommand>,
     event_rx: mpsc::Receiver<SlotEvent<P>>,
-    #[cfg(test)]
-    memory_probe: Option<Box<dyn WorkerMemoryProbe + Send>>,
     memory_sampler: Option<MemorySampler>,
     memory_unavailable: BTreeMap<u32, (NonZeroU64, NonZeroU32, WorkerMemoryUnavailableReason)>,
     next_memory_sample: Option<tokio::time::Instant>,
@@ -720,8 +709,6 @@ where
             maintenance_rx: self.maintenance_rx,
             control_rx: self.control_rx,
             event_rx,
-            #[cfg(test)]
-            memory_probe: None,
             memory_sampler,
             memory_unavailable: BTreeMap::new(),
             next_memory_sample,
@@ -1110,14 +1097,10 @@ where
             })
             .filter(|status| self.traced_slots.receives_selection(status.slot_id))
             .filter_map(|status| {
-                NonZeroU32::new(status.pid?).map(|pid| {
-                    (
-                        WorkerIdentity::new(status.slot_id, status.generation, pid),
-                        status.state,
-                    )
-                })
+                NonZeroU32::new(status.pid?)
+                    .map(|pid| WorkerIdentity::new(status.slot_id, status.generation, pid))
             })
-            .map(|(identity, _state)| {
+            .map(|identity| {
                 configuration
                     .encoded_for(identity)
                     .map(|bytes| (identity, bytes))
@@ -1331,14 +1314,6 @@ where
             return;
         };
 
-        #[cfg(test)]
-        if let Some(mut probe) = self.memory_probe.take() {
-            self.observe_worker_memory_with_probe(&mut probe, policy)
-                .await;
-            self.memory_probe = Some(probe);
-            return;
-        }
-
         let Some(mut sampler) = self.memory_sampler.take() else {
             return;
         };
@@ -1400,27 +1375,6 @@ where
             }
         }
         self.memory_sampler = Some(sampler);
-    }
-
-    #[cfg(test)]
-    async fn observe_worker_memory_with_probe(
-        &mut self,
-        probe: &mut Box<dyn WorkerMemoryProbe + Send>,
-        policy: crate::WorkerMemoryPolicy,
-    ) {
-        let now = tokio::time::Instant::now();
-        let Some(deadline) = self.next_memory_sample else {
-            return;
-        };
-        if now < deadline {
-            return;
-        }
-        self.next_memory_sample = now.checked_add(policy.sample_interval());
-
-        let workers = self.pool.live_memory_workers().collect::<Vec<_>>();
-        let observations = probe.observe(&workers);
-        self.apply_worker_memory_observations(policy, observations)
-            .await;
     }
 
     async fn apply_worker_memory_observations(
@@ -2147,12 +2101,7 @@ async fn apply_slot_event<P: Serialize + Send + Sync + 'static>(
             )
             .await;
         }
-        SlotEvent::RunRejected {
-            expected,
-            actual,
-            lease,
-        } => {
-            let _ = actual;
+        SlotEvent::RunRejected { expected, lease } => {
             handle_run_rejected(
                 expected,
                 lease,
@@ -2273,8 +2222,7 @@ async fn apply_slot_event<P: Serialize + Send + Sync + 'static>(
         SlotEvent::StopRejected {
             operation,
             expected,
-            actual,
-        } => handle_stop_rejected(operation, expected, actual, stopping, stop_failures),
+        } => handle_stop_rejected(operation, expected, stopping, stop_failures),
         SlotEvent::FailedSpawnReaped {
             operation,
             slot_id,
@@ -2436,11 +2384,9 @@ fn handle_exited<P>(identity: WorkerIdentity, exit: WorkerExit, context: ExitedC
 fn handle_stop_rejected(
     operation: OperationId,
     expected: WorkerIdentity,
-    actual: Option<WorkerIdentity>,
     stopping: &mut Stopping,
     stop_failures: &mut FailureLedger,
 ) {
-    let _ = actual;
     let matches = stopping
         .get(&expected.into())
         .is_some_and(|record| record.intent.operation == operation);

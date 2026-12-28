@@ -1613,7 +1613,6 @@ fn runtime_startup_failure(error: &RuntimeError) -> bool {
             error.kind(),
             std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe
         ),
-        RuntimeError::StartupCleanup { startup, .. } => runtime_startup_failure(startup),
         RuntimeError::Cleanup { operation, .. } => runtime_startup_failure(operation),
         _ => false,
     }
@@ -1746,9 +1745,9 @@ impl ServeError {
                 ServeErrorKind::StartupInterrupted
             }
             ripht_host::ServeError::Cleanup { .. }
-            | ripht_host::ServeError::Runtime(
-                RuntimeError::StartupCleanup { .. } | RuntimeError::Cleanup { .. },
-            ) => ServeErrorKind::WorkerCleanup,
+            | ripht_host::ServeError::Runtime(RuntimeError::Cleanup { .. }) => {
+                ServeErrorKind::WorkerCleanup
+            }
             _ => ServeErrorKind::Host,
         };
 
