@@ -576,7 +576,7 @@ fn excluded_headers(
     ];
 
     if let Some(connection) = field(fields, &CONNECTION) {
-        for option in list_members(&connection.values) {
+        for option in list_members(&connection.values).filter(|option| !option.is_empty()) {
             let option = HeaderName::from_bytes(option).map_err(|_| {
                 RequestMapError::InvalidConnectionOption(
                     String::from_utf8_lossy(option).into_owned(),
@@ -592,7 +592,8 @@ fn excluded_headers(
     Ok(excluded)
 }
 
-/// The comma-separated members of a list field, over all its lines.
+/// The comma-separated members of a list field, over all its lines. Some may
+/// be empty, which RFC 9110 (section 5.6.1.2) has a recipient ignore.
 fn list_members(values: &[HeaderValue]) -> impl Iterator<Item = &[u8]> {
     values
         .iter()
@@ -601,7 +602,7 @@ fn list_members(values: &[HeaderValue]) -> impl Iterator<Item = &[u8]> {
 }
 
 fn only_trailers(values: &[HeaderValue]) -> bool {
-    list_members(values).all(|member| member.eq_ignore_ascii_case(b"trailers"))
+    list_members(values).all(|member| member.is_empty() || member.eq_ignore_ascii_case(b"trailers"))
 }
 
 fn is_protected_connection_option(name: &HeaderName) -> bool {
@@ -1759,6 +1760,24 @@ mod tests {
             "HTTP_TE",
         ] {
             assert_eq!(server_var(&context, name), None);
+        }
+
+        for (protocol, name, bytes) in [
+            ("HTTP/1.1", "connection", b"close,".as_slice()),
+            ("HTTP/1.1", "connection", b", x-remove ,, close"),
+            ("HTTP/1.1", "connection", b""),
+            ("HTTP/2.0", "te", b"trailers, "),
+            ("HTTP/2.0", "te", b""),
+        ] {
+            let mut value = if protocol == "HTTP/2.0" {
+                modern_frame_value(&root, &script, protocol)
+            } else {
+                frame_value(&root, &script)
+            };
+            add_header(&mut value, name, bytes);
+            let frame = serde_json::from_value(value).expect("request frame");
+            let mapped = execution_context(&frame);
+            assert!(mapped.is_ok(), "{name}: {mapped:?}");
         }
 
         let mut value = frame_value(&root, &script);
