@@ -45,21 +45,6 @@ cargo run --example basic_execution
 cargo run --example http_server
 ```
 
-### Running Benchmarks
-
-```bash
-cargo bench --bench sapi_performance
-```
-
-To compare against external PHP servers (binaries auto-detected on `PATH`,
-or set explicitly):
-
-```bash
-BENCH_FPM_BIN=/path/to/php-fpm \
-    BENCH_FRANKENPHP_BIN=/path/to/frankenphp \
-    cargo bench --bench sapi_comparison
-```
-
 ## Code Style
 
 - Run `cargo fmt` before committing
