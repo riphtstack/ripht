@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::thread;
 
 use ripht_build::{
-    BuildId, BuildSapi, BuildStore, PackageSourcePolicy, ResolvedArtifact, ResolvedArtifactKind,
-    RuntimeActivationMode, RuntimeBuildLock, RuntimeRecipe,
+    BuildActivationMode, BuildId, BuildSapi, BuildStore, PackageSourcePolicy, ResolvedArtifact,
+    ResolvedArtifactKind, RuntimeBuildLock, RuntimeRecipe,
 };
 use ripht_runtime_manifest::{
     BuiltExtension, BuiltExtensions, ExtensionInputs, LINK_PLAN_SCHEMA_VERSION, ProviderPin,
@@ -136,7 +136,7 @@ fn make_tree_writable(path: &Path) -> io::Result<()> {
 pub fn install_generation<E: Debug + Display>(
     store: &Path,
     validator: impl Fn(&Path) -> Result<(), E>,
-    activation: Option<RuntimeActivationMode>,
+    activation: Option<BuildActivationMode>,
     write: impl FnOnce(&Path),
 ) -> BuildId {
     let source = tempfile::tempdir().unwrap();
@@ -144,11 +144,18 @@ pub fn install_generation<E: Debug + Display>(
     write(source.path());
     fs::create_dir_all(store).unwrap();
 
-    BuildStore::open(store, validator)
-        .unwrap()
-        .install(source.path(), activation)
-        .unwrap()
-        .build_id
+    let store = BuildStore::open(store, validator).unwrap();
+    #[cfg(unix)]
+    let outcome = match activation {
+        Some(mode) => store.install_and_activate(source.path(), mode),
+        None => store.install(source.path()),
+    };
+    #[cfg(not(unix))]
+    let outcome = {
+        assert!(activation.is_none(), "activation is Unix-only");
+        store.install(source.path())
+    };
+    outcome.unwrap().build_id
 }
 
 /// A generation whose tree digest depends on `variant`.
@@ -369,7 +376,7 @@ fn write_generation(root: &Path, target: &str, worker: &[u8]) {
         .unwrap()
     }))
     .unwrap();
-    let build_lock = RuntimeBuildLock::new_with_resolved_extensions(
+    let build_lock = RuntimeBuildLock::new(
         &recipe,
         provider.clone(),
         closure.clone(),

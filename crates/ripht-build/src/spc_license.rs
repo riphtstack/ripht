@@ -39,8 +39,8 @@ use crate::windows_file::{
     FileSnapshot, file_metadata, snapshot, snapshot as cap_snapshot, symlink_metadata,
 };
 use crate::{
-    RuntimeBuildLock, RuntimeBuildLockError, RuntimeBuildLockJsonError,
-    RuntimePublicationInputsError, directory_sync, validate_runtime_publication_inputs,
+    BuildPublicationInputsError, RuntimeBuildLock, RuntimeBuildLockError,
+    RuntimeBuildLockJsonError, directory_sync, ensure_build_publication_inputs,
 };
 
 const SUMMARY_FILE: &str = "SUMMARY.json";
@@ -89,7 +89,7 @@ pub fn ingest_static_php_cli_licenses(
         RuntimeLicenseManifest::new(runtime_profile, build_lock.provider().clone(), entries)
             .map_err(StaticPhpCliLicenseError::Manifest)?;
 
-    validate_runtime_publication_inputs(build_lock, &manifest)?;
+    ensure_build_publication_inputs(build_lock, &manifest)?;
     validate_destination(&destination.directory, notices_root, &manifest)?;
     manifest
         .ensure_notices(runtime_profile, notices_root)
@@ -106,7 +106,7 @@ fn validate_inputs(
     build_lock: &RuntimeBuildLock,
     runtime_profile: &RuntimeProfile,
 ) -> Result<(), StaticPhpCliLicenseError> {
-    build_lock.validate()?;
+    build_lock.ensure_valid()?;
     runtime_profile
         .ensure_valid()
         .map_err(StaticPhpCliLicenseError::RuntimeProfile)?;
@@ -899,7 +899,7 @@ pub enum StaticPhpCliLicenseError {
     Manifest(#[source] LicenseManifestCreateError),
     /// The imported manifest does not match the resolved build lock.
     #[error("imported runtime licenses do not match the build lock: {0}")]
-    PublicationInputs(#[from] RuntimePublicationInputsError),
+    PublicationInputs(#[from] BuildPublicationInputsError),
     /// The clean notice bundle failed final validation.
     #[error("invalid imported runtime notice bundle: {0}")]
     Bundle(#[source] LicenseNoticesError),

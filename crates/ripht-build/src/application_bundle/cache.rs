@@ -203,7 +203,7 @@ impl ApplicationCache {
                 root: root.into(),
                 limits,
             };
-            let holds_bundle = super::trust::require_trusted_root(&cache.root).is_ok()
+            let holds_bundle = super::trust::ensure_trusted_root(&cache.root).is_ok()
                 && is_published(&cache.path_of(id))?;
 
             Ok(holds_bundle.then_some(cache))
@@ -300,7 +300,7 @@ impl ApplicationCache {
     /// tree differs from the manifest, and
     /// [`ApplicationBundleError::EntrypointMissing`] when the entrypoint is
     /// gone.
-    pub fn verify(
+    pub fn ensure_valid(
         &self,
         id: &ApplicationBundleId,
         manifest: &ApplicationManifest,
@@ -310,7 +310,7 @@ impl ApplicationCache {
             use crate::tree_identity::{TreeIdentityError, digest_directory};
 
             let path = self.path_of(id);
-            let directory = require_directory(&path)?;
+            let directory = ensure_directory(&path)?;
             let actual = digest_directory(&directory, &self.limits.tree_limits())?;
 
             if actual != manifest.tree_sha256() {
@@ -432,7 +432,7 @@ impl ApplicationCache {
             });
         }
 
-        require_entrypoint(stage.path(), manifest.entrypoint())?;
+        ensure_entrypoint(stage.path(), manifest.entrypoint())?;
 
         let id = reader.finish();
 
@@ -475,7 +475,7 @@ impl ApplicationCache {
                 stage.discard().map_err(|source| {
                     ApplicationBundleError::io("remove stage", stage_path, source)
                 })?;
-                require_directory(&destination)?;
+                ensure_directory(&destination)?;
 
                 Ok(self.application(id, ExtractionDisposition::Reused))
             }
@@ -517,7 +517,7 @@ fn is_published(path: &Path) -> Result<bool, ApplicationBundleError> {
 /// reads through it is reading the directory that was checked, not a later,
 /// separate resolution of `path`.
 #[cfg(unix)]
-fn require_directory(path: &Path) -> Result<Dir, ApplicationBundleError> {
+fn ensure_directory(path: &Path) -> Result<Dir, ApplicationBundleError> {
     open_trusted_entry(path)?.ok_or_else(|| {
         ApplicationBundleError::io(
             "inspect",
@@ -529,7 +529,7 @@ fn require_directory(path: &Path) -> Result<Dir, ApplicationBundleError> {
 
 /// Requires `entrypoint` to be a regular file under `root`.
 #[cfg(unix)]
-fn require_entrypoint(root: &Path, entrypoint: &str) -> Result<(), ApplicationBundleError> {
+fn ensure_entrypoint(root: &Path, entrypoint: &str) -> Result<(), ApplicationBundleError> {
     use std::io;
 
     let path = root.join(entrypoint);
@@ -551,7 +551,7 @@ fn require_entrypoint(root: &Path, entrypoint: &str) -> Result<(), ApplicationBu
 /// Requires `entrypoint` to be a regular file in the already-opened `directory`.
 ///
 /// Reads through `directory` instead of a fresh path resolution, so the file
-/// this checks is the same directory [`require_directory`] already verified
+/// this checks is the same directory [`ensure_directory`] already verified
 /// is trusted. `root` names that directory only for the error path.
 #[cfg(unix)]
 fn require_entrypoint_in(

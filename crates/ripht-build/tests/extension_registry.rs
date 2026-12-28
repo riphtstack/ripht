@@ -9,7 +9,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use ripht_build::{
-    BuildSapi, PackageSourcePolicy, RESOLVED_BUILD_LOCK_SCHEMA_VERSION,
+    BuildSapi, PackageSourcePolicy, RUNTIME_BUILD_LOCK_SCHEMA_VERSION,
     RUNTIME_RECIPE_SCHEMA_VERSION, ResolvedArtifact, ResolvedArtifactKind, RuntimeBuildLock,
     RuntimeBuildLockCreateError, RuntimeBuildLockError, RuntimeBuildLockJsonError,
     RuntimeBuildLockProfileError, RuntimeRecipe, StaticPhpCliOutput, StaticPhpCliOutputReadError,
@@ -187,10 +187,10 @@ fn read_output(root: &Path) -> StaticPhpCliOutput {
 }
 
 fn lock_from(output: &StaticPhpCliOutput) -> RuntimeBuildLock {
-    RuntimeBuildLock::new_with_resolved_extensions(
+    RuntimeBuildLock::new(
         &recipe(),
         provider(),
-        output.resolved_extensions().clone(),
+        output.built_extensions().clone(),
         output.artifacts().to_vec(),
     )
     .unwrap()
@@ -198,7 +198,7 @@ fn lock_from(output: &StaticPhpCliOutput) -> RuntimeBuildLock {
 
 fn record<'a>(output: &'a StaticPhpCliOutput, extension: &str) -> &'a BuiltExtension {
     output
-        .resolved_extensions()
+        .built_extensions()
         .iter()
         .find(|record| record.name() == extension)
         .unwrap()
@@ -212,7 +212,7 @@ fn selection_labels_requested_sources_and_closure_only_additions() {
 
     assert_eq!(
         output
-            .resolved_extensions()
+            .built_extensions()
             .iter()
             .map(|record| (record.name().as_str(), record.sources().to_vec()))
             .collect::<Vec<_>>(),
@@ -263,7 +263,7 @@ fn third_party_artifact_pins_the_digest_and_location_the_lock_holds() {
     assert_eq!(locked.sha256(), igbinary.sha256());
     assert_eq!(locked.location(), igbinary.location());
     assert!(record(&output, "zlib").artifact().is_none());
-    lock.validate_recipe(&recipe()).unwrap();
+    lock.ensure_recipe(&recipe()).unwrap();
 }
 
 #[test]
@@ -372,13 +372,8 @@ fn a_lock_refuses_an_extension_artifact_it_does_not_hold() {
     ])
     .unwrap();
     assert!(matches!(
-        RuntimeBuildLock::new_with_resolved_extensions(
-            &recipe(),
-            provider(),
-            closure,
-            output.artifacts().to_vec(),
-        )
-        .unwrap_err(),
+        RuntimeBuildLock::new(&recipe(), provider(), closure, output.artifacts().to_vec(),)
+            .unwrap_err(),
         RuntimeBuildLockCreateError::Lock(RuntimeBuildLockError::ExtensionArtifactNotLocked { .. })
     ));
 }
@@ -403,7 +398,7 @@ fn a_lock_refuses_sources_that_disagree_with_the_recipe() {
     .unwrap();
 
     assert!(matches!(
-        RuntimeBuildLock::new_with_resolved_extensions(
+        RuntimeBuildLock::new(
             &recipe(),
             provider(),
             closure,
@@ -442,10 +437,10 @@ fn a_profile_must_record_exactly_the_locked_closure() {
         .unwrap()
     };
 
-    lock.ensure_runtime_profile(&recipe, &profile(output.resolved_extensions().clone()))
+    lock.ensure_runtime_profile(&recipe, &profile(output.built_extensions().clone()))
         .unwrap();
 
-    let other_version = BuiltExtensions::new(output.resolved_extensions().iter().map(|record| {
+    let other_version = BuiltExtensions::new(output.built_extensions().iter().map(|record| {
         if record.name() == "zlib" {
             BuiltExtension::builtin(
                 record.name().clone(),
@@ -467,7 +462,7 @@ fn a_profile_must_record_exactly_the_locked_closure() {
 
 #[test]
 fn stale_schema_versions_are_refused_with_a_typed_error() {
-    assert_eq!(RESOLVED_BUILD_LOCK_SCHEMA_VERSION, 4);
+    assert_eq!(RUNTIME_BUILD_LOCK_SCHEMA_VERSION, 4);
     assert_eq!(RUNTIME_PROFILE_SCHEMA_VERSION, 5);
 
     let workspace = tempdir().unwrap();
@@ -726,7 +721,7 @@ fn probe_inputs() -> (RuntimeRecipe, RuntimeBuildLock) {
         BuiltExtension::builtin(name("zlib"), [ExtensionSource::Baseline], None).unwrap(),
     ])
     .unwrap();
-    let lock = RuntimeBuildLock::new_with_resolved_extensions(
+    let lock = RuntimeBuildLock::new(
         &recipe,
         ProviderPin::new(
             "static-php-cli",
@@ -864,7 +859,7 @@ fn probe_accepts_the_loaded_set_measured_on_a_real_static_prefix() {
     .sapi(BuildSapi::Embed)
     .build()
     .unwrap();
-    let lock = RuntimeBuildLock::new_with_resolved_extensions(
+    let lock = RuntimeBuildLock::new(
         &recipe,
         ProviderPin::new(
             "static-php-cli",

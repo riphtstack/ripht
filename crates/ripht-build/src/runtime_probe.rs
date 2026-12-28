@@ -149,7 +149,7 @@ pub(crate) fn validate_probe_output(
         })
         .collect::<BTreeSet<_>>();
     let mut expected = build_lock
-        .resolved_extensions()
+        .built_extensions()
         .iter()
         .map(|extension| extension.name().as_str())
         .chain(core_loaded_extensions(recipe.php_version()))

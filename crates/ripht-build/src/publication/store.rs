@@ -34,8 +34,8 @@ pub use ripht_runtime_manifest::{BuildName, BuildNameError, BuildSelection};
 use crate::tree_identity::{TreeIdentityError, TreeLimits};
 
 use super::{
-    BuildId, BuildIdError, RuntimeActivationMode, RuntimePublicationOutcome,
-    RuntimePublicationStoreError, io_error, unsafe_path,
+    BuildActivationMode, BuildId, BuildIdError, BuildPublicationOutcome,
+    BuildPublicationStoreError, io_error, unsafe_path,
 };
 #[cfg(unix)]
 use super::{
@@ -133,19 +133,19 @@ impl fmt::Display for BuildSelector {
     }
 }
 
-/// An invalid generation selector.
+/// An invalid build selector.
 #[derive(Debug, Error, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum BuildSelectorError {
     /// The selector has fewer than 12 or more than 64 characters.
-    #[error("generation selector must have 12 to 64 characters, got {length}")]
+    #[error("build selector must have 12 to 64 characters, got {length}")]
     Length {
         /// The selector length in bytes.
         length: usize,
     },
 
     /// The selector contains a character other than `0-9` and `a-f`.
-    #[error("generation selector must be lowercase hex, got `{value}`")]
+    #[error("build selector must be lowercase hex, got `{value}`")]
     NotLowercaseHex {
         /// The rejected selector.
         value: String,
@@ -154,7 +154,7 @@ pub enum BuildSelectorError {
 
 /// How much work a read does per generation.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum RuntimeVerification {
+pub enum BuildVerificationMode {
     /// Classify each tree from its metadata alone; hash nothing.
     #[default]
     Structural,
@@ -218,7 +218,7 @@ impl fmt::Display for BuildState {
     }
 }
 
-/// The outcome of re-checking one generation under [`RuntimeVerification::Full`].
+/// The outcome of re-checking one generation under [`BuildVerificationMode::Full`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BuildVerification {
     /// The validator accepted the tree and its digest equals its id.
@@ -252,7 +252,7 @@ pub struct BuildEntry {
     /// Whether `current` names this generation.
     pub selected: bool,
 
-    /// The re-check outcome, present only under [`RuntimeVerification::Full`] for a
+    /// The re-check outcome, present only under [`BuildVerificationMode::Full`] for a
     /// ready generation.
     pub verification: Option<BuildVerification>,
 }
@@ -296,7 +296,7 @@ pub struct BuildStoreListing {
 
 /// Whether [`BuildStore::select`] moved `current`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RuntimeSelectDisposition {
+pub enum BuildSelectDisposition {
     /// `current` now names the generation.
     Switched,
 
@@ -306,7 +306,7 @@ pub enum RuntimeSelectDisposition {
 
 /// The result of [`BuildStore::select`].
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RuntimeSelectOutcome {
+pub struct BuildSelectOutcome {
     /// The selected generation.
     pub build_id: BuildId,
 
@@ -315,31 +315,42 @@ pub struct RuntimeSelectOutcome {
     pub previous: CurrentBuild,
 
     /// Whether `current` moved.
-    pub disposition: RuntimeSelectDisposition,
+    pub disposition: BuildSelectDisposition,
 }
 
-/// Options for [`BuildStore::gc`].
+/// Options for [`BuildStore::clean`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct RuntimeGcOptions {
+pub enum BuildCleanMode {
+    /// Apply deletions and finish pending transactions.
+    #[default]
+    Apply,
+
     /// Report what a collection would do and change nothing.
     ///
     /// A dry run takes no publisher lock and runs no recovery, so it does not
     /// resume pending transactions, and a transaction that would move `current`
-    /// can change what a real collection keeps. [`RuntimeGcReport::pending_transactions`]
+    /// can change what a real collection keeps. [`BuildCleanReport::pending_transactions`]
     /// counts them.
     ///
     /// Without the publisher lock, a generation that is not yet frozen may be one
     /// a publisher is finishing, so a dry run leaves it out of the report instead
-    /// of listing it as retired. To tell whether each remaining generation is in
+    /// of listing it as removed. To tell whether each remaining generation is in
     /// use, a dry run takes and at once releases an exclusive `flock` on its
     /// directory; a lease acquired in that instant sees the lock, waits, and
     /// retries.
-    pub dry_run: bool,
+    DryRun,
+}
+
+impl BuildCleanMode {
+    /// Returns `true` when this mode previews deletions without modifying the store.
+    pub const fn is_dry_run(self) -> bool {
+        matches!(self, Self::DryRun)
+    }
 }
 
 /// Why [`BuildStore::gc`] kept a generation.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum RuntimeGcKeepReason {
+pub enum BuildKeepReason {
     /// The default selection or `current` names it.
     Current,
 
@@ -359,7 +370,7 @@ pub enum RuntimeGcKeepReason {
     },
 }
 
-impl RuntimeGcKeepReason {
+impl BuildKeepReason {
     /// The stable snake_case name `ripht` emits as a kept generation's `reason`.
     pub fn code(&self) -> &'static str {
         match self {
@@ -381,17 +392,17 @@ impl RuntimeGcKeepReason {
 
 /// A generation that [`BuildStore::gc`] kept.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RuntimeGcKept {
+pub struct KeptBuild {
     /// The kept generation.
     pub build_id: BuildId,
 
     /// Why it was kept.
-    pub reason: RuntimeGcKeepReason,
+    pub reason: BuildKeepReason,
 }
 
 /// What happened to a `.retired-*` entry that an earlier collection left behind.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RuntimeGcLeftoverOutcome {
+pub enum CleanLeftoverOutcome {
     /// It was thawed and deleted.
     Removed,
 
@@ -406,7 +417,7 @@ pub enum RuntimeGcLeftoverOutcome {
     Leased,
 }
 
-impl RuntimeGcLeftoverOutcome {
+impl CleanLeftoverOutcome {
     /// The stable snake_case name `ripht` emits as a leftover's `outcome`.
     pub fn code(self) -> &'static str {
         match self {
@@ -419,35 +430,42 @@ impl RuntimeGcLeftoverOutcome {
 
 /// A `.retired-*` entry left by an interrupted collection.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RuntimeGcLeftover {
+pub struct CleanLeftover {
     /// The directory name inside `generations/`.
     pub name: String,
 
     /// What the collection did with it.
-    pub outcome: RuntimeGcLeftoverOutcome,
+    pub outcome: CleanLeftoverOutcome,
 }
 
-/// What [`BuildStore::gc`] did, or under a dry run would do.
+/// What [`BuildStore::clean`] did, or under a dry run would do.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RuntimeGcReport {
-    /// Whether nothing was changed.
-    pub dry_run: bool,
+pub struct BuildCleanReport {
+    /// Whether changes were applied or only previewed.
+    pub mode: BuildCleanMode,
 
     /// The `current` pointer the collection protected.
     pub current: CurrentBuild,
 
-    /// Generations retired and deleted, or under a dry run that would be.
-    pub retired: Vec<BuildId>,
+    /// Builds removed, or under a dry run that would be.
+    pub removed: Vec<BuildId>,
 
     /// Generations kept, with the reason.
-    pub kept: Vec<RuntimeGcKept>,
+    pub kept: Vec<KeptBuild>,
 
     /// `.retired-*` entries from an interrupted collection.
-    pub leftovers: Vec<RuntimeGcLeftover>,
+    pub leftovers: Vec<CleanLeftover>,
 
     /// Entries in `transactions/` at the time of a dry run; always 0 after a real
     /// collection, which resumes them first.
     pub pending_transactions: usize,
+}
+
+impl BuildCleanReport {
+    /// Returns `true` when nothing was changed on disk.
+    pub const fn is_dry_run(&self) -> bool {
+        self.mode.is_dry_run()
+    }
 }
 
 /// A shared lock on a generation directory.
@@ -502,7 +520,7 @@ impl BuildLease {
 
     /// Creates or reuses the generation's php-named entry point.
     #[cfg(unix)]
-    pub fn php_entry(&self) -> Result<PathBuf, RuntimePublicationStoreError> {
+    pub fn php_entry(&self) -> Result<PathBuf, BuildPublicationStoreError> {
         lease::php_entry(self)
     }
 
@@ -534,19 +552,19 @@ impl BuildLease {
     }
 }
 
-/// A runtime store failure, preserving the caller's validation error type.
+/// A build store failure, preserving the caller's validation error type.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum BuildStoreError<E> {
     /// Storage, transaction recovery, or the publisher lock failed.
     ///
     /// On a platform without Unix symbolic links and locks this is
-    /// [`RuntimePublicationStoreError::UnsupportedPlatform`].
+    /// [`BuildPublicationStoreError::UnsupportedPlatform`].
     #[error(transparent)]
-    Storage(#[from] RuntimePublicationStoreError),
+    Storage(#[from] BuildPublicationStoreError),
 
     /// The caller-supplied validator rejected a runtime tree.
-    #[error("runtime generation validation failed for {path}: {source}")]
+    #[error("PHP build validation failed for {path}: {source}")]
     Validation {
         /// The tree supplied to the validator.
         path: PathBuf,
@@ -572,7 +590,7 @@ pub enum BuildStoreError<E> {
     Digest(#[from] BuildIdError),
 
     /// No generation matches the selector.
-    #[error("no runtime generation matches `{selector}`")]
+    #[error("no PHP build matches `{selector}`")]
     NotFound {
         /// The selector that matched nothing.
         selector: String,
@@ -580,7 +598,7 @@ pub enum BuildStoreError<E> {
 
     /// More than one generation matches the selector.
     #[error(
-        "`{selector}` matches {} runtime generations: {}",
+        "`{selector}` matches {} PHP builds: {}",
         .candidates.len(),
         .candidates.iter().map(BuildId::as_str).collect::<Vec<_>>().join(", ")
     )]
@@ -637,14 +655,14 @@ pub enum BuildStoreError<E> {
     },
 
     /// The generation directory does not exist.
-    #[error("runtime generation {build_id} does not exist")]
+    #[error("PHP build {build_id} does not exist")]
     BuildMissing {
         /// The missing generation.
         build_id: BuildId,
     },
 
     /// The generation is not a ready, frozen tree.
-    #[error("runtime generation {build_id} is not ready: {state}")]
+    #[error("PHP build {build_id} is not ready: {state}")]
     BuildNotReady {
         /// The generation that cannot be used.
         build_id: BuildId,
@@ -654,7 +672,7 @@ pub enum BuildStoreError<E> {
     },
 
     /// A generation's tree does not hash to its directory name.
-    #[error("runtime generation {build_id} has the content digest {actual}")]
+    #[error("PHP build {build_id} has the content digest {actual}")]
     IdentityMismatch {
         /// The generation name.
         build_id: BuildId,
@@ -664,7 +682,7 @@ pub enum BuildStoreError<E> {
     },
 
     /// The store has no current generation to lease.
-    #[error("the runtime store has no current generation")]
+    #[error("the build store has no current generation")]
     NoCurrentBuild,
 
     /// `current` cannot be read as a pointer to a generation.
@@ -704,11 +722,11 @@ impl<E> BuildStoreError<E> {
         "build_name_version_mismatch",
         "build_not_found",
         "current_unusable",
-        "runtime_identity_mismatch",
-        "runtime_invalid",
-        "runtime_not_found",
-        "runtime_not_ready",
-        "runtime_tree_invalid",
+        "build_identity_mismatch",
+        "build_invalid",
+        "build_not_found",
+        "build_not_ready",
+        "build_tree_invalid",
         "selector_ambiguous",
         "store_busy",
         "store_failed",
@@ -719,11 +737,11 @@ impl<E> BuildStoreError<E> {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Storage(error) => error.code(),
-            Self::Validation { .. } => "runtime_invalid",
+            Self::Validation { .. } => "build_invalid",
             #[cfg(any(unix, windows))]
-            Self::Identity { .. } => "runtime_tree_invalid",
-            Self::Digest(_) => "runtime_tree_invalid",
-            Self::NotFound { .. } | Self::BuildMissing { .. } => "runtime_not_found",
+            Self::Identity { .. } => "build_tree_invalid",
+            Self::Digest(_) => "build_tree_invalid",
+            Self::NotFound { .. } | Self::BuildMissing { .. } => "build_not_found",
             Self::BuildNotFound { .. } => "build_not_found",
             Self::BuildNameReserved { .. } => "build_name_reserved",
             Self::BuildNameTaken { .. } => "build_name_taken",
@@ -731,8 +749,8 @@ impl<E> BuildStoreError<E> {
             Self::BuildChanged { .. } => "build_changed",
             Self::BuildIsDefault { .. } => "build_is_default",
             Self::Ambiguous { .. } => "selector_ambiguous",
-            Self::BuildNotReady { .. } => "runtime_not_ready",
-            Self::IdentityMismatch { .. } => "runtime_identity_mismatch",
+            Self::BuildNotReady { .. } => "build_not_ready",
+            Self::IdentityMismatch { .. } => "build_identity_mismatch",
             Self::NoCurrentBuild | Self::CurrentUnusable { .. } => "current_unusable",
             Self::LeaseContended => "store_busy",
             Self::NetworkFilesystem { .. } => "store_unsupported",
@@ -740,7 +758,7 @@ impl<E> BuildStoreError<E> {
     }
 }
 
-/// A local, content-addressed store of static PHP runtime generations.
+/// A local, content-addressed store of static PHP PHP builds.
 ///
 /// `BuildStore` manages the PHP builds installed by `ripht setup`, `ripht use`,
 /// `ripht add`, and `ripht builds`. Each generation is frozen read-only under
@@ -757,7 +775,7 @@ impl<E> BuildStoreError<E> {
 /// # Example: opening a store and listing builds
 ///
 /// ```rust
-/// use ripht_build::{BuildName, BuildStore, CurrentBuild, RuntimeVerification};
+/// use ripht_build::{BuildName, BuildStore, CurrentBuild, BuildVerificationMode};
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let temp = tempfile::tempdir()?;
@@ -766,7 +784,7 @@ impl<E> BuildStoreError<E> {
 ///     |_tree| -> std::io::Result<()> { Ok(()) },
 /// )?;
 ///
-/// let listing = store.list(RuntimeVerification::Structural)?;
+/// let listing = store.list(BuildVerificationMode::Structural)?;
 /// assert_eq!(listing.current, CurrentBuild::Absent);
 /// assert!(listing.builds.is_empty());
 ///
@@ -802,7 +820,7 @@ impl<E> BuildStoreError<E> {
 /// The store computes each generation's [`BuildId`] from the canonical tree
 /// digest (`tree_sha256`) of the complete tree in lowercase hex. A generation
 /// whose directory carries a different id is flagged as
-/// [`BuildVerification::IdentityMismatch`] under [`RuntimeVerification::Full`]
+/// [`BuildVerification::IdentityMismatch`] under [`BuildVerificationMode::Full`]
 /// and rejected by [`Self::select`].
 ///
 /// # Windows differences
@@ -812,7 +830,7 @@ impl<E> BuildStoreError<E> {
 ///   `FILE_ATTRIBUTE_READONLY`, and `.exe` files count as executable in the
 ///   tree digest (so Windows and Unix [`BuildId`] values are never compared).
 /// - [`Self::select`] and an activating [`Self::install`] return
-///   [`RuntimePublicationStoreError::UnsupportedPlatform`]; use
+///   [`BuildPublicationStoreError::UnsupportedPlatform`]; use
 ///   [`Self::select_named`] and [`Self::acquire_lease`] instead.
 /// - Leases open the generation directory without `FILE_SHARE_DELETE`, so
 ///   Windows refuses to rename or delete an in-use build.
@@ -878,7 +896,7 @@ where
     }
 
     /// Returns the directory that holds generation `id`, whether or not it exists.
-    pub fn generation_path(&self, id: &BuildId) -> PathBuf {
+    pub fn build_path(&self, id: &BuildId) -> PathBuf {
         self.root
             .join(super::GENERATIONS_DIRECTORY)
             .join(id.as_str())
@@ -887,7 +905,7 @@ where
     /// Lists every generation without changing the store.
     pub fn list(
         &self,
-        verification: RuntimeVerification,
+        verification: BuildVerificationMode,
     ) -> Result<BuildStoreListing, BuildStoreError<E>> {
         #[cfg(any(unix, windows))]
         {
@@ -906,7 +924,7 @@ where
     pub fn show(
         &self,
         selector: &BuildSelector,
-        verification: RuntimeVerification,
+        verification: BuildVerificationMode,
     ) -> Result<BuildEntry, BuildStoreError<E>> {
         #[cfg(any(unix, windows))]
         {
@@ -932,30 +950,28 @@ where
     /// anything is published.
     ///
     /// The lock is taken here, after the source exists, and released on return.
-    pub fn install(
-        &self,
-        source: &Path,
-        activation: Option<RuntimeActivationMode>,
-    ) -> Result<RuntimePublicationOutcome, BuildStoreError<E>> {
-        #[cfg(unix)]
+    pub fn install(&self, source: &Path) -> Result<BuildPublicationOutcome, BuildStoreError<E>> {
+        #[cfg(any(unix, windows))]
         {
-            publishing::install(&self.root, &self.validator, source, activation)
-        }
-
-        #[cfg(windows)]
-        {
-            match activation {
-                Some(_) => Err(unsupported()),
-                None => publishing::install(&self.root, &self.validator, source, None),
-            }
+            publishing::install(&self.root, &self.validator, source, None)
         }
 
         #[cfg(not(any(unix, windows)))]
         {
-            let _ = (source, activation);
+            let _ = source;
 
             Err(unsupported())
         }
+    }
+
+    /// Installs a build and activates it as `current` under one store lock.
+    #[cfg(unix)]
+    pub fn install_and_activate(
+        &self,
+        source: &Path,
+        mode: BuildActivationMode,
+    ) -> Result<BuildPublicationOutcome, BuildStoreError<E>> {
+        publishing::install(&self.root, &self.validator, source, Some(mode))
     }
 
     /// Installs a generation and records an unused name under one store lock.
@@ -966,7 +982,7 @@ where
         &self,
         source: &Path,
         name: &BuildName,
-    ) -> Result<RuntimePublicationOutcome, BuildStoreError<E>> {
+    ) -> Result<BuildPublicationOutcome, BuildStoreError<E>> {
         publishing::install_with_name(&self.root, &self.validator, source, None, Some(name))
     }
 
@@ -974,12 +990,12 @@ where
     ///
     /// This is the acquisition mode for repairing a damaged store: the outgoing
     /// generation is never revalidated, so a corrupt or tampered `current` is
-    /// replaced and reported in [`RuntimeSelectOutcome::previous`]. The target
+    /// replaced and reported in [`BuildSelectOutcome::previous`]. The target
     /// must be ready and must hash to its name.
     pub fn select(
         &self,
         selector: &BuildSelector,
-    ) -> Result<RuntimeSelectOutcome, BuildStoreError<E>> {
+    ) -> Result<BuildSelectOutcome, BuildStoreError<E>> {
         #[cfg(unix)]
         {
             publishing::select(&self.root, &self.validator, selector)
@@ -998,7 +1014,7 @@ where
     /// The generation is frozen and is the one `current` names when the lease is
     /// returned. It is not revalidated: pass [`BuildLease::path`] to the
     /// consumer's own validator.
-    pub fn acquire_lease(&self) -> Result<BuildLease, BuildStoreError<E>> {
+    pub fn lease_current(&self) -> Result<BuildLease, BuildStoreError<E>> {
         #[cfg(unix)]
         {
             lease::acquire_current(&self.root)
@@ -1129,7 +1145,7 @@ where
     }
 
     /// Leases a build by exact name or by PHP branch, such as `8.5`.
-    pub fn acquire_named(&self, name: &BuildName) -> Result<BuildLease, BuildStoreError<E>> {
+    pub fn lease_named(&self, name: &BuildName) -> Result<BuildLease, BuildStoreError<E>> {
         #[cfg(any(unix, windows))]
         {
             named::acquire(&self.root, name, lease::LeaseCheck::Tree)
@@ -1142,7 +1158,7 @@ where
     }
 
     /// Leases one immutable generation by its full content id.
-    pub fn acquire_build(&self, id: &BuildId) -> Result<BuildLease, BuildStoreError<E>> {
+    pub fn lease_build(&self, id: &BuildId) -> Result<BuildLease, BuildStoreError<E>> {
         #[cfg(any(unix, windows))]
         {
             lease::acquire_build(&self.root, id, lease::LeaseCheck::Tree)
@@ -1156,7 +1172,7 @@ where
 
     /// Leases the named default build after validating its frozen tree.
     #[cfg(any(unix, windows))]
-    pub fn acquire_default(&self) -> Result<Option<BuildLease>, BuildStoreError<E>> {
+    pub fn lease_default(&self) -> Result<Option<BuildLease>, BuildStoreError<E>> {
         named::acquire_default(&self.root, lease::LeaseCheck::Tree)
     }
 
@@ -1174,7 +1190,7 @@ where
 
     /// Leases one generation's worker, checking the frozen root and executable.
     #[cfg(any(unix, windows))]
-    pub fn lease_worker(&self, id: &BuildId) -> Result<BuildLease, BuildStoreError<E>> {
+    pub fn lease_build_worker(&self, id: &BuildId) -> Result<BuildLease, BuildStoreError<E>> {
         lease::acquire_build(&self.root, id, lease::LeaseCheck::Worker)
     }
 
@@ -1202,18 +1218,18 @@ where
     ///
     /// On Windows, another program holding a generation's folder open without
     /// sharing delete, such as Explorer, keeps it as
-    /// [`RuntimeGcKeepReason::Leased`], and a retired directory whose files are
+    /// [`BuildKeepReason::Leased`], and a retired directory whose files are
     /// still in use, such as a running `worker.exe`, stays for a later
     /// collection. Neither stops the collection.
-    pub fn gc(&self, options: RuntimeGcOptions) -> Result<RuntimeGcReport, BuildStoreError<E>> {
+    pub fn clean(&self, mode: BuildCleanMode) -> Result<BuildCleanReport, BuildStoreError<E>> {
         #[cfg(any(unix, windows))]
         {
-            gc::collect(&self.root, &self.validator, options)
+            gc::collect(&self.root, &self.validator, mode)
         }
 
         #[cfg(not(any(unix, windows)))]
         {
-            let _ = options;
+            let _ = mode;
 
             Err(unsupported())
         }
@@ -1222,5 +1238,5 @@ where
 
 #[cfg(not(unix))]
 fn unsupported<E>() -> BuildStoreError<E> {
-    RuntimePublicationStoreError::UnsupportedPlatform.into()
+    BuildPublicationStoreError::UnsupportedPlatform.into()
 }

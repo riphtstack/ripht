@@ -38,7 +38,7 @@ pub(super) fn is_trusted(owner: u32, mode: u32, effective_uid: u32) -> bool {
 
 /// Requires the directory `root` resolves to to be private to this process's
 /// effective user.
-pub(super) fn require_trusted_root(root: &Path) -> Result<(), ApplicationBundleError> {
+pub(super) fn ensure_trusted_root(root: &Path) -> Result<(), ApplicationBundleError> {
     let metadata = fs::metadata(root).map_err(|source| ApplicationBundleError::CacheRoot {
         path: root.to_path_buf(),
         source,
@@ -59,7 +59,7 @@ pub(super) fn require_trusted_root(root: &Path) -> Result<(), ApplicationBundleE
 
 /// Requires a bundle directory, described by `metadata` from an `lstat` of
 /// `path`, to be private to this process's effective user.
-pub(super) fn require_trusted_entry(
+pub(super) fn ensure_trusted_entry(
     path: &Path,
     metadata: &Metadata,
 ) -> Result<(), ApplicationBundleError> {
@@ -82,7 +82,7 @@ pub(super) fn require_trusted_entry(
 /// caller to read from.
 ///
 /// Trust is decided from an `lstat` of `path`, exactly as
-/// [`require_trusted_entry`] decides it. Deciding trust from that `lstat` and
+/// [`ensure_trusted_entry`] decides it. Deciding trust from that `lstat` and
 /// then reading the directory through a later, separate open of the same path
 /// would let a directory planted between the two resolutions pass the check
 /// and be read anyway. This function instead opens the directory once trust
@@ -105,12 +105,12 @@ pub(super) fn open_trusted_entry(path: &Path) -> Result<Option<Dir>, Application
         });
     }
 
-    require_trusted_entry(path, &before)?;
+    ensure_trusted_entry(path, &before)?;
 
     let directory = Dir::open_ambient_dir(path, ambient_authority())
         .map_err(|source| ApplicationBundleError::io("open", path, source))?;
 
-    confirm_same_entity(path, &before, &directory)?;
+    ensure_same_entity(path, &before, &directory)?;
 
     Ok(Some(directory))
 }
@@ -121,7 +121,7 @@ pub(super) fn open_trusted_entry(path: &Path) -> Result<Option<Dir>, Application
 /// `before` comes from the `lstat` that decided trust; `directory` is the
 /// handle opened afterward. A mismatch means the path was replaced between
 /// the two, which is exactly the swap [`open_trusted_entry`] exists to catch.
-fn confirm_same_entity(
+fn ensure_same_entity(
     path: &Path,
     before: &Metadata,
     directory: &Dir,
@@ -212,7 +212,7 @@ mod tests {
         let before = fs::symlink_metadata(checked.path()).unwrap();
         let directory = Dir::open_ambient_dir(opened.path(), ambient_authority()).unwrap();
 
-        let error = confirm_same_entity(checked.path(), &before, &directory).unwrap_err();
+        let error = ensure_same_entity(checked.path(), &before, &directory).unwrap_err();
 
         assert!(matches!(
             error,
@@ -226,6 +226,6 @@ mod tests {
         let before = fs::symlink_metadata(dir.path()).unwrap();
         let directory = Dir::open_ambient_dir(dir.path(), ambient_authority()).unwrap();
 
-        confirm_same_entity(dir.path(), &before, &directory).unwrap();
+        ensure_same_entity(dir.path(), &before, &directory).unwrap();
     }
 }

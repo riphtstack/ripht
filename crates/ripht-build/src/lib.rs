@@ -115,7 +115,7 @@ pub use application_bundle::{
     ExtractedApplication, ExtractionDisposition,
 };
 pub use build_lock::{
-    RESOLVED_BUILD_LOCK_SCHEMA_VERSION, ResolvedArtifact, ResolvedArtifactKind, RuntimeBuildLock,
+    RUNTIME_BUILD_LOCK_SCHEMA_VERSION, ResolvedArtifact, ResolvedArtifactKind, RuntimeBuildLock,
     RuntimeBuildLockCreateError, RuntimeBuildLockError, RuntimeBuildLockJsonError,
     RuntimeBuildLockProfileError, RuntimeBuildLockRecipeError,
 };
@@ -134,13 +134,13 @@ pub use provider::{
 #[cfg(any(unix, windows))]
 pub use provider_output::{ProviderOutputError, StaticPhpCliOutput, source_build_lock};
 pub use publication::{
-    BuildEntry, BuildId, BuildIdError, BuildLease, BuildName, BuildNameError, BuildSelection,
-    BuildSelector, BuildSelectorError, BuildState, BuildStore, BuildStoreError, BuildStoreListing,
-    BuildVerification, CurrentBuild, RuntimeActivationMode, RuntimeGcKeepReason, RuntimeGcKept,
-    RuntimeGcLeftover, RuntimeGcLeftoverOutcome, RuntimeGcOptions, RuntimeGcReport,
-    RuntimePublicationDisposition, RuntimePublicationInputsError, RuntimePublicationOutcome,
-    RuntimePublicationStoreError, RuntimeSelectDisposition, RuntimeSelectOutcome,
-    RuntimeVerification, validate_runtime_publication_inputs,
+    BuildActivationMode, BuildCleanMode, BuildCleanReport, BuildEntry, BuildId, BuildIdError,
+    BuildKeepReason, BuildLease, BuildName, BuildNameError, BuildPublicationDisposition,
+    BuildPublicationInputsError, BuildPublicationOutcome, BuildPublicationStoreError,
+    BuildSelectDisposition, BuildSelectOutcome, BuildSelection, BuildSelector, BuildSelectorError,
+    BuildState, BuildStore, BuildStoreError, BuildStoreListing, BuildVerification,
+    BuildVerificationMode, CleanLeftover, CleanLeftoverOutcome, CurrentBuild, KeptBuild,
+    ensure_build_publication_inputs,
 };
 pub use recipe::{
     BuildSapi, PackageSourcePolicy, PhpConfigurationLayout, RUNTIME_RECIPE_SCHEMA_VERSION,
@@ -148,7 +148,7 @@ pub use recipe::{
     SourceOverride,
 };
 #[cfg(any(unix, windows))]
-pub use runtime_build::{BuildTree, RuntimeAssemblyError};
+pub use runtime_build::{BuildTree, BuildTreeError};
 #[cfg(windows)]
 pub use runtime_probe::RuntimeProbeError;
 #[cfg(all(unix, feature = "custom-build"))]

@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use super::error::ApplicationBundleError;
 use super::id::ApplicationBundleId;
-use super::trust::require_trusted_root;
+use super::trust::ensure_trusted_root;
 
 const STAGE_PREFIX: &str = ".stage-";
 const LOCK_SUFFIX: &str = ".lock";
@@ -40,7 +40,7 @@ pub(super) fn prepare_root(root: &Path) -> Result<(), ApplicationBundleError> {
         .create(root)
         .map_err(root_error)?;
 
-    require_trusted_root(root)?;
+    ensure_trusted_root(root)?;
 
     tempfile::Builder::new()
         .prefix(".probe-")

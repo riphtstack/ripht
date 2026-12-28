@@ -475,7 +475,7 @@ fn builds_verify_reports_that_php_build_files_have_changed() {
 fn add_refuses_a_directory_without_a_php_build() {
     let fixture = Fixture::new();
     let report = fixture.json(&["add", "."], false);
-    assert_eq!(report["error"]["code"], "runtime_invalid");
+    assert_eq!(report["error"]["code"], "build_invalid");
     assert!(!fixture.store().exists());
 }
 

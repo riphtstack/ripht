@@ -30,7 +30,7 @@ use crate::directory_sync;
 
 #[cfg(windows)]
 use super::lease::{ExclusiveLock, is_in_use, lock_exclusive};
-use super::lease::{is_not_found, require_local};
+use super::lease::{ensure_local_filesystem, is_not_found};
 use super::named::{read_names, read_selection};
 use super::publishing::{identity_validator, publication_error};
 use super::reader::{
@@ -38,12 +38,12 @@ use super::reader::{
     read_pointer_view,
 };
 use super::store::{
-    BuildState, BuildStoreError, CurrentBuild, RuntimeGcKeepReason, RuntimeGcKept,
-    RuntimeGcLeftover, RuntimeGcLeftoverOutcome, RuntimeGcOptions, RuntimeGcReport,
+    BuildCleanMode, BuildCleanReport, BuildKeepReason, BuildState, BuildStoreError, CleanLeftover,
+    CleanLeftoverOutcome, CurrentBuild, KeptBuild,
 };
 use super::{
-    Acquisition, BuildId, BuildPublicationStore, CurrentPointer, GENERATIONS_DIRECTORY, LockWait,
-    RuntimePublicationStoreError, io_error, open_child_directory, read_directory_names,
+    Acquisition, BuildId, BuildPublicationStore, BuildPublicationStoreError, CurrentPointer,
+    GENERATIONS_DIRECTORY, LockWait, io_error, open_child_directory, read_directory_names,
     sync_cap_directory, unsafe_path, verify_opened_directory,
 };
 
@@ -72,8 +72,8 @@ type Interrupt<'a> = &'a mut dyn FnMut(GcStep) -> io::Result<()>;
 pub(super) fn collect<V, E>(
     root: &Path,
     validator: &V,
-    options: RuntimeGcOptions,
-) -> Result<RuntimeGcReport, BuildStoreError<E>>
+    options: BuildCleanMode,
+) -> Result<BuildCleanReport, BuildStoreError<E>>
 where
     V: Fn(&Path) -> Result<(), E>,
 {
@@ -85,24 +85,25 @@ where
 pub(super) fn collect_with<V, E>(
     root: &Path,
     validator: &V,
-    options: RuntimeGcOptions,
+    options: BuildCleanMode,
     interrupt: Interrupt<'_>,
-) -> Result<RuntimeGcReport, BuildStoreError<E>>
+) -> Result<BuildCleanReport, BuildStoreError<E>>
 where
     V: Fn(&Path) -> Result<(), E>,
 {
+    let dry_run = options.is_dry_run();
     let Some(root_dir) = open_root(root)? else {
-        return Ok(RuntimeGcReport {
-            dry_run: options.dry_run,
+        return Ok(BuildCleanReport {
+            mode: options,
             current: CurrentBuild::Absent,
-            retired: Vec::new(),
+            removed: Vec::new(),
             kept: Vec::new(),
             leftovers: Vec::new(),
             pending_transactions: 0,
         });
     };
     let generations_path = root.join(GENERATIONS_DIRECTORY);
-    let publisher = if options.dry_run {
+    let publisher = if dry_run {
         None
     } else {
         let store = BuildPublicationStore::open(root)?;
@@ -117,7 +118,7 @@ where
                 .map_err(publication_error)?,
         )
     };
-    let pending_transactions = if options.dry_run {
+    let pending_transactions = if dry_run {
         count_transactions(&root_dir, root)?
     } else {
         0
@@ -135,10 +136,10 @@ where
     let default = read_selection(root, &root_dir)?.map(|selection| selection.build_id);
     let registered = read_names(root, &root_dir)?;
     let named_ids: BTreeSet<_> = registered.values().collect();
-    let mut report = RuntimeGcReport {
-        dry_run: options.dry_run,
+    let mut report = BuildCleanReport {
+        mode: options,
         current,
-        retired: Vec::new(),
+        removed: Vec::new(),
         kept: Vec::new(),
         leftovers: Vec::new(),
         pending_transactions,
@@ -149,7 +150,7 @@ where
         return Ok(report);
     };
 
-    require_local(
+    ensure_local_filesystem(
         &directory_sync::readable_directory(&generations)
             .map_err(|source| io_error("open generations directory", &generations_path, source))?,
         &generations_path,
@@ -162,16 +163,11 @@ where
             .to_str()
             .is_some_and(|name| name.starts_with(RETIRED_PREFIX))
         {
-            let outcome = finish_leftover(
-                &generations,
-                &generations_path,
-                name,
-                options.dry_run,
-                interrupt,
-            )?;
+            let outcome =
+                finish_leftover(&generations, &generations_path, name, dry_run, interrupt)?;
 
             if let Some(outcome) = outcome {
-                report.leftovers.push(RuntimeGcLeftover {
+                report.leftovers.push(CleanLeftover {
                     name: name.to_string_lossy().into_owned(),
                     outcome,
                 });
@@ -188,37 +184,31 @@ where
         };
 
         let reason = if protected.as_ref() == Some(&id) || default.as_ref() == Some(&id) {
-            Some(RuntimeGcKeepReason::Current)
+            Some(BuildKeepReason::Current)
         } else if named_ids.contains(&id) {
-            Some(RuntimeGcKeepReason::Named)
+            Some(BuildKeepReason::Named)
         } else {
             None
         };
         if let Some(reason) = reason {
-            report.kept.push(RuntimeGcKept {
+            report.kept.push(KeptBuild {
                 build_id: id,
                 reason,
             });
             continue;
         }
 
-        match collect_generation(
-            &generations,
-            &generations_path,
-            &id,
-            options.dry_run,
-            interrupt,
-        )? {
-            Collection::Retired => report.retired.push(id),
+        match collect_generation(&generations, &generations_path, &id, dry_run, interrupt)? {
+            Collection::Retired => report.removed.push(id),
             #[cfg(windows)]
             Collection::RetiredInUse(retired) => {
-                report.retired.push(id);
-                report.leftovers.push(RuntimeGcLeftover {
+                report.removed.push(id);
+                report.leftovers.push(CleanLeftover {
                     name: retired.to_string_lossy().into_owned(),
-                    outcome: RuntimeGcLeftoverOutcome::Leased,
+                    outcome: CleanLeftoverOutcome::Leased,
                 });
             }
-            Collection::Kept(reason) => report.kept.push(RuntimeGcKept {
+            Collection::Kept(reason) => report.kept.push(KeptBuild {
                 build_id: id,
                 reason,
             }),
@@ -238,7 +228,7 @@ enum Collection {
     #[cfg(windows)]
     RetiredInUse(OsString),
 
-    Kept(RuntimeGcKeepReason),
+    Kept(BuildKeepReason),
     Vanished,
 
     /// Not reported: a dry run found the generation unfrozen.
@@ -252,14 +242,14 @@ fn collect_generation(
     id: &BuildId,
     dry_run: bool,
     interrupt: Interrupt<'_>,
-) -> Result<Collection, RuntimePublicationStoreError> {
+) -> Result<Collection, BuildPublicationStoreError> {
     let name: &OsStr = id.as_str().as_ref();
     let path = generations_path.join(id.as_str());
     let directory = match open_child_directory(generations, name, &path) {
         Ok(directory) => directory,
         Err(error) if is_not_found(&error) => return Ok(Collection::Vanished),
-        Err(RuntimePublicationStoreError::UnsafePath { reason, .. }) => {
-            return Ok(Collection::Kept(RuntimeGcKeepReason::Unsafe { reason }));
+        Err(BuildPublicationStoreError::UnsafePath { reason, .. }) => {
+            return Ok(Collection::Kept(BuildKeepReason::Unsafe { reason }));
         }
         Err(error) => return Err(error),
     };
@@ -282,7 +272,7 @@ fn collect_generation(
     match lock.try_lock() {
         Ok(()) => {}
         Err(fs::TryLockError::WouldBlock) => {
-            return Ok(Collection::Kept(RuntimeGcKeepReason::Leased));
+            return Ok(Collection::Kept(BuildKeepReason::Leased));
         }
         Err(fs::TryLockError::Error(source)) => {
             return Err(io_error("lock generation directory", &path, source));
@@ -337,7 +327,7 @@ fn finish_leftover(
     name: &OsStr,
     dry_run: bool,
     interrupt: Interrupt<'_>,
-) -> Result<Option<RuntimeGcLeftoverOutcome>, RuntimePublicationStoreError> {
+) -> Result<Option<CleanLeftoverOutcome>, BuildPublicationStoreError> {
     let path = generations_path.join(name);
     let directory = match open_child_directory(generations, name, &path) {
         Ok(directory) => directory,
@@ -349,20 +339,20 @@ fn finish_leftover(
 
     match lock.try_lock() {
         Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => return Ok(Some(RuntimeGcLeftoverOutcome::Leased)),
+        Err(fs::TryLockError::WouldBlock) => return Ok(Some(CleanLeftoverOutcome::Leased)),
         Err(fs::TryLockError::Error(source)) => {
             return Err(io_error("lock retired generation", &path, source));
         }
     }
 
     if dry_run {
-        return Ok(Some(RuntimeGcLeftoverOutcome::WouldRemove));
+        return Ok(Some(CleanLeftoverOutcome::WouldRemove));
     }
 
     remove_retired(generations, generations_path, name, &directory, interrupt)?;
     drop(lock);
 
-    Ok(Some(RuntimeGcLeftoverOutcome::Removed))
+    Ok(Some(CleanLeftoverOutcome::Removed))
 }
 
 /// Thaws and deletes the retired directory `name`, then removes its entry.
@@ -372,7 +362,7 @@ fn remove_retired(
     name: &OsStr,
     directory: &Dir,
     interrupt: Interrupt<'_>,
-) -> Result<(), RuntimePublicationStoreError> {
+) -> Result<(), BuildPublicationStoreError> {
     let path = generations_path.join(name);
 
     thaw_tree(directory, &path, 0)?;
@@ -387,11 +377,7 @@ fn remove_retired(
 
 /// Makes every directory in the tree owner-writable, parent before children.
 #[cfg(unix)]
-fn thaw_tree(
-    directory: &Dir,
-    path: &Path,
-    depth: usize,
-) -> Result<(), RuntimePublicationStoreError> {
+fn thaw_tree(directory: &Dir, path: &Path, depth: usize) -> Result<(), BuildPublicationStoreError> {
     if depth > COLLECTION_DEPTH_LIMIT {
         return Err(unsafe_path(path, "retired generation is nested too deeply"));
     }
@@ -431,7 +417,7 @@ fn remove_contents(
     path: &Path,
     depth: usize,
     interrupt: Interrupt<'_>,
-) -> Result<(), RuntimePublicationStoreError> {
+) -> Result<(), BuildPublicationStoreError> {
     if depth > COLLECTION_DEPTH_LIMIT {
         return Err(unsafe_path(path, "retired generation is nested too deeply"));
     }
@@ -474,14 +460,14 @@ fn collect_generation(
     id: &BuildId,
     dry_run: bool,
     interrupt: Interrupt<'_>,
-) -> Result<Collection, RuntimePublicationStoreError> {
+) -> Result<Collection, BuildPublicationStoreError> {
     let name: &OsStr = id.as_str().as_ref();
     let path = generations_path.join(id.as_str());
     let directory = match open_child_directory(generations, name, &path) {
         Ok(directory) => directory,
         Err(error) if is_not_found(&error) => return Ok(Collection::Vanished),
-        Err(RuntimePublicationStoreError::UnsafePath { reason, .. }) => {
-            return Ok(Collection::Kept(RuntimeGcKeepReason::Unsafe { reason }));
+        Err(BuildPublicationStoreError::UnsafePath { reason, .. }) => {
+            return Ok(Collection::Kept(BuildKeepReason::Unsafe { reason }));
         }
         Err(error) => return Err(error),
     };
@@ -497,7 +483,7 @@ fn collect_generation(
 
     let lock = match lock_exclusive(generations, name, &path)? {
         ExclusiveLock::Held(lock) => lock,
-        ExclusiveLock::InUse => return Ok(Collection::Kept(RuntimeGcKeepReason::Leased)),
+        ExclusiveLock::InUse => return Ok(Collection::Kept(BuildKeepReason::Leased)),
         ExclusiveLock::Vanished => return Ok(Collection::Vanished),
     };
 
@@ -523,7 +509,7 @@ fn collect_generation(
     match generations.rename(name, generations, &retired_name) {
         Ok(()) => {}
         Err(source) if crate::windows_file::is_held(&source) => {
-            return Ok(Collection::Kept(RuntimeGcKeepReason::Leased));
+            return Ok(Collection::Kept(BuildKeepReason::Leased));
         }
         Err(source) => return Err(io_error("retire generation", &path, source)),
     }
@@ -557,7 +543,7 @@ fn finish_leftover(
     name: &OsStr,
     dry_run: bool,
     interrupt: Interrupt<'_>,
-) -> Result<Option<RuntimeGcLeftoverOutcome>, RuntimePublicationStoreError> {
+) -> Result<Option<CleanLeftoverOutcome>, BuildPublicationStoreError> {
     let path = generations_path.join(name);
     let directory = match open_child_directory(generations, name, &path) {
         Ok(directory) => directory,
@@ -566,12 +552,12 @@ fn finish_leftover(
     };
     let lock = match lock_exclusive(generations, name, &path)? {
         ExclusiveLock::Held(lock) => lock,
-        ExclusiveLock::InUse => return Ok(Some(RuntimeGcLeftoverOutcome::Leased)),
+        ExclusiveLock::InUse => return Ok(Some(CleanLeftoverOutcome::Leased)),
         ExclusiveLock::Vanished => return Ok(None),
     };
 
     if dry_run {
-        return Ok(Some(RuntimeGcLeftoverOutcome::WouldRemove));
+        return Ok(Some(CleanLeftoverOutcome::WouldRemove));
     }
 
     let removal = remove_retired(generations, generations_path, name, &directory, interrupt);
@@ -579,8 +565,8 @@ fn finish_leftover(
     drop(lock);
 
     match removal {
-        Ok(()) => Ok(Some(RuntimeGcLeftoverOutcome::Removed)),
-        Err(error) if is_in_use(&error) => Ok(Some(RuntimeGcLeftoverOutcome::Leased)),
+        Ok(()) => Ok(Some(CleanLeftoverOutcome::Removed)),
+        Err(error) if is_in_use(&error) => Ok(Some(CleanLeftoverOutcome::Leased)),
         Err(error) => Err(error),
     }
 }
@@ -588,11 +574,7 @@ fn finish_leftover(
 /// Clears `FILE_ATTRIBUTE_READONLY` from every file in the tree, which
 /// `DeleteFileW` otherwise refuses with `ERROR_ACCESS_DENIED`.
 #[cfg(windows)]
-fn thaw_tree(
-    directory: &Dir,
-    path: &Path,
-    depth: usize,
-) -> Result<(), RuntimePublicationStoreError> {
+fn thaw_tree(directory: &Dir, path: &Path, depth: usize) -> Result<(), BuildPublicationStoreError> {
     if depth > COLLECTION_DEPTH_LIMIT {
         return Err(unsafe_path(path, "retired generation is nested too deeply"));
     }
@@ -624,7 +606,7 @@ fn step(
     interrupt: Interrupt<'_>,
     step: GcStep,
     path: &Path,
-) -> Result<(), RuntimePublicationStoreError> {
+) -> Result<(), BuildPublicationStoreError> {
     interrupt(step).map_err(|source| io_error("continue collection", path, source))
 }
 
@@ -633,7 +615,7 @@ fn next_retired_name(
     generations: &Dir,
     generations_path: &Path,
     id: &BuildId,
-) -> Result<OsString, RuntimePublicationStoreError> {
+) -> Result<OsString, BuildPublicationStoreError> {
     for sequence in 0_u32..1024 {
         let name = OsString::from(format!("{RETIRED_PREFIX}{id}-{sequence}"));
 

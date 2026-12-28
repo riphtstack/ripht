@@ -96,7 +96,7 @@ impl EmbeddedApp {
 
         if self.verify_on_start && unpacked.disposition() == ExtractionDisposition::Reused {
             cache
-                .verify(&id, &manifest)
+                .ensure_valid(&id, &manifest)
                 .map_err(|error| damaged(error.into()))?;
         }
 

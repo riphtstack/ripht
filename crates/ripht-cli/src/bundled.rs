@@ -71,11 +71,9 @@ pub(crate) fn install(
             "Setting up PHP {version} that came with Ripht (one time)…"
         );
     }
-    let outcome = store
-        .install(&runtime, None)
-        .map_err(|error| failure(&error))?;
+    let outcome = store.install(&runtime).map_err(|error| failure(&error))?;
     let lease = store
-        .lease_worker(&outcome.build_id)
+        .lease_build_worker(&outcome.build_id)
         .map_err(|error| failure(&error))?;
     match store.name_build(&name, lease.build_id()) {
         Ok(()) => {}
@@ -122,7 +120,7 @@ where
     E: std::fmt::Display,
 {
     match store.named_builds()?.get(name) {
-        Some(held) if made_by_older_ripht(&store.generation_path(held)).is_some() => {
+        Some(held) if made_by_older_ripht(&store.build_path(held)).is_some() => {
             store.replace_name(name, held, replacement)
         }
         _ => Err(BuildStoreError::BuildNameTaken { name: name.clone() }),

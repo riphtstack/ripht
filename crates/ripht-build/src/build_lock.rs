@@ -22,7 +22,7 @@ use crate::recipe::SchemaJsonObject;
 use crate::{PackageSourcePolicy, RuntimeRecipe, RuntimeRecipeJsonError};
 
 /// Schema version written into serialized [`RuntimeBuildLock`] JSON.
-pub const RESOLVED_BUILD_LOCK_SCHEMA_VERSION: u32 = 4;
+pub const RUNTIME_BUILD_LOCK_SCHEMA_VERSION: u32 = 4;
 
 /// Whether a resolved build artifact came from source code or a prebuilt binary.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -246,22 +246,9 @@ impl<'de> Deserialize<'de> for RuntimeBuildLock {
 }
 
 impl RuntimeBuildLock {
-    /// Creates a build lock with no static extensions, sorting `artifacts` by name.
-    ///
-    /// If `recipe` requests any PHP extensions, use
-    /// [`Self::new_with_resolved_extensions`] so the lock records the compiled
-    /// extension set.
-    pub fn new(
-        recipe: &RuntimeRecipe,
-        provider: ProviderPin,
-        artifacts: Vec<ResolvedArtifact>,
-    ) -> Result<Self, RuntimeBuildLockCreateError> {
-        Self::new_with_resolved_extensions(recipe, provider, BuiltExtensions::default(), artifacts)
-    }
-
     /// Creates a build lock recording the full set of compiled static PHP
     /// extensions and sorting `artifacts` by name.
-    pub fn new_with_resolved_extensions(
+    pub fn new(
         recipe: &RuntimeRecipe,
         provider: ProviderPin,
         resolved_extensions: BuiltExtensions,
@@ -272,14 +259,14 @@ impl RuntimeBuildLock {
             .map_err(RuntimeBuildLockCreateError::Recipe)?;
         artifacts.sort_by(|left, right| left.name.cmp(&right.name));
         let build_lock = Self {
-            schema_version: RESOLVED_BUILD_LOCK_SCHEMA_VERSION,
+            schema_version: RUNTIME_BUILD_LOCK_SCHEMA_VERSION,
             recipe_sha256,
             provider,
             resolved_extensions,
             artifacts,
         };
         build_lock
-            .validate()
+            .ensure_valid()
             .map_err(RuntimeBuildLockCreateError::Lock)?;
         build_lock
             .validate_resolution(recipe)
@@ -289,10 +276,10 @@ impl RuntimeBuildLock {
 
     /// Checks schema version, SHA-256 digests, sorted unique artifacts, and
     /// that every third-party extension's artifact appears in this lock.
-    pub fn validate(&self) -> Result<(), RuntimeBuildLockError> {
-        if self.schema_version != RESOLVED_BUILD_LOCK_SCHEMA_VERSION {
+    pub fn ensure_valid(&self) -> Result<(), RuntimeBuildLockError> {
+        if self.schema_version != RUNTIME_BUILD_LOCK_SCHEMA_VERSION {
             return Err(RuntimeBuildLockError::UnsupportedSchemaVersion {
-                expected: RESOLVED_BUILD_LOCK_SCHEMA_VERSION,
+                expected: RUNTIME_BUILD_LOCK_SCHEMA_VERSION,
                 found: self.schema_version,
             });
         }
@@ -330,10 +317,7 @@ impl RuntimeBuildLock {
 
     /// Checks that this lock matches `recipe`'s SHA-256, requested extensions,
     /// source policy, and source overrides.
-    pub fn validate_recipe(
-        &self,
-        recipe: &RuntimeRecipe,
-    ) -> Result<(), RuntimeBuildLockRecipeError> {
+    pub fn ensure_recipe(&self, recipe: &RuntimeRecipe) -> Result<(), RuntimeBuildLockRecipeError> {
         let found = recipe
             .sha256()
             .map_err(RuntimeBuildLockRecipeError::Recipe)?;
@@ -361,7 +345,7 @@ impl RuntimeBuildLock {
         recipe: &RuntimeRecipe,
         profile: &RuntimeProfile,
     ) -> Result<(), RuntimeBuildLockProfileError> {
-        self.validate_recipe(recipe)
+        self.ensure_recipe(recipe)
             .map_err(RuntimeBuildLockProfileError::Recipe)?;
         let build_lock_sha256 = self.sha256().map_err(RuntimeBuildLockProfileError::Lock)?;
         if profile.build_lock_sha256() != build_lock_sha256 {
@@ -397,7 +381,7 @@ impl RuntimeBuildLock {
 
     /// Serializes this validated lock to deterministic pretty-printed JSON.
     pub fn to_json(&self) -> Result<String, RuntimeBuildLockJsonError> {
-        self.validate()?;
+        self.ensure_valid()?;
         serde_json::to_string_pretty(self).map_err(RuntimeBuildLockJsonError::Json)
     }
 
@@ -406,10 +390,10 @@ impl RuntimeBuildLock {
     pub fn from_json(input: &str) -> Result<Self, RuntimeBuildLockJsonError> {
         let mut envelope =
             SchemaJsonObject::from_json(input).map_err(RuntimeBuildLockJsonError::Json)?;
-        if envelope.schema_version != RESOLVED_BUILD_LOCK_SCHEMA_VERSION {
+        if envelope.schema_version != RUNTIME_BUILD_LOCK_SCHEMA_VERSION {
             return Err(RuntimeBuildLockJsonError::Invalid(
                 RuntimeBuildLockError::UnsupportedSchemaVersion {
-                    expected: RESOLVED_BUILD_LOCK_SCHEMA_VERSION,
+                    expected: RUNTIME_BUILD_LOCK_SCHEMA_VERSION,
                     found: envelope.schema_version,
                 },
             ));
@@ -478,7 +462,7 @@ impl RuntimeBuildLock {
 
     /// Returns all static PHP extensions compiled into the build, including
     /// transitive extension dependencies.
-    pub fn resolved_extensions(&self) -> &BuiltExtensions {
+    pub fn built_extensions(&self) -> &BuiltExtensions {
         &self.resolved_extensions
     }
 
@@ -495,7 +479,7 @@ impl RuntimeBuildLock {
             resolved_extensions: wire.resolved_extensions,
             artifacts: wire.artifacts,
         };
-        build_lock.validate()?;
+        build_lock.ensure_valid()?;
         Ok(build_lock)
     }
 

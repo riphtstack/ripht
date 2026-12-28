@@ -110,7 +110,7 @@ impl Release<'_> {
         let validator: Validator = load_bundle;
         let store =
             BuildStore::open(self.home.join(SERVED_STORE_DIR), validator).map_err(store_error)?;
-        let published = match store.acquire_named(name) {
+        let published = match store.lease_named(name) {
             Ok(existing) => {
                 let older_schema = made_by_older_ripht(existing.path()).is_some();
                 let existing_build = PhpBuild::open(existing.path());
@@ -162,7 +162,7 @@ impl Release<'_> {
         named: &BuildId,
     ) -> Result<Published, Box<dyn Error>> {
         let store_error = |error: StoreError| store_failure(self.json, "setup", &error);
-        let outcome = store.install(self.runtime, None).map_err(store_error)?;
+        let outcome = store.install(self.runtime).map_err(store_error)?;
         store
             .replace_name(name, named, &outcome.build_id)
             .map_err(store_error)?;

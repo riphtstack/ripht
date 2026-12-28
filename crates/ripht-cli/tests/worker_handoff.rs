@@ -15,8 +15,8 @@ use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ripht::advanced::build::{BuildStore, RuntimeGcOptions};
-use ripht::build::RuntimeGcKeepReason;
+use ripht::advanced::build::{BuildCleanMode, BuildStore};
+use ripht::build::BuildKeepReason;
 use ripht::execution::PHP_VERSION;
 use support::{
     install_unselected_generation, isolated_command, ripht_command, tempdir,
@@ -70,13 +70,14 @@ fn handoff_keeps_an_unregistered_build_leased_and_hides_the_descriptor() {
     }
 
     let store = BuildStore::open(&builds, |_: &Path| Ok::<(), Infallible>(())).unwrap();
-    let report = store.gc(RuntimeGcOptions { dry_run: false }).unwrap();
+    let report = store.clean(BuildCleanMode::Apply).unwrap();
     assert!(
-        report.kept.iter().any(
-            |entry| entry.build_id == id && matches!(entry.reason, RuntimeGcKeepReason::Leased)
-        )
+        report
+            .kept
+            .iter()
+            .any(|entry| entry.build_id == id && matches!(entry.reason, BuildKeepReason::Leased))
     );
-    assert!(report.retired.is_empty());
+    assert!(report.removed.is_empty());
     fs::write(pause.join("resume"), "").unwrap();
 
     let output = child.wait_with_output().unwrap();

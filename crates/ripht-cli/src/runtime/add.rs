@@ -14,7 +14,7 @@ use std::path::{self, Component, Path, PathBuf};
 
 use flate2::read::MultiGzDecoder;
 use ripht::PhpBuild;
-use ripht::advanced::build::{RuntimeAssemblyError, RuntimePublicationOutcome};
+use ripht::advanced::build::{BuildPublicationOutcome, BuildTreeError};
 use ripht::build::BuildName;
 use ripht::build::BuildTree;
 use tempfile::TempDir;
@@ -47,7 +47,7 @@ impl Session {
         source: &Path,
         archive: File,
         version: Option<&str>,
-    ) -> Result<(RuntimePublicationOutcome, BuildName), Box<dyn Error>> {
+    ) -> Result<(BuildPublicationOutcome, BuildName), Box<dyn Error>> {
         let archive_error = |error| self.archive_error(source, error);
         let scratch = TempDir::new().map_err(archive_error)?;
         extract_runtime(archive, scratch.path()).map_err(archive_error)?;
@@ -72,9 +72,9 @@ impl Session {
         &self,
         source: &Path,
         version: Option<&str>,
-    ) -> Result<(RuntimePublicationOutcome, BuildName), Box<dyn Error>> {
+    ) -> Result<(BuildPublicationOutcome, BuildName), Box<dyn Error>> {
         let bundle = PhpBuild::open(source).map_err(|error| {
-            self.problem(None, bundle_problem(&error).with_code("runtime_invalid"))
+            self.problem(None, bundle_problem(&error).with_code("build_invalid"))
         })?;
         let actual = bundle.metadata().php_version();
         if let Some(expected) = version
@@ -89,7 +89,7 @@ impl Session {
         let name = self.parse_name(actual)?;
         let outcome = self
             .store
-            .install(source, None)
+            .install(source)
             .map_err(|error| self.fail(&error))?;
         match self.store.name_build(&name, &outcome.build_id) {
             Ok(()) => {}
@@ -103,8 +103,8 @@ impl Session {
     }
 }
 
-fn staged_build_problem(artifact: &Path, error: &RuntimeAssemblyError) -> Problem {
-    let RuntimeAssemblyError::WorkerProbe { source, .. } = error else {
+fn staged_build_problem(artifact: &Path, error: &BuildTreeError) -> Problem {
+    let BuildTreeError::WorkerProbe { source, .. } = error else {
         return Problem::from_library(error).expect("registered PHP build error");
     };
     let problem = Problem::reported(

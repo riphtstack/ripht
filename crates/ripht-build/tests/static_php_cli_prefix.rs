@@ -90,7 +90,7 @@ fn build_lock(recipe: &RuntimeRecipe) -> RuntimeBuildLock {
     }))
     .unwrap();
 
-    RuntimeBuildLock::new_with_resolved_extensions(
+    RuntimeBuildLock::new(
         recipe,
         ProviderPin::new(
             "static-php-cli",

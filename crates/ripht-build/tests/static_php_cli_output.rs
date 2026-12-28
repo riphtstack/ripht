@@ -242,7 +242,7 @@ fn a_windows_run_binds_a_source_build_lock() {
     let output = read_static_php_cli_output(&recipe, workspace.path()).unwrap();
     let lock = source_build_lock(&recipe, output, windows_source_pin()).unwrap();
 
-    lock.validate_recipe(&recipe).unwrap();
+    lock.ensure_recipe(&recipe).unwrap();
     assert_eq!(lock.provider(), &windows_source_pin());
     assert_eq!(
         lock.artifacts()
@@ -265,7 +265,7 @@ fn a_prefer_binary_windows_lock_takes_only_the_hosted_icu_as_a_binary() {
     let output = read_static_php_cli_output(&recipe, workspace.path()).unwrap();
     let lock = source_build_lock(&recipe, output, windows_source_pin()).unwrap();
 
-    lock.validate_recipe(&recipe).unwrap();
+    lock.ensure_recipe(&recipe).unwrap();
     assert_eq!(
         lock.artifacts()
             .iter()
@@ -327,7 +327,7 @@ fn a_windows_build_tool_stays_out_of_the_build_lock() {
     let output = read_static_php_cli_output(&recipe, workspace.path()).unwrap();
     let lock = source_build_lock(&recipe, output, windows_source_pin()).unwrap();
 
-    lock.validate_recipe(&recipe).unwrap();
+    lock.ensure_recipe(&recipe).unwrap();
     assert!(
         lock.artifacts()
             .iter()
@@ -336,7 +336,7 @@ fn a_windows_build_tool_stays_out_of_the_build_lock() {
 }
 
 #[test]
-fn linux_gnu_provider_output_validates_a_musl_runtime_recipe() {
+fn musl_provider_output_validates_a_musl_runtime_recipe() {
     let workspace = tempdir().unwrap();
     fixture_for_target(workspace.path(), false, "linux-x86_64", Some("musl"));
     let recipe = RuntimeRecipe::builder(
@@ -404,7 +404,7 @@ fn output_uses_exact_manifest_artifacts_and_resolution_policy() {
     assert_eq!(output.php_version(), "8.5.14");
     assert_eq!(
         output
-            .resolved_extensions()
+            .built_extensions()
             .iter()
             .map(|extension| (extension.name().as_str(), extension.sources()))
             .collect::<Vec<_>>(),
@@ -443,7 +443,7 @@ fn a_source_run_binds_its_output_to_the_named_source() {
     let lock = source_build_lock(&recipe, read(), pin("3.0.0-alpha1")).unwrap();
     assert_eq!(lock.provider(), &pin("3.0.0-alpha1"));
     assert_eq!(lock.artifacts()[0].name(), "php-src");
-    lock.validate_recipe(&recipe).unwrap();
+    lock.ensure_recipe(&recipe).unwrap();
 
     let commit = "47643b0d7cb79e875d82b77706671ea1cdfcc3c4";
     let from_source = source_build_lock(
@@ -700,7 +700,7 @@ fn output_accepts_and_records_implicit_static_dependencies() {
 
     assert_eq!(
         output
-            .resolved_extensions()
+            .built_extensions()
             .iter()
             .map(|extension| (extension.name().as_str(), extension.sources()))
             .collect::<Vec<_>>(),
@@ -925,7 +925,7 @@ fn output_rejects_symlink_escape_absolute_cycle_and_directory_targets() {
 }
 
 #[test]
-fn output_rejects_a_hardlink_in_a_directory_backed_source() {
+fn output_rejects_a_hard_link_in_a_directory_backed_source() {
     let workspace = tempdir().unwrap();
     fixture(workspace.path(), false);
     use_directory_backed_zlib_source(workspace.path());

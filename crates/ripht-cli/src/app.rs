@@ -177,15 +177,17 @@ fn unpack(args: UnpackArgs) -> Result<(), Box<Problem>> {
         .map_err(archive_problem)?;
 
     if application.disposition() == ExtractionDisposition::Reused {
-        cache.verify(application.id(), &manifest).map_err(|error| {
-            Box::new(
-                Problem::reported(
-                    "app_failed",
-                    "The unpacked files have changed. Choose a fresh directory with --cache.",
+        cache
+            .ensure_valid(application.id(), &manifest)
+            .map_err(|error| {
+                Box::new(
+                    Problem::reported(
+                        "app_failed",
+                        "The unpacked files have changed. Choose a fresh directory with --cache.",
+                    )
+                    .debug(error),
                 )
-                .debug(error),
-            )
-        })?;
+            })?;
     }
 
     crate::write_stdout(|stdout| {

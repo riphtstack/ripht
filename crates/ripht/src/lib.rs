@@ -568,16 +568,16 @@ pub mod build {
     pub use ripht_build::{
         APPLICATION_BUNDLE_SCHEMA, APPLICATION_MANIFEST_MEMBER, ApplicationBundle,
         ApplicationBundleBuilder, ApplicationBundleError, ApplicationBundleId,
-        ApplicationBundleIdError, ApplicationBundleLimits, ApplicationManifest, BuildEntry,
-        BuildId, BuildIdError, BuildName, BuildNameError, BuildSapi, BuildSelection, BuildSelector,
-        BuildSelectorError, BuildState, BuildStoreListing, BuildVerification, CurrentBuild,
-        PackageSourcePolicy, PhpConfigurationLayout, RESOLVED_BUILD_LOCK_SCHEMA_VERSION,
-        RUNTIME_RECIPE_SCHEMA_VERSION, ResolvedArtifact, ResolvedArtifactKind, RuntimeBuildLock,
-        RuntimeBuildLockCreateError, RuntimeBuildLockError, RuntimeBuildLockJsonError,
-        RuntimeBuildLockProfileError, RuntimeBuildLockRecipeError, RuntimeGcKeepReason,
-        RuntimeGcKept, RuntimeGcLeftover, RuntimeGcLeftoverOutcome, RuntimeGcReport, RuntimeRecipe,
-        RuntimeRecipeBuilder, RuntimeRecipeError, RuntimeRecipeJsonError, RuntimeSelectDisposition,
-        RuntimeSelectOutcome, SourceOverride,
+        ApplicationBundleIdError, ApplicationBundleLimits, ApplicationManifest, BuildCleanReport,
+        BuildEntry, BuildId, BuildIdError, BuildKeepReason, BuildName, BuildNameError, BuildSapi,
+        BuildSelectDisposition, BuildSelectOutcome, BuildSelection, BuildSelector,
+        BuildSelectorError, BuildState, BuildStoreListing, BuildVerification, CleanLeftover,
+        CleanLeftoverOutcome, CurrentBuild, KeptBuild, PackageSourcePolicy, PhpConfigurationLayout,
+        RUNTIME_BUILD_LOCK_SCHEMA_VERSION, RUNTIME_RECIPE_SCHEMA_VERSION, ResolvedArtifact,
+        ResolvedArtifactKind, RuntimeBuildLock, RuntimeBuildLockCreateError, RuntimeBuildLockError,
+        RuntimeBuildLockJsonError, RuntimeBuildLockProfileError, RuntimeBuildLockRecipeError,
+        RuntimeRecipe, RuntimeRecipeBuilder, RuntimeRecipeError, RuntimeRecipeJsonError,
+        SourceOverride,
     };
 }
 
@@ -846,27 +846,28 @@ pub mod advanced {
 
         #[cfg(any(feature = "build", feature = "runtime-bundle"))]
         pub use ripht_build::{
-            BuildLease, BuildStore, BuildStoreError, RuntimePublicationOutcome,
-            RuntimePublicationStoreError,
+            BuildLease, BuildPublicationOutcome, BuildPublicationStoreError, BuildStore,
+            BuildStoreError,
         };
 
         #[cfg(feature = "build")]
-        pub use ripht_build::{RuntimeGcOptions, RuntimeVerification};
+        pub use ripht_build::{BuildCleanMode, BuildVerificationMode};
 
         #[cfg(all(feature = "build", unix))]
-        pub use ripht_build::RuntimeAssemblyError;
+        pub use ripht_build::BuildTreeError;
 
         #[cfg(feature = "build")]
         pub use ripht_build::{
-            ProviderExecutableError, ProviderOutputError, ProviderPlanError, RuntimeActivationMode,
-            RuntimePublicationDisposition, RuntimePublicationInputsError, StaticPhpCliLicenseError,
-            StaticPhpCliOutput, StaticPhpCliOutputReadError, StaticPhpCliPlatformCommandFailure,
-            StaticPhpCliPlatformError, StaticPhpCliPlatformExecution, StaticPhpCliPlatformInputs,
-            StaticPhpCliPlatformTools, StaticPhpCliPrefix, StaticPhpCliPrefixError,
-            StaticPhpCliPrefixIdentity, collect_static_php_cli_platform_inputs,
+            BuildActivationMode, BuildPublicationDisposition, BuildPublicationInputsError,
+            ProviderExecutableError, ProviderOutputError, ProviderPlanError,
+            StaticPhpCliLicenseError, StaticPhpCliOutput, StaticPhpCliOutputReadError,
+            StaticPhpCliPlatformCommandFailure, StaticPhpCliPlatformError,
+            StaticPhpCliPlatformExecution, StaticPhpCliPlatformInputs, StaticPhpCliPlatformTools,
+            StaticPhpCliPrefix, StaticPhpCliPrefixError, StaticPhpCliPrefixIdentity,
+            collect_static_php_cli_platform_inputs, ensure_build_publication_inputs,
             ingest_static_php_cli_licenses, materialize_static_php_cli_prefix,
             read_static_php_cli_output, render_static_php_cli_craft, source_build_lock,
-            static_php_cli_execution_target, validate_runtime_publication_inputs,
+            static_php_cli_execution_target,
         };
 
         #[cfg(any(feature = "build-contract", feature = "runtime-bundle"))]

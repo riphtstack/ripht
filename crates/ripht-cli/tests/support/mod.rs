@@ -26,8 +26,8 @@ use ripht::runtime::{
 };
 use ripht::{PhpBuild, PhpBuildError};
 use ripht_build::{
-    BuildId, BuildSapi, PackageSourcePolicy, ResolvedArtifact, ResolvedArtifactKind,
-    RuntimeActivationMode, RuntimeBuildLock, RuntimeRecipe,
+    BuildActivationMode, BuildId, BuildSapi, PackageSourcePolicy, ResolvedArtifact,
+    ResolvedArtifactKind, RuntimeBuildLock, RuntimeRecipe,
 };
 use sha2::{Digest, Sha256};
 
@@ -262,7 +262,7 @@ pub fn open_store(root: &Path) -> Result<FixtureStore, BuildStoreError<PhpBuildE
 pub fn install_generation<E: Debug + std::fmt::Display>(
     store: &Path,
     validator: impl Fn(&Path) -> Result<(), E>,
-    activation: Option<RuntimeActivationMode>,
+    activation: Option<BuildActivationMode>,
     write: impl FnOnce(&Path),
 ) -> BuildId {
     let source = tempfile::tempdir().unwrap();
@@ -270,11 +270,18 @@ pub fn install_generation<E: Debug + std::fmt::Display>(
     write(source.path());
     fs::create_dir_all(store).unwrap();
 
-    BuildStore::open(store, validator)
-        .unwrap()
-        .install(source.path(), activation)
-        .unwrap()
-        .build_id
+    let store = BuildStore::open(store, validator).unwrap();
+    #[cfg(unix)]
+    let outcome = match activation {
+        Some(mode) => store.install_and_activate(source.path(), mode),
+        None => store.install(source.path()),
+    };
+    #[cfg(not(unix))]
+    let outcome = {
+        assert!(activation.is_none(), "activation is Unix-only");
+        store.install(source.path())
+    };
+    outcome.unwrap().build_id
 }
 
 /// Installs the generation `write` builds and makes it current.
@@ -282,7 +289,7 @@ pub fn install_current_generation(store: &Path, write: impl FnOnce(&Path)) -> Bu
     install_generation(
         store,
         load_bundle,
-        Some(RuntimeActivationMode::ReplaceCurrent),
+        Some(BuildActivationMode::ReplaceCurrent),
         write,
     )
 }
@@ -593,7 +600,7 @@ fn write_bundle_files(
         .unwrap()
     }))
     .unwrap();
-    let build_lock = RuntimeBuildLock::new_with_resolved_extensions(
+    let build_lock = RuntimeBuildLock::new(
         &recipe,
         provider.clone(),
         closure.clone(),

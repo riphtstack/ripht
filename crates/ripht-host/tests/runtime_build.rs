@@ -8,7 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use ripht_build::{
-    BuildSapi, BuildStore, BuildStoreError, BuildTree, PackageSourcePolicy, RuntimeActivationMode,
+    BuildActivationMode, BuildSapi, BuildStore, BuildStoreError, BuildTree, PackageSourcePolicy,
     RuntimeRecipe, StaticPhpCliPlatformInputs, materialize_static_php_cli_prefix,
     read_static_php_cli_output, source_build_lock,
 };
@@ -46,7 +46,7 @@ fn an_assembled_generation_opens_as_the_current_build() {
         tree.build_lock_sha256()
     );
     let installed = store
-        .install(tree.path(), Some(RuntimeActivationMode::Initialize))
+        .install_and_activate(tree.path(), BuildActivationMode::Initialize)
         .unwrap()
         .build_id;
 
@@ -54,7 +54,7 @@ fn an_assembled_generation_opens_as_the_current_build() {
     assert_eq!(current.metadata(), staged.metadata());
     assert_eq!(
         current.root(),
-        store.generation_path(&installed).canonicalize().unwrap()
+        store.build_path(&installed).canonicalize().unwrap()
     );
 
     fs::write(
@@ -63,7 +63,7 @@ fn an_assembled_generation_opens_as_the_current_build() {
     )
     .unwrap();
     assert!(matches!(
-        store.install(tree.path(), Some(RuntimeActivationMode::ReplaceCurrent)),
+        store.install_and_activate(tree.path(), BuildActivationMode::ReplaceCurrent),
         Err(BuildStoreError::Validation { .. })
     ));
     assert_eq!(

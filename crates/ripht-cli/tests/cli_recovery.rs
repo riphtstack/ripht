@@ -295,7 +295,7 @@ fn a_same_schema_release_upgrade_refreshes_the_installed_worker() {
     assert_ne!(selected.build_id, old);
     assert_eq!(selected.name, name);
     assert_eq!(builds.named_builds().unwrap()[&name], selected.build_id);
-    assert!(builds.generation_path(&old).is_dir());
+    assert!(builds.build_path(&old).is_dir());
 }
 
 #[test]

@@ -510,15 +510,15 @@ impl SdkIdentityBudget {
 
     fn consume_entry(&mut self) -> Result<(), StaticPhpCliPlatformError> {
         self.entries = self.entries.saturating_add(1);
-        self.check()
+        self.ensure_within_limits()
     }
 
     fn consume_bytes(&mut self, bytes: usize) -> Result<(), StaticPhpCliPlatformError> {
         self.bytes = self.bytes.saturating_add(bytes as u64);
-        self.check()
+        self.ensure_within_limits()
     }
 
-    fn check(&self) -> Result<(), StaticPhpCliPlatformError> {
+    fn ensure_within_limits(&self) -> Result<(), StaticPhpCliPlatformError> {
         if self.entries > self.max_entries || self.bytes > self.max_bytes {
             return Err(StaticPhpCliPlatformError::SdkIdentityLimit {
                 entries: self.max_entries,

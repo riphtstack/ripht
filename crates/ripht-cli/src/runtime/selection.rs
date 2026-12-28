@@ -69,7 +69,7 @@ impl Session {
             return self.show_build();
         };
         let name = self.parse_name(requested)?;
-        let lease = match self.store.acquire_named(&name) {
+        let lease = match self.store.lease_named(&name) {
             Ok(lease) if let Some(older) = crate::bundled::made_by_older_ripht(lease.path()) => {
                 drop(lease);
                 if !self.install_requested_php(requested)? {
@@ -79,13 +79,13 @@ impl Session {
                     return Err(self.problem(None, problem));
                 }
                 self.store
-                    .acquire_named(&name)
+                    .lease_named(&name)
                     .map_err(|error| self.fail(&error))?
             }
             Ok(lease) => lease,
             Err(StoreError::BuildNotFound { .. }) if self.install_requested_php(requested)? => self
                 .store
-                .acquire_named(&name)
+                .lease_named(&name)
                 .map_err(|error| self.fail(&error))?,
             Err(error) => return Err(self.fail(&error)),
         };
@@ -99,7 +99,7 @@ impl Session {
     ) -> Result<(), Box<dyn Error>> {
         let lease = self
             .store
-            .acquire_named(name)
+            .lease_named(name)
             .map_err(|error| self.fail(&error))?;
         if lease.build_id() != expected {
             return Err(self.fail(&StoreError::BuildChanged { name: name.clone() }));

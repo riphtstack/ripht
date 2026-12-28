@@ -63,7 +63,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         return Err("the second start did not reuse the extracted directory".into());
     }
 
-    cache.verify(extracted.id(), bundle.manifest())?;
+    cache.ensure_valid(extracted.id(), bundle.manifest())?;
 
     let fingerprint = write_runtime_bundle(&runtime_root, &std::env::current_exe()?)?;
     let runtime = RuntimeIdentity::new(PHP_VERSION, fingerprint)?;

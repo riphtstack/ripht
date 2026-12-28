@@ -185,6 +185,7 @@ pub fn write_runtime_bundle(root: &Path, worker_source: &Path) -> Result<String,
     let build_lock = RuntimeBuildLock::new(
         &recipe,
         provider.clone(),
+        BuiltExtensions::default(),
         vec![ResolvedArtifact::new(
             "php",
             ResolvedArtifactKind::Source,

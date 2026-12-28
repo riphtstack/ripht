@@ -105,7 +105,7 @@ impl StaticPhpCliSourceBuild<'_> {
             )
             .await?;
             command = command.env("SPC_REGISTRIES", overlay.join("spc.registry.yml"));
-            verify_overlay(&command, &workspace).await?;
+            ensure_overlay(&command, &workspace).await?;
         }
 
         let overrides = workspace.join("source-overrides");
@@ -252,7 +252,7 @@ async fn stream(
     Ok(())
 }
 
-async fn verify_overlay(
+async fn ensure_overlay(
     command: &Command,
     workspace: &Path,
 ) -> Result<(), StaticPhpCliSourceBuildError> {

@@ -1,8 +1,8 @@
 #![cfg(unix)]
 
 use ripht_build::{
-    BuildSapi, PackageSourcePolicy, ResolvedArtifact, ResolvedArtifactKind, RuntimeBuildLock,
-    RuntimePublicationInputsError, RuntimeRecipe, validate_runtime_publication_inputs,
+    BuildPublicationInputsError, BuildSapi, PackageSourcePolicy, ResolvedArtifact,
+    ResolvedArtifactKind, RuntimeBuildLock, RuntimeRecipe, ensure_build_publication_inputs,
 };
 use ripht_runtime_manifest::{
     BuiltExtensions, ExtensionInputs, ProviderPin, RuntimeArtifactDigests, RuntimeArtifacts,
@@ -77,6 +77,7 @@ fn publication_inputs_require_exact_provider_and_artifact_identity() {
     let build_lock = RuntimeBuildLock::new(
         &recipe,
         provider('1'),
+        BuiltExtensions::default(),
         vec![artifact("php", '2'), artifact("zlib", '3')],
     )
     .unwrap();
@@ -87,14 +88,14 @@ fn publication_inputs_require_exact_provider_and_artifact_identity() {
     )
     .unwrap();
 
-    validate_runtime_publication_inputs(&build_lock, &valid).unwrap();
+    ensure_build_publication_inputs(&build_lock, &valid).unwrap();
 
     let missing =
         RuntimeLicenseManifest::new(&profile(), provider('1'), vec![license_entry("php", '7')])
             .unwrap();
     assert!(matches!(
-        validate_runtime_publication_inputs(&build_lock, &missing).unwrap_err(),
-        RuntimePublicationInputsError::MissingLicenseArtifact { artifact }
+        ensure_build_publication_inputs(&build_lock, &missing).unwrap_err(),
+        BuildPublicationInputsError::MissingLicenseArtifact { artifact }
             if artifact == "zlib"
     ));
 
@@ -109,8 +110,8 @@ fn publication_inputs_require_exact_provider_and_artifact_identity() {
     )
     .unwrap();
     assert!(matches!(
-        validate_runtime_publication_inputs(&build_lock, &extra).unwrap_err(),
-        RuntimePublicationInputsError::UnexpectedLicenseArtifact { artifact }
+        ensure_build_publication_inputs(&build_lock, &extra).unwrap_err(),
+        BuildPublicationInputsError::UnexpectedLicenseArtifact { artifact }
             if artifact == "curl"
     ));
 
@@ -121,7 +122,7 @@ fn publication_inputs_require_exact_provider_and_artifact_identity() {
     )
     .unwrap();
     assert!(matches!(
-        validate_runtime_publication_inputs(&build_lock, &foreign_provider).unwrap_err(),
-        RuntimePublicationInputsError::ProviderMismatch
+        ensure_build_publication_inputs(&build_lock, &foreign_provider).unwrap_err(),
+        BuildPublicationInputsError::ProviderMismatch
     ));
 }

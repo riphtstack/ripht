@@ -64,7 +64,7 @@ impl StaticPhpCliOutput {
 
     /// Returns all static PHP extensions compiled into the build along with
     /// each extension's origin, version, and artifact reference.
-    pub fn resolved_extensions(&self) -> &BuiltExtensions {
+    pub fn built_extensions(&self) -> &BuiltExtensions {
         &self.resolved_extensions
     }
 
@@ -165,7 +165,7 @@ pub fn source_build_lock(
         return Err(ProviderOutputError::PhpSourceNotSource);
     }
 
-    RuntimeBuildLock::new_with_resolved_extensions(
+    RuntimeBuildLock::new(
         recipe,
         provider,
         output.resolved_extensions,

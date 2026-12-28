@@ -17,12 +17,12 @@ use std::process::ExitCode;
 use ripht::PhpBuildError;
 use ripht::RiphtConfig;
 use ripht::advanced::build::{
-    BuildStore, PhpRelease, RuntimeGcOptions, RuntimePublicationDisposition,
-    RuntimePublicationOutcome, RuntimeVerification,
+    BuildCleanMode, BuildPublicationDisposition, BuildPublicationOutcome, BuildStore,
+    BuildVerificationMode, PhpRelease,
 };
 use ripht::build::{
-    BuildEntry, BuildId, BuildName, BuildSelection, BuildStoreListing, BuildVerification,
-    CurrentBuild, RuntimeGcReport,
+    BuildCleanReport, BuildEntry, BuildId, BuildName, BuildSelection, BuildStoreListing,
+    BuildVerification, CurrentBuild,
 };
 use ripht::config::ConfigOverrides;
 use serde::Serialize;
@@ -335,7 +335,7 @@ impl Session {
         let older = names
             .iter()
             .filter_map(|(name, id)| {
-                made_by_older_ripht(&self.store.generation_path(id)).map(|error| (name, error))
+                made_by_older_ripht(&self.store.build_path(id)).map(|error| (name, error))
             })
             .collect::<std::collections::BTreeMap<_, _>>();
         let mut text = if names.is_empty() {
@@ -379,14 +379,14 @@ impl Session {
     /// Reports a generation that was published, or found already published.
     fn render_publication(
         &self,
-        outcome: &RuntimePublicationOutcome,
+        outcome: &BuildPublicationOutcome,
         name: &BuildName,
     ) -> Result<(), Box<dyn Error>> {
         let text = match outcome.disposition {
-            RuntimePublicationDisposition::Published => {
+            BuildPublicationDisposition::Published => {
                 format!("Installed PHP build {name}.")
             }
-            RuntimePublicationDisposition::Reused => {
+            BuildPublicationDisposition::Reused => {
                 format!("PHP build {name} is already installed.")
             }
         };
@@ -405,18 +405,22 @@ impl Session {
     pub(crate) fn gc(&self, dry_run: bool) -> Result<(), Box<dyn Error>> {
         let report = self
             .store
-            .gc(RuntimeGcOptions { dry_run })
+            .clean(if dry_run {
+                BuildCleanMode::DryRun
+            } else {
+                BuildCleanMode::Apply
+            })
             .map_err(|error| self.fail(&error))?;
 
         self.render(&GcData::new(&report), &gc_text(&report), None)
     }
 }
 
-fn verification(verify: bool) -> RuntimeVerification {
+fn verification(verify: bool) -> BuildVerificationMode {
     if verify {
-        RuntimeVerification::Full
+        BuildVerificationMode::Full
     } else {
-        RuntimeVerification::Structural
+        BuildVerificationMode::Structural
     }
 }
 
@@ -578,12 +582,12 @@ struct GcData<'a> {
 }
 
 impl<'a> GcData<'a> {
-    fn new(report: &'a RuntimeGcReport) -> Self {
+    fn new(report: &'a BuildCleanReport) -> Self {
         Self {
-            dry_run: report.dry_run,
+            dry_run: report.is_dry_run(),
             current: PointerView::new(&report.current),
             retired: report
-                .retired
+                .removed
                 .iter()
                 .map(|generation| generation.as_str())
                 .collect(),
@@ -666,15 +670,15 @@ fn list_text(listing: &BuildStoreListing) -> String {
     lines.join("\n")
 }
 
-fn gc_text(report: &RuntimeGcReport) -> String {
+fn gc_text(report: &BuildCleanReport) -> String {
     let mut lines = Vec::new();
-    let retire = if report.dry_run {
+    let retire = if report.is_dry_run() {
         "would retire"
     } else {
         "retired"
     };
 
-    for generation in &report.retired {
+    for generation in &report.removed {
         lines.push(format!("{retire} {generation}"));
     }
 

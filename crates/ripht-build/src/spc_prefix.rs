@@ -241,8 +241,8 @@ fn open_static_php_cli_prefix(
     path: &Path,
     expected: &StaticPhpCliPrefixIdentity,
 ) -> Result<StaticPhpCliPrefix, StaticPhpCliPrefixError> {
-    recipe.validate()?;
-    build_lock.validate_recipe(recipe)?;
+    recipe.ensure_valid()?;
+    build_lock.ensure_recipe(recipe)?;
 
     let recipe_sha256 = recipe.sha256()?;
     let build_lock_sha256 = build_lock.sha256()?;
@@ -348,8 +348,8 @@ pub fn materialize_static_php_cli_prefix(
     destination: &Path,
     platform: &StaticPhpCliPlatformInputs,
 ) -> Result<StaticPhpCliPrefix, StaticPhpCliPrefixError> {
-    recipe.validate()?;
-    build_lock.validate_recipe(recipe)?;
+    recipe.ensure_valid()?;
+    build_lock.ensure_recipe(recipe)?;
     validate_target(recipe, platform)?;
     let workspace = &absolute_path(workspace)?;
     let destination = &absolute_path(destination)?;

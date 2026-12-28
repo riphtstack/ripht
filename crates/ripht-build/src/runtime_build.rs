@@ -129,7 +129,7 @@ impl BuildTree {
         artifact: &Path,
         worker: &Path,
         scratch: &Path,
-    ) -> Result<Self, RuntimeAssemblyError> {
+    ) -> Result<Self, BuildTreeError> {
         let worker_bytes = read_worker(worker)?;
         let recipe_path = artifact.join(RECIPE_FILE);
         let recipe_bytes = read_verified(&recipe_path)?;
@@ -141,7 +141,7 @@ impl BuildTree {
         let stage_path = artifact.join(STAGE_FILE);
         let stage_bytes = read_verified(&stage_path)?;
         let stage: StageMetadata<'_> = serde_json::from_slice(&stage_bytes).map_err(|source| {
-            RuntimeAssemblyError::StageMetadata {
+            BuildTreeError::StageMetadata {
                 path: stage_path,
                 source,
             }
@@ -164,7 +164,7 @@ impl BuildTree {
             tree,
         )?;
         validate_ripht_worker(&recipe, &build_lock, &tree.path().join(WORKER_FILE)).map_err(
-            |source| RuntimeAssemblyError::WorkerProbe {
+            |source| BuildTreeError::WorkerProbe {
                 path: worker.to_path_buf(),
                 source,
             },
@@ -186,14 +186,14 @@ impl BuildTree {
         artifact: &Path,
         worker: &Path,
         scratch: &Path,
-    ) -> Result<Self, RuntimeAssemblyError> {
+    ) -> Result<Self, BuildTreeError> {
         let worker_bytes = read_worker(worker)?;
         let provenance = artifact.join(WINDOWS_PROVENANCE_DIRECTORY);
         let recipe = RuntimeRecipe::from_json(&read_provenance(&provenance.join(RECIPE_FILE))?)?;
         let build_lock = RuntimeBuildLock::from_json(&read_provenance(
             &provenance.join(WINDOWS_BUILD_LOCK_FILE),
         )?)?;
-        build_lock.validate_recipe(&recipe)?;
+        build_lock.ensure_recipe(&recipe)?;
 
         let (scratch, tree) = scratch_tree(scratch)?;
         let prefix = tree.join(PREFIX_DIRECTORY);
@@ -205,7 +205,7 @@ impl BuildTree {
                 &destination,
                 &crate::publication::IDENTITY_LIMITS,
             )
-            .map_err(RuntimeAssemblyError::PrefixCopy)?;
+            .map_err(BuildTreeError::PrefixCopy)?;
         }
         let (link_plan_sha256, patched_files_sha256) =
             validate_windows_prefix(&recipe, &build_lock, &prefix)?;
@@ -225,7 +225,7 @@ impl BuildTree {
             &build_lock,
             &tree.path().join(WORKER_FILE),
         )
-        .map_err(|source| RuntimeAssemblyError::WorkerProbe {
+        .map_err(|source| BuildTreeError::WorkerProbe {
             path: worker.to_path_buf(),
             source,
         })?;
@@ -253,7 +253,7 @@ impl BuildTree {
 /// Any failure cleans up scratch storage and leaves the build store untouched.
 #[derive(Debug, Error)]
 #[non_exhaustive]
-pub enum RuntimeAssemblyError {
+pub enum BuildTreeError {
     /// The recipe could not be read as JSON or serialized.
     #[error(transparent)]
     RecipeJson(#[from] RuntimeRecipeJsonError),
@@ -424,13 +424,13 @@ pub enum RuntimeAssemblyError {
     },
 }
 
-impl RuntimeAssemblyError {
+impl BuildTreeError {
     /// All stable `error.code` values that [`Self::code`] can return.
     pub const ALL_CODES: &[&'static str] = &[
         "license_invalid",
         "prefix_invalid",
         "recipe_invalid",
-        "runtime_build_failed",
+        "build_failed",
         "worker_invalid",
     ];
 
@@ -458,12 +458,12 @@ impl RuntimeAssemblyError {
             | Self::Profile(_)
             | Self::ProfileJson(_)
             | Self::BuildLockProfile(_)
-            | Self::Io { .. } => "runtime_build_failed",
+            | Self::Io { .. } => "build_failed",
         }
     }
 }
 
-fn scratch_tree(root: &Path) -> Result<(TempDir, PathBuf), RuntimeAssemblyError> {
+fn scratch_tree(root: &Path) -> Result<(TempDir, PathBuf), BuildTreeError> {
     // License export paths must be free of symlink components.
     let root = fs::canonicalize(root).map_err(io_error("resolve", root))?;
     let scratch = tempfile::Builder::new()
@@ -492,7 +492,7 @@ fn finish_generation(
     worker: &[u8],
     scratch: TempDir,
     tree: PathBuf,
-) -> Result<BuildTree, RuntimeAssemblyError> {
+) -> Result<BuildTree, BuildTreeError> {
     let build_lock_sha256 = build_lock.sha256()?;
     let (php_file, php_sha256) = write_php_entry(&tree, worker)?;
     write_file(&tree.join(WORKER_FILE), worker, 0o755)?;
@@ -504,7 +504,7 @@ fn finish_generation(
         sapi: RuntimeSapi::Embed,
         thread_model: recipe.thread_model(),
         target: recipe.target().clone(),
-        extensions: build_lock.resolved_extensions().clone(),
+        extensions: build_lock.built_extensions().clone(),
         artifacts: RuntimeArtifacts::new(PREFIX_DIRECTORY, WORKER_FILE, php_file)?,
         artifact_digests: RuntimeArtifactDigests::new(sha256_hex(worker), php_sha256)?,
         provenance: RuntimeProvenance::new(build_lock.provider().provider())?
@@ -549,10 +549,7 @@ fn finish_generation(
 /// Copies the prefix's `bin/php` to the generation's `php`, returning that
 /// name and the copy's digest.
 #[cfg(unix)]
-fn write_php_entry(
-    tree: &Path,
-    _worker: &[u8],
-) -> Result<(&'static str, String), RuntimeAssemblyError> {
+fn write_php_entry(tree: &Path, _worker: &[u8]) -> Result<(&'static str, String), BuildTreeError> {
     let php_path = tree.join(PREFIX_DIRECTORY).join("bin/php");
     let php = fs::read(&php_path).map_err(io_error("read", &php_path))?;
 
@@ -562,10 +559,7 @@ fn write_php_entry(
 
 /// A Windows generation's PHP binary is its worker, so nothing is written.
 #[cfg(windows)]
-fn write_php_entry(
-    _tree: &Path,
-    worker: &[u8],
-) -> Result<(&'static str, String), RuntimeAssemblyError> {
+fn write_php_entry(_tree: &Path, worker: &[u8]) -> Result<(&'static str, String), BuildTreeError> {
     Ok((WORKER_FILE, sha256_hex(worker)))
 }
 
@@ -577,14 +571,14 @@ fn validate_windows_prefix(
     recipe: &RuntimeRecipe,
     build_lock: &RuntimeBuildLock,
     prefix: &Path,
-) -> Result<(String, String), RuntimeAssemblyError> {
+) -> Result<(String, String), BuildTreeError> {
     let target = recipe.target();
     let (os, arch, env) = (
         target.os().unwrap_or_default(),
         target.arch(),
         target.environment().unwrap_or_default(),
     );
-    let contract = |detail| RuntimeAssemblyError::PrefixContract {
+    let contract = |detail| BuildTreeError::PrefixContract {
         path: prefix.to_path_buf(),
         detail,
     };
@@ -606,7 +600,7 @@ fn validate_windows_prefix(
     .map_err(contract)?;
     let source = plan
         .source_inputs()
-        .ok_or(RuntimeAssemblyError::PrefixSourceMismatch {
+        .ok_or(BuildTreeError::PrefixSourceMismatch {
             field: "source_inputs",
         })?;
     let build_lock_sha256 = build_lock.sha256()?;
@@ -622,7 +616,7 @@ fn validate_windows_prefix(
         ),
     ] {
         if !matches {
-            return Err(RuntimeAssemblyError::PrefixSourceMismatch { field });
+            return Err(BuildTreeError::PrefixSourceMismatch { field });
         }
     }
 
@@ -635,16 +629,16 @@ fn validate_windows_prefix(
 /// Reads a recipe or build lock from a Windows prefix artifact: a regular file
 /// with one link, read through the handle that was checked.
 #[cfg(windows)]
-fn read_provenance(path: &Path) -> Result<String, RuntimeAssemblyError> {
+fn read_provenance(path: &Path) -> Result<String, BuildTreeError> {
     use std::io::Read as _;
 
-    let unsafe_file = || RuntimeAssemblyError::PrefixFileUnsafe {
+    let unsafe_file = || BuildTreeError::PrefixFileUnsafe {
         path: path.to_path_buf(),
     };
     let file = match crate::windows_file::open_nofollow(path) {
         Ok(file) => file,
         Err(source) if source.kind() == io::ErrorKind::NotFound => {
-            return Err(RuntimeAssemblyError::PrefixFileMissing {
+            return Err(BuildTreeError::PrefixFileMissing {
                 path: path.to_path_buf(),
             });
         }
@@ -674,11 +668,11 @@ fn runtime_fingerprint(build_lock_sha256: &str) -> String {
 
 /// Reads the worker after checking that it is a non-empty, executable, regular
 /// file.
-fn read_worker(path: &Path) -> Result<Vec<u8>, RuntimeAssemblyError> {
+fn read_worker(path: &Path) -> Result<Vec<u8>, BuildTreeError> {
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(source) if source.kind() == io::ErrorKind::NotFound => {
-            return Err(RuntimeAssemblyError::WorkerMissing {
+            return Err(BuildTreeError::WorkerMissing {
                 path: path.to_path_buf(),
             });
         }
@@ -686,13 +680,13 @@ fn read_worker(path: &Path) -> Result<Vec<u8>, RuntimeAssemblyError> {
     };
 
     if !metadata.is_file() {
-        return Err(RuntimeAssemblyError::WorkerNotRegular {
+        return Err(BuildTreeError::WorkerNotRegular {
             path: path.to_path_buf(),
         });
     }
 
     if !is_executable(path, &metadata) {
-        return Err(RuntimeAssemblyError::WorkerNotExecutable {
+        return Err(BuildTreeError::WorkerNotExecutable {
             path: path.to_path_buf(),
         });
     }
@@ -700,7 +694,7 @@ fn read_worker(path: &Path) -> Result<Vec<u8>, RuntimeAssemblyError> {
     let bytes = fs::read(path).map_err(io_error("read", path))?;
 
     if bytes.is_empty() {
-        return Err(RuntimeAssemblyError::WorkerEmpty {
+        return Err(BuildTreeError::WorkerEmpty {
             path: path.to_path_buf(),
         });
     }
@@ -722,7 +716,7 @@ fn is_executable(path: &Path, _metadata: &fs::Metadata) -> bool {
 
 /// Creates `path`, which must not exist, with `bytes` and exactly `mode`.
 #[cfg(unix)]
-fn write_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), RuntimeAssemblyError> {
+fn write_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), BuildTreeError> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -737,7 +731,7 @@ fn write_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), RuntimeAssembl
 
 /// Creates `path`, which must not exist, with `bytes`. Windows files carry no mode.
 #[cfg(windows)]
-fn write_file(path: &Path, bytes: &[u8], _mode: u32) -> Result<(), RuntimeAssemblyError> {
+fn write_file(path: &Path, bytes: &[u8], _mode: u32) -> Result<(), BuildTreeError> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -754,8 +748,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
 fn io_error<'a>(
     operation: &'static str,
     path: &'a Path,
-) -> impl FnOnce(io::Error) -> RuntimeAssemblyError + 'a {
-    move |source| RuntimeAssemblyError::Io {
+) -> impl FnOnce(io::Error) -> BuildTreeError + 'a {
+    move |source| BuildTreeError::Io {
         operation,
         path: path.to_path_buf(),
         source,

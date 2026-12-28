@@ -18,8 +18,8 @@ use serde::Serialize;
 
 use ripht::PhpBuildError;
 #[cfg(unix)]
-use ripht::advanced::build::RuntimeAssemblyError;
-use ripht::advanced::build::{BuildStoreError, PhpRelease, RuntimePublicationStoreError};
+use ripht::advanced::build::BuildTreeError;
+use ripht::advanced::build::{BuildPublicationStoreError, BuildStoreError, PhpRelease};
 use ripht::config::{ConfigError, ConfigKey};
 
 use crate::Cli;
@@ -30,8 +30,8 @@ const LIBRARY_CODES: &[&[&str]] = &[
     PhpBuildError::ALL_CODES,
     BuildStoreError::<PhpBuildError>::ALL_CODES,
     #[cfg(unix)]
-    RuntimeAssemblyError::ALL_CODES,
-    RuntimePublicationStoreError::ALL_CODES,
+    BuildTreeError::ALL_CODES,
+    BuildPublicationStoreError::ALL_CODES,
 ];
 
 fn catalog_message(code: &str) -> Option<&'static str> {
@@ -50,7 +50,7 @@ fn catalog_message(code: &str) -> Option<&'static str> {
         "config_php_ini_not_string" => "Each [php.ini] value in the project settings is a string.",
         "runtime_file_unavailable" => "A file needed by the PHP build is missing or unreadable.",
         "runtime_manifest_invalid" => "The PHP build information is missing or invalid.",
-        "runtime_identity_mismatch" | "runtime_tree_invalid" => {
+        "build_identity_mismatch" | "build_tree_invalid" => {
             "The PHP build files have changed or cannot be verified."
         }
         "runtime_licenses_invalid" | "license_invalid" => {
@@ -76,16 +76,16 @@ fn catalog_message(code: &str) -> Option<&'static str> {
         "build_name_reserved" => "Use a full PHP version or a custom name.",
         "build_name_taken" => "That PHP build name is already in use.",
         "build_name_version_mismatch" => "The build name and the PHP version must agree.",
-        "build_not_found" | "runtime_not_found" => "The requested PHP build is missing.",
+        "build_not_found" => "The requested PHP build is missing.",
         "current_unusable" => "No PHP build is ready to use.",
-        "runtime_invalid" => "Ripht couldn't validate the PHP build.",
-        "runtime_not_ready" => "This PHP build is still being prepared or is incomplete.",
+        "build_invalid" => "Ripht couldn't validate the PHP build.",
+        "build_not_ready" => "This PHP build is still being prepared or is incomplete.",
         "selector_ambiguous" => "More than one PHP build matches that value.",
         "selector_invalid" => "Enter a PHP version or a valid build name.",
         "store_busy" => "This PHP build is in use. Try again after it has been released.",
         "store_failed" => "Ripht couldn't read or save your PHP builds.",
         "recipe_invalid" => "The PHP build settings are invalid.",
-        "runtime_build_failed" => "Ripht couldn't finish building PHP.",
+        "build_failed" => "Ripht couldn't finish building PHP.",
         _ => return None,
     })
 }
@@ -102,10 +102,10 @@ fn library_code(error: &(dyn Error + 'static)) -> Option<&'static str> {
         return Some(error.code());
     }
     #[cfg(unix)]
-    if let Some(error) = error.downcast_ref::<RuntimeAssemblyError>() {
+    if let Some(error) = error.downcast_ref::<BuildTreeError>() {
         return Some(error.code());
     }
-    if let Some(error) = error.downcast_ref::<RuntimePublicationStoreError>() {
+    if let Some(error) = error.downcast_ref::<BuildPublicationStoreError>() {
         return Some(error.code());
     }
     None
@@ -456,7 +456,7 @@ impl Problem {
             BuildStoreError::BuildIsDefault { .. } => {
                 problem.next_build(["ripht", "use", "--global"])
             }
-            BuildStoreError::Storage(RuntimePublicationStoreError::Io { source, .. }) => {
+            BuildStoreError::Storage(BuildPublicationStoreError::Io { source, .. }) => {
                 problem.external(Source::Os, source)
             }
             BuildStoreError::Validation { source, .. } => {
@@ -659,7 +659,7 @@ mod tests {
                 assert_plain(message);
             }
         }
-        for code in RuntimePublicationStoreError::ALL_CODES {
+        for code in BuildPublicationStoreError::ALL_CODES {
             assert_plain(catalog_message(code).expect("publication error message"));
         }
 

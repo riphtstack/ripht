@@ -17,10 +17,10 @@ use crate::tree_identity::tree_sha256;
 use super::lease::{SharedLock, is_not_found, lock_shared};
 use super::store::{
     BuildEntry, BuildSelector, BuildState, BuildStoreError, BuildStoreListing, BuildVerification,
-    CurrentBuild, IDENTITY_LIMITS, RuntimeVerification,
+    BuildVerificationMode, CurrentBuild, IDENTITY_LIMITS,
 };
 use super::{
-    BuildId, CurrentPointer, GENERATIONS_DIRECTORY, RuntimePublicationStoreError,
+    BuildId, BuildPublicationStoreError, CurrentPointer, GENERATIONS_DIRECTORY,
     TRANSACTIONS_DIRECTORY, io_error, open_ambient_directory, open_child_directory,
     read_current_pointer, read_directory_names, validate_tree_frozen, validate_tree_shape,
 };
@@ -29,7 +29,7 @@ use super::{
 pub(super) const RETIRED_PREFIX: &str = ".retired-";
 
 /// Opens the store root, or returns `None` when it does not exist.
-pub(super) fn open_root(root: &Path) -> Result<Option<Dir>, RuntimePublicationStoreError> {
+pub(super) fn open_root(root: &Path) -> Result<Option<Dir>, BuildPublicationStoreError> {
     match fs::symlink_metadata(root) {
         Ok(_) => open_ambient_directory(root).map(Some),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -42,7 +42,7 @@ pub(super) fn open_optional_child(
     parent: &Dir,
     name: &str,
     path: &Path,
-) -> Result<Option<Dir>, RuntimePublicationStoreError> {
+) -> Result<Option<Dir>, BuildPublicationStoreError> {
     match parent.symlink_metadata(name) {
         Ok(_) => open_child_directory(parent, name.as_ref(), path).map(Some),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -54,7 +54,7 @@ pub(super) fn open_optional_child(
 pub(super) fn generation_ids(
     root_dir: &Dir,
     root: &Path,
-) -> Result<Vec<BuildId>, RuntimePublicationStoreError> {
+) -> Result<Vec<BuildId>, BuildPublicationStoreError> {
     let generations_path = root.join(GENERATIONS_DIRECTORY);
     let Some(generations) =
         open_optional_child(root_dir, GENERATIONS_DIRECTORY, &generations_path)?
@@ -77,7 +77,7 @@ pub(super) fn classify_generation(
     generations: &Dir,
     name: &OsStr,
     path: &Path,
-) -> Result<Option<BuildState>, RuntimePublicationStoreError> {
+) -> Result<Option<BuildState>, BuildPublicationStoreError> {
     match generations.symlink_metadata(name) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
             return Ok(Some(BuildState::Damaged {
@@ -110,7 +110,7 @@ pub(super) fn classify_generation(
 pub(super) fn read_pointer_view(
     root_dir: &Dir,
     root: &Path,
-) -> Result<(CurrentPointer, CurrentBuild), RuntimePublicationStoreError> {
+) -> Result<(CurrentPointer, CurrentBuild), BuildPublicationStoreError> {
     let pointer = read_current_pointer(root_dir, root)?;
     let generations_path = root.join(GENERATIONS_DIRECTORY);
     let state = match &pointer {
@@ -192,7 +192,7 @@ pub(super) fn resolve<E>(
 pub(super) fn list<V, E>(
     root: &Path,
     validator: &V,
-    verification: RuntimeVerification,
+    verification: BuildVerificationMode,
 ) -> Result<BuildStoreListing, BuildStoreError<E>>
 where
     V: Fn(&Path) -> Result<(), E>,
@@ -242,7 +242,7 @@ where
             }
 
             let verification = match (&state, verification) {
-                (BuildState::Ready, RuntimeVerification::Full) => {
+                (BuildState::Ready, BuildVerificationMode::Full) => {
                     Some(verify(generations, &id, &path, validator)?)
                 }
                 _ => None,
@@ -271,7 +271,7 @@ pub(super) fn show<V, E>(
     root: &Path,
     validator: &V,
     selector: &BuildSelector,
-    verification: RuntimeVerification,
+    verification: BuildVerificationMode,
 ) -> Result<BuildEntry, BuildStoreError<E>>
 where
     V: Fn(&Path) -> Result<(), E>,
@@ -292,7 +292,7 @@ where
         return Err(not_found());
     };
     let verification = match (&state, verification) {
-        (BuildState::Ready, RuntimeVerification::Full) => {
+        (BuildState::Ready, BuildVerificationMode::Full) => {
             Some(verify(&generations, &id, &path, validator)?)
         }
         _ => None,
@@ -315,7 +315,7 @@ pub(super) fn verify<V, E>(
     id: &BuildId,
     path: &Path,
     validator: &V,
-) -> Result<BuildVerification, RuntimePublicationStoreError>
+) -> Result<BuildVerification, BuildPublicationStoreError>
 where
     V: Fn(&Path) -> Result<(), E>,
     E: fmt::Display,
@@ -349,7 +349,7 @@ where
 pub(super) fn count_transactions(
     root_dir: &Dir,
     root: &Path,
-) -> Result<usize, RuntimePublicationStoreError> {
+) -> Result<usize, BuildPublicationStoreError> {
     let path = root.join(TRANSACTIONS_DIRECTORY);
 
     match open_optional_child(root_dir, TRANSACTIONS_DIRECTORY, &path)? {

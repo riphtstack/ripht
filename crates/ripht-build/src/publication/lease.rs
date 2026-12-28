@@ -35,7 +35,7 @@ use super::filesystem::{self, FilesystemKind};
 use super::reader::{self, classify_generation};
 use super::store::{BuildLease, BuildState, BuildStoreError};
 use super::{
-    BuildId, CurrentPointer, GENERATIONS_DIRECTORY, RuntimePublicationStoreError, io_error,
+    BuildId, BuildPublicationStoreError, CurrentPointer, GENERATIONS_DIRECTORY, io_error,
     open_child_directory, read_current_pointer, unsafe_path,
 };
 
@@ -140,7 +140,7 @@ pub(super) fn acquire_from<E>(
             .map_err(|source| io_error("open generation directory", &path, source))?;
 
         observe(LeaseStep::Opened);
-        require_local(&lock, &path)?;
+        ensure_local_filesystem(&lock, &path)?;
 
         match lock.try_lock_shared() {
             Ok(()) => {}
@@ -204,7 +204,7 @@ pub(super) fn adopt_worker<E>(
     if !locks_entry(&generations, name, &lock, &path)? {
         return Ok(None);
     }
-    require_local(&lock, &path)?;
+    ensure_local_filesystem(&lock, &path)?;
     match lock.try_lock_shared() {
         Ok(()) => {}
         Err(fs::TryLockError::WouldBlock) => return Ok(None),
@@ -223,7 +223,7 @@ pub(super) fn adopt_worker<E>(
     Ok(Some(BuildLease::new(lock, id.clone(), path)))
 }
 
-pub(super) fn php_entry(lease: &BuildLease) -> Result<PathBuf, RuntimePublicationStoreError> {
+pub(super) fn php_entry(lease: &BuildLease) -> Result<PathBuf, BuildPublicationStoreError> {
     let root = lease
         .path()
         .parent()
@@ -264,7 +264,7 @@ fn link_directory(
     parent: &Dir,
     name: &OsStr,
     path: &Path,
-) -> Result<Dir, RuntimePublicationStoreError> {
+) -> Result<Dir, BuildPublicationStoreError> {
     match open_child_directory(parent, name, path) {
         Ok(directory) => return Ok(directory),
         Err(error) if is_not_found(&error) => (),
@@ -282,7 +282,7 @@ fn validate_worker(
     directory: &Dir,
     path: &Path,
     lock: &File,
-) -> Result<(), RuntimePublicationStoreError> {
+) -> Result<(), BuildPublicationStoreError> {
     use cap_std::fs::MetadataExt as _;
 
     let root = lock
@@ -326,7 +326,7 @@ pub(super) fn lock_shared(
     generations: &Dir,
     name: &OsStr,
     path: &Path,
-) -> Result<SharedLock, RuntimePublicationStoreError> {
+) -> Result<SharedLock, BuildPublicationStoreError> {
     let directory = match open_child_directory(generations, name, path) {
         Ok(directory) => directory,
         Err(error) if is_not_found(&error) => return Ok(SharedLock::Vanished),
@@ -345,7 +345,10 @@ pub(super) fn lock_shared(
 }
 
 /// Refuses a network filesystem.
-pub(super) fn require_local<E>(file: &File, path: &Path) -> Result<(), BuildStoreError<E>> {
+pub(super) fn ensure_local_filesystem<E>(
+    file: &File,
+    path: &Path,
+) -> Result<(), BuildStoreError<E>> {
     match filesystem::classify(file) {
         Ok(FilesystemKind::Local) => Ok(()),
         Ok(FilesystemKind::Network(filesystem)) => Err(BuildStoreError::NetworkFilesystem {
@@ -353,16 +356,16 @@ pub(super) fn require_local<E>(file: &File, path: &Path) -> Result<(), BuildStor
             filesystem,
         }),
         Err(error) if error.kind() == io::ErrorKind::Unsupported => {
-            Err(RuntimePublicationStoreError::UnsupportedPlatform.into())
+            Err(BuildPublicationStoreError::UnsupportedPlatform.into())
         }
         Err(source) => Err(io_error("inspect filesystem", path, source).into()),
     }
 }
 
-pub(super) fn is_not_found(error: &RuntimePublicationStoreError) -> bool {
+pub(super) fn is_not_found(error: &BuildPublicationStoreError) -> bool {
     matches!(
         error,
-        RuntimePublicationStoreError::Io { source, .. } if source.kind() == io::ErrorKind::NotFound
+        BuildPublicationStoreError::Io { source, .. } if source.kind() == io::ErrorKind::NotFound
     )
 }
 
@@ -380,7 +383,7 @@ fn locks_entry(
     name: &OsStr,
     lock: &File,
     path: &Path,
-) -> Result<bool, RuntimePublicationStoreError> {
+) -> Result<bool, BuildPublicationStoreError> {
     let entry = match generations.symlink_metadata(name) {
         Ok(entry) => entry,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),

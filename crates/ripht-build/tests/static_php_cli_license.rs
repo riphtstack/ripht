@@ -45,6 +45,7 @@ impl Fixture {
         let build_lock = RuntimeBuildLock::new(
             &recipe,
             provider,
+            BuiltExtensions::default(),
             vec![artifact("php-src", '2'), artifact("zlib", '3')],
         )
         .unwrap();

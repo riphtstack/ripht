@@ -226,7 +226,7 @@ pub(crate) fn select_php(
                 ))
             })?;
             if let Ok(id) = BuildId::parse(name) {
-                return store.lease_worker(&id).map_err(unavailable_build);
+                return store.lease_build_worker(&id).map_err(unavailable_build);
             }
             let name = BuildName::parse(name).map_err(|error| {
                 Problem::with_debug(
@@ -347,7 +347,7 @@ fn start_worker(
         .flatten();
     let lease = match inherited {
         Some(lease) => lease,
-        None => store.lease_worker(&id).map_err(unavailable_build)?,
+        None => store.lease_build_worker(&id).map_err(unavailable_build)?,
     };
     let php = lease.php_entry().map_err(|error| {
         Problem::with_debug(

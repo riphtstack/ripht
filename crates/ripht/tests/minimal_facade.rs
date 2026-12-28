@@ -324,21 +324,21 @@ fn runtime_store_types_are_available_from_the_facade() {
     ) {
     }
     fn accepts_write_values(
-        _: ripht::build::RuntimeGcKeepReason,
-        _: ripht::build::RuntimeGcKept,
-        _: ripht::build::RuntimeGcLeftover,
-        _: ripht::build::RuntimeGcLeftoverOutcome,
-        _: ripht::build::RuntimeGcReport,
-        _: ripht::build::RuntimeSelectDisposition,
-        _: ripht::build::RuntimeSelectOutcome,
+        _: ripht::build::BuildKeepReason,
+        _: ripht::build::KeptBuild,
+        _: ripht::build::CleanLeftover,
+        _: ripht::build::CleanLeftoverOutcome,
+        _: ripht::build::BuildCleanReport,
+        _: ripht::build::BuildSelectDisposition,
+        _: ripht::build::BuildSelectOutcome,
     ) {
     }
     fn accepts_store(
         _: ripht::advanced::build::BuildLease,
-        _: ripht::advanced::build::RuntimeGcOptions,
+        _: ripht::advanced::build::BuildCleanMode,
         _: ripht::advanced::build::BuildStore<Validator>,
         _: ripht::advanced::build::BuildStoreError<std::io::Error>,
-        _: ripht::advanced::build::RuntimeVerification,
+        _: ripht::advanced::build::BuildVerificationMode,
     ) {
     }
 
@@ -406,7 +406,7 @@ impl Drop for TempDirectory {
 #[cfg(all(feature = "build", unix))]
 #[test]
 fn a_runtime_store_installs_selects_and_lists_through_facade_paths() {
-    use ripht::advanced::build::{BuildStore, RuntimeVerification};
+    use ripht::advanced::build::{BuildStore, BuildVerificationMode};
     use ripht::build::{BuildSelector, CurrentBuild};
 
     let scratch = TempDirectory(tempfile::tempdir().expect("scratch").keep());
@@ -418,12 +418,12 @@ fn a_runtime_store_installs_selects_and_lists_through_facade_paths() {
     let validator: fn(&std::path::Path) -> Result<(), std::io::Error> =
         |path| std::fs::metadata(path.join("prefix/libphp.a")).map(|_| ());
     let store = BuildStore::open(scratch.path().join("store"), validator).expect("store");
-    let installed = store.install(&source, None).expect("install");
+    let installed = store.install(&source).expect("install");
     let selector = BuildSelector::parse(&installed.build_id.as_str()[..12]).expect("selector");
 
     store.select(&selector).expect("select");
 
-    let listing = store.list(RuntimeVerification::Full).expect("list");
+    let listing = store.list(BuildVerificationMode::Full).expect("list");
 
     assert_eq!(listing.current, CurrentBuild::Selected(installed.build_id));
     assert_eq!(listing.builds.len(), 1);
@@ -459,6 +459,6 @@ fn an_application_bundle_round_trips_through_facade_paths() {
     assert_eq!(extracted.disposition(), ExtractionDisposition::Published);
     assert!(extracted.root().join("public/index.php").is_file());
     cache
-        .verify(extracted.id(), bundle.manifest())
+        .ensure_valid(extracted.id(), bundle.manifest())
         .expect("published tree matches its manifest");
 }

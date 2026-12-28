@@ -32,7 +32,7 @@ fn lock(
     provider: ProviderPin,
     artifacts: Vec<ResolvedArtifact>,
 ) -> Result<RuntimeBuildLock, RuntimeBuildLockCreateError> {
-    RuntimeBuildLock::new_with_resolved_extensions(recipe, provider, closure(recipe), artifacts)
+    RuntimeBuildLock::new(recipe, provider, closure(recipe), artifacts)
 }
 
 fn recipe(php_version: &str) -> RuntimeRecipe {
@@ -150,7 +150,7 @@ fn lock_records_exact_source_decisions_in_canonical_order() {
         build_lock.artifacts()[1].kind(),
         ResolvedArtifactKind::Binary
     );
-    build_lock.validate_recipe(&recipe).unwrap();
+    build_lock.ensure_recipe(&recipe).unwrap();
     assert_eq!(
         RuntimeBuildLock::from_json(&build_lock.to_json().unwrap()).unwrap(),
         build_lock
@@ -267,7 +267,7 @@ fn lock_refuses_another_recipe() {
     .unwrap();
 
     assert!(matches!(
-        build_lock.validate_recipe(&second).unwrap_err(),
+        build_lock.ensure_recipe(&second).unwrap_err(),
         RuntimeBuildLockRecipeError::DigestMismatch { .. }
     ));
 }
@@ -533,7 +533,7 @@ fn lock_records_and_validates_the_provider_extension_closure() {
         .unwrap(),
     ])
     .unwrap();
-    let build_lock = RuntimeBuildLock::new_with_resolved_extensions(
+    let build_lock = RuntimeBuildLock::new(
         &recipe,
         provider(),
         resolved.clone(),
@@ -541,10 +541,10 @@ fn lock_records_and_validates_the_provider_extension_closure() {
     )
     .unwrap();
 
-    assert_eq!(build_lock.resolved_extensions(), &resolved);
+    assert_eq!(build_lock.built_extensions(), &resolved);
     assert_eq!(
         build_lock
-            .resolved_extensions()
+            .built_extensions()
             .iter()
             .map(|extension| extension.name().as_str())
             .collect::<Vec<_>>(),
@@ -586,7 +586,7 @@ fn lock_records_and_validates_the_provider_extension_closure() {
     .unwrap()])
     .unwrap();
     assert!(matches!(
-        RuntimeBuildLock::new_with_resolved_extensions(
+        RuntimeBuildLock::new(
             &recipe,
             provider(),
             incomplete,

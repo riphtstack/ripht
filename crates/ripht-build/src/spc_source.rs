@@ -106,10 +106,10 @@ impl StaticPhpCliSource {
         let vendor = checkout.join("vendor");
         let export_vendor = directory.join("vendor");
         let lock = bounded_read(&directory.join("composer.lock"))?;
-        verify_vendor(&lock, &vendor, checkout)?;
+        ensure_vendor(&lock, &vendor, checkout)?;
         fs::create_dir(&export_vendor)?;
         copy_tree(&vendor, &export_vendor, &VENDOR_LIMITS)?;
-        verify_vendor(&lock, &export_vendor, checkout)?;
+        ensure_vendor(&lock, &export_vendor, checkout)?;
 
         Ok(Self {
             directory,
@@ -159,7 +159,7 @@ async fn git_output(
     Ok(result.stdout().clone())
 }
 
-fn verify_vendor(
+fn ensure_vendor(
     lock: &[u8],
     vendor: &Path,
     checkout: &Path,
@@ -303,7 +303,7 @@ mod tests {
         fs::write(vendor.join("autoload.php"), "").unwrap();
         let installed = vendor.join("composer/installed.json");
         fs::write(&installed, LOCK).unwrap();
-        verify_vendor(LOCK, &vendor, directory.path()).unwrap();
+        ensure_vendor(LOCK, &vendor, directory.path()).unwrap();
 
         let text = std::str::from_utf8(LOCK).unwrap();
         for mismatch in [
@@ -313,7 +313,7 @@ mod tests {
             "{\"packages\":[]}".to_owned(),
         ] {
             fs::write(&installed, mismatch).unwrap();
-            let error = verify_vendor(LOCK, &vendor, directory.path()).unwrap_err();
+            let error = ensure_vendor(LOCK, &vendor, directory.path()).unwrap_err();
             let recovery = error
                 .next_command("https://example.com/spc", "craft.yml")
                 .unwrap();
