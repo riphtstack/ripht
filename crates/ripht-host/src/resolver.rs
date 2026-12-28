@@ -7,10 +7,13 @@
 //!   `HEAD` (pass the resulting [`StaticPlan`] to [`static_response`](crate::static_response)).
 //!   When the client sends `Accept-Encoding`, precompressed siblings (`.br`,
 //!   `.gz`, `.zst`) are selected automatically.
-//! - Any `.php` file under `public/` runs as PHP, so keep user-uploaded files
-//!   outside `public/`.
+//! - Any `.php` file under `public/`, in any letter case, runs as PHP, so keep
+//!   user-uploaded files outside `public/`.
 //! - Paths containing hidden segments (such as `/.env`) are rejected with
 //!   `403 Forbidden`, and symlinks pointing outside `public/` are blocked.
+//! - A symlink is treated as the file it leads to: one to a `.php` file runs,
+//!   one to a hidden file is rejected, and so is a `.php` name that leads to a
+//!   file of another type.
 //! - Unmatched paths fall back to the configured front controller
 //!   (`public/index.php`) in [`ServeMode::FrontController`] mode, return `404`
 //!   in [`ServeMode::ScriptFile`] mode, or follow `php -S` semantics in
@@ -24,6 +27,7 @@ use std::sync::Arc;
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
 use percent_encoding::percent_decode_str;
+use ripht_php_protocol::has_php_extension;
 use strict_path::{PathBoundary, StrictPath, StrictPathError};
 
 use crate::config::{HiddenFiles, PrecompressedEncoding, ResolverConfig, ServeMode, SymlinkPolicy};
@@ -306,6 +310,8 @@ pub enum RouterDecline {
     File(StaticPlan),
     /// php's 405 page, for a method that does not read a file.
     MethodNotAllowed,
+    /// `403 Forbidden`, for a `.php` name that leads to a file of another type.
+    Forbidden,
     /// php's 404 page.
     NotFound,
 }
@@ -315,6 +321,16 @@ pub enum RouterDecline {
 struct Entry {
     script: StrictPath<PublicRoot>,
     script_name: String,
+}
+
+const HIDDEN_PATH: &str = "hidden path segments are denied";
+
+/// How a file under the public root answers a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileAccess {
+    Php,
+    Static,
+    Denied(&'static str),
 }
 
 /// How a resolver selects plans.
@@ -557,7 +573,11 @@ impl ServeResolver {
             resolution,
             index: config.index.clone(),
             try_files: parse_try_files(&config.try_files)?,
-            hidden_files: config.hidden_files,
+            hidden_files: match config.mode {
+                ServeMode::FrontController | ServeMode::ScriptFile => config.hidden_files,
+                // `php -S` serves hidden files.
+                ServeMode::DevelopmentServer => HiddenFiles::Allow,
+            },
             symlinks: config.symlinks,
             precompressed: config.precompressed.clone(),
             range: config.range,
@@ -584,7 +604,7 @@ impl ServeResolver {
         };
 
         if self.hidden_files == HiddenFiles::Deny && has_hidden_segment(&request_path.segments) {
-            return ServePlan::Forbidden("hidden path segments are denied".to_string());
+            return ServePlan::Forbidden(HIDDEN_PATH.to_string());
         }
 
         match &self.resolution {
@@ -667,50 +687,58 @@ impl ServeResolver {
         if request_path.trailing_slash && !directory_index {
             path_info.push('/');
         }
-        let runs = script_segments.last().is_some_and(|name| {
-            Path::new(name)
-                .extension()
-                .and_then(OsStr::to_str)
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("php"))
-        });
+        let access = match &path {
+            // `php -S` goes by the requested name of a link it may follow anywhere.
+            Located::Linked(link) if has_php_extension(link) => FileAccess::Php,
+            Located::Linked(link) => link
+                .canonicalize()
+                .map_or(FileAccess::Denied("path could not be resolved"), |target| {
+                    self.file_access(&target, &script_segments)
+                }),
+            Located::PublicRoot(path) => {
+                self.file_access(Path::new(path.interop_path()), &script_segments)
+            }
+        };
+        let reads_no_file = matches!(request.method.as_str(), "DELETE" | "PUT" | "PATCH");
 
-        if runs {
-            let router = router.map(|router| RouterPlan {
+        let Some(router) = router else {
+            return match access {
+                FileAccess::Php => ServePlan::PhpScriptFile(self.development_php_plan(
+                    path,
+                    script_name,
+                    path_info,
+                    request_path,
+                    None,
+                )),
+                FileAccess::Denied(reason) => ServePlan::Forbidden(reason.to_string()),
+                FileAccess::Static if reads_no_file => ServePlan::MethodNotAllowed {
+                    allow: "GET, HEAD, POST",
+                },
+                FileAccess::Static => {
+                    ServePlan::StaticFile(self.development_static_plan(path, &script_segments))
+                }
+            };
+        };
+        let declined = match access {
+            FileAccess::Php => RouterDecline::Script,
+            FileAccess::Denied(_) => RouterDecline::Forbidden,
+            FileAccess::Static if reads_no_file => RouterDecline::MethodNotAllowed,
+            FileAccess::Static => {
+                RouterDecline::File(self.development_static_plan(path.clone(), &script_segments))
+            }
+        };
+
+        ServePlan::PhpScriptFile(self.development_php_plan(
+            path,
+            script_name,
+            path_info,
+            request_path,
+            Some(RouterPlan {
                 script: router.to_path_buf(),
                 target_found: true,
-                declined: RouterDecline::Script,
-            });
-            return ServePlan::PhpScriptFile(self.development_php_plan(
-                path,
-                script_name,
-                path_info,
-                request_path,
-                router,
-            ));
-        }
-
-        let declined = if matches!(request.method.as_str(), "DELETE" | "PUT" | "PATCH") {
-            RouterDecline::MethodNotAllowed
-        } else {
-            RouterDecline::File(self.development_static_plan(path.clone(), &script_segments))
-        };
-        match (router, declined) {
-            (Some(router), declined) => ServePlan::PhpScriptFile(self.development_php_plan(
-                path,
-                script_name,
-                path_info,
-                request_path,
-                Some(RouterPlan {
-                    script: router.to_path_buf(),
-                    target_found: true,
-                    declined,
-                }),
-            )),
-            (None, RouterDecline::File(plan)) => ServePlan::StaticFile(plan),
-            (None, _) => ServePlan::MethodNotAllowed {
-                allow: "GET, HEAD, POST",
-            },
-        }
+                declined,
+            }),
+        ))
     }
 
     fn public_root_path(&self) -> StrictPath<PublicRoot> {
@@ -882,7 +910,7 @@ impl ServeResolver {
                 continue;
             };
 
-            if !last.ends_with(".php") {
+            if !has_php_extension(Path::new(last)) {
                 continue;
             }
 
@@ -895,6 +923,12 @@ impl ServeResolver {
 
             if self.symlinks == SymlinkPolicy::Deny && self.has_symlink_component(&relative) {
                 return ServePlan::Forbidden("symlink path segments are denied".to_string());
+            }
+
+            if let FileAccess::Denied(reason) =
+                self.file_access(Path::new(script.interop_path()), script_segments)
+            {
+                return ServePlan::Forbidden(reason.to_string());
             }
 
             let path_info = if index < request_path.segments.len() {
@@ -942,6 +976,10 @@ impl ServeResolver {
         }
 
         if path.is_dir() {
+            if self.is_hidden(Path::new(path.interop_path())) {
+                return Some(ServePlan::Forbidden(HIDDEN_PATH.to_string()));
+            }
+
             if !request_path.trailing_slash {
                 return Some(ServePlan::Redirect {
                     status: 308,
@@ -1000,16 +1038,17 @@ impl ServeResolver {
         request_path: &RequestPath,
         request: &ServeRequest,
     ) -> ServePlan {
-        if segments
-            .last()
-            .is_some_and(|segment| segment.ends_with(".php"))
-        {
-            return ServePlan::PhpScriptFile(self.php_plan(
-                path.into(),
-                format!("/{}", segments.join("/")),
-                "",
-                request_path,
-            ));
+        match self.file_access(Path::new(path.interop_path()), segments) {
+            FileAccess::Php => {
+                return ServePlan::PhpScriptFile(self.php_plan(
+                    path.into(),
+                    format!("/{}", segments.join("/")),
+                    "",
+                    request_path,
+                ));
+            }
+            FileAccess::Denied(reason) => return ServePlan::Forbidden(reason.to_string()),
+            FileAccess::Static => {}
         }
 
         if !static_method_allowed(&request.method) {
@@ -1037,6 +1076,39 @@ impl ServeResolver {
             conditional_enabled: self.conditional,
             vary_accept_encoding: !self.precompressed.is_empty(),
         })
+    }
+
+    /// Decides how the file at `canonical` answers a request for `segments`. The
+    /// canonical path names the file as the disk does, past links, letter case
+    /// and Windows short names.
+    fn file_access(&self, canonical: &Path, segments: &[String]) -> FileAccess {
+        if self.is_hidden(canonical) {
+            return FileAccess::Denied(HIDDEN_PATH);
+        }
+
+        if has_php_extension(canonical) {
+            return FileAccess::Php;
+        }
+
+        if segments
+            .last()
+            .is_some_and(|name| has_php_extension(Path::new(name)))
+        {
+            return FileAccess::Denied("path does not lead to a PHP file");
+        }
+
+        FileAccess::Static
+    }
+
+    /// Whether `canonical` has a hidden segment below the public root. The root
+    /// itself may lie inside a hidden folder.
+    fn is_hidden(&self, canonical: &Path) -> bool {
+        self.hidden_files == HiddenFiles::Deny
+            && canonical
+                .strip_prefix(self.public_root.interop_path())
+                .unwrap_or(canonical)
+                .components()
+                .any(|segment| segment.as_os_str().as_encoded_bytes().starts_with(b"."))
     }
 
     fn precompressed_variant(
@@ -1071,7 +1143,10 @@ impl ServeResolver {
                 continue;
             };
 
-            if path.is_file() {
+            if path.is_file()
+                && self.file_access(Path::new(path.interop_path()), &encoded_segments)
+                    == FileAccess::Static
+            {
                 variants.push((quality, preference, path, relative, representation.coding));
             }
         }
@@ -1168,7 +1243,7 @@ fn validated_entry(
         });
     }
 
-    if strict_path_buf(&script).extension().and_then(OsStr::to_str) != Some("php") {
+    if !has_php_extension(Path::new(script.interop_path())) {
         return Err(ResolverBuildError::EntryNotPhp {
             entry: config.entry.clone(),
         });
@@ -1227,10 +1302,6 @@ fn boundary_path_buf(boundary: &PathBoundary<PublicRoot>) -> PathBuf {
         .into_strictpath()
         .expect("validated boundary converts to strict path")
         .unstrict()
-}
-
-fn strict_path_buf(path: &StrictPath<PublicRoot>) -> PathBuf {
-    path.clone().unstrict()
 }
 
 fn entry_relative_to_public_root(
@@ -1396,11 +1467,11 @@ fn validate_decoded_path(path: &str) -> Result<(), String> {
 }
 
 /// Whether `segment` is exactly one file name on this platform. Windows drops a
-/// trailing dot or space when it opens a file, so `index.php.` would open
-/// `index.php` as a static file.
+/// trailing dot or space when it opens a file, and reads a colon as the start of
+/// a stream name, so `index.php.` and `index.php::$DATA` would open `index.php`.
 fn is_file_name(segment: &str) -> bool {
     let mut components = Path::new(segment).components();
-    !(cfg!(windows) && segment.ends_with(['.', ' ']))
+    !(cfg!(windows) && (segment.contains(':') || segment.ends_with(['.', ' '])))
         && matches!(components.next(), Some(Component::Normal(_)))
         && components.next().is_none()
 }
@@ -1601,6 +1672,21 @@ mod tests {
             Self::with_config(config)
         }
 
+        fn in_mode(mode: ServeMode) -> Self {
+            Self::with_config(ResolverConfig {
+                mode,
+                ..ResolverConfig::default()
+            })
+        }
+
+        fn public(&self) -> PathBuf {
+            self._temp.path().join("public")
+        }
+
+        fn get(&self, uri: &str) -> ServePlan {
+            self.resolver.resolve(&ServeRequest::get(uri))
+        }
+
         fn with_config(config: ResolverConfig) -> Self {
             let temp = TempDir::new().expect("tempdir");
             let public = temp.path().join("public");
@@ -1615,24 +1701,12 @@ mod tests {
             fs::write(public.join("assets/app.css.zst"), "zstd").expect("zstd");
             fs::write(public.join("docs/index.html"), "<h1>docs</h1>").expect("docs index");
             fs::write(public.join("foo/bar.php"), "<?php echo 'bar';").expect("bar");
+            fs::write(public.join("legacy.PHP"), "<?php echo 'legacy';").expect("legacy");
             fs::write(public.join(".env"), "SECRET=1").expect("env");
             fs::write(temp.path().join("outside-secret.txt"), "secret").expect("outside");
 
-            #[cfg(unix)]
-            std::os::unix::fs::symlink("../outside-secret.txt", public.join("escape"))
-                .expect("escape symlink");
-
-            #[cfg(unix)]
-            std::os::unix::fs::symlink("assets/app.css", public.join("asset-link.css"))
-                .expect("asset symlink");
-
-            #[cfg(windows)]
-            std::os::windows::fs::symlink_file("../outside-secret.txt", public.join("escape"))
-                .expect("escape symlink");
-
-            #[cfg(windows)]
-            std::os::windows::fs::symlink_file("assets/app.css", public.join("asset-link.css"))
-                .expect("asset symlink");
+            link_file("../outside-secret.txt", &public.join("escape"));
+            link_file("assets/app.css", &public.join("asset-link.css"));
 
             let resolver = ServeResolver::new(temp.path(), &config).expect("resolver");
 
@@ -1642,6 +1716,20 @@ mod tests {
             }
         }
     }
+
+    /// Links `link` to the file `target`, a path relative to the link's folder.
+    fn link_file(target: &str, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).expect("file link");
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(target, link).expect("file link");
+    }
+
+    const MODES: [ServeMode; 3] = [
+        ServeMode::FrontController,
+        ServeMode::ScriptFile,
+        ServeMode::DevelopmentServer,
+    ];
 
     fn development(router: bool) -> (TempDir, ServeResolver) {
         let temp = TempDir::new().expect("tempdir");
@@ -1747,8 +1835,12 @@ mod tests {
         };
         assert_eq!(plan.mime, "text/css; charset=UTF-8");
 
-        // The router sees every request: a method php refuses for a file and
-        // a path the strict parser would refuse.
+        // The router sees every request: a `.php` name that leads to another
+        // file, a method php refuses for a file and a path the strict parser
+        // would refuse.
+        fs::write(temp.path().join("public/x.inc"), "<?php").expect("include");
+        link_file("x.inc", &temp.path().join("public/x.php"));
+        assert_eq!(router("/x.php").declined, RouterDecline::Forbidden);
         let refused = php(resolver.resolve(&ServeRequest::new("DELETE", "/assets/app.css")));
         assert_eq!(
             refused.development.unwrap().router.unwrap().declined,
@@ -1814,7 +1906,7 @@ mod tests {
 
     fn static_path(plan: &StaticPlan) -> PathBuf {
         match &plan.source {
-            StaticSource::PublicRoot { path, .. } => strict_path_buf(path),
+            StaticSource::PublicRoot { path, .. } => path.interop_path().into(),
             StaticSource::Linked(path) => path.clone(),
         }
     }
@@ -1911,13 +2003,18 @@ mod tests {
         }
     }
 
-    /// Windows drops a trailing dot or space when it opens a file.
+    /// Windows drops a trailing dot or space when it opens a file, and opens a
+    /// file's content by its `::$DATA` stream too.
     #[cfg(windows)]
     #[test]
-    fn a_trailing_dot_or_space_is_not_a_development_path() {
+    fn a_second_windows_spelling_of_a_file_is_not_a_development_path() {
         let (_temp, _public, resolver) = linked_development(SymlinkPolicy::Allow);
 
-        for uri in ["/storage/run.php.", "/storage/run.php%20"] {
+        for uri in [
+            "/storage/run.php.",
+            "/storage/run.php%20",
+            "/storage/run.php::$DATA",
+        ] {
             assert_eq!(
                 resolver.resolve(&ServeRequest::get(uri)),
                 ServePlan::NotFound,
@@ -2285,6 +2382,234 @@ mod tests {
             fixture.resolver.resolve(&ServeRequest::get("/.env")),
             ServePlan::Forbidden("hidden path segments are denied".to_string())
         );
+    }
+
+    #[test]
+    fn php_files_run_in_any_letter_case() {
+        for mode in MODES {
+            let fixture = Fixture::in_mode(mode);
+
+            let plan = php(fixture.get("/legacy.PHP"));
+            assert_eq!(plan.script_name, "/legacy.PHP", "{mode:?}");
+            assert!(plan.script_filename.as_path().ends_with("legacy.PHP"));
+
+            match fixture.get("/index.PHP") {
+                ServePlan::PhpScriptFile(plan) | ServePlan::PhpFrontController(plan) => assert!(
+                    plan.script_filename.as_path().ends_with("public/index.php"),
+                    "{mode:?} {plan:?}"
+                ),
+                // Where the disk tells letter case apart, no such file exists.
+                ServePlan::NotFound => assert!(!fixture.public().join("index.PHP").exists()),
+                plan => panic!("{mode:?} {plan:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn path_info_follows_a_php_file_in_any_letter_case() {
+        for mode in [ServeMode::ScriptFile, ServeMode::DevelopmentServer] {
+            let fixture = Fixture::in_mode(mode);
+
+            let plan = php(fixture.get("/legacy.PHP/x"));
+            assert_eq!(plan.script_name, "/legacy.PHP", "{mode:?}");
+            assert_eq!(plan.path_info, "/x", "{mode:?}");
+
+            if fixture.public().join("foo/bar.PHP").exists() {
+                let plan = php(fixture.get("/foo/bar.PHP/x"));
+                assert!(plan.script_filename.as_path().ends_with("foo/bar.php"));
+                assert_eq!(plan.path_info, "/x", "{mode:?}");
+            }
+        }
+
+        // The front controller answers a path below a script, whatever its case.
+        let fixture = Fixture::front_controller();
+        for uri in ["/foo/bar.php/x", "/foo/bar.PHP/x", "/legacy.PHP/x"] {
+            assert!(
+                matches!(fixture.get(uri), ServePlan::PhpFrontController(_)),
+                "{uri}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_link_to_a_php_file_runs_it() {
+        for (mode, symlinks) in [
+            (ServeMode::FrontController, SymlinkPolicy::DenyEscape),
+            (ServeMode::ScriptFile, SymlinkPolicy::DenyEscape),
+            (ServeMode::DevelopmentServer, SymlinkPolicy::DenyEscape),
+            (ServeMode::DevelopmentServer, SymlinkPolicy::Allow),
+        ] {
+            let fixture = Fixture::with_config(ResolverConfig {
+                mode,
+                symlinks,
+                ..ResolverConfig::default()
+            });
+            link_file("index.php", &fixture.public().join("page.txt"));
+
+            let plan = php(fixture.get("/page.txt"));
+            assert_eq!(plan.script_name, "/page.txt", "{mode:?} {symlinks:?}");
+        }
+    }
+
+    #[test]
+    fn a_php_name_that_leads_to_another_file_is_forbidden() {
+        for mode in MODES {
+            let fixture = Fixture::in_mode(mode);
+            fs::write(fixture.public().join("x.inc"), "<?php").expect("include");
+            link_file("x.inc", &fixture.public().join("x.php"));
+            link_file("x.inc", &fixture.public().join("y.PHP"));
+
+            for uri in ["/x.php", "/y.PHP"] {
+                assert!(
+                    matches!(fixture.get(uri), ServePlan::Forbidden(_)),
+                    "{mode:?} {uri}"
+                );
+            }
+            assert_eq!(
+                matches!(fixture.get("/x.php/info"), ServePlan::Forbidden(_)),
+                mode != ServeMode::FrontController,
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_development_server_runs_a_link_by_its_requested_name_when_links_are_allowed() {
+        let fixture = Fixture::with_config(ResolverConfig {
+            mode: ServeMode::DevelopmentServer,
+            symlinks: SymlinkPolicy::Allow,
+            ..ResolverConfig::default()
+        });
+        fs::write(fixture.public().join("x.inc"), "<?php").expect("include");
+        link_file("x.inc", &fixture.public().join("x.php"));
+
+        assert_eq!(php(fixture.get("/x.php")).script_name, "/x.php");
+    }
+
+    #[test]
+    fn a_link_to_a_hidden_file_is_hidden() {
+        for mode in MODES {
+            let fixture = Fixture::in_mode(mode);
+            let public = fixture.public();
+            fs::create_dir_all(public.join(".git/objects")).expect("hidden folder");
+            fs::write(public.join(".git/config"), "[core]").expect("hidden file");
+            fs::write(public.join("foo/.draft.html"), "draft").expect("hidden page");
+            link_file(".env", &public.join("note.txt"));
+            link_file(".draft.html", &public.join("foo/index.html"));
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(".git", public.join("history")).expect("folder link");
+            #[cfg(windows)]
+            std::os::windows::fs::symlink_dir(".git", public.join("history")).expect("folder link");
+
+            for (uri, hidden) in [
+                ("/note.txt", "/.env"),
+                ("/foo/", "/foo/.draft.html"),
+                ("/history/config", "/.git/config"),
+            ] {
+                match (fixture.get(uri), fixture.get(hidden)) {
+                    // `php -S` serves hidden files, by either name.
+                    (ServePlan::StaticFile(_), ServePlan::StaticFile(_)) => {
+                        assert_eq!(mode, ServeMode::DevelopmentServer, "{uri}");
+                    }
+                    (plan, hidden) => assert_eq!(plan, hidden, "{mode:?} {uri}"),
+                }
+            }
+            if mode != ServeMode::DevelopmentServer {
+                for uri in ["/history", "/history/", "/history/objects"] {
+                    assert_eq!(fixture.get(uri), fixture.get("/.git"), "{mode:?} {uri}");
+                }
+            }
+        }
+
+        let allowed = Fixture::with_config(ResolverConfig {
+            hidden_files: HiddenFiles::Allow,
+            ..ResolverConfig::default()
+        });
+        link_file(".env", &allowed.public().join("note.txt"));
+        assert!(matches!(allowed.get("/note.txt"), ServePlan::StaticFile(_)));
+    }
+
+    /// A volume that keeps no short names has no such file, and the request
+    /// goes to the front controller.
+    #[cfg(windows)]
+    #[test]
+    fn a_short_name_is_treated_as_the_file_it_names() {
+        let fixture = Fixture::front_controller();
+        let public = fixture.public();
+        fs::write(public.join(".settings.local"), "hidden").expect("hidden file");
+        fs::write(public.join("configuration.php"), "<?php").expect("script");
+
+        let hidden = fixture.get("/SETTIN~1.LOC");
+        let script = fixture.get("/CONFIG~1.PHP");
+
+        if public.join("SETTIN~1.LOC").exists() {
+            assert_eq!(hidden, fixture.get("/.settings.local"));
+            let script = php(script);
+            assert!(
+                script
+                    .script_filename
+                    .as_path()
+                    .ends_with("configuration.php")
+            );
+        } else {
+            assert!(matches!(hidden, ServePlan::PhpFrontController(_)));
+            assert!(matches!(script, ServePlan::PhpFrontController(_)));
+        }
+    }
+
+    #[test]
+    fn a_file_named_only_by_the_php_extension_runs() {
+        let allowed = Fixture::with_config(ResolverConfig {
+            hidden_files: HiddenFiles::Allow,
+            ..ResolverConfig::default()
+        });
+        for fixture in [allowed, Fixture::in_mode(ServeMode::DevelopmentServer)] {
+            fs::write(fixture.public().join(".php"), "<?php").expect("script");
+
+            assert_eq!(php(fixture.get("/.php")).script_name, "/.php");
+        }
+    }
+
+    #[test]
+    fn a_precompressed_sibling_is_sent_only_when_it_is_a_static_file() {
+        let fixture = Fixture::front_controller();
+        let public = fixture.public();
+        fs::write(public.join("site.css"), "body{}").expect("css");
+        link_file("index.php", &public.join("site.css.br"));
+        link_file(".env", &public.join("site.css.gz"));
+
+        let request = ServeRequest::get("/site.css").accept_encoding("br, gzip");
+        let ServePlan::StaticFile(plan) = fixture.resolver.resolve(&request) else {
+            panic!("expected the file itself");
+        };
+
+        assert!(static_path(&plan).ends_with("public/site.css"));
+        assert_eq!(plan.encoding, None);
+    }
+
+    #[test]
+    fn a_public_root_inside_a_hidden_folder_is_served() {
+        for mode in MODES {
+            let temp = TempDir::new().expect("tempdir");
+            let project = temp.path().join(".releases/app");
+            fs::create_dir_all(project.join("public")).expect("public");
+            fs::write(project.join("public/index.php"), "<?php").expect("index");
+            fs::write(project.join("public/app.css"), "body{}").expect("css");
+            let config = ResolverConfig {
+                mode,
+                ..ResolverConfig::default()
+            };
+            let resolver = ServeResolver::new(&project, &config).expect("resolver");
+
+            assert!(
+                matches!(
+                    resolver.resolve(&ServeRequest::get("/app.css")),
+                    ServePlan::StaticFile(_)
+                ),
+                "{mode:?}"
+            );
+            php(resolver.resolve(&ServeRequest::get("/index.php")));
+        }
     }
 
     #[test]

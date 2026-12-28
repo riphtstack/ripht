@@ -107,8 +107,7 @@ pub use worker_response::{
 /// authority, `Content-Length`, `Transfer-Encoding`, CGI header collisions),
 /// and verifies that the target `.php` script resolves inside the document
 /// root. When development-server metadata is attached, it matches `php -S`
-/// conventions for `PHP_SELF`, `QUERY_STRING`, case-insensitive `.php`
-/// extensions, and router scripts.
+/// conventions for `PHP_SELF`, `QUERY_STRING`, and router scripts.
 ///
 /// # Security note
 ///
@@ -150,11 +149,7 @@ pub fn execution_context(frame: &PhpRequestFrame) -> Result<ExecutionContext, Re
         _ if development.is_some_and(|development| development.links_leave_root) => {
             linked_paths(frame.script_filename(), frame.document_root())?
         }
-        _ => canonical_paths(
-            frame.script_filename(),
-            frame.document_root(),
-            development.is_some(),
-        )?,
+        _ => canonical_paths(frame.script_filename(), frame.document_root())?,
     };
     let request = Request::builder().method(method).uri(uri).body(())?;
     let (mut parts, ()) = request.into_parts();
@@ -220,22 +215,14 @@ fn canonical_document_root(document_root: &str) -> Result<PathBuf, RequestMapErr
 }
 
 /// Canonicalizes the document root and confirms the target script is a `.php`
-/// file inside it. When `any_case` is true (used by `php -S`), the `.php`
-/// extension is matched case-insensitively.
+/// file inside it.
 fn canonical_paths(
     script: &str,
     document_root: &str,
-    any_case: bool,
 ) -> Result<(PathBuf, PathBuf), RequestMapError> {
     let root = canonical_document_root(document_root)?;
     let script = dunce::canonicalize(script).map_err(RequestMapError::Script)?;
-    let php = script
-        .extension()
-        .and_then(|value| value.to_str())
-        .is_some_and(|extension| {
-            extension == "php" || (any_case && extension.eq_ignore_ascii_case("php"))
-        });
-    if !script.is_file() || !php {
+    if !script.is_file() || !has_php_extension(&script) {
         return Err(RequestMapError::InvalidScript(script));
     }
     if !script.starts_with(&root) {
@@ -248,7 +235,8 @@ fn canonical_paths(
 /// Resolves a development-server script whose lexical path stays inside the
 /// document root even if a symlink along the path points outside it.
 ///
-/// Matches `php -S`, which checks the `.php` extension on the requested name.
+/// Either name may carry the `.php` extension: `php -S` goes by the requested
+/// one, and the host runs every link to a PHP file.
 fn linked_paths(script: &str, document_root: &str) -> Result<(PathBuf, PathBuf), RequestMapError> {
     let root = canonical_document_root(document_root)?;
     let requested = Path::new(script);
@@ -262,12 +250,8 @@ fn linked_paths(script: &str, document_root: &str) -> Result<(PathBuf, PathBuf),
             root,
         });
     }
-    let php = requested
-        .extension()
-        .and_then(|value| value.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("php"));
     let target = dunce::canonicalize(requested).map_err(RequestMapError::Script)?;
-    if !target.is_file() || !php {
+    if !target.is_file() || !(has_php_extension(requested) || has_php_extension(&target)) {
         return Err(RequestMapError::InvalidScript(target));
     }
 
@@ -1081,11 +1065,8 @@ mod tests {
             Some(false)
         );
 
-        // Outside the development server, an upper-case extension is not PHP.
-        assert!(matches!(
-            execution_context(&frame(&root, &script)),
-            Err(RequestMapError::InvalidScript(_))
-        ));
+        let context = execution_context(&frame(&root, &script)).expect("a production request");
+        assert_eq!(context.script_path, dunce::canonicalize(&script).unwrap());
     }
 
     #[test]
@@ -1237,6 +1218,19 @@ mod tests {
         ))
         .expect("a script through a link under the root");
         assert_eq!(context.script_path, target);
+
+        // Either the link's name or the file it leads to is a `.php` one.
+        fs::write(temp.path().join("storage/run.inc"), "<?php").expect("include");
+        for (link, target, runs) in [
+            ("page.txt", "../storage/run.php", true),
+            ("page.php", "../storage/run.inc", true),
+            ("page.inc", "../storage/run.inc", false),
+        ] {
+            let script = root.join(link);
+            std::os::unix::fs::symlink(target, &script).expect("file link");
+            let mapped = execution_context(&development_frame(&root, &script, true));
+            assert_eq!(mapped.is_ok(), runs, "{link}: {mapped:?}");
+        }
 
         for script in [
             root.join("storage/../storage/run.php"),

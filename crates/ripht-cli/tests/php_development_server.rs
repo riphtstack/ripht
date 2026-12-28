@@ -406,6 +406,9 @@ fn linked_fixture() -> tempfile::TempDir {
     std::fs::write(directory.path().join("router.php"), "<?php return false;").expect("router");
     std::os::unix::fs::symlink("../storage/app/public", public.join("storage"))
         .expect("storage link");
+    std::fs::write(storage.join("page.inc"), "<?php echo 'page';").expect("page.inc");
+    std::os::unix::fs::symlink("page.inc", storage.join("page.php")).expect("page.php link");
+    std::os::unix::fs::symlink("run.php", storage.join("run.txt")).expect("run.txt link");
     directory
 }
 
@@ -427,6 +430,7 @@ fn a_directory_linked_into_the_document_root_is_served_as_php_serves_it() {
             "/storage/app.css",
             "/storage/run.php",
             "/storage/run.php/a/b",
+            "/storage/page.php",
             "/../outside-secret.txt",
             "/%2e%2e/outside-secret.txt",
             "/storage/../../outside-secret.txt",
@@ -446,6 +450,14 @@ fn a_directory_linked_into_the_document_root_is_served_as_php_serves_it() {
                 "the traversal stays inside the root"
             );
         }
+
+        // php goes by a link's own name; Ripht also runs one that leads to a
+        // `.php` file.
+        assert_eq!(
+            ripht.request("GET", "/storage/run.txt").body,
+            "run:/storage/run.txt|-",
+            "{router:?}"
+        );
 
         // php reports the link's path; Ripht reports where it leads.
         assert_eq!(

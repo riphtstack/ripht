@@ -9,6 +9,7 @@
 
 use std::fmt;
 use std::net::SocketAddr;
+use std::path::Path;
 
 use http::{HeaderMap, Method, Uri, Version};
 use serde::{Deserialize, Serialize};
@@ -339,6 +340,17 @@ fn valid_uri_path(value: &str) -> bool {
     value.starts_with('/') && !value.contains(['?', '#'])
 }
 
+/// Whether the file name in `path` ends in `.php`, in any letter case.
+///
+/// The host and the worker both ask here, so the worker accepts every script the
+/// host sends it.
+pub fn has_php_extension(path: &Path) -> bool {
+    // `Path::extension` finds none in a file named `.php`.
+    path.file_name()
+        .and_then(|name| name.as_encoded_bytes().last_chunk())
+        .is_some_and(|extension: &[u8; 4]| extension.eq_ignore_ascii_case(b".php"))
+}
+
 /// Error returned when building or validating a [`PhpRequestFrame`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -433,6 +445,24 @@ mod tests {
                 false,
             )),
             development_server: None,
+        }
+    }
+
+    #[test]
+    fn a_php_extension_is_the_end_of_the_file_name_in_any_letter_case() {
+        for path in ["index.php", "/srv/public/Index.PHP", "a.txt.pHp", ".php"] {
+            assert!(has_php_extension(Path::new(path)), "{path}");
+        }
+        for path in [
+            "",
+            "/",
+            "php",
+            "index.php.",
+            "index.php.txt",
+            "index.phtml",
+            "app.php/style.css",
+        ] {
+            assert!(!has_php_extension(Path::new(path)), "{path}");
         }
     }
 

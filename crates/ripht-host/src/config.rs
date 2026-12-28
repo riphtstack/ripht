@@ -18,9 +18,9 @@ use std::time::Duration;
 /// Consumed by [`ServeResolver::new`](crate::ServeResolver::new).
 /// [`Default::default`] gives the standard front-controller layout used by
 /// modern PHP applications: static files under `public/` are served directly
-/// for `GET` and `HEAD`, `.php` files under `public/` run as PHP, hidden path
-/// segments like `/.env` are refused, symlinks cannot escape `public/`, and
-/// any unmatched path falls back to `public/index.php`.
+/// for `GET` and `HEAD`, `.php` files under `public/` run as PHP in any letter
+/// case, hidden path segments like `/.env` are refused, symlinks cannot escape
+/// `public/`, and any unmatched path falls back to `public/index.php`.
 ///
 /// | Field | Default |
 /// |---|---|
@@ -61,7 +61,7 @@ pub struct ResolverConfig {
     /// Ordered lookup templates (`"{path}"`, `"{path}/"`, `"{entry}"`, or `"/index.php"`),
     /// equivalent to nginx's `try_files`.
     pub try_files: Vec<String>,
-    /// Whether URL segments starting with `.` (such as `/.env`) are refused or allowed.
+    /// Whether path segments starting with `.` (such as `/.env`) are refused or allowed.
     pub hidden_files: HiddenFiles,
     /// Whether symbolic links inside `public_root` are followed.
     pub symlinks: SymlinkPolicy,
@@ -121,23 +121,24 @@ pub enum ServeMode {
     ///
     /// Resolves the longest existing prefix of the request path, looks up
     /// `index.php` then `index.html` inside directories, passes remaining
-    /// segments as `PATH_INFO`, runs any `.php` file (case-insensitively), and
-    /// serves everything else as a static file without requiring a front
-    /// controller. When [`ResolverConfig::router`] is set, the router runs
+    /// segments as `PATH_INFO`, runs any `.php` file, and serves everything else
+    /// as a static file without requiring a front controller. When [`ResolverConfig::router`] is set, the router runs
     /// first for every request. Hidden-file, precompressed, range, and
     /// conditional settings are ignored in this mode.
     ///
     /// Combined with [`SymlinkPolicy::Allow`], symlinks inside `public_root`
-    /// are followed even when they point outside `public_root` (matching
+    /// are followed even when they point outside `public_root`, and one named
+    /// `.php` runs the file it leads to, whatever its name (matching
     /// `php -S`); `..` segments in request paths still never escape. Not
     /// intended for production.
     DevelopmentServer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Policy for URL path segments that start with `.` (such as `/.env` or `/.git`).
+/// Policy for path segments that start with `.` (such as `/.env` or `/.git`).
 pub enum HiddenFiles {
-    /// Reject any request containing a hidden path segment with `403 Forbidden`.
+    /// Reject with `403 Forbidden` any request that names a hidden path segment,
+    /// or whose symlinks lead through one inside `public_root`.
     Deny,
     /// Allow hidden path segments inside `public_root`.
     Allow,

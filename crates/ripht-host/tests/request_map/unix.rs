@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use ripht_host::{
     DynamicRequest, HostRouterConfig, HostRuntime, PhpRequestPayload, PhpResponseEvent, PoolConfig,
-    ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownRequest,
-    WorkerCommand, WorkerCount, host_router, project_request, serve_router,
+    ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeError, ServeMode, ServeResolver,
+    ServerBuilder, ShutdownRequest, SymlinkPolicy, WorkerCommand, WorkerCount, host_router,
+    project_request, serve_router,
 };
 use ripht_php_sapi::{
     AbortReason, Engine, ExecutionControl, ExecutionOptions, ExecutionReport, ResponseHeader,
@@ -71,7 +72,7 @@ pub(super) fn main() -> Result<(), Box<dyn std::error::Error>> {
         return worker();
     }
 
-    const MANUAL_CASE_COUNT: usize = 5;
+    const MANUAL_CASE_COUNT: usize = 6;
 
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -92,6 +93,9 @@ pub(super) fn main() -> Result<(), Box<dyn std::error::Error>> {
             completed_cases += 1;
 
             real_php_request_mapping().await?;
+            completed_cases += 1;
+
+            php_files_run_by_every_name().await?;
             completed_cases += 1;
 
             if completed_cases != MANUAL_CASE_COUNT {
@@ -874,6 +878,124 @@ echo json_encode([
     verify_modern_php_projection(&public)?;
 
     Ok(())
+}
+
+/// Requests PHP files over HTTP by each name that leads to one, in every mode.
+async fn php_files_run_by_every_name() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempdir()?;
+    let public = temp.path().join("public");
+    let script = "<?php echo 'ran ', $_SERVER['SCRIPT_NAME'];";
+    std::fs::create_dir_all(public.join("foo"))?;
+    for name in ["index.php", "legacy.PHP", "foo/bar.php", "x.inc"] {
+        std::fs::write(public.join(name), script)?;
+    }
+    std::fs::write(public.join("site.css"), "body{}")?;
+    symlink("index.php", public.join("page.txt"))?;
+    symlink("index.php", public.join("site.css.gz"))?;
+    symlink("x.inc", public.join("x.php"))?;
+    std::fs::write(temp.path().join("router.php"), "<?php return false;")?;
+
+    for (mode, symlinks, router) in [
+        (ServeMode::FrontController, SymlinkPolicy::DenyEscape, None),
+        (ServeMode::ScriptFile, SymlinkPolicy::DenyEscape, None),
+        (
+            ServeMode::DevelopmentServer,
+            SymlinkPolicy::DenyEscape,
+            None,
+        ),
+        (
+            ServeMode::DevelopmentServer,
+            SymlinkPolicy::DenyEscape,
+            Some(PathBuf::from("router.php")),
+        ),
+        (ServeMode::DevelopmentServer, SymlinkPolicy::Allow, None),
+    ] {
+        let case = format!("{mode:?} {symlinks:?} {router:?}");
+        let mut config = ResolverConfig::default();
+        config.mode = mode;
+        config.symlinks = symlinks;
+        config.router = router;
+        let one = NonZeroU32::MIN;
+        let server = ServerBuilder::new(
+            "127.0.0.1:0".parse()?,
+            PoolConfig::builder(WorkerCount::Fixed(one)).build()?,
+            vec![WorkerCommand::new(std::env::current_exe()?)?.arg("--worker")],
+            TestInit {
+                application: "php-files".to_string(),
+            },
+            ServeResolver::new(temp.path(), &config)?,
+            || PhpAdapter {
+                status: None,
+                body: Vec::new(),
+            },
+            HostRouterConfig::new(NonZeroUsize::new(1024).ok_or("body limit")?),
+        )
+        .start()
+        .await?;
+        let address = server.local_address();
+
+        for uri in ["/legacy.PHP", "/page.txt", "/foo/bar.php"] {
+            let response = get(address, uri, "").await?;
+            assert_eq!(response.status, 200, "{case} {uri}");
+            assert_eq!(
+                String::from_utf8(response.body)?,
+                format!("ran {uri}"),
+                "{case}"
+            );
+        }
+
+        let response = get(address, "/x.php", "").await?;
+        let runs = symlinks == SymlinkPolicy::Allow;
+        assert_eq!(response.status, if runs { 200 } else { 403 }, "{case}");
+
+        for uri in [
+            "/index.php",
+            "/index.PHP",
+            "/%69ndex.%50HP",
+            "/index.PHP/",
+            "/legacy.PHP",
+            "/legacy.PHP/x",
+            "/foo/bar.PHP/x",
+            "/foo//bar.PHP",
+            "/page.txt",
+            "/x.php",
+            "/x.php/info",
+            "/site.css",
+        ] {
+            for headers in [
+                "",
+                "Range: bytes=0-4\r\n",
+                "If-None-Match: \"other\"\r\n",
+                "Accept-Encoding: gzip\r\n",
+            ] {
+                let body = get(address, uri, headers).await?.body;
+                assert!(
+                    !String::from_utf8_lossy(&body).contains("<?php"),
+                    "{case} {uri} {headers:?}"
+                );
+            }
+        }
+
+        server
+            .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+            .await?;
+    }
+
+    Ok(())
+}
+
+async fn get(
+    address: std::net::SocketAddr,
+    uri: &str,
+    headers: &str,
+) -> Result<HttpResponse, Box<dyn std::error::Error>> {
+    request(
+        address,
+        &format!("GET {uri} HTTP/1.1\r\nHost: target.test\r\n{headers}Connection: close\r\n\r\n"),
+    )
+    .await
 }
 
 fn verify_modern_php_projection(

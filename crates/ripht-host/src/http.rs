@@ -1883,6 +1883,7 @@ impl DeclinedRequest {
                     .insert(ALLOW, HeaderValue::from_static("GET, HEAD, POST"));
                 response
             }
+            RouterDecline::Forbidden => text_response(StatusCode::FORBIDDEN, "forbidden\n"),
             // The worker ran the script; nothing reaches here declined.
             RouterDecline::Script | RouterDecline::NotFound => {
                 php_error_page(StatusCode::NOT_FOUND, &self.request_uri)
