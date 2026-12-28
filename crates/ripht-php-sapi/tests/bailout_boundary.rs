@@ -226,6 +226,8 @@ fn with_a_hook_changing_a_setting(request: ExecutionContext) -> String {
 /// The sink call that changes a setting.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum SinkCall {
+    /// The sink panics after the change.
+    SendHeaders,
     Write,
     Flush,
     Finish,
@@ -255,7 +257,9 @@ fn with_a_sink_changing_a_setting(
             _status: u16,
             _headers: &[ResponseHeader],
         ) -> SinkResult {
-            SinkResult::Continue
+            let result = self.receive(SinkCall::SendHeaders);
+            assert!(self.changing != SinkCall::SendHeaders, "after the change");
+            result
         }
 
         fn write(&mut self, _bytes: &[u8]) -> SinkResult {
@@ -284,12 +288,11 @@ fn with_a_sink_changing_a_setting(
     };
     let report = Engine::execute_with_sink(request, sink)
         .expect("the fatal request returns");
-    assert!(
-        report
-            .callback_panics
-            .is_empty(),
-        "the sink panicked"
-    );
+    let panics: &[&str] = match changing {
+        SinkCall::SendHeaders => &["ripht_sapi_send_headers"],
+        SinkCall::Write | SinkCall::Flush | SinkCall::Finish => &[],
+    };
+    assert_eq!(report.callback_panics, panics);
 
     with_messages(String::new(), &report.messages)
 }
@@ -558,6 +561,20 @@ const CASES: &[Case] = &[
         headers: &[],
         execute: |request| {
             with_a_sink_changing_a_setting(request, SinkCall::Flush)
+        },
+        fatal: "Cannot redeclare",
+        after: "",
+    },
+    Case {
+        name: "error handler fatal under a sink sending headers, which then panics",
+        config: plain,
+        files: &[(
+            "index.php",
+            "<?php ini_set('display_errors', '0'); set_error_handler(function () { eval('function strlen() {}'); }); register_shutdown_function(function () { echo 'body'; error_log('the script went on'); });",
+        )],
+        headers: &[],
+        execute: |request| {
+            with_a_sink_changing_a_setting(request, SinkCall::SendHeaders)
         },
         fatal: "Cannot redeclare",
         after: "",

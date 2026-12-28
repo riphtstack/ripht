@@ -927,7 +927,7 @@ impl Engine {
                     Some(callbacks::ripht_sapi_header_handler);
 
                 ffi::sapi_module.send_headers =
-                    Some(callbacks::ripht_sapi_send_headers);
+                    Some(ffi::ripht_sapi_send_headers_entry);
                 ffi::sapi_module.send_header =
                     Some(callbacks::ripht_sapi_send_header);
 
