@@ -61,7 +61,7 @@ pub(crate) fn execute(
     run(Session::open(
         label,
         options.json,
-        options.runtime_store,
+        options.build_store,
         config_file,
         false,
     )?)?;
@@ -72,21 +72,21 @@ pub(crate) fn select(
     args: UseArgs,
     config_file: Option<&Path>,
 ) -> Result<ExitCode, Box<dyn Error>> {
-    if args.global && args.options.runtime_store.is_some() {
+    if args.global && args.options.build_store.is_some() {
         return Err(render_problem(
             args.options.json,
             "use",
             Some("config"),
             Problem::reported(
                 "global_runtime_store_conflict",
-                "Remove --runtime-store when using --global. Set RIPHT_BUILD_STORE or RIPHT_HOME to an absolute directory to change where Ripht keeps its global builds.",
+                "Remove --build-store when using --global. Set RIPHT_BUILD_STORE or RIPHT_HOME to an absolute directory to change where Ripht keeps its global builds.",
             ),
         ));
     }
     Session::open(
         "use",
         args.options.json,
-        args.options.runtime_store,
+        args.options.build_store,
         config_file,
         args.global,
     )?

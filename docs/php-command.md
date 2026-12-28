@@ -66,7 +66,7 @@ A Rust tool can accept php's arguments and act on them. `ripht::command::Command
 | List, add or remove PHP builds | `ripht builds` · `ripht add PATH` · `ripht remove NAME` · `ripht clean` |
 | Build PHP with your extensions | `ripht build craft.yml --spc DIR --use` |
 | Add a `php` command (macOS and Linux) | `ripht setup` |
-| Check the app against the PHP build | `ripht doctor hello` · `ripht ext check --app hello`, after the same lock file exists |
+| Check the app against the PHP build | `ripht doctor hello` · `ripht ext check hello`, after the same lock file exists |
 | Pack or unpack an app bundle | `ripht app pack --output FILE APP` · `ripht app unpack --cache DIR FILE` |
 | List the PHP extensions in the selected build | `ripht ext list` |
 | Run an installed static-php-cli 3.x | `ripht spc …` |

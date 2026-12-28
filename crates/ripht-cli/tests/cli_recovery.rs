@@ -111,7 +111,7 @@ fn global_selection_uses_home_or_the_environment_store() {
 
     let conflicting = ripht_command(&project)
         .env("RIPHT_HOME", &home)
-        .args(["use", "cedar", "--global", "--runtime-store"])
+        .args(["use", "cedar", "--global", "--build-store"])
         .arg(&project_store)
         .arg("--json")
         .output()

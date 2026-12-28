@@ -185,24 +185,24 @@ enum CommandKind {
 
 #[derive(Debug, Args)]
 #[command(
-    after_help = "Trace precedence: any --trace flags replace the resolved lower-precedence include list, and any --trace-exclude flags replace the resolved lower-precedence exclude list. Omitting either flag preserves that list. Use include = [] or exclude = [] in ripht.toml, [] in RIPHT_SERVE_TRACE_INCLUDE or RIPHT_SERVE_TRACE_EXCLUDE, or an empty builder list to clear one list."
+    after_help = "Trace precedence: any --trace flags replace the resolved lower-precedence include list, and any --trace-exclude flags replace the resolved lower-precedence exclude list. Omitting either flag preserves that list. Use include = [] or exclude = [] in ripht.toml or [] in RIPHT_SERVE_TRACE_INCLUDE or RIPHT_SERVE_TRACE_EXCLUDE to clear one list."
 )]
 struct ServeArgs {
-    /// Application root containing the configured document root and entry script.
+    /// Application root containing the public directory and front controller.
     #[arg(value_name = "APP", default_value = ".")]
     app: PathBuf,
-    /// Document root relative to the application root.
+    /// Public directory relative to the application root.
     #[arg(long, value_name = "DIR", value_parser = OsStringValueParser::new().map(slash_separated))]
-    document_root: Option<PathBuf>,
+    public: Option<PathBuf>,
     /// Front-controller script relative to the application root (for example, public/index.php).
     #[arg(long, value_name = "FILE", value_parser = OsStringValueParser::new().map(slash_separated))]
-    entry_script: Option<PathBuf>,
-    /// Runtime store containing `current`.
+    front_controller: Option<PathBuf>,
+    /// Directory containing installed PHP builds.
     #[arg(long, hide_short_help = true)]
-    runtime_store: Option<PathBuf>,
+    build_store: Option<PathBuf>,
     /// Listener address.
     #[arg(long)]
-    addr: Option<String>,
+    address: Option<String>,
     /// Number of PHP worker processes.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     workers: Option<u32>,
@@ -225,8 +225,8 @@ struct ServeArgs {
     #[arg(long)]
     dev: bool,
     /// Composer executable or PHAR used for the application platform check.
-    #[arg(long = "composer-bin", value_name = "PATH")]
-    composer_bin: Option<PathBuf>,
+    #[arg(long = "composer", value_name = "PATH")]
+    composer: Option<PathBuf>,
     /// Log output format; auto uses compact output on a TTY and JSON otherwise.
     #[arg(long, value_enum, default_value_t = LogFormat::Auto)]
     log_format: LogFormat,
@@ -285,9 +285,9 @@ struct ExtArgs {
 
 #[derive(Debug, Args)]
 struct ExtListArgs {
-    /// Runtime store containing `current`.
+    /// Directory containing installed PHP builds.
     #[arg(long, hide_short_help = true)]
-    runtime_store: Option<PathBuf>,
+    build_store: Option<PathBuf>,
     /// Emit machine-readable output.
     #[arg(long)]
     json: bool,
@@ -295,18 +295,18 @@ struct ExtListArgs {
 
 #[derive(Debug, Args)]
 struct ExtCheckArgs {
-    /// Runtime store containing `current`.
+    /// Directory containing installed PHP builds.
     #[arg(long, hide_short_help = true)]
-    runtime_store: Option<PathBuf>,
+    build_store: Option<PathBuf>,
     /// Application root containing `composer.json`.
-    #[arg(long, default_value = ".")]
+    #[arg(value_name = "APP", default_value = ".")]
     app: PathBuf,
     /// Include Composer require-dev platform requirements.
     #[arg(long)]
     dev: bool,
     /// Composer executable or PHAR used for the application platform check.
-    #[arg(long = "composer-bin", value_name = "PATH")]
-    composer_bin: Option<PathBuf>,
+    #[arg(long = "composer", value_name = "PATH")]
+    composer: Option<PathBuf>,
     /// Emit machine-readable output.
     #[arg(long)]
     json: bool,
@@ -314,16 +314,16 @@ struct ExtCheckArgs {
 
 #[derive(Debug, Subcommand)]
 enum ExtCommand {
-    /// List extensions recorded in the runtime profile.
+    /// List extensions in the selected PHP build.
     List(ExtListArgs),
-    /// Check the selected runtime against the application's Composer lock file.
+    /// Check the selected PHP build against the application's Composer lock file.
     Check(ExtCheckArgs),
 }
 
 #[derive(Debug, Args)]
 struct DoctorArgs {
     /// Check the native PHP build Cargo will link from this directory.
-    #[arg(long, conflicts_with_all = ["app", "document_root", "entry_script", "probe_path", "runtime_store", "dev", "composer_bin", "child_entry"])]
+    #[arg(long, conflicts_with_all = ["app", "public", "front_controller", "probe_path", "build_store", "dev", "composer", "child_entry"])]
     cargo: bool,
     /// Cargo manifest to check. Cargo configuration is read from the working directory.
     #[arg(long, requires = "cargo", value_name = "PATH")]
@@ -331,24 +331,24 @@ struct DoctorArgs {
     /// Application root containing `composer.json`.
     #[arg(value_name = "APP", default_value = ".")]
     app: PathBuf,
-    /// Document root relative to the application root.
+    /// Public directory relative to the application root.
     #[arg(long, value_name = "DIR", value_parser = OsStringValueParser::new().map(slash_separated))]
-    document_root: Option<PathBuf>,
+    public: Option<PathBuf>,
     /// Front-controller script relative to the application root (for example, public/index.php).
     #[arg(long, value_name = "FILE", value_parser = OsStringValueParser::new().map(slash_separated))]
-    entry_script: Option<PathBuf>,
-    /// Origin-form path used for the application probe.
+    front_controller: Option<PathBuf>,
+    /// Request path used for the application probe (for example, /health).
     #[arg(long, default_value = DEFAULT_PROBE_PATH, value_name = "PATH")]
     probe_path: String,
-    /// Runtime store containing `current`.
+    /// Directory containing installed PHP builds.
     #[arg(long, hide_short_help = true)]
-    runtime_store: Option<PathBuf>,
+    build_store: Option<PathBuf>,
     /// Include Composer require-dev platform requirements.
     #[arg(long)]
     dev: bool,
     /// Composer executable or PHAR used for the application platform check.
-    #[arg(long = "composer-bin", value_name = "PATH")]
-    composer_bin: Option<PathBuf>,
+    #[arg(long = "composer", value_name = "PATH")]
+    composer: Option<PathBuf>,
     /// Static method called in PHP child processes (for example, App\Task::run).
     #[arg(long, value_name = "CLASS::METHOD", value_parser = child_entry)]
     child_entry: Option<String>,
@@ -358,7 +358,7 @@ struct DoctorArgs {
 }
 
 const CLI_SCHEMA: &str = "ripht.cli";
-const CLI_SCHEMA_VERSION: u32 = 2;
+const CLI_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Serialize)]
 struct CliResponse<'a, T> {
@@ -718,7 +718,7 @@ fn run(cli: Cli, context: CommandContext<'_>) -> Result<ExitCode, Box<dyn Error>
             })
         }
         CommandKind::Add(args) => runtime::execute("add", args.options, config_file, |session| {
-            session.add(&args.path, args.worker.as_deref())
+            session.add(&args.path, args.ripht.as_deref())
         }),
         CommandKind::Remove(args) => {
             runtime::execute("remove", args.options, config_file, |session| {
@@ -938,7 +938,7 @@ mod tests {
         for args in [
             vec!["ripht", "runtime", "list"],
             vec!["ripht", "add", "--json"],
-            vec!["ripht", "add", "--runtime-store", "store"],
+            vec!["ripht", "add", "--build-store", "store"],
             vec!["ripht", "use", "--global"],
         ] {
             assert!(Cli::try_parse_from(args).is_err());

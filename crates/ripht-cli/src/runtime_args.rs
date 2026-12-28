@@ -15,7 +15,7 @@ use clap::Args;
 pub(crate) struct BuildOptions {
     /// Directory containing the installed PHP builds.
     #[arg(long, hide_short_help = true)]
-    pub(crate) runtime_store: Option<PathBuf>,
+    pub(crate) build_store: Option<PathBuf>,
     /// Emit machine-readable output.
     #[arg(long)]
     pub(crate) json: bool,
@@ -23,7 +23,7 @@ pub(crate) struct BuildOptions {
 
 #[derive(Debug, Args)]
 pub(crate) struct BuildArgs {
-    /// StaticPHP craft.yml file.
+    /// static-php-cli craft.yml file.
     #[arg(value_name = "CRAFT")]
     pub(crate) craft: PathBuf,
     /// Name of this PHP build. Defaults to custom-<PHP version>.
@@ -32,7 +32,7 @@ pub(crate) struct BuildArgs {
     /// Select this build after installation.
     #[arg(long = "use")]
     pub(crate) select: bool,
-    /// Supported StaticPHP checkout, or its bin/spc executable.
+    /// Supported static-php-cli checkout, or its bin/spc executable.
     #[arg(long, value_name = "PATH")]
     pub(crate) spc: Option<PathBuf>,
     /// Build without the system-iconv overlay.
@@ -69,8 +69,8 @@ pub(crate) struct AddArgs {
     #[arg(value_name = "PATH")]
     pub(crate) path: PathBuf,
     /// Ripht executable linked against the supplied staged PHP build.
-    #[arg(long = "ripht", hide_short_help = true, value_name = "PATH")]
-    pub(crate) worker: Option<PathBuf>,
+    #[arg(long = "worker", hide_short_help = true, value_name = "PATH")]
+    pub(crate) ripht: Option<PathBuf>,
     #[command(flatten)]
     pub(crate) options: BuildOptions,
 }

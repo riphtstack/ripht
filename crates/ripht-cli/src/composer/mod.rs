@@ -5,7 +5,7 @@
 //! the chosen PHP version and extensions satisfy an application's
 //! `composer.lock` before serving traffic. Runs Composer in its own process
 //! group with bounded stdout/stderr capture and a 60-second timeout, preferring
-//! `--composer-bin`, then a local `composer.phar` (executed with the selected
+//! `--composer`, then a local `composer.phar` (executed with the selected
 //! build's PHP), then `composer` on `PATH`.
 
 use std::env;
@@ -417,7 +417,7 @@ fn resolve_composer(
         .ok_or_else(|| {
             (
                 ComposerFailureCode::NotFound,
-                "Composer was not found on PATH; install Composer or pass --composer-bin PATH"
+                "Composer was not found on PATH; install Composer or pass --composer PATH"
                     .to_string(),
             )
         })?;

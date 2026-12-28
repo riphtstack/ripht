@@ -85,7 +85,7 @@ fn extension_list_json_uses_a_leaf_local_flag() {
             "ext",
             "list",
             "--json",
-            "--runtime-store",
+            "--build-store",
             store.to_str().unwrap(),
         ])
         .output()
@@ -108,7 +108,7 @@ fn extension_list_renders_the_typed_records() {
     let store = store.to_str().unwrap();
 
     let text = support::ripht_command(temp.path())
-        .args(["ext", "list", "--runtime-store", store])
+        .args(["ext", "list", "--build-store", store])
         .output()
         .unwrap();
     assert!(text.status.success());
@@ -120,7 +120,7 @@ fn extension_list_renders_the_typed_records() {
     );
 
     let json = support::ripht_command(temp.path())
-        .args(["ext", "list", "--json", "--runtime-store", store])
+        .args(["ext", "list", "--json", "--build-store", store])
         .output()
         .unwrap();
     let report = json_report(&json, "ext.list", true);
@@ -162,7 +162,7 @@ fn json_command_load_failures_use_the_versioned_error_envelope() {
 
     let ext_list = || {
         let mut command = support::ripht_command(temp.path());
-        command.args(["ext", "list", "--runtime-store"]);
+        command.args(["ext", "list", "--build-store"]);
         command.arg(&missing_store);
         command
     };
@@ -198,7 +198,7 @@ fn doctor_json_reports_a_missing_lock_file() {
         .args([
             "doctor",
             "--json",
-            "--runtime-store",
+            "--build-store",
             store.to_str().unwrap(),
             app.to_str().unwrap(),
         ])
@@ -224,7 +224,7 @@ fn doctor_human_failures_use_stderr_without_profile_stdout() {
     let output = support::ripht_command(temp.path())
         .args([
             "doctor",
-            "--runtime-store",
+            "--build-store",
             store.to_str().unwrap(),
             app.to_str().unwrap(),
         ])
@@ -255,7 +255,7 @@ fn doctor_json_executes_the_application_probe() {
         .args([
             "doctor",
             "--json",
-            "--runtime-store",
+            "--build-store",
             store.to_str().unwrap(),
             app.to_str().unwrap(),
         ])
@@ -388,7 +388,7 @@ fn doctor_uses_project_config_then_environment_then_one_run_flag() {
             command.env("RIPHT_APP_FRONT_CONTROLLER", entry);
         }
         if let Some(entry) = flag_entry {
-            command.args(["--entry-script", entry]);
+            command.args(["--front-controller", entry]);
         }
 
         let output = command.output().unwrap();
@@ -460,7 +460,7 @@ fn doctor_json_reports_preflight_failures_as_json() {
         .args([
             "doctor",
             "--json",
-            "--runtime-store",
+            "--build-store",
             temp.path().join("missing").to_str().unwrap(),
             app.to_str().unwrap(),
         ])
@@ -491,13 +491,13 @@ fn doctor_uses_custom_document_root_entry_and_accepts_application_error_status()
         .args([
             "doctor",
             "--json",
-            "--document-root",
+            "--public",
             "web",
-            "--entry-script",
+            "--front-controller",
             "web/app.php",
             "--probe-path",
             "/status-500",
-            "--runtime-store",
+            "--build-store",
             store.to_str().unwrap(),
             app.to_str().unwrap(),
         ])
@@ -533,7 +533,7 @@ fn doctor_rejects_a_php_status_projection_mismatch() {
             "--json",
             "--probe-path",
             "/status-mismatch",
-            "--runtime-store",
+            "--build-store",
             store.to_str().unwrap(),
             app.to_str().unwrap(),
         ])
@@ -576,11 +576,11 @@ fn ext_check_runs_composer_through_the_runtime_php_artifact() {
             "ext",
             "check",
             "--json",
-            "--runtime-store",
+            "--build-store",
             store.to_str().unwrap(),
             "--app",
             app.to_str().unwrap(),
-            "--composer-bin",
+            "--composer",
             composer.to_str().unwrap(),
         ])
         .env("RIPHT_TEST_PHP_ARGS", &php_args)
@@ -610,11 +610,11 @@ fn ext_check_runs_composer_through_the_runtime_php_artifact() {
             "ext",
             "check",
             "--dev",
-            "--runtime-store",
+            "--build-store",
             store.to_str().unwrap(),
             "--app",
             app.to_str().unwrap(),
-            "--composer-bin",
+            "--composer",
             composer.to_str().unwrap(),
         ])
         .env("RIPHT_TEST_PHP_ARGS", &php_args)
@@ -655,7 +655,7 @@ fn ext_check_runs_composer_from_path_on_the_selected_build() {
         install_current_generation(&store, |root| write_bundle_with_baseline(root, baseline));
         let output = support::ripht_command(temp.path())
             .args(["ext", "check", "--json"])
-            .arg("--runtime-store")
+            .arg("--build-store")
             .arg(&store)
             .arg("--app")
             .arg(&app)
@@ -688,7 +688,7 @@ fn ext_check_without_composer_metadata_is_not_applicable() {
             "ext",
             "check",
             "--json",
-            "--runtime-store",
+            "--build-store",
             store.to_str().unwrap(),
             "--app",
             app.to_str().unwrap(),
@@ -718,7 +718,7 @@ fn ext_check_json_reports_a_missing_lock() {
             "ext",
             "check",
             "--json",
-            "--runtime-store",
+            "--build-store",
             store.to_str().unwrap(),
             "--app",
             app.to_str().unwrap(),
@@ -761,11 +761,11 @@ fn serve_json_redacts_external_composer_diagnostics() {
             "serve",
             "--log-format",
             "json",
-            "--runtime-store",
+            "--build-store",
             store.to_str().unwrap(),
-            "--composer-bin",
+            "--composer",
             composer.to_str().unwrap(),
-            "--addr",
+            "--address",
             "127.0.0.1:0",
             app.to_str().unwrap(),
         ])
@@ -794,11 +794,11 @@ fn serve_json_redacts_external_composer_diagnostics() {
             "ext",
             "check",
             "--json",
-            "--runtime-store",
+            "--build-store",
             store.to_str().unwrap(),
             "--app",
             app.to_str().unwrap(),
-            "--composer-bin",
+            "--composer",
             composer.to_str().unwrap(),
         ])
         .output()
@@ -835,9 +835,9 @@ fn serve_rejects_a_missing_lock_before_binding() {
     let output = support::ripht_command(temp.path())
         .args([
             "serve",
-            "--runtime-store",
+            "--build-store",
             store.to_str().unwrap(),
-            "--addr",
+            "--address",
             "127.0.0.1:0",
             app.to_str().unwrap(),
         ])
@@ -854,9 +854,9 @@ fn serve_rejects_a_missing_lock_before_binding() {
             "serve",
             "--log-format",
             "json",
-            "--runtime-store",
+            "--build-store",
             store.to_str().unwrap(),
-            "--addr",
+            "--address",
             "127.0.0.1:0",
             app.to_str().unwrap(),
         ])
@@ -900,9 +900,9 @@ fn serve_binds_before_starting_workers() {
     let output = support::ripht_command(temp.path())
         .args([
             "serve",
-            "--runtime-store",
+            "--build-store",
             store.to_str().unwrap(),
-            "--addr",
+            "--address",
             &address,
             app.to_str().unwrap(),
         ])
@@ -1075,9 +1075,9 @@ fn serve_starts_shutdown_before_an_active_request_finishes() {
     let mut child = support::test_worker_command(temp.path())
         .args([
             "serve",
-            "--runtime-store",
+            "--build-store",
             store.to_str().unwrap(),
-            "--addr",
+            "--address",
             "127.0.0.1:0",
             app.to_str().unwrap(),
         ])

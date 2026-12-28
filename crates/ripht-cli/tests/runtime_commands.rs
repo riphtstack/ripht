@@ -338,7 +338,7 @@ fn builds_uses_the_configured_store_and_a_flag_can_override_it() {
     let reply = fixture.json(&["builds"], true);
     assert_eq!(reply["data"]["generations"][0]["id"], id.as_str());
     let reply = fixture.json(
-        &["builds", "--runtime-store", default.to_str().unwrap()],
+        &["builds", "--build-store", default.to_str().unwrap()],
         true,
     );
     assert_eq!(reply["data"]["generations"], serde_json::json!([]));
@@ -407,7 +407,7 @@ fn clean_keeps_the_build_serve_is_using_until_serve_exits() {
     let log = root.join("server.log");
     let server = fixture
         .command(root)
-        .args(["serve", "--log-format", "json", "--addr", "127.0.0.1:0"])
+        .args(["serve", "--log-format", "json", "--address", "127.0.0.1:0"])
         .arg(app)
         .env("RIPHT_PHP_BUILD", id.as_str())
         .stderr(File::create(&log).unwrap())

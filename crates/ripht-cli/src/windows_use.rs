@@ -50,10 +50,10 @@ pub(crate) fn select(
 ) -> Result<ExitCode, Box<dyn Error>> {
     let json = args.options.json;
     let failed = |problem| render_problem(json, LABEL, Some("config"), problem);
-    if args.global && args.options.runtime_store.is_some() {
+    if args.global && args.options.build_store.is_some() {
         return Err(failed(Problem::reported(
             "global_runtime_store_conflict",
-            "Remove --runtime-store when using --global. Set RIPHT_BUILD_STORE or RIPHT_HOME to an absolute directory to change where Ripht keeps its global builds.",
+            "Remove --build-store when using --global. Set RIPHT_BUILD_STORE or RIPHT_HOME to an absolute directory to change where Ripht keeps its global builds.",
         )));
     }
     let (project, store_root) = if args.global {
@@ -65,7 +65,7 @@ pub(crate) fn select(
         (None, root)
     } else {
         let mut overrides = ConfigOverrides::default();
-        overrides.build_store = args.options.runtime_store;
+        overrides.build_store = args.options.build_store;
         let config = resolve_php_config(Path::new("."), config_file, overrides)
             .map_err(|error| failed(settings_problem(error.as_ref())))?;
         let root = runtime_store_path(&config).map_err(|error| failed(home_problem(&error)))?;

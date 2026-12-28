@@ -179,10 +179,10 @@ impl ProbeFailure {
 impl ServeArgs {
     pub(crate) fn config_overrides(&self) -> ConfigOverrides {
         let mut overrides = ConfigOverrides::default();
-        overrides.public_root = self.document_root.clone();
-        overrides.front_controller = self.entry_script.clone();
-        overrides.build_store = self.runtime_store.clone();
-        overrides.address = self.addr.clone();
+        overrides.public_root = self.public.clone();
+        overrides.front_controller = self.front_controller.clone();
+        overrides.build_store = self.build_store.clone();
+        overrides.address = self.address.clone();
         overrides.workers = self.workers;
         overrides.write_timeout = self.write_timeout;
         overrides.trace_include = (!self.trace.is_empty()).then(|| self.trace.clone());
@@ -196,9 +196,9 @@ impl ServeArgs {
 impl DoctorArgs {
     pub(crate) fn config_overrides(&self) -> ConfigOverrides {
         let mut overrides = ConfigOverrides::default();
-        overrides.public_root = self.document_root.clone();
-        overrides.front_controller = self.entry_script.clone();
-        overrides.build_store = self.runtime_store.clone();
+        overrides.public_root = self.public.clone();
+        overrides.front_controller = self.front_controller.clone();
+        overrides.build_store = self.build_store.clone();
         overrides
     }
 }
@@ -270,7 +270,7 @@ pub(crate) fn run_ext(args: ExtArgs, config_file: Option<&Path>) -> Result<(), B
         ExtCommand::List(args) => {
             let report = |phase, problem| render_problem(args.json, "ext.list", phase, problem);
             let mut overrides = ConfigOverrides::default();
-            overrides.build_store = args.runtime_store;
+            overrides.build_store = args.build_store;
             let config = resolve_config(Path::new("."), config_file, overrides)
                 .map_err(|error| report(Some("config"), settings_problem(error.as_ref())))?;
             let bundle = load_config_runtime(&config, !args.json)
@@ -315,12 +315,12 @@ pub(crate) fn run_ext(args: ExtArgs, config_file: Option<&Path>) -> Result<(), B
                 .canonicalize()
                 .map_err(|error| report(None, application_problem(&args.app, &error)))?;
             let mut overrides = ConfigOverrides::default();
-            overrides.build_store = args.runtime_store;
+            overrides.build_store = args.build_store;
             let config = resolve_config(&app, config_file, overrides)
                 .map_err(|error| report(Some("config"), settings_problem(error.as_ref())))?;
             let bundle = load_config_runtime(&config, !args.json)
                 .map_err(|error| report(None, error.with_code("runtime_load_failed")))?;
-            let report = composer::check(&app, &bundle, args.composer_bin.as_deref(), args.dev);
+            let report = composer::check(&app, &bundle, args.composer.as_deref(), args.dev);
             render_composer_check(&report, &app, args.json)
         }
     }
@@ -406,11 +406,11 @@ fn application_resolver_config(
     document_root: &Path,
     front_controller: &Path,
 ) -> Result<ResolverConfig, Box<Problem>> {
-    validate_relative_cli_path(document_root, "--document-root")?;
+    validate_relative_cli_path(document_root, "--public")?;
     let entry_script = front_controller
         .strip_prefix(document_root)
         .unwrap_or(front_controller);
-    validate_relative_cli_path(entry_script, "--entry-script")?;
+    validate_relative_cli_path(entry_script, "--front-controller")?;
 
     let mut config = ResolverConfig::default();
     config.public_root = document_root.to_path_buf();
@@ -495,7 +495,7 @@ pub(crate) fn run_doctor(
         application_resolver_config(config.public_root(), config.front_controller())
             .map_err(|error| failed("resolver", *error))?;
     let builds = DoctorBuilds::inspect(&config, config_file, &bundle, worker);
-    let composer = composer::check(&app, &bundle, args.composer_bin.as_deref(), args.dev);
+    let composer = composer::check(&app, &bundle, args.composer.as_deref(), args.dev);
     let probe = probe_application(ProbeRequest {
         app: &app,
         bundle: &bundle,
@@ -615,7 +615,7 @@ pub(crate) fn serve(
     worker: Option<&Worker>,
 ) -> Result<ExitCode, Box<dyn Error>> {
     init_observability(args.log_format, args.log_level.as_deref()).map_err(|error| {
-        Problem::reported("logging_invalid", "Check RIPHT_LOG_LEVEL or RUST_LOG.").debug(error)
+        Problem::reported("logging_invalid", "Check --log-level or RUST_LOG.").debug(error)
     })?;
 
     match run_serve(args, config_file, extensions, worker) {
@@ -668,7 +668,7 @@ fn run_serve(
         "checked PHP build {}",
         bundle.metadata().php_version()
     );
-    let composer = composer::check(&app, &bundle, args.composer_bin.as_deref(), args.dev);
+    let composer = composer::check(&app, &bundle, args.composer.as_deref(), args.dev);
     if !composer.is_satisfied() {
         return Err(Box::new(composer_problem(&composer, &app, false)));
     }
@@ -687,7 +687,7 @@ fn run_serve(
         Box::new(
             Problem::reported(
                 "serve_address_invalid",
-                "Use an IP address and port for --addr.",
+                "Use an IP address and port for --address.",
             )
             .debug(error),
         )
@@ -1126,7 +1126,7 @@ fn serve_problem(error: &ServeError, selected: &str) -> Problem {
         .find_map(|error| error.downcast_ref::<io::Error>())
     {
         let message = if source.kind() == io::ErrorKind::AddrInUse {
-            "That address is already in use. Choose another port with --addr."
+            "That address is already in use. Choose another port with --address."
         } else {
             "Ripht couldn't start or keep the web server running."
         };
@@ -1187,7 +1187,7 @@ fn serve_problem(error: &ServeError, selected: &str) -> Problem {
         ),
         ServeErrorKind::MissingBindAddress => (
             "serve_address_invalid",
-            "Supply a listening address with --addr.",
+            "Supply a listening address with --address.",
         ),
         ServeErrorKind::Extensions => (
             "serve_extensions_invalid",
@@ -1540,10 +1540,8 @@ fn composer_problem(
         LockMissing => {
             "Generate composer.lock in the application directory before checking its PHP requirements."
         }
-        NotFound => {
-            "Ripht couldn't find Composer. Install Composer or supply it with --composer-bin."
-        }
-        PathInvalid => "Check the Composer executable or PHAR supplied with --composer-bin.",
+        NotFound => "Ripht couldn't find Composer. Install Composer or supply it with --composer.",
+        PathInvalid => "Check the Composer executable or PHAR supplied with --composer.",
         SpawnFailed => "Ripht couldn't start Composer.",
         ExitNonzero => "This PHP build did not pass the Composer requirements check.",
         Timeout => "Composer took too long to check the PHP requirements.",
@@ -1552,7 +1550,7 @@ fn composer_problem(
     let mut problem = Problem::reported(code.as_str(), message);
     if code == ExitNonzero {
         if let Some(app) = app.to_str() {
-            problem = problem.next(["ripht", "ext", "check", "--app", app]);
+            problem = problem.next(["ripht", "ext", "check", app]);
         }
         if include_output
             && let Some(text) = &report.error

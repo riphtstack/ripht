@@ -50,7 +50,7 @@ pub(crate) fn build(args: BuildArgs, config: Option<&Path>) -> Result<(), Box<dy
     let session = Session::open(
         "build",
         args.options.json,
-        args.options.runtime_store.clone(),
+        args.options.build_store.clone(),
         config,
         false,
     )?;
@@ -116,7 +116,7 @@ impl Session {
         if find_program("git").is_none() {
             return Err(inputs(Problem::reported(
                 "git_missing",
-                "Install Git to open the StaticPHP checkout.",
+                "Install Git to open the static-php-cli checkout.",
             )));
         }
         if args.select {
@@ -504,7 +504,10 @@ fn source_problem(
     found: Option<&str>,
 ) -> Problem {
     let message = match found {
-        Some(version) => format!("{error} It reports StaticPHP {}.", version.escape_default()),
+        Some(version) => format!(
+            "{error} It reports static-php-cli {}.",
+            version.escape_default()
+        ),
         None => error.to_string(),
     };
     let mut problem = Problem::reported("spc_source_invalid", message);

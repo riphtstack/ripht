@@ -358,11 +358,7 @@ fn the_requirements_check_runs_composer_however_it_is_installed() {
     for app in iter::once(app.clone()).chain(on_a_share(&app)) {
         assert_eq!(check(&app, &installer, &[]), ran(&app, &installed));
         assert_eq!(
-            check(
-                &app,
-                &nothing,
-                &["--composer-bin", installed.to_str().unwrap()]
-            ),
+            check(&app, &nothing, &["--composer", installed.to_str().unwrap()]),
             ran(&app, &installed)
         );
         assert_eq!(
@@ -380,11 +376,7 @@ fn the_requirements_check_runs_composer_however_it_is_installed() {
 
     if let Some(installed) = on_a_share(&installed) {
         assert_eq!(
-            check(
-                &app,
-                &nothing,
-                &["--composer-bin", installed.to_str().unwrap()]
-            ),
+            check(&app, &nothing, &["--composer", installed.to_str().unwrap()]),
             ran(&app, &installed)
         );
     }
@@ -426,9 +418,9 @@ fn the_app_s_paths_take_backslashes() {
         &release,
         &release.app(),
         &[
-            "--document-root",
+            "--public",
             r".\public\",
-            "--entry-script",
+            "--front-controller",
             r".\public\index.php",
         ],
         CREATE_NEW_PROCESS_GROUP,
@@ -599,7 +591,14 @@ impl Server {
         let child = release
             .command(Path::new(env!("CARGO_BIN_EXE_ripht")))
             .current_dir(app)
-            .args(["serve", "--workers", "1", "--log-format", "json", "--addr"])
+            .args([
+                "serve",
+                "--workers",
+                "1",
+                "--log-format",
+                "json",
+                "--address",
+            ])
             .arg(address.to_string())
             .args(options)
             .creation_flags(flags)

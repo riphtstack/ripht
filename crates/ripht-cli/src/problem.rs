@@ -453,7 +453,7 @@ impl Problem {
                 problem.next_build(["ripht", "use", name.as_str()])
             }
             BuildStoreError::BuildIsDefault { .. } => {
-                problem.next_build(["ripht", "use", "--global"])
+                problem.next_build(["ripht", "use", "<name>", "--global"])
             }
             BuildStoreError::Storage(BuildPublicationStoreError::Io { source, .. }) => {
                 problem.external(Source::Os, source)
@@ -736,12 +736,12 @@ mod tests {
     #[test]
     fn the_composer_next_command_quotes_application_paths() {
         let command = NextCommand(
-            ["ripht", "ext", "check", "--app", "Cedar Cable"]
+            ["ripht", "ext", "check", "Cedar Cable"]
                 .map(String::from)
                 .into(),
         );
         assert!(Cli::try_parse_from(&command.0).is_ok());
-        assert_eq!(command.shell_text(), "ripht ext check --app 'Cedar Cable'");
+        assert_eq!(command.shell_text(), "ripht ext check 'Cedar Cable'");
     }
 
     #[test]
