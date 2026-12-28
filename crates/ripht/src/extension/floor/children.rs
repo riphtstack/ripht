@@ -149,8 +149,38 @@ impl Task {
     }
 }
 
+/// How many tracked children still run. One that ended doesn't count, even
+/// before PHP reaps it.
 pub(super) fn active() -> usize {
-    table().tasks.len()
+    let table = table();
+
+    table
+        .tasks
+        .keys()
+        .filter(|pid| !has_ended(&table, **pid))
+        .count()
+}
+
+/// Whether the tracked child `pid` has ended. Its status stays for the reap.
+#[cfg(unix)]
+fn has_ended(_table: &Table, pid: u32) -> bool {
+    pid_t(i64::from(pid)).is_ok_and(|raw| {
+        // An error means a reaper outside the table took the child.
+        wait_child_nowait(raw, libc::WNOHANG).unwrap_or(true)
+    })
+}
+
+/// Whether the tracked child `pid` has ended. Its exit code stays for the reap.
+#[cfg(windows)]
+fn has_ended(table: &Table, pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    table.processes.get(&pid).is_some_and(|process| {
+        // SAFETY: the table keeps this process handle open for the call, and a
+        // zero timeout never blocks.
+        unsafe { WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+    })
 }
 
 pub(super) fn track(
@@ -445,11 +475,13 @@ fn reap_fd(key: u32, fd: &Arc<OwnedFd>) -> Result<Option<Exit>, String> {
 /// Blocks until the child `pid` has ended, leaving it waitable.
 #[cfg(unix)]
 fn wait_until_waitable(pid: libc::pid_t) -> io::Result<()> {
-    wait_child_nowait(pid, 0)
+    wait_child_nowait(pid, 0).map(drop)
 }
 
+/// Whether the child `pid` has ended, leaving it waitable. Without `WNOHANG` in
+/// `options` this blocks until it has.
 #[cfg(unix)]
-fn wait_child_nowait(pid: libc::pid_t, options: libc::c_int) -> io::Result<()> {
+fn wait_child_nowait(pid: libc::pid_t, options: libc::c_int) -> io::Result<bool> {
     let id = pid.unsigned_abs();
 
     loop {
@@ -468,7 +500,8 @@ fn wait_child_nowait(pid: libc::pid_t, options: libc::c_int) -> io::Result<()> {
         };
 
         if waited == 0 {
-            return Ok(());
+            // `WNOHANG` leaves the signal number zero for a child that still runs.
+            return Ok(info.si_signo != 0);
         }
 
         let error = io::Error::last_os_error();
@@ -805,6 +838,26 @@ mod tests {
         assert_eq!(kill(i64::from(pid)), Ok(Kill::AlreadyReaped));
         assert_eq!(reap(i64::from(pid)), Ok(Exit::Unobserved));
         assert_eq!(kill(i64::from(pid)), Ok(Kill::AlreadyReaped));
+    }
+
+    #[test]
+    fn a_child_that_ended_is_not_active_before_it_is_reaped() {
+        let _globals = test_globals();
+        let running = owned_sleeper();
+        let ended = spawn("true", &[]);
+        let before = active();
+
+        track(u32::try_from(running).expect("child pid"), None, None).expect("running child");
+        record(ended, true);
+        track(ended, None, None).expect("ended child");
+        wait_until_waitable(ended as libc::pid_t).expect("child ends");
+
+        assert_eq!(active(), before + 1);
+        assert_eq!(reap(i64::from(ended)), Ok(Exit::Exited(0)));
+        assert_eq!(active(), before + 1);
+        assert_eq!(kill(running), Ok(Kill::Sent));
+        assert_eq!(reap(running), Ok(Exit::Signaled(libc::SIGKILL)));
+        assert_eq!(active(), before);
     }
 
     #[test]

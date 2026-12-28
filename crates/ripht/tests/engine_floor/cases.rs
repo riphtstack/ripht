@@ -202,6 +202,10 @@ const CASES: &[Case] = &[
         "a_child_without_fork_child_sends_no_reply",
         a_child_without_fork_child_sends_no_reply,
     ),
+    (
+        "a_child_that_ended_frees_its_place_before_it_is_reaped",
+        a_child_that_ended_frees_its_place_before_it_is_reaped,
+    ),
 ];
 
 /// The one case that must run without `EngineProcess::enter`.
@@ -1559,4 +1563,57 @@ fn oversized_ini_refuses_a_later_fork_boot(process: EngineProcess) -> CaseResult
     ensure(error.to_string().contains("child_ini_too_large"), || {
         format!("expected child_ini_too_large, got {error}")
     })
+}
+
+/// Declares `start()`, which starts a child on one of the tasks of
+/// `TestChild\Tasks`, and `reply()`, which reads a child's answer to its end.
+const TASKS_PHP: &str = r#"
+    function start(string $task): array {
+        $run = ripht_process_run();
+        if (isset($run['handle'])) {
+            ripht_fd_write($run['handle'], $task);
+        }
+        return $run;
+    }
+    function reply(array $run): string {
+        $reply = '';
+        while (($data = ripht_fd_read($run['handle'], 65536)['data'] ?? '') !== '') {
+            $reply .= $data;
+        }
+        return $reply;
+    }
+"#;
+
+/// The boot for children that run `TestChild\Tasks::main`.
+fn tasks_boot() -> ChildBoot {
+    let autoload =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/child_tasks/autoload.php");
+
+    ChildBoot::new(autoload, "TestChild\\Tasks::main")
+}
+
+/// At the limit, a running child refuses the next one, and a child that ended
+/// makes room even though PHP never reaps it.
+fn a_child_that_ended_frees_its_place_before_it_is_reaped(process: EngineProcess) -> CaseResult {
+    process.child_boot(tasks_boot().max_active(1))?;
+    process.start(cli_config())?;
+
+    let value = run_json(&format!(
+        r#"{TASKS_PHP}
+        $first = start('wait');
+        $refused = start('wait');
+        ripht_fd_close($first['handle']);
+        $giveUp = microtime(true) + 10;
+        do {{
+            usleep(10_000);
+            $second = start('wait');
+        }} while (!isset($second['handle']) && microtime(true) < $giveUp);
+        echo json_encode(['refused' => $refused['reason'] ?? null, 'second' => $second['ok'] ?? $second]);
+        "#
+    ))?;
+
+    ensure(
+        value == serde_json::json!({"refused": "child_capacity", "second": true}),
+        || format!("unexpected answers: {value}"),
+    )
 }
