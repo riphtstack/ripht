@@ -72,6 +72,8 @@ mod run;
 mod setup;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod spc;
+#[cfg(all(unix, feature = "console"))]
+mod terminal_signals;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod windows_use;

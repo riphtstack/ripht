@@ -16,6 +16,9 @@ mod console;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "../engine.rs"]
 mod engine;
+#[cfg(all(feature = "console", any(target_os = "linux", target_os = "macos")))]
+#[path = "../terminal_signals.rs"]
+mod terminal_signals;
 
 use std::io::Write;
 use std::num::NonZeroU32;

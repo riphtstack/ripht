@@ -36,6 +36,9 @@ const READY_DEADLINE: Duration = Duration::from_secs(20);
 /// handle: the forced exit's handler join plus scheduling slack.
 const FORCED_EXIT_BOUND: Duration = Duration::from_secs(3);
 
+/// The same without a duplex handler to wait for: less than a handler may take.
+const NO_HANDLER_BOUND: Duration = Duration::from_millis(500);
+
 /// The prefix of the one line a forced exit writes to stderr.
 const FORCED_EXIT_NOTICE: &str = "ripht: ";
 
@@ -263,7 +266,7 @@ fn a_plain_script_exits_on_the_first_signal_with_flags_restored() {
 }
 
 #[test]
-fn a_busy_loop_under_sigterm_exits_within_the_bound() {
+fn a_busy_loop_under_sigterm_exits_at_once() {
     let application = application(
         r#"<?php
             fwrite(STDERR, "READY\n");
@@ -288,7 +291,7 @@ fn a_busy_loop_under_sigterm_exits_within_the_bound() {
         exited.status
     );
     assert!(
-        exited.after_signal < FORCED_EXIT_BOUND,
+        exited.after_signal < NO_HANDLER_BOUND,
         "exit took {:?}",
         exited.after_signal
     );
