@@ -9,12 +9,15 @@ use std::time::Duration;
 
 use tokio::signal::unix::{Signal, SignalKind};
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinError;
 
 use crate::process::{
     OwnedProcessRegistry, ProcessIdentity, ProcessOutputActivity, ProcessOutputBatch, ProcessWait,
+    RetainedCleanup,
 };
 
-use super::failure_guard::{CleanupError, FailureRegistration};
+use super::children::{Children, Launched};
+use super::failure_guard::FailureRegistration;
 use super::state::{ServiceAction, ServiceEvent, ServiceState};
 use super::types::{
     CleanupCompletion, Completion, Config, ControlError, Drain, Exit, Health, LaunchError, Refusal,
@@ -256,86 +259,13 @@ impl Service {
     /// listen for `SIGCHLD`, or [`LaunchError::Process`] if the
     /// child could not be launched or registered.
     pub async fn launch(configuration: Config) -> Result<Self, LaunchError> {
-        // Declare the endpoint/cleanup lease before the registry so every
-        // launch error destroys owned children before acknowledging cleanup.
-        let failure = configuration.failure;
-        let child_events = match tokio::signal::unix::signal(SignalKind::child()) {
-            Ok(events) => events,
-            Err(error) => {
-                if let Some(failure) = failure {
-                    failure.finish(Ok(()));
-                }
-
-                return Err(LaunchError::ChildEvents(error));
-            }
-        };
-        let registry = OwnedProcessRegistry::default();
-        let launched = match registry.launch(configuration.launch) {
-            Ok(launched) => launched,
-            Err(error) => {
-                let cleanup = match &error {
-                    crate::process::ProcessRegistryError::Cleanup(_)
-                    | crate::process::ProcessRegistryError::Wait { .. } => {
-                        Err(CleanupError::LaunchRollbackUnverified)
-                    }
-                    _ => registry.cleanup().map_err(CleanupError::from),
-                };
-
-                match cleanup {
-                    Ok(()) => {
-                        if let Some(failure) = failure {
-                            failure.finish(Ok(()));
-                        }
-
-                        drop(registry.retain_cleanup(|| {}));
-                    }
-                    Err(error) => {
-                        if let Some(failure) = &failure {
-                            failure.fail(error);
-                        }
-
-                        drop(registry.retain_cleanup(move || {
-                            if let Some(failure) = failure {
-                                failure.finish(Ok(()));
-                            }
-                        }));
-                    }
-                }
-
-                return Err(error.into());
-            }
-        };
-        let identity = launched.identity();
-        let captured = launched.captures_output();
-        let output = match registry.subscribe_output(identity) {
-            Ok(output) => output,
-            Err(error) => {
-                let cleanup = registry.cleanup().map_err(CleanupError::from);
-
-                match cleanup {
-                    Ok(()) => {
-                        if let Some(failure) = failure {
-                            failure.finish(Ok(()));
-                        }
-
-                        drop(registry.retain_cleanup(|| {}));
-                    }
-                    Err(error) => {
-                        if let Some(failure) = &failure {
-                            failure.fail(error);
-                        }
-
-                        drop(registry.retain_cleanup(move || {
-                            if let Some(failure) = failure {
-                                failure.finish(Ok(()));
-                            }
-                        }));
-                    }
-                }
-
-                return Err(error.into());
-            }
-        };
+        let children = Children::new(OwnedProcessRegistry::default(), configuration.failure);
+        let child_events =
+            tokio::signal::unix::signal(SignalKind::child()).map_err(LaunchError::ChildEvents)?;
+        let specification = configuration.launch;
+        let (children, launched) =
+            on_blocking_thread(children, |children| children.launch(specification)).await;
+        let Launched { identity, output } = launched?;
         let state = ServiceState::new(
             configuration.run_id,
             identity,
@@ -345,6 +275,7 @@ impl Service {
         let (status_tx, status) = watch::channel(state.status().clone());
         let (commands, command_rx) = mpsc::channel(configuration.command_capacity.get());
         let (completion_tx, completion) = oneshot::channel();
+        let captured = output.is_some();
         let control = Control {
             run_id: configuration.run_id,
             commands,
@@ -352,19 +283,16 @@ impl Service {
             output,
         };
         let actor = ServiceActor {
-            registry: Some(registry),
+            children,
             state,
             identity,
             captured,
             refusal_kill_after: configuration.refusal_kill_after,
             commands: command_rx,
             status: status_tx,
-            completion: Some(completion_tx),
+            completion: completion_tx,
             child_events,
             commands_open: true,
-            failure,
-            cleanup_outcome: None,
-            cleanup_completion: None,
         };
 
         tokio::spawn(actor.run());
@@ -377,27 +305,44 @@ impl Service {
     }
 }
 
+/// Runs `work`, which may wait for processes to end, away from the runtime's
+/// own threads. A canceled caller leaves `children` to be dropped, and with
+/// that cleaned up, once `work` returns.
+async fn on_blocking_thread<T: Send + 'static>(
+    mut children: Children,
+    work: impl FnOnce(&mut Children) -> T + Send + 'static,
+) -> (Children, T) {
+    let finished = tokio::task::spawn_blocking(move || {
+        let result = work(&mut children);
+
+        (children, result)
+    })
+    .await;
+
+    match finished.map_err(JoinError::try_into_panic) {
+        Ok(finished) => finished,
+        Err(Ok(panic)) => std::panic::resume_unwind(panic),
+        // The runtime is shutting down and drops this task next.
+        Err(Err(_)) => std::future::pending().await,
+    }
+}
+
 struct ServiceActor {
-    registry: Option<OwnedProcessRegistry>,
+    children: Children,
     state: ServiceState,
     identity: ProcessIdentity,
     captured: bool,
     refusal_kill_after: Option<Duration>,
     commands: mpsc::Receiver<ServiceCommand>,
     status: watch::Sender<Status>,
-    completion: Option<oneshot::Sender<Completion>>,
+    completion: oneshot::Sender<Completion>,
     child_events: Signal,
     commands_open: bool,
-    // The actor's Drop explicitly verifies registry cleanup before releasing
-    // this endpoint lease and acknowledging its outcome.
-    failure: Option<FailureRegistration>,
-    cleanup_outcome: Option<Result<(), CleanupError>>,
-    cleanup_completion: Option<CleanupCompletion>,
 }
 
 impl ServiceActor {
     async fn run(mut self) {
-        self.poll_child();
+        self.poll_child().await;
         self.publish();
 
         while !self.state.status().phase.is_terminal() {
@@ -405,7 +350,7 @@ impl ServiceActor {
             self.publish();
         }
 
-        self.complete();
+        self.complete().await;
     }
 
     async fn receive_once(&mut self) {
@@ -421,29 +366,33 @@ impl ServiceActor {
         tokio::select! {
             biased;
             _ = &mut deadline => {
-                let _ = self.apply(ServiceEvent::Deadline(tokio::time::Instant::now()));
+                let _ = self.apply(ServiceEvent::Deadline(tokio::time::Instant::now())).await;
             }
-            event = observe_failure(&mut self.failure) => {
-                let _ = self.apply(event);
+            event = observe_failure(&mut self.children.failure) => {
+                let _ = self.apply(event).await;
             }
             event = self.child_events.recv() => {
                 if event.is_some() {
-                    self.poll_child();
+                    self.poll_child().await;
                 } else {
                     self.fail("the child-exit event source closed".to_string());
                 }
             }
-            command = self.commands.recv(), if self.commands_open => self.handle_command(command),
+            command = self.commands.recv(), if self.commands_open => {
+                self.handle_command(command).await;
+            }
         }
     }
 
-    fn handle_command(&mut self, command: Option<ServiceCommand>) {
+    async fn handle_command(&mut self, command: Option<ServiceCommand>) {
         let Some(command) = command else {
             self.commands_open = false;
-            let _ = self.apply(ServiceEvent::Stop {
-                kill_at: None,
-                forced: true,
-            });
+            let _ = self
+                .apply(ServiceEvent::Stop {
+                    kill_at: None,
+                    forced: true,
+                })
+                .await;
             return;
         };
 
@@ -452,12 +401,11 @@ impl ServiceActor {
             ServiceCommand::Panic => panic!("injected managed actor failure"),
             #[cfg(test)]
             ServiceCommand::FailCleanup => {
-                self.registry
-                    .as_ref()
-                    .unwrap()
+                self.children
+                    .registry()
                     .inject_cleanup_failure(self.identity);
 
-                self.poll_child();
+                self.poll_child().await;
 
                 return;
             }
@@ -475,9 +423,8 @@ impl ServiceActor {
             ServiceCommand::Stop { request, response } => (stop_event(request), response),
             ServiceCommand::ReadOutput { max, response } => {
                 let result = self
-                    .registry
-                    .as_ref()
-                    .expect("live actor registry")
+                    .children
+                    .registry()
                     .read_output(self.identity, max)
                     .map_err(|error| ControlError::Operation(error.to_string()));
                 let _ = response.send(result);
@@ -485,13 +432,13 @@ impl ServiceActor {
             }
         };
         let result = match event {
-            Ok(event) => self.apply(event),
+            Ok(event) => self.apply(event).await,
             Err(error) => Err(error),
         };
         let _ = response.send(result.map(|()| self.state.status().clone()));
     }
 
-    fn apply(&mut self, event: ServiceEvent) -> Result<(), ControlError> {
+    async fn apply(&mut self, event: ServiceEvent) -> Result<(), ControlError> {
         let actions = self.state.reduce(event);
         for action in actions {
             if let Err(error) = self.perform(action) {
@@ -499,13 +446,14 @@ impl ServiceActor {
                 return Err(ControlError::Operation(error.to_string()));
             }
         }
-        self.poll_child();
+        self.poll_child().await;
 
         Ok(())
     }
 
     fn perform(&self, action: ServiceAction) -> Result<(), crate::process::ProcessRegistryError> {
-        let registry = self.registry.as_ref().expect("live actor registry");
+        let registry = self.children.registry();
+
         match action {
             ServiceAction::SignalRoot(signal) => {
                 registry.signal_root(self.state.status().root, signal)?;
@@ -518,15 +466,22 @@ impl ServiceActor {
         }
     }
 
-    fn poll_child(&mut self) {
-        if self.state.status().phase.is_terminal() {
+    async fn poll_child(&mut self) {
+        if self.state.status().phase.is_terminal()
+            || self.children.registry().is_running(self.identity)
+        {
             return;
         }
-        let result = self
-            .registry
-            .as_ref()
-            .expect("live actor registry")
-            .poll(self.identity);
+
+        let identity = self.identity;
+        let (children, result) =
+            on_blocking_thread(std::mem::take(&mut self.children), move |children| {
+                children.registry().poll(identity)
+            })
+            .await;
+
+        self.children = children;
+
         match result {
             Ok(ProcessWait::Running) => {}
             Ok(ProcessWait::Exited { code, signal }) => {
@@ -547,49 +502,6 @@ impl ServiceActor {
         self.publish();
     }
 
-    fn cleanup(&mut self) -> Result<(), CleanupError> {
-        if let Some(result) = &self.cleanup_outcome {
-            return result.clone();
-        }
-
-        let result = self.registry.as_ref().map_or(Ok(()), |registry| {
-            registry.cleanup().map_err(CleanupError::from)
-        });
-
-        self.cleanup_outcome = Some(result.clone());
-
-        let retained = if let Err(error) = &result {
-            self.state.fail(error.to_string());
-
-            let failure = self.failure.take();
-
-            if let Some(failure) = &failure {
-                failure.fail(error.clone());
-            }
-
-            self.registry.take().map_or_else(
-                crate::process::RetainedCleanup::finished,
-                |registry| {
-                    registry.retain_cleanup(move || {
-                        if let Some(failure) = failure {
-                            failure.finish(Ok(()));
-                        }
-                    })
-                },
-            )
-        } else {
-            if let Some(failure) = self.failure.take() {
-                failure.finish(Ok(()));
-            }
-
-            crate::process::RetainedCleanup::finished()
-        };
-
-        self.cleanup_completion = Some(CleanupCompletion { retained });
-
-        result
-    }
-
     fn publish(&self) {
         let next = self.state.status();
         if *self.status.borrow() != *next {
@@ -597,50 +509,36 @@ impl ServiceActor {
         }
     }
 
-    fn complete(&mut self) {
-        let cleanup = self.cleanup();
-        let cleanup_completion = self
-            .cleanup_completion
-            .take()
-            .expect("cleanup establishes its completion");
-
-        self.publish();
-
-        let output = match cleanup {
-            Err(error) => Err(ControlError::Operation(error.to_string())),
-            Ok(()) if self.captured => match self.registry.as_ref() {
-                Some(registry) => registry
+    async fn complete(mut self) {
+        let (mut children, cleanup) =
+            on_blocking_thread(std::mem::take(&mut self.children), Children::cleanup).await;
+        let (output, retained) = match cleanup {
+            Ok(()) if self.captured => (
+                children
+                    .registry()
                     .read_output(self.identity, usize::MAX)
                     .map(Some)
                     .map_err(|error| ControlError::Operation(error.to_string())),
-                None => Err(ControlError::Operation(
-                    "captured output is unavailable after lifecycle failure".to_string(),
-                )),
-            },
-            Ok(()) => Ok(None),
+                RetainedCleanup::finished(),
+            ),
+            Ok(()) => (Ok(None), RetainedCleanup::finished()),
+            Err(error) => {
+                self.state.fail(error.to_string());
+
+                (
+                    Err(ControlError::Operation(error.to_string())),
+                    children.retain(),
+                )
+            }
         };
 
-        if let Some(completion) = self.completion.take() {
-            let _ = completion.send(Completion {
-                status: self.state.status().clone(),
-                output,
-                cleanup: cleanup_completion,
-            });
-        }
-    }
-}
+        self.publish();
 
-impl Drop for ServiceActor {
-    fn drop(&mut self) {
-        let failure = self.failure.take();
-
-        if let Some(registry) = self.registry.take() {
-            drop(registry.retain_cleanup(move || {
-                if let Some(failure) = failure {
-                    failure.finish(Ok(()));
-                }
-            }));
-        }
+        let _ = self.completion.send(Completion {
+            status: self.state.status().clone(),
+            output,
+            cleanup: CleanupCompletion { retained },
+        });
     }
 }
 

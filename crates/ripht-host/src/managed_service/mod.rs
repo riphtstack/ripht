@@ -64,6 +64,7 @@
 //! ```
 
 mod actor;
+mod children;
 mod failure_guard;
 mod state;
 mod types;

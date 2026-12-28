@@ -901,6 +901,16 @@ impl OwnedProcessRegistry {
         Ok(exit)
     }
 
+    /// Whether [`Self::poll`] would answer [`ProcessWait::Running`]. Never waits
+    /// for a process.
+    pub(crate) fn is_running(&self, identity: ProcessIdentity) -> bool {
+        self.children.lock().is_ok_and(|children| {
+            children.get(&identity).is_some_and(|launched| {
+                launched.retirement.is_none() && matches!(launched.child.has_exited(), Ok(false))
+            })
+        })
+    }
+
     pub(crate) fn cleanup(&self) -> Result<(), ProcessRegistryError> {
         // Final cleanup has one budget even if lock admission fails before a
         // child can record its own sticky result.

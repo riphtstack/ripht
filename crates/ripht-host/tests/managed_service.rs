@@ -132,6 +132,14 @@ async fn kill_deadline_escalates_a_term_ignoring_child_once() {
     .expect("launch managed service");
     let controller = service.control;
 
+    // The script prints once it ignores SIGTERM.
+    controller
+        .subscribe_output()
+        .expect("captured output")
+        .wait_for(|activity| activity.revision() > 0)
+        .await
+        .expect("script output");
+
     controller.report_ready().await.expect("report ready");
     let stopping = controller
         .request_stop(Stop::Graceful {
