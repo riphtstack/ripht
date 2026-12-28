@@ -898,11 +898,13 @@ fn a_non_activating_transaction_that_declares_a_switch_is_retained() {
 
 #[test]
 fn a_transaction_that_recorded_nothing_is_discarded_and_blocks_no_command() {
-    // The writer creates `transactions/.txn-*`, then `intent.json`, then writes
-    // it. A kill between those steps leaves an empty directory or an empty file.
-    for (label, intent) in [
+    // The writer creates `transactions/.txn-*`, writes `.intent.json.tmp` and
+    // renames it to `intent.json`. A kill or a power loss before the rename
+    // leaves an empty directory or a temporary file with any part of the text.
+    for (label, staged_intent) in [
         ("empty-directory", None),
-        ("empty-intent", Some(Vec::new())),
+        ("empty-staged-intent", Some("")),
+        ("torn-staged-intent", Some("{\"schema_ver")),
     ] {
         let scratch = TestDirectory::new(label);
         let root = scratch.path().join("store");
@@ -913,8 +915,8 @@ fn a_transaction_that_recorded_nothing_is_discarded_and_blocks_no_command() {
 
             fs::create_dir(&transaction).unwrap();
 
-            if let Some(bytes) = &intent {
-                fs::write(transaction.join("intent.json"), bytes).unwrap();
+            if let Some(text) = staged_intent {
+                fs::write(transaction.join(".intent.json.tmp"), text).unwrap();
             }
 
             transaction
@@ -1026,7 +1028,7 @@ fn collection_keeps_a_generation_name_that_is_not_a_directory_and_says_what_it_i
 fn a_transaction_with_a_torn_intent_or_extra_content_is_still_retained() {
     for (label, intent, extra) in [
         ("torn-intent", Some(&b"{\"schema_ver"[..]), None),
-        ("one-byte-intent", Some(&b"{"[..]), None),
+        ("empty-intent", Some(&b""[..]), None),
         ("empty-intent-with-stage", Some(&b""[..]), Some("stage")),
         ("stage-without-intent", None, Some("stage")),
     ] {

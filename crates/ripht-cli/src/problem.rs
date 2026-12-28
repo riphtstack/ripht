@@ -461,6 +461,15 @@ impl Problem {
                     "Another Ripht command is changing your PHP builds. Try again when it ends.",
                 )
             }
+            BuildStoreError::Storage(BuildPublicationStoreError::TransactionRetained {
+                path,
+                reason,
+            }) => Self::reported(
+                code,
+                "Ripht can't finish an interrupted change to your PHP builds.",
+            )
+            .external(Source::Ripht, reason)
+            .next(["rm", "-r", &path.to_string_lossy()]),
             BuildStoreError::Storage(BuildPublicationStoreError::Io { source, .. }) => {
                 problem.external(Source::Os, source)
             }
@@ -737,6 +746,26 @@ mod tests {
             assert_eq!(problem.message(), "PHP build '8.5' is not installed.");
             assert_eq!(problem.next.unwrap().0, ["ripht", "builds"]);
         }
+    }
+
+    #[test]
+    fn an_unfinished_change_names_its_folder_and_the_command_that_removes_it() {
+        let error = BuildStoreError::<PhpBuildError>::Storage(
+            BuildPublicationStoreError::TransactionRetained {
+                path: "/store/transactions/.txn-1-1".into(),
+                reason: "unsupported publication intent schema".to_owned(),
+            },
+        );
+        let mut output = Vec::new();
+
+        Problem::store(&error).write_to(&mut output, false).unwrap();
+
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "error: Ripht can't finish an interrupted change to your PHP builds.\n  \
+             unsupported publication intent schema\n  \
+             next: rm -r /store/transactions/.txn-1-1\n"
+        );
     }
 
     #[test]

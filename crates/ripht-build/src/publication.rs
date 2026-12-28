@@ -83,10 +83,12 @@ pub use store::{
 const PUBLICATION_INTENT_SCHEMA_VERSION: u32 = 2;
 const CURRENT_POINTER: &str = "current";
 const GENERATIONS_DIRECTORY: &str = "generations";
+const INTENT_FILE: &str = "intent.json";
 const LOCK_FILE: &str = ".publication.lock";
 const PUBLICATION_INTENT_BYTE_LIMIT: u64 = 64 * 1024;
 const RUNTIME_TREE_DEPTH_LIMIT: usize = 128;
 const RUNTIME_TREE_ENTRY_LIMIT: usize = 16_384;
+const STAGED_INTENT_FILE: &str = ".intent.json.tmp";
 const STAGE_PREFIX: &str = ".stage-";
 const STAGING_DIRECTORY: &str = "staging";
 const TRANSACTION_PREFIX: &str = ".txn-";
@@ -1471,7 +1473,8 @@ impl PublicationTransaction {
         &self,
         intent: &PublicationIntent,
     ) -> Result<PublicationIntentBinding, BuildPublicationStoreError> {
-        let path = self.path.join("intent.json");
+        let path = self.path.join(INTENT_FILE);
+        let staging_path = self.path.join(STAGED_INTENT_FILE);
         let contents =
             serde_json::to_vec_pretty(intent).map_err(|source| BuildPublicationStoreError::Io {
                 operation: "serialize publication intent",
@@ -1486,17 +1489,20 @@ impl PublicationTransaction {
             .follow(FollowSymlinks::No);
         let mut file = self
             .directory
-            .open_with("intent.json", &options)
+            .open_with(STAGED_INTENT_FILE, &options)
             .map(cap_std::fs::File::into_std)
-            .map_err(|source| io_error("create publication intent", &path, source))?;
+            .map_err(|source| io_error("create publication intent", &staging_path, source))?;
 
         file.write_all(&contents)
-            .map_err(|source| io_error("write publication intent", &path, source))?;
+            .map_err(|source| io_error("write publication intent", &staging_path, source))?;
         file.sync_all()
-            .map_err(|source| io_error("sync publication intent", &path, source))?;
+            .map_err(|source| io_error("sync publication intent", &staging_path, source))?;
+        rename_file(&self.directory, STAGED_INTENT_FILE, INTENT_FILE)
+            .map_err(|source| io_error("record publication intent", &path, source))?;
+
         let identity = verify_new_file(
             &self.directory,
-            "intent.json".as_ref(),
+            INTENT_FILE.as_ref(),
             &path,
             &file,
             "publication intent",
@@ -1515,24 +1521,15 @@ impl PublicationTransaction {
     }
 
     /// Whether the writer that created this directory died before recording
-    /// anything: the directory is empty, or holds an empty `intent.json`.
+    /// anything: the directory is empty, or holds only the temporary intent.
     ///
-    /// `begin_transaction` creates the directory, then `record` creates
-    /// `intent.json` and writes it whole, and nothing else enters the directory
-    /// until the intent is recorded. A directory in either state therefore
-    /// never named a generation and has nothing to resume.
+    /// Nothing else enters the directory until `record` has renamed the whole
+    /// intent into place, so such a directory never named a generation and has
+    /// nothing to resume.
     fn is_unrecorded(&self) -> Result<bool, BuildPublicationStoreError> {
-        match read_directory_names(&self.directory, &self.path)?.as_slice() {
-            [] => Ok(true),
-            [name] if name == "intent.json" => Ok(open_verified_file(
-                &self.directory,
-                name,
-                &self.path.join(name),
-                "publication intent",
-            )
-            .is_ok_and(|(_, snapshot)| snapshot.length == 0)),
-            _ => Ok(false),
-        }
+        let names = read_directory_names(&self.directory, &self.path)?;
+
+        Ok(names.iter().all(|name| name == STAGED_INTENT_FILE))
     }
 
     fn verify_binding(&self) -> Result<(), BuildPublicationStoreError> {
@@ -1573,10 +1570,10 @@ fn read_intent(
     directory: &Dir,
     path: &Path,
 ) -> Result<(PublicationIntent, PublicationIntentBinding), BuildPublicationStoreError> {
-    let intent_path = path.join("intent.json");
+    let intent_path = path.join(INTENT_FILE);
     let (mut file, identity) = open_verified_file(
         directory,
-        "intent.json".as_ref(),
+        INTENT_FILE.as_ref(),
         &intent_path,
         "publication intent",
     )?;
@@ -1599,7 +1596,7 @@ fn read_intent(
     }
     verify_opened_file(
         directory,
-        "intent.json".as_ref(),
+        INTENT_FILE.as_ref(),
         &intent_path,
         &file,
         &identity,
@@ -1637,7 +1634,7 @@ impl PublicationIntentBinding {
     fn verify(&self, directory: &Dir) -> Result<(), BuildPublicationStoreError> {
         verify_opened_file(
             directory,
-            "intent.json".as_ref(),
+            INTENT_FILE.as_ref(),
             &self.path,
             &self.file,
             &self.identity,
@@ -2093,6 +2090,18 @@ fn open_verified_file(
     _label: &str,
 ) -> Result<(File, FileSnapshot), BuildPublicationStoreError> {
     Err(BuildPublicationStoreError::UnsupportedPlatform)
+}
+
+/// Renames a file within `directory`, replacing `to` if it exists.
+fn rename_file(directory: &Dir, from: &str, to: &str) -> io::Result<()> {
+    let rename = || directory.rename(from, directory, to);
+
+    // Another program, such as a virus scanner, can hold either file.
+    #[cfg(windows)]
+    return crate::windows_file::retry_while_held(rename);
+
+    #[cfg(not(windows))]
+    rename()
 }
 
 fn verify_new_file(

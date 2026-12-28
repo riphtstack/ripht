@@ -31,7 +31,7 @@ use super::reader::{classify_generation, open_optional_child, open_root};
 use super::store::{BuildLease, BuildName, BuildSelection, BuildState, BuildStoreError};
 use super::{
     BuildId, BuildPublicationStoreError, BuildPublisher, GENERATIONS_DIRECTORY, LockWait,
-    PublicationLock, io_error, open_child_directory, sync_cap_directory, unsafe_path,
+    PublicationLock, io_error, open_child_directory, rename_file, sync_cap_directory, unsafe_path,
     verify_new_file,
 };
 #[cfg(unix)]
@@ -537,14 +537,8 @@ fn replace_record(
     )?;
     lock.verify(root, directory)?;
 
-    let rename = || directory.rename(&stage, directory, name);
-    #[cfg(unix)]
-    let renamed = rename();
-    // Another program, such as a virus scanner, can hold either file.
-    #[cfg(windows)]
-    let renamed = windows_file::retry_while_held(rename);
-    renamed.map_err(|source| io_error("replace build record", &path, source))?;
-
+    rename_file(directory, &stage, name)
+        .map_err(|source| io_error("replace build record", &path, source))?;
     sync_cap_directory(directory, root)
 }
 
