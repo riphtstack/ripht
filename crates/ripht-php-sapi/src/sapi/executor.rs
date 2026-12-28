@@ -867,6 +867,14 @@ impl Executor {
             ffi::sapi_globals
                 .request_info
                 .request_method = std::ptr::null();
+
+            ffi::sapi_globals
+                .request_info
+                .argc = 0;
+
+            ffi::sapi_globals
+                .request_info
+                .argv = std::ptr::null_mut();
         }
     }
 
@@ -1286,7 +1294,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cleanup_globals_clears_request_local_method_pointer() {
+    fn no_request_pointer_outlives_its_request() {
         // SAFETY: no request runs in this test, and every pointer is a static
         // string.
         unsafe {
@@ -1302,6 +1310,15 @@ mod tests {
             ffi::sapi_globals
                 .request_info
                 .cookie_data = c"sid=1".as_ptr().cast_mut();
+            let mut argv = [c"index.php"
+                .as_ptr()
+                .cast_mut()];
+            ffi::sapi_globals
+                .request_info
+                .argc = 1;
+            ffi::sapi_globals
+                .request_info
+                .argv = argv.as_mut_ptr();
 
             Executor::cleanup_globals();
 
@@ -1332,6 +1349,21 @@ mod tests {
                 ffi::sapi_globals
                     .request_info
                     .cookie_data
+                    .is_null()
+            );
+            assert_eq!(
+                std::ptr::addr_of!(
+                    ffi::sapi_globals
+                        .request_info
+                        .argc
+                )
+                .read(),
+                0
+            );
+            assert!(
+                ffi::sapi_globals
+                    .request_info
+                    .argv
                     .is_null()
             );
         }
