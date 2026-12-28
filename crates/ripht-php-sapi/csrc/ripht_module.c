@@ -321,19 +321,29 @@ int ripht_bind_raw_function(
  * `ripht_bind_owned_function` for every configured owned native. */
 int ripht_bind_owned_natives(void);
 
-/* The `zend_post_startup_cb` this module replaced, called first. */
+/* Rust (`src/sapi/mod.rs`): 0 when startup must refuse an INI entry PHP
+ * couldn't read. */
+int ripht_startup_ini_accepted(void);
+
+/* The `zend_post_startup_cb` this module replaced. */
 static zend_result (*ripht_previous_post_startup)(void) = NULL;
 
-/* Binds the owned natives inside `php_module_startup`, from `zend_post_startup`
- * (Zend/zend.c), which runs after `additional_functions` registered and
- * `disable_functions` ran (`main/main.c`). Opcache preloads from the same
- * callback chain: `accel_startup`, a Zend extension starting after module
- * MINITs, saves this callback and installs `accel_post_startup`, which calls
- * the saved one before `accel_finish_startup` preloads
- * (ext/opcache/ZendAccelerator.c). The slots are written before any preload
- * script runs, so a first-class callable created there copies a bound
- * `reserved[]`. */
+/* The last step of `php_module_startup` before a preload script runs. Opcache
+ * preloads from the same callback chain: `accel_startup`, a Zend extension
+ * starting after module MINITs, saves this callback and installs
+ * `accel_post_startup`, which calls the saved one before
+ * `accel_finish_startup` preloads (ext/opcache/ZendAccelerator.c). So:
+ *
+ * - An INI entry PHP couldn't read fails startup here, since the entries PHP
+ *   lost with it, such as `disable_functions`, would not bind the script.
+ * - The owned natives are bound here, after `additional_functions` registered
+ *   and `disable_functions` ran (`main/main.c`), so a first-class callable a
+ *   preload script creates copies a bound `reserved[]`. */
 static zend_result ripht_post_startup(void) {
+    if (!ripht_startup_ini_accepted()) {
+        return FAILURE;
+    }
+
     if (ripht_previous_post_startup != NULL) {
         zend_result (*previous)(void) = ripht_previous_post_startup;
 
@@ -423,10 +433,8 @@ static PHP_MINIT_FUNCTION(ripht) {
     if (ripht_native_slot_wanted) {
         ripht_native_slot = zend_get_resource_handle("ripht");
     }
-    if (ripht_native_slot >= 0) {
-        ripht_previous_post_startup = zend_post_startup_cb;
-        zend_post_startup_cb = ripht_post_startup;
-    }
+    ripht_previous_post_startup = zend_post_startup_cb;
+    zend_post_startup_cb = ripht_post_startup;
     /* Returning FAILURE here kills the process. `zend_startup_module_ex`
      * (Zend/zend_API.c) answers it with `zend_error_noreturn(E_CORE_ERROR, ...)`,
      * and `zend_startup_modules` runs from `php_module_startup` under no

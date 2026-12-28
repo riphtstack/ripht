@@ -582,7 +582,7 @@ static void ripht_ignore_error(int type, zend_string *file, const uint32_t line,
 }
 
 /* Whether PHP reads `line`, one `name=value` startup entry, and then the entry
- * after it; call once PHP has started.
+ * after it; call once `php_module_startup` has read the configuration.
  *
  * Looking the entry up by name can't tell. A syntax error keeps what PHP read
  * before it, so `error_log=/a~1` stores "/a"; an open double quote can take in

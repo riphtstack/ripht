@@ -546,19 +546,27 @@ unsafe fn foreign_native_function(
     None
 }
 
-/// The first directive in `entries` (the startup INI text) whose value PHP
-/// can't read, or `None` if PHP read every entry.
+/// The first startup INI directive whose value PHP can't read. `None` when PHP
+/// read every entry, or when the host asked to ignore the errors.
 ///
 /// # Safety
 ///
-/// As for [`foreign_native_function`].
-unsafe fn unreadable_ini_directive(entries: &[u8]) -> Option<String> {
-    entries
+/// `php_module_startup` has read the configuration, and no other thread uses
+/// the engine.
+unsafe fn unreadable_ini_directive(
+    resolved: &ResolvedConfig,
+) -> Option<String> {
+    if resolved.ignore_ini_errors {
+        return None;
+    }
+
+    resolved
+        .ini_entries
         .split(|byte| matches!(byte, b'\n' | b'\0'))
         .filter(|line| !line.is_empty())
         .find(|line| {
             // SAFETY: the pointer is valid for the given length, and the
-            // caller guarantees a started engine no other thread uses.
+            // caller guarantees the rest.
             unsafe {
                 !ffi::ripht_sapi_reads_ini_entry(
                     line.as_ptr().cast(),
@@ -571,6 +579,35 @@ unsafe fn unreadable_ini_directive(entries: &[u8]) -> Option<String> {
                 .next()
         })
         .map(|directive| String::from_utf8_lossy(directive).into_owned())
+}
+
+/// The directive [`ripht_startup_ini_accepted`] refused the one startup for.
+static REFUSED_INI_DIRECTIVE: OnceLock<String> = OnceLock::new();
+
+/// Called by `csrc/ripht_module.c` inside `php_module_startup`, before opcache
+/// preloads. 0 fails the startup: PHP ignores a syntax error and goes on
+/// without the entries after it, `disable_functions` or Ripht's own
+/// `session.upload_progress.enabled=0` among them.
+#[unsafe(no_mangle)]
+extern "C" fn ripht_startup_ini_accepted() -> c_int {
+    forget_panic_or_else(
+        std::panic::catch_unwind(|| {
+            let refused = RESOLVED_CONFIG
+                .get()
+                // SAFETY: `php_module_startup` calls this on the thread that
+                // holds the engine, after `php_init_config`.
+                .and_then(|resolved| unsafe {
+                    unreadable_ini_directive(resolved)
+                });
+            let accepted = refused.is_none();
+            if let Some(directive) = refused {
+                let _ = REFUSED_INI_DIRECTIVE.set(directive);
+            }
+
+            c_int::from(accepted)
+        }),
+        || 0,
+    )
 }
 
 /// Errors returned when configuring, starting, or tuning the PHP engine.
@@ -1002,22 +1039,14 @@ impl Engine {
 
                     ffi::sapi_shutdown();
 
-                    Err(SapiError::InitializationFailed(
-                        "SAPI module initialization failed".to_string(),
+                    Err(REFUSED_INI_DIRECTIVE.get().cloned().map_or_else(
+                        || {
+                            SapiError::InitializationFailed(
+                                "SAPI module initialization failed".to_string(),
+                            )
+                        },
+                        SapiError::UnreadableIniDirective,
                     ))
-                } else if !resolved.ignore_ini_errors
-                    && let Some(directive) =
-                        // SAFETY: module startup succeeded, and `_entry` holds
-                        // the engine for this whole initialization.
-                        unreadable_ini_directive(resolved.ini_entries)
-                {
-                    // PHP ignores the syntax error and starts without the
-                    // entries after it, `disable_functions` or Ripht's own
-                    // `session.upload_progress.enabled=0` among them.
-                    ffi::php_module_shutdown();
-                    ffi::sapi_shutdown();
-
-                    Err(SapiError::UnreadableIniDirective(directive))
                 } else if !resolved.ignore_ini_errors
                     && !resolved.session_upload_progress
                     && ffi::ripht_sapi_session_upload_progress_enabled()

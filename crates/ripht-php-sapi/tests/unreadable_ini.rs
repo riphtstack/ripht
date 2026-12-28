@@ -163,6 +163,40 @@ fn ignoring_ini_errors_starts_php_without_the_lost_entries() {
     );
 }
 
+/// The entries PHP lost can be the ones that restrict what the script may do.
+#[test]
+#[cfg_attr(windows, ignore = "opcache has no preloading on Windows")]
+fn no_preload_script_runs_before_the_refusal() {
+    let directory = tempfile::tempdir().expect("preload directory");
+    let preload = directory
+        .path()
+        .join("preload.php");
+    std::fs::write(&preload, "<?php touch(__DIR__ . '/preloaded');")
+        .expect("write the preload script");
+    let config = SapiConfig::new()
+        .ini_entry("opcache.enable", "1")
+        .ini_entry("opcache.preload", preload.to_string_lossy())
+        // Opcache refuses to preload as root without it.
+        .ini_entry("opcache.preload_user", "root")
+        .ini_entry("user_agent", "/logs/a~1")
+        .ini_entry("disable_functions", "touch");
+    Engine::configure(config).expect("configure precedes the first start()");
+
+    let started = Engine::start();
+
+    assert!(
+        matches!(&started, Err(SapiError::UnreadableIniDirective(name)) if name == "user_agent"),
+        "{started:?}"
+    );
+    assert!(
+        !directory
+            .path()
+            .join("preloaded")
+            .exists(),
+        "the preload script ran"
+    );
+}
+
 /// Runs each case in its own child, as `test` alone.
 fn run(test: &str, cases: &[Case], ignore_ini_errors: bool) {
     if let Some(case) = std::env::var_os(CHILD) {
