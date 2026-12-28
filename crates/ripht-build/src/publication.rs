@@ -935,6 +935,8 @@ where
                 &generation_path,
                 "generation must be a non-symlink directory",
             )?;
+            // The writer that moved it here may have died before this sync.
+            sync_cap_directory(&generations_directory, &generations)?;
         } else {
             ensure_directory(&stage, "transaction stage must be a non-symlink directory")?;
             validate_tree_shape(&stage)?;
