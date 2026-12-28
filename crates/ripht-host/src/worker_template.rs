@@ -42,6 +42,11 @@ use ripht_php_protocol::{
 /// nothing else either. It answers both within milliseconds.
 const ANSWER_WAIT: Duration = Duration::from_secs(2);
 
+/// How much longer a template may take once [`ANSWER_WAIT`] is over. When a
+/// paused container or virtual machine resumes, that wait can be over before
+/// the template has had a chance to run.
+const RESUME_WAIT: Duration = Duration::from_millis(100);
+
 /// The template one worker command's slots fork from, started on first use.
 #[derive(Default)]
 pub(crate) struct WorkerTemplate {
@@ -347,6 +352,9 @@ impl TemplateProcess {
             if let Ok(answer) = tokio::time::timeout_at(limit, &mut answer).await {
                 return answer;
             }
+            if let Ok(answer) = tokio::time::timeout(RESUME_WAIT, &mut answer).await {
+                return answer;
+            }
             let last_event = lock(&self.state).last_event;
             if last_event <= silent_since {
                 self.hung.notify_one();
@@ -645,4 +653,38 @@ pub(crate) fn fork_from_templates(commands: Vec<WorkerCommand>) -> Vec<WorkerCom
             command.fork_from(template)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_template_that_answers_as_a_pause_of_the_machine_ends_is_kept() {
+        let template = TemplateProcess {
+            commands: mpsc::unbounded_channel().0,
+            state: Arc::new(Mutex::new(TemplateState {
+                pending: HashMap::new(),
+                last_event: Instant::now(),
+                lost: false,
+            })),
+            hung: Arc::new(Notify::new()),
+            epoch: 0,
+        };
+        let (reply, answer) = oneshot::channel();
+
+        let (answer, ()) = tokio::join!(template.answer(answer), async {
+            tokio::time::advance(ANSWER_WAIT * 2).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            reply.send(()).expect("a waiting caller");
+        });
+
+        assert_eq!(answer, Ok(()));
+        assert!(
+            tokio::time::timeout(Duration::ZERO, template.hung.notified())
+                .await
+                .is_err(),
+            "the template was reported as hung"
+        );
+    }
 }
