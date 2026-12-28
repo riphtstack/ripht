@@ -487,6 +487,22 @@ mod tests {
     }
 
     #[test]
+    fn frame_must_say_whether_links_may_leave_the_root() {
+        let mut frame = sample_frame();
+        frame.development_server = Some(PhpDevelopmentServer::default());
+        let mut encoded = serde_json::to_value(&frame).expect("encoded request frame");
+        encoded["development_server"]
+            .as_object_mut()
+            .expect("development server settings")
+            .remove("links_leave_root");
+
+        let refused = serde_json::from_value::<PhpRequestFrame>(encoded)
+            .expect_err("the frame leaves the field out");
+
+        assert_eq!(refused.to_string(), "missing field `links_leave_root`");
+    }
+
+    #[test]
     fn frame_rejects_an_unknown_schema_version() {
         let mut frame = sample_frame();
         frame.version += 1;
