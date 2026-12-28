@@ -301,7 +301,7 @@ mod tests {
                 None,
                 None
             ),
-            Err("child_entry_unwired".to_string())
+            Err(fork::ChildRefusal::EntryUnwired)
         );
     }
 

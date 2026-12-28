@@ -80,8 +80,8 @@ type Finished = (Option<i32>, Vec<u8>, Vec<u8>);
 
 const CASES: &[Case] = &[
     (
-        "process_run_refuses_without_a_fork_boot",
-        process_run_refuses_without_a_fork_boot,
+        "process_run_refuses_without_a_child_boot",
+        process_run_refuses_without_a_child_boot,
     ),
     (
         "preamble_is_consumed_before_php_reads",
@@ -623,14 +623,20 @@ fn process_run_refuses_when_the_entry_is_not_wired() -> CaseResult {
     })
 }
 
-fn process_run_refuses_without_a_fork_boot(process: EngineProcess) -> CaseResult {
+/// Without a child boot, the refusal says how to name the method a child runs.
+fn process_run_refuses_without_a_child_boot(process: EngineProcess) -> CaseResult {
     process.start(cli_config())?;
 
     let value = run_json("echo json_encode(ripht_process_run());")?;
 
     ensure(value["reason"] == "child_boot_unavailable", || {
         format!("expected child_boot_unavailable, got {value}")
-    })
+    })?;
+    let message = value["message"].as_str().unwrap_or_default();
+    ensure(
+        message.contains("--child-entry") && message.contains("ChildBoot::new"),
+        || format!("the refusal doesn't say how to name an entry: {value}"),
+    )
 }
 
 /// The child's first frame is byte-for-byte the parent's init frame: the preamble

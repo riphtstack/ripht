@@ -230,6 +230,47 @@ pub(super) fn checked_entry(entry: &str) -> Result<&str, &'static str> {
     Ok(entry)
 }
 
+/// Why `ripht_process_run` started no child.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ChildRefusal {
+    /// The process never called `EngineProcess::enter` and set no child boot.
+    EntryUnwired,
+    /// No [`ChildBoot`](process::ChildBoot) names what a child runs.
+    BootUnavailable,
+    /// The limit of running children is reached.
+    Capacity,
+    /// A step of the start failed.
+    Failed(String),
+}
+
+impl From<String> for ChildRefusal {
+    fn from(reason: String) -> Self {
+        Self::Failed(reason)
+    }
+}
+
+impl ChildRefusal {
+    /// The `reason` PHP reads.
+    pub(crate) fn reason(&self) -> &str {
+        match self {
+            Self::EntryUnwired => "child_entry_unwired",
+            Self::BootUnavailable => "child_boot_unavailable",
+            Self::Capacity => "child_capacity",
+            Self::Failed(reason) => reason,
+        }
+    }
+
+    /// What the program's author can do about it, where the reason doesn't say.
+    pub(crate) fn message(&self) -> Option<&'static str> {
+        match self {
+            Self::BootUnavailable => Some(
+                "no method is named for PHP children to run: pass --child-entry 'Namespace\\Class::method' to the ripht command, or give ChildBoot::new(autoload, \"Namespace\\\\Class::method\") to App::children() or EngineProcess::child_boot()",
+            ),
+            Self::EntryUnwired | Self::Capacity | Self::Failed(_) => None,
+        }
+    }
+}
+
 pub(crate) fn set_boot(state: &ForkState, boot: process::ChildBoot) -> bool {
     fn bytes(path: &Path) -> Vec<u8> {
         path.as_os_str().as_encoded_bytes().to_vec()
@@ -276,20 +317,18 @@ pub(crate) fn spawn_child(
     reactor: &Reactor,
     deadline: Option<std::time::Instant>,
     control: Option<std::sync::Weak<ripht_php_sapi::ExecutionControl>>,
-) -> Result<(u64, i64), String> {
+) -> Result<(u64, i64), ChildRefusal> {
     if !state.entry_wired.load(Ordering::Acquire) {
-        return Err("child_entry_unwired".to_string());
+        return Err(ChildRefusal::EntryUnwired);
     }
 
-    let Some(program) = state.boot.get() else {
-        return Err("child_boot_unavailable".to_string());
-    };
+    let program = state.boot.get().ok_or(ChildRefusal::BootUnavailable)?;
 
     if program
         .max_active
         .is_some_and(|limit| children::active() >= limit)
     {
-        return Err("child_capacity".to_owned());
+        return Err(ChildRefusal::Capacity);
     }
     reactor.open()?;
     #[cfg(not(feature = "serve"))]
@@ -316,7 +355,7 @@ pub(crate) fn spawn_child(
     if let Err(reason) = children::track(pid, deadline, control) {
         let _ = reactor.close(handle);
         discard(pid);
-        return Err(reason);
+        return Err(reason.into());
     }
     Ok((handle, i64::from(pid)))
 }

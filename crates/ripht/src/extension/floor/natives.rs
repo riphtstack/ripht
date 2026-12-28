@@ -976,7 +976,7 @@ fn process_run(
                 ("handle", PhpValue::from(handle as i64)),
                 ("pid", PhpValue::from(pid)),
             ]),
-            Err(reason) => protocol::refused_value(&reason),
+            Err(refusal) => protocol::refused_with(refusal.reason(), refusal.message()),
         },
     )
 }

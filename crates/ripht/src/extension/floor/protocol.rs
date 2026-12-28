@@ -106,11 +106,19 @@ pub fn batch_value(clock: &ProtocolClock, events: &[Event]) -> PhpValue {
 
 /// Builds a versioned PHP refusal array (`['protocol' => 1, 'kind' => 'refused', 'reason' => reason]`).
 pub fn refused_value(reason: &str) -> PhpValue {
-    PhpValue::assoc([
+    refused_with(reason, None)
+}
+
+/// [`refused_value`], with a `message` for the program's author when there is one.
+pub(crate) fn refused_with(reason: &str, message: Option<&str>) -> PhpValue {
+    let mut fields = vec![
         ("protocol", PhpValue::from(PROTOCOL_VERSION)),
         ("kind", PhpValue::from("refused")),
         ("reason", PhpValue::from(reason)),
-    ])
+    ];
+    fields.extend(message.map(|message| ("message", PhpValue::from(message))));
+
+    PhpValue::assoc(fields)
 }
 
 /// Refusal reason returned on platforms that do not support a native's OS mechanism.
