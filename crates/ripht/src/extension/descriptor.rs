@@ -11,12 +11,6 @@ const TOO_LONG: &str = "must be at most 64 bytes";
 
 const _: () = assert!(MAX_NAME_LENGTH == 64, "TOO_LONG spells out MAX_NAME_LENGTH");
 
-/// Registry API revision targeted by [`ExtensionDescriptor::new`].
-///
-/// [`ExtensionSet::build`](super::ExtensionSet::build) rejects any extension
-/// targeting a different revision before registration runs.
-pub const REGISTRY_API: u32 = 1;
-
 /// Validated identifier for a Ripht Rust extension.
 ///
 /// Must be 1 to 64 bytes of lowercase ASCII letters (`a`–`z`), digits (`0`–`9`),
@@ -147,11 +141,8 @@ impl fmt::Display for ExtensionVersion {
 /// [`ExtensionDescriptor::declares`]. Calling a registry method for an
 /// undeclared capability returns [`ExtensionError::UndeclaredCapability`].
 ///
-/// `Commands` and `Build` are reserved and currently rejected with
-/// [`ExtensionError::UnsupportedCapability`].
-///
-/// Variants iterate in declaration order (`Host`, `PhpNative`, `Commands`,
-/// `Build`, `Duplex`, `Offload`, `HostCall`) from [`CapabilitySet::iter`].
+/// Variants iterate in declaration order (`Host`, `PhpNative`, `Duplex`,
+/// `Offload`, `HostCall`) from [`CapabilitySet::iter`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum Capability {
@@ -161,10 +152,6 @@ pub enum Capability {
     /// Registers native PHP functions in each PHP worker (requires the
     /// `native-functions` feature).
     PhpNative,
-    /// Reserved for CLI command registration.
-    Commands,
-    /// Reserved for build-time hooks.
-    Build,
     /// Registers named bidirectional byte channels PHP opens with
     /// `ripht_duplex_open` (requires the `native-functions` feature).
     Duplex,
@@ -184,8 +171,6 @@ impl Capability {
         match self {
             Self::Host => "host",
             Self::PhpNative => "php_native",
-            Self::Commands => "commands",
-            Self::Build => "build",
             Self::Duplex => "duplex",
             Self::Offload => "offload",
             Self::HostCall => "host_call",
@@ -238,19 +223,17 @@ pub struct ExtensionRequirement {
 pub struct ExtensionDescriptor {
     name: ExtensionName,
     version: ExtensionVersion,
-    registry_api: u32,
     capabilities: CapabilitySet,
     requirements: Vec<ExtensionRequirement>,
 }
 
 impl ExtensionDescriptor {
-    /// Creates a descriptor targeting the current [`REGISTRY_API`].
+    /// Creates a descriptor that declares no capabilities and requires no extensions.
     #[must_use]
     pub fn new(name: ExtensionName, version: ExtensionVersion) -> Self {
         Self {
             name,
             version,
-            registry_api: REGISTRY_API,
             capabilities: CapabilitySet::default(),
             requirements: Vec::new(),
         }
@@ -278,17 +261,6 @@ impl ExtensionDescriptor {
         self
     }
 
-    /// Overrides the registry API revision recorded on this descriptor.
-    ///
-    /// Primarily useful in tests; [`ExtensionSet::build`](super::ExtensionSet::build)
-    /// rejects any revision other than [`REGISTRY_API`].
-    #[must_use]
-    pub fn targeting_registry_api(mut self, revision: u32) -> Self {
-        self.registry_api = revision;
-
-        self
-    }
-
     /// Returns the extension's validated name.
     #[must_use]
     pub fn name(&self) -> &ExtensionName {
@@ -299,12 +271,6 @@ impl ExtensionDescriptor {
     #[must_use]
     pub fn version(&self) -> ExtensionVersion {
         self.version
-    }
-
-    /// Returns the registry API revision this descriptor targets.
-    #[must_use]
-    pub fn registry_api(&self) -> u32 {
-        self.registry_api
     }
 
     /// Returns all capabilities declared by this extension.

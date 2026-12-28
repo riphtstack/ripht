@@ -63,6 +63,18 @@
   `AdapterError`, `Executor`, `PhpSapiAdapter`, `StreamingCallback`,
   `native::zend_string` and `native::ZendType`. `ripht-php-sapi`'s changelog
   names what to use instead, and lists the methods that are gone.
+- From `ripht::extension`: `Capability::Commands` and `Capability::Build`, which
+  every build refused, with `ExtensionError::UnsupportedCapability`; and
+  `REGISTRY_API`, `ExtensionDescriptor::registry_api`,
+  `ExtensionDescriptor::targeting_registry_api` and
+  `ExtensionError::IncompatibleRegistryApi`. Error codes:
+  `extension.unsupported_capability` and `extension.incompatible_registry_api`.
+- From `ripht::advanced::extension`: `ForkBoot::autoload_path` and
+  `CapabilityEvent`.
+- From `ripht::advanced::serve`: `WorkerPool`, `Job`, `Lease`,
+  `CompletionAction`, `ExitAction`, `HostControl`, `PhaseDeadline` and
+  `DeadlineError`. `ripht-host`'s changelog names what to use instead, and lists
+  the methods that are gone.
 - The PHP function `ripht_offload_thread`, which ran a busy loop. Register a
   Rust job and call it with `ripht_offload_call`.
 - `ripht::advanced::extension::signal_subscriber`. The `SignalEndpoint`

@@ -594,12 +594,6 @@ impl ForkBoot {
         hash.update(self.prespawn.to_be_bytes());
         format!("children:{:x}", hash.finalize())
     }
-
-    /// Returns the configured Composer autoload file path.
-    #[must_use]
-    pub fn autoload_path(&self) -> &Path {
-        &self.autoload
-    }
 }
 
 /// Error returned by [`EngineProcess`] startup, configuration, or signal
