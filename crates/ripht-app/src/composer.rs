@@ -7,30 +7,21 @@ use serde_json::Value;
 
 use crate::{ComposerLocation, DiscoveryError, ProjectPath, Requirement, RequirementScope};
 
-/// One PSR-4 namespace-to-directory mapping from `composer.json`.
+/// One PSR-4 or PSR-0 namespace-to-directory mapping from `composer.json`.
 ///
-/// For example, `"App\\": "src/"` produces a `Psr4Root` whose
+/// For example, `"App\\": "src/"` produces a `PsrRoot` whose
 /// [`namespace`](Self::namespace) is `"App\\"` and whose [`path`](Self::path)
 /// points to `src/`. When a single namespace maps to an array of directories in
-/// `composer.json`, one `Psr4Root` is created per directory.
+/// `composer.json`, one `PsrRoot` is created per directory.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct Psr4Root {
+pub struct PsrRoot {
     namespace: String,
     path: ProjectPath,
 }
 
-/// One PSR-0 namespace-to-directory mapping from `composer.json`.
-///
-/// When a single namespace maps to an array of directories in `composer.json`,
-/// one `Psr0Root` is created per directory.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct Psr0Root {
-    namespace: String,
-    path: ProjectPath,
-}
-
-impl Psr0Root {
-    /// Returns the namespace or class prefix as written in `composer.json`.
+impl PsrRoot {
+    /// Returns the namespace or class prefix as written in `composer.json`,
+    /// including a trailing backslash (for example, `"App\\"`).
     pub fn namespace(&self) -> &str {
         &self.namespace
     }
@@ -41,37 +32,24 @@ impl Psr0Root {
     }
 }
 
-impl Psr4Root {
-    /// Returns the namespace prefix as written in `composer.json`, including
-    /// its trailing backslash (for example, `"App\\"`).
-    pub fn namespace(&self) -> &str {
-        &self.namespace
-    }
-
-    /// Returns the directory mapped to this namespace prefix.
-    pub fn path(&self) -> &ProjectPath {
-        &self.path
-    }
-}
-
 /// Autoload rules parsed from either `"autoload"` or `"autoload-dev"` in
 /// `composer.json`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ComposerAutoload {
-    psr0: Vec<Psr0Root>,
-    psr4: Vec<Psr4Root>,
+    psr0: Vec<PsrRoot>,
+    psr4: Vec<PsrRoot>,
     classmap: Vec<ProjectPath>,
     files: Vec<ProjectPath>,
 }
 
 impl ComposerAutoload {
     /// Returns the `"psr-0"` namespace-to-directory mappings.
-    pub fn psr0(&self) -> &[Psr0Root] {
+    pub fn psr0(&self) -> &[PsrRoot] {
         &self.psr0
     }
 
     /// Returns the `"psr-4"` namespace-to-directory mappings.
-    pub fn psr4(&self) -> &[Psr4Root] {
+    pub fn psr4(&self) -> &[PsrRoot] {
         &self.psr4
     }
 
@@ -191,40 +169,28 @@ pub fn parse_composer(location: &ComposerLocation) -> Result<ComposerProject, Di
         .map(|(project, _)| project)
 }
 
+fn psr_roots(root: &Path, mappings: Option<&Value>) -> Vec<PsrRoot> {
+    mappings
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .flat_map(|(namespace, paths)| {
+            strings(paths).into_iter().map(|declared| PsrRoot {
+                namespace: namespace.clone(),
+                path: ProjectPath::from_declared(root, declared),
+            })
+        })
+        .collect()
+}
+
 fn parse_autoload(root: &Path, value: Option<&Value>) -> ComposerAutoload {
     let Some(object) = value.and_then(Value::as_object) else {
         return ComposerAutoload::default();
     };
 
-    let psr0 = object
-        .get("psr-0")
-        .and_then(Value::as_object)
-        .map_or_else(Vec::new, |mappings| {
-            mappings
-                .iter()
-                .flat_map(|(namespace, paths)| {
-                    strings(paths).into_iter().map(|declared| Psr0Root {
-                        namespace: namespace.clone(),
-                        path: ProjectPath::from_declared(root, declared),
-                    })
-                })
-                .collect()
-        });
-    let mut psr4 = Vec::new();
-    if let Some(mappings) = object.get("psr-4").and_then(Value::as_object) {
-        for (namespace, paths) in mappings {
-            for declared in strings(paths) {
-                psr4.push(Psr4Root {
-                    namespace: namespace.clone(),
-                    path: ProjectPath::from_declared(root, declared),
-                });
-            }
-        }
-    }
-
     ComposerAutoload {
-        psr0,
-        psr4,
+        psr0: psr_roots(root, object.get("psr-0")),
+        psr4: psr_roots(root, object.get("psr-4")),
         classmap: object
             .get("classmap")
             .map_or_else(Vec::new, strings)

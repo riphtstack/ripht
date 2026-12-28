@@ -21,6 +21,9 @@ const INLINE_NAME: &[u8] = b"ripht://inline.php";
 /// Returns `None` if `source` has syntax errors, is empty, ends with a non-expression statement
 /// (such as `echo` or `class`), or ends with an assignment (such as `$x = 1`).
 ///
+/// The snippet is parsed on the calling thread, whose stack limits how long an expression can be.
+/// [`SourceEngine::parse`](crate::SourceEngine::parse) says how long.
+///
 /// # Example
 ///
 /// ```rust
@@ -40,7 +43,7 @@ pub fn final_expression_range(source: &str) -> Option<Range<usize>> {
         return Some(range);
     }
 
-    candidate_range(&arena, &format!("{source};")).filter(|range| range.end <= source.len())
+    candidate_range(&arena, &format!("{source}\n;")).filter(|range| range.end <= source.len())
 }
 
 fn candidate_range(arena: &LocalArena, source: &str) -> Option<Range<usize>> {

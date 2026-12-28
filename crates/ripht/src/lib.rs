@@ -373,7 +373,8 @@ pub mod env_vars {
     //! pass it to PHP via `App::env_vars`. Each variable records which layer set it.
 
     pub use ripht_app::{
-        EnvVar, EnvVarInputError, EnvVarKey, EnvVarSource, EnvVarValue, EnvVarsBuildError, VarError,
+        DotenvProblem, EnvVar, EnvVarInputError, EnvVarKey, EnvVarSource, EnvVarValue,
+        EnvVarsBuildError, VarError,
     };
 }
 

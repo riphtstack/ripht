@@ -100,15 +100,9 @@ impl<T> PhpSelection<T> {
             return resolve_build(requested).map(Self::Environment);
         }
         let pin = &config.php_build;
-        if let Some(requested) = &pin.value {
-            let file = pin
-                .origin
-                .winner
-                .file
-                .clone()
-                .expect("a PHP pin has a configuration file");
+        if let (Some(requested), Some(file)) = (&pin.value, &pin.origin.winner.file) {
             return Ok(Self::Project {
-                file,
+                file: file.clone(),
                 build: resolve_build(requested)?,
             });
         }

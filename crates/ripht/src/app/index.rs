@@ -63,7 +63,7 @@ impl App {
             match cached.as_ref().filter(|engine| engine.is_current_process()) {
                 Some(engine) => engine.clone(),
                 None => {
-                    let engine = SourceEngine::builder().build()?;
+                    let engine = SourceEngine::builder().build();
                     *cached = Some(engine.clone());
                     engine
                 }

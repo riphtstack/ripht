@@ -87,6 +87,52 @@ fn php_ini_refuses_a_number_or_boolean_showing_the_quoted_form() {
 }
 
 #[test]
+fn a_refused_php_ini_value_that_may_be_a_secret_is_not_shown() {
+    let root = tempfile::tempdir().expect("root");
+    let path = root.path().join("ripht.toml");
+    let hidden = [
+        "[php.ini]\n\"session.save_path\" = [\"tcp://user:48291@redis\"]",
+        "[php.ini]\nsession.save_path = [[\"tcp://user:48291@redis\"], 1]",
+        "[php.ini]\nsession.save_path = [48291]",
+        "[php.ini]\nx = [{ password = \"48291\" }]",
+        "[php.ini]\nx = { y = [\"48291\"] }",
+        "[[php.ini.x]]\npassword = \"48291\"",
+        "[[php.ini.session.x]]\ny = 48291",
+        "[php.ini]\nmysqli.default_pw = 48291",
+        "[php.ini]\nredis.password.old = 48291",
+        "[php.ini]\nredis = { password = 48291 }",
+        "[php.ini.redis]\npassword = 48291.5",
+        "[php.ini]\nredis.token = 4829-10-01",
+        "[php]\nini = { redis = { token = 4829-10-01T10:00:00Z } }",
+    ];
+    for written in hidden {
+        fs::write(&path, written).expect("config");
+
+        let error = ConfigBuilder::new(root.path(), root.path())
+            .build()
+            .expect_err(written);
+        let shown = format!("{error} {error:?}");
+
+        assert_eq!(error.code(), "config_php_ini_not_string", "{written}");
+        assert!(!shown.contains("4829"), "{shown}");
+        assert!(error.to_string().contains(" = \"...\""), "{error}");
+    }
+
+    for (written, quoted) in [
+        ("precision = 2.5", "precision = \"2.5\""),
+        ("x.start = 2026-01-31", "x.start = \"2026-01-31\""),
+    ] {
+        fs::write(&path, format!("[php.ini]\n{written}\n")).expect("config");
+
+        let error = ConfigBuilder::new(root.path(), root.path())
+            .build()
+            .expect_err(written);
+
+        assert!(error.to_string().contains(quoted), "{error}");
+    }
+}
+
+#[test]
 fn command_line_entries_win_over_rust_and_file_entries() {
     let root = tempfile::tempdir().expect("root");
     fs::write(
@@ -159,7 +205,7 @@ fn with_php_ini_replaces_by_directive_as_a_rust_override() {
         ]
     );
     let (_, _, origin) = config.php_ini().next().expect("max_input_vars");
-    assert_eq!(origin.winner().to_string(), "Rust override");
+    assert_eq!(origin.winner().to_string(), "code");
     assert_eq!(
         origin
             .overridden()
@@ -266,7 +312,7 @@ fn a_nested_non_string_is_refused_with_its_dotted_name() {
     assert!(
         error
             .to_string()
-            .contains("write opcache.jit.buffer_size = \"0\""),
+            .ends_with("in quotes (write opcache.jit.buffer_size = \"0\")"),
         "{error}"
     );
 }

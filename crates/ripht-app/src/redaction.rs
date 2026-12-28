@@ -68,7 +68,7 @@ impl Redactor {
     /// The name is sensitive when one of these, in any letter case and without
     /// the digits at its end, ends in `password` (as in `PGPASSWORD`) or is
     /// `key`, `apikey`, `token`, `tokens`, `secret`, `secrets`, `pass`,
-    /// `passwd`, `passwords`, `passphrase`, `pwd`, `dsn`, `credential`,
+    /// `passwd`, `passwords`, `passphrase`, `pwd`, `pw`, `dsn`, `credential`,
     /// `credentials`, `private`, `signature`, `auth`, `authorization`, `cookie`,
     /// or `cookies`.
     pub fn is_sensitive_key(&self, key: impl AsRef<OsStr>) -> bool {
@@ -93,7 +93,8 @@ impl Redactor {
     ///
     /// A quoted value is hidden up to its closing quote, or to the end of the
     /// line when the quote closes on a later one. An `Authorization`, `Cookie`,
-    /// or `X-Api-Key` header, a value that starts with `Bearer` or `Basic`, an
+    /// or `X-Api-Key` header, PHP's `PHP_AUTH_USER`, `PHP_AUTH_PW` and
+    /// `PHP_AUTH_DIGEST`, a value that starts with `Bearer` or `Basic`, an
     /// object, and an array are hidden to the end of the line. Any other value
     /// ends at whitespace, `&`, `;`, or `,`. When it assigns a second sensitive
     /// name, as in `DB_PASSWORD= token=...`, that name and its value are hidden
@@ -282,6 +283,7 @@ fn is_sensitive_word(word: &[u8]) -> bool {
             b"passwords",
             b"passphrase",
             b"pwd",
+            b"pw",
             b"dsn",
             b"credential",
             b"credentials",
@@ -365,13 +367,20 @@ impl<'line> Name<'line> {
     }
 
     /// Whether the name holds an `Authorization`, `Cookie`, or `X-Api-Key`
-    /// header, as `Set-Cookie` and `$_SERVER['HTTP_AUTHORIZATION']` do.
+    /// header, as `Set-Cookie` and `$_SERVER['HTTP_AUTHORIZATION']` do, or a
+    /// part of one, as `PHP_AUTH_PW` does.
     fn is_credential_header(&self) -> bool {
         let name = self.text.to_ascii_lowercase();
 
-        ["authorization", "cookie", "x-api-key", "x_api_key"]
-            .iter()
-            .any(|header| name.contains(header))
+        [
+            "authorization",
+            "cookie",
+            "x-api-key",
+            "x_api_key",
+            "php_auth_",
+        ]
+        .iter()
+        .any(|header| name.contains(header))
     }
 }
 
