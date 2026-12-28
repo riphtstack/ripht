@@ -2429,9 +2429,12 @@ async fn every_exit_and_failed_start_is_logged_with_its_exit_code() {
     assert_eq!(
         logged.lines(),
         [
-            "WARN ripht::worker worker 0 exited event=worker.exited slot_id=0 generation=1 pid=1 exit_code=42",
-            "WARN ripht::worker worker 0 failed to start: the worker exited before it was ready (exit status: 3) \
-             event=worker.start_failed slot_id=0 generation=2 exit_code=3 retry_in_ms=100",
+            "WARN ripht::worker worker 0 exited event=worker.exited slot_id=0 generation=1 pid=1 exit_code=42".to_string(),
+            format!(
+                "WARN ripht::worker worker 0 failed to start: the worker exited before it was ready ({}) \
+                 event=worker.start_failed slot_id=0 generation=2 exit_code=3 retry_in_ms=100",
+                exit_status(3)
+            ),
         ]
     );
 }
