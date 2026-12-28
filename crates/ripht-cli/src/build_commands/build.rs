@@ -768,7 +768,11 @@ mod tests {
 
     fn assert_holds_only_the_first_build(store: &BuildStore<Validator>) {
         for (directory, expected) in [("generations", 1), ("staging", 0), ("transactions", 0)] {
-            assert_eq!(entries(&store.root().join(directory)), expected, "{directory}");
+            assert_eq!(
+                entries(&store.root().join(directory)),
+                expected,
+                "{directory}"
+            );
         }
         assert!(
             store

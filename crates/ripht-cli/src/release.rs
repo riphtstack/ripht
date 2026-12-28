@@ -157,9 +157,7 @@ impl Release {
         let (checksum, _) = found
             .next()
             .ok_or_else(|| invalid("The release does not list a checksum for this download."))?;
-        if found.next().is_some()
-            || !is_sha256(checksum)
-        {
+        if found.next().is_some() || !is_sha256(checksum) {
             return Err(invalid(
                 "The release lists an invalid or repeated checksum for this download.",
             ));

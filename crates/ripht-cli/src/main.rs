@@ -100,6 +100,7 @@ static ALLOCATOR: ripht::alloc::CountingAllocator<std::alloc::System> =
     name = "ripht",
     version,
     about = "PHP-first application host",
+    after_help = "Set RIPHT_DEBUG=1 to see the technical cause of an error.",
     arg_required_else_help = true
 )]
 struct Cli {
@@ -717,7 +718,8 @@ fn exit_code(outcome: Result<ExitCode, Box<dyn Error>>) -> ExitCode {
             } else {
                 Problem::unexplained(
                     error.as_ref(),
-                    problem::is_env_enabled("RIPHT_STRICT_ERRORS"),
+                    cfg!(feature = "test-support")
+                        && problem::is_env_enabled("RIPHT_STRICT_ERRORS"),
                 )
                 .print_stderr();
             }

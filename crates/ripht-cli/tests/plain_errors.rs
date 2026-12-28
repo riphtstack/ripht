@@ -64,6 +64,53 @@ fn an_unreadable_application_names_the_os_error() {
 }
 
 #[test]
+fn an_error_that_leaves_out_its_cause_says_how_to_see_it() {
+    let temp = tempdir().unwrap();
+    let home = temp.path().join("home");
+    fs::create_dir(&home).unwrap();
+    fs::write(home.join("config.toml"), "[spc").unwrap();
+    let command = |arguments: &[&str], debug: &str| {
+        let output = ripht_command(temp.path())
+            .env("RIPHT_HOME", &home)
+            .env("RIPHT_DEBUG", debug)
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let hint = "Set RIPHT_DEBUG=1 and run the command again to see the cause.";
+
+    let hidden = command(&["spc", "--version"], "0");
+    assert!(hidden.contains(hint), "{hidden}");
+    assert!(!hidden.contains("TOML parse error"), "{hidden}");
+    let shown = command(&["spc", "--version"], "1");
+    assert!(shown.contains("TOML parse error"), "{shown}");
+    assert!(!shown.contains(hint), "{shown}");
+
+    let explained = command(&["--config", "missing.toml", "builds"], "0");
+    assert!(!explained.contains(hint), "{explained}");
+    let usage = command(&["serve", "--bogus"], "0");
+    assert!(!usage.contains(hint), "{usage}");
+}
+
+#[test]
+fn a_store_that_cannot_be_read_is_named() {
+    let temp = tempdir().unwrap();
+    fs::write(temp.path().join("not-a-directory"), "").unwrap();
+    let output = ripht_command(temp.path())
+        .env("RIPHT_HOME", temp.path().join("not-a-directory"))
+        .args(["builds", "--json"])
+        .output()
+        .unwrap();
+
+    let report = json_report(&output, "builds", false);
+    assert_eq!(report["error"]["code"], "store_failed");
+    let message = report["error"]["message"].as_str().unwrap();
+    assert!(message.contains("not-a-directory/builds"), "{message}");
+}
+
+#[test]
 fn a_failed_start_is_reported_whatever_the_log_level() {
     let temp = tempdir().unwrap();
     for (arguments, rust_log) in [

@@ -120,33 +120,16 @@ fn library_code(error: &(dyn Error + 'static)) -> Option<&'static str> {
 pub(crate) enum Source {
     Ripht,
     Os,
-    #[allow(
-        dead_code,
-        reason = "PHP diagnostic source in the CLI response contract"
-    )]
-    Php,
-    #[allow(
-        dead_code,
-        reason = "static-php-cli diagnostic source in the CLI response contract"
-    )]
-    Spc,
-    #[allow(
-        dead_code,
-        reason = "Composer diagnostic source in the CLI response contract"
-    )]
-    Composer,
-    #[allow(
-        dead_code,
-        reason = "Cargo diagnostic source in the CLI response contract"
-    )]
-    Cargo,
     #[cfg_attr(
         windows,
-        expect(
-            dead_code,
-            reason = "only `ripht build` runs Git, and it isn't available on Windows"
-        )
+        expect(dead_code, reason = "Windows runs no php of a stored build")
     )]
+    Php,
+    #[cfg_attr(windows, expect(dead_code, reason = "Windows runs no static-php-cli"))]
+    Spc,
+    Composer,
+    Cargo,
+    #[cfg_attr(windows, expect(dead_code, reason = "Windows runs no Git"))]
     Git,
 }
 
@@ -612,6 +595,8 @@ impl JsonProblem<'static> {
     }
 }
 
+const SHOW_CAUSE: &str = "Set RIPHT_DEBUG=1 and run the command again to see the cause.";
+
 impl Problem {
     pub(crate) fn reported(
         code: impl Into<ProblemCode>,
@@ -839,8 +824,12 @@ impl Problem {
             )
             .external(Source::Ripht, reason)
             .next(["rm", "-r", &path.to_string_lossy()]),
-            BuildStoreError::Storage(BuildPublicationStoreError::Io { source, .. }) => {
-                problem.external(Source::Os, source)
+            BuildStoreError::Storage(BuildPublicationStoreError::Io { path, source, .. }) => {
+                Self::io(
+                    ProblemCode::Library(code),
+                    format!("Ripht could not read or change '{}'.", path.display()),
+                    source,
+                )
             }
             BuildStoreError::Validation { source, .. } => Self::from_library(source)
                 .map_or(problem, |failure| {
@@ -870,8 +859,9 @@ impl Problem {
     }
 
     pub(crate) fn log_message(&self) -> String {
+        let debug = is_env_enabled("RIPHT_DEBUG");
         let mut report = self.message().into_owned();
-        if let Some(detail) = self.detail(is_env_enabled("RIPHT_DEBUG")) {
+        if let Some(detail) = self.detail(debug) {
             if self.source == Source::Ripht {
                 report.push_str(&format!(" {detail}"));
             } else {
@@ -881,6 +871,8 @@ impl Problem {
         if let Some(next) = &self.next {
             let command = next.shell_text();
             report.push_str(&format!(" Next, run {command}."));
+        } else if !debug && self.leaves_out_its_cause() {
+            report.push_str(&format!(" {SHOW_CAUSE}"));
         }
         report.replace(['\r', '\n'], " ")
     }
@@ -907,6 +899,11 @@ impl Problem {
         }
     }
 
+    /// Whether only `RIPHT_DEBUG=1` shows why this happened.
+    fn leaves_out_its_cause(&self) -> bool {
+        self.detail.is_none() && self.debug_detail.is_some()
+    }
+
     fn detail(&self, debug: bool) -> Option<&str> {
         let debug_detail = if debug {
             self.debug_detail.as_deref()
@@ -928,6 +925,8 @@ impl Problem {
         if let Some(next) = &self.next {
             let command = next.shell_text();
             writeln!(output, "  next: {command}")?;
+        } else if !debug && self.leaves_out_its_cause() {
+            writeln!(output, "  {SHOW_CAUSE}")?;
         }
         Ok(())
     }
@@ -965,6 +964,7 @@ fn config_problem(error: &ConfigError, mut problem: Problem) -> Problem {
         first.make_ascii_uppercase();
     }
     problem.what = what.into();
+    problem.debug_detail = None;
     problem
 }
 
@@ -1188,7 +1188,10 @@ mod tests {
         assert_eq!(problem.code, "internal_unexplained");
         let mut output = Vec::new();
         problem.write_to(&mut output, false).unwrap();
-        assert_eq!(output, b"error: Ripht couldn't finish the command.\n");
+        assert_eq!(
+            String::from_utf8_lossy(&output),
+            format!("error: Ripht couldn't finish the command.\n  {SHOW_CAUSE}\n")
+        );
 
         output.clear();
         problem.write_to(&mut output, true).unwrap();
