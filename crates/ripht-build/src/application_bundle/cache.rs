@@ -46,13 +46,13 @@ use cap_std::fs::Dir;
 ///
 /// Extraction doesn't `fsync`. A killed process never publishes a partial tree,
 /// but power loss after publication can leave truncated files under a final
-/// name; [`Self::verify`] detects that.
+/// name; [`Self::ensure_valid`] detects that.
 ///
 /// # Keep app state outside the cache
 ///
 /// Extracted bundle directories remain writable, so do not point logs, caches,
 /// or uploads into them; modifying files inside `<root>/<id>` causes
-/// [`Self::verify`] to fail. Store writable application state in a separate
+/// [`Self::ensure_valid`] to fail. Store writable application state in a separate
 /// data directory.
 #[derive(Clone, Debug)]
 pub struct ApplicationCache {

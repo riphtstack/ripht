@@ -1,4 +1,4 @@
-//! Garbage collection of unused PHP runtime generations: retire, thaw, delete.
+//! Cleanup of unused PHP builds: retire, thaw, delete.
 //!
 //! Because frozen generations are read-only, collection takes an exclusive lock
 //! on each unused generation, renames it to `generations/.retired-<id>-<n>`,
@@ -6,7 +6,7 @@
 //!
 //! Holding the exclusive lock until deletion completes prevents any worker from
 //! acquiring a lease mid-removal. If a crash interrupts collection, the next
-//! `gc` run finishes cleaning up the leftover entry:
+//! `clean` run finishes cleaning up the leftover entry:
 //!
 //! | Crash point | Leftover state |
 //! |---|---|

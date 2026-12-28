@@ -88,7 +88,7 @@ fn validate_runtime_target(actual: &str) -> Result<(), PhpBuildError> {
 ///
 /// Store-backed bundles hold a shared directory lease (`flock` on Unix,
 /// non-delete-sharing directory handle on Windows) that prevents garbage
-/// collection (`BuildStore::gc`) from deleting the generation while any clone
+/// collection (`BuildStore::clean`) from deleting the build while any clone
 /// of the `PhpBuild` is alive. Keep the `PhpBuild` alive in the host process
 /// for as long as workers started from it are running; worker child processes do
 /// not inherit the lease.

@@ -43,7 +43,7 @@ pub struct StaticPhpCliSourceBuild<'a> {
     pub ripht: &'a Path,
     /// Installed build ID to run `static-php-cli` with, or `builtin` for the launcher's own PHP.
     pub php_build: &'a OsStr,
-    /// Optional runtime store directory holding `php_build`.
+    /// Optional build store directory holding `php_build`.
     pub store: Option<&'a Path>,
     /// Private scratch directory for `craft.yml`, `buildroot/`, `downloads/`, and `source/`.
     pub workspace: &'a Path,
@@ -317,7 +317,7 @@ pub enum StaticPhpCliSourceBuildError {
     /// The source provenance cannot be recorded.
     #[error(transparent)]
     Source(#[from] StaticPhpCliSourceError),
-    /// An static-php-cli subprocess could not run or was canceled.
+    /// A static-php-cli subprocess could not run or was canceled.
     #[error(transparent)]
     Process(#[from] processkit::Error),
     /// Ripht received a cancellation before staging the prefix.

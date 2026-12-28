@@ -1,6 +1,6 @@
 //! Unix generation leases using a shared `flock` on the generation directory.
 //!
-//! Holding a shared `flock` on `generations/<id>` keeps [`BuildStore::gc`](super::store::BuildStore::gc)
+//! Holding a shared `flock` on `generations/<id>` keeps [`BuildStore::clean`](super::store::BuildStore::clean)
 //! from retiring an in-use PHP build while allowing multiple workers to share
 //! the same generation. Because the lock is attached to the directory's inode
 //! rather than a separate lock file, it survives in-place renames and needs no
@@ -12,7 +12,7 @@
 //!
 //! 1. reads the target generation ID,
 //! 2. opens `generations/<id>` without following symlinks,
-//! 3. calls `try_lock_shared` (retrying on `WouldBlock` if `gc` holds it),
+//! 3. calls `try_lock_shared` (retrying on `WouldBlock` if `clean` holds it),
 //! 4. re-reads the target generation ID and verifies it did not change,
 //! 5. checks that `generations/<id>` still refers to the locked inode,
 //! 6. verifies the generation tree (or worker executable) is frozen read-only.

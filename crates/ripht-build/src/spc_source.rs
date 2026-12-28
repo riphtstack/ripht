@@ -49,7 +49,7 @@ pub fn static_php_cli_source_commit() -> &'static str {
 }
 
 /// A verified `static-php-cli` source snapshot with locked Composer
-/// dependencies, ready for [`StaticPhpCliSourceBuild`](crate::StaticPhpCliSourceBuild).
+/// dependencies, ready for [`SourceBuild`](crate::static_php_cli::SourceBuild).
 pub struct StaticPhpCliSource {
     directory: PathBuf,
     lock_sha256: String,

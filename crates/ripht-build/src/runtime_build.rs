@@ -1,6 +1,6 @@
-//! Assembling a complete PHP runtime generation before installing it into a store.
+//! Assembling a complete PHP build before installing it into a store.
 //!
-//! A Ripht runtime generation directory holds everything needed to link and run
+//! A Ripht PHP build directory holds everything needed to link and run
 //! one PHP version: `prefix/` (headers, `libphp.a`, and link plan), `worker`
 //! (`worker.exe` on Windows), `php` (on Unix), `notices/`, and four JSON
 //! manifests (`ripht-recipe.json`, `ripht-build-lock.json`, `ripht-runtime.json`,
@@ -11,7 +11,7 @@
 //!
 //! All assembly happens in a private scratch directory outside [`BuildStore`](crate::BuildStore),
 //! without taking the store lock. That way long-running prefix probes do not
-//! block `select`, `gc`, or `list`; only the final copy into the store in
+//! block `select`, `clean`, or `list`; only the final copy into the store in
 //! [`BuildStore::install`](crate::BuildStore::install) holds the lock.
 //!
 //! # Worker executable
@@ -104,7 +104,7 @@ struct StageMetadata<'a> {
     build_lock: &'a RawValue,
 }
 
-/// An assembled PHP runtime generation sitting in temporary scratch storage,
+/// An assembled PHP build sitting in temporary scratch storage,
 /// ready to be passed to [`BuildStore::install`](crate::BuildStore::install).
 ///
 /// Dropping this value deletes its temporary `.ripht-build-*` scratch directory.
@@ -118,7 +118,7 @@ pub struct BuildTree {
 }
 
 impl BuildTree {
-    /// Assembles a runtime generation from a trusted, pre-staged static PHP
+    /// Assembles a PHP build from a trusted, pre-staged static PHP
     /// prefix artifact.
     ///
     /// Expects `artifact` to contain `ripht-recipe.json`, `stage.json`, the
@@ -175,7 +175,7 @@ impl BuildTree {
         Ok(tree)
     }
 
-    /// Assembles a runtime generation from a trusted Windows PHP prefix artifact.
+    /// Assembles a PHP build from a trusted Windows PHP prefix artifact.
     ///
     /// Expects `artifact` to contain `include\`, `lib\` (with its link plan),
     /// `ripht\ripht-recipe.json`, `ripht\build-lock.json`, and
@@ -250,7 +250,7 @@ impl BuildTree {
     }
 }
 
-/// Errors returned when a runtime generation tree cannot be assembled.
+/// Errors returned when a PHP build tree cannot be assembled.
 ///
 /// Any failure cleans up scratch storage and leaves the build store untouched.
 #[derive(Debug, Error)]

@@ -1,6 +1,6 @@
 //! Crash-recovery and race tests for store garbage collection and leases.
 //!
-//! Uses internal step hooks to interrupt `gc` and `acquire_lease` between
+//! Uses internal step hooks to interrupt `clean` and `lease_current` between
 //! filesystem operations and verify recovery on the next call.
 
 use std::fs::{self, File};

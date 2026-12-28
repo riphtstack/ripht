@@ -59,7 +59,7 @@ Full runnable example with lockfile generation: [`runtime_recipe.rs`](https://gi
 | `custom-build` | Importing `static-php-cli` `craft.yml` files and driving custom builds |
 | `cli` | Builds the `ripht-prefix` helper binary for staging finished static PHP builds |
 
-Building custom PHP runtimes requires **macOS or Linux**. Reading runtime stores and manifests works on **macOS, Linux, and Windows**.
+Building custom PHP runtimes requires **macOS or Linux**. Reading build stores and manifests works on **macOS, Linux, and Windows**.
 
 ---
 
@@ -69,7 +69,7 @@ Building custom PHP runtimes requires **macOS or Linux**. Reading runtime stores
 cargo add ripht-build
 ```
 
-Or via `ripht` (macOS and Linux only; on Windows, use `ripht --features php-build` or depend on `ripht-build` directly to read runtime stores):
+Or via `ripht` (macOS and Linux only; on Windows, use `ripht --features php-build` or depend on `ripht-build` directly to read build stores):
 
 ```sh
 cargo add ripht --features build

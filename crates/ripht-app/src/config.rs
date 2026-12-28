@@ -317,7 +317,7 @@ pub enum ConfigError {
         /// Line and column of the unknown key, if available.
         location: Option<SourceLocation>,
     },
-    /// A top-level section (`[app]`, `[php]`, `[runtime]`, `[serve]`) or
+    /// A top-level section (`[app]`, `[php]`, `[build]`, `[serve]`) or
     /// nested table (`[serve.trace]`, `[php.ini]`) was not written as a TOML
     /// table.
     #[error("configuration section in {} must be a table at {}", file.display(), format_location(location))]
@@ -853,7 +853,7 @@ impl ConfigBuilder {
     /// # Errors
     ///
     /// Returns a [`ConfigError`] if directories cannot be resolved or the
-    /// `[php]` / `[runtime]` sections are invalid.
+    /// `[php]` / `[build]` sections are invalid.
     pub fn build_php_selection(mut self) -> Result<Config, ConfigError> {
         self.environment
             .retain(|(key, _)| environment_key(key) == Some(ConfigKey::BuildStore));

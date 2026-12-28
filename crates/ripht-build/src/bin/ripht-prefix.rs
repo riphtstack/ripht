@@ -20,10 +20,7 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use ripht_build::RuntimeRecipe;
-#[cfg(unix)]
 use ripht_build::static_php_cli;
-#[cfg(windows)]
-use ripht_build::static_php_cli::record_windows_provenance;
 use ripht_runtime_manifest::ProviderPin;
 use serde_json::json;
 

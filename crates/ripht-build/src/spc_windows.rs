@@ -18,12 +18,12 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::provider_output::patched_files_sha256;
+use crate::provider_output::{ProviderOutputError, patched_files_sha256, source_build_lock};
 use crate::runtime_build::{RECIPE_FILE, WINDOWS_BUILD_LOCK_FILE, WINDOWS_PROVENANCE_DIRECTORY};
+use crate::spc_output::{StaticPhpCliOutputReadError, read_static_php_cli_output};
 use crate::{
-    ProviderOutputError, RuntimeBuildLock, RuntimeBuildLockJsonError, RuntimeRecipe,
-    RuntimeRecipeJsonError, StaticPhpCliOutputReadError, read_static_php_cli_output,
-    source_build_lock, windows_file,
+    RuntimeBuildLock, RuntimeBuildLockJsonError, RuntimeRecipe, RuntimeRecipeJsonError,
+    windows_file,
 };
 
 /// The only target a Windows prefix is staged for.

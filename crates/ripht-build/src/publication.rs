@@ -127,7 +127,7 @@ pub enum BuildActivationMode {
     ReplaceCurrent,
 }
 
-/// Summary returned after publishing a PHP PHP build into the store.
+/// Summary returned after publishing a PHP build into the store.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BuildPublicationOutcome {
     /// Content-addressed [`BuildId`] of the published generation.
@@ -1333,7 +1333,7 @@ where
 /// A temporary staging directory inside `<store>/staging/` owned by a
 /// [`BuildPublisher`].
 ///
-/// Write the complete PHP PHP build into [`Self::path`], then pass
+/// Write the complete PHP build into [`Self::path`], then pass
 /// this value to [`BuildPublisher::publish`] or
 /// [`BuildPublisher::publish_without_activation`]. Dropping an unpublished
 /// stage removes its directory automatically.

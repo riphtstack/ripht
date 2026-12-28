@@ -33,9 +33,11 @@ pub use ripht_runtime_manifest::{BuildName, BuildNameError, BuildSelection};
 #[cfg(any(unix, windows))]
 use crate::tree_identity::{TreeIdentityError, TreeLimits};
 
+#[cfg(unix)]
+use super::BuildActivationMode;
 use super::{
-    BuildActivationMode, BuildId, BuildIdError, BuildPublicationOutcome,
-    BuildPublicationStoreError, io_error, unsafe_path,
+    BuildId, BuildIdError, BuildPublicationOutcome, BuildPublicationStoreError, io_error,
+    unsafe_path,
 };
 #[cfg(unix)]
 use super::{
@@ -348,7 +350,7 @@ impl BuildCleanMode {
     }
 }
 
-/// Why [`BuildStore::gc`] kept a generation.
+/// Why [`BuildStore::clean`] kept a generation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BuildKeepReason {
     /// The default selection or `current` names it.
@@ -390,7 +392,7 @@ impl BuildKeepReason {
     }
 }
 
-/// A generation that [`BuildStore::gc`] kept.
+/// A generation that [`BuildStore::clean`] kept.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct KeptBuild {
     /// The kept generation.
@@ -470,7 +472,7 @@ impl BuildCleanReport {
 
 /// A shared lock on a generation directory.
 ///
-/// While a lease is held, [`BuildStore::gc`] keeps the generation. The lock is
+/// While a lease is held, [`BuildStore::clean`] keeps the generation. The lock is
 /// an `flock` on the directory's inode, released when the lease drops or the
 /// process exits.
 ///
@@ -724,7 +726,6 @@ impl<E> BuildStoreError<E> {
         "current_unusable",
         "build_identity_mismatch",
         "build_invalid",
-        "build_not_found",
         "build_not_ready",
         "build_tree_invalid",
         "selector_ambiguous",
@@ -741,8 +742,9 @@ impl<E> BuildStoreError<E> {
             #[cfg(any(unix, windows))]
             Self::Identity { .. } => "build_tree_invalid",
             Self::Digest(_) => "build_tree_invalid",
-            Self::NotFound { .. } | Self::BuildMissing { .. } => "build_not_found",
-            Self::BuildNotFound { .. } => "build_not_found",
+            Self::NotFound { .. } | Self::BuildMissing { .. } | Self::BuildNotFound { .. } => {
+                "build_not_found"
+            }
             Self::BuildNameReserved { .. } => "build_name_reserved",
             Self::BuildNameTaken { .. } => "build_name_taken",
             Self::BuildNameVersionMismatch { .. } => "build_name_version_mismatch",
@@ -758,12 +760,12 @@ impl<E> BuildStoreError<E> {
     }
 }
 
-/// A local, content-addressed store of static PHP PHP builds.
+/// A local, content-addressed store of static PHP builds.
 ///
 /// `BuildStore` manages the PHP builds installed by `ripht setup`, `ripht use`,
 /// `ripht add`, and `ripht builds`. Each generation is frozen read-only under
 /// `<root>/generations/<sha256>/`, can be given a friendly [`BuildName`] (such
-/// as `"8.5.14"`), can be leased by running workers so [`Self::gc`] never
+/// as `"8.5.14"`), can be leased by running workers so [`Self::clean`] never
 /// deletes an in-use build, and can be swapped atomically during PHP security
 /// updates.
 ///
@@ -829,9 +831,9 @@ impl<E> BuildStoreError<E> {
 /// - A generation is considered frozen when every file carries
 ///   `FILE_ATTRIBUTE_READONLY`, and `.exe` files count as executable in the
 ///   tree digest (so Windows and Unix [`BuildId`] values are never compared).
-/// - [`Self::select`] and an activating [`Self::install`] return
-///   [`BuildPublicationStoreError::UnsupportedPlatform`]; use
-///   [`Self::select_named`] and [`Self::acquire_lease`] instead.
+/// - [`Self::select`] and [`Self::install_and_activate`] return
+///   [`BuildPublicationStoreError::UnsupportedPlatform`] on Windows; use
+///   [`Self::select_named`] and [`Self::lease_current`] instead.
 /// - Leases open the generation directory without `FILE_SHARE_DELETE`, so
 ///   Windows refuses to rename or delete an in-use build.
 ///
@@ -841,10 +843,10 @@ impl<E> BuildStoreError<E> {
 ///   the store; they work even while another process is installing a build.
 /// - [`Self::install`] and [`Self::select`] retry a busy lock with bounded
 ///   backoff so concurrent callers installing or selecting the same build
-///   converge cleanly. [`Self::gc`] fails fast when the lock is busy so
+///   converge cleanly. [`Self::clean`] fails fast when the lock is busy so
 ///   cleanup never stalls behind a slow copy.
-/// - [`Self::acquire_lease`] holds a shared `flock` (on Unix) or non-delete
-///   handle (on Windows) on the generation directory so [`Self::gc`] skips
+/// - [`Self::lease_current`] holds a shared `flock` (on Unix) or non-delete
+///   handle (on Windows) on the generation directory so [`Self::clean`] skips
 ///   builds that active workers are using. Leases and garbage collection
 ///   require a local filesystem.
 /// - A worker that outlives its leasing host, for example after `SIGKILL` of
