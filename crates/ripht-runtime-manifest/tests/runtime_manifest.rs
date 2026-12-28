@@ -1679,7 +1679,7 @@ fn a_selected_build_of_another_php_version_names_the_settings_that_disagree() {
 }
 
 #[test]
-fn a_build_store_setting_that_names_no_folder_is_refused() {
+fn a_build_store_setting_that_names_no_directory_is_refused() {
     let home = TempDir::new().unwrap();
     let missing = home.path().join("missing");
     let file = home.path().join("file");
@@ -1699,7 +1699,7 @@ fn a_build_store_setting_that_names_no_folder_is_refused() {
         assert_eq!(
             selected(&store),
             Err(format!(
-                "RIPHT_BUILD_STORE must name an existing folder: {}",
+                "RIPHT_BUILD_STORE must name an existing directory: {}",
                 store.display()
             ))
         );

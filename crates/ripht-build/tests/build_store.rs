@@ -1073,19 +1073,20 @@ fn an_entry_the_store_did_not_create_is_skipped_and_named() {
     let store = store(&root);
     let current = install_current(&store, &source(&scratch, "current"));
     let mut strays = Vec::new();
-    for (folder, prefix) in [
+    for (directory, prefix) in [
         ("generations", ".retired-"),
         ("staging", ".stage-"),
         ("transactions", ".txn-"),
     ] {
-        let folder_path = root.join(folder);
+        let path = root.join(directory);
         let file = format!("{prefix}file");
         let link = format!("{prefix}link");
-        fs::write(folder_path.join(".DS_Store"), b"finder").unwrap();
-        fs::write(folder_path.join(&file), b"file").unwrap();
-        fs::create_dir(folder_path.join("notes")).unwrap();
-        std::os::unix::fs::symlink(scratch.path(), folder_path.join(&link)).unwrap();
-        strays.extend([".DS_Store", &file, &link, "notes"].map(|name| format!("{folder}/{name}")));
+        fs::write(path.join(".DS_Store"), b"finder").unwrap();
+        fs::write(path.join(&file), b"file").unwrap();
+        fs::create_dir(path.join("notes")).unwrap();
+        std::os::unix::fs::symlink(scratch.path(), path.join(&link)).unwrap();
+        strays
+            .extend([".DS_Store", &file, &link, "notes"].map(|name| format!("{directory}/{name}")));
     }
 
     install_unselected(&store, &source(&scratch, "second"));
@@ -1807,7 +1808,7 @@ fn collection_records_a_php_link_it_cannot_remove_and_goes_on() {
 }
 
 #[test]
-fn a_php_folder_that_cannot_be_read_stops_a_collection_before_it_removes_builds() {
+fn a_php_directory_that_cannot_be_read_stops_a_collection_before_it_removes_builds() {
     let (_scratch, root, store, stale, _) = store_with_one_stale_build("php-is-a-file");
     fs::write(root.join("php"), "stray").unwrap();
 

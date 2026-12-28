@@ -576,7 +576,7 @@ fn a_child_process_never_inherits_a_lease() {
 }
 
 #[test]
-fn another_program_holding_the_folder_keeps_it_until_released() {
+fn another_program_holding_the_directory_keeps_it_until_released() {
     let fixture = TestDirectory::new("foreign");
     let store = store(&fixture.path().join("builds"));
     let id = store.install(&source(&fixture, "rowan")).unwrap().build_id;

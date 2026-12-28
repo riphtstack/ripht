@@ -502,21 +502,21 @@ fn directory_backed_output_records_stable_tree_and_replay_archive_identities() {
     );
 }
 
-/// A backup that puts back the times of a folder it has read moves the change time.
+/// A backup that puts back the times of a directory it has read moves the change time.
 #[cfg(unix)]
 #[test]
-fn output_is_read_while_another_program_puts_back_folder_times() {
+fn output_is_read_while_another_program_puts_back_directory_times() {
     let workspace = tempdir().unwrap();
     fixture(workspace.path(), false);
     let recipe = recipe(PackageSourcePolicy::SourceOnly);
-    let folders = ["", "buildroot", "downloads"].map(|folder| {
-        let folder = File::open(workspace.path().join(folder)).unwrap();
-        let metadata = folder.metadata().unwrap();
+    let directories = ["", "buildroot", "downloads"].map(|directory| {
+        let directory = File::open(workspace.path().join(directory)).unwrap();
+        let metadata = directory.metadata().unwrap();
         let times = FileTimes::new()
             .set_accessed(metadata.accessed().unwrap())
             .set_modified(metadata.modified().unwrap());
 
-        (folder, times)
+        (directory, times)
     });
     let (started, running) = mpsc::channel();
     let finished = AtomicBool::new(false);
@@ -524,8 +524,8 @@ fn output_is_read_while_another_program_puts_back_folder_times() {
     let refused = thread::scope(|scope| {
         scope.spawn(|| {
             while !finished.load(Ordering::Relaxed) {
-                for (folder, times) in &folders {
-                    folder.set_times(*times).unwrap();
+                for (directory, times) in &directories {
+                    directory.set_times(*times).unwrap();
                 }
                 let _ = started.send(());
             }
