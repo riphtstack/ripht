@@ -3,10 +3,10 @@
 //! A fatal ends the script with `zend_bailout`, a `longjmp` to the nearest
 //! `zend_try`. Output handlers, the header callback, an exception
 //! constructor, and a user error handler all run PHP code from inside a Ripht
-//! callback or native, and a host that changes a setting from a hook or a sink
-//! runs the error handler too. Each case raises a fatal there, then proves the
-//! engine still serves: another thread executes, this thread executes, and
-//! another thread changes a setting.
+//! callback or native, and a host that changes a setting from a hook, a sink or
+//! a compile transform runs the error handler too. Each case raises a fatal
+//! there, then proves the engine still serves: another thread executes, this
+//! thread executes, and another thread changes a setting.
 //!
 //! Every case runs in its own child process; a case that wedges the engine
 //! would otherwise wedge every later case.
@@ -22,9 +22,9 @@ use ripht_php_sapi::native::{
     ReturnValue, ZvalRef,
 };
 use ripht_php_sapi::{
-    AbortReason, Engine, ExecutionContext, ExecutionHooks, ExecutionMessage,
-    ExecutionResult, ResponseHeader, ResponseSink, SapiConfig, SapiError,
-    SinkResult, WebRequest,
+    AbortReason, CompileTransform, Compiled, Engine, ExecutionContext,
+    ExecutionHooks, ExecutionMessage, ExecutionResult, ResponseHeader,
+    ResponseSink, SapiConfig, SapiError, SinkResult, WebRequest,
 };
 
 const CASE_ENV: &str = "RIPHT_BAILOUT_BOUNDARY_CASE";
@@ -267,8 +267,37 @@ fn with_a_sink_changing_a_setting(
     with_messages(String::new(), &report.messages)
 }
 
+/// Changes a setting for `unchanged.php` and `rewritten.php`, and rewrites the
+/// second.
+struct ChangesASetting;
+
+impl CompileTransform for ChangesASetting {
+    fn name(&self) -> &str {
+        "changes-a-setting"
+    }
+
+    fn cache_key(&self) -> String {
+        "1".into()
+    }
+
+    fn transform(&self, path: &Path, source: &[u8]) -> Compiled {
+        if path.ends_with("unchanged.php") {
+            change_setting();
+        }
+        if path.ends_with("rewritten.php") {
+            change_setting();
+            return Compiled::Source([source, b" "].concat());
+        }
+        Compiled::Unchanged
+    }
+}
+
 fn plain() -> SapiConfig {
     SapiConfig::new()
+}
+
+fn with_a_transform() -> SapiConfig {
+    SapiConfig::new().compile_transform(ChangesASetting)
 }
 
 fn small_memory() -> SapiConfig {
@@ -503,6 +532,36 @@ const CASES: &[Case] = &[
         execute: |request| {
             with_a_sink_changing_a_setting(request, SinkCall::Flush)
         },
+        fatal: "Cannot redeclare",
+        after: "",
+    },
+    Case {
+        name: "error handler fatal under a transform changing a setting",
+        config: with_a_transform,
+        files: &[
+            (
+                "index.php",
+                "<?php set_error_handler(function () { eval('function strlen() {}'); }); register_shutdown_function(function () { include __DIR__ . '/unchanged.php'; error_log('the script went on'); });",
+            ),
+            ("unchanged.php", "<?php"),
+        ],
+        headers: &[],
+        execute: plainly,
+        fatal: "Cannot redeclare",
+        after: "",
+    },
+    Case {
+        name: "error handler fatal under a transform changing a setting and the source",
+        config: with_a_transform,
+        files: &[
+            (
+                "index.php",
+                "<?php set_error_handler(function () { eval('function strlen() {}'); }); register_shutdown_function(function () { include __DIR__ . '/rewritten.php'; error_log('the script went on'); });",
+            ),
+            ("rewritten.php", "<?php"),
+        ],
+        headers: &[],
+        execute: plainly,
         fatal: "Cannot redeclare",
         after: "",
     },
