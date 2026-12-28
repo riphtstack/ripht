@@ -737,8 +737,8 @@ impl Element {
 
     /// The same element with every string it carries safe to print.
     ///
-    /// Called when an element enters a report or crosses the render-intent wire. The render boundary
-    /// applies it as a backstop for a direct Rust struct literal. Idempotent and cheap on clean text.
+    /// Called when an element crosses the render-intent wire. The render boundary applies it as a
+    /// backstop for a direct Rust struct literal. Idempotent and cheap on clean text.
     pub(crate) fn flattened(self) -> Self {
         fn text(value: Text) -> Text {
             value.flattened()
@@ -986,20 +986,6 @@ impl Element {
             Self::Tree { nodes, .. } => nodes.iter().any(|node| !clean(&node.label)),
         })
     }
-
-    /// How this element reads, for the variants that carry an opinion about that.
-    ///
-    /// A heading or a table is neither good news nor bad, so this returns a value only for the
-    /// variants that carry a tone.
-    pub fn tone(&self) -> Option<Tone> {
-        match self {
-            Self::Status { tone, .. } | Self::Message { tone, .. } => Some(*tone),
-            Self::Rule {
-                status: Some(status),
-            } => Some(status.tone),
-            _ => None,
-        }
-    }
 }
 
 /// A block of facts, built from pairs.
@@ -1050,15 +1036,57 @@ mod tests {
         assert_eq!(text, "one two");
     }
 
-    /// Only the tone-bearing variants report a tone.
     #[test]
-    fn tone_is_reported_only_where_it_exists() {
-        assert_eq!(
-            Element::status(Tone::Success, "ok").tone(),
-            Some(Tone::Success)
-        );
-        assert_eq!(Element::title("heading").tone(), None);
-        assert_eq!(Element::rule().tone(), None);
+    fn flattening_reaches_the_text_of_an_element_built_field_by_field() {
+        let broken = "a\nb";
+        let elements = [
+            Element::Heading {
+                text: broken.to_owned(),
+                level: Level::Section,
+            },
+            Element::Facts {
+                title: Some(broken.to_owned()),
+                rows: vec![(broken.to_owned(), Text::new("c"))],
+            },
+            Element::Listing {
+                title: Some(broken.to_owned()),
+                items: vec![Text::new("c")],
+                hidden: 0,
+            },
+            Element::Status {
+                tone: Tone::Warn,
+                emphasis: StatusEmphasis::Marker,
+                subject: broken.to_owned(),
+                detail: Some(broken.to_owned()),
+            },
+            Element::Rule {
+                status: Some(RuleStatus {
+                    tone: Tone::Error,
+                    subject: broken.to_owned(),
+                    detail: Some(broken.to_owned()),
+                }),
+            },
+            Element::Message {
+                tone: Tone::Error,
+                text: broken.to_owned(),
+                hint: Some(broken.to_owned()),
+            },
+            Element::Table {
+                columns: vec![Column {
+                    label: broken.to_owned(),
+                    align: Align::Start,
+                }],
+                rows: vec![vec![Text::new("c")]],
+                hidden: 0,
+            },
+        ];
+
+        for element in elements {
+            let flattened = format!("{:?}", element.flattened());
+
+            assert!(!flattened.contains("\\n"), "{flattened}");
+            assert!(flattened.contains("a b"), "{flattened}");
+        }
     }
 
     /// `hinting` attaches the next step to a message, a status detail, or a status rule.
