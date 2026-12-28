@@ -5,14 +5,14 @@
 //! reaps it. [`Leader::retire`] reaps, and only after every member of the group
 //! has ended; from then on nothing is signaled.
 
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io;
 #[cfg(target_os = "macos")]
 use std::num::NonZeroU32;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -28,24 +28,90 @@ const EXIT_LIMIT: Duration = Duration::from_secs(1);
 
 /// The groups `exit` kills; mirrors the process's one table of children. `exit`
 /// ends every thread without running a destructor, so a [`Leader`] alone can't.
-static GROUPS: Mutex<Groups> = Mutex::new(Groups {
-    leaders: BTreeSet::new(),
-    launching: 0,
-    handles_exit: false,
-    exiting: false,
-});
+static GROUPS: AtomicPtr<OwnedGroups> = AtomicPtr::new(std::ptr::null_mut());
 
-/// The process that launched last; mirrors which process `GROUPS` belongs to. A
-/// forked copy inherits `GROUPS`, perhaps locked, and owns none of its children.
-static LAUNCHER: AtomicU32 = AtomicU32::new(0);
+/// The groups one process launched. A forked copy inherits its parent's, perhaps
+/// locked or with a launch half done, and opens its own when it launches.
+struct OwnedGroups {
+    process: u32,
+    groups: Mutex<Groups>,
+}
 
+#[derive(Default)]
 struct Groups {
-    leaders: BTreeSet<u32>,
+    leaders: HashSet<u32>,
     /// Launches whose child isn't in `leaders` yet.
     launching: usize,
-    /// Whether `exit` calls [`kill_groups_at_exit`].
-    handles_exit: bool,
     exiting: bool,
+}
+
+impl OwnedGroups {
+    /// This process's groups, or `None` when it has launched nothing.
+    fn current() -> Option<&'static Self> {
+        // SAFETY: the pointer is null or one that `open` published, and
+        // nothing frees those.
+        let owned = unsafe { GROUPS.load(Ordering::Acquire).as_ref() }?;
+
+        (owned.process == std::process::id()).then_some(owned)
+    }
+
+    fn open() -> &'static Self {
+        let inherited = GROUPS.load(Ordering::Acquire);
+
+        if let Some(owned) = Self::current() {
+            return owned;
+        }
+
+        // SAFETY: the handler is a function of this program, never unwinds and
+        // takes no lock without a limit.
+        unsafe { libc::atexit(kill_groups_at_exit) };
+
+        let opened = Box::into_raw(Box::new(Self {
+            process: std::process::id(),
+            groups: Mutex::default(),
+        }));
+        let owned =
+            match GROUPS.compare_exchange(inherited, opened, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => opened,
+                // Another thread of this process opened them first.
+                Err(first) => first,
+            };
+
+        // SAFETY: as in `current`, and never null.
+        unsafe { &*owned }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Groups> {
+        self.groups
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+}
+
+/// A launch that `exit` waits for, until its child is in `leaders`.
+struct Launch {
+    owned: &'static OwnedGroups,
+}
+
+impl Launch {
+    fn begin() -> io::Result<Self> {
+        let owned = OwnedGroups::open();
+        let mut groups = owned.lock();
+
+        if groups.exiting {
+            return Err(io::Error::other("the program is exiting"));
+        }
+
+        groups.launching += 1;
+
+        Ok(Self { owned })
+    }
+}
+
+impl Drop for Launch {
+    fn drop(&mut self) {
+        self.owned.lock().launching -= 1;
+    }
 }
 
 pub(super) struct Leader {
@@ -71,39 +137,17 @@ pub(super) enum Recipient {
 impl Leader {
     /// Starts `command` as the leader of a session and process group of its own.
     pub(super) fn spawn(mut command: Command) -> io::Result<Self> {
-        LAUNCHER.store(std::process::id(), Ordering::Release);
-
-        {
-            let mut groups = groups();
-
-            if groups.exiting {
-                return Err(io::Error::other("the program is exiting"));
-            }
-
-            if !groups.handles_exit {
-                // SAFETY: the handler is a function of this program, never
-                // unwinds and takes no lock without a limit.
-                groups.handles_exit = unsafe { libc::atexit(kill_groups_at_exit) } == 0;
-            }
-
-            groups.launching += 1;
-        }
-
+        let launch = Launch::begin()?;
         let program = command.get_program().to_owned();
 
         prepare_child(&mut command);
 
         #[cfg(target_os = "linux")]
-        let child = spawn_from_lasting_thread(command);
+        let child = spawn_from_lasting_thread(command)?;
         #[cfg(not(target_os = "linux"))]
-        let child = command.spawn();
-        let mut groups = groups();
+        let child = command.spawn()?;
 
-        groups.launching -= 1;
-
-        let child = child?;
-
-        groups.leaders.insert(child.id());
+        launch.owned.lock().leaders.insert(child.id());
 
         Ok(Self {
             program,
@@ -216,12 +260,19 @@ impl Leader {
                 return Err(error);
             }
 
-            groups().leaders.remove(&self.id());
+            self.forget();
 
             self.state = State::GroupEnded;
         }
 
         self.reap(deadline)
+    }
+
+    /// Takes the group out of what `exit` kills.
+    fn forget(&self) {
+        if let Some(owned) = OwnedGroups::current() {
+            owned.lock().leaders.remove(&self.id());
+        }
     }
 
     /// Collects the exit status of a leader that has ended. macOS can report
@@ -253,7 +304,7 @@ impl Drop for Leader {
     /// may already be a newer leader's.
     fn drop(&mut self) {
         if matches!(self.state, State::Unreaped) {
-            groups().leaders.remove(&self.id());
+            self.forget();
         }
     }
 }
@@ -407,19 +458,14 @@ fn unreaped_identity(pid: u32) -> Result<ProcessIdentity, ProcessIdentityError> 
     })
 }
 
-fn groups() -> MutexGuard<'static, Groups> {
-    GROUPS.lock().unwrap_or_else(|error| error.into_inner())
-}
-
 extern "C" fn kill_groups_at_exit() {
-    if LAUNCHER.load(Ordering::Acquire) != std::process::id() {
+    let Some(owned) = OwnedGroups::current() else {
         return;
-    }
-
+    };
     let deadline = Instant::now() + EXIT_LIMIT;
 
     loop {
-        let groups = match GROUPS.try_lock() {
+        let groups = match owned.groups.try_lock() {
             Ok(groups) => Some(groups),
             Err(TryLockError::Poisoned(error)) => Some(error.into_inner()),
             Err(TryLockError::WouldBlock) => None,
@@ -430,9 +476,11 @@ extern "C" fn kill_groups_at_exit() {
 
             for leader in &groups.leaders {
                 if has_exited(*leader).is_ok() {
+                    let group = *leader as libc::pid_t;
+
                     // SAFETY: the child is unreaped, and `Leader::retire` takes
                     // it out of `leaders` before it reaps it.
-                    unsafe { libc::kill(-(*leader as libc::pid_t), libc::SIGKILL) };
+                    unsafe { libc::kill(-group, libc::SIGKILL) };
                 }
             }
 
