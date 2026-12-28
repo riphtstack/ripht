@@ -344,9 +344,11 @@ mod native {
 
     extern "C" fn launch_at_exit() {
         let registry = OwnedProcessRegistry::default();
-        let _ = registry.launch(ProcessLaunchSpec::new("/bin/sh").arguments(["-c", TREE]));
 
-        std::mem::forget(registry);
+        if registry.launch(ProcessLaunchSpec::new("true")).is_ok() {
+            // SAFETY: ends this program without running any more code.
+            unsafe { libc::_exit(1) };
+        }
     }
 
     /// Every process of the group holds the program's output pipe, so the pipe
