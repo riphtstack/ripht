@@ -40,7 +40,7 @@ pub fn final_expression_range(source: &str) -> Option<Range<usize>> {
         return Some(range);
     }
 
-    candidate_range(&arena, &format!("{source};")).filter(|range| range.end <= source.len())
+    candidate_range(&arena, &format!("{source}\n;")).filter(|range| range.end <= source.len())
 }
 
 fn candidate_range(arena: &LocalArena, source: &str) -> Option<Range<usize>> {

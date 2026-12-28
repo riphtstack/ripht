@@ -461,6 +461,13 @@ fn reports_typed_root_errors_and_final_expression_ranges() {
     let range = final_expression_range(source).expect("find final expression");
     assert_eq!(&source[range], "$value * 2");
     assert!(final_expression_range("$value = 42").is_none());
+
+    for comment in ["// twice", "# twice", "/* twice */"] {
+        let source = format!("$value * 2 {comment}");
+        let range = final_expression_range(&source).expect("find final expression");
+
+        assert_eq!(&source[range], "$value * 2", "{comment}");
+    }
 }
 
 #[test]
