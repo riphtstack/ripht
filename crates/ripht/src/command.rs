@@ -1172,7 +1172,10 @@ impl CommandStartup {
         &self,
         php_binary: &Path,
     ) -> Result<ripht_php_sapi::SapiConfig, CommandConfigError> {
-        self.sapi_config_from(ripht_php_sapi::SapiConfig::new(), php_binary)
+        // php-cli flushes after every write.
+        let base = ripht_php_sapi::SapiConfig::new().ini_entry("implicit_flush", "1");
+
+        self.sapi_config_from(base, php_binary)
     }
 
     /// Builds a CLI [`SapiConfig`](ripht_php_sapi::SapiConfig) like

@@ -447,7 +447,7 @@ impl RequestLoop {
             // the replacement, so the second worker dies the same way. The
             // rejected selection is cleared and tracing is disarmed. This
             // matches the SAPI's all-or-nothing pattern contract without
-            // pretending that the refused generation took effect.
+            // pretending that the refused revision took effect.
             //
             // The refusal frame belongs to this request boundary but not its
             // response lifecycle. The host validates and consumes it before
@@ -508,6 +508,10 @@ impl RequestLoop {
                 }
                 Err(error) => {
                     let status = mapping_status(error.classification());
+                    let _ = writeln!(
+                        io::stderr(),
+                        "ripht worker: request {request_id} answered {status}: {error}"
+                    );
 
                     let mut sink = sink;
 
@@ -1033,7 +1037,7 @@ mod tests {
     #[cfg(unix)]
     use std::io::Read;
     #[cfg(unix)]
-    use std::os::fd::{AsFd, AsRawFd, FromRawFd};
+    use std::os::fd::{AsFd, AsRawFd};
 
     /// The re-exec token names the protocol it belongs to.
     ///
@@ -1264,8 +1268,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn response_frames_and_application_stdout_use_distinct_pipes() {
-        let (mut response_reader, mut response_transport) = pipe();
-        let (mut application_reader, application_transport) = pipe();
+        let (mut response_reader, mut response_transport) = io::pipe().expect("create a pipe");
+        let (mut application_reader, application_transport) = io::pipe().expect("create a pipe");
 
         let mut response_stream =
             separate_output_streams(response_transport.as_fd(), application_transport.into())
@@ -1298,8 +1302,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn request_frames_move_off_the_inherited_descriptor() {
-        let (mut request_reader, mut request_writer) = pipe();
-        let (replacement_reader, mut replacement_writer) = pipe();
+        let (mut request_reader, mut request_writer) = io::pipe().expect("create a pipe");
+        let (replacement_reader, mut replacement_writer) = io::pipe().expect("create a pipe");
         let request_reader_fd = request_reader.as_raw_fd();
 
         let mut request_stream =
@@ -1339,8 +1343,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn response_frames_use_a_close_on_exec_stream() {
-        let (_response_reader, response_transport) = pipe();
-        let (_application_reader, application_transport) = pipe();
+        let (_response_reader, response_transport) = io::pipe().expect("create a pipe");
+        let (_application_reader, application_transport) = io::pipe().expect("create a pipe");
 
         let response_stream =
             separate_output_streams(response_transport.as_fd(), application_transport.into())
@@ -1362,8 +1366,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn application_stdout_transport_is_closed_after_installation() {
-        let (_response_reader, response_transport) = pipe();
-        let (_application_reader, application_transport) = pipe();
+        let (_response_reader, response_transport) = io::pipe().expect("create a pipe");
+        let (_application_reader, application_transport) = io::pipe().expect("create a pipe");
         let application_transport_fd = application_transport.as_raw_fd();
 
         let response_stream =
@@ -1377,28 +1381,6 @@ mod tests {
         assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EBADF));
 
         drop(response_stream);
-    }
-
-    #[cfg(unix)]
-    fn pipe() -> (std::fs::File, std::fs::File) {
-        let mut descriptors = [-1; 2];
-
-        // SAFETY: `descriptors` points to writable storage for the two file
-        // descriptors returned by `pipe`.
-        let result = unsafe { libc::pipe(descriptors.as_mut_ptr()) };
-        assert_eq!(
-            result,
-            0,
-            "create test pipe: {}",
-            io::Error::last_os_error()
-        );
-
-        // SAFETY: `pipe` returned two distinct, newly owned descriptors.
-        let reader = unsafe { std::fs::File::from_raw_fd(descriptors[0]) };
-        // SAFETY: `pipe` returned two distinct, newly owned descriptors.
-        let writer = unsafe { std::fs::File::from_raw_fd(descriptors[1]) };
-
-        (reader, writer)
     }
 
     #[cfg(windows)]

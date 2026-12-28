@@ -94,7 +94,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 request_id,
                 identity,
                 status,
-                headers: vec![("content-type".to_string(), "text/plain".to_string())],
+                headers: vec![("content-type".to_string(), b"text/plain".to_vec())],
             },
         )?;
         write_frame(

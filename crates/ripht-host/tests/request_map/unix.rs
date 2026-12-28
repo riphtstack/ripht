@@ -135,8 +135,8 @@ echo 'late';
             WorkerResponseFrame::ResponseEnd { .. },
             WorkerResponseFrame::RequestDone { report, .. },
         ] if headers.windows(2).any(|headers| headers == [
-            ("X-Order".to_string(), "first".to_string()),
-            ("X-Order".to_string(), "second".to_string()),
+            ("X-Order".to_string(), b"first".to_vec()),
+            ("X-Order".to_string(), b"second".to_vec()),
         ]) && bytes == b"before" && report.finalized_early && !report.aborted
     ));
 
@@ -564,6 +564,8 @@ echo json_encode([
         'content_type' => $_SERVER['CONTENT_TYPE'] ?? null,
         'content_length' => $_SERVER['CONTENT_LENGTH'] ?? null,
         'te' => $_SERVER['HTTP_TE'] ?? null,
+        'user' => $_SERVER['PHP_AUTH_USER'] ?? null,
+        'password' => $_SERVER['PHP_AUTH_PW'] ?? null,
     ],
     'cookies' => $_COOKIE,
 ]);
@@ -571,7 +573,12 @@ echo json_encode([
     )?;
 
     let resolver = ServeResolver::new(temp.path(), &ResolverConfig::default())?;
-    let command = WorkerCommand::new(std::env::current_exe()?)?.arg("--worker");
+    let worker_log = temp.path().join("worker.log");
+    let command = WorkerCommand::new(PathBuf::from("/bin/sh"))?
+        .arg("-c")
+        .arg(r#"exec "$0" --worker 2>"$1""#)
+        .arg(std::env::current_exe()?)
+        .arg(&worker_log);
     let pool = PoolConfig::builder(WorkerCount::Fixed(
         NonZeroU32::new(1).ok_or("worker count")?,
     ))
@@ -610,7 +617,7 @@ echo json_encode([
 
     let response = request(
         address,
-        "POST http://target.test:8443/users?active=1 HTTP/1.1\r\nHost: stale.test:8080\r\nX-Feature: first\r\nX-Feature: second\r\nCookie: first=1\r\nCookie: second=2\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        "POST http://target.test:8443/users?active=1 HTTP/1.1\r\nHost: stale.test:8080\r\nX-Feature: first\r\nX-Feature: second\r\nCookie: first=1\r\nCookie: second=2\r\nAuthorization: Basic dXNlcjpwYXNz\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
     )
     .await?;
     assert_eq!(response.status, 200);
@@ -624,6 +631,8 @@ echo json_encode([
     assert_eq!(mapped["server"]["content_length"], "2");
     assert_eq!(mapped["cookies"]["first"], "1");
     assert_eq!(mapped["cookies"]["second"], "2");
+    assert_eq!(mapped["server"]["user"], "user");
+    assert_eq!(mapped["server"]["password"], "pass");
     let worker_pid = mapped["pid"].clone();
 
     let rapid_request = "GET / HTTP/1.1\r\nHost: target.test\r\nConnection: close\r\n\r\n";
@@ -635,6 +644,7 @@ echo json_encode([
         assert_eq!(response.status, 200);
         let mapped: Value = serde_json::from_slice(&response.body)?;
         assert_eq!(mapped["pid"], worker_pid);
+        assert_eq!(mapped["server"]["user"], Value::Null);
     }
 
     let response = request(
@@ -647,6 +657,13 @@ echo json_encode([
         400,
         "{}",
         String::from_utf8_lossy(&response.body)
+    );
+    let logged = std::fs::read_to_string(&worker_log)?;
+    assert!(
+        logged.contains(
+            "ripht worker: request 4 answered 400: request headers `x-foo` and `x_foo` both map to CGI variable `HTTP_X_FOO`\n"
+        ),
+        "{logged}"
     );
 
     let response = request(
@@ -661,10 +678,13 @@ echo json_encode([
 
     let response = request(
         address,
-        "POST / HTTP/1.1\r\nHost: target.test\r\nContent-Type: not a media type\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: target.test\r\nContent-Type: not a media type\r\nCookie: city=Orléans\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
     )
     .await?;
-    assert_eq!(response.status, 400);
+    assert_eq!(response.status, 200);
+    let mapped: Value = serde_json::from_slice(&response.body)?;
+    assert_eq!(mapped["server"]["content_type"], "not a media type");
+    assert_eq!(mapped["cookies"]["city"], "Orléans");
 
     shutdown.send(()).map_err(|_| "server already stopped")?;
     server.await??;

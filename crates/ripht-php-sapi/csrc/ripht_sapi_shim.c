@@ -48,7 +48,7 @@
 #define ripht_fdopen _fdopen
 #define ripht_close _close
 #else
-#define ripht_dup dup
+#define ripht_dup(fd) fcntl((fd), F_DUPFD_CLOEXEC, 0)
 #define ripht_fdopen fdopen
 #define ripht_close close
 #endif
@@ -251,8 +251,9 @@ static int ripht_sapi_run_source(FILE *input, const char *name, ripht_source_act
     return result;
 }
 
-/* The source reader gets a duplicate of fd 0. Zend owns and closes that
- * duplicate; the host's stdin remains open after execution or a parse error. */
+/* The source reader gets a duplicate of fd 0, which a process the script starts
+ * doesn't inherit. Zend owns and closes that duplicate; the host's stdin remains
+ * open after execution or a parse error. */
 static int ripht_sapi_run_stdin(ripht_source_action action) {
     int input_fd = ripht_dup(STDIN_FILENO);
     FILE *input;
@@ -265,6 +266,7 @@ static int ripht_sapi_run_stdin(ripht_source_action action) {
     /* A duplicate keeps the source descriptor's text mode, which would turn
      * CRLF into LF and stop at a Ctrl-Z byte in the script source. */
     (void) _setmode(input_fd, _O_BINARY);
+    (void) SetHandleInformation((HANDLE) _get_osfhandle(input_fd), HANDLE_FLAG_INHERIT, 0);
 #endif
 
     input = ripht_fdopen(input_fd, "rb");
@@ -582,7 +584,7 @@ static void ripht_ignore_error(int type, zend_string *file, const uint32_t line,
 }
 
 /* Whether PHP reads `line`, one `name=value` startup entry, and then the entry
- * after it; call once PHP has started.
+ * after it; call once `php_module_startup` has read the configuration.
  *
  * Looking the entry up by name can't tell. A syntax error keeps what PHP read
  * before it, so `error_log=/a~1` stores "/a"; an open double quote can take in
@@ -638,17 +640,6 @@ void ripht_sapi_error_shim(int type, const char *format, ...) {
     zend_string_release(message);
 }
 
-/* The SAPI's INI defaults, which `php_init_config` stores before it parses
- * php.ini, the scan directory and the SAPI's own entries, so each of those
- * overrides them.
- *
- * `error_reporting` defaults to the E_ALL of the headers built against. A
- * fiber takes its level from this entry when it starts. On PHP 8.6 an entry
- * nobody set reads as the empty string rather than NULL, so the fiber's E_ALL
- * fallback never fires and it runs at level 0, silencing every warning and
- * fatal raised inside it. The value is written as a number because constant
- * names are expanded only in parsed INI text, never in these defaults; the
- * host's defaults are stored the same way, as written. */
 /* Rust (`callbacks.rs`): the host's defaults below php.ini, each through
  * `ripht_sapi_ini_default`. */
 void ripht_sapi_apply_ini_defaults(HashTable *configuration_hash);
@@ -667,6 +658,17 @@ void ripht_sapi_ini_default(
     zend_hash_str_update(configuration_hash, key, key_len, &entry);
 }
 
+/* The SAPI's INI defaults, which `php_init_config` stores before it parses
+ * php.ini, the scan directory and the SAPI's own entries, so each of those
+ * overrides them.
+ *
+ * `error_reporting` defaults to the E_ALL of the headers built against. A
+ * fiber takes its level from this entry when it starts. On PHP 8.6 an entry
+ * nobody set reads as the empty string rather than NULL, so the fiber's E_ALL
+ * fallback never fires and it runs at level 0, silencing every warning and
+ * fatal raised inside it. The value is written as a number because constant
+ * names are expanded only in parsed INI text, never in these defaults; the
+ * host's defaults are stored the same way, as written. */
 void ripht_sapi_ini_defaults(HashTable *configuration_hash) {
     char digits[24];
     int length = snprintf(digits, sizeof(digits), "%d", E_ALL);
@@ -746,19 +748,30 @@ void ripht_sapi_set_skip_shebang(uint8_t skip) {
     CG(skip_shebang) = skip != 0;
 }
 
+/* Rust (`process_folder.rs`) changes the folder instead: PHP goes back by path,
+ * and a folder can lose its path while the script runs. */
 void ripht_sapi_disable_script_chdir(void) {
     SG(options) |= SAPI_OPTION_NO_CHDIR;
 }
 
-/* Recomputes the engine's stack bounds for the calling thread. The bounds
- * are captured once per zend_call_stack_init call, not per request; a host
- * whose engine thread changed between requests would otherwise run scripts
- * against a dead thread's stack range and trip (or miss) the stack-limit
- * detector arbitrarily. No-op when the engine was built without
- * ZEND_CHECK_STACK_LIMIT. */
-void ripht_sapi_refresh_stack_limits(void) {
+/* Recomputes the engine's stack bounds when they no longer describe the calling
+ * thread, or when a setting they come from changed. On Linux's main thread PHP
+ * reads them from /proc/self/maps, which is too slow to do for every request.
+ * No-op when the engine was built without ZEND_CHECK_STACK_LIMIT. */
+void ripht_sapi_refresh_stack_limits(bool thread_changed) {
 #ifdef ZEND_CHECK_STACK_LIMIT
+    static zend_long allowed_size = 0;
+    static zend_ulong reserved_size = 0;
+
+    if (!thread_changed && allowed_size == EG(max_allowed_stack_size)
+        && reserved_size == EG(reserved_stack_size)) {
+        return;
+    }
+    allowed_size = EG(max_allowed_stack_size);
+    reserved_size = EG(reserved_stack_size);
     zend_call_stack_init();
+#else
+    (void) thread_changed;
 #endif
 }
 
@@ -996,7 +1009,7 @@ typedef int (*ripht_array_visit_func)(
     uint8_t key_kind,
     const char *key,
     size_t key_len,
-    uint64_t index,
+    int64_t index,
     const zval *value,
     void *ctx
 );
@@ -1101,7 +1114,7 @@ int ripht_array_visit(const zval *value, ripht_array_visit_func visit, void *ctx
             if (!visit(1, ZSTR_VAL(key), ZSTR_LEN(key), 0, item, ctx)) {
                 return 0;
             }
-        } else if (!visit(0, NULL, 0, index, item, ctx)) {
+        } else if (!visit(0, NULL, 0, (zend_long) index, item, ctx)) {
             return 0;
         }
     } ZEND_HASH_FOREACH_END();
@@ -1214,20 +1227,30 @@ int ripht_array_add_next_zval(zval *array, zval *value) {
     return zend_hash_next_index_insert(Z_ARRVAL_P(array), value) != NULL;
 }
 
-int ripht_array_add_index_zval(zval *array, uint64_t index, zval *value) {
+int ripht_array_add_index_zval(zval *array, int64_t index, zval *value) {
     if (array == NULL || value == NULL || Z_TYPE_P(array) != IS_ARRAY) {
         return 0;
     }
 
-    return zend_hash_index_update(Z_ARRVAL_P(array), index, value) != NULL;
+    return zend_hash_index_update(Z_ARRVAL_P(array), (zend_ulong) index, value) != NULL;
 }
 
+/* A decimal integer key such as "42" is stored as the integer, as PHP does for
+ * `$array["42"]`. PHP's test for one reads the byte after the key, so `key`,
+ * which has no NUL after it, is copied into a PHP string first. */
 int ripht_array_add_assoc_zval(zval *array, const char *key, size_t key_len, zval *value) {
+    zend_string *name;
+    bool added;
+
     if (array == NULL || key == NULL || value == NULL || Z_TYPE_P(array) != IS_ARRAY) {
         return 0;
     }
 
-    return zend_hash_str_update(Z_ARRVAL_P(array), key, key_len, value) != NULL;
+    name = zend_string_init(key, key_len, false);
+    added = zend_symtable_update(Z_ARRVAL_P(array), name, value) != NULL;
+    zend_string_release(name);
+
+    return added;
 }
 
 int ripht_data_map_add_zval(
@@ -1266,8 +1289,8 @@ static ZEND_INI_MH(ripht_on_update_timeout) {
 }
 #endif
 
-/* PHP arms the timeout after the SAPI's `activate` callback, which calls this,
- * and on each change of `max_execution_time`. */
+/* PHP arms the timeout right after `ripht_sapi_activate`, and on each change of
+ * `max_execution_time`. */
 void ripht_sapi_timeout_arming(void) {
 #ifdef PHP_WIN32
     ripht_timeout_armed_at = GetTickCount64();
@@ -1280,6 +1303,19 @@ void ripht_sapi_script_arming(void) {
     if (PG(max_input_time) != -1) {
         ripht_sapi_timeout_arming();
     }
+}
+
+/* The Rust callback (`src/sapi/callbacks.rs`). */
+const char *ripht_sapi_authorization(void);
+
+/* The registered `activate`. PHP reads PHP_AUTH_USER, PHP_AUTH_PW and
+ * PHP_AUTH_DIGEST from the `Authorization` header here, as php-fpm does before
+ * the request starts (sapi/fpm/fpm/fpm_main.c). It keeps them in request
+ * memory, which `sapi_deactivate_module` frees when the request ends. */
+int ripht_sapi_activate(void) {
+    ripht_sapi_timeout_arming();
+    php_handle_auth_data(ripht_sapi_authorization());
+    return SUCCESS;
 }
 
 /* Called from the Ripht module's MINIT, once PHP has its own directives. */
@@ -1302,7 +1338,7 @@ void ripht_sapi_watch_timeout(void) {
 /* What is left of the timeout timer PHP actually armed, in microseconds.
  *
  * `max_execution_time` is not a deadline stored anywhere: `zend_set_timeout_ex`
- * (Zend/zend_execute_API.c, 8.5.10) arms an interval timer, and every
+ * (Zend/zend_execute_API.c) arms an interval timer, and every
  * `ini_set('max_execution_time')`, `set_time_limit()` and per-request INI
  * override re-arms it from zero. Reading the timer is the only answer that
  * stays true after any of those, where "INI value minus elapsed" does not.

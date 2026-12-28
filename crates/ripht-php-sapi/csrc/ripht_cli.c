@@ -313,21 +313,27 @@ int ripht_sapi_interactive(void) {
 }
 
 /* php -S's router (sapi/cli/php_cli_server.c `php_cli_server_dispatch_router`):
- * runs `router` as the primary script; true when it returned false. Script
- * fatals are caught inside `php_execute_script_ex`. */
+ * runs `router` as the primary script; true when it returned false. A fatal
+ * error in the destructor of a returned object is caught here. */
 bool ripht_sapi_execute_router(const char *router) {
-    bool declined = false;
+    /* Written inside `zend_try` and read after a possible bailout. */
+    volatile bool declined = false;
     zend_file_handle file_handle;
-    zval retval;
 
-    ZVAL_UNDEF(&retval);
     zend_stream_init_filename(&file_handle, router);
     file_handle.primary_script = 1;
     CG(skip_shebang) = true;
-    if (php_execute_script_ex(&file_handle, &retval) && Z_TYPE(retval) != IS_UNDEF) {
-        declined = Z_TYPE(retval) == IS_FALSE;
-        zval_ptr_dtor(&retval);
-    }
+
+    zend_try {
+        zval retval;
+
+        ZVAL_UNDEF(&retval);
+        if (php_execute_script_ex(&file_handle, &retval) && Z_TYPE(retval) != IS_UNDEF) {
+            declined = Z_TYPE(retval) == IS_FALSE;
+            zval_ptr_dtor(&retval);
+        }
+    } zend_end_try();
+
     zend_destroy_file_handle(&file_handle);
     return declined;
 }

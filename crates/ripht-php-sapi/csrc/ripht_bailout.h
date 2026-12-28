@@ -30,21 +30,24 @@
  * - `ripht_sapi_ub_write_entry`, `ripht_sapi_flush_entry`,
  *   `ripht_sapi_send_headers_entry`, `ripht_fastcgi_finish_request`: the host's
  *   response sink and flush callback.
+ * - `ripht_sapi_log_message_entry`: the host's `tracing` subscriber.
  * - `ripht_compile_file`: the host's compile transforms.
  * - `ripht_native_object_free`: the `Drop` of a value the host stored.
  * - `ripht_sapi_register_server_variables_entry`: Ripht's own guarded calls.
  *
  * These have nothing to re-raise. They run none of that host code and make no
  * guarded call:
- * - `sapi_module`'s `startup`, `shutdown`, `activate`, `deactivate`,
- *   `header_handler`, `send_header`, `read_post`, `read_cookies`,
- *   `log_message`, `get_request_time` and `getenv`.
- * - `ripht_sapi_finish_request_begin`, `ripht_sapi_take_delivery_refusal`,
- *   `ripht_compile_transform_identity`, `ripht_transformed_release`.
+ * - `sapi_module`'s `startup`, `shutdown`, `deactivate`, `header_handler`,
+ *   `send_header`, `read_post`, `read_cookies`, `get_request_time` and
+ *   `getenv`.
+ * - `ripht_sapi_authorization`, `ripht_sapi_finish_request_begin`,
+ *   `ripht_sapi_take_delivery_refusal`, `ripht_compile_transform_identity`,
+ *   `ripht_transformed_release`.
  *
  * Nor have these, which run while modules start, before any PHP code:
  * `ripht_sapi_apply_ini_defaults`, `ripht_startup_hook` and the hook it
- * returns, `ripht_pending_classes`, `ripht_bind_owned_natives`.
+ * returns, `ripht_pending_classes`, `ripht_startup_ini_accepted`,
+ * `ripht_bind_owned_natives`.
  *
  * `visit_array_value` and `visit_map_value` return to a C loop that Rust
  * called, so one of the functions above still follows. */

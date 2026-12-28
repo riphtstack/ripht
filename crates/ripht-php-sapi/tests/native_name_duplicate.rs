@@ -45,6 +45,7 @@ fn native_functions() -> &'static [Function] {
                 0,
             )
         },
+        // SAFETY: as above.
         unsafe {
             Function::new_unchecked(
                 c"ripht_duplicate_probe".as_ptr(),

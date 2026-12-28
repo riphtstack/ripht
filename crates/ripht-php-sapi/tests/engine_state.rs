@@ -128,7 +128,7 @@ fn engine_rejects_overlap_and_recovers_on_its_thread() {
 
             native::Registrations::new()
                 .functions(park_native())
-                .configure(SapiConfig::default().sapi_name("embed"))
+                .configure(SapiConfig::default())
                 .expect("configure should precede the first start");
 
             Engine::start().expect("engine should initialize");

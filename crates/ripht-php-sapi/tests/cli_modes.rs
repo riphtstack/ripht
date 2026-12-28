@@ -9,7 +9,7 @@
 
 #![cfg(unix)]
 
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
 
 use ripht_php_sapi::{CliRequest, Engine, ExecutionError};
 
@@ -31,10 +31,8 @@ fn a_binary_that_exports_no_shell_callbacks_has_no_interactive_shell() {
         .unwrap();
     let source = directory
         .path()
-        .join("locked.php");
-    std::fs::write(&source, "<?php echo 1;").unwrap();
-    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o000))
-        .unwrap();
+        .join("socket.php");
+    let _listener = UnixListener::bind(&source).unwrap();
     for command in [
         CliRequest::new().build_strip(&source),
         CliRequest::new().build_highlight(&source),

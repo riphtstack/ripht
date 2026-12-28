@@ -56,6 +56,11 @@ if ($uri === '/zero') { return 0; }
 if ($uri === '/null') { return null; }
 if ($uri === '/exits') { echo 'left'; exit(0); }
 if ($uri === '/state') { $GLOBALS['from_router'] = 'kept'; return false; }
+if ($uri === '/destructor') {
+    return new class {
+        public function __destruct() { throw new Exception('from the destructor'); }
+    };
+}
 echo 'router:', $uri;
 "#,
     )
@@ -162,6 +167,26 @@ fn a_router_handles_or_declines_each_request() {
     .unwrap();
     assert_eq!(plain.text(), "target:-:target.php");
     assert!(!plain.is_router_declined());
+}
+
+#[test]
+fn a_router_result_whose_destructor_throws_fails_only_its_request() {
+    Engine::start().expect("the engine starts");
+    let fixture = fixture();
+
+    let failed = routed(fixture.path(), "/destructor", true);
+    let next = routed(fixture.path(), "/page", true);
+
+    assert_eq!(failed.status(), 500);
+    assert!(
+        failed
+            .text()
+            .contains("Uncaught Exception: from the destructor"),
+        "{}",
+        failed.text()
+    );
+    assert!(!failed.is_router_declined());
+    assert_eq!(next.text(), "router:/page");
 }
 
 #[cfg(windows)]

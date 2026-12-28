@@ -2,6 +2,8 @@
 //! [`StreamingResponseSink`]) and the internal per-request response state
 //! machine.
 
+use std::cell::Cell;
+
 use crate::execution::{AbortReason, ResponseHeader, ResponseSink, SinkResult};
 
 /// One-way delivery outcome for a single PHP request.
@@ -19,102 +21,77 @@ enum DeliveryPhase {
 /// The one-way response state machine every request moves through.
 ///
 /// ```text
-/// open ──finish/finish_early──► finished     (terminal)
+/// open ──finish(early)────────► finished     (terminal)
 ///   │──abort(reason)──────────► aborted      (terminal)
 ///   └──mark_client_closed─────► client-gone  (terminal)
 /// ```
 ///
 /// Terminal states are mutually exclusive and first-wins: once any is set,
-/// later transitions return `false` and writes/flushes stop (`can_write`,
-/// `can_flush`, and `can_finish` all require the open state).
+/// later transitions return `false`, and only an open response is written,
+/// flushed or finished.
 #[derive(Debug, Default)]
 pub(crate) struct ResponseLifecycle {
-    headers_finalized: bool,
-    phase: DeliveryPhase,
+    headers_finalized: Cell<bool>,
+    phase: Cell<DeliveryPhase>,
 }
 
 impl ResponseLifecycle {
     pub(crate) fn headers_finalized(&self) -> bool {
-        self.headers_finalized
+        self.headers_finalized.get()
     }
 
-    pub(crate) fn finalize_headers(&mut self) -> bool {
-        if self.headers_finalized {
-            return false;
+    pub(crate) fn finalize_headers(&self) -> bool {
+        !self
+            .headers_finalized
+            .replace(true)
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.phase.get() == DeliveryPhase::Open
+    }
+
+    /// Leaves the open state for `phase`; `false` once it was left.
+    fn leave_open(&self, phase: DeliveryPhase) -> bool {
+        let open = self.is_open();
+        if open {
+            self.phase.set(phase);
         }
-
-        self.headers_finalized = true;
-        true
+        open
     }
 
-    pub(crate) fn can_write(&self) -> bool {
-        self.phase == DeliveryPhase::Open
+    pub(crate) fn finish(&self, early: bool) -> bool {
+        self.leave_open(DeliveryPhase::Finished { early })
     }
 
-    pub(crate) fn can_flush(&self) -> bool {
-        self.phase == DeliveryPhase::Open
+    pub(crate) fn abort(&self, reason: AbortReason) -> bool {
+        self.leave_open(DeliveryPhase::Aborted(reason))
     }
 
-    pub(crate) fn finish(&mut self) -> bool {
-        self.finish_with_origin(false)
-    }
-
-    pub(crate) fn finish_early(&mut self) -> bool {
-        self.finish_with_origin(true)
-    }
-
-    fn finish_with_origin(&mut self, early: bool) -> bool {
-        if !self.can_finish() {
-            return false;
-        }
-
-        self.phase = DeliveryPhase::Finished { early };
-        true
-    }
-
-    pub(crate) fn can_finish(&self) -> bool {
-        self.phase == DeliveryPhase::Open
-    }
-
-    pub(crate) fn abort(&mut self, reason: AbortReason) -> bool {
-        if self.phase != DeliveryPhase::Open {
-            return false;
-        }
-
-        self.phase = DeliveryPhase::Aborted(reason);
-        true
-    }
-
-    pub(crate) fn mark_client_closed(&mut self) -> bool {
-        if self.phase != DeliveryPhase::Open {
-            return false;
-        }
-
-        self.phase = DeliveryPhase::ClientClosed;
-        true
+    pub(crate) fn mark_client_closed(&self) -> bool {
+        self.leave_open(DeliveryPhase::ClientClosed)
     }
 
     pub(crate) fn finalized_early(&self) -> bool {
-        matches!(self.phase, DeliveryPhase::Finished { early: true })
+        self.phase.get() == DeliveryPhase::Finished { early: true }
     }
 
     pub(crate) fn aborted(&self) -> bool {
-        matches!(self.phase, DeliveryPhase::Aborted(_))
+        matches!(self.phase.get(), DeliveryPhase::Aborted(_))
     }
 
     pub(crate) fn client_closed(&self) -> bool {
-        self.phase == DeliveryPhase::ClientClosed
+        self.phase.get() == DeliveryPhase::ClientClosed
     }
 
     pub(crate) fn abort_reason(&self) -> Option<AbortReason> {
-        match self.phase {
+        match self.phase.get() {
             DeliveryPhase::Aborted(reason) => Some(reason),
             _ => None,
         }
     }
 
     pub(crate) fn is_finished(&self) -> bool {
-        matches!(self.phase, DeliveryPhase::Finished { .. })
+        matches!(self.phase.get(), DeliveryPhase::Finished { .. })
     }
 }
 
@@ -389,10 +366,10 @@ mod tests {
 
     #[test]
     fn response_state_finishes_once() {
-        let mut response = ResponseLifecycle::default();
+        let response = ResponseLifecycle::default();
 
-        assert!(response.finish());
-        assert!(!response.finish());
+        assert!(response.finish(false));
+        assert!(!response.finish(false));
         assert!(response.is_finished());
     }
 
@@ -408,12 +385,12 @@ mod tests {
 
     #[test]
     fn response_state_abort_prevents_delivery() {
-        let mut response = ResponseLifecycle::default();
+        let response = ResponseLifecycle::default();
         let mut sink = BufferedResponseSink::with_capacity(16);
 
         assert!(response.abort(AbortReason::SinkFailure));
         sink.abort(AbortReason::SinkFailure);
-        assert!(!response.finish());
+        assert!(!response.finish(false));
         assert_eq!(sink.write(b"after"), SinkResult::Abort);
         assert_eq!(sink.take_output(), b"");
         assert_eq!(response.abort_reason(), Some(AbortReason::SinkFailure));

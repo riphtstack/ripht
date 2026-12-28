@@ -253,6 +253,10 @@ impl CommandName {
 /// Closed set of failure phases emitted in `ripht.cli` JSON error objects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(
+    not(unix),
+    allow(dead_code, reason = "building PHP requires macOS or Linux")
+)]
 pub(crate) enum ProblemPhase {
     Application,
     Build,

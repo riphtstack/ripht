@@ -19,6 +19,7 @@ mod result;
 mod sink;
 mod trace;
 
+pub(crate) use context::PrimaryScript;
 pub(crate) use context::names;
 pub use context::{ExecutionContext, ScriptRouter};
 pub(crate) use control::RequestState;

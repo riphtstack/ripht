@@ -150,7 +150,7 @@ pub type ripht_array_visit_func = Option<
         key_kind: c_uchar,
         key: *const c_char,
         key_len: usize,
-        index: u64,
+        index: i64,
         value: *const zval,
         ctx: *mut c_void,
     ) -> c_int,
@@ -245,6 +245,7 @@ pub struct zend_function_entry {
 // SAFETY: zend_function_entry is a read-only static table registered once at MINIT.
 // The raw pointers within point to static data (function names, handler fns).
 unsafe impl Sync for zend_function_entry {}
+// SAFETY: as above.
 unsafe impl Send for zend_function_entry {}
 
 impl zend_function_entry {
@@ -285,13 +286,8 @@ pub struct ripht_trace_name {
     pub len: u32,
 }
 
-/// PHP's module entry, kept deliberately opaque.
-///
-/// Rust never models this layout and never dereferences it. `STANDARD_MODULE_HEADER`
-/// expands to compile-time macros, and a shifted field would not fail safely —
-/// `zend_register_module_ex` validates only dependencies and duplicate names, so a
-/// wrong layout is accepted and then called through. The entry is built in
-/// `csrc/ripht_module.c` and reaches this crate only as a pointer.
+/// PHP's module entry, which `csrc/ripht_module.c` builds and Rust only passes
+/// on: PHP doesn't check the layout of an entry it is handed.
 #[repr(C)]
 pub struct zend_module_entry {
     _private: [u8; 0],
@@ -594,22 +590,20 @@ pub struct zend_string {
     pub val: [c_char; 1],
 }
 
-/// Pattern registration outcomes, mirroring `csrc/ripht_tracer.h`. Any other
-/// value, `RIPHT_TRACE_PATTERN_MALFORMED` (0) among them, is a malformed
-/// pattern.
-///
-/// Malformed and full are distinct because they are different problems with
-/// different fixes: one names a pattern the author must correct, the other
-/// names a ceiling the author must work within. The pattern was accepted.
+// What `ripht_tracer_add_pattern` answers, mirroring `csrc/ripht_tracer.h`. Any
+// other value is a malformed pattern.
+
+/// The pattern was stored.
 pub const RIPHT_TRACE_PATTERN_ADDED: c_int = 1;
+/// The list already holds [`crate::MAX_TRACE_PATTERNS`].
+pub const RIPHT_TRACE_PATTERN_FULL: c_int = 2;
+
 /// Mirrors `RIPHT_TRACE_TYPE_ARGUMENTS` in `ripht_tracer.h`.
 pub const RIPHT_TRACE_TYPE_ARGUMENTS: usize = 8;
 /// Mirrors `RIPHT_TRACE_TYPE_CLASSES` in `ripht_tracer.h`.
 pub const RIPHT_TRACE_TYPE_CLASSES: usize = 4;
 /// Mirrors `RIPHT_TRACE_TYPE_OVERFLOWED` in `ripht_tracer.h`.
 pub const RIPHT_TRACE_TYPE_OVERFLOWED: u16 = 0x8000;
-/// The list already holds [`crate::MAX_TRACE_PATTERNS`].
-pub const RIPHT_TRACE_PATTERN_FULL: c_int = 2;
 
 /// `ripht_sapi_execution_time_remaining` found no timeout set.
 pub const RIPHT_EXECUTION_TIME_UNLIMITED: c_int = 0;
@@ -617,9 +611,10 @@ pub const RIPHT_EXECUTION_TIME_UNLIMITED: c_int = 0;
 /// the timeout has expired or its state cannot be read.
 pub const RIPHT_EXECUTION_TIME_LIMITED: c_int = 1;
 
-/// `ripht_throw_*` statuses, mirroring the `RIPHT_THROW_*` defines in
-/// `csrc/ripht_throw.c`. Any other value, `RIPHT_THROW_NOT_RAISED` (0) among
-/// them, means nothing was thrown. The requested exception was thrown.
+// What the `ripht_throw_*` functions answer, mirroring `csrc/ripht_throw.c`.
+// Any other value means nothing was thrown.
+
+/// The requested exception was thrown.
 pub const RIPHT_THROW_RAISED: c_int = 1;
 /// The named class is not an instantiable `Throwable`; `Error` was thrown.
 pub const RIPHT_THROW_NOT_THROWABLE: c_int = 2;
@@ -630,6 +625,12 @@ pub const RIPHT_THROW_CONSTRUCTOR_INCOMPATIBLE: c_int = 3;
 pub const RIPHT_THROW_CONSTRUCTOR_THREW: c_int = 4;
 /// The named class's constructor is not public; `Error` was thrown.
 pub const RIPHT_THROW_CONSTRUCTOR_NOT_PUBLIC: c_int = 5;
+
+// The class `ripht_throw_message` throws, mirroring `csrc/ripht_throw.c`.
+
+pub const RIPHT_THROW_KIND_TYPE_ERROR: c_int = 0;
+pub const RIPHT_THROW_KIND_VALUE_ERROR: c_int = 1;
+pub const RIPHT_THROW_KIND_ERROR: c_int = 2;
 
 /// `ripht_sapi_layout` selectors, mirroring the `RIPHT_LAYOUT_*` defines in
 /// `csrc/ripht_sapi_shim.c`.
@@ -753,14 +754,13 @@ unsafe extern "C" {
         len: *mut usize,
     ) -> *const c_char;
 
-    /// Records on Windows that PHP is about to arm its timeout, which
-    /// [`ripht_sapi_execution_time_remaining`] counts from. Must run on the
-    /// engine's thread.
-    pub fn ripht_sapi_timeout_arming();
+    /// The registered `activate`.
+    pub fn ripht_sapi_activate() -> c_int;
 
-    /// [`ripht_sapi_timeout_arming`] for the script about to run, when
-    /// `max_input_time` makes PHP arm the timeout for it. Must run inside an
-    /// engine entry.
+    /// Records on Windows that PHP is about to arm its timeout for the script
+    /// about to run, as `max_input_time` makes it do;
+    /// [`ripht_sapi_execution_time_remaining`] counts from there. Must run
+    /// inside an engine entry.
     pub fn ripht_sapi_script_arming();
 
     /// What remains of the timeout timer PHP armed for `max_execution_time`.
@@ -813,8 +813,7 @@ unsafe extern "C" {
     /// `…(): Argument #n ($name) not passed`.
     pub fn ripht_throw_missing_argument(arg_num: u32, code: i64) -> c_int;
 
-    /// Throws `TypeError`, `ValueError`, or `Error` (`kind` 0, 1, 2) with
-    /// `message`.
+    /// Throws the class `kind` (`RIPHT_THROW_KIND_*`) names, with `message`.
     pub fn ripht_throw_message(
         kind: c_int,
         message: *const c_char,
@@ -840,8 +839,8 @@ unsafe extern "C" {
     /// starts without the capability cannot gain it later.
     pub fn ripht_tracer_set_capability(enabled: c_int);
 
-    /// Replaces nothing; parses and stores one pattern. Returns 0 if refused.
-    /// Returns one of the `RIPHT_TRACE_PATTERN_*` outcomes below.
+    /// Parses one pattern and adds it to the list `kind` names. Returns a
+    /// `RIPHT_TRACE_PATTERN_*` outcome.
     pub fn ripht_tracer_add_pattern(kind: c_int, text: *const c_char) -> c_int;
 
     /// Empties both pattern lists.
@@ -850,12 +849,8 @@ unsafe extern "C" {
     /// Arms or disarms recording. Read in the init handler, never in `begin`.
     pub fn ripht_tracer_set_enabled(enabled: c_int);
 
-    /// The matcher, with `zend_string` deliberately absent so the selection
-    /// contract is testable without booting PHP. `scope` may be null.
-    ///
-    /// Reached only from unit tests: the engine calls the C-side matcher
-    /// directly from its init handler, which is the whole point of splitting it
-    /// out. Exposed here so the contract can be asserted without an engine.
+    /// Whether the patterns select a function; `scope` may be null. The
+    /// tracer calls it from C, and unit tests call it without starting PHP.
     #[cfg(test)]
     pub fn ripht_tracer_selects(
         scope: *const c_char,
@@ -940,9 +935,8 @@ unsafe extern "C" {
 
     /// Non-zero once the tracer's observer is registered.
     ///
-    /// Compared against the requested capability after startup: a module can be
-    /// refused without `php_module_startup` failing, and the only symptom would
-    /// otherwise be a tracer that silently never records.
+    /// Startup compares it with what the host asked for: PHP can refuse a
+    /// module without `php_module_startup` failing.
     pub fn ripht_tracer_registered() -> c_int;
 
     pub fn sapi_startup(sapi_module: *mut sapi_module_struct);
@@ -1031,6 +1025,10 @@ unsafe extern "C" {
     /// latched, not raised.
     pub fn ripht_sapi_import_environment(track_vars_array: *mut zval);
     pub fn ripht_sapi_flush_entry(server_context: *mut c_void);
+    pub fn ripht_sapi_log_message_entry(
+        message: *const c_char,
+        syslog_type: c_int,
+    );
     pub fn ripht_sapi_send_headers_entry(
         sapi_headers: *mut sapi_headers_struct,
     ) -> c_int;
@@ -1111,7 +1109,7 @@ unsafe extern "C" {
     pub fn ripht_sapi_register_cli_file_handles();
     pub fn ripht_sapi_set_skip_shebang(skip: u8);
     pub fn ripht_sapi_disable_script_chdir();
-    pub fn ripht_sapi_refresh_stack_limits();
+    pub fn ripht_sapi_refresh_stack_limits(thread_changed: bool);
     pub fn ripht_zval_type(value: *const zval) -> u32;
     pub fn ripht_zval_long(value: *const zval) -> i64;
     pub fn ripht_zval_double(value: *const zval) -> f64;
@@ -1148,7 +1146,7 @@ unsafe extern "C" {
     ) -> c_int;
     pub fn ripht_array_add_index_zval(
         array: *mut zval,
-        index: u64,
+        index: i64,
         value: *mut zval,
     ) -> c_int;
     pub fn ripht_array_add_assoc_zval(

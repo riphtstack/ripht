@@ -26,6 +26,8 @@ if ($test === 'duplicate') {
     header('X-To-Remove: value');
     header_remove('X-To-Remove');
     header('X-Kept: still here');
+} elseif ($test === 'bytes') {
+    header("X-Bytes: caf\xe9");
 } elseif ($test === 'replace_status') {
     http_response_code(201);
     header('HTTP/1.1 204 No Content');

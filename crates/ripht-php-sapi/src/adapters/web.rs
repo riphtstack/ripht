@@ -22,6 +22,8 @@
 
 use std::path::{Path, PathBuf};
 
+use thiserror::Error;
+
 use crate::execution::{ExecutionContext, names};
 use crate::sapi::ServerVars;
 
@@ -29,36 +31,18 @@ use crate::sapi::ServerVars;
 use tracing::debug;
 
 /// Error returned when [`WebRequest`] cannot build an [`ExecutionContext`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Error)]
 #[non_exhaustive]
 pub enum WebRequestError {
     /// No PHP script exists at the given path.
+    #[error("Script not found: {0}")]
     ScriptNotFound(PathBuf),
 }
 
-impl std::fmt::Display for WebRequestError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ScriptNotFound(path) => {
-                write!(f, "Script not found: {}", path.display())
-            }
-        }
-    }
-}
-
-impl std::error::Error for WebRequestError {}
-
 /// Error returned when a string cannot be parsed into a [`Method`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("invalid HTTP method: {0}")]
 pub struct InvalidMethod(String);
-
-impl std::fmt::Display for InvalidMethod {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "invalid HTTP method: {}", self.0)
-    }
-}
-
-impl std::error::Error for InvalidMethod {}
 
 /// Common HTTP request methods supported directly by [`WebRequest`].
 ///
@@ -89,7 +73,10 @@ impl TryFrom<&str> for Method {
     type Error = InvalidMethod;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
-        match value.to_uppercase().as_str() {
+        match value
+            .to_ascii_uppercase()
+            .as_str()
+        {
             "GET" => Ok(Method::Get),
             "POST" => Ok(Method::Post),
             "PUT" => Ok(Method::Put),
@@ -155,7 +142,7 @@ pub struct WebRequest {
     server_protocol: String,
     script_name: Option<String>,
     path_info: Option<String>,
-    headers: Vec<(String, String)>,
+    headers: Vec<(String, Vec<u8>)>,
     cookies: Vec<(String, String)>,
     document_root: Option<PathBuf>,
     env_vars: Vec<(String, String)>,
@@ -201,13 +188,7 @@ impl WebRequest {
             document_root: None,
             path_info: None,
             env_vars: Vec::new(),
-            ini_overrides: vec![
-                ("log_errors".to_string(), "1".to_string()),
-                ("html_errors".to_string(), "0".to_string()),
-                ("display_errors".to_string(), "1".to_string()),
-                ("implicit_flush".to_string(), "0".to_string()),
-                ("output_buffering".to_string(), "4096".to_string()),
-            ],
+            ini_overrides: Vec::new(),
         }
     }
 
@@ -270,15 +251,20 @@ impl WebRequest {
     /// Adds a request header, exposed to PHP as `$_SERVER['HTTP_<NAME>']`.
     ///
     /// `Content-Type` and `Content-Length` map to `CONTENT_TYPE` and
-    /// `CONTENT_LENGTH` following CGI/1.1 rules.
+    /// `CONTENT_LENGTH` following CGI/1.1 rules, and the last value set for
+    /// either counts. The values of any other repeated header are joined, with
+    /// `; ` for `Cookie` and `, ` otherwise. `X_Name` gives the same variable as
+    /// `X-Name`, so it is left out when the request has both. PHP receives each
+    /// value's bytes unchanged. From `Authorization`, PHP also sets
+    /// `PHP_AUTH_USER` and `PHP_AUTH_PW`, or `PHP_AUTH_DIGEST`.
     #[must_use]
     pub fn header(
         mut self,
         name: impl Into<String>,
-        value: impl Into<String>,
+        value: impl AsRef<[u8]>,
     ) -> Self {
         self.headers
-            .push((name.into(), value.into()));
+            .push((name.into(), value.as_ref().to_vec()));
         self
     }
 
@@ -289,17 +275,17 @@ impl WebRequest {
     where
         I: IntoIterator<Item = (K, V)>,
         K: Into<String>,
-        V: Into<String>,
+        V: AsRef<[u8]>,
     {
         self.headers.extend(
             iter.into_iter()
-                .map(|(k, v)| (k.into(), v.into())),
+                .map(|(k, v)| (k.into(), v.as_ref().to_vec())),
         );
         self
     }
 
     /// Adds a cookie delivered to PHP through the `Cookie` header and
-    /// `$_COOKIE`.
+    /// `$_COOKIE`, ahead of any `Cookie` [`header`](Self::header).
     #[must_use]
     pub fn cookie(
         mut self,
@@ -341,7 +327,7 @@ impl WebRequest {
     /// [`WebRequest::header`].
     #[must_use]
     pub fn content_type(self, ct: impl Into<String>) -> Self {
-        self.header("Content-Type", ct)
+        self.header("Content-Type", ct.into())
     }
 
     /// Sets `$_SERVER['SERVER_NAME']` (default: `"localhost"`).
@@ -492,6 +478,11 @@ impl WebRequest {
     /// Call [`content_type`](Self::content_type) with a form or multipart type
     /// when PHP should populate `$_POST`.
     ///
+    /// The script runs in its own folder, as under PHP-FPM. That is the whole
+    /// process's current folder until the request ends, so use absolute paths in
+    /// sinks, hooks, native functions and code on other threads. When the process
+    /// could not enter its present folder again, the script runs there instead.
+    ///
     /// # Errors
     ///
     /// Returns [`WebRequestError::ScriptNotFound`] if `script_path` does not
@@ -585,6 +576,9 @@ impl WebRequest {
         let mut has_content_length = false;
 
         for (name, value) in &self.headers {
+            if has_hyphen_spelling(name, &self.headers) {
+                continue;
+            }
             if name.eq_ignore_ascii_case("Content-Type") {
                 has_content_type = true;
             } else if name.eq_ignore_ascii_case("Content-Length") {
@@ -622,8 +616,8 @@ impl WebRequest {
     /// Preserves arbitrary HTTP methods (including extension methods such as
     /// `PROPFIND`) and lets you chain further overrides such as
     /// [`script_name`](Self::script_name) or [`env`](Self::env) before calling
-    /// [`build`](Self::build). Header values that are not valid UTF-8 text are
-    /// skipped.
+    /// [`build`](Self::build). Header values keep their bytes, as described in
+    /// [`header`](Self::header).
     #[must_use]
     pub fn from_http_parts(parts: http::request::Parts, body: Vec<u8>) -> Self {
         let mut request = Self::with_method(
@@ -635,15 +629,24 @@ impl WebRequest {
         request.uri = Some(parts.uri.to_string());
         request.body = body;
 
-        for (name, value) in &parts.headers {
-            if let Ok(value) = value.to_str() {
-                request
-                    .headers
-                    .push((name.as_str().to_string(), value.to_string()));
-            }
-        }
+        request.headers(
+            parts
+                .headers
+                .iter()
+                .map(|(name, value)| (name.as_str(), value)),
+        )
+    }
+}
 
-        request
+/// Whether `headers` also has `name`, which holds an underscore, with hyphens
+/// alone. Both give one PHP variable, and a proxy that sets the usual spelling
+/// may pass a client's other one on.
+fn has_hyphen_spelling(name: &str, headers: &[(String, Vec<u8>)]) -> bool {
+    name.contains('_') && {
+        let hyphens = name.replace('_', "-");
+        headers
+            .iter()
+            .any(|(other, _)| other.eq_ignore_ascii_case(&hyphens))
     }
 }
 
@@ -683,8 +686,9 @@ mod http_compat {
     ///
     /// Maps the HTTP method (including extension methods like `PROPFIND`) to
     /// `REQUEST_METHOD`, the URI and query to `REQUEST_URI` and `QUERY_STRING`,
-    /// text headers to `HTTP_*` server variables (non-UTF-8 header values are
-    /// skipped), and the body to `php://input`.
+    /// headers to `HTTP_*` server variables with their bytes unchanged, and the
+    /// body to `php://input`. Repeated headers are joined as in
+    /// [`WebRequest::header`].
     ///
     /// # Errors
     ///
@@ -723,7 +727,7 @@ mod http_compat {
 pub use http_compat::{from_http_parts, from_http_request};
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use crate::php_script_path;
 
@@ -740,16 +744,13 @@ pub(crate) mod tests {
 
     #[test]
     fn debug_output_names_request_data_without_its_values() {
-        let request = WebRequest {
-            ini_overrides: Vec::new(),
-            ..WebRequest::post()
-        }
-        .uri("/reset?token=abc")
-        .header("Authorization", "Bearer abc")
-        .cookie("sid", "abc")
-        .body("password=abc")
-        .env("APP_KEY", "abc")
-        .ini("session.save_path", "tcp://cache?auth=abc");
+        let request = WebRequest::post()
+            .uri("/reset?token=abc")
+            .header("Authorization", "Bearer abc")
+            .cookie("sid", "abc")
+            .body("password=abc")
+            .env("APP_KEY", "abc")
+            .ini("session.save_path", "tcp://cache?auth=abc");
 
         assert_eq!(
             format!("{request:?}"),
@@ -775,6 +776,12 @@ pub(crate) mod tests {
                 "{uri}: {request:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_method_name_is_read_in_ascii_only() {
+        assert_eq!(Method::try_from("post"), Ok(Method::Post));
+        assert!(Method::try_from("po\u{17f}t").is_err());
     }
 
     #[cfg(feature = "http")]
@@ -807,6 +814,119 @@ pub(crate) mod tests {
             Some("request-7")
         );
         assert_eq!(context.input, b"request body");
+    }
+
+    #[test]
+    fn repeated_headers_join_into_one_variable() {
+        let context = WebRequest::get()
+            .cookie("theme", "dark")
+            .header("Cookie", "sid=1")
+            .header("cookie", "lang=en")
+            .header("X-Forwarded-For", "192.0.2.1")
+            .header("X-Forwarded-For", "192.0.2.2")
+            .header("Content-Type", "text/plain")
+            .content_type("application/json")
+            .build(php_script_path("hello.php"))
+            .expect("web execution context");
+
+        for (name, value) in [
+            ("HTTP_COOKIE", "theme=dark; sid=1; lang=en"),
+            ("HTTP_X_FORWARDED_FOR", "192.0.2.1, 192.0.2.2"),
+        ] {
+            let values: Vec<_> = context
+                .server_vars()
+                .filter(|(key, _)| *key == name)
+                .collect();
+            assert_eq!(values, [(name, value.as_bytes())]);
+        }
+        assert_eq!(
+            context
+                .server_vars
+                .get_cookie(),
+            Some(b"theme=dark; sid=1; lang=en".as_slice())
+        );
+        assert_eq!(
+            context
+                .server_vars
+                .get_content_type(),
+            Some(b"application/json".as_slice())
+        );
+    }
+
+    #[test]
+    fn a_header_spelled_with_hyphens_replaces_one_with_underscores() {
+        for (headers, name, expected) in [
+            (
+                &[
+                    ("X_Forwarded_For", "203.0.113.9"),
+                    ("X-Forwarded-For", "192.0.2.1"),
+                    ("x-forwarded-for", "192.0.2.2"),
+                    ("x-forwarded_for", "203.0.113.9"),
+                ][..],
+                "HTTP_X_FORWARDED_FOR",
+                "192.0.2.1, 192.0.2.2",
+            ),
+            (
+                &[("X_Trace_Id", "a"), ("x_trace_id", "b")],
+                "HTTP_X_TRACE_ID",
+                "a, b",
+            ),
+            (
+                &[
+                    ("Content-Type", "text/plain"),
+                    ("Content_Type", "text/html"),
+                ],
+                "CONTENT_TYPE",
+                "text/plain",
+            ),
+        ] {
+            let context = WebRequest::get()
+                .headers(headers.iter().copied())
+                .build(php_script_path("hello.php"))
+                .expect("web execution context");
+            let values: Vec<_> = context
+                .server_vars()
+                .filter(|(key, _)| *key == name)
+                .collect();
+
+            assert_eq!(values, [(name, expected.as_bytes())], "{headers:?}");
+        }
+    }
+
+    #[cfg(feature = "http")]
+    #[test]
+    fn http_header_values_keep_their_bytes() {
+        let mut request = http::Request::new(());
+        for (name, value) in [
+            ("referer", "https://example.test/café".as_bytes()),
+            ("x-file", b"r\xe9sum\xe9.pdf"),
+            ("cookie", b"a=1"),
+            ("cookie", b"b=\xff"),
+        ] {
+            request.headers_mut().append(
+                name,
+                http::HeaderValue::from_bytes(value).expect("header value"),
+            );
+        }
+
+        let context = from_http_request(
+            request.map(|()| Vec::new()),
+            php_script_path("hello.php"),
+        )
+        .expect("context from request");
+
+        for (name, value) in [
+            ("HTTP_REFERER", "https://example.test/café".as_bytes()),
+            ("HTTP_X_FILE", b"r\xe9sum\xe9.pdf"),
+            ("HTTP_COOKIE", b"a=1; b=\xff"),
+        ] {
+            assert!(
+                context
+                    .server_vars()
+                    .any(|variable| variable == (name, value)),
+                "{name}"
+            );
+        }
     }
 
     #[cfg(feature = "http")]
@@ -845,32 +965,6 @@ pub(crate) mod tests {
         assert!(
             !ctx.log_to_stderr,
             "Web request should set log_to_stderr to false"
-        );
-    }
-
-    pub(crate) fn test_web_execution_captures_messages() {
-        use crate::Engine;
-
-        let script_path = php_script_path("error_log_test.php");
-
-        let ctx = WebRequest::get()
-            .build(&script_path)
-            .expect("failed to build Web request");
-
-        let result = Engine::execute(ctx).expect("execution should succeed");
-
-        assert!(
-            result
-                .messages()
-                .any(|_| true),
-            "Web execution should capture error_log messages"
-        );
-
-        assert!(
-            result.messages().any(|m| m
-                .message
-                .contains("Test error log message")),
-            "Should contain the error_log message"
         );
     }
 }

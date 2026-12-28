@@ -19,8 +19,11 @@
 //! Every child — including a nested layout — is measured as a single leaf by
 //! rendering it and caching the rendered output in [`Measured`]. That avoids
 //! re-rendering the same child across multiple `taffy` measurement passes and
-//! lets the final paint reuse any drawing that already fits its box.
+//! lets the final paint reuse any drawing that already fits its box. A nested
+//! layout keeps its own [`Measured`] inside its parent's, so drawing it at a
+//! second width reuses what its children drew at the first.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use taffy::prelude::{
@@ -71,7 +74,7 @@ pub(crate) fn render_measured(
     let gap = gap.min(MAX_GAP);
     let width = viewport.width.unwrap_or(UNMEASURED_WIDTH);
     let boxes = boxes(direction, gap, children, width, viewport, measured);
-    let cells: Vec<String> = children
+    let cells: Vec<Cow<'_, str>> = children
         .iter()
         .zip(&boxes)
         .enumerate()
@@ -209,11 +212,12 @@ pub(crate) fn natural_lines(
 /// What measuring a layout's children drew, with no height limit: each child's drawing at each width
 /// taffy asked about, and each child's natural width. Each is drawn once, however often taffy asks,
 /// and kept for drawing the child into its box. The boxes last solved are kept with the width and
-/// height they were solved at.
+/// height they were solved at, and a child that is itself a layout keeps its own measures in `nested`.
 #[derive(Default)]
 pub(crate) struct Measured {
     drawn: HashMap<(usize, usize), String>,
     natural: HashMap<usize, usize>,
+    nested: HashMap<usize, Measured>,
     solved: Option<Solved>,
 }
 
@@ -235,7 +239,7 @@ impl Measured {
             }
             .with_height(None);
 
-            human::render(std::slice::from_ref(child), inside)
+            draw(&mut self.nested, index, child, inside)
         })
     }
 
@@ -252,10 +256,45 @@ impl Measured {
 
     /// The widest line child `index` draws when nothing limits its width.
     fn natural(&mut self, index: usize, child: &Element, viewport: Viewport) -> usize {
-        *self
-            .natural
-            .entry(index)
-            .or_insert_with(|| natural_width(child, viewport))
+        *self.natural.entry(index).or_insert_with(|| {
+            let inside = Viewport {
+                width: None,
+                ..viewport
+            }
+            .with_height(None);
+
+            draw(&mut self.nested, index, child, inside)
+                .lines()
+                .map(visible_width)
+                .max()
+                .unwrap_or(0)
+        })
+    }
+}
+
+/// Child `index` drawn to `inside`, a layout from its own measures in `nested`.
+fn draw(
+    nested: &mut HashMap<usize, Measured>,
+    index: usize,
+    child: &Element,
+    inside: Viewport,
+) -> String {
+    let Element::Layout {
+        direction,
+        gap,
+        children,
+    } = child
+    else {
+        return human::render(std::slice::from_ref(child), inside);
+    };
+
+    let mut out = String::new();
+    let measured = nested.entry(index).or_default();
+    render_measured(&mut out, *direction, *gap, children, inside, measured);
+
+    match inside.width {
+        Some(width) => fitted_lines(out, width, inside.theme.ellipsis()),
+        None => out,
     }
 }
 
@@ -399,49 +438,34 @@ fn leaf_style(direction: Direction, size: Size) -> Style {
 ///
 /// A drawing measured at this width is used instead of drawing again: when it fits, it is the fitted
 /// render, and when it is taller, the fitted render of a child the engine does not window is that
-/// drawing cut to the box. Either way it is the box's last use of the drawing, so it is taken.
-fn cell(
-    measured: &mut Measured,
+/// drawing cut to the box.
+fn cell<'a>(
+    measured: &'a Measured,
     index: usize,
     child: &Element,
     columns: usize,
     lines: usize,
     viewport: Viewport,
-) -> String {
+) -> Cow<'a, str> {
     if columns == 0 || lines == 0 {
-        return String::new();
+        return Cow::Borrowed("");
     }
     let inside = Viewport {
         width: Some(columns),
         ..viewport
     }
     .with_height(Some(lines));
-    if let Some(drawn) = measured.drawn.remove(&(index, columns)) {
+    if let Some(drawn) = measured.drawn.get(&(index, columns)) {
         // Lines are counted as the frame's height cut counts them, by their newlines.
         if drawn.matches('\n').count() <= lines {
-            return drawn;
+            return Cow::Borrowed(drawn);
         }
         if !human::is_windowed(child) {
-            return human::clipped(&drawn, lines, inside);
+            return Cow::Owned(human::clipped(drawn, lines, inside));
         }
     }
 
-    human::render(std::slice::from_ref(child), inside)
-}
-
-/// The widest line `child` draws when nothing limits its width.
-fn natural_width(child: &Element, viewport: Viewport) -> usize {
-    let inside = Viewport {
-        width: None,
-        ..viewport
-    }
-    .with_height(None);
-
-    human::render(std::slice::from_ref(child), inside)
-        .lines()
-        .map(visible_width)
-        .max()
-        .unwrap_or(0)
+    Cow::Owned(human::render(std::slice::from_ref(child), inside))
 }
 
 /// The columns a drawn line occupies, its escape sequences taking none.
@@ -706,7 +730,7 @@ mod tests {
     #[test]
     fn a_fit_child_in_a_row_takes_its_natural_width() {
         let label = note("LABEL");
-        let own = natural_width(&label, plain(50, None));
+        let own = Measured::default().natural(0, &label, plain(50, None));
         let rendered = drawn(
             Direction::Row,
             1,

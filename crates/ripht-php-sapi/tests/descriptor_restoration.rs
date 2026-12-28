@@ -316,7 +316,7 @@ fn cli_family_sapi_child() {
     static CASES: &[support::Case] =
         &[("cli_family_sapi_child", cli_family_sapi_child_case)];
 
-    support::run_cases("descriptor-cli-family", CASES, 1, || {});
+    support::run_cases("descriptor-cli-family", CASES, || {});
 }
 
 fn assert_cli_family_sapi_ownership(sapi_name: &str) {
@@ -474,5 +474,5 @@ fn serving_sapi_releases_only_invocation_owned_descriptors() {
         serving_sapi_releases_only_invocation_owned_descriptors_case,
     )];
 
-    support::run_cases("descriptor-embed", CASES, 1, || {});
+    support::run_cases("descriptor-embed", CASES, || {});
 }

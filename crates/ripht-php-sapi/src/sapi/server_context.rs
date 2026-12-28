@@ -9,8 +9,13 @@
 //! notifications, diagnostics, and function traces).
 
 use std::any::Any;
-use std::cell::Cell;
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::ffi::CString;
+use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,6 +25,7 @@ use crate::execution::{
     ResponseSink, SinkResult,
 };
 use crate::sapi::ServerVarsCString;
+use crate::sapi::process_folder::ProcessFolder;
 use crate::sapi::response::{BufferedResponseSink, ResponseLifecycle};
 
 /// Bytes a buffered response reserves up front, and has free after it grows.
@@ -29,6 +35,8 @@ const OUTPUT_BUFFER_GROWTH: usize = 4;
 /// What a request hands PHP as C strings, converted before the request
 /// starts.
 pub(crate) struct RequestCStrings {
+    /// The file PHP reads the script's facts from.
+    pub path_translated: CString,
     /// Prepared `$_SERVER` entries and `SG(request_info)` C strings.
     pub vars: ServerVarsCString,
     /// Per-request environment `(name, value)` pairs served to PHP's `getenv()`.
@@ -149,6 +157,50 @@ impl ResponseSink for ResponseTarget {
     }
 }
 
+/// The host code that receives a response.
+struct Receiver {
+    sink: ResponseTarget,
+    /// Runs whenever PHP flushes output, as `flush()` does.
+    flush_callback: Option<FlushCallback>,
+}
+
+/// One step of delivering a response, in the order PHP takes them.
+enum DeliveryStep<'a> {
+    Headers,
+    Body(Cow<'a, [u8]>),
+    Flush,
+    /// A router declined the request, and no script follows it.
+    Decline,
+    Finish {
+        early: bool,
+    },
+}
+
+impl DeliveryStep<'_> {
+    fn into_owned(self) -> DeliveryStep<'static> {
+        match self {
+            Self::Headers => DeliveryStep::Headers,
+            Self::Body(bytes) => {
+                DeliveryStep::Body(Cow::Owned(bytes.into_owned()))
+            }
+            Self::Flush => DeliveryStep::Flush,
+            Self::Decline => DeliveryStep::Decline,
+            Self::Finish { early } => DeliveryStep::Finish { early },
+        }
+    }
+
+    /// The name a panic in this step is recorded under.
+    fn site(&self) -> &'static str {
+        match self {
+            Self::Headers => "ripht_sapi_send_headers",
+            Self::Body(_) => "ripht_sapi_ub_write",
+            Self::Flush => "ripht_sapi_flush",
+            Self::Decline => "decline_response",
+            Self::Finish { .. } => "finish_current_request",
+        }
+    }
+}
+
 /// Per-request state stored in PHP's `SG(server_context)` during script
 /// execution.
 ///
@@ -158,27 +210,38 @@ impl ResponseSink for ResponseTarget {
 /// outgoing response data back (HTTP status, `header()` values, echoed output,
 /// flushes, log messages, and optional function traces).
 ///
-/// # Interior Mutability
+/// # Interior mutability
 ///
-/// `status_code` and `post_position` use `Cell` because they're mutated via raw
-/// pointers from FFI callbacks. Cell provides interior mutability without runtime
-/// overhead, making the aliasing pattern well-defined per Rust's memory model.
+/// One callback can start inside another: a sink that changes a setting makes
+/// PHP warn, the script's error handler echoes, and that write arrives while
+/// the sink's own call still runs. So while a request runs only shared
+/// references to its context exist, and what callbacks change is in a [`Cell`]
+/// or [`RefCell`]. Host code runs while `receiver` is borrowed: a step that
+/// arrives then waits in `waiting`, and runs once the call in progress ends.
 pub struct ServerContext {
+    /// The file PHP reads the script's facts from (`getlastmod()`,
+    /// `getmyinode()`, `get_current_user()`), for
+    /// `SG(request_info).path_translated`.
+    pub path_translated: CString,
+    /// The folder the process was in when a web request began. `None` for a CLI
+    /// request, or when the process could not enter that folder again.
+    process_folder: Option<ProcessFolder>,
     status_code: Cell<u16>,
     response: ResponseLifecycle,
-    sink: ResponseTarget,
+    receiver: RefCell<Receiver>,
+    waiting: RefCell<VecDeque<DeliveryStep<'static>>>,
     control: Arc<ExecutionControl>,
     /// Host values natives read for this request. Taken and dropped by request
     /// teardown, so they never outlive the request even if the context does.
     request_state: RequestState,
-    post_finish_started_at: Option<Instant>,
+    post_finish_started_at: Cell<Option<Instant>>,
     /// Raw request body bytes served incrementally to PHP via `read_post`
     /// (backing `php://input`, `$_POST`, and multipart `$_FILES` parsing).
     pub post_data: Vec<u8>,
     post_position: Cell<usize>,
     /// PHP errors, warnings, notices, and `error_log()` messages captured
     /// during this request.
-    pub messages: Vec<ExecutionMessage>,
+    pub messages: RefCell<Vec<ExecutionMessage>>,
     /// The request's call tree, drained at teardown when the tracer is
     /// registered. Held here so all three result-construction sites read one
     /// field rather than each reaching for the engine.
@@ -195,10 +258,7 @@ pub struct ServerContext {
     pub ini_overrides: Vec<(CString, CString)>,
     /// HTTP response headers collected from PHP's `header()` calls before
     /// headers are finalized and sent.
-    pub response_headers: Vec<ResponseHeader>,
-    /// Optional callback invoked when PHP flushes output (for example via
-    /// `flush()`).
-    pub flush_callback: Option<FlushCallback>,
+    pub response_headers: RefCell<Vec<ResponseHeader>>,
     /// Whether PHP log messages are also written to process stderr in addition
     /// to being captured in [`Self::messages`].
     pub log_to_stderr: bool,
@@ -206,10 +266,10 @@ pub struct ServerContext {
     pub router: Option<crate::ScriptRouter>,
     /// Set to `true` when a configured router script returned `false`,
     /// signaling that the host should serve the static file directly.
-    pub router_declined: bool,
-    callback_panics: Vec<&'static str>,
+    pub router_declined: Cell<bool>,
+    callback_panics: RefCell<Vec<&'static str>>,
     /// Delivery stopped in a way PHP reacts to, and PHP has not been told.
-    delivery_refusal: Option<DeliveryRefusal>,
+    delivery_refusal: Cell<Option<DeliveryRefusal>>,
 }
 
 impl Default for ServerContext {
@@ -255,26 +315,31 @@ impl ServerContext {
         request_state: RequestState,
     ) -> Self {
         Self {
+            path_translated: CString::default(),
+            process_folder: None,
             post_data: Vec::new(),
             post_position: Cell::new(0),
             status_code: Cell::new(200),
             response: ResponseLifecycle::default(),
-            sink,
+            receiver: RefCell::new(Receiver {
+                sink,
+                flush_callback: None,
+            }),
+            waiting: RefCell::default(),
             control,
             request_state,
-            post_finish_started_at: None,
-            messages: Vec::with_capacity(8),
+            post_finish_started_at: Cell::new(None),
+            messages: RefCell::new(Vec::with_capacity(8)),
             trace: None,
             vars: None,
             env_vars: Vec::new(),
             ini_overrides: Vec::new(),
-            response_headers: Vec::with_capacity(16),
-            flush_callback: None,
+            response_headers: RefCell::new(Vec::with_capacity(16)),
             log_to_stderr: false,
             router: None,
-            router_declined: false,
-            callback_panics: Vec::new(),
-            delivery_refusal: None,
+            router_declined: Cell::new(false),
+            callback_panics: RefCell::default(),
+            delivery_refusal: Cell::new(None),
         }
     }
 
@@ -309,6 +374,14 @@ impl ServerContext {
             .as_ref()
             .map(|v| v.cookie_ptr())
             .unwrap_or(std::ptr::null_mut())
+    }
+
+    /// Returns a pointer to a web request's NUL-terminated `HTTP_AUTHORIZATION`
+    /// value, or null if unset.
+    pub fn authorization_ptr(&self) -> *const std::ffi::c_char {
+        self.vars
+            .as_ref()
+            .map_or(std::ptr::null(), |vars| vars.authorization_ptr())
     }
 
     /// Returns a pointer to the NUL-terminated `REQUEST_METHOD` string for
@@ -356,47 +429,150 @@ impl ServerContext {
         to_copy
     }
 
+    /// Puts the process in a web request's script folder, if it can come back.
+    pub(crate) fn enter_script_folder(&self, folder: &Path) {
+        if self.process_folder.is_some() {
+            // PHP, too, runs a script whose folder it can't enter.
+            let _ = std::env::set_current_dir(folder);
+        }
+    }
+
+    /// Puts the process back in the folder it was in before a web request.
+    pub(crate) fn leave_script_folder(&self) -> io::Result<()> {
+        self.process_folder
+            .as_ref()
+            .map_or(Ok(()), ProcessFolder::enter)
+    }
+
+    /// Runs `step`, then the steps PHP took inside it. Returns whether the
+    /// host accepted it; a step that has to wait counts as accepted.
+    fn deliver(&self, step: DeliveryStep<'_>) -> bool {
+        let Ok(mut receiver) = self.receiver.try_borrow_mut() else {
+            self.waiting
+                .borrow_mut()
+                .push_back(step.into_owned());
+            return true;
+        };
+        // A host call that panicked left its waiting steps behind.
+        self.run_waiting(&mut receiver);
+        let accepted = self.run_step(&mut receiver, step);
+        self.run_waiting(&mut receiver);
+
+        accepted
+    }
+
+    /// Runs every waiting step. A step that panics is recorded, and the next
+    /// one still runs.
+    fn run_waiting(&self, receiver: &mut Receiver) {
+        loop {
+            let waiting = self
+                .waiting
+                .borrow_mut()
+                .pop_front();
+            let Some(step) = waiting else {
+                return;
+            };
+            let site = step.site();
+            super::forget_panic_or_else(
+                catch_unwind(AssertUnwindSafe(|| {
+                    self.run_step(receiver, step);
+                })),
+                || self.record_callback_panic(site),
+            );
+        }
+    }
+
+    fn run_step(
+        &self,
+        receiver: &mut Receiver,
+        step: DeliveryStep<'_>,
+    ) -> bool {
+        let Receiver {
+            sink,
+            flush_callback,
+        } = receiver;
+
+        match step {
+            DeliveryStep::Decline => {
+                sink.decline();
+                true
+            }
+            _ if self.stop_delivery_if_controlled(sink)
+                || !self.response.is_open() =>
+            {
+                false
+            }
+            DeliveryStep::Headers => {
+                // First, so no header is added to the list the sink reads.
+                if !self
+                    .response
+                    .finalize_headers()
+                {
+                    return false;
+                }
+                let result = sink.send_headers(
+                    self.status_code(),
+                    &self.response_headers.borrow(),
+                );
+                self.apply_sink_result(sink, result)
+            }
+            DeliveryStep::Body(bytes) => {
+                sink.make_room(bytes.len());
+                let result = sink.write(&bytes);
+                self.apply_sink_result(sink, result)
+            }
+            DeliveryStep::Flush => {
+                let result = sink.flush();
+                let flushed = self.apply_sink_result(sink, result);
+                if flushed && let Some(callback) = flush_callback {
+                    callback();
+                }
+                flushed
+            }
+            DeliveryStep::Finish { early } => {
+                let result = sink.finish();
+                if !self.apply_sink_result(sink, result) {
+                    return false;
+                }
+                if early {
+                    self.post_finish_started_at
+                        .set(Some(Instant::now()));
+                }
+                self.response.finish(early)
+            }
+        }
+    }
+
     /// Appends PHP output bytes (from `echo`, `print`, etc.) to the active
     /// buffered or streaming response sink.
     ///
     /// Respects request deadlines, host cancellation, and client disconnect
     /// state. Returns the number of bytes reported to PHP as written.
-    pub fn write_output(&mut self, data: &[u8]) -> usize {
-        if self.stop_delivery_if_controlled() {
-            return data.len();
-        }
-
-        if !self.response.can_write() {
-            return data.len();
-        }
-
-        self.sink
-            .make_room(data.len());
-
-        let result = self.sink.write(data);
-
-        self.apply_sink_result(result);
+    pub fn write_output(&self, data: &[u8]) -> usize {
+        self.deliver(DeliveryStep::Body(Cow::Borrowed(data)));
 
         data.len()
     }
 
     /// How PHP reacts to the delivery refused since the last call, if at all.
     /// Clears the refusal.
-    pub(crate) fn take_delivery_refusal(&mut self) -> Option<DeliveryRefusal> {
+    pub(crate) fn take_delivery_refusal(&self) -> Option<DeliveryRefusal> {
         self.delivery_refusal.take()
     }
 
     /// Records a refusal PHP reacts to. A web request reacts only to its
     /// client closing while the response is still open: once it finished or
     /// was aborted, a late close changes nothing PHP sees.
-    fn refuse_delivery(&mut self, cause: RefusalCause) {
+    fn refuse_delivery(&self, cause: RefusalCause) {
         if self.is_cli() {
-            self.delivery_refusal = Some(DeliveryRefusal::Cli);
+            self.delivery_refusal
+                .set(Some(DeliveryRefusal::Cli));
         } else if cause == RefusalCause::ClientClosed
             && !self.response.is_finished()
             && !self.response.aborted()
         {
-            self.delivery_refusal = Some(DeliveryRefusal::ClientClosed);
+            self.delivery_refusal
+                .set(Some(DeliveryRefusal::ClientClosed));
         }
     }
 
@@ -420,7 +596,7 @@ impl ServerContext {
     /// Appends a response header emitted by PHP (`header()`).
     ///
     /// Ignored once headers have been finalized and sent.
-    pub fn add_header(&mut self, header: ResponseHeader) {
+    pub fn add_header(&self, header: ResponseHeader) {
         if self
             .response
             .headers_finalized()
@@ -429,6 +605,7 @@ impl ServerContext {
         }
 
         self.response_headers
+            .borrow_mut()
             .push(header);
     }
 
@@ -436,7 +613,7 @@ impl ServerContext {
     /// clearing any earlier uncommitted headers.
     ///
     /// Returns `false` if headers have already been finalized.
-    pub fn start_headers(&mut self, code: u16) -> bool {
+    pub fn start_headers(&self, code: u16) -> bool {
         if self
             .response
             .headers_finalized()
@@ -445,7 +622,9 @@ impl ServerContext {
         }
 
         self.set_status(code);
-        self.response_headers.clear();
+        self.response_headers
+            .borrow_mut()
+            .clear();
         true
     }
 
@@ -457,30 +636,10 @@ impl ServerContext {
     /// Sends the HTTP status code and accumulated response headers to the
     /// response sink and prevents further header mutations.
     ///
-    /// Returns `true` when headers transition to finalized on this call, or
-    /// `false` if they were already finalized or delivery stopped.
-    pub fn finalize_headers(&mut self) -> bool {
-        if self.stop_delivery_if_controlled() {
-            return false;
-        }
-
-        if self
-            .response
-            .headers_finalized()
-        {
-            return false;
-        }
-
-        let result = self
-            .sink
-            .send_headers(self.status_code(), &self.response_headers);
-
-        if !self.apply_sink_result(result) {
-            return false;
-        }
-
-        self.response
-            .finalize_headers()
+    /// Returns `true` when the sink accepted them, or `false` if they were
+    /// already finalized or delivery stopped.
+    pub fn finalize_headers(&self) -> bool {
+        self.deliver(DeliveryStep::Headers)
     }
 
     /// Updates the HTTP response status code (for example from PHP's
@@ -490,102 +649,60 @@ impl ServerContext {
     }
 
     /// Appends a PHP diagnostic or `error_log()` entry to [`Self::messages`].
-    pub fn add_message(&mut self, message: ExecutionMessage) {
-        self.messages.push(message);
+    pub fn add_message(&self, message: ExecutionMessage) {
+        self.messages
+            .borrow_mut()
+            .push(message);
     }
 
     /// Records a SAPI callback whose body panicked. Sites are the static
     /// callback names in `callbacks.rs`; the list surfaces through
     /// [`ExecutionResult`] and [`ExecutionReport`] so hosts can tell a
     /// poisoned request from a clean one.
-    pub(crate) fn record_callback_panic(&mut self, site: &'static str) {
+    pub(crate) fn record_callback_panic(&self, site: &'static str) {
         self.callback_panics
+            .borrow_mut()
             .push(site);
     }
 
     pub(crate) fn take_callback_panics(&mut self) -> Vec<&'static str> {
-        std::mem::take(&mut self.callback_panics)
+        self.callback_panics.take()
     }
 
     /// Registers a callback to invoke whenever PHP flushes output (such as
     /// through `flush()`).
     pub fn set_flush_callback<F: FnMut() + 'static>(&mut self, callback: F) {
-        self.flush_callback = Some(Box::new(callback));
+        self.receiver
+            .get_mut()
+            .flush_callback = Some(Box::new(callback));
     }
 
-    /// Flushes the response sink and runs [`Self::flush_callback`] if one is
-    /// registered, unless response delivery has stopped or finished.
-    pub fn flush(&mut self) {
-        if self.stop_delivery_if_controlled() {
-            return;
-        }
-
-        if !self.response.can_flush() {
-            return;
-        }
-
-        let result = self.sink.flush();
-
-        if !self.apply_sink_result(result) {
-            return;
-        }
-
-        if let Some(ref mut callback) = self.flush_callback {
-            callback();
-        }
+    /// Flushes the response sink, then runs the flush callback, unless
+    /// response delivery has stopped or finished.
+    pub fn flush(&self) {
+        self.deliver(DeliveryStep::Flush);
     }
 
     /// Completes normal response delivery and finishes the underlying sink.
     ///
     /// Returns `true` if this call transitioned the response to finished.
-    pub fn finalize_response(&mut self) -> bool {
-        self.finish_response(false)
+    pub fn finalize_response(&self) -> bool {
+        self.deliver(DeliveryStep::Finish { early: false })
     }
 
     /// Finishes response delivery to the client before the PHP script exits
     /// (backing `fastcgi_finish_request()`), allowing the script to continue
     /// post-response work while the client is already done.
     ///
-    /// Returns `true` if this call transitioned the response to finished.
-    pub fn finalize_response_early(&mut self) -> bool {
-        self.finish_response(true)
+    /// Returns `true` if this call transitioned the response to finished, or
+    /// will once the sink's call in progress ends.
+    pub fn finalize_response_early(&self) -> bool {
+        self.deliver(DeliveryStep::Finish { early: true })
     }
 
     /// Tells the sink a router declined the request with no script after it.
-    pub(crate) fn decline_response(&mut self) {
-        self.sink.decline();
-    }
-
-    fn finish_response(&mut self, finalized_early: bool) -> bool {
-        if self.stop_delivery_if_controlled() {
-            return false;
-        }
-
-        if !self.response.can_finish() {
-            return false;
-        }
-
-        let result = self.sink.finish();
-
-        if !self.apply_sink_result(result) {
-            return false;
-        }
-
-        let finished = if finalized_early {
-            self.response.finish_early()
-        } else {
-            self.response.finish()
-        };
-
-        if !finished {
-            return false;
-        }
-
-        if finalized_early {
-            self.post_finish_started_at = Some(Instant::now());
-        }
-
-        true
+    pub(crate) fn decline_response(&self) {
+        self.deliver(DeliveryStep::Decline);
     }
 
     /// Drains and returns the buffered response body bytes.
@@ -593,32 +710,28 @@ impl ServerContext {
     /// Returns an empty `Vec` when a streaming host [`ResponseSink`] was used
     /// because output chunks were already delivered directly to that sink.
     pub fn take_response_output(&mut self) -> Vec<u8> {
-        self.sink.take_output()
+        self.receiver
+            .get_mut()
+            .sink
+            .take_output()
     }
 
-    pub(crate) fn abort_response(&mut self, reason: AbortReason) -> bool {
-        if !self.response.abort(reason) {
-            return false;
+    fn abort_response(&self, sink: &mut ResponseTarget, reason: AbortReason) {
+        if self.response.abort(reason) {
+            sink.abort(reason);
         }
-
-        self.sink.abort(reason);
-        true
     }
 
-    pub(crate) fn mark_client_closed(&mut self) -> bool {
+    fn mark_client_closed(&self, sink: &mut ResponseTarget) {
         self.control
             .mark_client_closed();
 
-        if !self
+        if self
             .response
             .mark_client_closed()
         {
-            return false;
+            sink.abort(AbortReason::ClientClosed);
         }
-
-        self.sink
-            .abort(AbortReason::ClientClosed);
-        true
     }
 
     pub(crate) fn request_state<T: Any + Send + Sync>(&self) -> Option<&T> {
@@ -630,11 +743,18 @@ impl ServerContext {
     }
 
     pub(crate) fn can_finish_response(&self) -> bool {
-        self.response.can_finish()
+        self.response.is_open()
     }
 
-    pub(crate) fn observe_control_state(&mut self) -> bool {
-        self.stop_delivery_if_controlled()
+    /// Stops delivery when the host canceled the request, its deadline passed
+    /// or its client is gone.
+    pub(crate) fn observe_control_state(&self) {
+        self.stop_delivery_if_controlled(
+            &mut self
+                .receiver
+                .borrow_mut()
+                .sink,
+        );
     }
 
     pub(crate) fn finalized_early(&self) -> bool {
@@ -681,20 +801,21 @@ impl ServerContext {
         }
 
         self.post_finish_started_at
+            .get()
             .map(|started_at| started_at.elapsed())
     }
 
-    fn stop_delivery_if_controlled(&mut self) -> bool {
+    fn stop_delivery_if_controlled(&self, sink: &mut ResponseTarget) -> bool {
         if self
             .control
             .expire_if_past(Instant::now())
         {
-            self.abort_response(AbortReason::DeadlineExceeded);
+            self.abort_response(sink, AbortReason::DeadlineExceeded);
             return true;
         }
 
         if self.control.is_canceled() {
-            self.abort_response(AbortReason::HostAbort);
+            self.abort_response(sink, AbortReason::HostAbort);
             return true;
         }
 
@@ -703,24 +824,28 @@ impl ServerContext {
             .is_client_closed()
         {
             self.refuse_delivery(RefusalCause::ClientClosed);
-            self.mark_client_closed();
+            self.mark_client_closed(sink);
             return true;
         }
 
         false
     }
 
-    fn apply_sink_result(&mut self, result: SinkResult) -> bool {
+    fn apply_sink_result(
+        &self,
+        sink: &mut ResponseTarget,
+        result: SinkResult,
+    ) -> bool {
         match result {
             SinkResult::Continue => true,
             SinkResult::Closed => {
                 self.refuse_delivery(RefusalCause::ClientClosed);
-                self.mark_client_closed();
+                self.mark_client_closed(sink);
                 false
             }
             SinkResult::Abort => {
                 self.refuse_delivery(RefusalCause::SinkFailed);
-                self.abort_response(AbortReason::SinkFailure);
+                self.abort_response(sink, AbortReason::SinkFailure);
                 false
             }
         }
@@ -752,12 +877,13 @@ impl ServerContext {
             self.status_code.get(),
             exit_status,
             body,
-            self.response_headers,
-            self.messages,
+            self.response_headers
+                .into_inner(),
+            self.messages.into_inner(),
         );
         result.set_callback_panics(callback_panics);
         result.set_trace(trace);
-        result.set_router_declined(self.router_declined);
+        result.set_router_declined(self.router_declined.get());
         result
     }
 
@@ -781,8 +907,10 @@ impl ServerContext {
             timed_out: self.timed_out(),
             post_finish_duration: self.post_finish_duration(),
             abort_reason: self.report_abort_reason(),
-            messages: self.messages,
-            callback_panics: self.callback_panics,
+            messages: self.messages.into_inner(),
+            callback_panics: self
+                .callback_panics
+                .into_inner(),
         }
     }
 
@@ -828,10 +956,14 @@ impl ServerContext {
         ctx: ExecutionContext,
         strings: RequestCStrings,
     ) {
+        self.path_translated = strings.path_translated;
         self.post_data = ctx.input;
         self.log_to_stderr = ctx.log_to_stderr;
         self.router = ctx.router;
         self.vars = Some(strings.vars);
+        if !self.is_cli() {
+            self.process_folder = ProcessFolder::current().ok();
+        }
         self.env_vars = strings.env_vars;
         self.ini_overrides = strings.ini_overrides;
     }

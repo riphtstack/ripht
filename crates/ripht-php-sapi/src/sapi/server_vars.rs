@@ -57,6 +57,17 @@ pub(crate) fn path_bytes(path: &Path) -> Vec<u8> {
     }
 }
 
+/// `path` as a C string for PHP's file functions.
+///
+/// # Errors
+///
+/// [`ExecutionError::InvalidPath`] if the path contains a NUL byte.
+pub(crate) fn c_path(path: &Path) -> Result<CString, ExecutionError> {
+    CString::new(path_bytes(path)).map_err(|_| {
+        ExecutionError::InvalidPath("Path contains null byte".to_string())
+    })
+}
+
 /// The path a file name from PHP spells; the inverse of [`path_bytes`].
 pub(crate) fn path_from_bytes(bytes: &[u8]) -> Cow<'_, Path> {
     #[cfg(unix)]
@@ -165,6 +176,28 @@ impl ServerVars {
     /// order.
     pub fn iter(&self) -> impl Iterator<Item = &(String, Vec<u8>)> {
         self.vars.iter()
+    }
+
+    /// Whether these are a CLI request's variables.
+    pub fn is_cli(&self) -> bool {
+        self.cli
+    }
+
+    /// `SCRIPT_FILENAME` of a web request.
+    pub fn web_script(&self) -> Option<&[u8]> {
+        self.web_var("SCRIPT_FILENAME")
+    }
+
+    /// The value PHP reads for `name` in a web request.
+    fn web_var(&self, name: &str) -> Option<&[u8]> {
+        if self.cli {
+            return None;
+        }
+        self.vars
+            .iter()
+            .rev()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_slice())
     }
 
     /// Consumes the builder and returns the recorded `(key, value)` pairs.
@@ -320,17 +353,32 @@ impl ServerVars {
     /// Uppercases `name` and replaces `-` with `_`. `Content-Type` and
     /// `Content-Length` are stored directly as `CONTENT_TYPE` and
     /// `CONTENT_LENGTH`; all other headers are prefixed with `HTTP_` (for
-    /// example `X-Request-Id` becomes `$_SERVER['HTTP_X_REQUEST_ID']`).
-    pub fn http_header(&mut self, name: &str, value: &str) -> &mut Self {
-        let upper = name
-            .to_uppercase()
+    /// example `X-Request-Id` becomes `$_SERVER['HTTP_X_REQUEST_ID']`), and a
+    /// value for a variable already set is appended to it, after `; ` for
+    /// `Cookie` and `, ` for the rest.
+    pub fn http_header(&mut self, name: &str, value: &[u8]) -> &mut Self {
+        let name = name
+            .to_ascii_uppercase()
             .replace('-', "_");
-
-        match upper.as_str() {
-            "CONTENT_TYPE" => self.set("CONTENT_TYPE", value),
-            "CONTENT_LENGTH" => self.set("CONTENT_LENGTH", value),
-            _ => self.set(format!("HTTP_{}", upper), value),
+        if matches!(name.as_str(), "CONTENT_TYPE" | "CONTENT_LENGTH") {
+            return self.set(name, value);
         }
+
+        let name = format!("HTTP_{name}");
+        let Some((_, joined)) = self
+            .vars
+            .iter_mut()
+            .find(|(key, _)| *key == name)
+        else {
+            return self.set(name, value);
+        };
+        let is_cookie = name == "HTTP_COOKIE";
+        joined.extend_from_slice(if is_cookie { b"; " } else { b", " });
+        joined.extend_from_slice(value);
+        if is_cookie {
+            self.cookie = Some(joined.clone());
+        }
+        self
     }
 
     /// Sets `$_SERVER['CONTENT_TYPE']` and PHP's request content-type metadata
@@ -422,8 +470,8 @@ impl ServerVars {
 
     /// The variables as PHP takes them: each name a C string and each value
     /// its bytes, a NUL included. The request fields PHP reads as C strings,
-    /// `REQUEST_METHOD`, `QUERY_STRING`, `CONTENT_TYPE` and `HTTP_COOKIE`, are
-    /// C strings as well.
+    /// `REQUEST_METHOD`, `QUERY_STRING`, `CONTENT_TYPE`, `HTTP_COOKIE` and a web
+    /// request's `HTTP_AUTHORIZATION`, are C strings as well.
     ///
     /// # Errors
     ///
@@ -432,6 +480,11 @@ impl ServerVars {
     pub fn into_cstring_pairs(
         self,
     ) -> Result<ServerVarsCString, ExecutionError> {
+        let authorization = request_field(
+            "HTTP_AUTHORIZATION",
+            self.web_var("HTTP_AUTHORIZATION")
+                .map(<[u8]>::to_vec),
+        )?;
         let vars = self
             .vars
             .into_iter()
@@ -476,6 +529,7 @@ impl ServerVars {
             query_string,
             cookie,
             request_method,
+            authorization,
         })
     }
 }
@@ -520,6 +574,9 @@ pub struct ServerVarsCString {
     pub cookie: Option<CString>,
     /// NUL-terminated `REQUEST_METHOD` value passed to `SG(request_info).request_method`.
     pub request_method: Option<CString>,
+    /// NUL-terminated `HTTP_AUTHORIZATION` value of a web request, from which
+    /// PHP reads `PHP_AUTH_USER`, `PHP_AUTH_PW` and `PHP_AUTH_DIGEST`.
+    authorization: Option<CString>,
 }
 
 impl ServerVarsCString {
@@ -572,6 +629,14 @@ impl ServerVarsCString {
             .unwrap_or(std::ptr::null_mut())
     }
 
+    /// Returns a pointer to a web request's NUL-terminated `HTTP_AUTHORIZATION`
+    /// value, or null if unset. Valid while `self` lives.
+    pub fn authorization_ptr(&self) -> *const std::ffi::c_char {
+        self.authorization
+            .as_ref()
+            .map_or(std::ptr::null(), |value| value.as_ptr())
+    }
+
     /// Returns a pointer to the NUL-terminated `REQUEST_METHOD` string for
     /// `SG(request_info).request_method`, defaulting to `"GET"` when unset.
     /// Valid while `self` lives.
@@ -622,10 +687,10 @@ mod tests {
     #[test]
     fn test_http_header_transformation() {
         let mut vars = ServerVars::new();
-        vars.http_header("Content-Type", "text/html")
-            .http_header("Content-Length", "100")
-            .http_header("X-Custom-Header", "value")
-            .http_header("Accept-Encoding", "gzip");
+        vars.http_header("Content-Type", b"text/html")
+            .http_header("Content-Length", b"100")
+            .http_header("X-Custom-Header", b"value")
+            .http_header("Accept-Encoding", b"gzip");
 
         let vec = vars.into_vec();
         let map: std::collections::HashMap<_, _> = vec.into_iter().collect();
@@ -841,6 +906,7 @@ mod tests {
             "QUERY_STRING",
             "CONTENT_TYPE",
             "HTTP_COOKIE",
+            "HTTP_AUTHORIZATION",
         ] {
             assert_eq!(refused(name, b"a\0b"), name);
         }
