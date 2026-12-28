@@ -669,6 +669,7 @@ impl LintScripts {
         let mut messages = Vec::new();
         for path in self.paths {
             let command = CliRequest::new()
+                .without_ini_overrides()
                 .build_lint(PathBuf::from(&path))
                 .map_err(|_| ExecutionError::ScriptNotFound(PathBuf::from(path)))?;
             let result = lint(command)?;
@@ -756,7 +757,8 @@ impl CommandAction {
     /// valid UTF-8, or [`CommandExecutionError::UnsupportedAction`] for
     /// [`CommandAction::Help`] and [`CommandAction::Serve`].
     pub fn prepare(self) -> Result<PreparedCommand, CommandExecutionError> {
-        let request = CliRequest::new();
+        // `CommandStartup::sapi_config` holds php-cli's settings, below `-d`.
+        let request = CliRequest::new().without_ini_overrides();
         match self {
             Self::Script { path, arguments } => {
                 let request = request.args(program_bytes(arguments)?);
@@ -1181,8 +1183,14 @@ impl CommandStartup {
         &self,
         php_binary: &Path,
     ) -> Result<ripht_php_sapi::SapiConfig, CommandConfigError> {
-        // php-cli flushes after every write.
-        let base = ripht_php_sapi::SapiConfig::new().ini_entry("implicit_flush", "1");
+        // php-cli's own settings (`HARDCODED_INI`), above php.ini and below `-d`.
+        let mut base = ripht_php_sapi::SapiConfig::new()
+            .ini_entry("implicit_flush", "1")
+            .ini_entry("max_execution_time", "0")
+            .ini_entry("max_input_time", "-1");
+        if ripht_php_sapi::PHP_VERSION_ID < 80500 {
+            base = base.ini_entry("register_argc_argv", "1");
+        }
 
         self.sapi_config_from(base, php_binary)
     }

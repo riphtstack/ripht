@@ -270,6 +270,14 @@ impl CliRequest {
         self
     }
 
+    /// Drops the PHP CLI defaults and every override added so far, leaving the
+    /// run with the engine's own settings.
+    #[must_use]
+    pub fn without_ini_overrides(mut self) -> Self {
+        self.ini_overrides.clear();
+        self
+    }
+
     /// Builds a `php -r` command that evaluates inline PHP code (without
     /// `<?php` tags). `__FILE__` reports `Command line code`.
     #[must_use]

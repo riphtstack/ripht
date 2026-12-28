@@ -991,6 +991,33 @@ fn runtime_behavior_matches_stock_php() {
 }
 
 #[test]
+fn defined_settings_match_stock_php() {
+    let probe = r#"foreach (["html_errors", "implicit_flush", "max_execution_time", "max_input_time", "register_argc_argv"] as $name) { $setting = ini_get_all()[$name]; echo $name, "=", $setting["local_value"], "|", $setting["global_value"], "\n"; }"#;
+    let script = tempfile::NamedTempFile::new().expect("script file");
+    fs::write(&script, format!("<?php {probe}")).expect("write script");
+    let defines = [
+        "-d",
+        "html_errors=1",
+        "-d",
+        "implicit_flush=0",
+        "-d",
+        "max_execution_time=5",
+        "-d",
+        "max_input_time=9",
+    ];
+
+    for defines in [&[][..], &defines] {
+        for program in [
+            &["-r", probe][..],
+            &[script.path().to_str().expect("UTF-8 script path")],
+        ] {
+            let (stock, ripht) = pair(&os(&[&["-n"][..], defines, program].concat()), None, None);
+            assert_same_streams(&stock, &ripht);
+        }
+    }
+}
+
+#[test]
 fn a_configured_output_buffer_matches_stock_php() {
     let directory = tempfile::tempdir().expect("working directory");
     let home = directory.path().join(".ripht-test-home");
