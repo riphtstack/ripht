@@ -2447,7 +2447,7 @@ async fn failed_shutdown_finalizes_after_later_successful_reap() {
         "stop failed".to_string(),
     );
     let mut completion = None;
-    pool.worker_exited_during_shutdown(identity, WorkerExit::Clean)
+    pool.worker_exited(identity, WorkerExit::Clean)
         .expect("later successful reap");
     let mut waiters = Vec::new();
     let mut abandoned_request_ids = Vec::new();
@@ -2490,7 +2490,7 @@ async fn graceful_shutdown_publishes_after_control_already_reaches_stopped() {
         std::time::Instant::now(),
     )
     .expect("graceful shutdown");
-    pool.worker_exited_during_shutdown(identity, WorkerExit::Clean)
+    pool.worker_exited(identity, WorkerExit::Clean)
         .expect("worker reap");
 
     assert_eq!(

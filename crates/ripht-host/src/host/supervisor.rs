@@ -1968,7 +1968,7 @@ where
                 self.stop_failures.resolve(record.intent.operation);
             }
             self.idle_since.remove(&slot_id);
-            if let Ok(action) = try_record_exit(&mut self.pool, identity, WorkerExit::Crash) {
+            if let Ok(action) = self.pool.worker_exited(identity, WorkerExit::Crash) {
                 report_exit(&self.facts, identity, WorkerExit::Crash, status);
                 apply_exit(
                     slot_id,
@@ -2332,7 +2332,7 @@ fn handle_run_rejected<P>(
     active_cancellations.remove(&expected.slot_id());
     idle_since.remove(&expected.slot_id());
     if pool.cleanup_pending(expected, lease.job.request_id).is_ok()
-        && let Ok(action) = try_record_exit(pool, expected, WorkerExit::Crash)
+        && let Ok(action) = pool.worker_exited(expected, WorkerExit::Crash)
     {
         apply_exit(expected.slot_id(), action, pending_spawns, operations);
     }
@@ -2468,7 +2468,7 @@ fn handle_exited<P>(identity: WorkerIdentity, exit: WorkerExit, context: ExitedC
         stop_failures.resolve(record.intent.operation);
     }
     idle_since.remove(&identity.slot_id());
-    if let Ok(action) = try_record_exit(pool, identity, exit) {
+    if let Ok(action) = pool.worker_exited(identity, exit) {
         apply_exit(identity.slot_id(), action, pending_spawns, operations);
     }
 }
@@ -2550,7 +2550,7 @@ async fn handle_request_finished<P>(
             }
             let _ = completion.send(Ok(()));
             if !child_live {
-                if let Ok(exit) = try_record_exit(pool, identity, WorkerExit::Recycled) {
+                if let Ok(exit) = pool.worker_exited(identity, WorkerExit::Recycled) {
                     apply_exit(identity.slot_id(), exit, pending_spawns, operations);
                 }
                 return;
@@ -2618,7 +2618,7 @@ async fn handle_request_finished<P>(
                 observer.mark_dispatch_terminal(Some(&error));
             }
             let _ = completion.send(Err(error));
-            if let Ok(action) = try_record_exit(pool, identity, WorkerExit::Crash) {
+            if let Ok(action) = pool.worker_exited(identity, WorkerExit::Crash) {
                 apply_exit(identity.slot_id(), action, pending_spawns, operations);
             }
         }
@@ -2768,7 +2768,7 @@ async fn handle_stopped<P>(event: StoppedEvent, context: StoppedContext<'_, P>) 
             stop_failures.resolve(operation);
         }
         idle_since.remove(&identity.slot_id());
-        if let Ok(action) = try_record_exit(pool, identity, exit) {
+        if let Ok(action) = pool.worker_exited(identity, exit) {
             apply_exit(identity.slot_id(), action, pending_spawns, operations);
         }
         return;
@@ -2795,18 +2795,6 @@ async fn handle_stopped<P>(event: StoppedEvent, context: StoppedContext<'_, P>) 
     };
     if let Err(retry_error) = send_stop(retry, slots, stopping).await {
         retry_error.record(retry, stop_failures);
-    }
-}
-
-fn try_record_exit<P>(
-    pool: &mut WorkerPool<Work<P>>,
-    identity: WorkerIdentity,
-    exit: WorkerExit,
-) -> Result<ExitAction, crate::PoolError> {
-    if pool.shutdown_snapshot().phase == ShutdownPhase::Running {
-        pool.worker_exited(identity, exit)
-    } else {
-        pool.worker_exited_during_shutdown(identity, exit)
     }
 }
 

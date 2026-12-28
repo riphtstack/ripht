@@ -112,11 +112,11 @@ impl WorkerSlot {
     fn is_serviceable(&self) -> bool {
         match self.status.state {
             WorkerState::Starting => self.restarts <= 1,
-            WorkerState::Idle | WorkerState::Leased | WorkerState::Stopping => true,
-            WorkerState::Draining
-            | WorkerState::Unavailable
-            | WorkerState::Waiting
-            | WorkerState::Dead => false,
+            WorkerState::Idle
+            | WorkerState::Leased
+            | WorkerState::Draining
+            | WorkerState::Stopping => true,
+            WorkerState::Unavailable | WorkerState::Waiting | WorkerState::Dead => false,
         }
     }
 
@@ -584,6 +584,7 @@ impl<T> WorkerPool<T> {
     }
 
     /// Records process exit and decides whether to start another generation.
+    /// A drain starts one while requests are queued, unless it needs a pause.
     ///
     /// # Errors
     ///
@@ -597,15 +598,56 @@ impl<T> WorkerPool<T> {
         worker: WorkerIdentity,
         exit: WorkerExit,
     ) -> Result<ExitAction, PoolError> {
-        self.record_worker_exit(worker, exit, true)
-    }
+        let restart = self.config.restart();
+        let phase = self.control.snapshot().phase;
+        let has_queued_jobs = !self.queue.is_empty();
+        let slot = self.slot_mut(worker.slot_id())?;
 
-    pub(crate) fn worker_exited_during_shutdown(
-        &mut self,
-        worker: WorkerIdentity,
-        exit: WorkerExit,
-    ) -> Result<ExitAction, PoolError> {
-        self.record_worker_exit(worker, exit, false)
+        if slot.status.generation != worker.generation()
+            || slot.status.pid != Some(worker.pid().get())
+        {
+            return Err(PoolError::InvalidWorkerIdentity);
+        }
+
+        slot.status.pid = None;
+        slot.active_request = None;
+        slot.requests_in_generation = 0;
+        slot.memory_recycle_pending = None;
+        slot.configuration_recycle_pending = false;
+        slot.host_recycle_pending = false;
+        slot.roll_pending = false;
+        let preserve_memory_streak = slot.memory_recycle_triggered
+            && matches!(exit, WorkerExit::Recycled | WorkerExit::Retired);
+        slot.memory_recycle_triggered = false;
+        if !preserve_memory_streak {
+            slot.memory_recycle_streak = 0;
+        }
+
+        if exit == WorkerExit::Recycled {
+            slot.restarts = 0;
+        }
+        let may_restart = match phase {
+            ShutdownPhase::Running => true,
+            ShutdownPhase::Draining => has_queued_jobs && slot.restarts == 0,
+            ShutdownPhase::Canceling | ShutdownPhase::Forced | ShutdownPhase::Stopped => false,
+        };
+        let should_restart = may_restart
+            && match (exit, restart) {
+                (WorkerExit::Retired, _) => false,
+                (WorkerExit::Recycled, _) | (_, RestartPolicy::Always) => true,
+                (WorkerExit::Crash, RestartPolicy::OnCrash) => true,
+                (WorkerExit::Clean | WorkerExit::Crash, RestartPolicy::Never)
+                | (WorkerExit::Clean, RestartPolicy::OnCrash) => false,
+            };
+
+        if should_restart {
+            slot.restart()
+        } else {
+            slot.status.state = WorkerState::Dead;
+            slot.retired = exit == WorkerExit::Retired;
+
+            Ok(ExitAction::Stop)
+        }
     }
 
     /// Marks the exact leased worker for replacement once its request completes.
@@ -777,62 +819,6 @@ impl<T> WorkerPool<T> {
         slot.status.state = WorkerState::Unavailable;
 
         Ok(())
-    }
-
-    fn record_worker_exit(
-        &mut self,
-        worker: WorkerIdentity,
-        exit: WorkerExit,
-        allow_restart: bool,
-    ) -> Result<ExitAction, PoolError> {
-        let restart = self.config.restart();
-        let phase = self.control.snapshot().phase;
-        let may_restart = phase == ShutdownPhase::Running
-            || (phase == ShutdownPhase::Draining && !self.queue.is_empty());
-        let slot = self.slot_mut(worker.slot_id())?;
-
-        if slot.status.generation != worker.generation()
-            || slot.status.pid != Some(worker.pid().get())
-        {
-            return Err(PoolError::InvalidWorkerIdentity);
-        }
-
-        slot.status.pid = None;
-        slot.active_request = None;
-        slot.requests_in_generation = 0;
-        slot.memory_recycle_pending = None;
-        slot.configuration_recycle_pending = false;
-        slot.host_recycle_pending = false;
-        slot.roll_pending = false;
-        let preserve_memory_streak = slot.memory_recycle_triggered
-            && matches!(exit, WorkerExit::Recycled | WorkerExit::Retired);
-        slot.memory_recycle_triggered = false;
-        if !preserve_memory_streak {
-            slot.memory_recycle_streak = 0;
-        }
-
-        let should_restart = allow_restart
-            && may_restart
-            && match (exit, restart) {
-                (WorkerExit::Retired, _) => false,
-                (WorkerExit::Recycled, _) | (_, RestartPolicy::Always) => true,
-                (WorkerExit::Crash, RestartPolicy::OnCrash) => true,
-                (WorkerExit::Clean | WorkerExit::Crash, RestartPolicy::Never)
-                | (WorkerExit::Clean, RestartPolicy::OnCrash) => false,
-            };
-
-        if should_restart {
-            if exit == WorkerExit::Recycled {
-                slot.restarts = 0;
-            }
-
-            slot.restart()
-        } else {
-            slot.status.state = WorkerState::Dead;
-            slot.retired = exit == WorkerExit::Retired;
-
-            Ok(ExitAction::Stop)
-        }
     }
 
     /// Stops admission and begins draining admitted work.
@@ -2205,6 +2191,32 @@ mod tests {
 
         assert_eq!(state(&pool, 0), WorkerState::Dead);
         assert_eq!(pool.start_waiting(0), Err(PoolError::InvalidState));
+    }
+
+    #[test]
+    fn a_drain_starts_no_worker_that_needs_a_pause() {
+        let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
+        let identity = ready(&mut pool);
+        pool.admit_reserved(Job {
+            request_id: 7,
+            payload: "queued",
+        })
+        .expect("queued job");
+        pool.request_shutdown_at(
+            ShutdownRequest::graceful().build().expect("shutdown"),
+            Instant::now(),
+        )
+        .expect("shutdown");
+        assert_eq!(
+            pool.worker_exited(identity, WorkerExit::Crash),
+            Ok(restart(2))
+        );
+        assert!(pool.has_serviceable_workers());
+
+        assert_eq!(fail_start(&mut pool, 2), ExitAction::Stop);
+
+        assert_eq!(state(&pool, 0), WorkerState::Dead);
+        assert!(!pool.has_serviceable_workers());
     }
 
     #[test]

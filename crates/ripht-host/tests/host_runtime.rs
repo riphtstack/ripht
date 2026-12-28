@@ -1291,6 +1291,62 @@ async fn a_failed_replacement_ends_the_roll_and_the_other_workers_keep_serving()
     }
 }
 
+fn drain() -> ShutdownRequest {
+    ShutdownRequest::graceful()
+        .drain(Duration::from_secs(5))
+        .deadline(Duration::from_secs(10))
+        .build()
+        .expect("shutdown")
+}
+
+#[tokio::test]
+async fn a_drain_answers_the_requests_queued_behind_its_only_worker() {
+    let temp = TempDir::new().expect("tempdir");
+    let (runtime, marker) = start_holding(&temp, 1).await;
+    let (held, _) = hold(&runtime, &marker).await;
+    let queued = ["/first", "/second"].map(|path| spawn_dispatch(&runtime, path));
+    wait_for_queue(&runtime, 2).await;
+
+    runtime
+        .control()
+        .request_shutdown(drain())
+        .await
+        .expect("drain");
+    release(&marker);
+
+    for request in [held].into_iter().chain(queued) {
+        let answer = request.await.expect("request task");
+        assert!(answer.is_ok(), "{answer:?}");
+    }
+    stop(&runtime).await;
+    assert_all_reaped(&marker);
+}
+
+#[tokio::test]
+async fn a_drain_replaces_a_crashed_worker_while_requests_are_queued() {
+    let temp = TempDir::new().expect("tempdir");
+    let (runtime, marker) = start_holding(&temp, 1).await;
+    let (held, _) = hold(&runtime, &marker).await;
+    let crash = spawn_dispatch(&runtime, "/crash");
+    wait_for_queue(&runtime, 1).await;
+    let queued = spawn_dispatch(&runtime, "/after-crash");
+    wait_for_queue(&runtime, 2).await;
+
+    runtime
+        .control()
+        .request_shutdown(drain())
+        .await
+        .expect("drain");
+    release(&marker);
+
+    assert!(held.await.expect("request task").is_ok());
+    assert!(crash.await.expect("request task").is_err());
+    let answer = queued.await.expect("request task");
+    assert!(answer.is_ok(), "{answer:?}");
+    stop(&runtime).await;
+    assert_all_reaped(&marker);
+}
+
 #[tokio::test]
 async fn a_drain_ends_a_roll_and_refuses_the_next() {
     let temp = TempDir::new().expect("tempdir");
@@ -1304,13 +1360,7 @@ async fn a_drain_ends_a_roll_and_refuses_the_next() {
 
     runtime
         .control()
-        .request_shutdown(
-            ShutdownRequest::graceful()
-                .drain(Duration::from_secs(5))
-                .deadline(Duration::from_secs(10))
-                .build()
-                .expect("shutdown"),
-        )
+        .request_shutdown(drain())
         .await
         .expect("drain");
 
