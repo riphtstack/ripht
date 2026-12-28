@@ -11,7 +11,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -530,7 +530,7 @@ impl From<ProcessIdentityError> for ProcessRegistryError {
 pub struct OwnedProcessRegistry {
     children: Mutex<HashMap<ProcessIdentity, Launched>>,
     sampler: Mutex<ProcessSampler>,
-    retention: OnceLock<retention::Owner>,
+    retention: retention::Owner,
 }
 
 impl Default for OwnedProcessRegistry {
@@ -538,7 +538,7 @@ impl Default for OwnedProcessRegistry {
         Self {
             children: Mutex::new(HashMap::new()),
             sampler: Mutex::new(ProcessSampler::default()),
-            retention: OnceLock::new(),
+            retention: retention::Owner::default(),
         }
     }
 }
@@ -561,12 +561,6 @@ impl OwnedProcessRegistry {
         &self,
         specification: ProcessLaunchSpec,
     ) -> Result<ProcessLaunch, ProcessRegistryError> {
-        let retention = self
-            .retention_owner()
-            .map_err(|source| ProcessRegistryError::Spawn {
-                program: specification.program.clone(),
-                source,
-            })?;
         let mut command = Command::new(&specification.program);
         let destination = if specification.capture_output {
             Stdio::piped
@@ -587,7 +581,8 @@ impl OwnedProcessRegistry {
             program: specification.program.clone(),
             source,
         })?;
-        let mut pending = PendingChild::new(retention::OwnedChild::new(leader, retention));
+        let mut pending =
+            PendingChild::new(retention::OwnedChild::new(leader, self.retention.clone()));
         let identity = match pending.child().identity() {
             Ok(identity) => identity,
             Err(error) => {
@@ -632,21 +627,6 @@ impl OwnedProcessRegistry {
         Ok(ProcessLaunch { identity, captured })
     }
 
-    fn retention_owner(&self) -> io::Result<retention::Owner> {
-        if let Some(owner) = self.retention.get() {
-            return Ok(owner.clone());
-        }
-
-        let prepared = retention::Owner::prepare()?;
-        let _ = self.retention.set(prepared);
-
-        Ok(self
-            .retention
-            .get()
-            .expect("retention owner initialized")
-            .clone())
-    }
-
     fn insert(&self, launched: Launched) -> Result<(), ProcessRegistryError> {
         self.insert_until(launched, cleanup::deadline())
     }
@@ -677,12 +657,12 @@ impl OwnedProcessRegistry {
 
     #[cfg(test)]
     pub(crate) fn pause_retention(
-        &self,
+        &mut self,
     ) -> (std::sync::mpsc::Sender<()>, Arc<thread::JoinHandle<()>>) {
         let (owner, release) = retention::Owner::paused().unwrap();
         let completed = owner.completion();
 
-        assert!(self.retention.set(owner).is_ok());
+        self.retention = owner;
 
         (release, completed)
     }
@@ -702,14 +682,21 @@ impl OwnedProcessRegistry {
             let _ = launched.child.signal(Recipient::Group, ProcessSignal::Kill);
         }
 
-        let (result, cleanup) = RetainedCleanup::pending();
+        let is_finished = children
+            .values()
+            .all(|launched| matches!(launched.retirement, Some(Ok(()))));
 
-        if let Some(owner) = self.retention.get().cloned() {
-            owner.registry(self, Box::new(completed), result);
-        } else {
+        // A worker may still have the child of a launch that failed.
+        if is_finished && !self.retention.has_worker() {
             completed();
-            let _ = result.send(Ok(()));
+
+            return RetainedCleanup::finished();
         }
+
+        let (result, cleanup) = RetainedCleanup::pending();
+        let owner = self.retention.clone();
+
+        owner.registry(self, Box::new(completed), result);
 
         cleanup
     }
@@ -1576,7 +1563,7 @@ mod tests {
                 .launch(ProcessLaunchSpec::new("sleep").arguments(["30"]))
                 .unwrap();
             let identity = launch.identity();
-            let completed = registry.retention.get().unwrap().completion();
+            let completed = registry.retention.completion();
             let mut children = registry.children.lock().unwrap();
             let child = children.get_mut(&identity).unwrap();
             let first = child
@@ -1611,7 +1598,7 @@ mod tests {
             .launch(ProcessLaunchSpec::new("sleep").arguments(["30"]))
             .unwrap();
         let identity = launch.identity();
-        let completed = registry.retention.get().unwrap().completion();
+        let completed = registry.retention.completion();
         let mut owned = registry.children.lock().unwrap().remove(&identity).unwrap();
         let error = owned
             .child
@@ -1740,7 +1727,7 @@ mod tests {
     fn child_outside_the_registry_has_no_authority() {
         let registry = OwnedProcessRegistry::default();
         let child = retirement_tests::sleeping();
-        let owner = retention::Owner::prepare().unwrap();
+        let owner = retention::Owner::default();
         let mut pending = PendingChild::new(retention::OwnedChild::new(child, owner));
         let identity = ProcessIdentity::read(pending.child().id())
             .expect("read child identity")

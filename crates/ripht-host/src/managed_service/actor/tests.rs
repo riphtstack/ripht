@@ -307,7 +307,7 @@ async fn unverified_cleanup_fails_completion_and_every_cleanup_subscriber() {
 async fn failed_cleanup_keeps_the_endpoint_and_unreaped_leader_until_worker_completion() {
     let (configuration, guard, endpoint) = guarded();
     let mut cleanup = guard.subscribe_cleanup();
-    let registry = OwnedProcessRegistry::default();
+    let mut registry = OwnedProcessRegistry::default();
     let (release, worker) = registry.pause_retention();
     let launched = registry.launch(configuration.launch).unwrap();
     let identity = launched.identity();

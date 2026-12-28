@@ -3,32 +3,34 @@
 //! backoff until every owned process group is verified exited and reaped.
 
 use std::ops::{Deref, DerefMut};
-use std::sync::mpsc;
+use std::sync::{OnceLock, mpsc};
 
 use super::*;
 
 const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(100);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(2);
 
-/// Prepared before spawn; this private receiver remains alive while any owner
-/// can transfer work. Fallible cleanup runs inside the worker's unwind fence.
-#[derive(Clone)]
+/// Hands work to a worker that starts with the first handover, so a program
+/// whose children all end in time runs no thread for them.
+#[derive(Clone, Default)]
 pub(super) struct Owner {
-    sender: mpsc::Sender<Work>,
-    _worker: Arc<thread::JoinHandle<()>>,
+    worker: Arc<OnceLock<Worker>>,
 }
 
-impl Owner {
-    pub(super) fn prepare() -> io::Result<Self> {
-        Self::prepare_with(None, None)
-    }
+/// Its thread runs until every owner is gone and its work is done. Fallible
+/// cleanup runs inside the thread's unwind fence.
+struct Worker {
+    sender: mpsc::Sender<Work>,
+    _thread: Arc<thread::JoinHandle<()>>,
+}
 
-    fn prepare_with(
+impl Worker {
+    fn start(
         gate: Option<mpsc::Receiver<()>>,
         retry_observer: Option<mpsc::Sender<Duration>>,
     ) -> io::Result<Self> {
         let (sender, receiver) = mpsc::channel::<Work>();
-        let worker = thread::Builder::new()
+        let thread = thread::Builder::new()
             .name("owned-retirement".to_owned())
             .spawn(move || {
                 if let Some(gate) = gate {
@@ -125,16 +127,39 @@ impl Owner {
 
         Ok(Self {
             sender,
-            _worker: Arc::new(worker),
+            _thread: Arc::new(thread),
         })
     }
+}
 
-    fn send(&self, work: Work) {
+impl Owner {
+    pub(super) fn has_worker(&self) -> bool {
+        self.worker.get().is_some()
+    }
+
+    fn worker(&self) -> io::Result<&Worker> {
+        if !self.has_worker() {
+            // A worker that lost to another thread's ends without work.
+            let _ = self.worker.set(Worker::start(None, None)?);
+        }
+
+        Ok(self.worker.get().expect("set above"))
+    }
+
+    fn send(&self, mut work: Work) {
+        let Ok(worker) = self.worker() else {
+            // The system has no thread left, so the caller makes the one
+            // attempt.
+            work.advance(true);
+
+            return;
+        };
+
         // The receiver exits only after every sender closes. No external
         // callback or fallible cleanup runs outside its unwind fence, so this
         // live sender proves that receiving custody is still available.
-        if self.sender.send(work).is_err() {
-            unreachable!("prepared retirement receiver outlives every sender");
+        if worker.sender.send(work).is_err() {
+            unreachable!("the retirement receiver outlives every sender");
         }
     }
 
@@ -152,22 +177,30 @@ impl Owner {
     }
 
     #[cfg(test)]
-    pub(super) fn paused() -> io::Result<(Self, mpsc::Sender<()>)> {
-        let (release, gate) = mpsc::channel();
-
-        Ok((Self::prepare_with(Some(gate), None)?, release))
+    fn with(worker: Worker) -> Self {
+        Self {
+            worker: Arc::new(OnceLock::from(worker)),
+        }
     }
 
     #[cfg(test)]
+    pub(super) fn paused() -> io::Result<(Self, mpsc::Sender<()>)> {
+        let (release, gate) = mpsc::channel();
+
+        Ok((Self::with(Worker::start(Some(gate), None)?), release))
+    }
+
+    /// Starts the worker if it hasn't, and returns its thread.
+    #[cfg(test)]
     pub(super) fn completion(&self) -> Arc<thread::JoinHandle<()>> {
-        self._worker.clone()
+        self.worker().unwrap()._thread.clone()
     }
 
     #[cfg(test)]
     fn observing_retries() -> io::Result<(Self, mpsc::Receiver<Duration>)> {
         let (observed, retries) = mpsc::channel();
 
-        Ok((Self::prepare_with(None, Some(observed))?, retries))
+        Ok((Self::with(Worker::start(None, Some(observed))?), retries))
     }
 
     #[cfg(test)]
@@ -476,7 +509,7 @@ mod tests {
 
     #[test]
     fn a_registry_acknowledgment_waits_for_earlier_partial_capture_retention() {
-        let owner = Owner::prepare().unwrap();
+        let owner = Owner::default();
         let completed = owner.completion();
         let child = retirement_tests::sleeping();
         let mut owned = OwnedChild::new(child, owner.clone());
@@ -529,7 +562,7 @@ mod tests {
 
     #[test]
     fn a_blocked_capture_does_not_starve_later_child_retirement() {
-        let owner = Owner::prepare().unwrap();
+        let owner = Owner::default();
         let completed = owner.completion();
         let (blocked_pid, release) = block_capture(&owner);
         let child = retirement_tests::sleeping();
@@ -595,7 +628,7 @@ mod tests {
 
     #[test]
     fn a_caught_advancement_panic_allows_later_and_retried_work_to_finish() {
-        let owner = Owner::prepare().unwrap();
+        let owner = Owner::default();
         let completed = owner.completion();
         let (recovered, recovery) = mpsc::channel();
         let (continued, continuation) = mpsc::channel();
@@ -614,7 +647,7 @@ mod tests {
 
     #[test]
     fn a_caught_completion_callback_panic_does_not_stop_the_worker() {
-        let owner = Owner::prepare().unwrap();
+        let owner = Owner::default();
         let completed = owner.completion();
         let (entered, callback) = mpsc::channel();
         let (continued, continuation) = mpsc::channel();

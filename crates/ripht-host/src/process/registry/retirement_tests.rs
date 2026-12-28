@@ -36,7 +36,7 @@ fn launched() -> (OwnedProcessRegistry, ProcessIdentity) {
 #[test]
 fn failed_retirement_is_sticky_and_never_restarts_verification() {
     let (registry, identity) = launched();
-    let completed = registry.retention.get().unwrap().completion();
+    let completed = registry.retention.completion();
     let mut children = registry.children.lock().unwrap();
     let child = children.get_mut(&identity).unwrap();
     let deadline = cleanup::deadline();
@@ -67,7 +67,7 @@ fn failed_retirement_is_sticky_and_never_restarts_verification() {
 #[test]
 fn an_interrupted_retirement_stays_failed() {
     let (registry, identity) = launched();
-    let completed = registry.retention.get().unwrap().completion();
+    let completed = registry.retention.completion();
     let mut owned = registry.children.lock().unwrap().remove(&identity).unwrap();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         owned.retire_with(cleanup::deadline(), |_, _| panic!("interrupt verification"))
@@ -87,7 +87,7 @@ fn an_interrupted_retirement_stays_failed() {
 
 #[test]
 fn partial_launch_guard_transfers_its_child_during_unwind() {
-    let owner = retention::Owner::prepare().unwrap();
+    let owner = retention::Owner::default();
     let completed = owner.completion();
     let mut identity = None;
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -222,7 +222,7 @@ fn a_handover_kills_the_child_before_the_worker_acts() {
 
 #[test]
 fn a_registry_handover_kills_its_children_before_the_worker_acts() {
-    let registry = OwnedProcessRegistry::default();
+    let mut registry = OwnedProcessRegistry::default();
     let (release, completed) = registry.pause_retention();
     let pid = registry
         .launch(ProcessLaunchSpec::new("sleep").arguments(["30"]))
@@ -279,7 +279,7 @@ fn a_signal_reaches_the_group_of_an_exited_leader() {
 #[test]
 fn a_child_reaped_by_other_code_is_not_signaled_and_ends_its_cleanup() {
     let (registry, identity) = launched();
-    let completed = registry.retention.get().unwrap().completion();
+    let completed = registry.retention.completion();
     let pid = identity.pid().get() as libc::pid_t;
 
     // SAFETY: `pid` is this fixture's unreaped child.
@@ -447,7 +447,7 @@ fn second_reader_spawn_failure_cleans_up_the_partial_launch() {
                 .capture_output(true),
         )
         .unwrap_err();
-    let completed = registry.retention.get().unwrap().completion();
+    let completed = registry.retention.completion();
 
     assert!(matches!(
         error,
@@ -518,10 +518,7 @@ fn poisoned_insertion_retains_the_child_and_failed_cleanup_result() {
     let (owner, release) = retention::Owner::paused().unwrap();
     let completed = owner.completion();
 
-    registry
-        .retention
-        .set(owner.clone())
-        .unwrap_or_else(|_| panic!("fresh retention owner"));
+    registry.retention = owner.clone();
 
     let child = sleeping();
     let pid = child.id();
@@ -576,7 +573,7 @@ fn normal_collection_does_not_accumulate_retirement_workers() {
     for _ in 0..8 {
         let (mut registry, _) = launched();
 
-        completed.push(registry.retention.get().unwrap().completion());
+        completed.push(registry.retention.completion());
 
         registry.cleanup().unwrap();
 
@@ -612,7 +609,7 @@ fn repeated_second_reader_failures_release_descriptors_and_workers() {
                 .is_err()
         );
 
-        let completed = registry.retention.get().unwrap().completion();
+        let completed = registry.retention.completion();
 
         drop(registry);
 
