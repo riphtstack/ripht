@@ -1172,28 +1172,18 @@ mod tests {
             ffi::ripht_tracer_clear_patterns();
         }
     }
-}
 
-/// Rust's mirror of the pattern ceiling matches what the matcher enforces.
-///
-/// The constant exists so a host can report the limit it hit; a mirror that
-/// drifts would report a number the engine does not use. Same reasoning as
-/// the layout self-checks above, and no PHP boot needed for either.
-#[test]
-fn the_pattern_ceiling_matches_the_engine() {
-    // SAFETY: reads a compile-time constant from the shim, touching no
-    // engine state and no request-scoped memory.
-    let engine = unsafe { ffi::ripht_tracer_max_patterns() };
+    #[test]
+    fn the_pattern_limits_match_c() {
+        // SAFETY: both read a compile-time constant.
+        let (patterns, segment) = unsafe {
+            (
+                ffi::ripht_tracer_max_patterns(),
+                ffi::ripht_tracer_pattern_segment_capacity(),
+            )
+        };
 
-    assert_eq!(engine as usize, MAX_TRACE_PATTERNS);
-}
-
-/// Rust's mirror of the segment capacity matches the C parser.
-#[test]
-fn the_pattern_segment_capacity_matches_the_engine() {
-    // SAFETY: reads a compile-time constant from the shim, touching no
-    // engine state and no request-scoped memory.
-    let engine = unsafe { ffi::ripht_tracer_pattern_segment_capacity() };
-
-    assert_eq!(engine as usize, TRACE_PATTERN_SEGMENT_CAPACITY);
+        assert_eq!(patterns as usize, MAX_TRACE_PATTERNS);
+        assert_eq!(segment as usize, TRACE_PATTERN_SEGMENT_CAPACITY);
+    }
 }
