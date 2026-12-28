@@ -7,7 +7,8 @@ use std::path::Path;
 use ripht_php_ast::{
     CodeNodeKind, DeclarationKind, DeclarationQuery, JsonSourceAdapter, NodeQuery, ReferenceKind,
     ReferenceQuery, SourceEngine, SourceFactKind, SourceFactPolicy, SourceFactQuery, TargetKind,
-    TokenQuery, TypeKind, TypeQuery, TypeQueryFilter, VendorScope, final_expression_range,
+    TokenQuery, TypeKind, TypeQuery, TypeQueryFilter, VendorScope, Visibility,
+    final_expression_range,
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -372,6 +373,30 @@ fn fact_names_match_the_class_an_import_names() {
         facts(SourceFactPolicy::default().injection_attribute("\\Inject")),
         []
     );
+}
+
+#[test]
+fn written_visibility_does_not_depend_on_modifier_order() {
+    let engine = SourceEngine::builder()
+        .worker_count(NonZeroUsize::MIN)
+        .fact_policy(SourceFactPolicy::default().injection_attribute("Inject"))
+        .build()
+        .expect("build source engine");
+    let payload = engine.parse(
+        br#"<?php class Model {
+            #[Inject] private(set) protected object $first;
+            #[Inject] protected private(set) object $second;
+        }"#,
+        Some("model.php"),
+    );
+    let visibility = payload
+        .source_facts
+        .iter()
+        .filter(|fact| fact.kind == SourceFactKind::InjectProperty)
+        .map(|fact| fact.visibility)
+        .collect::<Vec<_>>();
+
+    assert_eq!(visibility, [Some(Visibility::Protected); 2]);
 }
 
 #[test]
