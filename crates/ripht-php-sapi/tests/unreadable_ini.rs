@@ -68,6 +68,13 @@ const REFUSING: &[Case] = &[
         &[("user_agent", "'a"), ("date.timezone", "'UTC'")],
         "user_agent",
     ),
+    // The entries after a section heading belong to that section.
+    refused(&[("user_agent", "''\t[PATH=/x]")], "user_agent"),
+    refused(&[("user_agent", "''\t[HOST=x]")], "user_agent"),
+    // After a quoted value, a tab can start a second entry.
+    refused(&[("user_agent", "''\tnext=it's")], "user_agent"),
+    refused(&[("user_agent", "''\tnext=1'")], "user_agent"),
+    refused(&[("next", "it's")], "next"),
     // PHP knows the name that follows the bad entry from the one before it.
     refused(
         &[
@@ -89,6 +96,7 @@ const REFUSING: &[Case] = &[
         "a,b",
     ),
     starts(&[("error_reporting", "E_ALL & ~E_NOTICE")], "/default~1"),
+    starts(&[("user_agent", "''\tnext=1")], ""),
     starts(&[("extension", "absent")], "/default~1"),
     starts(&[("zend_extension", "absent")], "/default~1"),
 ];
@@ -103,6 +111,7 @@ const IGNORING: &[Case] = &[
         &[("user_agent", "a"), ("date.timezone", "b~1")],
         "a",
     ),
+    starts_without_the_rest(&[("user_agent", "''\t[PATH=/x]")], ""),
     starts(&[("user_agent", "'/logs/a~1'")], "/logs/a~1"),
 ];
 
