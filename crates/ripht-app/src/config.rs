@@ -1526,7 +1526,6 @@ pub fn parse_duration(value: &str) -> Option<Duration> {
     }
 }
 
-/// Writes a whole-millisecond duration in the largest unit that holds it exactly.
 fn valid_trace_patterns(patterns: &[String]) -> bool {
     patterns
         .iter()
