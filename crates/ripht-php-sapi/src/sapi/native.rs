@@ -135,6 +135,10 @@ impl Registrations {
             class::ensure_valid(self.classes)?;
         }
 
+        if crate::sapi::engine_init_attempted() {
+            return Err(crate::SapiError::AlreadyInitialized);
+        }
+
         crate::Engine::configure(
             config
                 .with_native_functions(self.functions)
