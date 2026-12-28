@@ -346,7 +346,7 @@ async fn prove_forked_workers() -> Outcome {
     a_replacement_worker_compiles_nothing(root.path()).await?;
     exec_workers_are_the_hosts_children_and_forked_ones_are_not(root.path()).await?;
     a_pool_whose_template_fails_answers_again_once_one_starts(root.path()).await?;
-    a_forked_worker_over_its_memory_limit_is_replaced(root.path()).await?;
+    a_forked_worker_over_its_memory_limit_stays_stopped_until_a_roll(root.path()).await?;
     a_kill_reaches_only_the_worker_it_names(root.path()).await?;
     a_lost_template_takes_its_workers_and_a_new_one_serves_new_code(root.path()).await?;
     workers_killed_while_compiling_leave_the_cache_whole(root.path()).await?;
@@ -494,7 +494,7 @@ async fn a_pool_whose_template_fails_answers_again_once_one_starts(root: &Path) 
     served.stop().await
 }
 
-async fn a_forked_worker_over_its_memory_limit_is_replaced(root: &Path) -> Outcome {
+async fn a_forked_worker_over_its_memory_limit_stays_stopped_until_a_roll(root: &Path) -> Outcome {
     let served = Pool {
         memory: Some(WorkerMemoryPolicy::new(
             NonZeroU64::MIN,
@@ -505,11 +505,16 @@ async fn a_forked_worker_over_its_memory_limit_is_replaced(root: &Path) -> Outco
     .start(root)
     .await?;
 
-    served
-        .wait_for_workers("a replacement for the worker", |workers| {
-            workers[0].generation.get() >= 2
+    let stopped = served
+        .wait_for_workers("the worker to stay stopped", |workers| {
+            workers[0].state == WorkerState::Dead
         })
-        .await?;
+        .await?[0]
+        .generation;
+    assert!(stopped.get() >= 3, "replaced twice first: {stopped}");
+
+    served.roll().await??;
+    assert!(served.workers()?[0].generation > stopped);
 
     served.stop().await
 }

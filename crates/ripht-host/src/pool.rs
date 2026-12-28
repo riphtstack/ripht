@@ -161,6 +161,9 @@ pub(crate) struct RollTally {
 #[derive(Default)]
 struct Roll {
     epoch: u64,
+    /// The epoch workers start in: `epoch`, or the one before while a roll
+    /// still prepares what its workers start with.
+    start_epoch: u64,
     max_unavailable: Option<NonZeroU32>,
 }
 
@@ -1012,6 +1015,42 @@ impl<T> WorkerPool<T> {
 
     pub(crate) fn roll_epoch(&self) -> u64 {
         self.roll.epoch
+    }
+
+    /// The epoch a worker started now belongs to.
+    pub(crate) fn start_epoch(&self) -> u64 {
+        self.roll.start_epoch
+    }
+
+    /// Records that workers now start in the latest roll's epoch.
+    pub(crate) fn roll_prepared(&mut self) {
+        self.roll.start_epoch = self.roll.epoch;
+    }
+
+    /// Whether a roll runs and may replace workers.
+    pub(crate) fn is_replacing(&self) -> bool {
+        self.roll.max_unavailable.is_some() && self.roll.start_epoch == self.roll.epoch
+    }
+
+    /// Starts every stale slot that has no worker: one waiting for its pause
+    /// to end, or stopped by its restart policy or memory limit.
+    pub(crate) fn roll_starts(&mut self) -> Vec<(u32, ExitAction)> {
+        let epoch = self.roll.epoch;
+
+        self.slots
+            .iter_mut()
+            .filter(|slot| {
+                slot.epoch < epoch
+                    && matches!(slot.status.state, WorkerState::Waiting | WorkerState::Dead)
+            })
+            .filter_map(|slot| {
+                slot.restarts = 0;
+                slot.memory_recycle_streak = 0;
+                slot.restart()
+                    .ok()
+                    .map(|action| (slot.status.slot_id, action))
+            })
+            .collect()
     }
 
     /// Stops selecting stale slots and clears every completion mark.
@@ -2427,24 +2466,55 @@ mod tests {
     }
 
     #[test]
-    fn retired_and_policy_stopped_slots_complete_a_roll() {
+    fn a_roll_starts_stopped_workers_before_it_stops_others() {
         let (mut pool, workers) = roll_pool(3, RestartPolicy::Never);
-        assert_eq!(
-            pool.worker_exited(workers[1], WorkerExit::Crash),
-            Ok(ExitAction::Stop)
-        );
-        assert_eq!(
-            pool.worker_exited(workers[2], WorkerExit::Retired),
-            Ok(ExitAction::Stop)
-        );
+        for (worker, exit) in [
+            (workers[1], WorkerExit::Crash),
+            (workers[2], WorkerExit::Retired),
+        ] {
+            assert_eq!(pool.worker_exited(worker, exit), Ok(ExitAction::Stop));
+        }
         let epoch = pool.begin_roll(NonZeroU32::MIN).expect("roll");
 
+        let starts = pool.roll_starts();
+
+        assert_eq!(starts, vec![(1, restart(2)), (2, restart(2))]);
+        assert!(pool.roll_starts().is_empty(), "each slot starts once");
+        assert!(pool.roll_stops().is_empty(), "two slots are out of service");
+        for worker in &workers[1..] {
+            let pid = NonZeroU32::new(worker.pid().get() + 1_000).expect("pid");
+            let generation = NonZeroU64::new(2).expect("generation");
+            pool.mark_ready_from(
+                WorkerIdentity::new(worker.slot_id(), generation, pid),
+                epoch,
+            )
+            .expect("ready");
+        }
         assert_eq!(pool.roll_stops(), vec![workers[0]]);
-        replace(&mut pool, workers[0], epoch);
+    }
+
+    #[test]
+    fn a_worker_that_stops_again_during_a_roll_completes_it() {
+        let (mut pool, workers) = roll_pool(2, RestartPolicy::Never);
+        let epoch = pool
+            .begin_roll(NonZeroU32::new(2).expect("budget"))
+            .expect("roll");
+        let replacements = workers
+            .iter()
+            .map(|worker| replace(&mut pool, *worker, epoch))
+            .collect::<Vec<_>>();
+        for (worker, exit) in [
+            (replacements[0], WorkerExit::Crash),
+            (replacements[1], WorkerExit::Retired),
+        ] {
+            assert_eq!(pool.worker_exited(worker, exit), Ok(ExitAction::Stop));
+        }
+
+        assert!(pool.roll_starts().is_empty());
         assert_eq!(
             pool.roll_progress(),
             Some(RollTally {
-                replaced: 1,
+                replaced: 0,
                 retired: 1,
                 stopped_by_policy: 1,
             })

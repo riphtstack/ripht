@@ -329,9 +329,6 @@ struct ActiveRoll {
     waiters: Vec<(tokio::time::Instant, RollResult)>,
     /// Template losses counted before the roll began.
     losses: u64,
-    /// New templates for the latest epoch are not yet published, so no
-    /// worker is replaced.
-    renewing: bool,
 }
 
 /// How a roll ended, for every caller waiting on it.
@@ -961,16 +958,17 @@ where
                 return;
             }
         };
-        let renewing = self
+        if !self
             .rolls
-            .prepare(&self.init, self.config.startup_timeout(), epoch);
+            .prepare(&self.init, self.config.startup_timeout(), epoch)
+        {
+            self.pool.roll_prepared();
+        }
         let losses = self.rolls.template_losses();
         let roll = self.rolls.active.get_or_insert_with(|| ActiveRoll {
             waiters: Vec::new(),
             losses,
-            renewing,
         });
-        roll.renewing = renewing;
         roll.waiters.push((tokio::time::Instant::now(), result));
     }
 
@@ -986,11 +984,24 @@ where
         match prepared.result {
             Ok(templates) => {
                 self.rolls.publish(templates);
-                if let Some(roll) = self.rolls.active.as_mut() {
-                    roll.renewing = false;
-                }
+                self.pool.roll_prepared();
             }
             Err(source) => self.end_roll(RollEnd::Failed { slot: None, source }),
+        }
+    }
+
+    /// Starts the slots a roll finds without a worker, with no pause.
+    fn start_missing_workers(&mut self) {
+        if !self.pool.is_replacing() {
+            return;
+        }
+        for (slot_id, action) in self.pool.roll_starts() {
+            apply_exit(
+                slot_id,
+                action,
+                &mut self.pending_spawns,
+                &mut self.operations,
+            );
         }
     }
 
@@ -1008,7 +1019,7 @@ where
             });
             return;
         }
-        if roll.renewing {
+        if !self.pool.is_replacing() {
             return;
         }
         if let Some(tally) = self.pool.roll_progress() {
@@ -1267,6 +1278,7 @@ where
             self.force_shutdown();
         }
         self.advance_shutdown();
+        self.start_missing_workers();
         prune_queued(&mut self.pool);
         if !self.pool.has_serviceable_workers() {
             fail_queued(&mut self.pool);
@@ -2118,8 +2130,8 @@ struct SlotEventContext<'a, P> {
     accepted_spawn: Option<&'a mut Option<WorkerIdentity>>,
 }
 
-/// Applies one slot event; returns the slot and error of a spawn the
-/// supervisor was waiting on that failed.
+/// Applies one slot event; returns the slot and error of a failed start that
+/// belongs to the latest roll.
 async fn apply_slot_event<P: Serialize + Send + Sync + 'static>(
     event: SlotEvent<P>,
     context: SlotEventContext<'_, P>,
@@ -2397,7 +2409,7 @@ struct SpawnFailedEvent {
 }
 
 /// Records and logs a failed spawn; returns its error when the supervisor was
-/// waiting on it.
+/// waiting on it and sent it in the latest roll's epoch.
 fn handle_spawn_failed<P>(
     event: SpawnFailedEvent,
     pool: &mut WorkerPool<Work<P>>,
@@ -2423,9 +2435,10 @@ fn handle_spawn_failed<P>(
             error.to_string(),
         );
     }
-    pending_spawns
+    let epoch = pending_spawns
         .get(&slot_id)
-        .filter(|intent| intent.operation == operation && intent.generation == generation)?;
+        .filter(|intent| intent.operation == operation && intent.generation == generation)?
+        .epoch;
     pending_spawns.remove(&slot_id);
 
     let mut retry_in = None;
@@ -2438,7 +2451,7 @@ fn handle_spawn_failed<P>(
         apply_exit(slot_id, action, pending_spawns, operations);
     }
     if matches!(error, RuntimeError::StartupInterrupted) {
-        return Some(error);
+        return None;
     }
     let (exit_code, signal) = match &error {
         RuntimeError::WorkerExitedBeforeReady(status) => exit_fields(*status),
@@ -2455,7 +2468,7 @@ fn handle_spawn_failed<P>(
         "worker {slot_id} failed to start: {error}"
     );
 
-    Some(error)
+    (epoch == pool.roll_epoch()).then_some(error)
 }
 
 struct ExitedContext<'a, P> {
@@ -2882,7 +2895,7 @@ fn flush_pending_spawns<P>(
         .collect::<Vec<_>>();
     for mut intent in ready {
         let slot_id = intent.slot_id;
-        intent.epoch = pool.roll_epoch();
+        intent.epoch = pool.start_epoch();
         let command = SlotCommand::Spawn {
             intent,
             trace_configuration: trace_configuration

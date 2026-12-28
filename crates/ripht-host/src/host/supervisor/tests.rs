@@ -30,8 +30,8 @@ use crate::traced_slots::TracedSlots;
 use crate::worker_memory::WorkerMemoryProbe;
 use crate::{
     FactPublisher, HostSnapshot, HostSnapshotCursor, HostSnapshotUnavailable, PoolConfig,
-    PoolConfigBuilder, RestartPolicy, ShutdownPhase, ShutdownRequest, WorkerCount, WorkerExit,
-    WorkerMemoryPolicy, WorkerState, fact_channel,
+    PoolConfigBuilder, RestartPolicy, RollError, RollOutcome, RollRequest, ShutdownPhase,
+    ShutdownRequest, WorkerCount, WorkerExit, WorkerMemoryPolicy, WorkerState, fact_channel,
 };
 use ripht_php_protocol::{HostDecision, HostRefusal, WorkerIdentity};
 #[cfg(unix)]
@@ -2326,6 +2326,72 @@ async fn a_shutdown_ends_the_pause_before_a_start_without_a_failure() {
         sent_spawn(&mut commands).map(|spawn| spawn.generation),
         None
     );
+}
+
+/// Asks for a roll and waits until it may replace workers.
+async fn begin_roll(
+    runtime: &mut SupervisorRuntime<(), ()>,
+) -> oneshot::Receiver<Result<RollOutcome, RollError>> {
+    let (result, answer) = oneshot::channel();
+    runtime.begin_roll(RollRequest::default(), result);
+    while !runtime.pool.is_replacing() {
+        runtime.receive_once().await;
+    }
+    runtime.maintain_runtime().await;
+
+    answer
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_roll_starts_a_waiting_slot_at_once_and_ends_when_that_start_fails() {
+    let (mut runtime, _senders, mut commands) = crashed_runtime().await;
+    let mut spawn = sent_spawn(&mut commands).expect("first replacement");
+    for pause in [100, 200].map(Duration::from_millis) {
+        fail_spawn(&mut runtime, spawn).await;
+        tokio::time::advance(pause).await;
+        runtime.maintain_runtime().await;
+        spawn = sent_spawn(&mut commands).expect("another start");
+    }
+    fail_spawn(&mut runtime, spawn).await;
+    let asked = tokio::time::Instant::now();
+
+    let mut answer = begin_roll(&mut runtime).await;
+
+    let rolled = sent_spawn(&mut commands).expect("a start for the roll");
+    assert_eq!(tokio::time::Instant::now(), asked, "no pause before it");
+    assert!(answer.try_recv().is_err(), "the roll waits for the start");
+    fail_spawn(&mut runtime, rolled).await;
+    assert!(matches!(
+        answer.try_recv(),
+        Ok(Err(RollError::ReplacementFailed { slot: Some(0), .. }))
+    ));
+    assert_eq!(
+        runtime.next_deadline(),
+        Some(tokio::time::Instant::now() + Duration::from_millis(100)),
+        "the pauses begin again after a roll"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_from_before_a_roll_that_fails_is_tried_again_by_the_roll() {
+    let (mut runtime, _senders, mut commands) = crashed_runtime().await;
+    let earlier = sent_spawn(&mut commands).expect("first replacement");
+    let mut answer = begin_roll(&mut runtime).await;
+    assert_eq!(
+        sent_spawn(&mut commands).map(|spawn| spawn.generation),
+        None
+    );
+
+    fail_spawn(&mut runtime, earlier).await;
+
+    assert!(answer.try_recv().is_err(), "the roll goes on");
+    let rolled = sent_spawn(&mut commands).expect("a start for the roll");
+    assert!(rolled.generation > earlier.generation);
+    fail_spawn(&mut runtime, rolled).await;
+    assert!(matches!(
+        answer.try_recv(),
+        Ok(Err(RollError::ReplacementFailed { slot: Some(0), .. }))
+    ));
 }
 
 #[tokio::test]

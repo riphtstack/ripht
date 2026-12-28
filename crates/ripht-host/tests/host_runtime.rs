@@ -850,6 +850,39 @@ async fn repeated_worker_rss_breaches_retire_the_slot() {
 }
 
 #[tokio::test]
+async fn a_roll_restarts_a_worker_stopped_for_memory() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let config = config_builder(1, 1, 10, Duration::from_secs(5), Duration::from_secs(5))
+        .worker_memory(
+            WorkerMemoryPolicy::new(NonZeroU64::MIN, Duration::from_millis(10))
+                .expect("memory policy"),
+        )
+        .build()
+        .expect("pool config");
+    let runtime = HostRuntime::<TestInit, TestRequest>::start(
+        config,
+        vec![command("normal", &marker)],
+        init("roll after a memory stop"),
+        resolver(&temp),
+    )
+    .await
+    .expect("runtime");
+    wait_for_state(&runtime, WorkerState::Dead).await;
+    let stopped = workers(&runtime)[0].generation;
+
+    runtime
+        .control()
+        .roll_workers(RollRequest::default())
+        .await
+        .expect("roll");
+
+    assert!(workers(&runtime)[0].generation > stopped);
+    stop(&runtime).await;
+    assert_all_reaped(&marker);
+}
+
+#[tokio::test]
 async fn active_worker_rss_breach_waits_for_request_done() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");

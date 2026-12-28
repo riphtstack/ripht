@@ -12,6 +12,9 @@
 //! - A fresh realpath cache, so swapping a deployment symlink into place takes
 //!   effect immediately.
 //!
+//! A roll also starts every slot that has no worker: one that waits to retry a
+//! failed start, and one stopped by the memory limit or its restart policy.
+//!
 //! Changes to Rust code, the worker command, or INI settings baked into the
 //! server startup init payload require restarting the server process.
 //!
@@ -93,14 +96,15 @@ impl RollOutcome {
         self.replaced
     }
 
-    /// Number of worker slots previously retired by the memory limit (left retired).
+    /// Number of worker slots whose new worker was stopped by the memory limit
+    /// before the roll ended.
     #[must_use]
     pub fn retired(&self) -> u32 {
         self.retired
     }
 
-    /// Number of worker slots left stopped due to [`RestartPolicy`](crate::RestartPolicy)
-    /// (including slots already stopped before the roll started).
+    /// Number of worker slots whose new worker exited before the roll ended and
+    /// stays stopped under [`RestartPolicy`](crate::RestartPolicy).
     #[must_use]
     pub fn stopped_by_policy(&self) -> u32 {
         self.stopped_by_policy
