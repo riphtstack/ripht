@@ -82,7 +82,7 @@ fn catalog_message(code: &str) -> Option<&'static str> {
         "selector_ambiguous" => "More than one PHP build matches that value.",
         "selector_invalid" => "Enter a PHP version or a valid build name.",
         "store_busy" => {
-            "Another Ripht command is changing your PHP builds. Try again when it ends."
+            "Another Ripht command is changing your PHP builds. Try again when it finishes."
         }
         "store_failed" => "Ripht couldn't read or save your PHP builds.",
         "recipe_invalid" => "The PHP build settings are invalid.",
@@ -1195,7 +1195,7 @@ mod tests {
         assert_eq!(problem.code, "store_busy");
         assert_eq!(
             problem.message(),
-            "Another Ripht command is changing your PHP builds. Try again when it ends."
+            "Another Ripht command is changing your PHP builds. Try again when it finishes."
         );
     }
 
