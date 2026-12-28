@@ -2390,7 +2390,9 @@ mod tests {
     fn a_path_that_names_no_file_reaches_the_app() {
         let long = format!("/{}", "a".repeat(300));
         let fixture = Fixture::front_controller();
+        link_file("loop.css", &fixture.public().join("loop.css"));
         for uri in [
+            "/loop.css",
             "/tags/c:drive",
             "/C:/secret",
             "/search/a%5Cb",

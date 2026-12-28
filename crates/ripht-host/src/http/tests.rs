@@ -950,6 +950,7 @@ async fn a_path_through_many_links_sends_the_file_that_was_checked() {
 async fn a_link_put_in_place_after_the_check_is_not_followed() {
     for policy in [SymlinkPolicy::Deny, SymlinkPolicy::DenyEscape] {
         for (replaced, target) in [
+            ("assets/app.css", ".env"),
             ("assets/app.css", "../.env"),
             ("assets/app.css", "../../outside.txt"),
             ("assets", ".git"),
@@ -960,6 +961,7 @@ async fn a_link_put_in_place_after_the_check_is_not_followed() {
             fs::create_dir(public.join(".git")).expect("hidden folder");
             fs::write(public.join(".git/app.css"), "secret").expect("hidden file");
             fs::write(public.join(".env"), "secret").expect("hidden file");
+            fs::write(public.join("assets/.env"), "secret").expect("hidden file");
             fs::write(public.join("../outside.txt"), "secret").expect("outside file");
             fs::rename(public.join(replaced), public.join("moved")).expect("move away");
             std::os::unix::fs::symlink(target, public.join(replaced)).expect("link");

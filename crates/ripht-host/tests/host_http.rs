@@ -4096,6 +4096,33 @@ async fn uploads_share_a_byte_budget() {
         .unwrap_or_else(|_| panic!("no upload was answered {status}"))
     };
 
+    // An upload in the queue still holds its bytes.
+    let active = tokio::spawn(request(address, "/ordinary-barrier"));
+    wait_for_marker(&marker, "ordinary_body").await;
+    let queued =
+        tokio::spawn(async move { request_body(address, "POST", "/upload", &[b'x'; 1024]).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while runtime.snapshot().expect("host snapshot").queued() != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("queued upload");
+    let refused = raw_request(
+        address,
+        "POST /small-upload HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 2\r\n\r\nab",
+    )
+    .await;
+    assert!(
+        refused.ends_with("server busy reading request bodies\n"),
+        "{refused}"
+    );
+    signal_marker(&marker, "ordinary_end");
+    for response in [active, queued] {
+        let response = response.await.expect("request task");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    }
+
     for ending in ["finished", "abandoned", "stalled"] {
         let mut large = tokio::net::TcpStream::connect(address)
             .await
@@ -4119,9 +4146,9 @@ async fn uploads_share_a_byte_budget() {
             "abandoned" => drop(large),
             _ => {
                 let mut response = String::new();
-                large
-                    .read_to_string(&mut response)
+                tokio::time::timeout(Duration::from_secs(5), large.read_to_string(&mut response))
                     .await
+                    .expect("a stalled upload times out")
                     .expect("timeout response");
                 assert!(response.starts_with("HTTP/1.1 408"), "{response}");
                 assert!(response.contains("\r\nconnection: close\r\n"), "{response}");
