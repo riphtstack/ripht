@@ -1287,6 +1287,8 @@ mod tests {
 
     #[test]
     fn cleanup_globals_clears_request_local_method_pointer() {
+        // SAFETY: no request runs in this test, and every pointer is a static
+        // string.
         unsafe {
             ffi::sapi_globals
                 .request_info

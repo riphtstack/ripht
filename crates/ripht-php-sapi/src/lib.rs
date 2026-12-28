@@ -219,7 +219,10 @@
 //! `use ripht_php_sapi::prelude::*;`.
 
 #![warn(missing_docs)]
-#![allow(static_mut_refs)]
+#![allow(
+    static_mut_refs,
+    reason = "PHP's globals are C statics, used only while the engine is held"
+)]
 
 /// Request builders that turn HTTP or CLI inputs into an [`crate::ExecutionContext`].
 pub mod adapters;

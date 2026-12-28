@@ -1211,6 +1211,8 @@ mod tests {
             .iter()
             .take_while(|entry| !entry.fname.is_null())
             .map(|entry| {
+                // SAFETY: every entry before the terminator names a C string
+                // that lives as long as the process.
                 unsafe { CStr::from_ptr(entry.fname) }
                     .to_string_lossy()
                     .into_owned()

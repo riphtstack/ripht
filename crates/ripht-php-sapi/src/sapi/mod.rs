@@ -1256,6 +1256,8 @@ impl Engine {
 
         let key_cstr = CString::new(key).ok()?;
 
+        // SAFETY: the entry keeps the engine started and other threads out, so
+        // the string PHP returns is copied before anything can change it.
         unsafe {
             let ptr = ffi::zend_ini_string(key_cstr.as_ptr(), key.len(), 0);
             if ptr.is_null() {

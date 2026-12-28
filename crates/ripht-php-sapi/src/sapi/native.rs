@@ -1041,6 +1041,8 @@ impl<'frame> Call<'frame> {
         };
 
         let primary = forget_panic_or_else(
+            // SAFETY: `return_value` is null or the slot PHP passed for this
+            // call, and `Call` holds the engine entry.
             catch_unwind(AssertUnwindSafe(|| unsafe {
                 set_value(return_value, &response)
             })),
@@ -1113,6 +1115,8 @@ impl<'frame> ZvalRef<'frame> {
 
     /// Returns the value's raw PHP type tag.
     pub fn kind(&self) -> u32 {
+        // SAFETY: the zval lives as long as `'frame`, PHP's call frame, as in
+        // every read below.
         unsafe { ffi::ripht_zval_type(self.value.as_ptr()) }
     }
 
@@ -1149,6 +1153,7 @@ impl<'frame> ZvalRef<'frame> {
             });
         }
 
+        // SAFETY: a live zval holding an int.
         Ok(unsafe { ffi::ripht_zval_long(self.value.as_ptr()) })
     }
 
@@ -1156,9 +1161,11 @@ impl<'frame> ZvalRef<'frame> {
     /// type is a [`NativeError::ValueTypeMismatch`].
     pub fn float(&self) -> NativeResult<f64> {
         match self.kind() {
+            // SAFETY: a live zval holding a float.
             ffi::IS_DOUBLE => {
                 Ok(unsafe { ffi::ripht_zval_double(self.value.as_ptr()) })
             }
+            // SAFETY: a live zval holding an int.
             ffi::IS_LONG => {
                 Ok(unsafe { ffi::ripht_zval_long(self.value.as_ptr()) as f64 })
             }
@@ -1184,17 +1191,14 @@ impl<'frame> ZvalRef<'frame> {
             });
         }
 
-        let ptr = unsafe { ffi::ripht_zval_string_ptr(self.value.as_ptr()) };
-        let len = unsafe { ffi::ripht_zval_string_len(self.value.as_ptr()) };
-
-        if ptr.is_null() && len != 0 {
-            return Err(NativeError::ValueTypeMismatch {
-                expected: "string",
-                actual: "null string pointer",
-            });
-        }
-
-        Ok(unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) })
+        // SAFETY: a live zval holding a string, whose bytes PHP neither moves
+        // nor frees during the call.
+        Ok(unsafe {
+            std::slice::from_raw_parts(
+                ffi::ripht_zval_string_ptr(self.value.as_ptr()).cast::<u8>(),
+                ffi::ripht_zval_string_len(self.value.as_ptr()),
+            )
+        })
     }
 
     /// Returns the value as UTF-8 text: non-strings are a
@@ -1220,12 +1224,10 @@ impl<'frame> ZvalRef<'frame> {
             ffi::IS_NULL => Ok(PhpValue::Null),
             ffi::IS_FALSE => Ok(PhpValue::Bool(false)),
             ffi::IS_TRUE => Ok(PhpValue::Bool(true)),
-            ffi::IS_LONG => Ok(PhpValue::Int(unsafe {
-                ffi::ripht_zval_long(self.value.as_ptr())
-            })),
-            ffi::IS_DOUBLE => Ok(PhpValue::Float(unsafe {
-                ffi::ripht_zval_double(self.value.as_ptr())
-            })),
+            ffi::IS_LONG => self.int().map(PhpValue::Int),
+            ffi::IS_DOUBLE => self
+                .float()
+                .map(PhpValue::Float),
             ffi::IS_STRING => Ok(PhpValue::String(self.bytes()?.to_vec())),
             ffi::IS_ARRAY => self.owned_array_at(depth + 1),
             ffi::IS_OBJECT => self.owned_map_at(depth + 1),
@@ -1236,13 +1238,15 @@ impl<'frame> ZvalRef<'frame> {
     }
 
     fn owned_array_at(&self, depth: usize) -> NativeResult<PhpValue> {
+        // SAFETY: a live zval holding an array.
+        let len = unsafe { ffi::ripht_array_len(self.value.as_ptr()) };
         let mut ctx = ArrayReadContext {
             depth,
-            result: Ok(Vec::with_capacity(unsafe {
-                ffi::ripht_array_len(self.value.as_ptr()) as usize
-            })),
+            result: Ok(Vec::with_capacity(len as usize)),
         };
 
+        // SAFETY: as above; `visit_array_value` casts the pointer back to
+        // `ctx`, which outlives the visit.
         let ok = unsafe {
             ffi::ripht_array_visit(
                 self.value.as_ptr(),
@@ -1259,6 +1263,7 @@ impl<'frame> ZvalRef<'frame> {
 
         let entries = ctx.result?;
 
+        // SAFETY: a live zval holding an array.
         if unsafe { ffi::ripht_array_is_list(self.value.as_ptr()) } != 0 {
             Ok(PhpValue::List(
                 entries
@@ -1272,17 +1277,20 @@ impl<'frame> ZvalRef<'frame> {
     }
 
     fn owned_map_at(&self, depth: usize) -> NativeResult<PhpValue> {
+        // SAFETY: a live zval holding an object.
         if unsafe { ffi::ripht_data_map_is_exact(self.value.as_ptr()) } == 0 {
             return Err(NativeError::UnsupportedType { actual: "object" });
         }
 
+        // SAFETY: a live zval holding a plain `stdClass` object.
+        let len = unsafe { ffi::ripht_data_map_len(self.value.as_ptr()) };
         let mut ctx = MapReadContext {
             depth,
-            result: Ok(Vec::with_capacity(unsafe {
-                ffi::ripht_data_map_len(self.value.as_ptr()) as usize
-            })),
+            result: Ok(Vec::with_capacity(len as usize)),
         };
 
+        // SAFETY: as above; `visit_map_value` casts the pointer back to `ctx`,
+        // which outlives the visit.
         let ok = unsafe {
             ffi::ripht_data_map_visit(
                 self.value.as_ptr(),
@@ -1437,12 +1445,19 @@ fn kind_name(kind: u32) -> &'static str {
     }
 }
 
+/// # Safety
+///
+/// `return_value` must be null or point to a writable zval.
 unsafe fn set_null(return_value: *mut ReturnValue) {
     if !return_value.is_null() {
+        // SAFETY: not null, so writable by this function's contract.
         unsafe { ffi::ripht_zval_set_null(return_value) };
     }
 }
 
+/// # Safety
+///
+/// As [`write_value`], except that `return_value` may be null.
 unsafe fn set_value(
     return_value: *mut ReturnValue,
     value: &PhpValue,
@@ -1453,6 +1468,7 @@ unsafe fn set_value(
 
     validate_value_depth(value, 0)?;
 
+    // SAFETY: not null; the rest is this function's contract.
     unsafe { write_value(return_value, value) }
 }
 
@@ -1673,6 +1689,8 @@ where
 fn write_fallback(return_value: *mut ReturnValue, fallback: &PhpValue) {
     debug_assert!(super::current_thread_holds_engine());
 
+    // SAFETY (both calls): `return_value` is null or the slot PHP passed for
+    // this call, and the callback holds the engine entry.
     let written = forget_panic_or_else(
         catch_unwind(AssertUnwindSafe(|| unsafe {
             set_value(return_value, fallback)
@@ -1690,94 +1708,85 @@ fn write_fallback(return_value: *mut ReturnValue, fallback: &PhpValue) {
     }
 }
 
+/// Writes `value` into `target`, building arrays and maps child by child.
+///
+/// # Safety
+///
+/// `target` must point to a writable zval that holds no value yet, and the
+/// caller must hold the engine entry.
 unsafe fn write_value(
     target: *mut ReturnValue,
     value: &PhpValue,
 ) -> NativeResult<()> {
-    match value {
-        PhpValue::Null => unsafe { ffi::ripht_zval_set_null(target) },
-        PhpValue::Bool(value) => unsafe {
-            ffi::ripht_zval_set_bool(target, u8::from(*value))
-        },
-        PhpValue::Int(value) => unsafe {
-            ffi::ripht_zval_set_long(target, *value)
-        },
-        PhpValue::Float(value) => unsafe {
-            ffi::ripht_zval_set_double(target, *value)
-        },
-        PhpValue::String(value) => unsafe {
-            ffi::ripht_zval_set_stringl(
+    // SAFETY: `target` is writable by this function's contract, and so is each
+    // `child`, a fresh zval of its own whose value the array takes over. Every
+    // byte pointer is read with its length and not kept.
+    unsafe {
+        match value {
+            PhpValue::Null => ffi::ripht_zval_set_null(target),
+            PhpValue::Bool(value) => {
+                ffi::ripht_zval_set_bool(target, u8::from(*value))
+            }
+            PhpValue::Int(value) => ffi::ripht_zval_set_long(target, *value),
+            PhpValue::Float(value) => {
+                ffi::ripht_zval_set_double(target, *value)
+            }
+            PhpValue::String(value) => ffi::ripht_zval_set_stringl(
                 target,
                 value
                     .as_ptr()
                     .cast::<c_char>(),
                 value.len(),
-            )
-        },
-        PhpValue::List(values) => {
-            unsafe { ffi::ripht_array_init(target, values.len() as u32) };
-            for value in values {
-                let mut child = uninit_zval();
-                unsafe { write_value(&mut child, value)? };
-                if unsafe { ffi::ripht_array_add_next_zval(target, &mut child) }
-                    == 0
-                {
-                    return Err(NativeError::ArrayWriteFailed);
+            ),
+            PhpValue::List(values) => {
+                ffi::ripht_array_init(target, values.len() as u32);
+                for value in values {
+                    let mut child = uninit_zval();
+                    write_value(&mut child, value)?;
+                    if ffi::ripht_array_add_next_zval(target, &mut child) == 0 {
+                        return Err(NativeError::ArrayWriteFailed);
+                    }
                 }
             }
-        }
-        PhpValue::Array(entries) => {
-            unsafe { ffi::ripht_array_init(target, entries.len() as u32) };
-            for (key, value) in entries {
-                let mut child = uninit_zval();
-                unsafe { write_value(&mut child, value)? };
-                match key {
-                    PhpKey::Index(index) => {
-                        if unsafe {
+            PhpValue::Array(entries) => {
+                ffi::ripht_array_init(target, entries.len() as u32);
+                for (key, value) in entries {
+                    let mut child = uninit_zval();
+                    write_value(&mut child, value)?;
+                    let added = match key {
+                        PhpKey::Index(index) => {
                             ffi::ripht_array_add_index_zval(
                                 target, *index, &mut child,
                             )
-                        } == 0
-                        {
-                            return Err(NativeError::ArrayWriteFailed);
                         }
-                    }
-                    PhpKey::String(key) => {
-                        if unsafe {
-                            ffi::ripht_array_add_assoc_zval(
-                                target,
-                                key.as_ptr().cast::<c_char>(),
-                                key.len(),
-                                &mut child,
-                            )
-                        } == 0
-                        {
-                            return Err(NativeError::ArrayWriteFailed);
-                        }
+                        PhpKey::String(key) => ffi::ripht_array_add_assoc_zval(
+                            target,
+                            key.as_ptr().cast::<c_char>(),
+                            key.len(),
+                            &mut child,
+                        ),
+                    };
+                    if added == 0 {
+                        return Err(NativeError::ArrayWriteFailed);
                     }
                 }
             }
-        }
-        PhpValue::Map(entries) => {
-            if unsafe { ffi::ripht_data_map_init(target, entries.len() as u32) }
-                == 0
-            {
-                return Err(NativeError::MapWriteFailed);
-            }
-
-            for (key, value) in entries {
-                let mut child = uninit_zval();
-                unsafe { write_value(&mut child, value)? };
-                if unsafe {
-                    ffi::ripht_data_map_add_zval(
+            PhpValue::Map(entries) => {
+                if ffi::ripht_data_map_init(target, entries.len() as u32) == 0 {
+                    return Err(NativeError::MapWriteFailed);
+                }
+                for (key, value) in entries {
+                    let mut child = uninit_zval();
+                    write_value(&mut child, value)?;
+                    if ffi::ripht_data_map_add_zval(
                         target,
                         key.as_ptr().cast::<c_char>(),
                         key.len(),
                         &mut child,
-                    )
-                } == 0
-                {
-                    return Err(NativeError::MapWriteFailed);
+                    ) == 0
+                    {
+                        return Err(NativeError::MapWriteFailed);
+                    }
                 }
             }
         }
