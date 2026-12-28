@@ -21,7 +21,7 @@
 //!   supervision, rolling reloads, held SSE streams, host calls, and graceful
 //!   shutdown.
 //! - `php-build` (macOS, Linux, and Windows; implies `http`): loads and
-//!   verifies immutable PHP runtime bundles via `PhpBuild`.
+//!   verifies immutable PHP builds via `PhpBuild`.
 //! - `watch`: filesystem change watching via the `watch` module.
 //!
 //! With `default-features = false`, this crate compiles only the process layer

@@ -406,9 +406,9 @@ impl WorkerCommand {
         Ok(self)
     }
 
-    /// Creates a hermetic worker command from a validated runtime bundle.
+    /// Creates a hermetic worker command from a validated PHP build.
     ///
-    /// The bundle owns path and digest validation; callers cannot substitute
+    /// The PHP build owns path and digest validation; callers cannot substitute
     /// an arbitrary worker path while retaining the profile identity. A Windows
     /// worker keeps the host's `SystemRoot`, without which PHP's curl extension
     /// fails to start.
