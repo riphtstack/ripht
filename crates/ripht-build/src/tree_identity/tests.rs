@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{self, Cursor, Read};
+use std::io::{self, Cursor, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::UnixListener;
@@ -18,9 +18,11 @@ use std::sync::{Arc, Barrier};
 
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
+use sha2::{Digest, Sha256};
 
-use super::archive::{BLOCK_BYTES, HeaderSpec, encode_header, seal_checksum, write_entries};
-use super::path::{PathRegistry, parse_archive_path, validate_component};
+use super::archive::{BLOCK_BYTES, HeaderSpec, TreeArchiveIdentity, encode_header, seal_checksum};
+use super::extract::ExtractedTree;
+use super::path::{EntryKind, PathRegistry, TreeEntry, parse_archive_path, validate_component};
 use super::scan::{open_directory, scan_tree, unsupported_kind};
 use super::*;
 use crate::rename_noreplace::rename_directory_noreplace;
@@ -38,6 +40,17 @@ const LIMITS: TreeLimits = TreeLimits {
     max_file_bytes: 1 << 20,
     max_total_bytes: 8 << 20,
 };
+
+const LEADING: LeadingMember<'static> = LeadingMember {
+    name: "leading.json",
+    bytes: b"{\"note\":1}",
+};
+const LEADING_SPEC: LeadingSpec<'static> = LeadingSpec {
+    name: LEADING.name,
+    max_bytes: 1024,
+};
+/// Archive bytes [`LEADING`] takes: its header and one block of content.
+const LEADING_BYTES: usize = 2 * BLOCK_BYTES;
 
 static TEST_DIRECTORY_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -160,13 +173,27 @@ fn build_long(root: &Path, levels: usize) {
 
 fn archive_of_tree(root: &Path) -> (Vec<u8>, TreeArchiveIdentity) {
     let mut bytes = Vec::new();
-    let identity = write_archive(root, &LIMITS, &mut bytes).unwrap();
+    let identity = write_tree(root, &mut bytes).unwrap();
 
     (bytes, identity)
 }
 
-fn extract_bytes(bytes: &[u8], destination: &Path) -> Result<ExtractedTree, TreeIdentityError> {
-    extract_archive(Cursor::new(bytes.to_vec()), destination, &LIMITS)
+fn write_tree(root: &Path, out: impl Write) -> Result<TreeArchiveIdentity, TreeIdentityError> {
+    ScannedTree::open(root, &[], &LIMITS)?.write_archive(&LEADING, out)
+}
+
+/// SHA-256 of the archive after its leading member, which the golden vectors
+/// leave out.
+fn tree_part_sha256(archive: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(&archive[LEADING_BYTES..]))
+}
+
+fn extract_tree(
+    archive: impl Read,
+    destination: &Path,
+    limits: &TreeLimits,
+) -> Result<ExtractedTree, TreeIdentityError> {
+    extract_archive(archive, destination, limits, &LEADING_SPEC).map(|(_, tree)| tree)
 }
 
 // ---------------------------------------------------------------------------
@@ -254,8 +281,13 @@ fn pax_file(path: &[u8], content: &[u8]) -> Vec<u8> {
     bytes
 }
 
-fn ok_entry() -> Vec<u8> {
-    file("ok.txt", b"data")
+fn leading_entry() -> Vec<u8> {
+    file(LEADING.name, LEADING.bytes)
+}
+
+/// The leading member and `ok.txt`.
+fn valid_start() -> Vec<u8> {
+    [leading_entry(), file("ok.txt", b"data")].concat()
 }
 
 fn terminate(mut bytes: Vec<u8>) -> Vec<u8> {
@@ -264,9 +296,9 @@ fn terminate(mut bytes: Vec<u8>) -> Vec<u8> {
     bytes
 }
 
-/// A well-formed archive of `ok.txt` followed by `parts`.
+/// The leading member, `ok.txt` and `parts`, with the end-of-archive marker.
 fn archive_of(parts: &[Vec<u8>]) -> Vec<u8> {
-    let mut bytes = ok_entry();
+    let mut bytes = valid_start();
 
     for part in parts {
         bytes.extend_from_slice(part);
@@ -347,12 +379,12 @@ fn sparse_entry(path: &str) -> Vec<u8> {
 }
 
 fn hostile_cases() -> Vec<Case> {
-    let mut corrupt = ok_entry();
+    let mut corrupt = valid_start();
 
-    corrupt[0] ^= 0x55;
+    corrupt[LEADING_BYTES] ^= 0x55;
 
     let truncated_content = {
-        let mut bytes = ok_entry();
+        let mut bytes = valid_start();
         let mut header = raw(b"cut.bin", b'0', 0o644, &[7; 100]);
 
         header.truncate(BLOCK_BYTES + 10);
@@ -361,7 +393,7 @@ fn hostile_cases() -> Vec<Case> {
         bytes
     };
     let truncated_padding = {
-        let mut bytes = ok_entry();
+        let mut bytes = valid_start();
         let mut entry = raw(b"cut.bin", b'0', 0o644, b"data");
 
         entry.truncate(BLOCK_BYTES + 4);
@@ -370,13 +402,13 @@ fn hostile_cases() -> Vec<Case> {
         bytes
     };
     let truncated_header = {
-        let mut bytes = ok_entry();
+        let mut bytes = valid_start();
 
         bytes.extend_from_slice(&raw(b"cut.bin", b'0', 0o644, b"")[..100]);
 
         bytes
     };
-    let mut trailing = terminate(ok_entry());
+    let mut trailing = terminate(valid_start());
 
     trailing.extend_from_slice(b"junk");
 
@@ -548,13 +580,13 @@ fn hostile_cases() -> Vec<Case> {
         ),
         raw_case(
             "no end-of-archive marker",
-            ok_entry(),
+            valid_start(),
             variant!(TreeIdentityError::MissingTerminator),
         ),
         raw_case(
             "one end-of-archive block",
             {
-                let mut bytes = ok_entry();
+                let mut bytes = valid_start();
 
                 bytes.extend_from_slice(&[0; BLOCK_BYTES]);
 
@@ -647,9 +679,8 @@ fn golden_tree_digest_and_archive_match_the_independent_vectors() {
     let (bytes, identity) = archive_of_tree(root.path());
 
     assert_eq!(identity.tree_sha256, GOLDEN_TREE_SHA256);
-    assert_eq!(identity.tar_sha256, GOLDEN_TAR_SHA256);
-    assert_eq!(identity.entries, 6);
-    assert_eq!(bytes.len(), GOLDEN_TAR_BYTES);
+    assert_eq!(tree_part_sha256(&bytes), GOLDEN_TAR_SHA256);
+    assert_eq!(bytes.len(), LEADING_BYTES + GOLDEN_TAR_BYTES);
     assert_eq!(
         tree_sha256(root.path(), &LIMITS).unwrap(),
         GOLDEN_TREE_SHA256
@@ -665,8 +696,8 @@ fn long_path_tree_uses_the_ustar_prefix_field_and_matches_the_vectors() {
     let (bytes, identity) = archive_of_tree(root.path());
 
     assert_eq!(identity.tree_sha256, LONG_TREE_SHA256);
-    assert_eq!(identity.tar_sha256, LONG_TAR_SHA256);
-    assert_eq!(bytes.len(), LONG_TAR_BYTES);
+    assert_eq!(tree_part_sha256(&bytes), LONG_TAR_SHA256);
+    assert_eq!(bytes.len(), LEADING_BYTES + LONG_TAR_BYTES);
 }
 
 #[test]
@@ -675,7 +706,7 @@ fn paths_beyond_the_ustar_fields_are_unarchivable_but_still_have_a_digest() {
 
     build_long(root.path(), 4);
 
-    let error = write_archive(root.path(), &LIMITS, io::sink()).unwrap_err();
+    let error = write_tree(root.path(), io::sink()).unwrap_err();
 
     assert!(
         matches!(
@@ -734,6 +765,7 @@ fn archive_headers_are_normalized_and_directories_are_explicit() {
     assert_eq!(
         seen,
         vec![
+            (LEADING.name.to_owned(), b'0', 0o644),
             ("dir/".to_owned(), b'5', 0o755),
             ("plain.txt".to_owned(), b'0', 0o644),
             ("tool.sh".to_owned(), b'0', 0o755),
@@ -836,8 +868,8 @@ fn the_executable_bit_changes_the_digest_and_the_archive_mode() {
 
     assert_ne!(plain.tree_sha256, exec.tree_sha256);
     assert_ne!(plain.tar_sha256, exec.tar_sha256);
-    assert_eq!(&plain_bytes[100..107], b"0000644");
-    assert_eq!(&exec_bytes[100..107], b"0000755");
+    assert_eq!(&plain_bytes[LEADING_BYTES..][100..107], b"0000644");
+    assert_eq!(&exec_bytes[LEADING_BYTES..][100..107], b"0000755");
 }
 
 #[test]
@@ -881,10 +913,10 @@ fn freezing_a_tree_read_only_does_not_change_its_identity() {
     build_golden(root.path());
     make_tree_read_only(root.path()).unwrap();
 
-    let (_, identity) = archive_of_tree(root.path());
+    let (bytes, identity) = archive_of_tree(root.path());
 
     assert_eq!(identity.tree_sha256, GOLDEN_TREE_SHA256);
-    assert_eq!(identity.tar_sha256, GOLDEN_TAR_SHA256);
+    assert_eq!(tree_part_sha256(&bytes), GOLDEN_TAR_SHA256);
 }
 
 #[test]
@@ -907,12 +939,11 @@ fn a_file_changed_after_the_scan_is_refused() {
 
     write_file(root.path(), "f", b"abc", 0o644);
 
-    let directory = open_directory(root.path()).unwrap();
-    let entries = scan_tree(&directory, &LIMITS).unwrap();
+    let tree = ScannedTree::open(root.path(), &[], &LIMITS).unwrap();
 
     write_file(root.path(), "f", b"abcdef", 0o644);
 
-    let grown = write_entries(&directory, &entries, io::sink()).unwrap_err();
+    let grown = tree.write_archive(&LEADING, io::sink()).unwrap_err();
 
     assert!(
         matches!(grown, TreeIdentityError::ChangedDuringRead { .. }),
@@ -921,7 +952,7 @@ fn a_file_changed_after_the_scan_is_refused() {
 
     write_file(root.path(), "f", b"abc", 0o755);
 
-    let flipped = write_entries(&directory, &entries, io::sink()).unwrap_err();
+    let flipped = tree.write_archive(&LEADING, io::sink()).unwrap_err();
 
     assert!(
         matches!(flipped, TreeIdentityError::ChangedDuringRead { .. }),
@@ -1252,10 +1283,9 @@ fn extraction_reproduces_the_tree_and_normalizes_modes() {
     make_tree_read_only(source.path()).unwrap();
 
     let (bytes, identity) = archive_of_tree(source.path());
-    let extracted = extract_bytes(&bytes, destination.path()).unwrap();
+    let extracted = extract_tree(&bytes[..], destination.path(), &LIMITS).unwrap();
 
     assert_eq!(extracted.tree_sha256, identity.tree_sha256);
-    assert_eq!(extracted.entries, identity.entries);
     assert_eq!(mode_of(&destination.join("top.txt")), 0o644);
     assert_eq!(mode_of(&destination.join("docs/readme.txt")), 0o644);
     assert_eq!(mode_of(&destination.join("bin/run")), 0o755);
@@ -1272,10 +1302,8 @@ fn extracting_the_golden_archive_yields_the_golden_digest() {
     build_golden(source.path());
 
     let (bytes, _) = archive_of_tree(source.path());
-    let extracted = extract_bytes(&bytes, destination.path()).unwrap();
+    let extracted = extract_tree(&bytes[..], destination.path(), &LIMITS).unwrap();
 
-    assert_eq!(extracted.tree_sha256, GOLDEN_TREE_SHA256);
-    assert_eq!(extracted.entries, 6);
     extracted.require_tree_sha256(GOLDEN_TREE_SHA256).unwrap();
 }
 
@@ -1294,7 +1322,7 @@ fn extraction_resolves_long_names_before_validating_them() {
     ] {
         let destination = TestDirectory::new(&format!("long-{label}"));
         let expected = TestDirectory::new(&format!("long-{label}-expected"));
-        let mut parts = Vec::new();
+        let mut parts = vec![leading_entry()];
         let mut prefix = String::new();
 
         for component in &components[..3] {
@@ -1309,7 +1337,7 @@ fn extraction_resolves_long_names_before_validating_them() {
 
         build_long(expected.path(), 4);
 
-        let extracted = extract_archive(
+        let extracted = extract_tree(
             Cursor::new(terminate(parts.concat())),
             destination.path(),
             &LIMITS,
@@ -1348,7 +1376,7 @@ fn hostile_corpus_is_refused_without_touching_anything_outside() {
         fs::create_dir(&witness).unwrap();
         fs::write(witness.join("sentinel"), b"untouched").unwrap();
 
-        let error = extract_archive(Cursor::new(case.bytes), &destination, &case.limits)
+        let error = extract_tree(Cursor::new(case.bytes), &destination, &case.limits)
             .expect_err(case.label);
 
         assert!((case.matches)(&error), "{}: {error:?}", case.label);
@@ -1388,7 +1416,7 @@ fn a_traversal_entry_never_creates_its_target() {
 
     let bytes = archive_of(&[file("../escaped.txt", b"x"), file("ignored", b"x")]);
 
-    extract_archive(Cursor::new(bytes), &destination, &LIMITS).unwrap_err();
+    extract_tree(Cursor::new(bytes), &destination, &LIMITS).unwrap_err();
 
     assert!(!scratch.join("escaped.txt").exists());
 }
@@ -1402,7 +1430,7 @@ fn a_failed_extraction_removes_directories_it_created() {
         file("../evil", b"x"),
     ]);
 
-    extract_archive(Cursor::new(bytes), destination.path(), &LIMITS).unwrap_err();
+    extract_tree(Cursor::new(bytes), destination.path(), &LIMITS).unwrap_err();
 
     assert!(names(destination.path()).is_empty());
 }
@@ -1413,7 +1441,7 @@ fn extraction_refuses_a_non_empty_destination_and_leaves_it_alone() {
 
     write_file(destination.path(), "existing.txt", b"mine", 0o644);
 
-    let error = extract_bytes(&archive_of(&[]), destination.path()).unwrap_err();
+    let error = extract_tree(&archive_of(&[])[..], destination.path(), &LIMITS).unwrap_err();
 
     assert!(matches!(
         error,
@@ -1429,55 +1457,16 @@ fn extraction_refuses_a_symlinked_destination() {
     fs::create_dir(scratch.join("real")).unwrap();
     symlink(scratch.join("real"), scratch.join("alias")).unwrap();
 
-    let error = extract_bytes(&archive_of(&[]), &scratch.join("alias")).unwrap_err();
+    let error = extract_tree(&archive_of(&[])[..], &scratch.join("alias"), &LIMITS).unwrap_err();
 
     assert!(matches!(error, TreeIdentityError::UnsafeRoot { .. }));
     assert!(names(&scratch.join("real")).is_empty());
 }
 
 #[test]
-fn digest_mismatch_is_typed_and_removes_the_output() {
-    let source = TestDirectory::new("mismatch-source");
-    let destination = TestDirectory::new("mismatch-destination");
-
-    build_golden(source.path());
-
-    let (bytes, _) = archive_of_tree(source.path());
-    let wrong = "0".repeat(64);
-    let error = extract_archive_expecting(
-        Cursor::new(bytes.clone()),
-        destination.path(),
-        &LIMITS,
-        &wrong,
-    )
-    .unwrap_err();
-
-    match error {
-        TreeIdentityError::DigestMismatch { expected, actual } => {
-            assert_eq!(expected, wrong);
-            assert_eq!(actual, GOLDEN_TREE_SHA256);
-        }
-        other => panic!("{other:?}"),
-    }
-    assert!(names(destination.path()).is_empty());
-
-    let extracted = extract_archive_expecting(
-        Cursor::new(bytes),
-        destination.path(),
-        &LIMITS,
-        GOLDEN_TREE_SHA256,
-    )
-    .unwrap();
-
-    assert_eq!(extracted.entries, 6);
-    assert!(destination.join("bin/run").exists());
-}
-
-#[test]
 fn the_digest_helper_reports_both_values() {
     let tree = ExtractedTree {
         tree_sha256: "a".repeat(64),
-        entries: 1,
         files: 1,
     };
 
@@ -1535,8 +1524,8 @@ const SMALL_LIMITS: TreeLimits = TreeLimits {
 fn a_giant_long_name_or_extended_header_record_is_capped_before_it_is_buffered() {
     for (label, typeflag) in [("gnu long name", b'L'), ("pax extended header", b'x')] {
         let destination = TestDirectory::new("giant-record");
-        let error = extract_archive(
-            giant_record(typeflag, 256 << 20),
+        let error = extract_tree(
+            Cursor::new(leading_entry()).chain(giant_record(typeflag, 256 << 20)),
             destination.path(),
             &SMALL_LIMITS,
         )
@@ -1573,12 +1562,8 @@ fn a_giant_long_name_or_extended_header_record_is_capped_before_it_is_buffered()
 #[test]
 fn an_archive_within_its_byte_cap_is_not_refused_for_size() {
     let destination = TestDirectory::new("within-cap");
-    let mut bytes = gnu_long_file("a".repeat(200).as_bytes(), b"data");
-
-    bytes.extend(ok_entry());
-
-    let bytes = terminate(bytes);
-    let tree = extract_archive(Cursor::new(bytes), destination.path(), &SMALL_LIMITS).unwrap();
+    let bytes = archive_of(&[gnu_long_file("a".repeat(200).as_bytes(), b"data")]);
+    let tree = extract_tree(&bytes[..], destination.path(), &SMALL_LIMITS).unwrap();
 
     assert_eq!(tree.files, 2);
 }
@@ -1593,9 +1578,9 @@ fn an_interrupted_stream_leaves_a_clean_destination() {
     let (bytes, _) = archive_of_tree(source.path());
     let reader = FailingReader {
         inner: Cursor::new(bytes),
-        remaining: 2_000,
+        remaining: 3_000,
     };
-    let error = extract_archive(reader, destination.path(), &LIMITS).unwrap_err();
+    let error = extract_tree(reader, destination.path(), &LIMITS).unwrap_err();
 
     assert!(
         matches!(error, TreeIdentityError::ArchiveRead(_)),
@@ -1610,14 +1595,15 @@ fn archive_writing_enforces_limits() {
 
     build_golden(root.path());
 
-    let error = write_archive(
+    let error = ScannedTree::open(
         root.path(),
+        &[],
         &TreeLimits {
             max_entries: 2,
             ..LIMITS
         },
-        io::sink(),
     )
+    .map(drop)
     .unwrap_err();
 
     assert!(matches!(
@@ -1656,7 +1642,7 @@ fn concurrent_publishers_leave_one_winner_and_the_losers_reuse_it() {
 
                 scope.spawn(move || {
                     fs::create_dir(&stage).unwrap();
-                    extract_archive(Cursor::new(bytes.as_slice()), &stage, &LIMITS).unwrap();
+                    extract_tree(Cursor::new(bytes.as_slice()), &stage, &LIMITS).unwrap();
                     barrier.wait();
 
                     match rename_directory_noreplace(&stage, published) {
@@ -1697,29 +1683,6 @@ fn concurrent_publishers_leave_one_winner_and_the_losers_reuse_it() {
 // Leading member.
 // ---------------------------------------------------------------------------
 
-const LEADING_NAME: &str = "leading.json";
-
-fn leading_archive(root: &Path, content: &[u8]) -> (Vec<u8>, TreeArchiveIdentity) {
-    let tree = ScannedTree::open(root, &[], &LIMITS).unwrap();
-    let mut bytes = Vec::new();
-    let identity = tree
-        .write_archive(
-            &LeadingMember {
-                name: LEADING_NAME,
-                bytes: content,
-            },
-            &mut bytes,
-        )
-        .unwrap();
-
-    (bytes, identity)
-}
-
-const LEADING_SPEC: LeadingSpec<'static> = LeadingSpec {
-    name: LEADING_NAME,
-    max_bytes: 1024,
-};
-
 #[test]
 fn a_leading_member_is_outside_the_tree_digest_and_the_extracted_tree() {
     let source = TestDirectory::new("leading-source");
@@ -1727,8 +1690,8 @@ fn a_leading_member_is_outside_the_tree_digest_and_the_extracted_tree() {
 
     build_golden(source.path());
 
-    let (bytes, identity) = leading_archive(source.path(), b"{\"note\":1}");
-    let (leading, tree) = extract_archive_with_leading(
+    let (bytes, identity) = archive_of_tree(source.path());
+    let (leading, tree) = extract_archive(
         Cursor::new(bytes.clone()),
         destination.path(),
         &LIMITS,
@@ -1736,17 +1699,15 @@ fn a_leading_member_is_outside_the_tree_digest_and_the_extracted_tree() {
     )
     .unwrap();
 
-    assert_eq!(leading, b"{\"note\":1}");
+    assert_eq!(leading, LEADING.bytes);
     assert_eq!(identity.tree_sha256, GOLDEN_TREE_SHA256);
     assert_eq!(tree.tree_sha256, GOLDEN_TREE_SHA256);
-    assert_eq!(tree.entries, 6);
     assert_eq!(tree.files, 3);
-    assert_eq!(identity.files, 3);
-    assert!(!destination.join(LEADING_NAME).exists());
-    assert_ne!(identity.tar_sha256, GOLDEN_TAR_SHA256);
+    assert_eq!(identity.tar_sha256, format!("{:x}", Sha256::digest(&bytes)));
+    assert!(!destination.join(LEADING.name).exists());
     assert_eq!(
         read_leading_member(Cursor::new(bytes), &LEADING_SPEC).unwrap(),
-        b"{\"note\":1}"
+        LEADING.bytes
     );
 }
 
@@ -1758,15 +1719,7 @@ fn a_tree_with_an_entry_at_the_leading_path_is_refused() {
     write_file(source.path(), "LEADING.json", b"{}", 0o644);
 
     let tree = ScannedTree::open(source.path(), &[], &LIMITS).unwrap();
-    let error = tree
-        .write_archive(
-            &LeadingMember {
-                name: LEADING_NAME,
-                bytes: b"{}",
-            },
-            io::sink(),
-        )
-        .unwrap_err();
+    let error = tree.write_archive(&LEADING, io::sink()).unwrap_err();
 
     assert!(matches!(error, TreeIdentityError::ReservedPath { .. }));
 }
@@ -1781,15 +1734,7 @@ fn a_tree_that_changes_after_its_digest_is_refused() {
 
     fs::write(source.join("top.txt"), b"TOP").unwrap();
 
-    let error = tree
-        .write_archive(
-            &LeadingMember {
-                name: LEADING_NAME,
-                bytes: b"{}",
-            },
-            io::sink(),
-        )
-        .unwrap_err();
+    let error = tree.write_archive(&LEADING, io::sink()).unwrap_err();
 
     assert!(matches!(error, TreeIdentityError::TreeChanged { .. }));
 }
@@ -1799,10 +1744,10 @@ fn an_archive_without_the_leading_member_first_is_refused() {
     let destination = TestDirectory::new("leading-absent");
     let mut bytes = raw(b"top.txt", b'0', 0o644, b"top");
 
-    bytes.extend_from_slice(&raw(LEADING_NAME.as_bytes(), b'0', 0o644, b"{}"));
+    bytes.extend_from_slice(&raw(LEADING.name.as_bytes(), b'0', 0o644, b"{}"));
     bytes.extend_from_slice(&[0; 2 * BLOCK_BYTES]);
 
-    let error = extract_archive_with_leading(
+    let error = extract_archive(
         Cursor::new(bytes.clone()),
         destination.path(),
         &LIMITS,
@@ -1824,12 +1769,12 @@ fn an_archive_without_the_leading_member_first_is_refused() {
 #[test]
 fn the_leading_member_path_stays_reserved_during_extraction() {
     let destination = TestDirectory::new("leading-twice");
-    let mut bytes = raw(LEADING_NAME.as_bytes(), b'0', 0o644, b"{}");
+    let mut bytes = raw(LEADING.name.as_bytes(), b'0', 0o644, b"{}");
 
     bytes.extend_from_slice(&raw(b"Leading.JSON", b'0', 0o644, b"{}"));
     bytes.extend_from_slice(&[0; 2 * BLOCK_BYTES]);
 
-    let error = extract_archive_with_leading(
+    let error = extract_archive(
         Cursor::new(bytes),
         destination.path(),
         &LIMITS,
@@ -1843,11 +1788,11 @@ fn the_leading_member_path_stays_reserved_during_extraction() {
 #[test]
 fn an_oversized_leading_member_is_refused() {
     let destination = TestDirectory::new("leading-large");
-    let mut bytes = raw(LEADING_NAME.as_bytes(), b'0', 0o644, &[b' '; 2048]);
+    let mut bytes = raw(LEADING.name.as_bytes(), b'0', 0o644, &[b' '; 2048]);
 
     bytes.extend_from_slice(&[0; 2 * BLOCK_BYTES]);
 
-    let error = extract_archive_with_leading(
+    let error = extract_archive(
         Cursor::new(bytes),
         destination.path(),
         &LIMITS,

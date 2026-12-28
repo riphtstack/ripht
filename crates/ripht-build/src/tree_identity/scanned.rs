@@ -85,7 +85,7 @@ impl ScannedTree {
             });
         }
 
-        let identity = archive::write_entries_after(&self.root, &self.entries, Some(leading), out)?;
+        let identity = archive::write_entries(&self.root, &self.entries, leading, out)?;
 
         if identity.tree_sha256 == self.tree_sha256 {
             Ok(identity)

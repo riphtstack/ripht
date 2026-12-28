@@ -31,17 +31,13 @@ pub(super) const FILE_MODE: u32 = 0o644;
 pub(super) const EXECUTABLE_MODE: u32 = 0o755;
 pub(super) const DIRECTORY_MODE: u32 = 0o755;
 
-/// Digests and entry count of one written archive.
+/// Digests of one written archive.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct TreeArchiveIdentity {
     /// SHA-256 of the archive bytes, lowercase hex.
     pub(crate) tar_sha256: String,
     /// Canonical tree digest of the archived tree, lowercase hex.
     pub(crate) tree_sha256: String,
-    /// Directories plus files in the archive, not counting a leading member.
-    pub(crate) entries: u64,
-    /// Regular files in the archive, not counting a leading member.
-    pub(crate) files: u64,
 }
 
 /// A file written before every tree entry and outside the tree digest.
@@ -100,40 +96,23 @@ impl<W: Write> Write for DigestWriter<W> {
     }
 }
 
-/// Writes `entries` as an archive to `out` and hashes them in one pass.
-#[cfg(test)]
+/// Writes `leading` and then `entries` as an archive to `out`, hashing them in
+/// one pass.
 pub(super) fn write_entries<W: Write>(
     root: &Dir,
     entries: &[TreeEntry],
-    out: W,
-) -> Result<TreeArchiveIdentity, TreeIdentityError> {
-    write_entries_after(root, entries, None, out)
-}
-
-/// Like [`write_entries`], with `leading` written before the first entry.
-pub(super) fn write_entries_after<W: Write>(
-    root: &Dir,
-    entries: &[TreeEntry],
-    leading: Option<&LeadingMember<'_>>,
+    leading: &LeadingMember<'_>,
     out: W,
 ) -> Result<TreeArchiveIdentity, TreeIdentityError> {
     let mut tar = DigestWriter::new(out);
 
-    if let Some(leading) = leading {
-        write_leading(&mut tar, leading)?;
-    }
+    write_leading(&mut tar, leading)?;
 
     let tree_sha256 = emit_tree(root, entries, Some(&mut tar))?;
-    let files = entries
-        .iter()
-        .filter(|entry| matches!(entry.kind, EntryKind::File { .. }))
-        .count() as u64;
 
     Ok(TreeArchiveIdentity {
         tar_sha256: tar.sha256(),
         tree_sha256,
-        entries: entries.len() as u64,
-        files,
     })
 }
 
