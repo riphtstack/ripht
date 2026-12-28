@@ -11,12 +11,11 @@ use axum::serve::Listener;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::{Instant, Sleep};
 
-use crate::lifecycle::tokio_deadline_after;
 use crate::{Connection, ServeError};
 
 /// Refuses a write timeout of zero or one past the monotonic clock range.
 pub(crate) fn validate_write_timeout(timeout: Duration) -> Result<(), ServeError> {
-    if timeout.is_zero() || tokio_deadline_after(Instant::now(), timeout).is_err() {
+    if timeout.is_zero() || Instant::now().checked_add(timeout).is_none() {
         return Err(ServeError::WriteTimeout(timeout));
     }
     Ok(())
@@ -127,9 +126,10 @@ impl<S: Unpin> WriteDeadline<S> {
 
     fn poll_deadline(&mut self, cx: &mut Context<'_>) -> Poll<io::Error> {
         if let Deadline::Clear = self.deadline {
-            let at = match tokio_deadline_after(Instant::now(), self.timeout) {
-                Ok(at) => at,
-                Err(error) => return Poll::Ready(io::Error::other(error)),
+            let Some(at) = Instant::now().checked_add(self.timeout) else {
+                return Poll::Ready(io::Error::other(
+                    "timeout exceeds the monotonic clock range",
+                ));
             };
             match &mut self.sleep {
                 Some(sleep) => sleep.as_mut().reset(at),

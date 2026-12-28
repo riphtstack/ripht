@@ -1786,8 +1786,7 @@ fn static_error_response(error: StaticFileError) -> Response {
 
 fn runtime_error_response(error: RuntimeError) -> Response {
     let status = match &error {
-        RuntimeError::NoIdleWorker
-        | RuntimeError::WorkerUnavailable
+        RuntimeError::WorkerUnavailable
         | RuntimeError::RequestCancelled
         | RuntimeError::ResponseReceiverClosed
         | RuntimeError::SupervisorClosed
@@ -1801,7 +1800,6 @@ fn runtime_error_response(error: RuntimeError) -> Response {
         | RuntimeError::Protocol(_)
         | RuntimeError::ResponseProjection(_)
         | RuntimeError::UnexpectedEof
-        | RuntimeError::MissingChild(_)
         | RuntimeError::Cleanup { .. } => StatusCode::BAD_GATEWAY,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };

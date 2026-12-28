@@ -472,7 +472,6 @@ pub fn native_value(
 /// Accepts the private Process Events implementation API.
 pub fn accepts_private_process_events(
     _: ripht::internals::process_events::capabilities::CapabilityScope,
-    _: ripht::internals::process_events::capabilities::DeliveryGuard,
     _: ripht::internals::process_events::capabilities::Event,
     _: ripht::process::ProcessEventOptions,
     _: ripht::process::WakeStatus,

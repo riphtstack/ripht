@@ -143,48 +143,6 @@ fn scope_cleanup_rejects_abandoned_and_previous_request_handles() {
 }
 
 #[test]
-fn delivery_failure_closes_both_unpublished_endpoints() {
-    let runtime = CapabilityRuntime::default();
-    let _scope = runtime.enter().unwrap();
-    let (sender, receiver) = runtime.create_channel().unwrap();
-    let mut guard = DeliveryGuard::new(&runtime);
-    let index = guard.protect_owned(sender.clone());
-    assert_eq!(guard.id(index), sender);
-    guard.protect_owned(receiver.clone());
-    drop(guard);
-    assert_eq!(runtime.notify(&sender).unwrap_err().reason(), "closed");
-    assert_eq!(runtime.close(&receiver).unwrap_err().reason(), "closed");
-}
-
-#[test]
-fn panic_unwind_closes_unpublished_capabilities() {
-    let runtime = CapabilityRuntime::default();
-    let _scope = runtime.enter().unwrap();
-    let (sender, receiver) = runtime.create_channel().unwrap();
-    let guarded = runtime.clone();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut guard = DeliveryGuard::new(&guarded);
-        guard.protect(&sender);
-        guard.protect(&receiver);
-        panic!("fixture delivery failure");
-    }));
-    assert!(result.is_err());
-    assert_eq!(runtime.close(&sender).unwrap_err().reason(), "closed");
-    assert_eq!(runtime.close(&receiver).unwrap_err().reason(), "closed");
-}
-
-#[test]
-fn delivery_commit_keeps_published_endpoints_live() {
-    let runtime = CapabilityRuntime::default();
-    let _scope = runtime.enter().unwrap();
-    let (sender, _) = runtime.create_channel().unwrap();
-    let mut guard = DeliveryGuard::new(&runtime);
-    guard.protect(&sender);
-    guard.commit();
-    assert!(runtime.notify(&sender).is_ok());
-}
-
-#[test]
 fn endpoint_slots_are_bounded_by_peak_live_handles() {
     let runtime = CapabilityRuntime::default();
     let _scope = runtime.enter().unwrap();
@@ -340,30 +298,16 @@ fn representational_deadline_overflow_has_a_typed_error() {
 }
 
 #[test]
-fn abandonment_and_panic_on_another_thread_are_cleaned_by_execution_scope() {
+fn handles_abandoned_on_another_thread_are_cleaned_by_execution_scope() {
     let runtime = CapabilityRuntime::default();
     let escaped;
     {
         let _scope = runtime.enter().unwrap();
         let (sender, _) = runtime.create_recoverable_channel().unwrap();
         let other_thread = runtime.clone();
-        escaped = std::thread::spawn(move || {
-            let duplicate = other_thread.clone_sender(&sender).unwrap();
-            let guarded = other_thread.clone();
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut delivery = DeliveryGuard::new(&guarded);
-                delivery.protect(&duplicate);
-                panic!("another-thread delivery fixture");
-            }));
-            assert!(result.is_err());
-            assert_eq!(
-                other_thread.notify(&duplicate).unwrap_err().reason(),
-                "closed"
-            );
-            other_thread.clone_sender(&sender).unwrap()
-        })
-        .join()
-        .unwrap();
+        escaped = std::thread::spawn(move || other_thread.clone_sender(&sender).unwrap())
+            .join()
+            .unwrap();
     }
     let _scope = runtime.enter().unwrap();
     assert_eq!(

@@ -36,7 +36,10 @@ use super::{
     TraceConfiguration, TraceSelection, Work, startup_cancelled,
 };
 use crate::access::AccessObserver;
-use crate::pool::{ConfigurationFailureAction, FailedSpawnOwnership, RollTally};
+use crate::pool::{
+    CompletionAction, ConfigurationFailureAction, ExitAction, FailedSpawnOwnership, Job, Lease,
+    RollTally, WorkerPool,
+};
 use crate::roll::{RollError, RollOutcome, RollRequest};
 use crate::runtime::{
     ChildWorker, FailedSpawnChild, RuntimeError, WorkerCommand, WorkerTraceConfigurator,
@@ -52,9 +55,9 @@ use crate::worker_memory::{
 #[cfg(unix)]
 use crate::worker_template::WorkerTemplate;
 use crate::{
-    CompletionAction, ControlSnapshot, ExitAction, FactPublisher, HostFact, HostSnapshot,
-    HostSnapshotCursor, HostSnapshotUnavailable, Job, Lease, PoolConfig, PoolError, ShutdownPhase,
-    ShutdownRequest, WorkerExit, WorkerPool, WorkerState,
+    ControlSnapshot, FactPublisher, HostFact, HostSnapshot, HostSnapshotCursor,
+    HostSnapshotUnavailable, PoolConfig, PoolError, ShutdownPhase, ShutdownRequest, WorkerExit,
+    WorkerState,
 };
 use ripht_php_protocol::{HostDecision, HostRefusal, WorkerIdentity};
 

@@ -54,7 +54,6 @@ enum ServiceCommand {
         max: usize,
         response: OutputResponse,
     },
-    RefreshChild(CommandResponse),
 }
 
 /// Cloneable handle for sending lifecycle commands to a running
@@ -212,17 +211,6 @@ impl ManagedServiceController {
         received
             .await
             .map_err(|_| ManagedServiceControlError::ResponseDropped)?
-    }
-
-    /// Prompts the supervisor to immediately check whether the child process
-    /// has exited, without waiting for the next `SIGCHLD` notification.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`ManagedServiceControlError`] if the supervisor task is
-    /// closed.
-    pub async fn refresh_child(&self) -> Result<ManagedServiceStatus, ManagedServiceControlError> {
-        self.call(ServiceCommand::RefreshChild).await
     }
 
     async fn call<F>(&self, command: F) -> CommandResult
@@ -516,11 +504,6 @@ impl ServiceActor {
                     .read_output(self.identity, max)
                     .map_err(|error| ManagedServiceControlError::Operation(error.to_string()));
                 let _ = response.send(result);
-                return;
-            }
-            ServiceCommand::RefreshChild(response) => {
-                self.poll_child();
-                let _ = response.send(Ok(self.state.status().clone()));
                 return;
             }
         };

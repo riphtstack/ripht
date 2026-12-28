@@ -118,7 +118,7 @@ impl AccessObserver {
             RuntimeError::Cleanup { .. }
             | RuntimeError::StopFailures(_)
             | RuntimeError::SpawnCleanup(_) => RequestOutcome::CleanupError,
-            RuntimeError::Admission(_) | RuntimeError::NoIdleWorker => RequestOutcome::Rejected,
+            RuntimeError::Admission(_) => RequestOutcome::Rejected,
             _ => RequestOutcome::WorkerError,
         };
         self.record_failure(failure);

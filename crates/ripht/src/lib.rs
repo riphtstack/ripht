@@ -800,9 +800,9 @@ pub mod advanced {
             any(target_os = "linux", target_os = "macos")
         ))]
         pub use crate::extension::floor::{
-            CapabilityError, CapabilityEvent, CapabilityScope, EngineProcess, EngineProcessError,
-            FingerprintSecret, ForkBoot, RuntimeFloorExtension, SecretError, SignalEndpoint,
-            SignalShutdown, SignalShutdownWatch, SignalStop, SignalWatch, exit_by_signal,
+            CapabilityError, CapabilityScope, EngineProcess, EngineProcessError, FingerprintSecret,
+            ForkBoot, RuntimeFloorExtension, SecretError, SignalEndpoint, SignalShutdown,
+            SignalShutdownWatch, SignalStop, SignalWatch, exit_by_signal,
         };
 
         /// The offload job registry handle and the job type it registers.
@@ -934,20 +934,18 @@ pub mod advanced {
         };
         pub use ripht_host::ListenerSource;
         pub use ripht_host::{
-            AdmissionError, CompletionAction, ConnectionMetadata, ControlError, DeadlineError,
-            DynamicRequest, ExitAction, FactChannelError, FactPublishOutcome, FactPublisher,
-            ForwardedHeader, HOST_FACT_CAPACITY, HiddenFiles, HostControl, HostRouterConfig,
-            HostRouterConfigError, HostRuntime, Job, Lease, MAX_FACT_CAPACITY, MountPrefix,
-            MountPrefixError, PhaseDeadline, PhpPlan, PhpRequestPayload, PhpResponseEvent,
-            PoolBuildError, PoolConfig, PoolConfigBuilder, PoolConfigError, PoolError,
-            PrecompressedEncoding, ProxyNetwork, ProxyNetworkError, PublicRoot,
-            RequestProjectionError, ResolverBuildError, ResolverConfig, RestartPolicy, RouteMount,
-            RouteMountError, RuntimeAdapter, ScriptPath, ServeMode, ServePlan, ServeRequest,
-            ServeResolver, ServerBuilder, SharedHostRuntime, StaticFileError, StaticPlan,
-            StatusBody, SymlinkPolicy, TimeoutPhase, TrustedProxies, WorkerControlAction,
-            WorkerCount, WorkerMemoryPolicy, WorkerMemoryPolicyError, WorkerPool,
-            WorkerProtocolError, WorkerRequestControl, fact_channel, host_router, project_request,
-            serve_router, static_response,
+            AdmissionError, ConnectionMetadata, ControlError, DynamicRequest, FactChannelError,
+            FactPublishOutcome, FactPublisher, ForwardedHeader, HOST_FACT_CAPACITY, HiddenFiles,
+            HostRouterConfig, HostRouterConfigError, HostRuntime, MAX_FACT_CAPACITY, MountPrefix,
+            MountPrefixError, PhpPlan, PhpRequestPayload, PhpResponseEvent, PoolBuildError,
+            PoolConfig, PoolConfigBuilder, PoolConfigError, PoolError, PrecompressedEncoding,
+            ProxyNetwork, ProxyNetworkError, PublicRoot, RequestProjectionError,
+            ResolverBuildError, ResolverConfig, RestartPolicy, RouteMount, RouteMountError,
+            RuntimeAdapter, ScriptPath, ServeMode, ServePlan, ServeRequest, ServeResolver,
+            ServerBuilder, SharedHostRuntime, StaticFileError, StaticPlan, StatusBody,
+            SymlinkPolicy, TimeoutPhase, TrustedProxies, WorkerControlAction, WorkerCount,
+            WorkerMemoryPolicy, WorkerMemoryPolicyError, WorkerProtocolError, WorkerRequestControl,
+            fact_channel, host_router, project_request, serve_router, static_response,
         };
 
         /// Generic child-service lifecycle.

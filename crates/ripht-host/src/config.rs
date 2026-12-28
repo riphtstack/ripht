@@ -219,21 +219,6 @@ impl PoolConfig {
         PoolConfigBuilder::new(workers)
     }
 
-    /// Enables recycling workers that remain idle for at least `idle_timeout`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PoolConfigError::InvalidIdleTimeout`] if `idle_timeout` is zero.
-    pub fn recycle_idle_after(mut self, idle_timeout: Duration) -> Result<Self, PoolConfigError> {
-        if idle_timeout.is_zero() {
-            return Err(PoolConfigError::InvalidIdleTimeout);
-        }
-
-        self.idle_timeout = Some(idle_timeout);
-
-        Ok(self)
-    }
-
     /// Returns how many worker slots the pool runs.
     pub fn workers(&self) -> WorkerCount {
         self.workers
@@ -444,7 +429,7 @@ impl PoolConfigBuilder {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Error returned by [`PoolConfigBuilder::build`] or [`PoolConfig::recycle_idle_after`].
+/// Error returned by [`PoolConfigBuilder::build`].
 #[non_exhaustive]
 pub enum PoolConfigError {
     /// `idle_timeout` was set to zero.
@@ -687,25 +672,6 @@ mod tests {
         assert_eq!(
             WorkerMemoryPolicy::new(NonZeroU64::MIN, Duration::ZERO),
             Err(WorkerMemoryPolicyError::SampleIntervalRequired)
-        );
-    }
-
-    #[test]
-    fn idle_recycling_still_validates_after_construction() {
-        let config = PoolConfig::builder(WorkerCount::Auto)
-            .build()
-            .expect("pool config");
-
-        assert_eq!(
-            config.clone().recycle_idle_after(Duration::ZERO),
-            Err(PoolConfigError::InvalidIdleTimeout)
-        );
-        assert_eq!(
-            config
-                .recycle_idle_after(Duration::from_secs(5))
-                .expect("idle recycling")
-                .idle_timeout(),
-            Some(Duration::from_secs(5))
         );
     }
 }

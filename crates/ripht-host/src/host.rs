@@ -18,6 +18,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::access::{AccessObserver, ObserverLease, next_request_id};
 use crate::host_call::HostCalls;
+use crate::pool::WorkerPool;
 use crate::runtime::{
     RuntimeError, WorkerCommand, WorkerRequestControl, encode_trace_configuration,
 };
@@ -27,7 +28,7 @@ use crate::traced_slots::TraceSample;
 use crate::{
     ControlSnapshot, FactPublisher, FactSubscriber, HOST_FACT_CAPACITY, HostSnapshot,
     HostSnapshotChange, HostSnapshotCursor, HostSnapshotUnavailable, PoolConfig, RequestId,
-    ServePlan, ServeRequest, ServeResolver, ShutdownRequest, WorkerCount, WorkerPool, WorkerState,
+    ServePlan, ServeRequest, ServeResolver, ShutdownRequest, WorkerCount, WorkerState,
     fact_channel,
 };
 use ripht_php_protocol::{
@@ -1513,8 +1514,9 @@ fn reserve_admission(
     timeout: Duration,
 ) -> Result<AdmissionReservation, RuntimeError> {
     let permit = capacity.try_acquire()?;
-    let deadline = crate::lifecycle::tokio_deadline_after(tokio::time::Instant::now(), timeout)
-        .map_err(|_| RuntimeError::DeadlineOverflow(crate::TimeoutPhase::Request))?;
+    let deadline = tokio::time::Instant::now()
+        .checked_add(timeout)
+        .ok_or(RuntimeError::DeadlineOverflow(crate::TimeoutPhase::Request))?;
 
     Ok(AdmissionReservation { permit, deadline })
 }

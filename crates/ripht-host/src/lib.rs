@@ -207,8 +207,8 @@ pub use config::{
 };
 #[cfg(feature = "http")]
 pub use control::{
-    ControlError, ControlSnapshot, HostControl, ShutdownPhase, ShutdownRequest,
-    ShutdownRequestBuilder, ShutdownRequestError,
+    ControlError, ControlSnapshot, ShutdownPhase, ShutdownRequest, ShutdownRequestBuilder,
+    ShutdownRequestError,
 };
 #[cfg(feature = "http")]
 pub use fact_delivery::{
@@ -233,7 +233,7 @@ pub use http::{
     StatusBody, host_router, php_log_time, static_response,
 };
 #[cfg(feature = "http")]
-pub use lifecycle::{DeadlineError, PhaseDeadline, TimeoutPhase};
+pub use lifecycle::TimeoutPhase;
 #[cfg(feature = "http")]
 pub use listener::{Acceptor, ListenerSource, TransportAcceptor};
 #[cfg(feature = "http")]
@@ -246,10 +246,7 @@ pub use php_build::{PhpBuild, PhpBuildError, WorkerBuild};
 #[cfg(feature = "http")]
 pub use php_service::{PhpPool, PhpService};
 #[cfg(feature = "http")]
-pub use pool::{
-    AdmissionError, CompletionAction, ExitAction, Job, Lease, PoolBuildError, PoolError,
-    WorkerExit, WorkerPool, WorkerState, WorkerStatus,
-};
+pub use pool::{AdmissionError, PoolBuildError, PoolError, WorkerExit, WorkerState, WorkerStatus};
 #[cfg(feature = "http")]
 pub use request::{PhpRequestPayload, RequestProjectionError, project_request};
 #[cfg(feature = "http")]

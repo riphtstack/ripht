@@ -108,13 +108,6 @@ impl FilesystemEvent {
             rescan: false,
         }
     }
-
-    /// Marks this event as requiring a full directory rescan.
-    pub fn with_rescan(mut self) -> Self {
-        self.rescan = true;
-
-        self
-    }
 }
 
 impl From<notify::Event> for FilesystemEvent {
@@ -160,24 +153,6 @@ pub struct WatchError {
 }
 
 impl WatchError {
-    /// Creates a missing-path error for tests or synthetic watch pipelines.
-    pub fn missing_path(paths: Vec<PathBuf>) -> Self {
-        Self {
-            kind: WatchErrorKind::MissingPath,
-            message: "watch path is unavailable".to_string(),
-            paths,
-        }
-    }
-
-    /// Creates a general watcher backend error for tests or custom adapters.
-    pub fn other(message: impl Into<String>, paths: Vec<PathBuf>) -> Self {
-        Self {
-            kind: WatchErrorKind::Backend,
-            message: message.into(),
-            paths,
-        }
-    }
-
     /// Returns `true` if the error occurred because a watched path did not
     /// exist (either `PathNotFound` or [`std::io::ErrorKind::NotFound`]).
     pub fn is_missing_path(&self) -> bool {
@@ -532,18 +507,6 @@ impl WatchBatcher {
         self.extend_deadline(arrival);
     }
 
-    /// Extends the quiet deadline of an already-active batch without adding a
-    /// path.
-    ///
-    /// Does nothing if no paths or rescan requests are currently pending. Use
-    /// this when an ignored or pathless event arrives during an active burst
-    /// (for example, temporary files written by an editor).
-    pub fn extend_pending(&mut self, arrival: Instant) {
-        if !self.is_empty() {
-            self.extend_deadline(arrival);
-        }
-    }
-
     /// Returns `true` if a batch is pending and either its quiet deadline or
     /// its hard deadline has been reached at `now`.
     pub fn is_due(&self, now: Instant) -> bool {
@@ -575,15 +538,6 @@ impl WatchBatcher {
         self.hard_deadline = None;
 
         WatchBatch { events, rescan }
-    }
-
-    /// Drops all pending changes, clears any pending rescan flag, and disarms
-    /// the deadlines without returning a batch.
-    pub fn clear(&mut self) {
-        self.events.clear();
-        self.quiet_deadline = None;
-        self.hard_deadline = None;
-        self.rescan = false;
     }
 
     /// Returns `true` when neither path changes nor a rescan request are
@@ -670,7 +624,7 @@ mod tests {
             WatchError::from(notify::Error::io(io::Error::from(io::ErrorKind::NotFound)))
                 .is_missing_path()
         );
-        assert!(!WatchError::other("backend failed", Vec::new()).is_missing_path());
+        assert!(!WatchError::from(notify::Error::generic("backend failed")).is_missing_path());
     }
 
     #[test]
@@ -716,34 +670,6 @@ mod tests {
         );
         assert!(batcher.is_empty());
         assert_eq!(batcher.next_deadline(), None);
-    }
-
-    #[test]
-    fn clearing_pending_work_cancels_deadline_and_rescan() {
-        let mut batcher =
-            WatchBatcher::with_windows(Duration::from_millis(250), Duration::from_secs(2));
-        batcher.request_rescan(Instant::now());
-        batcher.clear();
-
-        assert!(batcher.is_empty());
-        assert_eq!(batcher.next_deadline(), None);
-        assert!(!batcher.finish().rescan);
-    }
-
-    #[test]
-    fn irrelevant_notification_extends_only_an_existing_batch() {
-        let start = Instant::now();
-        let mut batcher =
-            WatchBatcher::with_windows(Duration::from_millis(250), Duration::from_secs(2));
-        batcher.extend_pending(start);
-        assert_eq!(batcher.next_deadline(), None);
-
-        batcher.record(PathBuf::from("A.php"), WatchChangeKind::Changed, start);
-        batcher.extend_pending(start + Duration::from_millis(100));
-        assert_eq!(
-            batcher.next_deadline(),
-            Some(start + Duration::from_millis(350))
-        );
     }
 
     #[test]

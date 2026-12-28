@@ -17,12 +17,13 @@ use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
 use super::supervisor::{OperationId, SpawnIntent};
 use super::{TraceConfiguration, Work};
+use crate::WorkerExit;
 use crate::access::AccessObserver;
+use crate::pool::{Job, Lease};
 use crate::runtime::{
     ChildWorker, FailedSpawnChild, RequestSinks, RuntimeError, WorkerCommand,
     WorkerTraceConfigurator,
 };
-use crate::{Job, Lease, WorkerExit};
 #[cfg(windows)]
 use ripht_php_protocol::WORKER_ROLL_ENV;
 use ripht_php_protocol::WorkerIdentity;

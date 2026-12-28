@@ -1375,8 +1375,9 @@ impl ChildWorker {
             })),
             () = std::future::ready(()) => {}
         }
-        let deadline = crate::lifecycle::tokio_deadline_after(tokio::time::Instant::now(), timeout)
-            .map_err(|_| SpawnFailure {
+        let deadline = tokio::time::Instant::now()
+            .checked_add(timeout)
+            .ok_or(SpawnFailure {
                 error: RuntimeError::DeadlineOverflow(TimeoutPhase::Startup),
                 retained: None,
             })?;
@@ -2150,8 +2151,6 @@ pub enum RuntimeError {
     StartupTimeout,
     /// Worker startup was cancelled before the server began accepting traffic.
     StartupInterrupted,
-    /// Runtime profile metadata failed validation before worker startup.
-    InvalidRuntimeProfile(Box<crate::RuntimeProfileError>),
     /// Worker reported a different static PHP runtime than requested.
     WorkerRuntimeMismatch {
         /// Runtime identity requested by the host.
@@ -2224,10 +2223,6 @@ pub enum RuntimeError {
     },
     /// A configured slot has no command.
     MissingCommand(u32),
-    /// A live slot has no exact child owner.
-    MissingChild(u32),
-    /// No idle worker is available for immediate dispatch.
-    NoIdleWorker,
     /// Host request identifiers are exhausted.
     RequestIdExhausted,
     /// Trace-selection generations cannot advance without wrapping.
@@ -2288,9 +2283,6 @@ impl std::fmt::Display for RuntimeError {
             Self::MissingStdout => formatter.write_str("spawned worker has no stdout pipe"),
             Self::StartupTimeout => formatter.write_str("worker startup timed out"),
             Self::StartupInterrupted => formatter.write_str("worker startup interrupted"),
-            Self::InvalidRuntimeProfile(error) => {
-                write!(formatter, "invalid PHP runtime profile: {error}")
-            }
             Self::WorkerRuntimeMismatch { expected, actual } => write!(
                 formatter,
                 "worker runtime mismatch: {}",
@@ -2348,8 +2340,6 @@ impl std::fmt::Display for RuntimeError {
                 "worker command count {actual} does not match configured count {expected}"
             ),
             Self::MissingCommand(slot) => write!(formatter, "worker slot {slot} has no command"),
-            Self::MissingChild(slot) => write!(formatter, "worker slot {slot} has no live child"),
-            Self::NoIdleWorker => formatter.write_str("no idle worker is available"),
             Self::RequestIdExhausted => {
                 formatter.write_str("host request identifiers are exhausted")
             }
@@ -2485,7 +2475,6 @@ impl std::error::Error for RuntimeError {
             }
             Self::Protocol(error) => Some(error),
             Self::RequestFrame(error) => Some(error),
-            Self::InvalidRuntimeProfile(error) => Some(error),
             Self::PoolBuild(error) => Some(error),
             Self::Pool(error) => Some(error),
             Self::Admission(error) => Some(error),

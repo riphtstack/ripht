@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use ripht_host::{
     AdmissionError, HostFact, HostRuntime, HostSnapshotChange, PhpResponseEvent, PoolConfig,
-    ProcessModel, ResolverConfig, RestartPolicy, RollError, RollRequest, RuntimeAdapter,
-    RuntimeError, ServeResolver, ShutdownPhase, ShutdownRequest, WorkerCommand,
+    PoolConfigBuilder, ProcessModel, ResolverConfig, RestartPolicy, RollError, RollRequest,
+    RuntimeAdapter, RuntimeError, ServeResolver, ShutdownPhase, ShutdownRequest, WorkerCommand,
     WorkerControlAction, WorkerCount, WorkerMemoryPolicy, WorkerRequestControl,
     WorkerRuntimeIdentity, WorkerState, WorkerStatus,
 };
@@ -140,6 +140,24 @@ fn config(
     request_timeout: Duration,
     startup_timeout: Duration,
 ) -> PoolConfig {
+    config_builder(
+        workers,
+        queue,
+        max_requests,
+        request_timeout,
+        startup_timeout,
+    )
+    .build()
+    .expect("pool config")
+}
+
+fn config_builder(
+    workers: u32,
+    queue: u32,
+    max_requests: u32,
+    request_timeout: Duration,
+    startup_timeout: Duration,
+) -> PoolConfigBuilder {
     PoolConfig::builder(WorkerCount::Fixed(
         NonZeroU32::new(workers).expect("workers"),
     ))
@@ -150,8 +168,6 @@ fn config(
     .shutdown_grace(Duration::from_millis(50))
     .restart(RestartPolicy::OnCrash)
     .process_model(ProcessModel::Exec)
-    .build()
-    .expect("pool config")
 }
 
 fn resolver(temp: &TempDir) -> ServeResolver {
@@ -772,9 +788,10 @@ async fn idle_crash_is_observed_and_restarted() {
 async fn configured_idle_timeout_recycles_without_polling() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
-    let config = config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1))
-        .recycle_idle_after(Duration::from_millis(25))
-        .expect("idle timeout");
+    let config = config_builder(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1))
+        .idle_timeout(Duration::from_millis(25))
+        .build()
+        .expect("pool config");
     let runtime = HostRuntime::<TestInit, TestRequest>::start(
         config,
         vec![command("normal", &marker)],
