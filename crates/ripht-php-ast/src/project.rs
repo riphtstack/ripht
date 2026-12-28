@@ -688,10 +688,9 @@ impl<'a> SourceTree<'a> {
         match walked {
             Ok(()) => self.folders.push(path),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => self.errors.push(file_error(
-                &path,
-                format!("the folder can't be read: {error}"),
-            )),
+            Err(error) => self
+                .errors
+                .push(file_error(&path, format!("cannot read directory: {error}"))),
         }
     }
 }
@@ -737,7 +736,7 @@ fn read_project_file(root: &Dir, relative: &Path) -> io::Result<Vec<u8>> {
 
     let mut file = folder.as_ref().unwrap_or(root).open_with(name, &options)?;
     if !file.metadata()?.is_file() {
-        return Err(io::Error::other("it isn't a regular file"));
+        return Err(io::Error::other("not a regular file"));
     }
 
     let mut contents = Vec::new();
@@ -925,7 +924,7 @@ fn analysis_policy_fingerprint(
 }
 
 fn unreadable_file(path: &Path, error: &io::Error) -> ParseErrorRecord {
-    file_error(path, format!("the file can't be read: {error}"))
+    file_error(path, format!("cannot read file: {error}"))
 }
 
 fn file_error(path: &Path, message: String) -> ParseErrorRecord {
@@ -1389,10 +1388,7 @@ mod tests {
         assert_eq!(read, ["App.php"]);
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].file.as_deref(), Some("Pipe.php"));
-        assert_eq!(
-            errors[0].message,
-            "the file can't be read: it isn't a regular file"
-        );
+        assert_eq!(errors[0].message, "cannot read file: not a regular file");
     }
 
     #[test]

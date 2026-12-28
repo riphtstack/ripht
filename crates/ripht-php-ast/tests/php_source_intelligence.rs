@@ -293,11 +293,11 @@ fn whatever_cant_be_read_is_an_error_beside_the_rest_of_the_index() {
         [
             (
                 Some("Locked.php"),
-                "the file can't be read: Permission denied (os error 13)"
+                "cannot read file: Permission denied (os error 13)"
             ),
             (
                 Some("data"),
-                "the folder can't be read: Permission denied (os error 13)"
+                "cannot read directory: Permission denied (os error 13)"
             ),
         ]
     );

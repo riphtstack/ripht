@@ -98,6 +98,7 @@ fn a_refused_php_ini_value_is_shown_only_when_it_holds_no_text() {
         "[php.ini]\nx = { y = [\"48291\"] }",
         "[[php.ini.x]]\npassword = \"48291\"",
         "[[php.ini.session.x]]\ny = 48291",
+        "[php.ini]\nmysqli.default_pw = 48291",
         "[php.ini]\nredis.password.old = 48291",
         "[php.ini]\nredis = { password = 48291 }",
         "[php.ini.redis]\npassword = 48291.5",
@@ -204,7 +205,7 @@ fn with_php_ini_replaces_by_directive_as_a_rust_override() {
         ]
     );
     let (_, _, origin) = config.php_ini().next().expect("max_input_vars");
-    assert_eq!(origin.winner().to_string(), "program");
+    assert_eq!(origin.winner().to_string(), "code");
     assert_eq!(
         origin
             .overridden()
@@ -311,7 +312,7 @@ fn a_nested_non_string_is_refused_with_its_dotted_name() {
     assert!(
         error
             .to_string()
-            .ends_with("in quotes: opcache.jit.buffer_size = \"0\""),
+            .ends_with("in quotes (write opcache.jit.buffer_size = \"0\")"),
         "{error}"
     );
 }

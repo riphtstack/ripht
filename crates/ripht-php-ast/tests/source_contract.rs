@@ -783,7 +783,7 @@ fn a_token_query_names_the_files_that_no_longer_match_the_index() {
             ),
             (
                 Some("Deleted.php"),
-                "the file can't be read: No such file or directory (os error 2)"
+                "cannot read file: No such file or directory (os error 2)"
             ),
         ]
     );

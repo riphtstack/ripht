@@ -100,7 +100,7 @@ pub enum SourceError {
     },
 
     /// The revision counter of the engine reached `u64::MAX`.
-    #[error("no revision number is left for {}", root.display())]
+    #[error("reached the maximum revision number for {}", root.display())]
     RevisionOverflow {
         /// Canonical root of the project that needed a new revision.
         root: PathBuf,

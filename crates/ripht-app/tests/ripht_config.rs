@@ -446,7 +446,7 @@ fn an_error_names_the_setting_and_where_its_value_came_from() {
         (
             "[php]\nbuild = 'builtin'\n",
             format!(
-                "[php] build from {named} (line 2, column 9) must be the name of a PHP build; \"builtin\" is reserved for the PHP inside the program"
+                "[php] build from {named} (line 2, column 9) must be the name of a PHP build; \"builtin\" is reserved for the PHP built into this executable"
             ),
         ),
         (
@@ -476,13 +476,13 @@ fn an_error_names_the_setting_and_where_its_value_came_from() {
         (
             "[app]\npublic = 'web'\nfront_controller = 'app/index.php'\n",
             format!(
-                "[app] front_controller from {named} (line 3, column 20) must be inside the public folder, [app] public from {named} (line 2, column 10)"
+                "[app] front_controller from {named} (line 3, column 20) must be inside the public directory, [app] public from {named} (line 2, column 10)"
             ),
         ),
         (
             "[php.ini]\nopcache.enable = 1\n",
             format!(
-                "[php.ini] opcache.enable in {named} (line 2, column 18) must be in quotes: opcache.enable = \"1\""
+                "[php.ini] opcache.enable in {named} (line 2, column 18) must be in quotes (write opcache.enable = \"1\")"
             ),
         ),
     ];
@@ -494,7 +494,7 @@ fn an_error_names_the_setting_and_where_its_value_came_from() {
         (
             "RIPHT_APP_PUBLIC",
             "../web",
-            "[app] public from the environment variable RIPHT_APP_PUBLIC must be a folder inside the application, such as \"public\"",
+            "[app] public from the environment variable RIPHT_APP_PUBLIC must be a directory inside the application, such as \"public\"",
         ),
         (
             "RIPHT_APP_FRONT_CONTROLLER",
@@ -504,7 +504,7 @@ fn an_error_names_the_setting_and_where_its_value_came_from() {
         (
             "RIPHT_BUILD_STORE",
             "",
-            "[build] store from the environment variable RIPHT_BUILD_STORE must be the path of a folder",
+            "[build] store from the environment variable RIPHT_BUILD_STORE must be a directory path",
         ),
         (
             "RIPHT_SERVE_ADDRESS",
@@ -519,7 +519,7 @@ fn an_error_names_the_setting_and_where_its_value_came_from() {
         (
             "RIPHT_SERVE_WRITE_TIMEOUT",
             "30",
-            "[serve] write_timeout from the environment variable RIPHT_SERVE_WRITE_TIMEOUT must be a whole number, 1 or higher, with the unit ms, s, m or h, such as \"30s\"",
+            "[serve] write_timeout from the environment variable RIPHT_SERVE_WRITE_TIMEOUT must be a positive whole number with ms, s, m, or h, such as \"30s\"",
         ),
         (
             "RIPHT_SERVE_TRACE_INCLUDE",
@@ -549,11 +549,11 @@ fn an_error_names_the_setting_and_where_its_value_came_from() {
         ),
         (
             builder().overrides(overrides(|set| set.workers = Some(0))),
-            "[serve] workers from the program must be a whole number, 1 or higher".to_string(),
+            "[serve] workers from code must be a whole number, 1 or higher".to_string(),
         ),
         (
             builder().overrides(overrides(|set| set.front_controller = Some("app.php".into()))),
-            "[app] front_controller from the program must be inside the public folder, [app] public from Ripht's default".to_string(),
+            "[app] front_controller from code must be inside the public directory, [app] public from Ripht's default".to_string(),
         ),
         (
             builder().environment(twice),
@@ -571,25 +571,6 @@ fn an_error_names_the_setting_and_where_its_value_came_from() {
     for (builder, message) in others {
         assert_eq!(builder.build().expect_err(&message).to_string(), message);
     }
-}
-
-#[test]
-fn an_unquoted_secret_directive_is_refused_without_its_value() {
-    let root = tempfile::tempdir().expect("root");
-    fs::write(
-        root.path().join("ripht.toml"),
-        "[php.ini]\nmysqli.default_pw = 48291\n",
-    )
-    .expect("config");
-    let error = ConfigBuilder::new(root.path(), root.path())
-        .build()
-        .expect_err("a number");
-
-    assert!(
-        error.to_string().ends_with(r#"mysqli.default_pw = "...""#),
-        "{error}"
-    );
-    assert!(!format!("{error:?}").contains("48291"));
 }
 
 #[test]
