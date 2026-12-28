@@ -171,7 +171,7 @@ fn json_command_load_failures_use_the_versioned_error_envelope() {
     assert!(!extension_output.status.success());
     let extension_report = json_report(&extension_output, "ext.list", false);
     assert!(extension_report["data"].is_null());
-    assert_eq!(extension_report["error"]["code"], "runtime_load_failed");
+    assert_eq!(extension_report["error"]["code"], "build_load_failed");
     assert_eq!(extension_report["error"]["message"], message);
     assert_eq!(extension_report["error"]["next"], next);
 
@@ -337,7 +337,7 @@ fn doctor_reports_cargo_config_and_checks_exact_php_builds() {
     assert_eq!(choices["cargo"]["source"], "from .cargo/config.toml");
     for name in ["run", "serve", "cargo"] {
         assert_eq!(choices[name]["php_version"], PHP_VERSION);
-        assert_eq!(choices[name]["generation"], first.as_str());
+        assert_eq!(choices[name]["build_id"], first.as_str());
     }
 
     fs::write(&projection, format!(
@@ -350,7 +350,7 @@ fn doctor_reports_cargo_config_and_checks_exact_php_builds() {
         PHP_VERSION
     );
     assert_eq!(
-        refused["data"]["builds"]["cargo"]["generation"],
+        refused["data"]["builds"]["cargo"]["build_id"],
         second.as_str()
     );
 }
@@ -471,7 +471,7 @@ fn doctor_json_reports_preflight_failures_as_json() {
     let report = json_report(&output, "doctor", false);
     assert!(report["data"].is_null());
     assert_eq!(report["error"]["code"], "preflight_failed");
-    assert_eq!(report["error"]["phase"], "runtime");
+    assert_eq!(report["error"]["phase"], "build");
     assert!(!report["error"]["message"].as_str().unwrap().is_empty());
 }
 

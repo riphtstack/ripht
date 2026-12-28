@@ -117,7 +117,7 @@ fn global_selection_uses_home_or_the_environment_store() {
         .output()
         .unwrap();
     let report = json_report(&conflicting, "use", false);
-    assert_eq!(report["error"]["code"], "global_runtime_store_conflict");
+    assert_eq!(report["error"]["code"], "global_build_store_conflict");
     assert!(
         report["error"]["message"]
             .as_str()

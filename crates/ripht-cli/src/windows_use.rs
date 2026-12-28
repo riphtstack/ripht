@@ -25,13 +25,13 @@ use crate::locations::{
     settings_problem,
 };
 use crate::prefix_store::Store;
-use crate::problem::{Problem, Source};
+use crate::problem::{CliProblemCode, CommandName, Problem, ProblemPhase, Source};
 use crate::project::{cargo, project_build, project_file, set_project_build};
 use crate::release::{RELEASE_TAG, Release, ReleaseSettings, RequestedPhp};
 use crate::runtime_args::UseArgs;
 use crate::{emit_json_response, render_problem, write_stdout};
 
-const LABEL: &str = "use";
+const LABEL: CommandName = CommandName::Use;
 const PREFIX_ARCHIVE: &str = concat!("ripht-prefix-", env!("CARGO_PKG_VERSION"), "-php");
 const PLATFORM_SUFFIX: &str = "-windows-x86_64.zip";
 
@@ -39,7 +39,7 @@ const PLATFORM_SUFFIX: &str = "-windows-x86_64.zip";
 struct SelectedPhp<'a> {
     version: &'a str,
     source: &'static str,
-    generation: Option<&'a str>,
+    build_id: Option<&'a str>,
     file: Option<&'a Path>,
     default: Option<&'a str>,
 }
@@ -49,10 +49,10 @@ pub(crate) fn select(
     config_file: Option<&Path>,
 ) -> Result<ExitCode, Box<dyn Error>> {
     let json = args.options.json;
-    let failed = |problem| render_problem(json, LABEL, Some("config"), problem);
+    let failed = |problem| render_problem(json, LABEL, Some(ProblemPhase::Config), problem);
     if args.global && args.options.build_store.is_some() {
         return Err(failed(Problem::reported(
-            "global_runtime_store_conflict",
+            CliProblemCode::GlobalBuildStoreConflict.as_str(),
             "Remove --build-store when using --global. Set RIPHT_BUILD_STORE or RIPHT_HOME to an absolute directory to change where Ripht keeps its global builds.",
         )));
     }
@@ -73,7 +73,7 @@ pub(crate) fn select(
     };
     let store = Store::open(&store_root, can_link).map_err(|error| {
         failed(Problem::io(
-            "runtime_store_unavailable",
+            CliProblemCode::BuildStoreUnavailable.as_str(),
             format!(
                 "Ripht couldn't open its PHP builds in '{}'.",
                 store_root.display()
@@ -160,7 +160,7 @@ impl UseCommand {
         };
         set_project_build(file, pin).map_err(|error| {
             self.problem(
-                Some("config"),
+                Some(ProblemPhase::Config),
                 Problem::io(
                     "config_write_failed",
                     format!("Ripht couldn't save '{}'.", file.display()),
@@ -199,7 +199,7 @@ impl UseCommand {
             } else {
                 Problem::reported(code, what).external(Source::Os, error)
             };
-            self.problem(Some("download"), problem)
+            self.problem(Some(ProblemPhase::Download), problem)
         };
         let home = ripht_home()
             .and_then(|home| {
@@ -214,7 +214,7 @@ impl UseCommand {
         let Some((version, file)) = release.php_file(wanted, PREFIX_ARCHIVE, PLATFORM_SUFFIX)
         else {
             return Err(self.problem(
-                Some("download"),
+                Some(ProblemPhase::Download),
                 Problem::reported(
                     "php_download_unavailable",
                     format!("Ripht {RELEASE_TAG} has no PHP {requested} download for Windows."),
@@ -272,7 +272,7 @@ impl UseCommand {
             .map_err(failed)?;
         if let Some(conflict) = conflict {
             return Err(self.problem(
-                Some("config"),
+                Some(ProblemPhase::Config),
                 Problem::reported("cargo_rustflags_conflict", conflict),
             ));
         }
@@ -299,7 +299,7 @@ impl UseCommand {
 
     fn cargo_failed(&self, file: &Path, error: io::Error) -> Box<dyn Error> {
         self.problem(
-            Some("config"),
+            Some(ProblemPhase::Config),
             Problem::reported(
                 "config_write_failed",
                 format!("Ripht couldn't connect Cargo to '{}'.", file.display()),
@@ -322,7 +322,7 @@ impl UseCommand {
         let pin = match &self.project {
             Some(file) => project_build(file).map_err(|error| {
                 self.problem(
-                    Some("config"),
+                    Some(ProblemPhase::Config),
                     Problem::io(
                         "config_invalid",
                         format!("Ripht couldn't read '{}'.", file.display()),
@@ -390,7 +390,7 @@ impl UseCommand {
                 Some(SelectedPhp {
                     version,
                     source,
-                    generation: id.map(BuildId::as_str),
+                    build_id: id.map(BuildId::as_str),
                     file,
                     default,
                 }),
@@ -426,14 +426,14 @@ impl UseCommand {
         self.problem(
             None,
             Problem::io(
-                "runtime_store_unavailable",
+                CliProblemCode::BuildStoreUnavailable.as_str(),
                 "Ripht couldn't read or update its PHP builds.",
                 error,
             ),
         )
     }
 
-    fn problem(&self, phase: Option<&'static str>, problem: Problem) -> Box<dyn Error> {
+    fn problem(&self, phase: Option<ProblemPhase>, problem: Problem) -> Box<dyn Error> {
         render_problem(self.json, LABEL, phase, problem)
     }
 }

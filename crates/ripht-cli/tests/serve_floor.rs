@@ -948,7 +948,7 @@ fn serve_logs_each_startup_step_in_order() {
     let elapsed = steps
         .iter()
         .filter(|step| step["event"].as_str().unwrap().starts_with("server."))
-        .map(|step| step["elapsed_ms"].as_u64().expect("elapsed_ms"))
+        .map(|step| step["duration_ms"].as_u64().expect("duration_ms"))
         .collect::<Vec<_>>();
     assert!(elapsed.is_sorted(), "{elapsed:?}");
     for step in &steps[3..7] {

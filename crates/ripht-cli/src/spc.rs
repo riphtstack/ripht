@@ -63,11 +63,11 @@ pub(crate) fn executable() -> Result<PathBuf, Box<Problem>> {
     }
 
     let home = ripht_home().map_err(|error| {
-        Problem::from_os(
+        Box::new(Problem::io(
             "spc_home_unavailable",
             "Ripht couldn't find its home folder.",
             &error,
-        )
+        ))
     })?;
     if let Some(home) = &home
         && let Some(program) = configured_path(home)?

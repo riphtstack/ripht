@@ -30,7 +30,7 @@ impl Session {
                 .and_then(|path| path.canonicalize())
                 .map_err(|error| {
                     self.problem(
-                        Some("inputs"),
+                        Some(crate::problem::ProblemPhase::Inputs),
                         crate::problem::Problem::io(
                             "php_executable_missing",
                             "Ripht couldn't find its running executable.",
@@ -38,8 +38,9 @@ impl Session {
                         ),
                     )
                 })?;
-            let bundled_error =
-                |error: Box<crate::problem::Problem>| self.problem(Some("inputs"), *error);
+            let bundled_error = |error: Box<crate::problem::Problem>| {
+                self.problem(Some(crate::problem::ProblemPhase::Inputs), *error)
+            };
             if let Some(runtime) = crate::bundled::locate(&executable).map_err(bundled_error)? {
                 crate::bundled::verify(&executable, &runtime).map_err(bundled_error)?;
                 self.publish(&runtime, Some(linked))?;
@@ -53,7 +54,7 @@ impl Session {
             ("linux", "aarch64") if cfg!(target_env = "gnu") => "linux-glibc-arm64",
             _ => return Err(self.error(
                 "unsupported_platform",
-                Some("download"),
+                Some(crate::problem::ProblemPhase::Download),
                 "Ripht's PHP downloads are available for macOS and for Linux with glibc, on arm64 and x86_64."
                     .to_owned(),
             )),
@@ -69,7 +70,7 @@ impl Session {
                 }
                 _ => Problem::reported(code, what).external(Source::Os, error),
             };
-            self.problem(Some("download"), problem)
+            self.problem(Some(crate::problem::ProblemPhase::Download), problem)
         };
         let home = crate::locations::ripht_home()
             .and_then(|home| {
@@ -89,7 +90,7 @@ impl Session {
         else {
             return Err(self.error(
                 "php_download_unavailable",
-                Some("download"),
+                Some(crate::problem::ProblemPhase::Download),
                 format!("Ripht {RELEASE_TAG} has no PHP {name} download for this computer."),
             ));
         };

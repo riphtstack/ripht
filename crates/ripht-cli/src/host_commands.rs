@@ -44,7 +44,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::handoff::Worker;
 use crate::locations::{config_builder, home_problem, served_store_path, settings_problem};
-use crate::problem::{Problem, Source, enabled};
+use crate::problem::{CliProblemCode, CommandName, Problem, ProblemPhase, Source, is_env_enabled};
 
 mod doctor_builds;
 mod request_log;
@@ -78,27 +78,27 @@ const PROBE_CLEANUP_BUDGET: Duration =
     };
 
 #[derive(Debug, Serialize)]
-struct ExtensionListData<'a> {
+struct ExtensionListReport<'a> {
     extensions: &'a BuiltExtensions,
 }
 
 #[derive(Debug, Serialize)]
-struct ComposerData<'a> {
+struct ComposerCheckReport<'a> {
     composer: &'a composer::ComposerReport,
 }
 
 #[derive(Debug, Serialize)]
-struct DoctorData<'a> {
+struct DoctorReport<'a> {
     builds: &'a DoctorBuilds,
-    runtime: &'a RuntimeProfile,
+    profile: &'a RuntimeProfile,
     composer: &'a composer::ComposerReport,
     worker_startup: &'static str,
     worker_error: Option<&'a str>,
-    application_probe: ApplicationProbeData<'a>,
+    application_probe: ApplicationProbeReport<'a>,
 }
 
 #[derive(Debug, Serialize)]
-struct ApplicationProbeData<'a> {
+struct ApplicationProbeReport<'a> {
     path: &'a str,
     outcome: &'static str,
     status: Option<u16>,
@@ -169,7 +169,7 @@ impl ProbeFailure {
     }
 
     fn debug(mut self, error: impl Display) -> Self {
-        if enabled("RIPHT_DEBUG") {
+        if is_env_enabled("RIPHT_DEBUG") {
             self.message.push_str(&format!(" {error}"));
         }
         self
@@ -268,18 +268,25 @@ fn resolve_log_format(format: LogFormat, stderr_is_terminal: bool) -> LogFormat 
 pub(crate) fn run_ext(args: ExtArgs, config_file: Option<&Path>) -> Result<(), Box<dyn Error>> {
     match args.command {
         ExtCommand::List(args) => {
-            let report = |phase, problem| render_problem(args.json, "ext.list", phase, problem);
+            let report =
+                |phase, problem| render_problem(args.json, CommandName::ExtList, phase, problem);
             let mut overrides = ConfigOverrides::default();
             overrides.build_store = args.build_store;
-            let config = resolve_config(Path::new("."), config_file, overrides)
-                .map_err(|error| report(Some("config"), settings_problem(error.as_ref())))?;
-            let bundle = load_config_runtime(&config, !args.json)
-                .map_err(|error| report(None, error.with_code("runtime_load_failed")))?;
+            let config =
+                resolve_config(Path::new("."), config_file, overrides).map_err(|error| {
+                    report(Some(ProblemPhase::Config), settings_problem(error.as_ref()))
+                })?;
+            let bundle = load_config_runtime(&config, !args.json).map_err(|error| {
+                report(
+                    None,
+                    error.with_code(CliProblemCode::BuildLoadFailed.as_str()),
+                )
+            })?;
             if args.json {
                 emit_json_response(
-                    "ext.list",
+                    CommandName::ExtList,
                     true,
-                    Some(ExtensionListData {
+                    Some(ExtensionListReport {
                         extensions: bundle.metadata().extensions(),
                     }),
                     None,
@@ -309,17 +316,23 @@ pub(crate) fn run_ext(args: ExtArgs, config_file: Option<&Path>) -> Result<(), B
             Ok(())
         }
         ExtCommand::Check(args) => {
-            let report = |phase, problem| render_problem(args.json, "ext.check", phase, problem);
+            let report =
+                |phase, problem| render_problem(args.json, CommandName::ExtCheck, phase, problem);
             let app = args
                 .app
                 .canonicalize()
                 .map_err(|error| report(None, application_problem(&args.app, &error)))?;
             let mut overrides = ConfigOverrides::default();
             overrides.build_store = args.build_store;
-            let config = resolve_config(&app, config_file, overrides)
-                .map_err(|error| report(Some("config"), settings_problem(error.as_ref())))?;
-            let bundle = load_config_runtime(&config, !args.json)
-                .map_err(|error| report(None, error.with_code("runtime_load_failed")))?;
+            let config = resolve_config(&app, config_file, overrides).map_err(|error| {
+                report(Some(ProblemPhase::Config), settings_problem(error.as_ref()))
+            })?;
+            let bundle = load_config_runtime(&config, !args.json).map_err(|error| {
+                report(
+                    None,
+                    error.with_code(CliProblemCode::BuildLoadFailed.as_str()),
+                )
+            })?;
             let report = composer::check(&app, &bundle, args.composer.as_deref(), args.dev);
             render_composer_check(&report, &app, args.json)
         }
@@ -342,11 +355,11 @@ fn missing_build() -> Problem {
     let branch = ripht_runtime_manifest::PhpRelease::parse(ripht::execution::PHP_VERSION)
         .expect("the linked PHP release passed the build contract")
         .branch();
-    Problem::reported("runtime_load_failed", "No PHP build is ready to use.").next_build([
-        "ripht",
-        "use",
-        branch.as_str(),
-    ])
+    Problem::reported(
+        CliProblemCode::BuildLoadFailed.as_str(),
+        "No PHP build is ready to use.",
+    )
+    .next_build(["ripht", "use", branch.as_str()])
 }
 
 fn load_config_runtime(config: &Config, announce: bool) -> Result<PhpBuild, Box<Problem>> {
@@ -358,11 +371,11 @@ fn load_config_runtime(config: &Config, announce: bool) -> Result<PhpBuild, Box<
             let executable = std::env::current_exe()
                 .and_then(|path| path.canonicalize())
                 .map_err(|error| {
-                    Problem::from_os(
+                    Box::new(Problem::io(
                         "php_executable_missing",
                         "Ripht couldn't find its executable.",
                         &error,
-                    )
+                    ))
                 })?;
             crate::bundled::install(&executable, config, announce)?
         }
@@ -470,30 +483,33 @@ pub(crate) fn run_doctor(
     let failed = |phase, problem: Problem| {
         render_problem(
             args.json,
-            "doctor",
+            CommandName::Doctor,
             Some(phase),
             problem.with_code("preflight_failed"),
         )
     };
-    let app = args
-        .app
-        .canonicalize()
-        .map_err(|error| failed("application", application_problem(&args.app, &error)))?;
+    let app = args.app.canonicalize().map_err(|error| {
+        failed(
+            ProblemPhase::Application,
+            application_problem(&args.app, &error),
+        )
+    })?;
     let config = resolve_config(&app, config_file, args.config_overrides())
-        .map_err(|error| failed("config", settings_problem(error.as_ref())))?;
+        .map_err(|error| failed(ProblemPhase::Config, settings_problem(error.as_ref())))?;
     let bundle = match worker {
         Some(worker) => load_worker_runtime(worker),
         None => {
             let store = served_store_path(&config)
-                .map_err(|error| failed("config", home_problem(&error)))?;
+                .map_err(|error| failed(ProblemPhase::Config, home_problem(&error)))?;
             load_current_runtime(&store)
         }
     }
-    .map_err(|error| failed("runtime", *error))?;
-    validate_probe_path(&args.probe_path).map_err(|error| failed("probe_path", *error))?;
+    .map_err(|error| failed(ProblemPhase::Build, *error))?;
+    validate_probe_path(&args.probe_path)
+        .map_err(|error| failed(ProblemPhase::ProbePath, *error))?;
     let resolver_config =
         application_resolver_config(config.public_root(), config.front_controller())
-            .map_err(|error| failed("resolver", *error))?;
+            .map_err(|error| failed(ProblemPhase::Resolver, *error))?;
     let builds = DoctorBuilds::inspect(&config, config_file, &bundle, worker);
     let composer = composer::check(&app, &bundle, args.composer.as_deref(), args.dev);
     let probe = probe_application(ProbeRequest {
@@ -524,7 +540,7 @@ pub(crate) fn run_doctor(
         Err(_) => "not_run",
     };
     let application_probe = match &probe {
-        Ok(outcome) => ApplicationProbeData {
+        Ok(outcome) => ApplicationProbeReport {
             path: args.probe_path.as_str(),
             outcome: "ok",
             status: Some(outcome.http_status),
@@ -535,7 +551,7 @@ pub(crate) fn run_doctor(
             cleanup: Some(outcome.cleanup.label()),
             cleanup_ms: Some(elapsed_millis(outcome.cleanup.elapsed())),
         },
-        Err(error) => ApplicationProbeData {
+        Err(error) => ApplicationProbeReport {
             path: args.probe_path.as_str(),
             outcome: "failed",
             status: None,
@@ -547,9 +563,9 @@ pub(crate) fn run_doctor(
             cleanup_ms: None,
         },
     };
-    let data = DoctorData {
+    let data = DoctorReport {
         builds: &builds,
-        runtime: bundle.metadata(),
+        profile: bundle.metadata(),
         composer: &composer,
         worker_startup,
         worker_error,
@@ -572,7 +588,7 @@ pub(crate) fn run_doctor(
     };
     if args.json {
         emit_json_response(
-            "doctor",
+            CommandName::Doctor,
             healthy,
             Some(data),
             failure.as_ref().map(Problem::json),
@@ -597,7 +613,7 @@ pub(crate) fn run_doctor(
             {
                 writeln!(stdout, "Warning: {}", cleanup_delay_notice(cleanup))?;
             }
-            if enabled("RIPHT_DEBUG") {
+            if is_env_enabled("RIPHT_DEBUG") {
                 writeln!(stdout, "{}", profile_message(bundle.metadata()))?;
             }
             Ok(())
@@ -664,7 +680,7 @@ fn run_serve(
         target: "ripht::server",
         event = "server.build_checked",
         php_version = bundle.metadata().php_version(),
-        elapsed_ms = elapsed_millis(started.elapsed()),
+        duration_ms = elapsed_millis(started.elapsed()),
         "checked PHP build {}",
         bundle.metadata().php_version()
     );
@@ -676,7 +692,7 @@ fn run_serve(
         target: "ripht::server",
         event = "server.composer_checked",
         status = composer.summary(),
-        elapsed_ms = elapsed_millis(started.elapsed()),
+        duration_ms = elapsed_millis(started.elapsed()),
         "Composer check: {}",
         composer.summary()
     );
@@ -736,19 +752,19 @@ fn run_serve(
         .enable_all()
         .build()
         .map_err(|error| {
-            Problem::from_os(
+            Box::new(Problem::io(
                 "serve_start_failed",
                 "Ripht couldn't start the web server.",
                 &error,
-            )
+            ))
         })?;
     runtime.block_on(async move {
         let signal_error = |error: io::Error| {
-            Problem::from_os(
+            Box::new(Problem::io(
                 "serve_start_failed",
                 "Ripht couldn't listen for shutdown signals.",
                 &error,
-            )
+            ))
         };
         let mut signals = StopSignals::new().map_err(signal_error)?;
         let mut roll = RollSignal::new().map_err(signal_error)?;
@@ -760,7 +776,7 @@ fn run_serve(
             target: "ripht::server",
             event = "server.starting",
             workers = workers.get(),
-            elapsed_ms = elapsed_millis(started.elapsed()),
+            duration_ms = elapsed_millis(started.elapsed()),
             "ripht starting {} worker(s)",
             workers.get()
         );
@@ -810,7 +826,7 @@ fn run_serve(
             event = "server.ready",
             address = %local_address,
             workers = workers.get(),
-            elapsed_ms = elapsed_millis(started.elapsed()),
+            duration_ms = elapsed_millis(started.elapsed()),
             "ripht listening on {local_address}"
         );
         let completion = server.wait();
@@ -885,7 +901,7 @@ fn roll_workers_in_background(control: &HostControl) {
                 replaced = outcome.replaced(),
                 retired = outcome.retired(),
                 stopped_by_policy = outcome.stopped_by_policy(),
-                elapsed_ms = u64::try_from(outcome.elapsed().as_millis()).unwrap_or(u64::MAX),
+                duration_ms = u64::try_from(outcome.elapsed().as_millis()).unwrap_or(u64::MAX),
                 "ripht replaced {} worker(s)",
                 outcome.replaced()
             ),
@@ -1509,9 +1525,9 @@ fn render_composer_check(
         (!healthy).then(|| composer_problem(report, app, true).with_code("composer_unsatisfied"));
     if json {
         emit_json_response(
-            "ext.check",
+            CommandName::ExtCheck,
             healthy,
-            Some(ComposerData { composer: report }),
+            Some(ComposerCheckReport { composer: report }),
             problem.as_ref().map(Problem::json),
         )?;
         if !healthy {

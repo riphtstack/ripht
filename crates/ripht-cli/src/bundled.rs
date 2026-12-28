@@ -32,7 +32,7 @@ pub(crate) fn load_bundle(path: &Path) -> Result<(), PhpBuildError> {
 /// stable error code.
 pub(crate) fn store_failure(
     json: bool,
-    label: &'static str,
+    label: crate::problem::CommandName,
     error: &StoreError,
 ) -> Box<dyn std::error::Error> {
     render_problem(json, label, None, Problem::store(error))

@@ -28,7 +28,10 @@ impl Session {
         if let Some(worker) = worker {
             let tree = BuildTree::from_prefix_artifact(source, worker, &std::env::temp_dir())
                 .map_err(|error| {
-                    self.problem(Some("inputs"), staged_build_problem(source, &error))
+                    self.problem(
+                        Some(crate::problem::ProblemPhase::Inputs),
+                        staged_build_problem(source, &error),
+                    )
                 })?;
             let (outcome, name) = self.publish(tree.path(), None)?;
             return self.render_publication(&outcome, &name);
@@ -58,14 +61,14 @@ impl Session {
     }
 
     fn archive_error(&self, path: &Path, error: io::Error) -> Box<dyn Error> {
-        let code = "runtime_load_failed";
+        let code = crate::problem::CliProblemCode::BuildLoadFailed.as_str();
         let message = format!("Ripht couldn't open '{}' as a PHP build.", path.display());
         let problem = if error.kind() == io::ErrorKind::InvalidData {
             Problem::reported(code, message).debug(error)
         } else {
             Problem::io(code, message, &error)
         };
-        self.problem(Some("inputs"), problem)
+        self.problem(Some(crate::problem::ProblemPhase::Inputs), problem)
     }
 
     pub(super) fn publish(
@@ -82,7 +85,7 @@ impl Session {
         {
             return Err(self.error(
                 "download_php_mismatch",
-                Some("inputs"),
+                Some(crate::problem::ProblemPhase::Inputs),
                 format!("Ripht expected PHP {expected}, but the download contains PHP {actual}."),
             ));
         }

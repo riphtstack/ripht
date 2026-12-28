@@ -191,18 +191,223 @@ pub(crate) struct Problem {
     debug_detail: Option<String>,
 }
 
+/// Closed set of CLI command labels emitted in `ripht.cli` JSON responses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(crate) enum CommandName {
+    #[serde(rename = "cli")]
+    Cli,
+    #[serde(rename = "run")]
+    Run,
+    #[serde(rename = "serve")]
+    Serve,
+    #[serde(rename = "use")]
+    Use,
+    #[serde(rename = "builds")]
+    Builds,
+    #[serde(rename = "add")]
+    Add,
+    #[serde(rename = "remove")]
+    Remove,
+    #[serde(rename = "clean")]
+    Clean,
+    #[serde(rename = "setup")]
+    Setup,
+    #[serde(rename = "spc")]
+    Spc,
+    #[serde(rename = "build")]
+    Build,
+    #[serde(rename = "app")]
+    App,
+    #[serde(rename = "ext.list")]
+    ExtList,
+    #[serde(rename = "ext.check")]
+    ExtCheck,
+    #[serde(rename = "doctor")]
+    Doctor,
+}
+
+impl CommandName {
+    #[cfg(any(test, not(any(target_os = "macos", target_os = "linux"))))]
+    pub(crate) const fn display_name(self) -> &'static str {
+        match self {
+            Self::Cli => "cli",
+            Self::Run => "run",
+            Self::Serve => "serve",
+            Self::Use => "use",
+            Self::Builds => "builds",
+            Self::Add => "add",
+            Self::Remove => "remove",
+            Self::Clean => "clean",
+            Self::Setup => "setup",
+            Self::Spc => "spc",
+            Self::Build => "build",
+            Self::App => "app",
+            Self::ExtList => "ext list",
+            Self::ExtCheck => "ext check",
+            Self::Doctor => "doctor",
+        }
+    }
+}
+
+/// Closed set of failure phases emitted in `ripht.cli` JSON error objects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ProblemPhase {
+    Application,
+    Build,
+    Cargo,
+    Config,
+    Download,
+    Inputs,
+    Link,
+    Probe,
+    ProbePath,
+    Resolver,
+    Tools,
+    Worker,
+}
+
+/// Closed set of error codes originating in `ripht-cli`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(
+    dead_code,
+    reason = "some codes are only constructed on Unix or Windows"
+)]
+pub(crate) enum CliProblemCode {
+    UsageInvalid,
+    PreflightFailed,
+    BuildLoadFailed,
+    BuildStoreUnavailable,
+    GlobalBuildStoreConflict,
+    PhpBuildCanceled,
+    PhpBuildFailed,
+    DoctorFailed,
+    ComposerUnsatisfied,
+    LoggingInvalid,
+    ServeFailed,
+    ServeAddressInvalid,
+    ServeWorkersInvalid,
+    ServeStartFailed,
+    ServePhpIniTooLong,
+    ChildAutoloadMissing,
+    CargoCheckUnavailable,
+    CargoCheckInconclusive,
+    CargoPhpUnavailable,
+    ConfigWriteFailed,
+    BuildInUse,
+    SelectorInvalid,
+    VerificationFailed,
+    LinkFailed,
+    SetupReleaseMissing,
+    SetupBinUnsupported,
+    UnsupportedPlatform,
+    PhpVersionMismatch,
+    PhpLeaseFailed,
+    PhpStartupFailed,
+}
+
+impl CliProblemCode {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::UsageInvalid => "usage_invalid",
+            Self::PreflightFailed => "preflight_failed",
+            Self::BuildLoadFailed => "build_load_failed",
+            Self::BuildStoreUnavailable => "build_store_unavailable",
+            Self::GlobalBuildStoreConflict => "global_build_store_conflict",
+            Self::PhpBuildCanceled => "php_build_canceled",
+            Self::PhpBuildFailed => "php_build_failed",
+            Self::DoctorFailed => "doctor_failed",
+            Self::ComposerUnsatisfied => "composer_unsatisfied",
+            Self::LoggingInvalid => "logging_invalid",
+            Self::ServeFailed => "serve_failed",
+            Self::ServeAddressInvalid => "serve_address_invalid",
+            Self::ServeWorkersInvalid => "serve_workers_invalid",
+            Self::ServeStartFailed => "serve_start_failed",
+            Self::ServePhpIniTooLong => "serve_php_ini_too_long",
+            Self::ChildAutoloadMissing => "child_autoload_missing",
+            Self::CargoCheckUnavailable => "cargo_check_unavailable",
+            Self::CargoCheckInconclusive => "cargo_check_inconclusive",
+            Self::CargoPhpUnavailable => "cargo_php_unavailable",
+            Self::ConfigWriteFailed => "config_write_failed",
+            Self::BuildInUse => "build_in_use",
+            Self::SelectorInvalid => "selector_invalid",
+            Self::VerificationFailed => "verification_failed",
+            Self::LinkFailed => "link_failed",
+            Self::SetupReleaseMissing => "setup_release_missing",
+            Self::SetupBinUnsupported => "setup_bin_unsupported",
+            Self::UnsupportedPlatform => "unsupported_platform",
+            Self::PhpVersionMismatch => "php_version_mismatch",
+            Self::PhpLeaseFailed => "php_lease_failed",
+            Self::PhpStartupFailed => "php_startup_failed",
+        }
+    }
+
+    #[cfg(test)]
+    const ALL: &[Self] = &[
+        Self::UsageInvalid,
+        Self::PreflightFailed,
+        Self::BuildLoadFailed,
+        Self::BuildStoreUnavailable,
+        Self::GlobalBuildStoreConflict,
+        Self::PhpBuildCanceled,
+        Self::PhpBuildFailed,
+        Self::DoctorFailed,
+        Self::ComposerUnsatisfied,
+        Self::LoggingInvalid,
+        Self::ServeFailed,
+        Self::ServeAddressInvalid,
+        Self::ServeWorkersInvalid,
+        Self::ServeStartFailed,
+        Self::ServePhpIniTooLong,
+        Self::ChildAutoloadMissing,
+        Self::CargoCheckUnavailable,
+        Self::CargoCheckInconclusive,
+        Self::CargoPhpUnavailable,
+        Self::ConfigWriteFailed,
+        Self::BuildInUse,
+        Self::SelectorInvalid,
+        Self::VerificationFailed,
+        Self::LinkFailed,
+        Self::SetupReleaseMissing,
+        Self::SetupBinUnsupported,
+        Self::UnsupportedPlatform,
+        Self::PhpVersionMismatch,
+        Self::PhpLeaseFailed,
+        Self::PhpStartupFailed,
+    ];
+}
+
+/// Error code carried by a CLI problem: either CLI-originated or forwarded from
+/// a Ripht library crate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code, reason = "centralized typed code wrapper")]
+pub(crate) enum ProblemCode {
+    Cli(CliProblemCode),
+    Library(&'static str),
+}
+
+impl ProblemCode {
+    #[allow(dead_code)]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cli(code) => code.as_str(),
+            Self::Library(code) => code,
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub(crate) struct JsonProblem<'a> {
     pub(crate) code: &'static str,
     source: Source,
     pub(crate) message: Cow<'a, str>,
-    phase: Option<&'static str>,
+    phase: Option<ProblemPhase>,
     next: Option<&'a NextCommand>,
     detail: Option<&'a str>,
 }
 
 impl JsonProblem<'_> {
-    pub(crate) fn phase(mut self, phase: Option<&'static str>) -> Self {
+    pub(crate) fn phase(mut self, phase: Option<ProblemPhase>) -> Self {
         self.phase = phase;
         self
     }
@@ -212,7 +417,7 @@ impl JsonProblem<'static> {
     pub(crate) fn reported(
         code: &'static str,
         message: impl Into<Cow<'static, str>>,
-        phase: Option<&'static str>,
+        phase: Option<ProblemPhase>,
     ) -> Self {
         Self {
             code,
@@ -295,17 +500,6 @@ impl Problem {
         problem.next = Some(NextCommand::help(arguments));
         problem.debug_detail = Some(error.render().to_string());
         problem
-    }
-
-    pub(crate) fn from_os(
-        code: &'static str,
-        message: &'static str,
-        error: &io::Error,
-    ) -> Box<Self> {
-        let mut problem = Self::reported(code, message);
-        problem.source = Source::Os;
-        problem.detail = Some(error.to_string());
-        Box::new(problem)
     }
 
     pub(crate) fn with_debug(
@@ -484,7 +678,7 @@ impl Problem {
 
     pub(crate) fn log_message(&self) -> String {
         let mut report = self.message().into_owned();
-        if let Some(detail) = self.detail(enabled("RIPHT_DEBUG")) {
+        if let Some(detail) = self.detail(is_env_enabled("RIPHT_DEBUG")) {
             if self.source == Source::Ripht {
                 report.push_str(&format!(" {detail}"));
             } else {
@@ -499,7 +693,7 @@ impl Problem {
     }
 
     pub(crate) fn print_stderr(&self) {
-        let _ = self.write_to(io::stderr().lock(), enabled("RIPHT_DEBUG"));
+        let _ = self.write_to(io::stderr().lock(), is_env_enabled("RIPHT_DEBUG"));
     }
 
     pub(crate) fn json(&self) -> JsonProblem<'_> {
@@ -509,7 +703,7 @@ impl Problem {
             message: self.message(),
             phase: None,
             next: self.next.as_ref(),
-            detail: self.detail(enabled("RIPHT_DEBUG")),
+            detail: self.detail(is_env_enabled("RIPHT_DEBUG")),
         }
     }
 
@@ -630,11 +824,11 @@ impl From<ConfigError> for Box<Problem> {
     }
 }
 
-pub(crate) fn enabled(variable: &str) -> bool {
+pub(crate) fn is_env_enabled(variable: &str) -> bool {
     std::env::var_os(variable).as_deref() == Some(OsStr::new("1"))
 }
 
-pub(crate) fn json_requested(arguments: &[OsString]) -> bool {
+pub(crate) fn is_json_requested(arguments: &[OsString]) -> bool {
     arguments
         .iter()
         .skip(1)
@@ -648,6 +842,23 @@ mod tests {
     use ripht_runtime_manifest::BuildName;
 
     use super::*;
+
+    #[test]
+    fn cli_problem_codes_are_snake_case_and_never_use_runtime_prefix() {
+        for code in CliProblemCode::ALL {
+            let text = code.as_str();
+            assert!(!text.is_empty());
+            assert!(
+                text.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+                "not snake_case: {text}"
+            );
+            assert!(
+                !text.starts_with("runtime_"),
+                "stale runtime_* code: {text}"
+            );
+        }
+    }
 
     #[test]
     fn library_codes_have_a_plain_message() {

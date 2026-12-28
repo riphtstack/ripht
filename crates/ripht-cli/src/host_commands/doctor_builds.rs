@@ -28,21 +28,31 @@ use toml_edit::DocumentMut;
 use super::settings_problem;
 use crate::handoff::{self, Worker};
 use crate::locations::resolve_php_config;
-use crate::problem::Problem;
+use crate::problem::{CliProblemCode, CommandName, Problem, ProblemPhase};
 use crate::{JsonAlreadyRendered, emit_json_response, write_stdout};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum BuildAgreement {
+    Match,
+    VersionMatch,
+    CargoNotConfigured,
+    Different,
+    Unavailable,
+}
 
 #[derive(Debug, Serialize)]
 pub(super) struct DoctorBuilds {
     run: BuildChoice,
     serve: BuildChoice,
     cargo: BuildChoice,
-    agreement: &'static str,
+    agreement: BuildAgreement,
 }
 
 #[derive(Debug, Serialize)]
 struct BuildChoice {
     php_version: Option<String>,
-    generation: Option<String>,
+    build_id: Option<String>,
     source: String,
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -55,7 +65,7 @@ impl BuildChoice {
     fn selected(version: &str, id: Option<&BuildId>, source: impl Into<String>) -> Self {
         Self {
             php_version: Some(version.to_owned()),
-            generation: id.map(|id| id.as_str().to_owned()),
+            build_id: id.map(|id| id.as_str().to_owned()),
             source: source.into(),
             error: None,
             prefix: None,
@@ -66,7 +76,7 @@ impl BuildChoice {
     fn unavailable(source: &str, error: Option<String>) -> Self {
         Self {
             php_version: None,
-            generation: None,
+            build_id: None,
             source: source.to_owned(),
             error,
             prefix: None,
@@ -135,18 +145,15 @@ impl DoctorBuilds {
             differs(&cargo, &serve)
         };
         let agreement = if differs(&run, &serve) || cargo_differs {
-            "different"
+            BuildAgreement::Different
         } else if run.error.is_some() || cargo.error.is_some() {
-            "unavailable"
+            BuildAgreement::Unavailable
         } else if cargo.php_version.is_none() {
-            "cargo_not_configured"
-        } else if run.generation.is_some()
-            && serve.generation.is_some()
-            && cargo.generation.is_some()
-        {
-            "match"
+            BuildAgreement::CargoNotConfigured
+        } else if run.build_id.is_some() && serve.build_id.is_some() && cargo.build_id.is_some() {
+            BuildAgreement::Match
         } else {
-            "version_match"
+            BuildAgreement::VersionMatch
         };
         Self {
             run,
@@ -159,7 +166,9 @@ impl DoctorBuilds {
     pub(super) fn healthy(&self) -> bool {
         matches!(
             self.agreement,
-            "match" | "version_match" | "cargo_not_configured"
+            BuildAgreement::Match
+                | BuildAgreement::VersionMatch
+                | BuildAgreement::CargoNotConfigured
         )
     }
 
@@ -176,9 +185,9 @@ impl DoctorBuilds {
 fn differs(left: &BuildChoice, right: &BuildChoice) -> bool {
     differs_in_version(left, right)
         || left
-            .generation
+            .build_id
             .as_ref()
-            .zip(right.generation.as_ref())
+            .zip(right.build_id.as_ref())
             .is_some_and(|(left, right)| left != right)
 }
 
@@ -252,10 +261,10 @@ pub(super) fn cargo_doctor(
     let directory = std::env::current_dir().map_err(|error| {
         crate::render_problem(
             json,
-            "doctor",
-            Some("cargo"),
+            CommandName::Doctor,
+            Some(ProblemPhase::Cargo),
             Problem::io(
-                "cargo_check_unavailable",
+                CliProblemCode::CargoCheckUnavailable.as_str(),
                 "Ripht couldn't read the working directory.",
                 &error,
             ),
@@ -279,7 +288,7 @@ pub(super) fn cargo_doctor(
     });
     if json {
         emit_json_response(
-            "doctor",
+            CommandName::Doctor,
             problem.is_none(),
             Some(CargoReport {
                 invocation_dir: &directory,

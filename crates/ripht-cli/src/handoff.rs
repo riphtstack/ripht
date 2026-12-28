@@ -99,11 +99,11 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<Worker>, Box<Proble
         #[cfg(feature = "test-support")]
         if !child {
             pause_worker(&worker).map_err(|error| {
-                Problem::from_os(
+                Box::new(Problem::io(
                     "handoff_test_pause_failed",
                     "The PHP hand-off test couldn't resume.",
                     &error,
-                )
+                ))
             })?;
         }
         return Ok(Some(worker));
@@ -169,18 +169,18 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<Worker>, Box<Proble
     #[cfg(unix)]
     {
         let descriptor = lease.descriptor_for_exec().map_err(|error| {
-            Problem::from_os(
+            Box::new(Problem::io(
                 "php_lease_failed",
                 "Ripht couldn't keep the PHP build open.",
                 &error,
-            )
+            ))
         })?;
         let error = exec_worker(&lease.worker(), arguments, &descriptor).unwrap_err();
-        Err(Problem::from_os(
+        Err(Box::new(Problem::io(
             "php_exec_failed",
             "Ripht couldn't start the selected PHP build.",
             &error,
-        ))
+        )))
     }
     #[cfg(windows)]
     {
@@ -196,11 +196,11 @@ pub(crate) fn running_executable() -> Result<PathBuf, Box<Problem>> {
     std::env::current_exe()
         .and_then(dunce::canonicalize)
         .map_err(|error| {
-            Problem::from_os(
+            Box::new(Problem::io(
                 "php_executable_missing",
                 "Ripht couldn't find its running executable.",
                 &error,
-            )
+            ))
         })
 }
 

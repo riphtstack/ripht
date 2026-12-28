@@ -27,7 +27,7 @@ use ripht_build::{BuildTree, RuntimeRecipe, static_php_cli};
 
 use super::{Session, StoreError, add::extract_release_source, download::source_archive};
 use crate::locations::{home_problem, ripht_home};
-use crate::problem::{Problem, Source};
+use crate::problem::{CliProblemCode, CommandName, Problem, ProblemPhase, Source};
 use crate::runtime_args::BuildArgs;
 
 const SPACE_BYTES: u128 = 4 * 1024 * 1024 * 1024;
@@ -48,7 +48,7 @@ impl Default for StaticPhpSettings {
 
 pub(crate) fn build(args: BuildArgs, config: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let session = Session::open(
-        "build",
+        CommandName::Build,
         args.options.json,
         args.options.build_store.clone(),
         config,
@@ -59,7 +59,7 @@ pub(crate) fn build(args: BuildArgs, config: Option<&Path>) -> Result<(), Box<dy
 
 impl Session {
     fn build_php(&self, args: BuildArgs) -> Result<(), Box<dyn Error>> {
-        let inputs = |problem| self.problem(Some("inputs"), problem);
+        let inputs = |problem| self.problem(Some(crate::problem::ProblemPhase::Inputs), problem);
         let target = static_php_cli::execution_target().map_err(|error| {
             inputs(
                 Problem::reported(
@@ -217,11 +217,11 @@ impl Session {
             } else {
                 Problem::io("source_download_failed", message, &error)
             };
-            self.problem(Some("download"), problem)
+            self.problem(Some(crate::problem::ProblemPhase::Download), problem)
         })?;
         let release = extract_release_source(archive, scratch.path()).map_err(|error| {
             self.problem(
-                Some("download"),
+                Some(crate::problem::ProblemPhase::Download),
                 Problem::reported(
                     "source_archive_invalid",
                     "Ripht couldn't open the downloaded Rust source.",
@@ -253,7 +253,7 @@ impl Session {
             let result = async {
                 let tools = platform_tools(&tool, &cancel).await.map_err(|error| {
                     self.problem(
-                        Some("tools"),
+                        Some(crate::problem::ProblemPhase::Tools),
                         Problem::reported(
                             "compiler_unavailable",
                             "Ripht couldn't use the native C build tools.",
@@ -282,7 +282,7 @@ impl Session {
                 .await
                 .map_err(|error| {
                     if cancel.is_cancelled() {
-                        self.cancelled(&log)
+                        self.canceled(&log)
                     } else {
                         self.spc_build_problem(&log, error)
                     }
@@ -292,7 +292,7 @@ impl Session {
                     .link_worker(&cargo, &release, &prefix, scratch.path(), &log, &cancel)
                     .await?;
                 if cancel.is_cancelled() {
-                    return Err(self.cancelled(&log));
+                    return Err(self.canceled(&log));
                 }
                 BuildTree::from_prefix_artifact(&artifact, &worker, scratch.path())
                     .map_err(|error| self.build_problem("verify the new PHP build", &log, &error))
@@ -300,7 +300,7 @@ impl Session {
             .await;
             watcher.abort();
             if cancel.is_cancelled() {
-                Err(self.cancelled(&log))
+                Err(self.canceled(&log))
             } else {
                 result
             }
@@ -342,7 +342,7 @@ impl Session {
         let work = home.join("work");
         let io_error = |error| {
             self.problem(
-                Some("inputs"),
+                Some(crate::problem::ProblemPhase::Inputs),
                 Problem::io(
                     "php_build_failed",
                     format!("Ripht couldn't open '{}'.", home.display()),
@@ -356,7 +356,7 @@ impl Session {
         if u128::from(space.f_bavail) * u128::from(space.f_frsize) < SPACE_BYTES {
             return Err(self.error(
                 "php_build_space",
-                Some("inputs"),
+                Some(crate::problem::ProblemPhase::Inputs),
                 "Free at least 4 GiB where Ripht builds PHP.".to_owned(),
             ));
         }
@@ -414,7 +414,7 @@ impl Session {
             if let Some(error) = detail {
                 problem = problem.external(Source::Cargo, error);
             }
-            self.problem(Some("worker"), problem)
+            self.problem(Some(crate::problem::ProblemPhase::Worker), problem)
         };
         let target = workspace.join("target");
         let file = OpenOptions::new()
@@ -439,7 +439,7 @@ impl Session {
             .cancel_grace(SHUTDOWN_GRACE);
         let result = async { command.start().await?.drain().await }.await;
         if cancel.is_cancelled() {
-            return Err(self.cancelled(log));
+            return Err(self.canceled(log));
         }
         if result.map_err(|error| failed(Some(&error)))? != Outcome::Exited(0) {
             return Err(failed(None));
@@ -457,7 +457,7 @@ impl Session {
 
     fn build_problem(&self, operation: &str, log: &Path, error: &dyn Error) -> Box<dyn Error> {
         self.problem(
-            Some("build"),
+            Some(crate::problem::ProblemPhase::Build),
             Problem::reported(
                 "php_build_failed",
                 format!("Ripht couldn't {operation}. See '{}'.", log.display()),
@@ -486,13 +486,13 @@ impl Session {
             ),
             _ => Problem::reported("php_build_failed", message).debug(error),
         };
-        self.problem(Some("build"), problem)
+        self.problem(Some(crate::problem::ProblemPhase::Build), problem)
     }
 
-    fn cancelled(&self, log: &Path) -> Box<dyn Error> {
+    fn canceled(&self, log: &Path) -> Box<dyn Error> {
         self.error(
-            "php_build_cancelled",
-            Some("build"),
+            CliProblemCode::PhpBuildCanceled.as_str(),
+            Some(ProblemPhase::Build),
             format!("PHP build canceled. See '{}'.", log.display()),
         )
     }

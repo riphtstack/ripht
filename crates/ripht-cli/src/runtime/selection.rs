@@ -26,7 +26,7 @@ use ripht::runtime::RuntimeProfile;
 use serde::Serialize;
 use toml_edit::Item;
 
-use super::{InstalledBuild, Session, StoreError};
+use super::{RemovedBuildReport, Session, StoreError};
 use crate::host_commands::bundle_problem;
 use crate::locations::uses_global_runtime_store;
 use crate::problem::{Problem, Source};
@@ -38,7 +38,7 @@ use crate::project::{
 struct SelectedPhp<'a> {
     version: &'a str,
     source: &'static str,
-    generation: Option<&'a str>,
+    build_id: Option<&'a str>,
     file: Option<&'a Path>,
     default: Option<&'a str>,
 }
@@ -48,7 +48,7 @@ impl Session {
         if let Some(file) = self.config.as_ref().and_then(project_file) {
             cargo::workspace(&file).map_err(|error| {
                 self.problem(
-                    Some("config"),
+                    Some(crate::problem::ProblemPhase::Config),
                     Problem::reported(
                         "config_write_failed",
                         format!("Ripht couldn't connect Cargo to '{}'.", file.display()),
@@ -116,11 +116,13 @@ impl Session {
         let bundle = PhpBuild::open(lease.path()).map_err(|error| {
             self.problem(
                 None,
-                bundle_problem(&error).with_code("runtime_load_failed"),
+                bundle_problem(&error)
+                    .with_code(crate::problem::CliProblemCode::BuildLoadFailed.as_str()),
             )
         })?;
         let version = bundle.metadata().php_version();
-        probe_worker(lease, version).map_err(|error| self.problem(Some("probe"), *error))?;
+        probe_worker(lease, version)
+            .map_err(|error| self.problem(Some(crate::problem::ProblemPhase::Probe), *error))?;
         let project = if global {
             None
         } else {
@@ -135,7 +137,7 @@ impl Session {
             };
             cargo::reference(file).map_err(|error| {
                 self.problem(
-                    Some("config"),
+                    Some(crate::problem::ProblemPhase::Config),
                     Problem::reported(
                         "config_write_failed",
                         format!("Ripht couldn't connect Cargo to '{}'.", file.display()),
@@ -145,7 +147,7 @@ impl Session {
             })?;
             set_project_build(file, pin).map_err(|error| {
                 self.problem(
-                    Some("config"),
+                    Some(crate::problem::ProblemPhase::Config),
                     Problem::io(
                         "config_write_failed",
                         format!("Ripht couldn't save '{}'.", file.display()),
@@ -210,9 +212,9 @@ impl Session {
         })?;
         drop(project);
         self.render(
-            &InstalledBuild {
+            &RemovedBuildReport {
                 name: name.as_str(),
-                generation: id.as_str(),
+                build_id: id.as_str(),
             },
             &format!("Removed {name}."),
             None,
@@ -222,7 +224,7 @@ impl Session {
     fn project_error(&self, file: &Path, error: io::Error) -> Box<dyn Error> {
         self.error(
             "config_invalid",
-            Some("config"),
+            Some(crate::problem::ProblemPhase::Config),
             format!("Cannot read {}: {error}", file.display()),
         )
     }
@@ -288,7 +290,7 @@ impl Session {
                 self.problem(
                     None,
                     Problem::io(
-                        "runtime_load_failed",
+                        crate::problem::CliProblemCode::BuildLoadFailed.as_str(),
                         "Ripht couldn't read the PHP build information.",
                         &error,
                     ),
@@ -296,7 +298,7 @@ impl Session {
             })?;
         if contents.len() as u64 > LIMIT {
             return Err(self.error(
-                "runtime_load_failed",
+                crate::problem::CliProblemCode::BuildLoadFailed.as_str(),
                 None,
                 "The PHP build report is too large.".to_owned(),
             ));
@@ -305,7 +307,7 @@ impl Session {
             self.problem(
                 None,
                 Problem::reported(
-                    "runtime_load_failed",
+                    crate::problem::CliProblemCode::BuildLoadFailed.as_str(),
                     "The PHP build information is invalid.",
                 )
                 .debug(error),
@@ -339,7 +341,7 @@ impl Session {
             &SelectedPhp {
                 version,
                 source,
-                generation: lease.map(|lease| lease.build_id().as_str()),
+                build_id: lease.map(|lease| lease.build_id().as_str()),
                 file,
                 default,
             },

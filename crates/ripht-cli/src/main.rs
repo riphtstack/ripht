@@ -75,7 +75,7 @@ mod spc;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod windows_use;
 
-use problem::{JsonProblem, Problem};
+use problem::{CliProblemCode, CommandName, JsonProblem, Problem, ProblemPhase};
 
 const DEFAULT_PROBE_PATH: &str = "/";
 /// Time limit for a program that may be starting for the first time, when macOS
@@ -364,7 +364,7 @@ const CLI_SCHEMA_VERSION: u32 = 3;
 struct CliResponse<'a, T> {
     schema: &'static str,
     schema_version: u32,
-    command: &'static str,
+    command: CommandName,
     ok: bool,
     data: Option<T>,
     error: Option<JsonProblem<'a>>,
@@ -551,9 +551,9 @@ fn preflight_failed(arguments: &[std::ffi::OsString], problem: Problem) -> ExitC
     {
         return exit_code(Err(render_problem(
             true,
-            "doctor",
-            Some("runtime"),
-            problem.with_code("preflight_failed"),
+            CommandName::Doctor,
+            Some(ProblemPhase::Build),
+            problem.with_code(CliProblemCode::PreflightFailed.as_str()),
         )));
     }
     problem.print_stderr();
@@ -642,8 +642,8 @@ fn dispatch(
         }
         Err(error) => {
             let problem = Problem::usage(&error, arguments);
-            if problem::json_requested(arguments) {
-                emit_json_response("cli", false, None::<()>, Some(problem.json()))?;
+            if problem::is_json_requested(arguments) {
+                emit_json_response(CommandName::Cli, false, None::<()>, Some(problem.json()))?;
             } else {
                 problem.print_stderr();
             }
@@ -690,8 +690,11 @@ fn exit_code(outcome: Result<ExitCode, Box<dyn Error>>) -> ExitCode {
             } else if let Some(problem) = Problem::from_library(error.as_ref()) {
                 problem.print_stderr();
             } else {
-                Problem::unexplained(error.as_ref(), problem::enabled("RIPHT_STRICT_ERRORS"))
-                    .print_stderr();
+                Problem::unexplained(
+                    error.as_ref(),
+                    problem::is_env_enabled("RIPHT_STRICT_ERRORS"),
+                )
+                .print_stderr();
             }
 
             ExitCode::FAILURE
@@ -713,20 +716,22 @@ fn run(cli: Cli, context: CommandContext<'_>) -> Result<ExitCode, Box<dyn Error>
         }
         CommandKind::Use(args) => runtime::select(args, config_file),
         CommandKind::Builds(args) => {
-            runtime::execute("builds", args.options, config_file, |session| {
+            runtime::execute(CommandName::Builds, args.options, config_file, |session| {
                 session.list(args.verify)
             })
         }
-        CommandKind::Add(args) => runtime::execute("add", args.options, config_file, |session| {
-            session.add(&args.path, args.ripht.as_deref())
-        }),
+        CommandKind::Add(args) => {
+            runtime::execute(CommandName::Add, args.options, config_file, |session| {
+                session.add(&args.path, args.ripht.as_deref())
+            })
+        }
         CommandKind::Remove(args) => {
-            runtime::execute("remove", args.options, config_file, |session| {
+            runtime::execute(CommandName::Remove, args.options, config_file, |session| {
                 session.remove(&args.name)
             })
         }
         CommandKind::Clean(args) => {
-            runtime::execute("clean", args.options, config_file, |session| {
+            runtime::execute(CommandName::Clean, args.options, config_file, |session| {
                 session.gc(args.dry_run)
             })
         }
@@ -795,18 +800,18 @@ fn setup_from_release(args: runtime_args::SetupArgs) -> Result<ExitCode, Box<dyn
     let Some(source) = args.from.as_deref() else {
         return Err(command_error(
             args.json,
-            "setup",
-            "setup_release_missing",
-            Some("inputs"),
+            CommandName::Setup,
+            CliProblemCode::SetupReleaseMissing.as_str(),
+            Some(ProblemPhase::Inputs),
             "On Windows, `ripht setup` installs an unpacked release: pass --from <DIR>.".to_owned(),
         ));
     };
     if args.bin.is_some() {
         return Err(command_error(
             args.json,
-            "setup",
-            "setup_bin_unsupported",
-            Some("inputs"),
+            CommandName::Setup,
+            CliProblemCode::SetupBinUnsupported.as_str(),
+            Some(ProblemPhase::Inputs),
             "On Windows, `ripht setup` installs no commands; remove --bin.".to_owned(),
         ));
     }
@@ -816,12 +821,12 @@ fn setup_from_release(args: runtime_args::SetupArgs) -> Result<ExitCode, Box<dyn
 /// Builds the `unsupported_platform` JSON error for commands that are only
 /// available on macOS and Linux. `label` is the command's `ripht.cli` name.
 #[cfg(any(test, not(any(target_os = "macos", target_os = "linux"))))]
-fn unsupported_platform(label: &'static str) -> JsonProblem<'static> {
+fn unsupported_platform(label: CommandName) -> JsonProblem<'static> {
     JsonProblem::reported(
-        "unsupported_platform",
+        CliProblemCode::UnsupportedPlatform.as_str(),
         format!(
             "`ripht {}` requires macOS or Linux. On Windows, PHP comes in the release zip: unpack it and run `ripht setup --from <release-dir>`.",
-            label.replace('.', " ")
+            label.display_name()
         ),
         None,
     )
@@ -830,7 +835,7 @@ fn unsupported_platform(label: &'static str) -> JsonProblem<'static> {
 /// Formats [`unsupported_platform`] as either stderr text or a JSON error
 /// response depending on `json`.
 #[cfg(any(test, not(any(target_os = "macos", target_os = "linux"))))]
-fn unsupported_command(json: bool, label: &'static str) -> Box<dyn Error> {
+fn unsupported_command(json: bool, label: CommandName) -> Box<dyn Error> {
     let refusal = unsupported_platform(label);
 
     command_error(
@@ -843,7 +848,7 @@ fn unsupported_command(json: bool, label: &'static str) -> Box<dyn Error> {
 }
 
 fn emit_json_response<T: Serialize>(
-    command: &'static str,
+    command: CommandName,
     ok: bool,
     data: Option<T>,
     error: Option<JsonProblem<'_>>,
@@ -875,9 +880,9 @@ fn write_stdout(write: impl FnOnce(&mut io::StdoutLock<'_>) -> io::Result<()>) -
 
 fn command_error(
     json: bool,
-    command: &'static str,
+    command: CommandName,
     code: &'static str,
-    phase: Option<&'static str>,
+    phase: Option<ProblemPhase>,
     message: String,
 ) -> Box<dyn Error> {
     render_problem(json, command, phase, Problem::reported(code, message))
@@ -885,8 +890,8 @@ fn command_error(
 
 fn render_problem(
     json: bool,
-    command: &'static str,
-    phase: Option<&'static str>,
+    command: CommandName,
+    phase: Option<ProblemPhase>,
     problem: Problem,
 ) -> Box<dyn Error> {
     if !json {
@@ -947,7 +952,7 @@ mod tests {
 
     #[test]
     fn a_command_without_a_runtime_generation_refuses_with_unsupported_platform() {
-        let refusal = unsupported_platform("ext.list");
+        let refusal = unsupported_platform(CommandName::ExtList);
 
         assert_eq!(refusal.code, "unsupported_platform");
         assert_eq!(
@@ -955,11 +960,11 @@ mod tests {
             "`ripht ext list` requires macOS or Linux. On Windows, PHP comes in the release zip: unpack it and run `ripht setup --from <release-dir>`."
         );
         assert_eq!(
-            unsupported_command(false, "doctor").to_string(),
-            unsupported_platform("doctor").message
+            unsupported_command(false, CommandName::Doctor).to_string(),
+            unsupported_platform(CommandName::Doctor).message
         );
         assert!(
-            unsupported_command(true, "serve")
+            unsupported_command(true, CommandName::Serve)
                 .downcast_ref::<JsonAlreadyRendered>()
                 .is_some()
         );
