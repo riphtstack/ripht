@@ -31,8 +31,8 @@ use crate::{
 /// Current JSON schema version for [`RuntimeLicenseManifest`].
 pub const RUNTIME_LICENSE_MANIFEST_SCHEMA_VERSION: u32 = 2;
 
-/// Version-, platform-, and SHA-256-pinned identity of the build-tool
-/// executable (such as `static-php-cli`) that produced a runtime.
+/// Version-, platform-, and SHA-256-pinned identity of the build tool (such as
+/// `static-php-cli`) that produced a runtime.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ProviderPin {
     provider: String,
@@ -67,8 +67,9 @@ impl<'de> Deserialize<'de> for ProviderPin {
 }
 
 impl ProviderPin {
-    /// Creates a validated builder identity pinned to a version, target
-    /// triple, and lowercase 64-character SHA-256 hex digest.
+    /// Creates a validated builder identity pinned to a version, the target
+    /// triple the builder runs on, and the lowercase 64-character SHA-256 hex
+    /// digest of its source archive.
     ///
     /// # Errors
     ///
@@ -101,7 +102,7 @@ impl ProviderPin {
         &self.version
     }
 
-    /// Returns the lowercase SHA-256 hex digest of the builder executable.
+    /// Returns the lowercase SHA-256 hex digest of the builder's source archive.
     pub fn executable_sha256(&self) -> &str {
         &self.executable_sha256
     }
@@ -207,7 +208,7 @@ impl RuntimeLicenseEntry {
 /// Deterministic license manifest bound to one [`RuntimeProfileMetadata`].
 ///
 /// Records the SHA-256 digest of the profile's canonical JSON, the pinned
-/// builder executable ([`ProviderPin`]), and the sorted list of
+/// builder ([`ProviderPin`]), and the sorted list of
 /// [`RuntimeLicenseEntry`] items whose notice files ship alongside the runtime.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct RuntimeLicenseManifest {
@@ -875,7 +876,7 @@ pub enum LicenseManifestError {
         /// The rejected artifact name.
         artifact: String,
     },
-    /// The builder executable's target triple is invalid.
+    /// The builder's target triple is invalid.
     InvalidTargetTriple {
         /// The rejected target triple.
         triple: String,

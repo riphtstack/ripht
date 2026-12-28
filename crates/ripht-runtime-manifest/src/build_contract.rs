@@ -270,7 +270,7 @@ pub struct LinkPlanSourceInputs {
     /// Optional lowercase SHA-256 digest of the runtime build lock.
     #[serde(default)]
     build_lock_sha256: Option<String>,
-    /// Optional lowercase SHA-256 digest of the builder executable.
+    /// Optional lowercase SHA-256 digest of the builder's source archive.
     #[serde(default)]
     staticphp_builder_sha256: Option<String>,
 }
