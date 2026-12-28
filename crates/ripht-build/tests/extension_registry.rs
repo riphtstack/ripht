@@ -326,7 +326,8 @@ fn a_requested_extension_cannot_carry_the_dependency_source() {
     let forged = json.replacen("\"baseline\"", "\"dependency\"", 1);
 
     assert_ne!(forged, json);
-    assert!(RuntimeRecipe::from_json(&forged).is_err());
+    let error = RuntimeRecipe::from_json(&forged).unwrap_err();
+    assert!(error.to_string().contains("dependency"), "{error}");
 }
 
 #[test]

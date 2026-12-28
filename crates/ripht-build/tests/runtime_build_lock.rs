@@ -303,25 +303,42 @@ fn lock_rejects_empty_duplicate_or_noncanonical_artifacts() {
         RuntimeBuildLockCreateError::Lock(RuntimeBuildLockError::DuplicateArtifact { .. })
     ));
 
-    for (name, location, digest) in [
-        ("PHP", "https://example.com/php.tar.gz", "1".repeat(64)),
-        ("php", " https://example.com/php.tar.gz", "1".repeat(64)),
-        ("php", "https://example.com/php.tar.gz", "A".repeat(64)),
+    for (name, location, digest, refusal) in [
+        (
+            "PHP",
+            "https://example.com/php.tar.gz",
+            "1".repeat(64),
+            "invalid resolved artifact name \"PHP\"",
+        ),
+        (
+            "php",
+            " https://example.com/php.tar.gz",
+            "1".repeat(64),
+            "location must be nonempty",
+        ),
+        (
+            "php",
+            "https://example.com/php.tar.gz",
+            "A".repeat(64),
+            "artifacts[].sha256",
+        ),
     ] {
-        assert!(
-            ResolvedArtifact::new(name, ResolvedArtifactKind::Source, location, digest).is_err()
-        );
+        let error = ResolvedArtifact::new(name, ResolvedArtifactKind::Source, location, digest)
+            .unwrap_err();
+        assert!(error.to_string().contains(refusal), "{refusal}: {error}");
     }
 
+    let error = ResolvedArtifact::new_directory(
+        "ext-zstd",
+        ResolvedArtifactKind::Source,
+        "https://github.com/kjdev/php-ext-zstd",
+        "1".repeat(64),
+        "invalid",
+    )
+    .unwrap_err();
     assert!(
-        ResolvedArtifact::new_directory(
-            "ext-zstd",
-            ResolvedArtifactKind::Source,
-            "https://github.com/kjdev/php-ext-zstd",
-            "1".repeat(64),
-            "invalid",
-        )
-        .is_err()
+        error.to_string().contains("artifacts[].replay_sha256"),
+        "{error}"
     );
 }
 

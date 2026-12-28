@@ -125,16 +125,42 @@ fn provider_pin_validates_each_identity_component() {
     let target = RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap();
     assert_eq!(target.as_str(), "x86_64-unknown-linux-musl");
 
-    for (provider, version, digest) in [
-        ("", "3.0.0", "1".repeat(64)),
-        ("static-php-cli", "", "1".repeat(64)),
-        ("static-php-cli", "3.0.0", "short".into()),
-        ("static-php-cli", "3.0.0", "A".repeat(64)),
-        ("static-php-cli\0", "3.0.0", "1".repeat(64)),
-        (" static-php-cli", "3.0.0", "1".repeat(64)),
-        ("static-php-cli", "3.0.0 ", "1".repeat(64)),
+    for (provider, version, digest, field) in [
+        ("", "3.0.0", "1".repeat(64), "provider.provider"),
+        ("static-php-cli", "", "1".repeat(64), "provider.version"),
+        (
+            "static-php-cli",
+            "3.0.0",
+            "short".into(),
+            "provider.executable_sha256",
+        ),
+        (
+            "static-php-cli",
+            "3.0.0",
+            "A".repeat(64),
+            "provider.executable_sha256",
+        ),
+        (
+            "static-php-cli\0",
+            "3.0.0",
+            "1".repeat(64),
+            "provider.provider",
+        ),
+        (
+            " static-php-cli",
+            "3.0.0",
+            "1".repeat(64),
+            "provider.provider",
+        ),
+        (
+            "static-php-cli",
+            "3.0.0 ",
+            "1".repeat(64),
+            "provider.version",
+        ),
     ] {
-        assert!(ProviderPin::new(provider, version, target.clone(), digest).is_err());
+        let error = ProviderPin::new(provider, version, target.clone(), digest).unwrap_err();
+        assert!(error.to_string().contains(field), "{field}: {error}");
     }
 
     for triple in [

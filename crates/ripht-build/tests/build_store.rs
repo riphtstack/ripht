@@ -278,7 +278,8 @@ fn replacing_a_name_moves_it_and_the_default_that_selected_it() {
     ));
     let staged_names = store.root().join(".names.toml.tmp");
     fs::create_dir(&staged_names).unwrap();
-    assert!(store.replace_name(&stable, &older, &newer).is_err());
+    let error = store.replace_name(&stable, &older, &newer).unwrap_err();
+    assert!(error.to_string().contains(".names.toml.tmp"), "{error}");
     assert_eq!(store.named_builds().unwrap().get(&stable), Some(&older));
     assert_eq!(
         store.default_build().unwrap(),
@@ -372,7 +373,8 @@ fn a_damaged_name_registry_prevents_collection() {
 
     let result = store.clean(BuildCleanMode::default());
 
-    assert!(result.is_err());
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("names.toml"), "{error}");
     assert!(
         store
             .root()
@@ -713,7 +715,11 @@ fn reading_never_creates_recovers_or_deletes_anything() {
         store.select(&BuildSelector::parse("a".repeat(12)).unwrap()),
         Err(BuildStoreError::NotFound { .. })
     ));
-    assert!(store.lease_current().is_err());
+    let error = store.lease_current().unwrap_err();
+    assert!(
+        error.to_string().contains("no current generation"),
+        "{error}"
+    );
     assert!(
         store
             .clean(BuildCleanMode::default())

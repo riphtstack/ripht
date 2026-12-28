@@ -637,14 +637,18 @@ fn output_requires_the_static_php_target_contract() {
     let workspace = tempdir().unwrap();
     let manifest_path = workspace.path().join("buildroot/build-manifest.json");
 
-    for (pointer, replacement) in [
-        ("/targets/php/version", json!("8.5.9")),
-        ("/targets/php/thread-safety", json!("zts")),
-        ("/targets/php/sapis", json!(["cli"])),
-        ("/targets/php/extensions/static", json!([])),
-        ("/targets/php/extensions/shared", json!(["zlib"])),
-        ("/targets/php/extensions/all", json!(["zlib", "curl"])),
-        ("/packages/2/type", json!("library")),
+    for (pointer, replacement, refusal) in [
+        ("/targets/php/version", json!("8.5.9"), "8.5.9"),
+        ("/targets/php/thread-safety", json!("zts"), "zts"),
+        ("/targets/php/sapis", json!(["cli"]), "embed"),
+        ("/targets/php/extensions/static", json!([]), "zlib"),
+        ("/targets/php/extensions/shared", json!(["zlib"]), "shared"),
+        (
+            "/targets/php/extensions/all",
+            json!(["zlib", "curl"]),
+            "curl",
+        ),
+        ("/packages/2/type", json!("library"), "zlib"),
     ] {
         fixture(workspace.path(), false);
         let mut manifest: Value =
@@ -656,13 +660,12 @@ fn output_requires_the_static_php_target_contract() {
         )
         .unwrap();
 
-        assert!(
-            static_php_cli::read_output(
-                &recipe(PackageSourcePolicy::PreferBinary),
-                workspace.path()
-            )
-            .is_err()
-        );
+        let error = static_php_cli::read_output(
+            &recipe(PackageSourcePolicy::PreferBinary),
+            workspace.path(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains(refusal), "{pointer}: {error}");
     }
 }
 
@@ -896,10 +899,10 @@ fn output_normalizes_a_relative_in_tree_file_symlink() {
 fn output_rejects_symlink_escape_absolute_cycle_and_directory_targets() {
     use std::os::unix::fs::symlink;
 
-    for (name, target) in [
-        ("escape", "../outside"),
-        ("absolute", "/etc/passwd"),
-        ("directory", "subdirectory"),
+    for (target, refusal) in [
+        ("../outside", "output path"),
+        ("/etc/passwd", "a path led outside of the filesystem"),
+        ("subdirectory", "zlib-src/subdirectory"),
     ] {
         let workspace = tempdir().unwrap();
         fixture(workspace.path(), false);
@@ -907,11 +910,10 @@ fn output_rejects_symlink_escape_absolute_cycle_and_directory_targets() {
         fs::write(workspace.path().join("downloads/outside"), b"outside").unwrap();
         symlink(target, workspace.path().join("downloads/zlib-src/alias")).unwrap();
 
-        assert!(
-            static_php_cli::read_output(&recipe(PackageSourcePolicy::SourceOnly), workspace.path(),)
-                .is_err(),
-            "{name}"
-        );
+        let error =
+            static_php_cli::read_output(&recipe(PackageSourcePolicy::SourceOnly), workspace.path())
+                .unwrap_err();
+        assert!(error.to_string().contains(refusal), "{target}: {error}");
     }
 
     let workspace = tempdir().unwrap();

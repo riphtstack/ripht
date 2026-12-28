@@ -254,10 +254,9 @@ fn linux_archive_groups_are_refused() {
         "rustc-link-arg=-Wl,--start-group",
         "rustc-link-arg=-Wl,--end-group",
     ] {
-        assert!(
-            propagating_directive_for_target("linux", directive.to_string()).is_err(),
-            "expected rejection: {directive}"
-        );
+        let error =
+            propagating_directive_for_target("linux", directive.to_string()).expect_err(directive);
+        assert!(error.contains("archive group marker"), "{error}");
     }
 }
 
@@ -313,9 +312,12 @@ fn unrecognized_archive_linker_args_are_rejected() {
         "rustc-link-arg=-Wl,--whole-archive,/opt/php/lib/libphp.a,--no-whole-archive,extra",
         "rustc-link-arg=-Wl,/opt/php/lib/extra.a",
     ] {
-        assert!(
-            propagating_directive_for_target("macos", directive.to_string()).is_err(),
-            "expected rejection: {directive}"
+        let argument = directive.trim_start_matches("rustc-link-arg=");
+        assert_eq!(
+            propagating_directive_for_target("macos", directive.to_string()),
+            Err(format!(
+                "unsupported archive-bearing linker argument: {argument}"
+            ))
         );
     }
 }
@@ -325,7 +327,11 @@ fn link_plan_rejects_target_identity_mismatch() {
     let (_prefix_dir, prefix) = prefix("mismatch");
     let plan = write_plan(&prefix, "linux", "x86_64", None);
 
-    assert!(cargo_plan("macos", "aarch64", "", &prefix, &plan).is_err());
+    let error = cargo_plan("macos", "aarch64", "", &prefix, &plan).unwrap_err();
+    assert_eq!(
+        error,
+        "link plan targets linux/x86_64/musl but Cargo targets macos/aarch64/"
+    );
 }
 
 #[cfg(unix)]
@@ -338,7 +344,11 @@ fn link_plan_rejects_symlinked_archives() {
     std::os::unix::fs::symlink(&outside, prefix.join("lib/libphp.a")).expect("symlink");
     let plan = write_plan(&prefix, "macos", "aarch64", None);
 
-    assert!(cargo_plan("macos", "aarch64", "", &prefix, &plan).is_err());
+    let error = cargo_plan("macos", "aarch64", "", &prefix, &plan).unwrap_err();
+    assert_eq!(
+        error,
+        "link plan archive lib/libphp.a is invalid or unavailable"
+    );
     let _ = fs::remove_file(outside);
 }
 
@@ -347,7 +357,11 @@ fn link_plan_rejects_tampered_directive_identity() {
     let (_prefix_dir, prefix) = prefix("identity");
     let plan = write_plan(&prefix, "macos", "aarch64", Some("0".repeat(64)));
 
-    assert!(cargo_plan("macos", "aarch64", "", &prefix, &plan).is_err());
+    let error = cargo_plan("macos", "aarch64", "", &prefix, &plan).unwrap_err();
+    assert_eq!(
+        error,
+        "link plan has invalid directive or platform identity"
+    );
 }
 
 #[test]
@@ -356,42 +370,52 @@ fn link_plan_rejects_tampered_final_prefix_archive() {
     let plan = write_plan(&prefix, "macos", "aarch64", None);
     fs::write(prefix.join("lib/libphp.a"), b"tampered").expect("tamper archive");
 
-    assert!(cargo_plan("macos", "aarch64", "", &prefix, &plan).is_err());
+    let error = cargo_plan("macos", "aarch64", "", &prefix, &plan).unwrap_err();
+    assert_eq!(
+        error,
+        "link plan archive lib/libphp.a is invalid or unavailable"
+    );
 }
 
 #[test]
 fn link_plan_rejects_host_linker_paths() {
     let (_prefix_dir, prefix) = prefix("host-path");
-    let mut directives = vec!["rustc-link-arg=/private/toolchain/libphp.a".to_string()];
-    directives.extend(MACOS_REQUIRED_LINK_DIRECTIVES.map(str::to_string));
-    let plan = serde_json::json!({
-        "schema_version": LINK_PLAN_SCHEMA_VERSION,
-        "target": {"os": "macos", "arch": "aarch64", "env": ""},
-        "archives": [{"path": "lib/libphp.a", "sha256": archive_hash(&prefix)}],
-        "directives": directives,
-        "directives_sha256": hash("rustc-link-arg=/private/toolchain/libphp.a\n"),
-        "platform_inputs": {"compiler_sha256": "", "sdk_sha256": ""}
-    });
-    let plan_path = prefix.join("lib").join(LINK_PLAN);
-    fs::write(&plan_path, serde_json::to_vec(&plan).expect("json")).expect("plan");
+    let plan = write_directive_plan(&prefix, "rustc-link-arg=/private/toolchain/libphp.a");
 
-    assert!(cargo_plan("macos", "aarch64", "", &prefix, &plan_path).is_err());
+    let error = cargo_plan("macos", "aarch64", "", &prefix, &plan).unwrap_err();
+    assert_eq!(error, "link plan contains a host filesystem path");
 }
 
 #[test]
 fn link_plan_rejects_undeclared_or_escaped_prefix_archives() {
     let (_prefix_dir, prefix) = prefix("archive-operands");
-    let plan = write_directive_plan(&prefix, "rustc-link-arg={prefix}/lib/unlisted.a");
 
-    assert!(cargo_plan("macos", "aarch64", "", &prefix, &plan).is_err());
-    let escaped = write_directive_plan(&prefix, "rustc-link-arg={prefix}escape/lib/libphp.a");
-    assert!(cargo_plan("macos", "aarch64", "", &prefix, &escaped).is_err());
-    let by_name = write_directive_plan(&prefix, "rustc-link-arg=-lunlisted");
-    assert!(cargo_plan("macos", "aarch64", "", &prefix, &by_name).is_err());
-    let static_by_name = write_directive_plan(&prefix, "rustc-link-lib=static=unlisted");
-    assert!(cargo_plan("macos", "aarch64", "", &prefix, &static_by_name).is_err());
-    let bare_by_name = write_directive_plan(&prefix, "rustc-link-lib=unlisted");
-    assert!(cargo_plan("macos", "aarch64", "", &prefix, &bare_by_name).is_err());
+    for (directive, refusal) in [
+        (
+            "rustc-link-arg={prefix}/lib/unlisted.a",
+            "link plan references an undeclared static archive",
+        ),
+        (
+            "rustc-link-arg={prefix}escape/lib/libphp.a",
+            "link plan contains a host filesystem path",
+        ),
+        (
+            "rustc-link-arg=-lunlisted",
+            "link plan contains a host filesystem path",
+        ),
+        (
+            "rustc-link-lib=static=unlisted",
+            "link plan contains a host filesystem path",
+        ),
+        (
+            "rustc-link-lib=unlisted",
+            "link plan contains a host filesystem path",
+        ),
+    ] {
+        let plan = write_directive_plan(&prefix, directive);
+        let error = cargo_plan("macos", "aarch64", "", &prefix, &plan).expect_err(directive);
+        assert_eq!(error, refusal, "{directive}");
+    }
 }
 
 /// Rewrites a staged plan as an older Ripht wrote it: under schema 5, with the
@@ -808,10 +832,9 @@ fn prefix_selection_uses_the_target_specific_plan_source() {
         link_plan_input(&macos_only, "macos"),
         Ok(LinkPlanInput::Derived)
     ));
-    assert!(
-        ensure_php_prefix(&macos_only, "linux", "x86_64", "musl", never_queried).is_err(),
-        "Linux must not treat php-config as a link-plan source"
-    );
+    let error = ensure_php_prefix(&macos_only, "linux", "x86_64", "musl", never_queried)
+        .expect_err("Linux must not treat php-config as a link-plan source");
+    assert!(error.contains(LINK_PLAN), "{error}");
 
     let (_linux_dir, linux) = prefix("target-linux-staged");
     write_plan(&linux, "linux", "x86_64", None);
@@ -917,14 +940,15 @@ fn prefix_validation_requires_usable_headers() {
         serde_json::to_vec(&schema_three_plan).expect("encode schema-3 plan"),
     )
     .expect("write schema-3 plan");
-    assert!(
-        cargo_plan("macos", "aarch64", "", &prefix, &plan).is_err(),
-        "a schema-3 plan must be refused when it is read"
-    );
-    assert!(
-        ensure_php_prefix(&prefix, "macos", "aarch64", "", query_libs).is_err(),
-        "a bad staged plan must make the prefix unusable"
-    );
+    for error in [
+        cargo_plan("macos", "aarch64", "", &prefix, &plan)
+            .map(|_| ())
+            .expect_err("a schema-3 plan must be refused when it is read"),
+        ensure_php_prefix(&prefix, "macos", "aarch64", "", query_libs)
+            .expect_err("a bad staged plan must make the prefix unusable"),
+    ] {
+        assert!(error.contains("RIPHT_LINK_PLAN_OUTDATED"), "{error}");
+    }
     let error = select_php_prefix(
         "macos",
         "aarch64",
@@ -955,11 +979,9 @@ fn prefix_validation_requires_usable_headers() {
         write_plan(&prefix, "macos", "aarch64", None);
         let path = prefix.join("include/php").join(header);
         fs::remove_file(&path).expect("remove header");
-        assert!(
-            ensure_php_prefix(&prefix, "macos", "aarch64", "", query_libs).is_err(),
-            "a prefix missing {header} must be refused by the contract, \
-             not by the C compiler halfway through the build"
-        );
+        let error = ensure_php_prefix(&prefix, "macos", "aarch64", "", query_libs)
+            .expect_err("a prefix without a header the shim needs");
+        assert_eq!(error, "required PHP headers are missing", "{header}");
         fs::write(&path, b"header").expect("restore header");
     }
 }
@@ -973,11 +995,6 @@ fn prefix_without_a_plan_or_php_config_is_refused() {
     // Accepting this prefix defers the same rejection to the build, past the
     // point where another fallback could have been tried — and past the point
     // where a host has already handed it to a worker.
-    assert!(
-        ensure_php_prefix(&prefix, "macos", "aarch64", "", query_libs).is_err(),
-        "a prefix with neither a staged plan nor bin/php-config carries no \
-         linker directives and no way to derive them"
-    );
     let error = ensure_php_prefix(&prefix, "macos", "aarch64", "", query_libs)
         .expect_err("runtime validation must refuse it too");
     assert!(
@@ -1488,9 +1505,10 @@ fn plan_rejects_incomplete_source_identity() {
     for (index, source) in cases.into_iter().enumerate() {
         let (_prefix_dir, prefix) = prefix(&format!("source-identity-invalid-{index}"));
         let plan = write_source_plan(&prefix, source);
-        assert!(
-            cargo_plan("macos", "aarch64", "", &prefix, &plan).is_err(),
-            "case {index} should be rejected"
+        let error = cargo_plan("macos", "aarch64", "", &prefix, &plan).unwrap_err();
+        assert_eq!(
+            error, "link plan declares invalid source identity",
+            "case {index}"
         );
     }
 }
@@ -1967,7 +1985,11 @@ fn windows_gnu_is_refused() {
         ))
     );
     let plan = write_windows_plan(&prefix, "gnu", windows_directives());
-    assert!(cargo_plan("windows", "x86_64", "gnu", &prefix, &plan).is_err());
+    let error = cargo_plan("windows", "x86_64", "gnu", &prefix, &plan).unwrap_err();
+    assert_eq!(
+        error,
+        "static PHP link plans are unsupported for target windows/gnu"
+    );
 }
 
 #[test]
@@ -1992,7 +2014,11 @@ fn windows_plan_refuses_each_missing_floor_directive() {
     let mut doubled = windows_directives();
     doubled.push(WINDOWS_REQUIRED_LINK_DIRECTIVES[0].to_string());
     let plan = write_windows_plan(&prefix, "msvc", doubled);
-    assert!(cargo_plan("windows", "x86_64", "msvc", &prefix, &plan).is_err());
+    let error = cargo_plan("windows", "x86_64", "msvc", &prefix, &plan).unwrap_err();
+    assert!(
+        error.contains(WINDOWS_REQUIRED_LINK_DIRECTIVES[0]),
+        "{error}"
+    );
 }
 
 #[test]
@@ -2005,24 +2031,26 @@ fn windows_plan_refuses_unix_and_undeclared_linker_inputs() {
         "the baseline Windows plan must be accepted, so each refusal below is its own"
     );
 
-    for directive in [
-        "rustc-link-arg={prefix}/lib/libphp.a",
-        "rustc-link-arg=-lssl",
-        "rustc-link-arg=-Wl,--whole-archive",
-        "rustc-link-arg={prefix}/lib/unlisted.lib",
-        "rustc-link-arg=/INCLUDE:lxb_url_parse",
-        "rustc-link-arg=C:\\php\\lib\\php8embed.lib",
-        "rustc-link-lib=framework=CoreFoundation",
-        "rustc-link-lib=static=libssl",
+    let refused = "link plan contains a directive the Windows target refuses";
+    for (directive, refusal) in [
+        ("rustc-link-arg={prefix}/lib/libphp.a", refused),
+        ("rustc-link-arg=-lssl", refused),
+        ("rustc-link-arg=-Wl,--whole-archive", refused),
+        (
+            "rustc-link-arg={prefix}/lib/unlisted.lib",
+            "link plan references an undeclared static archive",
+        ),
+        ("rustc-link-arg=/INCLUDE:lxb_url_parse", refused),
+        ("rustc-link-arg=C:\\php\\lib\\php8embed.lib", refused),
+        ("rustc-link-lib=framework=CoreFoundation", refused),
+        ("rustc-link-lib=static=libssl", refused),
     ] {
         let mut directives = windows_directives();
         directives.push(directive.to_string());
         let plan = write_windows_plan(&prefix, "msvc", directives);
 
-        assert!(
-            cargo_plan("windows", "x86_64", "msvc", &prefix, &plan).is_err(),
-            "expected rejection: {directive}"
-        );
+        let error = cargo_plan("windows", "x86_64", "msvc", &prefix, &plan).expect_err(directive);
+        assert_eq!(error, refusal, "{directive}");
     }
 }
 
@@ -2104,16 +2132,17 @@ fn windows_archive_directives_propagate_without_a_lib_prefix() {
         propagating_directive_for_target("windows", "rustc-link-lib=dylib=ws2_32".to_string()),
         Ok("rustc-link-lib=dylib=ws2_32".to_string())
     );
-    assert!(
-        propagating_directive_for_target("windows", "rustc-link-arg=/x/.lib".to_string()).is_err()
-    );
-    assert!(
-        propagating_directive_for_target(
-            "macos",
-            "rustc-link-arg=-Wl,/opt/php/lib/php8embed.lib".to_string()
-        )
-        .is_err()
-    );
+    for (target, argument) in [
+        ("windows", "/x/.lib"),
+        ("macos", "-Wl,/opt/php/lib/php8embed.lib"),
+    ] {
+        assert_eq!(
+            propagating_directive_for_target(target, format!("rustc-link-arg={argument}")),
+            Err(format!(
+                "unsupported archive-bearing linker argument: {argument}"
+            ))
+        );
+    }
 }
 
 #[test]

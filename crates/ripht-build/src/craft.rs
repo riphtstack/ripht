@@ -312,7 +312,8 @@ download-options:
             let error = import(&format!("php-version: 8.5.14\n{setting}")).unwrap_err();
             assert!(error.to_string().contains(name), "{error}");
         }
-        assert!(import("php-version: 8.5.1").is_err());
+        let error = import("php-version: 8.5.1").unwrap_err();
+        assert!(error.to_string().contains("8.5.14"), "{error}");
     }
 
     #[test]

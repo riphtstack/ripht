@@ -445,10 +445,12 @@ fn direct_metadata_deserialization_validates_nested_invariants() {
         "provenance": {"provider": "test", "provider_version": null, "source_digest": null, "link_plan_digest": null}
     }"#;
 
-    let result = serde_json::from_str::<RuntimeProfile>(json);
+    let error = serde_json::from_str::<RuntimeProfile>(json).unwrap_err();
     assert!(
-        result.is_err(),
-        "direct deserialization must validate artifacts"
+        error
+            .to_string()
+            .contains("artifact reference must not be absolute"),
+        "{error}"
     );
 }
 
@@ -609,7 +611,8 @@ fn built_extensions_are_sorted_and_reject_duplicates() {
         {"name":"zlib","sources":["baseline"],"origin":"builtin","version":null,"artifact":null},
         {"name":"curl","sources":["baseline"],"origin":"builtin","version":null,"artifact":null}
     ]"#;
-    assert!(serde_json::from_str::<BuiltExtensions>(unsorted).is_err());
+    let error = serde_json::from_str::<BuiltExtensions>(unsorted).unwrap_err();
+    assert!(error.to_string().contains("sorted"), "{error}");
 }
 
 #[test]
@@ -648,21 +651,37 @@ fn built_extension_invariants_are_refused() {
     }
 
     let mismatched = [
-        r#"{"name":"curl","sources":["baseline"],"origin":"third_party","version":null,"artifact":null}"#,
-        concat!(
-            r#"{"name":"curl","sources":["baseline"],"origin":"builtin","version":null,"#,
-            r#""artifact":{"sha256":"306c6ca7407560340797866e077e053627ad409277d1b9da58106fce4cf717cb","location":"x"}}"#
+        (
+            r#"{"name":"curl","sources":["baseline"],"origin":"third_party","version":null,"artifact":null}"#,
+            "origin that disagrees with its artifact",
         ),
-        r#"{"name":"curl","sources":["baseline","baseline"],"origin":"builtin","version":null,"artifact":null}"#,
-        r#"{"name":"curl","sources":["explicit","baseline"],"origin":"builtin","version":null,"artifact":null}"#,
-        r#"{"name":"curl","sources":[],"origin":"builtin","version":null,"artifact":null}"#,
-        r#"{"name":"curl","sources":["baseline"],"origin":"builtin","version":null,"artifact":null,"extra":1}"#,
+        (
+            concat!(
+                r#"{"name":"curl","sources":["baseline"],"origin":"builtin","version":null,"#,
+                r#""artifact":{"sha256":"306c6ca7407560340797866e077e053627ad409277d1b9da58106fce4cf717cb","location":"x"}}"#
+            ),
+            "origin that disagrees with its artifact",
+        ),
+        (
+            r#"{"name":"curl","sources":["baseline","baseline"],"origin":"builtin","version":null,"artifact":null}"#,
+            "unsorted or duplicate sources",
+        ),
+        (
+            r#"{"name":"curl","sources":["explicit","baseline"],"origin":"builtin","version":null,"artifact":null}"#,
+            "unsorted or duplicate sources",
+        ),
+        (
+            r#"{"name":"curl","sources":[],"origin":"builtin","version":null,"artifact":null}"#,
+            "has no sources",
+        ),
+        (
+            r#"{"name":"curl","sources":["baseline"],"origin":"builtin","version":null,"artifact":null,"extra":1}"#,
+            "unknown field",
+        ),
     ];
-    for json in mismatched {
-        assert!(
-            serde_json::from_str::<BuiltExtension>(json).is_err(),
-            "{json}"
-        );
+    for (json, refusal) in mismatched {
+        let error = serde_json::from_str::<BuiltExtension>(json).unwrap_err();
+        assert!(error.to_string().contains(refusal), "{json}: {error}");
     }
 }
 
@@ -670,7 +689,13 @@ fn built_extension_invariants_are_refused() {
 fn requested_extensions_refuse_the_provider_only_dependency_source() {
     let requested = r#"[{"name":"zlib","sources":["dependency"]}]"#;
 
-    assert!(serde_json::from_str::<ResolvedExtensions>(requested).is_err());
+    let error = serde_json::from_str::<ResolvedExtensions>(requested).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("provider-only dependency source"),
+        "{error}"
+    );
     assert!(
         serde_json::from_str::<ResolvedExtensions>(r#"[{"name":"zlib","sources":["baseline"]}]"#)
             .is_ok()

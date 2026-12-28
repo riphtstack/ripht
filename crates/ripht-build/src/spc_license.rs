@@ -960,7 +960,13 @@ mod tests {
             .join(",");
         let summary = format!(r#"{{"artifacts":{{{artifacts}}},"summary":{{}}}}"#);
 
-        assert!(serde_json::from_str::<ProviderLicenseSummary>(&summary).is_err());
+        let error = serde_json::from_str::<ProviderLicenseSummary>(&summary)
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("exceeds 4096 artifacts"),
+            "{error}"
+        );
     }
 
     #[test]
