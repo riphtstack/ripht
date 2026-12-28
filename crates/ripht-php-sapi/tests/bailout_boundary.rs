@@ -102,6 +102,18 @@ fn owned_functions() -> Vec<OwnedFunction> {
                 |call| Ok(PhpValue::Bool(call.finish_current_request())),
             )
             .expect("owned_finish builds"),
+            OwnedFunction::new(
+                c"owned_change_settings",
+                &RETURNS_MIXED,
+                0,
+                PhpValue::Null,
+                |_| {
+                    change_setting();
+                    change_setting();
+                    Ok(PhpValue::Null)
+                },
+            )
+            .expect("owned_change_settings builds"),
         ]
     }
 }
@@ -184,10 +196,30 @@ fn with_a_hook_changing_a_setting(request: ExecutionContext) -> String {
     )
 }
 
-fn with_a_sink_changing_a_setting(request: ExecutionContext) -> String {
-    #[derive(Default)]
+/// The sink call that changes a setting.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SinkCall {
+    Write,
+    Flush,
+    Finish,
+}
+
+fn with_a_sink_changing_a_setting(
+    request: ExecutionContext,
+    changing: SinkCall,
+) -> String {
     struct Sink {
+        changing: SinkCall,
         finished: bool,
+    }
+
+    impl Sink {
+        fn receive(&self, call: SinkCall) -> SinkResult {
+            if call == self.changing {
+                change_setting();
+            }
+            SinkResult::Continue
+        }
     }
 
     impl ResponseSink for Sink {
@@ -200,18 +232,16 @@ fn with_a_sink_changing_a_setting(request: ExecutionContext) -> String {
         }
 
         fn write(&mut self, _bytes: &[u8]) -> SinkResult {
-            change_setting();
-            SinkResult::Continue
+            self.receive(SinkCall::Write)
         }
 
         fn flush(&mut self) -> SinkResult {
-            SinkResult::Continue
+            self.receive(SinkCall::Flush)
         }
 
         fn finish(&mut self) -> SinkResult {
             self.finished = true;
-            change_setting();
-            SinkResult::Continue
+            self.receive(SinkCall::Finish)
         }
 
         fn abort(&mut self, _reason: AbortReason) {}
@@ -221,18 +251,20 @@ fn with_a_sink_changing_a_setting(request: ExecutionContext) -> String {
         }
     }
 
-    let report = Engine::execute_with_sink(request, Sink::default())
+    let sink = Sink {
+        changing,
+        finished: false,
+    };
+    let report = Engine::execute_with_sink(request, sink)
         .expect("the fatal request returns");
-    let output = with_messages(String::new(), &report.messages);
     assert!(
         report
             .callback_panics
             .is_empty(),
         "the sink panicked"
     );
-    assert!(!output.contains("the script went on"), "{output}");
 
-    output
+    with_messages(String::new(), &report.messages)
 }
 
 fn plain() -> SapiConfig {
@@ -440,7 +472,9 @@ const CASES: &[Case] = &[
             "<?php ini_set('display_errors', '0'); set_error_handler(function () { eval('function strlen() {}'); }); register_shutdown_function(function () { echo 'body'; error_log('the script went on'); });",
         )],
         headers: &[],
-        execute: with_a_sink_changing_a_setting,
+        execute: |request| {
+            with_a_sink_changing_a_setting(request, SinkCall::Write)
+        },
         fatal: "Cannot redeclare",
         after: "",
     },
@@ -452,7 +486,46 @@ const CASES: &[Case] = &[
             "<?php ini_set('display_errors', '0'); set_error_handler(function () { eval('function strlen() {}'); }); register_shutdown_function(function () { fastcgi_finish_request(); error_log('the script went on'); });",
         )],
         headers: &[],
-        execute: with_a_sink_changing_a_setting,
+        execute: |request| {
+            with_a_sink_changing_a_setting(request, SinkCall::Finish)
+        },
+        fatal: "Cannot redeclare",
+        after: "",
+    },
+    Case {
+        name: "error handler fatal under a sink flush changing a setting",
+        config: plain,
+        files: &[(
+            "index.php",
+            "<?php ini_set('display_errors', '0'); set_error_handler(function () { eval('function strlen() {}'); }); register_shutdown_function(function () { flush(); error_log('the script went on'); });",
+        )],
+        headers: &[],
+        execute: |request| {
+            with_a_sink_changing_a_setting(request, SinkCall::Flush)
+        },
+        fatal: "Cannot redeclare",
+        after: "",
+    },
+    // PHP unsets the handler while it runs, so it sets itself again.
+    Case {
+        name: "error handler runs once for a native changing a setting twice",
+        config: plain,
+        files: &[(
+            "index.php",
+            "<?php ini_set('display_errors', '0'); $handler = function () { set_error_handler($GLOBALS['handler']); error_log('handled'); eval('function strlen() {}'); }; set_error_handler($handler); register_shutdown_function(function () { owned_change_settings(); error_log('the script went on'); });",
+        )],
+        headers: &[],
+        execute: |request| {
+            let output = plainly(request);
+            assert_eq!(
+                output
+                    .matches("handled")
+                    .count(),
+                1,
+                "{output}"
+            );
+            output
+        },
         fatal: "Cannot redeclare",
         after: "",
     },
@@ -520,6 +593,11 @@ fn run_case(case: &Case, directory: &Path) {
         "{}: {:?} did not follow the fatal:\n{output}",
         case.name,
         case.after,
+    );
+    assert!(
+        !output.contains("the script went on"),
+        "{}:\n{output}",
+        case.name
     );
 
     probe(case.name, &hello());
