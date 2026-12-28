@@ -20,7 +20,7 @@ use ripht::PhpBuildError;
 #[cfg(unix)]
 use ripht::advanced::build::BuildTreeError;
 use ripht::advanced::build::{BuildPublicationStoreError, BuildStoreError, PhpRelease};
-use ripht::config::{ConfigError, ConfigKey};
+use ripht::config::ConfigError;
 
 use crate::Cli;
 
@@ -344,7 +344,6 @@ pub(crate) enum CliProblemCode {
     PreflightFailed,
     ProbePathInvalid,
     SelectorInvalid,
-    ServeAddressInvalid,
     ServeApplicationInvalid,
     ServeBuildMismatch,
     ServeExtensionsInvalid,
@@ -433,7 +432,6 @@ impl CliProblemCode {
             Self::PreflightFailed => "preflight_failed",
             Self::ProbePathInvalid => "probe_path_invalid",
             Self::SelectorInvalid => "selector_invalid",
-            Self::ServeAddressInvalid => "serve_address_invalid",
             Self::ServeApplicationInvalid => "serve_application_invalid",
             Self::ServeBuildMismatch => "serve_build_mismatch",
             Self::ServeExtensionsInvalid => "serve_extensions_invalid",
@@ -522,7 +520,6 @@ impl CliProblemCode {
         Self::PreflightFailed,
         Self::ProbePathInvalid,
         Self::SelectorInvalid,
-        Self::ServeAddressInvalid,
         Self::ServeApplicationInvalid,
         Self::ServeBuildMismatch,
         Self::ServeExtensionsInvalid,
@@ -966,61 +963,16 @@ impl fmt::Display for Problem {
 impl Error for Problem {}
 
 fn config_problem(error: &ConfigError, mut problem: Problem) -> Problem {
-    use ConfigError::{
-        InvalidSection, InvalidValue, MalformedFile, PhpIniNotString, ReadFile, UnknownKey,
-    };
-    match error {
-        ReadFile { file, reason } => {
-            problem.what = format!("Ripht couldn't read '{}'.", file.display()).into();
-            problem.source = Source::Os;
-            problem.detail = Some(reason.to_string());
-        }
-        PhpIniNotString {
-            file,
-            location,
-            quoted,
-            ..
-        } => {
-            problem.what = format!("Write the [php.ini] value as a string: {quoted}").into();
-            problem.why = Some(location.map_or_else(
-                || format!("Check '{}'.", file.display()),
-                |position| format!("Check '{}' at line {}.", file.display(), position.line),
-            ));
-        }
-        MalformedFile { file, location }
-        | UnknownKey { file, location }
-        | InvalidSection { file, location } => {
-            problem.why = Some(location.map_or_else(
-                || format!("Check '{}'.", file.display()),
-                |position| {
-                    format!(
-                        "Check '{}' at line {}, column {}.",
-                        file.display(),
-                        position.line,
-                        position.column
-                    )
-                },
-            ));
-        }
-        InvalidValue { key, site } => {
-            let setting = match key {
-                ConfigKey::PublicRoot => "the public directory",
-                ConfigKey::FrontController => "the PHP entry script",
-                ConfigKey::PhpBuild => "the PHP build name",
-                ConfigKey::BuildStore => "the directory for PHP builds",
-                ConfigKey::Address => "the listening address",
-                ConfigKey::Workers => "the number of PHP workers",
-                ConfigKey::TraceInclude | ConfigKey::TraceExclude => "the trace patterns",
-                ConfigKey::WriteTimeout => "the write timeout, a whole number of ms, s, m or h",
-                _ => "the setting",
-            };
-            problem.what = format!("Check {setting}.").into();
-            if let Some(file) = &site.file {
-                problem.why = Some(format!("See '{}'.", file.display()));
-            }
-        }
-        _ => {}
+    if let ConfigError::ReadFile { file, reason } = error {
+        problem.what = format!("Ripht couldn't read '{}'.", file.display()).into();
+        problem.source = Source::Os;
+        problem.detail = Some(reason.to_string());
+        return problem;
     }
+
+    let mut what = format!("{error}.");
+    what[..1].make_ascii_uppercase();
+    problem.what = what.into();
     problem
 }
 
@@ -1081,12 +1033,13 @@ mod tests {
 
         let error = ConfigError::DuplicateEnvironment {
             key: ripht::config::ConfigKey::Workers,
+            variable: "RIPHT_SERVE_WORKERS".into(),
         };
         let classified = Problem::from_library(&error).unwrap();
         assert_eq!(classified.code, error.code());
         assert_eq!(
             classified.message(),
-            "An environment setting was supplied twice."
+            "The environment variable RIPHT_SERVE_WORKERS is set more than once."
         );
     }
 

@@ -1,24 +1,25 @@
 //! Structured records, spans, and payloads returned from PHP parsing and indexing.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 /// Current version of the JSON/record schema returned in [`SourceMetadata::schema_version`].
 pub const SOURCE_SCHEMA_VERSION: u32 = 2;
 
-/// Schema version, project generation, and content hash included in every parse and query
-/// payload.
+/// Schema version, project revision, and content hash included in every parse and query payload.
 #[derive(Clone, Debug, Serialize)]
 pub struct SourceMetadata {
     /// Payload schema version (currently `2`).
     pub schema_version: u32,
-    /// Monotonic project generation number, or `None` for single-source/single-file parses.
+    /// Revision of the project index, or `None` for single-source/single-file parses.
     pub revision: Option<u64>,
     /// BLAKE3 fingerprint of the parsed source bytes (or the whole project snapshot and policy).
     pub fingerprint: String,
 }
 
 impl SourceMetadata {
-    /// Creates metadata for a single-source or single-file parse (`generation: None`).
+    /// Creates metadata for a single-source or single-file parse (`revision: None`).
     pub(crate) fn source(fingerprint: String) -> Self {
         Self {
             schema_version: SOURCE_SCHEMA_VERSION,
@@ -27,7 +28,7 @@ impl SourceMetadata {
         }
     }
 
-    /// Creates metadata for an indexed project snapshot at `generation`.
+    /// Creates metadata for an indexed project snapshot at `revision`.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn project(revision: u64, fingerprint: String) -> Self {
         Self {
@@ -88,14 +89,14 @@ pub struct ParseErrorRecord {
     /// Project-relative file path when the error came from a project index; `None` for
     /// single-source parses.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub file: Option<String>,
+    pub file: Option<Arc<str>>,
 }
 
 impl ParseErrorRecord {
     /// Attaches a project-relative `file` path to this record.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn with_file(mut self, file: &str) -> Self {
-        self.file = Some(file.to_string());
+    pub(crate) fn with_file(mut self, file: &Arc<str>) -> Self {
+        self.file = Some(Arc::clone(file));
         self
     }
 }
@@ -112,14 +113,14 @@ pub struct TokenRecord {
     /// Project-relative file path when the token came from a project index; `None` for
     /// single-source parses.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub file: Option<String>,
+    pub file: Option<Arc<str>>,
 }
 
 impl TokenRecord {
     /// Attaches a project-relative `file` path to this record.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn with_file(mut self, file: &str) -> Self {
-        self.file = Some(file.to_string());
+    pub(crate) fn with_file(mut self, file: &Arc<str>) -> Self {
+        self.file = Some(Arc::clone(file));
         self
     }
 }
@@ -168,6 +169,33 @@ impl TypeKind {
             Self::Enum => "enum",
         }
     }
+
+    pub(crate) const fn declaration(self) -> DeclarationKind {
+        match self {
+            Self::Class => DeclarationKind::Class,
+            Self::Interface => DeclarationKind::Interface,
+            Self::Trait => DeclarationKind::Trait,
+            Self::Enum => DeclarationKind::Enum,
+        }
+    }
+
+    pub(crate) const fn node(self) -> CodeNodeKind {
+        match self {
+            Self::Class => CodeNodeKind::Class,
+            Self::Interface => CodeNodeKind::Interface,
+            Self::Trait => CodeNodeKind::Trait,
+            Self::Enum => CodeNodeKind::Enum,
+        }
+    }
+
+    pub(crate) const fn fact_target(self) -> TargetKind {
+        match self {
+            Self::Class => TargetKind::Class,
+            Self::Interface => TargetKind::Interface,
+            Self::Trait => TargetKind::Trait,
+            Self::Enum => TargetKind::Enum,
+        }
+    }
 }
 
 /// Kind of structural PHP syntax node.
@@ -198,6 +226,8 @@ pub enum CodeNodeKind {
     PropertyAccess,
     /// A null-safe property access expression (`?->`).
     NullSafePropertyAccess,
+    /// A static property access expression (`Counter::$total`).
+    StaticPropertyAccess,
     /// A class constant access expression (`::`).
     ClassConstantAccess,
 }
@@ -218,6 +248,7 @@ impl CodeNodeKind {
             Self::StaticMethodCall => "static-method-call",
             Self::PropertyAccess => "property-access",
             Self::NullSafePropertyAccess => "null-safe-property-access",
+            Self::StaticPropertyAccess => "static-property-access",
             Self::ClassConstantAccess => "class-constant-access",
         }
     }
@@ -229,15 +260,15 @@ impl CodeNodeKind {
 pub enum ReferenceKind {
     /// A variable reference (`$name`).
     Variable,
-    /// A function call reference.
+    /// A function that is called or made into a callable, as in `strlen(...)`.
     Function,
-    /// A method call reference (`->` or `?->`).
+    /// A method that is called (`->` or `?->`) or made into a callable, as in `$this->show(...)`.
     Method,
-    /// A static method call reference (`::`).
+    /// A static method that is called (`::`) or made into a callable, as in `Router::get(...)`.
     StaticMethod,
     /// A constant access reference.
     Constant,
-    /// A property access reference (`->` or `?->`).
+    /// A property access reference (`->`, `?->` or `::$`).
     Property,
     /// A class constant access reference (`::`).
     ClassConstant,
@@ -413,8 +444,11 @@ pub enum DeclarationKind {
     ClassConstant,
     /// A method declared inside a class, interface, trait, or enum (`"method"`).
     Method,
-    /// A property declared inside a class, interface, trait, or enum (`"property"`).
+    /// A property declared inside a class, interface, trait, or enum, or by a constructor
+    /// parameter with a modifier or a hook (`"property"`).
     Property,
+    /// A `case` of an enum (`"enum-case"`).
+    EnumCase,
 }
 
 impl DeclarationKind {
@@ -431,6 +465,7 @@ impl DeclarationKind {
             Self::ClassConstant => "class-constant",
             Self::Method => "method",
             Self::Property => "property",
+            Self::EnumCase => "enum-case",
         }
     }
 }
@@ -441,7 +476,12 @@ impl std::fmt::Display for DeclarationKind {
     }
 }
 
-/// A declared PHP class, interface, trait, enum, function, constant, method, or property.
+/// A declared PHP class, interface, trait, enum, function, constant, method, property, or enum
+/// case, at any depth in the file.
+///
+/// An anonymous class has the name PHP gives it: `App\Base@anonymous` after the class it extends
+/// or the first interface it implements, and `class@anonymous` without either. Several of them can
+/// share a name, so tell them apart by `span`.
 #[derive(Clone, Debug, Serialize)]
 pub struct DeclarationRecord {
     /// Declaration kind (for example, [`DeclarationKind::Class`] or [`DeclarationKind::Method`]).
@@ -450,27 +490,28 @@ pub struct DeclarationRecord {
     pub name: String,
     /// Enclosing namespace without a leading `\`, or `None` in the global namespace.
     pub namespace: Option<String>,
-    /// Fully qualified enclosing type for methods, properties, and class constants (for example,
-    /// `"App\\Greeter"`), or `None` for top-level declarations.
+    /// Fully qualified enclosing type for methods, properties, class constants, and enum cases (for
+    /// example, `"App\\Greeter"`), or `None` for every other declaration.
     pub declaring_type: Option<String>,
     /// Fully qualified name without a leading `\` (for example, `"App\\Greeter"` or
     /// `"App\\Greeter::greet"`).
     pub fqn: String,
     /// Span covering the full declaration.
     pub span: SpanRecord,
-    /// Span covering only the declared identifier (or property variable).
+    /// Span covering only the declared identifier (or property variable), or the `class` keyword of
+    /// an anonymous class.
     pub name_span: SpanRecord,
     /// Project-relative file path when the record came from a project index; `None` for
     /// single-source parses.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub file: Option<String>,
+    pub file: Option<Arc<str>>,
 }
 
 impl DeclarationRecord {
     /// Attaches a project-relative `file` path to this record.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn with_file(mut self, file: &str) -> Self {
-        self.file = Some(file.to_string());
+    pub(crate) fn with_file(mut self, file: &Arc<str>) -> Self {
+        self.file = Some(Arc::clone(file));
         self
     }
 }
@@ -492,7 +533,7 @@ pub struct TypeRecord {
     pub fqn: String,
     /// Span covering the full type declaration.
     pub span: SpanRecord,
-    /// Span covering only the type's identifier.
+    /// Span covering only the type's identifier, or the `class` keyword of an anonymous class.
     pub name_span: SpanRecord,
     /// `true` if declared with the `abstract` modifier.
     pub is_abstract: bool,
@@ -510,22 +551,22 @@ pub struct TypeRecord {
     pub attributes: Vec<String>,
     /// Names of methods declared directly on this type.
     pub methods: Vec<String>,
-    /// Names of properties declared directly on this type (including leading `$`, such as
-    /// `"$id"`).
+    /// Names of properties declared directly on this type, promoted constructor parameters
+    /// included (with the leading `$`, such as `"$id"`).
     pub properties: Vec<String>,
     /// Names of class constants declared directly on this type, plus enum case names for enums.
     pub constants: Vec<String>,
     /// Project-relative file path when the record came from a project index; `None` for
     /// single-source parses.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub file: Option<String>,
+    pub file: Option<Arc<str>>,
 }
 
 impl TypeRecord {
     /// Attaches a project-relative `file` path to this record.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn with_file(mut self, file: &str) -> Self {
-        self.file = Some(file.to_string());
+    pub(crate) fn with_file(mut self, file: &Arc<str>) -> Self {
+        self.file = Some(Arc::clone(file));
         self
     }
 }
@@ -545,14 +586,14 @@ pub struct CodeNodeRecord {
     /// Project-relative file path when the record came from a project index; `None` for
     /// single-source parses.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub file: Option<String>,
+    pub file: Option<Arc<str>>,
 }
 
 impl CodeNodeRecord {
     /// Attaches a project-relative `file` path to this record.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn with_file(mut self, file: &str) -> Self {
-        self.file = Some(file.to_string());
+    pub(crate) fn with_file(mut self, file: &Arc<str>) -> Self {
+        self.file = Some(Arc::clone(file));
         self
     }
 }
@@ -581,14 +622,14 @@ pub struct ReferenceRecord {
     /// Project-relative file path when the record came from a project index; `None` for
     /// single-source parses.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub file: Option<String>,
+    pub file: Option<Arc<str>>,
 }
 
 impl ReferenceRecord {
     /// Attaches a project-relative `file` path to this record.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn with_file(mut self, file: &str) -> Self {
-        self.file = Some(file.to_string());
+    pub(crate) fn with_file(mut self, file: &Arc<str>) -> Self {
+        self.file = Some(Arc::clone(file));
         self
     }
 }
@@ -623,8 +664,8 @@ pub struct SourceFactRecord {
     /// Fact kind: `"attribute"`, `"inject_property"`, `"validate_parameter"`,
     /// `"executable_signature"`, or `"dispatchable_verb_signature"`.
     pub kind: SourceFactKind,
-    /// Attribute name (for attribute/injection/validation facts) or method name (for signature
-    /// facts).
+    /// Fully qualified attribute name without a leading `\` (for attribute/injection/validation
+    /// facts) or method name (for signature facts).
     pub name: String,
     /// Source span of the attribute or method identifier.
     pub span: SpanRecord,
@@ -665,14 +706,15 @@ pub struct SourceFactRecord {
     pub property_shape: Option<PropertyShape>,
     /// Project-relative file path when the record came from a project index; `None` for
     /// single-source parses.
-    pub file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<Arc<str>>,
 }
 
 impl SourceFactRecord {
     /// Attaches a project-relative `file` path to this record.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn with_file(mut self, file: &str) -> Self {
-        self.file = Some(file.to_string());
+    pub(crate) fn with_file(mut self, file: &Arc<str>) -> Self {
+        self.file = Some(Arc::clone(file));
         self
     }
 }
@@ -716,10 +758,10 @@ pub(crate) struct ErrorPayload {
 }
 
 /// High-level summary of an indexed project snapshot, returned by `ProjectIndex::summary` and
-/// `SourceEngine::index_project`.
+/// `SourceEngine::project_summary`.
 #[derive(Debug, Serialize)]
 pub struct ProjectIndexPayload {
-    /// Schema version, project generation, and snapshot fingerprint.
+    /// Schema version, project revision, and snapshot fingerprint.
     #[serde(flatten)]
     pub meta: SourceMetadata,
     /// Always `true` on a successful summary payload.
@@ -736,8 +778,6 @@ pub struct ProjectIndexPayload {
     pub declaration_count: usize,
     /// Total number of indexed classes, interfaces, traits, and enums.
     pub type_count: usize,
-    /// Total number of indexed lexer tokens.
-    pub token_count: usize,
     /// Total number of indexed syntax nodes.
     pub node_count: usize,
     /// Total number of indexed syntactic symbol references.
@@ -751,7 +791,7 @@ pub struct ProjectIndexPayload {
 /// Result payload returned by declaration queries against a project snapshot.
 #[derive(Debug, Serialize)]
 pub struct DeclarationQueryPayload {
-    /// Schema version, project generation, and snapshot fingerprint.
+    /// Schema version, project revision, and snapshot fingerprint.
     #[serde(flatten)]
     pub meta: SourceMetadata,
     /// Always `true` on a successful query payload.
@@ -767,7 +807,7 @@ pub struct DeclarationQueryPayload {
 /// Result payload returned by type queries against a project snapshot.
 #[derive(Debug, Serialize)]
 pub struct TypeQueryPayload {
-    /// Schema version, project generation, and snapshot fingerprint.
+    /// Schema version, project revision, and snapshot fingerprint.
     #[serde(flatten)]
     pub meta: SourceMetadata,
     /// Always `true` on a successful query payload.
@@ -827,7 +867,7 @@ pub struct TypeQueryWarningRecord {
 /// Result payload returned by lexer-token queries against a project snapshot.
 #[derive(Debug, Serialize)]
 pub struct TokenQueryPayload {
-    /// Schema version, project generation, and snapshot fingerprint.
+    /// Schema version, project revision, and snapshot fingerprint.
     #[serde(flatten)]
     pub meta: SourceMetadata,
     /// Always `true` on a successful query payload.
@@ -843,7 +883,7 @@ pub struct TokenQueryPayload {
 /// Result payload returned by syntax-node queries against a project snapshot.
 #[derive(Debug, Serialize)]
 pub struct NodeQueryPayload {
-    /// Schema version, project generation, and snapshot fingerprint.
+    /// Schema version, project revision, and snapshot fingerprint.
     #[serde(flatten)]
     pub meta: SourceMetadata,
     /// Always `true` on a successful query payload.
@@ -859,7 +899,7 @@ pub struct NodeQueryPayload {
 /// Result payload returned by symbol-reference queries against a project snapshot.
 #[derive(Debug, Serialize)]
 pub struct ReferenceQueryPayload {
-    /// Schema version, project generation, and snapshot fingerprint.
+    /// Schema version, project revision, and snapshot fingerprint.
     #[serde(flatten)]
     pub meta: SourceMetadata,
     /// Always `true` on a successful query payload.
@@ -875,7 +915,7 @@ pub struct ReferenceQueryPayload {
 /// Result payload returned by source-fact queries against a project snapshot.
 #[derive(Debug, Serialize)]
 pub struct SourceFactQueryPayload {
-    /// Schema version, project generation, and snapshot fingerprint.
+    /// Schema version, project revision, and snapshot fingerprint.
     #[serde(flatten)]
     pub meta: SourceMetadata,
     /// Always `true` on a successful query payload.

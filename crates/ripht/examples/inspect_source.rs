@@ -26,7 +26,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .worker_count(NonZeroUsize::MIN)
         .project_policy(ProjectSourcePolicy::common())
         .fact_policy(SourceFactPolicy::default().executable_method("execute"))
-        .build()?;
+        .build();
     let index = source.index(
         app.root(),
         ripht::ast::VendorScope::Exclude,

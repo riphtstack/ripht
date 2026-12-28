@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -29,7 +30,7 @@ fn defaults_and_file_discovery_keep_path_bases_distinct() {
     assert_eq!(defaults.public_root(), Path::new("public"));
     assert_eq!(defaults.front_controller(), Path::new("public/index.php"));
     assert_eq!(defaults.build_store(), None);
-    assert_eq!(defaults.address(), "127.0.0.1:8747");
+    assert_eq!(defaults.address(), SocketAddr::from(([127, 0, 0, 1], 8747)));
     assert_eq!(defaults.workers().get(), 1);
     assert!(defaults.trace_includes().is_empty());
     assert!(defaults.trace_excludes().is_empty());
@@ -65,6 +66,42 @@ fn defaults_and_file_discovery_keep_path_bases_distinct() {
             column: 10
         })
     );
+}
+
+#[test]
+fn an_unset_public_folder_is_the_one_with_a_front_controller() {
+    let root = tempfile::tempdir().expect("root");
+    let paths = |set: fn(&mut ConfigOverrides)| {
+        let config = ConfigBuilder::new(root.path(), root.path())
+            .overrides(overrides(set))
+            .build()
+            .expect("config");
+        let public = config.public_root().to_path_buf();
+        (public, config.front_controller().to_path_buf(), config)
+    };
+
+    for folder in ["www", "htdocs", "web"] {
+        fs::create_dir(root.path().join(folder)).expect("public folder");
+        fs::write(root.path().join(folder).join("index.php"), "<?php").expect("script");
+        fs::write(root.path().join("ripht.toml"), "[serve]\nworkers = 4\n").expect("config");
+
+        let (public, front_controller, config) = paths(|_| {});
+        assert_eq!(public, Path::new(folder));
+        assert_eq!(front_controller, Path::new(folder).join("index.php"));
+        for key in [ConfigKey::PublicRoot, ConfigKey::FrontController] {
+            assert_eq!(config.origin(key).winner().source, ConfigSource::Default);
+        }
+    }
+
+    let (public, front_controller, _) =
+        paths(|set| set.front_controller = Some(PathBuf::from("public/app.php")));
+    assert_eq!(public, Path::new("public"));
+    assert_eq!(front_controller, Path::new("public/app.php"));
+
+    let (public, front_controller, _) =
+        paths(|set| set.public_root = Some(PathBuf::from("public")));
+    assert_eq!(public, Path::new("public"));
+    assert_eq!(front_controller, Path::new("public/index.php"));
 }
 
 #[test]
@@ -378,6 +415,237 @@ fn malformed_file_rejects_before_later_overrides() {
 }
 
 #[test]
+fn an_error_names_the_setting_and_where_its_value_came_from() {
+    let temp = tempfile::tempdir().expect("root");
+    let root = temp.path().canonicalize().expect("canonical root");
+    let file = root.join("ripht.toml");
+    let named = file.display();
+    let in_file = |contents: &str| {
+        fs::write(&file, contents).expect("config");
+        let error = ConfigBuilder::new(&root, &root)
+            .build()
+            .expect_err(contents);
+        fs::remove_file(&file).expect("remove config");
+        error.to_string()
+    };
+    let in_variable = |name: &str, value: &str| {
+        ConfigBuilder::new(&root, &root)
+            .environment([pair(name, value)])
+            .build()
+            .expect_err(name)
+            .to_string()
+    };
+
+    let from_files = [
+        (
+            "[serve]\nworkers = 0\n",
+            format!(
+                "[serve] workers from {named} (line 2, column 11) must be a whole number, 1 or higher"
+            ),
+        ),
+        (
+            "[php]\nbuild = 'builtin'\n",
+            format!(
+                "[php] build from {named} (line 2, column 9) must be the name of a PHP build; \"builtin\" is reserved for the PHP inside the program"
+            ),
+        ),
+        (
+            "[serve]\nworker = 4\n",
+            format!("unknown setting [serve] worker in {named} (line 2, column 1)"),
+        ),
+        (
+            "[serve.trace]\nonly = []\n",
+            format!("unknown setting [serve.trace] only in {named} (line 2, column 1)"),
+        ),
+        (
+            "[server]\nworkers = 4\n",
+            format!("unknown setting [server] in {named} (line 1, column 2)"),
+        ),
+        (
+            "app = 'web'\n",
+            format!("[app] in {named} (line 1, column 7) must be a table of settings"),
+        ),
+        (
+            "[serve]\ntrace = 4\n",
+            format!("[serve.trace] in {named} (line 2, column 9) must be a table of settings"),
+        ),
+        (
+            "[serve\n",
+            format!("invalid TOML in {named} (line 1, column 7)"),
+        ),
+        (
+            "[app]\npublic = 'web'\nfront_controller = 'app/index.php'\n",
+            format!(
+                "[app] front_controller from {named} (line 3, column 20) must be inside the public folder, [app] public from {named} (line 2, column 10)"
+            ),
+        ),
+        (
+            "[php.ini]\nopcache.enable = 1\n",
+            format!(
+                "[php.ini] opcache.enable in {named} (line 2, column 18) must be in quotes: opcache.enable = \"1\""
+            ),
+        ),
+    ];
+    for (contents, message) in from_files {
+        assert_eq!(in_file(contents), message);
+    }
+
+    let from_variables = [
+        (
+            "RIPHT_APP_PUBLIC",
+            "../web",
+            "[app] public from the environment variable RIPHT_APP_PUBLIC must be a folder inside the application, such as \"public\"",
+        ),
+        (
+            "RIPHT_APP_FRONT_CONTROLLER",
+            "/index.php",
+            "[app] front_controller from the environment variable RIPHT_APP_FRONT_CONTROLLER must be a PHP file inside the application, such as \"public/index.php\"",
+        ),
+        (
+            "RIPHT_BUILD_STORE",
+            "",
+            "[build] store from the environment variable RIPHT_BUILD_STORE must be the path of a folder",
+        ),
+        (
+            "RIPHT_SERVE_ADDRESS",
+            "app.example.com:80",
+            "[serve] address from the environment variable RIPHT_SERVE_ADDRESS must be an IP address or \"localhost\" with a port, such as \"127.0.0.1:8747\"",
+        ),
+        (
+            "RIPHT_SERVE_WORKERS",
+            "abc",
+            "[serve] workers from the environment variable RIPHT_SERVE_WORKERS must be a whole number, 1 or higher",
+        ),
+        (
+            "RIPHT_SERVE_WRITE_TIMEOUT",
+            "30",
+            "[serve] write_timeout from the environment variable RIPHT_SERVE_WRITE_TIMEOUT must be a whole number, 1 or higher, with the unit ms, s, m or h, such as \"30s\"",
+        ),
+        (
+            "RIPHT_SERVE_TRACE_INCLUDE",
+            "strlen",
+            "[serve.trace] include from the environment variable RIPHT_SERVE_TRACE_INCLUDE must be a list of names in quotes, such as [\"strlen\"]",
+        ),
+        (
+            "RIPHT_SERVE_TRACE_EXCLUDE",
+            "[1]",
+            "[serve.trace] exclude from the environment variable RIPHT_SERVE_TRACE_EXCLUDE must be a list of names in quotes, such as [\"strlen\"]",
+        ),
+    ];
+    for (name, value, message) in from_variables {
+        assert_eq!(in_variable(name, value), message);
+    }
+
+    let builder = || ConfigBuilder::new(&root, &root);
+    let twice = [
+        pair("RIPHT_SERVE_WORKERS", "2"),
+        pair("RIPHT_SERVE_WORKERS", "3"),
+    ];
+    let missing = root.join("missing");
+    let others = [
+        (
+            builder().cli(overrides(|set| set.workers = Some(0))),
+            "[serve] workers from the command line must be a whole number, 1 or higher".to_string(),
+        ),
+        (
+            builder().overrides(overrides(|set| set.workers = Some(0))),
+            "[serve] workers from the program must be a whole number, 1 or higher".to_string(),
+        ),
+        (
+            builder().overrides(overrides(|set| set.front_controller = Some("app.php".into()))),
+            "[app] front_controller from the program must be inside the public folder, [app] public from Ripht's default".to_string(),
+        ),
+        (
+            builder().environment(twice),
+            "the environment variable RIPHT_SERVE_WORKERS is set more than once".to_string(),
+        ),
+        (
+            ConfigBuilder::new(&missing, &root),
+            format!("the application root {} can't be opened: entity not found", missing.display()),
+        ),
+        (
+            builder().config_file(Some(missing.clone())),
+            format!("{} can't be read: entity not found", missing.display()),
+        ),
+    ];
+    for (builder, message) in others {
+        assert_eq!(builder.build().expect_err(&message).to_string(), message);
+    }
+}
+
+#[test]
+fn an_unquoted_secret_directive_is_refused_without_its_value() {
+    let root = tempfile::tempdir().expect("root");
+    fs::write(
+        root.path().join("ripht.toml"),
+        "[php.ini]\nmysqli.default_pw = 48291\n",
+    )
+    .expect("config");
+    let error = ConfigBuilder::new(root.path(), root.path())
+        .build()
+        .expect_err("a number");
+
+    assert!(
+        error.to_string().ends_with(r#"mysqli.default_pw = "...""#),
+        "{error}"
+    );
+    assert!(!format!("{error:?}").contains("48291"));
+}
+
+#[test]
+fn a_section_reads_the_same_as_an_inline_table() {
+    let root = tempfile::tempdir().expect("root");
+    fs::write(
+        root.path().join("ripht.toml"),
+        "app = { public = 'web' }\n\
+         php = { build = '8.5', ini = { precision = '5' } }\n\
+         build.store = 'php'\n\
+         serve = { workers = 3, trace = { include = ['strlen'] } }\n",
+    )
+    .expect("config");
+    let config = ConfigBuilder::new(root.path(), root.path())
+        .build()
+        .expect("inline tables");
+
+    assert_eq!(config.public_root(), Path::new("web"));
+    assert_eq!(config.php_ini().count(), 1);
+    assert!(config.build_store().expect("store").ends_with("php"));
+    assert_eq!(config.workers().get(), 3);
+    assert_eq!(config.trace_includes(), ["strlen"]);
+    assert_eq!(
+        config.origin(ConfigKey::Workers).winner().location,
+        Some(SourceLocation {
+            line: 4,
+            column: 21
+        })
+    );
+}
+
+#[test]
+fn misspelled_environment_settings_are_listed() {
+    let root = tempfile::tempdir().expect("root");
+    let config = ConfigBuilder::new(root.path(), root.path())
+        .environment([
+            pair("RIPHT_SERVE_WORKER", "4"),
+            pair("RIPHT_SERVE_WORKERS", "4"),
+            pair("RIPHT_APP_FOLDER", "web"),
+            pair("RIPHT_PHP_BUILT", "8.5"),
+            pair("RIPHT_PHP_BUILD", "8.5"),
+            pair("RIPHT_PHP_VERSION", "8.5"),
+            pair("RIPHT_HOME", "/srv/ripht"),
+            pair("APP_ENV", "local"),
+        ])
+        .build()
+        .expect("config");
+
+    assert_eq!(
+        config.unknown_variables(),
+        ["RIPHT_SERVE_WORKER", "RIPHT_APP_FOLDER", "RIPHT_PHP_BUILT"]
+    );
+    assert!(!format!("{config:?}").contains("web"));
+}
+
+#[test]
 fn relative_application_root_is_based_on_invocation_directory() {
     let invocation = tempfile::tempdir().expect("invocation");
     let app = invocation.path().join("relative-app");
@@ -409,7 +677,8 @@ fn duplicate_named_environment_setting_is_rejected() {
     assert!(matches!(
         error,
         ConfigError::DuplicateEnvironment {
-            key: ConfigKey::Workers
+            key: ConfigKey::Workers,
+            ..
         }
     ));
 }
@@ -464,7 +733,7 @@ fn paths_scripts_and_address_are_checked_before_consumption() {
         .build()
         .expect("CLI values");
     assert_eq!(config.front_controller(), Path::new("web/start.php"));
-    assert_eq!(config.address(), "localhost:0");
+    assert_eq!(config.address(), SocketAddr::from(([127, 0, 0, 1], 0)));
 
     let root_public = ConfigBuilder::new(root.path(), root.path())
         .cli(overrides(|set| set.public_root = Some(PathBuf::from("."))))
@@ -486,7 +755,15 @@ fn paths_scripts_and_address_are_checked_before_consumption() {
             })
         ));
     }
-    for address in [":8080", "localhost:65536", "localhost:invalid"] {
+    for address in [
+        ":8080",
+        "localhost",
+        "localhost:65536",
+        "localhost:invalid",
+        "app.example.com:8080",
+        "[localhost]:8080",
+        "::1:8080:9090:x",
+    ] {
         assert!(matches!(
             ConfigBuilder::new(root.path(), root.path())
                 .overrides(overrides(|set| set.address = Some(String::from(address))))
@@ -500,7 +777,7 @@ fn paths_scripts_and_address_are_checked_before_consumption() {
 }
 
 #[test]
-fn explicit_file_and_runtime_override_use_the_correct_directories() {
+fn relative_file_and_build_store_use_the_invocation_directory() {
     let root = tempfile::tempdir().expect("root");
     let invocation = tempfile::tempdir().expect("invocation");
     fs::write(

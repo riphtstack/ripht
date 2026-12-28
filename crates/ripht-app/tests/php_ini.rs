@@ -159,7 +159,7 @@ fn with_php_ini_replaces_by_directive_as_a_rust_override() {
         ]
     );
     let (_, _, origin) = config.php_ini().next().expect("max_input_vars");
-    assert_eq!(origin.winner().to_string(), "Rust override");
+    assert_eq!(origin.winner().to_string(), "program");
     assert_eq!(
         origin
             .overridden()
@@ -266,7 +266,7 @@ fn a_nested_non_string_is_refused_with_its_dotted_name() {
     assert!(
         error
             .to_string()
-            .contains("write opcache.jit.buffer_size = \"0\""),
+            .ends_with("in quotes: opcache.jit.buffer_size = \"0\""),
         "{error}"
     );
 }
