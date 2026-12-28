@@ -1659,7 +1659,7 @@ fn test_cstring_pointer_validity_during_execution() {
         .uri(format!("/test?{}", query_string))
         .content_type("application/x-www-form-urlencoded")
         .body(b"name=test".to_vec())
-        .raw_cookie_header("session=abc123")
+        .header("Cookie", "session=abc123")
         .build(&script_path)
         .expect("failed to build WebRequest");
 
@@ -2182,7 +2182,7 @@ fn test_session_basic() {
 
     if let Some(cookie_val) = session_cookie {
         let exec2 = WebRequest::get()
-            .raw_cookie_header(&cookie_val)
+            .header("Cookie", &cookie_val)
             .build(&script_path)
             .expect("failed to build second session WebRequest");
         let result2 = Engine::execute(exec2)

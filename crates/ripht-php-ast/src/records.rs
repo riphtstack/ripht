@@ -1,450 +1,9 @@
-//! Structured records, spans, diagnostics, and payloads returned from PHP parsing and indexing.
-
-use std::num::NonZeroU64;
+//! Structured records, spans, and payloads returned from PHP parsing and indexing.
 
 use serde::Serialize;
-use thiserror::Error;
 
 /// Current version of the JSON/record schema returned in [`SourceMetadata::schema_version`].
 pub const SOURCE_SCHEMA_VERSION: u32 = 1;
-
-/// Severity level for a [`DiagnosticRecord`].
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DiagnosticSeverity {
-    /// A warning or incomplete-analysis notice that does not fail the run.
-    Warn,
-    /// A source error or failed check.
-    Error,
-}
-
-/// A validated one-based line and column range used by [`DiagnosticLocation`].
-///
-/// Both lines and columns start at `1`, and `(end_line, end_column)` is guaranteed to be greater
-/// than or equal to `(start_line, start_column)`.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-pub struct DiagnosticSpan {
-    start_line: u32,
-    start_column: u32,
-    end_line: u32,
-    end_column: u32,
-}
-
-impl DiagnosticSpan {
-    /// Creates a validated one-based line/column range.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DiagnosticLocationError::ZeroLine`] or [`DiagnosticLocationError::ZeroColumn`]
-    /// if any coordinate is `0`, or [`DiagnosticLocationError::EndBeforeStart`] if the end
-    /// position comes before the start position.
-    pub fn new(
-        start_line: u32,
-        start_column: u32,
-        end_line: u32,
-        end_column: u32,
-    ) -> Result<Self, DiagnosticLocationError> {
-        if start_line == 0 || end_line == 0 {
-            return Err(DiagnosticLocationError::ZeroLine);
-        }
-
-        if start_column == 0 || end_column == 0 {
-            return Err(DiagnosticLocationError::ZeroColumn);
-        }
-
-        if (end_line, end_column) < (start_line, start_column) {
-            return Err(DiagnosticLocationError::EndBeforeStart);
-        }
-
-        Ok(Self {
-            start_line,
-            start_column,
-            end_line,
-            end_column,
-        })
-    }
-
-    /// Returns the one-based starting line number.
-    pub fn start_line(&self) -> u32 {
-        self.start_line
-    }
-
-    /// Returns the one-based starting column number.
-    pub fn start_column(&self) -> u32 {
-        self.start_column
-    }
-
-    /// Returns the one-based ending line number.
-    pub fn end_line(&self) -> u32 {
-        self.end_line
-    }
-
-    /// Returns the one-based ending column number.
-    pub fn end_column(&self) -> u32 {
-        self.end_column
-    }
-}
-
-/// Where a [`DiagnosticRecord`] points: the whole project, a source span, a file, or a span
-/// inside a file.
-#[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-pub struct DiagnosticLocation {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    file: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    span: Option<DiagnosticSpan>,
-}
-
-impl DiagnosticLocation {
-    /// Creates a project-wide location with no specific file or line range.
-    pub fn project() -> Self {
-        Self::default()
-    }
-
-    /// Creates a location pointing to a line/column range without a file path (for inline
-    /// snippets).
-    pub fn source(span: DiagnosticSpan) -> Self {
-        Self {
-            file: None,
-            span: Some(span),
-        }
-    }
-
-    /// Creates a location pointing to an entire file without a specific line range.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DiagnosticLocationError::EmptyFile`] if `file` is empty, or
-    /// [`DiagnosticLocationError::FileContainsNul`] if `file` contains a NUL byte.
-    pub fn file(file: impl Into<String>) -> Result<Self, DiagnosticLocationError> {
-        Self::in_file(file, None)
-    }
-
-    /// Creates a location pointing to `file`, optionally narrowed to `span`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DiagnosticLocationError::EmptyFile`] if `file` is empty, or
-    /// [`DiagnosticLocationError::FileContainsNul`] if `file` contains a NUL byte.
-    pub fn in_file(
-        file: impl Into<String>,
-        span: Option<DiagnosticSpan>,
-    ) -> Result<Self, DiagnosticLocationError> {
-        let file = file.into();
-
-        if file.is_empty() {
-            return Err(DiagnosticLocationError::EmptyFile);
-        }
-
-        if file.contains('\0') {
-            return Err(DiagnosticLocationError::FileContainsNul);
-        }
-
-        Ok(Self {
-            file: Some(file),
-            span,
-        })
-    }
-
-    /// Returns the file path when this location points to a file.
-    pub fn file_name(&self) -> Option<&str> {
-        self.file.as_deref()
-    }
-
-    /// Returns the line/column range when this location includes one.
-    pub fn span(&self) -> Option<&DiagnosticSpan> {
-        self.span.as_ref()
-    }
-}
-
-/// Validation errors returned when constructing [`DiagnosticSpan`] or [`DiagnosticLocation`].
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
-#[non_exhaustive]
-pub enum DiagnosticLocationError {
-    /// The supplied file path was empty (`""`).
-    #[error("diagnostic file path cannot be empty")]
-    EmptyFile,
-    /// The supplied file path contained an interior NUL byte.
-    #[error("diagnostic file path cannot contain NUL")]
-    FileContainsNul,
-    /// A line number was `0`; lines are one-based.
-    #[error("diagnostic lines must be one-based")]
-    ZeroLine,
-    /// A column number was `0`; columns are one-based.
-    #[error("diagnostic columns must be one-based")]
-    ZeroColumn,
-    /// The ending line/column preceded the starting line/column.
-    #[error("diagnostic range end precedes its start")]
-    EndBeforeStart,
-}
-
-/// Identifies which indexed snapshot (`generation` and `fingerprint`) a [`DiagnosticRecord`] was
-/// produced against.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-pub struct DiagnosticSource {
-    generation: NonZeroU64,
-    fingerprint: String,
-}
-
-impl DiagnosticSource {
-    /// Creates a validated source identity from a project's generation number and content
-    /// fingerprint.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DiagnosticRecordError::ZeroGeneration`] if `generation` is `0`, or
-    /// [`DiagnosticRecordError::Empty`] / [`DiagnosticRecordError::ContainsNul`] if `fingerprint`
-    /// is empty or contains a NUL byte.
-    pub fn new(
-        generation: u64,
-        fingerprint: impl Into<String>,
-    ) -> Result<Self, DiagnosticRecordError> {
-        let generation =
-            NonZeroU64::new(generation).ok_or(DiagnosticRecordError::ZeroGeneration)?;
-        let fingerprint = fingerprint.into();
-
-        validate_required(&fingerprint, DiagnosticRecordField::Fingerprint)?;
-
-        Ok(Self {
-            generation,
-            fingerprint,
-        })
-    }
-
-    /// Returns the non-zero project generation number.
-    pub fn generation(&self) -> u64 {
-        self.generation.get()
-    }
-
-    /// Returns the snapshot content fingerprint.
-    pub fn fingerprint(&self) -> &str {
-        &self.fingerprint
-    }
-}
-
-/// Identifies which tool or analyzer emitted a [`DiagnosticRecord`], along with its optional rule
-/// name and analyzer-specific identifier.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-pub struct DiagnosticProvenance {
-    analyzer: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    rule: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    identifier: Option<String>,
-}
-
-impl DiagnosticProvenance {
-    /// Creates provenance naming the tool or analyzer (for example, `"phpstan"` or `"my-lint"`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DiagnosticRecordError`] if `analyzer` is empty or contains a NUL byte.
-    pub fn new(analyzer: impl Into<String>) -> Result<Self, DiagnosticRecordError> {
-        let analyzer = analyzer.into();
-
-        validate_required(&analyzer, DiagnosticRecordField::Analyzer)?;
-
-        Ok(Self {
-            analyzer,
-            rule: None,
-            identifier: None,
-        })
-    }
-
-    /// Attaches the analyzer rule name that triggered the diagnostic.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DiagnosticRecordError`] if `rule` is empty or contains a NUL byte.
-    pub fn with_rule(mut self, rule: impl Into<String>) -> Result<Self, DiagnosticRecordError> {
-        let rule = rule.into();
-
-        validate_required(&rule, DiagnosticRecordField::Rule)?;
-
-        self.rule = Some(rule);
-
-        Ok(self)
-    }
-
-    /// Attaches an analyzer-specific diagnostic identifier.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DiagnosticRecordError`] if `identifier` is empty or contains a NUL byte.
-    pub fn with_identifier(
-        mut self,
-        identifier: impl Into<String>,
-    ) -> Result<Self, DiagnosticRecordError> {
-        let identifier = identifier.into();
-
-        validate_required(&identifier, DiagnosticRecordField::Identifier)?;
-
-        self.identifier = Some(identifier);
-
-        Ok(self)
-    }
-
-    /// Returns the analyzer name.
-    pub fn analyzer(&self) -> &str {
-        &self.analyzer
-    }
-
-    /// Returns the rule name, if one was attached.
-    pub fn rule(&self) -> Option<&str> {
-        self.rule.as_deref()
-    }
-
-    /// Returns the analyzer diagnostic identifier, if one was attached.
-    pub fn identifier(&self) -> Option<&str> {
-        self.identifier.as_deref()
-    }
-}
-
-/// A validated, tool-neutral diagnostic tied to a specific indexed snapshot.
-///
-/// Linters, static analyzers, and CI checks built on `ripht-php-ast` can construct
-/// `DiagnosticRecord` values so findings carry consistent codes, severities, one-based locations,
-/// analyzer provenance, and the exact project generation/fingerprint they were checked against.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct DiagnosticRecord {
-    code: String,
-    severity: DiagnosticSeverity,
-    message: String,
-    location: DiagnosticLocation,
-    source: DiagnosticSource,
-    provenance: DiagnosticProvenance,
-}
-
-impl DiagnosticRecord {
-    /// Creates a validated diagnostic record.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DiagnosticRecordError`] if `code` or `message` is empty or contains a NUL byte.
-    pub fn new(
-        code: impl Into<String>,
-        severity: DiagnosticSeverity,
-        message: impl Into<String>,
-        location: DiagnosticLocation,
-        source: DiagnosticSource,
-        provenance: DiagnosticProvenance,
-    ) -> Result<Self, DiagnosticRecordError> {
-        let code = code.into();
-        let message = message.into();
-
-        validate_required(&code, DiagnosticRecordField::Code)?;
-        validate_required(&message, DiagnosticRecordField::Message)?;
-
-        Ok(Self {
-            code,
-            severity,
-            message,
-            location,
-            source,
-            provenance,
-        })
-    }
-
-    /// Returns the machine-readable diagnostic code.
-    pub fn code(&self) -> &str {
-        &self.code
-    }
-
-    /// Returns whether this diagnostic is a warning or an error.
-    pub fn severity(&self) -> DiagnosticSeverity {
-        self.severity
-    }
-
-    /// Returns the human-readable diagnostic message.
-    pub fn message(&self) -> &str {
-        &self.message
-    }
-
-    /// Returns the file and/or line range where the diagnostic applies.
-    pub fn location(&self) -> &DiagnosticLocation {
-        &self.location
-    }
-
-    /// Returns the project generation and fingerprint this diagnostic was checked against.
-    pub fn source(&self) -> &DiagnosticSource {
-        &self.source
-    }
-
-    /// Returns which analyzer and rule produced this diagnostic.
-    pub fn provenance(&self) -> &DiagnosticProvenance {
-        &self.provenance
-    }
-}
-
-/// Validation errors returned when constructing [`DiagnosticRecord`], [`DiagnosticSource`], or
-/// [`DiagnosticProvenance`].
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
-#[non_exhaustive]
-pub enum DiagnosticRecordError {
-    /// A required string field was empty (`""`).
-    #[error("diagnostic {field} cannot be empty")]
-    Empty {
-        /// Which field was empty.
-        field: DiagnosticRecordField,
-    },
-    /// A string field contained an interior NUL byte.
-    #[error("diagnostic {field} cannot contain NUL")]
-    ContainsNul {
-        /// Which field contained a NUL byte.
-        field: DiagnosticRecordField,
-    },
-    /// The supplied source generation was `0`; generations start at `1`.
-    #[error("diagnostic source generation must be nonzero")]
-    ZeroGeneration,
-}
-
-/// Names the invalid string field in [`DiagnosticRecordError::Empty`] and
-/// [`DiagnosticRecordError::ContainsNul`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DiagnosticRecordField {
-    /// Diagnostic code passed to [`DiagnosticRecord::new`].
-    Code,
-    /// Human-readable message passed to [`DiagnosticRecord::new`].
-    Message,
-    /// Content fingerprint passed to [`DiagnosticSource::new`].
-    Fingerprint,
-    /// Analyzer name passed to [`DiagnosticProvenance::new`].
-    Analyzer,
-    /// Rule name passed to [`DiagnosticProvenance::with_rule`].
-    Rule,
-    /// Analyzer identifier passed to [`DiagnosticProvenance::with_identifier`].
-    Identifier,
-}
-
-impl std::fmt::Display for DiagnosticRecordField {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let field = match self {
-            Self::Code => "code",
-            Self::Message => "message",
-            Self::Fingerprint => "fingerprint",
-            Self::Analyzer => "analyzer",
-            Self::Rule => "rule",
-            Self::Identifier => "identifier",
-        };
-
-        formatter.write_str(field)
-    }
-}
-
-fn validate_required(
-    value: &str,
-    field: DiagnosticRecordField,
-) -> Result<(), DiagnosticRecordError> {
-    if value.is_empty() {
-        return Err(DiagnosticRecordError::Empty { field });
-    }
-
-    if value.contains('\0') {
-        return Err(DiagnosticRecordError::ContainsNul { field });
-    }
-
-    Ok(())
-}
 
 /// Schema version, project generation, and content hash included in every parse and query
 /// payload.
@@ -460,7 +19,7 @@ pub struct SourceMetadata {
 
 impl SourceMetadata {
     /// Creates metadata for a single-source or single-file parse (`generation: None`).
-    pub fn source(fingerprint: String) -> Self {
+    pub(crate) fn source(fingerprint: String) -> Self {
         Self {
             schema_version: SOURCE_SCHEMA_VERSION,
             generation: None,
@@ -469,7 +28,8 @@ impl SourceMetadata {
     }
 
     /// Creates metadata for an indexed project snapshot at `generation`.
-    pub fn project(generation: u64, fingerprint: String) -> Self {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn project(generation: u64, fingerprint: String) -> Self {
         Self {
             schema_version: SOURCE_SCHEMA_VERSION,
             generation: Some(generation),
@@ -533,7 +93,8 @@ pub struct ParseErrorRecord {
 
 impl ParseErrorRecord {
     /// Attaches a project-relative `file` path to this record.
-    pub fn with_file(mut self, file: &str) -> Self {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn with_file(mut self, file: &str) -> Self {
         self.file = Some(file.to_string());
         self
     }
@@ -556,7 +117,8 @@ pub struct TokenRecord {
 
 impl TokenRecord {
     /// Attaches a project-relative `file` path to this record.
-    pub fn with_file(mut self, file: &str) -> Self {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn with_file(mut self, file: &str) -> Self {
         self.file = Some(file.to_string());
         self
     }
@@ -632,7 +194,8 @@ pub struct DeclarationRecord {
 
 impl DeclarationRecord {
     /// Attaches a project-relative `file` path to this record.
-    pub fn with_file(mut self, file: &str) -> Self {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn with_file(mut self, file: &str) -> Self {
         self.file = Some(file.to_string());
         self
     }
@@ -686,7 +249,8 @@ pub struct TypeRecord {
 
 impl TypeRecord {
     /// Attaches a project-relative `file` path to this record.
-    pub fn with_relative_file(mut self, file: &str) -> Self {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn with_relative_file(mut self, file: &str) -> Self {
         self.relative_file = Some(file.to_string());
         self
     }
@@ -714,7 +278,8 @@ pub struct CodeNodeRecord {
 
 impl CodeNodeRecord {
     /// Attaches a project-relative `file` path to this record.
-    pub fn with_file(mut self, file: &str) -> Self {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn with_file(mut self, file: &str) -> Self {
         self.file = Some(file.to_string());
         self
     }
@@ -750,7 +315,8 @@ pub struct ReferenceRecord {
 
 impl ReferenceRecord {
     /// Attaches a project-relative `file` path to this record.
-    pub fn with_file(mut self, file: &str) -> Self {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn with_file(mut self, file: &str) -> Self {
         self.file = Some(file.to_string());
         self
     }
@@ -833,7 +399,8 @@ pub struct SourceFactRecord {
 
 impl SourceFactRecord {
     /// Attaches a project-relative `file` path to this record.
-    pub fn with_file(mut self, file: &str) -> Self {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn with_file(mut self, file: &str) -> Self {
         self.file = Some(file.to_string());
         self
     }
@@ -868,17 +435,13 @@ pub struct ParsePayload {
     pub source_facts: Vec<SourceFactRecord>,
 }
 
-/// JSON error envelope returned by [`JsonSourceAdapter`](crate::JsonSourceAdapter),
-/// [`dispatch_query_json`](crate::dispatch_query_json), and [`error_json`](crate::error_json).
+/// The JSON [`JsonSourceAdapter`](crate::JsonSourceAdapter) returns for a failed request.
 #[derive(Debug, Serialize)]
-pub struct ErrorPayload {
-    /// Schema version and error placeholder metadata.
+pub(crate) struct ErrorPayload {
     #[serde(flatten)]
-    pub meta: SourceMetadata,
-    /// Always `false` for error envelopes.
-    pub ok: bool,
-    /// Human-readable description of what failed.
-    pub message: String,
+    pub(crate) meta: SourceMetadata,
+    pub(crate) ok: bool,
+    pub(crate) message: String,
 }
 
 /// High-level summary of an indexed project snapshot, returned by `ProjectIndex::summary` and

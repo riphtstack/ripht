@@ -56,6 +56,13 @@
   `StaticPhpCliPrefixError` that `ripht-build`'s changelog lists.
 - Error codes: `provider_output_invalid` from `RuntimeAssemblyError`, and
   `selector_invalid` from `BuildStoreError`.
+- From `ripht::ast`: `DiagnosticRecord` and the eight other `Diagnostic` types.
+  From `ripht::advanced::ast`: `dispatch_query_json` and `error_json`. Use
+  `JsonSourceAdapter::dispatch`.
+- From `ripht::execution`: `TraceContext`. From `ripht::advanced::execution`:
+  `AdapterError`, `Executor`, `PhpSapiAdapter`, `StreamingCallback`,
+  `native::zend_string` and `native::ZendType`. `ripht-php-sapi`'s changelog
+  names what to use instead, and lists the methods that are gone.
 - The PHP function `ripht_offload_thread`, which ran a busy loop. Register a
   Rust job and call it with `ripht_offload_call`.
 - `ripht::advanced::extension::signal_subscriber`. The `SignalEndpoint`

@@ -1,5 +1,5 @@
 //! Core PHP SAPI lifecycle management, configuration, and execution entry
-//! points ([`Engine`], [`Executor`], [`SapiConfig`], and [`native`]).
+//! points ([`Engine`], [`SapiConfig`], and [`native`]).
 //!
 //! Handles PHP module startup/shutdown (MINIT/MSHUTDOWN), SAPI callbacks,
 //! single-caller serialization for non-ZTS PHP, and CGI/1.1 meta-variables
@@ -35,7 +35,8 @@ pub(crate) mod server_vars;
 
 pub use compile_transform::{CompileTransform, Compiled};
 pub use config::{IniDirectiveError, SapiConfig, validate_ini_directive};
-pub use executor::{ExecutionError, Executor};
+pub use executor::ExecutionError;
+use executor::Executor;
 pub use process_title::capture_process_title;
 pub use response::{BufferedResponseSink, StreamingResponseSink};
 pub(crate) use server_context::RequestCStrings;
@@ -588,7 +589,7 @@ pub enum SapiError {
     /// [`Engine::configure`] was called after PHP initialization was already
     /// attempted (whether startup succeeded or failed).
     #[error(
-        "PHP initialization was already attempted — configure() must be called before start(), executor(), or execution"
+        "PHP initialization was already attempted — configure() must be called before start() or execution"
     )]
     AlreadyInitialized,
 
@@ -715,14 +716,6 @@ pub enum SapiError {
     #[error("Failed to set INI: {0}")]
     IniSetFailed(String),
 
-    /// Linked PHP symbols were not available (build-contract violation).
-    #[error(
-        "PHP engine symbols unavailable. The crate statically links a PHP prefix at build \
-         time (RIPHT_PHP_SAPI_PREFIX, containing lib/libphp.a, include/php/, and the \
-         target-required link-plan source); see README \"Getting a PHP prefix\""
-    )]
-    LibraryNotFound,
-
     /// [`Engine::shutdown`] already ran; non-ZTS PHP cannot restart in the
     /// same process.
     #[error(
@@ -773,10 +766,10 @@ pub enum SapiError {
 ///
 /// # Startup and configuration order
 ///
-/// - Call [`Engine::configure`] **before** the first [`start`](Self::start),
-///   [`executor`](Self::executor), or `execute*` call.
+/// - Call [`Engine::configure`] **before** the first [`start`](Self::start)
+///   or `execute*` call.
 /// - Execution methods ([`execute`](Self::execute), [`execute_streaming`](Self::execute_streaming),
-///   [`execute_with_sink`](Self::execute_with_sink), [`executor`](Self::executor),
+///   [`execute_with_sink`](Self::execute_with_sink),
 ///   and siblings) start PHP automatically on first use.
 /// - Runtime tuning methods ([`set_ini`](Self::set_ini), [`get_ini`](Self::get_ini),
 ///   [`set_trace_patterns`](Self::set_trace_patterns),
@@ -792,8 +785,7 @@ impl Engine {
     /// Applies startup [`SapiConfig`] before PHP initializes.
     ///
     /// Call once from a single thread during process startup before any
-    /// [`start`](Self::start), [`executor`](Self::executor), or `execute*`
-    /// call. `configure` isn't synchronized against them: configuration racing
+    /// [`start`](Self::start) or `execute*` call. `configure` isn't synchronized against them: configuration racing
     /// an initialization path may be ignored without an error.
     ///
     /// # Errors
@@ -1276,15 +1268,8 @@ impl Engine {
         }
     }
 
-    /// Starts the PHP engine if needed and returns a reusable [`Executor`]
-    /// handle exposing the same `execute*` methods.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SapiError::ShutDown`] after [`shutdown`](Self::shutdown),
-    /// [`SapiError::EngineRetired`] if retired, [`SapiError::WrongThread`] if
-    /// another thread occupies the engine, or any initialization error.
-    pub fn executor() -> Result<Executor, SapiError> {
+    /// Starts the PHP engine if needed.
+    fn executor() -> Result<Executor, SapiError> {
         Executor::new()
     }
 

@@ -23,40 +23,6 @@ pub struct NoOpHooks;
 
 impl ExecutionHooks for NoOpHooks {}
 
-/// Wraps a closure as [`ExecutionHooks`] whose [`on_output`](ExecutionHooks::on_output)
-/// consumes the response body ([`OutputAction::Done`]).
-///
-/// Through [`Engine::execute_with_hooks`](crate::Engine::execute_with_hooks),
-/// the closure runs once after the request finishes with the complete buffered
-/// body — it does **not** stream chunks while PHP runs. To receive chunks live
-/// as PHP writes them, use
-/// [`Engine::execute_streaming`](crate::Engine::execute_streaming) or implement
-/// [`ResponseSink`](crate::ResponseSink).
-pub struct StreamingCallback<F> {
-    output_fn: F,
-}
-
-impl<F> StreamingCallback<F>
-where
-    F: FnMut(&[u8]),
-{
-    /// Wraps `output_fn` so it receives the buffered output once the request
-    /// finishes.
-    pub fn new(output_fn: F) -> Self {
-        Self { output_fn }
-    }
-}
-
-impl<F> ExecutionHooks for StreamingCallback<F>
-where
-    F: FnMut(&[u8]),
-{
-    fn on_output(&mut self, data: &[u8]) -> OutputAction {
-        (self.output_fn)(data);
-        OutputAction::Done
-    }
-}
-
 /// Lifecycle callbacks for observing a single request run with
 /// [`Engine::execute_with_hooks`](crate::Engine::execute_with_hooks).
 ///

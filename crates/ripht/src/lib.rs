@@ -387,14 +387,12 @@ pub mod ast {
 
     pub use ripht_php_ast::{
         CodeNodeRecord, DeclarationKind, DeclarationQuery, DeclarationQueryPayload,
-        DeclarationRecord, DiagnosticLocation, DiagnosticLocationError, DiagnosticProvenance,
-        DiagnosticRecord, DiagnosticRecordError, DiagnosticRecordField, DiagnosticSeverity,
-        DiagnosticSource, DiagnosticSpan, InvalidRootReason, NodeQuery, NodeQueryPayload,
-        ParseErrorRecord, ParsePayload, ProjectIndexPayload, ReferenceQuery, ReferenceQueryPayload,
-        ReferenceRecord, SignatureParameterRecord, SourceError, SourceFactQuery,
-        SourceFactQueryPayload, SourceFactRecord, SourceFileIdentityRecord, SourceFileRecord,
-        SourceInputError, SourceMetadata, SpanRecord, TokenQuery, TokenQueryPayload, TokenRecord,
-        TypeQuery, TypeQueryPayload, TypeQueryWarningRecord, TypeRecord,
+        DeclarationRecord, InvalidRootReason, NodeQuery, NodeQueryPayload, ParseErrorRecord,
+        ParsePayload, ProjectIndexPayload, ReferenceQuery, ReferenceQueryPayload, ReferenceRecord,
+        SignatureParameterRecord, SourceError, SourceFactQuery, SourceFactQueryPayload,
+        SourceFactRecord, SourceFileIdentityRecord, SourceFileRecord, SourceInputError,
+        SourceMetadata, SpanRecord, TokenQuery, TokenQueryPayload, TokenRecord, TypeQuery,
+        TypeQueryPayload, TypeQueryWarningRecord, TypeRecord,
     };
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -413,9 +411,9 @@ pub mod execution {
     pub use ripht_php_sapi::{
         AbortReason, CliCommand, CliLineAction, CliRequest, CliRequestError, ExecutionContext,
         ExecutionError, ExecutionMessage, ExecutionReport, ExecutionResult, FunctionTrace,
-        FunctionTypes, InvalidMethod, Method, PHP_VERSION, ResponseHeader, SyslogLevel,
-        TraceContext, TraceError, TraceNode, TracePatterns, TypeSet, ValueKind, WebRequest,
-        WebRequestError, from_http_parts, from_http_request,
+        FunctionTypes, InvalidMethod, Method, PHP_VERSION, ResponseHeader, SyslogLevel, TraceError,
+        TraceNode, TracePatterns, TypeSet, ValueKind, WebRequest, WebRequestError, from_http_parts,
+        from_http_request,
     };
 }
 
@@ -688,7 +686,7 @@ pub mod advanced {
     pub mod ast {
         pub use ripht_php_ast::{
             JsonSourceAdapter, ProjectSourcePolicy, SourceEngineBuilder, SourceFactPolicy,
-            SourceRequest, dispatch_query_json, error_json, final_expression_range,
+            SourceRequest, final_expression_range,
         };
 
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -719,10 +717,9 @@ pub mod advanced {
     #[cfg(feature = "run")]
     pub mod execution {
         pub use ripht_php_sapi::{
-            AdapterError, BufferedResponseSink, CompileTransform, Compiled, ExecutionControl,
-            ExecutionHooks, ExecutionOptions, Executor, IniDirectiveError, MAX_TRACE_NODES,
-            MAX_TRACE_PATTERNS, NoOpHooks, OutputAction, PHP_VERSION_ID, PhpSapiAdapter,
-            ResponseSink, SapiConfig, SapiError, SinkResult, StreamingCallback,
+            BufferedResponseSink, CompileTransform, Compiled, ExecutionControl, ExecutionHooks,
+            ExecutionOptions, IniDirectiveError, MAX_TRACE_NODES, MAX_TRACE_PATTERNS, NoOpHooks,
+            OutputAction, PHP_VERSION_ID, ResponseSink, SapiConfig, SapiError, SinkResult,
             StreamingResponseSink, TraceError, TracePatterns, validate_ini_directive,
         };
 
@@ -734,10 +731,10 @@ pub mod advanced {
         pub mod native {
             pub use ripht_php_sapi::native::{
                 ArgInfo, Call, Class, Function, Handler, NativeError, NativeResult, NativeType,
-                OwnedClass, OwnedFunction, PhpKey, PhpResult, ReturnValue, ZendType, ZvalRef,
+                OwnedClass, OwnedFunction, PhpKey, PhpResult, ReturnValue, ZvalRef,
                 builtin_function_names, class_declared, class_name_problem, configure,
                 configure_classes, configure_owned, configure_owned_classes, configure_startup,
-                invoke, invoke_throwing, zend_string,
+                invoke, invoke_throwing,
             };
         }
     }

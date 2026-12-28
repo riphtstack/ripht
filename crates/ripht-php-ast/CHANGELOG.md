@@ -1,5 +1,24 @@
 # Changelog
 
+## [Unreleased]
+
+### Removed
+
+- `DiagnosticRecord`, `DiagnosticSeverity`, `DiagnosticSpan`,
+  `DiagnosticLocation`, `DiagnosticSource`, `DiagnosticProvenance`,
+  `DiagnosticLocationError`, `DiagnosticRecordError` and
+  `DiagnosticRecordField`, which the parser and the index never returned or
+  took. Syntax errors are `ParseErrorRecord`.
+- `dispatch_query_json` and `JsonSourceAdapter::dispatch_named`. Use
+  `JsonSourceAdapter::dispatch`.
+- `error_json` and `ErrorPayload`. `JsonSourceAdapter::dispatch` still returns a
+  JSON object with `"ok": false` and a `"message"` for a failed request.
+- `ProjectIndex::types_matching`. Use `ProjectIndex::query_types`.
+- `SourceEngine::process_id`. Use `SourceEngine::is_current_process`.
+- `SourceMetadata::source`, `SourceMetadata::project`,
+  `TypeRecord::with_relative_file`, and `with_file` on the other records. The
+  fields are public.
+
 ## [0.4.0-beta.13] - 2026-12-28
 
 ### Changed

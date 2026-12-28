@@ -51,7 +51,6 @@ use std::time::Duration;
 
 use super::ffi;
 use super::ffi::zend_function_entry;
-use super::ffi::zend_string;
 use super::forget_panic_or_else;
 use super::native_functions;
 use thiserror::Error;
@@ -551,11 +550,9 @@ pub enum NativeType {
 }
 
 /// Zend's packed type descriptor embedded inside each [`ArgInfo`] row.
-///
-/// Constructed automatically by [`ArgInfo`] helpers; not constructed directly.
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
-pub struct ZendType {
+struct ZendType {
     ptr: *const c_void,
     type_mask: u32,
     _padding: u32,
@@ -1762,17 +1759,6 @@ fn uninit_zval() -> ReturnValue {
     }
 }
 
-/// Allocates a PHP `zend_string` initialized with a copy of `value`.
-///
-/// # Safety
-///
-/// Must be called on the active engine thread while PHP's memory allocator is
-/// initialized.
-pub unsafe fn zend_string(value: &[u8]) -> *mut zend_string {
-    // SAFETY: guaranteed by the caller.
-    unsafe { ffi::zend_string_init_rust(value) }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1854,10 +1840,12 @@ mod tests {
 
         frame[2]._u2 = 2;
 
-        // SAFETY: the zvals are locally owned and used only for this synthetic frame test.
-        unsafe {
-            frame[5].set_long(10);
-            frame[6].set_long(20);
+        for (zval, number) in frame[5..]
+            .iter_mut()
+            .zip([10, 20])
+        {
+            zval.value.lval = number;
+            zval.type_info = ffi::IS_LONG;
         }
 
         // `frame` is laid out to satisfy the limited call-frame offsets used

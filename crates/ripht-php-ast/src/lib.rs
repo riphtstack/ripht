@@ -119,8 +119,8 @@
 //!
 //! # JSON adapter and REPL helper
 //!
-//! - Use [`JsonSourceAdapter`] or [`dispatch_query_json`] to accept tagged [`SourceRequest`] JSON
-//!   objects and return serialized query payloads.
+//! - Use [`JsonSourceAdapter`] to accept tagged [`SourceRequest`] JSON objects and return
+//!   serialized query payloads.
 //! - Use [`final_expression_range`] to locate a trailing PHP expression in a snippet (for example,
 //!   when wrapping REPL input to `return` its last value).
 
@@ -154,22 +154,17 @@ mod records;
 mod request;
 mod source_facts;
 
-pub use engine::{
-    JsonSourceAdapter, SourceEngine, SourceEngineBuilder, dispatch_query_json, error_json,
-};
+pub use engine::{JsonSourceAdapter, SourceEngine, SourceEngineBuilder};
 pub use error::{InvalidRootReason, SourceError, SourceInputError};
 pub use inline::final_expression_range;
 pub use policy::{ProjectSourcePolicy, SourceFactPolicy};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use project::{ProjectIndex, project_php_files, project_watch_directories};
 pub use records::{
-    CodeNodeRecord, DeclarationKind, DeclarationQueryPayload, DeclarationRecord,
-    DiagnosticLocation, DiagnosticLocationError, DiagnosticProvenance, DiagnosticRecord,
-    DiagnosticRecordError, DiagnosticRecordField, DiagnosticSeverity, DiagnosticSource,
-    DiagnosticSpan, ErrorPayload, NodeQueryPayload, ParseErrorRecord, ParsePayload,
-    ProjectIndexPayload, ReferenceQueryPayload, ReferenceRecord, SignatureParameterRecord,
-    SourceFactQueryPayload, SourceFactRecord, SourceFileIdentityRecord, SourceFileRecord,
-    SourceMetadata, SpanRecord, TokenQueryPayload, TokenRecord, TypeQueryPayload,
+    CodeNodeRecord, DeclarationKind, DeclarationQueryPayload, DeclarationRecord, NodeQueryPayload,
+    ParseErrorRecord, ParsePayload, ProjectIndexPayload, ReferenceQueryPayload, ReferenceRecord,
+    SignatureParameterRecord, SourceFactQueryPayload, SourceFactRecord, SourceFileIdentityRecord,
+    SourceFileRecord, SourceMetadata, SpanRecord, TokenQueryPayload, TokenRecord, TypeQueryPayload,
     TypeQueryWarningRecord, TypeRecord,
 };
 pub use request::{
@@ -350,8 +345,9 @@ pub(crate) fn encode_json<T>(payload: &T) -> String
 where
     T: Serialize,
 {
-    serde_json::to_string(payload)
-        .unwrap_or_else(|error| error_json(format!("failed to encode code query result: {error}")))
+    serde_json::to_string(payload).unwrap_or_else(|error| {
+        engine::error_json(format!("failed to encode code query result: {error}"))
+    })
 }
 
 impl SourceMap {

@@ -18,7 +18,6 @@ const CHILD_TIMEOUT: Duration = Duration::from_secs(60);
 const CASES: &[&str] = &[
     "buffered_success",
     "missing_script",
-    "executor_error",
     "execute_error",
     "execute_cli_error",
     "execute_cli_streaming_error",
@@ -95,19 +94,6 @@ fn run_case(case: &str) {
                 Engine::configure(SapiConfig::new()),
                 Err(SapiError::AlreadyInitialized)
             ));
-        }
-        "executor_error" => {
-            configure_invalid_sapi_name();
-
-            let error = match Engine::executor() {
-                Ok(_) => panic!(
-                    "invalid startup configuration should refuse an executor"
-                ),
-                Err(error) => error,
-            };
-
-            assert_sapi_initialization_error(error);
-            assert!(!Engine::is_initialized());
         }
         "execute_error" => {
             configure_invalid_sapi_name();

@@ -244,7 +244,7 @@ impl ExecutionContext {
     /// # Errors
     ///
     /// Returns [`ExecutionError::InvalidPath`] if the path contains a NUL byte.
-    pub fn path_as_cstring(&self) -> Result<CString, ExecutionError> {
+    pub(crate) fn path_as_cstring(&self) -> Result<CString, ExecutionError> {
         CString::new(path_bytes(&self.script_path)).map_err(|_| {
             ExecutionError::InvalidPath("Path contains null byte".to_string())
         })

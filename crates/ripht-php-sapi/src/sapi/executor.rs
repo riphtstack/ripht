@@ -1,4 +1,4 @@
-//! Request execution engine ([`Executor`] and [`ExecutionError`]).
+//! Request execution and [`ExecutionError`].
 //!
 //! Runs the PHP request lifecycle: `php_request_startup`, per-request INI
 //! overrides, script or CLI command execution, trace collection, and
@@ -164,13 +164,9 @@ impl From<SapiError> for ExecutionError {
     }
 }
 
-/// Reusable handle to the initialized PHP engine exposing the same `execute*`
-/// methods as [`Engine`](super::Engine).
-///
-/// Obtain one via [`Engine::executor`](super::Engine::executor) when you want
-/// to start PHP once and run many requests on the current thread. `Executor`
-/// is `!Send` and `!Sync` to keep single-threaded usage explicit.
-pub struct Executor {
+/// The started engine behind the `execute*` methods of
+/// [`Engine`](super::Engine), kept on the thread that started it.
+pub(super) struct Executor {
     _marker: std::marker::PhantomData<*mut ()>,
 }
 
