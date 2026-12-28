@@ -720,9 +720,7 @@ fn serve_moves_to_the_release_its_link_names_on_sighup() {
         )
         .expect("write index.php");
     }
-    let answer = |release: &Path| {
-        format!("{}|{}", release.join("public").display(), release.display()).into_bytes()
-    };
+    let answer = |release: &Path| format!("{0}|{0}", release.join("public").display()).into_bytes();
     std::os::unix::fs::symlink(&releases[0], &fixture.app).expect("link");
     let server = Server::start(&fixture);
     assert_eq!(server.get("/"), (200, answer(&releases[0])));

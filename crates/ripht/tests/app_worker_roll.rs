@@ -490,10 +490,8 @@ async fn a_roll_serves_the_release_its_link_names(model: ProcessModel) -> Outcom
         .process_model(model)
         .start()
         .await?;
-    let answer = |release: &str| {
-        let (release, public) = (root.join(release), root.join(release).join("public"));
-        format!("{0}|{0}|{1}", public.display(), release.display())
-    };
+    let answer =
+        |release: &str| format!("{0}|{0}|{0}", root.join(release).join("public").display());
     assert_eq!(
         body(server.local_address(), "/").await?,
         answer("release-a")
