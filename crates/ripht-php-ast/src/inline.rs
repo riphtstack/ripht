@@ -21,6 +21,9 @@ const INLINE_NAME: &[u8] = b"ripht://inline.php";
 /// Returns `None` if `source` has syntax errors, is empty, ends with a non-expression statement
 /// (such as `echo` or `class`), or ends with an assignment (such as `$x = 1`).
 ///
+/// The snippet is parsed on the calling thread, whose stack limits how long an expression can be, as
+/// [`SourceEngine::parse`](crate::SourceEngine::parse) describes.
+///
 /// # Example
 ///
 /// ```rust

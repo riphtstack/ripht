@@ -26,6 +26,10 @@ use super::{
     parse_project_file, project_file_tokens, source_fingerprint,
 };
 
+/// Reading `1 . 1 . 1` calls one function per operator, so a file of long expressions needs more than
+/// the 2 MiB a thread gets by default.
+const PARSER_STACK_BYTES: usize = 16 << 20;
+
 #[derive(Clone, Debug)]
 pub(crate) struct ProjectIndexCache {
     state: Arc<Mutex<ProjectCacheState>>,
@@ -52,6 +56,7 @@ impl ProjectIndexCache {
         Self::new_with_pool_factory(limit, worker_count, project_policy, fact_policy, |count| {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(count)
+                .stack_size(PARSER_STACK_BYTES)
                 .build()
                 .ok()
         })
@@ -592,10 +597,10 @@ impl ProjectSources {
             }
         };
         let results = match pool {
-            Some(pool) if self.paths.len() > 1 => {
+            Some(pool) => {
                 pool.install(|| self.paths.par_iter().filter_map(read).collect::<Vec<_>>())
             }
-            _ => self.paths.iter().filter_map(read).collect(),
+            None => self.paths.iter().filter_map(read).collect(),
         };
 
         let mut files = Vec::with_capacity(results.len());

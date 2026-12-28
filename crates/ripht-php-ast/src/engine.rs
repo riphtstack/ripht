@@ -102,6 +102,13 @@ impl SourceEngine {
     /// [`default_source_name`](SourceEngineBuilder::default_source_name)
     /// (`"ripht://source.php"` by default).
     ///
+    /// # Stack size
+    ///
+    /// The source is parsed on the calling thread. One expression of more than about 10,000
+    /// operators, such as `1 . 1 . 1`, needs more than the 2 MiB of stack a Rust thread gets by
+    /// default, and a stack overflow ends the process. Parse source you don't trust on a thread
+    /// with a larger stack. Project indexing uses its own threads of 16 MiB.
+    ///
     /// # Example
     ///
     /// ```rust
@@ -130,7 +137,8 @@ impl SourceEngine {
     /// directories.
     ///
     /// Unlike [`parse`](Self::parse), file contents are parsed as-is without adding an opening
-    /// `<?php` tag.
+    /// `<?php` tag. The file is parsed on the calling thread too, so its stack limits how long an
+    /// expression can be.
     ///
     /// # Errors
     ///
@@ -716,7 +724,7 @@ impl SourceEngineBuilder {
     /// indexing.
     ///
     /// Defaults to `std::thread::available_parallelism()`. If the OS refuses to spawn the thread
-    /// pool, the engine still builds and parses project files serially.
+    /// pool, the engine still builds and parses project files serially on the calling thread.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn worker_count(mut self, count: NonZeroUsize) -> Self {
         self.worker_count = count;

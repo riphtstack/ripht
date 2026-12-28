@@ -307,6 +307,28 @@ fn a_project_below_a_folder_that_cant_be_listed_is_indexed() {
     assert_eq!(index.expect("index the project").types().len(), 1);
 }
 
+#[test]
+fn a_long_expression_is_indexed_whatever_stack_the_caller_has() {
+    let project = TempDir::new().expect("create project");
+    let long = format!("<?php $text = 'a'{};", " . 'a'".repeat(20_000));
+    let small_stack = || std::thread::Builder::new().stack_size(256 * 1024);
+
+    for name in ["one.php", "two.php"] {
+        fs::write(project.path().join(name), &long).expect("write source");
+
+        let root = project.path().to_path_buf();
+        let index = small_stack()
+            .spawn(move || engine().index(&root, VendorScope::Exclude, None))
+            .expect("start thread")
+            .join()
+            .expect("join thread")
+            .expect("index project");
+
+        assert!(index.errors().is_empty(), "{:?}", index.errors());
+        assert!(index.files().iter().any(|file| file.name == name));
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_file_whose_name_isnt_utf_8_is_an_error_beside_the_rest_of_the_index() {
