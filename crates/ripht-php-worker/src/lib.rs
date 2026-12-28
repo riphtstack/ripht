@@ -984,7 +984,7 @@ mod tests {
         let router_path = dunce::canonicalize(&router).unwrap();
 
         let mut value = frame_value(&root, &script);
-        value["development_server"] = json!({ "router": null });
+        value["development_server"] = json!({ "router": null, "links_leave_root": false });
         let context = execution_context(&serde_json::from_value(value).unwrap()).expect("plain");
         // PHP registers the variables in order, so the last `PHP_SELF` is the one
         // the script sees.
@@ -997,7 +997,7 @@ mod tests {
         assert_eq!(context.router, None);
 
         let mut value = frame_value(&root, &script);
-        value["development_server"] = json!({ "router": {
+        value["development_server"] = json!({ "links_leave_root": false, "router": {
             "script": router, "runs_script_on_decline": true, "target_found": true
         }});
         let context = execution_context(&serde_json::from_value(value).unwrap()).expect("script");
@@ -1013,7 +1013,7 @@ mod tests {
         // A router that hands on to a script still needs that script inside
         // the document root.
         let mut value = frame_value(&root, &router);
-        value["development_server"] = json!({ "router": {
+        value["development_server"] = json!({ "links_leave_root": false, "router": {
             "script": router, "runs_script_on_decline": true, "target_found": true
         }});
         assert!(matches!(
@@ -1023,7 +1023,7 @@ mod tests {
 
         // Nothing found: the router is the script php names.
         let mut value = frame_value(&root, &root);
-        value["development_server"] = json!({ "router": {
+        value["development_server"] = json!({ "links_leave_root": false, "router": {
             "script": router, "runs_script_on_decline": false, "target_found": false
         }});
         let context = execution_context(&serde_json::from_value(value).unwrap()).expect("router");

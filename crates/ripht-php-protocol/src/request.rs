@@ -100,11 +100,9 @@ pub struct PhpDevelopmentServer {
     /// Router script configuration when a router was supplied.
     pub router: Option<PhpRequestRouter>,
     /// Hostname reported as `SERVER_NAME`, when configured.
-    #[serde(default)]
     pub server_name: Option<String>,
     /// Allows a PHP script inside the document root to be a symlink pointing
     /// outside the root, matching `php -S` behavior.
-    #[serde(default)]
     pub links_leave_root: bool,
 }
 
@@ -143,7 +141,6 @@ pub struct PhpRequestFrame {
     authority: Option<String>,
     target_scheme: Option<String>,
     connection: Option<ConnectionMetadata>,
-    #[serde(default)]
     development_server: Option<PhpDevelopmentServer>,
 }
 
@@ -467,7 +464,7 @@ mod tests {
     }
 
     #[test]
-    fn a_development_server_request_round_trips_and_an_older_frame_reads_without_one() {
+    fn frame_round_trip_preserves_ordered_raw_facts() {
         let mut frame = sample_frame();
         frame.development_server = Some(PhpDevelopmentServer {
             router: Some(PhpRequestRouter {
@@ -478,29 +475,6 @@ mod tests {
             server_name: Some("localhost".to_string()),
             links_leave_root: true,
         });
-        let encoded = serde_json::to_vec(&frame).expect("encoded request frame");
-        let decoded: PhpRequestFrame =
-            serde_json::from_slice(&encoded).expect("decoded request frame");
-        assert_eq!(decoded.development_server(), frame.development_server());
-
-        let mut value: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
-        value["development_server"]
-            .as_object_mut()
-            .unwrap()
-            .remove("links_leave_root");
-        let decoded: PhpRequestFrame =
-            serde_json::from_value(value.clone()).expect("no links_leave_root field");
-        assert!(!decoded.development_server().unwrap().links_leave_root);
-
-        value.as_object_mut().unwrap().remove("development_server");
-        let decoded: PhpRequestFrame =
-            serde_json::from_value(value).expect("no development_server field");
-        assert_eq!(decoded.development_server(), None);
-    }
-
-    #[test]
-    fn frame_round_trip_preserves_ordered_raw_facts() {
-        let frame = sample_frame();
         let encoded = serde_json::to_vec(&frame).expect("encoded request frame");
         let decoded: PhpRequestFrame =
             serde_json::from_slice(&encoded).expect("decoded request frame");
