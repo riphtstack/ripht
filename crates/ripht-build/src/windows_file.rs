@@ -24,10 +24,8 @@ const IDENTITY_FLAGS: u32 = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_
 
 /// Attempts at an operation Windows refuses while another program holds the file.
 ///
-/// Measured on Windows 11 with Defender real-time protection on: a freshly
-/// copied 35 MB executable was never refused across 72 opens and renames, and
-/// the scan held the first exclusive open for 320 to 430 ms. 50 attempts 100 ms
-/// apart cover ten times the longest hold.
+/// Defender holds a new 35 MB executable for up to 430 ms; the attempts last ten
+/// times as long.
 const HELD_ATTEMPTS: u32 = 50;
 const HELD_BACKOFF: Duration = Duration::from_millis(100);
 

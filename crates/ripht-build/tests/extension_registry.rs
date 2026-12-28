@@ -513,8 +513,8 @@ fn reading_one_workspace_twice_produces_identical_lock_bytes() {
     assert_eq!(first.to_json().unwrap(), reordered.to_json().unwrap());
 }
 
-/// The extensions PHP 8.5.12 reports from `get_loaded_extensions()` beyond a
-/// provider's static closure, spelled as PHP reports them.
+/// The extensions PHP 8.5 reports from `get_loaded_extensions()` beyond a
+/// recipe's own, spelled as PHP reports them.
 const CORE_EXTENSIONS: [&str; 12] = [
     "Core",
     "date",
@@ -530,9 +530,8 @@ const CORE_EXTENSIONS: [&str; 12] = [
     "Zend OPcache",
 ];
 
-/// The 53 names a real SPC-built PHP 8.5.13 CLI reported from
-/// `bin/php -n -r 'echo json_encode(get_loaded_extensions());'`.
-const MEASURED_LOADED: [&str; 53] = [
+/// Everything a full static PHP 8.5 CLI reports from `get_loaded_extensions()`.
+const FULL_LOADED: [&str; 53] = [
     "Core",
     "date",
     "lexbor",
@@ -790,7 +789,7 @@ fn probe_refuses_a_core_extension_the_runtime_does_not_load() {
 }
 
 #[test]
-fn probe_accepts_the_loaded_set_measured_on_a_real_static_prefix() {
+fn probe_accepts_what_a_full_static_php_loads() {
     let core = CORE_EXTENSIONS
         .iter()
         .map(|name| {
@@ -800,7 +799,7 @@ fn probe_accepts_the_loaded_set_measured_on_a_real_static_prefix() {
         })
         .collect::<Vec<_>>();
     let closure = BuiltExtensions::new(
-        MEASURED_LOADED
+        FULL_LOADED
             .iter()
             .map(|name| {
                 name.strip_prefix("Zend ")
@@ -846,7 +845,7 @@ fn probe_accepts_the_loaded_set_measured_on_a_real_static_prefix() {
         ],
     )
     .unwrap();
-    let fixture = PrefixFixture::new(&MEASURED_LOADED.map(str::to_string));
+    let fixture = PrefixFixture::new(&FULL_LOADED.map(str::to_string));
 
     fixture.materialize(&recipe, &lock).unwrap();
 }
