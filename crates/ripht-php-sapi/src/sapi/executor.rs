@@ -290,7 +290,7 @@ impl Executor {
             Self::apply_ini_overrides(&*ctx_ptr)?;
             Self::register_cli_file_handles();
             ffi::ripht_sapi_set_skip_shebang(1);
-            ffi::ripht_sapi_disable_script_chdir();
+            ffi::ripht_sapi_set_script_chdir(false);
 
             let handoff = super::EngineHandoff::begin();
             let result = match &mode {
@@ -431,7 +431,7 @@ impl Executor {
             return Err(ExecutionError::ScriptNotFound(ctx.script_path));
         }
 
-        let script_cstr = c_path(&ctx.script_path)?;
+        let script_cstr = ctx.script_c_path()?;
         let strings = ctx.take_request_strings()?;
 
         let server_ctx =
@@ -510,7 +510,7 @@ impl Executor {
             return Err(ExecutionError::ScriptNotFound(ctx.script_path));
         }
 
-        let script_cstr = c_path(&ctx.script_path)?;
+        let script_cstr = ctx.script_c_path()?;
         let strings = ctx.take_request_strings()?;
 
         let traces = options.traces();
@@ -596,7 +596,7 @@ impl Executor {
             return Err(ExecutionError::ScriptNotFound(ctx.script_path));
         }
 
-        let script_cstr = c_path(&ctx.script_path)?;
+        let script_cstr = ctx.script_c_path()?;
         let strings = ctx.take_request_strings()?;
         let script_path = ctx.script_path.clone();
 
@@ -809,7 +809,8 @@ impl Executor {
             if let Some(router) = &ctx.router {
                 let router_cstr = c_path(&router.script)?;
                 ffi::ripht_sapi_set_skip_shebang(1);
-                ffi::ripht_sapi_disable_script_chdir();
+                // As php -S, so that a relative path to the router works.
+                ffi::ripht_sapi_set_script_chdir(false);
                 ffi::ripht_sapi_script_arming();
                 let handoff = super::EngineHandoff::begin();
                 let declined =
@@ -824,13 +825,14 @@ impl Executor {
                     return Ok(());
                 }
             }
-            Self::run_primary_script(script_cstr);
+            Self::run_primary_script(script_cstr, ctx.is_cli());
         }
         Ok(())
     }
 
-    /// Runs `script_cstr` as the request's primary script.
-    unsafe fn run_primary_script(script_cstr: &CString) {
+    /// Runs `script_cstr` as the request's primary script: in the process's
+    /// folder for a CLI request, else in the script's own.
+    unsafe fn run_primary_script(script_cstr: &CString, is_cli: bool) {
         // SAFETY: The caller owns the initialized engine and active request.
         // `script_cstr` and the stack-local file handle live through every
         // synchronous PHP call below.
@@ -843,9 +845,7 @@ impl Executor {
             file_handle.primary_script = 1;
             ffi::ripht_sapi_set_skip_shebang(1);
 
-            // Match PHP CLI: execute primary scripts from the caller's directory.
-            ffi::ripht_sapi_disable_script_chdir();
-
+            ffi::ripht_sapi_set_script_chdir(!is_cli);
             ffi::ripht_sapi_script_arming();
             let handoff = super::EngineHandoff::begin();
             let _ = ffi::php_execute_script(&mut file_handle);
@@ -1192,6 +1192,12 @@ impl RequestGuard {
                     ffi::ripht_sapi_shutdown_failed_request()
                 }
                 RequestEnd::NotStarted => {}
+            }
+            if let Some(folder) = &(*ctx_ptr).process_folder {
+                // PHP goes back after the script, but a shutdown function or a
+                // destructor can leave again. Nothing to do when the folder is
+                // gone.
+                let _ = std::env::set_current_dir(folder);
             }
             ffi::ripht_tracer_forget_request_fibers();
             debug_assert!(

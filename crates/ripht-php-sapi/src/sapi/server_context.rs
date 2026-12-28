@@ -13,6 +13,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::CString;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -208,6 +209,9 @@ pub struct ServerContext {
     /// `getmyinode()`, `get_current_user()`), for
     /// `SG(request_info).path_translated`.
     pub path_translated: CString,
+    /// The folder the process was in when a web request began, to go back to
+    /// when it ends. `None` for a CLI request, or when that folder is gone.
+    pub process_folder: Option<PathBuf>,
     status_code: Cell<u16>,
     response: ResponseLifecycle,
     receiver: RefCell<Receiver>,
@@ -298,6 +302,7 @@ impl ServerContext {
     ) -> Self {
         Self {
             path_translated: CString::default(),
+            process_folder: None,
             post_data: Vec::new(),
             post_position: Cell::new(0),
             status_code: Cell::new(200),
@@ -919,6 +924,9 @@ impl ServerContext {
         self.log_to_stderr = ctx.log_to_stderr;
         self.router = ctx.router;
         self.vars = Some(strings.vars);
+        if !self.is_cli() {
+            self.process_folder = std::env::current_dir().ok();
+        }
         self.env_vars = strings.env_vars;
         self.ini_overrides = strings.ini_overrides;
     }

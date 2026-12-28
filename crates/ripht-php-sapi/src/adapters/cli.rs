@@ -48,7 +48,8 @@ pub enum CliRequestError {
 /// for an interpreter command executed with
 /// [`Engine::execute_cli`](crate::Engine::execute_cli).
 ///
-/// PHP runs in the host process's current directory.
+/// PHP runs in the host process's current directory, and a script's `chdir()`
+/// changes it for the process, as in `php FILE`.
 ///
 /// Its [`Debug`](std::fmt::Debug) output holds names, the input's length, and
 /// the number of arguments, never their values.

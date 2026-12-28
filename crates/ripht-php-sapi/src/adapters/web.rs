@@ -478,6 +478,10 @@ impl WebRequest {
     /// Call [`content_type`](Self::content_type) with a form or multipart type
     /// when PHP should populate `$_POST`.
     ///
+    /// The script runs in its own folder, as under PHP-FPM. That is the whole
+    /// process's current folder until the request ends, so give absolute paths
+    /// to code on other threads.
+    ///
     /// # Errors
     ///
     /// Returns [`WebRequestError::ScriptNotFound`] if `script_path` does not

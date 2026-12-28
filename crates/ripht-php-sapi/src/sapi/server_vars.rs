@@ -178,6 +178,11 @@ impl ServerVars {
         self.vars.iter()
     }
 
+    /// Whether these are a CLI request's variables.
+    pub fn is_cli(&self) -> bool {
+        self.cli
+    }
+
     /// `SCRIPT_FILENAME` of a web request.
     pub fn web_script(&self) -> Option<&[u8]> {
         self.web_var("SCRIPT_FILENAME")

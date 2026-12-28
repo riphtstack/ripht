@@ -94,7 +94,8 @@ pub struct ExecutionContext {
 /// the router handled the request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptRouter {
-    /// Path to the router PHP script.
+    /// Path to the router PHP script, which runs in the process's current
+    /// folder.
     pub script: PathBuf,
     /// When `true`, execute [`ExecutionContext::script_path`] if the router
     /// returns `false`; when `false`, leave the declined request to the host.
@@ -246,6 +247,19 @@ impl ExecutionContext {
                 |key| ExecutionError::InvalidIniOverride { key },
             )?,
         })
+    }
+
+    /// The script's path as PHP opens it. PHP enters a web request's script
+    /// folder before it opens the script, so that path is absolute.
+    pub(crate) fn script_c_path(&self) -> Result<CString, ExecutionError> {
+        if self.server_vars.is_cli() {
+            return c_path(&self.script_path);
+        }
+        match std::path::absolute(&self.script_path) {
+            Ok(absolute) => c_path(&absolute),
+            // The process's folder is gone, and a relative path with it.
+            Err(_) => c_path(&self.script_path),
+        }
     }
 
     /// The file PHP reads the script's facts from: a web request's

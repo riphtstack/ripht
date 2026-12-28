@@ -746,8 +746,14 @@ void ripht_sapi_set_skip_shebang(uint8_t skip) {
     CG(skip_shebang) = skip != 0;
 }
 
-void ripht_sapi_disable_script_chdir(void) {
-    SG(options) |= SAPI_OPTION_NO_CHDIR;
+/* Whether PHP runs the next script in the script's own folder, as php-fpm and
+ * php -S do, or in the process's, as php-cli does. */
+void ripht_sapi_set_script_chdir(bool enabled) {
+    if (enabled) {
+        SG(options) &= ~SAPI_OPTION_NO_CHDIR;
+    } else {
+        SG(options) |= SAPI_OPTION_NO_CHDIR;
+    }
 }
 
 /* Recomputes the engine's stack bounds when they no longer describe the calling
