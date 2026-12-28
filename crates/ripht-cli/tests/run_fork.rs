@@ -71,7 +71,7 @@ fn application(script: &str, composer: bool) -> TempDir {
     root
 }
 
-fn ripht_run(application: &Path) -> Command {
+fn ripht_run(options: &[&str], application: &Path) -> Command {
     let mut command = isolated_command(
         env!("CARGO_BIN_EXE_ripht"),
         &application.join(".ripht-test-home"),
@@ -79,6 +79,7 @@ fn ripht_run(application: &Path) -> Command {
 
     command
         .arg("run")
+        .args(options)
         .arg(application.join("main.php"))
         .stdin(Stdio::null());
 
@@ -104,8 +105,8 @@ fn wait_bounded(child: &mut Child) -> ExitStatus {
     }
 }
 
-fn run_bounded(application: &Path) -> Output {
-    let mut child = ripht_run(application)
+fn run_bounded(options: &[&str], application: &Path) -> Output {
+    let mut child = ripht_run(options, application)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -146,7 +147,7 @@ fn child_reply(round_trip: &Value) -> &Value {
 #[test]
 fn ripht_run_forks_a_child_with_the_secret_out_of_band() {
     let application = application(FORK_ROUND_TRIP, true);
-    let round_trip = run_bounded(application.path()).json();
+    let round_trip = run_bounded(&[], application.path()).json();
     let reply = child_reply(&round_trip);
 
     assert_eq!(
@@ -160,9 +161,17 @@ fn ripht_run_forks_a_child_with_the_secret_out_of_band() {
 }
 
 #[test]
+fn a_child_starts_with_a_define_php_cannot_read_as_its_parent_does() {
+    let application = application(FORK_ROUND_TRIP, true);
+    let options = ["-d", "user_agent=Mozilla (x)"];
+
+    child_reply(&run_bounded(&options, application.path()).json());
+}
+
+#[test]
 fn child_environment_has_no_secret_and_no_markers() {
     let application = application(FORK_ROUND_TRIP, true);
-    let round_trip = run_bounded(application.path()).json();
+    let round_trip = run_bounded(&[], application.path()).json();
     let reply = child_reply(&round_trip);
 
     for field in ["secret_env_absent", "marker_absent", "fd_absent"] {
@@ -190,7 +199,7 @@ fn std_flags_are_blocking_again_after_exit() {
     );
     let (mut reader, writer) = pipe().expect("stdout pipe");
     let held = writer.try_clone().expect("hold the pipe's write end");
-    let mut child = ripht_run(application.path())
+    let mut child = ripht_run(&[], application.path())
         .stdout(writer)
         .stderr(Stdio::piped())
         .spawn()
@@ -227,7 +236,7 @@ fn std_flags_are_blocking_again_after_exit() {
 #[test]
 fn shipped_ripht_refuses_echo_as_unknown_endpoint() {
     let application = application("<?php echo json_encode(ripht_duplex_open('echo'));", false);
-    let opened = run_bounded(application.path()).json();
+    let opened = run_bounded(&[], application.path()).json();
 
     assert_eq!(opened["kind"], "refused", "echo opened: {opened}");
     assert_eq!(opened["reason"], "unknown_endpoint", "{opened}");
@@ -236,7 +245,7 @@ fn shipped_ripht_refuses_echo_as_unknown_endpoint() {
 #[test]
 fn a_script_without_composer_refuses_fork_boot_unavailable() {
     let application = application("<?php echo json_encode(ripht_process_run());", false);
-    let run = run_bounded(application.path()).json();
+    let run = run_bounded(&[], application.path()).json();
 
     assert_eq!(run["kind"], "refused", "the fork ran: {run}");
     assert_eq!(run["reason"], "fork_boot_unavailable", "{run}");
@@ -249,7 +258,7 @@ fn a_malformed_composer_json_still_runs_and_refuses_fork_boot_unavailable() {
     fs::write(application.path().join("composer.json"), "{ not json")
         .expect("write a malformed composer.json");
 
-    let run = run_bounded(application.path()).json();
+    let run = run_bounded(&[], application.path()).json();
 
     assert_eq!(run["kind"], "refused", "the fork ran: {run}");
     assert_eq!(run["reason"], "fork_boot_unavailable", "{run}");
@@ -261,7 +270,7 @@ fn a_project_without_its_autoload_file_refuses_fork_boot_unavailable() {
 
     fs::write(application.path().join("composer.json"), "{}").expect("write composer.json");
 
-    let run = run_bounded(application.path()).json();
+    let run = run_bounded(&[], application.path()).json();
 
     assert_eq!(run["kind"], "refused", "the fork ran: {run}");
     assert_eq!(run["reason"], "fork_boot_unavailable", "{run}");

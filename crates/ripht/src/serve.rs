@@ -857,6 +857,8 @@ pub fn run_development_worker_in(
         let config = init
             .startup
             .sapi_config_from(base, &init.php_binary)?
+            // php -S starts even if PHP can't read an entry.
+            .ignore_ini_errors(false)
             .pretty_name("Built-in HTTP server")
             .phpinfo_as_text(false)
             .cli_functions(false)

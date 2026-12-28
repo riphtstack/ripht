@@ -1,11 +1,12 @@
 /* The calls from Rust into PHP that can run user code, kept on the C side of
  * the bailout boundary (`ripht_bailout.h`).
  *
- * User code runs from three places a SAPI reaches:
+ * User code runs from four places a SAPI reaches:
  * - `sapi_send_headers()` calls the `header_register_callback()` callback.
  * - `php_output_end_all()` runs every active output handler.
  * - `php_register_variable_safe()` can warn, and a warning runs the user error
  *   handler: `$_SERVER` is registered just in time, while a script compiles.
+ * - `zend_alter_ini_entry_chars()` can warn as well.
  * Exception constructors and argument conversions are guarded in
  * `ripht_throw.c`. */
 
@@ -102,6 +103,7 @@ size_t ripht_sapi_ub_write_entry(const char *str, size_t str_length) {
         return hooked;
     }
     size_t written = ripht_sapi_ub_write(str, str_length);
+    ripht_bailout_resume();
     ripht_sapi_abort_refused_output(true);
     return written;
 }
@@ -111,6 +113,7 @@ void ripht_sapi_flush_entry(void *server_context) {
         sapi_send_headers();
     }
     ripht_sapi_flush(server_context);
+    ripht_bailout_resume();
     ripht_sapi_abort_refused_output(false);
 }
 
@@ -165,6 +168,32 @@ bool ripht_sapi_finish_output(void) {
     return !ripht_bailed;
 }
 
+/* Changes a setting for Rust. A fatal error is latched when PHP code called the
+ * native or the sink that changes it. Outside PHP code, as in a host hook after
+ * the script or for a request's own settings, nothing would re-raise it, and
+ * the change only fails. */
+zend_result ripht_sapi_change_ini_entry(zend_string *name, const char *value, size_t value_len) {
+    /* Written inside `zend_try` and read after a possible bailout. */
+    volatile zend_result changed = FAILURE;
+    /* Read first, because a bailout clears it. */
+    bool under_php = EG(current_execute_data) != NULL;
+
+    if (ripht_bailed) {
+        return FAILURE;
+    }
+    zend_fiber_switch_block();
+    zend_try {
+        changed = zend_alter_ini_entry_chars(
+            name, value, value_len, ZEND_INI_USER | ZEND_INI_SYSTEM, ZEND_INI_STAGE_RUNTIME
+        );
+    } zend_catch {
+        ripht_bailed = under_php;
+        changed = FAILURE;
+    } zend_end_try();
+    zend_fiber_switch_unblock();
+    return changed;
+}
+
 /* `fastcgi_finish_request()`, as php-fpm defines it (sapi/fpm/fpm/fpm_main.c):
  * end the output buffers, send the headers, then finish the response while the
  * script keeps running. True once, false after.
@@ -182,7 +211,9 @@ ZEND_NAMED_FUNCTION(ripht_fastcgi_finish_request) {
     if (!SG(headers_sent)) {
         sapi_send_headers();
     }
-    RETURN_BOOL(ripht_sapi_finish_request_end());
+    bool finished = ripht_sapi_finish_request_end();
+    ripht_bailout_resume();
+    RETURN_BOOL(finished);
 }
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ripht_fastcgi_finish_request, 0, 0, _IS_BOOL, 0)

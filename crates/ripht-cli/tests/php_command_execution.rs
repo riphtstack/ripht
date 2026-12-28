@@ -858,31 +858,77 @@ fn display_errors_directive_and_php_ini_win_over_run_defaults() {
     );
 }
 
-/// php-cli runs the script without the `-d` entries after the one it can't read.
 #[test]
-fn run_refuses_a_define_php_cannot_read() {
-    let result = run_bounded(
-        &ripht(),
-        &os(&[
-            "run",
-            "-d",
-            "user_agent=it's",
-            "-d",
-            "disable_functions=exec",
-            "-r",
-            "echo 'ran';",
-        ]),
-        None,
-        None,
-    );
-    let stderr = String::from_utf8_lossy(&result.stderr);
+fn a_define_php_cannot_read_matches_stock_php() {
+    for define in [
+        "user_agent=Mozilla (x)",
+        "user_agent=it's",
+        "error_log=/logs/a~1",
+    ] {
+        let (stock, ripht) = pair(
+            &os(&[
+                "-d",
+                define,
+                "-d",
+                "memory_limit=77M",
+                "-r",
+                r#"var_dump(ini_get("user_agent"), ini_get("error_log"), ini_get("memory_limit"));"#,
+            ]),
+            None,
+            None,
+        );
+        let reports_syntax_error = |output: &Output| {
+            String::from_utf8_lossy(&output.stderr).contains("PHP:  syntax error")
+        };
 
-    assert_eq!(result.status.code(), Some(1), "{stderr}");
-    assert!(result.stdout.is_empty());
-    assert!(
-        stderr.contains(r#"PHP can't read the value of the INI directive "user_agent""#),
-        "{stderr}"
-    );
+        assert_eq!(
+            String::from_utf8_lossy(&ripht.stdout),
+            String::from_utf8_lossy(&stock.stdout),
+            "{define}"
+        );
+        assert_eq!(ripht.status.code(), stock.status.code(), "{define}");
+        assert_eq!(
+            reports_syntax_error(&ripht),
+            reports_syntax_error(&stock),
+            "{define}"
+        );
+    }
+}
+
+/// The entry lost here is the one that turns upload progress off.
+#[test]
+fn a_define_php_cannot_read_leaves_upload_progress_off() {
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let ini = directory.path().join("php.ini");
+    fs::write(&ini, "session.upload_progress.enabled=1\n").expect("write php.ini");
+
+    for define in [
+        "user_agent=Mozilla (x)",
+        "user_agent=it's",
+        "user_agent=\"open",
+    ] {
+        let result = run_bounded(
+            &ripht(),
+            &[
+                "run".into(),
+                "-c".into(),
+                ini.clone().into_os_string(),
+                "-d".into(),
+                define.into(),
+                "-r".into(),
+                r#"echo ini_get("session.upload_progress.enabled");"#.into(),
+            ],
+            None,
+            None,
+        );
+
+        assert_eq!(
+            String::from_utf8_lossy(&result.stdout),
+            "0",
+            "{define}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
 }
 
 #[test]

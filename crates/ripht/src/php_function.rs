@@ -35,6 +35,10 @@ pub(crate) type Callback =
 /// | `Option<T>` | `?T` (nullable) |
 /// | [`PhpValue`] | `mixed` |
 ///
+/// PHP code that converts an argument, such as an object's `__toString()`,
+/// can't switch fibers: `Fiber::start()`, `suspend()`, `resume()` and `throw()`
+/// there throw `FiberError`.
+///
 /// Closures may return `bool`, `i64`, `f64`, `String`, `&'static str`,
 /// [`PhpValue`], `()`, or `Result<T, PhpException>` for any of those return
 /// types. Returning `Err(PhpException)` throws the corresponding PHP exception.

@@ -23,12 +23,6 @@ pub const SAPI_HEADER_SEND_FAILED: c_int = 3;
 pub const SAPI_HEADER_ADD: c_int = 1;
 #[doc(hidden)]
 pub const ZEND_HANDLE_FILENAME: u8 = 0;
-#[doc(hidden)]
-pub const ZEND_INI_USER: c_int = 1;
-#[doc(hidden)]
-pub const ZEND_INI_SYSTEM: c_int = 4;
-#[doc(hidden)]
-pub const ZEND_INI_STAGE_RUNTIME: c_int = 16;
 
 #[doc(hidden)]
 pub const IS_UNDEF: u32 = 0;
@@ -1315,6 +1309,14 @@ unsafe extern "C" {
     /// latched; `false` when one is.
     #[doc(hidden)]
     pub fn ripht_sapi_finish_output() -> bool;
+    /// `zend_alter_ini_entry_chars` at runtime, for user and system settings,
+    /// with a fatal error latched, not raised, and fiber switches blocked.
+    #[doc(hidden)]
+    pub fn ripht_sapi_change_ini_entry(
+        name: *mut zend_string,
+        value: *const c_char,
+        value_len: usize,
+    ) -> c_int;
     #[doc(hidden)]
     pub fn ripht_sapi_ub_write_entry(str: *const c_char, len: usize) -> usize;
     /// Sets up how the next request registers `$argv` and `$_SERVER`: as
@@ -1350,6 +1352,10 @@ unsafe extern "C" {
     pub fn ripht_sapi_capture_process_title() -> bool;
     #[doc(hidden)]
     pub fn ripht_sapi_signal_startup();
+    /// Whether `session.upload_progress.enabled` is on; false without the
+    /// session extension. Call once PHP has started.
+    #[doc(hidden)]
+    pub fn ripht_sapi_session_upload_progress_enabled() -> bool;
     /// Whether PHP reads `line`, one `name=value` startup entry of `length`
     /// bytes, and then the entry after it; call once PHP has started.
     #[doc(hidden)]
@@ -1467,14 +1473,6 @@ unsafe extern "C" {
     );
     #[doc(hidden)]
     pub fn zend_destroy_file_handle(handle: *mut zend_file_handle);
-    #[doc(hidden)]
-    pub fn zend_alter_ini_entry_chars(
-        name: *mut zend_string,
-        value: *const c_char,
-        value_length: usize,
-        modify_type: c_int,
-        stage: c_int,
-    ) -> c_int;
     #[doc(hidden)]
     pub fn zend_ini_string(
         name: *const c_char,

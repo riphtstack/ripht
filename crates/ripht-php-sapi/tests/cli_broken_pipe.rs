@@ -13,8 +13,8 @@ use std::rc::Rc;
 use tempfile::TempDir;
 
 use ripht_php_sapi::{
-    AbortReason, CliRequest, Engine, ExecutionContext, ResponseHeader,
-    ResponseSink, SinkResult, WebRequest,
+    AbortReason, CliRequest, Engine, ExecutionContext, ExecutionError,
+    ResponseHeader, ResponseSink, SinkResult, WebRequest,
 };
 
 struct Scratch(TempDir);
@@ -134,6 +134,30 @@ fn ignore_user_abort_runs_on_with_its_output_discarded() {
     // `connection_status()` is `CONNECTION_ABORTED`.
     assert_eq!(scratch.reached().as_deref(), Some("1"));
     assert_eq!(&*seen.borrow(), b"first");
+}
+
+/// PHP prints the warning about the value before the script runs.
+#[test]
+fn a_closed_reader_refuses_a_setting_that_warns() {
+    Engine::start().unwrap();
+    let scratch = Scratch::new("setting");
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let request = CliRequest::new()
+        .ini("date.timezone", "Nowhere/Land")
+        .build(scratch.script(WRITES_AFTER))
+        .unwrap();
+
+    let refused =
+        Engine::execute_streaming_fallible(request, closed_reader(&seen));
+
+    assert!(
+        matches!(refused, Err(ExecutionError::IniOverrideFailed { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(scratch.reached(), None);
+
+    let next = Engine::execute(cli(&scratch.script("<?php echo 'next';")));
+    assert_eq!(next.unwrap().text(), "next");
 }
 
 /// Takes every chunk and refuses every flush.

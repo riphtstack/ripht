@@ -545,8 +545,8 @@ unsafe fn foreign_native_function(
     None
 }
 
-/// The first directive in `entries`, the startup INI text PHP parsed, whose
-/// value PHP can't read, or `None` when it read every entry.
+/// The first directive in `entries` (the startup INI text) whose value PHP
+/// can't read, or `None` if PHP read every entry.
 ///
 /// # Safety
 ///
@@ -625,8 +625,8 @@ pub enum SapiError {
     /// ([`SapiConfig::ini_entries`]) as `php.ini` text, and would start without
     /// the entries after it.
     #[error(
-        "PHP can't read the value of the INI directive {0:?}: write it as in \
-         php.ini, with characters such as ~ and ( in quotes"
+        "PHP can't read the value of the INI directive {0:?}: put a value with \
+         characters such as ~, ( or & in quotes, as in php.ini"
     )]
     UnreadableIniDirective(String),
 
@@ -1022,10 +1022,11 @@ impl Engine {
                     Err(SapiError::InitializationFailed(
                         "SAPI module initialization failed".to_string(),
                     ))
-                } else if let Some(directive) =
-                    // SAFETY: module startup succeeded, and `_entry` holds the
-                    // engine for this whole initialization.
-                    unreadable_ini_directive(resolved.ini_entries)
+                } else if !resolved.ignore_ini_errors
+                    && let Some(directive) =
+                        // SAFETY: module startup succeeded, and `_entry` holds
+                        // the engine for this whole initialization.
+                        unreadable_ini_directive(resolved.ini_entries)
                 {
                     // PHP ignores the syntax error and starts without the
                     // entries after it, `disable_functions` or Ripht's own
@@ -1034,6 +1035,18 @@ impl Engine {
                     ffi::sapi_shutdown();
 
                     Err(SapiError::UnreadableIniDirective(directive))
+                } else if !resolved.ignore_ini_errors
+                    && !resolved.session_upload_progress
+                    && ffi::ripht_sapi_session_upload_progress_enabled()
+                {
+                    ffi::php_module_shutdown();
+                    ffi::sapi_shutdown();
+
+                    Err(SapiError::InitializationFailed(
+                        "session.upload_progress.enabled is on after startup \
+                         (CVE-2026-115560)"
+                            .to_string(),
+                    ))
                 } else if ffi::ripht_sapi_minit_calls() != 1 {
                     // A module can be rejected without `php_module_startup`
                     // failing — a duplicate name is the documented case — and the
@@ -1175,13 +1188,17 @@ impl Engine {
     /// down, prefer [`ExecutionContext::ini`] for per-request overrides or
     /// [`SapiConfig::ini_entry`] for permanent startup overrides.
     ///
+    /// PHP can warn about the value. Inside a native, the script's error handler
+    /// for that warning can't switch fibers: `Fiber::start()`, `suspend()`,
+    /// `resume()` and `throw()` there throw `FiberError`.
+    ///
     /// # Errors
     ///
     /// Returns [`SapiError::NotInitialized`] before [`start`](Self::start),
     /// [`SapiError::WrongThread`] while a script runs or another thread holds
     /// the engine, [`SapiError::InvalidIniKey`] or [`SapiError::InvalidIniValue`]
     /// for embedded NUL bytes, or [`SapiError::IniSetFailed`] if PHP rejects
-    /// the directive.
+    /// the directive or a fatal error ends the script's error handler.
     pub fn set_ini(
         key: impl Into<Vec<u8>>,
         value: impl Into<Vec<u8>>,
@@ -1199,6 +1216,8 @@ impl Engine {
         let value_cstr = CString::new(v_str.clone())
             .map_err(|_| SapiError::InvalidIniValue)?;
 
+        // SAFETY: `_entry` holds the started engine, and both strings outlive
+        // the calls that read them.
         unsafe {
             let name = ffi::ripht_sapi_string_init_interned(
                 key_cstr.as_ptr(),
@@ -1212,12 +1231,10 @@ impl Engine {
                 ));
             }
 
-            let result = ffi::zend_alter_ini_entry_chars(
+            let result = ffi::ripht_sapi_change_ini_entry(
                 name,
                 value_cstr.as_ptr(),
                 v_str.len(),
-                ffi::ZEND_INI_USER | ffi::ZEND_INI_SYSTEM,
-                ffi::ZEND_INI_STAGE_RUNTIME,
             );
 
             if result != ffi::SUCCESS {

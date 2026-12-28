@@ -171,7 +171,8 @@ pub struct SapiConfig {
     /// PHP reads each value as `php.ini` text, so one that holds characters
     /// such as `~`, `(` or `;` needs quotes of its own: `"'/logs/a~1'"`.
     /// Startup fails with [`SapiError::UnreadableIniDirective`] at the first
-    /// value PHP can't read.
+    /// value PHP can't read, unless [`ignore_ini_errors`](Self::ignore_ini_errors)
+    /// is set.
     pub ini_entries: Vec<(String, String)>,
     /// Startup INI defaults applied before `php.ini` (`php.ini` overrides
     /// them), each value taken as written.
@@ -181,6 +182,10 @@ pub struct SapiConfig {
     /// When `true`, do not look for `php.ini` in the current working
     /// directory. Default: `true`.
     pub ignore_cwd_ini: bool,
+    /// When `true`, starts PHP even if it can't read an entry in
+    /// [`ini_entries`](Self::ini_entries). PHP then ignores every entry after
+    /// it. Default: `false`.
+    pub ignore_ini_errors: bool,
     /// When `true`, render `phpinfo()` output as plain text instead of HTML.
     /// Default: `false`.
     pub phpinfo_as_text: bool,
@@ -228,7 +233,11 @@ pub struct SapiConfig {
     ///
     /// Disabled by default to mitigate CVE-2026-115560: unless this is `true`,
     /// Ripht forces `session.upload_progress.enabled=0` after all other
-    /// startup entries.
+    /// startup entries and fails startup if the directive is still on. With
+    /// [`ignore_ini_errors`](Self::ignore_ini_errors) startup goes on, and the
+    /// line is also written before the other entries, so an unreadable entry
+    /// can't skip it. Only an entry that sets it to `1` before the unreadable
+    /// one can then turn it on.
     pub session_upload_progress: bool,
     /// Register `php-cli`'s extra functions (`dl`, `cli_set_process_title`,
     /// `cli_get_process_title`) and define `PHP_CLI_PROCESS_TITLE`. Default:
@@ -262,6 +271,7 @@ impl Default for SapiConfig {
                 .collect(),
             ignore_php_ini: false,
             ignore_cwd_ini: true,
+            ignore_ini_errors: false,
             phpinfo_as_text: false,
             ini_path: None,
             executable_location: None,
@@ -367,6 +377,14 @@ impl SapiConfig {
     #[must_use]
     pub fn ignore_cwd_ini(mut self, ignore: bool) -> Self {
         self.ignore_cwd_ini = ignore;
+        self
+    }
+
+    /// Starts PHP even if it can't read a startup INI entry when `true`. See
+    /// [`SapiConfig::ignore_ini_errors`].
+    #[must_use]
+    pub fn ignore_ini_errors(mut self, ignore: bool) -> Self {
+        self.ignore_ini_errors = ignore;
         self
     }
 
@@ -665,7 +683,16 @@ impl SapiConfig {
                 .into_boxed_str(),
         );
 
+        let upload_progress_off = if self.session_upload_progress {
+            ""
+        } else {
+            "session.upload_progress.enabled=0\n"
+        };
         let mut ini_blob = String::new();
+        // Ahead of an entry PHP can't read, which would lose the last line.
+        if self.ignore_ini_errors {
+            ini_blob.push_str(upload_progress_off);
+        }
         for (key, value) in &self.ini_entries {
             ini_blob.push_str(key);
             ini_blob.push('=');
@@ -673,9 +700,7 @@ impl SapiConfig {
             ini_blob.push('\n');
         }
         // Last, so it wins over every entry above; PHP parses these after php.ini.
-        if !self.session_upload_progress {
-            ini_blob.push_str("session.upload_progress.enabled=0\n");
-        }
+        ini_blob.push_str(upload_progress_off);
         let ini_entries = leak_null_terminated(ini_blob);
 
         let ini_path = ini_path
@@ -701,6 +726,7 @@ impl SapiConfig {
             server_software,
             ini_entries,
             ini_defaults,
+            session_upload_progress: self.session_upload_progress,
             cli_functions: self.cli_functions,
             extended_info: self.extended_info,
             compile_transform_identity: self
@@ -709,6 +735,7 @@ impl SapiConfig {
             compile_transforms: self.compile_transforms,
             ignore_php_ini: self.ignore_php_ini,
             ignore_cwd_ini: self.ignore_cwd_ini,
+            ignore_ini_errors: self.ignore_ini_errors,
             phpinfo_as_text: self.phpinfo_as_text,
             ini_path,
             executable_location,
@@ -793,12 +820,14 @@ pub(crate) struct ResolvedConfig {
     pub server_software: &'static str,
     pub ini_entries: &'static [u8],
     pub ini_defaults: &'static [(CString, CString)],
+    pub session_upload_progress: bool,
     pub cli_functions: bool,
     pub extended_info: bool,
     pub compile_transforms: CompileTransforms,
     pub compile_transform_identity: Option<String>,
     pub ignore_php_ini: bool,
     pub ignore_cwd_ini: bool,
+    pub ignore_ini_errors: bool,
     pub phpinfo_as_text: bool,
     pub ini_path: Option<&'static CStr>,
     pub executable_location: Option<&'static CStr>,
@@ -994,6 +1023,7 @@ mod tests {
         let config = SapiConfig::default();
         assert!(!config.ignore_php_ini);
         assert!(config.ignore_cwd_ini);
+        assert!(!config.ignore_ini_errors);
         assert!(!config.phpinfo_as_text);
         assert!(
             !config.function_tracing,
@@ -1017,6 +1047,7 @@ mod tests {
             .server_software("Test/1.0")
             .ignore_php_ini(true)
             .ignore_cwd_ini(false)
+            .ignore_ini_errors(true)
             .phpinfo_as_text(true)
             .function_tracing(true)
             .automatic_trace_sessions(false)
@@ -1031,6 +1062,7 @@ mod tests {
         assert_eq!(config.server_software, "Test/1.0");
         assert!(config.ignore_php_ini);
         assert!(!config.ignore_cwd_ini);
+        assert!(config.ignore_ini_errors);
         assert!(config.phpinfo_as_text);
         assert!(config.function_tracing);
         assert!(!config.automatic_trace_sessions);

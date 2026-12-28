@@ -41,7 +41,8 @@ impl EngineSetup {
     }
 
     /// `error` from configuring PHP with this setup, which names its transforms
-    /// when they are what PHP starts without, or the INI entry PHP can't read.
+    /// when they are what PHP starts without, or the startup INI entry whose
+    /// value PHP can't read.
     fn unapplied(&self, error: crate::Error) -> crate::Error {
         #[cfg(feature = "transform")]
         if !self.transforms.is_empty() && already_configured(&error) {
@@ -658,7 +659,7 @@ impl fmt::Display for AppRequestError {
             }
             Self::UnreadableIniDirective { directive, origin } => write!(
                 f,
-                "PHP can't read the value of the INI directive {directive:?} from {origin}: write it as in php.ini, with characters such as ~ and ( in quotes",
+                "PHP can't read the value of the INI directive {directive:?} from {origin}: put a value with characters such as ~, ( or & in quotes, as in php.ini",
             ),
             Self::PhpIniConflict { directive } => write!(
                 f,

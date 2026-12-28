@@ -2,10 +2,11 @@
 
 use std::error::Error;
 
-use ripht_app::RiphtConfig;
+use ripht_app::{ConfigSource, RiphtConfig};
 use ripht_php_sapi::{Engine, SapiConfig, SapiError};
 
 use super::AppRequestError;
+use crate::command::define_value;
 
 /// One startup PHP INI entry together with the layer that defined it.
 #[derive(Clone, Debug)]
@@ -16,15 +17,22 @@ pub(crate) struct PhpIniEntry {
     origin: String,
 }
 
-/// Merges `[php.ini]` entries from `config` with `App::php_ini` overrides,
-/// keeping `App::php_ini` on top for any repeated directive.
+/// Merges the INI entries of `config` with `App::php_ini` overrides, keeping
+/// `App::php_ini` on top for any repeated directive. A value from the command
+/// line is written as `php -d` writes it.
 pub(crate) fn entries(config: Option<&RiphtConfig>, app: &[(String, String)]) -> Vec<PhpIniEntry> {
     let mut entries = config
         .into_iter()
         .flat_map(RiphtConfig::php_ini)
         .map(|(name, value, origin)| PhpIniEntry {
             name: name.to_owned(),
-            value: value.to_owned(),
+            value: match origin.winner().source {
+                ConfigSource::Cli => define_value(value).into_owned(),
+                ConfigSource::Default
+                | ConfigSource::File
+                | ConfigSource::Environment
+                | ConfigSource::Builder => value.to_owned(),
+            },
             origin: origin.winner().to_string(),
         })
         .collect::<Vec<_>>();

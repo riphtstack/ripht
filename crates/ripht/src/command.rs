@@ -1160,7 +1160,8 @@ impl CommandStartup {
     /// default of `lib/php/extensions` relative to the directory above the
     /// executable's directory (for example, `<prefix>/lib/php/extensions` for
     /// `<prefix>/bin/ripht`), and applies `-c` / `-n` and each `-d` entry in
-    /// order.
+    /// order. As `php-cli` does, PHP starts even if it can't read a `-d` entry,
+    /// and ignores every one after it.
     ///
     /// # Errors
     ///
@@ -1210,6 +1211,7 @@ impl CommandStartup {
             .pretty_name("Command Line Interface")
             .phpinfo_as_text(true)
             .ignore_cwd_ini(true)
+            .ignore_ini_errors(true)
             .fastcgi_finish_request_compatibility(false)
             .cli_functions(true)
             .extended_info(self.extended_info)
@@ -1241,7 +1243,7 @@ impl CommandStartup {
 
 /// `value` as `php -d` writes it into its INI text: in quotes unless it starts
 /// with a letter, a digit or a quote, so that `/logs/a~1` isn't an expression.
-fn define_value(value: &str) -> Cow<'_, str> {
+pub(crate) fn define_value(value: &str) -> Cow<'_, str> {
     match value.bytes().next() {
         Some(first) if !first.is_ascii_alphanumeric() && !matches!(first, b'"' | b'\'') => {
             Cow::Owned(format!("\"{value}\""))

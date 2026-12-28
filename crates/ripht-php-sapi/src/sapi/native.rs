@@ -872,7 +872,8 @@ impl<'frame> Call<'frame> {
     ///
     /// Returns `false` if no open response can be finalized. The output
     /// handlers and header callback this runs can't switch fibers:
-    /// `Fiber::suspend()` there throws `FiberError`.
+    /// `Fiber::start()`, `suspend()`, `resume()` and `throw()` there throw
+    /// `FiberError`.
     pub fn finish_current_request(&self) -> bool {
         super::callbacks::finish_current_request()
     }

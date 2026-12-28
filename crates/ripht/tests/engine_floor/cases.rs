@@ -41,7 +41,7 @@ use serde_json::Value;
 const CASE_ENV: &str = "RIPHT_TEST_FLOOR_CASE";
 
 /// The preamble layout version this build speaks (`floor/fork.rs` `VERSION`).
-const PREAMBLE_VERSION: u8 = 5;
+const PREAMBLE_VERSION: u8 = 6;
 
 /// Names the file the duplex handler writes when its peer closes.
 const MARKER_ENV: &str = "RIPHT_TEST_FLOOR_MARKER";
