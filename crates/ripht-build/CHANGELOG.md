@@ -2,6 +2,58 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `RESOLVED_BUILD_LOCK_SCHEMA_VERSION` -> `RUNTIME_BUILD_LOCK_SCHEMA_VERSION`.
+- `RuntimeBuildLock::new` and `new_with_resolved_extensions` -> unified
+  `RuntimeBuildLock::new(recipe, provider, built_extensions, artifacts)`;
+  `RuntimeBuildLock::resolved_extensions` -> `built_extensions` (saved JSON key
+  `"resolved_extensions"` unchanged); `RuntimeBuildLock::{validate,
+  validate_recipe, validate_runtime_profile}` -> `{ensure_valid, ensure_recipe,
+  ensure_runtime_profile}`.
+- `RuntimeRecipe::validate` -> `ensure_valid`; `ApplicationCache::verify` ->
+  `ensure_valid`.
+- `BuildStore::gc(RuntimeGcOptions { dry_run })` ->
+  `BuildStore::clean(BuildCleanMode::{Apply, DryRun})`; `RuntimeGcReport` ->
+  `BuildCleanReport` (`dry_run: bool` -> `mode: BuildCleanMode`, `retired` ->
+  `removed`); `RuntimeGcKeepReason` -> `BuildKeepReason`; `RuntimeGcKept` ->
+  `KeptBuild`; `RuntimeGcLeftover` -> `CleanLeftover`;
+  `RuntimeGcLeftoverOutcome` -> `CleanLeftoverOutcome`.
+- `BuildStore::install(source, Option<mode>)` -> `BuildStore::install(source)`
+  plus `#[cfg(unix)] BuildStore::install_and_activate(source, mode)`.
+- `BuildStore::{acquire_lease, acquire_named, acquire_build, acquire_default,
+  lease_worker, generation_path}` -> `{lease_current, lease_named, lease_build,
+  lease_default, lease_build_worker, build_path}`.
+- `RuntimeActivationMode` -> `BuildActivationMode`; `RuntimePublicationOutcome`
+  -> `BuildPublicationOutcome`; `RuntimePublicationDisposition` ->
+  `BuildPublicationDisposition`; `RuntimePublicationInputsError` ->
+  `BuildPublicationInputsError`; `RuntimePublicationStoreError` ->
+  `BuildPublicationStoreError`; `RuntimeVerification` ->
+  `BuildVerificationMode`; `RuntimeSelectDisposition` ->
+  `BuildSelectDisposition`; `RuntimeSelectOutcome` -> `BuildSelectOutcome`;
+  `RuntimeAssemblyError` -> `BuildTreeError`;
+  `validate_runtime_publication_inputs` -> `ensure_build_publication_inputs`.
+- Error codes: `runtime_not_found` -> `build_not_found`;
+  `runtime_identity_mismatch` -> `build_identity_mismatch`; `runtime_invalid` ->
+  `build_invalid`; `runtime_not_ready` -> `build_not_ready`;
+  `runtime_tree_invalid` -> `build_tree_invalid`; `runtime_build_failed` ->
+  `build_failed`.
+- Surviving `static-php-cli` APIs grouped under `pub mod static_php_cli` without
+  the repeated `StaticPhpCli` prefix: `SourceBuild`, `SourceBuildError`
+  (`Cancelled` -> `Canceled`), `Source`, `SourceError`, `source_commit`,
+  `Output`, `OutputError`, `OutputReadError`, `read_output`,
+  `source_build_lock`, `LicenseError` (`Bundle` -> `Notices`),
+  `ingest_licenses`, `Prefix`, `PrefixError`, `PrefixIdentity`,
+  `PlatformInputs`, `materialize_prefix`, `StagedPrefix`, `StageError`,
+  `stage_prefix`, `PlatformTools`, `PlatformExecution`, `PlatformError`,
+  `PlatformCommandFailure`, `collect_platform_inputs`, `execution_target`,
+  `HostTargetError`, `import_craft`, `ImportedCraft`, `CraftImportError`,
+  `render_craft`, `CraftRenderError`, `WindowsProvenanceError`,
+  `record_windows_provenance`.
+- User-facing `"StaticPHP"` / `"Static PHP CLI"` / `"SPC"` strings ->
+  `"static-php-cli"`; `"runtime generation"` / `"generation selector"` /
+  `"runtime store"` -> `"PHP build"` / `"build selector"` / `"build store"`.
+
 ### Removed
 
 - Downloading static-php-cli: `acquire_reviewed_static_php_cli_provider`,

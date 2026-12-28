@@ -18,8 +18,8 @@ use super::store::{
     BuildStoreError, IDENTITY_LIMITS,
 };
 use super::{
-    Acquisition, BuildActivationMode, BuildId, BuildIdError, BuildPublicationOutcome,
-    BuildPublicationStore, GENERATIONS_DIRECTORY, LockWait, RuntimePublicationError,
+    Acquisition, BuildActivationMode, BuildId, BuildIdError, BuildPublicationError,
+    BuildPublicationOutcome, BuildPublicationStore, GENERATIONS_DIRECTORY, LockWait,
     SelectionFailure, open_child_directory,
 };
 use super::{named, reader};
@@ -54,11 +54,11 @@ where
 
 /// Restores the caller's error type from a publisher failure.
 pub(super) fn publication_error<E>(
-    error: RuntimePublicationError<StoreValidation<E>>,
+    error: BuildPublicationError<StoreValidation<E>>,
 ) -> BuildStoreError<E> {
     match error {
-        RuntimePublicationError::Store(error) => BuildStoreError::Storage(error),
-        RuntimePublicationError::Validation { path, source } => match source {
+        BuildPublicationError::Store(error) => BuildStoreError::Storage(error),
+        BuildPublicationError::Validation { path, source } => match source {
             StoreValidation::Structure(source) => BuildStoreError::Validation { path, source },
             StoreValidation::Identity(source) => BuildStoreError::Identity { path, source },
             StoreValidation::Digest(error) => BuildStoreError::Digest(error),

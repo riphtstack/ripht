@@ -380,7 +380,7 @@ impl LinkPlanSourceInputs {
         self.build_lock_sha256.as_deref()
     }
 
-    /// Returns the optional Static PHP CLI executable digest.
+    /// Returns the optional `static-php-cli` executable digest.
     pub fn staticphp_builder_sha256(&self) -> Option<&str> {
         self.staticphp_builder_sha256.as_deref()
     }

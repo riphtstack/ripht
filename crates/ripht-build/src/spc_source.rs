@@ -20,8 +20,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::static_php_cli::{HostTargetError, execution_target};
 use crate::tree_identity::{TreeIdentityError, TreeLimits, copy_tree};
-use crate::{ProviderExecutableError, static_php_cli_execution_target};
 
 const SOURCE_SHA256: &str = "18c953328f77e63813ac02147f851057079fa54febb0bdfcb65e4c136da6b3c1";
 const METADATA_LIMIT: u64 = 4 * 1024 * 1024;
@@ -134,7 +134,7 @@ impl StaticPhpCliSource {
                 static_php_cli_source_commit(),
                 self.lock_sha256
             ),
-            static_php_cli_execution_target()?,
+            execution_target()?,
             SOURCE_SHA256,
         )?)
     }
@@ -227,19 +227,19 @@ fn hex_digest(bytes: &[u8]) -> String {
 #[derive(Debug, Error)]
 pub enum StaticPhpCliSourceError {
     /// The supplied path does not identify a Git checkout.
-    #[error("'{}' is not a StaticPHP source checkout.", .0.display())]
+    #[error("'{}' is not a static-php-cli source checkout.", .0.display())]
     Checkout(PathBuf),
     /// The checkout is at a different commit.
-    #[error("The StaticPHP checkout is at commit {0}.")]
+    #[error("The static-php-cli checkout is at commit {0}.")]
     Commit(String),
     /// The checkout export does not match the pinned Git archive.
-    #[error("The StaticPHP source archive differs from the one used by Ripht.")]
+    #[error("The static-php-cli source archive differs from the one used by Ripht.")]
     Digest,
     /// The checkout's Composer dependencies do not match its lock file.
     #[error("The installed dependencies at '{}' do not match composer.lock.", .0.display())]
     Vendor(PathBuf),
     /// The exported Composer lock is invalid.
-    #[error("Couldn't read the exported StaticPHP composer.lock.")]
+    #[error("Couldn't read the exported static-php-cli composer.lock.")]
     LockFormat(#[source] io::Error),
     /// The checkout could not be read or copied.
     #[error(transparent)]
@@ -252,7 +252,7 @@ pub enum StaticPhpCliSourceError {
     Copy(#[from] TreeIdentityError),
     /// The provider execution target is unsupported.
     #[error(transparent)]
-    Target(#[from] ProviderExecutableError),
+    Target(#[from] HostTargetError),
     /// The version or digest does not form a valid provider identity.
     #[error(transparent)]
     Pin(#[from] LicenseManifestError),
@@ -293,7 +293,7 @@ impl StaticPhpCliSourceError {
 mod tests {
     use super::*;
 
-    const LOCK: &[u8] = br#"{"packages":[{"name":"symfony/console","version":"v7.4.8","dist":{"reference":"abc"},"source":{"reference":"def"}}]}"#;
+    const LOCK: &[u8] = br#"{"packages":[{"name":"example/console","version":"v7.4.8","dist":{"reference":"abc"},"source":{"reference":"def"}}]}"#;
 
     #[test]
     fn verifies_the_locked_versions_package_set_and_references() {

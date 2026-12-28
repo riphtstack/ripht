@@ -47,18 +47,20 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use thiserror::Error;
 
+use crate::spc_license::{StaticPhpCliLicenseError, ingest_static_php_cli_licenses};
 #[cfg(unix)]
-use crate::spc_prefix::{copy_staged_prefix, read_verified, validate_ripht_worker};
+use crate::spc_prefix::{
+    StaticPhpCliPrefix, StaticPhpCliPrefixError, StaticPhpCliPrefixIdentity, copy_staged_prefix,
+    read_verified, validate_ripht_worker,
+};
 #[cfg(windows)]
 use crate::tree_identity::TreeIdentityError;
 use crate::{
     RuntimeBuildLock, RuntimeBuildLockJsonError, RuntimeBuildLockProfileError, RuntimeRecipe,
-    RuntimeRecipeJsonError, StaticPhpCliLicenseError, ingest_static_php_cli_licenses,
+    RuntimeRecipeJsonError,
 };
 #[cfg(windows)]
 use crate::{RuntimeBuildLockRecipeError, RuntimeProbeError};
-#[cfg(unix)]
-use crate::{StaticPhpCliPrefix, StaticPhpCliPrefixError, StaticPhpCliPrefixIdentity};
 
 /// The scratch directory name prefix.
 const SCRATCH_PREFIX: &str = ".ripht-build-";

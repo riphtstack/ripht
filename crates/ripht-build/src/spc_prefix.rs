@@ -359,15 +359,15 @@ pub fn materialize_static_php_cli_prefix(
             .ok_or_else(|| StaticPhpCliPrefixError::InvalidDestination {
                 path: destination.to_path_buf(),
             })?;
-    require_directory(parent)?;
+    ensure_directory(parent)?;
     let _publication_lock = acquire_materialization_lock(destination)?;
-    require_absent(destination)?;
-    require_directory(workspace)?;
+    ensure_absent(destination)?;
+    ensure_directory(workspace)?;
 
     let buildroot = workspace.join("buildroot");
     let source_root = workspace.join("source/php-src");
-    require_directory(&buildroot)?;
-    require_directory(&source_root)?;
+    ensure_directory(&buildroot)?;
+    ensure_directory(&source_root)?;
 
     let stage = tempfile::Builder::new()
         .prefix(".ripht-prefix-")
@@ -1110,7 +1110,7 @@ fn platform_identity(platform: &StaticPhpCliPlatformInputs) -> (&str, &str) {
     }
 }
 
-fn require_absent(path: &Path) -> Result<(), StaticPhpCliPrefixError> {
+fn ensure_absent(path: &Path) -> Result<(), StaticPhpCliPrefixError> {
     match fs::symlink_metadata(path) {
         Ok(_) => Err(StaticPhpCliPrefixError::DestinationExists {
             path: path.to_path_buf(),
@@ -1123,7 +1123,7 @@ fn require_absent(path: &Path) -> Result<(), StaticPhpCliPrefixError> {
     }
 }
 
-fn require_directory(path: &Path) -> Result<(), StaticPhpCliPrefixError> {
+fn ensure_directory(path: &Path) -> Result<(), StaticPhpCliPrefixError> {
     let metadata = fs::symlink_metadata(path).map_err(|source| StaticPhpCliPrefixError::Io {
         path: path.to_path_buf(),
         source,
@@ -2786,7 +2786,7 @@ pub enum StaticPhpCliPrefixError {
         path: PathBuf,
     },
     /// No static archives were produced.
-    #[error("Static PHP CLI buildroot contains no static archives")]
+    #[error("static-php-cli buildroot contains no static archives")]
     MissingArchives,
     /// Recipe and platform inputs describe different targets.
     #[error("unsupported or mismatched static PHP target: {target}")]

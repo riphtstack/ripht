@@ -1304,7 +1304,7 @@ fn extracting_the_golden_archive_yields_the_golden_digest() {
     let (bytes, _) = archive_of_tree(source.path());
     let extracted = extract_tree(&bytes[..], destination.path(), &LIMITS).unwrap();
 
-    extracted.require_tree_sha256(GOLDEN_TREE_SHA256).unwrap();
+    extracted.ensure_tree_sha256(GOLDEN_TREE_SHA256).unwrap();
 }
 
 #[test]
@@ -1470,10 +1470,10 @@ fn the_digest_helper_reports_both_values() {
         files: 1,
     };
 
-    tree.require_tree_sha256(&"a".repeat(64)).unwrap();
+    tree.ensure_tree_sha256(&"a".repeat(64)).unwrap();
 
     assert!(matches!(
-        tree.require_tree_sha256(&"b".repeat(64)),
+        tree.ensure_tree_sha256(&"b".repeat(64)),
         Err(TreeIdentityError::DigestMismatch { .. })
     ));
 }

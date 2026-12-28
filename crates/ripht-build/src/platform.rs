@@ -26,7 +26,7 @@ use ripht_runtime_manifest::RuntimeTargetTriple;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::StaticPhpCliPlatformInputs;
+use crate::spc_prefix::StaticPhpCliPlatformInputs;
 
 const SDK_IDENTITY_FILES: [&str; 3] = [
     "SDKSettings.json",
@@ -300,7 +300,7 @@ pub async fn collect_static_php_cli_platform_inputs(
 fn collect_linux_inputs(
     compiler: &CapturedBuildTool,
 ) -> Result<StaticPhpCliPlatformInputs, StaticPhpCliPlatformError> {
-    compiler.validate()?;
+    compiler.ensure_unchanged()?;
     let compiler_sha256 = compiler.sha256().to_string();
 
     Ok(StaticPhpCliPlatformInputs::Linux { compiler_sha256 })
@@ -326,7 +326,7 @@ async fn collect_macos_inputs(
 
     let sdk_sha256 = sdk_identity(sdk)?;
 
-    compiler.validate()?;
+    compiler.ensure_unchanged()?;
 
     Ok(StaticPhpCliPlatformInputs::MacOs {
         compiler_sha256,
@@ -341,7 +341,7 @@ async fn run_path_command(
     arguments: &[OsString],
     execution: &StaticPhpCliPlatformExecution,
 ) -> Result<PathBuf, StaticPhpCliPlatformError> {
-    tool.validate()?;
+    tool.ensure_unchanged()?;
     let command = Command::new(tool.path())
         .arg0(tool.source())
         .args(arguments)
@@ -351,7 +351,7 @@ async fn run_path_command(
             OutputBufferPolicy::unbounded().with_max_bytes(execution.output_limit_bytes),
         );
     let result = JobRunner::new().output_bytes(&command).await;
-    tool.validate()?;
+    tool.ensure_unchanged()?;
     let result = result.map_err(|error| command_error(tool.role(), error))?;
     if result.truncated() {
         return Err(StaticPhpCliPlatformError::OutputTooLarge {
@@ -1056,7 +1056,7 @@ impl CapturedBuildTool {
     }
 
     /// Revalidates the retained file, private path identity, mode, and content digest.
-    fn validate(&self) -> Result<(), StaticPhpCliPlatformError> {
+    fn ensure_unchanged(&self) -> Result<(), StaticPhpCliPlatformError> {
         self.inner.validate_directory()?;
         let path_metadata = fs::symlink_metadata(&self.inner.path).map_err(|source| {
             StaticPhpCliPlatformError::Io {
@@ -1753,6 +1753,71 @@ impl BoundDirectory {
     }
 }
 
+/// Returns the host target triple `static-php-cli` executes on for this
+/// compiled binary (for example `aarch64-apple-darwin` or
+/// `x86_64-unknown-linux-gnu`).
+///
+/// On Linux, execution follows the binary's compiled libc (`gnu` or `musl`).
+pub fn execution_target() -> Result<RuntimeTargetTriple, HostTargetError> {
+    let triple = match (
+        std::env::consts::ARCH,
+        std::env::consts::OS,
+        std::env::consts::FAMILY,
+        compiled_target_environment(),
+    ) {
+        ("aarch64", "macos", _, _) => "aarch64-apple-darwin",
+        ("x86_64", "macos", _, _) => "x86_64-apple-darwin",
+        ("aarch64", "linux", _, "musl") => "aarch64-unknown-linux-musl",
+        ("x86_64", "linux", _, "musl") => "x86_64-unknown-linux-musl",
+        ("aarch64", "linux", _, _) => "aarch64-unknown-linux-gnu",
+        ("x86_64", "linux", _, _) => "x86_64-unknown-linux-gnu",
+        (architecture, operating_system, family, environment) => {
+            return Err(HostTargetError::UnsupportedHost {
+                architecture: architecture.to_string(),
+                operating_system: operating_system.to_string(),
+                family: family.to_string(),
+                environment: environment.to_string(),
+            });
+        }
+    };
+    RuntimeTargetTriple::new(triple).map_err(|_| HostTargetError::UnsupportedHost {
+        architecture: std::env::consts::ARCH.to_string(),
+        operating_system: std::env::consts::OS.to_string(),
+        family: std::env::consts::FAMILY.to_string(),
+        environment: compiled_target_environment().to_string(),
+    })
+}
+
+const fn compiled_target_environment() -> &'static str {
+    if cfg!(target_env = "musl") {
+        "musl"
+    } else if cfg!(target_env = "gnu") {
+        "gnu"
+    } else {
+        ""
+    }
+}
+
+/// Failure while naming the host `static-php-cli` runs on.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum HostTargetError {
+    /// This build of `ripht-build` cannot derive a supported native target.
+    #[error(
+        "unsupported provider host: architecture={architecture:?}, operating_system={operating_system:?}, family={family:?}, environment={environment:?}"
+    )]
+    UnsupportedHost {
+        /// Compiled target architecture.
+        architecture: String,
+        /// Compiled target operating system.
+        operating_system: String,
+        /// Compiled target family.
+        family: String,
+        /// Compiled target environment.
+        environment: String,
+    },
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -1991,7 +2056,7 @@ mod tests {
             .set_permissions(fs::Permissions::from_mode(0o500))
             .unwrap();
 
-        let error = tool.validate().unwrap_err();
+        let error = tool.ensure_unchanged().unwrap_err();
         assert!(matches!(
             error,
             StaticPhpCliPlatformError::InputChanged { .. }
@@ -2022,7 +2087,7 @@ mod tests {
         let marker = staged_directory.join("marker");
         fs::write(&marker, b"replacement").unwrap();
 
-        let error = tool.validate().unwrap_err();
+        let error = tool.ensure_unchanged().unwrap_err();
         assert!(matches!(
             error,
             StaticPhpCliPlatformError::InputChanged { .. }

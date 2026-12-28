@@ -321,7 +321,7 @@ impl ApplicationCache {
                 .into());
             }
 
-            require_entrypoint_in(&directory, &path, manifest.entrypoint())
+            ensure_entrypoint_in(&directory, &path, manifest.entrypoint())
         }
 
         #[cfg(not(unix))]
@@ -423,7 +423,7 @@ impl ApplicationCache {
         )?;
         let manifest = ApplicationManifest::from_canonical_bytes(&manifest_bytes)?;
 
-        tree.require_tree_sha256(manifest.tree_sha256())?;
+        tree.ensure_tree_sha256(manifest.tree_sha256())?;
 
         if tree.files != manifest.file_count() {
             return Err(ApplicationBundleError::ManifestFileCount {
@@ -554,7 +554,7 @@ fn ensure_entrypoint(root: &Path, entrypoint: &str) -> Result<(), ApplicationBun
 /// this checks is the same directory [`ensure_directory`] already verified
 /// is trusted. `root` names that directory only for the error path.
 #[cfg(unix)]
-fn require_entrypoint_in(
+fn ensure_entrypoint_in(
     directory: &Dir,
     root: &Path,
     entrypoint: &str,

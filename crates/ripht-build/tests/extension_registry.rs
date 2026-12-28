@@ -12,9 +12,7 @@ use ripht_build::{
     BuildSapi, PackageSourcePolicy, RUNTIME_BUILD_LOCK_SCHEMA_VERSION,
     RUNTIME_RECIPE_SCHEMA_VERSION, ResolvedArtifact, ResolvedArtifactKind, RuntimeBuildLock,
     RuntimeBuildLockCreateError, RuntimeBuildLockError, RuntimeBuildLockJsonError,
-    RuntimeBuildLockProfileError, RuntimeRecipe, StaticPhpCliOutput, StaticPhpCliOutputReadError,
-    StaticPhpCliPlatformInputs, StaticPhpCliPrefixError, materialize_static_php_cli_prefix,
-    read_static_php_cli_output,
+    RuntimeBuildLockProfileError, RuntimeRecipe, static_php_cli,
 };
 use ripht_runtime_manifest::{
     BuiltExtension, BuiltExtensions, ExtensionArtifact, ExtensionInputs, ExtensionOrigin,
@@ -182,11 +180,11 @@ fn write_cache(root: &Path, igbinary_version: Option<&str>) {
     .unwrap();
 }
 
-fn read_output(root: &Path) -> StaticPhpCliOutput {
-    read_static_php_cli_output(&recipe(), root).unwrap()
+fn read_output(root: &Path) -> static_php_cli::Output {
+    static_php_cli::read_output(&recipe(), root).unwrap()
 }
 
-fn lock_from(output: &StaticPhpCliOutput) -> RuntimeBuildLock {
+fn lock_from(output: &static_php_cli::Output) -> RuntimeBuildLock {
     RuntimeBuildLock::new(
         &recipe(),
         provider(),
@@ -196,7 +194,7 @@ fn lock_from(output: &StaticPhpCliOutput) -> RuntimeBuildLock {
     .unwrap()
 }
 
-fn record<'a>(output: &'a StaticPhpCliOutput, extension: &str) -> &'a BuiltExtension {
+fn record<'a>(output: &'a static_php_cli::Output, extension: &str) -> &'a BuiltExtension {
     output
         .built_extensions()
         .iter()
@@ -284,8 +282,8 @@ fn unsupported_selections_are_refused() {
     .build()
     .unwrap();
     assert!(matches!(
-        read_static_php_cli_output(&requests_redis, workspace.path()).unwrap_err(),
-        StaticPhpCliOutputReadError::MissingRecipeExtension { extension } if extension == "redis"
+        static_php_cli::read_output(&requests_redis, workspace.path()).unwrap_err(),
+        static_php_cli::OutputReadError::MissingRecipeExtension { extension } if extension == "redis"
     ));
 
     let packages = json!([
@@ -300,8 +298,8 @@ fn unsupported_selections_are_refused() {
         &json!(["curl", "igbinary", "zlib"]),
     );
     assert!(matches!(
-        read_static_php_cli_output(&recipe(), workspace.path()).unwrap_err(),
-        StaticPhpCliOutputReadError::InvalidManifest { .. }
+        static_php_cli::read_output(&recipe(), workspace.path()).unwrap_err(),
+        static_php_cli::OutputReadError::InvalidManifest { .. }
     ));
 
     for bad_name in ["ext-Zlib", "noprefix"] {
@@ -314,8 +312,8 @@ fn unsupported_selections_are_refused() {
         write_manifest(workspace.path(), &packages, &json!(["igbinary", "zlib"]));
         assert!(
             matches!(
-                read_static_php_cli_output(&recipe(), workspace.path()).unwrap_err(),
-                StaticPhpCliOutputReadError::InvalidManifest { .. }
+                static_php_cli::read_output(&recipe(), workspace.path()).unwrap_err(),
+                static_php_cli::OutputReadError::InvalidManifest { .. }
             ),
             "{bad_name}"
         );
@@ -666,13 +664,13 @@ impl PrefixFixture {
         &self,
         recipe: &RuntimeRecipe,
         lock: &RuntimeBuildLock,
-    ) -> Result<ripht_build::StaticPhpCliPrefix, StaticPhpCliPrefixError> {
-        materialize_static_php_cli_prefix(
+    ) -> Result<ripht_build::static_php_cli::Prefix, static_php_cli::PrefixError> {
+        static_php_cli::materialize_prefix(
             recipe,
             lock,
             &self.workspace,
             &self.root.path().join("prefix"),
-            &StaticPhpCliPlatformInputs::Linux {
+            &static_php_cli::PlatformInputs::Linux {
                 compiler_sha256: DIGEST.to_string(),
             },
         )
@@ -797,7 +795,7 @@ fn probe_refuses_an_extension_outside_the_closure_and_the_core_set() {
 
     assert!(matches!(
         fixture.materialize(&recipe, &lock).unwrap_err(),
-        StaticPhpCliPrefixError::UnexpectedRuntimeExtension { extension } if extension == "xdebug"
+        static_php_cli::PrefixError::UnexpectedRuntimeExtension { extension } if extension == "xdebug"
     ));
 }
 
@@ -808,7 +806,7 @@ fn probe_refuses_a_closure_extension_the_runtime_does_not_load() {
 
     assert!(matches!(
         fixture.materialize(&recipe, &lock).unwrap_err(),
-        StaticPhpCliPrefixError::MissingRuntimeExtension { extension } if extension == "curl"
+        static_php_cli::PrefixError::MissingRuntimeExtension { extension } if extension == "curl"
     ));
 }
 
@@ -819,7 +817,7 @@ fn probe_refuses_a_core_extension_the_runtime_does_not_load() {
 
     assert!(matches!(
         fixture.materialize(&recipe, &lock).unwrap_err(),
-        StaticPhpCliPrefixError::MissingRuntimeExtension { extension } if extension == "uri"
+        static_php_cli::PrefixError::MissingRuntimeExtension { extension } if extension == "uri"
     ));
 }
 

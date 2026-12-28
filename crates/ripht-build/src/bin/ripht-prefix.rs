@@ -21,11 +21,11 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand};
 use ripht_build::RuntimeRecipe;
 #[cfg(windows)]
-use ripht_build::record_static_php_cli_windows_provenance;
+use ripht_build::static_php_cli::record_windows_provenance;
 #[cfg(unix)]
 use ripht_build::{
-    StagedStaticPhpCliPrefix, StaticPhpCliPlatformExecution, StaticPhpCliPlatformTools,
-    render_static_php_cli_craft, stage_static_php_cli_prefix, static_php_cli_execution_target,
+    static_php_cli::PlatformExecution, static_php_cli::PlatformTools, static_php_cli::StagedPrefix,
+    static_php_cli::execution_target, static_php_cli::render_craft, static_php_cli::stage_prefix,
 };
 use ripht_runtime_manifest::ProviderPin;
 use serde_json::json;
@@ -46,14 +46,14 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Print the Static PHP CLI craft manifest for a recipe.
+    /// Print the static-php-cli craft manifest for a recipe.
     #[cfg(unix)]
     Craft(CraftArgs),
-    /// Turn a finished Static PHP CLI workspace into a validated prefix.
+    /// Turn a finished static-php-cli workspace into a validated prefix.
     #[cfg(unix)]
     Stage(StageArgs),
     /// Record the recipe, build lock, and link plan in a Windows prefix staged
-    /// from a finished Static PHP CLI workspace.
+    /// from a finished static-php-cli workspace.
     #[cfg(windows)]
     StageWindows(StageWindowsArgs),
 }
@@ -78,13 +78,13 @@ struct StageArgs {
     /// Runtime recipe JSON file the workspace was built from.
     #[arg(long, value_name = "FILE")]
     recipe: PathBuf,
-    /// Static PHP CLI workspace: buildroot/, downloads/, source/php-src/.
+    /// static-php-cli workspace: buildroot/, downloads/, source/php-src/.
     #[arg(long, value_name = "DIR")]
     workspace: PathBuf,
-    /// Static PHP CLI version the run recorded in buildroot/build-manifest.json.
+    /// static-php-cli version the run recorded in buildroot/build-manifest.json.
     #[arg(long, value_name = "VERSION")]
     provider_version: String,
-    /// Git commit of the Static PHP CLI source tree the run used.
+    /// Git commit of the static-php-cli source tree the run used.
     #[arg(long, value_name = "COMMIT", value_parser = parse_commit)]
     provider_source_commit: String,
     /// SHA-256 of that source tree (`git archive --format=tar <COMMIT>`).
@@ -107,13 +107,13 @@ struct StageWindowsArgs {
     /// Runtime recipe JSON file the workspace was built from.
     #[arg(long, value_name = "FILE")]
     recipe: PathBuf,
-    /// Static PHP CLI workspace: buildroot\, downloads\, source\php-src\.
+    /// static-php-cli workspace: buildroot\, downloads\, source\php-src\.
     #[arg(long, value_name = "DIR")]
     workspace: PathBuf,
-    /// Static PHP CLI version the run recorded in buildroot\build-manifest.json.
+    /// static-php-cli version the run recorded in buildroot\build-manifest.json.
     #[arg(long, value_name = "VERSION")]
     provider_version: String,
-    /// Git commit of the Static PHP CLI source tree the run used.
+    /// Git commit of the static-php-cli source tree the run used.
     #[arg(long, value_name = "COMMIT", value_parser = parse_commit)]
     provider_source_commit: String,
     /// SHA-256 of that source tree (`git archive --format=tar <COMMIT>`).
@@ -187,7 +187,7 @@ fn craft(args: CraftArgs) -> Result<(), Box<dyn Error>> {
     let archives = args.sources.into_iter().collect::<BTreeMap<_, _>>();
     print!(
         "{}",
-        render_static_php_cli_craft(&recipe, &archives, &args.staging)?
+        static_php_cli::render_craft(&recipe, &archives, &args.staging)?
     );
     Ok(())
 }
@@ -196,9 +196,9 @@ fn craft(args: CraftArgs) -> Result<(), Box<dyn Error>> {
 fn stage(args: StageArgs) -> Result<(), Box<dyn Error>> {
     let recipe = read_recipe(&args.recipe)?;
     let tools = match (recipe.target().os(), &args.sdk) {
-        (Some("macos"), Some(sdk)) => StaticPhpCliPlatformTools::macos(&args.compiler, sdk)?,
+        (Some("macos"), Some(sdk)) => static_php_cli::PlatformTools::macos(&args.compiler, sdk)?,
         (Some("macos"), None) => return Err("a macOS prefix needs --sdk".into()),
-        (Some("linux"), None) => StaticPhpCliPlatformTools::linux(&args.compiler)?,
+        (Some("linux"), None) => static_php_cli::PlatformTools::linux(&args.compiler)?,
         (Some("linux"), Some(_)) => return Err("--sdk applies to macOS prefixes only".into()),
         _ => {
             return Err(format!(
@@ -216,19 +216,19 @@ fn stage(args: StageArgs) -> Result<(), Box<dyn Error>> {
             "{}+source.{}",
             args.provider_version, args.provider_source_commit
         ),
-        static_php_cli_execution_target()?,
+        static_php_cli::execution_target()?,
         &args.provider_source_sha256,
     )?;
-    let execution = StaticPhpCliPlatformExecution::new(
+    let execution = static_php_cli::PlatformExecution::new(
         PLATFORM_TOOL_TIMEOUT,
         PLATFORM_TOOL_SHUTDOWN_GRACE,
         PLATFORM_TOOL_OUTPUT_LIMIT_BYTES,
     )?;
-    let StagedStaticPhpCliPrefix { prefix, build_lock } =
+    let static_php_cli::StagedPrefix { prefix, build_lock } =
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
-            .block_on(stage_static_php_cli_prefix(
+            .block_on(static_php_cli::stage_prefix(
                 &recipe,
                 &args.workspace,
                 &args.out,
@@ -264,7 +264,7 @@ fn stage_windows(args: StageWindowsArgs) -> Result<(), Box<dyn Error>> {
         recipe.target().clone(),
         &args.provider_source_sha256,
     )?;
-    let build_lock = record_static_php_cli_windows_provenance(
+    let build_lock = static_php_cli::record_windows_provenance(
         &recipe,
         &args.workspace,
         &args.prefix,

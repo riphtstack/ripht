@@ -93,7 +93,7 @@ pub fn ingest_static_php_cli_licenses(
     validate_destination(&destination.directory, notices_root, &manifest)?;
     manifest
         .ensure_notices(runtime_profile, notices_root)
-        .map_err(StaticPhpCliLicenseError::Bundle)?;
+        .map_err(StaticPhpCliLicenseError::Notices)?;
     destination.verify_binding()?;
     validate_destination(&destination.directory, notices_root, &manifest)?;
     sync_directory(&destination.directory, notices_root)?;
@@ -752,7 +752,7 @@ impl<'de> Visitor<'de> for SummaryArtifactsVisitor {
     type Value = SummaryArtifacts;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a Static PHP CLI artifact-to-license object")
+        formatter.write_str("a static-php-cli artifact-to-license object")
     }
 
     fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
@@ -764,7 +764,7 @@ impl<'de> Visitor<'de> for SummaryArtifactsVisitor {
         while let Some(entry) = map.next_entry()? {
             if artifacts.len() == MAX_SUMMARY_ARTIFACTS {
                 return Err(A::Error::custom(format_args!(
-                    "Static PHP CLI license summary exceeds {MAX_SUMMARY_ARTIFACTS} artifacts"
+                    "static-php-cli license summary exceeds {MAX_SUMMARY_ARTIFACTS} artifacts"
                 )));
             }
             artifacts.push(entry);
@@ -806,7 +806,7 @@ pub enum StaticPhpCliLicenseError {
     #[error("runtime profile provider does not match the runtime build lock")]
     ProviderMismatch,
     /// The provider summary is malformed or has unsupported fields.
-    #[error("invalid Static PHP CLI license summary {path}: {source}")]
+    #[error("invalid static-php-cli license summary {path}: {source}")]
     InvalidSummary {
         /// Rejected summary path.
         path: PathBuf,
@@ -815,7 +815,7 @@ pub enum StaticPhpCliLicenseError {
         source: serde_json::Error,
     },
     /// The provider summary exceeds the supported input bound.
-    #[error("Static PHP CLI license summary exceeds {limit} bytes: {path}")]
+    #[error("static-php-cli license summary exceeds {limit} bytes: {path}")]
     SummaryTooLarge {
         /// Oversized summary path.
         path: PathBuf,
@@ -823,67 +823,67 @@ pub enum StaticPhpCliLicenseError {
         limit: u64,
     },
     /// An artifact occurs more than once in the provider summary.
-    #[error("duplicate Static PHP CLI license artifact {artifact:?}")]
+    #[error("duplicate static-php-cli license artifact {artifact:?}")]
     DuplicateArtifact {
         /// Duplicated artifact name.
         artifact: String,
     },
     /// A resolved artifact is absent from the provider summary.
-    #[error("resolved artifact {artifact:?} has no Static PHP CLI license entry")]
+    #[error("resolved artifact {artifact:?} has no static-php-cli license entry")]
     MissingArtifact {
         /// Missing artifact name.
         artifact: String,
     },
     /// The provider summary names an artifact absent from the build lock.
-    #[error("Static PHP CLI license artifact {artifact:?} is absent from the build lock")]
+    #[error("static-php-cli license artifact {artifact:?} is absent from the build lock")]
     UnexpectedArtifact {
         /// Unexpected artifact name.
         artifact: String,
     },
     /// An expected provider notice file is absent.
-    #[error("missing Static PHP CLI notice {path}")]
+    #[error("missing static-php-cli notice {path}")]
     MissingNotice {
         /// Missing notice path.
         path: PathBuf,
     },
     /// A provider license directory contains a stale or unrecognized file.
-    #[error("unexpected Static PHP CLI license file {path}")]
+    #[error("unexpected static-php-cli license file {path}")]
     UnexpectedProviderFile {
         /// Unexpected file path.
         path: PathBuf,
     },
-    /// Static PHP CLI emitted multiple notice files for one artifact.
+    /// `static-php-cli` emitted multiple notice files for one artifact.
     #[error("multiple notice files are unsupported: {path}")]
     MultipleNoticesUnsupported {
         /// Indexed notice path.
         path: PathBuf,
     },
     /// A provider path is a symlink, special file, or changed while opening.
-    #[error("unsafe Static PHP CLI license path {path}")]
+    #[error("unsafe static-php-cli license path {path}")]
     UnsafeProviderPath {
         /// Rejected path.
         path: PathBuf,
     },
     /// A provider path is not valid UTF-8.
-    #[error("Static PHP CLI license path is not UTF-8: {path:?}")]
+    #[error("static-php-cli license path is not UTF-8: {path:?}")]
     NonUtf8Path {
         /// Rejected path.
         path: PathBuf,
     },
     /// A notice contains no bytes.
-    #[error("Static PHP CLI notice is empty: {path}")]
+    #[error("static-php-cli notice is empty: {path}")]
     EmptyNotice {
         /// Empty notice path.
         path: PathBuf,
     },
     /// A notice exceeds the supported input bound.
-    #[error("Static PHP CLI notice is too large: {path}")]
+    #[error("static-php-cli notice is too large: {path}")]
     NoticeTooLarge {
         /// Oversized notice path.
         path: PathBuf,
     },
     /// All notices together exceed the supported input bound.
-    #[error("Static PHP CLI notices exceed {limit} bytes in total")]
+    #[error("static-php-cli notices exceed {limit} bytes in total")]
     NoticeSetTooLarge {
         /// Maximum accepted total byte length.
         limit: u64,
@@ -900,9 +900,9 @@ pub enum StaticPhpCliLicenseError {
     /// The imported manifest does not match the resolved build lock.
     #[error("imported runtime licenses do not match the build lock: {0}")]
     PublicationInputs(#[from] BuildPublicationInputsError),
-    /// The clean notice bundle failed final validation.
-    #[error("invalid imported runtime notice bundle: {0}")]
-    Bundle(#[source] LicenseNoticesError),
+    /// The clean notices directory failed final validation.
+    #[error("invalid imported runtime notices: {0}")]
+    Notices(#[source] LicenseNoticesError),
     /// A filesystem operation failed.
     #[error("failed to {operation} {path}: {source}")]
     Io {

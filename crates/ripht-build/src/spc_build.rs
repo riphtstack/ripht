@@ -20,10 +20,12 @@ use ripht_runtime_manifest::{PhpReleaseError, ensure_php_release};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::{
-    ProviderPlanError, RuntimeRecipe, StagedStaticPhpCliPrefix, StaticPhpCliPlatformExecution,
-    StaticPhpCliPlatformTools, StaticPhpCliSource, StaticPhpCliSourceError, StaticPhpCliStageError,
-    render_static_php_cli_craft, stage_static_php_cli_prefix,
+use crate::RuntimeRecipe;
+use crate::craft::{CraftRenderError, render_craft};
+use crate::platform::{StaticPhpCliPlatformExecution, StaticPhpCliPlatformTools};
+use crate::spc_source::{StaticPhpCliSource, StaticPhpCliSourceError};
+use crate::spc_stage::{
+    StagedStaticPhpCliPrefix, StaticPhpCliStageError, stage_static_php_cli_prefix,
 };
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -80,7 +82,7 @@ impl StaticPhpCliSourceBuild<'_> {
         let mut command = interpreter.clone().arg(&spc);
         let version = checked_output(
             command.clone().arg("--version"),
-            "read the StaticPHP version",
+            "read the static-php-cli version",
         )
         .await?;
         let version = version
@@ -111,7 +113,7 @@ impl StaticPhpCliSourceBuild<'_> {
         let overrides = workspace.join("source-overrides");
         fs::create_dir(&overrides)?;
         let craft = workspace.join("craft.yml");
-        let manifest = render_static_php_cli_craft(self.recipe, &BTreeMap::new(), &overrides)?;
+        let manifest = render_craft(self.recipe, &BTreeMap::new(), &overrides)?;
         fs::write(&craft, manifest)?;
         stream(
             command
@@ -131,7 +133,7 @@ impl StaticPhpCliSourceBuild<'_> {
             }
         }
         if cancellation.is_cancelled() {
-            return Err(StaticPhpCliSourceBuildError::Cancelled);
+            return Err(StaticPhpCliSourceBuildError::Canceled);
         }
         let execution = StaticPhpCliPlatformExecution::new(
             Duration::from_secs(60),
@@ -307,20 +309,20 @@ pub enum StaticPhpCliSourceBuildError {
     #[error(transparent)]
     Php(#[from] PhpReleaseError),
     /// The interpreter is a thread-safe PHP build.
-    #[error("Choose a non-thread-safe PHP build to run StaticPHP.")]
+    #[error("Choose a non-thread-safe PHP build to run static-php-cli.")]
     ThreadSafePhp,
-    /// The verified checkout did not report a StaticPHP version.
-    #[error("Couldn't read the StaticPHP version.")]
+    /// The verified checkout did not report a static-php-cli version.
+    #[error("Couldn't read the static-php-cli version.")]
     Version,
     /// The source provenance cannot be recorded.
     #[error(transparent)]
     Source(#[from] StaticPhpCliSourceError),
-    /// An SPC subprocess could not run or was canceled.
+    /// An static-php-cli subprocess could not run or was canceled.
     #[error(transparent)]
     Process(#[from] processkit::Error),
     /// Ripht received a cancellation before staging the prefix.
     #[error("PHP build canceled.")]
-    Cancelled,
+    Canceled,
     /// A short command could not return the required information.
     #[error("Couldn't {operation}. {detail}")]
     Probe {
@@ -337,16 +339,16 @@ pub enum StaticPhpCliSourceBuildError {
         /// Exit, signal, or timeout reported by the process runner.
         outcome: Outcome,
     },
-    /// SPC did not use the expected system-iconv package or library.
+    /// static-php-cli did not use the expected system-iconv package or library.
     #[error("The system-iconv overlay did not apply to '{0}'.")]
     Overlay(String),
-    /// The recipe could not be written as a StaticPHP craft file.
+    /// The recipe could not be written as a static-php-cli craft file.
     #[error(transparent)]
-    Recipe(#[from] ProviderPlanError),
+    Recipe(#[from] CraftRenderError),
     /// Staging execution settings are invalid.
     #[error(transparent)]
-    Platform(#[from] crate::StaticPhpCliPlatformError),
-    /// StaticPHP output could not be staged.
+    Platform(#[from] crate::platform::StaticPhpCliPlatformError),
+    /// static-php-cli output could not be staged.
     #[error(transparent)]
     Stage(#[from] StaticPhpCliStageError),
 }

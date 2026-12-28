@@ -4,7 +4,7 @@
 [![docs.rs](https://docs.rs/ripht-build/badge.svg)](https://docs.rs/ripht-build)
 ![Status: Beta](https://img.shields.io/badge/status-beta-orange)
 
-**Compile reproducible static PHP runtimes with your own extensions, manage local PHP build generations, and pack PHP apps into deterministic single-file bundles.**
+**Compile reproducible static PHP runtimes with your own extensions, manage installed PHP builds, and pack PHP apps into deterministic single-file app bundles.**
 
 > Most users interact with this crate through [`ripht-cli`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-cli) (`ripht build`, `ripht builds`, `ripht app pack`) or [`ripht`](https://github.com/riphtstack/ripht) (`build` feature). Pre-1.0 beta.
 
@@ -14,7 +14,7 @@
 
 | Job | Main types | CLI shortcut |
 | --- | --- | --- |
-| **Custom static PHP recipes** | `RuntimeRecipe`, `RuntimeBuildLock`, `StaticPhpCliSourceBuild` | `ripht build craft.yml --spc /path/to/static-php-cli --use` |
+| **Custom static PHP recipes** | `RuntimeRecipe`, `RuntimeBuildLock`, `static_php_cli::SourceBuild` | `ripht build craft.yml --spc /path/to/static-php-cli --use` |
 | **Content-addressed build store** | `BuildStore`, `BuildEntry`, `BuildSelection` | `ripht builds`, `ripht add`, `ripht remove`, `ripht clean` |
 | **Deterministic app bundles** | `ApplicationBundle`, `ApplicationCache` | `ripht app pack --output app.bundle ./app` |
 

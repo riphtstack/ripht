@@ -91,7 +91,7 @@ pub(super) fn register<E>(
     {
         return Err(BuildStoreError::BuildNameTaken { name: name.clone() });
     }
-    require_ready(root, &writer.directory, id)?;
+    ensure_ready(root, &writer.directory, id)?;
     let prefix = root
         .join(GENERATIONS_DIRECTORY)
         .join(id.as_str())
@@ -121,7 +121,7 @@ pub(super) fn replace<E>(
         Some(_) => return Err(BuildStoreError::BuildChanged { name: name.clone() }),
         None => return Err(build_not_found(name)),
     }
-    require_ready(root, &writer.directory, replacement)?;
+    ensure_ready(root, &writer.directory, replacement)?;
     let prefix = root
         .join(GENERATIONS_DIRECTORY)
         .join(replacement.as_str())
@@ -229,7 +229,7 @@ pub(super) fn select<E>(
     if id != expected {
         return Err(BuildStoreError::BuildChanged { name: name.clone() });
     }
-    require_ready(root, &writer.directory, id)?;
+    ensure_ready(root, &writer.directory, id)?;
 
     let selection = BuildSelection {
         name: concrete.clone(),
@@ -297,7 +297,7 @@ fn build_not_found<E>(name: &BuildName) -> BuildStoreError<E> {
     BuildStoreError::BuildNotFound { name: name.clone() }
 }
 
-fn require_ready<E>(root: &Path, directory: &Dir, id: &BuildId) -> Result<(), BuildStoreError<E>> {
+fn ensure_ready<E>(root: &Path, directory: &Dir, id: &BuildId) -> Result<(), BuildStoreError<E>> {
     let generations_path = root.join(GENERATIONS_DIRECTORY);
     let Some(generations) =
         open_optional_child(directory, GENERATIONS_DIRECTORY, &generations_path)?

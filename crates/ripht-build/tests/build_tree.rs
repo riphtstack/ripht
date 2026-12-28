@@ -1,7 +1,7 @@
-//! Generations assembled from a staged prefix artifact and installed in a store.
+//! Builds assembled from a staged prefix artifact and installed in a store.
 //!
-//! The artifact is staged from a fixture directory in the shape Static PHP CLI
-//! writes. Nothing here runs SPC, Docker, or the network.
+//! The artifact is staged from a fixture directory in the shape static-php-cli
+//! writes. Nothing here runs static-php-cli, Docker, or the network.
 
 #![cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
 
@@ -13,9 +13,7 @@ use std::path::{Path, PathBuf};
 use ripht_build::{
     BuildActivationMode, BuildPublicationDisposition, BuildPublicationOutcome, BuildSapi,
     BuildState, BuildStore, BuildTree, BuildTreeError, BuildVerification, BuildVerificationMode,
-    CurrentBuild, PackageSourcePolicy, RuntimeBuildLock, RuntimeRecipe, StaticPhpCliPlatformInputs,
-    StaticPhpCliPrefixError, materialize_static_php_cli_prefix, read_static_php_cli_output,
-    source_build_lock,
+    CurrentBuild, PackageSourcePolicy, RuntimeBuildLock, RuntimeRecipe, static_php_cli,
 };
 use ripht_runtime_manifest::{
     ExtensionInputs, ProviderPin, REQUIRED_PHP_HEADERS, RuntimeProfile, RuntimeTargetTriple,
@@ -169,7 +167,7 @@ fn an_assembled_tree_is_complete_and_disappears_with_its_owner() {
     let tree = fixture.assemble().unwrap();
     let path = tree.path().to_path_buf();
 
-    validate_generation(&path).unwrap();
+    ensure_valid_build(&path).unwrap();
     assert_eq!(
         tree.build_lock_sha256(),
         RuntimeBuildLock::from_json(
@@ -196,7 +194,7 @@ fn an_artifact_with_a_changed_tree_is_refused() {
     fixture.assert_refused(|error| {
         matches!(
             error,
-            BuildTreeError::Prefix(StaticPhpCliPrefixError::IdentityMismatch { .. })
+            BuildTreeError::Prefix(static_php_cli::PrefixError::IdentityMismatch { .. })
         )
     });
 }
@@ -331,7 +329,7 @@ impl Fixture {
     }
 
     fn store(&self) -> Store {
-        let validator: Validator = validate_generation;
+        let validator: Validator = ensure_valid_build;
 
         BuildStore::open(self.root.join("runtime-store"), validator).unwrap()
     }
@@ -381,9 +379,9 @@ fn stage_artifact(root: &Path, workspace: &Path, artifact: &Path) {
         .unwrap();
     let provider =
         ProviderPin::new("static-php-cli", PROVIDER_VERSION, target, "e".repeat(64)).unwrap();
-    let output = read_static_php_cli_output(&recipe, workspace).unwrap();
-    let lock = source_build_lock(&recipe, output, provider).unwrap();
-    let prefix = materialize_static_php_cli_prefix(
+    let output = static_php_cli::read_output(&recipe, workspace).unwrap();
+    let lock = static_php_cli::source_build_lock(&recipe, output, provider).unwrap();
+    let prefix = static_php_cli::materialize_prefix(
         &recipe,
         &lock,
         workspace,
@@ -412,7 +410,7 @@ fn stage_artifact(root: &Path, workspace: &Path, artifact: &Path) {
 
 /// The structural check a consumer would supply: the profile, lock, and both
 /// executables agree.
-fn validate_generation(path: &Path) -> io::Result<()> {
+fn ensure_valid_build(path: &Path) -> io::Result<()> {
     let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidData, message);
     let text = |name: &str| fs::read_to_string(path.join(name));
     let profile = RuntimeProfile::from_json(&text("ripht-runtime.json")?)
@@ -573,20 +571,20 @@ fn write_license_export(directory: &Path) {
     .unwrap();
 }
 
-fn platform_inputs(root: &Path) -> StaticPhpCliPlatformInputs {
+fn platform_inputs(root: &Path) -> static_php_cli::PlatformInputs {
     if cfg!(target_os = "macos") {
         let compiler_rt = root.join("libclang_rt.osx.a");
 
         write_archive(&compiler_rt, &["builtins.o"]);
 
-        StaticPhpCliPlatformInputs::MacOs {
+        static_php_cli::PlatformInputs::MacOs {
             compiler_sha256: "a".repeat(64),
             sdk_sha256: "b".repeat(64),
             compiler_rt_sha256: sha256(&fs::read(&compiler_rt).unwrap()),
             compiler_rt,
         }
     } else {
-        StaticPhpCliPlatformInputs::Linux {
+        static_php_cli::PlatformInputs::Linux {
             compiler_sha256: "a".repeat(64),
         }
     }

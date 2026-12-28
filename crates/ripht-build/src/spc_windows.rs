@@ -127,7 +127,7 @@ pub enum StaticPhpCliWindowsProvenanceError {
         /// The existing file.
         path: PathBuf,
     },
-    /// Static PHP CLI did not produce the expected files and build metadata.
+    /// static-php-cli did not produce the expected files and build metadata.
     #[error(transparent)]
     Output(#[from] StaticPhpCliOutputReadError),
     /// The run's output disagrees with its recipe or provider.

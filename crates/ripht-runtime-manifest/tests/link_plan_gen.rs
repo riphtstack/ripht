@@ -14,13 +14,12 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use ripht_runtime_manifest::{
-    LINK_PLAN as CURRENT_LINK_PLAN, LINK_PLAN_SCHEMA_VERSION, LinkPlanGenerateError,
-    WINDOWS_REQUIRED_LINK_DIRECTIVES, cargo_plan_from_bytes as validate_plan, generate_link_plan,
-    generate_windows_link_plan,
+    LINK_PLAN, LINK_PLAN_SCHEMA_VERSION, LinkPlanGenerateError, WINDOWS_REQUIRED_LINK_DIRECTIVES,
+    cargo_plan_from_bytes, generate_link_plan, generate_windows_link_plan,
 };
 
 #[cfg(target_os = "macos")]
-use ripht_runtime_manifest::{LINK_PLAN, PHP_CONFIG, cargo_plan_from_bytes, query_libs};
+use ripht_runtime_manifest::{PHP_CONFIG, query_libs};
 
 /// The prefix's `php-config --libs`, captured as the build does.
 #[cfg(target_os = "macos")]
@@ -239,7 +238,7 @@ fn windows_generation_maps_spc_config_libs_onto_a_valid_plan() {
         ]
     );
 
-    let resolved = validate_plan(
+    let resolved = cargo_plan_from_bytes(
         "windows",
         "x86_64",
         "msvc",
@@ -278,7 +277,7 @@ fn windows_generation_stages_the_static_library_over_an_import_stub() {
     assert!(directives.contains(&serde_json::json!("rustc-link-arg={prefix}/lib/zstd_a.lib")));
     assert!(!directives.contains(&serde_json::json!("rustc-link-arg={prefix}/lib/zstd.lib")));
     assert!(
-        validate_plan(
+        cargo_plan_from_bytes(
             "windows",
             "x86_64",
             "msvc",
@@ -302,7 +301,7 @@ fn windows_generation_skips_quoted_library_paths() {
     )
     .expect("a quoted path with spaces is one token");
     assert!(
-        validate_plan(
+        cargo_plan_from_bytes(
             "windows",
             "x86_64",
             "msvc",
@@ -347,5 +346,5 @@ fn windows_generation_refuses_what_it_cannot_map() {
     let error = generate_windows_link_plan("x86_64", "gnu", &prefix, WINDOWS_SPC_LIBS)
         .expect_err("windows-gnu is refused");
     assert!(error.to_string().contains("msvc"), "{error}");
-    assert!(!prefix.join("lib").join(CURRENT_LINK_PLAN).exists());
+    assert!(!prefix.join("lib").join(LINK_PLAN).exists());
 }

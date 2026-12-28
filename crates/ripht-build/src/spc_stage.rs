@@ -10,12 +10,16 @@ use std::path::Path;
 use ripht_runtime_manifest::ProviderPin;
 use thiserror::Error;
 
-use crate::{
-    ProviderOutputError, RuntimeBuildLock, RuntimeRecipe, StaticPhpCliOutputReadError,
+use crate::platform::{
     StaticPhpCliPlatformError, StaticPhpCliPlatformExecution, StaticPhpCliPlatformTools,
-    StaticPhpCliPrefix, StaticPhpCliPrefixError, collect_static_php_cli_platform_inputs,
-    materialize_static_php_cli_prefix, read_static_php_cli_output, source_build_lock,
+    collect_static_php_cli_platform_inputs,
 };
+use crate::provider_output::{ProviderOutputError, source_build_lock};
+use crate::spc_output::{StaticPhpCliOutputReadError, read_static_php_cli_output};
+use crate::spc_prefix::{
+    StaticPhpCliPrefix, StaticPhpCliPrefixError, materialize_static_php_cli_prefix,
+};
+use crate::{RuntimeBuildLock, RuntimeRecipe};
 
 /// A staged static PHP prefix paired with the [`RuntimeBuildLock`] built from
 /// the `static-php-cli` workspace.

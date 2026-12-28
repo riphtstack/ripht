@@ -2,7 +2,7 @@
 //!
 //! The artifact is a fixture in the shape the Windows prefix job writes: the
 //! prefix root with `include\`, `lib\`, `provider-licenses\`, and the recipe,
-//! build lock and link plan that `record_static_php_cli_windows_provenance`
+//! build lock and link plan that `static_php_cli::record_windows_provenance`
 //! records from a fixture Static PHP CLI workspace. Nothing here runs SPC or PHP.
 
 #![cfg(windows)]
@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use ripht_build::{
     BuildSapi, BuildTree, BuildTreeError, PackageSourcePolicy, RuntimeBuildLock, RuntimeRecipe,
-    StaticPhpCliWindowsProvenanceError, record_static_php_cli_windows_provenance,
+    static_php_cli::WindowsProvenanceError, static_php_cli::record_windows_provenance,
 };
 use ripht_runtime_manifest::{
     ExtensionInputs, LINK_PLAN, ProviderPin, REQUIRED_PHP_HEADERS, RuntimeTargetTriple,
@@ -50,7 +50,7 @@ impl Fixture {
         fs::create_dir(fixture_paths.scratch()).unwrap();
         fs::copy(system_executable(), fixture_paths.worker()).unwrap();
 
-        let build_lock = record_static_php_cli_windows_provenance(
+        let build_lock = static_php_cli::record_windows_provenance(
             &recipe,
             &fixture_paths.workspace(),
             &fixture_paths.artifact(),
@@ -295,7 +295,7 @@ fn provenance_is_never_recorded_twice_or_for_another_target() {
     let fixture = Fixture::new();
     let paths = fixture.paths();
     let record = |recipe: &RuntimeRecipe| {
-        record_static_php_cli_windows_provenance(
+        static_php_cli::record_windows_provenance(
             recipe,
             &paths.workspace(),
             &paths.artifact(),
@@ -306,7 +306,7 @@ fn provenance_is_never_recorded_twice_or_for_another_target() {
 
     assert!(matches!(
         record(&fixture.recipe).unwrap_err(),
-        StaticPhpCliWindowsProvenanceError::Exists { path } if path == paths.provenance("ripht-recipe.json")
+        static_php_cli::WindowsProvenanceError::Exists { path } if path == paths.provenance("ripht-recipe.json")
     ));
     let linux = RuntimeRecipe::builder(
         PHP_VERSION,
@@ -318,7 +318,7 @@ fn provenance_is_never_recorded_twice_or_for_another_target() {
     .unwrap();
     assert!(matches!(
         record(&linux).unwrap_err(),
-        StaticPhpCliWindowsProvenanceError::UnsupportedTarget { .. }
+        static_php_cli::WindowsProvenanceError::UnsupportedTarget { .. }
     ));
 }
 

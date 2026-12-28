@@ -9,8 +9,7 @@ use std::path::Path;
 
 use ripht_build::{
     BuildActivationMode, BuildSapi, BuildStore, BuildStoreError, BuildTree, PackageSourcePolicy,
-    RuntimeRecipe, StaticPhpCliPlatformInputs, materialize_static_php_cli_prefix,
-    read_static_php_cli_output, source_build_lock,
+    RuntimeRecipe, static_php_cli,
 };
 use ripht_host::PhpBuild;
 use ripht_runtime_manifest::{
@@ -104,9 +103,9 @@ fn stage_artifact(root: &Path, artifact: &Path) {
         .unwrap();
     let provider =
         ProviderPin::new("static-php-cli", PROVIDER_VERSION, target, "e".repeat(64)).unwrap();
-    let output = read_static_php_cli_output(&recipe, &workspace).unwrap();
-    let build_lock = source_build_lock(&recipe, output, provider).unwrap();
-    let prefix = materialize_static_php_cli_prefix(
+    let output = static_php_cli::read_output(&recipe, &workspace).unwrap();
+    let build_lock = static_php_cli::source_build_lock(&recipe, output, provider).unwrap();
+    let prefix = static_php_cli::materialize_prefix(
         &recipe,
         &build_lock,
         &workspace,
@@ -174,19 +173,19 @@ fn probe_script(modules: &[&str]) -> String {
     format!("#!/bin/sh\nprintf '%s' '{profile}'\n")
 }
 
-fn platform_inputs(root: &Path) -> StaticPhpCliPlatformInputs {
+fn platform_inputs(root: &Path) -> static_php_cli::PlatformInputs {
     if cfg!(target_os = "macos") {
         let compiler_rt = root.join("libclang_rt.osx.a");
         write_archive(&compiler_rt, &["builtins.o"]);
 
-        StaticPhpCliPlatformInputs::MacOs {
+        static_php_cli::PlatformInputs::MacOs {
             compiler_sha256: "a".repeat(64),
             sdk_sha256: "b".repeat(64),
             compiler_rt_sha256: format!("{:x}", Sha256::digest(fs::read(&compiler_rt).unwrap())),
             compiler_rt,
         }
     } else {
-        StaticPhpCliPlatformInputs::Linux {
+        static_php_cli::PlatformInputs::Linux {
             compiler_sha256: "a".repeat(64),
         }
     }

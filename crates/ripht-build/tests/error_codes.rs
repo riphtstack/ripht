@@ -212,8 +212,7 @@ fn publication_dispositions_have_stable_codes() {
 mod assembly {
     use ripht_build::{
         BuildTreeError, RuntimeBuildLockJsonError, RuntimeBuildLockProfileError,
-        RuntimeRecipeError, RuntimeRecipeJsonError, StaticPhpCliLicenseError,
-        StaticPhpCliPrefixError,
+        RuntimeRecipeError, RuntimeRecipeJsonError, static_php_cli,
     };
     use ripht_runtime_manifest::{
         ArtifactReferenceError, LicenseManifestJsonError, RuntimeProfileError,
@@ -247,7 +246,7 @@ mod assembly {
                 "build_failed",
             ),
             (
-                BuildTreeError::Prefix(StaticPhpCliPrefixError::Recipe(recipe_error())),
+                BuildTreeError::Prefix(static_php_cli::PrefixError::Recipe(recipe_error())),
                 "prefix_invalid",
             ),
             (
@@ -288,7 +287,9 @@ mod assembly {
                 "build_failed",
             ),
             (
-                BuildTreeError::Licenses(StaticPhpCliLicenseError::RuntimeProfile(profile_error())),
+                BuildTreeError::Licenses(static_php_cli::LicenseError::RuntimeProfile(
+                    profile_error(),
+                )),
                 "license_invalid",
             ),
             (

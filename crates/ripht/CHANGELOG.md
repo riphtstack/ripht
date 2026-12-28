@@ -6,6 +6,49 @@
 
 - `App::discover` takes a path of only spaces as a directory with that name, not
   as the current directory. An empty path is still the current directory.
+- Runtime manifest and build store renames:
+  - `RIPHT_RUNTIME_STORE` / `[runtime] store` -> `RIPHT_BUILD_STORE` /
+    `[build] store`.
+  - `RuntimeProfileMetadata` -> `RuntimeProfile`;
+    `RUNTIME_PROFILE_METADATA_SCHEMA_VERSION` ->
+    `RUNTIME_PROFILE_SCHEMA_VERSION`; `RuntimeProfile::new` takes
+    `RuntimeProfileInput`; `RuntimeProfileMetadata::validate` ->
+    `ensure_valid`; `RuntimeTargetTriple::triple` -> `as_str` (plus `Display`
+    and `AsRef<str>`).
+  - `RuntimeLicenseManifest::{validate, validate_runtime_profile,
+    validate_bundle}` -> `{ensure_valid, ensure_runtime_profile,
+    ensure_notices}`; `LicenseBundleError` -> `LicenseNoticesError`.
+  - `check_php_release` -> `ensure_php_release`; `check_prefix_release` ->
+    `ensure_prefix_release`; `windows_crt_static_required` ->
+    `ensure_windows_crt_static`; `libphp_archives_cli_sapi` ->
+    `libphp_contains_cli_sapi`; `docs_rs_enabled` -> `is_docs_rs`;
+    `validate_runtime_prefix` -> `ensure_php_prefix`; `GenerateError` ->
+    `LinkPlanGenerateError`.
+  - `RESOLVED_BUILD_LOCK_SCHEMA_VERSION` -> `RUNTIME_BUILD_LOCK_SCHEMA_VERSION`;
+    unified `RuntimeBuildLock::new(recipe, provider, built_extensions,
+    artifacts)`; `RuntimeBuildLock::resolved_extensions` -> `built_extensions`;
+    `RuntimeBuildLock::{validate, validate_recipe, validate_runtime_profile}` ->
+    `{ensure_valid, ensure_recipe, ensure_runtime_profile}`;
+    `RuntimeRecipe::validate` -> `ensure_valid`; `ApplicationCache::verify` ->
+    `ensure_valid`.
+  - `BuildStore::gc` -> `clean(BuildCleanMode::{Apply, DryRun})`;
+    `RuntimeGcReport` -> `BuildCleanReport` (`retired` -> `removed`, `dry_run`
+    -> `mode`); `RuntimeGc*` -> `BuildClean*` / `BuildKeepReason` /
+    `KeptBuild` / `CleanLeftover` / `CleanLeftoverOutcome`.
+  - `BuildStore::install(source, Option<mode>)` -> `install(source)` plus
+    `#[cfg(unix)] install_and_activate(source, mode)`.
+  - `BuildStore::{acquire_lease, acquire_named, acquire_build, acquire_default,
+    lease_worker, generation_path}` -> `{lease_current, lease_named,
+    lease_build, lease_default, lease_build_worker, build_path}`.
+  - `Runtime*` publication/selection/verification types -> `Build*`
+    (`BuildActivationMode`, `BuildPublicationOutcome`,
+    `BuildPublicationDisposition`, `BuildPublicationInputsError`,
+    `BuildPublicationStoreError`, `BuildVerificationMode`,
+    `BuildSelectDisposition`, `BuildSelectOutcome`, `BuildTreeError`,
+    `ensure_build_publication_inputs`), and error codes `runtime_*` ->
+    `build_*`.
+  - Surviving `static-php-cli` APIs re-exported under `ripht::build::static_php_cli`
+    (with the repeated `StaticPhpCli` prefix dropped).
 
 ### Removed
 

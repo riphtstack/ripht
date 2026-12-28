@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use ripht_build::{
     BuildSapi, PackageSourcePolicy, ResolvedArtifact, ResolvedArtifactKind, RuntimeBuildLock,
-    RuntimeRecipe, StaticPhpCliLicenseError, ingest_static_php_cli_licenses,
+    RuntimeRecipe, static_php_cli,
 };
 use ripht_runtime_manifest::{
     BuiltExtensions, ExtensionInputs, ProviderPin, RuntimeArtifactDigests, RuntimeArtifacts,
@@ -142,7 +142,7 @@ fn import_binds_sorted_artifacts_and_copies_only_verified_notices() {
     let fixture = Fixture::new();
     fixture.write_valid_export();
 
-    let manifest = ingest_static_php_cli_licenses(
+    let manifest = static_php_cli::ingest_licenses(
         &fixture.build_lock,
         &fixture.profile,
         &fixture.provider(),
@@ -172,14 +172,14 @@ fn import_rejects_missing_unexpected_and_duplicate_summary_artifacts() {
         json!({"php-src": {"license": "PHP-3.01"}}),
     );
     assert!(matches!(
-        ingest_static_php_cli_licenses(
+        static_php_cli::ingest_licenses(
             &missing.build_lock,
             &missing.profile,
             &missing.provider(),
             &missing.destination(),
         )
         .unwrap_err(),
-        StaticPhpCliLicenseError::MissingArtifact { artifact } if artifact == "zlib"
+        static_php_cli::LicenseError::MissingArtifact { artifact } if artifact == "zlib"
     ));
 
     let unexpected = Fixture::new();
@@ -192,14 +192,14 @@ fn import_rejects_missing_unexpected_and_duplicate_summary_artifacts() {
         }),
     );
     assert!(matches!(
-        ingest_static_php_cli_licenses(
+        static_php_cli::ingest_licenses(
             &unexpected.build_lock,
             &unexpected.profile,
             &unexpected.provider(),
             &unexpected.destination(),
         )
         .unwrap_err(),
-        StaticPhpCliLicenseError::UnexpectedArtifact { artifact } if artifact == "sqlite"
+        static_php_cli::LicenseError::UnexpectedArtifact { artifact } if artifact == "sqlite"
     ));
 
     let duplicate = Fixture::new();
@@ -209,14 +209,14 @@ fn import_rejects_missing_unexpected_and_duplicate_summary_artifacts() {
     )
     .unwrap();
     assert!(matches!(
-        ingest_static_php_cli_licenses(
+        static_php_cli::ingest_licenses(
             &duplicate.build_lock,
             &duplicate.profile,
             &duplicate.provider(),
             &duplicate.destination(),
         )
         .unwrap_err(),
-        StaticPhpCliLicenseError::DuplicateArtifact { artifact } if artifact == "php-src"
+        static_php_cli::LicenseError::DuplicateArtifact { artifact } if artifact == "php-src"
     ));
 }
 
@@ -226,42 +226,42 @@ fn import_rejects_empty_stale_and_multiple_notice_files() {
     missing.write_valid_export();
     fs::remove_file(missing.provider().join("zlib_LICENSE.txt")).unwrap();
     assert!(matches!(
-        ingest_static_php_cli_licenses(
+        static_php_cli::ingest_licenses(
             &missing.build_lock,
             &missing.profile,
             &missing.provider(),
             &missing.destination(),
         )
         .unwrap_err(),
-        StaticPhpCliLicenseError::MissingNotice { .. }
+        static_php_cli::LicenseError::MissingNotice { .. }
     ));
 
     let empty = Fixture::new();
     empty.write_valid_export();
     fs::write(empty.provider().join("zlib_LICENSE.txt"), b"").unwrap();
     assert!(matches!(
-        ingest_static_php_cli_licenses(
+        static_php_cli::ingest_licenses(
             &empty.build_lock,
             &empty.profile,
             &empty.provider(),
             &empty.destination(),
         )
         .unwrap_err(),
-        StaticPhpCliLicenseError::EmptyNotice { .. }
+        static_php_cli::LicenseError::EmptyNotice { .. }
     ));
 
     let stale = Fixture::new();
     stale.write_valid_export();
     fs::write(stale.provider().join("sqlite_LICENSE.txt"), b"stale").unwrap();
     assert!(matches!(
-        ingest_static_php_cli_licenses(
+        static_php_cli::ingest_licenses(
             &stale.build_lock,
             &stale.profile,
             &stale.provider(),
             &stale.destination(),
         )
         .unwrap_err(),
-        StaticPhpCliLicenseError::UnexpectedProviderFile { .. }
+        static_php_cli::LicenseError::UnexpectedProviderFile { .. }
     ));
 
     let multiple = Fixture::new();
@@ -273,14 +273,14 @@ fn import_rejects_empty_stale_and_multiple_notice_files() {
     )
     .unwrap();
     assert!(matches!(
-        ingest_static_php_cli_licenses(
+        static_php_cli::ingest_licenses(
             &multiple.build_lock,
             &multiple.profile,
             &multiple.provider(),
             &multiple.destination(),
         )
         .unwrap_err(),
-        StaticPhpCliLicenseError::MultipleNoticesUnsupported { .. }
+        static_php_cli::LicenseError::MultipleNoticesUnsupported { .. }
     ));
 }
 
@@ -296,14 +296,14 @@ fn import_rejects_symlinked_notices() {
     symlink("php-src_LICENSE.txt", &notice).unwrap();
 
     assert!(matches!(
-        ingest_static_php_cli_licenses(
+        static_php_cli::ingest_licenses(
             &fixture.build_lock,
             &fixture.profile,
             &fixture.provider(),
             &fixture.destination(),
         )
         .unwrap_err(),
-        StaticPhpCliLicenseError::UnsafeProviderPath { .. }
+        static_php_cli::LicenseError::UnsafeProviderPath { .. }
     ));
 }
 
@@ -316,14 +316,14 @@ fn import_rejects_hard_linked_summary_and_notices() {
     fs::hard_link(&summary_path, &summary_alias).unwrap();
 
     assert!(matches!(
-        ingest_static_php_cli_licenses(
+        static_php_cli::ingest_licenses(
             &summary.build_lock,
             &summary.profile,
             &summary.provider(),
             &summary.destination(),
         )
         .unwrap_err(),
-        StaticPhpCliLicenseError::UnsafeProviderPath { .. }
+        static_php_cli::LicenseError::UnsafeProviderPath { .. }
     ));
 
     let notice = Fixture::new();
@@ -333,14 +333,14 @@ fn import_rejects_hard_linked_summary_and_notices() {
     fs::hard_link(&notice_path, &notice_alias).unwrap();
 
     assert!(matches!(
-        ingest_static_php_cli_licenses(
+        static_php_cli::ingest_licenses(
             &notice.build_lock,
             &notice.profile,
             &notice.provider(),
             &notice.destination(),
         )
         .unwrap_err(),
-        StaticPhpCliLicenseError::UnsafeProviderPath { .. }
+        static_php_cli::LicenseError::UnsafeProviderPath { .. }
     ));
 }
 
@@ -365,25 +365,25 @@ fn import_rejects_foreign_profile_and_existing_destination() {
     })
     .unwrap();
     assert!(matches!(
-        ingest_static_php_cli_licenses(
+        static_php_cli::ingest_licenses(
             &fixture.build_lock,
             &foreign_profile,
             &fixture.provider(),
             &fixture.destination(),
         )
         .unwrap_err(),
-        StaticPhpCliLicenseError::BuildLockMismatch { .. }
+        static_php_cli::LicenseError::BuildLockMismatch { .. }
     ));
 
     fs::create_dir(fixture.destination()).unwrap();
     assert!(matches!(
-        ingest_static_php_cli_licenses(
+        static_php_cli::ingest_licenses(
             &fixture.build_lock,
             &fixture.profile,
             &fixture.provider(),
             &fixture.destination(),
         )
         .unwrap_err(),
-        StaticPhpCliLicenseError::DestinationExists { .. }
+        static_php_cli::LicenseError::DestinationExists { .. }
     ));
 }

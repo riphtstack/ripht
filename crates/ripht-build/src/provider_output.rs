@@ -84,7 +84,7 @@ pub enum ProviderOutputError {
     /// Provider output was validated against another recipe.
     #[error("provider output belongs to another runtime recipe")]
     RecipeMismatch,
-    /// Provider output came from another Static PHP CLI release.
+    /// Provider output came from another static-php-cli release.
     #[error("provider version mismatch: expected {expected:?}, found {found:?}")]
     ProviderVersionMismatch {
         /// Provider version.

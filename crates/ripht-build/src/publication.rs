@@ -332,7 +332,7 @@ impl BuildPublicationStoreError {
 
 /// A publication failure, preserving the caller's validation error type.
 #[derive(Debug, Error)]
-enum RuntimePublicationError<E> {
+enum BuildPublicationError<E> {
     #[error(transparent)]
     Store(#[from] BuildPublicationStoreError),
 
@@ -422,7 +422,7 @@ impl BuildPublicationStore {
         validator: V,
         acquisition: Acquisition,
         lock_wait: LockWait,
-    ) -> Result<BuildPublisher<V>, RuntimePublicationError<E>>
+    ) -> Result<BuildPublisher<V>, BuildPublicationError<E>>
     where
         V: FnMut(&Path) -> Result<BuildId, E>,
     {
@@ -661,7 +661,7 @@ where
         &mut self,
         stage: BuildStage,
         mode: BuildActivationMode,
-    ) -> Result<BuildPublicationOutcome, RuntimePublicationError<E>> {
+    ) -> Result<BuildPublicationOutcome, BuildPublicationError<E>> {
         self.publish_inner(stage, Some(mode))
     }
 
@@ -674,7 +674,7 @@ where
     fn publish_without_activation(
         &mut self,
         stage: BuildStage,
-    ) -> Result<BuildPublicationOutcome, RuntimePublicationError<E>> {
+    ) -> Result<BuildPublicationOutcome, BuildPublicationError<E>> {
         self.publish_inner(stage, None)
     }
 
@@ -682,7 +682,7 @@ where
         &mut self,
         mut stage: BuildStage,
         mode: Option<BuildActivationMode>,
-    ) -> Result<BuildPublicationOutcome, RuntimePublicationError<E>> {
+    ) -> Result<BuildPublicationOutcome, BuildPublicationError<E>> {
         self.verify_lock_binding()?;
         self.verify_stage_ownership(&stage)?;
         validate_tree_shape(stage.path())?;
@@ -843,7 +843,7 @@ where
         })
     }
 
-    fn recover(&mut self) -> Result<(), RuntimePublicationError<E>> {
+    fn recover(&mut self) -> Result<(), BuildPublicationError<E>> {
         self.verify_lock_binding()?;
         let transactions = self.root.join(TRANSACTIONS_DIRECTORY);
         let transactions_directory = open_child_directory(
@@ -910,7 +910,7 @@ where
         transaction: &PublicationTransaction,
         intent: &PublicationIntent,
         intent_binding: &PublicationIntentBinding,
-    ) -> Result<(), RuntimePublicationError<E>> {
+    ) -> Result<(), BuildPublicationError<E>> {
         self.verify_lock_binding()?;
         transaction.verify_binding()?;
         intent_binding.verify(&transaction.directory)?;
@@ -1050,7 +1050,7 @@ where
         generation: &BuildId,
         previous: Option<&BuildId>,
         replace_current: bool,
-    ) -> Result<(), RuntimePublicationError<E>> {
+    ) -> Result<(), BuildPublicationError<E>> {
         let observed = match self.acquisition {
             Acquisition::Strict => match self.current_generation()? {
                 Some(current) => CurrentPointer::Names(current),
@@ -1083,7 +1083,7 @@ where
     }
 
     /// Returns the current generation after revalidating its complete runtime tree.
-    fn current_generation(&mut self) -> Result<Option<BuildId>, RuntimePublicationError<E>> {
+    fn current_generation(&mut self) -> Result<Option<BuildId>, BuildPublicationError<E>> {
         self.verify_lock_binding()?;
         let current = self.root.join(CURRENT_POINTER);
 
@@ -1149,10 +1149,10 @@ where
         Ok(Some(generation))
     }
 
-    fn validate(&mut self, path: &Path) -> Result<BuildId, RuntimePublicationError<E>> {
+    fn validate(&mut self, path: &Path) -> Result<BuildId, BuildPublicationError<E>> {
         self.verify_root_binding()?;
         let result =
-            (self.validator)(path).map_err(|source| RuntimePublicationError::Validation {
+            (self.validator)(path).map_err(|source| BuildPublicationError::Validation {
                 path: path.to_path_buf(),
                 source,
             })?;
@@ -1481,7 +1481,7 @@ struct Selection {
 
 /// Why a selection did not happen.
 enum SelectionFailure<E> {
-    Publication(RuntimePublicationError<E>),
+    Publication(BuildPublicationError<E>),
     IdentityMismatch { actual: BuildId },
 }
 
@@ -1491,8 +1491,8 @@ impl<E> From<BuildPublicationStoreError> for SelectionFailure<E> {
     }
 }
 
-impl<E> From<RuntimePublicationError<E>> for SelectionFailure<E> {
-    fn from(error: RuntimePublicationError<E>) -> Self {
+impl<E> From<BuildPublicationError<E>> for SelectionFailure<E> {
+    fn from(error: BuildPublicationError<E>) -> Self {
         Self::Publication(error)
     }
 }
