@@ -513,7 +513,7 @@ async fn framing_version_generation_and_message_failures_are_typed_and_bounded()
         let v2_frame = raw_exchange(
             &credentials,
             json!({
-                "version": 3,
+                "version": 2,
                 "generation": generation().get(),
                 "client": {"pid": std::process::id(), "start_token": 1},
                 "sequence": 1,
