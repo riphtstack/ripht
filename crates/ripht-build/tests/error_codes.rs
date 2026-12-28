@@ -2,8 +2,8 @@ use std::io;
 use std::path::PathBuf;
 
 use ripht_build::{
-    BuildId, BuildSelectorError, BuildState, BuildStoreError, RuntimeGcKeepReason,
-    RuntimeGcLeftoverOutcome, RuntimePublicationDisposition, RuntimePublicationStoreError,
+    BuildId, BuildState, BuildStoreError, RuntimeGcKeepReason, RuntimeGcLeftoverOutcome,
+    RuntimePublicationDisposition, RuntimePublicationStoreError,
 };
 
 type StoreError = BuildStoreError<io::Error>;
@@ -86,10 +86,6 @@ fn store_errors() -> Vec<(StoreError, &'static str)> {
         (
             BuildStoreError::Digest(BuildId::parse("x").unwrap_err()),
             "runtime_tree_invalid",
-        ),
-        (
-            BuildStoreError::Selector(BuildSelectorError::Length { length: 1 }),
-            "selector_invalid",
         ),
         (
             BuildStoreError::NotFound {

@@ -571,10 +571,6 @@ pub enum BuildStoreError<E> {
     #[error(transparent)]
     Digest(#[from] BuildIdError),
 
-    /// A selector is malformed.
-    #[error(transparent)]
-    Selector(#[from] BuildSelectorError),
-
     /// No generation matches the selector.
     #[error("no runtime generation matches `{selector}`")]
     NotFound {
@@ -714,7 +710,6 @@ impl<E> BuildStoreError<E> {
         "runtime_not_ready",
         "runtime_tree_invalid",
         "selector_ambiguous",
-        "selector_invalid",
         "store_busy",
         "store_failed",
         "store_unsupported",
@@ -728,7 +723,6 @@ impl<E> BuildStoreError<E> {
             #[cfg(any(unix, windows))]
             Self::Identity { .. } => "runtime_tree_invalid",
             Self::Digest(_) => "runtime_tree_invalid",
-            Self::Selector(_) => "selector_invalid",
             Self::NotFound { .. } | Self::BuildMissing { .. } => "runtime_not_found",
             Self::BuildNotFound { .. } => "build_not_found",
             Self::BuildNameReserved { .. } => "build_name_reserved",
