@@ -161,11 +161,6 @@ impl ServerVars {
         self
     }
 
-    /// Returns the number of `$_SERVER` entries currently recorded.
-    pub fn len(&self) -> usize {
-        self.vars.len()
-    }
-
     /// Iterates over the recorded `$_SERVER` `(key, value)` pairs in insertion
     /// order.
     pub fn iter(&self) -> impl Iterator<Item = &(String, Vec<u8>)> {
@@ -601,7 +596,7 @@ mod tests {
             .request_uri("/test")
             .query_string("foo=bar");
 
-        assert_eq!(vars.len(), 3);
+        assert_eq!(vars.iter().count(), 3);
         assert_eq!(vars.get_request_method(), Some(b"POST".as_slice()));
         assert_eq!(vars.get_query_string(), Some(b"foo=bar".as_slice()));
     }

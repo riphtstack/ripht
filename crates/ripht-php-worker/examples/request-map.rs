@@ -30,7 +30,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }))?;
 
-    println!("{}", execution_context(&frame)?);
+    for (name, value) in execution_context(&frame)?.server_vars() {
+        println!("{name} = {}", String::from_utf8_lossy(value));
+    }
 
     Ok(())
 }
