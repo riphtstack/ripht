@@ -8,11 +8,11 @@ use std::thread;
 use std::time::Duration;
 
 use ripht_build::{
-    BuildEntry, BuildId, BuildName, BuildPublicationStore, BuildSelection, BuildSelector,
-    BuildSelectorError, BuildState, BuildStore, BuildStoreError, BuildVerification, CurrentBuild,
-    RuntimeActivationMode, RuntimeGcKeepReason, RuntimeGcLeftoverOutcome, RuntimeGcOptions,
-    RuntimePublicationDisposition, RuntimePublicationStoreError, RuntimeSelectDisposition,
-    RuntimeVerification, TreeIdentityError, UnsupportedKind,
+    BuildEntry, BuildId, BuildName, BuildSelection, BuildSelector, BuildSelectorError, BuildState,
+    BuildStore, BuildStoreError, BuildVerification, CurrentBuild, RuntimeActivationMode,
+    RuntimeGcKeepReason, RuntimeGcLeftoverOutcome, RuntimeGcOptions, RuntimePublicationDisposition,
+    RuntimePublicationStoreError, RuntimeSelectDisposition, RuntimeVerification, TreeIdentityError,
+    UnsupportedKind,
 };
 use sha2::{Digest, Sha256};
 
@@ -516,16 +516,17 @@ fn snapshot_into(root: &Path, path: &Path, lines: &mut Vec<String>) {
     }
 }
 
-fn hold_publisher(
-    root: &Path,
-) -> ripht_build::BuildPublisher<impl FnMut(&Path) -> io::Result<BuildId>> {
-    BuildPublicationStore::open(root)
-        .unwrap()
-        .try_publisher(|path: &Path| {
-            BuildId::parse(canonical_digest(path))
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-        })
-        .unwrap()
+/// Takes the store's publication lock, as a running install does.
+fn hold_publication_lock(root: &Path) -> File {
+    fs::create_dir_all(root).unwrap();
+    let lock = File::options()
+        .append(true)
+        .create(true)
+        .open(root.join(".publication.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+
+    lock
 }
 
 fn retry_busy<T>(mut operation: impl FnMut() -> Result<T, StoreError>) -> Result<T, StoreError> {
@@ -661,7 +662,7 @@ fn list_show_and_lease_work_while_a_publisher_holds_the_lock() {
     let store = store(&root);
     let current = install_current(&store, &source(&scratch, "held"));
     let other = install_unselected(&store, &source(&scratch, "other"));
-    let publisher = hold_publisher(&root);
+    let lock = hold_publication_lock(&root);
 
     let listing = store.list(RuntimeVerification::Full).unwrap();
 
@@ -702,7 +703,7 @@ fn list_show_and_lease_work_while_a_publisher_holds_the_lock() {
         );
     }
 
-    drop(publisher);
+    drop(lock);
     store.select(&selector(&current)).unwrap();
 }
 
@@ -743,16 +744,9 @@ fn reading_never_creates_recovers_or_deletes_anything() {
     let live_store = self::store(&live);
     install_current(&live_store, &source(&scratch, "live"));
 
-    let orphan_stage = {
-        let publisher = hold_publisher(&live);
-        let stage = publisher.create_stage().unwrap();
-        let path = stage.path().to_path_buf();
-
-        fs::write(path.join("partial"), b"partial").unwrap();
-        std::mem::forget(stage);
-
-        path
-    };
+    let orphan_stage = live.join("staging/.stage-abandoned");
+    fs::create_dir(&orphan_stage).unwrap();
+    fs::write(orphan_stage.join("partial"), b"partial").unwrap();
     let transaction = write_transaction(
         &live,
         ".txn-unfinished",
@@ -1089,9 +1083,12 @@ fn schema_one_intents_are_recovered_as_activating() {
 
     fs::rename(&staged, transaction.join("stage")).unwrap();
 
-    let mut publisher = hold_publisher(&root);
+    store(&root).gc(RuntimeGcOptions::default()).unwrap();
 
-    assert_eq!(publisher.current().unwrap(), Some(generation));
+    assert_eq!(
+        current_target(&root),
+        PathBuf::from("generations").join(generation.as_str())
+    );
     assert!(!transaction.exists());
 }
 
@@ -1891,14 +1888,14 @@ fn the_publisher_lock_is_not_held_while_the_source_is_built() {
         store.select(&selector(&current)).unwrap();
         store.gc(RuntimeGcOptions { dry_run: true }).unwrap();
         store.list(RuntimeVerification::Structural).unwrap();
-        drop(hold_publisher(&root));
+        drop(hold_publication_lock(&root));
     }
 
     write_runtime(&building, "finished");
     store
         .install(&building, Some(RuntimeActivationMode::ReplaceCurrent))
         .unwrap();
-    drop(hold_publisher(&root));
+    drop(hold_publication_lock(&root));
 }
 
 #[test]
@@ -1978,7 +1975,7 @@ fn concurrent_select_gc_and_lease_keep_the_store_consistent() {
 /// Two installers of the same content converge on one winner instead of a
 /// loser failing at once.
 ///
-/// `hold_publisher` takes the store-wide lock before either installer starts,
+/// `hold_publication_lock` takes the store-wide lock before either installer starts,
 /// so both `install` calls are guaranteed to find it contended: the bounded
 /// backoff `install` retries with is what lets them wait it out instead of
 /// racing a lock that might already be free by the time they try it.
@@ -1988,7 +1985,7 @@ fn two_installers_of_the_same_generation_both_succeed() {
     let root = scratch.path().join("store");
     let store = store(&root);
     let tree = source(&scratch, "race");
-    let held = hold_publisher(&root);
+    let held = hold_publication_lock(&root);
 
     let outcomes = thread::scope(|scope| {
         let first = scope.spawn(|| store.install(&tree, None));

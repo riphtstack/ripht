@@ -226,7 +226,6 @@ pub fn accepts_runtime_build(
     _: ripht::build::RuntimeRecipe,
     _: ripht::build::RuntimeBuildLock,
     _: ripht::build::ResolvedArtifactRepresentation,
-    _: ripht::advanced::build::BuildPublicationStore,
     _: ripht::advanced::build::StaticPhpCliPlatformInputs,
 ) {
     let _ = (

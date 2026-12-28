@@ -807,9 +807,9 @@ impl<E> BuildStoreError<E> {
 ///
 /// The store computes each generation's [`BuildId`] from the canonical tree
 /// digest (`tree_sha256`) of the complete tree in lowercase hex. A generation
-/// published directly through [`BuildPublisher`] with a different id is
-/// flagged as [`BuildVerification::IdentityMismatch`] under
-/// [`RuntimeVerification::Full`] and rejected by [`Self::select`].
+/// whose directory carries a different id is flagged as
+/// [`BuildVerification::IdentityMismatch`] under [`RuntimeVerification::Full`]
+/// and rejected by [`Self::select`].
 ///
 /// # Windows differences
 ///
@@ -838,8 +838,6 @@ impl<E> BuildStoreError<E> {
 /// - A worker that outlives its leasing host, for example after `SIGKILL` of
 ///   the host, runs without a lease, and a later collection can retire the
 ///   generation it was started from.
-///
-/// [`BuildPublisher`]: super::BuildPublisher
 pub struct BuildStore<V> {
     root: PathBuf,
     validator: V,
