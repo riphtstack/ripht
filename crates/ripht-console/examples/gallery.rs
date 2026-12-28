@@ -1,10 +1,8 @@
 //! A gallery of every rendered element and widget — run it to SEE the engine in your terminal.
 //!
-//! The PHP prompt library only builds render-INTENTS (the `{v, elements}` wire); the actual drawing
-//! lives here in Rust (`human::render` + `widget.rs`). This example calls the renderer directly, so it
-//! shows the real styled output — colors, glyphs, tables, and the interactive widgets — with no PHP,
-//! no natives, and no reactor. It also animates a spinner and a progress bar in place so you can watch
-//! them move.
+//! This example calls the renderer (`human::render`) directly, so it shows the real styled output —
+//! colors, glyphs, tables, and the interactive widgets — with no PHP and no session. It also animates a
+//! spinner and a progress bar in place so you can watch them move.
 //!
 //! Run:
 //!   cargo run -p ripht-console --example gallery
@@ -23,7 +21,7 @@ use ripht_console::theme::{Brand, Depth, Glyphs, Ground, Theme};
 fn main() {
     let ascii = std::env::args().any(|arg| arg == "ascii");
     let viewport = if ascii {
-        // The fallback a dumb terminal or a pipe gets: ASCII glyphs, no color.
+        // What a terminal with no color and a locale that isn't UTF-8 gets.
         Viewport {
             theme: Theme::new(Depth::Basic, Glyphs::Ascii, Ground::Dark, Brand::default()),
             color: false,
@@ -46,13 +44,13 @@ fn main() {
 /// at a representative state.
 fn gallery() -> Vec<Element> {
     vec![
-        Element::title("Ripht Console — gallery"),
+        Element::title("Ripht Console gallery"),
         Element::section("Report elements"),
         Element::facts(
             Some("build"),
             [
-                ("version", "0.3.0-beta.1"),
-                ("php", "8.5.12"),
+                ("version", env!("CARGO_PKG_VERSION")),
+                ("php", "8.5.14"),
                 ("target", "aarch64-apple-darwin"),
             ],
         ),
@@ -70,10 +68,10 @@ fn gallery() -> Vec<Element> {
                 ],
                 vec![
                     Text::new("pdo_mysql"),
-                    Text::new("8.5.12"),
+                    Text::new("8.5.14"),
                     Text::new("0.4M"),
                 ],
-                vec![Text::new("opcache"), Text::new("8.5.12"), Text::new("1.2M")],
+                vec![Text::new("opcache"), Text::new("8.5.14"), Text::new("1.2M")],
             ],
             hidden: 4,
         },

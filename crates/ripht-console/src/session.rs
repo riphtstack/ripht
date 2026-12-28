@@ -911,9 +911,8 @@ fn decode_env(value: Value) -> Result<EnvSnapshot, String> {
     }))
 }
 
-/// Decodes a brand in the shape of PHP `Ripht\Console\Theme\Brand`: `{accent: {dark, light}, marks}`,
-/// each ground a `{rule, mark, accent}` ramp of `{rgb, indexed}` swatches, each mark a
-/// `{unicode, ascii}` glyph.
+/// Decodes a brand, `{accent: {dark, light}, marks}`: each ground a `{rule, mark, accent}` ramp of
+/// `{rgb, indexed}` swatches, each mark a `{unicode, ascii}` glyph.
 fn decode_brand(value: Value) -> Result<Brand, String> {
     let mut brand = object(value, "brand")?;
 
@@ -1045,9 +1044,9 @@ fn finish(fields: Map<String, Value>, field: &str) -> Result<(), String> {
     }
 }
 
-/// Encodes a terminal event in the shape of the PHP `Ripht\Console\Terminal` event classes, or `None`
-/// for an event PHP has no shape for. The session requests no mouse, focus, or paste reporting, so only
-/// keys and resizes arrive; a key release (reported only with keyboard enhancements) is dropped.
+/// Encodes a terminal event as an event frame's `event` object, or `None` for an event the wire has no
+/// shape for. The session requests no mouse, focus, or paste reporting, so only keys and resizes
+/// arrive; a key release (reported only with keyboard enhancements) is dropped.
 fn encode_event(event: &TerminalEvent) -> Option<Value> {
     match event {
         TerminalEvent::Key(key) if key.kind() != TerminalKeyEventKind::Release => {
@@ -1078,7 +1077,7 @@ fn encode_event(event: &TerminalEvent) -> Option<Value> {
     }
 }
 
-/// The PHP `KeyCode` case for a named key, lowercased, or `None` when PHP has no case for it.
+/// The `code` a named key is sent with, or `None` for a key the wire has no name for.
 fn named_key(key: TerminalNamedKey) -> Option<&'static str> {
     Some(match key {
         TerminalNamedKey::Enter => "enter",
@@ -2289,7 +2288,7 @@ mod tests {
         );
     }
 
-    // Shared fixture: the PHP console tests send this file verbatim, so this crate keeps it valid.
+    // Shared fixture: ripht-cli's console tests send this file verbatim, so this crate keeps it valid.
     #[test]
     fn the_shared_config_fixture_decodes_to_the_default_brand() {
         let fixture = include_str!("../tests/fixtures/session-config.json");
