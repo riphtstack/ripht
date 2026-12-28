@@ -84,6 +84,10 @@ const CASES: &[Case] = &[
         process_run_refuses_without_a_child_boot,
     ),
     (
+        "every_optional_parameter_has_a_default",
+        every_optional_parameter_has_a_default,
+    ),
+    (
         "preamble_is_consumed_before_php_reads",
         preamble_is_consumed_before_php_reads,
     ),
@@ -636,6 +640,48 @@ fn process_run_refuses_without_a_child_boot(process: EngineProcess) -> CaseResul
     ensure(
         message.contains("--child-entry") && message.contains("ChildBoot::new"),
         || format!("the refusal doesn't say how to name an entry: {value}"),
+    )
+}
+
+/// PHP reads each native's required count from its own table row, so an optional
+/// parameter needs a default there for reflection and named arguments.
+fn every_optional_parameter_has_a_default(process: EngineProcess) -> CaseResult {
+    process.start(cli_config())?;
+
+    let natives = run_json(
+        r#"$natives = array_filter(
+    get_defined_functions()['internal'],
+    static fn (string $name): bool => str_starts_with($name, 'ripht_'),
+);
+$optional = [];
+foreach ($natives as $name) {
+    $function = new ReflectionFunction($name);
+    if ($function->getNumberOfRequiredParameters() > $function->getNumberOfParameters()) {
+        $optional["$name()"] = 'more required than declared';
+    }
+    foreach ($function->getParameters() as $parameter) {
+        if (!$parameter->isOptional()) {
+            continue;
+        }
+        $optional["$name(\${$parameter->getName()})"] = $parameter->isDefaultValueAvailable()
+            ? $parameter->getDefaultValue()
+            : 'no default';
+    }
+}
+echo json_encode(['count' => count($natives), 'optional' => $optional]);"#,
+    )?;
+
+    ensure(
+        natives
+            == serde_json::json!({
+                "count": 27,
+                "optional": {
+                    "ripht_reactor_wait($timeout_ns)": null,
+                    "ripht_fd_poll($timeout_ns)": null,
+                    "ripht_process_run($options)": [],
+                },
+            }),
+        || format!("unexpected parameters: {natives}"),
     )
 }
 

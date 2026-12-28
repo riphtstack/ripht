@@ -286,12 +286,12 @@ pub(crate) fn set_nonblocking(fd: &OwnedFd) -> Result<(), String> {
 /// Sets `FD_CLOEXEC` on an owned descriptor (through `libc::fcntl`, the pattern the
 /// build provider already uses) so it is closed automatically at the next `execve`.
 pub(crate) fn set_cloexec(fd: &OwnedFd) -> Result<(), String> {
-    // SAFETY: `fd` is owned and valid; F_GETFD/F_SETFD only read or modify the
-    // descriptor flags, never memory.
+    // SAFETY: `fd` is open for the call, and F_GETFD only reads its flags.
     let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
     if flags < 0 {
         return Err(format!("fcntl_getfd: {}", std::io::Error::last_os_error()));
     }
+    // SAFETY: `fd` is open for the call, and F_SETFD takes the flags by value.
     if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
         return Err(format!("fcntl_setfd: {}", std::io::Error::last_os_error()));
     }

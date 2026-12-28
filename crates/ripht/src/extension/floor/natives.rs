@@ -33,7 +33,7 @@
 //! without throwing exceptions across FFI. All names and Zend arginfo tables
 //! are `'static` for the process lifetime.
 //!
-//! The 25 functions that access floor state are registered as closure-backed
+//! The 24 functions that access floor state are registered as closure-backed
 //! owned natives in [`register`]; the remaining 3 stateless functions are
 //! static entries in [`FUNCTIONS`].
 
@@ -100,9 +100,8 @@ const fn native(name: &'static CStr, handler: Callback, arginfo: &'static [ArgIn
     // assert above guarantees the return-type row PHP reads first. `handler` has
     // the `Callback` type, which is PHP's `zif_handler` signature. `num_args` is
     // the parameter-row count of that same table. The required count in row 0 is
-    // the caller's to keep at or below that parameter-row count — `ArgInfo` exposes
-    // no fields to check it here; the ripht-php native-registration test reflects
-    // every native and proves it.
+    // the caller's to keep at or below that parameter-row count, since `ArgInfo` has
+    // no public fields to check it here.
     unsafe {
         Function::new_unchecked(
             name.as_ptr(),
@@ -118,7 +117,7 @@ const fn native(name: &'static CStr, handler: Callback, arginfo: &'static [ArgIn
 static WAIT_ARGINFO: [ArgInfo; 3] = [
     ArgInfo::return_type(NativeType::Array, 1),
     ArgInfo::required(c"waiter".as_ptr(), NativeType::String),
-    ArgInfo::nullable(c"timeout_ns".as_ptr(), NativeType::Int, true),
+    ArgInfo::default_null(c"timeout_ns".as_ptr(), NativeType::Int),
 ];
 
 static WATCH_ARGINFO: [ArgInfo; 3] = [
@@ -156,11 +155,10 @@ static NET_CONNECT_RESULT_ARGINFO: [ArgInfo; 2] = [
     ArgInfo::required(c"handle".as_ptr(), NativeType::Int),
 ];
 
-// --- PHP child arginfo (no args: PHP builds the init frame and writes
-//     it over the returned handle) ---
+// --- PHP child arginfo (PHP writes the task over the returned handle) ---
 static PROCESS_RUN_ARGINFO: [ArgInfo; 2] = [
     ArgInfo::return_type(NativeType::Array, 0),
-    ArgInfo::required(c"options".as_ptr(), NativeType::Array),
+    ArgInfo::optional(c"options".as_ptr(), NativeType::Array, c"[]"),
 ];
 
 // --- spawned-children arginfo (one required child pid; hard exit takes none and
@@ -218,7 +216,7 @@ static FD_ARM_ARGINFO: [ArgInfo; 4] = [
 
 static FD_POLL_ARGINFO: [ArgInfo; 2] = [
     ArgInfo::return_type(NativeType::Array, 0),
-    ArgInfo::nullable(c"timeout_ns".as_ptr(), NativeType::Int, true),
+    ArgInfo::default_null(c"timeout_ns".as_ptr(), NativeType::Int),
 ];
 
 static FD_READ_ARGINFO: [ArgInfo; 3] = [
@@ -451,10 +449,10 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
     // --- fd-readiness reactor (ripht_fd_*): int handles, distinct from the
     //     capability ripht_reactor_* family ---
     // SAFETY: `FD_NOARG` is a static of this module built only from
-    // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.
+    // `ArgInfo` constructors.
     unsafe { owned(php, c"ripht_fd_open", &FD_NOARG, with(&reactor, fd_open)) }?;
     // SAFETY: `FD_NOARG` is a static of this module built only from
-    // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -464,7 +462,7 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
         )
     }?;
     // SAFETY: `FD_ARM_ARGINFO` is a static of this module built only from
-    // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -474,7 +472,7 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
         )
     }?;
     // SAFETY: `FD_ONE_INT_ARGINFO` is a static of this module built only from
-    // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -484,7 +482,7 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
         )
     }?;
     // SAFETY: `FD_POLL_ARGINFO` is a static of this module built only from
-    // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -494,7 +492,7 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
         )
     }?;
     // SAFETY: `FD_READ_ARGINFO` is a static of this module built only from
-    // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -504,7 +502,7 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
         )
     }?;
     // SAFETY: `FD_WRITE_ARGINFO` is a static of this module built only from
-    // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -514,7 +512,7 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
         )
     }?;
     // SAFETY: `FD_ONE_INT_ARGINFO` is a static of this module built only from
-    // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -524,7 +522,7 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
         )
     }?;
     // SAFETY: `FD_ONE_INT_ARGINFO` is a static of this module built only from
-    // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -535,7 +533,7 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
     }?;
     // --- std-streaming: a DUP of a process std fd (0/1/2) as a reactor handle ---
     // SAFETY: `STD_STREAM_ARGINFO` is a static of this module built only from
-    // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -602,7 +600,7 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
     }?;
     // --- outbound network: connect in Rust, hand PHP an opaque reactor handle ---
     // SAFETY: `NET_CONNECT_ARGINFO` is a static of this module built only from
-    // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -612,7 +610,7 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
         )
     }?;
     // SAFETY: `NET_CONNECT_RESULT_ARGINFO` is a static of this module built only from
-    // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -623,10 +621,10 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
     }?;
     // --- PHP children, and the self-kill that closes the reactor first on
     //     Windows ---
-    // SAFETY: `PROCESS_RUN_ARGINFO` is a static of this module built only from
-    // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.
     let process_facts = Arc::clone(&facts);
     let process_reactor = Arc::clone(&reactor);
+    // SAFETY: `PROCESS_RUN_ARGINFO` is a static of this module built only from
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -636,7 +634,7 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
         )
     }?;
     // SAFETY: `PROCESS_HARD_EXIT_ARGINFO` is a static of this module built only from
-    // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -650,7 +648,7 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
     let endpoints = floor.duplex();
     let opener = Arc::clone(&reactor);
     // SAFETY: `DUPLEX_OPEN_ARGINFO` is a static of this module built only from
-    // `ArgInfo::return_type` and `ArgInfo::required` rows.
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -664,7 +662,7 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
     //     facts and captured by both natives ---
     let mint_state = Arc::clone(&facts);
     // SAFETY: `FP_MINT_ARGINFO` is a static of this module built only from
-    // `ArgInfo::return_type` and `ArgInfo::required` rows.
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -674,7 +672,7 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
         )
     }?;
     // SAFETY: `FP_VERIFY_ARGINFO` is a static of this module built only from
-    // `ArgInfo::return_type` and `ArgInfo::required` rows.
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -687,7 +685,7 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
     // --- offload jobs: a NAMED Rust job on the floor's pool ---
     let pool = floor.offload();
     // SAFETY: `OFFLOAD_CALL_ARGINFO` is a static of this module built only from
-    // `ArgInfo::return_type` and `ArgInfo::required` rows.
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -728,9 +726,9 @@ where
 ///
 /// # Safety
 ///
-/// `arginfo` must meet [`PhpRegistry::function`]'s arginfo contract: row 0 built by
-/// [`ArgInfo::return_type`] or [`ArgInfo::return_type_nullable`], every later row by
-/// [`ArgInfo::required`] or [`ArgInfo::nullable`] with a process-lifetime name.
+/// `arginfo` must meet the contract of [`PhpRegistry::register_function`]: the
+/// return-type row first, then parameter rows with process-lifetime names, every row
+/// built by an `ArgInfo` constructor.
 unsafe fn owned(
     php: &mut PhpRegistry<'_>,
     name: &'static CStr,
@@ -892,7 +890,7 @@ fn fd_shutdown_write(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValu
 /// `ripht_std_stream(int $which): array` → `{ok, handle}`
 ///
 /// The request's reactor handle over a standard descriptor — `0`=stdin, `1`=stdout,
-/// `2`=stderr — so `Io` reads and writes it non-blocking and backpressured like any
+/// `2`=stderr — so PHP reads and writes it non-blocking and backpressured like any
 /// socketpair handle. The first ask DUPs the std fd (never touching 0/1/2 themselves),
 /// sets the duplicate non-blocking + CLOEXEC, and registers it; repeated asks return
 /// that handle until it is closed or the request ends ([`Reactor::adopt_std`]). An
@@ -995,7 +993,7 @@ fn process_hard_exit(reactor: &Reactor, _call: &Call<'_>) -> NativeResult<PhpVal
 /// Mints a socketpair, registers the PHP end as an opaque reactor handle, and hands the
 /// other end to the NAMED endpoint's handler on a detached OS thread. The endpoint
 /// registry is generic (name → handler carrying OPAQUE frame bytes); ripht never
-/// interprets a frame's schema — the endpoint set and wire shape are consumer policy.
+/// interprets a frame's schema: the program that registers an endpoint defines it.
 fn duplex_open(
     endpoints: &DuplexEndpoints,
     reactor: &Reactor,
