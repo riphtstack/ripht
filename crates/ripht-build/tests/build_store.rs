@@ -674,6 +674,50 @@ fn install_without_activation_leaves_current_alone_until_select() {
     );
 }
 
+/// A lookup in another process refuses a build whose files change while it reads.
+#[test]
+fn activating_a_finished_build_changes_none_of_its_files() {
+    let scratch = TestDirectory::new("activate-finished");
+    let store = store(&scratch.path().join("store"));
+    let installed = install_unselected(&store, &source(&scratch, "cedar"));
+    let build = store.build_path(&installed);
+    let changed = || {
+        ["", "worker", "prefix", "prefix/lib", "prefix/lib/libphp.a"].map(|path| {
+            let metadata = fs::symlink_metadata(build.join(path)).unwrap();
+
+            (path, metadata.ctime(), metadata.ctime_nsec())
+        })
+    };
+    let finished = changed();
+
+    store.select(&selector(&installed)).unwrap();
+
+    assert_eq!(changed(), finished);
+}
+
+#[test]
+fn a_stray_file_that_appears_during_an_activation_is_ignored() {
+    let scratch = TestDirectory::new("stray-during-activation");
+    let root = scratch.path().join("store");
+    let current = install_current(&store(&root), &source(&scratch, "cedar"));
+    let store = BuildStore::open(&root, |path: &Path| {
+        if path.ends_with(current.as_str()) {
+            fs::write(root.join("generations/.DS_Store"), "stray")?;
+        }
+        ensure_valid_build(path)
+    })
+    .unwrap();
+
+    let replaced = store
+        .install_and_activate(
+            &source(&scratch, "pine"),
+            BuildActivationMode::ReplaceCurrent,
+        )
+        .unwrap();
+
+    assert_eq!(replaced.previous.as_ref(), Some(&current));
+}
+
 #[test]
 fn listing_and_leasing_work_while_a_publisher_holds_the_lock() {
     let scratch = TestDirectory::new("read-while-locked");
