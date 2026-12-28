@@ -338,7 +338,7 @@ fn the_requirements_check_runs_composer_however_it_is_installed() {
         let output = release
             .command(Path::new(env!("CARGO_BIN_EXE_ripht")))
             .env("PATH", path)
-            .args(["ext", "check", "--json", "--app"])
+            .args(["ext", "check", "--json"])
             .arg(app)
             .args(arguments)
             .output()

@@ -578,7 +578,6 @@ fn ext_check_runs_composer_through_the_runtime_php_artifact() {
             "--json",
             "--build-store",
             store.to_str().unwrap(),
-            "--app",
             app.to_str().unwrap(),
             "--composer",
             composer.to_str().unwrap(),
@@ -612,7 +611,6 @@ fn ext_check_runs_composer_through_the_runtime_php_artifact() {
             "--dev",
             "--build-store",
             store.to_str().unwrap(),
-            "--app",
             app.to_str().unwrap(),
             "--composer",
             composer.to_str().unwrap(),
@@ -657,7 +655,6 @@ fn ext_check_runs_composer_from_path_on_the_selected_build() {
             .args(["ext", "check", "--json"])
             .arg("--build-store")
             .arg(&store)
-            .arg("--app")
             .arg(&app)
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
             .env("RIPHT_TEST_PHP_ARGS", temp.path().join("php-args.log"))
@@ -690,7 +687,6 @@ fn ext_check_without_composer_metadata_is_not_applicable() {
             "--json",
             "--build-store",
             store.to_str().unwrap(),
-            "--app",
             app.to_str().unwrap(),
         ])
         .output()
@@ -720,7 +716,6 @@ fn ext_check_json_reports_a_missing_lock() {
             "--json",
             "--build-store",
             store.to_str().unwrap(),
-            "--app",
             app.to_str().unwrap(),
         ])
         .output()
@@ -796,7 +791,6 @@ fn serve_json_redacts_external_composer_diagnostics() {
             "--json",
             "--build-store",
             store.to_str().unwrap(),
-            "--app",
             app.to_str().unwrap(),
             "--composer",
             composer.to_str().unwrap(),
@@ -811,13 +805,7 @@ fn serve_json_redacts_external_composer_diagnostics() {
     );
     assert_eq!(
         report["error"]["next"],
-        serde_json::json!([
-            "ripht",
-            "ext",
-            "check",
-            "--app",
-            app.canonicalize().unwrap()
-        ])
+        serde_json::json!(["ripht", "ext", "check", app.canonicalize().unwrap()])
     );
 }
 

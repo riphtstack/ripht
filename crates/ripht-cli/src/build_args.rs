@@ -90,7 +90,7 @@ pub(crate) struct AddArgs {
     #[arg(value_name = "PATH")]
     pub(crate) path: PathBuf,
     /// Ripht executable linked against the supplied staged PHP build.
-    #[arg(long = "worker", hide_short_help = true, value_name = "PATH")]
+    #[arg(long, hide_short_help = true, value_name = "PATH")]
     pub(crate) ripht: Option<PathBuf>,
     #[command(flatten)]
     pub(crate) options: BuildOptions,
