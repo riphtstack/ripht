@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::time::{Duration, Instant};
 
@@ -191,9 +192,9 @@ D="q\" s\\ d\$ t\t.""#,
                     entry.value().as_os_str().to_str().expect("value"),
                 )
             })
-            .collect::<Vec<_>>();
+            .collect::<BTreeMap<_, _>>();
 
-        assert_eq!(read, expected, "{contents}");
+        assert_eq!(read, expected.iter().copied().collect(), "{contents}");
     }
 }
 
