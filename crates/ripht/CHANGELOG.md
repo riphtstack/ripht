@@ -47,26 +47,46 @@
     `set_trace_selection` -> `set_trace_patterns`; `trace_selection` ->
     `trace_patterns`.
   - `ControlSnapshot` -> `ShutdownSnapshot` (`generation` -> `revision`);
-    `ShutdownPhase::Cancelling` -> `Canceling`; removed `HostSnapshotState` in
-    favor of `ShutdownPhase`.
-  - `RequestOutcome::Cancelled` -> `Canceled`; `HostFact::RequestTrace` ->
-    `RequestTraced`; `PhpExecutionReport::php_success` -> `succeeded`;
-    `WorkerExit::Recycle` -> `Recycled`.
+    `ControlError` -> `ShutdownError`; `ShutdownPhase::Cancelling` ->
+    `Canceling` (`"canceling"`); removed `HostSnapshotState` in favor of
+    `ShutdownPhase`.
+  - `RequestOutcome::Cancelled` -> `Canceled` (`"canceled"`);
+    `HostFact::RequestTrace` -> `RequestTraced` (`request_trace` ->
+    `request_traced`); `PhpExecutionReport::php_success` -> `succeeded`;
+    `WorkerExit::Recycle` -> `Recycled` (`recycle` -> `recycled`);
+    `PoolConfigError::InvalidIdleTimeout` -> `IdleTimeoutRequired`; log field
+    `slot` -> `slot_id`; new field `trace_revision`.
   - `ResolverConfig::{entry -> front_controller, router -> router_script,
-    try_files: Vec<TryFile>}`; `HostRouterConfig::status_route` ->
-    `with_status_path`; `Connection::tls` -> `is_tls`; `HostCalls::handler` ->
-    `register`.
+    try_files: Vec<TryFile>}` (exported `TryFile`);
+    `ResolverBuildError::{Entry* -> FrontController*, RouterNotAFile ->
+    RouterScriptNotAFile, UnsupportedTryFile removed}` and fields `entry` ->
+    `front_controller`, `router` -> `router_script`;
+    `HostRouterConfig::status_route` -> `with_status_path`; `Connection::tls` ->
+    `is_tls`; `HostCalls::handler` -> `register`.
   - Dropped `ManagedService*` prefix in `ripht::host` and
-    `ripht::advanced::managed_service`; `service_endpoint` v3 renames
+    `ripht::advanced::serve::managed_service`; `service_endpoint` v3 renames
     (`ENDPOINT_RUN_ID_ENV`, public `ErrorCode`, `Client::request_stop(Stop)`);
     `child_output::{CancelSignal, OutputWait}`.
+  - `watch` renames: `FilesystemKind` -> `FilesystemEventKind`,
+    `FilesystemEvent::rescan` -> `needs_rescan`, `WatchError` -> `Error`,
+    `WatchMode` -> `Mode`, `FilesystemWatcher::recommended` -> `native`,
+    `WatchChangeKind` -> `ChangeKind`, `WatchChange` -> `Change`, `WatchBatch`
+    -> `Batch` (`events` -> `changes`, `rescan` -> `needs_rescan`),
+    `WatchBatcher` -> `Batcher`.
   - `PhpBuildError` codes renamed from `runtime_*` to `build_*`:
-    `build_file_unavailable`, `build_manifest_invalid`,
-    `build_identity_mismatch`, `build_licenses_invalid`,
-    `build_link_plan_invalid`, `build_from_older_ripht`,
-    `build_from_newer_ripht`, `build_artifact_invalid`, `build_lease_failed`,
-    `build_changed`, `build_target_mismatch`, `build_host_unsupported`,
-    `build_php_unsupported`, `build_worker_failed`.
+    `runtime_file_unavailable` -> `build_file_unavailable`,
+    `runtime_manifest_invalid` -> `build_manifest_invalid`,
+    `runtime_identity_mismatch` -> `build_identity_mismatch`,
+    `runtime_licenses_invalid` -> `build_licenses_invalid`,
+    `runtime_link_plan_invalid` -> `build_link_plan_invalid`,
+    `runtime_built_by_older_ripht` -> `build_from_older_ripht`,
+    `runtime_built_by_newer_ripht` -> `build_from_newer_ripht`,
+    `runtime_artifact_invalid` -> `build_artifact_invalid`,
+    `runtime_lease_failed` -> `build_lease_failed`, `runtime_changed` ->
+    `build_changed`, `runtime_target_mismatch` -> `build_target_mismatch`,
+    `runtime_host_unsupported` -> `build_host_unsupported`,
+    `runtime_php_unsupported` -> `build_php_unsupported`,
+    `runtime_worker_failed` -> `build_worker_failed`.
 - Runtime manifest and build store renames:
   - `RIPHT_RUNTIME_STORE` / `[runtime] store` -> `RIPHT_BUILD_STORE` /
     `[build] store`.
