@@ -1,12 +1,15 @@
 //! Focused facade, ownership, and cache identity contracts.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::num::NonZeroUsize;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use ripht_php_ast::{
     DeclarationKind, DeclarationQuery, JsonSourceAdapter, ProjectSourcePolicy, SourceEngine,
     SourceError, SourceFactKind, SourceFactPolicy, VendorScope, final_expression_range,
+    project_php_files, project_watch_directories,
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -263,6 +266,76 @@ fn build_and_cache_folders_are_skipped_only_directly_below_the_root() {
     ] {
         assert!(!included(&common, path), "{path}");
     }
+}
+
+#[test]
+fn a_folder_that_cant_be_read_is_an_error_beside_the_rest_of_the_index() {
+    let project = TempDir::new().expect("create project");
+    let locked = project.path().join("data");
+    fs::write(project.path().join("App.php"), "<?php final class App {}").expect("write source");
+    fs::create_dir(&locked).expect("create folder");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("lock folder");
+
+    let index = engine().index(project.path(), VendorScope::Exclude, None);
+    let files = project_php_files(
+        project.path(),
+        VendorScope::Exclude,
+        &ProjectSourcePolicy::common(),
+    );
+    let folders = project_watch_directories(
+        project.path(),
+        VendorScope::Exclude,
+        &ProjectSourcePolicy::common(),
+    );
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).expect("unlock folder");
+
+    let index = index.expect("index the readable files");
+    assert_eq!(index.types().len(), 1);
+    assert_eq!(index.errors().len(), 1);
+    assert_eq!(index.errors()[0].file.as_deref(), Some("data"));
+    assert_eq!(
+        index.errors()[0].message,
+        "the folder can't be read: Permission denied (os error 13)"
+    );
+    assert_eq!(files.expect("list files"), [project.path().join("App.php")]);
+    assert_eq!(
+        folders.expect("list folders"),
+        BTreeSet::from([project.path().to_path_buf()])
+    );
+}
+
+#[test]
+fn a_project_below_a_folder_that_cant_be_listed_is_indexed() {
+    let home = TempDir::new().expect("create home");
+    let project = home.path().join("app");
+    fs::create_dir(&project).expect("create project");
+    fs::write(project.join("App.php"), "<?php final class App {}").expect("write source");
+    fs::set_permissions(home.path(), fs::Permissions::from_mode(0o111)).expect("lock home");
+
+    let index = engine().index(&project, VendorScope::Exclude, None);
+    fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).expect("unlock home");
+
+    assert_eq!(index.expect("index the project").types().len(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_whose_name_isnt_utf_8_is_an_error_beside_the_rest_of_the_index() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let project = TempDir::new().expect("create project");
+    let name = std::ffi::OsStr::from_bytes(b"caf\xe9.php");
+    fs::write(project.path().join("App.php"), "<?php final class App {}").expect("write source");
+    fs::write(project.path().join(name), "<?php final class Cafe {}").expect("write source");
+
+    let index = engine()
+        .index(project.path(), VendorScope::Exclude, None)
+        .expect("index the other files");
+
+    assert_eq!(index.types().len(), 1);
+    assert_eq!(index.errors().len(), 1);
+    assert_eq!(index.errors()[0].file.as_deref(), Some("caf\u{fffd}.php"));
+    assert_eq!(index.errors()[0].message, "the file name isn't UTF-8");
 }
 
 #[test]

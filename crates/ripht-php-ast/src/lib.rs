@@ -115,8 +115,8 @@
 //!   [`SourceEngine::parse_file`]), inline expression detection ([`final_expression_range`]), and
 //!   all record/query types.
 //! - **macOS and Linux**: Whole-project indexing (`SourceEngine::index`, `ProjectIndex`,
-//!   `project_php_files`, `project_watch_directories`), where every directory component is opened
-//!   relative to an open directory descriptor without following symbolic links.
+//!   `project_php_files`, `project_watch_directories`). Symbolic links below the root are never
+//!   followed.
 //!
 //! # JSON adapter and REPL helper
 //!

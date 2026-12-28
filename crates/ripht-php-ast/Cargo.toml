@@ -13,7 +13,8 @@ documentation = "https://docs.rs/ripht-php-ast"
 
 [dependencies]
 blake3.workspace = true
-libc.workspace = true
+cap-fs-ext.workspace = true
+cap-std.workspace = true
 mago-allocator.workspace = true
 mago-database.workspace = true
 mago-span.workspace = true

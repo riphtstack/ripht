@@ -1,21 +1,20 @@
 //! Symlink-safe project scanning, parallel parsing, and immutable [`ProjectIndex`] snapshots.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::ffi::{CStr, CString, OsString};
-use std::fs::File;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
-use std::mem::{ManuallyDrop, MaybeUninit};
+use std::mem::ManuallyDrop;
 use std::num::NonZeroUsize;
 use std::ops::Deref;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path, PathBuf};
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
+use cap_std::ambient_authority;
+use cap_std::fs::{Dir, FileType, MetadataExt as _, OpenOptions};
 use rayon::{ThreadPool, prelude::*};
 
-use super::parse_project_file_payload;
 use super::records::SOURCE_SCHEMA_VERSION;
 use super::records::{
     CodeNodeRecord, DeclarationRecord, ParseErrorRecord, ParsePayload, ReferenceRecord,
@@ -23,6 +22,7 @@ use super::records::{
     TypeRecord, VendorScope,
 };
 use super::{MAGO_VERSION, ProjectSourcePolicy, SourceError, SourceFactPolicy};
+use super::{parse_project_file_payload, source_fingerprint};
 
 #[derive(Clone, Debug)]
 pub(crate) struct ProjectIndexCache {
@@ -440,142 +440,152 @@ impl ProjectIndex {
         &self.0.source_facts
     }
 
-    /// Returns all parser, lexer, and per-file read errors recorded while building this snapshot.
+    /// Returns every lexer and parser error, and every file and folder that could not be read.
     pub fn errors(&self) -> &[ParseErrorRecord] {
         &self.0.errors
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct FileIdentity {
-    path: PathBuf,
-    source_fingerprint: String,
-}
-
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct ProjectFile {
-    relative: PathBuf,
-    contents: Vec<u8>,
-    identity: FileIdentity,
-}
-
-#[derive(Clone, Debug)]
-struct PublishedProjectFile {
-    relative: String,
+    identity: SourceFileIdentityRecord,
     contents: Vec<u8>,
 }
 
-#[derive(Clone, Debug)]
-struct ProjectFileError {
-    path: PathBuf,
-    message: String,
-}
-
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct ProjectScan {
     files: Vec<ProjectFile>,
-    file_identities: Vec<FileIdentity>,
     fingerprint: String,
-    errors: Vec<ProjectFileError>,
+    errors: Vec<ParseErrorRecord>,
 }
 
 #[derive(Debug)]
 struct CanonicalRoot {
     path: PathBuf,
-    identity: FilesystemIdentity,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct FilesystemIdentity {
     device: u64,
     inode: u64,
 }
 
-impl FilesystemIdentity {
-    fn from_metadata(metadata: &std::fs::Metadata) -> Self {
-        Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        }
-    }
-}
-
-#[derive(Debug)]
-struct ProjectSourceTree {
+/// The folders and PHP files a [`ProjectSourcePolicy`] lets through, relative to the root.
+struct SourceTree<'a> {
+    vendor_scope: VendorScope,
+    policy: &'a ProjectSourcePolicy,
+    folders: Vec<PathBuf>,
     php_files: Vec<PathBuf>,
-    watch_directories: BTreeSet<PathBuf>,
+    errors: Vec<ParseErrorRecord>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SourceEntryKind {
-    Directory,
-    PhpFile,
-}
+impl<'a> SourceTree<'a> {
+    fn read(
+        root: &CanonicalRoot,
+        vendor_scope: VendorScope,
+        policy: &'a ProjectSourcePolicy,
+    ) -> Result<(Dir, Self), SourceError> {
+        let directory = open_project_root(root)?;
+        let mut tree = Self {
+            vendor_scope,
+            policy,
+            folders: Vec::new(),
+            php_files: Vec::new(),
+            errors: Vec::new(),
+        };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SourceTraversalPoint {
-    BeforeInspection,
-    AfterInspection(SourceEntryKind),
-}
+        tree.walk(&directory, Path::new(""))
+            .map_err(|source| SourceError::Io {
+                operation: "failed to read project root",
+                path: root.path.clone(),
+                source,
+            })?;
 
-struct DirectoryStream(*mut libc::DIR);
-
-impl DirectoryStream {
-    fn open(directory: RawFd) -> io::Result<Self> {
-        // SAFETY: `directory` is borrowed for the duration of this call, and `dup` creates an
-        // independently owned descriptor for `fdopendir`.
-        let duplicate = unsafe { libc::dup(directory) };
-        if duplicate == -1 {
-            return Err(io::Error::last_os_error());
-        }
-
-        // SAFETY: `duplicate` is a valid owned directory descriptor. On success `fdopendir`
-        // takes ownership; on failure ownership remains here and is closed below.
-        let stream = unsafe { libc::fdopendir(duplicate) };
-        if stream.is_null() {
-            let error = io::Error::last_os_error();
-            // SAFETY: `fdopendir` failed, so `duplicate` is still owned by this function.
-            unsafe { libc::close(duplicate) };
-
-            return Err(error);
-        }
-
-        Ok(Self(stream))
+        Ok((directory, tree))
     }
 
-    fn next_name(&mut self) -> io::Result<Option<OsString>> {
-        set_errno(0);
+    fn walk(&mut self, directory: &Dir, folder: &Path) -> io::Result<()> {
+        for (name, file_type) in folder_entries(directory)? {
+            self.visit(directory, folder, &name, file_type);
+        }
 
-        // SAFETY: `self.0` is a live DIR pointer owned by this value, and calls are serialized
-        // through `&mut self`.
-        let entry = unsafe { libc::readdir(self.0) };
-        if entry.is_null() {
-            let errno = current_errno();
+        Ok(())
+    }
 
-            return if errno == 0 {
-                Ok(None)
-            } else {
-                Err(io::Error::from_raw_os_error(errno))
+    fn visit(&mut self, directory: &Dir, folder: &Path, name: &OsStr, file_type: FileType) {
+        let path = folder.join(name);
+
+        if file_type.is_file() {
+            if self.policy.includes_source_file(&path, self.vendor_scope) {
+                self.php_files.push(path);
+            }
+
+            return;
+        }
+
+        if !file_type.is_dir() || !self.policy.includes_directory(&path, self.vendor_scope) {
+            return;
+        }
+
+        let walked = directory
+            .open_dir_nofollow(name)
+            .and_then(|child| self.walk(&child, &path));
+
+        match walked {
+            Ok(()) => self.folders.push(path),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => self.errors.push(file_error(
+                &path,
+                format!("the folder can't be read: {error}"),
+            )),
+        }
+    }
+}
+
+/// The entries of `directory` by name. The listing is closed when this returns, so a deep project
+/// holds one open folder per level.
+fn folder_entries(directory: &Dir) -> io::Result<Vec<(OsString, FileType)>> {
+    let mut entries = Vec::new();
+
+    for entry in directory.entries()? {
+        let entry = entry?;
+        let mut file_type = entry.file_type()?;
+
+        // Some filesystems leave the type out of a folder's listing.
+        if !file_type.is_dir() && !file_type.is_file() && !file_type.is_symlink() {
+            file_type = match entry.metadata() {
+                Ok(metadata) => metadata.file_type(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
             };
         }
 
-        // SAFETY: `readdir` returned a live dirent whose nul-terminated name remains valid until
-        // the next stream operation. The bytes are copied into an owned `OsString` immediately.
-        let name = unsafe {
-            CStr::from_ptr((*entry).d_name.as_ptr().cast::<libc::c_char>())
-                .to_bytes()
-                .to_vec()
-        };
-
-        Ok(Some(OsString::from_vec(name)))
+        entries.push((entry.file_name(), file_type));
     }
+
+    entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+
+    Ok(entries)
 }
 
-impl Drop for DirectoryStream {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` is the uniquely owned DIR pointer returned by `fdopendir`.
-        unsafe { libc::closedir(self.0) };
+/// Reads one file below `root`. No part of its path may be a symlink.
+fn read_project_file(root: &Dir, relative: &Path) -> io::Result<Vec<u8>> {
+    let mut folder = None;
+
+    for name in relative.parent().into_iter().flat_map(Path::components) {
+        folder = Some(folder.as_ref().unwrap_or(root).open_dir_nofollow(name)?);
     }
+
+    let name = relative.file_name().unwrap_or_default();
+    let mut options = OpenOptions::new();
+    // Opening a pipe without `nonblock` waits for a program to write to it.
+    options.read(true).follow(FollowSymlinks::No).nonblock(true);
+
+    let mut file = folder.as_ref().unwrap_or(root).open_with(name, &options)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("it isn't a regular file"));
+    }
+
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents)?;
+
+    Ok(contents)
 }
 
 #[derive(Debug)]
@@ -583,6 +593,19 @@ struct IndexedFilePayload {
     ordinal: usize,
     relative: String,
     payload: ParsePayload,
+}
+
+fn absolute_root(root: &Path) -> Result<PathBuf, SourceError> {
+    if root.is_absolute() {
+        return Ok(root.to_path_buf());
+    }
+
+    std::env::current_dir()
+        .map(|directory| directory.join(root))
+        .map_err(|source| SourceError::InvalidRoot {
+            path: root.to_path_buf(),
+            reason: super::InvalidRootReason::CurrentDirectory(source),
+        })
 }
 
 fn normalize_root(root: &Path) -> Result<CanonicalRoot, SourceError> {
@@ -593,17 +616,7 @@ fn normalize_root(root: &Path) -> Result<CanonicalRoot, SourceError> {
         });
     }
 
-    let path = if root.is_absolute() {
-        root.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|source| SourceError::InvalidRoot {
-                path: root.to_path_buf(),
-                reason: super::InvalidRootReason::CurrentDirectory(source),
-            })?
-            .join(root)
-    };
-
+    let path = absolute_root(root)?;
     let path = path
         .canonicalize()
         .map_err(|source| SourceError::InvalidRoot {
@@ -625,8 +638,9 @@ fn normalize_root(root: &Path) -> Result<CanonicalRoot, SourceError> {
     }
 
     Ok(CanonicalRoot {
+        device: metadata.dev(),
+        inode: metadata.ino(),
         path,
-        identity: FilesystemIdentity::from_metadata(&metadata),
     })
 }
 
@@ -636,80 +650,44 @@ fn scan_project_files(
     policy: &ProjectSourcePolicy,
     policy_fingerprint: &str,
 ) -> Result<ProjectScan, SourceError> {
-    scan_project_files_with_hook(
-        root,
-        vendor_scope,
-        policy,
-        policy_fingerprint,
-        &mut |_, _| {},
-    )
-}
-
-fn scan_project_files_with_hook(
-    root: &CanonicalRoot,
-    vendor_scope: VendorScope,
-    policy: &ProjectSourcePolicy,
-    policy_fingerprint: &str,
-    traversal_hook: &mut impl FnMut(&Path, SourceTraversalPoint),
-) -> Result<ProjectScan, SourceError> {
+    let (directory, tree) = SourceTree::read(root, vendor_scope, policy)?;
     let mut files = Vec::new();
-    let mut errors = Vec::new();
+    let mut errors = tree.errors;
 
-    walk_project_source_tree(
-        root,
-        &root.path,
-        vendor_scope,
-        policy,
-        &mut |_| {},
-        &mut |directory, name, path| {
-            let relative = path.strip_prefix(&root.path).unwrap_or(path).to_path_buf();
+    for relative in tree.php_files {
+        let Some(path) = relative.to_str() else {
+            errors.push(file_error(
+                &relative,
+                "the file name isn't UTF-8".to_string(),
+            ));
 
-            let contents = match read_project_file_at(directory, name, path) {
-                Ok(Some(contents)) => contents,
-                Ok(None) => return Ok(()),
-                Err(error) => {
-                    errors.push(ProjectFileError {
-                        path: relative,
-                        message: error.to_string(),
-                    });
+            continue;
+        };
 
-                    return Ok(());
-                }
-            };
-
-            let content_fingerprint = content_fingerprint(&contents);
-
-            files.push(ProjectFile {
-                relative: relative.clone(),
-                contents,
-                identity: FileIdentity {
-                    path: relative,
-                    source_fingerprint: content_fingerprint,
+        match read_project_file(&directory, &relative) {
+            Ok(contents) => files.push(ProjectFile {
+                identity: SourceFileIdentityRecord {
+                    path: path.to_string(),
+                    source_fingerprint: source_fingerprint(&contents),
                 },
-            });
+                contents,
+            }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                errors.push(file_error(
+                    &relative,
+                    format!("the file can't be read: {error}"),
+                ));
+            }
+        }
+    }
 
-            Ok(())
-        },
-        traversal_hook,
-    )?;
+    errors.sort_by(|left, right| left.file.cmp(&right.file));
 
-    files.sort_by(|left, right| left.relative.cmp(&right.relative));
-    errors.sort_by(|left, right| {
-        left.path
-            .cmp(&right.path)
-            .then_with(|| left.message.cmp(&right.message))
-    });
-
-    let file_identities = files
-        .iter()
-        .map(|file| file.identity.clone())
-        .collect::<Vec<_>>();
-    let fingerprint =
-        project_fingerprint(&file_identities, &errors, vendor_scope, policy_fingerprint);
+    let fingerprint = project_fingerprint(&files, &errors, vendor_scope, policy_fingerprint);
 
     Ok(ProjectScan {
         files,
-        file_identities,
         fingerprint,
         errors,
     })
@@ -717,24 +695,29 @@ fn scan_project_files_with_hook(
 
 /// Lists all PHP source files under `root` allowed by `policy`, sorted by path.
 ///
-/// Every directory and file is opened relative to its parent directory descriptor with
-/// `O_NOFOLLOW`, so symbolic links are never traversed or read. Files that disappear mid-scan are
-/// skipped rather than failing the walk. Traversal uses `policy` explicitly and ignores
-/// `.gitignore`.
+/// Symlinks are never followed and never listed. A folder that can't be read is left out;
+/// [`SourceEngine::index`](crate::SourceEngine::index) lists it in [`ProjectIndex::errors`].
+/// Traversal uses `policy` explicitly and ignores `.gitignore`.
 ///
 /// Available on macOS and Linux.
 ///
 /// # Errors
 ///
 /// Returns [`SourceError::InvalidRoot`] if `root` is empty, missing, or not a directory, or
-/// [`SourceError::Io`] / [`SourceError::NotRegularFile`] if opening a directory or source file
-/// fails.
+/// [`SourceError::Io`] if it can't be read.
 pub fn project_php_files(
     root: &Path,
     vendor_scope: VendorScope,
     policy: &ProjectSourcePolicy,
 ) -> Result<Vec<PathBuf>, SourceError> {
-    project_source_tree(root, vendor_scope, policy).map(|tree| tree.php_files)
+    let (_, tree) = SourceTree::read(&normalize_root(root)?, vendor_scope, policy)?;
+    let root = absolute_root(root)?;
+
+    Ok(tree
+        .php_files
+        .iter()
+        .map(|relative| root.join(relative))
+        .collect())
 }
 
 /// Lists all directories under `root` (including `root` itself) that a file watcher should
@@ -754,246 +737,34 @@ pub fn project_watch_directories(
     vendor_scope: VendorScope,
     policy: &ProjectSourcePolicy,
 ) -> Result<BTreeSet<PathBuf>, SourceError> {
-    project_source_tree(root, vendor_scope, policy).map(|tree| tree.watch_directories)
+    let (_, tree) = SourceTree::read(&normalize_root(root)?, vendor_scope, policy)?;
+    let root = absolute_root(root)?;
+    let mut folders = tree
+        .folders
+        .iter()
+        .map(|relative| root.join(relative))
+        .collect::<BTreeSet<_>>();
+    folders.insert(root);
+
+    Ok(folders)
 }
 
-fn project_source_tree(
-    root: &Path,
-    vendor_scope: VendorScope,
-    policy: &ProjectSourcePolicy,
-) -> Result<ProjectSourceTree, SourceError> {
-    project_source_tree_with_hook(root, vendor_scope, policy, &mut |_, _| {})
-}
+/// Opens the root once by its whole path, because a folder above it may refuse to be listed. The
+/// device and inode show whether something else took its place since [`normalize_root`].
+fn open_project_root(root: &CanonicalRoot) -> Result<Dir, SourceError> {
+    let open = || {
+        let directory = Dir::open_ambient_dir(&root.path, ambient_authority())?;
+        let metadata = directory.dir_metadata()?;
 
-fn project_source_tree_with_hook(
-    root: &Path,
-    vendor_scope: VendorScope,
-    policy: &ProjectSourcePolicy,
-    traversal_hook: &mut impl FnMut(&Path, SourceTraversalPoint),
-) -> Result<ProjectSourceTree, SourceError> {
-    let display_root = if root.is_absolute() {
-        root.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|source| SourceError::InvalidRoot {
-                path: root.to_path_buf(),
-                reason: super::InvalidRootReason::CurrentDirectory(source),
-            })?
-            .join(root)
+        Ok((directory, metadata))
     };
-    let root = normalize_root(root)?;
-    let mut tree = ProjectSourceTree {
-        php_files: Vec::new(),
-        watch_directories: BTreeSet::new(),
-    };
-
-    walk_project_source_tree(
-        &root,
-        &display_root,
-        vendor_scope,
-        policy,
-        &mut |directory| {
-            tree.watch_directories.insert(directory.to_path_buf());
-        },
-        &mut |directory, name, path| {
-            if open_project_file_at(directory, name, path)?.is_some() {
-                tree.php_files.push(path.to_path_buf());
-            }
-
-            Ok(())
-        },
-        traversal_hook,
-    )?;
-    tree.php_files.sort();
-
-    Ok(tree)
-}
-
-fn walk_project_source_tree<OnDirectory, OnPhpFile, AfterInspection>(
-    root: &CanonicalRoot,
-    display_root: &Path,
-    vendor_scope: VendorScope,
-    policy: &ProjectSourcePolicy,
-    on_directory: &mut OnDirectory,
-    on_php_file: &mut OnPhpFile,
-    traversal_hook: &mut AfterInspection,
-) -> Result<(), SourceError>
-where
-    OnDirectory: FnMut(&Path),
-    OnPhpFile: FnMut(RawFd, &CStr, &Path) -> Result<(), SourceError>,
-    AfterInspection: FnMut(&Path, SourceTraversalPoint),
-{
-    let root_directory = open_project_root(root)?;
-    let traversal = TraversalPolicy {
-        root: display_root,
-        vendor_scope,
-        source_policy: policy,
-    };
-    on_directory(display_root);
-
-    walk_open_directory(
-        root_directory.as_raw_fd(),
-        display_root,
-        &traversal,
-        on_directory,
-        on_php_file,
-        traversal_hook,
-    )
-}
-
-struct TraversalPolicy<'a> {
-    root: &'a Path,
-    vendor_scope: VendorScope,
-    source_policy: &'a ProjectSourcePolicy,
-}
-
-fn walk_open_directory<OnDirectory, OnPhpFile, AfterInspection>(
-    directory: RawFd,
-    directory_path: &Path,
-    traversal: &TraversalPolicy<'_>,
-    on_directory: &mut OnDirectory,
-    on_php_file: &mut OnPhpFile,
-    traversal_hook: &mut AfterInspection,
-) -> Result<(), SourceError>
-where
-    OnDirectory: FnMut(&Path),
-    OnPhpFile: FnMut(RawFd, &CStr, &Path) -> Result<(), SourceError>,
-    AfterInspection: FnMut(&Path, SourceTraversalPoint),
-{
-    let mut entries = DirectoryStream::open(directory).map_err(|source| SourceError::Io {
-        operation: "failed to read project directory",
-        path: directory_path.to_path_buf(),
-        source,
-    })?;
-
-    while let Some(entry_name) = entries.next_name().map_err(|source| SourceError::Io {
-        operation: "failed to read project entry in",
-        path: directory_path.to_path_buf(),
-        source,
-    })? {
-        if entry_name.as_bytes() == b"." || entry_name.as_bytes() == b".." {
-            continue;
-        }
-
-        let name =
-            CString::new(entry_name.as_bytes()).map_err(|_| SourceError::PathContainsNul {
-                path: directory_path.join(&entry_name),
-            })?;
-        let path = directory_path.join(&entry_name);
-        let relative = path.strip_prefix(traversal.root).unwrap_or(&path);
-        traversal_hook(&path, SourceTraversalPoint::BeforeInspection);
-        let file_type = match inspect_project_entry(directory, &name) {
-            Ok(file_type) => file_type,
-            Err(error) if is_transient_disappearance(&error) => continue,
-            Err(error) => {
-                return Err(SourceError::Io {
-                    operation: "failed to inspect project entry",
-                    path,
-                    source: error,
-                });
-            }
-        };
-
-        if file_type == libc::S_IFDIR {
-            if !traversal
-                .source_policy
-                .includes_directory(relative, traversal.vendor_scope)
-            {
-                continue;
-            }
-
-            traversal_hook(
-                &path,
-                SourceTraversalPoint::AfterInspection(SourceEntryKind::Directory),
-            );
-            let child = match open_project_directory_at(directory, &name) {
-                Ok(child) => child,
-                Err(error) if is_transient_disappearance(&error) => continue,
-                Err(error) => {
-                    return Err(SourceError::Io {
-                        operation: "failed to open project directory without following symlinks",
-                        path,
-                        source: error,
-                    });
-                }
-            };
-            on_directory(&path);
-            walk_open_directory(
-                child.as_raw_fd(),
-                &path,
-                traversal,
-                on_directory,
-                on_php_file,
-                traversal_hook,
-            )?;
-
-            continue;
-        }
-
-        if file_type == libc::S_IFREG
-            && traversal
-                .source_policy
-                .includes_source_file(relative, traversal.vendor_scope)
-        {
-            traversal_hook(
-                &path,
-                SourceTraversalPoint::AfterInspection(SourceEntryKind::PhpFile),
-            );
-            on_php_file(directory, &name, &path)?;
-        }
-    }
-
-    Ok(())
-}
-
-fn open_project_root(root: &CanonicalRoot) -> Result<OwnedFd, SourceError> {
-    let slash = c"/";
-
-    // SAFETY: `slash` is a valid nul-terminated path, and the returned descriptor is checked
-    // before ownership is transferred.
-    let root_fd = unsafe {
-        libc::open(
-            slash.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    let mut directory = owned_fd(root_fd).map_err(|source| SourceError::Io {
-        operation: "failed to open filesystem root",
-        path: PathBuf::from("/"),
-        source,
-    })?;
-
-    for component in root.path.components() {
-        let Component::Normal(component) = component else {
-            continue;
-        };
-        let name =
-            CString::new(component.as_bytes()).map_err(|_| SourceError::PathContainsNul {
-                path: root.path.clone(),
-            })?;
-
-        directory = open_project_directory_at(directory.as_raw_fd(), &name).map_err(|source| {
-            SourceError::Io {
-                operation: "failed to open project root without following symlinks",
-                path: root.path.clone(),
-                source,
-            }
-        })?;
-    }
-
-    let metadata = File::from(directory.try_clone().map_err(|source| SourceError::Io {
-        operation: "failed to duplicate opened project root",
-        path: root.path.clone(),
-        source,
-    })?)
-    .metadata()
-    .map_err(|source| SourceError::Io {
-        operation: "failed to inspect opened project root",
+    let (directory, metadata) = open().map_err(|source| SourceError::Io {
+        operation: "failed to open project root",
         path: root.path.clone(),
         source,
     })?;
 
-    if FilesystemIdentity::from_metadata(&metadata) != root.identity {
+    if (metadata.dev(), metadata.ino()) != (root.device, root.inode) {
         return Err(SourceError::InvalidRoot {
             path: root.path.clone(),
             reason: super::InvalidRootReason::Replaced,
@@ -1003,150 +774,6 @@ fn open_project_root(root: &CanonicalRoot) -> Result<OwnedFd, SourceError> {
     Ok(directory)
 }
 
-fn inspect_project_entry(directory: RawFd, name: &CStr) -> io::Result<libc::mode_t> {
-    let mut stat = MaybeUninit::<libc::stat>::uninit();
-
-    // SAFETY: `directory` is an open directory descriptor, `name` is nul-terminated, and `stat`
-    // points to writable storage initialized by a successful `fstatat` call.
-    let result = unsafe {
-        libc::fstatat(
-            directory,
-            name.as_ptr(),
-            stat.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if result == -1 {
-        return Err(io::Error::last_os_error());
-    }
-
-    // SAFETY: `fstatat` succeeded and initialized every field of `stat`.
-    let stat = unsafe { stat.assume_init() };
-
-    Ok(stat.st_mode & libc::S_IFMT)
-}
-
-fn open_project_directory_at(directory: RawFd, name: &CStr) -> io::Result<OwnedFd> {
-    // SAFETY: `directory` is an open directory descriptor and `name` is nul-terminated. The
-    // returned descriptor is checked before ownership is transferred.
-    let child = unsafe {
-        libc::openat(
-            directory,
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-
-    owned_fd(child)
-}
-
-fn open_project_file_at(
-    directory: RawFd,
-    name: &CStr,
-    path: &Path,
-) -> Result<Option<File>, SourceError> {
-    // SAFETY: `directory` is an open directory descriptor and `name` is nul-terminated. The
-    // returned descriptor is checked before ownership is transferred.
-    let file = unsafe {
-        libc::openat(
-            directory,
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
-        )
-    };
-    let file = match owned_fd(file) {
-        Ok(file) => File::from(file),
-        Err(error) if is_transient_disappearance(&error) => return Ok(None),
-        Err(error) => {
-            return Err(SourceError::Io {
-                operation: "failed to open PHP source file without following symlinks",
-                path: path.to_path_buf(),
-                source: error,
-            });
-        }
-    };
-    let metadata = file.metadata().map_err(|source| SourceError::Io {
-        operation: "failed to inspect opened PHP source file",
-        path: path.to_path_buf(),
-        source,
-    })?;
-
-    if !metadata.is_file() {
-        return Err(SourceError::NotRegularFile {
-            path: path.to_path_buf(),
-        });
-    }
-
-    Ok(Some(file))
-}
-
-fn read_project_file_at(
-    directory: RawFd,
-    name: &CStr,
-    path: &Path,
-) -> Result<Option<Vec<u8>>, SourceError> {
-    let Some(mut file) = open_project_file_at(directory, name, path)? else {
-        return Ok(None);
-    };
-    let mut contents = Vec::new();
-
-    if let Err(error) = file.read_to_end(&mut contents) {
-        if is_transient_disappearance(&error) {
-            return Ok(None);
-        }
-
-        return Err(SourceError::SourceRead {
-            path: path.to_path_buf(),
-            source: error,
-        });
-    }
-
-    Ok(Some(contents))
-}
-
-fn is_transient_disappearance(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ENOENT)
-}
-
-fn owned_fd(descriptor: RawFd) -> io::Result<OwnedFd> {
-    if descriptor == -1 {
-        return Err(io::Error::last_os_error());
-    }
-
-    // SAFETY: the successful libc open call returned a fresh descriptor whose ownership is
-    // transferred exactly once into `OwnedFd`.
-    Ok(unsafe { OwnedFd::from_raw_fd(descriptor) })
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn errno_location() -> *mut libc::c_int {
-    // SAFETY: libc exposes a valid thread-local errno pointer for the calling thread.
-    unsafe { libc::__errno_location() }
-}
-
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly"
-))]
-fn errno_location() -> *mut libc::c_int {
-    // SAFETY: libc exposes a valid thread-local errno pointer for the calling thread.
-    unsafe { libc::__error() }
-}
-
-fn set_errno(value: libc::c_int) {
-    // SAFETY: `errno_location` returns the calling thread's valid writable errno pointer.
-    unsafe { *errno_location() = value };
-}
-
-fn current_errno() -> libc::c_int {
-    // SAFETY: `errno_location` returns the calling thread's valid readable errno pointer.
-    unsafe { *errno_location() }
-}
-
 fn build_project_index(
     root: &CanonicalRoot,
     generation: u64,
@@ -1154,41 +781,21 @@ fn build_project_index(
     pool: Option<&ThreadPool>,
     fact_policy: &SourceFactPolicy,
 ) -> Result<ProjectIndex, SourceError> {
-    let root_path = root.path.clone();
-    let root = publish_path(&root_path, "project root")?;
-    let files = scan
-        .files
-        .into_iter()
-        .map(|file| {
-            Ok(PublishedProjectFile {
-                relative: publish_path(&file.relative, "project source path")?,
-                contents: file.contents,
-            })
-        })
-        .collect::<Result<Vec<_>, SourceError>>()?;
-    let file_identities = scan
-        .file_identities
-        .into_iter()
-        .map(|identity| {
-            Ok(SourceFileIdentityRecord {
-                path: publish_path(&identity.path, "project source path")?,
-                source_fingerprint: identity.source_fingerprint,
-            })
-        })
-        .collect::<Result<Vec<_>, SourceError>>()?;
-    let errors = scan
-        .errors
-        .into_iter()
-        .map(|error| {
-            Ok(file_error(
-                publish_path(&error.path, "project source path")?,
-                error.message,
-            ))
-        })
-        .collect::<Result<Vec<_>, SourceError>>()?;
+    let root = root
+        .path
+        .to_str()
+        .ok_or_else(|| SourceError::NonUtf8Path {
+            path: root.path.clone(),
+            description: "project root",
+        })?
+        .to_string();
     let mut indexed = ProjectIndexInner {
         root,
-        file_identities,
+        file_identities: scan
+            .files
+            .iter()
+            .map(|file| file.identity.clone())
+            .collect(),
         generation,
         fingerprint: scan.fingerprint,
         files: Vec::new(),
@@ -1198,27 +805,18 @@ fn build_project_index(
         nodes: Vec::new(),
         references: Vec::new(),
         source_facts: Vec::new(),
-        errors,
+        errors: scan.errors,
     };
 
-    for file in parse_project_files(files, pool, fact_policy) {
+    for file in parse_project_files(scan.files, pool, fact_policy) {
         merge_file_payload(&mut indexed, file);
     }
 
     Ok(ProjectIndex(Arc::new(indexed)))
 }
 
-fn publish_path(path: &Path, description: &'static str) -> Result<String, SourceError> {
-    path.to_str()
-        .map(str::to_owned)
-        .ok_or_else(|| SourceError::NonUtf8Path {
-            path: path.to_path_buf(),
-            description,
-        })
-}
-
 fn parse_project_files(
-    files: Vec<PublishedProjectFile>,
+    files: Vec<ProjectFile>,
     pool: Option<&ThreadPool>,
     fact_policy: &SourceFactPolicy,
 ) -> Vec<IndexedFilePayload> {
@@ -1251,14 +849,15 @@ fn parse_project_files(
 }
 
 fn parse_indexed_project_file(
-    (ordinal, file): (usize, PublishedProjectFile),
+    (ordinal, file): (usize, ProjectFile),
     fact_policy: &SourceFactPolicy,
 ) -> IndexedFilePayload {
-    let payload = parse_project_file_payload(&file.relative, file.contents, fact_policy);
+    let relative = file.identity.path;
+    let payload = parse_project_file_payload(&relative, file.contents, fact_policy);
 
     IndexedFilePayload {
         ordinal,
-        relative: file.relative,
+        relative,
         payload,
     }
 }
@@ -1319,13 +918,9 @@ fn merge_file_payload(indexed: &mut ProjectIndexInner, file: IndexedFilePayload)
     );
 }
 
-fn content_fingerprint(contents: &[u8]) -> String {
-    blake3::hash(contents).to_hex().to_string()
-}
-
 fn project_fingerprint(
-    file_identities: &[FileIdentity],
-    errors: &[ProjectFileError],
+    files: &[ProjectFile],
+    errors: &[ParseErrorRecord],
     vendor_scope: VendorScope,
     policy_fingerprint: &str,
 ) -> String {
@@ -1336,15 +931,15 @@ fn project_fingerprint(
     hasher.update(policy_fingerprint.as_bytes());
     hasher.update(&[0]);
 
-    for file in file_identities {
-        hasher.update(file.path.as_os_str().as_bytes());
+    for file in files {
+        hasher.update(file.identity.path.as_bytes());
         hasher.update(&[0]);
-        hasher.update(file.source_fingerprint.as_bytes());
+        hasher.update(file.identity.source_fingerprint.as_bytes());
         hasher.update(&[0]);
     }
 
     for error in errors {
-        hasher.update(error.path.as_os_str().as_bytes());
+        hasher.update(error.file.as_deref().unwrap_or_default().as_bytes());
         hasher.update(&[0]);
         hasher.update(error.message.as_bytes());
         hasher.update(&[0]);
@@ -1374,7 +969,7 @@ fn analysis_policy_fingerprint(
     hasher.finalize().to_hex().to_string()
 }
 
-fn file_error(file: String, message: String) -> ParseErrorRecord {
+fn file_error(path: &Path, message: String) -> ParseErrorRecord {
     ParseErrorRecord {
         message,
         span: SpanRecord {
@@ -1385,7 +980,7 @@ fn file_error(file: String, message: String) -> ParseErrorRecord {
             end_line: 1,
             end_column: 1,
         },
-        file: Some(file),
+        file: Some(path.to_string_lossy().into_owned()),
     }
 }
 
@@ -1708,200 +1303,87 @@ mod tests {
         );
     }
 
+    fn source_tree(policy: &ProjectSourcePolicy) -> SourceTree<'_> {
+        SourceTree {
+            vendor_scope: VendorScope::Exclude,
+            policy,
+            folders: Vec::new(),
+            php_files: Vec::new(),
+            errors: Vec::new(),
+        }
+    }
+
     #[test]
-    fn directory_replaced_by_symlink_is_refused() {
+    fn a_folder_replaced_by_a_symlink_is_an_error() {
         use std::os::unix::fs::symlink;
 
         let root = TempDir::new().expect("create project root");
         let outside = TempDir::new().expect("create outside root");
         write_source(&root, "src/Inside.php", "<?php final class Inside {}");
         write_source(&outside, "Outside.php", "<?php final class Outside {}");
-        let source = root.path().join("src");
-        let preserved = root.path().join("src-preserved");
-        let mut swapped = false;
+        let directory =
+            Dir::open_ambient_dir(root.path(), ambient_authority()).expect("open project root");
+        let [(name, file_type)] = folder_entries(&directory)
+            .expect("list project root")
+            .try_into()
+            .expect("one entry");
+        fs::rename(root.path().join("src"), root.path().join("kept")).expect("keep folder");
+        symlink(outside.path(), root.path().join("src")).expect("replace folder");
+        let policy = ProjectSourcePolicy::default();
+        let mut tree = source_tree(&policy);
 
-        let error = project_source_tree_with_hook(
-            root.path(),
-            VendorScope::Exclude,
-            &ProjectSourcePolicy::default(),
-            &mut |path, point| {
-                if !swapped
-                    && point == SourceTraversalPoint::AfterInspection(SourceEntryKind::Directory)
-                    && path == source
-                {
-                    fs::rename(&source, &preserved).expect("preserve directory");
-                    symlink(outside.path(), &source).expect("replace directory");
-                    swapped = true;
-                }
-            },
-        )
-        .expect_err("replacement symlink must fail");
+        tree.visit(&directory, Path::new(""), &name, file_type);
 
-        assert!(swapped);
-        let message = error.to_string();
-        assert!(message.contains("without following symlinks"));
-        assert!(!message.contains(&outside.path().display().to_string()));
+        assert!(tree.php_files.is_empty());
+        assert!(tree.folders.is_empty());
+        assert_eq!(tree.errors.len(), 1);
+        assert_eq!(tree.errors[0].file.as_deref(), Some("src"));
     }
 
     #[test]
-    fn file_replaced_by_symlink_is_not_read() {
+    fn a_folder_deleted_after_it_was_listed_is_left_out() {
+        let root = TempDir::new().expect("create project root");
+        write_source(&root, "src/App.php", "<?php final class App {}");
+        let directory =
+            Dir::open_ambient_dir(root.path(), ambient_authority()).expect("open project root");
+        let [(name, file_type)] = folder_entries(&directory)
+            .expect("list project root")
+            .try_into()
+            .expect("one entry");
+        fs::remove_dir_all(root.path().join("src")).expect("delete folder");
+        let policy = ProjectSourcePolicy::default();
+        let mut tree = source_tree(&policy);
+
+        tree.visit(&directory, Path::new(""), &name, file_type);
+
+        assert!(tree.folders.is_empty());
+        assert!(tree.errors.is_empty());
+    }
+
+    #[test]
+    fn a_file_is_read_only_when_no_part_of_its_path_is_a_symlink() {
         use std::os::unix::fs::symlink;
 
         let root = TempDir::new().expect("create project root");
-        let outside = TempDir::new().expect("create outside root");
         write_source(&root, "src/App.php", "<?php final class App {}");
-        write_source(&outside, "Outside.php", "<?php final class Outside {}");
-        let canonical = normalize_root(root.path()).expect("normalize root");
-        let source = canonical.path.join("src/App.php");
-        let preserved = canonical.path.join("src/App-preserved.txt");
-        let outside_source = outside.path().join("Outside.php");
-        let mut swapped = false;
+        symlink("src", root.path().join("folder")).expect("link folder");
+        symlink("App.php", root.path().join("src/Linked.php")).expect("link file");
+        fs::create_dir(root.path().join("src/Folder.php")).expect("create folder");
+        let directory =
+            Dir::open_ambient_dir(root.path(), ambient_authority()).expect("open project root");
+        let read = |relative| read_project_file(&directory, Path::new(relative));
 
-        let scan = scan_project_files_with_hook(
-            &canonical,
-            VendorScope::Exclude,
-            &ProjectSourcePolicy::default(),
-            "test-policy",
-            &mut |path, point| {
-                if !swapped
-                    && point == SourceTraversalPoint::AfterInspection(SourceEntryKind::PhpFile)
-                    && path == source
-                {
-                    fs::rename(&source, &preserved).expect("preserve source");
-                    symlink(&outside_source, &source).expect("replace source");
-                    swapped = true;
-                }
-            },
-        )
-        .expect("refuse replacement file without failing project");
-
-        assert!(swapped);
-        assert!(scan.files.is_empty());
-        assert_eq!(scan.errors.len(), 1);
-        assert!(
-            scan.errors[0]
-                .message
-                .contains("without following symlinks")
+        assert_eq!(
+            read("src/App.php").expect("read file"),
+            b"<?php final class App {}"
         );
-        assert!(!scan.errors[0].message.contains("Outside.php"));
-    }
-
-    #[test]
-    fn deleted_child_is_a_transient_disappearance() {
-        let root = TempDir::new().expect("create project root");
-        write_source(&root, "src/Vanishing.php", "<?php final class Vanishing {}");
-        let source = root.path().join("src/Vanishing.php");
-        let mut deleted = false;
-
-        let tree = project_source_tree_with_hook(
-            root.path(),
-            VendorScope::Exclude,
-            &ProjectSourcePolicy::default(),
-            &mut |path, point| {
-                if !deleted && point == SourceTraversalPoint::BeforeInspection && path == source {
-                    fs::remove_file(&source).expect("delete source");
-                    deleted = true;
-                }
-            },
-        )
-        .expect("treat disappearance as transient");
-
-        assert!(deleted);
-        assert!(tree.php_files.is_empty());
-        assert!(tree.watch_directories.contains(&root.path().join("src")));
-    }
-
-    #[test]
-    fn directory_disappearing_after_inspection_is_transient() {
-        let root = TempDir::new().expect("create project root");
-        write_source(&root, "src/Vanishing.php", "<?php final class Vanishing {}");
-        let directory = root.path().join("src");
-        let mut deleted = false;
-
-        let tree = project_source_tree_with_hook(
-            root.path(),
-            VendorScope::Exclude,
-            &ProjectSourcePolicy::default(),
-            &mut |path, point| {
-                if !deleted
-                    && point == SourceTraversalPoint::AfterInspection(SourceEntryKind::Directory)
-                    && path == directory
-                {
-                    fs::remove_dir_all(&directory).expect("delete inspected directory");
-                    deleted = true;
-                }
-            },
-        )
-        .expect("treat inspected directory disappearance as transient");
-
-        assert!(deleted);
-        assert!(tree.php_files.is_empty());
-        assert!(!tree.watch_directories.contains(&directory));
-    }
-
-    #[test]
-    fn php_file_disappearing_after_inspection_is_transient() {
-        let root = TempDir::new().expect("create project root");
-        write_source(&root, "src/Vanishing.php", "<?php final class Vanishing {}");
-        let canonical = normalize_root(root.path()).expect("normalize root");
-        let source = canonical.path.join("src/Vanishing.php");
-        let mut deleted = false;
-
-        let scan = scan_project_files_with_hook(
-            &canonical,
-            VendorScope::Exclude,
-            &ProjectSourcePolicy::default(),
-            "test-policy",
-            &mut |path, point| {
-                if !deleted
-                    && point == SourceTraversalPoint::AfterInspection(SourceEntryKind::PhpFile)
-                    && path == source
-                {
-                    fs::remove_file(&source).expect("delete inspected source");
-                    deleted = true;
-                }
-            },
-        )
-        .expect("treat inspected source disappearance as transient");
-
-        assert!(deleted);
-        assert!(scan.files.is_empty());
-        assert!(scan.errors.is_empty());
-    }
-
-    #[test]
-    fn same_name_directory_replacement_uses_replacement_descriptor() {
-        let root = TempDir::new().expect("create project root");
-        let outside = TempDir::new().expect("create preservation root");
-        write_source(&root, "src/Original.php", "<?php final class Original {}");
-        let directory = root.path().join("src");
-        let preserved = outside.path().join("preserved");
-        let mut replaced = false;
-
-        let tree = project_source_tree_with_hook(
-            root.path(),
-            VendorScope::Exclude,
-            &ProjectSourcePolicy::default(),
-            &mut |path, point| {
-                if !replaced
-                    && point == SourceTraversalPoint::AfterInspection(SourceEntryKind::Directory)
-                    && path == directory
-                {
-                    fs::rename(&directory, &preserved).expect("preserve inspected directory");
-                    fs::create_dir(&directory).expect("create replacement directory");
-                    fs::write(
-                        directory.join("Replacement.php"),
-                        "<?php final class Replacement {}",
-                    )
-                    .expect("write replacement source");
-                    replaced = true;
-                }
-            },
-        )
-        .expect("walk replacement directory descriptor");
-
-        assert!(replaced);
-        assert_eq!(tree.php_files, vec![directory.join("Replacement.php")]);
+        assert!(read("folder/App.php").is_err());
+        assert!(read("src/Linked.php").is_err());
+        assert!(read("src/Folder.php").is_err());
+        assert_eq!(
+            read("src/Deleted.php").expect_err("missing file").kind(),
+            io::ErrorKind::NotFound
+        );
     }
 
     #[test]
@@ -2018,42 +1500,25 @@ mod tests {
     }
 
     #[test]
-    fn scan_errors_participate_in_project_identity() {
-        use std::os::unix::fs::symlink;
+    fn a_folder_that_becomes_unreadable_changes_the_fingerprint() {
+        use std::os::unix::fs::PermissionsExt;
 
         let root = TempDir::new().expect("create project root");
-        let outside = TempDir::new().expect("create outside root");
+        let locked = root.path().join("data");
         write_source(&root, "src/App.php", "<?php final class App {}");
-        write_source(&root, "src/Zed.php", "<?php final class Zed {}");
-        write_source(&outside, "Outside.php", "<?php final class Outside {}");
-        let canonical = normalize_root(root.path()).expect("normalize root");
-        let clean = scan_project_files(
-            &canonical,
-            VendorScope::Exclude,
-            &ProjectSourcePolicy::default(),
-            "policy",
-        )
-        .expect("scan clean project");
-        let outside_source = outside.path().join("Outside.php");
-        let failed = scan_project_files_with_hook(
-            &canonical,
-            VendorScope::Exclude,
-            &ProjectSourcePolicy::default(),
-            "policy",
-            &mut |path, point| {
-                if point == SourceTraversalPoint::AfterInspection(SourceEntryKind::PhpFile) {
-                    let preserved = path.with_extension("preserved");
-                    fs::rename(path, &preserved).expect("preserve source");
-                    symlink(&outside_source, path).expect("replace source");
-                }
-            },
-        )
-        .expect("record source error");
+        fs::create_dir(&locked).expect("create folder");
+        let cache = cache(8);
+        let index = || cache.index(root.path(), VendorScope::Exclude, None, false);
 
-        assert_eq!(failed.errors.len(), 2);
-        assert_eq!(failed.errors[0].path, PathBuf::from("src/App.php"));
-        assert_eq!(failed.errors[1].path, PathBuf::from("src/Zed.php"));
-        assert_ne!(clean.fingerprint, failed.fingerprint);
+        let readable = index().expect("index project");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("lock folder");
+        let unreadable = index();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).expect("unlock folder");
+
+        assert_ne!(
+            readable.fingerprint(),
+            unreadable.expect("index project").fingerprint()
+        );
     }
 
     #[test]
@@ -2090,20 +1555,6 @@ mod tests {
         assert!(cache.pool.is_none());
         assert_eq!(first.types().len(), 2);
         assert!(Arc::ptr_eq(&first.0, &second.0));
-    }
-
-    #[test]
-    fn native_paths_remain_distinct_until_utf8_publication() {
-        use std::os::unix::ffi::OsStringExt;
-
-        let first = PathBuf::from(OsString::from_vec(b"source-\x80.php".to_vec()));
-        let second = PathBuf::from(OsString::from_vec(b"source-\x81.php".to_vec()));
-        let first_key =
-            ProjectCacheKey::new(first.clone(), VendorScope::Exclude, "policy".to_string());
-        let second_key = ProjectCacheKey::new(second, VendorScope::Exclude, "policy".to_string());
-
-        assert_ne!(first_key, second_key);
-        assert!(publish_path(&first, "project source path").is_err());
     }
 
     #[test]
