@@ -89,7 +89,6 @@ if (($run['ok'] ?? false) === true) {
     $child = strlen($reply) >= 4 ? json_decode(substr($reply, 4), true) : null;
 }
 
-// The terminal's modes as the shell will see them now that the session is over.
 $modes = (string) shell_exec('stty -a 2>&1');
 
 echo 'RESULT:' . json_encode(['open' => $open, 'ready' => $ready, 'child' => $child, 'modes' => $modes, 'during' => $during], JSON_THROW_ON_ERROR) . "\n";

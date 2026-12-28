@@ -56,7 +56,6 @@ function consoleExchange(string $config): array
             }
             continue;
         }
-        // Nothing to read yet on the non-blocking handle: wait for readability.
         ripht_fd_poll(20_000_000);
     }
 
