@@ -595,7 +595,7 @@ impl OwnedProcessRegistry {
             Ok(identity) => identity,
             Err(error) => {
                 return Err(FailedLaunch {
-                    started: Some(pending),
+                    started: Some(Box::new(pending)),
                     error: ProcessRegistryError::Spawn {
                         program: specification.program,
                         source: io::Error::other(error),
@@ -612,7 +612,7 @@ impl OwnedProcessRegistry {
                     pending.capture = capture;
 
                     return Err(FailedLaunch {
-                        started: Some(pending),
+                        started: Some(Box::new(pending)),
                         error: ProcessRegistryError::Capture {
                             program: specification.program,
                             source,
@@ -1047,7 +1047,7 @@ impl PendingChild {
 
 /// A launch that failed, with what it had started.
 pub(crate) struct FailedLaunch {
-    started: Option<PendingChild>,
+    started: Option<Box<PendingChild>>,
     error: ProcessRegistryError,
 }
 
