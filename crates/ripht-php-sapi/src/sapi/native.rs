@@ -294,12 +294,12 @@ pub enum NativeError {
 
 /// Key inside a [`PhpValue::Array`]: an integer index or a raw-byte string.
 ///
-/// Implements `From<u64>`, `From<&str>`, and `From<String>`, so
+/// Implements `From<i64>`, `From<&str>`, and `From<String>`, so
 /// [`PhpValue::assoc`] accepts plain string or integer keys directly.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PhpKey {
-    /// Integer array key (for example `$arr[3]`).
-    Index(u64),
+    /// Integer array key (for example `$arr[3]` or `$arr[-1]`).
+    Index(i64),
     /// String array key stored as raw bytes (PHP strings need not be UTF-8).
     /// PHP stores a decimal integer such as `"42"` as the integer key `42`.
     String(Vec<u8>),
@@ -317,8 +317,8 @@ impl From<String> for PhpKey {
     }
 }
 
-impl From<u64> for PhpKey {
-    fn from(value: u64) -> Self {
+impl From<i64> for PhpKey {
+    fn from(value: i64) -> Self {
         Self::Index(value)
     }
 }
@@ -1318,7 +1318,7 @@ unsafe extern "C" fn visit_array_value(
     key_kind: u8,
     key: *const c_char,
     key_len: usize,
-    index: u64,
+    index: i64,
     value: *const ReturnValue,
     ctx: *mut c_void,
 ) -> i32 {

@@ -150,7 +150,7 @@ pub type ripht_array_visit_func = Option<
         key_kind: c_uchar,
         key: *const c_char,
         key_len: usize,
-        index: u64,
+        index: i64,
         value: *const zval,
         ctx: *mut c_void,
     ) -> c_int,
@@ -1148,7 +1148,7 @@ unsafe extern "C" {
     ) -> c_int;
     pub fn ripht_array_add_index_zval(
         array: *mut zval,
-        index: u64,
+        index: i64,
         value: *mut zval,
     ) -> c_int;
     pub fn ripht_array_add_assoc_zval(

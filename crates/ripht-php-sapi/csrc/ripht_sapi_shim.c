@@ -996,7 +996,7 @@ typedef int (*ripht_array_visit_func)(
     uint8_t key_kind,
     const char *key,
     size_t key_len,
-    uint64_t index,
+    int64_t index,
     const zval *value,
     void *ctx
 );
@@ -1101,7 +1101,7 @@ int ripht_array_visit(const zval *value, ripht_array_visit_func visit, void *ctx
             if (!visit(1, ZSTR_VAL(key), ZSTR_LEN(key), 0, item, ctx)) {
                 return 0;
             }
-        } else if (!visit(0, NULL, 0, index, item, ctx)) {
+        } else if (!visit(0, NULL, 0, (zend_long) index, item, ctx)) {
             return 0;
         }
     } ZEND_HASH_FOREACH_END();
@@ -1214,12 +1214,12 @@ int ripht_array_add_next_zval(zval *array, zval *value) {
     return zend_hash_next_index_insert(Z_ARRVAL_P(array), value) != NULL;
 }
 
-int ripht_array_add_index_zval(zval *array, uint64_t index, zval *value) {
+int ripht_array_add_index_zval(zval *array, int64_t index, zval *value) {
     if (array == NULL || value == NULL || Z_TYPE_P(array) != IS_ARRAY) {
         return 0;
     }
 
-    return zend_hash_index_update(Z_ARRVAL_P(array), index, value) != NULL;
+    return zend_hash_index_update(Z_ARRVAL_P(array), (zend_ulong) index, value) != NULL;
 }
 
 /* A decimal integer key such as "42" is stored as the integer, as PHP does for
