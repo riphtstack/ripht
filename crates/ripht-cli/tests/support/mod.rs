@@ -110,6 +110,7 @@ pub fn test_worker_command(directory: &Path) -> Command {
 pub fn isolated_command(program: impl AsRef<OsStr>, home: &Path) -> Command {
     let mut command = Command::new(program);
     command
+        .env("HOME", home)
         .env("RIPHT_HOME", home)
         .env_remove("RIPHT_PHP_BUILD")
         .env_remove("RIPHT_BUILD_STORE")
