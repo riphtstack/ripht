@@ -713,7 +713,7 @@ async fn php_files_run_by_every_name() -> Result<(), Box<dyn std::error::Error>>
         let mut config = ResolverConfig::default();
         config.mode = mode;
         config.symlinks = symlinks;
-        config.router = router;
+        config.router_script = router;
         let one = NonZeroU32::MIN;
         let server = ServerBuilder::new(
             "127.0.0.1:0".parse()?,

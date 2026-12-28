@@ -413,7 +413,7 @@ impl WorkerCommand {
     /// worker keeps the host's `SystemRoot`, without which PHP's curl extension
     /// fails to start.
     #[cfg(all(
-        feature = "runtime-bundle",
+        feature = "php-build",
         any(target_os = "macos", target_os = "linux", windows)
     ))]
     pub fn from_php_build(bundle: &crate::PhpBuild) -> Result<Self, RuntimeError> {
@@ -580,7 +580,7 @@ impl WorkerCommand {
 
     /// Refuses a pinned executable that was replaced since the command pinned
     /// it.
-    pub(crate) fn check_executable(&self) -> Result<(), RuntimeError> {
+    pub(crate) fn ensure_executable_unchanged(&self) -> Result<(), RuntimeError> {
         #[cfg(target_os = "macos")]
         if let Some(expected) = self.executable_identity {
             use std::os::unix::fs::MetadataExt;

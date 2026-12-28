@@ -66,13 +66,13 @@ fn status_path_must_be_one_absolute_origin_path() {
         "/status\n",
     ] {
         assert_eq!(
-            config.clone().status_route(path).err(),
+            config.clone().with_status_path(path).err(),
             Some(HostRouterConfigError::InvalidStatusPath),
             "{path} is not one absolute origin path"
         );
     }
 
-    assert!(config.status_route("/_ripht/status").is_ok());
+    assert!(config.with_status_path("/_ripht/status").is_ok());
 }
 
 #[test]

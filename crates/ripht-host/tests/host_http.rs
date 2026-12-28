@@ -13,7 +13,7 @@ use std::time::Duration;
 use ripht_host::{
     DynamicRequest, HostFact, HostRouterConfig, HostRuntime, PhpRequestPayload, PhpResponseEvent,
     PoolConfig, ProcessModel, RequestCompletion, RequestTrace, ResolverConfig, RestartPolicy,
-    RuntimeAdapter, RuntimeError, ServeResolver, ServerBuilder, ShutdownRequest, TraceSelection,
+    RuntimeAdapter, RuntimeError, ServeResolver, ServerBuilder, ShutdownRequest, TracePatterns,
     WorkerCommand, WorkerCount, host_router, project_request, serve_router,
 };
 use ripht_php_worker::{
@@ -158,7 +158,7 @@ fn trace_events() -> Vec<RequestTrace> {
         .expect("fact event lock")
         .iter()
         .filter_map(|fact| match fact {
-            HostFact::RequestTrace(trace) => Some(trace.clone()),
+            HostFact::RequestTraced(trace) => Some(trace.clone()),
             _ => None,
         })
         .collect()
@@ -339,7 +339,7 @@ impl RuntimeAdapter<&'static str> for BlockingAdapter {
             Ok(ProjectControl::Continue) => Ok(TestPayload {
                 path: path.to_string(),
             }),
-            Ok(ProjectControl::Abort) | Err(_) => Err(RuntimeError::RequestCancelled),
+            Ok(ProjectControl::Abort) | Err(_) => Err(RuntimeError::RequestCanceled),
         }
     }
 
@@ -379,7 +379,7 @@ impl BlockingDispatch {
                             control: project_control,
                         },
                     ) => result,
-                    _ = cancelled => Err(RuntimeError::RequestCancelled),
+                    _ = cancelled => Err(RuntimeError::RequestCanceled),
                 }
             });
             let _ = result.send(outcome);
@@ -680,7 +680,7 @@ async fn server(
     server_with_config(
         runtime,
         HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("body limit"))
-            .status_route("/_ripht/status")
+            .with_status_path("/_ripht/status")
             .expect("status path"),
     )
     .await
@@ -1260,7 +1260,7 @@ async fn a_traced_request_is_observed_without_replacing_the_worker() {
     );
     assert_eq!(
         runtime
-            .set_trace_selection(TraceSelection::new(
+            .set_trace_patterns(TracePatterns::from_lists(
                 vec!["App\\Http\\Kernel::handle".to_string()],
                 Vec::new(),
             ))
@@ -1326,7 +1326,7 @@ async fn a_traced_request_is_observed_without_replacing_the_worker() {
 
     assert_eq!(
         runtime
-            .set_trace_selection(TraceSelection::default())
+            .set_trace_patterns(TracePatterns::default())
             .await
             .expect("clear trace selection"),
         2
@@ -1344,14 +1344,17 @@ async fn a_traced_request_is_observed_without_replacing_the_worker() {
 
     assert_eq!(
         runtime
-            .set_trace_selection(TraceSelection::new(vec!["App\\*".to_string()], Vec::new(),))
+            .set_trace_patterns(TracePatterns::from_lists(
+                vec!["App\\*".to_string()],
+                Vec::new(),
+            ))
             .await
             .expect("broad trace selection"),
         3
     );
     assert_eq!(
         runtime
-            .set_trace_selection(TraceSelection::new(
+            .set_trace_patterns(TracePatterns::from_lists(
                 vec!["App\\*".to_string()],
                 vec!["App\\Http\\Kernel::handle".to_string()],
             ))
@@ -1372,7 +1375,7 @@ async fn a_traced_request_is_observed_without_replacing_the_worker() {
 
     assert_eq!(
         runtime
-            .set_trace_selection(TraceSelection::new(
+            .set_trace_patterns(TracePatterns::from_lists(
                 vec!["App\\Http\\Kernel::handle".to_string()],
                 Vec::new(),
             ))
@@ -1444,7 +1447,7 @@ async fn a_spawned_worker_receives_the_selection_updated_while_it_was_starting()
 
     assert_eq!(
         runtime
-            .set_trace_selection(TraceSelection::new(
+            .set_trace_patterns(TracePatterns::from_lists(
                 vec!["Previous\\*".to_string()],
                 Vec::new(),
             ))
@@ -1457,7 +1460,7 @@ async fn a_spawned_worker_receives_the_selection_updated_while_it_was_starting()
 
     assert_eq!(
         runtime
-            .set_trace_selection(TraceSelection::new(
+            .set_trace_patterns(TracePatterns::from_lists(
                 vec!["App\\Http\\Kernel::handle".to_string()],
                 Vec::new(),
             ))
@@ -1506,7 +1509,7 @@ async fn an_oversized_selection_is_rejected_before_replacing_the_current_generat
     let original = runtime.snapshot().expect("host snapshot").workers()[0].clone();
 
     let error = runtime
-        .set_trace_selection(TraceSelection::new(
+        .set_trace_patterns(TracePatterns::from_lists(
             vec!["X".repeat(TRACE_CONFIGURATION_FRAME_LIMIT)],
             Vec::new(),
         ))
@@ -1521,7 +1524,7 @@ async fn an_oversized_selection_is_rejected_before_replacing_the_current_generat
     ));
     assert_eq!(
         runtime
-            .set_trace_selection(TraceSelection::new(
+            .set_trace_patterns(TracePatterns::from_lists(
                 vec!["App\\Http\\Kernel::handle".to_string()],
                 Vec::new(),
             ))
@@ -1570,7 +1573,7 @@ async fn a_nonreading_worker_is_replaced_with_the_durable_trace_generation() {
 
     let mut delivery_failed = false;
     for index in 0..64 {
-        let selection = TraceSelection::new(
+        let selection = TracePatterns::from_lists(
             vec![
                 "App\\Http\\Kernel::handle".to_string(),
                 format!("Trace\\Fill\\{index}\\{}", "X".repeat(48 * 1024)),
@@ -1579,13 +1582,13 @@ async fn a_nonreading_worker_is_replaced_with_the_durable_trace_generation() {
         );
         let result = tokio::time::timeout(
             Duration::from_secs(2),
-            runtime.set_trace_selection(selection),
+            runtime.set_trace_patterns(selection),
         )
         .await
         .expect("trace setter must remain bounded");
         match result {
-            Err(RuntimeError::TraceSelectionDelivery {
-                generation: _,
+            Err(RuntimeError::TraceDelivery {
+                revision: _,
                 failed_slots,
             }) => {
                 assert_eq!(failed_slots, vec![0]);
@@ -1680,7 +1683,7 @@ async fn a_leased_nonreader_is_recycled_after_its_request_boundary() {
 
     let mut delivery_failed = false;
     for index in 0..64 {
-        let selection = TraceSelection::new(
+        let selection = TracePatterns::from_lists(
             vec![
                 "App\\Http\\Kernel::handle".to_string(),
                 format!("Trace\\Fill\\{index}\\{}", "X".repeat(48 * 1024)),
@@ -1689,12 +1692,12 @@ async fn a_leased_nonreader_is_recycled_after_its_request_boundary() {
         );
         let result = tokio::time::timeout(
             Duration::from_secs(2),
-            runtime.set_trace_selection(selection),
+            runtime.set_trace_patterns(selection),
         )
         .await
         .expect("trace setter must remain bounded");
         match result {
-            Err(RuntimeError::TraceSelectionDelivery { failed_slots, .. }) => {
+            Err(RuntimeError::TraceDelivery { failed_slots, .. }) => {
                 assert_eq!(failed_slots, vec![0]);
                 delivery_failed = true;
                 break;
@@ -1795,7 +1798,7 @@ async fn a_selection_fans_out_to_two_leased_workers_before_their_next_requests()
         let runtime = Arc::clone(&runtime);
         tokio::spawn(async move {
             runtime
-                .set_trace_selection(TraceSelection::new(
+                .set_trace_patterns(TracePatterns::from_lists(
                     vec!["App\\Http\\Kernel::handle".to_string()],
                     Vec::new(),
                 ))
@@ -1888,7 +1891,7 @@ async fn an_unarmed_worker_reports_trace_refusal_without_replacement() {
     let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
 
     runtime
-        .set_trace_selection(TraceSelection::new(
+        .set_trace_patterns(TracePatterns::from_lists(
             vec!["App\\Http\\Kernel::handle".to_string()],
             Vec::new(),
         ))
@@ -1907,10 +1910,7 @@ async fn an_unarmed_worker_reports_trace_refusal_without_replacement() {
     let refusals = trace_refusal_events();
     assert_eq!(refusals.len(), prior_refusals + 1);
     let refusal = refusals.last().expect("refusal event");
-    assert_eq!(
-        refusal.get("selection_generation").map(String::as_str),
-        Some("1")
-    );
+    assert_eq!(refusal.get("trace_revision").map(String::as_str), Some("1"));
     assert!(
         refusal
             .get("refusal")
@@ -1961,7 +1961,7 @@ async fn a_refusal_generation_is_valid_only_at_its_first_request_boundary() {
         let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
 
         runtime
-            .set_trace_selection(TraceSelection::new(
+            .set_trace_patterns(TracePatterns::from_lists(
                 vec!["App\\Http\\Kernel::handle".to_string()],
                 Vec::new(),
             ))
@@ -2507,7 +2507,7 @@ async fn a_recycle_request_replaces_the_asking_worker_after_the_request_complete
             .iter()
             .any(|fact| matches!(
                 fact,
-                HostFact::WorkerExited { identity, exit: ripht_host::WorkerExit::Recycle }
+                HostFact::WorkerExited { identity, exit: ripht_host::WorkerExit::Recycled }
                     if Some(identity.pid().get()) == before.pid
             )),
         "the retired generation was reported as recycled"
@@ -2931,7 +2931,7 @@ async fn production_router_emits_one_redacted_access_event_per_request() {
         .expect("runtime"),
     );
     let router_config = HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("body limit"))
-        .status_route(format!("{prefix}/_ripht/status"))
+        .with_status_path(format!("{prefix}/_ripht/status"))
         .expect("status path");
     let (address, shutdown, task) = server_with_config(Arc::clone(&runtime), router_config).await;
 
@@ -3005,7 +3005,7 @@ async fn a_custom_status_body_is_served_and_still_observed() {
         .expect("runtime"),
     );
     let router_config = HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("body limit"))
-        .status_route(format!("{prefix}/_host/status"))
+        .with_status_path(format!("{prefix}/_host/status"))
         .expect("status path")
         .status_body(|status| {
             serde_json::json!({

@@ -14,7 +14,7 @@ use tokio::time::{Instant, Sleep};
 use crate::{Connection, ServeError};
 
 /// Refuses a write timeout of zero or one past the monotonic clock range.
-pub(crate) fn validate_write_timeout(timeout: Duration) -> Result<(), ServeError> {
+pub(crate) fn ensure_valid_write_timeout(timeout: Duration) -> Result<(), ServeError> {
     if timeout.is_zero() || Instant::now().checked_add(timeout).is_none() {
         return Err(ServeError::WriteTimeout(timeout));
     }
@@ -382,12 +382,12 @@ mod tests {
         for timeout in [Duration::ZERO, Duration::MAX] {
             assert!(
                 matches!(
-                    validate_write_timeout(timeout),
+                    ensure_valid_write_timeout(timeout),
                     Err(ServeError::WriteTimeout(refused)) if refused == timeout
                 ),
                 "{timeout:?}"
             );
         }
-        assert!(validate_write_timeout(Duration::from_secs(30)).is_ok());
+        assert!(ensure_valid_write_timeout(Duration::from_secs(30)).is_ok());
     }
 }

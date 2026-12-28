@@ -66,7 +66,7 @@ pub enum RuntimeError {
     /// Request exchange exceeded its deadline.
     RequestTimeout,
     /// Request execution was cancelled by its caller or host shutdown.
-    RequestCancelled,
+    RequestCanceled,
     /// A lifecycle deadline cannot be represented by Tokio's monotonic clock.
     DeadlineOverflow(TimeoutPhase),
     /// The request response receiver was dropped before completion.
@@ -97,7 +97,7 @@ pub enum RuntimeError {
     /// Bounded admission failed.
     Admission(AdmissionError),
     /// Shutdown control transition failed.
-    Control(ControlError),
+    Shutdown(ShutdownError),
     /// No commands were supplied for automatic worker resolution.
     MissingCommands,
     /// Command cardinality cannot be represented by the worker protocol.
@@ -116,12 +116,12 @@ pub enum RuntimeError {
     MissingCommand(u32),
     /// Host request identifiers are exhausted.
     RequestIdExhausted,
-    /// Trace-selection generations cannot advance without wrapping.
-    TraceSelectionGenerationExhausted,
+    /// Trace revisions cannot advance without wrapping.
+    TraceRevisionExhausted,
     /// One or more live workers did not confirm the desired trace selection.
-    TraceSelectionDelivery {
-        /// Desired generation retained while failed workers are replaced.
-        generation: u64,
+    TraceDelivery {
+        /// Desired revision retained while failed workers are replaced.
+        revision: u64,
         /// Every live slot that did not confirm delivery.
         failed_slots: Vec<u32>,
     },
@@ -191,7 +191,7 @@ impl std::fmt::Display for RuntimeError {
                 cut(error, STARTUP_FAILURE_DISPLAY_LEN)
             ),
             Self::RequestTimeout => formatter.write_str("worker request timed out"),
-            Self::RequestCancelled => formatter.write_str("worker request was cancelled"),
+            Self::RequestCanceled => formatter.write_str("worker request was cancelled"),
             Self::DeadlineOverflow(phase) => {
                 write!(
                     formatter,
@@ -221,7 +221,7 @@ impl std::fmt::Display for RuntimeError {
             Self::PoolBuild(error) => write!(formatter, "worker pool construction failed: {error}"),
             Self::Pool(error) => write!(formatter, "worker pool transition failed: {error}"),
             Self::Admission(error) => write!(formatter, "worker admission failed: {error}"),
-            Self::Control(error) => write!(formatter, "worker control failed: {error}"),
+            Self::Shutdown(error) => write!(formatter, "worker control failed: {error}"),
             Self::MissingCommands => formatter.write_str("at least one worker command is required"),
             Self::TooManyCommands => {
                 formatter.write_str("worker command count exceeds protocol capacity")
@@ -234,16 +234,14 @@ impl std::fmt::Display for RuntimeError {
             Self::RequestIdExhausted => {
                 formatter.write_str("host request identifiers are exhausted")
             }
-            Self::TraceSelectionGenerationExhausted => {
-                formatter.write_str("trace-selection generations are exhausted")
-            }
-            Self::TraceSelectionDelivery {
-                generation,
+            Self::TraceRevisionExhausted => formatter.write_str("trace revisions are exhausted"),
+            Self::TraceDelivery {
+                revision,
                 failed_slots,
             } => {
                 write!(
                     formatter,
-                    "trace-selection generation {generation} was not confirmed by worker slots \
+                    "trace revision {revision} was not confirmed by worker slots \
                      {failed_slots:?}"
                 )
             }
@@ -332,14 +330,14 @@ pub(super) fn validate_trace_refusal(
     request_id: u64,
     identity: WorkerIdentity,
     expected_generation: Option<u64>,
-    selection_generation: u64,
+    trace_revision: u64,
     refusal: &TraceSelectionRefusal,
 ) -> Result<(), RuntimeError> {
-    if expected_generation != Some(selection_generation) {
+    if expected_generation != Some(trace_revision) {
         return Err(RuntimeError::from_wire_protocol(
             ProtocolError::TraceSelectionRevision {
                 expected: expected_generation.unwrap_or_default(),
-                actual: selection_generation,
+                actual: trace_revision,
             },
         ));
     }
@@ -351,7 +349,7 @@ pub(super) fn validate_trace_refusal(
         slot_id = identity.slot_id(),
         generation = identity.generation().get(),
         pid = identity.pid().get(),
-        selection_generation,
+        trace_revision,
         refusal = ?refusal,
     );
 
@@ -369,7 +367,7 @@ impl std::error::Error for RuntimeError {
             Self::PoolBuild(error) => Some(error),
             Self::Pool(error) => Some(error),
             Self::Admission(error) => Some(error),
-            Self::Control(error) => Some(error),
+            Self::Shutdown(error) => Some(error),
             Self::Cleanup { operation, .. } => Some(operation),
             _ => None,
         }
@@ -412,9 +410,9 @@ impl From<AdmissionError> for RuntimeError {
     }
 }
 
-impl From<ControlError> for RuntimeError {
-    fn from(error: ControlError) -> Self {
-        Self::Control(error)
+impl From<ShutdownError> for RuntimeError {
+    fn from(error: ShutdownError) -> Self {
+        Self::Shutdown(error)
     }
 }
 

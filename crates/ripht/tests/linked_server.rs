@@ -308,7 +308,7 @@ fn child_main(args: &[String]) -> Result<(), Box<dyn Error>> {
                 let mut facts = server.control().subscribe_facts();
                 tokio::spawn(async move {
                     while let Ok(fact) = facts.receive().await {
-                        if let ripht::host::HostFact::RequestTrace(request) = fact {
+                        if let ripht::host::HostFact::RequestTraced(request) = fact {
                             let _ = fs::write("app/traced-names", request.trace.names.join(","));
                             break;
                         }

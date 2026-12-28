@@ -9,7 +9,7 @@ use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{mpsc, watch};
 
 use super::{
-    AdmissionCapacity, HostRuntime, PhpResponseEvent, RuntimeAdapter, ServerControl, Work,
+    AdmissionCapacity, HostControl, HostRuntime, PhpResponseEvent, RuntimeAdapter, Work,
     reserve_admission,
 };
 use crate::host_call::HostCalls;
@@ -157,7 +157,7 @@ async fn cancelled_shutdown_caller_cannot_cancel_delivery() {
     let facts = fact_channel(NonZeroUsize::MIN)
         .expect("test fact channel")
         .0;
-    let control = ServerControl {
+    let control = HostControl {
         control: control_tx,
         status,
         facts,
@@ -232,7 +232,7 @@ async fn encoded_request_size_is_rejected_before_queue_or_worker_use() {
     ))
     .expect("empty maximum request envelope")
     .len();
-    let server_control = ServerControl {
+    let server_control = HostControl {
         control,
         status,
         facts,

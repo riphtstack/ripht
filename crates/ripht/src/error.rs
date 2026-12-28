@@ -35,7 +35,7 @@ pub enum Error {
     #[cfg(all(
         feature = "app",
         feature = "run",
-        feature = "runtime-bundle",
+        feature = "php-build",
         any(target_os = "linux", target_os = "macos")
     ))]
     #[error("{0}")]
@@ -122,7 +122,7 @@ impl Error {
             #[cfg(all(
                 feature = "app",
                 feature = "run",
-                feature = "runtime-bundle",
+                feature = "php-build",
                 any(target_os = "linux", target_os = "macos")
             ))]
             Self::Embedded(_) => "embedded_app.failed",

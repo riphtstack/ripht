@@ -8,7 +8,7 @@
 //! ```text
 //! admission (mpsc) ──┐
 //! slot events (mpsc) ─┼──► supervisor select loop ──► SlotCommand (mpsc, cap 1) per slot
-//! control (mpsc)    ──┘            │                  watch: ControlSnapshot
+//! control (mpsc)    ──┘            │                  watch: ShutdownSnapshot
 //!                                  └── JoinSet<SlotExit> reaps slot tasks
 //! ```
 //!
@@ -33,7 +33,7 @@ use super::slot::{
 };
 use super::{
     AdmissionCapacity, AdmissionCommand, BackgroundFailures, ShutdownCompletion, ShutdownOutcome,
-    TraceConfiguration, TraceSelection, Work, startup_cancelled,
+    TraceConfiguration, TracePatterns, Work, startup_cancelled,
 };
 use crate::access::AccessObserver;
 use crate::pool::{
@@ -55,9 +55,8 @@ use crate::worker_memory::{
 #[cfg(unix)]
 use crate::worker_template::WorkerTemplate;
 use crate::{
-    ControlSnapshot, FactPublisher, HostFact, HostSnapshot, HostSnapshotCursor,
-    HostSnapshotUnavailable, PoolConfig, PoolError, ShutdownPhase, ShutdownRequest, WorkerExit,
-    WorkerState,
+    FactPublisher, HostFact, HostSnapshot, HostSnapshotCursor, HostSnapshotUnavailable, PoolConfig,
+    PoolError, ShutdownPhase, ShutdownRequest, ShutdownSnapshot, WorkerExit, WorkerState,
 };
 use ripht_php_protocol::{HostDecision, HostRefusal, WorkerIdentity};
 
@@ -106,13 +105,13 @@ pub(super) enum ShutdownScope {
 
 pub(super) enum ControlCommand {
     ConfigureTrace {
-        selection: TraceSelection,
+        selection: TracePatterns,
         result: oneshot::Sender<Result<u64, RuntimeError>>,
     },
     RequestShutdown {
         request: ShutdownRequest,
         scope: ShutdownScope,
-        result: oneshot::Sender<Result<ControlSnapshot, RuntimeError>>,
+        result: oneshot::Sender<Result<ShutdownSnapshot, RuntimeError>>,
     },
     WaitStopped(oneshot::Sender<Result<ShutdownOutcome, RuntimeError>>),
     /// A running request asks to replace the worker it is running on.
@@ -605,7 +604,7 @@ where
                     tracing::info!(
                         target: "ripht::worker",
                         event = "worker.ready",
-                        slot = slot_id,
+                        slot_id,
                         pid = child.identity().pid().get(),
                         duration_ms =
                             u64::try_from(spawning.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -830,7 +829,7 @@ where
             .queued_jobs()
             .map(|job| job.payload.deadline)
             .min();
-        let idle = if self.pool.control_snapshot().phase == ShutdownPhase::Running {
+        let idle = if self.pool.shutdown_snapshot().phase == ShutdownPhase::Running {
             self.config.idle_timeout().and_then(|timeout| {
                 self.idle_since
                     .values()
@@ -841,7 +840,7 @@ where
             None
         };
         let shutdown = self.next_shutdown_deadline();
-        let memory = (self.pool.control_snapshot().phase == ShutdownPhase::Running)
+        let memory = (self.pool.shutdown_snapshot().phase == ShutdownPhase::Running)
             .then_some(self.next_memory_sample)
             .flatten();
 
@@ -853,13 +852,13 @@ where
 
     fn next_shutdown_deadline(&self) -> Option<tokio::time::Instant> {
         let started = self.shutdown_started?;
-        let snapshot = self.pool.control_snapshot();
+        let snapshot = self.pool.shutdown_snapshot();
         let timeout = match snapshot.phase {
             ShutdownPhase::Draining => [snapshot.soft_deadline, snapshot.hard_deadline]
                 .into_iter()
                 .flatten()
                 .min(),
-            ShutdownPhase::Cancelling => snapshot.hard_deadline,
+            ShutdownPhase::Canceling => snapshot.hard_deadline,
             // `Forced` and `Stopped` need no timer. Every escalation a deadline
             // could trigger has already happened by the time the phase is
             // forced, so what remains is waiting on slot actors to join and on
@@ -885,9 +884,9 @@ where
             }) => {
                 let snapshot = match scope {
                     ShutdownScope::WhileRunning
-                        if self.pool.control_snapshot().phase != ShutdownPhase::Running =>
+                        if self.pool.shutdown_snapshot().phase != ShutdownPhase::Running =>
                     {
-                        Ok(self.pool.control_snapshot())
+                        Ok(self.pool.shutdown_snapshot())
                     }
                     ShutdownScope::Any | ShutdownScope::WhileRunning => {
                         self.transition_shutdown(request)
@@ -930,7 +929,7 @@ where
     /// Starts a roll, or joins the one running and widens it to a new epoch:
     /// workers it already replaced may predate whatever prompted this call.
     fn begin_roll(&mut self, request: RollRequest, result: RollResult) {
-        if self.pool.control_snapshot().phase != ShutdownPhase::Running {
+        if self.pool.shutdown_snapshot().phase != ShutdownPhase::Running {
             let _ = result.send(Err(RollError::NotRunning));
             return;
         }
@@ -959,7 +958,7 @@ where
     fn handle_prepared(&mut self, prepared: Prepared) {
         if !self.rolls.answer(&prepared)
             || self.rolls.active.is_none()
-            || self.pool.control_snapshot().phase != ShutdownPhase::Running
+            || self.pool.shutdown_snapshot().phase != ShutdownPhase::Running
         {
             return;
         }
@@ -1006,7 +1005,7 @@ where
                 operation,
                 expected: identity,
                 grace: Duration::ZERO,
-                exit: WorkerExit::Recycle,
+                exit: WorkerExit::Recycled,
             };
             if let Err(error) = send_stop(intent, &self.slots, &mut self.stopping).await {
                 let _ = self.pool.stop_failed(identity);
@@ -1054,9 +1053,9 @@ where
     /// records a flag, and the request's completion turns it into the ordinary
     /// recycle stop.
     fn recycle_own_worker(&mut self, identity: WorkerIdentity, request_id: u64) -> HostDecision {
-        match self.pool.control_snapshot().phase {
+        match self.pool.shutdown_snapshot().phase {
             ShutdownPhase::Running | ShutdownPhase::Draining => {}
-            ShutdownPhase::Cancelling | ShutdownPhase::Forced | ShutdownPhase::Stopped => {
+            ShutdownPhase::Canceling | ShutdownPhase::Forced | ShutdownPhase::Stopped => {
                 return HostDecision::Refused {
                     reason: HostRefusal::ShuttingDown,
                 };
@@ -1080,12 +1079,12 @@ where
         }
     }
 
-    async fn configure_trace(&mut self, selection: TraceSelection) -> Result<u64, RuntimeError> {
+    async fn configure_trace(&mut self, selection: TracePatterns) -> Result<u64, RuntimeError> {
         let generation = self.trace_configuration.as_ref().map_or(Ok(1), |current| {
             current
-                .generation
+                .revision
                 .checked_add(1)
-                .ok_or(RuntimeError::TraceSelectionGenerationExhausted)
+                .ok_or(RuntimeError::TraceRevisionExhausted)
         })?;
         let configuration = TraceConfiguration::new(generation, selection)?;
 
@@ -1129,8 +1128,8 @@ where
                 )
                 .await
                 .unwrap_or_else(|_| {
-                    Err(RuntimeError::TraceSelectionDelivery {
-                        generation,
+                    Err(RuntimeError::TraceDelivery {
+                        revision: generation,
                         failed_slots: vec![identity.slot_id()],
                     })
                 });
@@ -1165,8 +1164,8 @@ where
             .map(|identity| identity.slot_id())
             .collect::<Vec<_>>();
         if !failed_slots.is_empty() {
-            return Err(RuntimeError::TraceSelectionDelivery {
-                generation,
+            return Err(RuntimeError::TraceDelivery {
+                revision: generation,
                 failed_slots,
             });
         }
@@ -1190,7 +1189,7 @@ where
                 operation,
                 expected: *identity,
                 grace: Duration::ZERO,
-                exit: WorkerExit::Recycle,
+                exit: WorkerExit::Recycled,
             };
             if let Err(error) = send_stop(intent, &self.slots, &mut self.stopping).await {
                 let _ = self.pool.stop_failed(*identity);
@@ -1294,7 +1293,7 @@ where
     fn transition_shutdown(
         &mut self,
         request: ShutdownRequest,
-    ) -> Result<ControlSnapshot, RuntimeError> {
+    ) -> Result<ShutdownSnapshot, RuntimeError> {
         let started = *self
             .shutdown_started
             .get_or_insert_with(tokio::time::Instant::now);
@@ -1394,7 +1393,7 @@ where
                     self.memory_unavailable.remove(&identity.slot_id());
                     match self.pool.worker_memory_exceeded(identity) {
                         Ok(crate::pool::MemoryAction::Recycle) => {
-                            self.stop_for_memory(identity, WorkerExit::Recycle, rss_bytes)
+                            self.stop_for_memory(identity, WorkerExit::Recycled, rss_bytes)
                                 .await;
                         }
                         Ok(crate::pool::MemoryAction::Retire) => {
@@ -1502,7 +1501,7 @@ where
             exit,
         };
         if let Err(error) = send_stop(intent, &self.slots, &mut self.stopping).await {
-            if self.pool.control_snapshot().phase == ShutdownPhase::Running {
+            if self.pool.shutdown_snapshot().phase == ShutdownPhase::Running {
                 let _ = self.pool.stop_failed(identity);
             }
             error.record(intent, &mut self.stop_failures);
@@ -1531,7 +1530,7 @@ where
         let snapshot = self.pool.advance_shutdown(started.elapsed());
         if matches!(
             snapshot.phase,
-            ShutdownPhase::Cancelling | ShutdownPhase::Forced
+            ShutdownPhase::Canceling | ShutdownPhase::Forced
         ) {
             for cancellation in self.active_cancellations.values() {
                 let _ = cancellation.send(true);
@@ -1548,7 +1547,7 @@ where
             return;
         }
         let now = tokio::time::Instant::now();
-        let requested_deadline = if self.pool.control_snapshot().phase == ShutdownPhase::Forced {
+        let requested_deadline = if self.pool.shutdown_snapshot().phase == ShutdownPhase::Forced {
             now
         } else {
             self.shutdown_cleanup_deadline
@@ -1569,7 +1568,7 @@ where
             cleanup_deadline,
         )
         .await;
-        if self.pool.control_snapshot().phase != ShutdownPhase::Running {
+        if self.pool.shutdown_snapshot().phase != ShutdownPhase::Running {
             self.shutdown_started
                 .get_or_insert_with(tokio::time::Instant::now);
         }
@@ -1599,7 +1598,7 @@ where
         // No process outlives this: the emptiness checks below, not the pool
         // count, are what prove every actor has joined and surrendered its
         // child before the lifecycle is finalized.
-        if self.pool.control_snapshot().phase != ShutdownPhase::Forced
+        if self.pool.shutdown_snapshot().phase != ShutdownPhase::Forced
             && self.pool.has_owned_workers()
         {
             return;
@@ -1647,32 +1646,32 @@ where
             ..
         } = &event
             && let Some(configuration) = self.trace_configuration.as_ref()
-            && *trace_generation != Some(configuration.generation)
+            && *trace_generation != Some(configuration.revision)
             && self.traced_slots.receives_selection(identity.slot_id())
         {
             let synchronized = async {
                 let bytes = configuration.encoded_for(*identity)?;
                 tokio::time::timeout(
                     TRACE_CONFIGURATION_TIMEOUT,
-                    trace_configurator.configure(*identity, configuration.generation, bytes),
+                    trace_configurator.configure(*identity, configuration.revision, bytes),
                 )
                 .await
-                .map_err(|_| RuntimeError::TraceSelectionDelivery {
-                    generation: configuration.generation,
+                .map_err(|_| RuntimeError::TraceDelivery {
+                    revision: configuration.revision,
                     failed_slots: vec![identity.slot_id()],
                 })?
             }
             .await;
 
             if let Err(error) = synchronized {
-                let selection_generation = configuration.generation;
+                let trace_revision = configuration.revision;
                 tracing::warn!(
                     target: "ripht::trace",
                     event = "trace.selection_spawn_sync_failed",
                     slot_id = identity.slot_id(),
                     worker_generation = identity.generation().get(),
                     pid = identity.pid().get(),
-                    selection_generation,
+                    trace_revision,
                     error = %error,
                 );
                 let spawn_operation = match &event {
@@ -1703,7 +1702,7 @@ where
                         operation,
                         expected: *identity,
                         grace: Duration::ZERO,
-                        exit: WorkerExit::Recycle,
+                        exit: WorkerExit::Recycled,
                     };
                     if !matches!(
                         tokio::time::timeout(
@@ -1744,7 +1743,7 @@ where
             } if pool_has_identity(&self.pool, *identity) => Some((
                 *identity,
                 if result.is_ok() {
-                    WorkerExit::Recycle
+                    WorkerExit::Recycled
                 } else {
                     WorkerExit::Crash
                 },
@@ -2000,8 +1999,8 @@ fn pool_has_identity<P>(pool: &WorkerPool<P>, identity: WorkerIdentity) -> bool 
 fn finalize_shutdown_lifecycle<P>(
     pool: &mut WorkerPool<Work<P>>,
     abandoned_request_ids: &mut Vec<u64>,
-) -> ControlSnapshot {
-    let snapshot = pool.control_snapshot();
+) -> ShutdownSnapshot {
+    let snapshot = pool.shutdown_snapshot();
     if snapshot.phase == ShutdownPhase::Stopped {
         return snapshot;
     }
@@ -2013,7 +2012,7 @@ fn finalize_shutdown_lifecycle<P>(
 }
 
 fn publish_terminal_shutdown(
-    snapshot: ControlSnapshot,
+    snapshot: ShutdownSnapshot,
     completed: &mut Option<ShutdownCompletion>,
     waiters: &mut Vec<oneshot::Sender<Result<ShutdownOutcome, RuntimeError>>>,
     abandoned_request_ids: &[u64],
@@ -2461,7 +2460,7 @@ async fn handle_request_finished<P>(
             }
             let _ = completion.send(Ok(()));
             if !child_live {
-                if let Ok(exit) = try_record_exit(pool, identity, WorkerExit::Recycle) {
+                if let Ok(exit) = try_record_exit(pool, identity, WorkerExit::Recycled) {
                     apply_exit(identity.slot_id(), exit, pending_spawns, operations);
                 }
                 return;
@@ -2476,7 +2475,7 @@ async fn handle_request_finished<P>(
                 };
                 let exit = match action {
                     CompletionAction::Retire => WorkerExit::Retired,
-                    CompletionAction::Recycle | CompletionAction::Stop => WorkerExit::Recycle,
+                    CompletionAction::Recycle | CompletionAction::Stop => WorkerExit::Recycled,
                     CompletionAction::Reuse => unreachable!("reuse action handled above"),
                 };
                 let intent = StopIntent {
@@ -2486,7 +2485,7 @@ async fn handle_request_finished<P>(
                     exit,
                 };
                 if let Err(error) = send_stop(intent, slots, stopping).await {
-                    if pool.control_snapshot().phase == ShutdownPhase::Running {
+                    if pool.shutdown_snapshot().phase == ShutdownPhase::Running {
                         let _ = pool.stop_failed(identity);
                     }
                     error.record(intent, stop_failures);
@@ -2518,7 +2517,7 @@ async fn handle_request_finished<P>(
                 exit: WorkerExit::Crash,
             };
             if let Err(stop_error) = send_stop(intent, slots, stopping).await {
-                if pool.control_snapshot().phase == ShutdownPhase::Running {
+                if pool.shutdown_snapshot().phase == ShutdownPhase::Running {
                     let _ = pool.stop_failed(identity);
                 }
                 stop_error.record(intent, stop_failures);
@@ -2697,7 +2696,7 @@ async fn handle_stopped<P>(event: StoppedEvent, context: StoppedContext<'_, P>) 
         FailureSubject::Worker(identity),
         error.to_string(),
     );
-    if pool.control_snapshot().phase == ShutdownPhase::Running {
+    if pool.shutdown_snapshot().phase == ShutdownPhase::Running {
         let _ = pool.stop_failed(identity);
     }
     let retry = StopIntent {
@@ -2743,7 +2742,7 @@ fn try_record_exit<P>(
     identity: WorkerIdentity,
     exit: WorkerExit,
 ) -> Result<ExitAction, crate::PoolError> {
-    if pool.control_snapshot().phase == ShutdownPhase::Running {
+    if pool.shutdown_snapshot().phase == ShutdownPhase::Running {
         pool.worker_exited(identity, exit)
     } else {
         pool.worker_exited_during_shutdown(identity, exit)
@@ -2833,7 +2832,7 @@ fn prune_queued<P>(pool: &mut WorkerPool<Work<P>>) {
         pool.remove_queued_if(|job| *job.payload.cancel_tx.borrow() || now >= job.payload.deadline)
     {
         let error = if *job.payload.cancel_tx.borrow() {
-            RuntimeError::RequestCancelled
+            RuntimeError::RequestCanceled
         } else {
             RuntimeError::RequestTimeout
         };
@@ -2906,7 +2905,7 @@ async fn recycle_expired_idle<P>(
     let Some(idle_timeout) = idle_timeout else {
         return;
     };
-    if pool.control_snapshot().phase != ShutdownPhase::Running {
+    if pool.shutdown_snapshot().phase != ShutdownPhase::Running {
         return;
     }
     let expired = idle_since
@@ -2927,7 +2926,7 @@ async fn recycle_expired_idle<P>(
             continue;
         };
         let identity = WorkerIdentity::new(slot_id, status.generation, pid);
-        if pool.idle_expired(identity, idle_for).unwrap_or(false) {
+        if pool.recycle_if_idle(identity, idle_for).unwrap_or(false) {
             idle_since.remove(&slot_id);
             let Some(operation) = operations.next() else {
                 return;
@@ -2936,7 +2935,7 @@ async fn recycle_expired_idle<P>(
                 operation,
                 expected: identity,
                 grace: Duration::ZERO,
-                exit: WorkerExit::Recycle,
+                exit: WorkerExit::Recycled,
             };
             if let Err(error) = send_stop(intent, slots, stopping).await {
                 let _ = pool.stop_failed(identity);
@@ -2977,7 +2976,7 @@ async fn stop_live_slots<P>(
             operation,
             expected: identity,
             grace: deadline.saturating_duration_since(tokio::time::Instant::now()),
-            exit: WorkerExit::Recycle,
+            exit: WorkerExit::Recycled,
         };
         if let Err(error) = send_stop_at(intent, deadline, slots, stopping).await {
             error.record(intent, stop_failures);
@@ -3036,7 +3035,7 @@ fn abandon_queued<P>(pool: &mut WorkerPool<Work<P>>, abandoned_request_ids: &mut
         let _ = job
             .payload
             .completion
-            .send(Err(RuntimeError::RequestCancelled));
+            .send(Err(RuntimeError::RequestCanceled));
     }
 }
 
@@ -3122,7 +3121,7 @@ fn publish_status_if_changed<P>(
     let previous = status.borrow().clone();
     if matches!(
         &previous,
-        HostSnapshotPublication::Snapshot(snapshot) if snapshot.state().is_terminal()
+        HostSnapshotPublication::Snapshot(snapshot) if snapshot.phase().is_terminal()
     ) {
         return;
     }
@@ -3180,7 +3179,7 @@ fn host_snapshot<P>(
 ) -> HostSnapshot {
     HostSnapshot::new(
         cursor,
-        pool.control_snapshot().phase,
+        pool.shutdown_snapshot().phase,
         pool.status().cloned().collect(),
         pool.queued(),
         background_failures,

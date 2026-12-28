@@ -46,7 +46,7 @@ processkit.workspace = true
 ripht-build = { workspace = true, features = ["custom-build"] }
 rustix = { workspace = true, features = ["fs"] }
 tar.workspace = true
-ripht = { workspace = true, features = ["app", "build", "native-functions", "runtime-bundle", "serve"] }
+ripht = { workspace = true, features = ["app", "build", "native-functions", "php-build", "serve"] }
 
 [target.'cfg(windows)'.dependencies]
 ripht = { workspace = true, features = ["serve"] }

@@ -2,9 +2,9 @@
 //! request queue, held SSE streams, and trace demotions.
 //!
 //! Read the latest [`HostSnapshot`] without blocking worker dispatch via
-//! [`ServerControl::snapshot`](crate::ServerControl::snapshot), or poll for
+//! [`HostControl::snapshot`](crate::HostControl::snapshot), or poll for
 //! changes since a previous [`HostSnapshotCursor`] via
-//! [`ServerControl::snapshot_after`](crate::ServerControl::snapshot_after).
+//! [`HostControl::snapshot_after`](crate::HostControl::snapshot_after).
 
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -101,69 +101,17 @@ impl HostSnapshotCursor {
     }
 }
 
-/// Lifecycle state captured by one complete host snapshot.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum HostSnapshotState {
-    /// The host accepts new work.
-    Running,
-    /// The host is draining admitted work.
-    Draining,
-    /// The host is cancelling remaining work.
-    Cancelling,
-    /// The host is forcing worker termination.
-    Forced,
-    /// The host committed its final stopped state.
-    Terminal,
-}
-
-impl HostSnapshotState {
-    const fn from_phase(phase: ShutdownPhase) -> Self {
-        match phase {
-            ShutdownPhase::Running => Self::Running,
-            ShutdownPhase::Draining => Self::Draining,
-            ShutdownPhase::Cancelling => Self::Cancelling,
-            ShutdownPhase::Forced => Self::Forced,
-            ShutdownPhase::Stopped => Self::Terminal,
-        }
-    }
-
-    /// Returns the captured shutdown phase.
-    #[must_use]
-    pub const fn phase(self) -> ShutdownPhase {
-        match self {
-            Self::Running => ShutdownPhase::Running,
-            Self::Draining => ShutdownPhase::Draining,
-            Self::Cancelling => ShutdownPhase::Cancelling,
-            Self::Forced => ShutdownPhase::Forced,
-            Self::Terminal => ShutdownPhase::Stopped,
-        }
-    }
-
-    /// Reports whether the host may accept new work at this cursor.
-    #[must_use]
-    pub const fn admits_work(self) -> bool {
-        matches!(self, Self::Running)
-    }
-
-    /// Reports whether no later host snapshot can be committed.
-    #[must_use]
-    pub const fn is_terminal(self) -> bool {
-        matches!(self, Self::Terminal)
-    }
-}
-
 /// Point-in-time snapshot of a running host's phase, worker slots, queue depth,
 /// held SSE streams, and counters.
 ///
-/// Returned by [`ServerControl::snapshot`](crate::ServerControl::snapshot) and
+/// Returned by [`ShutdownTracker::snapshot`](crate::ShutdownTracker::snapshot) and
 /// passed to custom [`StatusBody`](crate::StatusBody) renderers for health and
 /// monitoring pages.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct HostSnapshot {
     cursor: HostSnapshotCursor,
-    state: HostSnapshotState,
+    phase: ShutdownPhase,
     workers: Box<[WorkerStatus]>,
     queued: usize,
     background_failures: u64,
@@ -182,7 +130,7 @@ impl HostSnapshot {
     ) -> Self {
         Self {
             cursor,
-            state: HostSnapshotState::from_phase(phase),
+            phase,
             workers: workers.into_boxed_slice(),
             queued,
             background_failures,
@@ -209,22 +157,16 @@ impl HostSnapshot {
         &self.cursor
     }
 
-    /// Returns the captured host lifecycle state.
-    #[must_use]
-    pub const fn state(&self) -> HostSnapshotState {
-        self.state
-    }
-
     /// Returns the captured shutdown phase.
     #[must_use]
     pub const fn phase(&self) -> ShutdownPhase {
-        self.state.phase()
+        self.phase
     }
 
     /// Reports whether the host may accept new work at this cursor.
     #[must_use]
     pub const fn admits_work(&self) -> bool {
-        self.state.admits_work()
+        self.phase.admits_work()
     }
 
     /// Returns fixed worker slots in slot order.
@@ -270,7 +212,7 @@ impl HostSnapshot {
     }
 
     pub(crate) fn same_facts(&self, other: &Self) -> bool {
-        self.state == other.state
+        self.phase == other.phase
             && self.workers == other.workers
             && self.queued == other.queued
             && self.background_failures == other.background_failures
@@ -399,7 +341,7 @@ fn latest_snapshot_with(
 
     match publication {
         HostSnapshotPublication::Snapshot(snapshot)
-            if !producer_closed || snapshot.state().is_terminal() =>
+            if !producer_closed || snapshot.phase().is_terminal() =>
         {
             Ok(snapshot)
         }
@@ -449,22 +391,18 @@ mod tests {
     #[test]
     fn states_project_only_valid_shutdown_phases() {
         let cases = [
-            (ShutdownPhase::Running, HostSnapshotState::Running, true),
-            (ShutdownPhase::Draining, HostSnapshotState::Draining, false),
-            (
-                ShutdownPhase::Cancelling,
-                HostSnapshotState::Cancelling,
-                false,
-            ),
-            (ShutdownPhase::Forced, HostSnapshotState::Forced, false),
-            (ShutdownPhase::Stopped, HostSnapshotState::Terminal, false),
+            (ShutdownPhase::Running, ShutdownPhase::Running, true),
+            (ShutdownPhase::Draining, ShutdownPhase::Draining, false),
+            (ShutdownPhase::Canceling, ShutdownPhase::Canceling, false),
+            (ShutdownPhase::Forced, ShutdownPhase::Forced, false),
+            (ShutdownPhase::Stopped, ShutdownPhase::Stopped, false),
         ];
 
-        for (phase, state, admits_work) in cases {
+        for (phase, expected_phase, admits_work) in cases {
             let snapshot = HostSnapshot::new(origin(1).initial_cursor(), phase, Vec::new(), 0, 0);
 
-            assert_eq!(snapshot.state(), state);
-            assert_eq!(snapshot.phase(), phase);
+            assert_eq!(snapshot.phase(), expected_phase);
+            assert_eq!(snapshot.phase(), expected_phase);
             assert_eq!(snapshot.admits_work(), admits_work);
         }
     }

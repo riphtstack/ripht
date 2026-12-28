@@ -69,7 +69,7 @@ Building custom PHP runtimes requires **macOS or Linux**. Reading runtime stores
 cargo add ripht-build
 ```
 
-Or via `ripht` (macOS and Linux only; on Windows, use `ripht --features runtime-bundle` or depend on `ripht-build` directly to read runtime stores):
+Or via `ripht` (macOS and Linux only; on Windows, use `ripht --features php-build` or depend on `ripht-build` directly to read runtime stores):
 
 ```sh
 cargo add ripht --features build

@@ -43,7 +43,7 @@ http = [
     "dep:tower",
     "dep:tracing",
 ]
-runtime-bundle = ["http", "dep:ripht-build", "dep:sha2"]
+php-build = ["http", "dep:ripht-build", "dep:sha2"]
 watch = ["dep:notify"]
 
 [dependencies]
@@ -81,7 +81,7 @@ libc.workspace = true
 nix.workspace = true
 socket2.workspace = true
 
-# The `runtime-bundle` feature refuses to compile outside macOS, Linux, and Windows.
+# The `php-build` feature refuses to compile outside macOS, Linux, and Windows.
 [target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dependencies]
 ripht-build = { workspace = true, optional = true }
 
@@ -145,12 +145,12 @@ required-features = ["http"]
 [[test]]
 name = "runtime_bundle"
 path = "tests/runtime_bundle.rs"
-required-features = ["runtime-bundle"]
+required-features = ["php-build"]
 
 [[test]]
 name = "runtime_build"
 path = "tests/runtime_build.rs"
-required-features = ["runtime-bundle"]
+required-features = ["php-build"]
 
 [[test]]
 name = "extension_names"
@@ -206,7 +206,7 @@ required-features = ["http"]
 [package.metadata.docs.rs]
 default-target = "x86_64-unknown-linux-gnu"
 targets = ["aarch64-apple-darwin"]
-features = ["http", "runtime-bundle", "watch"]
+features = ["http", "php-build", "watch"]
 
 [[test]]
 name = "forked_workers"

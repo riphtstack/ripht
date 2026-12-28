@@ -151,7 +151,7 @@ pub struct ProxyNetworkError {
 impl ProxyNetworkError {
     /// The address whose prefix was refused, so a caller can name the entry.
     #[must_use]
-    pub const fn addr(&self) -> IpAddr {
+    pub const fn address(&self) -> IpAddr {
         self.addr
     }
 

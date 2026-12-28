@@ -60,7 +60,7 @@ const EXECUTION_TIME_MARGIN: Duration = Duration::from_millis(50);
 /// // ripht_host_status()
 /// [
 ///     'outcome' => 'status',
-///     'phase' => 'running', // running | draining | cancelling | forced | stopped
+///     'phase' => 'running', // running | draining | canceling | forced | stopped
 ///     'admits_work' => true,
 ///     'queued' => 0,
 ///     'workers' => [

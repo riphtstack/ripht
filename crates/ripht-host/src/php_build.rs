@@ -1,4 +1,4 @@
-//! Loading, verifying, and leasing immutable PHP runtime bundles (`runtime-bundle` feature).
+//! Loading, verifying, and leasing immutable PHP runtime bundles (`php-build` feature).
 //!
 //! A runtime bundle is a self-contained directory containing a static PHP
 //! prefix, a worker binary, manifests (`ripht-runtime.json`,
@@ -160,7 +160,7 @@ impl PhpBuild {
         let metadata =
             RuntimeProfile::from_json(&read_manifest(&root, &directory, RUNTIME_METADATA_FILE)?)
                 .map_err(PhpBuildError::Metadata)?;
-        check_link_plan_schema(&root, &directory, &metadata)?;
+        ensure_link_plan_schema(&root, &directory, &metadata)?;
 
         let build_lock = validate_generation_manifests(&root, &directory, &metadata)?;
 
@@ -178,7 +178,7 @@ impl PhpBuild {
     ///
     /// Cheaper than [`PhpBuild::open`], which runs the same check before
     /// validating anything else. A generation that stages no plan passes.
-    pub fn check_link_plan_schema(path: impl AsRef<Path>) -> Result<(), PhpBuildError> {
+    pub fn ensure_link_plan_schema(path: impl AsRef<Path>) -> Result<(), PhpBuildError> {
         let requested_root = path.as_ref().to_path_buf();
         let root = fs::canonicalize(&requested_root).map_err(|source| PhpBuildError::Io {
             path: requested_root,
@@ -188,7 +188,7 @@ impl PhpBuild {
         let metadata =
             RuntimeProfile::from_json(&read_manifest(&root, &directory, RUNTIME_METADATA_FILE)?)
                 .map_err(PhpBuildError::Metadata)?;
-        check_link_plan_schema(&root, &directory, &metadata)
+        ensure_link_plan_schema(&root, &directory, &metadata)
     }
 
     /// Loads the build from the store's legacy `current` link. Windows has no
@@ -501,12 +501,12 @@ fn validate_generation_manifests(
     reject_symlink_components(root, &notices, RUNTIME_NOTICES_DIRECTORY)?;
     licenses
         .ensure_notices(metadata, &notices)
-        .map_err(PhpBuildError::LicenseBundle)?;
+        .map_err(PhpBuildError::LicenseNotices)?;
 
     Ok(build_lock)
 }
 
-fn check_link_plan_schema(
+fn ensure_link_plan_schema(
     root: &Path,
     directory: &Dir,
     metadata: &RuntimeProfile,
@@ -1030,7 +1030,7 @@ pub enum PhpBuildError {
     /// The build lock and license manifest identify different provider inputs.
     PublicationIdentity(BuildPublicationInputsError),
     /// The runtime's notice directory does not match its license manifest.
-    LicenseBundle(LicenseNoticesError),
+    LicenseNotices(LicenseNoticesError),
     /// A staged link plan does not identify the runtime inputs it accompanies.
     LinkPlanSourceMismatch {
         /// Link-plan source field that did not match.
@@ -1139,55 +1139,55 @@ pub enum PhpBuildError {
 impl PhpBuildError {
     /// Every stable error code returned by this type.
     pub const ALL_CODES: &[&'static str] = &[
-        "runtime_file_unavailable",
-        "runtime_manifest_invalid",
+        "build_file_unavailable",
+        "build_manifest_invalid",
         "build_identity_mismatch",
-        "runtime_licenses_invalid",
-        "runtime_link_plan_invalid",
-        "runtime_built_by_older_ripht",
-        "runtime_built_by_newer_ripht",
-        "runtime_artifact_invalid",
-        "runtime_lease_failed",
-        "runtime_changed",
-        "runtime_target_mismatch",
-        "runtime_host_unsupported",
-        "runtime_php_unsupported",
-        "runtime_worker_failed",
+        "build_licenses_invalid",
+        "build_link_plan_invalid",
+        "build_from_older_ripht",
+        "build_from_newer_ripht",
+        "build_artifact_invalid",
+        "build_lease_failed",
+        "build_changed",
+        "build_target_mismatch",
+        "build_host_unsupported",
+        "build_php_unsupported",
+        "build_worker_failed",
     ];
 
     /// Returns the stable code used by Ripht diagnostics.
     pub fn code(&self) -> &'static str {
         match self {
-            Self::Io { .. } | Self::NotDirectory(_) => "runtime_file_unavailable",
+            Self::Io { .. } | Self::NotDirectory(_) => "build_file_unavailable",
             Self::InvalidUtf8 { .. }
             | Self::Metadata(_)
             | Self::Recipe(_)
             | Self::BuildLock(_)
-            | Self::Licenses(_) => "runtime_manifest_invalid",
+            | Self::Licenses(_) => "build_manifest_invalid",
             Self::BuildIdentity(_) | Self::PublicationIdentity(_) | Self::DigestMismatch { .. } => {
                 "build_identity_mismatch"
             }
-            Self::LicenseBundle(_) => "runtime_licenses_invalid",
+            Self::LicenseNotices(_) => "build_licenses_invalid",
             Self::UnsupportedLinkPlanSchema { found, .. } if *found < LINK_PLAN_SCHEMA_VERSION => {
-                "runtime_built_by_older_ripht"
+                "build_from_older_ripht"
             }
-            Self::UnsupportedLinkPlanSchema { .. } => "runtime_built_by_newer_ripht",
+            Self::UnsupportedLinkPlanSchema { .. } => "build_from_newer_ripht",
             Self::LinkPlanSourceMismatch { .. }
             | Self::MissingLinkPlanDigest
             | Self::UnexpectedLinkPlanDigest
             | Self::IncompletePrefix(_)
-            | Self::InvalidLinkPlan { .. } => "runtime_link_plan_invalid",
+            | Self::InvalidLinkPlan { .. } => "build_link_plan_invalid",
             Self::NotFile { .. }
             | Self::SymlinkArtifact { .. }
             | Self::UnsafeFileIdentity { .. }
             | Self::NotExecutable(_)
-            | Self::ArtifactEscapes { .. } => "runtime_artifact_invalid",
-            Self::Lease(_) => "runtime_lease_failed",
-            Self::BuildChanged(_) => "runtime_changed",
-            Self::TargetMismatch { .. } => "runtime_target_mismatch",
-            Self::UnsupportedHost { .. } => "runtime_host_unsupported",
-            Self::UnsupportedSapi | Self::UnsupportedThreadModel => "runtime_php_unsupported",
-            Self::Runtime(_) => "runtime_worker_failed",
+            | Self::ArtifactEscapes { .. } => "build_artifact_invalid",
+            Self::Lease(_) => "build_lease_failed",
+            Self::BuildChanged(_) => "build_changed",
+            Self::TargetMismatch { .. } => "build_target_mismatch",
+            Self::UnsupportedHost { .. } => "build_host_unsupported",
+            Self::UnsupportedSapi | Self::UnsupportedThreadModel => "build_php_unsupported",
+            Self::Runtime(_) => "build_worker_failed",
         }
     }
 }
@@ -1218,7 +1218,7 @@ impl fmt::Display for PhpBuildError {
             Self::PublicationIdentity(error) => {
                 write!(formatter, "runtime publication identity mismatch: {error}")
             }
-            Self::LicenseBundle(error) => {
+            Self::LicenseNotices(error) => {
                 write!(formatter, "invalid runtime license notices: {error}")
             }
             Self::LinkPlanSourceMismatch {
@@ -1341,7 +1341,7 @@ impl Error for PhpBuildError {
             Self::Licenses(error) => Some(error),
             Self::BuildIdentity(error) => Some(error),
             Self::PublicationIdentity(error) => Some(error),
-            Self::LicenseBundle(error) => Some(error),
+            Self::LicenseNotices(error) => Some(error),
             Self::Lease(error) => Some(error),
             Self::Runtime(error) => Some(error),
             _ => None,

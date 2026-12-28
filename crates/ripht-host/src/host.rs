@@ -4,7 +4,7 @@
 //! admission queueing, worker supervision, rolling reloads, held SSE streams,
 //! and live [`HostFact`](crate::HostFact) publishing. Most servers construct it
 //! indirectly through [`ServerBuilder`](crate::ServerBuilder), then interact
-//! with the running host through [`ServerControl`].
+//! with the running host through [`HostControl`].
 
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
@@ -26,10 +26,9 @@ use crate::status::{HostSnapshotOrigin, HostSnapshotPublication, latest_snapshot
 use crate::stream::StreamHub;
 use crate::traced_slots::TraceSample;
 use crate::{
-    ControlSnapshot, FactPublisher, FactSubscriber, HOST_FACT_CAPACITY, HostSnapshot,
-    HostSnapshotChange, HostSnapshotCursor, HostSnapshotUnavailable, PoolConfig, RequestId,
-    ServePlan, ServeRequest, ServeResolver, ShutdownRequest, WorkerCount, WorkerState,
-    fact_channel,
+    FactPublisher, FactSubscriber, HOST_FACT_CAPACITY, HostSnapshot, HostSnapshotChange,
+    HostSnapshotCursor, HostSnapshotUnavailable, PoolConfig, RequestId, ServePlan, ServeRequest,
+    ServeResolver, ShutdownRequest, ShutdownSnapshot, WorkerCount, WorkerState, fact_channel,
 };
 use ripht_php_protocol::{
     DEFAULT_FRAME_LIMIT, ProtocolError, TraceFunctionTypes, WorkerIdentity, WorkerResponseFrame,
@@ -142,7 +141,7 @@ pub struct PhpTrace {
     /// wall clock was unavailable.
     pub started_unix_ns: u64,
     /// Observed argument and return value types per function, populated when
-    /// [`TraceSelection::capture_types`] is enabled.
+    /// [`TracePatterns::capture_types`] is enabled.
     pub types: Vec<TraceFunctionTypes>,
 }
 
@@ -153,15 +152,15 @@ pub struct PhpTrace {
 /// prefix ending in `*` (for example `"App\\*"`, `"PDO::*"`, `"curl_*"`).
 /// Excludes take precedence over includes, and an empty selection disables
 /// recording. Apply live without restarting workers via
-/// [`ServerControl::set_trace_selection`] or at startup via
+/// [`HostControl::set_trace_patterns`] or at startup via
 /// [`ServerBuilder::trace_selection`](crate::ServerBuilder::trace_selection).
 ///
 /// # Examples
 ///
 /// ```
-/// use ripht_host::TraceSelection;
+/// use ripht_host::TracePatterns;
 ///
-/// let selection = TraceSelection::new(
+/// let selection = TracePatterns::from_lists(
 ///     vec!["App\\*".into(), "PDO::*".into(), "curl_*".into()],
 ///     vec!["App\\Internal\\*".into()],
 /// )
@@ -170,20 +169,42 @@ pub struct PhpTrace {
 /// assert!(selection.captures_types());
 /// assert!(!selection.is_empty());
 /// ```
-pub struct TraceSelection {
+pub struct TracePatterns {
     include: Vec<String>,
     exclude: Vec<String>,
     capture_types: bool,
 }
 
-impl TraceSelection {
-    /// Creates a trace selection from `include` and `exclude` function patterns.
-    pub fn new(include: Vec<String>, exclude: Vec<String>) -> Self {
+impl TracePatterns {
+    /// Creates an empty pattern set that records nothing.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates trace patterns from prebuilt `include` and `exclude` lists.
+    #[must_use]
+    pub fn from_lists(include: Vec<String>, exclude: Vec<String>) -> Self {
         Self {
             include,
             exclude,
             capture_types: false,
         }
+    }
+
+    /// Adds a pattern for functions or methods to record.
+    #[must_use]
+    pub fn include(mut self, pattern: impl Into<String>) -> Self {
+        self.include.push(pattern.into());
+        self
+    }
+
+    /// Adds a pattern for functions or methods to skip even if they match an
+    /// include pattern.
+    #[must_use]
+    pub fn exclude(mut self, pattern: impl Into<String>) -> Self {
+        self.exclude.push(pattern.into());
+        self
     }
 
     /// Enables or disables recording argument and return types per function in
@@ -224,19 +245,16 @@ impl TraceSelection {
 
 #[derive(Clone, Debug)]
 pub(super) struct TraceConfiguration {
-    pub(super) generation: u64,
-    pub(super) selection: TraceSelection,
+    pub(super) revision: u64,
+    pub(super) patterns: TracePatterns,
 }
 
 impl TraceConfiguration {
-    pub(super) fn new(generation: u64, selection: TraceSelection) -> Result<Self, RuntimeError> {
-        let configuration = Self {
-            generation,
-            selection,
-        };
+    pub(super) fn new(revision: u64, patterns: TracePatterns) -> Result<Self, RuntimeError> {
+        let configuration = Self { revision, patterns };
         // The largest representable identity gives every real worker an equal
         // or smaller frame. Validation therefore happens before this desired
-        // generation can replace the current one.
+        // revision can replace the current one.
         configuration.encoded_for(WorkerIdentity::new(
             u32::MAX,
             NonZeroU64::MAX,
@@ -248,11 +266,11 @@ impl TraceConfiguration {
 
     pub(super) fn encoded_for(&self, identity: WorkerIdentity) -> Result<Vec<u8>, RuntimeError> {
         encode_trace_configuration(
-            self.generation,
+            self.revision,
             identity,
-            self.selection.includes(),
-            self.selection.excludes(),
-            self.selection.captures_types(),
+            self.patterns.includes(),
+            self.patterns.excludes(),
+            self.patterns.captures_types(),
         )
     }
 }
@@ -300,7 +318,7 @@ pub struct PhpExecutionReport {
     /// Exit code passed to PHP `exit()`/`die()`, or `0` on normal completion.
     pub exit_status: i32,
     /// `true` if PHP finished without a fatal error or engine failure.
-    pub php_success: bool,
+    pub succeeded: bool,
     /// `true` if the script called `fastcgi_finish_request()` to flush the HTTP
     /// response early and keep running in the background.
     pub finalized_early: bool,
@@ -454,7 +472,7 @@ impl PhpExecutionReport {
         Self {
             status_code: value.status_code,
             exit_status: value.exit_status,
-            php_success: value.succeeded,
+            succeeded: value.succeeded,
             finalized_early: value.finalized_early,
             aborted: value.aborted,
             client_closed: value.client_closed,
@@ -553,8 +571,8 @@ pub trait RuntimeAdapter<Request>: Sized {
 /// Final result returned once a host finishes shutting down and reaping workers.
 #[derive(Clone, Debug)]
 pub struct ShutdownOutcome {
-    /// Final [`ControlSnapshot`] in [`ShutdownPhase::Stopped`](crate::ShutdownPhase::Stopped).
-    pub snapshot: ControlSnapshot,
+    /// Final [`ShutdownSnapshot`] in [`ShutdownPhase::Stopped`](crate::ShutdownPhase::Stopped).
+    pub snapshot: ShutdownSnapshot,
     /// IDs of queued requests that were abandoned because shutdown was forced
     /// or hit its deadline.
     pub abandoned_request_ids: Vec<u64>,
@@ -564,12 +582,12 @@ pub struct ShutdownOutcome {
 ///
 /// Most callers build and manage this through [`ServerBuilder`](crate::ServerBuilder).
 /// Call [`Self::shutdown`] before exiting so every worker process is drained
-/// and reaped cleanly; dropping the last runtime and [`ServerControl`] handle
+/// and reaped cleanly; dropping the last runtime and [`HostControl`] handle
 /// triggers best-effort forced cleanup on Tokio instead.
 pub struct HostRuntime<I, P> {
     resolver: ServeResolver,
     admission: mpsc::UnboundedSender<AdmissionCommand<P>>,
-    server_control: ServerControl,
+    server_control: HostControl,
     host_port: HostRequestPort,
     capacity: Arc<AdmissionCapacity>,
     request_timeout: Duration,
@@ -588,15 +606,15 @@ pub struct HostRuntime<I, P> {
 /// Because it is non-generic, it can be passed freely to background tasks,
 /// signal handlers, admin endpoints, or telemetry subscribers.
 ///
-/// With a `ServerControl` you can:
+/// With a `HostControl` you can:
 ///
 /// - Read a live status snapshot ([`Self::snapshot`], [`Self::snapshot_after`]).
 /// - Subscribe to request completions, PHP traces, and worker events ([`Self::subscribe_facts`]).
 /// - Roll every worker to a fresh PHP generation with the listener open ([`Self::roll_workers`]).
-/// - Update PHP function trace patterns live without restarting ([`Self::set_trace_selection`]).
+/// - Update PHP function trace patterns live without restarting ([`Self::set_trace_patterns`]).
 /// - Stop accepting traffic and drain or force-stop the pool ([`Self::request_shutdown`], [`Self::shutdown`], [`Self::wait_stopped`]).
 #[derive(Clone)]
-pub struct ServerControl {
+pub struct HostControl {
     control: mpsc::Sender<ControlCommand>,
     status: watch::Receiver<HostSnapshotPublication>,
     facts: FactPublisher,
@@ -790,7 +808,7 @@ where
     /// Starts every configured worker slot and also returns a [`FactSubscriber`]
     /// that captures worker startup events.
     ///
-    /// Subscriptions created later with [`ServerControl::subscribe_facts`]
+    /// Subscriptions created later with [`HostControl::subscribe_facts`]
     /// start at the moment of subscription and do not replay startup events.
     ///
     /// # Errors
@@ -885,7 +903,7 @@ where
         ready_rx
             .await
             .map_err(|_| RuntimeError::SupervisorClosed)??;
-        let server_control = ServerControl {
+        let server_control = HostControl {
             control,
             status,
             facts: facts.clone(),
@@ -918,10 +936,10 @@ where
         self.server_control.fact_publisher()
     }
 
-    /// Returns the [`ServerControl`] that subscribes to facts, rolls workers and
+    /// Returns the [`HostControl`] that subscribes to facts, rolls workers and
     /// stops this host.
     #[must_use]
-    pub fn control(&self) -> ServerControl {
+    pub fn control(&self) -> HostControl {
         self.server_control.clone()
     }
 
@@ -974,11 +992,8 @@ where
     /// delivery failure leaves the new generation durable, removes every
     /// unconfirmed worker from service, and applies that generation to each
     /// replacement before it becomes available.
-    pub async fn set_trace_selection(
-        &self,
-        selection: TraceSelection,
-    ) -> Result<u64, RuntimeError> {
-        self.server_control.set_trace_selection(selection).await
+    pub async fn set_trace_patterns(&self, selection: TracePatterns) -> Result<u64, RuntimeError> {
+        self.server_control.set_trace_patterns(selection).await
     }
 
     /// Replaces which requests traced workers record; every request until set.
@@ -1157,7 +1172,7 @@ where
     }
 }
 
-impl ServerControl {
+impl HostControl {
     /// Subscribes to facts published after this call.
     #[must_use]
     pub fn subscribe_facts(&self) -> FactSubscriber {
@@ -1223,10 +1238,7 @@ impl ServerControl {
     ///
     /// Returns a typed runtime error when validation or delivery fails, or
     /// when the supervisor is no longer available.
-    pub async fn set_trace_selection(
-        &self,
-        selection: TraceSelection,
-    ) -> Result<u64, RuntimeError> {
+    pub async fn set_trace_patterns(&self, selection: TracePatterns) -> Result<u64, RuntimeError> {
         let (result, response) = oneshot::channel();
 
         self.control
@@ -1311,7 +1323,7 @@ impl ServerControl {
     pub async fn request_shutdown(
         &self,
         request: ShutdownRequest,
-    ) -> Result<ControlSnapshot, RuntimeError> {
+    ) -> Result<ShutdownSnapshot, RuntimeError> {
         begin_shutdown(
             self.control.clone(),
             &self.listener_stop,
@@ -1389,7 +1401,7 @@ async fn begin_shutdown(
     listener_stop: &Mutex<Option<ListenerStop>>,
     request: ShutdownRequest,
     scope: ShutdownScope,
-) -> Result<ControlSnapshot, RuntimeError> {
+) -> Result<ShutdownSnapshot, RuntimeError> {
     stop_listener(listener_stop, ListenerStopReason::Control);
 
     let (result_tx, result_rx) = oneshot::channel();

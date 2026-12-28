@@ -1,4 +1,4 @@
-//! The runtime generation fixture shared by the `ripht-host` runtime-bundle tests.
+//! The runtime generation fixture shared by the `ripht-host` php-build tests.
 
 #![allow(
     dead_code,
@@ -178,8 +178,8 @@ fn metadata(
         php_version: "8.5.14".into(),
         sapi: RuntimeSapi::Embed,
         thread_model: ThreadModel::Nts,
-        target: target,
-        extensions: extensions,
+        target,
+        extensions,
         artifacts: RuntimeArtifacts::new("prefix", WORKER, PHP).unwrap(),
         artifact_digests: RuntimeArtifactDigests::new(worker_sha256, php_sha256(worker_sha256))
             .unwrap(),

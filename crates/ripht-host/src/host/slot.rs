@@ -460,7 +460,7 @@ where
 
                 let trace_generation = trace_configuration
                     .as_ref()
-                    .map(|configuration| configuration.generation);
+                    .map(|configuration| configuration.revision);
                 if let Some(configuration) = trace_configuration {
                     let bytes = match configuration.encoded_for(identity) {
                         Ok(bytes) => bytes,
@@ -472,12 +472,12 @@ where
                     };
                     if let Err(error) = tokio::time::timeout(
                         TRACE_CONFIGURATION_TIMEOUT,
-                        spawned.configure_trace(configuration.generation, bytes),
+                        spawned.configure_trace(configuration.revision, bytes),
                     )
                     .await
                     .unwrap_or_else(|_| {
-                        Err(RuntimeError::TraceSelectionDelivery {
-                            generation: configuration.generation,
+                        Err(RuntimeError::TraceDelivery {
+                            revision: configuration.revision,
                             failed_slots: vec![identity.slot_id()],
                         })
                     }) {

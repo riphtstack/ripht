@@ -59,7 +59,7 @@ const DRAIN_REASON: &str = "php host drain";
 /// One port serves every request of a host, which is what lets a drain
 /// requested from PHP be idempotent across requests. It holds only weak
 /// handles to the control channel and the listener stop; see
-/// `ServerControl::host_request_port`.
+/// `HostControl::host_request_port`.
 #[derive(Clone)]
 pub(crate) struct HostRequestPort {
     inner: Arc<Inner>,
@@ -118,7 +118,7 @@ impl HostRequestPort {
         wait: Duration,
         deadline: Instant,
     ) -> HostCallResult {
-        if self.stopping() {
+        if self.is_stopping() {
             return HostCallResult::failed(HostCallFailure::ShuttingDown, "the host is stopping");
         }
 
@@ -176,13 +176,13 @@ impl HostRequestPort {
         }
     }
 
-    /// Whether the host is cancelling, forced, or stopped. A host whose status
-    /// cannot be read now is not stopping.
-    fn stopping(&self) -> bool {
+    /// Whether the host is canceling, forced, or stopped, or its status channel
+    /// has closed.
+    fn is_stopping(&self) -> bool {
         match latest_snapshot(&self.inner.status) {
             Ok(snapshot) => matches!(
                 snapshot.phase(),
-                ShutdownPhase::Cancelling | ShutdownPhase::Forced | ShutdownPhase::Stopped
+                ShutdownPhase::Canceling | ShutdownPhase::Forced | ShutdownPhase::Stopped
             ),
             Err(unavailable) => matches!(unavailable, HostSnapshotUnavailable::Closed { .. }),
         }
@@ -249,7 +249,7 @@ impl HostRequestPort {
             match snapshot.phase() {
                 ShutdownPhase::Running => {}
                 ShutdownPhase::Draining => return Ok(HostDecision::Accepted),
-                ShutdownPhase::Cancelling | ShutdownPhase::Forced | ShutdownPhase::Stopped => {
+                ShutdownPhase::Canceling | ShutdownPhase::Forced | ShutdownPhase::Stopped => {
                     return Ok(refused(HostRefusal::ShuttingDown));
                 }
             }
@@ -361,7 +361,7 @@ fn deferred(reason: HostDeferral) -> HostDecision {
 fn drain_decision(phase: ShutdownPhase) -> HostDecision {
     match phase {
         ShutdownPhase::Draining => HostDecision::Accepted,
-        ShutdownPhase::Cancelling | ShutdownPhase::Forced | ShutdownPhase::Stopped => {
+        ShutdownPhase::Canceling | ShutdownPhase::Forced | ShutdownPhase::Stopped => {
             refused(HostRefusal::ShuttingDown)
         }
         ShutdownPhase::Running => refused(HostRefusal::Rejected),
@@ -372,7 +372,7 @@ fn host_phase(phase: ShutdownPhase) -> HostPhase {
     match phase {
         ShutdownPhase::Running => HostPhase::Running,
         ShutdownPhase::Draining => HostPhase::Draining,
-        ShutdownPhase::Cancelling => HostPhase::Canceling,
+        ShutdownPhase::Canceling => HostPhase::Canceling,
         ShutdownPhase::Forced => HostPhase::Forced,
         ShutdownPhase::Stopped => HostPhase::Stopped,
     }
@@ -414,8 +414,8 @@ mod tests {
     use std::num::{NonZeroU32, NonZeroU64};
 
     use super::*;
-    use crate::ControlError;
-    use crate::ControlSnapshot;
+    use crate::ShutdownError;
+    use crate::ShutdownSnapshot;
     use crate::WorkerStatus;
     use crate::host::ListenerStopReason;
     use crate::status::HostSnapshotOrigin;
@@ -485,9 +485,9 @@ mod tests {
         }
     }
 
-    fn drain_snapshot(phase: ShutdownPhase) -> ControlSnapshot {
-        ControlSnapshot {
-            generation: 1,
+    fn drain_snapshot(phase: ShutdownPhase) -> ShutdownSnapshot {
+        ShutdownSnapshot {
+            revision: 1,
             phase,
             reason: Some(DRAIN_REASON.to_string()),
             soft_deadline: Some(GRACE),
@@ -623,7 +623,7 @@ mod tests {
         for phase in [
             ShutdownPhase::Running,
             ShutdownPhase::Draining,
-            ShutdownPhase::Cancelling,
+            ShutdownPhase::Canceling,
             ShutdownPhase::Forced,
             ShutdownPhase::Stopped,
         ] {
@@ -639,7 +639,7 @@ mod tests {
         );
 
         for phase in [
-            ShutdownPhase::Cancelling,
+            ShutdownPhase::Canceling,
             ShutdownPhase::Forced,
             ShutdownPhase::Stopped,
         ] {
@@ -1047,10 +1047,7 @@ mod tests {
     async fn a_drain_is_mapped_from_the_phase_the_supervisor_reports() {
         for (phase, expected) in [
             (ShutdownPhase::Draining, HostDecision::Accepted),
-            (
-                ShutdownPhase::Cancelling,
-                refused(HostRefusal::ShuttingDown),
-            ),
+            (ShutdownPhase::Canceling, refused(HostRefusal::ShuttingDown)),
             (ShutdownPhase::Forced, refused(HostRefusal::ShuttingDown)),
             (ShutdownPhase::Stopped, refused(HostRefusal::ShuttingDown)),
         ] {
@@ -1095,8 +1092,8 @@ mod tests {
         };
 
         result
-            .send(Err(RuntimeError::Control(
-                ControlError::GenerationExhausted,
+            .send(Err(RuntimeError::Shutdown(
+                ShutdownError::RevisionExhausted,
             )))
             .expect("waiting drain");
 
@@ -1202,7 +1199,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_drain_after_cancellation_began_is_refused_without_a_command() {
         for phase in [
-            ShutdownPhase::Cancelling,
+            ShutdownPhase::Canceling,
             ShutdownPhase::Forced,
             ShutdownPhase::Stopped,
         ] {
@@ -1242,7 +1239,7 @@ mod tests {
         let mut calls = HostCalls::default();
         let held = Arc::clone(&dropped);
 
-        calls.handler("reverse", |call: HostCall| async move {
+        calls.register("reverse", |call: HostCall| async move {
             let mut bytes = call.payload().to_vec();
 
             bytes.reverse();
@@ -1250,21 +1247,21 @@ mod tests {
 
             Ok(Bytes::from(bytes))
         });
-        calls.handler("fails", |_| async { Err("bad input".to_string()) });
-        calls.handler("panics", |_| async { panic!("the handler broke") });
-        calls.handler("panics-first", |call: HostCall| {
+        calls.register("fails", |_| async { Err("bad input".to_string()) });
+        calls.register("panics", |_| async { panic!("the handler broke") });
+        calls.register("panics-first", |call: HostCall| {
             assert_eq!(call.request_id(), 0, "the handler broke before its future");
 
             async { Ok(Bytes::new()) }
         });
-        calls.handler("oversized", |_| async {
+        calls.register("oversized", |_| async {
             Ok(Bytes::from(vec![
                 0;
                 ripht_php_protocol::HOST_CALL_PAYLOAD_LIMIT
                     + 1
             ]))
         });
-        calls.handler("hold", move |_| {
+        calls.register("hold", move |_| {
             let flag = DropFlag(Arc::clone(&held));
 
             async move {
@@ -1418,7 +1415,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_stopping_host_refuses_calls_and_a_draining_one_runs_them() {
         for phase in [
-            ShutdownPhase::Cancelling,
+            ShutdownPhase::Canceling,
             ShutdownPhase::Forced,
             ShutdownPhase::Stopped,
         ] {

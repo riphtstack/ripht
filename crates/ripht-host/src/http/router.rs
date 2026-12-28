@@ -281,7 +281,7 @@ where
                 .development
                 .as_ref()
                 .and_then(|development| development.router.as_ref())
-                .filter(|router| !router.then_script())
+                .filter(|router| !router.runs_script_on_decline())
                 .map(|router| DeclinedRequest {
                     decline: router.declined.clone(),
                     method: method.clone(),

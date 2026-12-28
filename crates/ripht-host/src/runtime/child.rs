@@ -139,19 +139,19 @@ impl WorkerTraceConfigurator {
     pub(crate) async fn configure(
         &self,
         expected: WorkerIdentity,
-        generation: u64,
+        revision: u64,
         bytes: Vec<u8>,
     ) -> Result<(), RuntimeError> {
         if self.identity != expected {
-            return Err(RuntimeError::TraceSelectionDelivery {
-                generation,
+            return Err(RuntimeError::TraceDelivery {
+                revision,
                 failed_slots: vec![expected.slot_id()],
             });
         }
 
         let mut pending = self.pending_generation.lock().await;
         self.input.configure(bytes).await?;
-        *pending = Some(generation);
+        *pending = Some(revision);
 
         Ok(())
     }
@@ -594,10 +594,12 @@ impl ChildWorker {
                 error: RuntimeError::DeadlineOverflow(TimeoutPhase::Startup),
                 retained: None,
             })?;
-        command.check_executable().map_err(|error| SpawnFailure {
-            error,
-            retained: None,
-        })?;
+        command
+            .ensure_executable_unchanged()
+            .map_err(|error| SpawnFailure {
+                error,
+                retained: None,
+            })?;
         #[cfg(unix)]
         if let Some(template) = command.template.as_ref() {
             let forked = tokio::select! {
@@ -1022,7 +1024,7 @@ impl ChildWorker {
             changed = cancelled.changed() => {
                 let _ = changed;
 
-                Err(RuntimeError::RequestCancelled)
+                Err(RuntimeError::RequestCanceled)
             }
         };
         match result {

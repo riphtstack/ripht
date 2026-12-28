@@ -120,7 +120,7 @@ fn rejects_a_tampered_license_notice() {
 
     assert!(matches!(
         PhpBuild::open(temp.path()),
-        Err(PhpBuildError::LicenseBundle(_))
+        Err(PhpBuildError::LicenseNotices(_))
     ));
 }
 
@@ -202,7 +202,7 @@ fn refuses_a_generation_staged_under_an_older_link_plan_schema() {
         ),
         "{error:?}"
     );
-    assert_eq!(error.code(), "runtime_built_by_older_ripht");
+    assert_eq!(error.code(), "build_from_older_ripht");
 }
 
 fn stage_under_schema_5(root: &Path) {
@@ -218,12 +218,12 @@ fn stage_under_schema_5(root: &Path) {
 fn an_older_generation_is_named_without_validating_the_rest() {
     let temp = tempdir().unwrap();
     write_bundle(temp.path());
-    PhpBuild::check_link_plan_schema(temp.path()).unwrap();
+    PhpBuild::ensure_link_plan_schema(temp.path()).unwrap();
     stage_under_schema_5(temp.path());
     fs::write(temp.path().join(WORKER), b"replaced").unwrap();
 
     for error in [
-        PhpBuild::check_link_plan_schema(temp.path()).unwrap_err(),
+        PhpBuild::ensure_link_plan_schema(temp.path()).unwrap_err(),
         PhpBuild::open(temp.path()).unwrap_err(),
     ] {
         assert!(
@@ -249,7 +249,7 @@ fn an_older_plan_without_a_recorded_digest_is_not_named_older() {
     replace_runtime_metadata(temp.path(), metadata);
 
     assert!(matches!(
-        PhpBuild::check_link_plan_schema(temp.path()),
+        PhpBuild::ensure_link_plan_schema(temp.path()),
         Err(PhpBuildError::MissingLinkPlanDigest)
     ));
     assert!(matches!(
@@ -270,7 +270,7 @@ fn refuses_a_generation_staged_under_a_newer_link_plan_schema() {
 
     assert_eq!(
         PhpBuild::open(temp.path()).unwrap_err().code(),
-        "runtime_built_by_newer_ripht"
+        "build_from_newer_ripht"
     );
 }
 
@@ -933,7 +933,7 @@ fn a_worker_load_still_validates_the_manifests() {
 
     assert!(matches!(
         PhpBuild::open_in_worker(temp.path()),
-        Err(PhpBuildError::LicenseBundle(_))
+        Err(PhpBuildError::LicenseNotices(_))
     ));
 }
 

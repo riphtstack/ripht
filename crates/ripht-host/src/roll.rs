@@ -1,6 +1,6 @@
 //! Rolling worker replacement (`systemctl reload php-fpm` equivalent).
 //!
-//! Calling [`ServerControl::roll_workers`](crate::ServerControl::roll_workers)
+//! Calling [`HostControl::roll_workers`](crate::HostControl::roll_workers)
 //! replaces every PHP worker process with a fresh generation without closing
 //! the HTTP listener or dropping connections.
 //!
@@ -26,7 +26,7 @@ use std::time::Duration;
 use crate::RuntimeError;
 
 /// Options for a rolling worker reload passed to
-/// [`ServerControl::roll_workers`](crate::ServerControl::roll_workers).
+/// [`HostControl::roll_workers`](crate::HostControl::roll_workers).
 ///
 /// Defaults to replacing one worker at a time.
 ///
@@ -114,7 +114,7 @@ impl RollOutcome {
     }
 }
 
-/// Failure returned by [`ServerControl::roll_workers`](crate::ServerControl::roll_workers).
+/// Failure returned by [`HostControl::roll_workers`](crate::HostControl::roll_workers).
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum RollError {

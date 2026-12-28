@@ -281,7 +281,7 @@ impl JobProcess {
     /// that is empty or holds `=` past its first character, or any value
     /// holding a NUL; nothing is left running then.
     pub(crate) fn spawn(launch: &WorkerLaunch<'_>, inherited: &[HANDLE]) -> io::Result<Self> {
-        refuse_batch_file(launch.program)?;
+        ensure_not_batch_file(launch.program)?;
         let application = wide_checked(launch.program.as_os_str())?;
         let mut command_line = command_line(launch.program.as_os_str(), launch.args)?;
         let environment = environment(launch.env)?;
@@ -878,7 +878,7 @@ fn has_console() -> bool {
 
 /// Refuses a `.bat` or `.cmd` program: `CreateProcessW` runs it through
 /// `cmd.exe`, which parses the arguments again by its own rules.
-fn refuse_batch_file(program: &Path) -> io::Result<()> {
+fn ensure_not_batch_file(program: &Path) -> io::Result<()> {
     let batch = program
         .extension()
         .and_then(OsStr::to_str)

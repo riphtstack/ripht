@@ -20,7 +20,7 @@
 //! - `http` (enabled by default): HTTP routing, static assets, worker-pool
 //!   supervision, rolling reloads, held SSE streams, host calls, and graceful
 //!   shutdown.
-//! - `runtime-bundle` (macOS, Linux, and Windows; implies `http`): loads and
+//! - `php-build` (macOS, Linux, and Windows; implies `http`): loads and
 //!   verifies immutable PHP runtime bundles via `PhpBuild`.
 //! - `watch`: filesystem change watching via the `watch` module.
 //!
@@ -64,8 +64,8 @@ rest of the pool keeps serving.
 | `pm.max_requests = 500` | [`PoolConfigBuilder::max_requests`] (default `500`) |
 | `request_terminate_timeout = 30s` | [`PoolConfigBuilder::request_timeout`] (default `30s`; answers `504` on timeout) |
 | `listen.backlog` | [`PoolConfigBuilder::queue`] (default `64`; answers `503` when full) |
-| `systemctl reload php-fpm` | [`ServerControl::roll_workers`] with [`RollRequest`] |
-| `pm.status_path` / slowlog | [`HostRouterConfig::status_route`], [`ServerControl::snapshot`], [`HostFact`] |
+| `systemctl reload php-fpm` | [`HostControl::roll_workers`] with [`RollRequest`] |
+| `pm.status_path` / slowlog | [`HostRouterConfig::with_status_path`], [`HostControl::snapshot`], [`HostFact`] |
 | TLS termination | [`Acceptor`] via [`ServerBuilder::acceptor`], or a reverse proxy with [`TrustedProxies`] |
 
 # Where to start
@@ -82,7 +82,7 @@ rest of the pool keeps serving.
 - **Push live updates over SSE**: enable [`HostRouterConfig::held_streams`]
   with [`HeldStreams`] and publish messages through [`StreamHub`].
 - **Observe requests and PHP traces**: subscribe to [`HostFact`] events with
-  [`ServerControl::subscribe_facts`] or poll [`ServerControl::snapshot`].
+  [`HostControl::subscribe_facts`] or poll [`HostControl::snapshot`].
 
 ## Static file resolution example
 
@@ -117,16 +117,16 @@ delivery (`static_serve`), PHP worker serving (`php_host`), and pool tuning
 This crate installs no `SIGINT`, `SIGTERM` or `SIGHUP` handler. Wire
 `SIGINT`/`SIGTERM` (or `SIGHUP` for rolling worker reloads) in your binary and call
 [`RunningServer::shutdown`], [`PhpPool::shutdown`], or
-[`ServerControl::shutdown`] with a [`ShutdownRequest`]. Await shutdown before
+[`HostControl::shutdown`] with a [`ShutdownRequest`]. Await shutdown before
 exiting so every worker process is cleanly drained and reaped.
 "##
 )]
 
 #[cfg(all(
-    feature = "runtime-bundle",
+    feature = "php-build",
     not(any(target_os = "macos", target_os = "linux", windows))
 ))]
-compile_error!("ripht-host's runtime-bundle feature requires macOS, Linux, or Windows");
+compile_error!("ripht-host's php-build feature requires macOS, Linux, or Windows");
 
 #[cfg(feature = "http")]
 mod access;
@@ -157,7 +157,7 @@ pub mod managed_service;
 #[cfg(feature = "http")]
 mod mount;
 #[cfg(all(
-    feature = "runtime-bundle",
+    feature = "php-build",
     any(target_os = "macos", target_os = "linux", windows)
 ))]
 mod php_build;
@@ -202,13 +202,13 @@ mod write_deadline;
 #[cfg(feature = "http")]
 pub use config::{
     HiddenFiles, PoolConfig, PoolConfigBuilder, PoolConfigError, PrecompressedEncoding,
-    ProcessModel, ResolverConfig, RestartPolicy, ServeMode, SymlinkPolicy, WorkerCount,
+    ProcessModel, ResolverConfig, RestartPolicy, ServeMode, SymlinkPolicy, TryFile, WorkerCount,
     WorkerMemoryPolicy, WorkerMemoryPolicyError,
 };
 #[cfg(feature = "http")]
 pub use control::{
-    ControlError, ControlSnapshot, ShutdownPhase, ShutdownRequest, ShutdownRequestBuilder,
-    ShutdownRequestError,
+    ShutdownError, ShutdownPhase, ShutdownRequest, ShutdownRequestBuilder, ShutdownRequestError,
+    ShutdownSnapshot,
 };
 #[cfg(feature = "http")]
 pub use fact_delivery::{
@@ -221,9 +221,9 @@ pub use facts::{RequestCompletion, RequestId, RequestOutcome, RequestRoute, Requ
 pub use forwarded::{ForwardedHeader, ProxyNetwork, ProxyNetworkError, TrustedProxies};
 #[cfg(feature = "http")]
 pub use host::{
-    HostRuntime, PhpAbortReason, PhpExecutionMessage, PhpExecutionReport, PhpMessageLevel,
-    PhpResponseEvent, PhpTrace, PhpTraceNode, RuntimeAdapter, ServerControl, SharedHostRuntime,
-    ShutdownOutcome, TraceSelection,
+    HostControl, HostRuntime, PhpAbortReason, PhpExecutionMessage, PhpExecutionReport,
+    PhpMessageLevel, PhpResponseEvent, PhpTrace, PhpTraceNode, RuntimeAdapter, SharedHostRuntime,
+    ShutdownOutcome, TracePatterns,
 };
 #[cfg(feature = "http")]
 pub use host_call::{HostCall, HostCalls};
@@ -239,7 +239,7 @@ pub use listener::{Acceptor, ListenerSource, TransportAcceptor};
 #[cfg(feature = "http")]
 pub use mount::{MountPrefix, MountPrefixError, RouteMount, RouteMountError};
 #[cfg(all(
-    feature = "runtime-bundle",
+    feature = "php-build",
     any(target_os = "macos", target_os = "linux", windows)
 ))]
 pub use php_build::{PhpBuild, PhpBuildError, WorkerBuild};
@@ -279,10 +279,7 @@ pub use runtime::{RuntimeError, WorkerCommand, WorkerRequestControl, serve_route
 #[cfg(feature = "http")]
 pub use server::{RunningServer, ServeError, ServerBuilder};
 #[cfg(feature = "http")]
-pub use status::{
-    HostSnapshot, HostSnapshotChange, HostSnapshotCursor, HostSnapshotState,
-    HostSnapshotUnavailable,
-};
+pub use status::{HostSnapshot, HostSnapshotChange, HostSnapshotCursor, HostSnapshotUnavailable};
 #[cfg(feature = "http")]
 pub use stream::{HeldStreams, HeldStreamsError, StreamError, StreamHub, StreamMessage};
 #[cfg(feature = "http")]

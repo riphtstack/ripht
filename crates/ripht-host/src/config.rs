@@ -43,7 +43,7 @@ use std::time::Duration;
 ///
 /// let mut config = ResolverConfig::default();
 /// config.public_root = PathBuf::from("web");
-/// config.entry = PathBuf::from("web/index.php");
+/// config.front_controller = PathBuf::from("web/index.php");
 /// config.mode = ServeMode::FrontController;
 /// config.hidden_files = HiddenFiles::Deny;
 /// ```
@@ -53,14 +53,13 @@ pub struct ResolverConfig {
     /// Public web root directory, relative to the project root (default: `"public"`).
     pub public_root: PathBuf,
     /// Front-controller PHP script, relative to the project root (default: `"public/index.php"`).
-    pub entry: PathBuf,
+    pub front_controller: PathBuf,
     /// How request paths map to PHP scripts and static files.
     pub mode: ServeMode,
     /// Directory index filenames tried in order when a request targets a directory.
     pub index: Vec<String>,
-    /// Ordered lookup templates (`"{path}"`, `"{path}/"`, `"{entry}"`, or `"/index.php"`),
-    /// equivalent to nginx's `try_files`.
-    pub try_files: Vec<String>,
+    /// Ordered lookup candidates equivalent to nginx's `try_files`.
+    pub try_files: Vec<TryFile>,
     /// Whether path segments starting with `.` (such as `/.env`) are refused or allowed.
     pub hidden_files: HiddenFiles,
     /// Whether symbolic links inside `public_root` are followed.
@@ -75,24 +74,32 @@ pub struct ResolverConfig {
     /// Optional router script run first for every request in [`ServeMode::DevelopmentServer`],
     /// matching `php -S <addr> <router.php>`. May be relative to the project root or absolute,
     /// and may live outside `public_root`.
-    pub router: Option<PathBuf>,
+    pub router_script: Option<PathBuf>,
     /// Fixed `SERVER_NAME` value exposed to PHP in [`ServeMode::DevelopmentServer`],
     /// matching the host passed to `php -S` regardless of the request's `Host` header.
     pub server_name: Option<String>,
+}
+
+/// Ordered lookup candidate checked when resolving a request under
+/// [`ServeMode::FrontController`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TryFile {
+    /// Serve a matching static file or `.php` file directly.
+    Path,
+    /// Check directory index files when the path matches a directory.
+    Directory,
+    /// Fall back to [`ResolverConfig::front_controller`].
+    FrontController,
 }
 
 impl Default for ResolverConfig {
     fn default() -> Self {
         Self {
             public_root: PathBuf::from("public"),
-            entry: PathBuf::from("public/index.php"),
+            front_controller: PathBuf::from("public/index.php"),
             mode: ServeMode::FrontController,
             index: vec!["index.php".to_string(), "index.html".to_string()],
-            try_files: vec![
-                "{path}".to_string(),
-                "{path}/".to_string(),
-                "{entry}".to_string(),
-            ],
+            try_files: vec![TryFile::Path, TryFile::Directory, TryFile::FrontController],
             hidden_files: HiddenFiles::Deny,
             symlinks: SymlinkPolicy::DenyEscape,
             precompressed: vec![
@@ -102,7 +109,7 @@ impl Default for ResolverConfig {
             ],
             range: true,
             conditional: true,
-            router: None,
+            router_script: None,
             server_name: None,
         }
     }
@@ -394,7 +401,7 @@ impl PoolConfigBuilder {
     ///
     /// - [`PoolConfigError::RequestTimeoutRequired`] — `request_timeout` is zero.
     /// - [`PoolConfigError::StartupTimeoutRequired`] — `startup_timeout` is zero.
-    /// - [`PoolConfigError::InvalidIdleTimeout`] — `idle_timeout` was set to zero.
+    /// - [`PoolConfigError::IdleTimeoutRequired`] — `idle_timeout` was set to zero.
     /// - [`PoolConfigError::ForkUnsupported`] — [`ProcessModel::Fork`] was selected on Windows.
     pub fn build(self) -> Result<PoolConfig, PoolConfigError> {
         if self.request_timeout.is_zero() {
@@ -406,7 +413,7 @@ impl PoolConfigBuilder {
         }
 
         if self.idle_timeout.is_some_and(|timeout| timeout.is_zero()) {
-            return Err(PoolConfigError::InvalidIdleTimeout);
+            return Err(PoolConfigError::IdleTimeoutRequired);
         }
 
         if cfg!(not(unix)) && self.process_model == ProcessModel::Fork {
@@ -433,7 +440,7 @@ impl PoolConfigBuilder {
 #[non_exhaustive]
 pub enum PoolConfigError {
     /// `idle_timeout` was set to zero.
-    InvalidIdleTimeout,
+    IdleTimeoutRequired,
     /// `request_timeout` was set to zero.
     RequestTimeoutRequired,
     /// `startup_timeout` was set to zero.
@@ -523,7 +530,7 @@ impl std::error::Error for WorkerMemoryPolicyError {}
 impl std::fmt::Display for PoolConfigError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let message = match self {
-            Self::InvalidIdleTimeout => "idle timeout must be greater than zero",
+            Self::IdleTimeoutRequired => "idle timeout must be greater than zero",
             Self::RequestTimeoutRequired => "request timeout must be greater than zero",
             Self::StartupTimeoutRequired => "startup timeout must be greater than zero",
             Self::ForkUnsupported => "forked workers need Unix; use ProcessModel::Exec",
@@ -667,7 +674,7 @@ mod tests {
             PoolConfig::builder(WorkerCount::Auto)
                 .idle_timeout(Duration::ZERO)
                 .build(),
-            Err(PoolConfigError::InvalidIdleTimeout)
+            Err(PoolConfigError::IdleTimeoutRequired)
         );
         assert_eq!(
             WorkerMemoryPolicy::new(NonZeroU64::MIN, Duration::ZERO),

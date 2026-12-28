@@ -48,28 +48,28 @@ fn catalog_message(code: &str) -> Option<&'static str> {
         }
         "config_scripts_conflict" => "Choose one PHP entry script.",
         "config_php_ini_not_string" => "Each [php.ini] value in the project settings is a string.",
-        "runtime_file_unavailable" => "A file needed by the PHP build is missing or unreadable.",
-        "runtime_manifest_invalid" => "The PHP build information is missing or invalid.",
+        "build_file_unavailable" => "A file needed by the PHP build is missing or unreadable.",
+        "build_manifest_invalid" => "The PHP build information is missing or invalid.",
         "build_identity_mismatch" | "build_tree_invalid" => {
             "The PHP build files have changed or cannot be verified."
         }
-        "runtime_licenses_invalid" | "license_invalid" => {
+        "build_licenses_invalid" | "license_invalid" => {
             "The PHP build is missing valid license information."
         }
-        "runtime_link_plan_invalid" | "prefix_invalid" => {
+        "build_link_plan_invalid" | "prefix_invalid" => {
             "The files needed to link PHP are missing or invalid."
         }
-        "runtime_built_by_older_ripht" => "This PHP build was made by an older Ripht.",
-        "runtime_built_by_newer_ripht" => "This PHP build was made by a newer Ripht.",
-        "runtime_artifact_invalid" => "The PHP build contains a file Ripht can't use.",
-        "runtime_lease_failed" => "Ripht couldn't keep the PHP build open.",
-        "runtime_changed" | "build_changed" => "The PHP build changed while Ripht was opening it.",
-        "runtime_target_mismatch" => {
+        "build_from_older_ripht" => "This PHP build was made by an older Ripht.",
+        "build_from_newer_ripht" => "This PHP build was made by a newer Ripht.",
+        "build_artifact_invalid" => "The PHP build contains a file Ripht can't use.",
+        "build_lease_failed" => "Ripht couldn't keep the PHP build open.",
+        "build_changed" => "The PHP build changed while Ripht was opening it.",
+        "build_target_mismatch" => {
             "This PHP build is for a different operating system or processor."
         }
-        "runtime_host_unsupported" | "store_unsupported" => "Ripht can't use this PHP build here.",
-        "runtime_php_unsupported" => "This PHP build uses an unsupported PHP configuration.",
-        "runtime_worker_failed" | "worker_invalid" => {
+        "build_host_unsupported" | "store_unsupported" => "Ripht can't use this PHP build here.",
+        "build_php_unsupported" => "This PHP build uses an unsupported PHP configuration.",
+        "build_worker_failed" | "worker_invalid" => {
             "The executable for this PHP build could not start."
         }
         "build_is_default" => "Choose another default PHP build before removing this one.",
@@ -370,7 +370,7 @@ impl Problem {
             return None;
         };
         let code = error.code();
-        if code == "runtime_built_by_newer_ripht" {
+        if code == "build_from_newer_ripht" {
             let problem = Self::reported(
                 code,
                 format!("PHP {php_version} was made by a newer Ripht. Update Ripht to use it."),

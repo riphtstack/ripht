@@ -114,7 +114,7 @@
 //! | `env` | — | Source-tracked `EnvVars` and `.env` loading. Links no PHP. |
 //! | `run` | — | Static PHP engine (`Engine`), in-process web/CLI requests, PHP CLI parsing (`Command`), and function tracing. |
 //! | `runtime` | — | PHP runtime identity, extension records, and license manifests. |
-//! | `serve` | `app`, `run`, `runtime`, `process`, `runtime-bundle`, `extension` | Multi-process HTTP server (`App::serve`, `AppServer`), worker pools, static files, Tower service, and held SSE streams. |
+//! | `serve` | `app`, `run`, `runtime`, `process`, `php-build`, `extension` | Multi-process HTTP server (`App::serve`, `AppServer`), worker pools, static files, Tower service, and held SSE streams. |
 //! | `native-functions` | `run`, `extension`, `process` | Typed `PhpFunction` / `PhpClass` / `PhpNamespace` closures (with `app`), `PhpValue`, `PhpException`, and the `ripht_*` runtime floor. |
 //! | `transform` | `app`, `run` | Edits to PHP files as PHP compiles them (`App::transform`). |
 //! | `build` | `runtime` | An app inside your executable (`embed_app`), static PHP build recipes, build locks, build store, and application bundles. macOS and Linux only. |
@@ -122,7 +122,7 @@
 //! | `watch` | — | Filesystem observation, change batching, and hot worker reload triggers. |
 //! | `full` | All public features | Used for `docs.rs` builds. |
 //!
-//! Additional lower-level features (`process`, `extension`, `runtime-bundle`,
+//! Additional lower-level features (`process`, `extension`, `php-build`,
 //! `build-contract`) are enabled automatically by the features above and can be
 //! selected individually when composing [`advanced`] APIs.
 //!
@@ -319,10 +319,10 @@
 compile_error!("ripht's build feature requires macOS or Linux");
 
 #[cfg(all(
-    any(feature = "serve", feature = "runtime-bundle"),
+    any(feature = "serve", feature = "php-build"),
     not(any(target_os = "macos", target_os = "linux", windows))
 ))]
-compile_error!("ripht's serve and runtime-bundle features require macOS, Linux, or Windows");
+compile_error!("ripht's serve and php-build features require macOS, Linux, or Windows");
 
 #[cfg(feature = "app")]
 pub use app::App;
@@ -429,7 +429,7 @@ mod error;
     all(
         feature = "app",
         feature = "run",
-        feature = "runtime-bundle",
+        feature = "php-build",
         any(target_os = "linux", target_os = "macos")
     )
 ))]
@@ -498,10 +498,10 @@ pub mod worker {
 #[cfg(feature = "serve")]
 pub use ripht_host::{
     ShutdownOutcome, ShutdownPhase, ShutdownRequest, ShutdownRequestBuilder, ShutdownRequestError,
-    TraceSelection,
+    TracePatterns,
 };
 
-#[cfg(feature = "runtime-bundle")]
+#[cfg(feature = "php-build")]
 pub use ripht_host::{PhpBuild, PhpBuildError, WorkerBuild};
 
 /// Executes one PHP request in-process and returns its buffered response.
@@ -642,12 +642,11 @@ pub mod host {
     //! or read a point-in-time [`HostSnapshot`] for health checks and metrics.
 
     pub use ripht_host::{
-        ControlSnapshot, FactReceiveError, FactSubscriber, HostFact, HostSnapshot,
-        HostSnapshotChange, HostSnapshotCursor, HostSnapshotState, HostSnapshotUnavailable,
-        PhpAbortReason, PhpExecutionMessage, PhpExecutionReport, PhpMessageLevel, PhpTrace,
-        PhpTraceNode, RequestCompletion, RequestId, RequestOutcome, RequestRoute, RequestTrace,
-        TraceFunctionTypes, TraceTypeSet, TraceValueKind, WorkerExit, WorkerIdentity, WorkerState,
-        WorkerStatus,
+        FactReceiveError, FactSubscriber, HostFact, HostSnapshot, HostSnapshotChange,
+        HostSnapshotCursor, HostSnapshotUnavailable, PhpAbortReason, PhpExecutionMessage,
+        PhpExecutionReport, PhpMessageLevel, PhpTrace, PhpTraceNode, RequestCompletion, RequestId,
+        RequestOutcome, RequestRoute, RequestTrace, ShutdownSnapshot, TraceFunctionTypes,
+        TraceTypeSet, TraceValueKind, WorkerExit, WorkerIdentity, WorkerState, WorkerStatus,
     };
 
     #[cfg(unix)]
@@ -826,7 +825,7 @@ pub mod advanced {
     }
 
     /// Validated runtime bundles and worker-launch values.
-    #[cfg(any(feature = "serve", feature = "runtime-bundle"))]
+    #[cfg(any(feature = "serve", feature = "php-build"))]
     pub mod runtime {
         pub use ripht_host::{
             RuntimeError, WorkerCommand, WorkerRuntimeIdentity, WorkerRuntimeIdentityError,
@@ -834,16 +833,12 @@ pub mod advanced {
     }
 
     /// Static PHP build and link contracts.
-    #[cfg(any(
-        feature = "build",
-        feature = "build-contract",
-        feature = "runtime-bundle"
-    ))]
+    #[cfg(any(feature = "build", feature = "build-contract", feature = "php-build"))]
     pub mod build {
         #[cfg(feature = "build")]
         pub use ripht_build::{ApplicationCache, ExtractedApplication, ExtractionDisposition};
 
-        #[cfg(any(feature = "build", feature = "runtime-bundle"))]
+        #[cfg(any(feature = "build", feature = "php-build"))]
         pub use ripht_build::{
             BuildLease, BuildPublicationOutcome, BuildPublicationStoreError, BuildStore,
             BuildStoreError,
@@ -861,7 +856,7 @@ pub mod advanced {
             ensure_build_publication_inputs, static_php_cli,
         };
 
-        #[cfg(any(feature = "build-contract", feature = "runtime-bundle"))]
+        #[cfg(any(feature = "build-contract", feature = "php-build"))]
         pub use ripht_runtime_manifest::{
             LINK_OWNER_ENV, LINK_PLAN, LINK_PLAN_SCHEMA_VERSION, LINUX_REQUIRED_LINK_DIRECTIVES,
             LinkPlanArchive, LinkPlanGenerateError, LinkPlanInput, LinkPlanOutput,
@@ -921,7 +916,7 @@ pub mod advanced {
         };
         pub use ripht_host::ListenerSource;
         pub use ripht_host::{
-            AdmissionError, ConnectionMetadata, ControlError, DynamicRequest, FactChannelError,
+            AdmissionError, ConnectionMetadata, DynamicRequest, FactChannelError,
             FactPublishOutcome, FactPublisher, ForwardedHeader, HOST_FACT_CAPACITY, HiddenFiles,
             HostRouterConfig, HostRouterConfigError, HostRuntime, MAX_FACT_CAPACITY, MountPrefix,
             MountPrefixError, PhpPlan, PhpRequestPayload, PhpResponseEvent, PoolBuildError,
@@ -929,10 +924,11 @@ pub mod advanced {
             ProxyNetwork, ProxyNetworkError, PublicRoot, RequestProjectionError,
             ResolverBuildError, ResolverConfig, RestartPolicy, RouteMount, RouteMountError,
             RuntimeAdapter, ScriptPath, ServeMode, ServePlan, ServeRequest, ServeResolver,
-            ServerBuilder, SharedHostRuntime, StaticFileError, StaticPlan, StatusBody,
-            SymlinkPolicy, TimeoutPhase, TrustedProxies, WorkerControlAction, WorkerCount,
-            WorkerMemoryPolicy, WorkerMemoryPolicyError, WorkerProtocolError, WorkerRequestControl,
-            fact_channel, host_router, project_request, serve_router, static_response,
+            ServerBuilder, SharedHostRuntime, ShutdownError, StaticFileError, StaticPlan,
+            StatusBody, SymlinkPolicy, TimeoutPhase, TrustedProxies, WorkerControlAction,
+            WorkerCount, WorkerMemoryPolicy, WorkerMemoryPolicyError, WorkerProtocolError,
+            WorkerRequestControl, fact_channel, host_router, project_request, serve_router,
+            static_response,
         };
 
         /// Generic child-service lifecycle.

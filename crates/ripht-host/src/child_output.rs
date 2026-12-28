@@ -1,9 +1,9 @@
-//! Nonblocking pipe reads and cancellable waits for child-process output.
+//! Nonblocking pipe reads and cancelable waits for child-process output.
 //!
 //! When a host spawns a child process and reads its stdout or stderr pipe on a
 //! background thread, a plain blocking `read()` cannot wake up when the host
 //! shuts down or cancels the reader. This module provides the Unix descriptor
-//! helpers needed to build a clean, cancellable pipe reader:
+//! helpers needed to build a clean, cancelable pipe reader:
 //!
 //! 1. Call [`set_nonblocking`] on the child's stdout/stderr pipe before moving
 //!    it into a reader thread.

@@ -1,5 +1,5 @@
 //! Serve an app with one traced worker out of three, sample requests by W3C
-//! `traceparent` header, correlate `HostFact::RequestTrace` with its matching
+//! `traceparent` header, correlate `HostFact::RequestTraced` with its matching
 //! `HostFact::RequestCompleted`, and swap trace patterns live without a
 //! restart.
 //!
@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use ripht::execution::TracePatterns;
 use ripht::host::{FactReceiveError, FactSubscriber, HostFact, RequestCompletion, RequestTrace};
-use ripht::{App, ShutdownRequest, TraceSample, TraceSelection};
+use ripht::{App, ShutdownRequest, TracePatterns as HostTracePatterns, TraceSample};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -112,9 +112,9 @@ async fn serve(app: App) -> Result<(), Box<dyn Error>> {
         assert!(!sampled_trace.trace.types.is_empty());
 
         // 3. Narrow the trace filter live with no restart.
-        let narrowed = TraceSelection::new(vec!["Acme\\TraceDemo\\Checkout::*".into()], vec![]);
-        let generation = control.set_trace_selection(narrowed).await?;
-        println!("\nupdated trace selection live (generation {generation})");
+        let narrowed = HostTracePatterns::new().include("Acme\\TraceDemo\\Checkout::*");
+        let revision = control.set_trace_patterns(narrowed).await?;
+        println!("\nupdated trace patterns live (revision {revision})");
 
         let status = get(address, "/?sku=valve-20&qty=4", SAMPLED_TRACEPARENT).await?;
         let (narrow_trace, narrow_done) = next_request_facts(&mut facts).await?;
@@ -171,7 +171,7 @@ async fn next_request_facts(
     let mut trace = None;
     loop {
         match facts.receive().await {
-            Ok(HostFact::RequestTrace(event)) => trace = Some(event),
+            Ok(HostFact::RequestTraced(event)) => trace = Some(event),
             Ok(HostFact::RequestCompleted(done)) => return Ok((trace, done)),
             Ok(_) => {}
             Err(FactReceiveError::Lagged { dropped }) => {

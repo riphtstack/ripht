@@ -187,7 +187,7 @@ async fn traced(facts: &mut FactSubscriber) -> Result<bool, Box<dyn Error>> {
         let mut traced = false;
         loop {
             match facts.receive().await? {
-                HostFact::RequestTrace(_) => traced = true,
+                HostFact::RequestTraced(_) => traced = true,
                 HostFact::RequestCompleted(_) => return Ok(traced),
                 _ => {}
             }

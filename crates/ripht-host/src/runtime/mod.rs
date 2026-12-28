@@ -52,7 +52,7 @@ use crate::worker::ResponseSequence;
 #[cfg(unix)]
 use crate::worker_template::{ForkedWorker, WorkerTemplate};
 use crate::write_deadline::WriteDeadlineListener;
-use crate::{AdmissionError, ControlError, PoolBuildError, PoolError};
+use crate::{AdmissionError, PoolBuildError, PoolError, ShutdownError};
 #[cfg(unix)]
 use ripht_php_protocol::WORKER_APPLICATION_STDOUT_FD;
 #[cfg(windows)]

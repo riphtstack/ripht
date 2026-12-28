@@ -159,7 +159,7 @@ fn an_older_build_under_another_name_is_refused_with_the_command_for_its_php() {
         "{listed}"
     );
     let report = json_report(&selected, "use", false);
-    assert_eq!(report["error"]["code"], "runtime_built_by_older_ripht");
+    assert_eq!(report["error"]["code"], "build_from_older_ripht");
     assert_eq!(
         report["error"]["next"],
         serde_json::json!(["ripht", "use", branch, "--global"])

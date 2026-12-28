@@ -103,7 +103,7 @@ pub(crate) fn install(
 /// Returns the schema error if `build` was staged by an older Ripht whose link
 /// plan schema is below [`LINK_PLAN_SCHEMA_VERSION`].
 pub(crate) fn made_by_older_ripht(build: &Path) -> Option<PhpBuildError> {
-    PhpBuild::check_link_plan_schema(build).err().filter(|error| {
+    PhpBuild::ensure_link_plan_schema(build).err().filter(|error| {
         matches!(error, PhpBuildError::UnsupportedLinkPlanSchema { found, .. } if *found < LINK_PLAN_SCHEMA_VERSION)
     })
 }

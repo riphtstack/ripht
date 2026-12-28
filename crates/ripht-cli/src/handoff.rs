@@ -157,7 +157,7 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<Worker>, Box<Proble
         | PhpSelection::GlobalDefault(lease) => lease,
     };
 
-    if let Err(error) = PhpBuild::check_link_plan_schema(lease.path()) {
+    if let Err(error) = PhpBuild::ensure_link_plan_schema(lease.path()) {
         let problem = match Problem::other_ripht_build(&error, replace_with) {
             Some(problem) if environment => problem.next_build(["ripht", "builds"]),
             Some(problem) => problem,

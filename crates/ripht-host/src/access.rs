@@ -110,7 +110,7 @@ impl AccessObserver {
     pub(crate) fn mark_runtime_error(&self, error: &RuntimeError) {
         let failure = match error {
             RuntimeError::RequestTimeout => RequestOutcome::Timeout,
-            RuntimeError::RequestCancelled => RequestOutcome::Cancelled,
+            RuntimeError::RequestCanceled => RequestOutcome::Canceled,
             RuntimeError::ResponseProjection(_) | RuntimeError::RequestFrame(_) => {
                 RequestOutcome::ProjectionError
             }
@@ -135,7 +135,7 @@ impl AccessObserver {
                     PhpAbortReason::ClientClosed => RequestOutcome::ClientClosed,
                     PhpAbortReason::SinkFailure => RequestOutcome::SinkFailure,
                     PhpAbortReason::DeadlineExceeded => RequestOutcome::Timeout,
-                    PhpAbortReason::HostAbort => RequestOutcome::Cancelled,
+                    PhpAbortReason::HostAbort => RequestOutcome::Canceled,
                 });
             }
             PhpResponseEvent::RequestDone { report, .. } => {
@@ -146,7 +146,7 @@ impl AccessObserver {
                 } else if report.client_closed {
                     self.record_failure(RequestOutcome::ClientClosed);
                 } else if report.aborted {
-                    self.record_failure(RequestOutcome::Cancelled);
+                    self.record_failure(RequestOutcome::Canceled);
                 }
                 *lock(&self.0.php) = Some(report.clone());
             }
@@ -171,7 +171,7 @@ impl AccessObserver {
     }
 
     fn mark_abandoned(&self) {
-        self.record_failure(RequestOutcome::Cancelled);
+        self.record_failure(RequestOutcome::Canceled);
         self.0.abandoned.store(true, Ordering::Release);
         self.0.body_terminal.store(true, Ordering::Release);
         self.0.php_terminal.store(true, Ordering::Release);
@@ -268,7 +268,7 @@ impl AccessObserver {
             let _outcome = self
                 .0
                 .facts
-                .publish(HostFact::RequestTrace(RequestTrace::new(
+                .publish(HostFact::RequestTraced(RequestTrace::new(
                     self.0.request_id,
                     trace,
                 )));
@@ -306,7 +306,7 @@ impl ObserverLease {
 impl Drop for ObserverLease {
     fn drop(&mut self) {
         if let Some(observer) = self.0.take() {
-            observer.mark_dispatch_terminal(Some(&RuntimeError::RequestCancelled));
+            observer.mark_dispatch_terminal(Some(&RuntimeError::RequestCanceled));
         }
     }
 }
@@ -526,7 +526,7 @@ mod tests {
             report: PhpExecutionReport {
                 status_code: 200,
                 exit_status: 0,
-                php_success: false,
+                succeeded: false,
                 finalized_early: false,
                 aborted: true,
                 client_closed: false,
@@ -551,7 +551,7 @@ mod tests {
             report: PhpExecutionReport {
                 status_code: 499,
                 exit_status: 0,
-                php_success: false,
+                succeeded: false,
                 finalized_early: false,
                 aborted: true,
                 client_closed: true,
@@ -600,7 +600,7 @@ mod tests {
             report: PhpExecutionReport {
                 status_code: 201,
                 exit_status: 0,
-                php_success: true,
+                succeeded: true,
                 finalized_early: true,
                 aborted: false,
                 client_closed: false,
@@ -618,7 +618,7 @@ mod tests {
         let completion = capture_completion(&observer, &mut subscriber);
         let php = completion.php.expect("PHP completion");
 
-        assert!(php.php_success);
+        assert!(php.succeeded);
         assert_eq!(php.post_finish_duration_ns, Some(2_500));
         assert_eq!(php.messages.len(), 1);
     }
@@ -640,7 +640,7 @@ mod tests {
             report: PhpExecutionReport {
                 status_code: 200,
                 exit_status: 0,
-                php_success: true,
+                succeeded: true,
                 finalized_early: false,
                 aborted: false,
                 client_closed: false,
@@ -657,7 +657,7 @@ mod tests {
 
         assert!(matches!(
             subscriber.try_receive(),
-            Ok(HostFact::RequestTrace(trace)) if trace.request_id.get() == 13
+            Ok(HostFact::RequestTraced(trace)) if trace.request_id.get() == 13
         ));
         assert!(matches!(
             subscriber.try_receive(),

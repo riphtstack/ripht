@@ -118,7 +118,7 @@ fn development_server(
     let router = plan
         .router
         .map(|router| {
-            let then_script = router.then_script();
+            let runs_script_on_decline = router.runs_script_on_decline();
             let script = router
                 .script
                 .into_os_string()
@@ -126,7 +126,7 @@ fn development_server(
                 .map_err(|_| RequestProjectionError::NonUtf8ScriptFilename)?;
             Ok(PhpRequestRouter {
                 script,
-                runs_script_on_decline: then_script,
+                runs_script_on_decline: runs_script_on_decline,
                 target_found: router.target_found,
             })
         })

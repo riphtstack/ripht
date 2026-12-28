@@ -178,7 +178,7 @@ fn serving_and_worker_types_are_available_from_the_facade() {
         _: ripht::ShutdownRequest,
         _: ripht::ShutdownOutcome,
         _: ripht::ShutdownPhase,
-        _: ripht::TraceSelection,
+        _: ripht::TracePatterns,
     ) {
     }
     fn accepts_advanced_server<I, F, A>(
@@ -265,7 +265,7 @@ fn unix_service_types_are_available_from_the_facade() {
     let _ = assert_wait_output::<ripht::advanced::serve::managed_service::ManagedServiceWait>;
 }
 
-#[cfg(feature = "runtime-bundle")]
+#[cfg(feature = "php-build")]
 #[test]
 fn bundle_types_are_available_from_the_advanced_modules() {
     fn accepts_bundle(_: ripht::PhpBuild) {}

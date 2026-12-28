@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use ripht::EnvVars;
 use ripht::app::RuntimeIdentity;
-use ripht::{App, PhpBuild, TraceSelection};
+use ripht::{App, PhpBuild, TracePatterns};
 use tempfile::TempDir;
 
 mod support;
@@ -42,7 +42,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
     )?;
     let server = ripht::advanced::serve::serve(application, bundle)
         .bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
-        .trace_selection(TraceSelection::new(vec!["strtoupper".to_string()], vec![]))
+        .trace_patterns(TracePatterns::from_lists(
+            vec!["strtoupper".to_string()],
+            vec![],
+        ))
         .start()
         .await?;
     let address = server.local_address();
@@ -50,7 +53,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
 
     let operation = tokio::time::timeout(Duration::from_secs(5), async {
         let generation = control
-            .set_trace_selection(TraceSelection::new(vec!["strtoupper".to_string()], vec![]))
+            .set_trace_patterns(TracePatterns::from_lists(
+                vec!["strtoupper".to_string()],
+                vec![],
+            ))
             .await?;
         if generation < 2 {
             return Err("post-start trace generation did not advance".into());

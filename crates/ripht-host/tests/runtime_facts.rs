@@ -41,7 +41,7 @@ fn completed_request_is_owned_and_round_trips_without_authority() {
         "php": {
             "status_code": 202,
             "exit_status": 0,
-            "php_success": true,
+            "succeeded": true,
             "finalized_early": false,
             "aborted": false,
             "client_closed": false,
@@ -135,7 +135,7 @@ fn php_host_report_remains_an_owned_cross_process_projection() {
     let report = PhpExecutionReport {
         status_code: 503,
         exit_status: 1,
-        php_success: false,
+        succeeded: false,
         finalized_early: true,
         aborted: true,
         client_closed: false,

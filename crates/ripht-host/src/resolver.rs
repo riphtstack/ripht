@@ -30,7 +30,9 @@ use percent_encoding::percent_decode_str;
 use ripht_php_protocol::has_php_extension;
 use strict_path::{PathBoundary, StrictPath, StrictPathError};
 
-use crate::config::{HiddenFiles, PrecompressedEncoding, ResolverConfig, ServeMode, SymlinkPolicy};
+use crate::config::{
+    HiddenFiles, PrecompressedEncoding, ResolverConfig, ServeMode, SymlinkPolicy, TryFile,
+};
 
 #[derive(Clone)]
 /// Decides whether an HTTP request serves a static file, runs a PHP script,
@@ -62,7 +64,7 @@ pub struct ServeResolver {
     public_dir: Arc<Dir>,
     resolution: Resolution,
     index: Vec<String>,
-    try_files: Vec<TryFileCandidate>,
+    try_files: Vec<TryFile>,
     hidden_files: HiddenFiles,
     symlinks: SymlinkPolicy,
     precompressed: Vec<PrecompressedEncoding>,
@@ -295,7 +297,7 @@ pub struct RouterPlan {
 impl RouterPlan {
     /// Whether the request's PHP script runs, in the same request, when the
     /// router declines.
-    pub fn then_script(&self) -> bool {
+    pub fn runs_script_on_decline(&self) -> bool {
         matches!(self.declined, RouterDecline::Script)
     }
 }
@@ -344,14 +346,6 @@ enum Resolution {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TryFileCandidate {
-    Path,
-    PathDirectory,
-    Entry,
-    Absolute(&'static str),
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RequestPath {
     request_uri: String,
@@ -389,46 +383,41 @@ pub enum ResolverBuildError {
         /// Exact filesystem failure.
         source: std::io::Error,
     },
-    /// The entry script could not be canonicalized.
-    EntryInvalid {
-        /// Configured entry path.
+    /// The front controller script could not be canonicalized.
+    FrontControllerInvalid {
+        /// Configured front controller path.
         entry: PathBuf,
         /// Exact filesystem failure.
         source: std::io::Error,
     },
-    /// The entry script resolves outside the public root.
-    EntryOutsidePublicRoot {
-        /// Configured entry path.
+    /// The front controller script resolves outside the public root.
+    FrontControllerOutsidePublicRoot {
+        /// Configured front controller path.
         entry: PathBuf,
         /// Canonicalized public-root path.
         public_root: PathBuf,
     },
-    /// The entry script failed strict-join validation inside the public root.
-    EntryEscapesPublicRoot {
-        /// Configured entry path.
+    /// The front controller script failed strict-join validation inside the public root.
+    FrontControllerEscapesPublicRoot {
+        /// Configured front controller path.
         entry: PathBuf,
         /// Exact boundary validation failure.
         source: StrictPathError,
     },
-    /// The entry script does not resolve to a regular file.
-    EntryNotAFile {
-        /// Configured entry path.
+    /// The front controller script does not resolve to a regular file.
+    FrontControllerNotAFile {
+        /// Configured front controller path.
         entry: PathBuf,
     },
-    /// The entry script does not use the `php` extension.
-    EntryNotPhp {
-        /// Configured entry path.
+    /// The front controller script does not use the `php` extension.
+    FrontControllerNotPhp {
+        /// Configured front controller path.
         entry: PathBuf,
     },
-    /// The development-server router is not an existing file.
-    RouterNotAFile {
-        /// Configured router path.
+    /// The development-server router script is not an existing file.
+    RouterScriptNotAFile {
+        /// Configured router script path.
         router: PathBuf,
-    },
-    /// A configured try-files candidate is not supported.
-    UnsupportedTryFile {
-        /// Rejected candidate value.
-        candidate: String,
     },
 }
 
@@ -450,40 +439,36 @@ impl std::fmt::Display for ResolverBuildError {
                 "[serve] public-root `{}` could not be opened: {source}",
                 path.display()
             ),
-            Self::EntryInvalid { entry, source } => write!(
+            Self::FrontControllerInvalid { entry, source } => write!(
                 formatter,
-                "[serve] entry `{}` is invalid: {source}",
+                "[serve] front controller `{}` is invalid: {source}",
                 entry.display()
             ),
-            Self::EntryOutsidePublicRoot { entry, public_root } => write!(
+            Self::FrontControllerOutsidePublicRoot { entry, public_root } => write!(
                 formatter,
-                "[serve] entry `{}` must resolve inside public-root `{}`",
+                "[serve] front controller `{}` must resolve inside public-root `{}`",
                 entry.display(),
                 public_root.display()
             ),
-            Self::EntryEscapesPublicRoot { entry, source } => write!(
+            Self::FrontControllerEscapesPublicRoot { entry, source } => write!(
                 formatter,
-                "[serve] entry `{}` must resolve inside public-root: {source}",
+                "[serve] front controller `{}` must resolve inside public-root: {source}",
                 entry.display()
             ),
-            Self::EntryNotAFile { entry } => write!(
+            Self::FrontControllerNotAFile { entry } => write!(
                 formatter,
-                "[serve] entry `{}` must resolve to a PHP file inside public-root",
+                "[serve] front controller `{}` must resolve to a PHP file inside public-root",
                 entry.display()
             ),
-            Self::RouterNotAFile { router } => write!(
+            Self::RouterScriptNotAFile { router } => write!(
                 formatter,
-                "[serve] router `{}` must be an existing file",
+                "[serve] router script `{}` must be an existing file",
                 router.display()
             ),
-            Self::EntryNotPhp { entry } => write!(
+            Self::FrontControllerNotPhp { entry } => write!(
                 formatter,
-                "[serve] entry `{}` must be a PHP file",
+                "[serve] front controller `{}` must be a PHP file",
                 entry.display()
-            ),
-            Self::UnsupportedTryFile { candidate } => write!(
-                formatter,
-                "[serve] try-files candidate `{candidate}` is not supported"
             ),
         }
     }
@@ -493,15 +478,14 @@ impl std::error::Error for ResolverBuildError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::PublicRootInvalid { source, .. }
-            | Self::EntryEscapesPublicRoot { source, .. } => Some(source),
+            | Self::FrontControllerEscapesPublicRoot { source, .. } => Some(source),
             Self::PublicRootUnresolvable { source, .. }
             | Self::PublicRootOpen { source, .. }
-            | Self::EntryInvalid { source, .. } => Some(source),
-            Self::EntryOutsidePublicRoot { .. }
-            | Self::EntryNotAFile { .. }
-            | Self::EntryNotPhp { .. }
-            | Self::RouterNotAFile { .. }
-            | Self::UnsupportedTryFile { .. } => None,
+            | Self::FrontControllerInvalid { source, .. } => Some(source),
+            Self::FrontControllerOutsidePublicRoot { .. }
+            | Self::FrontControllerNotAFile { .. }
+            | Self::FrontControllerNotPhp { .. }
+            | Self::RouterScriptNotAFile { .. } => None,
         }
     }
 }
@@ -515,23 +499,21 @@ impl ServeResolver {
     ///   path-boundary validation.
     /// - [`ResolverBuildError::PublicRootOpen`] — the public root could not
     ///   be opened as a directory capability.
-    /// - [`ResolverBuildError::EntryInvalid`] — the entry script could not
-    ///   be canonicalized.
+    /// - [`ResolverBuildError::FrontControllerInvalid`] — the front
+    ///   controller script could not be canonicalized.
     /// - [`ResolverBuildError::PublicRootUnresolvable`] — the public root
     ///   could not be canonicalized.
-    /// - [`ResolverBuildError::EntryOutsidePublicRoot`] — the canonical
-    ///   entry path is not under the public root.
-    /// - [`ResolverBuildError::EntryEscapesPublicRoot`] — strict-join
-    ///   validation of the entry inside the public root failed.
-    /// - [`ResolverBuildError::EntryNotAFile`] — the entry does not resolve
-    ///   to a regular file.
-    /// - [`ResolverBuildError::EntryNotPhp`] — the entry does not use the
-    ///   `php` extension.
-    /// - [`ResolverBuildError::RouterNotAFile`] — in
-    ///   [`ServeMode::DevelopmentServer`], the configured `router` does not
-    ///   exist or is not a file.
-    /// - [`ResolverBuildError::UnsupportedTryFile`] — a `try_files`
-    ///   candidate is not `{path}`, `{path}/`, `{entry}`, or `/index.php`.
+    /// - [`ResolverBuildError::FrontControllerOutsidePublicRoot`] — the
+    ///   canonical front controller path is not under the public root.
+    /// - [`ResolverBuildError::FrontControllerEscapesPublicRoot`] — strict-join
+    ///   validation of the front controller inside the public root failed.
+    /// - [`ResolverBuildError::FrontControllerNotAFile`] — the front controller
+    ///   does not resolve to a regular file.
+    /// - [`ResolverBuildError::FrontControllerNotPhp`] — the front controller
+    ///   does not use the `php` extension.
+    /// - [`ResolverBuildError::RouterScriptNotAFile`] — in
+    ///   [`ServeMode::DevelopmentServer`], the configured `router_script` does
+    ///   not exist or is not a file.
     pub fn new(project_root: &Path, config: &ResolverConfig) -> Result<Self, ResolverBuildError> {
         let public_root_path = resolve_project_path(project_root, &config.public_root);
         let public_root =
@@ -552,7 +534,7 @@ impl ServeResolver {
         let resolution = match config.mode {
             ServeMode::DevelopmentServer => Resolution::DevelopmentServer {
                 router: config
-                    .router
+                    .router_script
                     .as_ref()
                     .map(|router| development_router(project_root, router))
                     .transpose()?,
@@ -572,7 +554,7 @@ impl ServeResolver {
             public_dir: Arc::new(public_dir),
             resolution,
             index: config.index.clone(),
-            try_files: parse_try_files(&config.try_files)?,
+            try_files: config.try_files.clone(),
             hidden_files: match config.mode {
                 ServeMode::FrontController | ServeMode::ScriptFile => config.hidden_files,
                 // `php -S` serves hidden files.
@@ -828,7 +810,7 @@ impl ServeResolver {
     ) -> ServePlan {
         for candidate in &self.try_files {
             match candidate {
-                TryFileCandidate::Path => {
+                TryFile::Path => {
                     if let Some(plan) = self.resolve_public_candidate(
                         request_path,
                         &request_path.segments,
@@ -838,7 +820,7 @@ impl ServeResolver {
                         return plan;
                     }
                 }
-                TryFileCandidate::PathDirectory => {
+                TryFile::Directory => {
                     if let Some(plan) = self.resolve_public_candidate(
                         request_path,
                         &request_path.segments,
@@ -848,38 +830,13 @@ impl ServeResolver {
                         return plan;
                     }
                 }
-                TryFileCandidate::Entry => {
+                TryFile::FrontController => {
                     return ServePlan::PhpFrontController(self.php_plan(
                         entry.script.clone().into(),
                         entry.script_name.clone(),
                         "",
                         request_path,
                     ));
-                }
-                TryFileCandidate::Absolute(path) => {
-                    let segments = split_config_path(path);
-                    if segments
-                        .last()
-                        .is_some_and(|segment| segment.ends_with(".php"))
-                    {
-                        let relative = segments_to_relative(&segments);
-                        match self.strict_existing(&relative) {
-                            Ok(Some(script)) if script.is_file() => {
-                                return ServePlan::PhpFrontController(self.php_plan(
-                                    script.into(),
-                                    format!("/{}", segments.join("/")),
-                                    "",
-                                    request_path,
-                                ));
-                            }
-                            Ok(_) => {}
-                            Err(plan) => return *plan,
-                        }
-                    } else if let Some(plan) =
-                        self.resolve_public_candidate(request_path, &segments, request, false)
-                    {
-                        return plan;
-                    }
                 }
             }
         }
@@ -1274,21 +1231,21 @@ fn validated_entry(
 ) -> Result<Entry, ResolverBuildError> {
     let entry_relative = entry_relative_to_public_root(project_root, public_root_path, config)?;
     let script = strict_public_path(public_root, &entry_relative).map_err(|source| {
-        ResolverBuildError::EntryEscapesPublicRoot {
-            entry: config.entry.clone(),
+        ResolverBuildError::FrontControllerEscapesPublicRoot {
+            entry: config.front_controller.clone(),
             source,
         }
     })?;
 
     if !script.is_file() {
-        return Err(ResolverBuildError::EntryNotAFile {
-            entry: config.entry.clone(),
+        return Err(ResolverBuildError::FrontControllerNotAFile {
+            entry: config.front_controller.clone(),
         });
     }
 
     if !has_php_extension(Path::new(script.interop_path())) {
-        return Err(ResolverBuildError::EntryNotPhp {
-            entry: config.entry.clone(),
+        return Err(ResolverBuildError::FrontControllerNotPhp {
+            entry: config.front_controller.clone(),
         });
     }
 
@@ -1304,7 +1261,7 @@ fn development_router(project_root: &Path, router: &Path) -> Result<PathBuf, Res
         .canonicalize()
         .ok()
         .filter(|path| path.is_file())
-        .ok_or_else(|| ResolverBuildError::RouterNotAFile {
+        .ok_or_else(|| ResolverBuildError::RouterScriptNotAFile {
             router: router.to_path_buf(),
         })
 }
@@ -1352,13 +1309,14 @@ fn entry_relative_to_public_root(
     public_root_path: &Path,
     config: &ResolverConfig,
 ) -> Result<PathBuf, ResolverBuildError> {
-    let entry = resolve_project_path(project_root, &config.entry);
-    let entry = entry
-        .canonicalize()
-        .map_err(|source| ResolverBuildError::EntryInvalid {
-            entry: config.entry.clone(),
-            source,
-        })?;
+    let entry = resolve_project_path(project_root, &config.front_controller);
+    let entry =
+        entry
+            .canonicalize()
+            .map_err(|source| ResolverBuildError::FrontControllerInvalid {
+                entry: config.front_controller.clone(),
+                source,
+            })?;
     let public_root = public_root_path.canonicalize().map_err(|source| {
         ResolverBuildError::PublicRootUnresolvable {
             path: public_root_path.to_path_buf(),
@@ -1369,8 +1327,8 @@ fn entry_relative_to_public_root(
     entry
         .strip_prefix(&public_root)
         .map(Path::to_path_buf)
-        .map_err(|_| ResolverBuildError::EntryOutsidePublicRoot {
-            entry: config.entry.clone(),
+        .map_err(|_| ResolverBuildError::FrontControllerOutsidePublicRoot {
+            entry: config.front_controller.clone(),
             public_root,
         })
 }
@@ -1380,20 +1338,6 @@ fn strict_public_path(
     relative: &Path,
 ) -> Result<StrictPath<PublicRoot>, StrictPathError> {
     public_root.strict_join(relative)
-}
-
-fn parse_try_files(raw: &[String]) -> Result<Vec<TryFileCandidate>, ResolverBuildError> {
-    raw.iter()
-        .map(|candidate| match candidate.as_str() {
-            "{path}" => Ok(TryFileCandidate::Path),
-            "{path}/" => Ok(TryFileCandidate::PathDirectory),
-            "{entry}" => Ok(TryFileCandidate::Entry),
-            "/index.php" => Ok(TryFileCandidate::Absolute("index.php")),
-            other => Err(ResolverBuildError::UnsupportedTryFile {
-                candidate: other.to_string(),
-            }),
-        })
-        .collect()
 }
 
 /// php's `normalize_vpath`: the path percent-decoded (an invalid escape stays
@@ -1541,13 +1485,6 @@ fn segments_to_relative(segments: &[String]) -> PathBuf {
     }
 
     segments.iter().collect()
-}
-
-fn split_config_path(path: &str) -> Vec<String> {
-    path.split('/')
-        .filter(|segment| !segment.is_empty())
-        .map(ToString::to_string)
-        .collect()
 }
 
 fn format_script_name(relative: &Path) -> String {
@@ -1792,8 +1729,8 @@ mod tests {
         fs::write(temp.path().join("router.php"), "<?php return false;").expect("router");
         let config = ResolverConfig {
             mode: ServeMode::DevelopmentServer,
-            entry: PathBuf::from("public/no-front-controller.php"),
-            router: router.then(|| PathBuf::from("router.php")),
+            front_controller: PathBuf::from("public/no-front-controller.php"),
+            router_script: router.then(|| PathBuf::from("router.php")),
             ..ResolverConfig::default()
         };
         let resolver = ServeResolver::new(temp.path(), &config).expect("resolver");
@@ -1872,10 +1809,10 @@ mod tests {
 
         let script = router("/foo/bar.php");
         assert_eq!(script.script, router_path);
-        assert!(script.then_script() && script.target_found);
+        assert!(script.runs_script_on_decline() && script.target_found);
 
         let file = router("/assets/app.css");
-        assert!(!file.then_script() && file.target_found);
+        assert!(!file.runs_script_on_decline() && file.target_found);
         let RouterDecline::File(plan) = file.declined else {
             panic!("expected the file");
         };
@@ -1898,7 +1835,7 @@ mod tests {
         let missing = php(resolver.resolve(&ServeRequest::get("/empty/x")));
         assert_eq!(missing.script_name, "/empty/x");
         let router = missing.development.unwrap().router.unwrap();
-        assert!(!router.then_script() && !router.target_found);
+        assert!(!router.runs_script_on_decline() && !router.target_found);
         assert_eq!(router.declined, RouterDecline::NotFound);
     }
 
@@ -2092,13 +2029,16 @@ mod tests {
         fs::create_dir_all(temp.path().join("public")).expect("public");
         let config = ResolverConfig {
             mode: ServeMode::DevelopmentServer,
-            router: Some(PathBuf::from("absent.php")),
+            router_script: Some(PathBuf::from("absent.php")),
             ..ResolverConfig::default()
         };
         let error = ServeResolver::new(temp.path(), &config)
             .err()
             .expect("no router");
-        assert!(matches!(error, ResolverBuildError::RouterNotAFile { .. }));
+        assert!(matches!(
+            error,
+            ResolverBuildError::RouterScriptNotAFile { .. }
+        ));
         assert_eq!(
             error.to_string(),
             "[serve] router `absent.php` must be an existing file"
@@ -2337,7 +2277,7 @@ mod tests {
         fs::write(public.join("index.php"), "<?php echo 'decoy';").expect("default index");
 
         let config = ResolverConfig {
-            entry: PathBuf::from("public/front.php"),
+            front_controller: PathBuf::from("public/front.php"),
             index: vec!["front.php".to_string(), "index.html".to_string()],
             ..ResolverConfig::default()
         };
@@ -2804,7 +2744,7 @@ mod tests {
         fs::create_dir(temp.path().join("public")).expect("public");
         fs::write(temp.path().join("public/index.PHP"), "<?php").expect("entry");
         let config = ResolverConfig {
-            entry: PathBuf::from("public/index.PHP"),
+            front_controller: PathBuf::from("public/index.PHP"),
             ..ResolverConfig::default()
         };
         let resolver = ServeResolver::new(temp.path(), &config).expect("resolver");

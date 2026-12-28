@@ -173,7 +173,7 @@ impl HostCallRegistry<'_> {
         self.registrations
             .owners
             .insert(name.to_string(), self.extension.clone());
-        self.registrations.calls.handler(name, handler);
+        self.registrations.calls.register(name, handler);
 
         Ok(())
     }

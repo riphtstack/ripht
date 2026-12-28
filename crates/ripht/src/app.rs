@@ -53,13 +53,13 @@ pub use request::{AppCommand, AppRequestError, AppWebRequest};
 
 #[cfg(all(
     feature = "run",
-    feature = "runtime-bundle",
+    feature = "php-build",
     any(target_os = "linux", target_os = "macos")
 ))]
 pub use crate::embedded::{EmbeddedApp, EmbeddedAppError};
 #[cfg(all(
     feature = "run",
-    feature = "runtime-bundle",
+    feature = "php-build",
     any(target_os = "linux", target_os = "macos")
 ))]
 pub use ripht_build::ApplicationBundleError;
@@ -304,7 +304,7 @@ impl App {
     ///
     /// Each in-process `send()` and `output()` returns the recorded call tree
     /// in `ExecutionResult::trace()`, and a served application publishes it as
-    /// `HostFact::RequestTrace`. Patterns match both userland PHP functions and
+    /// `HostFact::RequestTraced`. Patterns match both userland PHP functions and
     /// built-in functions such as `json_encode` or `PDO::query`.
     ///
     /// Calling `trace` replaces any `[serve.trace]` patterns loaded from

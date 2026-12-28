@@ -36,7 +36,7 @@ use ripht::host::{FactReceiveError, FactSubscriber, HostFact, RequestCompletion}
 use ripht::process::ObservedSignal;
 use ripht::runtime::{BuiltExtensions, RuntimeProfile};
 use ripht::{PhpBuild, PhpBuildError};
-use ripht::{RiphtConfig, RollRequest, ShutdownOutcome, ShutdownRequest, TraceSelection};
+use ripht::{RiphtConfig, RollRequest, ShutdownOutcome, ShutdownRequest, TracePatterns};
 use ripht::{ServeError, ServeErrorKind, ServerControl};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -414,7 +414,7 @@ fn application_resolver_config(
 
     let mut config = ResolverConfig::default();
     config.public_root = document_root.to_path_buf();
-    config.entry = front_controller.to_path_buf();
+    config.front_controller = front_controller.to_path_buf();
     config.index = vec![slash_path(entry_script), "index.html".to_string()];
 
     Ok(config)
@@ -715,7 +715,7 @@ fn run_serve(
     let traced = !config.trace_includes().is_empty() || !config.trace_excludes().is_empty();
     server = server.function_tracing(traced);
     if traced {
-        server = server.trace_selection(TraceSelection::new(
+        server = server.trace_patterns(TracePatterns::from_lists(
             config.trace_includes().to_vec(),
             config.trace_excludes().to_vec(),
         ));
@@ -1205,7 +1205,7 @@ async fn execute_probe_request(
         ));
     };
 
-    if !report.php_success {
+    if !report.succeeded {
         return Err(ProbeFailure::new(
             ProbePhase::Response,
             "PHP execution did not complete successfully",

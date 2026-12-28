@@ -126,7 +126,7 @@ impl WorkerTemplate {
         payload: &T,
         epoch: u64,
     ) -> Result<PreparedTemplate, RuntimeError> {
-        command.check_executable()?;
+        command.ensure_executable_unchanged()?;
         TemplateProcess::start(command, payload, epoch, &self.losses)
             .await
             .map(PreparedTemplate)

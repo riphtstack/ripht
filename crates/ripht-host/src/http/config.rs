@@ -14,7 +14,7 @@ pub type StatusBody = Arc<dyn Fn(&HostSnapshot) -> serde_json::Value + Send + Sy
 /// - Maximum incoming request body size (required by [`Self::new`]).
 /// - Per-response and aggregate memory limits for buffered PHP responses
 ///   (default 128 MiB).
-/// - Optional built-in status endpoint ([`Self::status_route`], [`Self::status_body`]).
+/// - Optional built-in status endpoint ([`Self::with_status_path`], [`Self::status_body`]).
 /// - Optional held Server-Sent Events streams ([`Self::held_streams`]).
 ///
 /// # Examples
@@ -24,7 +24,7 @@ pub type StatusBody = Arc<dyn Fn(&HostSnapshot) -> serde_json::Value + Send + Sy
 /// use ripht_host::{HeldStreams, HostRouterConfig};
 ///
 /// let config = HostRouterConfig::new(NonZeroUsize::new(8 * 1024 * 1024).expect("8 MiB"))
-///     .status_route("/_ripht/status")?
+///     .with_status_path("/_ripht/status")?
 ///     .held_streams(HeldStreams::default());
 ///
 /// assert_eq!(config.status_path(), Some("/_ripht/status"));
@@ -132,7 +132,10 @@ impl HostRouterConfig {
     /// Returns [`HostRouterConfigError::InvalidStatusPath`] if `path` is not a
     /// single absolute origin path starting with `/` (no `//`, scheme, host,
     /// query, fragment, whitespace, or router syntax `{`, `}`, `*`, `:`).
-    pub fn status_route(mut self, path: impl Into<String>) -> Result<Self, HostRouterConfigError> {
+    pub fn with_status_path(
+        mut self,
+        path: impl Into<String>,
+    ) -> Result<Self, HostRouterConfigError> {
         let path = path.into();
         let uri = path.parse::<Uri>().ok();
         let is_exact_origin_path = uri.as_ref().is_some_and(|uri| {
@@ -157,7 +160,7 @@ impl HostRouterConfig {
     /// Replaces the default status JSON body with a custom renderer.
     ///
     /// The endpoint still bypasses the worker pool and records completions as
-    /// [`RequestRoute::Status`]. Has no effect unless [`Self::status_route`] is
+    /// [`RequestRoute::Status`]. Has no effect unless [`Self::with_status_path`] is
     /// also set.
     #[must_use]
     pub fn status_body(

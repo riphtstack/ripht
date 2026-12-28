@@ -36,7 +36,7 @@ use ripht_php_protocol::{HostDecision, HostRefusal, WorkerIdentity};
 use {
     super::{Supervisor, cleanup_bootstrap_children},
     crate::host::slot::{OwnedChild, run_slot},
-    crate::host::{TraceConfiguration, TraceSelection},
+    crate::host::{TraceConfiguration, TracePatterns},
     crate::runtime::{ChildWorker, WorkerCommand},
     tokio::sync::Mutex,
 };
@@ -181,13 +181,16 @@ async fn trace_fanout_attempts_later_slots_and_retains_a_valid_desired_generatio
     }
 
     let error = runtime
-        .configure_trace(TraceSelection::new(vec!["App\\*".to_string()], Vec::new()))
+        .configure_trace(TracePatterns::from_lists(
+            vec!["App\\*".to_string()],
+            Vec::new(),
+        ))
         .await
         .expect_err("middle slot is closed");
     assert!(matches!(
         error,
-        RuntimeError::TraceSelectionDelivery {
-            generation: 1,
+        RuntimeError::TraceDelivery {
+            revision: 1,
             ref failed_slots,
         } if failed_slots == &[1]
     ));
@@ -204,7 +207,7 @@ async fn trace_fanout_attempts_later_slots_and_retains_a_valid_desired_generatio
         .trace_configuration
         .as_ref()
         .expect("valid desired generation");
-    assert_eq!(desired.generation, 1);
+    assert_eq!(desired.revision, 1);
     assert!(
         desired
             .encoded_for(WorkerIdentity::new(
@@ -246,7 +249,7 @@ async fn failed_final_trace_sync_removes_a_starting_worker_from_service() {
     runtime.trace_configuration = Some(
         TraceConfiguration::new(
             2,
-            TraceSelection::new(vec!["App\\*".to_string()], Vec::new()),
+            TracePatterns::from_lists(vec!["App\\*".to_string()], Vec::new()),
         )
         .expect("trace configuration"),
     );
@@ -302,7 +305,10 @@ async fn draining_worker_receives_trace_selection_before_leasing_queued_work() {
 
     assert_eq!(
         runtime
-            .configure_trace(TraceSelection::new(vec!["App\\*".to_string()], Vec::new()))
+            .configure_trace(TracePatterns::from_lists(
+                vec!["App\\*".to_string()],
+                Vec::new()
+            ))
             .await
             .expect("trace selection"),
         1
@@ -1097,8 +1103,8 @@ async fn next_deadline_selects_every_source_and_the_earliest_candidate() {
     tokio::time::advance(Duration::from_secs(5)).await;
     runtime.advance_shutdown();
     assert_eq!(
-        runtime.pool.control_snapshot().phase,
-        ShutdownPhase::Cancelling
+        runtime.pool.shutdown_snapshot().phase,
+        ShutdownPhase::Canceling
     );
     assert_eq!(
         runtime.next_deadline(),
@@ -1211,7 +1217,7 @@ async fn memory_sample_recycles_exact_idle_worker() {
     match slot_rx.recv().await.expect("stop command") {
         SlotCommand::Stop { expected, exit, .. } => {
             assert_eq!(expected, identity);
-            assert_eq!(exit, WorkerExit::Recycle);
+            assert_eq!(exit, WorkerExit::Recycled);
         }
         _ => panic!("unexpected command"),
     }
@@ -1307,7 +1313,10 @@ async fn join_error_recovers_exact_owner_before_terminal_completion() {
     assert!(retained.is_live());
     assert!(runtime.pool.has_owned_workers());
     assert!(runtime.completed_shutdown.is_none());
-    assert_eq!(runtime.pool.control_snapshot().phase, ShutdownPhase::Forced);
+    assert_eq!(
+        runtime.pool.shutdown_snapshot().phase,
+        ShutdownPhase::Forced
+    );
     assert_eq!(runtime.stop_failures.0.len(), 2);
 
     faults.release();
@@ -1317,7 +1326,7 @@ async fn join_error_recovers_exact_owner_before_terminal_completion() {
     assert!(runtime.retained_exits.is_empty());
     assert!(runtime.retained_failure_ops.is_empty());
     assert_eq!(
-        runtime.pool.control_snapshot().phase,
+        runtime.pool.shutdown_snapshot().phase,
         ShutdownPhase::Stopped
     );
     assert!(matches!(
@@ -1774,7 +1783,10 @@ async fn matching_spawn_rejection_reconciles_different_live_generation() {
     assert_eq!(status.pid, Some(actual.pid().get()));
     assert_eq!(status.state, WorkerState::Unavailable);
     assert!(runtime.shutdown_started.is_some());
-    assert_eq!(runtime.pool.control_snapshot().phase, ShutdownPhase::Forced);
+    assert_eq!(
+        runtime.pool.shutdown_snapshot().phase,
+        ShutdownPhase::Forced
+    );
     assert_eq!(runtime.pool.queued(), 0);
     assert!(runtime.pending_spawns.is_empty());
     assert!(matches!(
@@ -1791,7 +1803,7 @@ async fn matching_spawn_rejection_reconciles_different_live_generation() {
     runtime.maintain_runtime().await;
 
     assert_eq!(
-        runtime.pool.control_snapshot().phase,
+        runtime.pool.shutdown_snapshot().phase,
         ShutdownPhase::Stopped
     );
     assert!(matches!(
@@ -2016,7 +2028,7 @@ async fn full_stop_channel_remains_retryable() {
             operation: OperationId(99),
             expected: identity,
             deadline: immediate_stop_deadline(),
-            exit: WorkerExit::Recycle,
+            exit: WorkerExit::Recycled,
         })
         .expect("fill channel");
     let slots = BTreeMap::from([(0, sender)]);
@@ -2025,7 +2037,7 @@ async fn full_stop_channel_remains_retryable() {
         operation: OperationId(1),
         expected: identity,
         grace: Duration::ZERO,
-        exit: WorkerExit::Recycle,
+        exit: WorkerExit::Recycled,
     };
 
     assert!(
@@ -2059,7 +2071,7 @@ async fn later_force_shortens_an_in_flight_stop_without_replacing_its_attributio
         operation: OperationId(1),
         expected: identity,
         grace: Duration::from_secs(30),
-        exit: WorkerExit::Recycle,
+        exit: WorkerExit::Recycled,
     };
     send_stop(first, &slots, &mut stopping)
         .await
@@ -2114,7 +2126,7 @@ async fn closed_stop_channel_records_one_terminal_failure_without_stranding_retr
             operation: OperationId(operation),
             expected: identity,
             grace: Duration::ZERO,
-            exit: WorkerExit::Recycle,
+            exit: WorkerExit::Recycled,
         };
         let error = send_stop(intent, &slots, &mut stopping)
             .await
@@ -2147,7 +2159,7 @@ async fn full_spawn_channel_remains_pending_until_capacity_returns() {
             operation: OperationId(99),
             expected: identity,
             deadline: immediate_stop_deadline(),
-            exit: WorkerExit::Recycle,
+            exit: WorkerExit::Recycled,
         })
         .expect("fill slot mailbox");
     let slots = BTreeMap::from([(0, sender)]);
@@ -2241,7 +2253,7 @@ async fn failed_shutdown_finalizes_after_later_successful_reap() {
         &failure_ledger,
     );
 
-    assert_eq!(pool.control_snapshot().phase, ShutdownPhase::Stopped);
+    assert_eq!(pool.shutdown_snapshot().phase, ShutdownPhase::Stopped);
     for _ in 0..2 {
         let (sender, receiver) = oneshot::channel();
         completion.as_ref().expect("completion").send(sender);
@@ -2341,7 +2353,7 @@ async fn terminal_snapshot_seals_the_background_failure_aggregate() {
     };
     let cursor = snapshot.cursor().clone();
     assert_eq!(snapshot.phase(), ShutdownPhase::Stopped);
-    assert!(snapshot.state().is_terminal());
+    assert!(snapshot.phase().is_terminal());
     assert_eq!(snapshot.background_failures(), 1);
 
     assert!(!runtime.background_failures.record());
@@ -2382,7 +2394,7 @@ async fn draining_shutdown_still_waits_for_a_worker_that_has_no_process_yet() {
     runtime.maintain_runtime().await;
 
     assert_eq!(
-        runtime.pool.control_snapshot().phase,
+        runtime.pool.shutdown_snapshot().phase,
         ShutdownPhase::Draining
     );
     assert!(
@@ -2452,7 +2464,7 @@ async fn a_recycle_request_is_answered_while_the_slot_channel_is_full() {
         operation: OperationId(99),
         expected: identity,
         deadline: immediate_stop_deadline(),
-        exit: WorkerExit::Recycle,
+        exit: WorkerExit::Recycled,
     })
     .expect("fill the slot channel");
     runtime.slots.insert(0, slot);
@@ -2562,7 +2574,7 @@ async fn a_recycle_request_finishing_stops_the_worker_and_reports_the_recycle_ex
     };
 
     assert_eq!(expected, identity);
-    assert_eq!(exit, WorkerExit::Recycle);
+    assert_eq!(exit, WorkerExit::Recycled);
 
     runtime
         .handle_slot_event(SlotEvent::Stopped {
@@ -2578,7 +2590,7 @@ async fn a_recycle_request_finishing_stops_the_worker_and_reports_the_recycle_ex
         subscriber.try_receive(),
         Ok(crate::HostFact::WorkerExited {
             identity,
-            exit: WorkerExit::Recycle,
+            exit: WorkerExit::Recycled,
         })
     );
 
@@ -2632,7 +2644,7 @@ async fn queued_work_holding_a_host_port_does_not_keep_the_control_channel_open(
 
     assert!(
         matches!(
-            runtime.pool.control_snapshot().phase,
+            runtime.pool.shutdown_snapshot().phase,
             ShutdownPhase::Forced | ShutdownPhase::Stopped
         ),
         "dropping every handle begins forced cleanup while work is still queued"
@@ -2643,7 +2655,7 @@ async fn shutdown_answer(
     runtime: &mut SupervisorRuntime<(), ()>,
     request: ShutdownRequest,
     scope: ShutdownScope,
-) -> crate::ControlSnapshot {
+) -> crate::ShutdownSnapshot {
     let (result, response) = oneshot::channel();
 
     runtime
@@ -2688,7 +2700,7 @@ async fn a_while_running_shutdown_does_not_change_one_that_has_begun() {
     assert_eq!(answer.reason.as_deref(), Some("deploy"));
     assert_eq!(answer.soft_deadline, Some(Duration::from_secs(300)));
     assert_eq!(answer.hard_deadline, Some(Duration::from_secs(600)));
-    assert_eq!(answer.generation, begun.generation, "no transition ran");
+    assert_eq!(answer.revision, begun.revision, "no transition ran");
 }
 
 #[tokio::test]

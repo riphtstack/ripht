@@ -123,10 +123,10 @@ impl HeldStreams {
     ///
     /// # Errors
     ///
-    /// Returns [`HeldStreamsError::Queue`] when `messages` is over 65 536.
+    /// Returns [`HeldStreamsError::QueueTooLarge`] when `messages` is over 65 536.
     pub fn queue(mut self, messages: NonZeroU32) -> Result<Self, HeldStreamsError> {
         if messages.get() > MAX_QUEUE {
-            return Err(HeldStreamsError::Queue);
+            return Err(HeldStreamsError::QueueTooLarge);
         }
 
         self.queue = messages.get() as usize;
@@ -154,7 +154,7 @@ impl HeldStreams {
 #[non_exhaustive]
 pub enum HeldStreamsError {
     /// `queue` is over 65 536 messages.
-    Queue,
+    QueueTooLarge,
 }
 
 impl fmt::Display for HeldStreamsError {
@@ -455,7 +455,7 @@ impl StreamHub {
     pub(crate) fn serve_publish_call(&self, calls: &mut HostCalls) {
         let hub = self.clone();
 
-        calls.handler(PUBLISH_CALL, move |call| {
+        calls.register(PUBLISH_CALL, move |call| {
             let published = decode_publish(call.payload())
                 .and_then(|(channel, message)| hub.publish(&channel, message));
 
@@ -1032,7 +1032,7 @@ mod tests {
         let queue = |messages| HeldStreams::default().queue(NonZeroU32::new(messages).unwrap());
 
         assert_eq!(queue(65_536).map(|limits| limits.queue), Ok(65_536));
-        assert_eq!(queue(65_537), Err(HeldStreamsError::Queue));
+        assert_eq!(queue(65_537), Err(HeldStreamsError::QueueTooLarge));
     }
 
     #[test]

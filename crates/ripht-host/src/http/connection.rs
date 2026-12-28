@@ -49,7 +49,7 @@ impl Connection {
 
     /// Returns `true` when the connection arrived over TLS (`HTTPS=on`).
     #[must_use]
-    pub fn tls(self) -> bool {
+    pub fn is_tls(self) -> bool {
         self.tls
     }
 

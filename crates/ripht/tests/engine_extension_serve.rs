@@ -409,7 +409,7 @@ async fn refuses_a_mount_on_the_status_path_before_the_listener_binds(
 ) -> Result<(), Box<dyn Error>> {
     let status = mounted(vec![Mounting::new("status", "/_ripht", appended_router)])?;
     let router = HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("nonzero limit"))
-        .status_route("/_ripht/status")?;
+        .with_status_path("/_ripht/status")?;
     let probe = TcpListener::bind(loopback())?;
     let builder = fixture
         .builder(probe.local_addr()?)?

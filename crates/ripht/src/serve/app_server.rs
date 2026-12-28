@@ -20,7 +20,7 @@ use crate::{RollRequest, ShutdownRequest};
 use super::{
     APP_SERVER_WORKER_ENV, ApplicationWorkerBootstrapError, ApplicationWorkerError,
     DRAIN_WORKER_ON_SIGNAL_ENV, PoolConfig, RouterTransform, RunningServer, ServeError,
-    ServeErrorKind, StandardPhpAdapter, TraceSelection, WorkerCount, observed_protocol_failure,
+    ServeErrorKind, StandardPhpAdapter, TracePatterns, WorkerCount, observed_protocol_failure,
     project_resolver_config, take_worker_markers,
 };
 
@@ -705,7 +705,7 @@ impl AppServer {
                 server.app_server = true;
                 server.php_ini = php_ini;
                 if let Some(selection) = trace_selection {
-                    server = server.function_tracing(true).trace_selection(selection);
+                    server = server.function_tracing(true).trace_patterns(selection);
                 }
                 if let Some(limits) = self.settings.held_streams {
                     server = server.held_streams(limits);
@@ -846,20 +846,23 @@ fn require_linked_parent() -> Result<()> {
     require_parent()
 }
 
-fn trace_selection(app: &App) -> Result<Option<TraceSelection>> {
+fn trace_selection(app: &App) -> Result<Option<TracePatterns>> {
     Ok(match &app.trace {
         Some(patterns) => {
             patterns.ensure_valid()?;
             Some(
-                TraceSelection::new(patterns.includes().to_vec(), patterns.excludes().to_vec())
-                    .capture_types(patterns.captures_types()),
+                TracePatterns::from_lists(
+                    patterns.includes().to_vec(),
+                    patterns.excludes().to_vec(),
+                )
+                .capture_types(patterns.captures_types()),
             )
         }
         None => app.config.as_ref().and_then(|config| {
             if config.trace_includes().is_empty() && config.trace_excludes().is_empty() {
                 None
             } else {
-                Some(TraceSelection::new(
+                Some(TracePatterns::from_lists(
                     config.trace_includes().to_vec(),
                     config.trace_excludes().to_vec(),
                 ))
@@ -874,7 +877,7 @@ type LinkedBuilder =
 fn linked_builder(
     app: &App,
     pool: PoolConfig,
-    trace_selection: Option<TraceSelection>,
+    trace_selection: Option<TracePatterns>,
     settings: &PoolSettings,
 ) -> Result<LinkedBuilder> {
     let config = project_resolver_config(app.config.as_ref(), app.web())?;
@@ -960,7 +963,7 @@ fn linked_builder(
         server = server.trace_sample(sample);
     }
     if let Some(selection) = trace_selection {
-        server = server.trace_selection(selection);
+        server = server.trace_patterns(selection);
     }
     if let Some(registered) = &registered {
         for mount in registered.host_mounts() {

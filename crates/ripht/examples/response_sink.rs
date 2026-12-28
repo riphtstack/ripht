@@ -74,7 +74,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("flushes: {}", state.flushes);
     println!("body: {}", String::from_utf8_lossy(&state.body));
     println!(
-        "report: php_success={} timed_out={} aborted={}",
+        "report: succeeded={} timed_out={} aborted={}",
         report.succeeded, report.timed_out, report.aborted
     );
 
