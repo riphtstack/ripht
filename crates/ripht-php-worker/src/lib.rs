@@ -647,7 +647,7 @@ fn ensure_no_cgi_collisions(
 }
 
 fn cgi_name(name: &HeaderName) -> String {
-    let name = name.as_str().to_uppercase().replace('-', "_");
+    let name = name.as_str().to_ascii_uppercase().replace('-', "_");
     match name.as_str() {
         "CONTENT_LENGTH" | "CONTENT_TYPE" => name,
         _ => format!("HTTP_{name}"),

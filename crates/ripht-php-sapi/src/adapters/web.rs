@@ -89,7 +89,10 @@ impl TryFrom<&str> for Method {
     type Error = InvalidMethod;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
-        match value.to_uppercase().as_str() {
+        match value
+            .to_ascii_uppercase()
+            .as_str()
+        {
             "GET" => Ok(Method::Get),
             "POST" => Ok(Method::Post),
             "PUT" => Ok(Method::Put),
@@ -767,6 +770,12 @@ mod tests {
                 "{uri}: {request:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_method_name_is_read_in_ascii_only() {
+        assert_eq!(Method::try_from("post"), Ok(Method::Post));
+        assert!(Method::try_from("po\u{17f}t").is_err());
     }
 
     #[cfg(feature = "http")]
