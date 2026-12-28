@@ -5,9 +5,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mago_span::{HasSpan, Span};
 use mago_syntax::cst::{
-    AnonymousClass, Class, ClassLikeConstantSelector, ClassLikeMember, ClassLikeMemberSelector,
-    Constant, DirectVariable, Enum, Expression, Function, FunctionCall, Interface, Method,
-    MethodCall, Modifier, Namespace, NullSafeMethodCall, Program, StaticMethodCall, Trait,
+    AnonymousClass, Class, ClassConstantAccess, ClassLikeConstantSelector, ClassLikeMember,
+    ClassLikeMemberSelector, Constant, ConstantAccess, DirectVariable, Enum, Expression, Function,
+    FunctionCall, FunctionPartialApplication, Interface, Method, MethodCall,
+    MethodPartialApplication, Modifier, Namespace, NullSafeMethodCall, NullSafePropertyAccess,
+    Program, PropertyAccess, PropertyItem, StaticMethodCall, StaticMethodPartialApplication,
+    StaticPropertyAccess, Trait, Variable,
 };
 use mago_syntax::walker::{Walker, walk_program};
 
@@ -173,6 +176,13 @@ impl<'ast, 'arena, 'a> Walker<'ast, 'arena, Collector<'a>> for SyntaxWalker {
         collector.enclosing.pop();
     }
 
+    /// The `$count` in `public int $count = 0;` is a property, not a variable.
+    fn walk_property_item(&self, item: &'ast PropertyItem<'arena>, collector: &mut Collector<'a>) {
+        if let PropertyItem::Concrete(item) = item {
+            self.walk_expression(item.value, collector);
+        }
+    }
+
     fn walk_in_direct_variable(
         &self,
         variable: &'ast DirectVariable<'arena>,
@@ -199,15 +209,58 @@ impl<'ast, 'arena, 'a> Walker<'ast, 'arena, Collector<'a>> for SyntaxWalker {
         }
     }
 
+    fn walk_in_function_partial_application(
+        &self,
+        callable: &'ast FunctionPartialApplication<'arena>,
+        collector: &mut Collector<'a>,
+    ) {
+        if let Some(name) = expression_identifier(callable.function) {
+            collector.push_reference(
+                ReferenceKind::Function,
+                name,
+                callable.function.span(),
+                None,
+            );
+        }
+    }
+
+    fn walk_in_method_partial_application(
+        &self,
+        callable: &'ast MethodPartialApplication<'arena>,
+        collector: &mut Collector<'a>,
+    ) {
+        if let Some(name) = member_selector_name(&callable.method) {
+            collector.push_reference(
+                ReferenceKind::Method,
+                name,
+                callable.method.span(),
+                Some(callable.object.span()),
+            );
+        }
+    }
+
+    fn walk_in_static_method_partial_application(
+        &self,
+        callable: &'ast StaticMethodPartialApplication<'arena>,
+        collector: &mut Collector<'a>,
+    ) {
+        if let Some(name) = member_selector_name(&callable.method) {
+            collector.push_reference(
+                ReferenceKind::StaticMethod,
+                name,
+                callable.method.span(),
+                Some(callable.class.span()),
+            );
+        }
+    }
+
     fn walk_in_method_call(&self, call: &'ast MethodCall<'arena>, collector: &mut Collector<'a>) {
         if let Some(name) = member_selector_name(&call.method) {
-            let receiver = collector.source.map.source_text(call.object.span());
-
             collector.push_reference(
                 ReferenceKind::Method,
                 name.clone(),
                 call.method.span(),
-                receiver,
+                Some(call.object.span()),
             );
             collector.push_node(CodeNodeKind::MethodCall, Some(name), call.span());
         }
@@ -219,13 +272,11 @@ impl<'ast, 'arena, 'a> Walker<'ast, 'arena, Collector<'a>> for SyntaxWalker {
         collector: &mut Collector<'a>,
     ) {
         if let Some(name) = member_selector_name(&call.method) {
-            let receiver = collector.source.map.source_text(call.object.span());
-
             collector.push_reference(
                 ReferenceKind::Method,
                 name.clone(),
                 call.method.span(),
-                receiver,
+                Some(call.object.span()),
             );
             collector.push_node(CodeNodeKind::NullSafeMethodCall, Some(name), call.span());
         }
@@ -237,13 +288,11 @@ impl<'ast, 'arena, 'a> Walker<'ast, 'arena, Collector<'a>> for SyntaxWalker {
         collector: &mut Collector<'a>,
     ) {
         if let Some(name) = member_selector_name(&call.method) {
-            let receiver = collector.source.map.source_text(call.class.span());
-
             collector.push_reference(
                 ReferenceKind::StaticMethod,
                 name.clone(),
                 call.method.span(),
-                receiver,
+                Some(call.class.span()),
             );
             collector.push_node(CodeNodeKind::StaticMethodCall, Some(name), call.span());
         }
@@ -251,7 +300,7 @@ impl<'ast, 'arena, 'a> Walker<'ast, 'arena, Collector<'a>> for SyntaxWalker {
 
     fn walk_in_constant_access(
         &self,
-        access: &'ast mago_syntax::cst::ConstantAccess<'arena>,
+        access: &'ast ConstantAccess<'arena>,
         collector: &mut Collector<'a>,
     ) {
         let name = identifier_name(&access.name);
@@ -261,17 +310,15 @@ impl<'ast, 'arena, 'a> Walker<'ast, 'arena, Collector<'a>> for SyntaxWalker {
 
     fn walk_in_property_access(
         &self,
-        access: &'ast mago_syntax::cst::PropertyAccess<'arena>,
+        access: &'ast PropertyAccess<'arena>,
         collector: &mut Collector<'a>,
     ) {
         if let Some(name) = member_selector_name(&access.property) {
-            let receiver = collector.source.map.source_text(access.object.span());
-
             collector.push_reference(
                 ReferenceKind::Property,
                 name.clone(),
                 access.property.span(),
-                receiver,
+                Some(access.object.span()),
             );
             collector.push_node(CodeNodeKind::PropertyAccess, Some(name), access.span());
         }
@@ -279,17 +326,15 @@ impl<'ast, 'arena, 'a> Walker<'ast, 'arena, Collector<'a>> for SyntaxWalker {
 
     fn walk_in_null_safe_property_access(
         &self,
-        access: &'ast mago_syntax::cst::NullSafePropertyAccess<'arena>,
+        access: &'ast NullSafePropertyAccess<'arena>,
         collector: &mut Collector<'a>,
     ) {
         if let Some(name) = member_selector_name(&access.property) {
-            let receiver = collector.source.map.source_text(access.object.span());
-
             collector.push_reference(
                 ReferenceKind::Property,
                 name.clone(),
                 access.property.span(),
-                receiver,
+                Some(access.object.span()),
             );
             collector.push_node(
                 CodeNodeKind::NullSafePropertyAccess,
@@ -299,19 +344,46 @@ impl<'ast, 'arena, 'a> Walker<'ast, 'arena, Collector<'a>> for SyntaxWalker {
         }
     }
 
+    fn walk_static_property_access(
+        &self,
+        access: &'ast StaticPropertyAccess<'arena>,
+        collector: &mut Collector<'a>,
+    ) {
+        let Variable::Direct(property) = &access.property else {
+            self.walk_expression(access.class, collector);
+            self.walk_variable(&access.property, collector);
+
+            return;
+        };
+        let name = String::from_utf8_lossy(property.name)
+            .trim_start_matches('$')
+            .to_string();
+
+        collector.push_reference(
+            ReferenceKind::Property,
+            name.clone(),
+            property.span,
+            Some(access.class.span()),
+        );
+        collector.push_node(
+            CodeNodeKind::StaticPropertyAccess,
+            Some(name),
+            access.span(),
+        );
+        self.walk_expression(access.class, collector);
+    }
+
     fn walk_in_class_constant_access(
         &self,
-        access: &'ast mago_syntax::cst::ClassConstantAccess<'arena>,
+        access: &'ast ClassConstantAccess<'arena>,
         collector: &mut Collector<'a>,
     ) {
         if let Some(name) = class_constant_selector_name(&access.constant) {
-            let receiver = collector.source.map.source_text(access.class.span());
-
             collector.push_reference(
                 ReferenceKind::ClassConstant,
                 name.clone(),
                 access.constant.span(),
-                receiver,
+                Some(access.class.span()),
             );
             collector.push_node(CodeNodeKind::ClassConstantAccess, Some(name), access.span());
         }
@@ -518,7 +590,7 @@ impl<'a> Collector<'a> {
         kind: ReferenceKind,
         name: String,
         span: Span,
-        receiver: Option<String>,
+        receiver: Option<Span>,
     ) {
         if !self.source.map.contains_source_span(span) {
             return;
@@ -527,7 +599,7 @@ impl<'a> Collector<'a> {
         self.references.push(ReferenceRecord {
             kind,
             name,
-            receiver,
+            receiver: receiver.and_then(|span| self.source.map.source_text(span)),
             span: self.source.map.span_record(span),
             context: self.enclosing(),
             file: None,

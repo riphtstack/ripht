@@ -225,6 +225,8 @@ pub enum CodeNodeKind {
     PropertyAccess,
     /// A null-safe property access expression (`?->`).
     NullSafePropertyAccess,
+    /// A static property access expression (`Counter::$total`).
+    StaticPropertyAccess,
     /// A class constant access expression (`::`).
     ClassConstantAccess,
 }
@@ -245,6 +247,7 @@ impl CodeNodeKind {
             Self::StaticMethodCall => "static-method-call",
             Self::PropertyAccess => "property-access",
             Self::NullSafePropertyAccess => "null-safe-property-access",
+            Self::StaticPropertyAccess => "static-property-access",
             Self::ClassConstantAccess => "class-constant-access",
         }
     }
@@ -256,15 +259,15 @@ impl CodeNodeKind {
 pub enum ReferenceKind {
     /// A variable reference (`$name`).
     Variable,
-    /// A function call reference.
+    /// A function that is called or made into a callable, as in `strlen(...)`.
     Function,
-    /// A method call reference (`->` or `?->`).
+    /// A method that is called (`->` or `?->`) or made into a callable, as in `$this->show(...)`.
     Method,
-    /// A static method call reference (`::`).
+    /// A static method that is called (`::`) or made into a callable, as in `Router::get(...)`.
     StaticMethod,
     /// A constant access reference.
     Constant,
-    /// A property access reference (`->` or `?->`).
+    /// A property access reference (`->`, `?->` or `::$`).
     Property,
     /// A class constant access reference (`::`).
     ClassConstant,

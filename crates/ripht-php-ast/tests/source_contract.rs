@@ -400,6 +400,43 @@ fn written_visibility_does_not_depend_on_modifier_order() {
 }
 
 #[test]
+fn callables_and_static_properties_are_references() {
+    let payload = engine().parse(
+        br#"<?php
+        class Router {
+            public static int $count = 3;
+            public function all(): array {
+                return [strlen(...), $this->show(...), Router::get(...), self::$count, self::$$name];
+            }
+        }"#,
+        Some("router.php"),
+    );
+    let references = payload
+        .references
+        .iter()
+        .map(|reference| {
+            (
+                reference.kind,
+                reference.name.as_str(),
+                reference.receiver.as_deref(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        references,
+        [
+            (ReferenceKind::Function, "strlen", None),
+            (ReferenceKind::Method, "show", Some("$this")),
+            (ReferenceKind::Variable, "$this", None),
+            (ReferenceKind::StaticMethod, "get", Some("Router")),
+            (ReferenceKind::Property, "count", Some("self")),
+            (ReferenceKind::Variable, "$name", None),
+        ]
+    );
+}
+
+#[test]
 fn projection_records_calls_accesses_and_receivers() {
     let payload = engine().parse(
         br#"namespace App;

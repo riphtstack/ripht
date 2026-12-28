@@ -283,7 +283,8 @@ pub struct TokenQuery {
 /// Every `Some(...)` field must match exactly. Recorded `kind` values include declaration nodes
 /// (`"class"`, `"interface"`, `"trait"`, `"enum"`, `"function"`, `"method"`) and call/access
 /// nodes (`"function-call"`, `"method-call"`, `"null-safe-method-call"`, `"static-method-call"`,
-/// `"property-access"`, `"null-safe-property-access"`, `"class-constant-access"`).
+/// `"property-access"`, `"null-safe-property-access"`, `"static-property-access"`,
+/// `"class-constant-access"`).
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct NodeQuery {
     /// Exact syntax node kind.
@@ -303,8 +304,9 @@ pub struct NodeQuery {
 /// declaration) without cross-file call resolution or variable type inference.
 ///
 /// Recorded `kind` values are `"variable"`, `"function"`, `"method"` (covers both `->` and
-/// `?->`), `"static-method"`, `"constant"`, `"property"` (covers both `->` and `?->`), and
-/// `"class-constant"`.
+/// `?->`), `"static-method"`, `"constant"`, `"property"` (covers `->`, `?->` and
+/// `::$`), and `"class-constant"`. A callable such as `strlen(...)` or `$this->show(...)` counts as
+/// a use of its function or method.
 ///
 /// # Example
 ///
