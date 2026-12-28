@@ -531,6 +531,20 @@ fn normalized_key_and_resize_are_observed() -> io::Result<()> {
 }
 
 #[test]
+fn a_passed_deadline_still_reports_a_wake_and_waiting_input() -> io::Result<()> {
+    let mut fixture = PtyChild::spawn("passed-deadline", 24, 80)?;
+
+    fixture.wait_for("WAITS [Woken, Deadline]")?;
+    fixture.send(b"\x1b[A")?;
+    fixture.wait_for("KEY up")?;
+
+    fixture.send(&[0x04])?;
+    assert!(fixture.wait_for_exit()?.success());
+
+    Ok(())
+}
+
+#[test]
 fn normal_error_and_panic_restore_the_terminal() -> io::Result<()> {
     for mode in ["normal", "error", "panic"] {
         let mut fixture = PtyChild::spawn(mode, 24, 80)?;
@@ -647,6 +661,7 @@ fn run_fixture(mode: &str) -> io::Result<()> {
     match mode {
         "probe" => probe(),
         "events" => events(),
+        "passed-deadline" => passed_deadline(),
         "normal" => exit_path(ExitPath::Normal),
         "error" => exit_path(ExitPath::Error),
         "panic" => exit_path(ExitPath::Panic),
@@ -766,6 +781,30 @@ fn events() -> io::Result<()> {
             | TerminalInputWait::Woken
             | TerminalInputWait::Deadline => {}
             _ => {}
+        }
+    }
+}
+
+/// Every wait here starts after its deadline.
+fn passed_deadline() -> io::Result<()> {
+    let mut input = configured_input()?;
+    let waker = input.waker();
+    let mut wait = || input.wait(Some(Instant::now())).map_err(io::Error::other);
+
+    waker.wake().map_err(io::Error::other)?;
+    println!("WAITS {:?}", [wait()?, wait()?]);
+    io::stdout().flush()?;
+
+    loop {
+        match wait()? {
+            TerminalInputWait::Event(TerminalEvent::Key(event)) if is_end_of_input(event) => {
+                return Ok(());
+            }
+            TerminalInputWait::Event(TerminalEvent::Key(event)) => {
+                println!("KEY {}", key_name(event));
+                io::stdout().flush()?;
+            }
+            _ => thread::sleep(Duration::from_millis(5)),
         }
     }
 }

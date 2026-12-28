@@ -309,6 +309,17 @@ fn prove_input_events_and_resize(
         event => panic!("expected key release, got {event:?}"),
     }
 
+    write_input(&handles.input, &[key_record(true)])?;
+    assert!(matches!(
+        input.wait(Some(Instant::now())).map_err(io::Error::other)?,
+        TerminalInputWait::Event(TerminalEvent::Key(_))
+    ));
+    input.waker().wake().map_err(io::Error::other)?;
+    assert_eq!(
+        input.wait(Some(Instant::now())).map_err(io::Error::other)?,
+        TerminalInputWait::Woken
+    );
+
     let mouse_row = buffer.srWindow.Top + 3;
     write_input(&handles.input, &[mouse_record(mouse_row)])?;
     match read_terminal_event(&mut input)? {

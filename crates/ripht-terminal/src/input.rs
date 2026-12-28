@@ -13,6 +13,8 @@ use std::fmt;
 use std::io::{self, IsTerminal, Write};
 use std::marker::PhantomData;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::event::normalize_event;
@@ -146,7 +148,7 @@ pub enum TerminalInputWait {
     /// Another thread called [`TerminalInputWaker::wake`], or the OS wait was
     /// interrupted by a signal.
     Woken,
-    /// The optional deadline passed before any event or wake arrived.
+    /// The optional deadline passed, and no event or wake was waiting.
     Deadline,
 }
 
@@ -156,7 +158,11 @@ pub enum TerminalInputWait {
 /// thread (such as a socket reader or signal watcher) that needs to interrupt
 /// an idle terminal wait without injecting a fake keystroke.
 #[derive(Clone, Debug)]
-pub struct TerminalInputWaker(crossterm::event::PollWaker);
+pub struct TerminalInputWaker {
+    poll: crossterm::event::PollWaker,
+    /// Tells a wake from a timeout, which the poll answers alike.
+    woken: Arc<AtomicBool>,
+}
 
 impl TerminalInputWaker {
     /// Wakes the owning [`TerminalInput::wait`] call immediately, causing it to
@@ -170,7 +176,9 @@ impl TerminalInputWaker {
     /// Returns [`TerminalInputError::Backend`] if the platform wake primitive
     /// fails.
     pub fn wake(&self) -> Result<(), TerminalInputError> {
-        self.0.wake().map_err(Into::into)
+        self.woken.store(true, Ordering::Release);
+
+        self.poll.wake().map_err(Into::into)
     }
 }
 
@@ -357,7 +365,10 @@ impl TerminalInput {
             return Err(TerminalInputError::MouseOutputNotTerminal);
         }
         let raw = RawMode::enable_with_input(true, mouse)?;
-        let waker = TerminalInputWaker(crossterm::event::poll_waker()?);
+        let waker = TerminalInputWaker {
+            poll: crossterm::event::poll_waker()?,
+            woken: Arc::default(),
+        };
 
         #[cfg(unix)]
         let mut input = Self {
@@ -410,6 +421,8 @@ impl TerminalInput {
     /// called, a signal interrupts the wait, or `deadline` passes.
     ///
     /// Pass `None` to wait indefinitely until an event or external wake arrives.
+    /// When `deadline` has already passed, the call doesn't block and still
+    /// returns an event or a wake that is waiting.
     /// On Windows, non-ASCII characters typed with numpad Alt codes arrive as a
     /// [`TerminalKeyEventKind::Press`](crate::TerminalKeyEventKind::Press) with
     /// no matching release.
@@ -428,31 +441,23 @@ impl TerminalInput {
         }
 
         loop {
-            let available = match deadline {
-                Some(deadline) => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        return Ok(TerminalInputWait::Deadline);
-                    }
-                    match crossterm::event::poll(remaining) {
-                        Ok(available) => available,
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                            return Ok(TerminalInputWait::Woken);
-                        }
-                        Err(error) => return Err(error.into()),
-                    }
+            let timeout = deadline.map_or(INDEFINITE_WAIT, |deadline| {
+                deadline.saturating_duration_since(Instant::now())
+            });
+            let available = match crossterm::event::poll(timeout) {
+                Ok(available) => available,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    return Ok(TerminalInputWait::Woken);
                 }
-                None => match crossterm::event::poll(INDEFINITE_WAIT) {
-                    Ok(available) => available,
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                        return Ok(TerminalInputWait::Woken);
-                    }
-                    Err(error) => return Err(error.into()),
-                },
+                Err(error) => return Err(error.into()),
             };
             if !available {
+                let woken = self.waker.woken.swap(false, Ordering::Acquire);
+
                 return Ok(match deadline {
-                    Some(deadline) if Instant::now() >= deadline => TerminalInputWait::Deadline,
+                    Some(deadline) if !woken && Instant::now() >= deadline => {
+                        TerminalInputWait::Deadline
+                    }
                     _ => TerminalInputWait::Woken,
                 });
             }
