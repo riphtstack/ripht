@@ -57,6 +57,17 @@ pub(crate) fn path_bytes(path: &Path) -> Vec<u8> {
     }
 }
 
+/// `path` as a C string for PHP's file functions.
+///
+/// # Errors
+///
+/// [`ExecutionError::InvalidPath`] if the path contains a NUL byte.
+pub(crate) fn c_path(path: &Path) -> Result<CString, ExecutionError> {
+    CString::new(path_bytes(path)).map_err(|_| {
+        ExecutionError::InvalidPath("Path contains null byte".to_string())
+    })
+}
+
 /// The path a file name from PHP spells; the inverse of [`path_bytes`].
 pub(crate) fn path_from_bytes(bytes: &[u8]) -> Cow<'_, Path> {
     #[cfg(unix)]
@@ -165,6 +176,18 @@ impl ServerVars {
     /// order.
     pub fn iter(&self) -> impl Iterator<Item = &(String, Vec<u8>)> {
         self.vars.iter()
+    }
+
+    /// `SCRIPT_FILENAME` of a web request.
+    pub fn web_script(&self) -> Option<&[u8]> {
+        if self.cli {
+            return None;
+        }
+        self.vars
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "SCRIPT_FILENAME")
+            .map(|(_, path)| path.as_slice())
     }
 
     /// Consumes the builder and returns the recorded `(key, value)` pairs.

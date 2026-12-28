@@ -40,7 +40,9 @@ pub use response::{BufferedResponseSink, StreamingResponseSink};
 pub(crate) use server_context::RequestCStrings;
 #[doc(hidden)]
 pub use server_vars::php_path;
-pub(crate) use server_vars::{ServerVars, ServerVarsCString, path_bytes};
+pub(crate) use server_vars::{
+    ServerVars, ServerVarsCString, c_path, path_bytes, path_from_bytes,
+};
 
 use crate::execution::{
     ExecutionContext, ExecutionHooks, ExecutionOptions, ExecutionReport,

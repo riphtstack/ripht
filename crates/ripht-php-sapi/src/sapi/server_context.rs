@@ -31,6 +31,8 @@ const OUTPUT_BUFFER_GROWTH: usize = 4;
 /// What a request hands PHP as C strings, converted before the request
 /// starts.
 pub(crate) struct RequestCStrings {
+    /// The file PHP reads the script's facts from.
+    pub path_translated: CString,
     /// Prepared `$_SERVER` entries and `SG(request_info)` C strings.
     pub vars: ServerVarsCString,
     /// Per-request environment `(name, value)` pairs served to PHP's `getenv()`.
@@ -202,6 +204,10 @@ impl DeliveryStep<'_> {
 /// or [`RefCell`]. Host code runs while `receiver` is borrowed: a step that
 /// arrives then waits in `waiting`, and runs once the call in progress ends.
 pub struct ServerContext {
+    /// The file PHP reads the script's facts from (`getlastmod()`,
+    /// `getmyinode()`, `get_current_user()`), for
+    /// `SG(request_info).path_translated`.
+    pub path_translated: CString,
     status_code: Cell<u16>,
     response: ResponseLifecycle,
     receiver: RefCell<Receiver>,
@@ -291,6 +297,7 @@ impl ServerContext {
         request_state: RequestState,
     ) -> Self {
         Self {
+            path_translated: CString::default(),
             post_data: Vec::new(),
             post_position: Cell::new(0),
             status_code: Cell::new(200),
@@ -892,6 +899,7 @@ impl ServerContext {
         ctx: ExecutionContext,
         strings: RequestCStrings,
     ) {
+        self.path_translated = strings.path_translated;
         self.post_data = ctx.input;
         self.log_to_stderr = ctx.log_to_stderr;
         self.router = ctx.router;

@@ -447,10 +447,7 @@ impl CliRequest {
     /// names a script.
     fn script_command(self, mode: CliCommandMode, path: &Path) -> CliCommand {
         CliCommand {
-            context: ExecutionContext {
-                script_path: PathBuf::new(),
-                ..self.script_context(path)
-            },
+            context: self.script_context(path),
             mode,
         }
     }

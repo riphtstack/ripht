@@ -3,7 +3,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use crate::ExecutionError;
-use crate::sapi::{RequestCStrings, ServerVars, path_bytes};
+use crate::sapi::{RequestCStrings, ServerVars, c_path, path_from_bytes};
 
 /// All inputs needed to run a single PHP script request.
 ///
@@ -221,11 +221,12 @@ impl ExecutionContext {
         self
     }
 
-    /// The server variables, environment variables and INI overrides as PHP
-    /// takes them, leaving none here.
+    /// The script's translated path, and the server variables, environment
+    /// variables and INI overrides as PHP takes them, leaving none here.
     ///
     /// # Errors
     ///
+    /// [`ExecutionError::InvalidPath`],
     /// [`ExecutionError::InvalidServerVariable`],
     /// [`ExecutionError::InvalidEnvironmentVariable`] or
     /// [`ExecutionError::InvalidIniOverride`] for a NUL byte PHP would read as
@@ -234,6 +235,7 @@ impl ExecutionContext {
         &mut self,
     ) -> Result<RequestCStrings, ExecutionError> {
         Ok(RequestCStrings {
+            path_translated: self.path_translated()?,
             vars: std::mem::take(&mut self.server_vars).into_cstring_pairs()?,
             env_vars: c_string_pairs(
                 std::mem::take(&mut self.env_vars),
@@ -246,16 +248,17 @@ impl ExecutionContext {
         })
     }
 
-    /// Converts [`script_path`](Self::script_path) into a nul-terminated
-    /// [`CString`] for PHP's file loader.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ExecutionError::InvalidPath`] if the path contains a NUL byte.
-    pub(crate) fn path_as_cstring(&self) -> Result<CString, ExecutionError> {
-        CString::new(path_bytes(&self.script_path)).map_err(|_| {
-            ExecutionError::InvalidPath("Path contains null byte".to_string())
-        })
+    /// The file PHP reads the script's facts from: a web request's
+    /// `SCRIPT_FILENAME`, as in PHP-FPM, else the script's real path, as in
+    /// php-cli. Empty for a command that runs no file.
+    fn path_translated(&self) -> Result<CString, ExecutionError> {
+        match self.server_vars.web_script() {
+            Some(path) => c_path(&path_from_bytes(path)),
+            None => c_path(
+                &dunce::canonicalize(&self.script_path)
+                    .unwrap_or_else(|_| self.script_path.clone()),
+            ),
+        }
     }
 }
 

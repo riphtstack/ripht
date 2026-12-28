@@ -6,10 +6,14 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::os::fd::FromRawFd;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-use ripht_php_sapi::{CliRequest, Engine, SapiConfig};
+use ripht_php_sapi::{
+    CliLineAction, CliRequest, Engine, ExecutionResult, SapiConfig, WebRequest,
+};
 use support::php_script_path;
 
 fn engine() {
@@ -199,5 +203,85 @@ fn stdin_source_and_lint_preserve_host_descriptor() {
 
         // SAFETY: F_GETFD only reads descriptor flags.
         assert!(unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_GETFD) } >= 0);
+    }
+}
+
+/// What the script at `path` reads about its own file, as JSON.
+fn file_facts(path: &Path) -> String {
+    let file = path.metadata().unwrap();
+    let owner = std::process::Command::new("id")
+        .args(["-un", &file.uid().to_string()])
+        .output()
+        .expect("id names the owner");
+    let owner = String::from_utf8(owner.stdout).unwrap();
+    format!(
+        "[{},{},{},\"{}\"]",
+        file.mtime(),
+        file.ino(),
+        file.uid(),
+        owner.trim_end()
+    )
+}
+
+#[test]
+fn a_script_reads_the_facts_of_its_own_file() {
+    engine();
+
+    // Relative, and the script changes the directory first.
+    let script = Path::new("tests/php_scripts/script_file_facts.php");
+    let directory = tempfile::tempdir().unwrap();
+    let copy = directory
+        .path()
+        .join("copy.php");
+    std::fs::copy(script, &copy).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&copy)
+        .unwrap()
+        .set_modified(
+            std::time::UNIX_EPOCH
+                + std::time::Duration::from_secs(1_577_934_245),
+        )
+        .unwrap();
+    // SAFETY: getuid only reads the process's user.
+    let no_file = format!("[false,false,{},\"\"]", unsafe { libc::getuid() });
+    let code = std::fs::read(script).unwrap();
+
+    // The script's `chdir()` moves this process.
+    let caller_directory = std::env::current_dir().unwrap();
+    let text = |result: Result<ExecutionResult, _>| {
+        std::env::set_current_dir(&caller_directory).unwrap();
+        result.unwrap().text()
+    };
+    let run = |context| text(Engine::execute(context));
+    let command = |command| text(Engine::execute_cli(command));
+
+    assert_eq!(
+        run(CliRequest::new()
+            .build(script)
+            .unwrap()),
+        file_facts(script)
+    );
+    assert_eq!(
+        run(WebRequest::get()
+            .build(&copy)
+            .unwrap()),
+        file_facts(&copy)
+    );
+    assert_eq!(
+        command(CliRequest::new().build_inline(code["<?php".len()..].to_vec())),
+        no_file
+    );
+    {
+        let _stdin = StdinReplacement::with_source(&code);
+        assert_eq!(command(CliRequest::new().build_stdin()), no_file);
+    }
+    {
+        let _stdin = StdinReplacement::with_source(b"line");
+        let each = CliLineAction::Script(copy.clone());
+        assert_eq!(
+            command(CliRequest::new().build_line_loop(None, Some(each), None)),
+            file_facts(&copy)
+        );
     }
 }

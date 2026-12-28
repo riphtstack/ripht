@@ -7,7 +7,6 @@
 use std::any::TypeId;
 use std::cell::{Cell, RefCell};
 use std::ffi::{CString, c_int};
-use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Mutex, PoisonError};
 use std::thread::ThreadId;
@@ -18,6 +17,7 @@ use thiserror::Error;
 use tracing::{debug, error, trace};
 
 use super::SapiError;
+use super::c_path;
 use super::ffi;
 use super::response::StreamingResponseSink;
 use super::server_context::ServerContext;
@@ -431,7 +431,7 @@ impl Executor {
             return Err(ExecutionError::ScriptNotFound(ctx.script_path));
         }
 
-        let script_cstr = ctx.path_as_cstring()?;
+        let script_cstr = c_path(&ctx.script_path)?;
         let strings = ctx.take_request_strings()?;
 
         let server_ctx =
@@ -510,7 +510,7 @@ impl Executor {
             return Err(ExecutionError::ScriptNotFound(ctx.script_path));
         }
 
-        let script_cstr = ctx.path_as_cstring()?;
+        let script_cstr = c_path(&ctx.script_path)?;
         let strings = ctx.take_request_strings()?;
 
         let traces = options.traces();
@@ -596,7 +596,7 @@ impl Executor {
             return Err(ExecutionError::ScriptNotFound(ctx.script_path));
         }
 
-        let script_cstr = ctx.path_as_cstring()?;
+        let script_cstr = c_path(&ctx.script_path)?;
         let strings = ctx.take_request_strings()?;
         let script_path = ctx.script_path.clone();
 
@@ -749,6 +749,15 @@ impl Executor {
                 .request_info
                 .query_string = ctx.query_string_ptr();
 
+            // PHP only reads the path: `php_fopen_primary_script`, the one
+            // function that frees it, isn't called here.
+            ffi::sapi_globals
+                .request_info
+                .path_translated = ctx
+                .path_translated
+                .as_ptr()
+                .cast_mut();
+
             // php-cli starts with no response code, so `http_response_code()`
             // reads false.
             ffi::sapi_globals
@@ -867,6 +876,10 @@ impl Executor {
             ffi::sapi_globals
                 .request_info
                 .request_method = std::ptr::null();
+
+            ffi::sapi_globals
+                .request_info
+                .path_translated = std::ptr::null_mut();
 
             ffi::sapi_globals
                 .request_info
@@ -1275,13 +1288,6 @@ impl Drop for RequestGuard {
     }
 }
 
-/// `path` as the C string PHP opens.
-fn c_path(path: &Path) -> Result<CString, ExecutionError> {
-    CString::new(super::path_bytes(path)).map_err(|_| {
-        ExecutionError::InvalidPath("Path contains null byte".to_string())
-    })
-}
-
 /// Code as the pointer and length C takes; null for absent code.
 fn code_parts(code: Option<&[u8]>) -> (*const std::ffi::c_char, usize) {
     code.map_or((std::ptr::null(), 0), |code| {
@@ -1310,6 +1316,11 @@ mod tests {
             ffi::sapi_globals
                 .request_info
                 .cookie_data = c"sid=1".as_ptr().cast_mut();
+            ffi::sapi_globals
+                .request_info
+                .path_translated = c"/srv/index.php"
+                .as_ptr()
+                .cast_mut();
             let mut argv = [c"index.php"
                 .as_ptr()
                 .cast_mut()];
@@ -1349,6 +1360,12 @@ mod tests {
                 ffi::sapi_globals
                     .request_info
                     .cookie_data
+                    .is_null()
+            );
+            assert!(
+                ffi::sapi_globals
+                    .request_info
+                    .path_translated
                     .is_null()
             );
             assert_eq!(
