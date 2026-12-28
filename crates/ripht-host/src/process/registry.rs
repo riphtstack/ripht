@@ -495,9 +495,17 @@ impl From<ProcessIdentityError> for ProcessRegistryError {
 /// `_exit` end the program before it can run any code:
 ///
 /// - **Linux** then kills each launched child, but not the processes that child
-///   started. A program with set-user-ID or file capabilities is exempt.
+///   started. A child is exempt once it changes its user or gains capabilities,
+///   as set-user-ID programs and ones with file capabilities do.
 /// - **macOS** has no such mechanism: every launched group keeps running. Handle
 ///   `SIGINT`, `SIGTERM` and `SIGHUP`, and drop the registry before returning.
+///
+/// `exec` replaces this program without ending it. macOS keeps every group.
+/// Linux kills each launched child at once, or when the new program ends if the
+/// main thread launched that child.
+///
+/// A process that has left its group, with `setsid` for example, outlives this
+/// program however it ends.
 ///
 /// # Example
 ///
