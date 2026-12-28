@@ -960,7 +960,9 @@ impl ConfigBuilder {
             })?;
             let file = parse_file(&contents, path, php_selection_only)?;
             settings.apply_file(file, path)?;
-            settings.ensure_valid_paths()?;
+            if !settings.public.is_default() && !settings.front_controller.is_default() {
+                settings.ensure_valid_paths()?;
+            }
         }
 
         let unknown_variables = self

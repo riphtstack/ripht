@@ -777,6 +777,47 @@ fn paths_scripts_and_address_are_checked_before_consumption() {
 }
 
 #[test]
+fn the_file_and_a_variable_can_each_set_one_of_the_two_paths() {
+    let root = tempfile::tempdir().expect("root");
+    let file = root.path().join("ripht.toml");
+    let paths = |written: &str, variable: Option<(OsString, OsString)>| {
+        fs::write(&file, format!("[app]\n{written}\n")).expect("config");
+
+        ConfigBuilder::new(root.path(), root.path())
+            .environment(variable)
+            .build()
+            .map(|config| {
+                (
+                    config.public_root().to_path_buf(),
+                    config.front_controller().to_path_buf(),
+                )
+            })
+    };
+    let web = (PathBuf::from("web"), PathBuf::from("web/app.php"));
+
+    assert_eq!(
+        paths(
+            "front_controller = 'web/app.php'",
+            Some(pair("RIPHT_APP_PUBLIC", "web"))
+        )
+        .expect("public from the variable"),
+        web
+    );
+    assert_eq!(
+        paths(
+            "public = 'web'",
+            Some(pair("RIPHT_APP_FRONT_CONTROLLER", "web/app.php"))
+        )
+        .expect("front controller from the variable"),
+        web
+    );
+    assert!(matches!(
+        paths("front_controller = 'web/app.php'", None),
+        Err(ConfigError::FrontControllerOutsidePublic { .. })
+    ));
+}
+
+#[test]
 fn relative_file_and_build_store_use_the_invocation_directory() {
     let root = tempfile::tempdir().expect("root");
     let invocation = tempfile::tempdir().expect("invocation");
