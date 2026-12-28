@@ -63,8 +63,6 @@ fn a_namespaced_host_class_resolves_inside_its_namespace() {
         .classes(&CLASSES)
         .configure(SapiConfig::new())
         .expect("classes configured before start");
-    Engine::configure(SapiConfig::new())
-        .expect("configure before the first start");
 
     let resolved = run(r#"<?php
         namespace Acme\Text;
