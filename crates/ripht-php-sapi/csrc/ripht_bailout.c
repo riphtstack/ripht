@@ -136,9 +136,14 @@ int ripht_sapi_send_headers_entry(sapi_headers_struct *sapi_headers) {
     return sent;
 }
 
-/* The registered `log_message`. */
+/* The registered `log_message`. PHP drops every message while `in_error_log` is
+ * set, and clears it only once this returns (main/main.c,
+ * `php_log_err_with_severity`). */
 void ripht_sapi_log_message_entry(const char *message, int syslog_type) {
     ripht_sapi_log_message(message, syslog_type);
+    if (ripht_bailed) {
+        PG(in_error_log) = 0;
+    }
     ripht_bailout_resume();
 }
 

@@ -39,6 +39,7 @@ fn a_fatal_error_a_subscriber_causes_ends_the_script_at_that_message() {
         &script,
         "<?php
         set_error_handler(function () { eval('function strlen() {}'); });
+        register_shutdown_function(function () { error_log('later'); });
         error_log('logged');
         file_put_contents(__DIR__ . '/after', 'the script went on');",
     )
@@ -65,6 +66,13 @@ fn a_fatal_error_a_subscriber_causes_ends_the_script_at_that_message() {
             .join("after")
             .exists(),
         "the script went on after its fatal error"
+    );
+    assert_eq!(
+        result
+            .messages()
+            .map(|message| message.message.as_ref())
+            .collect::<Vec<&str>>(),
+        ["logged", "later"]
     );
     assert_eq!(
         Engine::execute(request())
