@@ -643,7 +643,7 @@ pub mod host {
         HostSnapshotCursor, HostSnapshotUnavailable, PhpAbortReason, PhpExecutionMessage,
         PhpExecutionReport, PhpMessageLevel, PhpTrace, PhpTraceNode, RequestCompletion, RequestId,
         RequestOutcome, RequestRoute, RequestTrace, ShutdownSnapshot, TraceFunctionTypes,
-        TraceTypeSet, TraceValueKind, WorkerExit, WorkerIdentity, WorkerState, WorkerStatus,
+        TraceTypeSet, TraceValueKind, WorkerIdentity, WorkerState, WorkerStatus, WorkerStopReason,
     };
 
     #[cfg(unix)]

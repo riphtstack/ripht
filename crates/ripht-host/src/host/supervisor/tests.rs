@@ -23,7 +23,7 @@ use crate::host::{
     ShutdownCompletion, ShutdownOutcome, Work,
 };
 use crate::host_call::HostCalls;
-use crate::pool::{CompletionAction, ExitAction, Job, Lease, StopReason, WorkerPool};
+use crate::pool::{CompletionAction, ExitAction, Job, Lease, WorkerPool, WorkerStopReason};
 use crate::runtime::RuntimeError;
 use crate::status::HostSnapshotPublication;
 use crate::stream::StreamHub;
@@ -32,8 +32,8 @@ use crate::worker_memory::WorkerMemoryProbe;
 use crate::{
     FactPublisher, HostSnapshot, HostSnapshotCursor, HostSnapshotUnavailable, PoolConfig,
     PoolConfigBuilder, ResolverConfig, RollError, RollOutcome, RollRequest, ServeMode,
-    ServeResolver, ShutdownPhase, ShutdownRequest, WorkerCount, WorkerExit, WorkerMemoryPolicy,
-    WorkerState, fact_channel,
+    ServeResolver, ShutdownPhase, ShutdownRequest, WorkerCount, WorkerMemoryPolicy, WorkerState,
+    fact_channel,
 };
 use ripht_php_protocol::{HostDecision, HostRefusal, WorkerIdentity};
 #[cfg(unix)]
@@ -98,7 +98,7 @@ fn stop_record(intent: StopIntent) -> StopRecord {
     StopRecord { intent, deadline }
 }
 
-fn stop_reason(stopping: &Stopping, identity: WorkerIdentity) -> Option<StopReason> {
+fn stop_reason(stopping: &Stopping, identity: WorkerIdentity) -> Option<WorkerStopReason> {
     stopping.get(&identity.into())?.intent.reason
 }
 
@@ -302,7 +302,7 @@ async fn failed_final_trace_sync_removes_a_starting_worker_from_service() {
     ));
     assert_eq!(
         stop_reason(&runtime.stopping, identity),
-        Some(StopReason::StartFailed)
+        Some(WorkerStopReason::StartFailed)
     );
 }
 
@@ -1249,7 +1249,7 @@ async fn memory_sample_recycles_exact_idle_worker() {
     }
     assert_eq!(
         stop_reason(&runtime.stopping, identity),
-        Some(StopReason::MemoryLimit {
+        Some(WorkerStopReason::MemoryLimit {
             rss_bytes: 2048,
             limit_bytes: 1024,
         })
@@ -1881,7 +1881,7 @@ async fn exact_worker_exit_fact_precedes_the_resulting_status_fact() {
         subscriber.try_receive(),
         Ok(crate::HostFact::WorkerExited {
             identity,
-            exit: WorkerExit::Crash,
+            reason: None,
         })
     );
     assert!(matches!(
@@ -1915,7 +1915,7 @@ fn cleanup_worker_exit_fact_precedes_the_resulting_status_fact() {
         subscriber.try_receive(),
         Ok(crate::HostFact::WorkerExited {
             identity,
-            exit: WorkerExit::Crash,
+            reason: None,
         })
     );
     assert!(matches!(
@@ -1992,42 +1992,6 @@ async fn failed_spawn_cleanup_success_resolves_only_its_operation() {
     );
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_recycled_worker_that_a_shutdown_does_not_replace_is_reported_as_retired() {
-    let config = test_config();
-    let mut pool = WorkerPool::from_fixed(config.clone()).expect("fixed pool");
-    let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
-    pool.mark_ready(identity).expect("ready");
-    let (mut runtime, _senders) = deadline_runtime(config, pool);
-    let mut facts = runtime.facts.subscribe();
-    let _ = runtime.transition_shutdown(ShutdownRequest::forced(None));
-    let intent = StopIntent {
-        operation: OperationId(1),
-        expected: identity,
-        grace: Duration::ZERO,
-        reason: Some(StopReason::Shutdown),
-    };
-    runtime
-        .stopping
-        .insert(identity.into(), stop_record(intent));
-
-    runtime
-        .handle_slot_event(SlotEvent::Stopped {
-            operation: Some(intent.operation),
-            identity,
-            result: Ok(()),
-            status: Some(exit_status(0)),
-        })
-        .await;
-
-    let exit = loop {
-        if let crate::HostFact::WorkerExited { exit, .. } = facts.receive().await.expect("a fact") {
-            break exit;
-        }
-    };
-    assert_eq!(exit, WorkerExit::Retired);
-}
-
 #[tokio::test]
 async fn full_stop_channel_remains_retryable() {
     let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
@@ -2079,7 +2043,7 @@ async fn later_force_shortens_an_in_flight_stop_without_replacing_its_attributio
         operation: OperationId(1),
         expected: identity,
         grace: Duration::from_secs(30),
-        reason: Some(StopReason::Roll),
+        reason: Some(WorkerStopReason::Roll),
     };
     send_stop(first, &slots, &mut stopping)
         .await
@@ -2099,7 +2063,7 @@ async fn later_force_shortens_an_in_flight_stop_without_replacing_its_attributio
             operation: OperationId(2),
             expected: identity,
             grace: Duration::ZERO,
-            reason: Some(StopReason::Shutdown),
+            reason: Some(WorkerStopReason::Shutdown),
         },
         &slots,
         &mut stopping,
@@ -2758,10 +2722,10 @@ async fn a_recycle_request_after_cancellation_starts_is_refused() {
 }
 
 /// The whole path from the request to the fact: the reducer accepts the mark,
-/// the request finishing stops the worker with the recycle exit, and the exit
-/// fact carries that reason.
+/// the request finishing stops the worker, and the exit fact says that PHP
+/// asked for it.
 #[tokio::test]
-async fn a_recycle_request_finishing_stops_the_worker_and_reports_the_recycle_exit() {
+async fn a_recycle_request_finishing_stops_the_worker_and_reports_who_asked() {
     let (mut runtime, _senders, identity) = leased_runtime();
     let (slot, mut commands) = mpsc::channel::<SlotCommand<()>>(1);
     let (facts, mut subscriber) =
@@ -2802,7 +2766,7 @@ async fn a_recycle_request_finishing_stops_the_worker_and_reports_the_recycle_ex
     assert_eq!(expected, identity);
     assert_eq!(
         stop_reason(&runtime.stopping, identity),
-        Some(StopReason::RequestedByPhp)
+        Some(WorkerStopReason::RequestedByPhp)
     );
 
     runtime
@@ -2818,7 +2782,7 @@ async fn a_recycle_request_finishing_stops_the_worker_and_reports_the_recycle_ex
         subscriber.try_receive(),
         Ok(crate::HostFact::WorkerExited {
             identity,
-            exit: WorkerExit::Recycled,
+            reason: Some(WorkerStopReason::RequestedByPhp),
         })
     );
 

@@ -2499,10 +2499,13 @@ async fn a_recycle_request_replaces_the_asking_worker_after_the_request_complete
             .iter()
             .any(|fact| matches!(
                 fact,
-                HostFact::WorkerExited { identity, exit: ripht_host::WorkerExit::Recycled }
+                HostFact::WorkerExited {
+                    identity,
+                    reason: Some(ripht_host::WorkerStopReason::RequestedByPhp),
+                }
                     if Some(identity.pid().get()) == before.pid
             )),
-        "the retired generation was reported as recycled"
+        "the exit fact says that PHP asked for the replacement"
     );
 
     let follow_up = runtime

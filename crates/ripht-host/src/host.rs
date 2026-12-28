@@ -18,7 +18,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::access::{AccessObserver, ObserverLease, next_request_id};
 use crate::host_call::HostCalls;
-use crate::pool::{StopReason, WorkerPool};
+use crate::pool::{WorkerPool, WorkerStopReason};
 use crate::runtime::{
     RuntimeError, WorkerCommand, WorkerRequestControl, encode_trace_configuration,
 };
@@ -1461,10 +1461,10 @@ fn reserve_admission(
 }
 
 /// Holds why the host cancels a request, once it does.
-type Cancellation = watch::Sender<Option<StopReason>>;
+type Cancellation = watch::Sender<Option<WorkerStopReason>>;
 
 /// Cancels a request, unless it is canceled already.
-fn cancel_request(cancellation: &Cancellation, reason: StopReason) {
+fn cancel_request(cancellation: &Cancellation, reason: WorkerStopReason) {
     cancellation.send_if_modified(|canceled| {
         let first = canceled.is_none();
         canceled.get_or_insert(reason);
@@ -1491,7 +1491,7 @@ impl CancellationGuard {
 
     /// Cancels the request because the host can't use its response.
     fn refuse_response(&mut self) {
-        cancel_request(&self.sender, StopReason::ResponseRefused);
+        cancel_request(&self.sender, WorkerStopReason::ResponseRefused);
         self.maintenance.notify();
         self.armed = false;
     }
@@ -1504,7 +1504,7 @@ impl CancellationGuard {
 impl Drop for CancellationGuard {
     fn drop(&mut self) {
         if self.armed {
-            cancel_request(&self.sender, StopReason::ClientClosed);
+            cancel_request(&self.sender, WorkerStopReason::ClientClosed);
             self.maintenance.notify();
         }
     }
@@ -1626,7 +1626,7 @@ struct Work<P> {
     payload: P,
     frames: mpsc::Sender<WorkerResponseFrame>,
     cancel_tx: Cancellation,
-    canceled: watch::Receiver<Option<StopReason>>,
+    canceled: watch::Receiver<Option<WorkerStopReason>>,
     completion: oneshot::Sender<Result<(), RuntimeError>>,
     worker_control: Option<oneshot::Sender<WorkerRequestControl>>,
     /// Answers the worker's host requests; a request without one is refused

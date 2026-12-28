@@ -38,7 +38,8 @@ use super::{
 };
 use crate::access::AccessObserver;
 use crate::pool::{
-    CompletionAction, ConfigurationFailureAction, ExitAction, Job, Lease, StopReason, WorkerPool,
+    CompletionAction, ConfigurationFailureAction, ExitAction, Job, Lease, WorkerPool,
+    WorkerStopReason,
 };
 use crate::roll::{RollError, RollOutcome, RollRequest};
 use crate::runtime::{
@@ -58,7 +59,7 @@ use crate::worker_template::WorkerTemplate;
 use crate::{
     FactPublisher, HostFact, HostSnapshot, HostSnapshotCursor, HostSnapshotUnavailable, PoolConfig,
     PoolError, ResolverBuildError, ServeResolver, ShutdownPhase, ShutdownRequest, ShutdownSnapshot,
-    WorkerExit, WorkerState,
+    WorkerState,
 };
 use ripht_php_protocol::{HostDecision, HostRefusal, WorkerIdentity};
 
@@ -187,7 +188,7 @@ struct StopIntent {
     grace: Duration,
     /// Why the host stops the worker; `None` for one whose request failed on
     /// its own.
-    reason: Option<StopReason>,
+    reason: Option<WorkerStopReason>,
 }
 
 struct StopRecord {
@@ -1065,7 +1066,7 @@ where
                 operation,
                 expected: identity,
                 grace: Duration::ZERO,
-                reason: Some(StopReason::Roll),
+                reason: Some(WorkerStopReason::Roll),
             };
             if let Err(error) = send_stop(intent, &self.slots, &mut self.stopping).await {
                 let _ = self.pool.stop_failed(identity);
@@ -1254,7 +1255,7 @@ where
                 operation,
                 expected: *identity,
                 grace: Duration::ZERO,
-                reason: Some(StopReason::TraceSelectionFailed),
+                reason: Some(WorkerStopReason::TraceSelectionFailed),
             };
             if let Err(error) = send_stop(intent, &self.slots, &mut self.stopping).await {
                 let _ = self.pool.stop_failed(*identity);
@@ -1459,7 +1460,7 @@ where
                     rss_bytes,
                 } if rss_bytes >= policy.rss_limit_bytes().get() => {
                     self.memory_unavailable.remove(&identity.slot_id());
-                    let reason = StopReason::MemoryLimit {
+                    let reason = WorkerStopReason::MemoryLimit {
                         rss_bytes,
                         limit_bytes: policy.rss_limit_bytes().get(),
                     };
@@ -1523,7 +1524,7 @@ where
         }
     }
 
-    async fn stop_for_memory(&mut self, identity: WorkerIdentity, reason: StopReason) {
+    async fn stop_for_memory(&mut self, identity: WorkerIdentity, reason: WorkerStopReason) {
         let Some(operation) = self.operations.next() else {
             let _ = self.pool.stop_failed(identity);
             self.enforce_operation_capacity();
@@ -1569,7 +1570,7 @@ where
             ShutdownPhase::Canceling | ShutdownPhase::Forced
         ) {
             for cancellation in self.active_cancellations.values() {
-                cancel_request(cancellation, StopReason::Shutdown);
+                cancel_request(cancellation, WorkerStopReason::Shutdown);
             }
             abandon_queued(&mut self.pool, &mut self.abandoned_request_ids);
         }
@@ -1733,7 +1734,7 @@ where
                         operation,
                         expected: *identity,
                         grace: Duration::ZERO,
-                        reason: Some(StopReason::StartFailed),
+                        reason: Some(WorkerStopReason::StartFailed),
                     };
                     if let Err(error) = send_stop(intent, &self.slots, &mut self.stopping).await {
                         error.record(intent, &mut self.stop_failures);
@@ -1953,7 +1954,7 @@ where
                     self.stop_failures.resolve(record.intent.operation);
                     record.intent.reason
                 }
-                None => self.shutdown_started.map(|_| StopReason::Shutdown),
+                None => self.shutdown_started.map(|_| WorkerStopReason::Shutdown),
             };
             self.idle_since.remove(&slot_id);
             worker_ended(
@@ -1986,7 +1987,7 @@ fn log_ready(identity: WorkerIdentity, startup: Duration) {
 struct EndedWorker {
     identity: WorkerIdentity,
     /// Why the host stopped it; `None` when it ended on its own.
-    reason: Option<StopReason>,
+    reason: Option<WorkerStopReason>,
     /// The protocol error it was stopped for.
     error: Option<String>,
     /// Unknown only when its slot failed.
@@ -1996,7 +1997,7 @@ struct EndedWorker {
 impl EndedWorker {
     fn new(
         identity: WorkerIdentity,
-        reason: Option<StopReason>,
+        reason: Option<WorkerStopReason>,
         status: Option<ExitStatus>,
     ) -> Self {
         Self {
@@ -2011,7 +2012,7 @@ impl EndedWorker {
     fn failed(
         identity: WorkerIdentity,
         error: &RuntimeError,
-        canceled: Option<StopReason>,
+        canceled: Option<WorkerStopReason>,
         status: Option<ExitStatus>,
     ) -> Self {
         let reason = failure_reason(error, canceled);
@@ -2019,16 +2020,8 @@ impl EndedWorker {
         Self {
             identity,
             reason,
-            error: (reason == Some(StopReason::ProtocolError)).then(|| error.to_string()),
+            error: (reason == Some(WorkerStopReason::ProtocolError)).then(|| error.to_string()),
             status,
-        }
-    }
-
-    fn exit(&self) -> WorkerExit {
-        match self.reason {
-            Some(reason) => reason.exit(),
-            None if self.status.is_some_and(|status| status.success()) => WorkerExit::Clean,
-            None => WorkerExit::Crash,
         }
     }
 }
@@ -2036,14 +2029,17 @@ impl EndedWorker {
 /// Why the host stops a worker whose request or whose wait for one ended with
 /// `error`; `None` when the worker ended on its own. `canceled` is why the host
 /// canceled the request, if it did.
-fn failure_reason(error: &RuntimeError, canceled: Option<StopReason>) -> Option<StopReason> {
+fn failure_reason(
+    error: &RuntimeError,
+    canceled: Option<WorkerStopReason>,
+) -> Option<WorkerStopReason> {
     match error {
-        RuntimeError::RequestTimeout => Some(StopReason::RequestTimeout),
+        RuntimeError::RequestTimeout => Some(WorkerStopReason::RequestTimeout),
         RuntimeError::RequestCanceled => canceled,
         RuntimeError::ResponseReceiverClosed | RuntimeError::ControlReceiverClosed => {
-            Some(StopReason::ClientClosed)
+            Some(WorkerStopReason::ClientClosed)
         }
-        RuntimeError::Protocol(_) => Some(StopReason::ProtocolError),
+        RuntimeError::Protocol(_) => Some(WorkerStopReason::ProtocolError),
         RuntimeError::Cleanup { operation, .. } => failure_reason(operation, canceled),
         _ => None,
     }
@@ -2068,17 +2064,15 @@ fn worker_ended<P>(
 /// follows if there is one.
 fn report_exit(facts: &FactPublisher, ended: &EndedWorker, action: ExitAction) {
     let identity = ended.identity;
-    let exit = match ended.exit() {
-        // A shutdown stops workers without replacing them.
-        WorkerExit::Recycled if action == ExitAction::Stop => WorkerExit::Retired,
-        exit => exit,
-    };
-    let _outcome = facts.publish(HostFact::WorkerExited { identity, exit });
+    let _outcome = facts.publish(HostFact::WorkerExited {
+        identity,
+        reason: ended.reason,
+    });
     let slot_id = identity.slot_id();
     let generation = identity.generation().get();
     let pid = identity.pid().get();
     let (exit_code, signal) = ended.status.map_or((None, None), exit_fields);
-    let reason = ended.reason.map(StopReason::as_str);
+    let reason = ended.reason.map(WorkerStopReason::as_str);
 
     if ended.reason.is_some_and(|reason| !reason.is_fault()) {
         tracing::info!(
@@ -2096,7 +2090,7 @@ fn report_exit(facts: &FactPublisher, ended: &EndedWorker, action: ExitAction) {
     }
 
     let (rss_bytes, rss_limit_bytes) = match ended.reason {
-        Some(StopReason::MemoryLimit {
+        Some(WorkerStopReason::MemoryLimit {
             rss_bytes,
             limit_bytes,
         }) => (Some(rss_bytes), Some(limit_bytes)),
@@ -2768,7 +2762,7 @@ async fn handle_spawn_rejected<P>(event: SpawnRejection, context: SpawnRejection
                     operation: stop_operation,
                     expected: identity,
                     grace: Duration::ZERO,
-                    reason: Some(StopReason::StartFailed),
+                    reason: Some(WorkerStopReason::StartFailed),
                 };
                 if let Err(error) = send_stop(intent, slots, stopping).await {
                     error.record(intent, stop_failures);
@@ -2795,7 +2789,7 @@ async fn handle_spawn_rejected<P>(event: SpawnRejection, context: SpawnRejection
                     operation: stop_operation,
                     expected: identity,
                     grace: Duration::ZERO,
-                    reason: Some(StopReason::StartFailed),
+                    reason: Some(WorkerStopReason::StartFailed),
                 };
                 if let Err(error) = send_stop(intent, slots, stopping).await {
                     error.record(intent, stop_failures);
@@ -3098,7 +3092,7 @@ async fn recycle_expired_idle<P>(
                 operation,
                 expected: identity,
                 grace: Duration::ZERO,
-                reason: Some(StopReason::IdleTimeout),
+                reason: Some(WorkerStopReason::IdleTimeout),
             };
             if let Err(error) = send_stop(intent, slots, stopping).await {
                 let _ = pool.stop_failed(identity);
@@ -3139,7 +3133,7 @@ async fn stop_live_slots<P>(
             operation,
             expected: identity,
             grace: deadline.saturating_duration_since(tokio::time::Instant::now()),
-            reason: Some(StopReason::Shutdown),
+            reason: Some(WorkerStopReason::Shutdown),
         };
         if let Err(error) = send_stop_at(intent, deadline, slots, stopping).await {
             error.record(intent, stop_failures);

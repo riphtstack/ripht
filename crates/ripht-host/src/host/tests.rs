@@ -13,7 +13,7 @@ use super::{
     reserve_admission,
 };
 use crate::host_call::HostCalls;
-use crate::pool::StopReason;
+use crate::pool::WorkerStopReason;
 use crate::status::{HostSnapshotOrigin, HostSnapshotPublication};
 use crate::traced_slots::TraceSample;
 use crate::{
@@ -153,7 +153,7 @@ fn cancellation_records_state_before_coalesced_maintenance_wake() {
 
     drop(guard);
 
-    assert_eq!(*receiver.borrow(), Some(StopReason::ClientClosed));
+    assert_eq!(*receiver.borrow(), Some(WorkerStopReason::ClientClosed));
     assert_eq!(maintenance_rx.try_recv(), Ok(()));
 }
 

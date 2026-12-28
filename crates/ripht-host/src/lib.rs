@@ -246,7 +246,9 @@ pub use php_build::{PhpBuild, PhpBuildError, WorkerBuild};
 #[cfg(feature = "http")]
 pub use php_service::{PhpPool, PhpService};
 #[cfg(feature = "http")]
-pub use pool::{AdmissionError, PoolBuildError, PoolError, WorkerExit, WorkerState, WorkerStatus};
+pub use pool::{
+    AdmissionError, PoolBuildError, PoolError, WorkerState, WorkerStatus, WorkerStopReason,
+};
 #[cfg(feature = "http")]
 pub use request::{PhpRequestPayload, RequestProjectionError, project_request};
 #[cfg(feature = "http")]

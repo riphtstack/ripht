@@ -8,8 +8,8 @@ use ripht_host::{
     AdmissionError, HostFact, HostRuntime, HostSnapshotChange, PhpResponseEvent, PoolConfig,
     PoolConfigBuilder, ProcessModel, ResolverConfig, RollError, RollOutcome, RollRequest,
     RuntimeAdapter, RuntimeError, ServeResolver, ShutdownPhase, ShutdownRequest, WorkerCommand,
-    WorkerControlAction, WorkerCount, WorkerExit, WorkerMemoryPolicy, WorkerRequestControl,
-    WorkerRuntimeIdentity, WorkerState, WorkerStatus,
+    WorkerControlAction, WorkerCount, WorkerMemoryPolicy, WorkerRequestControl,
+    WorkerRuntimeIdentity, WorkerState, WorkerStatus, WorkerStopReason,
 };
 use serde::Serialize;
 use sysinfo::{Pid as SystemPid, ProcessesToUpdate, System};
@@ -1530,7 +1530,7 @@ async fn a_drain_answers_the_requests_queued_behind_its_only_worker() {
 }
 
 #[tokio::test]
-async fn a_shutdown_reports_its_workers_as_retired() {
+async fn a_shutdown_is_the_reason_its_workers_end() {
     let temp = TempDir::new().expect("tempdir");
     let (runtime, marker) = start_holding(&temp, 2).await;
     let mut facts = runtime.control().subscribe_facts();
@@ -1545,13 +1545,13 @@ async fn a_shutdown_reports_its_workers_as_retired() {
     assert!(held.await.expect("request task").is_ok());
     stop(&runtime).await;
 
-    let mut exits = Vec::new();
-    while exits.len() < 2 {
-        if let HostFact::WorkerExited { exit, .. } = facts.receive().await.expect("a fact") {
-            exits.push(exit);
+    let mut reasons = Vec::new();
+    while reasons.len() < 2 {
+        if let HostFact::WorkerExited { reason, .. } = facts.receive().await.expect("a fact") {
+            reasons.push(reason);
         }
     }
-    assert_eq!(exits, [WorkerExit::Retired; 2]);
+    assert_eq!(reasons, [Some(WorkerStopReason::Shutdown); 2]);
     assert_all_reaped(&marker);
 }
 
