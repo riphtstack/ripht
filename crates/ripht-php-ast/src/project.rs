@@ -948,6 +948,7 @@ mod tests {
     use std::fs;
     use std::num::NonZeroUsize;
     use std::path::{Path, PathBuf};
+    use std::process::Command;
     use std::sync::{Arc, Barrier};
     use std::thread;
 
@@ -1363,6 +1364,35 @@ mod tests {
 
         assert!(tree.folders.is_empty());
         assert!(tree.errors.is_empty());
+    }
+
+    #[test]
+    fn a_file_deleted_or_replaced_after_it_was_listed_is_not_read() {
+        let root = TempDir::new().expect("create project root");
+        for name in ["App.php", "Deleted.php", "Pipe.php"] {
+            write_source(&root, name, "<?php");
+        }
+        let sources = ProjectSources::list(
+            &normalize_root(root.path()).expect("project root"),
+            VendorScope::Exclude,
+            &ProjectSourcePolicy::default(),
+        )
+        .expect("list project");
+        fs::remove_file(root.path().join("Deleted.php")).expect("delete file");
+        let pipe = root.path().join("Pipe.php");
+        fs::remove_file(&pipe).expect("delete file");
+        let created = Command::new("mkfifo").arg(&pipe).status();
+        assert!(created.expect("run mkfifo").success());
+
+        let (read, errors) = sources.read(None, |path, _| path.to_string());
+
+        assert_eq!(read, ["App.php"]);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].file.as_deref(), Some("Pipe.php"));
+        assert_eq!(
+            errors[0].message,
+            "the file can't be read: it isn't a regular file"
+        );
     }
 
     #[test]

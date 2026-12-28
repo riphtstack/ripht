@@ -258,10 +258,13 @@ fn build_and_cache_folders_are_skipped_only_directly_below_the_root() {
 }
 
 #[test]
-fn a_folder_that_cant_be_read_is_an_error_beside_the_rest_of_the_index() {
+fn whatever_cant_be_read_is_an_error_beside_the_rest_of_the_index() {
     let project = TempDir::new().expect("create project");
     let locked = project.path().join("data");
+    let locked_file = project.path().join("Locked.php");
     fs::write(project.path().join("App.php"), "<?php final class App {}").expect("write source");
+    fs::write(&locked_file, "<?php final class Locked {}").expect("write source");
+    fs::set_permissions(&locked_file, fs::Permissions::from_mode(0o000)).expect("lock file");
     fs::create_dir(&locked).expect("create folder");
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("lock folder");
 
@@ -279,14 +282,29 @@ fn a_folder_that_cant_be_read_is_an_error_beside_the_rest_of_the_index() {
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).expect("unlock folder");
 
     let index = index.expect("index the readable files");
+    let errors = index
+        .errors()
+        .iter()
+        .map(|error| (error.file.as_deref(), error.message.as_str()))
+        .collect::<Vec<_>>();
     assert_eq!(index.types().len(), 1);
-    assert_eq!(index.errors().len(), 1);
-    assert_eq!(index.errors()[0].file.as_deref(), Some("data"));
     assert_eq!(
-        index.errors()[0].message,
-        "the folder can't be read: Permission denied (os error 13)"
+        errors,
+        [
+            (
+                Some("Locked.php"),
+                "the file can't be read: Permission denied (os error 13)"
+            ),
+            (
+                Some("data"),
+                "the folder can't be read: Permission denied (os error 13)"
+            ),
+        ]
     );
-    assert_eq!(files.expect("list files"), [project.path().join("App.php")]);
+    assert_eq!(
+        files.expect("list files"),
+        [project.path().join("App.php"), locked_file]
+    );
     assert_eq!(
         folders.expect("list folders"),
         BTreeSet::from([project.path().to_path_buf()])
