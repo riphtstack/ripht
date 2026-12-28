@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Removed
+
+- `validate_host_request_frame_size` and `validate_host_reply_frame_size`. Both
+  frames hold only fixed-width fields, and their largest encodings fit
+  `HOST_REQUEST_FRAME_LIMIT` and `HOST_REPLY_FRAME_LIMIT`.
+
 ## [0.4.0-beta.13] - 2026-12-28
 
 ### Added
