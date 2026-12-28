@@ -28,11 +28,11 @@ use serde::Serialize;
 use tempfile::NamedTempFile;
 
 use crate::bundled::{
-    StoreError, Validator, executable_digest, load_bundle, made_by_older_ripht, store_failure,
+    StoreError, Validator, ensure_php_build, executable_digest, made_by_older_ripht, store_failure,
     verify,
 };
 use crate::locations::{SERVED_STORE_DIR, home_problem, ripht_home};
-use crate::problem::{CommandName, Problem, ProblemPhase};
+use crate::problem::{CliProblemCode, CommandName, Problem, ProblemPhase};
 use crate::{emit_json_response, render_problem, write_stdout};
 
 const LAUNCHER: &str = if cfg!(windows) { "ripht.exe" } else { "ripht" };
@@ -120,7 +120,7 @@ impl Release<'_> {
         previous: Option<&str>,
     ) -> Result<(BuildStore<Validator>, Published), Box<dyn Error>> {
         let store_error = |error: StoreError| store_failure(self.json, CommandName::Setup, &error);
-        let validator: Validator = load_bundle;
+        let validator: Validator = ensure_php_build;
         let store =
             BuildStore::open(self.home.join(SERVED_STORE_DIR), validator).map_err(store_error)?;
         let published = match store.lease_named(name) {
@@ -372,7 +372,7 @@ fn installed_launcher(destination: &Path) -> io::Result<Option<String>> {
         Ok(metadata) if !metadata.is_file() => {
             Err(io::Error::other("The destination is not a regular file."))
         }
-        Ok(metadata) if launches(&metadata) => executable_digest(destination).map(Some),
+        Ok(metadata) if is_executable(&metadata) => executable_digest(destination).map(Some),
         Ok(_) => Ok(None),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -380,12 +380,12 @@ fn installed_launcher(destination: &Path) -> io::Result<Option<String>> {
 }
 
 #[cfg(unix)]
-fn launches(metadata: &fs::Metadata) -> bool {
+fn is_executable(metadata: &fs::Metadata) -> bool {
     metadata.permissions().mode() & 0o111 != 0
 }
 
 #[cfg(windows)]
-fn launches(_metadata: &fs::Metadata) -> bool {
+fn is_executable(_metadata: &fs::Metadata) -> bool {
     true
 }
 
@@ -424,7 +424,7 @@ fn file_problem(json: bool, path: &Path, error: &io::Error) -> Box<dyn Error> {
         CommandName::Setup,
         Some(ProblemPhase::Link),
         Problem::io(
-            "link_failed",
+            CliProblemCode::LinkFailed,
             format!("Ripht couldn't set up '{}'.", path.display()),
             error,
         ),

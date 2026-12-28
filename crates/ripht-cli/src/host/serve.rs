@@ -1,0 +1,408 @@
+//! Implementation of `ripht serve`.
+
+use std::error::Error;
+use std::io::{self, IsTerminal};
+use std::net::SocketAddr;
+use std::path::Path;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use ripht::advanced::extension::SignalStop;
+use ripht::advanced::serve::{RollSignal, StopSignal, StopSignals};
+use ripht::extension::RegisteredExtensions;
+use ripht::process::ObservedSignal;
+use ripht::{HostControl, RollRequest, ServeError, ServeErrorKind, ShutdownRequest, TracePatterns};
+use tracing_subscriber::EnvFilter;
+
+use super::request_log;
+use super::{
+    application_problem, application_resolver_config, application_server, composer_problem,
+    elapsed_millis, ensure_child_autoload, ensure_fork_ini_fits, host_pool_config,
+    load_current_build, load_leased_build, resolve_config, serve_problem,
+};
+use crate::handoff::LeasedBuild;
+use crate::locations::{home_problem, served_store_path, settings_problem};
+use crate::problem::{CliProblemCode, Problem};
+use crate::{LogFormat, ServeArgs, composer};
+
+#[derive(Debug)]
+pub(crate) struct ServeErrorRendered;
+
+impl std::fmt::Display for ServeErrorRendered {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("serve error was emitted through the configured logger")
+    }
+}
+
+impl Error for ServeErrorRendered {}
+
+fn init_logging(log_format: LogFormat, log_level: Option<&str>) -> Result<(), Box<dyn Error>> {
+    let stderr_is_terminal = std::io::stderr().is_terminal();
+    let format = resolve_log_format(log_format, stderr_is_terminal);
+    let filter = match log_level {
+        Some(level) => parse_log_filter(level)?,
+        None => match std::env::var("RUST_LOG") {
+            Ok(level) => parse_log_filter(&level)?,
+            Err(std::env::VarError::NotPresent) => EnvFilter::new("info"),
+            Err(error) => return Err(std::io::Error::other(error.to_string()).into()),
+        },
+    };
+
+    match format {
+        LogFormat::Auto => unreachable!("auto log format is resolved before subscriber setup"),
+        LogFormat::Compact => tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .with_ansi(stderr_is_terminal)
+            .compact()
+            .try_init()
+            .map_err(|error| std::io::Error::other(error.to_string()))?,
+        LogFormat::Json => tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .json()
+            .flatten_event(true)
+            .with_current_span(false)
+            .with_span_list(false)
+            .try_init()
+            .map_err(|error| std::io::Error::other(error.to_string()))?,
+    }
+
+    Ok(())
+}
+
+fn parse_log_filter(value: &str) -> Result<EnvFilter, std::io::Error> {
+    EnvFilter::try_new(value)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string()))
+}
+
+fn resolve_log_format(format: LogFormat, stderr_is_terminal: bool) -> LogFormat {
+    match format {
+        LogFormat::Auto if stderr_is_terminal => LogFormat::Compact,
+        LogFormat::Auto => LogFormat::Json,
+        format => format,
+    }
+}
+
+pub(crate) fn run(
+    args: ServeArgs,
+    config_file: Option<&Path>,
+    extensions: &RegisteredExtensions,
+    build: Option<&LeasedBuild>,
+) -> Result<ExitCode, Box<dyn Error>> {
+    init_logging(args.log_format, args.log_level.as_deref()).map_err(|error| {
+        Problem::reported(
+            CliProblemCode::LoggingInvalid,
+            "Check --log-level or RUST_LOG.",
+        )
+        .debug(error)
+    })?;
+
+    match run_serve(args, config_file, extensions, build) {
+        Ok(None) => Ok(ExitCode::SUCCESS),
+        #[cfg(unix)]
+        Ok(Some(stop)) => Err(Box::new(crate::run::SignalExit(stop))),
+        // Interrupted while its workers started: Windows has no signal to end by.
+        #[cfg(windows)]
+        Ok(Some(_)) => Ok(ExitCode::SUCCESS),
+        Err(error) => {
+            tracing::error!(
+                target: "ripht::server",
+                event = "server.error",
+                error_code = "serve_failed",
+                reason_code = error.code(),
+                error = %error.log_message(),
+                "ripht serve failed"
+            );
+            Err(Box::new(ServeErrorRendered))
+        }
+    }
+}
+
+fn run_serve(
+    args: ServeArgs,
+    config_file: Option<&Path>,
+    extensions: &RegisteredExtensions,
+    build: Option<&LeasedBuild>,
+) -> Result<Option<SignalStop>, Box<Problem>> {
+    let started = Instant::now();
+    let app = args
+        .app
+        .canonicalize()
+        .map_err(|error| Box::new(application_problem(&args.app, &error)))?;
+    let config = resolve_config(&app, config_file, args.config_overrides())
+        .map_err(|error| Box::new(settings_problem(error.as_ref())))?;
+    // The bundle holds the generation's lease, so it must stay in scope until
+    // the server has stopped.
+    let bundle = match build {
+        Some(build) => load_leased_build(build),
+        None => load_current_build(
+            &served_store_path(&config).map_err(|error| Box::new(home_problem(&error)))?,
+        ),
+    }?;
+    tracing::info!(
+        target: "ripht::server",
+        event = "server.build_checked",
+        php_version = bundle.metadata().php_version(),
+        duration_ms = elapsed_millis(started.elapsed()),
+        "checked PHP build {}",
+        bundle.metadata().php_version()
+    );
+    let composer = composer::check(&app, &bundle, args.composer.as_deref(), args.dev);
+    if !composer.is_satisfied() {
+        return Err(Box::new(composer_problem(&composer, &app, false)));
+    }
+    tracing::info!(
+        target: "ripht::server",
+        event = "server.composer_checked",
+        status = composer.summary(),
+        duration_ms = elapsed_millis(started.elapsed()),
+        "Composer check: {}",
+        composer.summary()
+    );
+
+    let resolver_config =
+        application_resolver_config(config.public_root(), config.front_controller())?;
+    let address: SocketAddr = config.address().parse().map_err(|error| {
+        Box::new(
+            Problem::reported(
+                CliProblemCode::ServeAddressInvalid,
+                "Use an IP address and port for --address.",
+            )
+            .debug(error),
+        )
+    })?;
+    let workers = config.workers();
+    let mut server = application_server(
+        &app,
+        &bundle,
+        &config,
+        resolver_config,
+        host_pool_config(workers).map_err(|error| {
+            Problem::with_debug(
+                CliProblemCode::ServeWorkersInvalid,
+                "Ripht couldn't configure the requested PHP workers.",
+                error.as_ref(),
+            )
+        })?,
+        extensions,
+    )
+    .bind(address)
+    .drain_workers_on_signal();
+    if let Some(timeout) = config.write_timeout() {
+        server = server.write_timeout(timeout);
+    }
+    if let Some(entry) = args.child_entry.as_deref() {
+        ensure_child_autoload(&app, entry)?;
+        server = server.child_entry(entry);
+    }
+    ensure_fork_ini_fits(
+        &app,
+        &server,
+        build,
+        bundle.metadata().php_version(),
+        args.child_entry.as_deref(),
+    )?;
+    let traced = !config.trace_includes().is_empty() || !config.trace_excludes().is_empty();
+    server = server.function_tracing(traced);
+    if traced {
+        server = server.trace_patterns(TracePatterns::from_lists(
+            config.trace_includes().to_vec(),
+            config.trace_excludes().to_vec(),
+        ));
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| {
+            Box::new(Problem::io(
+                CliProblemCode::ServeStartFailed,
+                "Ripht couldn't start the web server.",
+                &error,
+            ))
+        })?;
+    runtime.block_on(async move {
+        let signal_error = |error: io::Error| {
+            Box::new(Problem::io(
+                CliProblemCode::ServeStartFailed,
+                "Ripht couldn't listen for shutdown signals.",
+                &error,
+            ))
+        };
+        let mut signals = StopSignals::new().map_err(signal_error)?;
+        let mut roll = RollSignal::new().map_err(signal_error)?;
+
+        // Marks the start of worker startup: on macOS a worker binary new to the
+        // machine is assessed on its first run, so the gap to `server.ready` can
+        // reach the worker startup timeout.
+        tracing::info!(
+            target: "ripht::server",
+            event = "server.starting",
+            workers = workers.get(),
+            duration_ms = elapsed_millis(started.elapsed()),
+            "ripht starting {} worker(s)",
+            workers.get()
+        );
+        let (cancel_start, cancelled) = tokio::sync::watch::channel(false);
+        let startup = server.start_with_cancellation(cancelled);
+        tokio::pin!(startup);
+        let startup_error =
+            |error: ServeError| Box::new(serve_problem(&error, bundle.metadata().php_version()));
+        let mut server = 'startup: {
+            let signal = tokio::select! {
+                biased;
+                signal = signals.recv() => match signal {
+                    StopSignal::Interrupt => ObservedSignal::Interrupt,
+                    #[cfg(unix)]
+                    StopSignal::Terminate => ObservedSignal::Terminate,
+                    #[cfg(windows)]
+                    StopSignal::Close => ObservedSignal::Interrupt,
+                },
+                result = &mut startup => break 'startup result.map_err(startup_error)?,
+            };
+            let stop = SignalStop {
+                signal,
+                deadline: Instant::now() + Duration::from_secs(10),
+            };
+            cancel_start.send_replace(true);
+            match startup.await {
+                Ok(server) => {
+                    let request = ShutdownRequest::forced(Some("startup interrupted".to_owned()));
+                    server.shutdown(request).await.map_err(startup_error)?;
+                }
+                Err(error) if error.kind() == ServeErrorKind::WorkerCleanup => {
+                    return Err(startup_error(error));
+                }
+                Err(_) => {}
+            }
+            return Ok(Some(stop));
+        };
+        let local_address = server.local_address();
+        let control = server.control();
+        let (stop_log, log_stopped) = tokio::sync::oneshot::channel();
+        let facts = server
+            .take_startup_facts()
+            .expect("nothing else takes the startup facts");
+        let request_log = tokio::spawn(request_log::log_requests(facts, log_stopped));
+        tracing::info!(
+            target: "ripht::server",
+            event = "server.ready",
+            address = %local_address,
+            workers = workers.get(),
+            duration_ms = elapsed_millis(started.elapsed()),
+            "ripht listening on {local_address}"
+        );
+        let completion = server.wait();
+        tokio::pin!(completion);
+        let outcome = 'serve: {
+            let signal = loop {
+                tokio::select! {
+                    biased;
+                    result = &mut completion => break 'serve result,
+                    signal = signals.recv() => break signal,
+                    () = roll.recv() => roll_workers_in_background(&control),
+                }
+            };
+
+            let stop_error = |error: ServeError| {
+                Problem::with_debug(
+                    CliProblemCode::ServeStopFailed,
+                    "Ripht couldn't stop the web server.",
+                    &error,
+                )
+            };
+            control
+                .request_shutdown(signal.shutdown_request())
+                .await
+                .map_err(stop_error)?;
+
+            tokio::select! {
+                biased;
+                result = &mut completion => break 'serve result,
+                _ = signals.recv() => {}
+            }
+            let forced = ShutdownRequest::forced(Some("second server signal".to_owned()));
+            let snapshot = control.request_shutdown(forced).await.map_err(stop_error)?;
+            tracing::info!(
+                target: "ripht::server",
+                event = "server.forced_shutdown",
+                reason = snapshot.reason.as_deref(),
+                "ripht forcing shutdown after a second signal"
+            );
+            completion.await
+        };
+        let _ = stop_log.send(());
+        let _ = request_log.await;
+        let outcome = outcome
+            .map_err(|error| Box::new(serve_problem(&error, bundle.metadata().php_version())))?;
+
+        let abandoned = outcome.abandoned_request_ids.len();
+        if abandoned != 0 {
+            let requests = if abandoned == 1 {
+                "request"
+            } else {
+                "requests"
+            };
+            return Err(Box::new(Problem::reported(
+                CliProblemCode::ServeRequestsAbandoned,
+                format!("Ripht stopped before {abandoned} queued {requests} could run."),
+            )));
+        }
+        Ok(None)
+    })
+}
+
+/// Replaces workers one at a time in a background task so a `SIGINT` or
+/// `SIGTERM` during a rolling reload still drains cleanly.
+fn roll_workers_in_background(control: &HostControl) {
+    let control = control.clone();
+    tokio::spawn(async move {
+        match control.roll_workers(RollRequest::default()).await {
+            Ok(outcome) => tracing::info!(
+                target: "ripht::server",
+                event = "server.workers_rolled",
+                replaced = outcome.replaced(),
+                retired = outcome.retired(),
+                stopped_by_policy = outcome.stopped_by_policy(),
+                duration_ms = u64::try_from(outcome.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "ripht replaced {} worker(s)",
+                outcome.replaced()
+            ),
+            Err(error) => tracing::warn!(
+                target: "ripht::server",
+                event = "server.roll_failed",
+                error = %error,
+                "ripht couldn't replace its workers: {error}"
+            ),
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_logging_is_compact_for_terminals_and_json_for_pipes() {
+        assert!(matches!(
+            resolve_log_format(LogFormat::Auto, true),
+            LogFormat::Compact
+        ));
+        assert!(matches!(
+            resolve_log_format(LogFormat::Auto, false),
+            LogFormat::Json
+        ));
+        assert!(matches!(
+            resolve_log_format(LogFormat::Json, true),
+            LogFormat::Json
+        ));
+    }
+
+    #[test]
+    fn log_level_rejects_invalid_filter_directives() {
+        assert!(parse_log_filter("ripht::access=info").is_ok());
+        assert!(parse_log_filter("ripht::access=not-a-level").is_err());
+    }
+}

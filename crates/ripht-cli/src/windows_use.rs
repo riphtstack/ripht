@@ -18,31 +18,21 @@ use ripht_runtime_manifest::{
     BuildId, BuildName, BuildSelection, PhpRelease, ensure_php_prefix, php_version, query_libs,
     resolve_build_name,
 };
-use serde::Serialize;
 
+use crate::build_args::{SelectionSource, UseArgs, UseReport};
 use crate::locations::{
-    global_build_store, home_problem, resolve_php_config, ripht_home, runtime_store_path,
+    build_store_path, global_build_store_path, home_problem, resolve_php_config, ripht_home,
     settings_problem,
 };
-use crate::prefix_store::Store;
+use crate::prefix_store::PrefixStore;
 use crate::problem::{CliProblemCode, CommandName, Problem, ProblemPhase, Source};
 use crate::project::{cargo, project_build, project_file, set_project_build};
 use crate::release::{RELEASE_TAG, Release, ReleaseSettings, RequestedPhp};
-use crate::runtime_args::UseArgs;
 use crate::{emit_json_response, render_problem, write_stdout};
 
 const LABEL: CommandName = CommandName::Use;
 const PREFIX_ARCHIVE: &str = concat!("ripht-prefix-", env!("CARGO_PKG_VERSION"), "-php");
 const PLATFORM_SUFFIX: &str = "-windows-x86_64.zip";
-
-#[derive(Serialize)]
-struct SelectedPhp<'a> {
-    version: &'a str,
-    source: &'static str,
-    build_id: Option<&'a str>,
-    file: Option<&'a Path>,
-    default: Option<&'a str>,
-}
 
 pub(crate) fn select(
     args: UseArgs,
@@ -52,12 +42,12 @@ pub(crate) fn select(
     let failed = |problem| render_problem(json, LABEL, Some(ProblemPhase::Config), problem);
     if args.global && args.options.build_store.is_some() {
         return Err(failed(Problem::reported(
-            CliProblemCode::GlobalBuildStoreConflict.as_str(),
+            CliProblemCode::GlobalBuildStoreConflict,
             "Remove --build-store when using --global. Set RIPHT_BUILD_STORE or RIPHT_HOME to an absolute directory to change where Ripht keeps its global builds.",
         )));
     }
     let (project, store_root) = if args.global {
-        let root = global_build_store()
+        let root = global_build_store_path()
             .and_then(|store| {
                 store.ok_or_else(|| io::Error::other("Cannot find your home directory."))
             })
@@ -68,12 +58,12 @@ pub(crate) fn select(
         overrides.build_store = args.options.build_store;
         let config = resolve_php_config(Path::new("."), config_file, overrides)
             .map_err(|error| failed(settings_problem(error.as_ref())))?;
-        let root = runtime_store_path(&config).map_err(|error| failed(home_problem(&error)))?;
+        let root = build_store_path(&config).map_err(|error| failed(home_problem(&error)))?;
         (project_file(&config), root)
     };
-    let store = Store::open(&store_root, can_link).map_err(|error| {
+    let store = PrefixStore::open(&store_root, ensure_linkable).map_err(|error| {
         failed(Problem::io(
-            CliProblemCode::BuildStoreUnavailable.as_str(),
+            CliProblemCode::BuildStoreUnavailable,
             format!(
                 "Ripht couldn't open its PHP builds in '{}'.",
                 store_root.display()
@@ -94,13 +84,13 @@ pub(crate) fn select(
 }
 
 /// Whether Cargo can link the PHP prefix: the check `ripht-php-sapi`'s build runs.
-fn can_link(prefix: &Path) -> Result<(), String> {
+fn ensure_linkable(prefix: &Path) -> Result<(), String> {
     ensure_php_prefix(prefix, "windows", "x86_64", "msvc", query_libs)
 }
 
 struct UseCommand {
     json: bool,
-    store: Store,
+    store: PrefixStore,
     project: Option<PathBuf>,
 }
 
@@ -110,7 +100,7 @@ impl UseCommand {
             self.problem(
                 None,
                 Problem::reported(
-                    "selector_invalid",
+                    CliProblemCode::SelectorInvalid,
                     format!(
                         "'{}' is not a valid PHP build name. Use up to 64 letters, numbers, dots, dashes or underscores.",
                         requested.escape_default()
@@ -121,7 +111,7 @@ impl UseCommand {
         })?;
         let project = self.project.as_deref().filter(|_| !global);
         let workspace = match project {
-            Some(file) => self.check_cargo(file)?,
+            Some(file) => self.ensure_cargo_workspace(file)?,
             None => None,
         };
         let names = self
@@ -144,7 +134,13 @@ impl UseCommand {
             self.store
                 .select(&selection)
                 .map_err(|error| self.store_failed(&error))?;
-            self.render(version.as_str(), Some(&id), None, "global", Some(&version))?;
+            self.render(
+                version.as_str(),
+                Some(&id),
+                None,
+                SelectionSource::Global,
+                Some(&version),
+            )?;
             self.announce(
                 "A Cargo project links it once its .cargo/config.toml has [target.x86_64-pc-windows-msvc] rustflags = [\"-C\", \"target-feature=+crt-static\"]; ripht use <version> in a project writes that line and pins the version there.",
             );
@@ -162,7 +158,7 @@ impl UseCommand {
             self.problem(
                 Some(ProblemPhase::Config),
                 Problem::io(
-                    "config_write_failed",
+                    CliProblemCode::ConfigWriteFailed,
                     format!("Ripht couldn't save '{}'.", file.display()),
                     &error,
                 ),
@@ -172,7 +168,7 @@ impl UseCommand {
             version.as_str(),
             Some(&id),
             Some(file),
-            "project",
+            SelectionSource::Project,
             default.as_ref().map(|selection| &selection.name),
         )
     }
@@ -184,7 +180,7 @@ impl UseCommand {
             return Err(self.problem(
                 None,
                 Problem::reported(
-                    "build_not_found",
+                    CliProblemCode::BuildNotFound,
                     format!(
                         "No PHP build named {requested} is installed. On Windows, ripht use installs PHP from Ripht's release: name a PHP version such as 8.5."
                     ),
@@ -192,7 +188,7 @@ impl UseCommand {
             ));
         };
         let fail = |error: io::Error| {
-            let code = "php_download_failed";
+            let code = CliProblemCode::PhpDownloadFailed;
             let what = format!("Ripht couldn't download PHP {requested}.");
             let problem = if error.kind() == io::ErrorKind::InvalidData {
                 Problem::reported(code, format!("{what} {error}"))
@@ -216,7 +212,7 @@ impl UseCommand {
             return Err(self.problem(
                 Some(ProblemPhase::Download),
                 Problem::reported(
-                    "php_download_unavailable",
+                    CliProblemCode::PhpDownloadUnavailable,
                     format!("Ripht {RELEASE_TAG} has no PHP {requested} download for Windows."),
                 ),
             ));
@@ -235,7 +231,7 @@ impl UseCommand {
         let install_failed = |problem| self.problem(None, problem);
         self.store.install(archive, &id, file).map_err(|error| {
             install_failed(Problem::io(
-                "php_install_failed",
+                CliProblemCode::PhpInstallFailed,
                 format!("Ripht couldn't install PHP {version}."),
                 &error,
             ))
@@ -243,7 +239,7 @@ impl UseCommand {
         let declared = php_version(&self.store.prefix(&id));
         if declared.as_deref() != Some(version) {
             return Err(install_failed(Problem::reported(
-                "php_install_failed",
+                CliProblemCode::PhpInstallFailed,
                 format!(
                     "{file} is named for PHP {version}, but its headers declare {}.",
                     declared.as_deref().unwrap_or("no version")
@@ -259,7 +255,7 @@ impl UseCommand {
 
     /// The project's Cargo workspace, once its settings can take the crt-static
     /// rustflags Ripht's Windows PHP build needs.
-    fn check_cargo(&self, file: &Path) -> Result<Option<PathBuf>, Box<dyn Error>> {
+    fn ensure_cargo_workspace(&self, file: &Path) -> Result<Option<PathBuf>, Box<dyn Error>> {
         let failed = |error: io::Error| self.cargo_failed(file, error);
         let Some(workspace) = cargo::workspace(file).map_err(failed)? else {
             return Ok(None);
@@ -273,7 +269,7 @@ impl UseCommand {
         if let Some(conflict) = conflict {
             return Err(self.problem(
                 Some(ProblemPhase::Config),
-                Problem::reported("cargo_rustflags_conflict", conflict),
+                Problem::reported(CliProblemCode::CargoRustflagsConflict, conflict),
             ));
         }
         Ok(Some(workspace))
@@ -301,7 +297,7 @@ impl UseCommand {
         self.problem(
             Some(ProblemPhase::Config),
             Problem::reported(
-                "config_write_failed",
+                CliProblemCode::ConfigWriteFailed,
                 format!("Ripht couldn't connect Cargo to '{}'.", file.display()),
             )
             .external(Source::Cargo, error),
@@ -324,7 +320,7 @@ impl UseCommand {
                 self.problem(
                     Some(ProblemPhase::Config),
                     Problem::io(
-                        "config_invalid",
+                        CliProblemCode::ConfigInvalid,
                         format!("Ripht couldn't read '{}'.", file.display()),
                         &error,
                     ),
@@ -336,9 +332,13 @@ impl UseCommand {
             .ok()
             .filter(|name| !name.is_empty());
         let (chosen, source, file) = match (&environment, &pin, &self.project) {
-            (Some(name), _, _) => (Some(name.as_str()), "environment", None),
-            (None, Some(pin), Some(file)) => (Some(pin.as_str()), "project", Some(file.as_path())),
-            _ => (None, "global", None),
+            (Some(name), _, _) => (Some(name.as_str()), SelectionSource::Environment, None),
+            (None, Some(pin), Some(file)) => (
+                Some(pin.as_str()),
+                SelectionSource::Project,
+                Some(file.as_path()),
+            ),
+            _ => (None, SelectionSource::Global, None),
         };
         let (version, id, source) = match chosen {
             Some(chosen) => {
@@ -351,7 +351,7 @@ impl UseCommand {
                     return Err(self.problem(
                         None,
                         Problem::reported(
-                            "build_not_found",
+                            CliProblemCode::BuildNotFound,
                             format!(
                                 "{from} selects PHP build {chosen}, which isn't installed. Run ripht use {chosen} to install it."
                             ),
@@ -362,7 +362,11 @@ impl UseCommand {
             }
             None => match &default {
                 Some(selection) => (selection.name.as_str(), Some(&selection.build_id), source),
-                None => (ripht::execution::PHP_VERSION, None, "builtin"),
+                None => (
+                    ripht::execution::PHP_VERSION,
+                    None,
+                    SelectionSource::Builtin,
+                ),
             },
         };
         self.render(
@@ -379,7 +383,7 @@ impl UseCommand {
         version: &str,
         id: Option<&BuildId>,
         file: Option<&Path>,
-        source: &'static str,
+        source: SelectionSource,
         default: Option<&BuildName>,
     ) -> Result<(), Box<dyn Error>> {
         let default = default.map(BuildName::as_str);
@@ -387,7 +391,7 @@ impl UseCommand {
             emit_json_response(
                 LABEL,
                 true,
-                Some(SelectedPhp {
+                Some(UseReport {
                     version,
                     source,
                     build_id: id.map(BuildId::as_str),
@@ -400,9 +404,13 @@ impl UseCommand {
         }
         let builtin = ripht::execution::PHP_VERSION;
         let selected = match (source, file) {
-            ("project", Some(file)) => format!("PHP {version} for Cargo (from {})", file.display()),
-            ("environment", _) => format!("PHP {version} for Cargo (from {BUILD_ENV})"),
-            ("global", _) => format!("PHP {version} for Cargo (from your default)"),
+            (SelectionSource::Project, Some(file)) => {
+                format!("PHP {version} for Cargo (from {})", file.display())
+            }
+            (SelectionSource::Environment, _) => {
+                format!("PHP {version} for Cargo (from {BUILD_ENV})")
+            }
+            (SelectionSource::Global, _) => format!("PHP {version} for Cargo (from your default)"),
             _ => "No PHP build is selected for Cargo. Run ripht use <version> in your project."
                 .to_owned(),
         };
@@ -426,7 +434,7 @@ impl UseCommand {
         self.problem(
             None,
             Problem::io(
-                CliProblemCode::BuildStoreUnavailable.as_str(),
+                CliProblemCode::BuildStoreUnavailable,
                 "Ripht couldn't read or update its PHP builds.",
                 error,
             ),

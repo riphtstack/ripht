@@ -50,13 +50,16 @@ use ripht::advanced::extension::{EngineProcess, FingerprintSecret};
 use serde::Serialize;
 
 mod app;
+mod build_args;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod build_commands;
 mod bundled;
 mod composer;
 #[cfg(feature = "console")]
 mod console;
 mod engine;
 mod handoff;
-mod host_commands;
+mod host;
 mod locations;
 #[cfg(any(windows, test))]
 mod prefix_store;
@@ -65,9 +68,6 @@ mod project;
 mod release;
 mod replace;
 mod run;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-mod runtime;
-mod runtime_args;
 mod setup;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod spc;
@@ -111,13 +111,13 @@ enum CommandKind {
     /// Serve a PHP application.
     Serve(ServeArgs),
     /// Show or select the PHP build for this project.
-    Use(runtime_args::UseArgs),
+    Use(build_args::UseArgs),
     /// List installed PHP builds.
     #[cfg_attr(
         not(any(target_os = "macos", target_os = "linux")),
         command(about = "List installed PHP builds (not available on this platform)")
     )]
-    Builds(runtime_args::BuildsArgs),
+    Builds(build_args::BuildsArgs),
     /// Install a PHP build from a tarball or directory.
     #[cfg_attr(
         not(any(target_os = "macos", target_os = "linux")),
@@ -125,25 +125,25 @@ enum CommandKind {
             about = "Install a PHP build from a tarball or directory (not available on this platform)"
         )
     )]
-    Add(runtime_args::AddArgs),
+    Add(build_args::AddArgs),
     /// Remove an installed PHP build by name.
     #[cfg_attr(
         not(any(target_os = "macos", target_os = "linux")),
         command(about = "Remove an installed PHP build by name (not available on this platform)")
     )]
-    Remove(runtime_args::RemoveArgs),
+    Remove(build_args::RemoveArgs),
     /// Remove unused PHP builds.
     #[cfg_attr(
         not(any(target_os = "macos", target_os = "linux")),
         command(about = "Remove unused PHP builds (not available on this platform)")
     )]
-    Clean(runtime_args::CleanArgs),
+    Clean(build_args::CleanArgs),
     /// Set up the php command.
     #[cfg_attr(
         not(any(target_os = "macos", target_os = "linux")),
         command(about = "Install the PHP build of an unpacked release")
     )]
-    Setup(runtime_args::SetupArgs),
+    Setup(build_args::SetupArgs),
     /// Run an installed static-php-cli
     ///
     /// Download static-php-cli 3.x for your system from
@@ -166,7 +166,7 @@ enum CommandKind {
         not(any(target_os = "macos", target_os = "linux")),
         command(about = "Build and install a custom PHP build (not available on this platform)")
     )]
-    Build(runtime_args::BuildArgs),
+    Build(build_args::BuildArgs),
     /// Pack or unpack a PHP application bundle.
     #[command(subcommand, arg_required_else_help = true)]
     #[cfg_attr(
@@ -402,7 +402,7 @@ fn main() -> ExitCode {
         && std::env::var_os("RIPHT_CHILD_PROCESS").is_none_or(|value| value != "1")
         && arguments
             .first()
-            .is_some_and(|argv0| !run::named_php(argv0))
+            .is_some_and(|argv0| !run::is_php_name(argv0))
         && arguments.iter().any(|argument| argument == "--cargo")
         && let Ok(Cli {
             command: CommandKind::Doctor(args),
@@ -410,10 +410,10 @@ fn main() -> ExitCode {
         }) = Cli::try_parse_from(&arguments)
         && args.cargo
     {
-        return exit_code(host_commands::cargo_doctor(args).map(|()| ExitCode::SUCCESS));
+        return exit_code(host::doctor::run_cargo(args).map(|()| ExitCode::SUCCESS));
     }
-    let worker = match handoff::enter(&arguments) {
-        Ok(worker) => worker,
+    let build = match handoff::enter(&arguments) {
+        Ok(build) => build,
         Err(problem) => return preflight_failed(&arguments, *problem),
     };
     if !ripht::advanced::serve::worker::is_worker_process()
@@ -424,7 +424,7 @@ fn main() -> ExitCode {
         }
         if arguments
             .first()
-            .is_some_and(|argv0| !run::named_php(argv0))
+            .is_some_and(|argv0| !run::is_php_name(argv0))
             && arguments
                 .iter()
                 .skip(1)
@@ -435,7 +435,9 @@ fn main() -> ExitCode {
                 command: CommandKind::Build(args),
             }) = Cli::try_parse_from(&arguments)
         {
-            return exit_code(runtime::build(args, config.as_deref()).map(|()| ExitCode::SUCCESS));
+            return exit_code(
+                build_commands::build(args, config.as_deref()).map(|()| ExitCode::SUCCESS),
+            );
         }
     }
     let process = match engine::engine_extensions()
@@ -454,7 +456,7 @@ fn main() -> ExitCode {
         let code = exit_code(
             serve_as_worker(
                 &process,
-                worker.as_ref().and_then(handoff::Worker::php_binary),
+                build.as_ref().and_then(handoff::LeasedBuild::php_binary),
             )
             .map(|()| ExitCode::SUCCESS)
             .map_err(php_diagnostic),
@@ -469,7 +471,7 @@ fn main() -> ExitCode {
         &arguments,
         CommandContext {
             process: &process,
-            worker: worker.as_ref(),
+            build: build.as_ref(),
         },
     );
 
@@ -522,19 +524,19 @@ fn main() -> ExitCode {
     }
 
     let arguments: Vec<_> = std::env::args_os().collect();
-    let worker = match handoff::enter(&arguments) {
-        Ok(worker) => worker,
+    let build = match handoff::enter(&arguments) {
+        Ok(build) => build,
         Err(problem) => return preflight_failed(&arguments, *problem),
     };
     let code = exit_code(dispatch(
         &arguments,
         CommandContext {
             process: &process,
-            worker: worker.as_ref(),
+            build: build.as_ref(),
         },
     ));
 
-    drop(worker);
+    drop(build);
     drop(process);
 
     code
@@ -553,7 +555,7 @@ fn preflight_failed(arguments: &[std::ffi::OsString], problem: Problem) -> ExitC
             true,
             CommandName::Doctor,
             Some(ProblemPhase::Build),
-            problem.with_code(CliProblemCode::PreflightFailed.as_str()),
+            problem.with_code(CliProblemCode::PreflightFailed),
         )));
     }
     problem.print_stderr();
@@ -587,12 +589,12 @@ fn serve_as_worker(
 
 struct CommandContext<'a> {
     process: &'a EngineProcess,
-    worker: Option<&'a handoff::Worker>,
+    build: Option<&'a handoff::LeasedBuild>,
 }
 
 impl CommandContext<'_> {
     fn php_binary(&self) -> Option<&std::path::Path> {
-        self.worker.and_then(handoff::Worker::php_binary)
+        self.build.and_then(handoff::LeasedBuild::php_binary)
     }
 }
 
@@ -604,7 +606,7 @@ fn dispatch(
     context: CommandContext<'_>,
 ) -> Result<ExitCode, Box<dyn Error>> {
     if let Some(argv0) = arguments.first()
-        && run::named_php(argv0)
+        && run::is_php_name(argv0)
     {
         return run::execute_arguments(
             &arguments[1..],
@@ -677,7 +679,7 @@ fn exit_code(outcome: Result<ExitCode, Box<dyn Error>>) -> ExitCode {
         Ok(code) => code,
         Err(error) => {
             let serve_rendered = error
-                .downcast_ref::<host_commands::ServeErrorRendered>()
+                .downcast_ref::<host::serve::ServeErrorRendered>()
                 .is_some();
 
             if serve_rendered || error.is::<JsonAlreadyRendered>() {
@@ -711,42 +713,40 @@ fn run(cli: Cli, context: CommandContext<'_>) -> Result<ExitCode, Box<dyn Error>
         CommandKind::Run(args) => {
             run::execute(args, context.process, context.php_binary()).map_err(php_diagnostic)
         }
-        CommandKind::Serve(args) => {
-            host_commands::serve(args, config_file, extensions, context.worker)
-        }
-        CommandKind::Use(args) => runtime::select(args, config_file),
+        CommandKind::Serve(args) => host::serve::run(args, config_file, extensions, context.build),
+        CommandKind::Use(args) => build_commands::select(args, config_file),
         CommandKind::Builds(args) => {
-            runtime::execute(CommandName::Builds, args.options, config_file, |session| {
+            build_commands::execute(CommandName::Builds, args.options, config_file, |session| {
                 session.list(args.verify)
             })
         }
         CommandKind::Add(args) => {
-            runtime::execute(CommandName::Add, args.options, config_file, |session| {
+            build_commands::execute(CommandName::Add, args.options, config_file, |session| {
                 session.add(&args.path, args.ripht.as_deref())
             })
         }
         CommandKind::Remove(args) => {
-            runtime::execute(CommandName::Remove, args.options, config_file, |session| {
+            build_commands::execute(CommandName::Remove, args.options, config_file, |session| {
                 session.remove(&args.name)
             })
         }
         CommandKind::Clean(args) => {
-            runtime::execute(CommandName::Clean, args.options, config_file, |session| {
-                session.gc(args.dry_run)
+            build_commands::execute(CommandName::Clean, args.options, config_file, |session| {
+                session.clean(args.dry_run)
             })
         }
-        CommandKind::Setup(args) => runtime::setup(args).map(|()| ExitCode::SUCCESS),
+        CommandKind::Setup(args) => build_commands::setup(args).map(|()| ExitCode::SUCCESS),
         CommandKind::Spc => spc::execute(&[]).map_err(|problem| problem as Box<dyn Error>),
-        CommandKind::Build(args) => runtime::build(args, config_file).map(|()| ExitCode::SUCCESS),
+        CommandKind::Build(args) => {
+            build_commands::build(args, config_file).map(|()| ExitCode::SUCCESS)
+        }
         CommandKind::App(command) => command
             .execute()
             .map(|()| ExitCode::SUCCESS)
             .map_err(|problem| problem as Box<dyn Error>),
-        CommandKind::Ext(args) => {
-            host_commands::run_ext(args, config_file).map(|()| ExitCode::SUCCESS)
-        }
+        CommandKind::Ext(args) => host::ext::run(args, config_file).map(|()| ExitCode::SUCCESS),
         CommandKind::Doctor(args) => {
-            host_commands::run_doctor(args, config_file, extensions, context.worker)
+            host::doctor::run(args, config_file, extensions, context.build)
                 .map(|()| ExitCode::SUCCESS)
         }
     }
@@ -758,35 +758,39 @@ fn run(cli: Cli, context: CommandContext<'_>) -> Result<ExitCode, Box<dyn Error>
         CommandKind::Run(args) => {
             run::execute(args, cli.config.as_deref(), context.process, None).map_err(php_diagnostic)
         }
-        CommandKind::Serve(args) => host_commands::serve(
+        CommandKind::Serve(args) => host::serve::run(
             args,
             cli.config.as_deref(),
             context.process.registered(),
-            context.worker,
+            context.build,
         ),
         CommandKind::Use(args) => windows_use::select(args, cli.config.as_deref()),
-        CommandKind::Builds(args) => Err(unsupported_command(args.options.json, "builds")),
-        CommandKind::Add(args) => Err(unsupported_command(args.options.json, "add")),
-        CommandKind::Remove(args) => Err(unsupported_command(args.options.json, "remove")),
-        CommandKind::Clean(args) => Err(unsupported_command(args.options.json, "clean")),
+        CommandKind::Builds(args) => {
+            Err(unsupported_command(args.options.json, CommandName::Builds))
+        }
+        CommandKind::Add(args) => Err(unsupported_command(args.options.json, CommandName::Add)),
+        CommandKind::Remove(args) => {
+            Err(unsupported_command(args.options.json, CommandName::Remove))
+        }
+        CommandKind::Clean(args) => Err(unsupported_command(args.options.json, CommandName::Clean)),
         CommandKind::Setup(args) => setup_from_release(args),
-        CommandKind::Spc => Err(unsupported_command(false, "spc")),
-        CommandKind::Build(args) => Err(unsupported_command(args.options.json, "build")),
+        CommandKind::Spc => Err(unsupported_command(false, CommandName::Spc)),
+        CommandKind::Build(args) => Err(unsupported_command(args.options.json, CommandName::Build)),
         CommandKind::App(_) => Err(Box::new(Problem::reported(
-            "unsupported_platform",
+            CliProblemCode::UnsupportedPlatform,
             "`ripht app` requires macOS or Linux",
         ))),
         CommandKind::Ext(args) => {
-            host_commands::run_ext(args, cli.config.as_deref()).map(|()| ExitCode::SUCCESS)
+            host::ext::run(args, cli.config.as_deref()).map(|()| ExitCode::SUCCESS)
         }
         CommandKind::Doctor(args) if args.cargo => {
-            host_commands::cargo_doctor(args).map(|()| ExitCode::SUCCESS)
+            host::doctor::run_cargo(args).map(|()| ExitCode::SUCCESS)
         }
-        CommandKind::Doctor(args) => host_commands::run_doctor(
+        CommandKind::Doctor(args) => host::doctor::run(
             args,
             cli.config.as_deref(),
             context.process.registered(),
-            context.worker,
+            context.build,
         )
         .map(|()| ExitCode::SUCCESS),
     }
@@ -796,12 +800,12 @@ fn run(cli: Cli, context: CommandContext<'_>) -> Result<ExitCode, Box<dyn Error>
 /// release's PHP build (the Windows installer places `ripht.exe` and `php.exe`
 /// itself).
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn setup_from_release(args: runtime_args::SetupArgs) -> Result<ExitCode, Box<dyn Error>> {
+fn setup_from_release(args: build_args::SetupArgs) -> Result<ExitCode, Box<dyn Error>> {
     let Some(source) = args.from.as_deref() else {
         return Err(command_error(
             args.json,
             CommandName::Setup,
-            CliProblemCode::SetupReleaseMissing.as_str(),
+            CliProblemCode::SetupReleaseMissing,
             Some(ProblemPhase::Inputs),
             "On Windows, `ripht setup` installs an unpacked release: pass --from <DIR>.".to_owned(),
         ));
@@ -810,7 +814,7 @@ fn setup_from_release(args: runtime_args::SetupArgs) -> Result<ExitCode, Box<dyn
         return Err(command_error(
             args.json,
             CommandName::Setup,
-            CliProblemCode::SetupBinUnsupported.as_str(),
+            CliProblemCode::SetupBinUnsupported,
             Some(ProblemPhase::Inputs),
             "On Windows, `ripht setup` installs no commands; remove --bin.".to_owned(),
         ));
@@ -823,7 +827,7 @@ fn setup_from_release(args: runtime_args::SetupArgs) -> Result<ExitCode, Box<dyn
 #[cfg(any(test, not(any(target_os = "macos", target_os = "linux"))))]
 fn unsupported_platform(label: CommandName) -> JsonProblem<'static> {
     JsonProblem::reported(
-        CliProblemCode::UnsupportedPlatform.as_str(),
+        CliProblemCode::UnsupportedPlatform,
         format!(
             "`ripht {}` requires macOS or Linux. On Windows, PHP comes in the release zip: unpack it and run `ripht setup --from <release-dir>`.",
             label.display_name()
@@ -841,7 +845,7 @@ fn unsupported_command(json: bool, label: CommandName) -> Box<dyn Error> {
     command_error(
         json,
         label,
-        refusal.code,
+        problem::ProblemCode::Library(refusal.code),
         None,
         refusal.message.into_owned(),
     )
@@ -881,7 +885,7 @@ fn write_stdout(write: impl FnOnce(&mut io::StdoutLock<'_>) -> io::Result<()>) -
 fn command_error(
     json: bool,
     command: CommandName,
-    code: &'static str,
+    code: impl Into<problem::ProblemCode>,
     phase: Option<ProblemPhase>,
     message: String,
 ) -> Box<dyn Error> {
@@ -954,7 +958,7 @@ mod tests {
     fn a_command_without_a_runtime_generation_refuses_with_unsupported_platform() {
         let refusal = unsupported_platform(CommandName::ExtList);
 
-        assert_eq!(refusal.code, "unsupported_platform");
+        assert_eq!(refusal.code, CliProblemCode::UnsupportedPlatform.as_str());
         assert_eq!(
             refusal.message,
             "`ripht ext list` requires macOS or Linux. On Windows, PHP comes in the release zip: unpack it and run `ripht setup --from <release-dir>`."
@@ -991,14 +995,14 @@ mod tests {
                 .expect("this test enters the engine process once");
 
         for (argv, label) in [
-            (vec!["ripht", "builds"], "builds"),
-            (vec!["ripht", "clean"], "clean"),
+            (vec!["ripht", "builds"], CommandName::Builds),
+            (vec!["ripht", "clean"], CommandName::Clean),
         ] {
             let error = run(
                 Cli::try_parse_from(argv).unwrap(),
                 CommandContext {
                     process: &process,
-                    worker: None,
+                    build: None,
                 },
             )
             .unwrap_err();

@@ -17,40 +17,31 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::time::Duration;
 
+use crate::build_args::{SelectionSource, UseReport};
 use processkit::{Command, JobRunner, Outcome, OutputBufferPolicy, ProcessRunner};
 use ripht::PhpBuild;
 use ripht::advanced::build::{BuildLease, PhpRelease};
 use ripht::build::{BuildId, BuildName, BuildSelection};
 use ripht::config::PhpSelection;
 use ripht::runtime::RuntimeProfile;
-use serde::Serialize;
 use toml_edit::Item;
 
 use super::{RemovedBuildReport, Session, StoreError};
-use crate::host_commands::bundle_problem;
-use crate::locations::uses_global_runtime_store;
-use crate::problem::{Problem, Source};
+use crate::host::php_build_problem;
+use crate::locations::uses_global_build_store;
+use crate::problem::{CliProblemCode, Problem, ProblemCode, Source};
 use crate::project::{
     cargo, lock_project, project_document, project_file, project_target, set_project_build,
 };
 
-#[derive(Serialize)]
-struct SelectedPhp<'a> {
-    version: &'a str,
-    source: &'static str,
-    build_id: Option<&'a str>,
-    file: Option<&'a Path>,
-    default: Option<&'a str>,
-}
-
 impl Session {
-    pub(super) fn check_project_selection(&self) -> Result<(), Box<dyn Error>> {
+    pub(super) fn ensure_project_selection(&self) -> Result<(), Box<dyn Error>> {
         if let Some(file) = self.config.as_ref().and_then(project_file) {
             cargo::workspace(&file).map_err(|error| {
                 self.problem(
                     Some(crate::problem::ProblemPhase::Config),
                     Problem::reported(
-                        "config_write_failed",
+                        CliProblemCode::ConfigWriteFailed,
                         format!("Ripht couldn't connect Cargo to '{}'.", file.display()),
                     )
                     .external(Source::Cargo, error),
@@ -116,8 +107,7 @@ impl Session {
         let bundle = PhpBuild::open(lease.path()).map_err(|error| {
             self.problem(
                 None,
-                bundle_problem(&error)
-                    .with_code(crate::problem::CliProblemCode::BuildLoadFailed.as_str()),
+                php_build_problem(&error).with_code(CliProblemCode::BuildLoadFailed),
             )
         })?;
         let version = bundle.metadata().php_version();
@@ -139,7 +129,7 @@ impl Session {
                 self.problem(
                     Some(crate::problem::ProblemPhase::Config),
                     Problem::reported(
-                        "config_write_failed",
+                        CliProblemCode::ConfigWriteFailed,
                         format!("Ripht couldn't connect Cargo to '{}'.", file.display()),
                     )
                     .debug(error),
@@ -149,7 +139,7 @@ impl Session {
                 self.problem(
                     Some(crate::problem::ProblemPhase::Config),
                     Problem::io(
-                        "config_write_failed",
+                        CliProblemCode::ConfigWriteFailed,
                         format!("Ripht couldn't save '{}'.", file.display()),
                         &error,
                     ),
@@ -169,9 +159,9 @@ impl Session {
             Some(lease),
             project.as_deref(),
             if project.is_some() {
-                "project"
+                SelectionSource::Project
             } else {
-                "global"
+                SelectionSource::Global
             },
             default.as_ref(),
         )
@@ -185,15 +175,15 @@ impl Session {
             let (document, _) = project_document(&target).map_err(|error| self.project_error(&file, error))?;
             if let Some(pin) = document.get("php").and_then(Item::as_table_like)
                 .and_then(|php| php.get("build")).and_then(Item::as_str)
-                && self.project_pins(pin, &name)? {
-                return Err(self.error("build_in_use", None, format!("PHP build {name} is pinned in {}. Select another build here with `ripht use <name>`.", file.display())));
+                && self.is_pinned_by_project(pin, &name)? {
+                return Err(self.error(CliProblemCode::BuildInUse, None, format!("PHP build {name} is pinned in {}. Select another build here with `ripht use <name>`.", file.display())));
             }
             Ok(directory)
         }).transpose()?;
         let id = self.store.remove_name(&name).map_err(|error| match error {
             StoreError::BuildIsDefault { .. } => {
                 let mut command = Vec::new();
-                if self.config.as_ref().is_some_and(|config| !uses_global_runtime_store(config)) {
+                if self.config.as_ref().is_some_and(|config| !uses_global_build_store(config)) {
                     command.extend([
                         "env".to_owned(),
                         format!("RIPHT_BUILD_STORE={}", self.store.root().display()),
@@ -203,7 +193,7 @@ impl Session {
                 self.problem(
                     None,
                     Problem::reported(
-                        error.code(),
+                        ProblemCode::Library(error.code()),
                         format!("PHP build {name} is the default in this store. Select another build before removing it."),
                     ).next(command),
                 )
@@ -223,13 +213,13 @@ impl Session {
 
     fn project_error(&self, file: &Path, error: io::Error) -> Box<dyn Error> {
         self.error(
-            "config_invalid",
+            CliProblemCode::ConfigInvalid,
             Some(crate::problem::ProblemPhase::Config),
             format!("Cannot read {}: {error}", file.display()),
         )
     }
 
-    fn project_pins(&self, pin: &str, name: &BuildName) -> Result<bool, Box<dyn Error>> {
+    fn is_pinned_by_project(&self, pin: &str, name: &BuildName) -> Result<bool, Box<dyn Error>> {
         if pin == name.as_str() {
             return Ok(true);
         }
@@ -262,11 +252,13 @@ impl Session {
         let selected = crate::handoff::select_php(self.config.as_ref().expect("project session"))
             .map_err(|error| self.problem(None, *error))?;
         let (lease, file, source) = match &selected {
-            PhpSelection::ExplicitBuiltin => (None, None, "environment"),
-            PhpSelection::FallbackBuiltin => (None, None, "builtin"),
-            PhpSelection::Environment(lease) => (Some(lease), None, "environment"),
-            PhpSelection::Project { file, build } => (Some(build), Some(file.as_path()), "project"),
-            PhpSelection::GlobalDefault(lease) => (Some(lease), None, "global"),
+            PhpSelection::ExplicitBuiltin => (None, None, SelectionSource::Environment),
+            PhpSelection::FallbackBuiltin => (None, None, SelectionSource::Builtin),
+            PhpSelection::Environment(lease) => (Some(lease), None, SelectionSource::Environment),
+            PhpSelection::Project { file, build } => {
+                (Some(build), Some(file.as_path()), SelectionSource::Project)
+            }
+            PhpSelection::GlobalDefault(lease) => (Some(lease), None, SelectionSource::Global),
         };
         let profile = lease.map(|lease| self.read_profile(lease)).transpose()?;
         let version = profile
@@ -290,7 +282,7 @@ impl Session {
                 self.problem(
                     None,
                     Problem::io(
-                        crate::problem::CliProblemCode::BuildLoadFailed.as_str(),
+                        CliProblemCode::BuildLoadFailed,
                         "Ripht couldn't read the PHP build information.",
                         &error,
                     ),
@@ -298,7 +290,7 @@ impl Session {
             })?;
         if contents.len() as u64 > LIMIT {
             return Err(self.error(
-                crate::problem::CliProblemCode::BuildLoadFailed.as_str(),
+                CliProblemCode::BuildLoadFailed,
                 None,
                 "The PHP build report is too large.".to_owned(),
             ));
@@ -307,7 +299,7 @@ impl Session {
             self.problem(
                 None,
                 Problem::reported(
-                    crate::problem::CliProblemCode::BuildLoadFailed.as_str(),
+                    CliProblemCode::BuildLoadFailed,
                     "The PHP build information is invalid.",
                 )
                 .debug(error),
@@ -320,17 +312,17 @@ impl Session {
         version: &str,
         lease: Option<&BuildLease>,
         file: Option<&Path>,
-        source: &'static str,
+        source: SelectionSource,
         default: Option<&BuildSelection>,
     ) -> Result<(), Box<dyn Error>> {
         let default = default.map(|selection| selection.name.as_str());
         let from = match source {
-            "environment" => "RIPHT_PHP_BUILD".to_owned(),
-            "project" => file
+            SelectionSource::Environment => "RIPHT_PHP_BUILD".to_owned(),
+            SelectionSource::Project => file
                 .expect("a project pin has a file")
                 .display()
                 .to_string(),
-            "global" => "your default".to_owned(),
+            SelectionSource::Global => "your default".to_owned(),
             _ => "this Ripht executable".to_owned(),
         };
         let text = format!(
@@ -338,7 +330,7 @@ impl Session {
             default.unwrap_or("not set")
         );
         self.render(
-            &SelectedPhp {
+            &UseReport {
                 version,
                 source,
                 build_id: lease.map(|lease| lease.build_id().as_str()),
@@ -358,7 +350,7 @@ fn probe_worker(lease: &BuildLease, version: &str) -> Result<(), Box<Problem>> {
         .timeout(crate::FIRST_START_TIMEOUT)
         .timeout_grace(Duration::from_secs(1))
         .output_buffer(OutputBufferPolicy::unbounded().with_max_bytes(4096));
-    let code = "php_probe_failed";
+    let code = CliProblemCode::PhpProbeFailed;
     let message = format!("Ripht couldn't start PHP {version}.");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

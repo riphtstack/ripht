@@ -7,9 +7,30 @@
     allow(dead_code, reason = "PHP build management requires macOS or Linux")
 )]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::Args;
+use serde::Serialize;
+
+/// Where the active PHP build selection came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SelectionSource {
+    Environment,
+    Project,
+    Global,
+    Builtin,
+}
+
+/// JSON report emitted by `ripht use --json`.
+#[derive(Debug, Serialize)]
+pub(crate) struct UseReport<'a> {
+    pub(crate) version: &'a str,
+    pub(crate) source: SelectionSource,
+    pub(crate) build_id: Option<&'a str>,
+    pub(crate) file: Option<&'a Path>,
+    pub(crate) default: Option<&'a str>,
+}
 
 #[derive(Debug, Args)]
 pub(crate) struct BuildOptions {

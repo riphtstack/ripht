@@ -14,7 +14,6 @@ use std::error::Error;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -26,25 +25,15 @@ use ripht::config::PhpSelection;
 use ripht_build::{BuildTree, RuntimeRecipe, static_php_cli};
 
 use super::{Session, StoreError, add::extract_release_source, download::source_archive};
+use crate::build_args::BuildArgs;
 use crate::locations::{home_problem, ripht_home};
 use crate::problem::{CliProblemCode, CommandName, Problem, ProblemPhase, Source};
-use crate::runtime_args::BuildArgs;
 
 const SPACE_BYTES: u128 = 4 * 1024 * 1024 * 1024;
 const CRAFT_LIMIT: u64 = 256 * 1024;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
-struct StaticPhpSettings {
-    repository: &'static str,
-}
-
-impl Default for StaticPhpSettings {
-    fn default() -> Self {
-        Self {
-            repository: "https://github.com/crazywhalecc/static-php-cli.git",
-        }
-    }
-}
+const STATIC_PHP_CLI_REPOSITORY: &str = "https://github.com/crazywhalecc/static-php-cli.git";
 
 pub(crate) fn build(args: BuildArgs, config: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let session = Session::open(
@@ -63,7 +52,7 @@ impl Session {
         let target = static_php_cli::execution_target().map_err(|error| {
             inputs(
                 Problem::reported(
-                    "unsupported_platform",
+                    CliProblemCode::UnsupportedPlatform,
                     "Ripht builds PHP on macOS and Linux with glibc.",
                 )
                 .debug(error),
@@ -71,14 +60,14 @@ impl Session {
         })?;
         let craft = read_craft(&args.craft).map_err(|error| {
             inputs(Problem::io(
-                "craft_unreadable",
+                CliProblemCode::CraftUnreadable,
                 format!("Ripht couldn't read '{}'.", args.craft.display()),
                 &error,
             ))
         })?;
         let craft = static_php_cli::import_craft(&craft, target).map_err(|error| {
             inputs(Problem::reported(
-                "craft_invalid",
+                CliProblemCode::CraftInvalid,
                 format!("Check '{}'. {error}", args.craft.display()),
             ))
         })?;
@@ -88,10 +77,10 @@ impl Session {
                 .clone()
                 .unwrap_or_else(|| format!("custom-{}", craft.recipe.php_version())),
         )?;
-        self.check_new_name(&name, craft.recipe.php_version())?;
+        self.ensure_new_name(&name, craft.recipe.php_version())?;
         let cargo = find_program("cargo").ok_or_else(|| {
             inputs(Problem::reported(
-                "cargo_missing",
+                CliProblemCode::CargoMissing,
                 format!(
                     "Install Rust {} or later to build PHP with Ripht.",
                     env!("CARGO_PKG_RUST_VERSION")
@@ -105,7 +94,7 @@ impl Session {
         })
         .ok_or_else(|| {
             inputs(Problem::reported(
-                "compiler_missing",
+                CliProblemCode::CompilerMissing,
                 if cfg!(target_os = "macos") {
                     "Install the Xcode Command Line Tools."
                 } else {
@@ -115,12 +104,12 @@ impl Session {
         })?;
         if find_program("git").is_none() {
             return Err(inputs(Problem::reported(
-                "git_missing",
+                CliProblemCode::GitMissing,
                 "Install Git to open the static-php-cli checkout.",
             )));
         }
         if args.select {
-            self.check_project_selection()?;
+            self.ensure_project_selection()?;
         }
         let spc = match args.spc.as_deref() {
             Some(path) => path.to_path_buf(),
@@ -140,7 +129,7 @@ impl Session {
             .map_err(|error| inputs(*error))?;
         let launcher = env::current_exe().map_err(|error| {
             inputs(Problem::io(
-                "php_executable_missing",
+                CliProblemCode::PhpExecutableMissing,
                 "Ripht couldn't find its running executable.",
                 &error,
             ))
@@ -173,13 +162,13 @@ impl Session {
             .build()
             .map_err(|error| {
                 inputs(Problem::io(
-                    "php_build_failed",
+                    CliProblemCode::PhpBuildFailed,
                     "Ripht couldn't start the PHP build.",
                     &error,
                 ))
             })?;
         runtime
-            .block_on(check_cargo(&cargo))
+            .block_on(ensure_cargo_version(&cargo))
             .map_err(|problem| inputs(*problem))?;
         let source = runtime
             .block_on(static_php_cli::Source::prepare(&spc, scratch.path()))
@@ -213,9 +202,12 @@ impl Session {
         let archive = source_archive(&home, !self.json).map_err(|error| {
             let message = "Ripht couldn't download its Rust source.";
             let problem = if error.kind() == io::ErrorKind::InvalidData {
-                Problem::reported("source_download_failed", format!("{message} {error}"))
+                Problem::reported(
+                    CliProblemCode::SourceDownloadFailed,
+                    format!("{message} {error}"),
+                )
             } else {
-                Problem::io("source_download_failed", message, &error)
+                Problem::io(CliProblemCode::SourceDownloadFailed, message, &error)
             };
             self.problem(Some(crate::problem::ProblemPhase::Download), problem)
         })?;
@@ -223,7 +215,7 @@ impl Session {
             self.problem(
                 Some(crate::problem::ProblemPhase::Download),
                 Problem::reported(
-                    "source_archive_invalid",
+                    CliProblemCode::SourceArchiveInvalid,
                     "Ripht couldn't open the downloaded Rust source.",
                 )
                 .debug(error),
@@ -255,7 +247,7 @@ impl Session {
                     self.problem(
                         Some(crate::problem::ProblemPhase::Tools),
                         Problem::reported(
-                            "compiler_unavailable",
+                            CliProblemCode::CompilerUnavailable,
                             "Ripht couldn't use the native C build tools.",
                         )
                         .external(Source::Os, error),
@@ -316,7 +308,7 @@ impl Session {
         }
     }
 
-    fn check_new_name(&self, name: &BuildName, version: &str) -> Result<(), Box<dyn Error>> {
+    fn ensure_new_name(&self, name: &BuildName, version: &str) -> Result<(), Box<dyn Error>> {
         use ripht_runtime_manifest::PhpRelease;
         if PhpRelease::parse(&format!("{name}.0")).is_some() {
             return Err(self.fail(&StoreError::BuildNameReserved { name: name.clone() }));
@@ -344,7 +336,7 @@ impl Session {
             self.problem(
                 Some(crate::problem::ProblemPhase::Inputs),
                 Problem::io(
-                    "php_build_failed",
+                    CliProblemCode::PhpBuildFailed,
                     format!("Ripht couldn't open '{}'.", home.display()),
                     &error,
                 ),
@@ -355,7 +347,7 @@ impl Session {
         let space = rustix::fs::statvfs(&work).map_err(|error| io_error(error.into()))?;
         if u128::from(space.f_bavail) * u128::from(space.f_frsize) < SPACE_BYTES {
             return Err(self.error(
-                "php_build_space",
+                CliProblemCode::PhpBuildSpace,
                 Some(crate::problem::ProblemPhase::Inputs),
                 "Free at least 4 GiB where Ripht builds PHP.".to_owned(),
             ));
@@ -405,7 +397,7 @@ impl Session {
         self.progress(format_args!("Linking Ripht against the new PHP build."));
         let failed = |detail: Option<&dyn Error>| {
             let mut problem = Problem::reported(
-                "worker_build_failed",
+                CliProblemCode::WorkerBuildFailed,
                 format!(
                     "Cargo couldn't link Ripht with the new PHP build. See '{}'.",
                     log.display()
@@ -459,7 +451,7 @@ impl Session {
         self.problem(
             Some(crate::problem::ProblemPhase::Build),
             Problem::reported(
-                "php_build_failed",
+                CliProblemCode::PhpBuildFailed,
                 format!("Ripht couldn't {operation}. See '{}'.", log.display()),
             )
             .debug(error),
@@ -474,24 +466,24 @@ impl Session {
         let message = format!("Ripht couldn't build PHP. See '{}'.", log.display());
         let problem = match error {
             static_php_cli::SourceBuildError::Probe { operation, detail } => Problem::reported(
-                "php_build_failed",
+                CliProblemCode::PhpBuildFailed,
                 format!("Ripht couldn't {operation}. See '{}'.", log.display()),
             )
             .external(Source::Spc, detail),
             static_php_cli::SourceBuildError::Php(_)
             | static_php_cli::SourceBuildError::ThreadSafePhp
             | static_php_cli::SourceBuildError::Overlay(_) => Problem::reported(
-                "php_build_failed",
+                CliProblemCode::PhpBuildFailed,
                 format!("{error} Build log: '{}'.", log.display()),
             ),
-            _ => Problem::reported("php_build_failed", message).debug(error),
+            _ => Problem::reported(CliProblemCode::PhpBuildFailed, message).debug(error),
         };
         self.problem(Some(crate::problem::ProblemPhase::Build), problem)
     }
 
     fn canceled(&self, log: &Path) -> Box<dyn Error> {
         self.error(
-            CliProblemCode::PhpBuildCanceled.as_str(),
+            CliProblemCode::PhpBuildCanceled,
             Some(ProblemPhase::Build),
             format!("PHP build canceled. See '{}'.", log.display()),
         )
@@ -510,11 +502,8 @@ fn source_problem(
         ),
         None => error.to_string(),
     };
-    let mut problem = Problem::reported("spc_source_invalid", message);
-    if let Some(next) = error.next_command(
-        StaticPhpSettings::default().repository,
-        &craft.to_string_lossy(),
-    ) {
+    let mut problem = Problem::reported(CliProblemCode::SpcSourceInvalid, message);
+    if let Some(next) = error.next_command(STATIC_PHP_CLI_REPOSITORY, &craft.to_string_lossy()) {
         problem = problem.next(next);
     }
     problem
@@ -538,16 +527,12 @@ fn find_program(name: &str) -> Option<PathBuf> {
     let paths = env::var_os("PATH")?;
     env::split_paths(&paths)
         .map(|directory| directory.join(name))
-        .find(|file| {
-            fs::metadata(file).is_ok_and(|metadata| {
-                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-            })
-        })
+        .find(|file| crate::locations::is_executable(file))
         .and_then(|path| std::path::absolute(path).ok())
 }
 
 /// Refuses a Cargo older than the project's MSRV, and one whose version check fails.
-async fn check_cargo(cargo: &Path) -> Result<(), Box<Problem>> {
+async fn ensure_cargo_version(cargo: &Path) -> Result<(), Box<Problem>> {
     let command = Command::new(cargo)
         .arg("--version")
         .timeout(Duration::from_secs(10))
@@ -555,7 +540,7 @@ async fn check_cargo(cargo: &Path) -> Result<(), Box<Problem>> {
         .output_buffer(OutputBufferPolicy::unbounded().with_max_bytes(4096));
     let unavailable = || {
         Problem::reported(
-            "cargo_version_unavailable",
+            CliProblemCode::CargoVersionUnavailable,
             format!(
                 "Ripht couldn't check the version of Cargo at '{}'. Run that executable with --version.",
                 cargo.display()
@@ -592,7 +577,7 @@ async fn check_cargo(cargo: &Path) -> Result<(), Box<Problem>> {
         .find(|line| !line.is_empty())
         .unwrap_or("no version");
     Err(Box::new(Problem::reported(
-        "cargo_version_unsupported",
+        CliProblemCode::CargoVersionUnsupported,
         format!(
             "Ripht needs Cargo {} or later. The Cargo at '{}' reported '{}'.",
             env!("CARGO_PKG_RUST_VERSION"),

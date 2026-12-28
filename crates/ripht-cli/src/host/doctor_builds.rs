@@ -26,7 +26,7 @@ use serde::Serialize;
 use toml_edit::DocumentMut;
 
 use super::settings_problem;
-use crate::handoff::{self, Worker};
+use crate::handoff::{self, LeasedBuild};
 use crate::locations::resolve_php_config;
 use crate::problem::{CliProblemCode, CommandName, Problem, ProblemPhase};
 use crate::{JsonAlreadyRendered, emit_json_response, write_stdout};
@@ -105,7 +105,7 @@ impl DoctorBuilds {
         config: &Config,
         config_file: Option<&Path>,
         bundle: &PhpBuild,
-        worker: Option<&Worker>,
+        build: Option<&LeasedBuild>,
     ) -> Self {
         let run =
             match resolve_php_config(config.app_root(), config_file, ConfigOverrides::default()) {
@@ -115,14 +115,14 @@ impl DoctorBuilds {
                     Some(settings_problem(error.as_ref()).to_string()),
                 ),
             };
-        let serve_id = worker
-            .map(Worker::generation)
+        let serve_id = build
+            .map(LeasedBuild::build_id)
             .cloned()
             .or_else(|| BuildId::parse(bundle.root().file_name()?.to_str()?).ok());
-        let serve_source = worker
-            .and_then(|worker| selection_source(config, worker.generation()))
+        let serve_source = build
+            .and_then(|build| selection_source(config, build.build_id()))
             .unwrap_or_else(|| {
-                if worker.is_some() {
+                if build.is_some() {
                     "from the running PHP executable".to_owned()
                 } else {
                     "from the app's installed PHP build".to_owned()
@@ -163,7 +163,7 @@ impl DoctorBuilds {
         }
     }
 
-    pub(super) fn healthy(&self) -> bool {
+    pub(super) fn is_healthy(&self) -> bool {
         matches!(
             self.agreement,
             BuildAgreement::Match
@@ -264,7 +264,7 @@ pub(super) fn cargo_doctor(
             CommandName::Doctor,
             Some(ProblemPhase::Cargo),
             Problem::io(
-                CliProblemCode::CargoCheckUnavailable.as_str(),
+                CliProblemCode::CargoCheckUnavailable,
                 "Ripht couldn't read the working directory.",
                 &error,
             ),
@@ -281,9 +281,9 @@ pub(super) fn cargo_doctor(
                     path.to_string_lossy().into_owned(),
                 ]);
             }
-            Problem::reported("cargo_check_inconclusive", cargo.report()).next(command)
+            Problem::reported(CliProblemCode::CargoCheckInconclusive, cargo.report()).next(command)
         } else {
-            Problem::reported("cargo_php_unavailable", cargo.report())
+            Problem::reported(CliProblemCode::CargoPhpUnavailable, cargo.report())
         }
     });
     if json {

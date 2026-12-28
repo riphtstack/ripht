@@ -27,13 +27,15 @@ use ripht::build::{
 use ripht::config::ConfigOverrides;
 use serde::Serialize;
 
-use crate::bundled::{StoreError, Validator, load_bundle, made_by_older_ripht, store_failure};
+use crate::build_args::{BuildOptions, SetupArgs, UseArgs};
+use crate::bundled::{StoreError, Validator, ensure_php_build, made_by_older_ripht, store_failure};
 use crate::locations::{
-    global_build_store, home_problem, resolve_php_config, ripht_home, runtime_store_path,
+    build_store_path, global_build_store_path, home_problem, resolve_php_config, ripht_home,
     settings_problem,
 };
-use crate::problem::{CliProblemCode, CommandName, JsonProblem, Problem, ProblemPhase};
-use crate::runtime_args::{BuildOptions, SetupArgs, UseArgs};
+use crate::problem::{
+    CliProblemCode, CommandName, JsonProblem, Problem, ProblemCode, ProblemPhase,
+};
 use crate::{JsonAlreadyRendered, command_error, emit_json_response, render_problem, write_stdout};
 
 mod add;
@@ -78,7 +80,7 @@ pub(crate) fn select(
             CommandName::Use,
             Some(ProblemPhase::Config),
             Problem::reported(
-                CliProblemCode::GlobalBuildStoreConflict.as_str(),
+                CliProblemCode::GlobalBuildStoreConflict,
                 "Remove --build-store when using --global. Set RIPHT_BUILD_STORE or RIPHT_HOME to an absolute directory to change where Ripht keeps its global builds.",
             ),
         ));
@@ -127,7 +129,7 @@ pub(crate) fn setup(args: SetupArgs) -> Result<(), Box<dyn Error>> {
             CommandName::Setup,
             Some(ProblemPhase::Link),
             Problem::io(
-                CliProblemCode::LinkFailed.as_str(),
+                CliProblemCode::LinkFailed,
                 format!("Ripht couldn't create '{}'.", directory.display()),
                 &error,
             ),
@@ -153,14 +155,14 @@ fn link_php(json: bool, label: CommandName, directory: &Path) -> Result<(), Box<
         .and_then(std::fs::canonicalize)
         .map_err(|error| {
             failed(Problem::io(
-                "link_failed",
+                CliProblemCode::LinkFailed,
                 "Ripht couldn't find its executable.",
                 &error,
             ))
         })?;
     let link = std::path::absolute(directory.join("php")).map_err(|error| {
         failed(Problem::io(
-            "link_failed",
+            CliProblemCode::LinkFailed,
             format!("Ripht couldn't open '{}'.", directory.display()),
             &error,
         ))
@@ -169,7 +171,7 @@ fn link_php(json: bool, label: CommandName, directory: &Path) -> Result<(), Box<
         Ok(_) if std::fs::canonicalize(&link).is_ok_and(|resolved| resolved == target) => false,
         Ok(_) => {
             return Err(failed(Problem::reported(
-                "link_exists",
+                CliProblemCode::LinkExists,
                 format!(
                     "'{}' already runs another PHP. Choose a directory with --bin.",
                     link.display()
@@ -179,7 +181,7 @@ fn link_php(json: bool, label: CommandName, directory: &Path) -> Result<(), Box<
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             std::os::unix::fs::symlink(&target, &link).map_err(|error| {
                 failed(Problem::io(
-                    "link_failed",
+                    CliProblemCode::LinkFailed,
                     format!("Ripht couldn't create '{}'.", link.display()),
                     &error,
                 ))
@@ -188,7 +190,7 @@ fn link_php(json: bool, label: CommandName, directory: &Path) -> Result<(), Box<
         }
         Err(error) => {
             return Err(failed(Problem::io(
-                "link_failed",
+                CliProblemCode::LinkFailed,
                 format!("Ripht couldn't read '{}'.", link.display()),
                 &error,
             )));
@@ -228,7 +230,7 @@ impl Session {
     ) -> Result<Self, Box<dyn Error>> {
         let failed = |problem| render_problem(json, label, Some(ProblemPhase::Config), problem);
         let (config, store_path) = if global {
-            let store_path = global_build_store()
+            let store_path = global_build_store_path()
                 .and_then(|store| {
                     store.ok_or_else(|| io::Error::other("Cannot find your home directory."))
                 })
@@ -240,10 +242,10 @@ impl Session {
             let config = resolve_php_config(Path::new("."), config_file, overrides)
                 .map_err(|error| failed(settings_problem(error.as_ref())))?;
             let store_path =
-                runtime_store_path(&config).map_err(|error| failed(home_problem(&error)))?;
+                build_store_path(&config).map_err(|error| failed(home_problem(&error)))?;
             (Some(config), store_path)
         };
-        let validator: Validator = load_bundle;
+        let validator: Validator = ensure_php_build;
         let store = BuildStore::open(&store_path, validator)
             .map_err(|error| store_failure(json, label, &error))?;
 
@@ -257,7 +259,7 @@ impl Session {
 
     fn error(
         &self,
-        code: &'static str,
+        code: impl Into<ProblemCode>,
         phase: Option<ProblemPhase>,
         message: String,
     ) -> Box<dyn Error> {
@@ -271,7 +273,7 @@ impl Session {
     fn parse_name(&self, name: &str) -> Result<BuildName, Box<dyn Error>> {
         BuildName::parse(name)
             .map_err(|error| self.problem(None,
-                Problem::reported("selector_invalid", format!("'{}' is not a valid PHP build name. Use up to 64 letters, numbers, dots, dashes or underscores.", name.escape_default()))
+                Problem::reported(CliProblemCode::SelectorInvalid, format!("'{}' is not a valid PHP build name. Use up to 64 letters, numbers, dots, dashes or underscores.", name.escape_default()))
                     .debug(error)
             ))
     }
@@ -292,8 +294,9 @@ impl Session {
     ) -> Result<(), Box<dyn Error>> {
         if self.json {
             let healthy = failure.is_none();
-            let error =
-                failure.map(|message| JsonProblem::reported("verification_failed", message, None));
+            let error = failure.map(|message| {
+                JsonProblem::reported(CliProblemCode::VerificationFailed, message, None)
+            });
 
             emit_json_response(self.label, healthy, Some(data), error)?;
 
@@ -307,7 +310,10 @@ impl Session {
         write_stdout(|stdout| writeln!(stdout, "{text}"))?;
 
         match failure {
-            Some(message) => Err(Box::new(Problem::reported("verification_failed", message))),
+            Some(message) => Err(Box::new(Problem::reported(
+                CliProblemCode::VerificationFailed,
+                message,
+            ))),
             None => Ok(()),
         }
     }
@@ -320,7 +326,7 @@ impl Session {
         let failed = listing
             .builds
             .iter()
-            .filter(|entry| failed_verification(entry))
+            .filter(|entry| has_failed_verification(entry))
             .count();
         let failure = (failed > 0).then(|| {
             format!(
@@ -407,7 +413,7 @@ impl Session {
         )
     }
 
-    pub(crate) fn gc(&self, dry_run: bool) -> Result<(), Box<dyn Error>> {
+    pub(crate) fn clean(&self, dry_run: bool) -> Result<(), Box<dyn Error>> {
         let report = self
             .store
             .clean(if dry_run {
@@ -417,7 +423,7 @@ impl Session {
             })
             .map_err(|error| self.fail(&error))?;
 
-        self.render(&CleanReport::new(&report), &gc_text(&report), None)
+        self.render(&CleanReport::new(&report), &clean_text(&report), None)
     }
 }
 
@@ -430,7 +436,7 @@ fn verification(verify: bool) -> BuildVerificationMode {
 }
 
 /// Whether `--verify` ran on this generation and it did not pass.
-fn failed_verification(entry: &BuildEntry) -> bool {
+fn has_failed_verification(entry: &BuildEntry) -> bool {
     entry
         .verification
         .as_ref()
@@ -675,7 +681,7 @@ fn list_text(listing: &BuildStoreListing) -> String {
     lines.join("\n")
 }
 
-fn gc_text(report: &BuildCleanReport) -> String {
+fn clean_text(report: &BuildCleanReport) -> String {
     let mut lines = Vec::new();
     let retire = if report.is_dry_run() {
         "would remove"

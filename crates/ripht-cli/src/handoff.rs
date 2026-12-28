@@ -33,10 +33,11 @@ use ripht::advanced::build::{BuildLease, BuildStore, BuildStoreError};
 use ripht::config::{ConfigOverrides, PhpSelection};
 use ripht_runtime_manifest::{BuildId, BuildName};
 
-use crate::host_commands::resolve_config;
+use crate::host::resolve_config;
 use crate::locations::{
-    resolve_php_config, served_store_path_if_available, uses_global_runtime_store,
+    resolve_php_config, served_store_path_if_available, uses_global_build_store,
 };
+use crate::problem::CliProblemCode;
 use crate::{Cli, CommandKind, Problem, run};
 
 #[cfg(unix)]
@@ -44,19 +45,19 @@ const LEASE_ENV: &str = "RIPHT_LEASE_FD";
 
 /// Active lease for the selected PHP build used by `ripht serve`,
 /// `ripht doctor`, and Unix handed-off `ripht run` / `php` invocations.
-pub(crate) struct Worker {
+pub(crate) struct LeasedBuild {
     store: PathBuf,
     lease: BuildLease,
     #[cfg(unix)]
     php: PathBuf,
 }
 
-impl Worker {
+impl LeasedBuild {
     pub(crate) fn store(&self) -> &Path {
         &self.store
     }
 
-    pub(crate) fn generation(&self) -> &BuildId {
+    pub(crate) fn build_id(&self) -> &BuildId {
         self.lease.build_id()
     }
 
@@ -78,14 +79,14 @@ impl Worker {
 }
 
 /// Resolves the PHP build for `arguments` and either hands off to it or
-/// returns its active [`Worker`] lease.
+/// returns its active [`LeasedBuild`] lease.
 ///
 /// On macOS and Linux, runs before PHP or any worker threads start: if the
 /// process is already running from a build store's `worker` binary, adopts its
 /// lease and returns `Ok(Some(worker))`; otherwise selects the build and
 /// replaces the process via `execv`. On Windows, returns a lease for
 /// `ripht serve` and `ripht doctor`, and `Ok(None)` for `ripht run`.
-pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<Worker>, Box<Problem>> {
+pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<LeasedBuild>, Box<Problem>> {
     #[cfg(unix)]
     let fork_child = std::env::var_os("RIPHT_CHILD_PROCESS").is_some_and(|value| value == "1");
     #[cfg(unix)]
@@ -94,19 +95,19 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<Worker>, Box<Proble
     let passed = take_descriptor(child);
     let executable = running_executable()?;
     #[cfg(unix)]
-    if let Some((store, id)) = worker_generation(&executable) {
-        let worker = start_worker(store, id, passed)?;
+    if let Some((store, id)) = stored_build_from_executable(&executable) {
+        let build = adopt_leased_build(store, id, passed)?;
         #[cfg(feature = "test-support")]
         if !child {
-            pause_worker(&worker).map_err(|error| {
+            pause_handoff(&build).map_err(|error| {
                 Box::new(Problem::io(
-                    "handoff_test_pause_failed",
+                    CliProblemCode::HandoffTestPauseFailed,
                     "The PHP hand-off test couldn't resume.",
                     &error,
                 ))
             })?;
         }
-        return Ok(Some(worker));
+        return Ok(Some(build));
     }
     #[cfg(unix)]
     drop(passed);
@@ -140,7 +141,7 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<Worker>, Box<Proble
     };
     let selection = select_php(&config)?;
     let replace_with: &[&str] = match &selection {
-        PhpSelection::GlobalDefault(_) if uses_global_runtime_store(&config) => &["--global"],
+        PhpSelection::GlobalDefault(_) if uses_global_build_store(&config) => &["--global"],
         _ => &[],
     };
     let environment = matches!(selection, PhpSelection::Environment(_));
@@ -161,7 +162,7 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<Worker>, Box<Proble
         let problem = match Problem::other_ripht_build(&error, replace_with) {
             Some(problem) if environment => problem.next_build(["ripht", "builds"]),
             Some(problem) => problem,
-            None => crate::host_commands::bundle_problem(&error),
+            None => crate::host::php_build_problem(&error),
         };
         return Err(Box::new(problem));
     }
@@ -170,14 +171,14 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<Worker>, Box<Proble
     {
         let descriptor = lease.descriptor_for_exec().map_err(|error| {
             Box::new(Problem::io(
-                "php_lease_failed",
+                CliProblemCode::PhpLeaseFailed,
                 "Ripht couldn't keep the PHP build open.",
                 &error,
             ))
         })?;
         let error = exec_worker(&lease.worker(), arguments, &descriptor).unwrap_err();
         Err(Box::new(Problem::io(
-            "php_exec_failed",
+            CliProblemCode::PhpExecFailed,
             "Ripht couldn't start the selected PHP build.",
             &error,
         )))
@@ -186,7 +187,7 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<Worker>, Box<Proble
     {
         let store = crate::locations::served_store_path(&config)
             .map_err(|error| Box::new(crate::locations::home_problem(&error)))?;
-        Ok(Some(Worker { store, lease }))
+        Ok(Some(LeasedBuild { store, lease }))
     }
 }
 
@@ -197,7 +198,7 @@ pub(crate) fn running_executable() -> Result<PathBuf, Box<Problem>> {
         .and_then(dunce::canonicalize)
         .map_err(|error| {
             Box::new(Problem::io(
-                "php_executable_missing",
+                CliProblemCode::PhpExecutableMissing,
                 "Ripht couldn't find its running executable.",
                 &error,
             ))
@@ -219,7 +220,7 @@ pub(crate) fn select_php(config: &ripht::Config) -> Result<PhpSelection<BuildLea
         |name| {
             let store = store.as_ref().ok_or_else(|| {
                 Box::new(Problem::reported(
-                    "php_home_unavailable",
+                    CliProblemCode::PhpHomeUnavailable,
                     "Ripht couldn't find your home directory. Set RIPHT_HOME.",
                 ))
             })?;
@@ -228,7 +229,7 @@ pub(crate) fn select_php(config: &ripht::Config) -> Result<PhpSelection<BuildLea
             }
             let name = BuildName::parse(name).map_err(|error| {
                 Problem::with_debug(
-                    "php_build_invalid",
+                    CliProblemCode::PhpBuildInvalid,
                     "Ripht couldn't use the requested PHP build name.",
                     &error,
                 )
@@ -279,7 +280,7 @@ struct Startup {
 
 fn application(arguments: &[OsString]) -> Option<Startup> {
     let argv0 = arguments.first()?;
-    if run::named_php(argv0) || arguments.get(1).is_some_and(|arg| arg == "run") {
+    if run::is_php_name(argv0) || arguments.get(1).is_some_and(|arg| arg == "run") {
         return Some(Startup {
             app: None,
             config_file: None,
@@ -318,7 +319,7 @@ fn invalid_php_config(error: &(dyn std::error::Error + 'static)) -> Box<Problem>
 }
 
 #[cfg(unix)]
-fn worker_generation(executable: &Path) -> Option<(&Path, BuildId)> {
+fn stored_build_from_executable(executable: &Path) -> Option<(&Path, BuildId)> {
     if executable.file_name()? != "worker" {
         return None;
     }
@@ -332,11 +333,11 @@ fn worker_generation(executable: &Path) -> Option<(&Path, BuildId)> {
 }
 
 #[cfg(unix)]
-fn start_worker(
+fn adopt_leased_build(
     root: &Path,
     id: BuildId,
     descriptor: Option<OwnedFd>,
-) -> Result<Worker, Box<Problem>> {
+) -> Result<LeasedBuild, Box<Problem>> {
     let store = open_store(root.to_path_buf())?;
     let inherited = descriptor
         .map(|descriptor| store.adopt_worker_lease(&id, descriptor))
@@ -349,12 +350,12 @@ fn start_worker(
     };
     let php = lease.php_entry().map_err(|error| {
         Problem::with_debug(
-            "php_link_failed",
+            CliProblemCode::PhpLinkFailed,
             "Ripht couldn't open the PHP command for this build.",
             &error,
         )
     })?;
-    Ok(Worker {
+    Ok(LeasedBuild {
         store: store.root().to_owned(),
         lease,
         php,
@@ -401,13 +402,13 @@ fn take_descriptor(child: bool) -> Option<OwnedFd> {
 }
 
 #[cfg(all(unix, feature = "test-support"))]
-fn pause_worker(worker: &Worker) -> io::Result<()> {
+fn pause_handoff(build: &LeasedBuild) -> io::Result<()> {
     use std::time::{Duration, Instant};
 
     let Some(directory) = std::env::var_os("RIPHT_TEST_HANDOFF_PAUSE").map(PathBuf::from) else {
         return Ok(());
     };
-    std::fs::write(directory.join("reached"), worker.generation().as_str())?;
+    std::fs::write(directory.join("reached"), build.build_id().as_str())?;
     let deadline = Instant::now() + Duration::from_secs(20);
     while !directory.join("resume").exists() {
         if Instant::now() >= deadline {

@@ -9,9 +9,8 @@
 
 use std::env;
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Read};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{self, Path, PathBuf};
 use std::process::{self, ExitCode};
@@ -22,14 +21,14 @@ use processkit::{Command, JobRunner, Outcome, OutputBufferPolicy, ProcessResult,
 use toml_edit::DocumentMut;
 
 use crate::locations::ripht_home;
-use crate::problem::{Problem, Source};
+use crate::problem::{CliProblemCode, Problem, Source};
 use crate::{Cli, CommandKind};
 
 const INSTALL: &str = "Install static-php-cli 3.x, which builds PHP, and put spc on PATH or set RIPHT_SPC to its executable.";
 
 // Clap interprets flags and removes `--`. SPC receives the original suffix.
 pub(super) fn arguments(arguments: &[OsString]) -> Option<&[OsString]> {
-    if crate::run::named_php(arguments.first()?) {
+    if crate::run::is_php_name(arguments.first()?) {
         return None;
     }
     for (index, argument) in arguments.iter().enumerate().skip(1).take(3) {
@@ -47,7 +46,7 @@ pub(super) fn arguments(arguments: &[OsString]) -> Option<&[OsString]> {
 
 pub(super) fn execute(arguments: &[OsString]) -> Result<ExitCode, Box<Problem>> {
     let program = executable()?;
-    require_version(&program)?;
+    ensure_supported_version(&program)?;
 
     let error = process::Command::new(&program).args(arguments).exec();
     Err(Box::new(
@@ -64,7 +63,7 @@ pub(crate) fn executable() -> Result<PathBuf, Box<Problem>> {
 
     let home = ripht_home().map_err(|error| {
         Box::new(Problem::io(
-            "spc_home_unavailable",
+            CliProblemCode::SpcHomeUnavailable,
             "Ripht couldn't find its home folder.",
             &error,
         ))
@@ -77,21 +76,21 @@ pub(crate) fn executable() -> Result<PathBuf, Box<Problem>> {
     if let Some(paths) = env::var_os("PATH")
         && let Some(program) = env::split_paths(&paths)
             .map(|directory| directory.join("spc"))
-            .find(|path| is_executable(path))
+            .find(|path| crate::locations::is_executable(path))
     {
         return path::absolute(&program)
             .map_err(|error| Box::new(start_problem(&program).external(Source::Os, error)));
     }
     if let Some(home) = home {
         let program = home.join("tools/static-php-cli");
-        if is_executable(&program) {
+        if crate::locations::is_executable(&program) {
             return Ok(program);
         }
     }
 
     Err(Box::new(
         Problem::reported(
-            "spc_not_found",
+            CliProblemCode::SpcNotFound,
             format!("Ripht couldn't find spc. {INSTALL}"),
         )
         .next(["ripht", "help", "spc"]),
@@ -103,7 +102,7 @@ fn configured_path(home: &Path) -> Result<Option<PathBuf>, Box<Problem>> {
     let path = home.join("config.toml");
     let problem = |message: &str| {
         Problem::reported(
-            "spc_config_invalid",
+            CliProblemCode::SpcConfigInvalid,
             format!("{message} Check '{}'.", path.display()),
         )
     };
@@ -148,16 +147,11 @@ fn configured_path(home: &Path) -> Result<Option<PathBuf>, Box<Problem>> {
     Ok(Some(home.join(value)))
 }
 
-fn is_executable(path: &Path) -> bool {
-    fs::metadata(path)
-        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-}
-
-fn require_version(program: &Path) -> Result<(), Box<Problem>> {
+fn ensure_supported_version(program: &Path) -> Result<(), Box<Problem>> {
     let output = version_output(program)?;
     if output.outcome() != Outcome::Exited(0) || output.truncated() {
         let mut problem = Problem::reported(
-            "spc_version_unavailable",
+            CliProblemCode::SpcVersionUnavailable,
             format!("Ripht couldn't check the version of spc at '{}'. Run that executable with --version. {INSTALL}", program.display()),
         )
         .debug(format!("{:?}", output.outcome()));
@@ -169,7 +163,7 @@ fn require_version(program: &Path) -> Result<(), Box<Problem>> {
 
     let stdout = String::from_utf8_lossy(output.stdout());
     let version = version_from_output(&stdout);
-    if version.is_some_and(supported_version) {
+    if version.is_some_and(is_supported_version) {
         return Ok(());
     }
 
@@ -178,7 +172,7 @@ fn require_version(program: &Path) -> Result<(), Box<Problem>> {
         .unwrap_or("no version");
     Err(Box::new(
         Problem::reported(
-            "spc_version_unsupported",
+            CliProblemCode::SpcVersionUnsupported,
             format!(
                 "Ripht needs static-php-cli 3.x. The executable at '{}' reported '{}'. {INSTALL}",
                 program.display(),
@@ -190,7 +184,7 @@ fn require_version(program: &Path) -> Result<(), Box<Problem>> {
 }
 
 pub(crate) fn installed_version(program: &Path) -> Option<String> {
-    if !is_executable(program) {
+    if !crate::locations::is_executable(program) {
         return None;
     }
     let output = version_output(program).ok()?;
@@ -222,22 +216,22 @@ fn version_from_output(stdout: &str) -> Option<&str> {
     })
 }
 
-fn supported_version(version: &str) -> bool {
+fn is_supported_version(version: &str) -> bool {
     let release = version.split(['-', '+']).next().unwrap_or("");
     let mut parts = release.split('.');
     parts.next() == Some("3")
-        && parts.next().is_some_and(release_number)
-        && parts.next().is_none_or(release_number)
+        && parts.next().is_some_and(is_release_number)
+        && parts.next().is_none_or(is_release_number)
         && parts.next().is_none()
 }
 
-fn release_number(part: &str) -> bool {
+fn is_release_number(part: &str) -> bool {
     !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn start_problem(program: &Path) -> Problem {
     Problem::reported(
-        "spc_start_failed",
+        CliProblemCode::SpcStartFailed,
         format!(
             "Ripht couldn't start spc at '{}'. {INSTALL}",
             program.display()
