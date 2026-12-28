@@ -1,10 +1,5 @@
-//! Engine boot with the function tracer's capability requested.
-//!
-//! This needs its own test binary. PHP boots once per process and cannot
-//! restart, and `Engine::configure` is refused once `start()` has run —
-//! so a capability that must be decided *before* `php_module_startup` can only
-//! be exercised in a binary that boots nowhere else. `tests/sapi.rs` boots with
-//! defaults, which is exactly the off-path this file is the counterpart to.
+//! The function tracer, in a binary of its own: tracing is chosen before PHP
+//! starts, and PHP starts once per process.
 
 mod support;
 
@@ -18,17 +13,9 @@ use ripht_php_sapi::{
 };
 use support::{DiscardSink, php_script_path};
 
-/// The engine, configured once for this binary.
-///
-/// `configure` is refused after the first `start()` and refused twice, but
-/// every test here needs the same engine — PHP boots once per process and
-/// cannot restart. So the first caller configures and the rest join.
+/// Held by each case, so that one case at a time records calls.
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
-/// Keeps every tracer callback in this binary inside one exclusive test scope.
-///
-/// The engine is reached through [`Engine`] associated functions; this guard
-/// exists only to serialize the tracer callbacks across the binary's tests.
 struct TestEngine {
     _guard: MutexGuard<'static, ()>,
 }
@@ -48,20 +35,11 @@ fn configure_engine() {
         .expect("configuration must precede engine initialization");
 }
 
-/// Booting with tracing requested succeeds, which is itself the proof.
-///
-/// A module can be refused without `php_module_startup` reporting failure, and
-/// the only symptom would be a tracer that silently never records. Startup
-/// therefore compares the requested capability against what actually
-/// registered and fails with `InitializationFailed` when they disagree — so a
-/// successful boot here means `zend_observer_fcall_register` genuinely ran
-/// inside MINIT. There is no weaker reading of this passing.
+/// Startup fails when the observer isn't registered, and with no pattern the
+/// script's output is unchanged.
 fn engine_boots_with_function_tracing_requested() {
     let _engine = engine();
 
-    // The registered-but-selecting-nothing path has to be indistinguishable
-    // from an ordinary run. Nothing is selected yet, so every call declines in
-    // the init handler and no handler is ever installed.
     let script_path = php_script_path("basic.php");
     let exec = CliRequest::new()
         .build(&script_path)
@@ -98,11 +76,7 @@ fn trace_fixture() -> FunctionTrace {
     trace
 }
 
-/// Patterns select a subset, and the tree they produce is well-formed.
-///
-/// The structural assertions matter more than the counts. A shadow stack that
-/// pops the wrong frame still yields plausible-looking names in a plausible
-/// order — only the parent/depth and containment invariants catch it.
+/// Patterns select a subset, and every node lies within its parent.
 fn patterns_select_and_the_tree_is_well_formed() {
     let _engine = engine();
 
@@ -141,9 +115,6 @@ fn patterns_select_and_the_tree_is_well_formed() {
                     trace.nodes()[parent].depth + 1,
                     "node {index} is not exactly one level below its parent"
                 );
-                // Containment. A plain comparison on purpose:
-                // `child <= max(parent, child)` is a tautology that asserts
-                // nothing.
                 assert!(
                     node.elapsed_ns <= trace.nodes()[parent].elapsed_ns,
                     "node {index} ({}) outlives its parent ({})",
@@ -154,10 +125,8 @@ fn patterns_select_and_the_tree_is_well_formed() {
         }
     }
 
-    // Every node was actually closed. An unclosed node retains its raw
-    // CLOCK_MONOTONIC_RAW start value — nanoseconds since boot, so ~10^14 —
-    // rather than a duration. A minute is far above any plausible span for
-    // this fixture and far below a raw timestamp.
+    // A node that was never closed holds its start time, nanoseconds since
+    // boot, where the duration belongs.
     for node in trace.nodes() {
         assert!(
             node.elapsed_ns < 60_000_000_000,
@@ -370,7 +339,6 @@ fn a_refused_pattern_clears_the_whole_set() {
         Err(TraceError::InvalidPattern(_))
     ));
 
-    // Half a filter is worse than none, because it looks like it worked.
     assert!(
         trace_fixture()
             .nodes()
@@ -379,13 +347,8 @@ fn a_refused_pattern_clears_the_whole_set() {
     );
 }
 
-/// Overflowing the depth cap truncates loudly and leaves the tree well-formed.
-///
-/// This is the only path on which a `begin` is dropped while its matching `end`
-/// still fires. Without the identity check in the end handler, that `end` pops
-/// whatever is on top of the shadow stack and closes another frame's node — and
-/// the result still looks plausible, which is why it needs a test and not a
-/// careful reading.
+/// Calls past the depth limit are counted as dropped, and their ends close no
+/// other call's node.
 fn exceeding_the_depth_cap_truncates_without_corrupting_the_tree() {
     let _engine = engine();
 
@@ -408,10 +371,6 @@ fn exceeding_the_depth_cap_truncates_without_corrupting_the_tree() {
         trace.dropped(),
         trace.calls()
     );
-    // The load-bearing one. Frames past the depth cap have no stack slot, so
-    // their ends must be absorbed by the overflow counter rather than popping
-    // a frame they do not own. A name-comparison guard leaves this non-zero,
-    // and nothing about the tree's shape reveals it.
     assert_eq!(
         trace.unbalanced(),
         0,
@@ -423,7 +382,6 @@ fn exceeding_the_depth_cap_truncates_without_corrupting_the_tree() {
         "truncation must be visible as calls exceeding recorded nodes"
     );
 
-    // The surviving tree must still be sound. A mispaired pop shows up here.
     for (index, node) in trace
         .nodes()
         .iter()
@@ -444,14 +402,8 @@ fn exceeding_the_depth_cap_truncates_without_corrupting_the_tree() {
     }
 }
 
-/// Filling the node arena mid-request truncates without corrupting the tree.
-///
-/// The depth cap cannot reach this case: there, drops happen at the innermost
-/// frames and the unwind stays monotonic, so a mispaired pop still yields a
-/// tree that satisfies every invariant. Here the arena fills while an outer
-/// frame is open, so an end that pops without checking identity closes that
-/// outer node while its children are still running — leaving a parent that
-/// finished before its own child.
+/// The nodes run out while an outer call is open. The ends of the dropped calls
+/// leave that call's node open until it ends itself.
 fn filling_the_node_arena_truncates_without_corrupting_the_tree() {
     let _engine = engine();
 
@@ -503,23 +455,14 @@ fn filling_the_node_arena_truncates_without_corrupting_the_tree() {
     }
 }
 
-/// A recorded call beneath an unrecorded one still joins the tree.
-///
-/// Reached here through name-table pressure rather than by shrinking the table:
-/// the fixture cycles `A -> B -> C -> A`, so whichever function loses the
-/// interning race has an already-interned one beneath it. Deriving the parent
-/// from the selected rather than the recorded ancestor would make that node a
-/// root at non-zero depth — a fragment floating in the middle of the tree,
-/// which every structural check below rejects.
+/// A call whose caller was not recorded has the nearest recorded call as its
+/// parent.
 #[cfg(feature = "tracer-test-hooks")]
 fn a_recorded_call_beneath_an_unrecorded_one_stays_attached() {
     let _engine = engine();
 
     Engine::set_trace_patterns(&TracePatterns::new().include("Traced\\*"))
         .expect("patterns");
-    // Two slots: the cycle's third class loses the interning race, and the
-    // already-interned function beneath it records. Restored below so no other
-    // test inherits the constraint.
     // SAFETY: `engine()` holds this binary's test lock until `_name_limit` is
     // dropped, excluding every other test and tracer callback in the process.
     let _name_limit = unsafe { FunctionTrace::set_name_limit(2) };
@@ -546,8 +489,6 @@ fn a_recorded_call_beneath_an_unrecorded_one_stays_attached() {
         .enumerate()
     {
         match node.parent {
-            // Only the first node may be a root. Anything else claiming no
-            // parent is a fragment.
             None => assert_eq!(
                 node.depth, 0,
                 "node {index} ({}) is a root at depth {}",
@@ -573,11 +514,7 @@ fn a_recorded_call_beneath_an_unrecorded_one_stays_attached() {
     );
 }
 
-/// One pattern past the ceiling is a full table, not a malformed pattern.
-///
-/// The two refusals return different values. Reporting a full table as a
-/// malformed pattern would tell a host adding a routine framework selection
-/// that one of its perfectly good patterns is unparseable.
+/// One pattern too many is reported as such, not as a malformed pattern.
 fn a_selection_past_the_ceiling_reports_the_ceiling() {
     let _engine = engine();
 
@@ -597,7 +534,6 @@ fn a_selection_past_the_ceiling_reports_the_ceiling() {
     Engine::clear_trace_patterns().expect("clear after the refusal");
 }
 
-/// And a genuinely malformed pattern still names itself.
 fn a_malformed_pattern_still_names_itself() {
     let _engine = engine();
 
@@ -669,6 +605,111 @@ fn captured_types_describe_each_selected_function() {
             .is_empty(),
         "capture is off again"
     );
+}
+
+/// PHP puts a closure in the memory of the one freed before it. Each closure
+/// keeps its own name and types, and one declaration has one profile however
+/// many closure objects it makes.
+fn closures_are_told_apart_by_their_declaration() {
+    let _engine = engine();
+    let mut context = CliRequest::new()
+        .build(php_script_path("trace_closures.php"))
+        .expect("a request");
+    context.trace_patterns = Some(
+        TracePatterns::new()
+            .include("{closure:*")
+            .capture_types(true),
+    );
+
+    let trace = Engine::execute(context)
+        .expect("the request runs")
+        .take_trace()
+        .expect("trace");
+
+    assert_eq!(
+        names(&trace),
+        [
+            "{closure:Closures\\run():14}",
+            "{closure:Closures\\run():15}",
+            "{closure:Closures\\run():19}",
+            "{closure:Closures\\run():19}",
+            "{closure:Closures\\run():19}",
+        ]
+    );
+    let profiles: Vec<_> = trace
+        .types()
+        .iter()
+        .map(|function| {
+            (function.arguments[0].kinds(), function.returns.kinds())
+        })
+        .collect();
+    assert_eq!(
+        profiles,
+        [
+            (&[ValueKind::Int][..], &[ValueKind::Int][..]),
+            (&[ValueKind::String][..], &[ValueKind::String][..]),
+            (&[ValueKind::Int][..], &[ValueKind::Float][..]),
+        ]
+    );
+}
+
+/// Each stretch of a generator, from a resume to the next yield, is one entry
+/// with the calls made in it below it, whether the generator returns, throws
+/// or is dropped at a yield. Its yielded values are no return types.
+fn a_generator_is_one_entry_per_resume() {
+    let _engine = engine();
+    let mut context = CliRequest::new()
+        .build(php_script_path("trace_generators.php"))
+        .expect("a request");
+    context.trace_patterns = Some(
+        TracePatterns::new()
+            .include("Generated\\*")
+            .capture_types(true),
+    );
+
+    let trace = Engine::execute(context)
+        .expect("the request runs")
+        .take_trace()
+        .expect("trace");
+
+    let calls: Vec<_> = trace
+        .nodes()
+        .iter()
+        .map(|node| {
+            (
+                node.name
+                    .trim_start_matches("Generated\\"),
+                node.parent,
+            )
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            ("rows", None),
+            ("step", Some(0)),
+            ("rows", None),
+            ("step", Some(2)),
+            ("rows", None),
+            ("failing", None),
+            ("failing", None),
+            ("guarded", None),
+            ("guarded", None),
+            ("step", Some(8)),
+            ("step", None),
+        ]
+    );
+    assert_eq!(trace.calls(), 11);
+    assert_eq!(trace.unbalanced(), 0);
+    let typed: Vec<_> = trace
+        .types()
+        .iter()
+        .filter(|function| {
+            !function.arguments.is_empty() || !function.returns.is_empty()
+        })
+        .map(|function| &*function.name)
+        .collect();
+    assert_eq!(typed, ["Generated\\step"]);
 }
 
 /// Builds the tracer fixture's request carrying its own selection.
@@ -970,19 +1011,17 @@ static ENGINE_CASES: &[support::Case] = &[
         "captured_types_describe_each_selected_function",
         captured_types_describe_each_selected_function,
     ),
+    (
+        "closures_are_told_apart_by_their_declaration",
+        closures_are_told_apart_by_their_declaration,
+    ),
+    (
+        "a_generator_is_one_entry_per_resume",
+        a_generator_is_one_entry_per_resume,
+    ),
 ];
-
-#[cfg(feature = "tracer-test-hooks")]
-const EXPECTED_ENGINE_CASES: usize = 22;
-#[cfg(not(feature = "tracer-test-hooks"))]
-const EXPECTED_ENGINE_CASES: usize = 21;
 
 #[test]
 fn function_trace_cases_run_in_order() {
-    support::run_cases(
-        "function_trace",
-        ENGINE_CASES,
-        EXPECTED_ENGINE_CASES,
-        configure_engine,
-    );
+    support::run_cases("function_trace", ENGINE_CASES, configure_engine);
 }

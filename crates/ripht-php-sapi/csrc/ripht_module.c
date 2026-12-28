@@ -1,33 +1,20 @@
 /* Ripht's PHP module entry.
  *
  * This owns process-lifetime Zend registrations: the function observer, the
- * private resource destructor that restores invocation-owned stdio before
- * resource shutdown, the internal classes the host configured, the host's
- * startup hook, the reserved function slot owned natives read their closures
- * from, the compile transforms' part of the system id, and, before PHP 8.5, the
- * SAPI name OPcache's startup reads.
- * `zend_observer_fcall_register()` may only be called from a module MINIT,
- * resource types belong to a module number, and internal classes are
- * registered only while modules start. In php-src
- * `main/main.c`: `zend_observer_startup()` at :2230, the additional module is
- * registered at :2342, MINITs run at :2354, and `zend_observer_post_startup()`
- * freezes handle offsets at :2380.
+ * internal classes the host configured, the host's startup hook, the reserved
+ * function slot owned natives read their closures from, the compile transforms'
+ * part of the system id, and, before PHP 8.5, the SAPI name OPcache's startup
+ * reads. `zend_observer_fcall_register()` may only be called from a module
+ * MINIT, and internal classes are registered only while modules start:
+ * `php_module_startup` (main/main.c) calls `zend_observer_startup()`, registers
+ * this module, runs the MINITs, and freezes the observers' handle offsets with
+ * `zend_observer_post_startup()`.
  *
- * The entry is defined in C rather than Rust, and that is not a style choice.
- * `STANDARD_MODULE_HEADER` expands to `ZEND_MODULE_API_NO`, `ZEND_DEBUG`,
- * `USING_ZTS` and `ZEND_MODULE_BUILD_ID` -- compile-time macros only the
- * compiler holding php-src's headers can produce. And a wrong layout does not
- * fail safely: `zend_register_module_ex` (Zend/zend_API.c) checks dependencies
- * and duplicate names, but the api/debug/zts/build-id comparison lives in
- * `php_load_extension` and fires only for dlopen'd modules. A hand-rolled Rust
- * struct with a shifted field would therefore be *accepted*, and
- * `zend_startup_module_ex` would then call `module->module_startup_func` read
- * from whatever offset Rust happened to place there -- an indirect jump through
- * a garbage pointer during boot, in every process, before any test runs.
- *
- * The entry is also deliberately non-const and file-scope: `zend_hash_add_ptr`
- * stores the pointer, and `zend_startup_module_ex` writes `module_started`,
- * `module_number` and `type` back through it.
+ * The entry is defined in C because `STANDARD_MODULE_HEADER` expands to
+ * constants from php-src's headers, and PHP doesn't check the entry's layout:
+ * `zend_register_module_ex` (Zend/zend_API.c) compares only dependencies and
+ * names. PHP keeps the pointer and writes `module_started`, `module_number` and
+ * `type` through it, so the entry is static and not const.
  */
 
 #include <stddef.h>
@@ -321,19 +308,29 @@ int ripht_bind_raw_function(
  * `ripht_bind_owned_function` for every configured owned native. */
 int ripht_bind_owned_natives(void);
 
-/* The `zend_post_startup_cb` this module replaced, called first. */
+/* Rust (`src/sapi/mod.rs`): 0 when startup must refuse an INI entry PHP
+ * couldn't read. */
+int ripht_startup_ini_accepted(void);
+
+/* The `zend_post_startup_cb` this module replaced. */
 static zend_result (*ripht_previous_post_startup)(void) = NULL;
 
-/* Binds the owned natives inside `php_module_startup`, from `zend_post_startup`
- * (Zend/zend.c), which runs after `additional_functions` registered and
- * `disable_functions` ran (`main/main.c`). Opcache preloads from the same
- * callback chain: `accel_startup`, a Zend extension starting after module
- * MINITs, saves this callback and installs `accel_post_startup`, which calls
- * the saved one before `accel_finish_startup` preloads
- * (ext/opcache/ZendAccelerator.c). The slots are written before any preload
- * script runs, so a first-class callable created there copies a bound
- * `reserved[]`. */
+/* The last step of `php_module_startup` before a preload script runs. Opcache
+ * preloads from the same callback chain: `accel_startup`, a Zend extension
+ * starting after module MINITs, saves this callback and installs
+ * `accel_post_startup`, which calls the saved one before
+ * `accel_finish_startup` preloads (ext/opcache/ZendAccelerator.c). So:
+ *
+ * - An INI entry PHP couldn't read fails startup here, since the entries PHP
+ *   lost with it, such as `disable_functions`, would not bind the script.
+ * - The owned natives are bound here, after `additional_functions` registered
+ *   and `disable_functions` ran (`main/main.c`), so a first-class callable a
+ *   preload script creates copies a bound `reserved[]`. */
 static zend_result ripht_post_startup(void) {
+    if (!ripht_startup_ini_accepted()) {
+        return FAILURE;
+    }
+
     if (ripht_previous_post_startup != NULL) {
         zend_result (*previous)(void) = ripht_previous_post_startup;
 
@@ -384,9 +381,8 @@ static void ripht_wrap_opcache_startup(void) {
 }
 #endif
 
-/* Proof that MINIT ran. Rust asserts on this after `php_module_startup`
- * returns, which converts "the module was silently never registered" -- the
- * failure mode with no symptom -- into a loud one. */
+/* How often MINIT ran. Startup is refused unless it ran once: PHP can refuse a
+ * module without `php_module_startup` failing. */
 static int ripht_minit_calls = 0;
 
 static PHP_MINIT_FUNCTION(ripht) {
@@ -423,19 +419,15 @@ static PHP_MINIT_FUNCTION(ripht) {
     if (ripht_native_slot_wanted) {
         ripht_native_slot = zend_get_resource_handle("ripht");
     }
-    if (ripht_native_slot >= 0) {
-        ripht_previous_post_startup = zend_post_startup_cb;
-        zend_post_startup_cb = ripht_post_startup;
-    }
+    ripht_previous_post_startup = zend_post_startup_cb;
+    zend_post_startup_cb = ripht_post_startup;
     /* Returning FAILURE here kills the process. `zend_startup_module_ex`
      * (Zend/zend_API.c) answers it with `zend_error_noreturn(E_CORE_ERROR, ...)`,
      * and `zend_startup_modules` runs from `php_module_startup` under no
      * `zend_try` — Rust calls `php_module_startup` with no bailout target
      * installed either — so `_zend_bailout` (Zend/zend.c) takes its
-     * `!EG(bailout)` branch and calls `exit(-1)`. The stdio resource type is a
-     * required cleanup primitive, so its registration failure is fatal. The
-     * optional tracer records refusal in a static and reports SUCCESS; Rust
-     * reads that static after `php_module_startup` returns. */
+     * `!EG(bailout)` branch and calls `exit(-1)`. A refusal is recorded in a
+     * static that Rust reads after `php_module_startup` returns. */
     return SUCCESS;
 }
 
@@ -457,7 +449,7 @@ static PHP_RINIT_FUNCTION(ripht) {
     return SUCCESS;
 }
 
-/* `functions` is deliberately NULL. Native functions arrive through
+/* `functions` is NULL. Native functions arrive through
  * `sapi_module.additional_functions`; registering them here would change their
  * registration order and module attribution. */
 static zend_module_entry ripht_module = {

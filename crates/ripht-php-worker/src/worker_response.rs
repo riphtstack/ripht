@@ -41,7 +41,7 @@ pub use ripht_php_protocol::DEFAULT_RESPONSE_BUFFER_LIMIT;
 
 struct ResponseHead {
     status: u16,
-    headers: Vec<(String, String)>,
+    headers: Vec<(String, Vec<u8>)>,
 }
 
 enum WireDeliveryPhase {
@@ -169,7 +169,7 @@ where
         // no business inside a completion summary.
         let trace = report.trace.take();
 
-        self.complete_report(completed, trace, || worker_report(report))
+        self.complete_report(completed, trace, worker_report(report))
     }
 
     /// Emits `RequestDone` for a request answered before PHP ran (for example,
@@ -182,24 +182,20 @@ where
         report: WorkerExecutionReport,
         completed: CompletedRequest,
     ) -> Result<WorkerExecutionReport, WorkerResponseError> {
-        self.complete_report(completed, None, || Ok(report))
+        self.complete_report(completed, None, report)
     }
 
-    fn complete_report<F>(
+    fn complete_report(
         self,
         completed: CompletedRequest,
         trace: Option<ripht_php_sapi::FunctionTrace>,
-        report: F,
-    ) -> Result<WorkerExecutionReport, WorkerResponseError>
-    where
-        F: FnOnce() -> Result<WorkerExecutionReport, WorkerResponseError>,
-    {
+        report: WorkerExecutionReport,
+    ) -> Result<WorkerExecutionReport, WorkerResponseError> {
         if completed.request_id() != self.shared.request_id
             || completed.identity() != self.shared.identity
         {
             return Err(WorkerResponseError::CompletionIdentity);
         }
-        let report = report()?;
         let mut state = lock(&self.shared.state)?;
 
         if let Some(error) = state.failure.take() {
@@ -355,16 +351,6 @@ where
         }
     }
 
-    fn abort_reason(reason: AbortReason) -> WorkerAbortReason {
-        match reason {
-            AbortReason::ClientClosed => WorkerAbortReason::ClientClosed,
-            AbortReason::SinkFailure => WorkerAbortReason::SinkFailure,
-            AbortReason::HostAbort => WorkerAbortReason::HostAbort,
-            AbortReason::DeadlineExceeded => WorkerAbortReason::DeadlineExceeded,
-            _ => WorkerAbortReason::SinkFailure,
-        }
-    }
-
     fn emit_body(&self, mut bytes: &[u8]) -> SinkResult {
         while !bytes.is_empty() {
             let length = match body_chunk_length(&self.shared, bytes) {
@@ -398,7 +384,7 @@ where
             status,
             headers: headers
                 .iter()
-                .map(|header| (header.name().to_string(), header.value().to_string()))
+                .map(|header| (header.name().to_string(), header.value_bytes().to_vec()))
                 .collect(),
         };
         let streaming = is_event_stream(&head.headers);
@@ -579,7 +565,7 @@ where
         let frame = WorkerResponseFrame::ResponseAbort {
             request_id: self.shared.request_id,
             identity: self.shared.identity,
-            reason: Self::abort_reason(reason),
+            reason: worker_abort_reason(reason),
         };
         drop(state);
 
@@ -659,19 +645,19 @@ fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, WorkerResponseError> {
     mutex.lock().map_err(|_| WorkerResponseError::StatePoisoned)
 }
 
-fn is_event_stream(headers: &[(String, String)]) -> bool {
+fn is_event_stream(headers: &[(String, Vec<u8>)]) -> bool {
     headers.iter().any(|(name, value)| {
         name.eq_ignore_ascii_case("content-type")
             && value
-                .split(';')
+                .split(|byte| *byte == b';')
                 .next()
-                .map(str::trim)
-                .is_some_and(|mime| mime.eq_ignore_ascii_case("text/event-stream"))
+                .map(<[u8]>::trim_ascii)
+                .is_some_and(|mime| mime.eq_ignore_ascii_case(b"text/event-stream"))
     })
 }
 
-fn worker_report(report: ExecutionReport) -> Result<WorkerExecutionReport, WorkerResponseError> {
-    Ok(WorkerExecutionReport {
+fn worker_report(report: ExecutionReport) -> WorkerExecutionReport {
+    WorkerExecutionReport {
         status_code: report.status_code,
         exit_status: report.exit_status,
         succeeded: report.succeeded,
@@ -680,9 +666,9 @@ fn worker_report(report: ExecutionReport) -> Result<WorkerExecutionReport, Worke
         client_closed: report.client_closed,
         timed_out: report.timed_out,
         post_finish_duration_ns: report.post_finish_duration.map(duration_ns),
-        abort_reason: report.abort_reason.map(worker_abort_reason).transpose()?,
+        abort_reason: report.abort_reason.map(worker_abort_reason),
         messages: report.messages.into_iter().map(worker_message).collect(),
-    })
+    }
 }
 
 /// Encodes a captured PHP call tree into interned function names and wire
@@ -786,13 +772,13 @@ fn duration_ns(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
-fn worker_abort_reason(reason: AbortReason) -> Result<WorkerAbortReason, WorkerResponseError> {
+fn worker_abort_reason(reason: AbortReason) -> WorkerAbortReason {
     match reason {
-        AbortReason::ClientClosed => Ok(WorkerAbortReason::ClientClosed),
-        AbortReason::SinkFailure => Ok(WorkerAbortReason::SinkFailure),
-        AbortReason::HostAbort => Ok(WorkerAbortReason::HostAbort),
-        AbortReason::DeadlineExceeded => Ok(WorkerAbortReason::DeadlineExceeded),
-        _ => Err(WorkerResponseError::UnsupportedAbortReason),
+        AbortReason::ClientClosed => WorkerAbortReason::ClientClosed,
+        AbortReason::HostAbort => WorkerAbortReason::HostAbort,
+        AbortReason::DeadlineExceeded => WorkerAbortReason::DeadlineExceeded,
+        // `AbortReason` is non-exhaustive.
+        AbortReason::SinkFailure | _ => WorkerAbortReason::SinkFailure,
     }
 }
 
@@ -831,9 +817,6 @@ pub enum WorkerResponseError {
     /// PHP cleanup completed before the response reached a terminal state.
     #[error("worker response remained open after PHP cleanup")]
     ResponseOpen,
-    /// A future SAPI abort classification has no stable worker-wire mapping.
-    #[error("SAPI abort reason is not supported by this worker protocol")]
-    UnsupportedAbortReason,
     /// Cleanup proof belongs to a different request or worker generation.
     #[error("worker response completion identity does not match the session")]
     CompletionIdentity,
@@ -962,7 +945,7 @@ mod tests {
         let mut sink = session.take_sink().expect("response sink");
         let headers = [
             ResponseHeader::new("set-cookie", "one=1"),
-            ResponseHeader::new("set-cookie", "two=2"),
+            ResponseHeader::new("set-cookie", b"two=\xe9"),
             ResponseHeader::new("content-type", "text/plain"),
         ];
 
@@ -981,9 +964,9 @@ mod tests {
             &frames[0],
             WorkerResponseFrame::Head { status: 201, headers, .. }
                 if headers == &[
-                    ("set-cookie".to_string(), "one=1".to_string()),
-                    ("set-cookie".to_string(), "two=2".to_string()),
-                    ("content-type".to_string(), "text/plain".to_string()),
+                    ("set-cookie".to_string(), b"one=1".to_vec()),
+                    ("set-cookie".to_string(), b"two=\xe9".to_vec()),
+                    ("content-type".to_string(), b"text/plain".to_vec()),
                 ]
         ));
         assert!(matches!(

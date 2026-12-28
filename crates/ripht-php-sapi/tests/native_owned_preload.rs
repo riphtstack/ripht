@@ -9,7 +9,7 @@
 //! opcache's own callback, since both natives answer once started. That the
 //! binding runs before preload is not observable here: it follows from
 //! opcache calling the callback it replaced (`accel_post_startup`,
-//! `ext/opcache/ZendAccelerator.c:3452`) before it preloads (`:3672`).
+//! ext/opcache/ZendAccelerator.c) before it preloads.
 
 mod support;
 

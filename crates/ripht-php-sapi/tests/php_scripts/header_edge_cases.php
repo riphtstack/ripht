@@ -37,6 +37,10 @@ switch ($test) {
         header('X-Kept: still here');
         break;
 
+    case 'bytes':
+        header("X-Bytes: caf\xe9");
+        break;
+
     case 'replace_status':
         http_response_code(201);
         header('HTTP/1.1 204 No Content');

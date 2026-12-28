@@ -62,7 +62,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         echo implode(':', [getmypid(), $reported, $_ENV['APP_ENV'] ?? '',
             $_SERVER['APP_ENV'] ?? '', getenv('CALLER_ONLY') === false ? 'missing' : 'present',
-            file_exists('composer.json') ? getcwd() : 'composer.json not found in ' . getcwd()]);"#,
+            file_exists('index.php') ? getcwd() : 'index.php not found in ' . getcwd()]);"#,
     )?;
 
     let reported = if cfg!(feature = "native") {
@@ -70,7 +70,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     } else {
         "production"
     };
-    let directory = root.canonicalize()?;
+    let directory = root.join("public").canonicalize()?;
     let directory = directory.to_str().unwrap().trim_start_matches(r"\\?\");
     let expected = format!(":{reported}:production:production:missing:{directory}");
     let expected = expected.as_str();

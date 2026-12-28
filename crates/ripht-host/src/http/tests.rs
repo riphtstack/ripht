@@ -130,9 +130,9 @@ fn response_head_preserves_repeated_end_to_end_headers() {
     let head = project_response_head(
         200,
         vec![
-            ("set-cookie".to_string(), "one=1".to_string()),
-            ("set-cookie".to_string(), "two=2".to_string()),
-            ("content-type".to_string(), "text/plain".to_string()),
+            ("set-cookie".to_string(), b"one=1".to_vec()),
+            ("set-cookie".to_string(), b"two=\xe9".to_vec()),
+            ("content-type".to_string(), b"text/plain".to_vec()),
         ],
     )
     .expect("response head");
@@ -141,9 +141,9 @@ fn response_head_preserves_repeated_end_to_end_headers() {
         head.headers
             .get_all("set-cookie")
             .iter()
-            .map(|value| value.to_str().expect("cookie"))
+            .map(HeaderValue::as_bytes)
             .collect::<Vec<_>>(),
-        ["one=1", "two=2"]
+        [b"one=1".as_slice(), b"two=\xe9"]
     );
     assert!(!head.streaming);
 }
@@ -162,7 +162,7 @@ fn response_head_rejects_unsafe_final_metadata() {
         "trailer",
     ] {
         assert!(
-            project_response_head(200, vec![(name.to_string(), "value".to_string())]).is_err(),
+            project_response_head(200, vec![(name.to_string(), b"value".to_vec())]).is_err(),
             "{name} must be rejected"
         );
     }
@@ -170,8 +170,8 @@ fn response_head_rejects_unsafe_final_metadata() {
         project_response_head(
             200,
             vec![
-                ("content-type".to_string(), "text/plain".to_string()),
-                ("content-type".to_string(), "text/html".to_string()),
+                ("content-type".to_string(), b"text/plain".to_vec()),
+                ("content-type".to_string(), b"text/html".to_vec()),
             ],
         )
         .is_err()
@@ -185,9 +185,9 @@ fn response_head_applies_streaming_and_no_body_length_rules() {
         vec![
             (
                 "content-type".to_string(),
-                "text/event-stream; charset=utf-8".to_string(),
+                b"text/event-stream; charset=utf-8".to_vec(),
             ),
-            ("content-length".to_string(), "12".to_string()),
+            ("content-length".to_string(), b"12".to_vec()),
         ],
     )
     .expect("streaming head");
@@ -199,27 +199,27 @@ fn response_head_applies_streaming_and_no_body_length_rules() {
         project_response_head(
             204,
             vec![
-                ("content-type".to_string(), "text/event-stream".to_string()),
-                ("content-length".to_string(), "0".to_string()),
+                ("content-type".to_string(), b"text/event-stream".to_vec()),
+                ("content-length".to_string(), b"0".to_vec()),
             ],
         )
         .is_err()
     );
     assert!(
-        project_response_head(205, vec![("content-length".to_string(), "1".to_string())],).is_err()
+        project_response_head(205, vec![("content-length".to_string(), b"1".to_vec())],).is_err()
     );
     assert!(
-        project_response_head(304, vec![("content-length".to_string(), "42".to_string())],).is_ok()
+        project_response_head(304, vec![("content-length".to_string(), b"42".to_vec())],).is_ok()
     );
 }
 
 fn granted(status: u16, extra: &[(&str, &str)], is_head: bool) -> (ProjectedHead, Option<String>) {
-    let mut fields = vec![("content-type".to_string(), "text/event-stream".to_string())];
+    let mut fields = vec![("content-type".to_string(), b"text/event-stream".to_vec())];
 
     fields.extend(
         extra
             .iter()
-            .map(|(name, value)| (name.to_string(), value.to_string())),
+            .map(|(name, value)| (name.to_string(), value.as_bytes().to_vec())),
     );
 
     let head = project_response_head(status, fields).expect("a valid head");
@@ -255,8 +255,8 @@ fn a_grant_is_lifted_out_of_the_head_and_held_only_where_it_can_be() {
     let html = project_response_head(
         200,
         vec![
-            ("content-type".to_string(), "text/html".to_string()),
-            ("ripht-stream".to_string(), "orders".to_string()),
+            ("content-type".to_string(), b"text/html".to_vec()),
+            ("ripht-stream".to_string(), b"orders".to_vec()),
         ],
     )
     .expect("a valid head");
@@ -299,7 +299,7 @@ fn only_an_unencoded_or_identity_response_holds() {
 fn response_head_requires_one_canonical_content_length() {
     for value in ["", "00", "+1", "1, 1", " 1"] {
         assert!(
-            project_response_head(200, vec![("content-length".to_string(), value.to_string())],)
+            project_response_head(200, vec![("content-length".to_string(), value.into())],)
                 .is_err(),
             "{value:?} must be rejected"
         );
@@ -308,8 +308,8 @@ fn response_head_requires_one_canonical_content_length() {
         project_response_head(
             200,
             vec![
-                ("content-length".to_string(), "1".to_string()),
-                ("content-length".to_string(), "1".to_string()),
+                ("content-length".to_string(), b"1".to_vec()),
+                ("content-length".to_string(), b"1".to_vec()),
             ],
         )
         .is_err()

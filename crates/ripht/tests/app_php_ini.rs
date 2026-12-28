@@ -52,6 +52,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let in_process = [
         ("in-process", "64M|1000"),
         ("rust-override", "96M|1000"),
+        ("errors-hidden", "0"),
         ("phprc", "64M|1234"),
         ("conflict", "64M|1000;refused;64M|1000"),
         ("linked", "64M|1000"),
@@ -138,6 +139,15 @@ fn scenario(name: &str) -> Result<String, Box<dyn Error>> {
     match name {
         "in-process" | "phprc" => Ok(body(&app.load_config()?)?),
         "rust-override" => body(&app.php_ini("memory_limit", "96M").load_config()?),
+        "errors-hidden" => {
+            fs::create_dir_all("errors-hidden/public")?;
+            fs::write("errors-hidden/composer.json", "{}")?;
+            fs::write(
+                "errors-hidden/public/index.php",
+                "<?php echo ini_get('display_errors');",
+            )?;
+            body(&App::discover("errors-hidden")?.php_ini("display_errors", "0"))
+        }
         "unknown" => body(&app.php_ini("memory_limt", "1G")),
         "unreadable" => body(&app.php_ini("error_log", "/logs/a(1)")),
         "unreadable-config" => body(&unreadable.load_config()?),

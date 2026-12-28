@@ -1,7 +1,7 @@
 /// A single HTTP response header sent by PHP (for example via `header()`).
 ///
 /// Header lines emitted by PHP without a valid `Name: Value` shape are skipped
-/// during capture.
+/// during capture. The value is the bytes PHP sent, which need not be UTF-8.
 ///
 /// Its [`Debug`](std::fmt::Debug) output holds the name and the value's length,
 /// never the value.
@@ -9,14 +9,22 @@
 pub struct ResponseHeader {
     name: String,
     value: String,
+    /// The bytes behind `value`, where they aren't UTF-8.
+    non_utf8_value: Option<Vec<u8>>,
 }
 
 impl ResponseHeader {
     /// Creates a response header from a name and value.
-    pub fn new(name: impl Into<String>, value: impl Into<String>) -> Self {
+    pub fn new(name: impl Into<String>, value: impl AsRef<[u8]>) -> Self {
+        let bytes = value.as_ref();
+        let value = String::from_utf8_lossy(bytes);
+        let non_utf8_value =
+            (value.as_bytes() != bytes).then(|| bytes.to_vec());
+
         Self {
             name: name.into(),
-            value: value.into(),
+            value: value.into_owned(),
+            non_utf8_value,
         }
     }
 
@@ -26,9 +34,19 @@ impl ResponseHeader {
         &self.name
     }
 
-    /// Returns the header value with leading whitespace after `:` trimmed.
+    /// Returns the header value as text, with leading whitespace after `:`
+    /// trimmed. Each byte sequence that isn't UTF-8 is replaced by `U+FFFD`;
+    /// [`value_bytes`](Self::value_bytes) has the original.
     pub fn value(&self) -> &str {
         &self.value
+    }
+
+    /// Returns the bytes of the header value, with leading whitespace after
+    /// `:` trimmed.
+    pub fn value_bytes(&self) -> &[u8] {
+        self.non_utf8_value
+            .as_deref()
+            .unwrap_or(self.value.as_bytes())
     }
 
     /// Parses "Name: Value" format colon-split, whitespace-trimmed.
@@ -57,15 +75,7 @@ impl ResponseHeader {
             return None;
         }
 
-        let value_string = match std::str::from_utf8(value_bytes) {
-            Ok(s) => s.to_owned(),
-            Err(_) => String::from_utf8_lossy(value_bytes).into_owned(),
-        };
-
-        Some(Self {
-            name: name_str.to_string(),
-            value: value_string,
-        })
+        Some(Self::new(name_str, value_bytes))
     }
 }
 
@@ -74,7 +84,7 @@ impl std::fmt::Debug for ResponseHeader {
         formatter
             .debug_struct("ResponseHeader")
             .field("name", &self.name)
-            .field("value_len", &self.value.len())
+            .field("value_len", &self.value_bytes().len())
             .finish()
     }
 }
@@ -147,9 +157,10 @@ mod tests {
 
     #[test]
     fn test_parse_non_utf8_value() {
-        let h = ResponseHeader::parse(b"X-Binary: \xff\xfe").unwrap();
+        let h = ResponseHeader::parse(b"X-Binary: caf\xe9").unwrap();
         assert_eq!(h.name(), "X-Binary");
-        assert!(h.value().contains('\u{FFFD}'));
+        assert_eq!(h.value(), "caf\u{FFFD}");
+        assert_eq!(h.value_bytes(), b"caf\xe9");
     }
 
     #[test]
