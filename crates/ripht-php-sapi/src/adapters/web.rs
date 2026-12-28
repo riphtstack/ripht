@@ -22,6 +22,8 @@
 
 use std::path::{Path, PathBuf};
 
+use thiserror::Error;
+
 use crate::execution::{ExecutionContext, names};
 use crate::sapi::ServerVars;
 
@@ -29,36 +31,18 @@ use crate::sapi::ServerVars;
 use tracing::debug;
 
 /// Error returned when [`WebRequest`] cannot build an [`ExecutionContext`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Error)]
 #[non_exhaustive]
 pub enum WebRequestError {
     /// No PHP script exists at the given path.
+    #[error("Script not found: {0}")]
     ScriptNotFound(PathBuf),
 }
 
-impl std::fmt::Display for WebRequestError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ScriptNotFound(path) => {
-                write!(f, "Script not found: {}", path.display())
-            }
-        }
-    }
-}
-
-impl std::error::Error for WebRequestError {}
-
 /// Error returned when a string cannot be parsed into a [`Method`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("invalid HTTP method: {0}")]
 pub struct InvalidMethod(String);
-
-impl std::fmt::Display for InvalidMethod {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "invalid HTTP method: {}", self.0)
-    }
-}
-
-impl std::error::Error for InvalidMethod {}
 
 /// Common HTTP request methods supported directly by [`WebRequest`].
 ///
