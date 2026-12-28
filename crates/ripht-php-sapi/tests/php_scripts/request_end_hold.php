@@ -36,6 +36,12 @@ function finish_then_work(): void
     usleep(20_000);
 }
 
+function finish_and_wait(string $path): void
+{
+    fastcgi_finish_request();
+    wait_for($path);
+}
+
 $dir = $_GET['dir'];
 $end = $_GET['end'];
 
@@ -82,4 +88,5 @@ match ($end) {
     'memory' => exhaust_memory(),
     'deadline', 'cancel' => wait_for("{$dir}/release"),
     'finish' => finish_then_work(),
+    'finish_and_wait' => finish_and_wait("{$dir}/release"),
 };

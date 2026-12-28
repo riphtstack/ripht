@@ -165,6 +165,18 @@ impl Served {
         Ok((status, response[split + 4..].to_vec()))
     }
 
+    /// What `request_end_probe.php` reports.
+    async fn probe(&self, dir: &Path) -> Outcome<Value> {
+        let (status, body) = self
+            .get(&format!("/request_end_probe.php?dir={}", dir.display()))
+            .await?;
+
+        serde_json::from_slice(&body).map_err(|error| {
+            let body = String::from_utf8_lossy(&body);
+            format!("status {status}, not JSON ({error}): {body}").into()
+        })
+    }
+
     async fn cancel_when_ready(&self, dir: &Path) -> Outcome {
         wait_for("the hold never became ready", || {
             Ok(dir.join("ready").exists().then_some(()))
@@ -280,6 +292,8 @@ async fn prove_request_ends() -> Outcome {
     }
     recycling.stop().await?;
 
+    early_finish_holds_the_worker(root.path(), &listener).await?;
+
     eprintln!(
         "request_end_resources: {} ends, {CYCLES} cycles each, passed",
         ENDS.len()
@@ -319,15 +333,10 @@ async fn cycle_once(
     assert_hold_ended(end, status, &body);
     assert_socket_closed(listener).await?;
 
-    let (_, probe) = served
-        .get(&format!("/request_end_probe.php?dir={}", dir.display()))
-        .await?;
-    let state: Value = serde_json::from_slice(&probe).map_err(|error| {
-        format!(
-            "probe is not JSON ({error}): {}",
-            String::from_utf8_lossy(&probe)
-        )
-    })?;
+    let state = served
+        .probe(dir)
+        .await
+        .map_err(|error| format!("{end} probe: {error}"))?;
     let hold_pid: u32 = std::fs::read_to_string(dir.join("ready"))?.parse()?;
     let killed = end == "deadline";
     let same_worker = keeps_worker && !killed;
@@ -349,6 +358,48 @@ async fn cycle_once(
     );
 
     Ok(())
+}
+
+/// `fastcgi_finish_request()` answers the client while the script runs on, and
+/// the next request waits until the script ends.
+async fn early_finish_holds_the_worker(root: &Path, listener: &TcpListener) -> Outcome {
+    let served = Served::start(root, u32::MAX, REQUEST_TIMEOUT).await?;
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
+    let port = listener.local_addr()?.port();
+    let (status, body) = served
+        .get(&format!(
+            "/request_end_hold.php?end=finish_and_wait&dir={}&port={port}",
+            dir.display()
+        ))
+        .await?;
+    let body = String::from_utf8_lossy(&body);
+
+    assert_eq!((status, &*body), (200, "held"));
+    assert!(
+        !dir.join("shutdown").exists(),
+        "the script ended before its client was answered"
+    );
+
+    let (probe, released) = tokio::join!(served.probe(dir), async {
+        wait_for("the second request never waited for the worker", || {
+            Ok((served.runtime.snapshot()?.queued() == 1).then_some(()))
+        })
+        .await?;
+        assert!(!dir.join("shutdown").exists(), "the script ended early");
+        std::fs::write(dir.join("release"), "")?;
+        Outcome::Ok(())
+    });
+    released?;
+    let state = probe?;
+    let hold_pid: u32 = std::fs::read_to_string(dir.join("ready"))?.parse()?;
+
+    assert_eq!(state["pid"], hold_pid, "{state}");
+    assert_eq!(state["write_lock"], "free", "{state}");
+    assert!(dir.join("shutdown").exists(), "the script never ended");
+    assert_socket_closed(listener).await?;
+
+    served.stop().await
 }
 
 /// Proves the hold ended the way its name says.
