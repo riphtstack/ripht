@@ -87,7 +87,7 @@ pub(crate) fn path_from_bytes(bytes: &[u8]) -> Cow<'_, Path> {
 ///
 /// Implements CGI/1.1 meta-variable conventions from
 /// [RFC 3875 §4.1](https://datatracker.ietf.org/doc/html/rfc3875#section-4.1).
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct ServerVars {
     cookie: Option<Vec<u8>>,
     vars: Vec<(String, Vec<u8>)>,

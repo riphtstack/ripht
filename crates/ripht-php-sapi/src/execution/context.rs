@@ -1,4 +1,5 @@
 use std::ffi::CString;
+use std::fmt;
 use std::path::PathBuf;
 
 use crate::ExecutionError;
@@ -31,7 +32,10 @@ use crate::sapi::{RequestCStrings, ServerVars, path_bytes};
 /// let context = ExecutionContext::script("index.php");
 /// let _ = &context.server_vars;
 /// ```
-#[derive(Debug, Clone)]
+///
+/// Its [`fmt::Debug`] output holds variable names and the input's length, never
+/// their values.
+#[derive(Clone)]
 pub struct ExecutionContext {
     /// Raw request body bytes that PHP reads from `php://input` (and parses
     /// into `$_POST` for form or multipart content types).
@@ -270,9 +274,52 @@ fn c_string_pairs(
         .collect()
 }
 
+impl fmt::Debug for ExecutionContext {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let server_vars = self
+            .server_vars()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>();
+
+        formatter
+            .debug_struct("ExecutionContext")
+            .field("script_path", &self.script_path)
+            .field("server_vars", &server_vars)
+            .field("input_len", &self.input.len())
+            .field("env_vars", &names(&self.env_vars))
+            .field("ini_overrides", &names(&self.ini_overrides))
+            .field("log_to_stderr", &self.log_to_stderr)
+            .field("router", &self.router)
+            .field("trace_patterns", &self.trace_patterns)
+            .finish()
+    }
+}
+
+/// The name in each `(name, value)` pair, for debug output.
+pub(crate) fn names(pairs: &[(String, String)]) -> Vec<&str> {
+    pairs
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_output_names_request_data_without_its_values() {
+        let context = ExecutionContext::script("index.php")
+            .var("HTTP_COOKIE", "sid=abc")
+            .input("password=abc")
+            .env("APP_KEY", "abc")
+            .ini("session.save_path", "tcp://cache?auth=abc");
+
+        assert_eq!(
+            format!("{context:?}"),
+            r#"ExecutionContext { script_path: "index.php", server_vars: ["HTTP_COOKIE"], input_len: 12, env_vars: ["APP_KEY"], ini_overrides: ["session.save_path"], log_to_stderr: false, router: None, trace_patterns: None }"#
+        );
+    }
 
     #[test]
     fn a_server_variable_value_is_any_string_or_byte_slice() {

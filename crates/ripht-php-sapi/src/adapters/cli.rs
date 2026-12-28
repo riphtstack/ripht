@@ -22,7 +22,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::execution::ExecutionContext;
+use crate::execution::{ExecutionContext, names};
 use crate::sapi::{ServerVars, path_bytes};
 
 #[cfg(feature = "tracing")]
@@ -58,7 +58,10 @@ impl std::fmt::Display for CliRequestError {
 /// command executed with [`Engine::execute_cli`](crate::Engine::execute_cli).
 ///
 /// PHP runs in the host process's current directory.
-#[derive(Debug, Clone)]
+///
+/// Its [`Debug`](std::fmt::Debug) output holds names, the input's length, and
+/// the number of arguments, never their values.
+#[derive(Clone)]
 pub struct CliRequest {
     stdin: Vec<u8>,
     argv: Vec<Vec<u8>>,
@@ -115,6 +118,18 @@ pub enum CliLineAction {
 /// php-cli turns `register_argc_argv` on before PHP 8.5; from 8.5 it keeps
 /// PHP's default of off.
 const REGISTER_ARGC_ARGV: &str = if cfg!(php_8_5) { "0" } else { "1" };
+
+impl std::fmt::Debug for CliRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CliRequest")
+            .field("stdin_len", &self.stdin.len())
+            .field("arg_count", &self.argv.len())
+            .field("env_vars", &names(&self.env_vars))
+            .field("ini_overrides", &names(&self.ini_overrides))
+            .finish()
+    }
+}
 
 impl Default for CliRequest {
     fn default() -> Self {
@@ -489,7 +504,7 @@ impl CliRequest {
         #[cfg(feature = "tracing")]
         debug!(
             script_path = %script_path.display(),
-            args = ?self.argv,
+            arg_count = self.argv.len(),
             "Building CLI request"
         );
 
@@ -579,6 +594,23 @@ pub(crate) mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/php_scripts")
             .join(name)
+    }
+
+    #[test]
+    fn debug_output_names_request_data_without_its_values() {
+        let request = CliRequest {
+            ini_overrides: Vec::new(),
+            ..CliRequest::new()
+        }
+        .arg("--password=abc")
+        .input("password=abc")
+        .env("APP_KEY", "abc")
+        .ini("session.save_path", "tcp://cache?auth=abc");
+
+        assert_eq!(
+            format!("{request:?}"),
+            r#"CliRequest { stdin_len: 12, arg_count: 1, env_vars: ["APP_KEY"], ini_overrides: ["session.save_path"] }"#
+        );
     }
 
     #[test]
