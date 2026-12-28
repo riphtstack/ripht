@@ -129,28 +129,24 @@ impl Served {
 
     /// The worker's open descriptors once it has finished every request.
     async fn idle_worker_descriptors(&self) -> Outcome<usize> {
-        let until = Instant::now() + Duration::from_secs(10);
-        loop {
+        let pid = wait_for("the worker never became idle", || {
             let snapshot = self.runtime.snapshot()?;
             let worker = snapshot.workers().first().ok_or("the pool has no worker")?;
-            if worker.state == WorkerState::Idle {
-                let pid = Pid::from_u32(worker.pid.ok_or("the worker has no process")?);
-                let mut system = System::new();
-                system.refresh_processes_specifics(
-                    ProcessesToUpdate::Some(&[pid]),
-                    true,
-                    ProcessRefreshKind::nothing(),
-                );
-                return Ok(system
-                    .process(pid)
-                    .and_then(|process| process.open_files())
-                    .ok_or("the worker's descriptors are unreadable")?);
-            }
-            if Instant::now() > until {
-                return Err("the worker never became idle".into());
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+            Ok((worker.state == WorkerState::Idle).then_some(worker.pid))
+        })
+        .await?;
+        let pid = Pid::from_u32(pid.ok_or("the worker has no process")?);
+        let mut system = System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+
+        Ok(system
+            .process(pid)
+            .and_then(|process| process.open_files())
+            .ok_or("the worker's descriptors are unreadable")?)
     }
 
     async fn get(&self, target: &str) -> Outcome<(u16, Vec<u8>)> {
@@ -170,17 +166,14 @@ impl Served {
     }
 
     async fn cancel_when_ready(&self, dir: &Path) -> Outcome {
-        wait_for(&dir.join("ready")).await?;
-        let until = Instant::now() + Duration::from_secs(10);
-        let control = loop {
-            if let Some(control) = self.control.lock().expect("control slot").take() {
-                break control;
-            }
-            if Instant::now() > until {
-                return Err("the hold never received its control".into());
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        };
+        wait_for("the hold never became ready", || {
+            Ok(dir.join("ready").exists().then_some(()))
+        })
+        .await?;
+        let control = wait_for("the hold never received its control", || {
+            Ok(self.control.lock().expect("control slot").take())
+        })
+        .await?;
         control.send(WorkerControlAction::HostAbort).await?;
         std::fs::write(dir.join("release"), "")?;
 
@@ -424,15 +417,16 @@ async fn assert_socket_closed(listener: &TcpListener) -> Outcome {
     Ok(())
 }
 
-async fn wait_for(path: &Path) -> Outcome {
+/// Calls `ready` until it returns a value, or fails with `missed` after 10 s.
+async fn wait_for<T>(missed: &str, mut ready: impl FnMut() -> Outcome<Option<T>>) -> Outcome<T> {
     let until = Instant::now() + Duration::from_secs(10);
-
-    while !path.exists() {
+    loop {
+        if let Some(value) = ready()? {
+            return Ok(value);
+        }
         if Instant::now() > until {
-            return Err(format!("{} never appeared", path.display()).into());
+            return Err(missed.into());
         }
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-
-    Ok(())
 }
