@@ -1,5 +1,23 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- `AppRequestError::UnreadableIniDirective` names a directive whose value PHP
+  can't read and where it was set.
+
+### Changed
+
+- An app doesn't start with a value in `[php.ini]` or `App::php_ini` that PHP
+  can't read. PHP started without the settings after it.
+
+### Security
+
+- `App::serve` and the development server run a PHP file whatever the letter case
+  of its extension, and treat a symlink as the file it leads to. They answered
+  `/legacy.PHP` with its source and a link to `.env` with its content.
+
 ## [0.4.0-beta.12] - 2026-12-27
 
 ### Removed

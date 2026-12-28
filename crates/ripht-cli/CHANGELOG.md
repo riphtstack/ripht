@@ -1,5 +1,23 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- `ripht serve` doesn't start with a value in `[php.ini]` or `-d` that PHP can't
+  read, and names the directive and where it was set. PHP started without the
+  settings after it. `ripht run -d` still does, as `php -d` does.
+
+### Security
+
+- `ripht serve` runs a PHP file whatever the letter case of its extension.
+  `/legacy.PHP`, and on macOS and Windows `/index.PHP`, answered with the PHP
+  source.
+- `ripht serve` answers 403 for a symlink to a hidden file such as `.env`, and on
+  Windows for its short name, `/ENV~1`. Both answered with the content.
+- On Windows, `ripht -S` treats `/index.php::$DATA` as a missing file. It
+  answered with the PHP source.
+
 ## [0.4.0-beta.12] - 2026-12-27
 
 ### Fixed

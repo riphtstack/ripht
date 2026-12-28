@@ -29,7 +29,7 @@ Static requests never touch PHP. Dynamic requests run on a fixed pool of isolate
 
 ### Serve static files safely
 
-`ServeResolver` handles precompressed siblings (`.br`, `.gz`, `.zst`), range requests, conditional headers, blocks hidden files like `/.env`, and rejects symlinks escaping `public/`.
+`ServeResolver` handles precompressed siblings (`.br`, `.gz`, `.zst`), range requests, conditional headers, blocks hidden files like `/.env`, also through symlinks, and rejects symlinks escaping `public/`.
 
 ```rust,no_run
 use std::path::Path;
