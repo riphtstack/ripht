@@ -11,7 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 use cap_fs_ext::{FollowSymlinks, MetadataExt as _, OpenOptionsFollowExt};
-use cap_std::fs::{Dir, Metadata, MetadataExt as _, OpenOptions, OpenOptionsExt as _};
+use cap_std::fs::{Dir, File, Metadata, MetadataExt as _, OpenOptions, OpenOptionsExt as _};
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FileIdInfo,
@@ -126,14 +126,17 @@ pub(crate) fn names_opened(
     name: impl AsRef<Path>,
     opened: &impl AsRawHandle,
 ) -> io::Result<bool> {
+    Ok(file_id(&open_for_identity(parent, name)?)? == file_id(opened)?)
+}
+
+fn open_for_identity(parent: &Dir, name: impl AsRef<Path>) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options
         .access_mode(0)
         .follow(FollowSymlinks::No)
         .custom_flags(IDENTITY_FLAGS);
-    let named = parent.open_with(name, &options)?;
 
-    Ok(file_id(&named)? == file_id(opened)?)
+    parent.open_with(name, &options)
 }
 
 /// Whether `path` names the file or directory `opened` holds.
@@ -157,20 +160,57 @@ pub(crate) fn is_held(error: &io::Error) -> bool {
     )
 }
 
-/// Runs `operation`, trying again while another program holds the file.
-pub(crate) fn retry_while_held<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+/// Opens `name` in `parent`, trying again while another program holds the file.
+/// A file this user may not open is refused at once.
+pub(crate) fn open_file(
+    parent: &Dir,
+    name: impl AsRef<Path>,
+    options: &OpenOptions,
+) -> io::Result<File> {
+    let name = name.as_ref();
+
     for _ in 1..HELD_ATTEMPTS {
-        match operation() {
+        match parent.open_with(name, options) {
+            Err(error) if is_held(&error) && !is_refused(parent, name, options) => {
+                thread::sleep(HELD_BACKOFF);
+            }
+            result => return result,
+        }
+    }
+
+    parent.open_with(name, options)
+}
+
+/// Whether this user may not open `name`. Windows reports a file that is being
+/// deleted with the same error, but then refuses to open it for its identity too.
+fn is_refused(parent: &Dir, name: &Path, options: &OpenOptions) -> bool {
+    let Ok(file) = open_for_identity(parent, name) else {
+        return false;
+    };
+
+    parent
+        .open_with(name, options)
+        .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
+        && names_opened(parent, name, &file).unwrap_or(false)
+}
+
+/// Renames `from` to `to` in `directory`, trying again while another program
+/// holds either file.
+pub(crate) fn rename_file(directory: &Dir, from: &str, to: &str) -> io::Result<()> {
+    for _ in 1..HELD_ATTEMPTS {
+        match directory.rename(from, directory, to) {
             Err(error) if is_held(&error) => thread::sleep(HELD_BACKOFF),
             result => return result,
         }
     }
 
-    operation()
+    directory.rename(from, directory, to)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use cap_std::ambient_authority;
 
     use super::*;
@@ -187,5 +227,56 @@ mod tests {
         assert!(!names_opened(&parent, "second", &first).unwrap());
         assert!(path_names_opened(&root.path().join("first"), &first).unwrap());
         assert!(!path_names_opened(&root.path().join("second"), &first).unwrap());
+    }
+
+    #[test]
+    fn a_file_the_user_may_not_open_is_refused_at_once() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("worker.exe");
+        fs::write(&path, "worker").unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions.clone()).unwrap();
+        let parent = Dir::open_ambient_dir(root.path(), ambient_authority()).unwrap();
+        let started = Instant::now();
+
+        let error = open_file(&parent, "worker.exe", OpenOptions::new().write(true)).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(started.elapsed() < HELD_BACKOFF * HELD_ATTEMPTS / 2);
+
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "the test removes its read-only file"
+        )]
+        permissions.set_readonly(false);
+        fs::set_permissions(&path, permissions).unwrap();
+    }
+
+    #[test]
+    fn a_file_another_program_holds_opens_once_it_is_released() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("worker.exe");
+        fs::write(&path, "worker").unwrap();
+        let parent = Dir::open_ambient_dir(root.path(), ambient_authority()).unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let mut options = OpenOptions::new();
+        options.read(true);
+        assert!(is_held(
+            &parent.open_with("worker.exe", &options).unwrap_err()
+        ));
+
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                thread::sleep(HELD_BACKOFF * 2);
+                drop(held);
+            });
+
+            open_file(&parent, "worker.exe", &options).unwrap();
+        });
     }
 }

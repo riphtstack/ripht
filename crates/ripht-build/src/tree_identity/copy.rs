@@ -156,9 +156,7 @@ fn copy_file(
 
     let mut input = sources
         .of(&entry.path)
-        .and_then(|(parent, name)| {
-            crate::windows_file::retry_while_held(|| parent.open_with(name, &read))
-        })
+        .and_then(|(parent, name)| crate::windows_file::open_file(parent, name, &read))
         .map_err(|error| TreeIdentityError::io("open", &entry.path, error))?;
     let metadata = input
         .metadata()

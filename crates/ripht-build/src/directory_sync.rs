@@ -428,10 +428,9 @@ fn walk_open_tree(
                 .read(true)
                 .write(synchronize)
                 .follow(FollowSymlinks::No);
-            let file =
-                crate::windows_file::retry_while_held(|| directory.open_with(&name, &options))
-                    .map(cap_std::fs::File::into_std)
-                    .map_err(|source| io_error("open file", &child_path, source))?;
+            let file = crate::windows_file::open_file(directory, &name, &options)
+                .map(cap_std::fs::File::into_std)
+                .map_err(|source| io_error("open file", &child_path, source))?;
             verify_file(directory, &name, &child_path, &file, expected)?;
             if synchronize {
                 file.sync_all()

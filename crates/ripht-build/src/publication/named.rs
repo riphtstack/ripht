@@ -419,7 +419,7 @@ fn open_record(
     #[cfg(unix)]
     let opened = directory.open_with(name, &options);
     #[cfg(windows)]
-    let opened = windows_file::retry_while_held(|| directory.open_with(name, &options));
+    let opened = windows_file::open_file(directory, name, &options);
 
     let file = opened.map_err(|source| io_error("open build record", path, source))?;
     let metadata = file

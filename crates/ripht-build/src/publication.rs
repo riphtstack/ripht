@@ -2068,7 +2068,7 @@ fn open_verified_file(
 
     let mut options = CapOpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
-    let file = crate::windows_file::retry_while_held(|| directory.open_with(name, &options))
+    let file = crate::windows_file::open_file(directory, name, &options)
         .map(cap_std::fs::File::into_std)
         .map_err(|source| io_error("open file", path, source))?;
     let identity = cap_snapshot(&before);
@@ -2090,14 +2090,12 @@ fn open_verified_file(
 
 /// Renames a file within `directory`, replacing `to` if it exists.
 fn rename_file(directory: &Dir, from: &str, to: &str) -> io::Result<()> {
-    let rename = || directory.rename(from, directory, to);
-
     // Another program, such as a virus scanner, can hold either file.
     #[cfg(windows)]
-    return crate::windows_file::retry_while_held(rename);
+    return crate::windows_file::rename_file(directory, from, to);
 
     #[cfg(not(windows))]
-    rename()
+    directory.rename(from, directory, to)
 }
 
 fn verify_new_file(
@@ -2573,10 +2571,9 @@ fn freeze_directory(
 
             let mut options = CapOpenOptions::new();
             options.read(true).write(true).follow(FollowSymlinks::No);
-            let file =
-                crate::windows_file::retry_while_held(|| directory.open_with(&name, &options))
-                    .map(cap_std::fs::File::into_std)
-                    .map_err(|source| io_error("open runtime tree file", &entry_path, source))?;
+            let file = crate::windows_file::open_file(directory, &name, &options)
+                .map(cap_std::fs::File::into_std)
+                .map_err(|source| io_error("open runtime tree file", &entry_path, source))?;
             let opened = file
                 .metadata()
                 .map_err(|source| io_error("inspect runtime tree file", &entry_path, source))?;
