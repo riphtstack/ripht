@@ -383,19 +383,16 @@ impl Drop for EngineEntry {
 
 /// Which side of the boundary an entry arrives from.
 ///
-/// The distinction is load-bearing. An execution already handed to PHP must
-/// refuse a *new* execution — two would run PHP at once — while still
-/// admitting the callbacks PHP itself makes on the thread running it.
+/// While PHP runs, a new execution is refused, since two would run PHP at once.
+/// The callbacks PHP makes on the thread running it are admitted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum EntryKind {
     /// Starts or ends a span: `start`, the `execute*` family, `shutdown`.
     Outer,
-    /// Arrives from inside PHP: native callbacks and request finalization.
+    /// Joins the calling thread's own span, also when PHP runs in it: a native,
+    /// request finalization, or a setting read or changed by host code. Claims
+    /// an idle engine, and never joins another thread's span.
     Inner,
-    /// Reads or changes engine settings: INI values and trace selection. It
-    /// joins the calling thread's own span, and never another thread's or
-    /// running PHP's.
-    Setting,
 }
 
 /// Claims the engine for the calling thread.
@@ -403,8 +400,7 @@ pub(crate) enum EntryKind {
 /// # Errors
 ///
 /// [`SapiError::WrongThread`] when another thread is inside engine code or
-/// runs PHP, and for an [`EntryKind::Outer`] or [`EntryKind::Setting`] entry
-/// while PHP runs; [`SapiError::ReentrantCall`] for an [`EntryKind::Outer`]
+/// runs PHP, and for an [`EntryKind::Outer`] entry while PHP runs; [`SapiError::ReentrantCall`] for an [`EntryKind::Outer`]
 /// entry made from inside this thread's own span, such as a hook or a native.
 pub(crate) fn enter_engine(kind: EntryKind) -> Result<EngineEntry, SapiError> {
     let current = std::thread::current().id();
@@ -1200,24 +1196,26 @@ impl Engine {
     /// down, prefer [`ExecutionContext::ini`] for per-request overrides or
     /// [`SapiConfig::ini_entry`] for permanent startup overrides.
     ///
-    /// PHP can warn about the value. Inside a native, the script's error handler
-    /// for that warning can't switch fibers: `Fiber::start()`, `suspend()`,
-    /// `resume()` and `throw()` there throw `FiberError`.
+    /// Host code PHP calls while a script runs, such as a native, a sink or a
+    /// hook, changes the setting for that script. PHP can warn about the value,
+    /// and the script's error handler for that warning can't switch fibers:
+    /// `Fiber::start()`, `suspend()`, `resume()` and `throw()` there throw
+    /// `FiberError`.
     ///
     /// # Errors
     ///
     /// Returns [`SapiError::NotInitialized`] before [`start`](Self::start),
-    /// [`SapiError::WrongThread`] while a script runs or another thread holds
-    /// the engine, [`SapiError::InvalidIniKey`] or [`SapiError::InvalidIniValue`]
-    /// for embedded NUL bytes, or [`SapiError::IniSetFailed`] if PHP rejects
-    /// the directive or a fatal error ends the script's error handler.
+    /// [`SapiError::WrongThread`] while another thread is using the engine,
+    /// [`SapiError::InvalidIniKey`] or [`SapiError::InvalidIniValue`] for
+    /// embedded NUL bytes, or [`SapiError::IniSetFailed`] if PHP rejects the
+    /// directive or a fatal error ends the script's error handler.
     pub fn set_ini(
         key: impl Into<Vec<u8>>,
         value: impl Into<Vec<u8>>,
     ) -> Result<(), SapiError> {
         // As an associated function this can be reached before the engine is
         // up; the Zend INI calls below would dereference an uninitialized
-        // engine. Refuse a dead engine instead, and a running script.
+        // engine. Refuse a dead engine instead, and one another thread uses.
         let _entry = Self::enter_settings()?;
 
         let k_str = key.into();
@@ -1262,11 +1260,11 @@ impl Engine {
     /// Reads a PHP INI setting's current string value.
     ///
     /// Returns `None` if the key does not exist, the engine has not started,
-    /// or a PHP script is currently executing.
+    /// or another thread is using it.
     pub fn get_ini(key: &str) -> Option<String> {
         // As an associated function this is reachable before the engine is
         // up; a `zend_ini_string` call then would read a dead engine, and
-        // during a script it would race the script's own INI changes.
+        // from another thread it would race a script's own INI changes.
         let _entry = Self::enter_settings().ok()?;
 
         #[cfg(feature = "tracing")]
@@ -1604,12 +1602,12 @@ impl Engine {
         Ok(())
     }
 
-    /// Claims the engine for one settings read or change: refused while a
-    /// script runs or another thread is inside, joined from this thread's own
-    /// span outside script execution (a request hook or a native).
+    /// Claims the engine for one settings read or change: refused while another
+    /// thread is inside, joined from this thread's own span, as in a native, a
+    /// sink or a request hook.
     fn enter_settings() -> Result<EngineEntry, SapiError> {
         Self::ensure_ready()?;
-        let entry = enter_engine(EntryKind::Setting)?;
+        let entry = enter_engine(EntryKind::Inner)?;
         Self::ensure_ready()?;
         Ok(entry)
     }
@@ -1818,52 +1816,9 @@ mod tests {
         let inner = enter_engine(EntryKind::Inner)
             .expect("inner nests in this thread's span");
         assert!(matches!(*occupancy(), Occupancy::InRipht { depth: 2, .. }));
-        let setting = enter_engine(EntryKind::Setting)
-            .expect("a setting nests in this thread's span");
-        assert!(matches!(*occupancy(), Occupancy::InRipht { depth: 3, .. }));
 
-        drop(setting);
         drop(inner);
         drop(outer);
-        assert_eq!(*occupancy(), Occupancy::Idle);
-    }
-
-    #[test]
-    fn a_setting_is_refused_while_php_runs_and_from_another_thread() {
-        let _test = ENGINE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let outer = enter_engine(EntryKind::Outer)
-            .expect("outer claims an idle engine");
-
-        std::thread::spawn(|| {
-            assert!(matches!(
-                enter_engine(EntryKind::Setting),
-                Err(SapiError::WrongThread)
-            ));
-        })
-        .join()
-        .expect("probe thread");
-
-        let handoff = EngineHandoff::begin();
-        std::thread::spawn(|| {
-            assert!(matches!(
-                enter_engine(EntryKind::Setting),
-                Err(SapiError::WrongThread)
-            ));
-        })
-        .join()
-        .expect("probe thread");
-        assert!(matches!(
-            enter_engine(EntryKind::Setting),
-            Err(SapiError::WrongThread)
-        ));
-
-        drop(handoff);
-        drop(outer);
-        let idle = enter_engine(EntryKind::Setting)
-            .expect("a setting claims an idle engine");
-        drop(idle);
         assert_eq!(*occupancy(), Occupancy::Idle);
     }
 }

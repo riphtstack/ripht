@@ -1,8 +1,11 @@
-//! INI and trace settings cannot change under a running script.
+//! Who can change INI and trace settings while a script runs.
 //!
-//! A setting changed from another thread while PHP runs would race the
-//! script's own reads; each setter claims the engine and is refused instead.
+//! A setting changed from another thread would race the script's own reads, so
+//! it is refused. Host code PHP calls, such as a sink, changes it between two
+//! steps of the script.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use ripht_php_sapi::{
@@ -10,7 +13,48 @@ use ripht_php_sapi::{
 };
 
 #[test]
-fn settings_are_refused_while_a_script_runs() {
+fn a_sink_changes_a_setting_for_the_script_it_serves() {
+    let directory = tempfile::tempdir().expect("script directory");
+    let script = directory
+        .path()
+        .join("index.php");
+    std::fs::write(&script, "<?php echo 'before '; echo ini_get('precision');")
+        .expect("write the script");
+    let changes = Rc::new(RefCell::new(Vec::new()));
+    let output = Rc::new(RefCell::new(String::new()));
+
+    let result = Engine::execute_streaming(
+        WebRequest::get()
+            .build(&script)
+            .expect("a request"),
+        {
+            let changes = Rc::clone(&changes);
+            let output = Rc::clone(&output);
+            move |bytes| {
+                changes
+                    .borrow_mut()
+                    .push(Engine::set_ini("precision", "5"));
+                output
+                    .borrow_mut()
+                    .push_str(&String::from_utf8_lossy(bytes));
+            }
+        },
+    )
+    .expect("the request runs");
+
+    assert_eq!(result.exit_status(), 0);
+    assert!(
+        changes
+            .borrow()
+            .iter()
+            .all(Result::is_ok),
+        "{changes:?}"
+    );
+    assert_eq!(*output.borrow(), "before 5");
+}
+
+#[test]
+fn another_thread_cannot_change_settings_while_a_script_runs() {
     Engine::start().expect("the engine starts");
     let directory = tempfile::Builder::new()
         .prefix("ripht-settings-")

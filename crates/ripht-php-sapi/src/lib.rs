@@ -58,7 +58,7 @@
 //! |---|---|
 //! | Only one thread may use PHP at a time | Returns [`SapiError::WrongThread`] or [`ExecutionError::WrongThread`] |
 //! | A new request cannot start while another request is running | From a request hook or native callback on the same thread: [`SapiError::ReentrantCall`] or [`ExecutionError::ReentrantCall`]. While PHP is actively executing a script (such as inside a flush or sink callback): [`SapiError::WrongThread`] |
-//! | INI and trace settings cannot change mid-script | [`Engine::set_ini`] and [`Engine::set_trace_patterns`] refuse calls while a script is running or another thread is inside the engine |
+//! | Another thread cannot change INI or trace settings mid-script | [`Engine::set_ini`] and [`Engine::set_trace_patterns`] refuse calls while another thread is inside the engine; a native, sink or hook on the script's own thread can change them |
 //! | PHP callbacks must stay on the thread running PHP | Ripht records the active thread while PHP runs and rejects callbacks from any other thread with [`SapiError::WrongThread`] |
 //! | Between requests, any thread may run the next request | Each request refreshes PHP's stack bounds for the calling thread |
 //! | Shutdown is permanent for the process | After [`Engine::shutdown`], further calls return [`SapiError::ShutDown`] or [`ExecutionError::ShutDown`] |
