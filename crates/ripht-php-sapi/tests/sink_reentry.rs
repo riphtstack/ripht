@@ -36,6 +36,8 @@ fn run_the_error_handler() {
 struct Recorder {
     calls: Rc<RefCell<Vec<String>>>,
     ran_handler: bool,
+    /// Whether the first write panics once the handler ran.
+    panics: bool,
 }
 
 impl Recorder {
@@ -43,6 +45,7 @@ impl Recorder {
         if call.starts_with("write") && !self.ran_handler {
             self.ran_handler = true;
             run_the_error_handler();
+            assert!(!self.panics, "the sink's own failure");
         }
         self.calls
             .borrow_mut()
@@ -106,6 +109,40 @@ fn output_written_inside_a_sinks_write_follows_that_write() {
             "finish",
         ]
     );
+}
+
+#[test]
+fn output_written_inside_a_write_that_panics_comes_before_the_next_step() {
+    for (output, delivered) in [
+        (
+            "echo 'one'; echo 'two';",
+            &["headers 200", "write handled", "write two", "finish"][..],
+        ),
+        ("echo 'one';", &["headers 200", "write handled", "finish"]),
+    ] {
+        let directory = tempfile::tempdir().expect("script directory");
+        let sink = Recorder {
+            panics: true,
+            ..Recorder::default()
+        };
+        let calls = Rc::clone(&sink.calls);
+
+        let report = Engine::execute_with_sink(
+            request(
+                &directory,
+                &format!(
+                    "<?php
+                    set_error_handler(function () {{ echo 'handled'; return true; }});
+                    {output}"
+                ),
+            ),
+            sink,
+        )
+        .expect("the request runs");
+
+        assert_eq!(report.callback_panics, ["ripht_sapi_ub_write"]);
+        assert_eq!(calls.take(), delivered, "{output}");
+    }
 }
 
 #[test]

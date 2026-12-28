@@ -419,17 +419,24 @@ impl ServerContext {
                 .push_back(step.into_owned());
             return true;
         };
+        // A host call that panicked left its waiting steps behind.
+        self.run_waiting(&mut receiver);
         let accepted = self.run_step(&mut receiver, step);
+        self.run_waiting(&mut receiver);
 
+        accepted
+    }
+
+    fn run_waiting(&self, receiver: &mut Receiver) {
         loop {
             let waiting = self
                 .waiting
                 .borrow_mut()
                 .pop_front();
             let Some(step) = waiting else {
-                return accepted;
+                return;
             };
-            self.run_step(&mut receiver, step);
+            self.run_step(receiver, step);
         }
     }
 
