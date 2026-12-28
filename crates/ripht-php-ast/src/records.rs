@@ -5,20 +5,19 @@ use serde::{Deserialize, Serialize};
 /// Current version of the JSON/record schema returned in [`SourceMetadata::schema_version`].
 pub const SOURCE_SCHEMA_VERSION: u32 = 2;
 
-/// Schema version, project generation, and content hash included in every parse and query
-/// payload.
+/// Schema version, project revision, and content hash included in every parse and query payload.
 #[derive(Clone, Debug, Serialize)]
 pub struct SourceMetadata {
     /// Payload schema version (currently `2`).
     pub schema_version: u32,
-    /// Monotonic project generation number, or `None` for single-source/single-file parses.
+    /// Revision of the project index, or `None` for single-source/single-file parses.
     pub revision: Option<u64>,
     /// BLAKE3 fingerprint of the parsed source bytes (or the whole project snapshot and policy).
     pub fingerprint: String,
 }
 
 impl SourceMetadata {
-    /// Creates metadata for a single-source or single-file parse (`generation: None`).
+    /// Creates metadata for a single-source or single-file parse (`revision: None`).
     pub(crate) fn source(fingerprint: String) -> Self {
         Self {
             schema_version: SOURCE_SCHEMA_VERSION,
@@ -27,7 +26,7 @@ impl SourceMetadata {
         }
     }
 
-    /// Creates metadata for an indexed project snapshot at `generation`.
+    /// Creates metadata for an indexed project snapshot at `revision`.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn project(revision: u64, fingerprint: String) -> Self {
         Self {
@@ -756,10 +755,10 @@ pub(crate) struct ErrorPayload {
 }
 
 /// High-level summary of an indexed project snapshot, returned by `ProjectIndex::summary` and
-/// `SourceEngine::index_project`.
+/// `SourceEngine::project_summary`.
 #[derive(Debug, Serialize)]
 pub struct ProjectIndexPayload {
-    /// Schema version, project generation, and snapshot fingerprint.
+    /// Schema version, project revision, and snapshot fingerprint.
     #[serde(flatten)]
     pub meta: SourceMetadata,
     /// Always `true` on a successful summary payload.
@@ -791,7 +790,7 @@ pub struct ProjectIndexPayload {
 /// Result payload returned by declaration queries against a project snapshot.
 #[derive(Debug, Serialize)]
 pub struct DeclarationQueryPayload {
-    /// Schema version, project generation, and snapshot fingerprint.
+    /// Schema version, project revision, and snapshot fingerprint.
     #[serde(flatten)]
     pub meta: SourceMetadata,
     /// Always `true` on a successful query payload.
@@ -807,7 +806,7 @@ pub struct DeclarationQueryPayload {
 /// Result payload returned by type queries against a project snapshot.
 #[derive(Debug, Serialize)]
 pub struct TypeQueryPayload {
-    /// Schema version, project generation, and snapshot fingerprint.
+    /// Schema version, project revision, and snapshot fingerprint.
     #[serde(flatten)]
     pub meta: SourceMetadata,
     /// Always `true` on a successful query payload.
@@ -867,7 +866,7 @@ pub struct TypeQueryWarningRecord {
 /// Result payload returned by lexer-token queries against a project snapshot.
 #[derive(Debug, Serialize)]
 pub struct TokenQueryPayload {
-    /// Schema version, project generation, and snapshot fingerprint.
+    /// Schema version, project revision, and snapshot fingerprint.
     #[serde(flatten)]
     pub meta: SourceMetadata,
     /// Always `true` on a successful query payload.
@@ -883,7 +882,7 @@ pub struct TokenQueryPayload {
 /// Result payload returned by syntax-node queries against a project snapshot.
 #[derive(Debug, Serialize)]
 pub struct NodeQueryPayload {
-    /// Schema version, project generation, and snapshot fingerprint.
+    /// Schema version, project revision, and snapshot fingerprint.
     #[serde(flatten)]
     pub meta: SourceMetadata,
     /// Always `true` on a successful query payload.
@@ -899,7 +898,7 @@ pub struct NodeQueryPayload {
 /// Result payload returned by symbol-reference queries against a project snapshot.
 #[derive(Debug, Serialize)]
 pub struct ReferenceQueryPayload {
-    /// Schema version, project generation, and snapshot fingerprint.
+    /// Schema version, project revision, and snapshot fingerprint.
     #[serde(flatten)]
     pub meta: SourceMetadata,
     /// Always `true` on a successful query payload.
@@ -915,7 +914,7 @@ pub struct ReferenceQueryPayload {
 /// Result payload returned by source-fact queries against a project snapshot.
 #[derive(Debug, Serialize)]
 pub struct SourceFactQueryPayload {
-    /// Schema version, project generation, and snapshot fingerprint.
+    /// Schema version, project revision, and snapshot fingerprint.
     #[serde(flatten)]
     pub meta: SourceMetadata,
     /// Always `true` on a successful query payload.

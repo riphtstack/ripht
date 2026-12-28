@@ -518,8 +518,7 @@ fn collect_tokens(source: &AnalysisSource) -> (Vec<TokenRecord>, Vec<ParseErrorR
 mod tests {
     use super::MAGO_VERSION;
 
-    /// `MAGO_VERSION` keys the on-disk index fingerprint, so it has to move with
-    /// the workspace pin or a stale index stays valid under a new parser.
+    /// The parser version is part of an index's fingerprint, so it has to be the one in use.
     #[test]
     fn mago_version_matches_workspace_pin() {
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");

@@ -177,50 +177,42 @@ fn explicit_vendor_policy_overrides_query_selection() {
     .expect("write vendor source");
 
     let cases = [
-        (ProjectSourcePolicy::common(), false, false),
-        (ProjectSourcePolicy::common(), true, true),
+        (ProjectSourcePolicy::common(), VendorScope::Exclude, false),
+        (ProjectSourcePolicy::common(), VendorScope::Include, true),
         (
             ProjectSourcePolicy::common().ignoring("vendor"),
-            true,
+            VendorScope::Include,
             false,
         ),
         (
             ProjectSourcePolicy::common().including("vendor"),
-            false,
+            VendorScope::Exclude,
             true,
         ),
         (
             ProjectSourcePolicy::common()
                 .ignoring("vendor")
                 .including("vendor"),
-            false,
+            VendorScope::Exclude,
             true,
         ),
         (
             ProjectSourcePolicy::common()
                 .including("vendor")
                 .ignoring("vendor"),
-            true,
+            VendorScope::Include,
             false,
         ),
     ];
 
-    for (policy, include_vendor, expected) in cases {
+    for (policy, vendor_scope, expected) in cases {
         let engine = SourceEngine::builder()
             .worker_count(NonZeroUsize::MIN)
             .project_policy(policy)
             .build()
             .expect("build configured engine");
         let index = engine
-            .index(
-                project.path(),
-                if include_vendor {
-                    VendorScope::Include
-                } else {
-                    VendorScope::Exclude
-                },
-                None,
-            )
+            .index(project.path(), vendor_scope, None)
             .expect("index project");
 
         assert_eq!(
@@ -229,7 +221,7 @@ fn explicit_vendor_policy_overrides_query_selection() {
                 .iter()
                 .any(|record| record.name == "VendorType"),
             expected,
-            "include_vendor={include_vendor}",
+            "{vendor_scope:?}",
         );
     }
 }
@@ -472,7 +464,7 @@ fn reports_typed_root_errors_and_final_expression_ranges() {
 }
 
 #[test]
-fn one_snapshot_serves_multiple_queries_from_one_generation() {
+fn one_snapshot_serves_multiple_queries_from_one_revision() {
     let project = TempDir::new().expect("create project");
     fs::write(
         project.path().join("App.php"),
@@ -483,7 +475,7 @@ fn one_snapshot_serves_multiple_queries_from_one_generation() {
     let index = engine
         .index(project.path(), VendorScope::Exclude, None)
         .expect("index project");
-    let generation = index.revision();
+    let revision = index.revision();
     let classes = index.query_declarations(&DeclarationQuery {
         kind: Some(DeclarationKind::Class),
         ..DeclarationQuery::default()
@@ -499,8 +491,8 @@ fn one_snapshot_serves_multiple_queries_from_one_generation() {
     )
     .expect("change source");
 
-    assert_eq!(classes.meta.revision, Some(generation));
-    assert_eq!(methods.meta.revision, Some(generation));
+    assert_eq!(classes.meta.revision, Some(revision));
+    assert_eq!(methods.meta.revision, Some(revision));
     assert_eq!(classes.declarations[0].name, "App");
     assert_eq!(methods.declarations[0].name, "run");
     assert_eq!(
@@ -514,7 +506,7 @@ fn one_snapshot_serves_multiple_queries_from_one_generation() {
             .index(project.path(), VendorScope::Exclude, None)
             .expect("reindex")
             .revision()
-            > generation
+            > revision
     );
 }
 
