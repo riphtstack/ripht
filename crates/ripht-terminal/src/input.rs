@@ -145,8 +145,8 @@ pub enum TerminalInputState {
 pub enum TerminalInputWait {
     /// One normalized keyboard, mouse, focus, paste, or resize event arrived.
     Event(TerminalEvent),
-    /// Another thread called [`TerminalInputWaker::wake`], or the OS wait was
-    /// interrupted by a signal.
+    /// [`TerminalInputWaker::wake`] was called. `Woken` can also come without a
+    /// wake, for example while a long paste is still arriving.
     Woken,
     /// The optional deadline passed, and no event or wake was waiting.
     Deadline,
@@ -425,7 +425,8 @@ impl TerminalInput {
     }
 
     /// Blocks until a terminal event arrives, [`TerminalInputWaker::wake`] is
-    /// called, a signal interrupts the wait, or `deadline` passes.
+    /// called, or `deadline` passes. It can also return
+    /// [`TerminalInputWait::Woken`] without a wake.
     ///
     /// Pass `None` to wait indefinitely until an event or external wake arrives.
     /// When `deadline` has already passed, the call doesn't block and still
