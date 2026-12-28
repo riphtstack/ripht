@@ -380,16 +380,14 @@ pub enum PhpResponseEvent {
 impl PhpResponseEvent {
     /// Projects one validated worker frame onto the adapter's event type.
     ///
-    /// A host request or host call has no event: the worker transport answers
-    /// it and never forwards it, so no frame that reaches an adapter is one. The arm returns
-    /// a typed error rather than panicking, so a frame that arrived here anyway
-    /// fails the request instead of the process.
+    /// # Errors
+    ///
+    /// [`ProtocolError::UnsupportedFrame`] for a frame the worker transport
+    /// handles itself and never forwards.
     fn from_frame(frame: &WorkerResponseFrame) -> Result<Self, ProtocolError> {
         Ok(match frame {
-            WorkerResponseFrame::TraceSelectionRefused { .. } => {
-                unreachable!("trace-selection refusals are consumed by the worker transport")
-            }
-            WorkerResponseFrame::HostRequest { .. }
+            WorkerResponseFrame::TraceSelectionRefused { .. }
+            | WorkerResponseFrame::HostRequest { .. }
             | WorkerResponseFrame::HostCall { .. }
             | WorkerResponseFrame::Prespawned { .. } => {
                 return Err(ProtocolError::UnsupportedFrame { kind: frame.kind() });

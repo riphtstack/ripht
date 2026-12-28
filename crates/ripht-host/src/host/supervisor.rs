@@ -1238,6 +1238,7 @@ where
             if action == ConfigurationFailureAction::Deferred {
                 continue;
             }
+            self.idle_since.remove(&identity.slot_id());
             let Some(operation) = self.operations.next() else {
                 self.enforce_operation_capacity();
                 continue;
@@ -1629,10 +1630,6 @@ where
             cleanup_deadline,
         )
         .await;
-        if self.pool.shutdown_snapshot().phase != ShutdownPhase::Running {
-            self.shutdown_started
-                .get_or_insert_with(tokio::time::Instant::now);
-        }
     }
 
     fn finalize_if_reaped(&mut self) {
@@ -1701,6 +1698,7 @@ where
 
     async fn handle_slot_event(&mut self, event: SlotEvent<P>) {
         if let SlotEvent::Spawned {
+            operation,
             identity,
             trace_generation,
             trace_configurator,
@@ -1735,13 +1733,9 @@ where
                     trace_revision,
                     error = %error,
                 );
-                let spawn_operation = match &event {
-                    SlotEvent::Spawned { operation, .. } => *operation,
-                    _ => unreachable!("spawn sync applies only to spawned events"),
-                };
                 let failed = handle_spawn_failed(
                     SpawnFailedEvent {
-                        operation: spawn_operation,
+                        operation: *operation,
                         slot_id: identity.slot_id(),
                         generation: identity.generation(),
                         error,
@@ -2617,33 +2611,29 @@ async fn handle_request_finished<P>(
                 }
                 return;
             }
-            if matches!(
-                action,
-                CompletionAction::Recycle | CompletionAction::Retire | CompletionAction::Stop
-            ) {
-                let Some(operation) = operations.next() else {
-                    let _ = pool.stop_failed(identity);
+            let exit = match action {
+                CompletionAction::Reuse => {
+                    idle_since.insert(identity.slot_id(), tokio::time::Instant::now());
                     return;
-                };
-                let exit = match action {
-                    CompletionAction::Retire => WorkerExit::Retired,
-                    CompletionAction::Recycle | CompletionAction::Stop => WorkerExit::Recycled,
-                    CompletionAction::Reuse => unreachable!("reuse action handled above"),
-                };
-                let intent = StopIntent {
-                    operation,
-                    expected: identity,
-                    grace: Duration::ZERO,
-                    exit,
-                };
-                if let Err(error) = send_stop(intent, slots, stopping).await {
-                    if pool.shutdown_snapshot().phase == ShutdownPhase::Running {
-                        let _ = pool.stop_failed(identity);
-                    }
-                    error.record(intent, stop_failures);
                 }
-            } else {
-                idle_since.insert(identity.slot_id(), tokio::time::Instant::now());
+                CompletionAction::Retire => WorkerExit::Retired,
+                CompletionAction::Recycle | CompletionAction::Stop => WorkerExit::Recycled,
+            };
+            let Some(operation) = operations.next() else {
+                let _ = pool.stop_failed(identity);
+                return;
+            };
+            let intent = StopIntent {
+                operation,
+                expected: identity,
+                grace: Duration::ZERO,
+                exit,
+            };
+            if let Err(error) = send_stop(intent, slots, stopping).await {
+                if pool.shutdown_snapshot().phase == ShutdownPhase::Running {
+                    let _ = pool.stop_failed(identity);
+                }
+                error.record(intent, stop_failures);
             }
         }
         Err(error) if child_live => {

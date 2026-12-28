@@ -1,5 +1,5 @@
 use std::future::Future;
-use std::num::{NonZeroU64, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -19,7 +19,9 @@ use crate::{
     HostSnapshot, ResolverConfig, RuntimeError, ServeResolver, ShutdownPhase, ShutdownRequest,
     WorkerState, WorkerStatus, fact_channel,
 };
-use ripht_php_protocol::{WorkerIdentity, WorkerInputFrame};
+use ripht_php_protocol::{
+    ProtocolError, TraceSelectionRefusal, WorkerIdentity, WorkerInputFrame, WorkerResponseFrame,
+};
 
 struct PayloadAdapter(Vec<u8>);
 
@@ -42,6 +44,21 @@ impl RuntimeAdapter<()> for PayloadAdapter {
 
 fn assert_status_unchanged(actual: &HostSnapshotPublication, expected: &HostSnapshotPublication) {
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn a_frame_meant_for_the_worker_transport_is_no_response_event() {
+    let refused = WorkerResponseFrame::TraceSelectionRefused {
+        request_id: 1,
+        identity: WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN),
+        revision: 3,
+        refusal: TraceSelectionRefusal::ObserverNotRegistered,
+    };
+
+    assert!(matches!(
+        PhpResponseEvent::from_frame(&refused),
+        Err(ProtocolError::UnsupportedFrame { .. })
+    ));
 }
 
 #[test]

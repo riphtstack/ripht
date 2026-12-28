@@ -448,18 +448,7 @@ fn deadline_work(deadline: tokio::time::Instant) -> Work<()> {
 
 #[test]
 fn unchanged_status_is_not_published() {
-    let pool = WorkerPool::<()>::from_fixed(
-        PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
-            .queue(NonZeroU32::MIN)
-            .max_requests(NonZeroU32::MIN)
-            .request_timeout(Duration::from_secs(1))
-            .startup_timeout(Duration::from_secs(1))
-            .shutdown_grace(Duration::from_secs(1))
-            .restart(RestartPolicy::Never)
-            .build()
-            .expect("pool config"),
-    )
-    .expect("fixed pool");
+    let pool = WorkerPool::<()>::from_fixed(test_config()).expect("fixed pool");
     let (status_tx, status) = watch::channel(host_status(&pool));
 
     publish_status_if_changed(
@@ -632,13 +621,8 @@ fn changed_worker_and_shutdown_facts_follow_supervisor_order() {
 async fn startup_error_is_prompt_while_supervisor_retains_cleanup_ownership() {
     use crate::runtime::ProcessFaultControl;
 
-    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
-        .queue(NonZeroU32::MIN)
-        .max_requests(NonZeroU32::MIN)
-        .request_timeout(Duration::from_secs(1))
+    let config = test_config_builder()
         .startup_timeout(Duration::from_millis(20))
-        .shutdown_grace(Duration::from_secs(1))
-        .restart(RestartPolicy::Never)
         .build()
         .expect("pool config");
     let faults = ProcessFaultControl::default();
@@ -695,15 +679,7 @@ async fn startup_error_is_prompt_while_supervisor_retains_cleanup_ownership() {
 async fn dropped_ready_receiver_uses_runtime_transition_and_reaps_with_channels_open() {
     use std::process::Stdio;
 
-    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
-        .queue(NonZeroU32::MIN)
-        .max_requests(NonZeroU32::MIN)
-        .request_timeout(Duration::from_secs(1))
-        .startup_timeout(Duration::from_secs(1))
-        .shutdown_grace(Duration::from_secs(1))
-        .restart(RestartPolicy::Never)
-        .build()
-        .expect("pool config");
+    let config = test_config();
     let command = WorkerCommand::new(std::path::PathBuf::from("/bin/sleep"))
         .expect("absolute command")
         .arg("30");
@@ -906,6 +882,28 @@ async fn runtime_without_deadlines_stays_quiescent_until_explicit_wake() {
 
     senders.maintenance.notify();
     receive.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_worker_stopped_for_a_failed_trace_delivery_has_no_idle_deadline() {
+    let config = test_config_builder()
+        .idle_timeout(Duration::from_secs(5))
+        .build()
+        .expect("pool config");
+    let mut pool = WorkerPool::from_fixed(config.clone()).expect("fixed pool");
+    let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
+    pool.mark_ready(identity).expect("ready worker");
+    let (mut runtime, _senders) = deadline_runtime(config, pool);
+    let (slot, _commands) = mpsc::channel(1);
+    runtime.slots.insert(0, slot);
+    runtime.idle_since.insert(0, tokio::time::Instant::now());
+    assert!(runtime.next_deadline().is_some());
+
+    runtime
+        .quarantine_trace_delivery_failures(&[identity])
+        .await;
+
+    assert_eq!(runtime.next_deadline(), None);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1217,13 +1215,8 @@ async fn enabled_memory_sampling_adds_a_running_deadline() {
 
 #[tokio::test(start_paused = true)]
 async fn memory_sample_recycles_exact_idle_worker() {
-    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
-        .queue(NonZeroU32::MIN)
-        .max_requests(NonZeroU32::MIN)
+    let config = test_config_builder()
         .worker_memory(memory_policy())
-        .request_timeout(Duration::from_secs(1))
-        .startup_timeout(Duration::from_secs(1))
-        .shutdown_grace(Duration::from_secs(1))
         .restart(RestartPolicy::OnCrash)
         .build()
         .expect("pool config");
@@ -1257,13 +1250,8 @@ async fn memory_sample_recycles_exact_idle_worker() {
 
 #[tokio::test(start_paused = true)]
 async fn unavailable_memory_sample_is_fail_open() {
-    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
-        .queue(NonZeroU32::MIN)
-        .max_requests(NonZeroU32::MIN)
+    let config = test_config_builder()
         .worker_memory(memory_policy())
-        .request_timeout(Duration::from_secs(1))
-        .startup_timeout(Duration::from_secs(1))
-        .shutdown_grace(Duration::from_secs(1))
         .restart(RestartPolicy::OnCrash)
         .build()
         .expect("pool config");
@@ -1474,12 +1462,7 @@ async fn allocator_exhaustion_reaps_all_owned_slots_before_failure_completion() 
 
 #[tokio::test]
 async fn stale_stop_rejection_never_mutates_or_commands_replacement() {
-    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
-        .queue(NonZeroU32::MIN)
-        .max_requests(NonZeroU32::MIN)
-        .request_timeout(Duration::from_secs(1))
-        .startup_timeout(Duration::from_secs(1))
-        .shutdown_grace(Duration::from_secs(1))
+    let config = test_config_builder()
         .restart(RestartPolicy::OnCrash)
         .build()
         .expect("pool config");
@@ -1538,12 +1521,7 @@ async fn stale_stop_rejection_never_mutates_or_commands_replacement() {
 
 #[tokio::test]
 async fn stale_run_rejection_never_mutates_replacement() {
-    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
-        .queue(NonZeroU32::MIN)
-        .max_requests(NonZeroU32::MIN)
-        .request_timeout(Duration::from_secs(1))
-        .startup_timeout(Duration::from_secs(1))
-        .shutdown_grace(Duration::from_secs(1))
+    let config = test_config_builder()
         .restart(RestartPolicy::OnCrash)
         .build()
         .expect("pool config");
@@ -1623,12 +1601,7 @@ async fn stale_run_rejection_never_mutates_replacement() {
 
 #[tokio::test]
 async fn stale_spawn_rejection_never_mutates_replacement() {
-    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
-        .queue(NonZeroU32::MIN)
-        .max_requests(NonZeroU32::MIN)
-        .request_timeout(Duration::from_secs(1))
-        .startup_timeout(Duration::from_secs(1))
-        .shutdown_grace(Duration::from_secs(1))
+    let config = test_config_builder()
         .restart(RestartPolicy::OnCrash)
         .build()
         .expect("pool config");
@@ -1693,12 +1666,7 @@ async fn stale_spawn_rejection_never_mutates_replacement() {
 
 #[tokio::test]
 async fn matching_spawn_rejection_preserves_and_reconciles_actual_child() {
-    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
-        .queue(NonZeroU32::MIN)
-        .max_requests(NonZeroU32::MIN)
-        .request_timeout(Duration::from_secs(1))
-        .startup_timeout(Duration::from_secs(1))
-        .shutdown_grace(Duration::from_secs(1))
+    let config = test_config_builder()
         .restart(RestartPolicy::OnCrash)
         .build()
         .expect("pool config");
@@ -1763,12 +1731,7 @@ async fn matching_spawn_rejection_preserves_and_reconciles_actual_child() {
 
 #[tokio::test]
 async fn matching_spawn_rejection_reconciles_different_live_generation() {
-    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
-        .queue(NonZeroU32::MIN)
-        .max_requests(NonZeroU32::MIN)
-        .request_timeout(Duration::from_secs(1))
-        .startup_timeout(Duration::from_secs(1))
-        .shutdown_grace(Duration::from_secs(1))
+    let config = test_config_builder()
         .restart(RestartPolicy::OnCrash)
         .build()
         .expect("pool config");
@@ -1850,15 +1813,7 @@ async fn matching_spawn_rejection_reconciles_different_live_generation() {
 
 #[tokio::test]
 async fn confirmed_exact_exit_resolves_prior_stop_failure() {
-    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
-        .queue(NonZeroU32::MIN)
-        .max_requests(NonZeroU32::MIN)
-        .request_timeout(Duration::from_secs(1))
-        .startup_timeout(Duration::from_secs(1))
-        .shutdown_grace(Duration::from_secs(1))
-        .restart(RestartPolicy::Never)
-        .build()
-        .expect("pool config");
+    let config = test_config();
     let mut pool = WorkerPool::<Work<()>>::from_fixed(config).expect("fixed pool");
     let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
     pool.mark_ready(identity).expect("ready worker");
@@ -1987,15 +1942,7 @@ fn cleanup_worker_exit_fact_precedes_the_resulting_status_fact() {
 
 #[tokio::test]
 async fn failed_spawn_cleanup_success_resolves_only_its_operation() {
-    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
-        .queue(NonZeroU32::MIN)
-        .max_requests(NonZeroU32::MIN)
-        .request_timeout(Duration::from_secs(1))
-        .startup_timeout(Duration::from_secs(1))
-        .shutdown_grace(Duration::from_secs(1))
-        .restart(RestartPolicy::Never)
-        .build()
-        .expect("pool config");
+    let config = test_config();
     let mut pool = WorkerPool::<Work<()>>::from_fixed(config).expect("fixed pool");
     pool.retain_failed_start(0, NonZeroU64::MIN, None)
         .expect("retained failed spawn");
@@ -2208,15 +2155,7 @@ async fn closed_stop_channel_records_one_terminal_failure_without_stranding_retr
 
 #[tokio::test]
 async fn full_spawn_channel_remains_pending_until_capacity_returns() {
-    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
-        .queue(NonZeroU32::MIN)
-        .max_requests(NonZeroU32::MIN)
-        .request_timeout(Duration::from_secs(1))
-        .startup_timeout(Duration::from_secs(1))
-        .shutdown_grace(Duration::from_secs(1))
-        .restart(RestartPolicy::Never)
-        .build()
-        .expect("pool config");
+    let config = test_config();
     let mut pool = WorkerPool::<Work<()>>::from_fixed(config).expect("fixed pool");
     let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
     let (sender, mut receiver) = mpsc::channel(1);
@@ -2538,15 +2477,7 @@ async fn failed_shutdown_completion_is_stable_for_every_waiter() {
 
 #[tokio::test]
 async fn failed_shutdown_finalizes_after_later_successful_reap() {
-    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
-        .queue(NonZeroU32::MIN)
-        .max_requests(NonZeroU32::MIN)
-        .request_timeout(Duration::from_secs(1))
-        .startup_timeout(Duration::from_secs(1))
-        .shutdown_grace(Duration::from_secs(1))
-        .restart(RestartPolicy::Never)
-        .build()
-        .expect("pool config");
+    let config = test_config();
     let mut pool = WorkerPool::<Work<()>>::from_fixed(config).expect("fixed pool");
     let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
     pool.mark_ready(identity).expect("ready worker");
@@ -2587,15 +2518,7 @@ async fn failed_shutdown_finalizes_after_later_successful_reap() {
 
 #[tokio::test]
 async fn graceful_shutdown_publishes_after_control_already_reaches_stopped() {
-    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
-        .queue(NonZeroU32::MIN)
-        .max_requests(NonZeroU32::MIN)
-        .request_timeout(Duration::from_secs(1))
-        .startup_timeout(Duration::from_secs(1))
-        .shutdown_grace(Duration::from_secs(1))
-        .restart(RestartPolicy::Never)
-        .build()
-        .expect("pool config");
+    let config = test_config();
     let mut pool = WorkerPool::<Work<()>>::from_fixed(config).expect("fixed pool");
     let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
     pool.mark_ready(identity).expect("ready worker");
@@ -2725,13 +2648,8 @@ async fn draining_shutdown_still_waits_for_a_worker_that_has_no_process_yet() {
 }
 
 fn recycle_config() -> PoolConfig {
-    PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
-        .queue(NonZeroU32::MIN)
+    test_config_builder()
         .max_requests(NonZeroU32::new(10).expect("request limit"))
-        .request_timeout(Duration::from_secs(1))
-        .startup_timeout(Duration::from_secs(1))
-        .shutdown_grace(Duration::from_secs(1))
-        .restart(RestartPolicy::Never)
         .build()
         .expect("pool config")
 }
