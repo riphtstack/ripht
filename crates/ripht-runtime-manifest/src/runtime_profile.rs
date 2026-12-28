@@ -108,7 +108,7 @@ impl ExtensionInputs {
     ///
     /// Trims surrounding whitespace and lowercases every input. Composer's
     /// `ext-` prefix is stripped from [`composer_required`](Self::composer_required)
-    /// entries and rejected in [`baseline`](Self::baseline) and
+    /// entries, where `ext-zend-opcache` names `opcache`, and rejected in [`baseline`](Self::baseline) and
     /// [`explicit_additions`](Self::explicit_additions). Returns extensions
     /// sorted alphabetically by canonical name, with each extension's
     /// [`ExtensionSource`] list sorted in enum order.
@@ -308,17 +308,28 @@ fn normalize_extension_name(
     raw_name: &str,
 ) -> Result<PhpExtensionName, ExtensionNameError> {
     let lower = raw_name.trim().to_ascii_lowercase();
-    let name = match lower.strip_prefix("ext-") {
-        Some(name) if source == ExtensionSource::Composer => name,
-        Some(_) => return Err(ExtensionNameError::Prefixed { source }),
-        None => &lower,
+    let name = if source == ExtensionSource::Composer {
+        match lower.strip_prefix("ext-").unwrap_or(&lower) {
+            "zend-opcache" => "opcache",
+            name => name,
+        }
+    } else {
+        &lower
     };
 
-    PhpExtensionName::new(name).map_err(|error| match error {
-        PhpExtensionNameError::Empty => ExtensionNameError::Empty { source },
-        PhpExtensionNameError::Prefixed => ExtensionNameError::Prefixed { source },
-        PhpExtensionNameError::InvalidCharacter { character } => {
-            ExtensionNameError::InvalidCharacter { source, character }
+    PhpExtensionName::new(name).map_err(|error| {
+        let name = lower.clone();
+
+        match error {
+            PhpExtensionNameError::Empty => ExtensionNameError::Empty { source },
+            PhpExtensionNameError::Prefixed => ExtensionNameError::Prefixed { source, name },
+            PhpExtensionNameError::InvalidCharacter { character } => {
+                ExtensionNameError::InvalidCharacter {
+                    source,
+                    name,
+                    character,
+                }
+            }
         }
     })
 }
@@ -339,11 +350,15 @@ pub enum ExtensionNameError {
     Prefixed {
         /// Which input list contained the invalid name.
         source: ExtensionSource,
+        /// The rejected name in lowercase.
+        name: String,
     },
     /// The name contained a character outside `[a-z0-9_]` after lowercasing.
     InvalidCharacter {
         /// Which input list contained the invalid name.
         source: ExtensionSource,
+        /// The rejected name in lowercase.
+        name: String,
         /// First invalid character encountered.
         character: char,
     },
@@ -353,13 +368,17 @@ impl fmt::Display for ExtensionNameError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Empty { source } => write!(formatter, "{source} extension name is empty"),
-            Self::Prefixed { source } => write!(
+            Self::Prefixed { source, name } => write!(
                 formatter,
-                "{source} extension name must omit the `ext-` prefix"
+                "{source} extension name '{name}' must omit the 'ext-' prefix"
             ),
-            Self::InvalidCharacter { source, character } => write!(
+            Self::InvalidCharacter {
+                source,
+                name,
+                character,
+            } => write!(
                 formatter,
-                "{source} extension name contains invalid character {character:?}"
+                "{source} extension name '{name}' contains invalid character {character:?}"
             ),
         }
     }

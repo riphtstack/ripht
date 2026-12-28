@@ -58,8 +58,16 @@ pub fn import_craft(
     target: RuntimeTargetTriple,
 ) -> Result<ImportedCraft, CraftImportError> {
     let craft: Craft = serde_saphyr::from_str(input)?;
+    let names = craft.extensions.names();
+
+    // static-php-cli builds names such as `password-argon2` into another
+    // extension, so PHP never reports them as loaded.
+    if let Some(name) = names.iter().find(|name| name.contains('-')) {
+        return Err(CraftImportError::UnsupportedExtension { name: name.clone() });
+    }
+
     let extensions = ExtensionInputs {
-        explicit_additions: craft.extensions.names(),
+        explicit_additions: names,
         ..ExtensionInputs::default()
     }
     .resolve()?;
@@ -133,6 +141,12 @@ pub enum CraftImportError {
     /// An extension name in the craft file is invalid.
     #[error(transparent)]
     Extensions(#[from] ExtensionResolutionError),
+    /// The craft file requested an extension Ripht cannot build.
+    #[error("Ripht can't build the extension '{name}'. Remove it from extensions.")]
+    UnsupportedExtension {
+        /// Unsupported extension name from the craft file.
+        name: String,
+    },
     /// The resulting recipe failed validation (for example, an unpatched PHP release).
     #[error(transparent)]
     Recipe(#[from] RuntimeRecipeError),
@@ -299,6 +313,16 @@ download-options:
             assert!(error.to_string().contains(name), "{error}");
         }
         assert!(import("php-version: 8.5.1").is_err());
+    }
+
+    #[test]
+    fn an_extension_ripht_cannot_build_is_named() {
+        let error = import("php-version: 8.5.14\nextensions: [curl, password-argon2]").unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Ripht can't build the extension 'password-argon2'. Remove it from extensions."
+        );
     }
 
     #[test]

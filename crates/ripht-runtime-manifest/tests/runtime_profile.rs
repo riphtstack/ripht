@@ -83,15 +83,32 @@ fn invalid_extension_names_are_typed() {
     .resolve()
     .expect_err("hyphenated names are not canonical");
 
-    assert!(matches!(
+    assert_eq!(
         error,
         ripht_runtime_manifest::ExtensionResolutionError::InvalidName(
             ripht_runtime_manifest::ExtensionNameError::InvalidCharacter {
                 source: ExtensionSource::Explicit,
+                name: "pdo-mysql".into(),
                 character: '-'
             }
         )
-    ));
+    );
+    assert_eq!(
+        error.to_string(),
+        "explicit extension name 'pdo-mysql' contains invalid character '-'"
+    );
+}
+
+#[test]
+fn the_composer_name_of_opcache_is_the_opcache_extension() {
+    let resolved = ExtensionInputs {
+        composer_required: vec!["ext-zend-opcache".into()],
+        ..ExtensionInputs::new()
+    }
+    .resolve()
+    .unwrap();
+
+    assert_eq!(resolved.as_slice()[0].name(), "opcache");
 }
 
 #[test]
@@ -103,14 +120,19 @@ fn explicit_extensions_reject_composer_prefixes() {
     .resolve()
     .expect_err("explicit config uses bare extension names");
 
-    assert!(matches!(
+    assert_eq!(
         error,
         ripht_runtime_manifest::ExtensionResolutionError::InvalidName(
             ripht_runtime_manifest::ExtensionNameError::Prefixed {
-                source: ExtensionSource::Explicit
+                source: ExtensionSource::Explicit,
+                name: "ext-redis".into(),
             }
         )
-    ));
+    );
+    assert_eq!(
+        error.to_string(),
+        "explicit extension name 'ext-redis' must omit the 'ext-' prefix"
+    );
 }
 
 #[test]
