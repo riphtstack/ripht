@@ -416,24 +416,54 @@ final class Task
         root.join("boot.php"),
         "<?php file_put_contents(__DIR__.'/failed-pid', getmypid()); file_put_contents(__DIR__.'/failures', 'x', FILE_APPEND); exit(255);",
     )?;
-    let mut broken = spawn(project, "spares", &address)?;
+    let log = root.join("stderr");
+    let mut broken = Server(
+        command(project, "spares", &address)
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&log)?)
+            .spawn()?,
+    );
     assert_eq!(get(&address, "/healthz", &mut broken.0)?, "ok from rust");
-    let end = Instant::now() + Duration::from_secs(6);
+    let end = Instant::now() + Duration::from_secs(10);
     while fs::read_to_string(root.join("failures"))
         .unwrap_or_default()
         .len()
-        < 3
+        < 4
     {
-        assert!(Instant::now() < end, "no bootstrap failures");
+        assert!(Instant::now() < end, "a failed child was not tried again");
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_exited(fs::read_to_string(root.join("failed-pid"))?.parse()?);
     assert_eq!(
-        get(&address, "/refused", &mut broken.0)?,
-        "child_boot_failed"
+        get(&address, "/fork", &mut broken.0)?,
+        ":255",
+        "the request's own child runs the bootstrap file"
     );
-    assert_eq!(fs::read_to_string(root.join("failures"))?, "xxx");
+
+    fs::remove_file(&booted)?;
+    fs::write(
+        root.join("repaired.php"),
+        "<?php const CHILD_LABEL = 'Child Process'; file_put_contents(__DIR__.'/booted', getmypid());",
+    )?;
+    fs::rename(root.join("repaired.php"), root.join("boot.php"))?;
+    let end = Instant::now() + Duration::from_secs(10);
+    while fs::read_to_string(&booted).unwrap_or_default().is_empty() {
+        assert!(Instant::now() < end, "no child after the repair");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        get(&address, "/spare", &mut broken.0)?,
+        fs::read_to_string(&booted)?
+    );
     broken.stop()?;
+    let stderr = fs::read_to_string(&log)?;
+    let logged = stderr
+        .lines()
+        .filter(|line| line.contains("ready PHP child"))
+        .collect::<Vec<_>>();
+    assert_eq!(logged.len(), 2, "one failure and one recovery: {stderr}");
+    assert!(logged[0].contains("exited with status 255"), "{stderr}");
+    assert!(logged[1].contains("started after"), "{stderr}");
 
     fs::write(
         root.join("boot.php"),

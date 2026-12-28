@@ -246,6 +246,16 @@ fn expire() {
     }
 }
 
+/// Waits up to `bound` for a child to end by itself.
+#[cfg(feature = "serve")]
+pub(super) fn wait_for_end(pid: u32, bound: Duration) {
+    let deadline = Instant::now() + bound;
+
+    while !has_ended(&table(), pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 pub(super) fn end_request() {
     let pids = table().tasks.keys().copied().collect::<Vec<_>>();
     for pid in &pids {

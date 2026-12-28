@@ -290,12 +290,7 @@ pub(crate) fn spawn_child(
     #[cfg(not(feature = "serve"))]
     let ready = None;
     #[cfg(feature = "serve")]
-    let ready = state
-        .spares
-        .get()
-        .map(spares::Pool::take)
-        .transpose()?
-        .flatten();
+    let ready = state.spares.get().and_then(spares::Pool::take);
     let child = match ready {
         Some(child) => child,
         None => launch(
@@ -310,7 +305,9 @@ pub(crate) fn spawn_child(
         )?,
     };
     let pid = child.pid;
-    let handle = reactor.adopt(child.socket).inspect_err(|_| discard(pid))?;
+    let handle = reactor.adopt(child.socket).inspect_err(|_| {
+        discard(pid);
+    })?;
     if let Err(reason) = children::track(pid, deadline, control) {
         let _ = reactor.close(handle);
         discard(pid);
@@ -339,13 +336,18 @@ pub(super) fn refill(facts: &ProcessFacts) {
         && let Some(env) = state.environment.get()
         && let Ok(bytes) = preamble(state, &facts.fingerprints, program)
     {
-        pool.refill(bytes, env, state.directory.get().cloned());
+        let env = std::sync::Arc::clone(env);
+        let directory = state.directory.get().cloned();
+
+        pool.refill(move || launch(&bytes, Launch::Spare, &env, directory.as_deref()));
     }
 }
 
-fn discard(pid: u32) {
+/// Kills and reaps a child PHP never got, and returns how it ended.
+fn discard(pid: u32) -> Option<children::Exit> {
     let _ = children::kill(i64::from(pid));
-    let _ = children::reap(i64::from(pid));
+
+    children::reap(i64::from(pid)).ok()
 }
 
 #[cfg(feature = "serve")]

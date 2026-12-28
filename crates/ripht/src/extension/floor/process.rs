@@ -530,6 +530,10 @@ impl ChildBoot {
 
     /// Keeps `count` pre-booted single-use child processes warm in each linked
     /// worker (default: `0`). Cannot exceed `max_active`, or 256 without a limit.
+    ///
+    /// When one fails to start, the worker writes the reason to its stderr and
+    /// tries again after a pause that grows from 100 milliseconds to 10 seconds.
+    /// Until one is ready, `ripht_process_run` starts a new child.
     #[must_use]
     pub fn prespawn(mut self, count: usize) -> Self {
         self.prespawn = count;
