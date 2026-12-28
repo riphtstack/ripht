@@ -49,7 +49,7 @@ fn publication_errors() -> [(BuildPublicationStoreError, &'static str); 6] {
         ),
         (
             BuildPublicationStoreError::UnsupportedPlatform,
-            "store_failed",
+            "store_unsupported",
         ),
         (
             BuildPublicationStoreError::Io {
@@ -74,7 +74,7 @@ fn store_errors() -> Vec<(StoreError, &'static str)> {
         ),
         (
             BuildStoreError::Storage(BuildPublicationStoreError::UnsupportedPlatform),
-            "store_failed",
+            "store_unsupported",
         ),
         (
             BuildStoreError::Validation {
@@ -153,6 +153,7 @@ fn store_errors() -> Vec<(StoreError, &'static str)> {
 fn publication_store_errors_have_stable_codes() {
     for (error, code) in publication_errors() {
         assert_eq!(error.code(), code, "{error:?}");
+        assert!(BuildPublicationStoreError::ALL_CODES.contains(&code));
     }
 }
 
@@ -160,6 +161,7 @@ fn publication_store_errors_have_stable_codes() {
 fn store_errors_have_stable_codes() {
     for (error, code) in store_errors() {
         assert_eq!(error.code(), code, "{error:?}");
+        assert!(StoreError::ALL_CODES.contains(&code));
     }
 }
 

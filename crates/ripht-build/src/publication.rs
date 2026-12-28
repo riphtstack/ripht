@@ -312,7 +312,7 @@ pub enum BuildPublicationStoreError {
 
 impl BuildPublicationStoreError {
     /// Every stable error code returned by this type.
-    pub const ALL_CODES: &[&'static str] = &["store_busy", "store_failed"];
+    pub const ALL_CODES: &[&'static str] = &["store_busy", "store_failed", "store_unsupported"];
 
     /// The stable snake_case code `ripht` emits as `error.code`.
     pub fn code(&self) -> &'static str {
@@ -321,8 +321,8 @@ impl BuildPublicationStoreError {
             Self::CurrentBuildExists { .. }
             | Self::UnsafePath { .. }
             | Self::TransactionRetained { .. }
-            | Self::UnsupportedPlatform
             | Self::Io { .. } => "store_failed",
+            Self::UnsupportedPlatform => "store_unsupported",
         }
     }
 }
