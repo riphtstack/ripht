@@ -40,10 +40,11 @@ void ripht_bailout_resume(void) {
     }
 }
 
-/* The Rust callbacks (`src/sapi/callbacks.rs`), which never call PHP. */
+/* The Rust callbacks (`src/sapi/callbacks.rs`). */
 size_t ripht_sapi_ub_write(const char *str, size_t str_length);
 size_t ripht_cli_shell_write(const char *str, size_t str_length);
 void ripht_sapi_flush(void *server_context);
+int ripht_sapi_send_headers(sapi_headers_struct *sapi_headers);
 void ripht_sapi_register_server_variables(zval *track_vars_array);
 int ripht_sapi_finish_request_begin(void);
 int ripht_sapi_take_delivery_refusal(void);
@@ -117,6 +118,15 @@ void ripht_sapi_flush_entry(void *server_context) {
     ripht_sapi_abort_refused_output(false);
 }
 
+/* The registered `send_headers`. When it fails, PHP disables output
+ * (`php_output_header`, main/output.c), so no write follows to re-raise the
+ * bailout. */
+int ripht_sapi_send_headers_entry(sapi_headers_struct *sapi_headers) {
+    int sent = ripht_sapi_send_headers(sapi_headers);
+    ripht_bailout_resume();
+    return sent;
+}
+
 /* Registers one variable for Rust; nothing once a bailout is latched. */
 void ripht_sapi_register_variable(const char *name, const char *value, size_t value_len, zval *track_vars_array) {
     if (ripht_bailed) {
@@ -169,9 +179,9 @@ bool ripht_sapi_finish_output(void) {
 }
 
 /* Changes a setting for Rust. A fatal error is latched when PHP code called the
- * native or the sink that changes it. Outside PHP code, as in a host hook after
- * the script or for a request's own settings, nothing would re-raise it, and
- * the change only fails. */
+ * Rust code that changes it. Outside PHP code, as in a host hook after the
+ * script or for a request's own settings, nothing would re-raise it, and the
+ * change only fails. */
 zend_result ripht_sapi_change_ini_entry(zend_string *name, const char *value, size_t value_len) {
     /* Written inside `zend_try` and read after a possible bailout. */
     volatile zend_result changed = FAILURE;

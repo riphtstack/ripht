@@ -18,6 +18,8 @@
 #include <Zend/zend_stream.h>
 #include <Zend/zend_system_id.h>
 
+#include "ripht_bailout.h"
+
 /* The transforms' names and cache keys, or NULL when none is configured. */
 const char *ripht_compile_transform_identity(size_t *len);
 
@@ -104,6 +106,13 @@ static zend_op_array *ripht_compile_file(zend_file_handle *file_handle, int type
     zend_string *path = file_handle->opened_path != NULL ? file_handle->opened_path : file_handle->filename;
     ripht_transformed_file file;
     void *transformed = ripht_transform_source(ZSTR_VAL(path), ZSTR_LEN(path), source, source_len, &file);
+
+    if (ripht_bailout_latched()) {
+        if (transformed != NULL) {
+            ripht_transformed_release(transformed);
+        }
+        ripht_bailout_resume();
+    }
 
     if (transformed == NULL) {
         return ripht_php_compile_file(file_handle, type);

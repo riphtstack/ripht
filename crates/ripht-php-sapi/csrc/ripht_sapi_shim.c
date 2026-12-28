@@ -553,9 +553,12 @@ int ripht_sapi_crt_setenv(const wchar_t *name, const wchar_t *value) {
 }
 #endif
 
-/* False without the session extension. */
+/* False without the session extension. Reads the value as that extension does;
+ * `zend_ini_long` takes a quoted "On" for 0. */
 bool ripht_sapi_session_upload_progress_enabled(void) {
-    return zend_ini_long(ZEND_STRL("session.upload_progress.enabled"), 0) != 0;
+    zend_string *value = zend_ini_str(ZEND_STRL("session.upload_progress.enabled"), false);
+
+    return value != NULL && zend_ini_parse_bool(value);
 }
 
 typedef struct {
