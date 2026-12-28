@@ -1302,6 +1302,26 @@ fn the_validator_rejects_structure_and_the_listing_reports_it() {
 }
 
 #[test]
+fn a_generation_whose_name_already_exists_is_never_overwritten() {
+    let scratch = TestDirectory::new("no-replace");
+    let source = source(&scratch, "spruce");
+    let probe = store(&scratch.path().join("probe"));
+    let id = probe.install(&source).unwrap().build_id;
+    let store = store(&scratch.path().join("builds"));
+    let occupied = store.build_path(&id);
+    fs::create_dir_all(&occupied).unwrap();
+    fs::write(occupied.join("squatter.txt"), "squatter").unwrap();
+
+    let error = store.install(&source).unwrap_err();
+
+    assert_eq!(error.code(), "store_failed", "{error}");
+    let message = error.to_string();
+    assert!(message.contains(occupied.to_str().unwrap()), "{message}");
+    assert!(message.contains("libphp.a"), "{message}");
+    assert_eq!(directory_names(&occupied), ["squatter.txt"]);
+}
+
+#[test]
 fn a_dry_run_leaves_out_an_unfrozen_generation_a_publisher_may_be_finishing() {
     let scratch = TestDirectory::new("dry-run-unfrozen");
     let root = scratch.path().join("store");
