@@ -2,7 +2,7 @@
 //!
 //! To compile PHP with custom extensions, check out
 //! [`static-php-cli`](https://github.com/crazywhalecc/static-php-cli) at the
-//! commit returned by [`static_php_cli_source_commit`] and run
+//! commit returned by [`source_commit`](crate::static_php_cli::source_commit) and run
 //! `composer install --no-dev` inside it. [`StaticPhpCliSource::prepare`]
 //! verifies that `HEAD` matches the pinned commit, confirms the `git archive`
 //! SHA-256, checks `vendor/composer/installed.json` against `composer.lock`,
@@ -38,9 +38,9 @@ const VENDOR_LIMITS: TreeLimits = TreeLimits {
 /// # Example
 ///
 /// ```rust
-/// use ripht_build::static_php_cli_source_commit;
+/// use ripht_build::static_php_cli::source_commit;
 ///
-/// let commit = static_php_cli_source_commit();
+/// let commit = source_commit();
 /// assert_eq!(commit.len(), 40);
 /// assert!(commit.bytes().all(|b| b.is_ascii_hexdigit()));
 /// ```
