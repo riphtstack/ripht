@@ -2297,16 +2297,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ripht-sapi-gauntlet"
-version = "0.0.0"
-dependencies = [
- "libc",
- "ripht-php-sapi",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "ripht-terminal"
 version = "0.4.0-beta.12"
 dependencies = [

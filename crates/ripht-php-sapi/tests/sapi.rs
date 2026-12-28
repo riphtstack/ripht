@@ -5,8 +5,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 mod support;
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
@@ -55,7 +55,7 @@ fn shutdown_exit_request(marker_path: &Path, code: i32) -> ExecutionContext {
 fn execute_streaming_collect(
     exec: ExecutionContext,
 ) -> (ripht_php_sapi::ExecutionResult, Vec<u8>) {
-    let chunks = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let chunks = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
     let chunks_clone = Arc::clone(&chunks);
 
     let result = Engine::execute_streaming(exec, move |chunk| {
@@ -82,66 +82,50 @@ enum SinkEvent {
     Headers(u16, Vec<(String, String)>),
     Write(String),
     Flush,
-    Finish { marker_exists: Option<bool> },
+    Finish,
     Abort(AbortReason),
 }
 
+/// Records every delivery event, then answers `write` and `finish` with the
+/// reaction a case gives it.
 struct RecordingSink {
-    events: Arc<std::sync::Mutex<Vec<SinkEvent>>>,
-    marker_path: Option<PathBuf>,
-    write_result: SinkResult,
-    finish_result: SinkResult,
+    events: Arc<Mutex<Vec<SinkEvent>>>,
+    write_reaction: Box<dyn FnMut() -> SinkResult>,
+    finish_reaction: Box<dyn FnMut() -> SinkResult>,
     finished: bool,
 }
 
 impl RecordingSink {
-    fn new(events: Arc<std::sync::Mutex<Vec<SinkEvent>>>) -> Self {
+    fn new(events: Arc<Mutex<Vec<SinkEvent>>>) -> Self {
         Self {
             events,
-            marker_path: None,
-            write_result: SinkResult::Continue,
-            finish_result: SinkResult::Continue,
+            write_reaction: Box::new(|| SinkResult::Continue),
+            finish_reaction: Box::new(|| SinkResult::Continue),
             finished: false,
         }
     }
 
-    fn with_write_result(
-        events: Arc<std::sync::Mutex<Vec<SinkEvent>>>,
-        write_result: SinkResult,
+    fn on_write(
+        mut self,
+        reaction: impl FnMut() -> SinkResult + 'static,
     ) -> Self {
-        Self {
-            events,
-            marker_path: None,
-            write_result,
-            finish_result: SinkResult::Continue,
-            finished: false,
-        }
+        self.write_reaction = Box::new(reaction);
+        self
     }
 
-    fn with_finish_result(
-        events: Arc<std::sync::Mutex<Vec<SinkEvent>>>,
-        finish_result: SinkResult,
+    fn on_finish(
+        mut self,
+        reaction: impl FnMut() -> SinkResult + 'static,
     ) -> Self {
-        Self {
-            events,
-            marker_path: None,
-            write_result: SinkResult::Continue,
-            finish_result,
-            finished: false,
-        }
+        self.finish_reaction = Box::new(reaction);
+        self
     }
 
-    fn with_marker_probe(
-        events: Arc<std::sync::Mutex<Vec<SinkEvent>>>,
-        marker_path: PathBuf,
-    ) -> Self {
-        Self {
-            events,
-            marker_path: Some(marker_path),
-            write_result: SinkResult::Continue,
-            finish_result: SinkResult::Continue,
-            finished: false,
-        }
+    fn record(&self, event: SinkEvent) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(event);
     }
 }
 
@@ -157,335 +141,43 @@ impl ResponseSink for RecordingSink {
                 (header.name().to_string(), header.value().to_string())
             })
             .collect();
-
-        self.events
-            .lock()
-            .unwrap()
-            .push(SinkEvent::Headers(status, headers));
+        self.record(SinkEvent::Headers(status, headers));
 
         SinkResult::Continue
     }
 
     fn write(&mut self, bytes: &[u8]) -> SinkResult {
-        self.events
-            .lock()
-            .unwrap()
-            .push(SinkEvent::Write(
-                String::from_utf8_lossy(bytes).into_owned(),
-            ));
+        self.record(SinkEvent::Write(
+            String::from_utf8_lossy(bytes).into_owned(),
+        ));
 
-        self.write_result
+        (self.write_reaction)()
     }
 
     fn flush(&mut self) -> SinkResult {
-        self.events
-            .lock()
-            .unwrap()
-            .push(SinkEvent::Flush);
+        self.record(SinkEvent::Flush);
 
         SinkResult::Continue
     }
 
     fn finish(&mut self) -> SinkResult {
         self.finished = true;
+        self.record(SinkEvent::Finish);
 
-        let marker_exists = self
-            .marker_path
-            .as_ref()
-            .map(|path| path.exists());
-
-        self.events
-            .lock()
-            .unwrap()
-            .push(SinkEvent::Finish { marker_exists });
-
-        self.finish_result
+        (self.finish_reaction)()
     }
 
     fn abort(&mut self, reason: AbortReason) {
-        self.events
-            .lock()
-            .unwrap()
-            .push(SinkEvent::Abort(reason));
+        self.record(SinkEvent::Abort(reason));
     }
 
     fn is_finished(&self) -> bool {
         self.finished
-    }
-}
-
-struct CancellingSink {
-    events: Arc<std::sync::Mutex<Vec<SinkEvent>>>,
-    control: Arc<ExecutionControl>,
-    cancel_on_finish: bool,
-    finished: bool,
-}
-
-struct DeadliningSink {
-    events: Arc<std::sync::Mutex<Vec<SinkEvent>>>,
-    control: Arc<ExecutionControl>,
-    finished: bool,
-}
-
-impl DeadliningSink {
-    fn new(
-        events: Arc<std::sync::Mutex<Vec<SinkEvent>>>,
-        control: Arc<ExecutionControl>,
-    ) -> Self {
-        Self {
-            events,
-            control,
-            finished: false,
-        }
-    }
-}
-
-struct ClosingCancellingSink {
-    events: Arc<std::sync::Mutex<Vec<SinkEvent>>>,
-    control: Arc<ExecutionControl>,
-}
-
-impl ClosingCancellingSink {
-    fn new(
-        events: Arc<std::sync::Mutex<Vec<SinkEvent>>>,
-        control: Arc<ExecutionControl>,
-    ) -> Self {
-        Self { events, control }
-    }
-}
-
-impl CancellingSink {
-    fn new(
-        events: Arc<std::sync::Mutex<Vec<SinkEvent>>>,
-        control: Arc<ExecutionControl>,
-    ) -> Self {
-        Self {
-            events,
-            control,
-            cancel_on_finish: false,
-            finished: false,
-        }
-    }
-
-    fn on_finish(
-        events: Arc<std::sync::Mutex<Vec<SinkEvent>>>,
-        control: Arc<ExecutionControl>,
-    ) -> Self {
-        Self {
-            events,
-            control,
-            cancel_on_finish: true,
-            finished: false,
-        }
-    }
-}
-
-impl ResponseSink for CancellingSink {
-    fn send_headers(
-        &mut self,
-        status: u16,
-        headers: &[ResponseHeader],
-    ) -> SinkResult {
-        let headers = headers
-            .iter()
-            .map(|header| {
-                (header.name().to_string(), header.value().to_string())
-            })
-            .collect();
-
-        self.events
-            .lock()
-            .unwrap()
-            .push(SinkEvent::Headers(status, headers));
-
-        SinkResult::Continue
-    }
-
-    fn write(&mut self, bytes: &[u8]) -> SinkResult {
-        self.events
-            .lock()
-            .unwrap()
-            .push(SinkEvent::Write(
-                String::from_utf8_lossy(bytes).into_owned(),
-            ));
-
-        if !self.cancel_on_finish {
-            self.control.cancel();
-        }
-
-        SinkResult::Continue
-    }
-
-    fn flush(&mut self) -> SinkResult {
-        self.events
-            .lock()
-            .unwrap()
-            .push(SinkEvent::Flush);
-
-        SinkResult::Continue
-    }
-
-    fn finish(&mut self) -> SinkResult {
-        self.finished = true;
-        if self.cancel_on_finish {
-            self.control.cancel();
-        }
-        self.events
-            .lock()
-            .unwrap()
-            .push(SinkEvent::Finish {
-                marker_exists: None,
-            });
-
-        SinkResult::Continue
-    }
-
-    fn abort(&mut self, reason: AbortReason) {
-        self.events
-            .lock()
-            .unwrap()
-            .push(SinkEvent::Abort(reason));
-    }
-
-    fn is_finished(&self) -> bool {
-        self.finished
-    }
-}
-
-impl ResponseSink for DeadliningSink {
-    fn send_headers(
-        &mut self,
-        status: u16,
-        headers: &[ResponseHeader],
-    ) -> SinkResult {
-        let headers = headers
-            .iter()
-            .map(|header| {
-                (header.name().to_string(), header.value().to_string())
-            })
-            .collect();
-
-        self.events
-            .lock()
-            .unwrap()
-            .push(SinkEvent::Headers(status, headers));
-
-        SinkResult::Continue
-    }
-
-    fn write(&mut self, bytes: &[u8]) -> SinkResult {
-        self.events
-            .lock()
-            .unwrap()
-            .push(SinkEvent::Write(
-                String::from_utf8_lossy(bytes).into_owned(),
-            ));
-
-        SinkResult::Continue
-    }
-
-    fn flush(&mut self) -> SinkResult {
-        self.events
-            .lock()
-            .unwrap()
-            .push(SinkEvent::Flush);
-
-        SinkResult::Continue
-    }
-
-    fn finish(&mut self) -> SinkResult {
-        self.finished = true;
-        self.control
-            .set_deadline(Instant::now() - Duration::from_secs(1));
-        self.events
-            .lock()
-            .unwrap()
-            .push(SinkEvent::Finish {
-                marker_exists: None,
-            });
-
-        SinkResult::Continue
-    }
-
-    fn abort(&mut self, reason: AbortReason) {
-        self.events
-            .lock()
-            .unwrap()
-            .push(SinkEvent::Abort(reason));
-    }
-
-    fn is_finished(&self) -> bool {
-        self.finished
-    }
-}
-
-impl ResponseSink for ClosingCancellingSink {
-    fn send_headers(
-        &mut self,
-        status: u16,
-        headers: &[ResponseHeader],
-    ) -> SinkResult {
-        let headers = headers
-            .iter()
-            .map(|header| {
-                (header.name().to_string(), header.value().to_string())
-            })
-            .collect();
-
-        self.events
-            .lock()
-            .unwrap()
-            .push(SinkEvent::Headers(status, headers));
-
-        SinkResult::Continue
-    }
-
-    fn write(&mut self, bytes: &[u8]) -> SinkResult {
-        self.events
-            .lock()
-            .unwrap()
-            .push(SinkEvent::Write(
-                String::from_utf8_lossy(bytes).into_owned(),
-            ));
-        self.control.cancel();
-
-        SinkResult::Closed
-    }
-
-    fn flush(&mut self) -> SinkResult {
-        self.events
-            .lock()
-            .unwrap()
-            .push(SinkEvent::Flush);
-
-        SinkResult::Continue
-    }
-
-    fn finish(&mut self) -> SinkResult {
-        self.events
-            .lock()
-            .unwrap()
-            .push(SinkEvent::Finish {
-                marker_exists: None,
-            });
-
-        SinkResult::Continue
-    }
-
-    fn abort(&mut self, reason: AbortReason) {
-        self.events
-            .lock()
-            .unwrap()
-            .push(SinkEvent::Abort(reason));
-    }
-
-    fn is_finished(&self) -> bool {
-        false
     }
 }
 
 struct OutputCaptureHooks {
-    outputs: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    outputs: Arc<Mutex<Vec<Vec<u8>>>>,
     action: OutputAction,
 }
 
@@ -501,7 +193,7 @@ impl ExecutionHooks for OutputCaptureHooks {
 }
 
 struct FlushCaptureHooks {
-    flushes: Arc<std::sync::Mutex<usize>>,
+    flushes: Arc<Mutex<usize>>,
 }
 
 impl ExecutionHooks for FlushCaptureHooks {
@@ -513,7 +205,7 @@ impl ExecutionHooks for FlushCaptureHooks {
 }
 
 struct ScriptStatusHooks {
-    statuses: Arc<std::sync::Mutex<Vec<bool>>>,
+    statuses: Arc<Mutex<Vec<bool>>>,
 }
 
 impl ExecutionHooks for ScriptStatusHooks {
@@ -730,7 +422,7 @@ fn duplicate_fastcgi_finish_does_not_drain_new_buffers() {
 fn host_sink_observes_headers_body_flush_finish_in_order() {
     Engine::start().expect("engine failed to start");
     let script_path = php_script_path("sink_events.php");
-    let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
+    let events = Arc::new(Mutex::new(Vec::<SinkEvent>::new()));
 
     let exec = WebRequest::get()
         .build(&script_path)
@@ -752,24 +444,21 @@ fn host_sink_observes_headers_body_flush_finish_in_order() {
     assert_eq!(report.abort_reason, None);
 
     let events = events.lock().unwrap();
-
-    assert!(matches!(events.first(), Some(SinkEvent::Headers(200, _))));
-    assert!(
-        events
-            .iter()
-            .any(|event| matches!(event, SinkEvent::Flush))
+    let [
+        SinkEvent::Headers(200, headers),
+        SinkEvent::Write(before_flush),
+        SinkEvent::Flush,
+        SinkEvent::Write(after_flush),
+        SinkEvent::Finish,
+    ] = events.as_slice()
+    else {
+        panic!("unexpected delivery order: {events:?}");
+    };
+    assert!(headers.contains(&("X-Ripht-Sink".into(), "yes".into())));
+    assert_eq!(
+        (before_flush.as_str(), after_flush.as_str()),
+        ("alpha", "omega")
     );
-    assert!(matches!(events.last(), Some(SinkEvent::Finish { .. })));
-
-    let body = events
-        .iter()
-        .filter_map(|event| match event {
-            SinkEvent::Write(bytes) => Some(bytes.as_str()),
-            _ => None,
-        })
-        .collect::<String>();
-
-    assert_eq!(body, "alphaomega");
 }
 
 fn host_sink_observes_finish_before_post_finish_marker() {
@@ -777,8 +466,6 @@ fn host_sink_observes_finish_before_post_finish_marker() {
     let script_path = php_script_path("fastcgi_finish_marker.php");
     let (_directory, marker_path) =
         sidecar("fastcgi-finish-sink-finish-before-marker");
-
-    let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
 
     let exec = WebRequest::get()
         .env(
@@ -790,26 +477,23 @@ fn host_sink_observes_finish_before_post_finish_marker() {
         .build(&script_path)
         .expect("failed to build WebRequest");
 
+    let finished_first = Arc::new(AtomicBool::new(false));
+
     let report = Engine::execute_with_sink(
         exec,
-        RecordingSink::with_marker_probe(
-            Arc::clone(&events),
-            marker_path.clone(),
-        ),
+        RecordingSink::new(Arc::default()).on_finish({
+            let finished_first = Arc::clone(&finished_first);
+            let marker_path = marker_path.clone();
+            move || {
+                finished_first.store(!marker_path.exists(), Ordering::SeqCst);
+                SinkResult::Continue
+            }
+        }),
     )
     .expect("execute_with_sink() failed");
 
     assert!(report.finalized_early);
-
-    let events = events.lock().unwrap();
-    assert!(events.iter().any(|event| {
-        matches!(
-            event,
-            SinkEvent::Finish {
-                marker_exists: Some(false)
-            }
-        )
-    }));
+    assert!(finished_first.load(Ordering::SeqCst));
 
     let marker: serde_json::Value = serde_json::from_slice(
         &std::fs::read(&marker_path)
@@ -827,7 +511,7 @@ fn execute_with_sink_reports_early_finish_and_final_output() {
     let (_directory, marker_path) =
         sidecar("fastcgi-finish-sink-final-output-handler");
 
-    let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
+    let events = Arc::new(Mutex::new(Vec::<SinkEvent>::new()));
 
     let exec = WebRequest::get()
         .env(
@@ -865,7 +549,7 @@ fn execute_with_sink_reports_early_finish_and_final_output() {
         .collect::<String>();
 
     assert_eq!(body, "before|final");
-    assert!(matches!(events.last(), Some(SinkEvent::Finish { .. })));
+    assert!(matches!(events.last(), Some(SinkEvent::Finish)));
 }
 
 fn host_sink_discards_late_output_and_headers_after_finish() {
@@ -873,7 +557,7 @@ fn host_sink_discards_late_output_and_headers_after_finish() {
     let script_path = php_script_path("fastcgi_finish_late_output.php");
     let (_directory, marker_path) = sidecar("fastcgi-finish-sink-late-output");
 
-    let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
+    let events = Arc::new(Mutex::new(Vec::<SinkEvent>::new()));
 
     let exec = WebRequest::get()
         .env(
@@ -926,7 +610,7 @@ fn host_sink_discards_late_output_and_headers_after_finish() {
 fn execute_with_sink_preserves_php_messages() {
     Engine::start().expect("engine failed to start");
     let script_path = php_script_path("errors.php");
-    let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
+    let events = Arc::new(Mutex::new(Vec::<SinkEvent>::new()));
 
     let exec = WebRequest::get()
         .build(&script_path)
@@ -950,7 +634,7 @@ fn execute_with_sink_preserves_php_messages() {
 fn host_sink_closed_write_reports_client_closed_and_aborts_sink() {
     Engine::start().expect("engine failed to start");
     let script_path = php_script_path("sink_events.php");
-    let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
+    let events = Arc::new(Mutex::new(Vec::<SinkEvent>::new()));
     let control = Arc::new(ExecutionControl::default());
 
     let exec = WebRequest::get()
@@ -959,10 +643,7 @@ fn host_sink_closed_write_reports_client_closed_and_aborts_sink() {
 
     let report = Engine::execute_with_sink_and_options(
         exec,
-        RecordingSink::with_write_result(
-            Arc::clone(&events),
-            SinkResult::Closed,
-        ),
+        RecordingSink::new(Arc::clone(&events)).on_write(|| SinkResult::Closed),
         ExecutionOptions::default().control(Arc::clone(&control)),
     )
     .expect("execute_with_sink_and_options() failed");
@@ -984,50 +665,13 @@ fn host_sink_closed_write_reports_client_closed_and_aborts_sink() {
             SinkEvent::Abort(AbortReason::ClientClosed)
         ]
     ));
-    assert!(
-        !events
-            .iter()
-            .any(|event| matches!(event, SinkEvent::Finish { .. }))
-    );
-}
-
-fn execute_with_sink_and_options_uses_default_options() {
-    Engine::start().expect("engine failed to start");
-    let script_path = php_script_path("sink_events.php");
-    let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
-
-    let exec = WebRequest::get()
-        .build(&script_path)
-        .expect("failed to build WebRequest");
-
-    let report = Engine::execute_with_sink_and_options(
-        exec,
-        RecordingSink::new(Arc::clone(&events)),
-        ExecutionOptions::default(),
-    )
-    .expect("execute_with_sink_and_options() failed");
-
-    assert!(report.php_success);
-    assert!(!report.aborted);
-    assert!(!report.client_closed);
-    assert!(!report.timed_out);
-    assert_eq!(report.post_finish_duration, None);
-    assert_eq!(report.abort_reason, None);
-    assert!(
-        events
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|event| matches!(event, SinkEvent::Finish { .. }))
-    );
 }
 
 fn reused_execution_control_returns_error_before_sink_delivery() {
     Engine::start().expect("engine failed to start");
     let script_path = php_script_path("sink_events.php");
-    let first_events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
-    let second_events =
-        Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
+    let first_events = Arc::new(Mutex::new(Vec::<SinkEvent>::new()));
+    let second_events = Arc::new(Mutex::new(Vec::<SinkEvent>::new()));
     let control = Arc::new(ExecutionControl::default());
 
     let first_exec = WebRequest::get()
@@ -1067,9 +711,8 @@ fn script_not_found_does_not_consume_execution_control() {
     Engine::start().expect("engine failed to start");
     let script_path = php_script_path("sink_events.php");
     let missing_path = php_script_path("missing-control-preflight.php");
-    let missing_events =
-        Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
-    let valid_events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
+    let missing_events = Arc::new(Mutex::new(Vec::<SinkEvent>::new()));
+    let valid_events = Arc::new(Mutex::new(Vec::<SinkEvent>::new()));
     let control = Arc::new(ExecutionControl::default());
 
     let missing_error = Engine::execute_with_sink_and_options(
@@ -1104,8 +747,76 @@ fn script_not_found_does_not_consume_execution_control() {
             .lock()
             .unwrap()
             .iter()
-            .any(|event| matches!(event, SinkEvent::Finish { .. }))
+            .any(|event| matches!(event, SinkEvent::Finish))
     );
+}
+
+fn host_sink_abort_write_reports_sink_failure_and_stops_delivery() {
+    Engine::start().expect("engine failed to start");
+    let script_path = php_script_path("sink_events.php");
+    let events = Arc::new(Mutex::new(Vec::<SinkEvent>::new()));
+
+    let exec = WebRequest::get()
+        .build(&script_path)
+        .expect("failed to build WebRequest");
+
+    let report = Engine::execute_with_sink(
+        exec,
+        RecordingSink::new(Arc::clone(&events)).on_write(|| SinkResult::Abort),
+    )
+    .expect("execute_with_sink() failed");
+
+    assert!(report.php_success);
+    assert!(report.aborted);
+    assert!(!report.client_closed);
+    assert!(!report.timed_out);
+    assert_eq!(report.abort_reason, Some(AbortReason::SinkFailure));
+    assert!(matches!(
+        events.lock().unwrap().as_slice(),
+        [
+            SinkEvent::Headers(200, _),
+            SinkEvent::Write(body),
+            SinkEvent::Abort(AbortReason::SinkFailure)
+        ] if body == "alpha"
+    ));
+}
+
+fn a_deadline_passed_during_a_write_stops_the_next_write() {
+    Engine::start().expect("engine failed to start");
+    let script_path = php_script_path("sink_events.php");
+    let events = Arc::new(Mutex::new(Vec::<SinkEvent>::new()));
+    let control = Arc::new(ExecutionControl::default());
+
+    let exec = WebRequest::get()
+        .build(&script_path)
+        .expect("failed to build WebRequest");
+
+    let report = Engine::execute_with_sink_and_options(
+        exec,
+        RecordingSink::new(Arc::clone(&events)).on_write({
+            let control = Arc::clone(&control);
+            move || {
+                control.set_deadline(Instant::now() - Duration::from_secs(1));
+                SinkResult::Continue
+            }
+        }),
+        ExecutionOptions::default().control(control),
+    )
+    .expect("execute_with_sink_and_options() failed");
+
+    assert!(report.php_success);
+    assert!(report.aborted);
+    assert!(!report.client_closed);
+    assert!(report.timed_out);
+    assert_eq!(report.abort_reason, Some(AbortReason::DeadlineExceeded));
+    assert!(matches!(
+        events.lock().unwrap().as_slice(),
+        [
+            SinkEvent::Headers(200, _),
+            SinkEvent::Write(body),
+            SinkEvent::Abort(AbortReason::DeadlineExceeded)
+        ] if body == "alpha"
+    ));
 }
 
 fn delivery_callback_can_cancel_request() {
@@ -1113,7 +824,7 @@ fn delivery_callback_can_cancel_request() {
     let script_path = php_script_path("control_probe.php");
     let (_directory, marker_path) =
         sidecar("delivery-callback-can-cancel-request");
-    let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
+    let events = Arc::new(Mutex::new(Vec::<SinkEvent>::new()));
     let control = Arc::new(ExecutionControl::default());
 
     let exec = WebRequest::get()
@@ -1128,7 +839,13 @@ fn delivery_callback_can_cancel_request() {
 
     let report = Engine::execute_with_sink_and_options(
         exec,
-        CancellingSink::new(Arc::clone(&events), Arc::clone(&control)),
+        RecordingSink::new(Arc::clone(&events)).on_write({
+            let control = Arc::clone(&control);
+            move || {
+                control.cancel();
+                SinkResult::Continue
+            }
+        }),
         ExecutionOptions::default().control(Arc::clone(&control)),
     )
     .expect("execute_with_sink_and_options() failed");
@@ -1166,7 +883,7 @@ fn delivery_callback_can_cancel_request() {
 fn deadline_exceeded_sets_deadline_abort_reason() {
     Engine::start().expect("engine failed to start");
     let script_path = php_script_path("sink_events.php");
-    let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
+    let events = Arc::new(Mutex::new(Vec::<SinkEvent>::new()));
     let control = Arc::new(ExecutionControl::default());
 
     let exec = WebRequest::get()
@@ -1190,19 +907,9 @@ fn deadline_exceeded_sets_deadline_abort_reason() {
     assert_eq!(report.abort_reason, Some(AbortReason::DeadlineExceeded));
     assert!(control.is_deadline_exceeded());
 
-    let events = events.lock().unwrap();
-    assert!(
-        events
-            .iter()
-            .any(|event| matches!(
-                event,
-                SinkEvent::Abort(AbortReason::DeadlineExceeded)
-            ))
-    );
-    assert!(
-        !events
-            .iter()
-            .any(|event| matches!(event, SinkEvent::Write(_)))
+    assert_eq!(
+        *events.lock().unwrap(),
+        [SinkEvent::Abort(AbortReason::DeadlineExceeded)]
     );
 }
 
@@ -1210,7 +917,7 @@ fn cancel_or_deadline_does_not_skip_request_shutdown() {
     Engine::start().expect("engine failed to start");
     let script_path = php_script_path("control_probe.php");
     let (_directory, marker_path) = sidecar("deadline-does-not-skip-shutdown");
-    let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
+    let events = Arc::new(Mutex::new(Vec::<SinkEvent>::new()));
 
     let exec = WebRequest::get()
         .env(
@@ -1247,7 +954,7 @@ fn post_finish_host_cancel_reports_abort_reason() {
     Engine::start().expect("engine failed to start");
     let script_path = php_script_path("fastcgi_finish_marker.php");
     let (_directory, marker_path) = sidecar("post-finish-host-cancel");
-    let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
+    let events = Arc::new(Mutex::new(Vec::<SinkEvent>::new()));
     let control = Arc::new(ExecutionControl::default());
 
     let exec = WebRequest::get()
@@ -1262,7 +969,13 @@ fn post_finish_host_cancel_reports_abort_reason() {
 
     let report = Engine::execute_with_sink_and_options(
         exec,
-        CancellingSink::on_finish(Arc::clone(&events), Arc::clone(&control)),
+        RecordingSink::new(Arc::clone(&events)).on_finish({
+            let control = Arc::clone(&control);
+            move || {
+                control.cancel();
+                SinkResult::Continue
+            }
+        }),
         ExecutionOptions::default().control(Arc::clone(&control)),
     )
     .expect("execute_with_sink_and_options() failed");
@@ -1293,7 +1006,7 @@ fn post_finish_host_cancel_reports_abort_reason() {
     assert!(
         events
             .iter()
-            .any(|event| matches!(event, SinkEvent::Finish { .. }))
+            .any(|event| matches!(event, SinkEvent::Finish))
     );
     assert!(
         !events
@@ -1306,7 +1019,7 @@ fn post_finish_deadline_reports_deadline_reason() {
     Engine::start().expect("engine failed to start");
     let script_path = php_script_path("fastcgi_finish_marker.php");
     let (_directory, marker_path) = sidecar("post-finish-deadline");
-    let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
+    let events = Arc::new(Mutex::new(Vec::<SinkEvent>::new()));
     let control = Arc::new(ExecutionControl::default());
 
     let exec = WebRequest::get()
@@ -1321,7 +1034,13 @@ fn post_finish_deadline_reports_deadline_reason() {
 
     let report = Engine::execute_with_sink_and_options(
         exec,
-        DeadliningSink::new(Arc::clone(&events), Arc::clone(&control)),
+        RecordingSink::new(Arc::clone(&events)).on_finish({
+            let control = Arc::clone(&control);
+            move || {
+                control.set_deadline(Instant::now() - Duration::from_secs(1));
+                SinkResult::Continue
+            }
+        }),
         ExecutionOptions::default().control(Arc::clone(&control)),
     )
     .expect("execute_with_sink_and_options() failed");
@@ -1352,7 +1071,7 @@ fn post_finish_deadline_reports_deadline_reason() {
     assert!(
         events
             .iter()
-            .any(|event| matches!(event, SinkEvent::Finish { .. }))
+            .any(|event| matches!(event, SinkEvent::Finish))
     );
     assert!(
         !events
@@ -1364,7 +1083,7 @@ fn post_finish_deadline_reports_deadline_reason() {
 fn client_closed_then_host_cancel_preserves_both_states() {
     Engine::start().expect("engine failed to start");
     let script_path = php_script_path("sink_events.php");
-    let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
+    let events = Arc::new(Mutex::new(Vec::<SinkEvent>::new()));
     let control = Arc::new(ExecutionControl::default());
 
     let exec = WebRequest::get()
@@ -1373,7 +1092,13 @@ fn client_closed_then_host_cancel_preserves_both_states() {
 
     let report = Engine::execute_with_sink_and_options(
         exec,
-        ClosingCancellingSink::new(Arc::clone(&events), Arc::clone(&control)),
+        RecordingSink::new(Arc::clone(&events)).on_write({
+            let control = Arc::clone(&control);
+            move || {
+                control.cancel();
+                SinkResult::Closed
+            }
+        }),
         ExecutionOptions::default().control(Arc::clone(&control)),
     )
     .expect("execute_with_sink_and_options() failed");
@@ -1400,7 +1125,7 @@ fn client_closed_then_host_cancel_preserves_both_states() {
 fn host_sink_abort_finish_reports_sink_failure_and_aborts_sink() {
     Engine::start().expect("engine failed to start");
     let script_path = php_script_path("sink_events.php");
-    let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
+    let events = Arc::new(Mutex::new(Vec::<SinkEvent>::new()));
 
     let exec = WebRequest::get()
         .build(&script_path)
@@ -1408,15 +1133,15 @@ fn host_sink_abort_finish_reports_sink_failure_and_aborts_sink() {
 
     let report = Engine::execute_with_sink(
         exec,
-        RecordingSink::with_finish_result(
-            Arc::clone(&events),
-            SinkResult::Abort,
-        ),
+        RecordingSink::new(Arc::clone(&events)).on_finish(|| SinkResult::Abort),
     )
     .expect("execute_with_sink() failed");
 
     assert!(report.php_success);
     assert!(report.aborted);
+    assert!(!report.client_closed);
+    assert!(!report.timed_out);
+    assert!(!report.finalized_early);
     assert_eq!(report.abort_reason, Some(AbortReason::SinkFailure));
 
     let events = events.lock().unwrap();
@@ -1424,7 +1149,7 @@ fn host_sink_abort_finish_reports_sink_failure_and_aborts_sink() {
     assert!(
         events
             .iter()
-            .any(|event| matches!(event, SinkEvent::Finish { .. }))
+            .any(|event| matches!(event, SinkEvent::Finish))
     );
     assert!(matches!(
         events.last(),
@@ -1553,24 +1278,6 @@ fn execute_streaming_sink_events_flush_does_not_finish() {
     assert_eq!(result.status(), 200);
     assert!(result.body().is_empty());
     assert_eq!(String::from_utf8_lossy(&body), "alphaomega");
-}
-
-fn execute_stays_buffered_alongside_the_sink_api() {
-    Engine::start().expect("engine failed to start");
-    let script_path = php_script_path("hello.php");
-
-    let exec = WebRequest::get()
-        .build(&script_path)
-        .expect("failed to build WebRequest");
-
-    let result = Engine::execute(exec).expect("hello.php execution failed");
-
-    assert_eq!(result.status(), 200);
-    assert!(
-        result
-            .text()
-            .contains("Hello")
-    );
 }
 
 fn post_request_works() {
@@ -2231,7 +1938,7 @@ fn an_environment_variable_holding_a_nul_refuses_the_request() {
     let control = Arc::new(ExecutionControl::default());
 
     for (name, value) in [("FOO", "bar\0"), ("F\0OO", "bar")] {
-        let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
+        let events = Arc::new(Mutex::new(Vec::<SinkEvent>::new()));
         let ctx = ExecutionContext::script(&script).env(name, value);
 
         let refused = Engine::execute_with_sink_and_options(
@@ -2569,7 +2276,7 @@ fn test_streaming_sse_output() {
     Engine::start().expect("engine failed to start");
     let script_path = php_script_path("streaming.php");
 
-    let chunks = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let chunks = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
     let chunks_clone = Arc::clone(&chunks);
 
     let exec = WebRequest::get()
@@ -2668,7 +2375,7 @@ fn streaming_exit_status_reports_shutdown_exit_code() {
 fn execute_with_sink_reports_shutdown_exit_as_php_failure() {
     Engine::start().expect("engine failed to start");
     let (_directory, marker_path) = sidecar("sink-shutdown-exit");
-    let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
+    let events = Arc::new(Mutex::new(Vec::<SinkEvent>::new()));
 
     let report = Engine::execute_with_sink(
         shutdown_exit_request(&marker_path, 79),
@@ -2705,7 +2412,7 @@ fn execute_with_sink_reports_shutdown_exit_as_php_failure() {
 fn execute_with_hooks_reports_shutdown_exit_in_final_result() {
     Engine::start().expect("engine failed to start");
     let (_directory, marker_path) = sidecar("hooks-shutdown-exit");
-    let statuses = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+    let statuses = Arc::new(Mutex::new(Vec::<bool>::new()));
 
     let result = Engine::execute_with_hooks(
         shutdown_exit_request(&marker_path, 80),
@@ -2729,7 +2436,7 @@ fn execute_with_hooks_reports_shutdown_exit_in_final_result() {
 fn execute_with_hooks_reports_fatal_script_failure() {
     Engine::start().expect("engine failed to start");
     let script_path = php_script_path("shutdown_behavior.php");
-    let statuses = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+    let statuses = Arc::new(Mutex::new(Vec::<bool>::new()));
 
     let exec = WebRequest::get()
         .uri("/shutdown_behavior.php?action=fatal")
@@ -2754,7 +2461,7 @@ fn execute_with_hooks_reports_fatal_script_failure() {
 fn execute_with_sink_reports_exit_zero_as_php_success() {
     Engine::start().expect("engine failed to start");
     let script_path = php_script_path("shutdown_behavior.php");
-    let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
+    let events = Arc::new(Mutex::new(Vec::<SinkEvent>::new()));
 
     let exec = WebRequest::get()
         .uri("/shutdown_behavior.php?action=exit_zero")
@@ -2774,7 +2481,7 @@ fn execute_with_sink_reports_exit_zero_as_php_success() {
 fn execute_with_hooks_reports_die_message_as_script_success() {
     Engine::start().expect("engine failed to start");
     let script_path = php_script_path("shutdown_behavior.php");
-    let statuses = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+    let statuses = Arc::new(Mutex::new(Vec::<bool>::new()));
 
     let exec = WebRequest::get()
         .uri("/shutdown_behavior.php?action=die_message")
@@ -2800,7 +2507,7 @@ fn execute_with_hooks_reports_die_message_as_script_success() {
 fn streaming_exit_status_reports_php_fatal_error() {
     Engine::start().expect("engine failed to start");
     let script_path = php_script_path("shutdown_behavior.php");
-    let chunks = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let chunks = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
     let captured_chunks = Arc::clone(&chunks);
 
     let exec = WebRequest::get()
@@ -2834,7 +2541,7 @@ fn streaming_exit_status_reports_php_fatal_error() {
 fn execute_with_sink_reports_php_failure_for_fatal_error() {
     Engine::start().expect("engine failed to start");
     let script_path = php_script_path("shutdown_behavior.php");
-    let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
+    let events = Arc::new(Mutex::new(Vec::<SinkEvent>::new()));
 
     let exec = WebRequest::get()
         .uri("/shutdown_behavior.php?action=fatal")
@@ -2873,7 +2580,7 @@ fn test_streaming_large_output() {
     Engine::start().expect("engine failed to start");
     let script_path = php_script_path("large_output.php");
 
-    let chunks = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let chunks = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
     let chunks_clone = Arc::clone(&chunks);
 
     let exec = WebRequest::get()
@@ -3015,6 +2722,16 @@ fn test_status_codes_and_redirect_location_header() {
         .expect("status_codes.php (307) request execution failed");
     assert_eq!(result_307.status(), 307);
 
+    let exec_204 = WebRequest::get()
+        .uri("/status_codes.php?code=204")
+        .build(&status_script)
+        .expect("failed to build status 204 WebRequest");
+
+    let result_204 = Engine::execute(exec_204)
+        .expect("status_codes.php (204) request execution failed");
+    assert_eq!(result_204.status(), 204);
+    assert!(result_204.body().is_empty());
+
     let redirect_script = php_script_path("redirect_handling.php");
     let exec_redirect = WebRequest::get()
         .uri("/redirect_handling.php?type=301")
@@ -3034,6 +2751,27 @@ fn test_status_codes_and_redirect_location_header() {
         "Expected Location to contain /redirected.php, got: {}",
         location
     );
+}
+
+fn nested_output_buffers_reach_the_script_unmixed() {
+    Engine::start().expect("engine failed to start");
+
+    let exec = WebRequest::get()
+        .build(php_script_path("output_buffering.php"))
+        .expect("failed to build WebRequest");
+
+    let result =
+        Engine::execute(exec).expect("output_buffering.php execution failed");
+    let levels: serde_json::Value = serde_json::from_slice(result.body())
+        .expect("output_buffering.php prints only its JSON");
+
+    assert_eq!(levels["nested"], "Nested buffer content\n");
+    assert_eq!(
+        levels["second"],
+        "First buffered content\nSecond buffered content\n"
+    );
+    assert_eq!(levels["transformed"], "transformed content\n");
+    assert_eq!(levels["final_level"], 0);
 }
 
 fn test_binary_output_byte_integrity() {
@@ -3099,7 +2837,7 @@ fn test_webrequest_shaping_via_superglobals() {
 fn execute_with_hooks_calls_output_once_with_final_body() {
     Engine::start().expect("engine failed to start");
     let script_path = php_script_path("hello.php");
-    let outputs = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let outputs = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
 
     let exec = WebRequest::get()
         .build(&script_path)
@@ -3127,7 +2865,7 @@ fn execute_with_hooks_calls_output_once_with_final_body() {
 fn execute_with_hooks_observes_php_flush_once() {
     Engine::start().expect("engine failed to start");
     let script_path = php_script_path("sink_events.php");
-    let flushes = Arc::new(std::sync::Mutex::new(0));
+    let flushes = Arc::new(Mutex::new(0));
 
     let exec = WebRequest::get()
         .build(&script_path)
@@ -3149,7 +2887,7 @@ fn execute_with_hooks_fastcgi_finish_discards_late_output_and_headers() {
     Engine::start().expect("engine failed to start");
     let script_path = php_script_path("fastcgi_finish_late_output.php");
     let (_directory, marker_path) = sidecar("hooks-late-output");
-    let outputs = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let outputs = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
 
     let exec = WebRequest::get()
         .env(
@@ -3204,7 +2942,7 @@ fn execute_with_hooks_fastcgi_finish_finalizes_output_handlers() {
     let script_path =
         php_script_path("fastcgi_finish_final_output_handler.php");
     let (_directory, marker_path) = sidecar("hooks-final-output-handler");
-    let outputs = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let outputs = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
 
     let exec = WebRequest::get()
         .env(
@@ -3245,7 +2983,7 @@ fn test_execute_with_hooks_can_filter_headers_and_handle_output() {
     let script_path = php_script_path("headers.php");
 
     struct FilterAndCaptureHooks {
-        captured: Arc<std::sync::Mutex<Vec<u8>>>,
+        captured: Arc<Mutex<Vec<u8>>>,
     }
 
     impl ExecutionHooks for FilterAndCaptureHooks {
@@ -3262,7 +3000,7 @@ fn test_execute_with_hooks_can_filter_headers_and_handle_output() {
         }
     }
 
-    let captured = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
 
     let exec = WebRequest::get()
         .build(&script_path)
@@ -3474,39 +3212,6 @@ fn php_driven_flush_hook_panic_is_contained_and_recorded() {
 }
 
 fn sink_write_panic_is_contained_and_recorded_on_report() {
-    struct PanickingWriteSink {
-        finished: bool,
-    }
-
-    impl ResponseSink for PanickingWriteSink {
-        fn send_headers(
-            &mut self,
-            _status: u16,
-            _headers: &[ResponseHeader],
-        ) -> SinkResult {
-            SinkResult::Continue
-        }
-
-        fn write(&mut self, _bytes: &[u8]) -> SinkResult {
-            panic!("sink panic: write");
-        }
-
-        fn flush(&mut self) -> SinkResult {
-            SinkResult::Continue
-        }
-
-        fn finish(&mut self) -> SinkResult {
-            self.finished = true;
-            SinkResult::Continue
-        }
-
-        fn abort(&mut self, _reason: AbortReason) {}
-
-        fn is_finished(&self) -> bool {
-            self.finished
-        }
-    }
-
     Engine::start().expect("engine failed to start");
     let script_path = php_script_path("hello.php");
 
@@ -3516,9 +3221,12 @@ fn sink_write_panic_is_contained_and_recorded_on_report() {
 
     // The sink's write runs inside the SAPI unbuffered-write callback, so
     // the panic is contained at that boundary and the request completes.
-    let report =
-        Engine::execute_with_sink(exec, PanickingWriteSink { finished: false })
-            .expect("request should complete despite the sink write panic");
+    let report = Engine::execute_with_sink(
+        exec,
+        RecordingSink::new(Arc::default())
+            .on_write(|| panic!("sink panic: write")),
+    )
+    .expect("request should complete despite the sink write panic");
 
     assert!(
         report
@@ -3773,10 +3481,6 @@ static ENGINE_CASES: &[support::Case] = &[
         host_sink_closed_write_reports_client_closed_and_aborts_sink,
     ),
     (
-        "execute_with_sink_and_options_uses_default_options",
-        execute_with_sink_and_options_uses_default_options,
-    ),
-    (
         "reused_execution_control_returns_error_before_sink_delivery",
         reused_execution_control_returns_error_before_sink_delivery,
     ),
@@ -3791,6 +3495,10 @@ static ENGINE_CASES: &[support::Case] = &[
     (
         "deadline_exceeded_sets_deadline_abort_reason",
         deadline_exceeded_sets_deadline_abort_reason,
+    ),
+    (
+        "a_deadline_passed_during_a_write_stops_the_next_write",
+        a_deadline_passed_during_a_write_stops_the_next_write,
     ),
     (
         "cancel_or_deadline_does_not_skip_request_shutdown",
@@ -3813,6 +3521,10 @@ static ENGINE_CASES: &[support::Case] = &[
         host_sink_abort_finish_reports_sink_failure_and_aborts_sink,
     ),
     (
+        "host_sink_abort_write_reports_sink_failure_and_stops_delivery",
+        host_sink_abort_write_reports_sink_failure_and_stops_delivery,
+    ),
+    (
         "execute_streaming_fastcgi_finish_delivers_pre_finish_output",
         execute_streaming_fastcgi_finish_delivers_pre_finish_output,
     ),
@@ -3827,10 +3539,6 @@ static ENGINE_CASES: &[support::Case] = &[
     (
         "execute_streaming_sink_events_flush_does_not_finish",
         execute_streaming_sink_events_flush_does_not_finish,
-    ),
-    (
-        "execute_stays_buffered_alongside_the_sink_api",
-        execute_stays_buffered_alongside_the_sink_api,
     ),
     ("post_request_works", post_request_works),
     (
@@ -3985,6 +3693,10 @@ static ENGINE_CASES: &[support::Case] = &[
         test_status_codes_and_redirect_location_header,
     ),
     (
+        "nested_output_buffers_reach_the_script_unmixed",
+        nested_output_buffers_reach_the_script_unmixed,
+    ),
+    (
         "test_binary_output_byte_integrity",
         test_binary_output_byte_integrity,
     ),
@@ -4053,5 +3765,5 @@ fn configure_engine() {
 
 #[test]
 fn sapi_cases_run_in_order() {
-    support::run_cases("sapi", ENGINE_CASES, 93, configure_engine);
+    support::run_cases("sapi", ENGINE_CASES, 94, configure_engine);
 }
