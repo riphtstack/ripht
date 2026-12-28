@@ -437,6 +437,63 @@ fn callables_and_static_properties_are_references() {
 }
 
 #[test]
+fn json_requests_name_an_unknown_field_and_list_the_known_ones() {
+    let engine = engine();
+    let refusal = |request: &str| {
+        let response = json(&engine, request.parse().expect("json request"));
+
+        assert_eq!(response["ok"], false, "{request}");
+
+        response["message"]
+            .as_str()
+            .and_then(|message| message.strip_prefix("invalid source query request: "))
+            .unwrap_or_else(|| panic!("{response}"))
+            .to_string()
+    };
+
+    assert_eq!(
+        refusal(r#"{"op":"query_types","root":".","query":{"is_final":true}}"#),
+        "unknown field `is_final`, expected one of `kind`, `name`, `fqn`, `namespace`, `file`, \
+         `abstract`, `final`, `readonly`, `extends`, `implements`, `trait`, `attribute`, \
+         `method`, `property`, `constant`"
+    );
+    assert_eq!(
+        refusal(r#"{"op":"query_types","root":".","query":{"kind":"klass"}}"#),
+        "unknown variant `klass`, expected one of `class`, `interface`, `trait`, `enum`"
+    );
+    assert_eq!(
+        refusal(r#"{"op":"index_project","root":".","include_vendor":true}"#),
+        "unknown field `include_vendor`, expected one of `root`, `vendor_scope`, \
+         `descriptor_fingerprint`"
+    );
+    assert_eq!(
+        refusal(r#"{"op":"parse_file","path":"a.php","vendor_scope":"include"}"#),
+        "unknown field `vendor_scope`, expected `path`"
+    );
+    assert_eq!(
+        refusal(r#"{"op":"parse_source","sorce":"$x"}"#),
+        "unknown field `sorce`, expected one of `source`, `source_hex`, `name`"
+    );
+
+    for op in [
+        "query_declarations",
+        "query_tokens",
+        "query_nodes",
+        "query_references",
+        "query_source_facts",
+    ] {
+        let message = refusal(&format!(
+            r#"{{"op":"{op}","root":".","query":{{"nmae":"x"}}}}"#
+        ));
+
+        assert!(
+            message.starts_with("unknown field `nmae`, expected one of `kind`"),
+            "{op}: {message}"
+        );
+    }
+}
+
+#[test]
 fn projection_records_calls_accesses_and_receivers() {
     let payload = engine().parse(
         br#"namespace App;

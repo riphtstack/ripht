@@ -349,7 +349,7 @@ impl SourceEngine {
 
                 Ok(super::encode_json(&self.parse(&source, name.as_deref())))
             }
-            SourceRequest::ParseFile { path, .. } => self
+            SourceRequest::ParseFile { path } => self
                 .parse_file(Path::new(&path))
                 .map(|value| super::encode_json(&value)),
             SourceRequest::IndexProject {
@@ -456,7 +456,7 @@ impl SourceEngine {
 
                 Ok(super::encode_json(&self.parse(&source, name.as_deref())))
             }
-            SourceRequest::ParseFile { path, .. } => self
+            SourceRequest::ParseFile { path } => self
                 .parse_file(Path::new(&path))
                 .map(|value| super::encode_json(&value)),
             SourceRequest::IndexProject { .. }
@@ -527,7 +527,7 @@ impl ProjectIndex {
     ///
     /// When no types match and a relationship filter (`extends`, `implements`, `trait_name`, or
     /// `attribute`) names a type that is not in this index (for example, an interface inside
-    /// `vendor/` when `include_vendor` is `false`), `warnings` includes a
+    /// `vendor/` with [`VendorScope::Exclude`]), `warnings` includes a
     /// [`TypeQueryWarningRecord`] explaining which target was missing.
     pub fn query_types(&self, query: &TypeQuery) -> TypeQueryPayload {
         let types_by_fqn = self.types_by_fqn();

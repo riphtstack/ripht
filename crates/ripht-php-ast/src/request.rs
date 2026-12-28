@@ -9,9 +9,10 @@ use crate::records::{
 /// A JSON command accepted by [`JsonSourceAdapter`](crate::JsonSourceAdapter).
 ///
 /// Serializes with an `"op"` tag in `snake_case` (for example, `{"op": "parse_source", ...}` or
-/// `{"op": "query_declarations", ...}`).
+/// `{"op": "query_declarations", ...}`). A field that isn't listed here is refused with an error
+/// that names it and lists the ones that exist.
 #[derive(Debug, Deserialize, Serialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SourceRequest {
     /// Parses PHP source passed inline as UTF-8 text or hex-encoded bytes.
     ParseSource {
@@ -26,15 +27,12 @@ pub enum SourceRequest {
     ParseFile {
         /// Filesystem path to the PHP file to parse.
         path: String,
-        /// Accepted for schema compatibility; single-file parsing never scans `vendor/`.
-        #[serde(default)]
-        vendor_scope: VendorScope,
     },
     /// Indexes all PHP files under a project root and returns a summary payload.
     IndexProject {
         /// Path to the PHP project root directory.
         root: String,
-        /// Set to `true` to also index PHP files under `vendor/`.
+        /// `"include"` also indexes PHP files under `vendor/`; `"exclude"` is the default.
         #[serde(default)]
         vendor_scope: VendorScope,
         /// Optional external project fingerprint (such as a Composer lock hash) to invalidate
@@ -46,7 +44,7 @@ pub enum SourceRequest {
     QueryDeclarations {
         /// Path to the PHP project root directory.
         root: String,
-        /// Set to `true` to also index PHP files under `vendor/`.
+        /// `"include"` also indexes PHP files under `vendor/`; `"exclude"` is the default.
         #[serde(default)]
         vendor_scope: VendorScope,
         /// Optional external project fingerprint for cache invalidation.
@@ -60,7 +58,7 @@ pub enum SourceRequest {
     QueryTypes {
         /// Path to the PHP project root directory.
         root: String,
-        /// Set to `true` to also index PHP files under `vendor/`.
+        /// `"include"` also indexes PHP files under `vendor/`; `"exclude"` is the default.
         #[serde(default)]
         vendor_scope: VendorScope,
         /// Optional external project fingerprint for cache invalidation.
@@ -74,7 +72,7 @@ pub enum SourceRequest {
     QueryTokens {
         /// Path to the PHP project root directory.
         root: String,
-        /// Set to `true` to also index PHP files under `vendor/`.
+        /// `"include"` also indexes PHP files under `vendor/`; `"exclude"` is the default.
         #[serde(default)]
         vendor_scope: VendorScope,
         /// Optional external project fingerprint for cache invalidation.
@@ -88,7 +86,7 @@ pub enum SourceRequest {
     QueryNodes {
         /// Path to the PHP project root directory.
         root: String,
-        /// Set to `true` to also index PHP files under `vendor/`.
+        /// `"include"` also indexes PHP files under `vendor/`; `"exclude"` is the default.
         #[serde(default)]
         vendor_scope: VendorScope,
         /// Optional external project fingerprint for cache invalidation.
@@ -102,7 +100,7 @@ pub enum SourceRequest {
     QueryReferences {
         /// Path to the PHP project root directory.
         root: String,
-        /// Set to `true` to also index PHP files under `vendor/`.
+        /// `"include"` also indexes PHP files under `vendor/`; `"exclude"` is the default.
         #[serde(default)]
         vendor_scope: VendorScope,
         /// Optional external project fingerprint for cache invalidation.
@@ -116,7 +114,7 @@ pub enum SourceRequest {
     QuerySourceFacts {
         /// Path to the PHP project root directory.
         root: String,
-        /// Set to `true` to also index PHP files under `vendor/`.
+        /// `"include"` also indexes PHP files under `vendor/`; `"exclude"` is the default.
         #[serde(default)]
         vendor_scope: VendorScope,
         /// Optional external project fingerprint for cache invalidation.
@@ -170,6 +168,7 @@ pub enum SourceRequest {
 /// # fn main() {}
 /// ```
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeclarationQuery {
     /// Exact declaration kind.
     pub kind: Option<DeclarationKind>,
@@ -225,6 +224,7 @@ pub struct DeclarationQuery {
 /// # fn main() {}
 /// ```
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct TypeQuery {
     /// Exact type kind.
     pub kind: Option<TypeKind>,
@@ -269,6 +269,7 @@ pub struct TypeQuery {
 ///
 /// Every `Some(...)` field must match exactly.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct TokenQuery {
     /// Exact Mago lexer token kind string (such as `"Variable"` or `"Identifier"`).
     pub kind: Option<String>,
@@ -286,6 +287,7 @@ pub struct TokenQuery {
 /// `"property-access"`, `"null-safe-property-access"`, `"static-property-access"`,
 /// `"class-constant-access"`).
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct NodeQuery {
     /// Exact syntax node kind.
     pub kind: Option<CodeNodeKind>,
@@ -341,6 +343,7 @@ pub struct NodeQuery {
 /// # fn main() {}
 /// ```
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReferenceQuery {
     /// Exact reference kind.
     pub kind: Option<ReferenceKind>,
@@ -364,6 +367,7 @@ pub struct ReferenceQuery {
 /// `"dispatchable_verb_signature"` (collected when configured on
 /// [`SourceFactPolicy`](crate::SourceFactPolicy)).
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct SourceFactQuery {
     /// Exact fact kind.
     pub kind: Option<SourceFactKind>,
