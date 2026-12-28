@@ -451,9 +451,19 @@ impl From<ProcessIdentityError> for ProcessRegistryError {
 /// - is tracked by its exact [`ProcessIdentity`] rather than a bare PID;
 /// - optionally streams stdout and stderr into a bounded in-memory transcript
 ///   (up to 10,000 lines / 4 MiB) readable via [`Self::read_output`];
-/// - cleans up its entire process group when reaped or when the registry is
-///   dropped (handing off any stubborn children to a background retirement
-///   thread so `Drop` never blocks indefinitely).
+/// - loses its entire process group when it is reaped or when the registry is
+///   dropped. `Drop` sends `SIGKILL` and returns; a background thread reaps.
+///
+/// # When this program ends
+///
+/// Returning from `main`, a panic and [`std::process::exit`] kill every group
+/// this program launched. A signal without a handler, `SIGKILL`, an abort and
+/// `_exit` end the program before it can run any code:
+///
+/// - **Linux** then kills each launched child, but not the processes that child
+///   started. A program with set-user-ID or file capabilities is exempt.
+/// - **macOS** has no such mechanism: every launched group keeps running. Handle
+///   `SIGINT`, `SIGTERM` and `SIGHUP`, and drop the registry before returning.
 ///
 /// # Example
 ///
