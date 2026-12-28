@@ -872,6 +872,71 @@ fn type_query_follows_imported_and_transitive_interfaces() {
 }
 
 #[test]
+fn type_queries_compare_class_names_without_letter_case() {
+    let project = TempDir::new().expect("create project");
+    write_source(
+        project.path(),
+        "src/Types.php",
+        r#"<?php
+        namespace App;
+        interface Boundary {}
+        interface LocalBoundary extends boundary {}
+        trait Shared {}
+        class Base implements LOCALBOUNDARY {}
+        #[\Marker] class Page extends base { use shared; }
+        "#,
+    );
+    let index = engine()
+        .index(project.path(), VendorScope::Exclude, None)
+        .expect("index project");
+    let page = |query: TypeQuery| {
+        index
+            .query_types(&TypeQuery {
+                name: Some("Page".to_string()),
+                ..query
+            })
+            .types
+            .len()
+    };
+
+    assert_eq!(
+        page(TypeQuery {
+            implements: Some("App\\Boundary".to_string()),
+            ..TypeQuery::default()
+        }),
+        1
+    );
+    assert_eq!(
+        page(TypeQuery {
+            extends: Some("App\\Base".to_string()),
+            ..TypeQuery::default()
+        }),
+        1
+    );
+    assert_eq!(
+        page(TypeQuery {
+            trait_name: Some("App\\Shared".to_string()),
+            ..TypeQuery::default()
+        }),
+        1
+    );
+    assert_eq!(
+        page(TypeQuery {
+            attribute: Some("marker".to_string()),
+            ..TypeQuery::default()
+        }),
+        1
+    );
+
+    let known = index.query_types(&TypeQuery {
+        extends: Some("app\\page".to_string()),
+        ..TypeQuery::default()
+    });
+    assert!(known.types.is_empty());
+    assert!(known.warnings.is_empty());
+}
+
+#[test]
 fn type_query_filters_qualities_members_and_file() {
     let project = TempDir::new().expect("create project");
     write_source(

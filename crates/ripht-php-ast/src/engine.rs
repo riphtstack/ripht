@@ -4,8 +4,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use std::collections::BTreeMap;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::num::NonZeroUsize;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -14,6 +12,8 @@ use super::ProjectIndex;
 use super::ProjectSourcePolicy;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::project::ProjectIndexCache;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::query::TypesByName;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::records::{
     DeclarationQueryPayload, NodeQueryPayload, ProjectIndexPayload, ReferenceQueryPayload,
@@ -531,15 +531,19 @@ impl ProjectIndex {
     /// `vendor/` with [`VendorScope::Exclude`]), `warnings` includes a
     /// [`TypeQueryWarningRecord`] explaining which target was missing.
     pub fn query_types(&self, query: &TypeQuery) -> TypeQueryPayload {
-        let types_by_fqn = self.types_by_fqn();
+        let types_by_name = self
+            .types()
+            .iter()
+            .map(|record| (record.fqn.to_ascii_lowercase(), record))
+            .collect::<TypesByName<'_>>();
         let types = self
             .types()
             .iter()
-            .filter(|record| query.matches(record, &types_by_fqn))
+            .filter(|record| query.matches(record, &types_by_name))
             .cloned()
             .collect::<Vec<_>>();
         let warnings = if types.is_empty() {
-            type_query_warnings(query, &types_by_fqn)
+            type_query_warnings(query, &types_by_name)
         } else {
             Vec::new()
         };
@@ -643,13 +647,6 @@ impl ProjectIndex {
 
     fn metadata(&self) -> SourceMetadata {
         SourceMetadata::project(self.revision(), self.fingerprint().to_string())
-    }
-
-    fn types_by_fqn(&self) -> BTreeMap<&str, &super::records::TypeRecord> {
-        self.types()
-            .iter()
-            .map(|record| (record.fqn.as_str(), record))
-            .collect()
     }
 }
 
@@ -811,7 +808,7 @@ pub(crate) fn error_json(message: impl Into<String>) -> String {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn type_query_warnings(
     query: &TypeQuery,
-    types_by_fqn: &BTreeMap<&str, &super::records::TypeRecord>,
+    types_by_name: &TypesByName<'_>,
 ) -> Vec<TypeQueryWarningRecord> {
     [
         (TypeQueryFilter::Extends, query.extends.as_deref()),
@@ -823,7 +820,7 @@ fn type_query_warnings(
     .filter_map(|(filter, target)| {
         let target = target?;
 
-        if target.is_empty() || types_by_fqn.contains_key(target) {
+        if target.is_empty() || types_by_name.contains_key(&target.to_ascii_lowercase()) {
             return None;
         }
 

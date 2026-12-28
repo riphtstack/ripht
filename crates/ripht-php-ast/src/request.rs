@@ -246,7 +246,8 @@ pub struct TypeQuery {
     /// Matches types with (`Some(true)`) or without (`Some(false)`) the `readonly` modifier.
     #[serde(rename = "readonly")]
     pub is_readonly: Option<bool>,
-    /// Matches types that directly extend this fully qualified parent class or interface.
+    /// Matches types that directly extend this fully qualified parent class or interface. This and
+    /// the three filters below ignore letter case, as PHP does for class names.
     pub extends: Option<String>,
     /// Matches types that implement this fully qualified interface directly or transitively
     /// through parent classes or parent interfaces in the index.
