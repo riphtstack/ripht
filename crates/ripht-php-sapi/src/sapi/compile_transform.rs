@@ -163,17 +163,26 @@ impl CompileTransforms {
         });
     }
 
-    /// Every transform's name and cache key in order, each after its length, or
-    /// `None` without a transform.
+    /// Every transform's `name@cache_key` in order, with a NUL between them, or
+    /// `None` without a transform. A backslash marks an `@` or a NUL that is
+    /// part of a name or a key.
     pub(crate) fn identity(&self) -> Option<String> {
-        let identity = self
+        let escaped = |text: &str| {
+            text.replace('\\', r"\\")
+                .replace('@', r"\@")
+                .replace('\0', r"\0")
+        };
+        let identities = self
             .0
             .iter()
-            .flat_map(|transform| [&transform.name, &transform.cache_key])
-            .map(|text| format!("{}:{text}", text.len()))
-            .collect::<String>();
+            .map(|transform| {
+                let name = escaped(&transform.name);
+                let cache_key = escaped(&transform.cache_key);
+                format!("{name}@{cache_key}")
+            })
+            .collect::<Vec<_>>();
 
-        (!identity.is_empty()).then_some(identity)
+        (!identities.is_empty()).then(|| identities.join("\0"))
     }
 
     /// Runs each transform on the source the one before it returned.
@@ -374,10 +383,9 @@ mod tests {
                 .expect("an identity")
         };
 
-        assert_ne!(
-            identity(vec![Named("a", "1"), Named("b", "2")]),
-            identity(vec![Named("a", "1\0b@2")])
-        );
+        let two = identity(vec![Named("a", "1"), Named("b", "2")]);
+        assert_eq!(two, "a@1\0b@2");
+        assert_ne!(two, identity(vec![Named("a", "1\0b@2")]));
         assert_ne!(
             identity(vec![Named("a@1", "2")]),
             identity(vec![Named("a", "1@2")])
