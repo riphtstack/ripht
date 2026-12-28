@@ -132,8 +132,11 @@ impl From<ProcessIdentityError> for ProcessTopologyError {
 ///
 /// Use `ProcessTopology` when you need to remember a worker tree and later
 /// check which members are still alive, sample resource usage, or signal every
-/// surviving member during teardown. Every lookup and signal revalidates each
-/// member's start token so a recycled PID is never signaled by mistake.
+/// surviving member during teardown. Every lookup and signal checks each
+/// member's start token first, so a PID that names another process by then is
+/// left alone. Linux and Windows hold on to the checked process while they
+/// signal it. macOS can't: a PID recycled between the check and the signal
+/// would still be signaled.
 #[derive(Clone, Debug)]
 pub struct ProcessTopology {
     root: ProcessIdentity,
