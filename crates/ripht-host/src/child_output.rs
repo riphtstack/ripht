@@ -55,7 +55,7 @@
 //! # }
 //! ```
 
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -92,29 +92,10 @@ pub fn set_nonblocking(output: &impl AsRawFd) -> std::io::Result<()> {
     Ok(())
 }
 
-fn close_on_exec(descriptor: &impl AsRawFd) -> std::io::Result<()> {
-    let raw = descriptor.as_raw_fd();
-
-    // SAFETY: `raw` is borrowed from a live descriptor and `F_GETFD` neither
-    // mutates memory nor transfers ownership.
-    let flags = unsafe { libc::fcntl(raw, libc::F_GETFD) };
-    if flags == -1 {
-        return Err(std::io::Error::last_os_error());
-    }
-
-    // SAFETY: the descriptor remains owned by `descriptor`; this adds only the
-    // close-on-exec flag.
-    if unsafe { libc::fcntl(raw, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == -1 {
-        return Err(std::io::Error::last_os_error());
-    }
-
-    Ok(())
-}
-
 /// A one-way cancellation signal that wakes reader threads parked in
 /// [`wait_for_output`].
 ///
-/// Once [`CancelSignal::signal`] is called (or the `Cancel` value is dropped), every
+/// Once [`CancelSignal::signal`] is called (or the `CancelSignal` is dropped), every
 /// existing and future [`CancelWatch`] created from it immediately reports
 /// [`OutputWait::Canceled`]. Under the hood this uses a close-on-exec Unix pipe
 /// whose written byte is never drained, so cancellation stays latched for all
@@ -149,24 +130,13 @@ impl CancelSignal {
     /// Returns an operating-system error if the underlying pipe cannot be
     /// created or configured.
     pub fn open() -> std::io::Result<Self> {
-        let mut ends = [0 as RawFd; 2];
-
-        // SAFETY: `pipe` writes exactly two descriptors into this two-element
-        // array when it succeeds.
-        if unsafe { libc::pipe(ends.as_mut_ptr()) } == -1 {
-            return Err(std::io::Error::last_os_error());
-        }
-
-        // SAFETY: a successful `pipe` returns two fresh descriptors with sole
-        // ownership, which transfers directly into these `OwnedFd` values.
-        let (read, write) =
-            unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
-
-        close_on_exec(&read)?;
-        close_on_exec(&write)?;
+        let (read, write) = std::io::pipe()?;
         set_nonblocking(&write)?;
 
-        Ok(Self { read, write })
+        Ok(Self {
+            read: read.into(),
+            write: write.into(),
+        })
     }
 
     /// Creates an independent [`CancelWatch`] for a reader thread.
@@ -295,10 +265,6 @@ pub enum ThreadWait {
 /// called. Because handles are borrowed rather than consumed, any thread that
 /// finishes can be joined afterward while stuck threads remain inspectable.
 pub fn wait_for_threads<T>(threads: &[thread::JoinHandle<T>], deadline: Instant) -> ThreadWait {
-    if threads.iter().all(thread::JoinHandle::is_finished) {
-        return ThreadWait::Finished;
-    }
-
     loop {
         if threads.iter().all(thread::JoinHandle::is_finished) {
             return ThreadWait::Finished;
