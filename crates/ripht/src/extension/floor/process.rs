@@ -500,8 +500,8 @@ pub struct ChildBoot {
 impl ChildBoot {
     /// Creates a child boot configuration starting from the Composer autoload
     /// file at `autoload` and invoking the public static PHP method `entry`
-    /// (`Namespace\Class::method`) for each child task (default `max_active = 8`,
-    /// `prespawn = 0`).
+    /// (`Class::method` or `Namespace\Class::method`, with or without a leading
+    /// `\`) for each child task (default `max_active = 8`, `prespawn = 0`).
     pub fn new(autoload: impl Into<PathBuf>, entry: impl Into<String>) -> Self {
         Self {
             autoload: autoload.into(),
@@ -513,11 +513,11 @@ impl ChildBoot {
         }
     }
 
-    /// Returns whether `entry` matches the `Class::method` or
-    /// `Namespace\Class::method` form expected by [`ChildBoot::new`].
+    /// Returns whether [`ChildBoot::new`] can take `entry`: a class and a method
+    /// that PHP can declare. `self`, `static` and `parent` name no class here.
     #[must_use]
     pub fn is_valid_entry(entry: &str) -> bool {
-        fork::valid_entry(entry)
+        fork::checked_entry(entry).is_ok()
     }
 
     /// Requires a PHP bootstrap script after loading the autoloader and before
@@ -587,9 +587,15 @@ impl ChildBoot {
         if self.prespawn > most {
             return Err(invalid(&format!("prespawn must be at most {most}")));
         }
-        if !fork::valid_entry(&self.entry) {
-            return Err(invalid("expected Class::method"));
-        }
+        self.entry = match fork::checked_entry(&self.entry) {
+            Ok(entry) => entry.to_owned(),
+            Err(problem) => {
+                return Err(invalid(&format!(
+                    "the entry `{}` can't run: {problem}. Name a public static method as Class::method or Namespace\\Class::method",
+                    self.entry
+                )));
+            }
+        };
         Ok(self)
     }
 
@@ -761,9 +767,58 @@ mod windows_tests {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::path::Path;
     use std::time::Duration;
 
-    use super::{EngineProcess, EngineProcessError, checked_cleanup_bound, checked_stop_bound};
+    use super::{
+        ChildBoot, EngineProcess, EngineProcessError, checked_cleanup_bound, checked_stop_bound,
+    };
+
+    fn resolved_entry(entry: &str) -> Result<String, String> {
+        ChildBoot::new("vendor/autoload.php", entry)
+            .resolve(Path::new("/app"), false)
+            .map(|boot| boot.entry)
+            .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn a_child_entry_is_a_class_and_a_method() {
+        for entry in ["Task::run", r"App\Task::run", r"App\Tâche::list"] {
+            assert!(ChildBoot::is_valid_entry(entry), "{entry}");
+            assert_eq!(resolved_entry(entry).as_deref(), Ok(entry));
+        }
+        assert!(ChildBoot::is_valid_entry(r"\App\Task::run"));
+        assert_eq!(
+            resolved_entry(r"\App\Task::run").as_deref(),
+            Ok(r"App\Task::run")
+        );
+    }
+
+    #[test]
+    fn a_child_entry_php_cannot_call_is_refused_by_name() {
+        for entry in [
+            "",
+            "run",
+            "Task",
+            "Task::",
+            "::run",
+            r"\\App\Task::run",
+            r"App\\Task::run",
+            "Task::run::now",
+            "Task::1st",
+            "self::run",
+            "Static::run",
+            "PARENT::run",
+        ] {
+            assert!(!ChildBoot::is_valid_entry(entry), "{entry}");
+            let refusal = resolved_entry(entry).expect_err("refused");
+            assert!(
+                refusal.contains(&format!("`{entry}`"))
+                    && refusal.contains(r"Namespace\Class::method"),
+                "{refusal}"
+            );
+        }
+    }
 
     #[test]
     fn the_default_stop_bound_is_two_seconds() {

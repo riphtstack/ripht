@@ -31,6 +31,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use ripht_php_sapi::native::{class_name_problem, is_php_identifier};
 use ripht_php_sapi::{CliRequest, Engine, SapiConfig};
 
 use super::Floor;
@@ -211,18 +212,22 @@ struct Program {
     max_active: Option<usize>,
 }
 
-pub(super) fn valid_entry(entry: &str) -> bool {
-    fn identifier(name: &str) -> bool {
-        let mut bytes = name.bytes();
-        bytes
-            .next()
-            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-            && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+/// `entry` without its optional leading `\`, or why no child can call it.
+pub(super) fn checked_entry(entry: &str) -> Result<&str, &'static str> {
+    let entry = entry.strip_prefix('\\').unwrap_or(entry);
+    let (class, method) = entry.split_once("::").ok_or("it has no `::`")?;
+
+    if let Some(problem) = class_name_problem(class.as_bytes()) {
+        return Err(problem);
     }
-    entry.len() <= MAX_ENTRY_LENGTH
-        && entry
-            .split_once("::")
-            .is_some_and(|(class, method)| class.split('\\').all(identifier) && identifier(method))
+    if !is_php_identifier(method.as_bytes()) {
+        return Err("the method name is not a PHP identifier");
+    }
+    if entry.len() > MAX_ENTRY_LENGTH {
+        return Err("it is too long");
+    }
+
+    Ok(entry)
 }
 
 pub(crate) fn set_boot(state: &ForkState, boot: process::ChildBoot) -> bool {
@@ -818,7 +823,7 @@ fn parse_body(body: &[u8]) -> Result<Preamble, PreambleError> {
     let (bootstrap, rest) = take_field(rest, MAX_AUTOLOAD_LENGTH - autoload.len())?;
     let (entry, rest) = take_field(rest, MAX_ENTRY_LENGTH)?;
     let entry = text(entry)?;
-    if !valid_entry(&entry) {
+    if checked_entry(&entry).is_err() {
         return Err(PreambleError::Layout);
     }
     let (max_active, rest) = rest.split_first_chunk::<4>().ok_or(PreambleError::Layout)?;
