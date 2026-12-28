@@ -561,6 +561,16 @@ fn a_passed_deadline_still_reports_a_wake_and_waiting_input() -> io::Result<()> 
 }
 
 #[test]
+fn a_deadline_years_ahead_is_accepted() -> io::Result<()> {
+    let mut fixture = PtyChild::spawn("far-deadline", 24, 80)?;
+
+    fixture.wait_for("WAIT Woken")?;
+    assert!(fixture.wait_for_exit()?.success());
+
+    Ok(())
+}
+
+#[test]
 fn a_key_pressed_after_a_wake_is_read_at_once() -> io::Result<()> {
     let mut fixture = PtyChild::spawn("wake-then-key", 24, 80)?;
 
@@ -748,6 +758,7 @@ fn run_fixture(mode: &str) -> io::Result<()> {
         "probe" => probe(),
         "events" => events(),
         "passed-deadline" => passed_deadline(),
+        "far-deadline" => far_deadline(),
         "wake-then-key" => wake_then_key(),
         "key-then-wake" => key_then_wake(),
         "many-wakes" => many_wakes(),
@@ -898,6 +909,19 @@ fn passed_deadline() -> io::Result<()> {
             _ => thread::sleep(Duration::from_millis(5)),
         }
     }
+}
+
+fn far_deadline() -> io::Result<()> {
+    let mut input = configured_input()?;
+    let years_ahead = Instant::now() + Duration::from_secs(4_000 * 24 * 60 * 60);
+
+    input.waker().wake().map_err(io::Error::other)?;
+    println!(
+        "WAIT {:?}",
+        input.wait(Some(years_ahead)).map_err(io::Error::other)?
+    );
+
+    io::stdout().flush()
 }
 
 fn wake_then_key() -> io::Result<()> {

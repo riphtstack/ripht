@@ -22,9 +22,9 @@ use crate::event::normalize_event;
 use crate::sys;
 use crate::{RawMode, TerminalControlError, TerminalEvent};
 
-/// Longest portable finite wait before the platform-reserved Windows `INFINITE` value.
-/// External wakes end it immediately; it is not a recurring input poll.
-const INDEFINITE_WAIT: Duration = Duration::from_millis(u32::MAX as u64 - 1);
+/// The longest one poll may take, about 49 days. Windows reserves the next value for `INFINITE`, and
+/// macOS refuses a poll of more than about 1,157 days.
+const LONGEST_POLL: Duration = Duration::from_millis(u32::MAX as u64 - 1);
 
 bitflags::bitflags! {
     /// Optional terminal reporting modes enabled for a [`TerminalInput`] session.
@@ -448,9 +448,10 @@ impl TerminalInput {
         }
 
         loop {
-            let timeout = deadline.map_or(INDEFINITE_WAIT, |deadline| {
-                deadline.saturating_duration_since(Instant::now())
-            });
+            let started = Instant::now();
+            let longest = started + LONGEST_POLL;
+            let poll_end = deadline.map_or(longest, |deadline| deadline.min(longest));
+            let timeout = poll_end.saturating_duration_since(started);
             let available = match crossterm::event::poll(timeout) {
                 Ok(available) => available,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {
@@ -461,12 +462,10 @@ impl TerminalInput {
             if !available {
                 let woken = self.waker.woken.swap(false, Ordering::Acquire);
 
-                return Ok(match deadline {
-                    Some(deadline) if !woken && Instant::now() >= deadline => {
-                        TerminalInputWait::Deadline
-                    }
-                    _ => TerminalInputWait::Woken,
-                });
+                match outcome_without_event(woken, Instant::now(), poll_end, deadline) {
+                    Some(outcome) => return Ok(outcome),
+                    None => continue,
+                }
             }
 
             let event = match crossterm::event::read() {
@@ -590,6 +589,25 @@ impl Drop for TerminalInput {
     }
 }
 
+/// What a poll that found no event means for the wait, or `None` to poll again because only the
+/// longest poll ran out.
+fn outcome_without_event(
+    woken: bool,
+    now: Instant,
+    poll_end: Instant,
+    deadline: Option<Instant>,
+) -> Option<TerminalInputWait> {
+    if woken {
+        return Some(TerminalInputWait::Woken);
+    }
+
+    if deadline.is_some_and(|deadline| now >= deadline) {
+        return Some(TerminalInputWait::Deadline);
+    }
+
+    (now < poll_end).then_some(TerminalInputWait::Woken)
+}
+
 #[cfg(unix)]
 fn needs_control_terminal(config: TerminalInputConfig) -> bool {
     !config.modes().is_empty() || !config.keyboard().is_empty()
@@ -613,4 +631,36 @@ fn ensure_supported_config(config: TerminalInputConfig) -> Result<(), TerminalIn
     let _ = config;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_longest_poll_running_out_polls_again() {
+        let poll_end = Instant::now() + LONGEST_POLL;
+        let later = poll_end + Duration::from_secs(1);
+        let earlier = poll_end - Duration::from_secs(1);
+
+        for deadline in [None, Some(later)] {
+            assert_eq!(
+                outcome_without_event(false, poll_end, poll_end, deadline),
+                None
+            );
+            assert_eq!(
+                outcome_without_event(true, poll_end, poll_end, deadline),
+                Some(TerminalInputWait::Woken)
+            );
+            assert_eq!(
+                outcome_without_event(false, earlier, poll_end, deadline),
+                Some(TerminalInputWait::Woken)
+            );
+        }
+
+        assert_eq!(
+            outcome_without_event(false, later, poll_end, Some(later)),
+            Some(TerminalInputWait::Deadline)
+        );
+    }
 }
