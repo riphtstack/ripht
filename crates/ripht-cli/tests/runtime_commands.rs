@@ -14,7 +14,7 @@ use serde_json::Value;
 mod support;
 
 use support::{
-    TempDirectory, install_unselected_generation, json_report, open_store, tempdir,
+    TempDirectory, install_unselected_build, json_report, open_store, tempdir,
     write_bundle_with_worker_binary, write_variant_bundle,
 };
 
@@ -239,7 +239,7 @@ fn a_failed_worker_probe_leaves_the_default_and_project_pin_unchanged() {
             .success()
     );
 
-    let id = install_unselected_generation(&fixture.store(), |tree| {
+    let id = install_unselected_build(&fixture.store(), |tree| {
         write_variant_bundle(tree, "probe-fails")
     });
     let store = open_store(&fixture.store()).unwrap();
@@ -295,10 +295,8 @@ fn add_accepts_a_release_archive_and_reuses_the_same_build() {
 fn clean_keeps_named_builds_and_previews_collection() {
     let fixture = Fixture::new();
     let store_path = fixture.store();
-    let named =
-        install_unselected_generation(&store_path, |tree| write_variant_bundle(tree, "named"));
-    let unused =
-        install_unselected_generation(&store_path, |tree| write_variant_bundle(tree, "unused"));
+    let named = install_unselected_build(&store_path, |tree| write_variant_bundle(tree, "named"));
+    let unused = install_unselected_build(&store_path, |tree| write_variant_bundle(tree, "unused"));
     let store = open_store(&store_path).unwrap();
     store
         .name_build(&BuildName::parse("maple").unwrap(), &named)
@@ -333,7 +331,7 @@ fn builds_uses_the_configured_store_and_a_flag_can_override_it() {
     let root = fixture.root.path();
     let config = root.join("ripht.toml");
     let custom = root.join("custom");
-    let id = install_unselected_generation(&custom, |tree| write_variant_bundle(tree, "custom"));
+    let id = install_unselected_build(&custom, |tree| write_variant_bundle(tree, "custom"));
     fs::write(&config, "[build]\nstore = 'custom'\n").unwrap();
     let reply = fixture.json(&["builds"], true);
     assert_eq!(reply["data"]["stored_builds"][0]["build_id"], id.as_str());
@@ -368,9 +366,8 @@ fn a_staged_build_requires_a_valid_artifact() {
 fn builds_follows_ripht_home_across_projects() {
     let fixture = Fixture::new();
     let home_store = fixture.root.path().join(".ripht/builds");
-    let default =
-        install_unselected_generation(&home_store, |tree| write_variant_bundle(tree, "home"));
-    let relocated = install_unselected_generation(&fixture.store(), |tree| {
+    let default = install_unselected_build(&home_store, |tree| write_variant_bundle(tree, "home"));
+    let relocated = install_unselected_build(&fixture.store(), |tree| {
         write_variant_bundle(tree, "relocated")
     });
 
@@ -397,7 +394,7 @@ fn builds_follows_ripht_home_across_projects() {
 #[test]
 fn clean_keeps_the_build_serve_is_using_until_serve_exits() {
     let fixture = Fixture::new();
-    let id = install_unselected_generation(&fixture.store(), |tree| {
+    let id = install_unselected_build(&fixture.store(), |tree| {
         write_bundle_with_worker_binary(tree, Path::new(env!("CARGO_BIN_EXE_ripht")), PHP_VERSION);
     });
     let root = fixture.root.path();
@@ -447,7 +444,7 @@ fn clean_keeps_the_build_serve_is_using_until_serve_exits() {
 #[test]
 fn builds_verify_reports_that_php_build_files_have_changed() {
     let fixture = Fixture::new();
-    let id = install_unselected_generation(&fixture.store(), |tree| {
+    let id = install_unselected_build(&fixture.store(), |tree| {
         write_variant_bundle(tree, "original")
     });
     let marker = fixture
@@ -589,7 +586,7 @@ fn killing_add_during_its_worker_probe_leaves_installed_builds_unchanged() {
     };
     let fixture = Fixture::new();
     let root = fixture.root.path();
-    install_unselected_generation(&fixture.store(), |tree| {
+    install_unselected_build(&fixture.store(), |tree| {
         write_variant_bundle(tree, "installed")
     });
     let before = fixture.json(&["builds"], true);

@@ -64,8 +64,7 @@ impl Drop for TempDirectory {
         reason = "Test fixture reports cleanup failures"
     )]
     fn drop(&mut self) {
-        let Err(error) =
-            make_directories_writable(&self.0).and_then(|()| fs::remove_dir_all(&self.0))
+        let Err(error) = make_tree_writable(&self.0).and_then(|()| fs::remove_dir_all(&self.0))
         else {
             return;
         };
@@ -154,16 +153,16 @@ pub fn external_file(variable: &str, name: &str) -> Option<PathBuf> {
 fn on_path(path: &OsStr, name: &str) -> Option<PathBuf> {
     std::env::split_paths(path)
         .map(|directory| directory.join(name))
-        .find(|candidate| fs::metadata(candidate).is_ok_and(|metadata| runs(&metadata)))
+        .find(|candidate| fs::metadata(candidate).is_ok_and(|metadata| is_executable(&metadata)))
 }
 
 #[cfg(unix)]
-fn runs(metadata: &fs::Metadata) -> bool {
+fn is_executable(metadata: &fs::Metadata) -> bool {
     metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
 }
 
 #[cfg(windows)]
-fn runs(metadata: &fs::Metadata) -> bool {
+fn is_executable(metadata: &fs::Metadata) -> bool {
     metadata.is_file()
 }
 
@@ -196,7 +195,7 @@ fn found_or_required(
 /// Gives the owner write access to every directory: a Unix generation freezes
 /// its directories.
 #[cfg(unix)]
-fn make_directories_writable(path: &Path) -> io::Result<()> {
+fn make_tree_writable(path: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
 
     if !metadata.is_dir() {
@@ -209,7 +208,7 @@ fn make_directories_writable(path: &Path) -> io::Result<()> {
     fs::set_permissions(path, permissions)?;
 
     for entry in fs::read_dir(path)? {
-        make_directories_writable(&entry?.path())?;
+        make_tree_writable(&entry?.path())?;
     }
 
     Ok(())
@@ -218,12 +217,12 @@ fn make_directories_writable(path: &Path) -> io::Result<()> {
 /// Clears the read-only attribute from every file: a Windows generation freezes
 /// its files.
 #[cfg(windows)]
-fn make_directories_writable(path: &Path) -> io::Result<()> {
+fn make_tree_writable(path: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
 
     if metadata.is_dir() {
         for entry in fs::read_dir(path)? {
-            make_directories_writable(&entry?.path())?;
+            make_tree_writable(&entry?.path())?;
         }
     } else if metadata.is_file() {
         let mut permissions = metadata.permissions();
@@ -240,7 +239,7 @@ fn make_directories_writable(path: &Path) -> io::Result<()> {
 }
 
 /// The structural check `ripht` applies to every generation: it loads as a runtime bundle.
-pub fn load_bundle(path: &Path) -> Result<(), PhpBuildError> {
+pub fn ensure_php_build(path: &Path) -> Result<(), PhpBuildError> {
     PhpBuild::open(path).map(|_| ())
 }
 
@@ -251,7 +250,7 @@ pub type FixtureStore = BuildStore<fn(&Path) -> Result<(), PhpBuildError>>;
     allow(clippy::result_large_err, reason = "tests unwrap the store's error")
 )]
 pub fn open_store(root: &Path) -> Result<FixtureStore, BuildStoreError<PhpBuildError>> {
-    let validator: fn(&Path) -> Result<(), PhpBuildError> = load_bundle;
+    let validator: fn(&Path) -> Result<(), PhpBuildError> = ensure_php_build;
 
     BuildStore::open(root, validator)
 }
@@ -259,7 +258,7 @@ pub fn open_store(root: &Path) -> Result<FixtureStore, BuildStoreError<PhpBuildE
 /// Builds a generation with `write` in a scratch directory and installs it into
 /// the store at `store` through a real [`BuildStore`], so the result is a
 /// content-addressed, frozen generation.
-pub fn install_generation<E: Debug + std::fmt::Display>(
+pub fn install_build<E: Debug + std::fmt::Display>(
     store: &Path,
     validator: impl Fn(&Path) -> Result<(), E>,
     activation: Option<BuildActivationMode>,
@@ -285,18 +284,18 @@ pub fn install_generation<E: Debug + std::fmt::Display>(
 }
 
 /// Installs the generation `write` builds and makes it current.
-pub fn install_current_generation(store: &Path, write: impl FnOnce(&Path)) -> BuildId {
-    install_generation(
+pub fn install_current_build(store: &Path, write: impl FnOnce(&Path)) -> BuildId {
+    install_build(
         store,
-        load_bundle,
+        ensure_php_build,
         Some(BuildActivationMode::ReplaceCurrent),
         write,
     )
 }
 
 /// Installs the generation `write` builds and leaves `current` alone.
-pub fn install_unselected_generation(store: &Path, write: impl FnOnce(&Path)) -> BuildId {
-    install_generation(store, load_bundle, None, write)
+pub fn install_unselected_build(store: &Path, write: impl FnOnce(&Path)) -> BuildId {
+    install_build(store, ensure_php_build, None, write)
 }
 
 /// A generation whose tree digest depends on `variant`.

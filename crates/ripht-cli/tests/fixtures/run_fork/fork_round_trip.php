@@ -7,7 +7,7 @@ declare(strict_types=1);
  * wire minted here, read the child's one reply frame, reap the child, and print
  * what both sides saw as JSON.
  */
-function read_exact(int $handle, int $length): ?string
+function readExact(int $handle, int $length): ?string
 {
     $buffer = '';
 
@@ -49,8 +49,8 @@ while ($frame !== '') {
     $frame = substr($frame, $written['written']);
 }
 
-$prefix = read_exact($run['handle'], 4);
-$reply = $prefix === null ? null : read_exact($run['handle'], unpack('N', $prefix)[1]);
+$prefix = readExact($run['handle'], 4);
+$reply = $prefix === null ? null : readExact($run['handle'], unpack('N', $prefix)[1]);
 
 pcntl_waitpid($run['pid'], $status);
 

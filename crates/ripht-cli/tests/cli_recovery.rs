@@ -11,8 +11,8 @@ use serde_json::json;
 
 mod support;
 use support::{
-    install_unselected_generation, isolated_command, json_report, open_store, ripht_command,
-    tempdir, write_bundle_with_worker_binary,
+    install_unselected_build, isolated_command, json_report, open_store, ripht_command, tempdir,
+    write_bundle_with_worker_binary,
 };
 
 const LAUNCHER: &str = env!("CARGO_BIN_EXE_ripht");
@@ -32,7 +32,7 @@ fn global_selection_uses_home_or_the_environment_store() {
     .unwrap();
     let name = BuildName::parse("cedar").unwrap();
     for store in [&store, &project_store] {
-        let id = install_unselected_generation(store, |bundle| {
+        let id = install_unselected_build(store, |bundle| {
             write_bundle_with_worker_binary(bundle, Path::new(LAUNCHER), PHP_VERSION);
         });
         open_store(store).unwrap().name_build(&name, &id).unwrap();
@@ -268,7 +268,7 @@ fn a_same_schema_release_upgrade_refreshes_the_installed_worker() {
     let old_launcher = installed.join("ripht");
     fs::copy(env!("CARGO_BIN_EXE_ripht-cli-test-worker"), &old_launcher).unwrap();
     let store = home.join("builds");
-    let old = install_unselected_generation(&store, |bundle| {
+    let old = install_unselected_build(&store, |bundle| {
         write_bundle_with_worker_binary(bundle, &old_launcher, PHP_VERSION);
     });
     let builds = open_store(&store).unwrap();
@@ -303,7 +303,7 @@ fn setup_keeps_a_custom_build_until_replacement_is_requested() {
     let root = tempdir().unwrap();
     let home = root.path().join("home");
     let store = home.join("builds");
-    let old = install_unselected_generation(&store, |bundle| {
+    let old = install_unselected_build(&store, |bundle| {
         write_bundle_with_worker_binary(
             bundle,
             Path::new(env!("CARGO_BIN_EXE_ripht-cli-test-worker")),

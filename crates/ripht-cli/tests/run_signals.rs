@@ -5,7 +5,7 @@
 //! clean up after reading the first signal. The process still exits by the
 //! signal. A second signal or an expired cleanup deadline forces the exit.
 //!
-//! Each case waits for the script to print `READY` on stderr before signalling,
+//! Each case waits for the script to print `READY` on stderr before signaling,
 //! so the signal lands while PHP runs. A process that exits by a signal shows
 //! it as `ExitStatus::signal()`, the way a shell reports `128 + n`.
 

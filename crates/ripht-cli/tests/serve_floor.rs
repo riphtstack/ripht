@@ -34,7 +34,7 @@ use ripht_php_protocol::{
 };
 use serde_json::Value;
 
-use support::{TempDirectory, install_current_generation, json_report, tempdir};
+use support::{TempDirectory, install_current_build, json_report, tempdir};
 
 /// How long `ripht serve` may take to report its listener, worker start included.
 const READY_BOUND: Duration = Duration::from_secs(60);
@@ -158,7 +158,7 @@ impl Fixture {
         let app = temp.path().join("app");
         let composer = temp.path().join("composer");
 
-        install_current_generation(&store, |generation| {
+        install_current_build(&store, |generation| {
             support::write_bundle_with_worker_binary(generation, worker, php_version);
         });
 

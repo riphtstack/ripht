@@ -438,7 +438,7 @@ fn ctrl_break_drains_the_request_in_flight() {
     let held = server.hold();
 
     server.ctrl_break();
-    server.draining();
+    server.wait_until_draining();
     server.release();
 
     assert_eq!(
@@ -464,7 +464,7 @@ fn a_second_ctrl_c_stops_at_once() {
     let held = server.hold();
 
     server.send("ctrl-c");
-    server.draining();
+    server.wait_until_draining();
     server.send("ctrl-c");
 
     server.exit_within(CLOSE_BOUND);
@@ -495,7 +495,7 @@ fn closing_the_console_answers_the_request_in_flight() {
         eprintln!("serve_windows: skipped closing: the server's console has no window to close");
         return;
     }
-    server.draining();
+    server.wait_until_draining();
     server.release();
 
     assert_eq!(
@@ -613,11 +613,11 @@ impl Server {
             app: app.to_path_buf(),
             log,
         };
-        server.ready();
+        server.wait_until_ready();
         server
     }
 
-    fn ready(&mut self) {
+    fn wait_until_ready(&mut self) {
         let deadline = Instant::now() + DEADLINE;
         loop {
             let answer = get(self.address, "/");
@@ -655,7 +655,7 @@ impl Server {
     }
 
     /// Waits until the server stops accepting, as it does once it begins to stop.
-    fn draining(&self) {
+    fn wait_until_draining(&self) {
         let deadline = Instant::now() + DEADLINE;
         while TcpStream::connect_timeout(&self.address, Duration::from_millis(200)).is_ok() {
             assert!(
