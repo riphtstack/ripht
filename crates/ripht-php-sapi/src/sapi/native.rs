@@ -970,16 +970,11 @@ impl<'frame> Call<'frame> {
     /// ```
     pub fn request_state<T: Any + Send + Sync>(&self) -> Option<&T> {
         // SAFETY: `Call` exists only while `invoke` holds the engine entry for
-        // this native callback, so access to the request context is serialized.
-        let context = unsafe { super::callbacks::get_context()? };
-
-        // SAFETY: `context` is the boxed `ServerContext` the executor installed
-        // for the active request. Teardown reclaims it only after
-        // `php_request_shutdown`, which cannot begin while this call's frame is
-        // on PHP's stack, and the state lives in `Arc` allocations the context
-        // owns, not in the struct other callbacks borrow mutably. The returned
-        // borrow is bounded by `&self`, which `invoke` confines to the handler.
-        unsafe { (*context).request_state::<T>() }
+        // this native callback, and the returned borrow is bounded by `&self`,
+        // which `invoke` confines to the handler. Teardown reclaims the context
+        // only after `php_request_shutdown`, which cannot begin while this
+        // call's frame is on PHP's stack.
+        unsafe { super::callbacks::get_context() }?.request_state::<T>()
     }
 
     /// Returns how much time PHP's `max_execution_time` timer has left for the

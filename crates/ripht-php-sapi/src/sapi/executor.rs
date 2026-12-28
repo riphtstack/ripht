@@ -5,7 +5,7 @@
 //! `php_request_shutdown`.
 
 use std::any::TypeId;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{CString, c_int};
 use std::path::Path;
 use std::rc::Rc;
@@ -452,9 +452,9 @@ impl Executor {
 
             Self::apply_ini_overrides(&*ctx_ptr)?;
             Self::register_cli_file_handles();
-            Self::run_script(&script_cstr, ctx_ptr)?;
+            Self::run_script(&script_cstr, &*ctx_ptr)?;
 
-            let (mut server_ctx, exit_status) = guard.finish();
+            let (server_ctx, exit_status) = guard.finish();
             server_ctx.finalize_response();
 
             Ok((*server_ctx).into_result(exit_status, Vec::new()))
@@ -553,13 +553,13 @@ impl Executor {
             #[cfg(feature = "tracing")]
             trace!("Executing script");
 
-            Self::run_script(&script_cstr, ctx_ptr)?;
+            Self::run_script(&script_cstr, &*ctx_ptr)?;
             (*ctx_ptr).observe_control_state();
 
             #[cfg(feature = "tracing")]
             trace!("Shutting down request");
 
-            let (mut server_ctx, exit_status) = guard.finish();
+            let (server_ctx, exit_status) = guard.finish();
             let success = exit_status == 0;
 
             server_ctx.finalize_response();
@@ -598,18 +598,12 @@ impl Executor {
         let strings = ctx.take_request_strings()?;
         let script_path = ctx.script_path.clone();
 
-        let hooks = Rc::new(RefCell::new(hooks));
-        hooks
-            .borrow_mut()
-            .on_context_created();
+        let hooks = Rc::new(SharedHooks::new(hooks));
+        hooks.call(H::on_context_created);
 
         let mut server_ctx = ServerContext::from_context(ctx, strings);
         let flush_hooks = Rc::clone(&hooks);
-        server_ctx.set_flush_callback(move || {
-            flush_hooks
-                .borrow_mut()
-                .on_flush();
-        });
+        server_ctx.set_flush_callback(move || flush_hooks.flush());
 
         // SAFETY: Same ownership transfer pattern as execute_streaming. Host
         // hook methods run inside the raw-pointer window; the guard restores
@@ -622,9 +616,7 @@ impl Executor {
             let mut guard = RequestGuard::new(ctx_ptr);
             guard.trace_request(&trace_scope);
 
-            hooks
-                .borrow_mut()
-                .on_request_starting();
+            hooks.call(H::on_request_starting);
 
             #[cfg(feature = "tracing")]
             trace!("Starting PHP request");
@@ -641,25 +633,17 @@ impl Executor {
             Self::apply_ini_overrides(&*ctx_ptr)?;
             Self::register_cli_file_handles();
 
-            hooks
-                .borrow_mut()
-                .on_request_started();
-            hooks
-                .borrow_mut()
-                .on_script_executing(&script_path);
+            hooks.call(H::on_request_started);
+            hooks.call(|hooks| hooks.on_script_executing(&script_path));
 
             #[cfg(feature = "tracing")]
             trace!("Executing script");
 
-            Self::run_script(&script_cstr, ctx_ptr)?;
+            Self::run_script(&script_cstr, &*ctx_ptr)?;
             let success = ffi::ripht_sapi_exit_status() == 0;
-            hooks
-                .borrow_mut()
-                .on_script_executed(success);
+            hooks.call(|hooks| hooks.on_script_executed(success));
 
-            hooks
-                .borrow_mut()
-                .on_request_finishing();
+            hooks.call(H::on_request_finishing);
 
             #[cfg(feature = "tracing")]
             trace!("Shutting down request");
@@ -667,39 +651,34 @@ impl Executor {
             let (mut server_ctx, exit_status) = guard.finish();
             server_ctx.finalize_response();
 
-            let headers: Vec<ResponseHeader> =
-                if TypeId::of::<H>() == TypeId::of::<NoOpHooks>() {
-                    std::mem::take(&mut server_ctx.response_headers)
-                } else {
-                    server_ctx
-                        .response_headers
-                        .iter()
-                        .filter(|h| {
-                            hooks
-                                .borrow_mut()
-                                .on_header(h.name(), h.value())
-                        })
-                        .cloned()
-                        .collect()
-                };
+            let headers: Vec<ResponseHeader> = if TypeId::of::<H>()
+                == TypeId::of::<NoOpHooks>()
+            {
+                server_ctx
+                    .response_headers
+                    .take()
+            } else {
+                server_ctx
+                    .response_headers
+                    .take()
+                    .into_iter()
+                    .filter(|h| {
+                        hooks.call(|hooks| hooks.on_header(h.name(), h.value()))
+                    })
+                    .collect()
+            };
 
             let status = server_ctx.status_code();
-            hooks
-                .borrow_mut()
-                .on_status(status);
+            hooks.call(|hooks| hooks.on_status(status));
 
-            for message in &server_ctx.messages {
-                hooks
-                    .borrow_mut()
-                    .on_php_message(message);
+            let messages = server_ctx.messages.take();
+            for message in &messages {
+                hooks.call(|hooks| hooks.on_php_message(message));
             }
 
             let output = server_ctx.take_response_output();
 
-            let body = match hooks
-                .borrow_mut()
-                .on_output(&output)
-            {
+            let body = match hooks.call(|hooks| hooks.on_output(&output)) {
                 OutputAction::Continue => output,
                 OutputAction::Done => Vec::new(),
             };
@@ -709,7 +688,7 @@ impl Executor {
                 status = status,
                 body_len = body.len(),
                 headers_count = headers.len(),
-                messages_count = server_ctx.messages.len(),
+                messages_count = messages.len(),
                 "{}",
                 if success {
                     "Execution succeeded"
@@ -731,15 +710,17 @@ impl Executor {
                 exit_status,
                 body,
                 headers,
-                server_ctx.messages,
+                messages,
             );
             result.set_callback_panics(callback_panics);
             result.set_trace(trace);
-            result.set_router_declined(server_ctx.router_declined);
+            result.set_router_declined(
+                server_ctx
+                    .router_declined
+                    .get(),
+            );
 
-            hooks
-                .borrow_mut()
-                .on_request_finished(&result);
+            hooks.call(|hooks| hooks.on_request_finished(&result));
 
             Ok(result)
         }
@@ -809,12 +790,12 @@ impl Executor {
     /// for the error to jump to.
     unsafe fn run_script(
         script_cstr: &CString,
-        ctx_ptr: *mut ServerContext,
+        ctx: &ServerContext,
     ) -> Result<(), ExecutionError> {
         // SAFETY: The caller owns the initialized engine and active request,
-        // and `ctx_ptr` is the request's installed context.
+        // and `ctx` is the request's installed context.
         unsafe {
-            if let Some(router) = (*ctx_ptr).router.clone() {
+            if let Some(router) = &ctx.router {
                 let router_cstr = c_path(&router.script)?;
                 ffi::ripht_sapi_set_skip_shebang(1);
                 ffi::ripht_sapi_disable_script_chdir();
@@ -823,9 +804,10 @@ impl Executor {
                 let declined =
                     ffi::ripht_sapi_execute_router(router_cstr.as_ptr());
                 drop(handoff);
-                (*ctx_ptr).router_declined = declined;
+                ctx.router_declined
+                    .set(declined);
                 if declined && !router.runs_script_on_decline {
-                    (*ctx_ptr).decline_response();
+                    ctx.decline_response();
                 }
                 if !declined || !router.runs_script_on_decline {
                     return Ok(());
@@ -944,6 +926,53 @@ impl Executor {
         // setup; the C shim installs PHP-owned stream handles synchronously.
         unsafe {
             ffi::ripht_sapi_register_cli_file_handles();
+        }
+    }
+}
+
+/// A request's [`ExecutionHooks`], which PHP reaches again when it flushes.
+///
+/// A hook that changes a setting makes PHP warn, and the script's error handler
+/// can flush: that `on_flush` runs once the hook in progress returns.
+struct SharedHooks<H> {
+    hooks: RefCell<H>,
+    missed_flushes: Cell<u32>,
+}
+
+impl<H: ExecutionHooks> SharedHooks<H> {
+    fn new(hooks: H) -> Self {
+        Self {
+            hooks: RefCell::new(hooks),
+            missed_flushes: Cell::new(0),
+        }
+    }
+
+    fn call<R>(&self, hook: impl FnOnce(&mut H) -> R) -> R {
+        let mut hooks = self.hooks.borrow_mut();
+        let answer = hook(&mut hooks);
+
+        while let Some(left) = self
+            .missed_flushes
+            .get()
+            .checked_sub(1)
+        {
+            self.missed_flushes.set(left);
+            hooks.on_flush();
+        }
+
+        answer
+    }
+
+    fn flush(&self) {
+        let idle = self
+            .hooks
+            .try_borrow_mut()
+            .is_ok();
+        if idle {
+            self.call(H::on_flush);
+        } else {
+            self.missed_flushes
+                .set(self.missed_flushes.get() + 1);
         }
     }
 }
