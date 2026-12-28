@@ -632,9 +632,7 @@ fn process_run_refuses_when_the_entry_is_not_wired() -> CaseResult {
 
     let value = run_json("echo json_encode(ripht_process_run());")?;
 
-    ensure(value["reason"] == "child_entry_unwired", || {
-        format!("expected child_entry_unwired, got {value}")
-    })
+    refused_naming_the_way_out(&value, "child_entry_unwired")
 }
 
 /// Without a child boot, the refusal says how to name the method a child runs.
@@ -643,13 +641,19 @@ fn process_run_refuses_without_a_child_boot(process: EngineProcess) -> CaseResul
 
     let value = run_json("echo json_encode(ripht_process_run());")?;
 
-    ensure(value["reason"] == "child_boot_unavailable", || {
-        format!("expected child_boot_unavailable, got {value}")
+    refused_naming_the_way_out(&value, "child_boot_unavailable")
+}
+
+/// `refusal` has this `reason`, and its message says how to name a child's method.
+fn refused_naming_the_way_out(refusal: &Value, reason: &str) -> CaseResult {
+    ensure(refusal["reason"] == reason, || {
+        format!("expected {reason}, got {refusal}")
     })?;
-    let message = value["message"].as_str().unwrap_or_default();
+    let message = refusal["message"].as_str().unwrap_or_default();
+
     ensure(
-        message.contains("--child-entry") && message.contains("ChildBoot::new"),
-        || format!("the refusal doesn't say how to name an entry: {value}"),
+        message.contains("--child-entry") && message.contains("App::children()"),
+        || format!("the refusal doesn't say how to name an entry: {refusal}"),
     )
 }
 

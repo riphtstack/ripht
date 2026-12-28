@@ -282,10 +282,10 @@ impl ChildRefusal {
     /// What the program's author can do about it, where the reason doesn't say.
     pub(crate) fn message(&self) -> Option<&'static str> {
         match self {
-            Self::BootUnavailable => Some(
+            Self::EntryUnwired | Self::BootUnavailable => Some(
                 "no method is named for PHP children to run: pass --child-entry 'Namespace\\Class::method' to the ripht command, or give ChildBoot::new(autoload, \"Namespace\\\\Class::method\") to App::children() or EngineProcess::child_boot()",
             ),
-            Self::EntryUnwired | Self::Capacity | Self::Failed(_) => None,
+            Self::Capacity | Self::Failed(_) => None,
         }
     }
 }
