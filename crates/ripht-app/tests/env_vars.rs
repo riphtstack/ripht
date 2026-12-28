@@ -366,6 +366,18 @@ fn sensitive_key_detection_reads_camel_case_and_joined_names() {
         "DB_PASSWD",
         "passphrase",
         "SSH_PASSPHRASE",
+        "JWTSecret",
+        "CSRFToken",
+        "APIToken",
+        "SSHKey",
+        "AWSSecret",
+        "PASSWORD1",
+        "APP_KEY2",
+        "tokens",
+        "passwords",
+        "secrets",
+        "tOKEN",
+        "AuTh",
     ];
     let ordinary = [
         "MONKEY",
@@ -375,6 +387,7 @@ fn sensitive_key_detection_reads_camel_case_and_joined_names() {
         "authorName",
         "compass",
         "bypass",
+        "keys",
     ];
 
     assert_eq!(

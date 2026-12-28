@@ -59,46 +59,22 @@ impl Redactor {
     /// Reports whether an environment variable name contains a secret-bearing
     /// word.
     ///
-    /// The name is split into words at non-alphanumeric separators (such as `_`
-    /// and `-`) and where a lowercase letter or digit is followed by an
-    /// uppercase letter, so `accessToken` is `access` and `Token`. It is
-    /// sensitive when a word ends in `password` (as in `PGPASSWORD`) or is,
-    /// in any letter case: `key`, `apikey`, `token`, `secret`, `pass`,
-    /// `passwd`, `passphrase`, `pwd`, `dsn`, `credential`, `credentials`,
-    /// `private`, `signature`, `auth`, `authorization`, or `cookie`.
+    /// The name is split into parts at non-alphanumeric separators (such as `_`
+    /// and `-`). Each part is read whole and as its camelCase words, so
+    /// `accessToken` is also `access` and `Token`, and `JWTSecret` is also
+    /// `JWT` and `Secret`.
+    ///
+    /// The name is sensitive when one of these, in any letter case and without
+    /// the digits at its end, ends in `password` (as in `PGPASSWORD`) or is
+    /// `key`, `apikey`, `token`, `tokens`, `secret`, `secrets`, `pass`,
+    /// `passwd`, `passwords`, `passphrase`, `pwd`, `dsn`, `credential`,
+    /// `credentials`, `private`, `signature`, `auth`, `authorization`, or
+    /// `cookie`.
     pub fn is_sensitive_key(&self, key: impl AsRef<OsStr>) -> bool {
         key.as_ref()
             .as_encoded_bytes()
             .split(|byte| !byte.is_ascii_alphanumeric())
-            .flat_map(|part| {
-                part.chunk_by(|left, right| {
-                    left.is_ascii_uppercase() || !right.is_ascii_uppercase()
-                })
-            })
-            .any(|word| {
-                word.last_chunk::<8>()
-                    .is_some_and(|ending| ending.eq_ignore_ascii_case(b"password"))
-                    || [
-                        b"key".as_slice(),
-                        b"apikey",
-                        b"token",
-                        b"secret",
-                        b"pass",
-                        b"passwd",
-                        b"passphrase",
-                        b"pwd",
-                        b"dsn",
-                        b"credential",
-                        b"credentials",
-                        b"private",
-                        b"signature",
-                        b"auth",
-                        b"authorization",
-                        b"cookie",
-                    ]
-                    .iter()
-                    .any(|sensitive| word.eq_ignore_ascii_case(sensitive))
-            })
+            .any(|part| is_sensitive_word(part) || camel_case_words(part).any(is_sensitive_word))
     }
 
     /// Scrubs secrets from every line of `value`, preserving `\n` and `\r\n`
@@ -231,6 +207,60 @@ impl Default for Redactor {
     fn default() -> Self {
         Self::new("<redacted>")
     }
+}
+
+fn is_sensitive_word(word: &[u8]) -> bool {
+    let digits = word
+        .iter()
+        .rev()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    let word = &word[..word.len() - digits];
+
+    word.last_chunk::<8>()
+        .is_some_and(|ending| ending.eq_ignore_ascii_case(b"password"))
+        || [
+            b"key".as_slice(),
+            b"apikey",
+            b"token",
+            b"tokens",
+            b"secret",
+            b"secrets",
+            b"pass",
+            b"passwd",
+            b"passwords",
+            b"passphrase",
+            b"pwd",
+            b"dsn",
+            b"credential",
+            b"credentials",
+            b"private",
+            b"signature",
+            b"auth",
+            b"authorization",
+            b"cookie",
+        ]
+        .iter()
+        .any(|sensitive| word.eq_ignore_ascii_case(sensitive))
+}
+
+/// Splits `accessToken` before `Token` and `JWTSecret` before `Secret`.
+fn camel_case_words(part: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut start = 0;
+
+    (1..=part.len())
+        .filter(|&end| {
+            end == part.len()
+                || part[end].is_ascii_uppercase()
+                    && (!part[end - 1].is_ascii_uppercase()
+                        || part.get(end + 1).is_some_and(u8::is_ascii_lowercase))
+        })
+        .map(move |end| {
+            let word = &part[start..end];
+            start = end;
+
+            word
+        })
 }
 
 fn is_name_character(character: char) -> bool {
