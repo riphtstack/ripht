@@ -447,7 +447,7 @@ impl RequestLoop {
             // the replacement, so the second worker dies the same way. The
             // rejected selection is cleared and tracing is disarmed. This
             // matches the SAPI's all-or-nothing pattern contract without
-            // pretending that the refused generation took effect.
+            // pretending that the refused revision took effect.
             //
             // The refusal frame belongs to this request boundary but not its
             // response lifecycle. The host validates and consumes it before
