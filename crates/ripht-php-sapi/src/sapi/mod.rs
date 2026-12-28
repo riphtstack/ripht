@@ -785,8 +785,9 @@ impl Engine {
     /// Applies startup [`SapiConfig`] before PHP initializes.
     ///
     /// Call once from a single thread during process startup before any
-    /// [`start`](Self::start) or `execute*` call. `configure` isn't synchronized against them: configuration racing
-    /// an initialization path may be ignored without an error.
+    /// [`start`](Self::start) or `execute*` call. `configure` isn't
+    /// synchronized against them: configuration racing an initialization path
+    /// may be ignored without an error.
     ///
     /// # Errors
     ///
@@ -794,10 +795,7 @@ impl Engine {
     /// already attempted (whether it succeeded or failed), or
     /// [`SapiError::AlreadyConfigured`] if `configure` was already called.
     pub fn configure(config: SapiConfig) -> Result<(), SapiError> {
-        if PHP_INIT_RESULT
-            .get()
-            .is_some()
-        {
+        if engine_init_attempted() {
             return Err(SapiError::AlreadyInitialized);
         }
         SAPI_CONFIG
