@@ -1037,8 +1037,8 @@ fn value_style(value: &Text, viewport: Viewport) -> anstyle::Style {
 
 /// The marker glyph for a tone.
 ///
-/// `Muted` borrows the quiet note bullet and `Prompt` the brand's own
-/// directional mark: the two tones the render engine carries beyond the
+/// `Muted` borrows the quiet note bullet and `Prompt` is the marker the prompt
+/// widgets draw: the two tones the render engine carries beyond the
 /// conventional four exist for prompts and incidental detail, so they read as
 /// chrome rather than as a fifth and sixth severity.
 fn tone_glyph(tone: Tone, theme: Theme) -> &'static str {
@@ -1048,7 +1048,7 @@ fn tone_glyph(tone: Tone, theme: Theme) -> &'static str {
         Tone::Warn => theme.warn_glyph(),
         Tone::Error => theme.error_glyph(),
         Tone::Muted => theme.info_glyph(),
-        Tone::Prompt => theme.chevron(),
+        Tone::Prompt => theme.prompt_glyph(),
     }
 }
 
@@ -1640,19 +1640,29 @@ mod tests {
     }
 
     /// The two tones the engine carries beyond the conventional four still
-    /// render: a muted status reads as a quiet note, a prompt status as the
-    /// brand accent with its directional mark.
+    /// render: a muted status reads as a quiet note, a prompt status and a
+    /// prompt message start with the brand's prompt marker.
     #[test]
     fn the_muted_and_prompt_tones_render_as_chrome() {
-        let rendered = laid_out(&[
-            Element::status(Tone::Muted, "skipped"),
-            Element::status(Tone::Prompt, "pick one"),
-        ]);
+        let brand = Brand {
+            prompt: ("?", "?"),
+            ..Brand::default()
+        };
+        let viewport = Viewport {
+            theme: Theme::new(Depth::Basic, Glyphs::Ascii, Ground::Dark, brand),
+            ..plain()
+        };
 
-        assert!(rendered.contains("skipped"), "{rendered}");
-        assert!(rendered.contains("pick one"), "{rendered}");
-        // The prompt marker is the brand's directional glyph (ASCII `>` here).
-        assert!(rendered.contains("> "), "{rendered}");
+        let rendered = laid_out_in(
+            &[
+                Element::status(Tone::Muted, "skipped"),
+                Element::status(Tone::Prompt, "pick one"),
+                Element::message(Tone::Prompt, "or none"),
+            ],
+            viewport,
+        );
+
+        assert_eq!(rendered, "  -  skipped\n  ?  pick one\n  ?  or none\n");
     }
 
     /// Layout must not assume one byte is one column, or a table containing a
