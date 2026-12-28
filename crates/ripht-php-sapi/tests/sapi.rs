@@ -3350,11 +3350,42 @@ fn deep_recursion_on_a_small_stack_thread_is_a_php_error() {
     assert!(body.starts_with("Maximum call stack size of "), "{body}");
 }
 
+/// A stack limit the host sets between requests binds the next one, on the
+/// same thread too.
+fn a_changed_stack_limit_applies_to_the_next_request() {
+    let recursion = || {
+        let request = CliRequest::new()
+            .build(php_script_path("deep_callback_recursion.php"))
+            .expect("a request");
+        Engine::execute(request)
+            .expect("the script runs")
+            .text()
+    };
+    Engine::start().expect("engine failed to start");
+    recursion();
+    Engine::set_ini("zend.max_allowed_stack_size", "131072")
+        .expect("the setting changes");
+
+    let body = recursion();
+
+    let limit: usize = body
+        .trim_start_matches("Maximum call stack size of ")
+        .split(' ')
+        .next()
+        .and_then(|bytes| bytes.parse().ok())
+        .unwrap_or_else(|| panic!("no stack error: {body}"));
+    assert!(limit < 131_072, "{body}");
+}
+
 static ENGINE_CASES: &[support::Case] = &[
     ("execute_hello_php", execute_hello_php),
     (
         "deep_recursion_on_a_small_stack_thread_is_a_php_error",
         deep_recursion_on_a_small_stack_thread_is_a_php_error,
+    ),
+    (
+        "a_changed_stack_limit_applies_to_the_next_request",
+        a_changed_stack_limit_applies_to_the_next_request,
     ),
     (
         "fastcgi_finish_request_finalizes_response_once",
@@ -3684,5 +3715,5 @@ static ENGINE_CASES: &[support::Case] = &[
 
 #[test]
 fn sapi_cases_run_in_order() {
-    support::run_cases("sapi", ENGINE_CASES, 95, || {});
+    support::run_cases("sapi", ENGINE_CASES, 96, || {});
 }

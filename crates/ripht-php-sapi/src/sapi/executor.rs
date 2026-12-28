@@ -9,6 +9,8 @@ use std::cell::{Cell, RefCell};
 use std::ffi::{CString, c_int};
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::{Mutex, PoisonError};
+use std::thread::ThreadId;
 
 use thiserror::Error;
 
@@ -977,6 +979,19 @@ impl<H: ExecutionHooks> SharedHooks<H> {
     }
 }
 
+/// Whether this thread's request follows one on another thread, or is the
+/// engine's first.
+fn engine_changed_thread() -> bool {
+    static LAST_THREAD: Mutex<Option<ThreadId>> = Mutex::new(None);
+
+    let current = std::thread::current().id();
+    LAST_THREAD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .replace(current)
+        != Some(current)
+}
+
 /// Owns the boxed [`ServerContext`] while `sapi_globals.server_context`
 /// points at it.
 ///
@@ -1014,10 +1029,9 @@ impl RequestGuard {
         // SAFETY: The caller satisfies the pointer contract above and holds
         // exclusive engine access while trace session state is initialized.
         unsafe {
-            // The engine may have moved to this thread since the last request,
-            // and request startup already runs PHP: the stack-limit detector's
-            // bounds must describe this thread before it.
-            ffi::ripht_sapi_refresh_stack_limits();
+            // Before request startup, which already runs PHP: the stack-limit
+            // detector's bounds must describe this thread.
+            ffi::ripht_sapi_refresh_stack_limits(engine_changed_thread());
             ffi::ripht_bailout_clear();
             // As php-cli: the exit status starts at 0 before request startup,
             // and only `exit()`, a fatal error, a failed lint or a closed

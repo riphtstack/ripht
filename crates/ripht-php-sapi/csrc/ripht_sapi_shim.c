@@ -750,15 +750,24 @@ void ripht_sapi_disable_script_chdir(void) {
     SG(options) |= SAPI_OPTION_NO_CHDIR;
 }
 
-/* Recomputes the engine's stack bounds for the calling thread. The bounds
- * are captured once per zend_call_stack_init call, not per request; a host
- * whose engine thread changed between requests would otherwise run scripts
- * against a dead thread's stack range and trip (or miss) the stack-limit
- * detector arbitrarily. No-op when the engine was built without
- * ZEND_CHECK_STACK_LIMIT. */
-void ripht_sapi_refresh_stack_limits(void) {
+/* Recomputes the engine's stack bounds when they no longer describe the calling
+ * thread, or when a setting they come from changed. On Linux's main thread PHP
+ * reads them from /proc/self/maps, which is too slow to do for every request.
+ * No-op when the engine was built without ZEND_CHECK_STACK_LIMIT. */
+void ripht_sapi_refresh_stack_limits(bool thread_changed) {
 #ifdef ZEND_CHECK_STACK_LIMIT
+    static zend_long allowed_size = 0;
+    static zend_ulong reserved_size = 0;
+
+    if (!thread_changed && allowed_size == EG(max_allowed_stack_size)
+        && reserved_size == EG(reserved_stack_size)) {
+        return;
+    }
+    allowed_size = EG(max_allowed_stack_size);
+    reserved_size = EG(reserved_stack_size);
     zend_call_stack_init();
+#else
+    (void) thread_changed;
 #endif
 }
 
