@@ -448,7 +448,7 @@ mod tests {
         background_failures: u64,
     ) -> HostSnapshotPublication {
         HostSnapshotPublication::Snapshot(Arc::new(HostSnapshot::new(
-            HostSnapshotOrigin::test(std::process::id(), NonZeroU64::MIN).initial_cursor(),
+            HostSnapshotOrigin::allocate().initial_cursor(),
             phase,
             workers,
             queued,

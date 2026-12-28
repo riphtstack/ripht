@@ -3200,7 +3200,7 @@ pub(super) fn host_status<P>(pool: &WorkerPool<P>) -> HostSnapshotPublication {
 
 #[cfg(test)]
 pub(super) fn test_snapshot_origin() -> HostSnapshotOrigin {
-    HostSnapshotOrigin::test(std::process::id(), NonZeroU64::MIN)
+    HostSnapshotOrigin::allocate()
 }
 
 fn publish_status_facts(

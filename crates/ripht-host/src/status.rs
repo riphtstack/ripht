@@ -49,7 +49,7 @@ impl HostSnapshotOrigin {
     }
 
     #[cfg(test)]
-    pub(crate) fn test(process_id: u32, _sequence: NonZeroU64) -> Self {
+    pub(crate) fn of_process(process_id: u32) -> Self {
         Self {
             marker: Arc::new(HostSnapshotMarker { process_id }),
         }
@@ -381,16 +381,9 @@ pub(crate) fn snapshot_after(
 mod tests {
     use super::*;
 
-    fn origin(sequence: u64) -> HostSnapshotOrigin {
-        HostSnapshotOrigin::test(
-            std::process::id(),
-            NonZeroU64::new(sequence).expect("nonzero host sequence"),
-        )
-    }
-
     #[test]
     fn query_distinguishes_changed_unchanged_stale_and_foreign_cursors() {
-        let first = origin(1).initial_cursor();
+        let first = HostSnapshotOrigin::allocate().initial_cursor();
         let second = first.next().expect("second cursor");
         let snapshot = Arc::new(HostSnapshot::new(
             second.clone(),
@@ -422,13 +415,13 @@ mod tests {
             })
         );
         assert_eq!(
-            snapshot_after(&status, &origin(2).initial_cursor()),
+            snapshot_after(&status, &HostSnapshotOrigin::allocate().initial_cursor()),
             Err(HostSnapshotUnavailable::ForeignCursor)
         );
         assert_eq!(
             snapshot_after(
                 &status,
-                &HostSnapshotOrigin::test(std::process::id().wrapping_add(1), NonZeroU64::MIN)
+                &HostSnapshotOrigin::of_process(std::process::id().wrapping_add(1))
                     .initial_cursor()
             ),
             Err(HostSnapshotUnavailable::ForeignCursor)
@@ -437,7 +430,7 @@ mod tests {
 
     #[test]
     fn closed_active_publication_retains_its_cursor() {
-        let cursor = origin(1).initial_cursor();
+        let cursor = HostSnapshotOrigin::allocate().initial_cursor();
         let snapshot = Arc::new(HostSnapshot::new(
             cursor.clone(),
             ShutdownPhase::Running,
@@ -459,7 +452,7 @@ mod tests {
     #[test]
     fn closed_terminal_publication_remains_available() {
         let snapshot = Arc::new(HostSnapshot::new(
-            origin(1).initial_cursor(),
+            HostSnapshotOrigin::allocate().initial_cursor(),
             ShutdownPhase::Stopped,
             Vec::new(),
             0,
@@ -474,7 +467,7 @@ mod tests {
 
     #[test]
     fn terminal_publication_during_query_remains_available() {
-        let first = origin(1).initial_cursor();
+        let first = HostSnapshotOrigin::allocate().initial_cursor();
         let active = Arc::new(HostSnapshot::new(
             first.clone(),
             ShutdownPhase::Running,
@@ -502,7 +495,7 @@ mod tests {
 
     #[test]
     fn closed_exhausted_publication_retains_its_cursor() {
-        let cursor = HostSnapshotCursor::maximum(origin(1));
+        let cursor = HostSnapshotCursor::maximum(HostSnapshotOrigin::allocate());
         let error = HostSnapshotUnavailable::RevisionExhausted {
             last_complete: cursor.clone(),
         };
