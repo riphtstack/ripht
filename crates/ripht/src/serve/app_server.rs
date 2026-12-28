@@ -1642,7 +1642,7 @@ mod reload {
 
     fn record(batcher: &mut Batcher, event: FilesystemEvent) {
         let now = Instant::now();
-        if event.rescan {
+        if event.needs_rescan {
             batcher.request_rescan(now);
         }
         // Linux reports every open, including a request reading a watched file.
