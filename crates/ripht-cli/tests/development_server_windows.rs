@@ -82,7 +82,7 @@ fn the_development_server_serves_and_ctrl_break_drains_it() {
     // this process is not in it.
     let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, server.child.id()) };
     assert_ne!(sent, 0, "Ctrl-Break: {}", std::io::Error::last_os_error());
-    server.draining();
+    server.wait_until_draining();
     fs::write(directory.path().join("release"), "").expect("release");
 
     let response = held.join().expect("request thread");
@@ -131,7 +131,7 @@ while (!is_file(__DIR__ . '/done') && microtime(true) < $until) {
     fs::create_dir(copy.parent().expect("copy directory")).expect("copy directory");
     fs::copy(ripht(), &copy).expect("copy ripht.exe");
 
-    let mut holder = Process(
+    let mut holder = ChildGuard(
         php(&ripht(), scripts, "holder.php")
             .spawn()
             .expect("holder"),
@@ -171,7 +171,7 @@ fn php(program: &Path, directory: &Path, script: &str) -> Command {
 
 /// The exit code and the output of `command`, which writes little.
 fn output(mut command: Command) -> (Option<i32>, String) {
-    let mut child = Process(command.spawn().expect("ripht run"));
+    let mut child = ChildGuard(command.spawn().expect("ripht run"));
     let status = wait_within(&mut child.0, DEADLINE);
     let mut text = String::new();
     if let Some(mut stdout) = child.0.stdout.take() {
@@ -185,9 +185,9 @@ fn output(mut command: Command) -> (Option<i32>, String) {
 
 /// A process this test started, killed by its exact PID when dropped while it
 /// still runs.
-struct Process(Child);
+struct ChildGuard(Child);
 
-impl Drop for Process {
+impl Drop for ChildGuard {
     fn drop(&mut self) {
         if matches!(self.0.try_wait(), Ok(None)) {
             let _ = self.0.kill();
@@ -268,7 +268,7 @@ impl Server {
     }
 
     /// Waits until the server stops accepting, as it does once it begins to stop.
-    fn draining(&self) {
+    fn wait_until_draining(&self) {
         let deadline = Instant::now() + DEADLINE;
         while TcpStream::connect_timeout(&self.address, Duration::from_millis(200)).is_ok() {
             assert!(Instant::now() < deadline, "the server kept accepting");

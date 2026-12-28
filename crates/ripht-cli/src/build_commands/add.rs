@@ -20,21 +20,24 @@ use ripht::build::BuildTree;
 use tempfile::TempDir;
 
 use super::{Session, StoreError};
-use crate::host_commands::bundle_problem;
-use crate::problem::{Problem, Source};
+use crate::host::php_build_problem;
+use crate::problem::{CliProblemCode, Problem, ProblemCode, Source};
 
 impl Session {
     pub(crate) fn add(&self, source: &Path, worker: Option<&Path>) -> Result<(), Box<dyn Error>> {
         if let Some(worker) = worker {
             let tree = BuildTree::from_prefix_artifact(source, worker, &std::env::temp_dir())
                 .map_err(|error| {
-                    self.problem(Some("inputs"), staged_build_problem(source, &error))
+                    self.problem(
+                        Some(crate::problem::ProblemPhase::Inputs),
+                        staged_build_problem(source, &error),
+                    )
                 })?;
             let (outcome, name) = self.publish(tree.path(), None)?;
             return self.render_publication(&outcome, &name);
         }
         let (outcome, name) = if source.is_dir() {
-            self.publish(&runtime_directory(source), None)?
+            self.publish(&build_directory(source), None)?
         } else {
             let archive = File::open(source).map_err(|error| self.archive_error(source, error))?;
             self.publish_archive(source, archive, None)?
@@ -50,22 +53,22 @@ impl Session {
     ) -> Result<(BuildPublicationOutcome, BuildName), Box<dyn Error>> {
         let archive_error = |error| self.archive_error(source, error);
         let scratch = TempDir::new().map_err(archive_error)?;
-        extract_runtime(archive, scratch.path()).map_err(archive_error)?;
+        extract_build_archive(archive, scratch.path()).map_err(archive_error)?;
         self.publish(
-            &archive_runtime(scratch.path()).map_err(archive_error)?,
+            &archive_build_directory(scratch.path()).map_err(archive_error)?,
             version,
         )
     }
 
     fn archive_error(&self, path: &Path, error: io::Error) -> Box<dyn Error> {
-        let code = "runtime_load_failed";
+        let code = crate::problem::CliProblemCode::BuildLoadFailed.as_str();
         let message = format!("Ripht couldn't open '{}' as a PHP build.", path.display());
         let problem = if error.kind() == io::ErrorKind::InvalidData {
-            Problem::reported(code, message).debug(error)
+            Problem::reported(ProblemCode::Library(code), message).debug(error)
         } else {
-            Problem::io(code, message, &error)
+            Problem::io(ProblemCode::Library(code), message, &error)
         };
-        self.problem(Some("inputs"), problem)
+        self.problem(Some(crate::problem::ProblemPhase::Inputs), problem)
     }
 
     pub(super) fn publish(
@@ -74,15 +77,18 @@ impl Session {
         version: Option<&str>,
     ) -> Result<(BuildPublicationOutcome, BuildName), Box<dyn Error>> {
         let bundle = PhpBuild::open(source).map_err(|error| {
-            self.problem(None, bundle_problem(&error).with_code("build_invalid"))
+            self.problem(
+                None,
+                php_build_problem(&error).with_code(CliProblemCode::BuildInvalid),
+            )
         })?;
         let actual = bundle.metadata().php_version();
         if let Some(expected) = version
             && expected != actual
         {
             return Err(self.error(
-                "download_php_mismatch",
-                Some("inputs"),
+                CliProblemCode::DownloadPhpMismatch,
+                Some(crate::problem::ProblemPhase::Inputs),
                 format!("Ripht expected PHP {expected}, but the download contains PHP {actual}."),
             ));
         }
@@ -108,7 +114,7 @@ fn staged_build_problem(artifact: &Path, error: &BuildTreeError) -> Problem {
         return Problem::from_library(error).expect("registered PHP build error");
     };
     let problem = Problem::reported(
-        error.code(),
+        ProblemCode::Library(error.code()),
         "The Ripht executable failed the staged PHP check. From the Ripht source checkout, build against the staged PHP prefix and retry with --ripht pointing to the new executable.",
     )
     .external(Source::Ripht, source);
@@ -132,7 +138,7 @@ fn staged_build_problem(artifact: &Path, error: &BuildTreeError) -> Problem {
     ])
 }
 
-fn runtime_directory(root: &Path) -> PathBuf {
+fn build_directory(root: &Path) -> PathBuf {
     if root.join("ripht-runtime.json").is_file() {
         root.to_path_buf()
     } else {
@@ -140,8 +146,8 @@ fn runtime_directory(root: &Path) -> PathBuf {
     }
 }
 
-fn archive_runtime(root: &Path) -> io::Result<PathBuf> {
-    let direct = runtime_directory(root);
+fn archive_build_directory(root: &Path) -> io::Result<PathBuf> {
+    let direct = build_directory(root);
     if direct.join("ripht-runtime.json").is_file() {
         return Ok(direct);
     }
@@ -153,19 +159,19 @@ fn archive_runtime(root: &Path) -> io::Result<PathBuf> {
     if !entry.file_type()?.is_dir() || children.next().transpose()?.is_some() {
         return Err(invalid("the archive does not contain one PHP build"));
     }
-    Ok(runtime_directory(&entry.path()))
+    Ok(build_directory(&entry.path()))
 }
 
-fn extract_runtime(archive: File, destination: &Path) -> io::Result<()> {
+fn extract_build_archive(archive: File, destination: &Path) -> io::Result<()> {
     let mut input = BufReader::new(archive);
     if input.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
         unpack(
             MultiGzDecoder::new(input),
             destination,
-            ArchiveKind::Runtime,
+            ArchiveKind::PhpBuild,
         )
     } else {
-        unpack(input, destination, ArchiveKind::Runtime)
+        unpack(input, destination, ArchiveKind::PhpBuild)
     }
 }
 
@@ -185,7 +191,7 @@ pub(super) fn extract_release_source(archive: File, destination: &Path) -> io::R
 const RELEASE_SOURCE_ROOT: &str = concat!("ripht-", env!("CARGO_PKG_VERSION"));
 
 enum ArchiveKind {
-    Runtime,
+    PhpBuild,
     Source,
 }
 
@@ -244,7 +250,7 @@ fn unpack(read: impl Read, destination: &Path, archive_kind: ArchiveKind) -> io:
             continue;
         }
         // Release tarballs include a convenience link outside the PHP tree.
-        if matches!(archive_kind, ArchiveKind::Runtime)
+        if matches!(archive_kind, ArchiveKind::PhpBuild)
             && kind.is_symlink()
             && path.ends_with("bin/php")
             && path.components().count() <= 3
@@ -344,7 +350,12 @@ mod tests {
         let archive = archive_with_a_long_name_cut_at_a_slash(&path, b"header");
         let destination = TempDir::new().expect("destination");
 
-        unpack(archive.as_slice(), destination.path(), ArchiveKind::Runtime).expect("unpacked");
+        unpack(
+            archive.as_slice(),
+            destination.path(),
+            ArchiveKind::PhpBuild,
+        )
+        .expect("unpacked");
 
         let file = destination.path().join(&path);
         assert!(file.is_file(), "{} is not a file", file.display());
@@ -365,8 +376,12 @@ mod tests {
         archive.truncate(512 + 512);
         let destination = TempDir::new().expect("destination");
 
-        let error = unpack(archive.as_slice(), destination.path(), ArchiveKind::Runtime)
-            .expect_err("a short file is refused");
+        let error = unpack(
+            archive.as_slice(),
+            destination.path(),
+            ArchiveKind::PhpBuild,
+        )
+        .expect_err("a short file is refused");
 
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
@@ -378,7 +393,12 @@ mod tests {
         let archive = archive_with_file("build/tool", 0o6777, b"tool");
         let destination = TempDir::new().expect("destination");
 
-        unpack(archive.as_slice(), destination.path(), ArchiveKind::Runtime).expect("unpacked");
+        unpack(
+            archive.as_slice(),
+            destination.path(),
+            ArchiveKind::PhpBuild,
+        )
+        .expect("unpacked");
 
         let mode = fs::metadata(destination.path().join("build/tool"))
             .expect("metadata")
@@ -393,7 +413,12 @@ mod tests {
         let archive = archive_with_file("build/notice", 0o444, b"notice");
         let destination = TempDir::new().expect("destination");
 
-        unpack(archive.as_slice(), destination.path(), ArchiveKind::Runtime).expect("unpacked");
+        unpack(
+            archive.as_slice(),
+            destination.path(),
+            ArchiveKind::PhpBuild,
+        )
+        .expect("unpacked");
 
         let permissions = fs::metadata(destination.path().join("build/notice"))
             .expect("metadata")

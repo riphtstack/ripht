@@ -34,7 +34,7 @@ use ripht_php_protocol::{
 };
 use serde_json::Value;
 
-use support::{TempDirectory, install_current_generation, json_report, tempdir};
+use support::{TempDirectory, install_current_build, json_report, tempdir};
 
 /// How long `ripht serve` may take to report its listener, worker start included.
 const READY_BOUND: Duration = Duration::from_secs(60);
@@ -158,7 +158,7 @@ impl Fixture {
         let app = temp.path().join("app");
         let composer = temp.path().join("composer");
 
-        install_current_generation(&store, |generation| {
+        install_current_build(&store, |generation| {
             support::write_bundle_with_worker_binary(generation, worker, php_version);
         });
 
@@ -226,9 +226,9 @@ impl Fixture {
         ripht
             .arg(command)
             .args(flags)
-            .arg("--runtime-store")
+            .arg("--build-store")
             .arg(&self.store)
-            .arg("--composer-bin")
+            .arg("--composer")
             .arg(&self.composer)
             .arg(&self.app)
             .stdin(Stdio::null());
@@ -276,7 +276,7 @@ impl Server {
     }
 
     fn spawn(fixture: &Fixture, flags: &[&str]) -> Self {
-        let flags = [&["--log-format", "json", "--addr", "127.0.0.1:0"], flags].concat();
+        let flags = [&["--log-format", "json", "--address", "127.0.0.1:0"], flags].concat();
         let mut child = fixture
             .ripht("serve", &flags)
             .process_group(0)
@@ -881,9 +881,9 @@ fn serve_runs_an_unpacked_bundle_after_the_source_is_removed() {
     let server = Server::start_with(
         &fixture,
         &[
-            "--document-root",
+            "--public",
             document_root,
-            "--entry-script",
+            "--front-controller",
             entry_script,
         ],
     );
@@ -948,7 +948,7 @@ fn serve_logs_each_startup_step_in_order() {
     let elapsed = steps
         .iter()
         .filter(|step| step["event"].as_str().unwrap().starts_with("server."))
-        .map(|step| step["elapsed_ms"].as_u64().expect("elapsed_ms"))
+        .map(|step| step["duration_ms"].as_u64().expect("duration_ms"))
         .collect::<Vec<_>>();
     assert!(elapsed.is_sorted(), "{elapsed:?}");
     for step in &steps[3..7] {
@@ -1150,7 +1150,10 @@ fn serve_refuses_an_ini_entry_php_does_not_know_or_cannot_read() {
     let refused = |flags: &[&str], error: &str| {
         let output = finish_bounded(
             fixture
-                .ripht("serve", &["--log-format", "json", "--addr", "127.0.0.1:0"])
+                .ripht(
+                    "serve",
+                    &["--log-format", "json", "--address", "127.0.0.1:0"],
+                )
                 .args(flags)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -1253,7 +1256,7 @@ fn serve_and_doctor_refuse_php_ini_too_long_for_a_forking_worker() {
             vec![
                 "--log-format",
                 "json",
-                "--addr",
+                "--address",
                 "127.0.0.1:0",
                 "--child-entry",
                 "TestChild\\Entry::main",
@@ -1324,7 +1327,10 @@ fn doctor_probes_a_ripht_worker() {
 #[test]
 fn serve_without_child_entry_refuses_child_boot_unavailable_and_ignores_env() {
     let fixture = Fixture::new();
-    let mut command = fixture.ripht("serve", &["--log-format", "json", "--addr", "127.0.0.1:0"]);
+    let mut command = fixture.ripht(
+        "serve",
+        &["--log-format", "json", "--address", "127.0.0.1:0"],
+    );
     command
         .env("RIPHT_WORKER_CHILD_ENTRY", "TestChild\\Entry::main")
         .stdout(Stdio::piped())
@@ -1385,7 +1391,7 @@ fn serve_and_doctor_refuse_invalid_child_entry() {
             vec![
                 "--log-format",
                 "json",
-                "--addr",
+                "--address",
                 "127.0.0.1:0",
                 "--child-entry",
                 "not-a-method",
@@ -1426,7 +1432,7 @@ fn serve_and_doctor_refuse_child_entry_without_autoload() {
             vec![
                 "--log-format",
                 "json",
-                "--addr",
+                "--address",
                 "127.0.0.1:0",
                 "--child-entry",
                 "TestChild\\Entry::main",
@@ -1466,7 +1472,10 @@ fn serve_refuses_a_bundle_recording_another_php() {
     let started = Instant::now();
     let output = finish_bounded(
         fixture
-            .ripht("serve", &["--log-format", "json", "--addr", "127.0.0.1:0"])
+            .ripht(
+                "serve",
+                &["--log-format", "json", "--address", "127.0.0.1:0"],
+            )
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()

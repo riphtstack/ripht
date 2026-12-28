@@ -27,13 +27,15 @@ use ripht::build::{
 use ripht::config::ConfigOverrides;
 use serde::Serialize;
 
-use crate::bundled::{StoreError, Validator, load_bundle, made_by_older_ripht, store_failure};
+use crate::build_args::{BuildOptions, SetupArgs, UseArgs};
+use crate::bundled::{StoreError, Validator, ensure_php_build, made_by_older_ripht, store_failure};
 use crate::locations::{
-    global_build_store, home_problem, resolve_php_config, ripht_home, runtime_store_path,
+    build_store_path, global_build_store_path, home_problem, resolve_php_config, ripht_home,
     settings_problem,
 };
-use crate::problem::{JsonProblem, Problem};
-use crate::runtime_args::{BuildOptions, SetupArgs, UseArgs};
+use crate::problem::{
+    CliProblemCode, CommandName, JsonProblem, Problem, ProblemCode, ProblemPhase,
+};
 use crate::{JsonAlreadyRendered, command_error, emit_json_response, render_problem, write_stdout};
 
 mod add;
@@ -46,14 +48,14 @@ pub(crate) use build::build;
 /// State for one build-management CLI invocation: command label, `--json`
 /// output flag, resolved config, and open [`BuildStore`].
 pub(crate) struct Session {
-    label: &'static str,
+    label: CommandName,
     json: bool,
     config: Option<Config>,
     store: BuildStore<Validator>,
 }
 
 pub(crate) fn execute(
-    label: &'static str,
+    label: CommandName,
     options: BuildOptions,
     config_file: Option<&Path>,
     run: impl FnOnce(Session) -> Result<(), Box<dyn Error>>,
@@ -61,7 +63,7 @@ pub(crate) fn execute(
     run(Session::open(
         label,
         options.json,
-        options.runtime_store,
+        options.build_store,
         config_file,
         false,
     )?)?;
@@ -72,21 +74,21 @@ pub(crate) fn select(
     args: UseArgs,
     config_file: Option<&Path>,
 ) -> Result<ExitCode, Box<dyn Error>> {
-    if args.global && args.options.runtime_store.is_some() {
+    if args.global && args.options.build_store.is_some() {
         return Err(render_problem(
             args.options.json,
-            "use",
-            Some("config"),
+            CommandName::Use,
+            Some(ProblemPhase::Config),
             Problem::reported(
-                "global_runtime_store_conflict",
-                "Remove --runtime-store when using --global. Set RIPHT_BUILD_STORE or RIPHT_HOME to an absolute directory to change where Ripht keeps its global builds.",
+                CliProblemCode::GlobalBuildStoreConflict,
+                "Remove --build-store when using --global. Set RIPHT_BUILD_STORE or RIPHT_HOME to an absolute directory to change where Ripht keeps its global builds.",
             ),
         ));
     }
     Session::open(
-        "use",
+        CommandName::Use,
         args.options.json,
-        args.options.runtime_store,
+        args.options.build_store,
         config_file,
         args.global,
     )?
@@ -112,27 +114,32 @@ pub(crate) fn setup(args: SetupArgs) -> Result<(), Box<dyn Error>> {
                 })
             })
             .map_err(|error| {
-                render_problem(args.json, "setup", Some("config"), home_problem(&error))
+                render_problem(
+                    args.json,
+                    CommandName::Setup,
+                    Some(ProblemPhase::Config),
+                    home_problem(&error),
+                )
             })?
             .join("bin"),
     };
     std::fs::create_dir_all(&directory).map_err(|error| {
         render_problem(
             args.json,
-            "setup",
-            Some("link"),
+            CommandName::Setup,
+            Some(ProblemPhase::Link),
             Problem::io(
-                "link_failed",
+                CliProblemCode::LinkFailed,
                 format!("Ripht couldn't create '{}'.", directory.display()),
                 &error,
             ),
         )
     })?;
-    link_php(args.json, "setup", &directory)
+    link_php(args.json, CommandName::Setup, &directory)
 }
 
 #[derive(Serialize)]
-struct PhpLink {
+struct SetupLinkReport {
     link: PathBuf,
     target: PathBuf,
     created: bool,
@@ -142,20 +149,20 @@ struct PhpLink {
 ///
 /// Keeps an existing symlink that already resolves to this binary; refuses and
 /// leaves untouched any other `php` binary or symlink already at that path.
-fn link_php(json: bool, label: &'static str, directory: &Path) -> Result<(), Box<dyn Error>> {
-    let failed = |problem| render_problem(json, label, Some("link"), problem);
+fn link_php(json: bool, label: CommandName, directory: &Path) -> Result<(), Box<dyn Error>> {
+    let failed = |problem| render_problem(json, label, Some(ProblemPhase::Link), problem);
     let target = std::env::current_exe()
         .and_then(std::fs::canonicalize)
         .map_err(|error| {
             failed(Problem::io(
-                "link_failed",
+                CliProblemCode::LinkFailed,
                 "Ripht couldn't find its executable.",
                 &error,
             ))
         })?;
     let link = std::path::absolute(directory.join("php")).map_err(|error| {
         failed(Problem::io(
-            "link_failed",
+            CliProblemCode::LinkFailed,
             format!("Ripht couldn't open '{}'.", directory.display()),
             &error,
         ))
@@ -164,7 +171,7 @@ fn link_php(json: bool, label: &'static str, directory: &Path) -> Result<(), Box
         Ok(_) if std::fs::canonicalize(&link).is_ok_and(|resolved| resolved == target) => false,
         Ok(_) => {
             return Err(failed(Problem::reported(
-                "link_exists",
+                CliProblemCode::LinkExists,
                 format!(
                     "'{}' already runs another PHP. Choose a directory with --bin.",
                     link.display()
@@ -174,7 +181,7 @@ fn link_php(json: bool, label: &'static str, directory: &Path) -> Result<(), Box
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             std::os::unix::fs::symlink(&target, &link).map_err(|error| {
                 failed(Problem::io(
-                    "link_failed",
+                    CliProblemCode::LinkFailed,
                     format!("Ripht couldn't create '{}'.", link.display()),
                     &error,
                 ))
@@ -183,7 +190,7 @@ fn link_php(json: bool, label: &'static str, directory: &Path) -> Result<(), Box
         }
         Err(error) => {
             return Err(failed(Problem::io(
-                "link_failed",
+                CliProblemCode::LinkFailed,
                 format!("Ripht couldn't read '{}'.", link.display()),
                 &error,
             )));
@@ -199,7 +206,7 @@ fn link_php(json: bool, label: &'static str, directory: &Path) -> Result<(), Box
         emit_json_response(
             label,
             true,
-            Some(&PhpLink {
+            Some(&SetupLinkReport {
                 link,
                 target,
                 created,
@@ -215,15 +222,15 @@ fn link_php(json: bool, label: &'static str, directory: &Path) -> Result<(), Box
 impl Session {
     /// Resolves the store root through configuration and opens the store.
     fn open(
-        label: &'static str,
+        label: CommandName,
         json: bool,
         runtime_store: Option<PathBuf>,
         config_file: Option<&Path>,
         global: bool,
     ) -> Result<Self, Box<dyn Error>> {
-        let failed = |problem| render_problem(json, label, Some("config"), problem);
+        let failed = |problem| render_problem(json, label, Some(ProblemPhase::Config), problem);
         let (config, store_path) = if global {
-            let store_path = global_build_store()
+            let store_path = global_build_store_path()
                 .and_then(|store| {
                     store.ok_or_else(|| io::Error::other("Cannot find your home directory."))
                 })
@@ -235,10 +242,10 @@ impl Session {
             let config = resolve_php_config(Path::new("."), config_file, overrides)
                 .map_err(|error| failed(settings_problem(error.as_ref())))?;
             let store_path =
-                runtime_store_path(&config).map_err(|error| failed(home_problem(&error)))?;
+                build_store_path(&config).map_err(|error| failed(home_problem(&error)))?;
             (Some(config), store_path)
         };
-        let validator: Validator = load_bundle;
+        let validator: Validator = ensure_php_build;
         let store = BuildStore::open(&store_path, validator)
             .map_err(|error| store_failure(json, label, &error))?;
 
@@ -252,21 +259,21 @@ impl Session {
 
     fn error(
         &self,
-        code: &'static str,
-        phase: Option<&'static str>,
+        code: impl Into<ProblemCode>,
+        phase: Option<ProblemPhase>,
         message: String,
     ) -> Box<dyn Error> {
         command_error(self.json, self.label, code, phase, message)
     }
 
-    fn problem(&self, phase: Option<&'static str>, problem: Problem) -> Box<dyn Error> {
+    fn problem(&self, phase: Option<ProblemPhase>, problem: Problem) -> Box<dyn Error> {
         render_problem(self.json, self.label, phase, problem)
     }
 
     fn parse_name(&self, name: &str) -> Result<BuildName, Box<dyn Error>> {
         BuildName::parse(name)
             .map_err(|error| self.problem(None,
-                Problem::reported("selector_invalid", format!("'{}' is not a valid PHP build name. Use up to 64 letters, numbers, dots, dashes or underscores.", name.escape_default()))
+                Problem::reported(CliProblemCode::SelectorInvalid, format!("'{}' is not a valid PHP build name. Use up to 64 letters, numbers, dots, dashes or underscores.", name.escape_default()))
                     .debug(error)
             ))
     }
@@ -287,8 +294,9 @@ impl Session {
     ) -> Result<(), Box<dyn Error>> {
         if self.json {
             let healthy = failure.is_none();
-            let error =
-                failure.map(|message| JsonProblem::reported("verification_failed", message, None));
+            let error = failure.map(|message| {
+                JsonProblem::reported(CliProblemCode::VerificationFailed, message, None)
+            });
 
             emit_json_response(self.label, healthy, Some(data), error)?;
 
@@ -302,7 +310,10 @@ impl Session {
         write_stdout(|stdout| writeln!(stdout, "{text}"))?;
 
         match failure {
-            Some(message) => Err(Box::new(Problem::reported("verification_failed", message))),
+            Some(message) => Err(Box::new(Problem::reported(
+                CliProblemCode::VerificationFailed,
+                message,
+            ))),
             None => Ok(()),
         }
     }
@@ -315,7 +326,7 @@ impl Session {
         let failed = listing
             .builds
             .iter()
-            .filter(|entry| failed_verification(entry))
+            .filter(|entry| has_failed_verification(entry))
             .count();
         let failure = (failed > 0).then(|| {
             format!(
@@ -370,7 +381,7 @@ impl Session {
             text.push_str(&format!("\n{}", list_text(&listing)));
         }
         self.render(
-            &ListData::new(&listing, &names, &older, default.as_ref()),
+            &BuildListReport::new(&listing, &names, &older, default.as_ref()),
             &text,
             failure,
         )
@@ -392,9 +403,9 @@ impl Session {
         };
 
         self.render(
-            &PublicationData {
+            &PublicationReport {
                 name: name.as_str(),
-                generation: outcome.build_id.as_str(),
+                build_id: outcome.build_id.as_str(),
                 disposition: outcome.disposition.code(),
             },
             &text,
@@ -402,7 +413,7 @@ impl Session {
         )
     }
 
-    pub(crate) fn gc(&self, dry_run: bool) -> Result<(), Box<dyn Error>> {
+    pub(crate) fn clean(&self, dry_run: bool) -> Result<(), Box<dyn Error>> {
         let report = self
             .store
             .clean(if dry_run {
@@ -412,7 +423,7 @@ impl Session {
             })
             .map_err(|error| self.fail(&error))?;
 
-        self.render(&GcData::new(&report), &gc_text(&report), None)
+        self.render(&CleanReport::new(&report), &clean_text(&report), None)
     }
 }
 
@@ -425,7 +436,7 @@ fn verification(verify: bool) -> BuildVerificationMode {
 }
 
 /// Whether `--verify` ran on this generation and it did not pass.
-fn failed_verification(entry: &BuildEntry) -> bool {
+fn has_failed_verification(entry: &BuildEntry) -> bool {
     entry
         .verification
         .as_ref()
@@ -434,26 +445,26 @@ fn failed_verification(entry: &BuildEntry) -> bool {
 
 #[derive(Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
-enum PointerView<'a> {
+enum CurrentBuildView<'a> {
     Absent,
     Selected {
-        generation: &'a str,
+        build_id: &'a str,
     },
     Damaged {
-        generation: Option<&'a str>,
+        build_id: Option<&'a str>,
         reason: &'a str,
     },
 }
 
-impl<'a> PointerView<'a> {
+impl<'a> CurrentBuildView<'a> {
     fn new(pointer: &'a CurrentBuild) -> Self {
         match pointer {
             CurrentBuild::Absent => Self::Absent,
             CurrentBuild::Selected(generation) => Self::Selected {
-                generation: generation.as_str(),
+                build_id: generation.as_str(),
             },
             CurrentBuild::Damaged { target, reason } => Self::Damaged {
-                generation: target.as_ref().map(|generation| generation.as_str()),
+                build_id: target.as_ref().map(|generation| generation.as_str()),
                 reason,
             },
         }
@@ -481,8 +492,8 @@ impl<'a> VerificationView<'a> {
 }
 
 #[derive(Serialize)]
-struct GenerationView<'a> {
-    id: &'a str,
+struct StoredBuildView<'a> {
+    build_id: &'a str,
     path: Cow<'a, str>,
     state: &'static str,
     reason: Option<&'a str>,
@@ -490,10 +501,10 @@ struct GenerationView<'a> {
     verification: Option<VerificationView<'a>>,
 }
 
-impl<'a> GenerationView<'a> {
+impl<'a> StoredBuildView<'a> {
     fn new(entry: &'a BuildEntry) -> Self {
         Self {
-            id: entry.id.as_str(),
+            build_id: entry.id.as_str(),
             path: entry.path.to_string_lossy(),
             state: entry.state.code(),
             reason: entry.state.reason(),
@@ -504,16 +515,16 @@ impl<'a> GenerationView<'a> {
 }
 
 #[derive(Serialize)]
-struct ListData<'a> {
-    current: PointerView<'a>,
-    builds: Vec<ListedBuild<'a>>,
+struct BuildListReport<'a> {
+    current: CurrentBuildView<'a>,
+    builds: Vec<NamedBuildView<'a>>,
     default: Option<&'a str>,
-    generations: Vec<GenerationView<'a>>,
+    stored_builds: Vec<StoredBuildView<'a>>,
     unrecognized: &'a [String],
     pending_transactions: usize,
 }
 
-impl<'a> ListData<'a> {
+impl<'a> BuildListReport<'a> {
     fn new(
         listing: &'a BuildStoreListing,
         names: &'a BTreeMap<BuildName, BuildId>,
@@ -521,17 +532,17 @@ impl<'a> ListData<'a> {
         default: Option<&'a BuildSelection>,
     ) -> Self {
         Self {
-            current: PointerView::new(&listing.current),
+            current: CurrentBuildView::new(&listing.current),
             builds: names
                 .iter()
-                .map(|(name, id)| ListedBuild {
+                .map(|(name, id)| NamedBuildView {
                     name: name.as_str(),
-                    generation: id.as_str(),
+                    build_id: id.as_str(),
                     made_by_older_ripht: older.contains_key(name),
                 })
                 .collect(),
             default: default.map(|selection| selection.name.as_str()),
-            generations: listing.builds.iter().map(GenerationView::new).collect(),
+            stored_builds: listing.builds.iter().map(StoredBuildView::new).collect(),
             unrecognized: &listing.unrecognized,
             pending_transactions: listing.pending_transactions,
         }
@@ -539,28 +550,28 @@ impl<'a> ListData<'a> {
 }
 
 #[derive(Serialize)]
-struct InstalledBuild<'a> {
+struct RemovedBuildReport<'a> {
     name: &'a str,
-    generation: &'a str,
+    build_id: &'a str,
 }
 
 #[derive(Serialize)]
-struct ListedBuild<'a> {
+struct NamedBuildView<'a> {
     name: &'a str,
-    generation: &'a str,
+    build_id: &'a str,
     made_by_older_ripht: bool,
 }
 
 #[derive(Serialize)]
-struct PublicationData<'a> {
+struct PublicationReport<'a> {
     name: &'a str,
-    generation: &'a str,
+    build_id: &'a str,
     disposition: &'static str,
 }
 
 #[derive(Serialize)]
-struct KeptView<'a> {
-    generation: &'a str,
+struct KeptBuildView<'a> {
+    build_id: &'a str,
     reason: &'static str,
     detail: Option<&'a str>,
 }
@@ -572,21 +583,21 @@ struct LeftoverView<'a> {
 }
 
 #[derive(Serialize)]
-struct GcData<'a> {
+struct CleanReport<'a> {
     dry_run: bool,
-    current: PointerView<'a>,
-    retired: Vec<&'a str>,
-    kept: Vec<KeptView<'a>>,
+    current: CurrentBuildView<'a>,
+    removed: Vec<&'a str>,
+    kept: Vec<KeptBuildView<'a>>,
     leftovers: Vec<LeftoverView<'a>>,
     pending_transactions: usize,
 }
 
-impl<'a> GcData<'a> {
+impl<'a> CleanReport<'a> {
     fn new(report: &'a BuildCleanReport) -> Self {
         Self {
             dry_run: report.is_dry_run(),
-            current: PointerView::new(&report.current),
-            retired: report
+            current: CurrentBuildView::new(&report.current),
+            removed: report
                 .removed
                 .iter()
                 .map(|generation| generation.as_str())
@@ -594,8 +605,8 @@ impl<'a> GcData<'a> {
             kept: report
                 .kept
                 .iter()
-                .map(|kept| KeptView {
-                    generation: kept.build_id.as_str(),
+                .map(|kept| KeptBuildView {
+                    build_id: kept.build_id.as_str(),
                     reason: kept.reason.code(),
                     detail: kept.reason.reason(),
                 })
@@ -670,12 +681,12 @@ fn list_text(listing: &BuildStoreListing) -> String {
     lines.join("\n")
 }
 
-fn gc_text(report: &BuildCleanReport) -> String {
+fn clean_text(report: &BuildCleanReport) -> String {
     let mut lines = Vec::new();
     let retire = if report.is_dry_run() {
-        "would retire"
+        "would remove"
     } else {
-        "retired"
+        "removed"
     };
 
     for generation in &report.removed {
@@ -707,7 +718,7 @@ fn gc_text(report: &BuildCleanReport) -> String {
     }
 
     if lines.is_empty() {
-        lines.push("nothing to collect".to_owned());
+        lines.push("nothing to clean".to_owned());
     }
 
     lines.join("\n")

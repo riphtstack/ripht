@@ -138,7 +138,7 @@ fn standalone_spc_reports_its_version_and_checkout_setup() {
         report["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("StaticPHP 3.0.0")
+            .contains("static-php-cli 3.0.0")
     );
     assert_eq!(report["error"]["next"][0], "sh");
     assert!(

@@ -183,7 +183,7 @@ A served trace stores each function name once, in `trace.names`, and its nodes p
 
 ## Trace from the terminal (`ripht run`)
 
-Put repeatable `--trace` and `--trace-exclude` flags before the script path. Traces print to **stderr** (up to 200 displayed calls, `MAX_DISPLAY_NODES`), so script **stdout** and exit status stay unchanged:
+Put repeatable `--trace` and `--trace-exclude` flags before the script path. Traces print to **stderr** (up to 200 displayed calls), so script **stdout** and exit status stay unchanged:
 
 ```sh
 ripht run --trace='Acme\TraceDemo\*' --trace='PDO*' --trace='json_encode' --trace-exclude='Acme\TraceDemo\Internal\*' crates/ripht/examples/php/trace/bin/report.php

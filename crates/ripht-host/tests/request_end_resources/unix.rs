@@ -324,8 +324,8 @@ async fn cycle_once(
     );
     let hold = served.get(&target);
     let (status, body) = if end == "cancel" {
-        let (hold, cancelled) = tokio::join!(hold, served.cancel_when_ready(dir));
-        cancelled?;
+        let (hold, canceled) = tokio::join!(hold, served.cancel_when_ready(dir));
+        canceled?;
         hold?
     } else {
         hold.await?

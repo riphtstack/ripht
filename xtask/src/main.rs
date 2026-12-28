@@ -278,6 +278,17 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
             ],
         ),
         (
+            "embed",
+            &["--no-default-features", "--features", "embed"],
+            &[
+                "ripht-php-ast",
+                "ripht-host",
+                "axum",
+                "ripht-php-worker",
+                "ripht-php-protocol",
+            ],
+        ),
+        (
             "transform",
             &["--no-default-features", "--features", "transform"],
             &[
@@ -473,7 +484,7 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
         }
 
         let mut forbidden_packages = forbidden_packages.to_vec();
-        if !matches!(name, "build" | "full" | "php-build" | "serve") {
+        if !matches!(name, "build" | "embed" | "full" | "php-build" | "serve") {
             forbidden_packages.push("ripht-build");
         }
         if !matches!(name, "terminal" | "full" | "consumer-contract") {

@@ -208,7 +208,7 @@ fn a_verified_download_can_only_contain_safe_relative_paths() {
     let server = Server::new(&filename(DOWNLOAD), digest(&bytes), bytes);
     project.registry(&server);
     let failed = project.command(&["use", DOWNLOAD, "--global"], false);
-    assert_eq!(failed["error"]["code"], "runtime_load_failed");
+    assert_eq!(failed["error"]["code"], "build_load_failed");
     assert!(
         failed["error"]["message"]
             .as_str()

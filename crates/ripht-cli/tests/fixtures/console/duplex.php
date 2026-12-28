@@ -15,7 +15,7 @@ const CONSOLE_DEADLINE_S = 10.0;
  *
  * @return array{open: array<string, mixed>, frames: list<string>, eof: bool}
  */
-function console_exchange(string $config): array
+function consoleExchange(string $config): array
 {
     $open = ripht_duplex_open('console');
     if (($open['ok'] ?? false) !== true) {

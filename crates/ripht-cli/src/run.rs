@@ -79,7 +79,7 @@ pub(super) fn execute(
 pub(super) enum Invocation<'a> {
     /// `ripht run ARGS`; `argv0` as invoked.
     Run(&'a OsStr),
-    /// `ripht` under a php name (see [`named_php`]); `argv0` as invoked.
+    /// `ripht` under a php name (see [`is_php_name`]); `argv0` as invoked.
     Php(&'a OsStr),
 }
 
@@ -117,7 +117,7 @@ impl Invocation<'_> {
 /// `php85`, etc., case-insensitively and ignoring `.exe` on Windows).
 ///
 /// Rejects tool names such as `phpunit`, `php-cgi`, `php8.5-fpm`, and `phpize`.
-pub(super) fn named_php(argv0: &OsStr) -> bool {
+pub(super) fn is_php_name(argv0: &OsStr) -> bool {
     let Some(name) = Path::new(argv0).file_name().and_then(OsStr::to_str) else {
         return false;
     };
@@ -143,24 +143,8 @@ fn invoked_path(argv0: &OsStr) -> Option<PathBuf> {
     }
     std::env::split_paths(&std::env::var_os("PATH")?)
         .map(|directory| directory.join(invoked))
-        .find(|candidate| runs(candidate))
+        .find(|candidate| crate::locations::is_executable(candidate))
         .and_then(|candidate| std::path::absolute(candidate).ok())
-}
-
-/// Whether `path` is a file this process can run, as php's `X_OK` check asks.
-fn runs(path: &Path) -> bool {
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        metadata.is_file()
-    }
 }
 
 /// A `php` that resolves to the binary, beside it as invoked, as the OS
@@ -822,7 +806,7 @@ mod tests {
             "PHP",
             "Php8.5",
         ] {
-            assert!(named_php(OsStr::new(name)), "{name}");
+            assert!(is_php_name(OsStr::new(name)), "{name}");
         }
         for name in [
             "phpunit",
@@ -834,7 +818,7 @@ mod tests {
             "xphp",
             "phpize",
         ] {
-            assert!(!named_php(OsStr::new(name)), "{name}");
+            assert!(!is_php_name(OsStr::new(name)), "{name}");
         }
     }
 

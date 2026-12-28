@@ -398,7 +398,8 @@ Depend on `ripht`; it re-exports everything an application needs behind feature 
 | `serve` | HTTP host, worker pool, static files, held SSE, Rust routes beside PHP |
 | `native` | Rust functions & classes in PHP, offload jobs, duplex sockets, host calls (with `serve`) |
 | `transform` | Edits to PHP files as PHP compiles them (`App::transform`) |
-| `build` | The PHP app inside your executable (`embed_app`), PHP build recipes, app bundles (macOS and Linux) |
+| `embed` | Unpacking an embedded PHP app at runtime (`App::embedded`, `include_app!`; macOS and Linux, included in `serve`) |
+| `build` | Packing the PHP app into your executable (`AppEmbedder`, `embed_app`), PHP build recipes, app bundles (macOS and Linux) |
 | `full` | All public capabilities (macOS and Linux) |
 
 | Crate | Role |

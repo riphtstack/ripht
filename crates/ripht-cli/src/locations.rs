@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use ripht::Config;
 use ripht::config::{ConfigBuilder, ConfigKey, ConfigOverrides, ConfigSource};
 
-use crate::problem::Problem;
+use crate::problem::{CliProblemCode, Problem};
 
 pub(crate) fn resolve_php_config(
     app_root: &Path,
@@ -35,14 +35,14 @@ pub(crate) fn config_builder(
         .environment(std::env::vars_os()))
 }
 
-pub(crate) fn runtime_store_path(config: &Config) -> io::Result<PathBuf> {
-    runtime_store_path_if_available(config)?
+pub(crate) fn build_store_path(config: &Config) -> io::Result<PathBuf> {
+    build_store_path_if_available(config)?
         .ok_or_else(|| io::Error::other("Cannot find your home directory. Set RIPHT_HOME."))
 }
 
-pub(crate) fn runtime_store_path_if_available(config: &Config) -> io::Result<Option<PathBuf>> {
-    if uses_global_runtime_store(config) {
-        global_build_store()
+pub(crate) fn build_store_path_if_available(config: &Config) -> io::Result<Option<PathBuf>> {
+    if uses_global_build_store(config) {
+        global_build_store_path()
     } else {
         Ok(config.build_store().map(Path::to_path_buf))
     }
@@ -70,18 +70,18 @@ pub(crate) fn served_store_path_if_available(config: &Config) -> io::Result<Opti
     if cfg!(windows) {
         Ok(ripht_home()?.map(|home| home.join(SERVED_STORE_DIR)))
     } else {
-        runtime_store_path_if_available(config)
+        build_store_path_if_available(config)
     }
 }
 
-pub(crate) fn uses_global_runtime_store(config: &Config) -> bool {
+pub(crate) fn uses_global_build_store(config: &Config) -> bool {
     matches!(
         config.origin(ConfigKey::BuildStore).winner().source,
         ConfigSource::Default | ConfigSource::Environment
     )
 }
 
-pub(crate) fn global_build_store() -> io::Result<Option<PathBuf>> {
+pub(crate) fn global_build_store_path() -> io::Result<Option<PathBuf>> {
     use ripht_runtime_manifest::cargo_selection::{STORE_ENV, absolute_path};
 
     if let Some(value) = std::env::var_os(STORE_ENV) {
@@ -99,6 +99,21 @@ pub(crate) fn ripht_home() -> io::Result<Option<PathBuf>> {
     }
 }
 
+pub(crate) fn is_executable(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        metadata.is_file()
+    }
+}
+
 pub(crate) fn home_problem(error: &io::Error) -> Problem {
     let message = if error.kind() == io::ErrorKind::InvalidInput {
         error.to_string()
@@ -106,7 +121,7 @@ pub(crate) fn home_problem(error: &io::Error) -> Problem {
         "Ripht couldn't find your PHP builds. Set RIPHT_HOME to an absolute directory you can use."
             .to_owned()
     };
-    Problem::reported("php_home_unavailable", message).debug(error)
+    Problem::reported(CliProblemCode::PhpHomeUnavailable, message).debug(error)
 }
 
 pub(crate) fn settings_problem(error: &(dyn Error + 'static)) -> Problem {
@@ -115,13 +130,13 @@ pub(crate) fn settings_problem(error: &(dyn Error + 'static)) -> Problem {
     }
     if let Some(error) = error.downcast_ref::<io::Error>() {
         return Problem::io(
-            "config_directory_unavailable",
+            CliProblemCode::ConfigDirectoryUnavailable,
             "Ripht couldn't open the working directory.",
             error,
         );
     }
     Problem::reported(
-        "config_invalid",
+        CliProblemCode::ConfigInvalid,
         "Ripht couldn't read the project settings.",
     )
     .debug(error)

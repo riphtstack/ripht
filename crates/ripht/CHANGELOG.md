@@ -52,6 +52,7 @@
     `CommandTraceSelection` -> `CommandTracePatterns`;
     `CommandParseError::NonUnicodeTracePattern` -> `NonUtf8TracePattern`;
     `OptionError::char` -> `column`.
+  - Structured server log field `elapsed_ms` -> `duration_ms`.
 - App, AST, console, and terminal renames:
   - `ripht_app::App` and `ProjectDescriptor` merged into `ripht_app::Project`;
     `RiphtConfig` -> `Config`; `ConfigOverrides::runtime_store` ->
@@ -269,7 +270,7 @@
 - `ripht::host::PhpShutdownState` and
   `ripht::advanced::serve::worker::ShutdownRelay`, with
   `PhpWorker::shutdown_relay_source` and the `shutdown` fields of
-  `PhpResponseEvent`. `ServerControl::snapshot` reports a shutdown's phase.
+  `PhpResponseEvent`. `HostControl::snapshot` reports a shutdown's phase.
 - From `ripht::advanced::execution`: `TraceError` and `TracePatterns`. Use
   `ripht::execution`.
 - From `ripht::advanced::extension`: `MountPrefix`, `MountPrefixError` and
@@ -277,7 +278,8 @@
 - From `ripht::advanced::extension`: `ForkBoot::autoload_path` and
   `CapabilityEvent`.
 - From `ripht::advanced::serve`: `WorkerPool`, `Job`, `Lease`,
-  `CompletionAction`, `ExitAction`, `HostControl`, `PhaseDeadline`,
+  `CompletionAction`, `ExitAction`, the former `HostControl` (a pool state
+  machine), `PhaseDeadline`,
   `DeadlineError`, `TimeoutPhase::Queue` and `TimeoutPhase::Shutdown`.
   `ripht-host`'s changelog names what to use instead, and lists the methods that
   are gone.
@@ -285,10 +287,10 @@
   `ripht::advanced::serve::HostRuntime`. Call them on `HostRuntime::control`.
 - The PHP function `ripht_offload_thread`, which ran a busy loop. Register a
   Rust job and call it with `ripht_offload_call`.
-- `ripht::advanced::extension::signal_subscriber`. The `SignalEndpoint`
+- `ripht::advanced::extension::signal_subscriber`. The `SignalEndpointExtension`
   extension registers the `"signals"` endpoint.
-- `ripht::advanced::serve::worker::is_worker_process`. Use
-  `ripht::advanced::serve::is_worker_process`.
+- `ripht::advanced::serve::is_worker_process`. Use
+  `ripht::advanced::serve::worker::is_worker_process`.
 - `ripht::app::{ProjectDiscovery, ProjectSelection, ProjectCandidate}` and
   `ripht::advanced::app::{discover_from, ComposerManifestMatch}`. Use
   `App::discover`, or `ripht::advanced::app::locate_composer_from`, which takes

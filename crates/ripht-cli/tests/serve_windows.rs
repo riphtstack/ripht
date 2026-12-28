@@ -169,7 +169,7 @@ impl Release {
     }
 
     fn use_default(&self) -> serde_json::Value {
-        json_report(&self.ripht(&["use", "--json"]), "use", true)["data"]["generation"].clone()
+        json_report(&self.ripht(&["use", "--json"]), "use", true)["data"]["build_id"].clone()
     }
 }
 
@@ -186,13 +186,13 @@ fn setup_publishes_the_release_and_links_nothing() {
     let first = release.setup();
     let again = release.setup();
 
-    let generation = first["data"]["generation"].as_str().unwrap();
+    let generation = first["data"]["build_id"].as_str().unwrap();
     assert_eq!(first["data"]["already_installed"], false);
     assert_eq!(first["data"]["selected"], true);
     let default = release.store().default_build().unwrap().unwrap();
     assert_eq!(default.name.as_str(), PHP_VERSION);
     assert_eq!(default.build_id.as_str(), generation);
-    assert_eq!(again["data"]["generation"], generation);
+    assert_eq!(again["data"]["build_id"], generation);
     assert_eq!(again["data"]["already_installed"], true);
     assert_eq!(again["data"]["selected"], false);
     assert!(!release.home().join("bin").exists());
@@ -218,8 +218,8 @@ fn setup_makes_its_build_the_default() {
     assert_eq!(setup["data"]["selected"], true);
     let doctor = json_report(&release.ripht(&["doctor", "--json"]), "doctor", true);
     assert_eq!(
-        doctor["data"]["builds"]["serve"]["generation"],
-        setup["data"]["generation"]
+        doctor["data"]["builds"]["serve"]["build_id"],
+        setup["data"]["build_id"]
     );
     assert_eq!(doctor["data"]["application_probe"]["status"], 200);
 }
@@ -229,11 +229,11 @@ fn setup_beside_a_ripht_use_store_serves_its_own_build() {
     let release = Release::new();
     let cargo_build = release.write_use_store();
 
-    let generation = release.setup()["data"]["generation"].clone();
+    let generation = release.setup()["data"]["build_id"].clone();
     let doctor = json_report(&release.ripht(&["doctor", "--json"]), "doctor", true);
 
     let serve = &doctor["data"]["builds"]["serve"];
-    assert_eq!(serve["generation"], generation);
+    assert_eq!(serve["build_id"], generation);
     // Canonical on both sides: the test's TEMP may be an 8.3 short path.
     let prefix = fs::canonicalize(serve["prefix"].as_str().unwrap()).unwrap();
     let runtimes = fs::canonicalize(release.home().join("runtimes")).unwrap();
@@ -245,7 +245,7 @@ fn setup_beside_a_ripht_use_store_serves_its_own_build() {
 #[test]
 fn a_project_pin_from_ripht_use_serves_the_setup_build() {
     let release = Release::new();
-    let generation = release.setup()["data"]["generation"].clone();
+    let generation = release.setup()["data"]["build_id"].clone();
     let branch = PHP_VERSION.rsplit_once('.').unwrap().0;
 
     for pin in [PHP_VERSION, branch] {
@@ -257,7 +257,7 @@ fn a_project_pin_from_ripht_use_serves_the_setup_build() {
         let doctor = json_report(&release.ripht(&["doctor", "--json"]), "doctor", true);
 
         assert_eq!(
-            doctor["data"]["builds"]["serve"]["generation"], generation,
+            doctor["data"]["builds"]["serve"]["build_id"], generation,
             "{pin}"
         );
         assert_eq!(doctor["data"]["application_probe"]["status"], 200, "{pin}");
@@ -267,7 +267,7 @@ fn a_project_pin_from_ripht_use_serves_the_setup_build() {
 #[test]
 fn ripht_use_opens_its_store_after_setup() {
     let release = Release::new();
-    let generation = release.setup()["data"]["generation"].clone();
+    let generation = release.setup()["data"]["build_id"].clone();
 
     assert_eq!(release.use_default(), serde_json::Value::Null);
     let cargo_builds = release.home().join("builds").join("generations");
@@ -296,7 +296,7 @@ fn doctor_runs_the_build_ripht_php_build_names() {
         .unwrap();
 
     let report = json_report(&output, "doctor", true);
-    assert_eq!(report["data"]["builds"]["serve"]["generation"], id.as_str());
+    assert_eq!(report["data"]["builds"]["serve"]["build_id"], id.as_str());
     assert_eq!(report["data"]["application_probe"]["status"], 200);
 }
 
@@ -338,7 +338,7 @@ fn the_requirements_check_runs_composer_however_it_is_installed() {
         let output = release
             .command(Path::new(env!("CARGO_BIN_EXE_ripht")))
             .env("PATH", path)
-            .args(["ext", "check", "--json", "--app"])
+            .args(["ext", "check", "--json"])
             .arg(app)
             .args(arguments)
             .output()
@@ -358,11 +358,7 @@ fn the_requirements_check_runs_composer_however_it_is_installed() {
     for app in iter::once(app.clone()).chain(on_a_share(&app)) {
         assert_eq!(check(&app, &installer, &[]), ran(&app, &installed));
         assert_eq!(
-            check(
-                &app,
-                &nothing,
-                &["--composer-bin", installed.to_str().unwrap()]
-            ),
+            check(&app, &nothing, &["--composer", installed.to_str().unwrap()]),
             ran(&app, &installed)
         );
         assert_eq!(
@@ -380,11 +376,7 @@ fn the_requirements_check_runs_composer_however_it_is_installed() {
 
     if let Some(installed) = on_a_share(&installed) {
         assert_eq!(
-            check(
-                &app,
-                &nothing,
-                &["--composer-bin", installed.to_str().unwrap()]
-            ),
+            check(&app, &nothing, &["--composer", installed.to_str().unwrap()]),
             ran(&app, &installed)
         );
     }
@@ -426,9 +418,9 @@ fn the_app_s_paths_take_backslashes() {
         &release,
         &release.app(),
         &[
-            "--document-root",
+            "--public",
             r".\public\",
-            "--entry-script",
+            "--front-controller",
             r".\public\index.php",
         ],
         CREATE_NEW_PROCESS_GROUP,
@@ -446,7 +438,7 @@ fn ctrl_break_drains_the_request_in_flight() {
     let held = server.hold();
 
     server.ctrl_break();
-    server.draining();
+    server.wait_until_draining();
     server.release();
 
     assert_eq!(
@@ -472,7 +464,7 @@ fn a_second_ctrl_c_stops_at_once() {
     let held = server.hold();
 
     server.send("ctrl-c");
-    server.draining();
+    server.wait_until_draining();
     server.send("ctrl-c");
 
     server.exit_within(CLOSE_BOUND);
@@ -503,7 +495,7 @@ fn closing_the_console_answers_the_request_in_flight() {
         eprintln!("serve_windows: skipped closing: the server's console has no window to close");
         return;
     }
-    server.draining();
+    server.wait_until_draining();
     server.release();
 
     assert_eq!(
@@ -599,7 +591,14 @@ impl Server {
         let child = release
             .command(Path::new(env!("CARGO_BIN_EXE_ripht")))
             .current_dir(app)
-            .args(["serve", "--workers", "1", "--log-format", "json", "--addr"])
+            .args([
+                "serve",
+                "--workers",
+                "1",
+                "--log-format",
+                "json",
+                "--address",
+            ])
             .arg(address.to_string())
             .args(options)
             .creation_flags(flags)
@@ -614,11 +613,11 @@ impl Server {
             app: app.to_path_buf(),
             log,
         };
-        server.ready();
+        server.wait_until_ready();
         server
     }
 
-    fn ready(&mut self) {
+    fn wait_until_ready(&mut self) {
         let deadline = Instant::now() + DEADLINE;
         loop {
             let answer = get(self.address, "/");
@@ -656,7 +655,7 @@ impl Server {
     }
 
     /// Waits until the server stops accepting, as it does once it begins to stop.
-    fn draining(&self) {
+    fn wait_until_draining(&self) {
         let deadline = Instant::now() + DEADLINE;
         while TcpStream::connect_timeout(&self.address, Duration::from_millis(200)).is_ok() {
             assert!(

@@ -22,7 +22,7 @@ final class Entry
 
         require __DIR__ . '/../duplex.php';
         $config = file_get_contents(__DIR__ . '/../session-config.json');
-        $body = json_encode(\console_exchange($config === false ? '' : $config), JSON_THROW_ON_ERROR);
+        $body = json_encode(\consoleExchange($config === false ? '' : $config), JSON_THROW_ON_ERROR);
 
         $frame = pack('N', strlen($body)) . $body;
         while ($frame !== '') {

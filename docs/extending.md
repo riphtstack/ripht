@@ -182,7 +182,7 @@ To try both, add `hello/public/tools.php`:
 
 declare(strict_types=1);
 
-function read_all(int $handle): string
+function readAll(int $handle): string
 {
     $data = '';
     ripht_fd_arm($handle, true, false);
@@ -202,13 +202,13 @@ function read_all(int $handle): string
 ripht_fd_open();
 
 $job = ripht_offload_call('shout', 'hello from php');
-echo 'job: ', substr(read_all($job['handle']), 1), "\n";
+echo 'job: ', substr(readAll($job['handle']), 1), "\n";
 ripht_fd_close($job['handle']);
 
 $channel = ripht_duplex_open('echo');
 ripht_fd_write($channel['handle'], 'ping');
 ripht_fd_shutdown_write($channel['handle']);
-echo 'duplex: ', read_all($channel['handle']), "\n";
+echo 'duplex: ', readAll($channel['handle']), "\n";
 ripht_fd_close($channel['handle']);
 ```
 
@@ -330,7 +330,7 @@ A call that fails throws `\RuntimeException`. Its message starts with the reason
 | 12 | `busy` | this request already has a call waiting |
 | 13 | `no_port` | this PHP runs outside a served worker, so no server can answer |
 
-A worker built without the extension is refused at startup, the way any [extension mismatch](#every-worker-builds-the-same-set) is. `App::get` refuses an app with extensions (`ExtensionsNeedServe`), so host calls only run in a served app.
+A worker built without the extension is refused at startup, the way any [extension mismatch](#every-worker-builds-the-same-set) is. `send()` and `output()` refuse an app with extensions (`RequestError::ExtensionsNeedServe`), so host calls only run in a served app.
 
 ## Change PHP files as they compile
 
