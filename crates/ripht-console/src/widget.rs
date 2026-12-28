@@ -11,14 +11,18 @@
 use std::fmt::Write;
 
 use crate::element::MAX_TREE_DEPTH;
+use crate::layout;
 use crate::terminal::Viewport;
 use crate::theme::Glyphs;
 
 /// Columns held back on the left, matching the report renderer's gutter.
 const GUTTER: &str = "  ";
 
-/// The default width of a progress bar's track, in cells, when the stream is unmeasured.
+/// The width of a progress bar's track, in cells, where the line has room for it.
 const BAR_WIDTH: usize = 24;
+
+/// The narrowest track before the message is cut: one cell for what is done, one for what is left.
+const MIN_BAR_WIDTH: usize = 2;
 
 /// The progress-bar fill and track glyphs — a solid block over a light shade, ASCII `#` over `-`.
 const BAR_FILLED: (&str, &str) = ("\u{2588}", "#");
@@ -52,25 +56,32 @@ pub(crate) fn render_spinner(out: &mut String, message: &str, frame: usize, view
 
 /// A determinate progress bar: `message [████░░░░]  42%`.
 ///
-/// The caller gives only a ratio; the engine clamps it to `0..=1`, sizes the track to the stream
-/// width (capped at [`BAR_WIDTH`]), picks the fill/track glyphs for the resolved [`Glyphs`], accents
-/// the filled run, and appends the rounded percentage. The fill is rounded so a non-zero ratio always
-/// shows at least one cell and a ratio below full never shows a completely filled track.
+/// The caller gives only a ratio; the engine clamps it to `0..=1`, sizes the track to the columns the
+/// message leaves (from [`MIN_BAR_WIDTH`] to [`BAR_WIDTH`]), picks the fill/track glyphs for the
+/// resolved [`Glyphs`], accents the filled run, and appends the rounded percentage. A message that
+/// leaves less than the narrowest track is cut. The fill is rounded so a non-zero ratio always shows
+/// at least one cell and a ratio below full never shows a completely filled track.
 pub(crate) fn render_progress(out: &mut String, message: &str, ratio: f64, viewport: Viewport) {
     let ratio = ratio.clamp(0.0, 1.0);
-    let width = viewport
-        .width
-        .map_or(BAR_WIDTH, |width| {
-            BAR_WIDTH.min(width.saturating_sub(GUTTER.len() + 8))
-        })
-        .max(1);
-    let mut filled = (ratio * width as f64).round() as usize;
-    if ratio > 0.0 && filled == 0 {
-        filled = 1;
+    let mut message = message.to_owned();
+    let mut cells = BAR_WIDTH;
+    if let Some(width) = viewport.width {
+        // The gutter, the gaps around the track, and `100%`, so the track keeps its size to the end.
+        let room = width.saturating_sub(GUTTER.len() + 8);
+        cells = room
+            .saturating_sub(layout::visible_width(&message))
+            .clamp(MIN_BAR_WIDTH.min(room), BAR_WIDTH);
+        message = layout::fitted_lines(message, room - cells, viewport.theme.ellipsis());
     }
-    if ratio < 1.0 && filled >= width {
-        filled = width - 1;
+
+    let mut filled = (ratio * cells as f64).round() as usize;
+    if ratio > 0.0 {
+        filled = filled.max(1);
     }
+    if ratio < 1.0 {
+        filled = filled.min(cells.saturating_sub(1));
+    }
+    let filled = filled.min(cells);
 
     let (fill, track) = match viewport.theme.glyphs {
         Glyphs::Unicode => (BAR_FILLED.0, BAR_TRACK.0),
@@ -84,7 +95,7 @@ pub(crate) fn render_progress(out: &mut String, message: &str, ratio: f64, viewp
         out,
         "{GUTTER}{message}  {accent}{}{accent:#}{muted}{}{muted:#}  {percent}%",
         fill.repeat(filled),
-        track.repeat(width - filled),
+        track.repeat(cells - filled),
     );
 }
 
@@ -450,6 +461,7 @@ pub(crate) fn render_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::element::Element;
     use crate::theme::{Brand, Depth, Ground, Theme};
 
     fn viewport(glyphs: Glyphs, color: bool) -> Viewport {
@@ -535,8 +547,8 @@ mod tests {
     #[test]
     fn a_progress_bar_fills_proportionally_with_a_percentage() {
         let mut out = String::new();
-        // width 24, ratio 0.5 → 12 filled, 12 track, 50%.
-        render_progress(&mut out, "downloading", 0.5, narrow(Glyphs::Unicode, 40));
+        // 24 cells, ratio 0.5 → 12 filled, 12 track, 50%.
+        render_progress(&mut out, "downloading", 0.5, narrow(Glyphs::Unicode, 80));
 
         assert_eq!(
             out,
@@ -546,6 +558,35 @@ mod tests {
                 "\u{2591}".repeat(12)
             ),
         );
+    }
+
+    /// Every width the message, the track and the percentage share, through the pass that cuts a line
+    /// at the terminal's edge.
+    #[test]
+    fn a_progress_bar_keeps_its_percentage_at_every_width() {
+        let bar = |message: &str, ratio: f64, width: usize| {
+            let elements = [Element::progress(message, ratio)];
+
+            crate::human::render(&elements, narrow(Glyphs::Ascii, width))
+        };
+        let long = "m".repeat(50);
+
+        assert_eq!(
+            bar(&long, 0.5, 80),
+            format!("  {long}  {}{}  50%\n", "#".repeat(10), "-".repeat(10)),
+            "the track takes the columns the message leaves"
+        );
+        assert_eq!(
+            bar("downloading", 1.0, 40),
+            format!("  downloading  {}  100%\n", "#".repeat(19)),
+            "a full bar ends at the terminal's edge"
+        );
+        assert_eq!(
+            bar(&long, 0.5, 40),
+            format!("  {}...  #-  50%\n", "m".repeat(25)),
+            "a message too long for the line is cut before the track is"
+        );
+        assert_eq!(bar("x", 0.5, 10), "      50%\n");
     }
 
     /// The ratio is clamped, and the fill never lies: a non-zero ratio shows at least one cell, and
