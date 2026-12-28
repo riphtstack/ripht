@@ -660,8 +660,8 @@ pub struct SourceFactRecord {
     /// Fact kind: `"attribute"`, `"inject_property"`, `"validate_parameter"`,
     /// `"executable_signature"`, or `"dispatchable_verb_signature"`.
     pub kind: SourceFactKind,
-    /// Attribute name (for attribute/injection/validation facts) or method name (for signature
-    /// facts).
+    /// Fully qualified attribute name without a leading `\` (for attribute/injection/validation
+    /// facts) or method name (for signature facts).
     pub name: String,
     /// Source span of the attribute or method identifier.
     pub span: SpanRecord,

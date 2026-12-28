@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path};
 
+use crate::names::short_name;
 use crate::records::VendorScope;
 
 /// Controls which PHP files and directories are visited during project indexing.
@@ -203,6 +204,10 @@ impl Default for ProjectSourcePolicy {
 /// [`SourceEngineBuilder::fact_policy`](crate::SourceEngineBuilder::fact_policy) when your tool
 /// also wants Ripht to classify specific attributes or entrypoint signatures during parsing.
 ///
+/// Name an attribute or interface in full, as in `App\Attributes\Inject`, to match that one
+/// however a file imports it. A name without a `\`, as in `Inject`, matches it in every namespace.
+/// Letter case doesn't matter, as in PHP. Write `\Inject` for a class outside any namespace.
+///
 /// # Example
 ///
 /// ```rust
@@ -251,7 +256,7 @@ pub struct SourceFactPolicy {
 }
 
 impl SourceFactPolicy {
-    /// Marks a PHP attribute name (full or short name) as property dependency injection.
+    /// Marks a PHP attribute (by full or short name) as property dependency injection.
     ///
     /// Properties carrying a matching attribute emit an additional
     /// [`SourceFactRecord`](crate::SourceFactRecord) with `kind == "inject_property"`, including
@@ -262,7 +267,7 @@ impl SourceFactPolicy {
         self
     }
 
-    /// Marks a PHP attribute name (full or short name) as parameter validation metadata.
+    /// Marks a PHP attribute (by full or short name) as parameter validation metadata.
     ///
     /// Function and method parameters carrying a matching attribute emit an additional
     /// [`SourceFactRecord`](crate::SourceFactRecord) with `kind == "validate_parameter"` and the
@@ -282,7 +287,7 @@ impl SourceFactPolicy {
         self
     }
 
-    /// Marks an interface (full or short name) as a dispatchable contract whose implementing
+    /// Marks an interface (by full or short name) as a dispatchable contract whose implementing
     /// classes expose callable verb methods through a dispatch table property.
     ///
     /// Pass `table_property` (without a leading `$`) to name the property holding the dispatch
@@ -324,32 +329,39 @@ impl SourceFactPolicy {
     }
 
     pub(crate) fn is_injection_attribute(&self, name: &str) -> bool {
-        matches_name(&self.injection_attributes, name)
+        self.injection_attributes
+            .iter()
+            .any(|attribute| names_class(attribute, name))
     }
 
     pub(crate) fn is_validation_attribute(&self, name: &str) -> bool {
-        matches_name(&self.validation_attributes, name)
+        self.validation_attributes
+            .iter()
+            .any(|attribute| names_class(attribute, name))
     }
 
     pub(crate) fn is_executable_method(&self, name: &str) -> bool {
         self.executable_methods.contains(name)
     }
 
-    pub(crate) fn dispatch_table_property(&self, interface: &str) -> Option<&str> {
-        policy_value(&self.dispatchable_interfaces, interface).and_then(Option::as_deref)
+    pub(crate) fn dispatch_table_properties(&self, interface: &str) -> impl Iterator<Item = &str> {
+        self.dispatchable_interfaces
+            .iter()
+            .filter(move |(dispatchable, _)| names_class(dispatchable, interface))
+            .filter_map(|(_, property)| property.as_deref())
     }
 
     pub(crate) fn is_dispatchable_interface(&self, interface: &str) -> bool {
-        policy_value(&self.dispatchable_interfaces, interface).is_some()
+        self.dispatchable_interfaces
+            .keys()
+            .any(|dispatchable| names_class(dispatchable, interface))
     }
 
     pub(crate) fn is_table_factory(&self, class: &str, method: &str) -> bool {
-        self.table_class_suffix.as_deref().is_some_and(|suffix| {
-            class
-                .rsplit('\\')
-                .next()
-                .is_some_and(|name| name.ends_with(suffix))
-        }) && self.table_factory_method.as_deref() == Some(method)
+        self.table_class_suffix
+            .as_deref()
+            .is_some_and(|suffix| short_name(class).ends_with(suffix))
+            && self.table_factory_method.as_deref() == Some(method)
     }
 
     pub(crate) fn table_assignment_method_name(&self) -> Option<&str> {
@@ -428,21 +440,13 @@ const COMMON_IGNORED: &[&str] = &[
     "__pycache__",
 ];
 
-fn matches_name(names: &BTreeSet<String>, candidate: &str) -> bool {
-    names.contains(candidate)
-        || candidate
-            .rsplit('\\')
-            .next()
-            .is_some_and(|short| names.contains(short))
-}
-
-fn policy_value<'a, T>(values: &'a BTreeMap<String, T>, candidate: &str) -> Option<&'a T> {
-    values.get(candidate).or_else(|| {
-        candidate
-            .rsplit('\\')
-            .next()
-            .and_then(|short| values.get(short))
-    })
+/// Whether a policy that names `configured` means the class with the full name `class`.
+fn names_class(configured: &str, class: &str) -> bool {
+    match configured.strip_prefix('\\') {
+        Some(full_name) => full_name.eq_ignore_ascii_case(class),
+        None if configured.contains('\\') => configured.eq_ignore_ascii_case(class),
+        None => configured.eq_ignore_ascii_case(short_name(class)),
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

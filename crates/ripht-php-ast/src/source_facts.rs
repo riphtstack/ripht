@@ -11,7 +11,7 @@ use mago_syntax::cst::{
 };
 use mago_syntax_core::cst::Sequence;
 
-use super::names::{Names, identifier_name, local_name, member_name};
+use super::names::{Names, local_name, member_name};
 use super::records::{
     SignatureParameterRecord, SourceFactKind, SourceFactRecord, TargetKind, Visibility,
     WriteVisibility,
@@ -42,10 +42,9 @@ impl FactCollector<'_> {
             name: &syntax.fqn,
             declaring_type: None,
         };
-        let verbs = collect_declared_dispatchable_verbs(
+        let verbs = self.collect_declared_dispatchable_verbs(
             syntax.members,
             &self.dispatch_table_properties(syntax),
-            self.policy,
         );
 
         for attribute in attributes(syntax.attribute_lists) {
@@ -186,7 +185,7 @@ impl FactCollector<'_> {
     fn attribute(&self, attribute: &Attribute<'_>, target: FactTarget<'_>) -> SourceFactRecord {
         self.fact(
             SourceFactKind::Attribute,
-            identifier_name(&attribute.name),
+            self.names.class(&attribute.name),
             attribute.span(),
             target,
         )
@@ -230,19 +229,203 @@ impl FactCollector<'_> {
         let mut tables = BTreeSet::new();
 
         for interface in syntax.interfaces() {
-            if let Some(property) = self
-                .policy
-                .dispatch_table_property(&identifier_name(interface))
-            {
-                tables.insert(property.to_string());
-            }
+            let interface = self.names.class(interface);
 
-            if let Some(properties) = self.interface_tables.get(&self.names.class(interface)) {
-                tables.extend(properties.iter().cloned());
-            }
+            tables.extend(
+                self.policy
+                    .dispatch_table_properties(&interface)
+                    .map(ToString::to_string),
+            );
+            tables.extend(
+                self.interface_tables
+                    .get(&interface)
+                    .into_iter()
+                    .flatten()
+                    .cloned(),
+            );
         }
 
         tables
+    }
+
+    fn collect_declared_dispatchable_verbs(
+        &self,
+        members: &[ClassLikeMember<'_>],
+        table_properties: &BTreeSet<String>,
+    ) -> BTreeSet<String> {
+        let methods = members
+            .iter()
+            .filter_map(|member| match member {
+                ClassLikeMember::Method(method) => Some((local_name(&method.name), method)),
+                _ => None,
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut verbs = BTreeSet::new();
+
+        if table_properties.is_empty() {
+            return verbs;
+        }
+
+        for member in members {
+            if let ClassLikeMember::Property(Property::Hooked(property)) = member {
+                if !property_item_matches_table(&property.item, table_properties) {
+                    continue;
+                }
+
+                for hook in &property.hook_list.hooks {
+                    self.collect_dispatchable_verbs_from_hook_body(
+                        &hook.body, &methods, &mut verbs,
+                    );
+                }
+            }
+        }
+
+        self.collect_dispatchable_verbs_from_constructor_assignments(
+            &methods,
+            table_properties,
+            &mut verbs,
+        );
+
+        verbs
+    }
+
+    fn collect_dispatchable_verbs_from_constructor_assignments<'ast>(
+        &self,
+        methods: &BTreeMap<String, &Method<'ast>>,
+        table_properties: &BTreeSet<String>,
+        verbs: &mut BTreeSet<String>,
+    ) {
+        let Some(assignment_method) = self.policy.table_assignment_method_name() else {
+            return;
+        };
+        let Some(method) = methods.get(assignment_method) else {
+            return;
+        };
+        let MethodBody::Concrete(block) = &method.body else {
+            return;
+        };
+
+        for statement in &block.statements {
+            let Statement::Expression(statement) = statement else {
+                continue;
+            };
+            let Expression::Assignment(assignment) = statement.expression else {
+                continue;
+            };
+
+            if !assignment.operator.is_assign()
+                || !this_property_name(assignment.lhs)
+                    .is_some_and(|property| table_properties.contains(&property))
+            {
+                continue;
+            }
+
+            self.collect_dispatchable_verbs_from_table_expression(assignment.rhs, methods, verbs);
+        }
+    }
+
+    fn collect_dispatchable_verbs_from_hook_body<'ast>(
+        &self,
+        body: &PropertyHookBody<'ast>,
+        methods: &BTreeMap<String, &Method<'ast>>,
+        verbs: &mut BTreeSet<String>,
+    ) {
+        let PropertyHookBody::Concrete(body) = body else {
+            return;
+        };
+
+        match body {
+            PropertyHookConcreteBody::Expression(body) => {
+                self.collect_dispatchable_verbs_from_table_expression(
+                    body.expression,
+                    methods,
+                    verbs,
+                );
+            }
+            PropertyHookConcreteBody::Block(block) => {
+                for statement in &block.statements {
+                    if let Statement::Return(statement) = statement
+                        && let Some(expression) = statement.value
+                    {
+                        self.collect_dispatchable_verbs_from_table_expression(
+                            expression, methods, verbs,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect_dispatchable_verbs_from_table_expression<'ast>(
+        &self,
+        expression: &Expression<'ast>,
+        methods: &BTreeMap<String, &Method<'ast>>,
+        verbs: &mut BTreeSet<String>,
+    ) {
+        if let Some(method_name) = this_method_call_name(expression) {
+            self.collect_dispatchable_verbs_from_helper_method(&method_name, methods, verbs);
+
+            return;
+        }
+
+        self.collect_dispatchable_verbs_from_table_call(expression, methods, verbs);
+    }
+
+    fn collect_dispatchable_verbs_from_helper_method<'ast>(
+        &self,
+        method_name: &str,
+        methods: &BTreeMap<String, &Method<'ast>>,
+        verbs: &mut BTreeSet<String>,
+    ) {
+        let Some(method) = methods.get(method_name) else {
+            return;
+        };
+        let MethodBody::Concrete(block) = &method.body else {
+            return;
+        };
+
+        for statement in &block.statements {
+            if let Statement::Return(statement) = statement
+                && let Some(expression) = statement.value
+            {
+                self.collect_dispatchable_verbs_from_table_call(expression, methods, verbs);
+            }
+        }
+    }
+
+    fn collect_dispatchable_verbs_from_table_call<'ast>(
+        &self,
+        expression: &Expression<'ast>,
+        methods: &BTreeMap<String, &Method<'ast>>,
+        verbs: &mut BTreeSet<String>,
+    ) {
+        let Expression::Call(Call::StaticMethod(call)) = expression else {
+            return;
+        };
+
+        if !self.is_table_from_call(call.class, &call.method) {
+            return;
+        }
+
+        for argument in &call.argument_list.arguments {
+            collect_dispatchable_verbs_from_table_argument(argument, methods, verbs);
+        }
+    }
+
+    fn is_table_from_call(
+        &self,
+        class: &Expression<'_>,
+        method: &ClassLikeMemberSelector<'_>,
+    ) -> bool {
+        let Expression::Identifier(class) = class else {
+            return false;
+        };
+        let Some(method) = member_selector_name(method) else {
+            return false;
+        };
+
+        self.policy
+            .is_table_factory(&self.names.class(class), &method)
     }
 }
 
@@ -262,7 +445,7 @@ pub(crate) fn interface_tables(
         .filter(|syntax| {
             syntax
                 .parents()
-                .any(|parent| policy.is_dispatchable_interface(&identifier_name(parent)))
+                .any(|parent| policy.is_dispatchable_interface(&names.class(parent)))
         })
         .map(|syntax| {
             let properties = syntax
@@ -283,170 +466,6 @@ fn attributes<'ast, 'arena>(
     attribute_lists
         .iter()
         .flat_map(|list| list.attributes.iter())
-}
-
-fn collect_declared_dispatchable_verbs(
-    members: &[ClassLikeMember<'_>],
-    table_properties: &BTreeSet<String>,
-    policy: &SourceFactPolicy,
-) -> BTreeSet<String> {
-    let methods = members
-        .iter()
-        .filter_map(|member| match member {
-            ClassLikeMember::Method(method) => Some((local_name(&method.name), method)),
-            _ => None,
-        })
-        .collect::<BTreeMap<_, _>>();
-    let mut verbs = BTreeSet::new();
-
-    if table_properties.is_empty() {
-        return verbs;
-    }
-
-    for member in members {
-        if let ClassLikeMember::Property(Property::Hooked(property)) = member {
-            if !property_item_matches_table(&property.item, table_properties) {
-                continue;
-            }
-
-            for hook in &property.hook_list.hooks {
-                collect_dispatchable_verbs_from_hook_body(&hook.body, &methods, policy, &mut verbs);
-            }
-        }
-    }
-
-    collect_dispatchable_verbs_from_constructor_assignments(
-        &methods,
-        table_properties,
-        policy,
-        &mut verbs,
-    );
-
-    verbs
-}
-
-fn collect_dispatchable_verbs_from_constructor_assignments<'ast>(
-    methods: &BTreeMap<String, &Method<'ast>>,
-    table_properties: &BTreeSet<String>,
-    policy: &SourceFactPolicy,
-    verbs: &mut BTreeSet<String>,
-) {
-    let Some(assignment_method) = policy.table_assignment_method_name() else {
-        return;
-    };
-    let Some(method) = methods.get(assignment_method) else {
-        return;
-    };
-    let MethodBody::Concrete(block) = &method.body else {
-        return;
-    };
-
-    for statement in &block.statements {
-        let Statement::Expression(statement) = statement else {
-            continue;
-        };
-        let Expression::Assignment(assignment) = statement.expression else {
-            continue;
-        };
-
-        if !assignment.operator.is_assign()
-            || !this_property_name(assignment.lhs)
-                .is_some_and(|property| table_properties.contains(&property))
-        {
-            continue;
-        }
-
-        collect_dispatchable_verbs_from_table_expression(assignment.rhs, methods, policy, verbs);
-    }
-}
-
-fn collect_dispatchable_verbs_from_hook_body<'ast>(
-    body: &PropertyHookBody<'ast>,
-    methods: &BTreeMap<String, &Method<'ast>>,
-    policy: &SourceFactPolicy,
-    verbs: &mut BTreeSet<String>,
-) {
-    let PropertyHookBody::Concrete(body) = body else {
-        return;
-    };
-
-    match body {
-        PropertyHookConcreteBody::Expression(body) => {
-            collect_dispatchable_verbs_from_table_expression(
-                body.expression,
-                methods,
-                policy,
-                verbs,
-            );
-        }
-        PropertyHookConcreteBody::Block(block) => {
-            for statement in &block.statements {
-                if let Statement::Return(statement) = statement
-                    && let Some(expression) = statement.value
-                {
-                    collect_dispatchable_verbs_from_table_expression(
-                        expression, methods, policy, verbs,
-                    );
-                }
-            }
-        }
-    }
-}
-
-fn collect_dispatchable_verbs_from_table_expression<'ast>(
-    expression: &Expression<'ast>,
-    methods: &BTreeMap<String, &Method<'ast>>,
-    policy: &SourceFactPolicy,
-    verbs: &mut BTreeSet<String>,
-) {
-    if let Some(method_name) = this_method_call_name(expression) {
-        collect_dispatchable_verbs_from_helper_method(&method_name, methods, policy, verbs);
-
-        return;
-    }
-
-    collect_dispatchable_verbs_from_table_call(expression, methods, policy, verbs);
-}
-
-fn collect_dispatchable_verbs_from_helper_method<'ast>(
-    method_name: &str,
-    methods: &BTreeMap<String, &Method<'ast>>,
-    policy: &SourceFactPolicy,
-    verbs: &mut BTreeSet<String>,
-) {
-    let Some(method) = methods.get(method_name) else {
-        return;
-    };
-    let MethodBody::Concrete(block) = &method.body else {
-        return;
-    };
-
-    for statement in &block.statements {
-        if let Statement::Return(statement) = statement
-            && let Some(expression) = statement.value
-        {
-            collect_dispatchable_verbs_from_table_call(expression, methods, policy, verbs);
-        }
-    }
-}
-
-fn collect_dispatchable_verbs_from_table_call<'ast>(
-    expression: &Expression<'ast>,
-    methods: &BTreeMap<String, &Method<'ast>>,
-    policy: &SourceFactPolicy,
-    verbs: &mut BTreeSet<String>,
-) {
-    let Expression::Call(Call::StaticMethod(call)) = expression else {
-        return;
-    };
-
-    if !is_table_from_call(call.class, &call.method, policy) {
-        return;
-    }
-
-    for argument in &call.argument_list.arguments {
-        collect_dispatchable_verbs_from_table_argument(argument, methods, verbs);
-    }
 }
 
 fn collect_dispatchable_verbs_from_table_argument<'ast>(
@@ -506,21 +525,6 @@ fn collect_dispatchable_verb_from_table_value<'ast>(
         }
         _ => {}
     }
-}
-
-fn is_table_from_call(
-    class: &Expression<'_>,
-    method: &ClassLikeMemberSelector<'_>,
-    policy: &SourceFactPolicy,
-) -> bool {
-    let Expression::Identifier(class) = class else {
-        return false;
-    };
-    let Some(method) = member_selector_name(method) else {
-        return false;
-    };
-
-    policy.is_table_factory(&identifier_name(class), &method)
 }
 
 fn this_method_call_name(expression: &Expression<'_>) -> Option<String> {
@@ -609,7 +613,9 @@ fn signature_parameters(
 }
 
 fn visibility(modifiers: &Sequence<'_, Modifier<'_>>) -> Option<Visibility> {
-    modifiers.get_first_visibility().and_then(visibility_of)
+    modifiers
+        .get_first_read_visibility()
+        .and_then(visibility_of)
 }
 
 fn read_visibility(modifiers: &Sequence<'_, Modifier<'_>>) -> Option<Visibility> {

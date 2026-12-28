@@ -308,6 +308,73 @@ fn anonymous_classes_have_the_name_php_gives_them() {
 }
 
 #[test]
+fn fact_names_match_the_class_an_import_names() {
+    let source = br#"<?php
+        namespace App\Http;
+        use App\Attributes\Inject;
+        use App\Attributes as Marks;
+        use App\Contracts\Dispatches;
+        use App\Dispatch\HandlerMap as Table;
+        use Other\Inject as OtherInject;
+        class Handler implements Dispatches {
+            #[Inject] private object $imported;
+            #[Marks\Inject] private object $through_alias;
+            #[\App\Attributes\Inject] private object $full;
+            #[OtherInject] private object $other;
+            public object $table { get => Table::from([$this->show(...)]); }
+            public function show(#[Inject] $input): void {}
+        }"#;
+    let facts = |policy: SourceFactPolicy| {
+        let engine = SourceEngine::builder()
+            .worker_count(NonZeroUsize::MIN)
+            .fact_policy(policy.table_factory("Map", "from"))
+            .build()
+            .expect("build source engine");
+        engine
+            .parse(source, Some("handler.php"))
+            .source_facts
+            .into_iter()
+            .filter(|fact| fact.kind != SourceFactKind::Attribute)
+            .map(|fact| {
+                let subject = fact.property.or(fact.parameter).unwrap_or_default();
+                (fact.kind, fact.name, subject)
+            })
+            .collect::<Vec<_>>()
+    };
+    let fact = |kind, name: &str, subject: &str| (kind, name.to_string(), subject.to_string());
+    let inject = "App\\Attributes\\Inject";
+
+    assert_eq!(
+        facts(
+            SourceFactPolicy::default()
+                .injection_attribute("\\app\\Attributes\\Inject")
+                .validation_attribute(inject)
+                .dispatchable_interface("App\\Contracts\\Dispatches", Some("table".into()))
+        ),
+        [
+            fact(SourceFactKind::InjectProperty, inject, "$imported"),
+            fact(SourceFactKind::InjectProperty, inject, "$through_alias"),
+            fact(SourceFactKind::InjectProperty, inject, "$full"),
+            fact(SourceFactKind::DispatchableVerbSignature, "show", ""),
+            fact(SourceFactKind::ValidateParameter, inject, "$input"),
+        ]
+    );
+    assert_eq!(
+        facts(SourceFactPolicy::default().injection_attribute("Inject")),
+        [
+            fact(SourceFactKind::InjectProperty, inject, "$imported"),
+            fact(SourceFactKind::InjectProperty, inject, "$through_alias"),
+            fact(SourceFactKind::InjectProperty, inject, "$full"),
+            fact(SourceFactKind::InjectProperty, "Other\\Inject", "$other"),
+        ]
+    );
+    assert_eq!(
+        facts(SourceFactPolicy::default().injection_attribute("\\Inject")),
+        []
+    );
+}
+
+#[test]
 fn projection_records_calls_accesses_and_receivers() {
     let payload = engine().parse(
         br#"namespace App;
