@@ -327,6 +327,33 @@ fn clean_keeps_named_builds_and_previews_collection() {
 }
 
 #[test]
+fn clean_removes_what_other_ripht_versions_downloaded() {
+    let fixture = Fixture::new();
+    let releases = fixture.root.path().join("home/cache/releases");
+    let current = concat!("v", env!("CARGO_PKG_VERSION"));
+    for release in ["v0.0.1", "v0.0.2", current] {
+        fs::create_dir_all(releases.join(release)).unwrap();
+        fs::write(releases.join(release).join("php.tar.gz"), [0; 1_500_000]).unwrap();
+    }
+    let downloading = File::open(releases.join("v0.0.2")).unwrap();
+    downloading.lock().unwrap();
+    let old = serde_json::json!([{ "release": "v0.0.1", "bytes": 1_500_000, "error": null }]);
+
+    let preview = fixture.json(&["clean", "--dry-run"], true);
+    assert_eq!(preview["data"]["downloads"], old);
+    assert!(releases.join("v0.0.1").exists());
+
+    let clean = fixture.run(&["clean"]);
+    assert_eq!(
+        String::from_utf8_lossy(&clean.stdout),
+        "removed the downloads of Ripht v0.0.1 (1.5 MB)\n"
+    );
+    assert!(!releases.join("v0.0.1").exists());
+    assert!(releases.join("v0.0.2/php.tar.gz").exists());
+    assert!(releases.join(current).join("php.tar.gz").exists());
+}
+
+#[test]
 fn clean_says_why_a_php_link_stays() {
     let fixture = Fixture::new();
     let store_path = fixture.store();

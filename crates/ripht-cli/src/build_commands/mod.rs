@@ -45,6 +45,7 @@ mod download;
 mod selection;
 
 pub(crate) use build::build;
+use download::{OldDownloads, clean_downloads};
 
 /// State for one build-management CLI invocation: command label, `--json`
 /// output flag, resolved config, and open [`BuildStore`].
@@ -437,8 +438,24 @@ impl Session {
                 BuildCleanMode::Apply
             })
             .map_err(|error| self.fail(&error))?;
+        let downloads = ripht_home()
+            .and_then(|home| home.map_or(Ok(Vec::new()), |home| clean_downloads(&home, dry_run)))
+            .map_err(|error| {
+                self.problem(
+                    None,
+                    Problem::io(
+                        CliProblemCode::DownloadsUnavailable,
+                        "Ripht could not read its downloads.",
+                        &error,
+                    ),
+                )
+            })?;
 
-        self.render(&CleanReport::new(&report), &clean_text(&report), None)
+        self.render(
+            &CleanReport::new(&report, &downloads),
+            &clean_text(&report, &downloads),
+            None,
+        )
     }
 }
 
@@ -606,10 +623,11 @@ struct CleanReport<'a> {
     kept: Vec<KeptBuildView<'a>>,
     leftovers: Vec<LeftoverView<'a>>,
     pending_transactions: usize,
+    downloads: &'a [OldDownloads],
 }
 
 impl<'a> CleanReport<'a> {
-    fn new(report: &'a BuildCleanReport) -> Self {
+    fn new(report: &'a BuildCleanReport, downloads: &'a [OldDownloads]) -> Self {
         Self {
             dry_run: report.is_dry_run(),
             current: CurrentBuildView::new(&report.current),
@@ -637,6 +655,7 @@ impl<'a> CleanReport<'a> {
                 })
                 .collect(),
             pending_transactions: report.pending_transactions,
+            downloads,
         }
     }
 }
@@ -698,7 +717,7 @@ fn list_text(listing: &BuildStoreListing) -> String {
     lines.join("\n")
 }
 
-fn clean_text(report: &BuildCleanReport) -> String {
+fn clean_text(report: &BuildCleanReport, downloads: &[OldDownloads]) -> String {
     let mut lines = Vec::new();
     let retire = if report.is_dry_run() {
         "would remove"
@@ -734,6 +753,12 @@ fn clean_text(report: &BuildCleanReport) -> String {
             report.pending_transactions
         ));
     }
+
+    lines.extend(
+        downloads
+            .iter()
+            .map(|downloads| downloads.text(report.is_dry_run())),
+    );
 
     if lines.is_empty() {
         lines.push("nothing to clean".to_owned());
