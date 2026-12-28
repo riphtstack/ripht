@@ -125,6 +125,11 @@ path = "tests/process_capabilities.rs"
 harness = false
 
 [[test]]
+name = "program_end"
+path = "tests/program_end.rs"
+harness = false
+
+[[test]]
 name = "request_end_resources"
 path = "tests/request_end_resources.rs"
 harness = false

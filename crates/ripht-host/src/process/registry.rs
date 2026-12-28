@@ -675,10 +675,21 @@ impl OwnedProcessRegistry {
         (release, completed)
     }
 
+    /// Kills every owned group before the retirement worker takes them over, so
+    /// a program that ends now leaves none of them running.
     pub(crate) fn retain_cleanup(
-        self,
+        mut self,
         completed: impl FnOnce() + Send + 'static,
     ) -> RetainedCleanup {
+        let children = self
+            .children
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner());
+
+        for launched in children.values_mut() {
+            launched.child.kill_group();
+        }
+
         let (result, cleanup) = RetainedCleanup::pending();
 
         if let Some(owner) = self.retention.get().cloned() {

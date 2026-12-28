@@ -359,7 +359,18 @@ impl OwnedChild {
         )
     }
 
+    /// Kills the whole group, whose number only an unreaped leader reserves.
+    pub(super) fn kill_group(&mut self) {
+        if !self.group_verified
+            && let Some(child) = &mut self.child
+        {
+            let _ = force_owned_child(child);
+        }
+    }
+
     pub(super) fn transfer(&mut self, capture: Option<Capture>) {
+        self.kill_group();
+
         let Some(mut child) = self.child.take() else {
             return;
         };

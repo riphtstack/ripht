@@ -226,7 +226,7 @@ fn a_completed_reader_panic_drops_its_payload() {
 }
 
 #[test]
-fn live_child_custody_transfers_before_caller_return() {
+fn a_handover_kills_the_child_before_the_worker_acts() {
     let (owner, release) = retention::Owner::paused().unwrap();
     let completed = owner.completion();
     let child = Command::new("sleep")
@@ -235,15 +235,32 @@ fn live_child_custody_transfers_before_caller_return() {
         .spawn()
         .unwrap();
     let pid = child.id();
-    let owned = retention::OwnedChild::new(child, owner);
-    let started = Instant::now();
 
-    drop(owned);
+    drop(retention::OwnedChild::new(child, owner));
 
-    assert!(started.elapsed() < Duration::from_millis(250));
+    assert_eq!(ending_signal(pid), libc::SIGKILL);
 
-    // SAFETY: this fixture created the retained, unreaped direct child.
-    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, 0);
+    drop(release);
+
+    finish_worker(completed);
+
+    assert_collected(pid);
+}
+
+#[test]
+fn a_registry_handover_kills_its_children_before_the_worker_acts() {
+    let registry = OwnedProcessRegistry::default();
+    let (release, completed) = registry.pause_retention();
+    let pid = registry
+        .launch(ProcessLaunchSpec::new("sleep").arguments(["30"]))
+        .unwrap()
+        .identity()
+        .pid()
+        .get();
+
+    drop(registry.retain_cleanup(|| {}));
+
+    assert_eq!(ending_signal(pid), libc::SIGKILL);
 
     drop(release);
 
@@ -548,6 +565,26 @@ pub(super) fn finish_worker(worker: Arc<thread::JoinHandle<()>>) {
         .expect("all senders released their worker handle")
         .join()
         .unwrap();
+}
+
+/// Waits for the child to end and leaves it for its owner to reap.
+fn ending_signal(pid: u32) -> i32 {
+    let mut information = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+
+    // SAFETY: `information` is writable and `pid` is this fixture's child.
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid,
+            information.as_mut_ptr(),
+            libc::WEXITED | libc::WNOWAIT,
+        )
+    };
+
+    assert_eq!(result, 0);
+
+    // SAFETY: the successful wait filled in the child's status.
+    unsafe { information.assume_init().si_status() }
 }
 
 pub(super) fn assert_collected(pid: u32) {
