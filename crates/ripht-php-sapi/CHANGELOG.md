@@ -28,7 +28,16 @@
 - PHP code that runs while a Rust function reads its arguments, throws, or
   finishes the response can't switch fibers; PHP throws a `FiberError`.
   Previously, two fibers suspended there could let a second thread start PHP
-  while the first was running it.
+  while the first was running it. The same holds for PHP's error handler while
+  `Engine::set_ini` changes a setting.
+
+### Fixed
+
+- A fatal error in the script's error handler while `Engine::set_ini` changes a
+  setting makes the change fail, or ends the script when PHP code called it.
+  Previously, it could end the process or make the engine refuse later requests.
+- A request whose INI override warns after its CLI reader closed fails with
+  `IniOverrideFailed`. Previously, the process exited.
 
 ## [0.4.0-beta.12] - 2026-12-27
 

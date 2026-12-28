@@ -30,7 +30,7 @@ HELLO, RUST
 [Sun Dec 13 04:27:34 2026] PHP 8.5.14 Development Server (http://127.0.0.1:8000) started
 ```
 
-`php -S` resolves files, runs a router script and logs the way PHP's built-in server does; on macOS and Linux, Ripht's tests compare it against stock PHP. `PHP_SAPI` reports `cli` under it, not `cli-server`.
+`php -S` resolves files, runs a router script and logs the way PHP's built-in server does; on macOS and Linux, Ripht's tests compare it against stock PHP. Unlike PHP's server, it doesn't start with a `-d` value PHP can't read. `PHP_SAPI` reports `cli` under it, not `cli-server`.
 
 `ripht run` takes the same arguments as `php`, so `ripht run -r …` works when `php` isn't linked. On macOS and Linux, `php` and `ripht run` pick their PHP build from `RIPHT_PHP_BUILD`, then the project's `ripht use` selection, then your global default; a server executable you built keeps the PHP it was built with.
 

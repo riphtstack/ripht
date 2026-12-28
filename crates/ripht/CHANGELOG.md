@@ -11,6 +11,8 @@
 
 - An app doesn't start with a value in `[php.ini]` or `App::php_ini` that PHP
   can't read. Previously, PHP dropped every setting after it and started anyway.
+- An INI value set through `ConfigBuilder::cli` is read as `php -d` reads it, so
+  `/logs/a;b` arrives whole.
 
 ### Security
 

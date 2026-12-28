@@ -9,6 +9,7 @@
   same for `-d`. Previously, PHP dropped every setting after it and started
   anyway. `ripht run -d` still prints PHP's error and runs the script, as
   `php -d` does.
+- `ripht serve -d` puts a value such as `/logs/a~1` in quotes, as `php -d` does.
 
 ### Security
 
