@@ -623,7 +623,7 @@ impl fmt::Debug for Config {
             .debug_struct("Config")
             .field("public", &self.public.origin)
             .field("front_controller", &self.front_controller.origin)
-            .field("runtime_store", &self.build_store.origin)
+            .field("build_store", &self.build_store.origin)
             .field("php_build", &self.php_build.origin)
             .field("address", &self.address.origin)
             .field("workers", &self.workers.origin)
@@ -832,7 +832,7 @@ impl ConfigBuilder {
     /// Creates a builder for the application at `app_root` invoked from
     /// `invocation_dir`.
     ///
-    /// Relative `app_root`, `config_file`, and `runtime_store` paths are
+    /// Relative `app_root`, `config_file`, and `build_store` paths are
     /// resolved against `invocation_dir`.
     pub fn new(app_root: impl Into<PathBuf>, invocation_dir: impl Into<PathBuf>) -> Self {
         Self {
@@ -914,7 +914,7 @@ impl ConfigBuilder {
     }
 
     /// Resolves only `[php] build` and `[build] store` (plus
-    /// `RIPHT_BUILD_STORE` and `runtime_store` overrides), skipping web
+    /// `RIPHT_BUILD_STORE` and `build_store` overrides), skipping web
     /// serving settings and `[php.ini]`.
     ///
     /// Used by CLI script runners (`ripht run` / `php`) that need to select a

@@ -108,8 +108,8 @@ pub use entrypoint::{
     ConsoleEntrypoint, EntrypointPolicy, Entrypoints, WebEntrypoint, discover_entrypoints,
 };
 pub use env_vars::{
-    DotenvFile, EnvVar, EnvVarInputError, EnvVarKey, EnvVarSource, EnvVarValue, EnvVars,
-    EnvVarsBuildError, EnvVarsBuilder, VarError,
+    DotenvFile, DotenvProblem, EnvVar, EnvVarInputError, EnvVarKey, EnvVarSource, EnvVarValue,
+    EnvVars, EnvVarsBuildError, EnvVarsBuilder, VarError,
 };
 pub use error::DiscoveryError;
 pub use fingerprint::DiscoveryFingerprint;
