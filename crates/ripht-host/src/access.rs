@@ -44,7 +44,6 @@ struct AccessState {
     php_terminal: AtomicBool,
     dispatch_terminal: AtomicBool,
     response_finalized: AtomicBool,
-    abandoned: AtomicBool,
     php: Mutex<Option<PhpExecutionReport>>,
     /// The request's call tree, when the worker recorded one. Held beside the
     /// PHP fields so it is emitted with the same correlation id as the access
@@ -53,6 +52,70 @@ struct AccessState {
     failure: Mutex<Option<RequestOutcome>>,
     facts: FactPublisher,
     emitted: AtomicBool,
+}
+
+impl AccessState {
+    fn record_failure(&self, failure: RequestOutcome) {
+        let mut current = lock(&self.failure);
+        if current.is_none_or(|existing| failure.rank() > existing.rank()) {
+            *current = Some(failure);
+        }
+    }
+
+    fn completion(&self) -> RequestCompletion {
+        let php = lock(&self.php).clone();
+        let client_closed = self.client_closed.load(Ordering::Acquire)
+            || php.as_ref().is_some_and(|report| report.client_closed);
+
+        RequestCompletion {
+            request_id: self.request_id,
+            method: self.method.clone(),
+            path: self.path.clone(),
+            route: *lock(&self.route),
+            status_code: match self.status.load(Ordering::Acquire) {
+                0 => 500,
+                status => status,
+            },
+            duration_ns: u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            response_bytes: self.response_bytes.load(Ordering::Relaxed),
+            client_closed,
+            outcome: (*lock(&self.failure)).unwrap_or(RequestOutcome::Completed),
+            php,
+        }
+    }
+
+    /// Publishes the request's facts, the first time only.
+    fn emit(&self) {
+        if self.emitted.swap(true, Ordering::AcqRel) {
+            return;
+        }
+
+        let completion = self.completion();
+
+        // Published before completion so one subscriber can correlate and
+        // render the tree without a second request-observation path.
+        if let Some(trace) = lock(&self.trace).take() {
+            let _outcome = self
+                .facts
+                .publish(HostFact::RequestTraced(RequestTrace::new(
+                    self.request_id,
+                    trace,
+                )));
+        }
+
+        let _outcome = self.facts.publish(HostFact::RequestCompleted(completion));
+    }
+}
+
+/// Records a request that never reached its end: the client left, or the
+/// server stopped.
+impl Drop for AccessState {
+    fn drop(&mut self) {
+        if !*self.emitted.get_mut() {
+            self.record_failure(RequestOutcome::Canceled);
+            self.emit();
+        }
+    }
 }
 
 /// Cloneable handle carried by HTTP and worker completion paths.
@@ -79,7 +142,6 @@ impl AccessObserver {
             php_terminal: AtomicBool::new(true),
             dispatch_terminal: AtomicBool::new(false),
             response_finalized: AtomicBool::new(false),
-            abandoned: AtomicBool::new(false),
             php: Mutex::new(None),
             trace: Mutex::new(None),
             failure: Mutex::new(None),
@@ -170,15 +232,6 @@ impl AccessObserver {
         self.try_emit();
     }
 
-    fn mark_abandoned(&self) {
-        self.record_failure(RequestOutcome::Canceled);
-        self.0.abandoned.store(true, Ordering::Release);
-        self.0.body_terminal.store(true, Ordering::Release);
-        self.0.php_terminal.store(true, Ordering::Release);
-        self.0.dispatch_terminal.store(true, Ordering::Release);
-        self.try_emit();
-    }
-
     pub(crate) fn mark_response_finalized(&self) {
         self.0.response_finalized.store(true, Ordering::Release);
         self.try_emit();
@@ -213,78 +266,16 @@ impl AccessObserver {
     }
 
     pub(crate) fn record_failure(&self, failure: RequestOutcome) {
-        let mut current = lock(&self.0.failure);
-        if current.is_none_or(|existing| failure.rank() > existing.rank()) {
-            *current = Some(failure);
-        }
-    }
-
-    fn completion(&self) -> RequestCompletion {
-        let php = lock(&self.0.php).clone();
-        let client_closed = self.0.client_closed.load(Ordering::Acquire)
-            || php.as_ref().is_some_and(|report| report.client_closed);
-
-        RequestCompletion {
-            request_id: self.0.request_id,
-            method: self.0.method.clone(),
-            path: self.0.path.clone(),
-            route: *lock(&self.0.route),
-            status_code: match self.0.status.load(Ordering::Acquire) {
-                0 => 500,
-                status => status,
-            },
-            duration_ns: u64::try_from(self.0.started.elapsed().as_nanos()).unwrap_or(u64::MAX),
-            response_bytes: self.0.response_bytes.load(Ordering::Relaxed),
-            client_closed,
-            outcome: (*lock(&self.0.failure)).unwrap_or(RequestOutcome::Completed),
-            php,
-        }
+        self.0.record_failure(failure);
     }
 
     fn try_emit(&self) {
-        if !self.0.body_terminal.load(Ordering::Acquire)
-            || !self.0.php_terminal.load(Ordering::Acquire)
-            || !self.0.dispatch_terminal.load(Ordering::Acquire)
-            || (!self.0.response_finalized.load(Ordering::Acquire)
-                && !self.0.abandoned.load(Ordering::Acquire))
-            || self.0.emitted.load(Ordering::Acquire)
-        {
-            return;
-        }
-        if self
-            .0
-            .emitted
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return;
-        }
-
-        let completion = self.completion();
-
-        // Published before completion so one subscriber can correlate and
-        // render the tree without a second request-observation path.
-        if let Some(trace) = lock(&self.0.trace).take() {
-            let _outcome = self
-                .0
-                .facts
-                .publish(HostFact::RequestTraced(RequestTrace::new(
-                    self.0.request_id,
-                    trace,
-                )));
-        }
-
-        let _outcome = self.0.facts.publish(HostFact::RequestCompleted(completion));
-    }
-}
-
-impl Drop for AccessObserver {
-    fn drop(&mut self) {
-        if Arc::strong_count(&self.0) == 1
+        if self.0.body_terminal.load(Ordering::Acquire)
+            && self.0.php_terminal.load(Ordering::Acquire)
             && self.0.dispatch_terminal.load(Ordering::Acquire)
-            && !self.0.emitted.load(Ordering::Acquire)
+            && self.0.response_finalized.load(Ordering::Acquire)
         {
-            self.mark_abandoned();
+            self.0.emit();
         }
     }
 }
@@ -523,6 +514,23 @@ mod tests {
     }
 
     #[test]
+    fn a_request_dropped_before_its_dispatch_is_recorded_once() {
+        let (observer, mut subscriber) = observer(request_id(14), "GET", "/asset");
+        observer.set_route(RequestRoute::Static);
+        let clone = observer.clone();
+        drop(observer);
+        assert_eq!(subscriber.try_receive(), Err(FactReceiveError::Empty));
+        drop(clone);
+
+        assert!(matches!(
+            subscriber.try_receive(),
+            Ok(HostFact::RequestCompleted(completion))
+                if completion.outcome == RequestOutcome::Canceled
+        ));
+        assert_eq!(subscriber.try_receive(), Err(FactReceiveError::Closed));
+    }
+
+    #[test]
     fn sink_failure_remains_distinct_from_client_close() {
         let (observer, mut subscriber) = observer(request_id(10), "GET", "/stream");
         observer.set_route(RequestRoute::FrontController);
@@ -569,7 +577,7 @@ mod tests {
             },
         });
 
-        let completion = observer.completion();
+        let completion = observer.0.completion();
 
         assert!(completion.client_closed);
         assert_eq!(completion.outcome, RequestOutcome::ClientClosed);
