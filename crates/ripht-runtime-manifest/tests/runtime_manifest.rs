@@ -36,6 +36,14 @@ fn php_config_libs(prefix: &Path) -> String {
     query_libs(&prefix.join(PHP_CONFIG)).expect("php-config --libs")
 }
 
+/// Fallback candidates searched without a `RIPHT_PHP_VERSION`.
+fn any_branch(prefixes: Vec<PathBuf>) -> PrefixCandidates {
+    PrefixCandidates::Fallbacks {
+        version: None,
+        prefixes,
+    }
+}
+
 #[test]
 fn cargo_recovery_uses_the_rejected_php_branch_when_known() {
     let directory = TempDir::new().unwrap();
@@ -658,6 +666,50 @@ fn a_version_selector_refuses_a_prefix_of_another_branch() {
 }
 
 #[test]
+fn the_8_5_selector_skips_a_fallback_of_another_branch() {
+    let home = TempDir::new().unwrap();
+    let home = home.path().to_str().unwrap();
+    let [first, second, _] = fallback_prefixes(home);
+    for (fallback, version) in [(&first, "8.4.29"), (&second, "8.5.14")] {
+        let (_prefix_dir, prefix) = prefix("fallback-branch");
+        write_php_version_header(&prefix, version);
+        fs::create_dir_all(fallback.parent().unwrap()).unwrap();
+        fs::rename(prefix, fallback).unwrap();
+    }
+
+    for (version, expected) in [(None, &first), (Some("8.5"), &second)] {
+        let candidates = prefix_candidates(Some(home), version, None).unwrap();
+        let selected =
+            select_php_prefix("macos", "aarch64", "", &candidates, never_queried).unwrap();
+        assert_eq!(selected.path(), expected, "{version:?}");
+    }
+
+    let error = select_php_prefix(
+        "macos",
+        "aarch64",
+        "",
+        &PrefixCandidates::Fallbacks {
+            version: Some("8.5"),
+            prefixes: vec![first.clone()],
+        },
+        never_queried,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        PrefixSelectionError::NoUsableFallback {
+            rejected: vec![(
+                first,
+                PrefixValidationError::BranchMismatch {
+                    selected: "8.5",
+                    found: PhpRelease::parse("8.4.29").unwrap(),
+                }
+            )],
+        }
+    );
+}
+
+#[test]
 fn the_missing_prefix_message_names_the_security_floor() {
     for target in ["macos", "linux", "windows"] {
         let message = missing_prefix_message(target);
@@ -691,7 +743,7 @@ fn fallback_selection_skips_incomplete_prefixes() {
         "macos",
         "aarch64",
         "",
-        &PrefixCandidates::Fallbacks(vec![incomplete.clone(), complete.clone()]),
+        &any_branch(vec![incomplete.clone(), complete.clone()]),
         query_libs,
     )
     .expect("complete fallback");
@@ -749,7 +801,7 @@ fn prefix_selection_uses_the_target_specific_plan_source() {
         "linux",
         "x86_64",
         "musl",
-        &PrefixCandidates::Fallbacks(vec![macos_only.clone(), linux.clone()]),
+        &any_branch(vec![macos_only.clone(), linux.clone()]),
         never_queried,
     )
     .expect("Linux staged fallback");
@@ -939,7 +991,7 @@ fn fallback_selection_skips_an_unusable_derived_plan() {
         "macos",
         "aarch64",
         "",
-        &PrefixCandidates::Fallbacks(vec![unusable.clone(), usable.clone()]),
+        &any_branch(vec![unusable.clone(), usable.clone()]),
         query_libs,
     )
     .expect("later derivable fallback");
@@ -1059,7 +1111,7 @@ fn an_unrunnable_fallback_query_stops_selection() {
             "macos",
             "aarch64",
             "",
-            &PrefixCandidates::Fallbacks(vec![derived.clone(), staged.clone()]),
+            &any_branch(vec![derived.clone(), staged.clone()]),
             |path: &Path| Err(error(path.to_path_buf())),
         );
         assert!(
@@ -1103,7 +1155,7 @@ fn refused_fallback_query_output_skips_the_candidate() {
             "macos",
             "aarch64",
             "",
-            &PrefixCandidates::Fallbacks(vec![derived.clone(), staged.clone()]),
+            &any_branch(vec![derived.clone(), staged.clone()]),
             |path: &Path| Err(error(path.to_path_buf())),
         )
         .expect("the staged fallback");
@@ -1129,7 +1181,7 @@ fn no_usable_fallback_lists_every_rejected_candidate() {
             "linux",
             "x86_64",
             "musl",
-            &PrefixCandidates::Fallbacks(vec![no_library.clone(), no_headers.clone()]),
+            &any_branch(vec![no_library.clone(), no_headers.clone()]),
             never_queried,
         ),
         Err(PrefixSelectionError::NoUsableFallback {
@@ -1465,22 +1517,17 @@ fn write_source_plan(prefix: &Path, source_inputs: serde_json::Value) -> PathBuf
 
 #[test]
 fn unset_and_8_5_version_selectors_search_the_fallbacks_in_order() {
-    let fallbacks = PrefixCandidates::Fallbacks(fallback_prefixes("/home/dev").to_vec());
-
-    assert_eq!(
-        prefix_candidates(Some("/home/dev"), None, None),
-        Ok(fallbacks.clone())
-    );
-    assert_eq!(
-        prefix_candidates(Some("/home/dev"), Some("8.5"), None),
-        Ok(fallbacks)
-    );
-    assert_eq!(
-        prefix_candidates(None, None, None),
-        Ok(PrefixCandidates::Fallbacks(vec![PathBuf::from(
-            "/usr/local"
-        )]))
-    );
+    for version in [None, Some("8.5")] {
+        for (home, prefixes) in [
+            (Some("/home/dev"), fallback_prefixes("/home/dev").to_vec()),
+            (None, vec![PathBuf::from("/usr/local")]),
+        ] {
+            assert_eq!(
+                prefix_candidates(home, version, None),
+                Ok(PrefixCandidates::Fallbacks { version, prefixes })
+            );
+        }
+    }
 }
 
 #[test]

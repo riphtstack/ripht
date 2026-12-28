@@ -23,7 +23,7 @@ use serde::Deserialize;
 
 use crate::php_config::{PHP_CONFIG, PhpConfigQueryError};
 use crate::php_release::{
-    PHP_SECURITY_FLOOR, PhpRelease, PrefixReleaseError, ensure_prefix_release, php_version,
+    PHP_SECURITY_FLOOR, PhpRelease, PrefixReleaseError, ensure_prefix_release,
 };
 use sha2::{Digest, Sha256};
 
@@ -548,10 +548,10 @@ pub enum PrefixValidationError {
     /// [`PHP_SECURITY_FLOOR`], inconsistent with `PHP_VERSION_ID`, or built
     /// with `ZTS`.
     PhpRelease(PrefixReleaseError),
-    /// A [`PHP_VERSION_ENV`] branch selector pointed at a prefix holding a
-    /// different PHP branch.
+    /// The prefix holds a PHP branch other than the one [`PHP_VERSION_ENV`]
+    /// names.
     BranchMismatch {
-        /// Requested PHP branch (`"8.4"` or `"8.6"`).
+        /// Requested PHP branch, one of [`PHP_VERSION_SELECTORS`].
         selected: &'static str,
         /// Actual PHP release found in the prefix.
         found: PhpRelease,
@@ -604,8 +604,8 @@ impl std::fmt::Display for PrefixValidationError {
             Self::PhpRelease(error) => error.fmt(formatter),
             Self::BranchMismatch { selected, found } => write!(
                 formatter,
-                "RIPHT_PHP_VERSION_BRANCH_MISMATCH: {PHP_VERSION_ENV}={selected} selected a \
-                 prefix holding PHP {found}"
+                "RIPHT_PHP_VERSION_BRANCH_MISMATCH: the prefix holds PHP {found}, and \
+                 {PHP_VERSION_ENV}={selected} selects another branch"
             ),
             Self::LinkPlanSource(detail) => formatter.write_str(detail),
             Self::PhpConfigUnavailable(detail) => {
@@ -752,7 +752,13 @@ pub enum PrefixCandidates {
     },
     /// Fallback prefixes searched in order; unusable prefixes are skipped,
     /// while an unreadable `php-config` error stops the search.
-    Fallbacks(Vec<PathBuf>),
+    Fallbacks {
+        /// The branch [`PHP_VERSION_ENV`] names (`"8.5"`). A prefix of another
+        /// branch is skipped. `None` accepts every supported branch.
+        version: Option<&'static str>,
+        /// Prefix paths in search order.
+        prefixes: Vec<PathBuf>,
+    },
 }
 
 impl PrefixCandidates {
@@ -760,7 +766,7 @@ impl PrefixCandidates {
     pub fn paths(&self) -> &[PathBuf] {
         match self {
             Self::Explicit(prefix) | Self::Selected { prefix, .. } => std::slice::from_ref(prefix),
-            Self::Fallbacks(prefixes) => prefixes,
+            Self::Fallbacks { prefixes, .. } => prefixes,
         }
     }
 }
@@ -803,10 +809,10 @@ impl std::error::Error for PhpVersionSelectionError {}
 /// Resolves which static PHP prefix paths a build should consider.
 ///
 /// An explicit `explicit` path (`RIPHT_PHP_SAPI_PREFIX`) always wins.
-/// Otherwise `version = Some("8.4")` selects `~/.ripht/php84`,
-/// `Some("8.6")` selects `~/.ripht/php86`, and `None` or `Some("8.5")`
-/// searches [`fallback_prefixes`] (or `/usr/local` alone when `home` is
-/// `None`).
+/// Otherwise `version = Some("8.4")` selects `~/.ripht/php84` and
+/// `Some("8.6")` selects `~/.ripht/php86`. `None` searches
+/// [`fallback_prefixes`] (or `/usr/local` alone when `home` is `None`) for any
+/// supported branch, and `Some("8.5")` searches them for PHP 8.5.
 ///
 /// # Errors
 ///
@@ -822,11 +828,17 @@ pub fn prefix_candidates(
         return Ok(PrefixCandidates::Explicit(prefix.to_path_buf()));
     }
 
-    match version {
-        None | Some("8.5") => Ok(PrefixCandidates::Fallbacks(home.map_or_else(
+    let fallbacks = |version| PrefixCandidates::Fallbacks {
+        version,
+        prefixes: home.map_or_else(
             || vec![PathBuf::from("/usr/local")],
             |home| fallback_prefixes(home).to_vec(),
-        ))),
+        ),
+    };
+
+    match version {
+        None => Ok(fallbacks(None)),
+        Some("8.5") => Ok(fallbacks(Some("8.5"))),
         Some(selector @ ("8.4" | "8.6")) => {
             let (version, directory) = if selector == "8.4" {
                 ("8.4", "php84")
@@ -848,12 +860,12 @@ fn validate_php_prefix_result(
     target_os: &str,
     target_arch: &str,
     target_env: &str,
+    version: Option<&'static str>,
     query_libs: &mut dyn FnMut(&Path) -> Result<String, PhpConfigQueryError>,
 ) -> Result<PhpPrefix, PrefixValidationError> {
-    if target_os == "windows" {
+    let release = if target_os == "windows" {
         validate_windows_prefix(prefix)?;
         ensure_prefix_release(prefix, &WINDOWS_CONFIG_HEADERS)
-            .map_err(PrefixValidationError::PhpRelease)?;
     } else {
         if !regular_file(&prefix.join(UNIX_STATIC_LIBRARY)) {
             return Err(PrefixValidationError::MissingStaticLibrary);
@@ -862,7 +874,16 @@ fn validate_php_prefix_result(
             return Err(PrefixValidationError::MissingHeaders);
         }
         ensure_prefix_release(prefix, &[PHP_CONFIG_HEADER])
-            .map_err(PrefixValidationError::PhpRelease)?;
+    }
+    .map_err(PrefixValidationError::PhpRelease)?;
+
+    if let Some(selected) = version
+        && release.branch() != selected
+    {
+        return Err(PrefixValidationError::BranchMismatch {
+            selected,
+            found: release,
+        });
     }
 
     let input =
@@ -1059,49 +1080,35 @@ pub fn select_php_prefix(
         ));
     }
 
+    let mut validate = |prefix: &Path, version| {
+        validate_php_prefix_result(
+            prefix,
+            target_os,
+            target_arch,
+            target_env,
+            version,
+            &mut query_libs,
+        )
+    };
+
     match candidates {
         PrefixCandidates::Explicit(prefix) => {
-            validate_php_prefix_result(prefix, target_os, target_arch, target_env, &mut query_libs)
-                .map_err(|cause| PrefixSelectionError::ExplicitInvalid {
-                    prefix: prefix.clone(),
-                    cause,
-                })
+            validate(prefix, None).map_err(|cause| PrefixSelectionError::ExplicitInvalid {
+                prefix: prefix.clone(),
+                cause,
+            })
         }
         PrefixCandidates::Selected { version, prefix } => {
-            let invalid = |cause| PrefixSelectionError::SelectedInvalid {
+            validate(prefix, Some(version)).map_err(|cause| PrefixSelectionError::SelectedInvalid {
                 version,
                 prefix: prefix.clone(),
                 cause,
-            };
-            let selected = validate_php_prefix_result(
-                prefix,
-                target_os,
-                target_arch,
-                target_env,
-                &mut query_libs,
-            )
-            .map_err(invalid)?;
-            match php_version(prefix).as_deref().and_then(PhpRelease::parse) {
-                Some(found) if found.branch() == *version => Ok(selected),
-                Some(found) => Err(invalid(PrefixValidationError::BranchMismatch {
-                    selected: version,
-                    found,
-                })),
-                None => Err(invalid(PrefixValidationError::PhpRelease(
-                    PrefixReleaseError::VersionUnreadable(prefix.clone()),
-                ))),
-            }
+            })
         }
-        PrefixCandidates::Fallbacks(prefixes) => {
+        PrefixCandidates::Fallbacks { version, prefixes } => {
             let mut rejected = Vec::new();
             for prefix in prefixes {
-                match validate_php_prefix_result(
-                    prefix,
-                    target_os,
-                    target_arch,
-                    target_env,
-                    &mut query_libs,
-                ) {
+                match validate(prefix, *version) {
                     Ok(selected) => return Ok(selected),
                     Err(cause @ PrefixValidationError::PhpConfigUnavailable(_)) => {
                         return Err(PrefixSelectionError::FallbackUnverified {
@@ -1574,9 +1581,16 @@ pub fn ensure_php_prefix(
     target_env: &str,
     mut query_libs: impl FnMut(&Path) -> Result<String, PhpConfigQueryError>,
 ) -> Result<(), String> {
-    validate_php_prefix_result(prefix, target_os, target_arch, target_env, &mut query_libs)
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+    validate_php_prefix_result(
+        prefix,
+        target_os,
+        target_arch,
+        target_env,
+        None,
+        &mut query_libs,
+    )
+    .map(|_| ())
+    .map_err(|error| error.to_string())
 }
 
 /// Reads `#define PHP_VERSION_ID <n>` from `prefix`'s `main/php_version.h`.

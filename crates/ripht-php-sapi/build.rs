@@ -18,8 +18,9 @@
 //! Configure which PHP build to use via environment variables:
 //! - `RIPHT_PHP_SAPI_PREFIX` - Path to PHP build root; wins over any selector
 //! - `RIPHT_PHP_VERSION` - `8.4` links `~/.ripht/php84` and `8.6` links
-//!   `~/.ripht/php86`, failing when that prefix is unusable; `8.5` or unset
-//!   searches the fallbacks below; any other value fails
+//!   `~/.ripht/php86`, failing when that prefix is unusable; `8.5` searches the
+//!   fallbacks below for PHP 8.5 and skips the other branches; unset searches
+//!   them for any supported branch; any other value fails
 //!
 //! Every prefix must declare a supported PHP release (8.4, 8.5 or 8.6) at or
 //! above its branch's security floor (`PHP_SECURITY_FLOOR` in
