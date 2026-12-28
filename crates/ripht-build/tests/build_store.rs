@@ -1786,7 +1786,7 @@ fn collection_records_a_php_link_it_cannot_remove_and_goes_on() {
     let report = store.clean(BuildCleanMode::Apply).unwrap();
     let again = store.clean(BuildCleanMode::Apply).unwrap();
 
-    assert_eq!(report.removed, [stale.clone()]);
+    assert_eq!(report.removed, std::slice::from_ref(&stale));
     assert_eq!(report.leftovers.len(), 1);
     assert_eq!(report.leftovers[0].name, format!("php/{stale}"));
     assert!(matches!(
