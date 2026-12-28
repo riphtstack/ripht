@@ -1,7 +1,7 @@
 use std::sync::PoisonError;
 
 use crate::app::App;
-use crate::ast::ProjectIndex;
+use crate::ast::{ProjectIndex, VendorScope};
 use crate::{Result, SourceEngine};
 
 /// Whether [`App::index_with`] reuses a cached source index or re-parses from disk.
@@ -33,7 +33,7 @@ impl App {
     /// use ripht::ast::DeclarationKind;
     ///
     /// let index = App::discover("hello")?.index()?;
-    /// for func in index.declarations(DeclarationKind::Function) {
+    /// for func in index.declarations_of_kind(DeclarationKind::Function) {
     ///     println!("{}() at line {}", func.name, func.span.start_line);
     /// }
     /// # Ok::<(), ripht::Error>(())
@@ -72,8 +72,10 @@ impl App {
 
         let descriptor = Some(self.fingerprint().as_str());
         let index = match refresh {
-            IndexRefresh::Reuse => engine.index(self.root(), false, descriptor)?,
-            IndexRefresh::Rebuild => engine.refresh_index(self.root(), false, descriptor)?,
+            IndexRefresh::Reuse => engine.index(self.root(), VendorScope::Exclude, descriptor)?,
+            IndexRefresh::Rebuild => {
+                engine.refresh_index(self.root(), VendorScope::Exclude, descriptor)?
+            }
         };
         Ok(index)
     }

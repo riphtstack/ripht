@@ -13,7 +13,7 @@
 //! references, tokens, and parse errors in one pass:
 //!
 //! ```rust
-//! use ripht_php_ast::{DeclarationKind, SourceEngine};
+//! use ripht_php_ast::{DeclarationKind, ReferenceKind, SourceEngine};
 //!
 //! let engine = SourceEngine::builder().build()?;
 //! let parsed = engine.parse(
@@ -31,10 +31,10 @@
 //!
 //! assert!(!parsed.has_errors);
 //! assert!(parsed.declarations.iter().any(|d| {
-//!     d.kind == DeclarationKind::Method.as_str() && d.fqn == "App\\Greeter::greet"
+//!     d.kind == DeclarationKind::Method && d.fqn == "App\\Greeter::greet"
 //! }));
 //! assert!(parsed.references.iter().any(|r| {
-//!     r.kind == "function" && r.name == "sprintf"
+//!     r.kind == ReferenceKind::Function && r.name == "sprintf"
 //! }));
 //! # Ok::<(), ripht_php_ast::SourceError>(())
 //! ```
@@ -161,11 +161,13 @@ pub use policy::{ProjectSourcePolicy, SourceFactPolicy};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use project::{ProjectIndex, project_php_files, project_watch_directories};
 pub use records::{
-    CodeNodeRecord, DeclarationKind, DeclarationQueryPayload, DeclarationRecord, NodeQueryPayload,
-    ParseErrorRecord, ParsePayload, ProjectIndexPayload, ReferenceQueryPayload, ReferenceRecord,
-    SignatureParameterRecord, SourceFactQueryPayload, SourceFactRecord, SourceFileIdentityRecord,
-    SourceFileRecord, SourceMetadata, SpanRecord, TokenQueryPayload, TokenRecord, TypeQueryPayload,
-    TypeQueryWarningRecord, TypeRecord,
+    CodeNodeKind, CodeNodeRecord, DeclarationKind, DeclarationQueryPayload, DeclarationRecord,
+    NodeQueryPayload, ParseErrorRecord, ParsePayload, ProjectIndexPayload, PropertyShape,
+    ReferenceKind, ReferenceQueryPayload, ReferenceRecord, SignatureParameterRecord,
+    SourceFactKind, SourceFactQueryPayload, SourceFactRecord, SourceFileIdentityRecord,
+    SourceFileRecord, SourceMetadata, SpanRecord, TargetKind, TokenQueryPayload, TokenRecord,
+    TypeKind, TypeQueryPayload, TypeQueryWarningRecord, TypeRecord, VendorScope, Visibility,
+    WriteVisibility,
 };
 pub use request::{
     DeclarationQuery, NodeQuery, ReferenceQuery, SourceFactQuery, SourceRequest, TokenQuery,
@@ -661,7 +663,7 @@ fn collect_statement_types(
 
                 types.push(type_record(
                     source,
-                    "class",
+                    TypeKind::Class,
                     &name,
                     context.namespace.clone(),
                     fqn,
@@ -704,7 +706,7 @@ fn collect_statement_types(
 
                 types.push(type_record(
                     source,
-                    "interface",
+                    TypeKind::Interface,
                     &name,
                     context.namespace.clone(),
                     fqn,
@@ -737,7 +739,7 @@ fn collect_statement_types(
 
                 types.push(type_record(
                     source,
-                    "trait",
+                    TypeKind::Trait,
                     &name,
                     context.namespace.clone(),
                     fqn,
@@ -760,7 +762,7 @@ fn collect_statement_types(
 
                 types.push(type_record(
                     source,
-                    "enum",
+                    TypeKind::Enum,
                     &name,
                     context.namespace.clone(),
                     fqn,
@@ -960,7 +962,7 @@ fn resolve_type_name(context: &TypeContext, name: &str) -> String {
 #[allow(clippy::too_many_arguments)]
 fn type_record(
     source: &AnalysisSource,
-    kind: &'static str,
+    kind: TypeKind,
     name: &str,
     namespace: Option<String>,
     fqn: String,
@@ -992,7 +994,7 @@ fn type_record(
         methods,
         properties,
         constants,
-        relative_file: None,
+        file: None,
     }
 }
 
@@ -1215,7 +1217,7 @@ fn declaration(
     name_span: Span,
 ) -> DeclarationRecord {
     DeclarationRecord {
-        kind: kind.as_str(),
+        kind,
         name: name.to_string(),
         namespace,
         declaring_type,

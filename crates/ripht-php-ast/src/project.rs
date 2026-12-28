@@ -20,7 +20,7 @@ use super::records::SOURCE_SCHEMA_VERSION;
 use super::records::{
     CodeNodeRecord, DeclarationRecord, ParseErrorRecord, ParsePayload, ReferenceRecord,
     SourceFactRecord, SourceFileIdentityRecord, SourceFileRecord, SpanRecord, TokenRecord,
-    TypeRecord,
+    TypeRecord, VendorScope,
 };
 use super::{MAGO_VERSION, ProjectSourcePolicy, SourceError, SourceFactPolicy};
 
@@ -39,21 +39,21 @@ pub(crate) struct ProjectIndexCache {
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 struct ProjectCacheKey {
     root: PathBuf,
-    include_vendor: bool,
+    vendor_scope: VendorScope,
     policy_fingerprint: String,
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 struct ProjectIdentityKey {
     root: PathBuf,
-    include_vendor: bool,
+    vendor_scope: VendorScope,
 }
 
 impl ProjectCacheKey {
-    fn new(root: PathBuf, include_vendor: bool, policy_fingerprint: String) -> Self {
+    fn new(root: PathBuf, vendor_scope: VendorScope, policy_fingerprint: String) -> Self {
         Self {
             root,
-            include_vendor,
+            vendor_scope,
             policy_fingerprint,
         }
     }
@@ -100,20 +100,17 @@ impl ProjectIndexCache {
     pub(crate) fn index(
         &self,
         root: &Path,
-        include_vendor: bool,
+        vendor_scope: VendorScope,
         project_descriptor_fingerprint: Option<&str>,
         rebuild: bool,
     ) -> Result<ProjectIndex, SourceError> {
         let root = normalize_root(root)?;
         let request_fingerprint = self.request_fingerprint(project_descriptor_fingerprint);
-        let cache_key = ProjectCacheKey::new(
-            root.path.clone(),
-            include_vendor,
-            request_fingerprint.clone(),
-        );
+        let cache_key =
+            ProjectCacheKey::new(root.path.clone(), vendor_scope, request_fingerprint.clone());
         let identity_key = ProjectIdentityKey {
             root: root.path.clone(),
-            include_vendor,
+            vendor_scope,
         };
         let gate = self.gate_for(&identity_key)?;
         let _guard = gate.lock().map_err(|_| SourceError::CachePoisoned {
@@ -121,7 +118,7 @@ impl ProjectIndexCache {
         })?;
         let scan = scan_project_files(
             &root,
-            include_vendor,
+            vendor_scope,
             &self.project_policy,
             &request_fingerprint,
         )?;
@@ -131,7 +128,7 @@ impl ProjectIndexCache {
                 resource: "project cache state",
             })?;
 
-            let generation = state.generation_for(
+            let generation = state.revision_for(
                 &identity_key,
                 &scan.fingerprint,
                 &root.path,
@@ -141,7 +138,7 @@ impl ProjectIndexCache {
             if !rebuild
                 && let Some(index) = state.entries.get(&cache_key)
                 && index.fingerprint() == scan.fingerprint
-                && index.generation() == generation
+                && index.revision() == generation
             {
                 return Ok(index.clone());
             }
@@ -263,7 +260,7 @@ impl Default for ProjectCacheState {
 }
 
 impl ProjectCacheState {
-    fn generation_for(
+    fn revision_for(
         &mut self,
         key: &ProjectIdentityKey,
         fingerprint: &str,
@@ -280,7 +277,7 @@ impl ProjectCacheState {
         self.next_generation =
             generation
                 .checked_add(1)
-                .ok_or_else(|| SourceError::GenerationOverflow {
+                .ok_or_else(|| SourceError::RevisionOverflow {
                     root: root.to_path_buf(),
                 })?;
 
@@ -337,7 +334,7 @@ struct ProjectIdentity {
 /// let engine = SourceEngine::builder().build()?;
 /// let index = engine.index(project_root, false, None)?;
 ///
-/// assert_eq!(index.generation(), 1);
+/// assert_eq!(index.revision(), 1);
 /// assert_eq!(index.files().len(), 1);
 /// assert!(index.errors().is_empty());
 ///
@@ -347,15 +344,15 @@ struct ProjectIdentity {
 ///
 /// // Calling `index` again while files are unchanged reuses the same snapshot.
 /// let cached = engine.index(project_root, false, None)?;
-/// assert_eq!(cached.generation(), index.generation());
+/// assert_eq!(cached.revision(), index.revision());
 /// assert_eq!(cached.fingerprint(), index.fingerprint());
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Clone, Debug)]
-pub struct ProjectIndex(Arc<ProjectIndexData>);
+pub struct ProjectIndex(Arc<ProjectIndexInner>);
 
 #[derive(Debug)]
-struct ProjectIndexData {
+struct ProjectIndexInner {
     root: String,
     file_identities: Vec<SourceFileIdentityRecord>,
     generation: u64,
@@ -380,7 +377,7 @@ impl ProjectIndex {
     ///
     /// Starts at `1` and stays the same while the scanned PHP files, policy, and descriptor
     /// fingerprint are unchanged. Increments whenever any indexed input changes.
-    pub fn generation(&self) -> u64 {
+    pub fn revision(&self) -> u64 {
         self.0.generation
     }
 
@@ -402,16 +399,16 @@ impl ProjectIndex {
 
     /// Returns all declarations across every indexed file (classes, interfaces, traits, enums,
     /// functions, constants, class constants, methods, and properties).
-    pub fn all_declarations(&self) -> &[DeclarationRecord] {
+    pub fn declarations(&self) -> &[DeclarationRecord] {
         &self.0.declarations
     }
 
     /// Returns declarations matching a single [`DeclarationKind`](crate::DeclarationKind), such as
     /// all classes or all functions in the project.
-    pub fn declarations(&self, kind: crate::DeclarationKind) -> Vec<&DeclarationRecord> {
-        self.all_declarations()
+    pub fn declarations_of_kind(&self, kind: crate::DeclarationKind) -> Vec<&DeclarationRecord> {
+        self.declarations()
             .iter()
-            .filter(|declaration| declaration.kind == kind.as_str())
+            .filter(|declaration| declaration.kind == kind)
             .collect()
     }
 
@@ -635,13 +632,13 @@ fn normalize_root(root: &Path) -> Result<CanonicalRoot, SourceError> {
 
 fn scan_project_files(
     root: &CanonicalRoot,
-    include_vendor: bool,
+    vendor_scope: VendorScope,
     policy: &ProjectSourcePolicy,
     policy_fingerprint: &str,
 ) -> Result<ProjectScan, SourceError> {
     scan_project_files_with_hook(
         root,
-        include_vendor,
+        vendor_scope,
         policy,
         policy_fingerprint,
         &mut |_, _| {},
@@ -650,7 +647,7 @@ fn scan_project_files(
 
 fn scan_project_files_with_hook(
     root: &CanonicalRoot,
-    include_vendor: bool,
+    vendor_scope: VendorScope,
     policy: &ProjectSourcePolicy,
     policy_fingerprint: &str,
     traversal_hook: &mut impl FnMut(&Path, SourceTraversalPoint),
@@ -661,7 +658,7 @@ fn scan_project_files_with_hook(
     walk_project_source_tree(
         root,
         &root.path,
-        include_vendor,
+        vendor_scope,
         policy,
         &mut |_| {},
         &mut |directory, name, path| {
@@ -707,12 +704,8 @@ fn scan_project_files_with_hook(
         .iter()
         .map(|file| file.identity.clone())
         .collect::<Vec<_>>();
-    let fingerprint = project_fingerprint(
-        &file_identities,
-        &errors,
-        include_vendor,
-        policy_fingerprint,
-    );
+    let fingerprint =
+        project_fingerprint(&file_identities, &errors, vendor_scope, policy_fingerprint);
 
     Ok(ProjectScan {
         files,
@@ -738,10 +731,10 @@ fn scan_project_files_with_hook(
 /// fails.
 pub fn project_php_files(
     root: &Path,
-    include_vendor: bool,
+    vendor_scope: VendorScope,
     policy: &ProjectSourcePolicy,
 ) -> Result<Vec<PathBuf>, SourceError> {
-    project_source_tree(root, include_vendor, policy).map(|tree| tree.php_files)
+    project_source_tree(root, vendor_scope, policy).map(|tree| tree.php_files)
 }
 
 /// Lists all directories under `root` (including `root` itself) that a file watcher should
@@ -758,23 +751,23 @@ pub fn project_php_files(
 /// Returns the same [`SourceError`] variants as [`project_php_files`].
 pub fn project_watch_directories(
     root: &Path,
-    include_vendor: bool,
+    vendor_scope: VendorScope,
     policy: &ProjectSourcePolicy,
 ) -> Result<BTreeSet<PathBuf>, SourceError> {
-    project_source_tree(root, include_vendor, policy).map(|tree| tree.watch_directories)
+    project_source_tree(root, vendor_scope, policy).map(|tree| tree.watch_directories)
 }
 
 fn project_source_tree(
     root: &Path,
-    include_vendor: bool,
+    vendor_scope: VendorScope,
     policy: &ProjectSourcePolicy,
 ) -> Result<ProjectSourceTree, SourceError> {
-    project_source_tree_with_hook(root, include_vendor, policy, &mut |_, _| {})
+    project_source_tree_with_hook(root, vendor_scope, policy, &mut |_, _| {})
 }
 
 fn project_source_tree_with_hook(
     root: &Path,
-    include_vendor: bool,
+    vendor_scope: VendorScope,
     policy: &ProjectSourcePolicy,
     traversal_hook: &mut impl FnMut(&Path, SourceTraversalPoint),
 ) -> Result<ProjectSourceTree, SourceError> {
@@ -797,7 +790,7 @@ fn project_source_tree_with_hook(
     walk_project_source_tree(
         &root,
         &display_root,
-        include_vendor,
+        vendor_scope,
         policy,
         &mut |directory| {
             tree.watch_directories.insert(directory.to_path_buf());
@@ -819,7 +812,7 @@ fn project_source_tree_with_hook(
 fn walk_project_source_tree<OnDirectory, OnPhpFile, AfterInspection>(
     root: &CanonicalRoot,
     display_root: &Path,
-    include_vendor: bool,
+    vendor_scope: VendorScope,
     policy: &ProjectSourcePolicy,
     on_directory: &mut OnDirectory,
     on_php_file: &mut OnPhpFile,
@@ -833,7 +826,7 @@ where
     let root_directory = open_project_root(root)?;
     let traversal = TraversalPolicy {
         root: display_root,
-        include_vendor,
+        vendor_scope,
         source_policy: policy,
     };
     on_directory(display_root);
@@ -850,7 +843,7 @@ where
 
 struct TraversalPolicy<'a> {
     root: &'a Path,
-    include_vendor: bool,
+    vendor_scope: VendorScope,
     source_policy: &'a ProjectSourcePolicy,
 }
 
@@ -904,7 +897,7 @@ where
         if file_type == libc::S_IFDIR {
             if !traversal
                 .source_policy
-                .includes_directory(relative, traversal.include_vendor)
+                .includes_directory(relative, traversal.vendor_scope)
             {
                 continue;
             }
@@ -940,7 +933,7 @@ where
         if file_type == libc::S_IFREG
             && traversal
                 .source_policy
-                .includes_source_file(relative, traversal.include_vendor)
+                .includes_source_file(relative, traversal.vendor_scope)
         {
             traversal_hook(
                 &path,
@@ -1193,7 +1186,7 @@ fn build_project_index(
             ))
         })
         .collect::<Result<Vec<_>, SourceError>>()?;
-    let mut indexed = ProjectIndexData {
+    let mut indexed = ProjectIndexInner {
         root,
         file_identities,
         generation,
@@ -1270,7 +1263,7 @@ fn parse_indexed_project_file(
     }
 }
 
-fn merge_file_payload(indexed: &mut ProjectIndexData, file: IndexedFilePayload) {
+fn merge_file_payload(indexed: &mut ProjectIndexInner, file: IndexedFilePayload) {
     let relative = file.relative;
     let payload = file.payload;
 
@@ -1301,7 +1294,7 @@ fn merge_file_payload(indexed: &mut ProjectIndexData, file: IndexedFilePayload) 
         payload
             .types
             .into_iter()
-            .map(|type_record| type_record.with_relative_file(&relative)),
+            .map(|type_record| type_record.with_file(&relative)),
     );
 
     indexed.nodes.extend(
@@ -1333,12 +1326,12 @@ fn content_fingerprint(contents: &[u8]) -> String {
 fn project_fingerprint(
     file_identities: &[FileIdentity],
     errors: &[ProjectFileError],
-    include_vendor: bool,
+    vendor_scope: VendorScope,
     policy_fingerprint: &str,
 ) -> String {
     let mut hasher = blake3::Hasher::new();
 
-    hasher.update(format!("include_vendor={include_vendor}").as_bytes());
+    hasher.update(format!("include_vendor={}", vendor_scope.includes_vendor()).as_bytes());
     hasher.update(&[0]);
     hasher.update(policy_fingerprint.as_bytes());
     hasher.update(&[0]);
@@ -1439,7 +1432,7 @@ mod tests {
                 thread::spawn(move || {
                     barrier.wait();
                     cache
-                        .index(&root, false, None, false)
+                        .index(&root, VendorScope::Exclude, None, false)
                         .expect("index project")
                 })
             })
@@ -1470,7 +1463,7 @@ mod tests {
         let initial = concurrent_indexes(&cache, &root, 8);
 
         assert!(initial.iter().all(|index| {
-            index.generation() == 1 && index.fingerprint() == initial[0].fingerprint()
+            index.revision() == 1 && index.fingerprint() == initial[0].fingerprint()
         }));
         assert!(
             initial
@@ -1486,7 +1479,7 @@ mod tests {
         let changed = concurrent_indexes(&cache, &root, 8);
 
         assert!(changed.iter().all(|index| {
-            index.generation() == 2 && index.fingerprint() == changed[0].fingerprint()
+            index.revision() == 2 && index.fingerprint() == changed[0].fingerprint()
         }));
         assert_ne!(changed[0].fingerprint(), initial[0].fingerprint());
     }
@@ -1499,19 +1492,19 @@ mod tests {
         write_source(&second, "src/Other.php", "<?php final class Other {}");
         let cache = cache(1);
         let initial = cache
-            .index(first.path(), false, None, false)
+            .index(first.path(), VendorScope::Exclude, None, false)
             .expect("index first");
 
         let second = cache
-            .index(second.path(), false, None, false)
+            .index(second.path(), VendorScope::Exclude, None, false)
             .expect("evict first entry");
         let rebuilt = cache
-            .index(first.path(), false, None, false)
+            .index(first.path(), VendorScope::Exclude, None, false)
             .expect("rebuild first");
 
-        assert_eq!(initial.generation(), 1);
-        assert_eq!(second.generation(), 2);
-        assert_eq!(rebuilt.generation(), 1);
+        assert_eq!(initial.revision(), 1);
+        assert_eq!(second.revision(), 2);
+        assert_eq!(rebuilt.revision(), 1);
         assert_eq!(rebuilt.fingerprint(), initial.fingerprint());
         let state = cache.state.lock().expect("lock cache");
         assert_eq!(state.entries.len(), 1);
@@ -1526,11 +1519,11 @@ mod tests {
         write_source(&second, "src/Other.php", "<?php final class Other {}");
         let cache = cache(1);
         let initial = cache
-            .index(first.path(), false, None, false)
+            .index(first.path(), VendorScope::Exclude, None, false)
             .expect("index first");
 
         cache
-            .index(second.path(), false, None, false)
+            .index(second.path(), VendorScope::Exclude, None, false)
             .expect("evict first entry");
         write_source(
             &first,
@@ -1538,10 +1531,10 @@ mod tests {
             "<?php final class App { public const int VERSION = 2; }",
         );
         let changed = cache
-            .index(first.path(), false, None, false)
+            .index(first.path(), VendorScope::Exclude, None, false)
             .expect("rebuild first");
 
-        assert_eq!(changed.generation(), 3);
+        assert_eq!(changed.revision(), 3);
         assert_ne!(changed.fingerprint(), initial.fingerprint());
     }
 
@@ -1557,13 +1550,13 @@ mod tests {
         cache.identity_limit = 2;
 
         let held = cache
-            .index(first.path(), false, None, false)
+            .index(first.path(), VendorScope::Exclude, None, false)
             .expect("index first");
         cache
-            .index(second.path(), false, None, false)
+            .index(second.path(), VendorScope::Exclude, None, false)
             .expect("index second");
         cache
-            .index(third.path(), false, None, false)
+            .index(third.path(), VendorScope::Exclude, None, false)
             .expect("index third");
         write_source(
             &first,
@@ -1571,14 +1564,14 @@ mod tests {
             "<?php final class First { public const int VERSION = 2; }",
         );
         let rebuilt = cache
-            .index(first.path(), false, None, false)
+            .index(first.path(), VendorScope::Exclude, None, false)
             .expect("reindex evicted project");
 
         let state = cache.state.lock().expect("lock cache");
         assert_eq!(state.entries.len(), 1);
         assert_eq!(state.identities.len(), 2);
         assert_eq!(state.identity_order.len(), 2);
-        assert!(rebuilt.generation() > held.generation());
+        assert!(rebuilt.revision() > held.revision());
     }
 
     #[test]
@@ -1602,13 +1595,21 @@ mod tests {
 
         let application = relative_paths(
             root.path(),
-            project_php_files(root.path(), false, &ProjectSourcePolicy::default())
-                .expect("enumerate application source"),
+            project_php_files(
+                root.path(),
+                VendorScope::Exclude,
+                &ProjectSourcePolicy::default(),
+            )
+            .expect("enumerate application source"),
         );
         let dependencies = relative_paths(
             root.path(),
-            project_php_files(root.path(), true, &ProjectSourcePolicy::default())
-                .expect("enumerate dependency source"),
+            project_php_files(
+                root.path(),
+                VendorScope::Include,
+                &ProjectSourcePolicy::default(),
+            )
+            .expect("enumerate dependency source"),
         );
 
         assert_eq!(
@@ -1642,18 +1643,18 @@ mod tests {
         }
         let policy = ProjectSourcePolicy::default();
 
-        for include_vendor in [false, true] {
-            let files = project_php_files(root.path(), include_vendor, &policy)
+        for vendor_scope in [VendorScope::Exclude, VendorScope::Include] {
+            let files = project_php_files(root.path(), vendor_scope, &policy)
                 .expect("enumerate source files")
                 .into_iter()
                 .collect::<BTreeSet<_>>();
-            let directories = project_watch_directories(root.path(), include_vendor, &policy)
+            let directories = project_watch_directories(root.path(), vendor_scope, &policy)
                 .expect("enumerate watch directories");
 
             for relative in ["src", "src/cache", "target", "vendor", ".hidden"] {
                 assert_eq!(
                     directories.contains(&root.path().join(relative)),
-                    policy.includes_directory(Path::new(relative), include_vendor),
+                    policy.includes_directory(Path::new(relative), vendor_scope),
                 );
             }
             for relative in [
@@ -1665,7 +1666,7 @@ mod tests {
             ] {
                 assert_eq!(
                     files.contains(&root.path().join(relative)),
-                    policy.includes_source_file(Path::new(relative), include_vendor),
+                    policy.includes_source_file(Path::new(relative), vendor_scope),
                 );
             }
         }
@@ -1688,14 +1689,22 @@ mod tests {
             .expect("create directory symlink");
 
         assert!(
-            project_php_files(root.path(), false, &ProjectSourcePolicy::default())
-                .expect("enumerate PHP files")
-                .is_empty()
+            project_php_files(
+                root.path(),
+                VendorScope::Exclude,
+                &ProjectSourcePolicy::default()
+            )
+            .expect("enumerate PHP files")
+            .is_empty()
         );
         assert!(
-            !project_watch_directories(root.path(), false, &ProjectSourcePolicy::default())
-                .expect("enumerate watch directories")
-                .contains(&root.path().join("linked-directory"))
+            !project_watch_directories(
+                root.path(),
+                VendorScope::Exclude,
+                &ProjectSourcePolicy::default()
+            )
+            .expect("enumerate watch directories")
+            .contains(&root.path().join("linked-directory"))
         );
     }
 
@@ -1713,7 +1722,7 @@ mod tests {
 
         let error = project_source_tree_with_hook(
             root.path(),
-            false,
+            VendorScope::Exclude,
             &ProjectSourcePolicy::default(),
             &mut |path, point| {
                 if !swapped
@@ -1750,7 +1759,7 @@ mod tests {
 
         let scan = scan_project_files_with_hook(
             &canonical,
-            false,
+            VendorScope::Exclude,
             &ProjectSourcePolicy::default(),
             "test-policy",
             &mut |path, point| {
@@ -1786,7 +1795,7 @@ mod tests {
 
         let tree = project_source_tree_with_hook(
             root.path(),
-            false,
+            VendorScope::Exclude,
             &ProjectSourcePolicy::default(),
             &mut |path, point| {
                 if !deleted && point == SourceTraversalPoint::BeforeInspection && path == source {
@@ -1811,7 +1820,7 @@ mod tests {
 
         let tree = project_source_tree_with_hook(
             root.path(),
-            false,
+            VendorScope::Exclude,
             &ProjectSourcePolicy::default(),
             &mut |path, point| {
                 if !deleted
@@ -1840,7 +1849,7 @@ mod tests {
 
         let scan = scan_project_files_with_hook(
             &canonical,
-            false,
+            VendorScope::Exclude,
             &ProjectSourcePolicy::default(),
             "test-policy",
             &mut |path, point| {
@@ -1871,7 +1880,7 @@ mod tests {
 
         let tree = project_source_tree_with_hook(
             root.path(),
-            false,
+            VendorScope::Exclude,
             &ProjectSourcePolicy::default(),
             &mut |path, point| {
                 if !replaced
@@ -1900,8 +1909,12 @@ mod tests {
         let root = TempDir::new().expect("create project root");
         let missing = root.path().join("missing");
 
-        let error = project_watch_directories(&missing, false, &ProjectSourcePolicy::default())
-            .expect_err("missing directory must fail");
+        let error = project_watch_directories(
+            &missing,
+            VendorScope::Exclude,
+            &ProjectSourcePolicy::default(),
+        )
+        .expect_err("missing directory must fail");
 
         assert!(matches!(
             error,
@@ -1925,7 +1938,7 @@ mod tests {
         assert!(poisoner.join().is_err());
 
         let error = cache
-            .index(root.path(), false, None, false)
+            .index(root.path(), VendorScope::Exclude, None, false)
             .expect_err("poisoned state fails");
 
         assert!(matches!(
@@ -1945,7 +1958,7 @@ mod tests {
         let canonical = normalize_root(&root_path).expect("normalize root");
         let key = ProjectIdentityKey {
             root: canonical.path,
-            include_vendor: false,
+            vendor_scope: VendorScope::Exclude,
         };
         let gate = cache.gate_for(&key).expect("create gate");
         let poisoned_gate = Arc::clone(&gate);
@@ -1956,7 +1969,7 @@ mod tests {
         assert!(poisoner.join().is_err());
 
         let error = cache
-            .index(&root_path, false, None, false)
+            .index(&root_path, VendorScope::Exclude, None, false)
             .expect_err("poisoned gate fails");
 
         assert!(matches!(
@@ -1975,10 +1988,10 @@ mod tests {
         cache.state.lock().expect("lock state").next_generation = u64::MAX;
 
         let error = cache
-            .index(root.path(), false, None, false)
+            .index(root.path(), VendorScope::Exclude, None, false)
             .expect_err("overflow must fail");
 
-        assert!(matches!(error, SourceError::GenerationOverflow { .. }));
+        assert!(matches!(error, SourceError::RevisionOverflow { .. }));
     }
 
     #[test]
@@ -2014,13 +2027,17 @@ mod tests {
         write_source(&root, "src/Zed.php", "<?php final class Zed {}");
         write_source(&outside, "Outside.php", "<?php final class Outside {}");
         let canonical = normalize_root(root.path()).expect("normalize root");
-        let clean =
-            scan_project_files(&canonical, false, &ProjectSourcePolicy::default(), "policy")
-                .expect("scan clean project");
+        let clean = scan_project_files(
+            &canonical,
+            VendorScope::Exclude,
+            &ProjectSourcePolicy::default(),
+            "policy",
+        )
+        .expect("scan clean project");
         let outside_source = outside.path().join("Outside.php");
         let failed = scan_project_files_with_hook(
             &canonical,
-            false,
+            VendorScope::Exclude,
             &ProjectSourcePolicy::default(),
             "policy",
             &mut |path, point| {
@@ -2064,10 +2081,10 @@ mod tests {
         );
 
         let first = cache
-            .index(root.path(), false, None, false)
+            .index(root.path(), VendorScope::Exclude, None, false)
             .expect("serial index");
         let second = cache
-            .index(root.path(), false, None, false)
+            .index(root.path(), VendorScope::Exclude, None, false)
             .expect("reuse serial index");
 
         assert!(cache.pool.is_none());
@@ -2081,8 +2098,9 @@ mod tests {
 
         let first = PathBuf::from(OsString::from_vec(b"source-\x80.php".to_vec()));
         let second = PathBuf::from(OsString::from_vec(b"source-\x81.php".to_vec()));
-        let first_key = ProjectCacheKey::new(first.clone(), false, "policy".to_string());
-        let second_key = ProjectCacheKey::new(second, false, "policy".to_string());
+        let first_key =
+            ProjectCacheKey::new(first.clone(), VendorScope::Exclude, "policy".to_string());
+        let second_key = ProjectCacheKey::new(second, VendorScope::Exclude, "policy".to_string());
 
         assert_ne!(first_key, second_key);
         assert!(publish_path(&first, "project source path").is_err());
@@ -2096,7 +2114,7 @@ mod tests {
         fs::write(root.join("App.php"), "<?php final class App {}").expect("write source");
 
         let index = cache(8)
-            .index(&root, false, None, false)
+            .index(&root, VendorScope::Exclude, None, false)
             .expect("index project");
 
         assert_eq!(

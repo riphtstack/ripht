@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** `SOURCE_SCHEMA_VERSION` bumped from `1` to `2`:
+  `SourceMetadata::generation` -> `revision`, `TypeRecord::relative_file` ->
+  `file`, and `TypeQuery::relative_file` -> `file` (direct JSON keys, no
+  alias to the old spellings).
+- **Breaking:** `ProjectIndex::{all_declarations -> declarations,
+  declarations -> declarations_of_kind, generation -> revision}`;
+  `SourceError::GenerationOverflow` -> `RevisionOverflow`;
+  `SourceEngine::index_project` -> `project_summary`.
+- **Breaking:** Replaced `include_vendor: bool` with closed `VendorScope`
+  (`Exclude` / `Include`) across `SourceEngine`, `SourceRequest`,
+  `ProjectSourcePolicy`, `project_php_files`, and `project_watch_directories`.
+- **Breaking:** Replaced closed-set `&'static str` / `Option<String>` `kind`
+  fields with closed typed enums (preserving the exact JSON strings):
+  `DeclarationKind` (now `Serialize`/`Deserialize`), `TypeKind`, `CodeNodeKind`,
+  `ReferenceKind`, `SourceFactKind`, `TargetKind`, `Visibility`,
+  `WriteVisibility`, and `PropertyShape`.
+
 ### Removed
 
 - `DiagnosticRecord`, `DiagnosticSeverity`, `DiagnosticSpan`,

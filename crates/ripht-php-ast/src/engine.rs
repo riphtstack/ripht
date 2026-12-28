@@ -19,7 +19,7 @@ use super::records::{
     DeclarationQueryPayload, NodeQueryPayload, ProjectIndexPayload, ReferenceQueryPayload,
     SourceFactQueryPayload, TokenQueryPayload, TypeQueryPayload, TypeQueryWarningRecord,
 };
-use super::records::{ErrorPayload, ParsePayload, SourceMetadata};
+use super::records::{ErrorPayload, ParsePayload, SourceMetadata, VendorScope};
 use super::request::SourceRequest;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::request::{
@@ -155,12 +155,12 @@ impl SourceEngine {
     pub fn index(
         &self,
         root: &Path,
-        include_vendor: bool,
+        vendor_scope: VendorScope,
         descriptor_fingerprint: Option<&str>,
     ) -> Result<ProjectIndex, SourceError> {
-        self.check_process()?;
+        self.ensure_current_process()?;
         self.project_cache
-            .index(root, include_vendor, descriptor_fingerprint, false)
+            .index(root, vendor_scope, descriptor_fingerprint, false)
     }
 
     /// Re-reads and reparses all PHP files under `root`, bypassing any cached snapshot.
@@ -176,17 +176,17 @@ impl SourceEngine {
     pub fn refresh_index(
         &self,
         root: &Path,
-        include_vendor: bool,
+        vendor_scope: VendorScope,
         descriptor_fingerprint: Option<&str>,
     ) -> Result<ProjectIndex, SourceError> {
-        self.check_process()?;
+        self.ensure_current_process()?;
         self.project_cache
-            .index(root, include_vendor, descriptor_fingerprint, true)
+            .index(root, vendor_scope, descriptor_fingerprint, true)
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn check_process(&self) -> Result<(), SourceError> {
-        check_engine_process(self.process_id, std::process::id())
+    fn ensure_current_process(&self) -> Result<(), SourceError> {
+        ensure_engine_process(self.process_id, std::process::id())
     }
 
     /// Indexes `root` (reusing the cache when unchanged) and returns a serializable summary of
@@ -198,14 +198,14 @@ impl SourceEngine {
     ///
     /// Returns the same [`SourceError`] variants as [`index`](Self::index).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub fn index_project(
+    pub fn project_summary(
         &self,
         root: &Path,
-        include_vendor: bool,
+        vendor_scope: VendorScope,
         descriptor_fingerprint: Option<&str>,
     ) -> Result<ProjectIndexPayload, SourceError> {
         Ok(self
-            .index(root, include_vendor, descriptor_fingerprint)?
+            .index(root, vendor_scope, descriptor_fingerprint)?
             .summary())
     }
 
@@ -221,12 +221,12 @@ impl SourceEngine {
     pub fn query_declarations(
         &self,
         root: &Path,
-        include_vendor: bool,
+        vendor_scope: VendorScope,
         descriptor_fingerprint: Option<&str>,
         query: &DeclarationQuery,
     ) -> Result<DeclarationQueryPayload, SourceError> {
         Ok(self
-            .index(root, include_vendor, descriptor_fingerprint)?
+            .index(root, vendor_scope, descriptor_fingerprint)?
             .query_declarations(query))
     }
 
@@ -241,12 +241,12 @@ impl SourceEngine {
     pub fn query_types(
         &self,
         root: &Path,
-        include_vendor: bool,
+        vendor_scope: VendorScope,
         descriptor_fingerprint: Option<&str>,
         query: &TypeQuery,
     ) -> Result<TypeQueryPayload, SourceError> {
         Ok(self
-            .index(root, include_vendor, descriptor_fingerprint)?
+            .index(root, vendor_scope, descriptor_fingerprint)?
             .query_types(query))
     }
 
@@ -261,12 +261,12 @@ impl SourceEngine {
     pub fn query_tokens(
         &self,
         root: &Path,
-        include_vendor: bool,
+        vendor_scope: VendorScope,
         descriptor_fingerprint: Option<&str>,
         query: &TokenQuery,
     ) -> Result<TokenQueryPayload, SourceError> {
         Ok(self
-            .index(root, include_vendor, descriptor_fingerprint)?
+            .index(root, vendor_scope, descriptor_fingerprint)?
             .query_tokens(query))
     }
 
@@ -281,12 +281,12 @@ impl SourceEngine {
     pub fn query_nodes(
         &self,
         root: &Path,
-        include_vendor: bool,
+        vendor_scope: VendorScope,
         descriptor_fingerprint: Option<&str>,
         query: &NodeQuery,
     ) -> Result<NodeQueryPayload, SourceError> {
         Ok(self
-            .index(root, include_vendor, descriptor_fingerprint)?
+            .index(root, vendor_scope, descriptor_fingerprint)?
             .query_nodes(query))
     }
 
@@ -303,12 +303,12 @@ impl SourceEngine {
     pub fn query_references(
         &self,
         root: &Path,
-        include_vendor: bool,
+        vendor_scope: VendorScope,
         descriptor_fingerprint: Option<&str>,
         query: &ReferenceQuery,
     ) -> Result<ReferenceQueryPayload, SourceError> {
         Ok(self
-            .index(root, include_vendor, descriptor_fingerprint)?
+            .index(root, vendor_scope, descriptor_fingerprint)?
             .query_references(query))
     }
 
@@ -325,12 +325,12 @@ impl SourceEngine {
     pub fn query_source_facts(
         &self,
         root: &Path,
-        include_vendor: bool,
+        vendor_scope: VendorScope,
         descriptor_fingerprint: Option<&str>,
         query: &SourceFactQuery,
     ) -> Result<SourceFactQueryPayload, SourceError> {
         Ok(self
-            .index(root, include_vendor, descriptor_fingerprint)?
+            .index(root, vendor_scope, descriptor_fingerprint)?
             .query_source_facts(query))
     }
 
@@ -351,89 +351,89 @@ impl SourceEngine {
                 .map(|value| super::encode_json(&value)),
             SourceRequest::IndexProject {
                 root,
-                include_vendor,
+                vendor_scope,
                 descriptor_fingerprint,
             } => self
-                .index_project(
+                .project_summary(
                     Path::new(&root),
-                    include_vendor,
+                    vendor_scope,
                     descriptor_fingerprint.as_deref(),
                 )
                 .map(|value| super::encode_json(&value)),
             SourceRequest::QueryDeclarations {
                 root,
-                include_vendor,
+                vendor_scope,
                 descriptor_fingerprint,
                 query,
             } => self
                 .query_declarations(
                     Path::new(&root),
-                    include_vendor,
+                    vendor_scope,
                     descriptor_fingerprint.as_deref(),
                     &query,
                 )
                 .map(|value| super::encode_json(&value)),
             SourceRequest::QueryTypes {
                 root,
-                include_vendor,
+                vendor_scope,
                 descriptor_fingerprint,
                 query,
             } => self
                 .query_types(
                     Path::new(&root),
-                    include_vendor,
+                    vendor_scope,
                     descriptor_fingerprint.as_deref(),
                     &query,
                 )
                 .map(|value| super::encode_json(&value)),
             SourceRequest::QueryTokens {
                 root,
-                include_vendor,
+                vendor_scope,
                 descriptor_fingerprint,
                 query,
             } => self
                 .query_tokens(
                     Path::new(&root),
-                    include_vendor,
+                    vendor_scope,
                     descriptor_fingerprint.as_deref(),
                     &query,
                 )
                 .map(|value| super::encode_json(&value)),
             SourceRequest::QueryNodes {
                 root,
-                include_vendor,
+                vendor_scope,
                 descriptor_fingerprint,
                 query,
             } => self
                 .query_nodes(
                     Path::new(&root),
-                    include_vendor,
+                    vendor_scope,
                     descriptor_fingerprint.as_deref(),
                     &query,
                 )
                 .map(|value| super::encode_json(&value)),
             SourceRequest::QueryReferences {
                 root,
-                include_vendor,
+                vendor_scope,
                 descriptor_fingerprint,
                 query,
             } => self
                 .query_references(
                     Path::new(&root),
-                    include_vendor,
+                    vendor_scope,
                     descriptor_fingerprint.as_deref(),
                     &query,
                 )
                 .map(|value| super::encode_json(&value)),
             SourceRequest::QuerySourceFacts {
                 root,
-                include_vendor,
+                vendor_scope,
                 descriptor_fingerprint,
                 query,
             } => self
                 .query_source_facts(
                     Path::new(&root),
-                    include_vendor,
+                    vendor_scope,
                     descriptor_fingerprint.as_deref(),
                     &query,
                 )
@@ -468,7 +468,7 @@ impl SourceEngine {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn check_engine_process(created: u32, current: u32) -> Result<(), SourceError> {
+fn ensure_engine_process(created: u32, current: u32) -> Result<(), SourceError> {
     if created != current {
         return Err(SourceError::ForeignProcess { created, current });
     }
@@ -487,7 +487,7 @@ impl ProjectIndex {
             root: self.root().to_string(),
             file_identities: self.file_identities().to_vec(),
             file_count: self.files().len(),
-            declaration_count: self.all_declarations().len(),
+            declaration_count: self.declarations().len(),
             type_count: self.types().len(),
             token_count: self.tokens().len(),
             node_count: self.nodes().len(),
@@ -503,7 +503,7 @@ impl ProjectIndex {
         &'a self,
         query: &'a DeclarationQuery,
     ) -> impl Iterator<Item = &'a super::records::DeclarationRecord> + 'a {
-        self.all_declarations()
+        self.declarations()
             .iter()
             .filter(|declaration| query.matches(declaration))
     }
@@ -634,7 +634,7 @@ impl ProjectIndex {
     }
 
     fn metadata(&self) -> SourceMetadata {
-        SourceMetadata::project(self.generation(), self.fingerprint().to_string())
+        SourceMetadata::project(self.revision(), self.fingerprint().to_string())
     }
 
     fn types_by_fqn(&self) -> BTreeMap<&str, &super::records::TypeRecord> {
@@ -836,7 +836,7 @@ mod tests {
 
     #[test]
     fn inherited_engine_identity_is_rejected_before_project_state() {
-        let error = check_engine_process(41, 42).expect_err("foreign process must fail");
+        let error = ensure_engine_process(41, 42).expect_err("foreign process must fail");
 
         assert!(matches!(
             error,
@@ -845,7 +845,7 @@ mod tests {
                 current: 42
             }
         ));
-        assert!(check_engine_process(42, 42).is_ok());
+        assert!(ensure_engine_process(42, 42).is_ok());
     }
 
     #[test]
@@ -856,7 +856,7 @@ mod tests {
         engine.process_id = engine.process_id.wrapping_add(1);
 
         let error = engine
-            .index(Path::new(""), false, None)
+            .index(Path::new(""), VendorScope::Exclude, None)
             .expect_err("inherited engine must fail before validating the root");
 
         assert!(matches!(error, SourceError::ForeignProcess { .. }));

@@ -1,18 +1,18 @@
 //! Structured records, spans, and payloads returned from PHP parsing and indexing.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Current version of the JSON/record schema returned in [`SourceMetadata::schema_version`].
-pub const SOURCE_SCHEMA_VERSION: u32 = 1;
+pub const SOURCE_SCHEMA_VERSION: u32 = 2;
 
 /// Schema version, project generation, and content hash included in every parse and query
 /// payload.
 #[derive(Clone, Debug, Serialize)]
 pub struct SourceMetadata {
-    /// Payload schema version (currently `1`).
+    /// Payload schema version (currently `2`).
     pub schema_version: u32,
     /// Monotonic project generation number, or `None` for single-source/single-file parses.
-    pub generation: Option<u64>,
+    pub revision: Option<u64>,
     /// BLAKE3 fingerprint of the parsed source bytes (or the whole project snapshot and policy).
     pub fingerprint: String,
 }
@@ -22,17 +22,17 @@ impl SourceMetadata {
     pub(crate) fn source(fingerprint: String) -> Self {
         Self {
             schema_version: SOURCE_SCHEMA_VERSION,
-            generation: None,
+            revision: None,
             fingerprint,
         }
     }
 
     /// Creates metadata for an indexed project snapshot at `generation`.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn project(generation: u64, fingerprint: String) -> Self {
+    pub(crate) fn project(revision: u64, fingerprint: String) -> Self {
         Self {
             schema_version: SOURCE_SCHEMA_VERSION,
-            generation: Some(generation),
+            revision: Some(revision),
             fingerprint,
         }
     }
@@ -124,9 +124,278 @@ impl TokenRecord {
     }
 }
 
+/// Whether project indexing and scanning include `vendor/`.
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum VendorScope {
+    /// Skip `vendor/` directories (default).
+    #[default]
+    Exclude,
+    /// Include `vendor/` directories.
+    Include,
+}
+
+impl VendorScope {
+    /// Returns `true` when `vendor/` directories are included.
+    pub const fn includes_vendor(self) -> bool {
+        matches!(self, Self::Include)
+    }
+}
+
+/// Kind of PHP type declaration.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TypeKind {
+    /// A `class` declaration (`"class"`).
+    Class,
+    /// An `interface` declaration (`"interface"`).
+    Interface,
+    /// A `trait` declaration (`"trait"`).
+    Trait,
+    /// An `enum` declaration (`"enum"`).
+    Enum,
+}
+
+impl TypeKind {
+    /// Returns the JSON spelling for this type kind.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Class => "class",
+            Self::Interface => "interface",
+            Self::Trait => "trait",
+            Self::Enum => "enum",
+        }
+    }
+}
+
+/// Kind of structural PHP syntax node.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CodeNodeKind {
+    /// A `class` declaration.
+    Class,
+    /// An `interface` declaration.
+    Interface,
+    /// A `trait` declaration.
+    Trait,
+    /// An `enum` declaration.
+    Enum,
+    /// A standalone `function` declaration.
+    Function,
+    /// A method declaration.
+    Method,
+    /// A function call expression.
+    FunctionCall,
+    /// A method call expression (`->`).
+    MethodCall,
+    /// A null-safe method call expression (`?->`).
+    NullSafeMethodCall,
+    /// A static method call expression (`::`).
+    StaticMethodCall,
+    /// A property access expression (`->`).
+    PropertyAccess,
+    /// A null-safe property access expression (`?->`).
+    NullSafePropertyAccess,
+    /// A class constant access expression (`::`).
+    ClassConstantAccess,
+}
+
+impl CodeNodeKind {
+    /// Returns the JSON spelling for this syntax node kind.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Class => "class",
+            Self::Interface => "interface",
+            Self::Trait => "trait",
+            Self::Enum => "enum",
+            Self::Function => "function",
+            Self::Method => "method",
+            Self::FunctionCall => "function-call",
+            Self::MethodCall => "method-call",
+            Self::NullSafeMethodCall => "null-safe-method-call",
+            Self::StaticMethodCall => "static-method-call",
+            Self::PropertyAccess => "property-access",
+            Self::NullSafePropertyAccess => "null-safe-property-access",
+            Self::ClassConstantAccess => "class-constant-access",
+        }
+    }
+}
+
+/// Kind of syntactic PHP symbol reference.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReferenceKind {
+    /// A variable reference (`$name`).
+    Variable,
+    /// A function call reference.
+    Function,
+    /// A method call reference (`->` or `?->`).
+    Method,
+    /// A static method call reference (`::`).
+    StaticMethod,
+    /// A constant access reference.
+    Constant,
+    /// A property access reference (`->` or `?->`).
+    Property,
+    /// A class constant access reference (`::`).
+    ClassConstant,
+}
+
+impl ReferenceKind {
+    /// Returns the JSON spelling for this reference kind.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Variable => "variable",
+            Self::Function => "function",
+            Self::Method => "method",
+            Self::StaticMethod => "static-method",
+            Self::Constant => "constant",
+            Self::Property => "property",
+            Self::ClassConstant => "class-constant",
+        }
+    }
+}
+
+/// Kind of attribute or convention fact recorded in [`SourceFactRecord`].
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceFactKind {
+    /// A plain PHP `#[Attribute]` usage.
+    Attribute,
+    /// A property marked for injection.
+    InjectProperty,
+    /// A parameter marked for validation.
+    ValidateParameter,
+    /// A configured executable method signature.
+    ExecutableSignature,
+    /// A configured dispatchable verb method signature.
+    DispatchableVerbSignature,
+}
+
+impl SourceFactKind {
+    /// Returns the JSON spelling for this fact kind.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Attribute => "attribute",
+            Self::InjectProperty => "inject_property",
+            Self::ValidateParameter => "validate_parameter",
+            Self::ExecutableSignature => "executable_signature",
+            Self::DispatchableVerbSignature => "dispatchable_verb_signature",
+        }
+    }
+}
+
+/// Kind of PHP symbol a [`SourceFactRecord`] attaches to.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TargetKind {
+    /// A `class` declaration.
+    Class,
+    /// An `interface` declaration.
+    Interface,
+    /// A `trait` declaration.
+    Trait,
+    /// An `enum` declaration.
+    Enum,
+    /// A standalone `function` declaration.
+    Function,
+    /// A method declaration.
+    Method,
+    /// A property declaration.
+    Property,
+    /// A parameter declaration.
+    Parameter,
+}
+
+impl TargetKind {
+    /// Returns the JSON spelling for this target kind.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Class => "class",
+            Self::Interface => "interface",
+            Self::Trait => "trait",
+            Self::Enum => "enum",
+            Self::Function => "function",
+            Self::Method => "method",
+            Self::Property => "property",
+            Self::Parameter => "parameter",
+        }
+    }
+}
+
+/// Primary PHP visibility modifier for a property.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Visibility {
+    /// `public`.
+    Public,
+    /// `protected`.
+    Protected,
+    /// `private`.
+    Private,
+}
+
+impl Visibility {
+    /// Returns the PHP keyword spelling for this visibility.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::Protected => "protected",
+            Self::Private => "private",
+        }
+    }
+}
+
+/// Asymmetric PHP property write visibility modifier.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub enum WriteVisibility {
+    /// `public(set)`.
+    #[serde(rename = "public(set)")]
+    PublicSet,
+    /// `protected(set)`.
+    #[serde(rename = "protected(set)")]
+    ProtectedSet,
+    /// `private(set)`.
+    #[serde(rename = "private(set)")]
+    PrivateSet,
+}
+
+impl WriteVisibility {
+    /// Returns the PHP modifier spelling for this write visibility.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PublicSet => "public(set)",
+            Self::ProtectedSet => "protected(set)",
+            Self::PrivateSet => "private(set)",
+        }
+    }
+}
+
+/// Declaration form of a PHP property on an `inject_property` fact.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PropertyShape {
+    /// Plain property without hooks.
+    Plain,
+    /// Property declaring get/set hooks.
+    Hooked,
+}
+
+impl PropertyShape {
+    /// Returns the JSON spelling for this property shape.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Plain => "plain",
+            Self::Hooked => "hooked",
+        }
+    }
+}
+
 /// Identifies the PHP construct represented by a [`DeclarationRecord`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum DeclarationKind {
     /// A `class` declaration (`"class"`).
     Class,
@@ -169,9 +438,8 @@ impl DeclarationKind {
 /// A declared PHP class, interface, trait, enum, function, constant, method, or property.
 #[derive(Clone, Debug, Serialize)]
 pub struct DeclarationRecord {
-    /// Declaration kind string matching [`DeclarationKind::as_str`] (for example, `"class"`,
-    /// `"function"`, or `"method"`).
-    pub kind: &'static str,
+    /// Declaration kind (for example, [`DeclarationKind::Class`] or [`DeclarationKind::Method`]).
+    pub kind: DeclarationKind,
     /// Short name as declared (for example, `"Greeter"`, `"greet"`, or `"$count"`).
     pub name: String,
     /// Enclosing namespace without a leading `\`, or `None` in the global namespace.
@@ -208,8 +476,8 @@ impl DeclarationRecord {
 /// `methods`, `properties`, and `constants` lists are sorted alphabetically.
 #[derive(Clone, Debug, Serialize)]
 pub struct TypeRecord {
-    /// Type kind: `"class"`, `"interface"`, `"trait"`, or `"enum"`.
-    pub kind: &'static str,
+    /// Type kind ([`TypeKind::Class`], [`TypeKind::Interface`], [`TypeKind::Trait`], or [`TypeKind::Enum`]).
+    pub kind: TypeKind,
     /// Short type name (for example, `"OrderService"`).
     pub name: String,
     /// Enclosing namespace without a leading `\`, or `None` in the global namespace.
@@ -244,14 +512,14 @@ pub struct TypeRecord {
     /// Project-relative file path when the record came from a project index; `None` for
     /// single-source parses.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub relative_file: Option<String>,
+    pub file: Option<String>,
 }
 
 impl TypeRecord {
     /// Attaches a project-relative `file` path to this record.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn with_relative_file(mut self, file: &str) -> Self {
-        self.relative_file = Some(file.to_string());
+    pub(crate) fn with_file(mut self, file: &str) -> Self {
+        self.file = Some(file.to_string());
         self
     }
 }
@@ -259,10 +527,8 @@ impl TypeRecord {
 /// A structural PHP syntax node collected for declarations, calls, and member accesses.
 #[derive(Clone, Debug, Serialize)]
 pub struct CodeNodeRecord {
-    /// Syntax node kind: `"class"`, `"interface"`, `"trait"`, `"enum"`, `"function"`, `"method"`,
-    /// `"function-call"`, `"method-call"`, `"null-safe-method-call"`, `"static-method-call"`,
-    /// `"property-access"`, `"null-safe-property-access"`, or `"class-constant-access"`.
-    pub kind: &'static str,
+    /// Syntax node kind.
+    pub kind: CodeNodeKind,
     /// Identifier name associated with the node (for example, `"greet"` or `"findByEmail"`).
     pub name: Option<String>,
     /// Span covering the full syntax node.
@@ -292,9 +558,8 @@ impl CodeNodeRecord {
 /// enclosing declaration without cross-file symbol resolution or type inference.
 #[derive(Clone, Debug, Serialize)]
 pub struct ReferenceRecord {
-    /// Reference kind: `"variable"`, `"function"`, `"method"` (`->` and `?->`),
-    /// `"static-method"`, `"constant"`, `"property"` (`->` and `?->`), or `"class-constant"`.
-    pub kind: &'static str,
+    /// Reference kind.
+    pub kind: ReferenceKind,
     /// Referenced symbol or member name as written in source (for example, `"$email"`,
     /// `"sprintf"`, `"findByEmail"`, or `"STATUS_OPEN"`).
     pub name: String,
@@ -351,7 +616,7 @@ pub struct SignatureParameterRecord {
 pub struct SourceFactRecord {
     /// Fact kind: `"attribute"`, `"inject_property"`, `"validate_parameter"`,
     /// `"executable_signature"`, or `"dispatchable_verb_signature"`.
-    pub kind: &'static str,
+    pub kind: SourceFactKind,
     /// Attribute name (for attribute/injection/validation facts) or method name (for signature
     /// facts).
     pub name: String,
@@ -359,7 +624,7 @@ pub struct SourceFactRecord {
     pub span: SpanRecord,
     /// Kind of PHP symbol the fact attaches to: `"class"`, `"interface"`, `"trait"`, `"enum"`,
     /// `"function"`, `"method"`, `"property"`, or `"parameter"`.
-    pub target_kind: &'static str,
+    pub target_kind: TargetKind,
     /// Fully qualified name of the target symbol (for example, `"App\\OrdersHandler::$orders"` or
     /// `"App\\OrdersHandler::handleRequest"`).
     pub target_name: String,
@@ -378,20 +643,20 @@ pub struct SourceFactRecord {
     pub parameters: Vec<SignatureParameterRecord>,
     /// Primary visibility modifier (`"public"`, `"protected"`, or `"private"`) for property
     /// facts.
-    pub visibility: Option<&'static str>,
+    pub visibility: Option<Visibility>,
     /// Property read visibility (defaults to `"public"` when only asymmetric write visibility is
     /// written).
-    pub read_visibility: Option<&'static str>,
+    pub read_visibility: Option<Visibility>,
     /// Asymmetric property write visibility (`"public(set)"`, `"protected(set)"`, or
     /// `"private(set)"`), when present.
-    pub write_visibility: Option<&'static str>,
+    pub write_visibility: Option<WriteVisibility>,
     /// Whether the target property has the `static` modifier (populated on `"inject_property"`).
     pub is_static: Option<bool>,
     /// Whether the target property has the `readonly` modifier (populated on
     /// `"inject_property"`).
     pub is_readonly: Option<bool>,
     /// Property declaration form (`"plain"` or `"hooked"`) on `"inject_property"` facts.
-    pub property_shape: Option<&'static str>,
+    pub property_shape: Option<PropertyShape>,
     /// Project-relative file path when the record came from a project index; `None` for
     /// single-source parses.
     pub file: Option<String>,

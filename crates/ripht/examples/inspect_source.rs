@@ -30,15 +30,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         .build()?;
     let index = source.index(
         descriptor.root(),
-        false,
+        ripht::ast::VendorScope::Exclude,
         Some(descriptor.fingerprint().as_str()),
     )?;
     let classes = index.query_declarations(&DeclarationQuery {
-        kind: Some("class".to_string()),
+        kind: Some(ripht::ast::DeclarationKind::Class),
         ..DeclarationQuery::default()
     });
 
-    println!("generation={}", index.generation());
+    println!("revision={}", index.revision());
     println!("classes={}", classes.declarations.len());
     println!("source_facts={}", index.source_facts().len());
 

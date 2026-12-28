@@ -386,13 +386,15 @@ pub mod ast {
     //! Mago parser and does not require a PHP build.
 
     pub use ripht_php_ast::{
-        CodeNodeRecord, DeclarationKind, DeclarationQuery, DeclarationQueryPayload,
+        CodeNodeKind, CodeNodeRecord, DeclarationKind, DeclarationQuery, DeclarationQueryPayload,
         DeclarationRecord, InvalidRootReason, NodeQuery, NodeQueryPayload, ParseErrorRecord,
-        ParsePayload, ProjectIndexPayload, ReferenceQuery, ReferenceQueryPayload, ReferenceRecord,
-        SignatureParameterRecord, SourceError, SourceFactQuery, SourceFactQueryPayload,
-        SourceFactRecord, SourceFileIdentityRecord, SourceFileRecord, SourceInputError,
-        SourceMetadata, SpanRecord, TokenQuery, TokenQueryPayload, TokenRecord, TypeQuery,
-        TypeQueryPayload, TypeQueryWarningRecord, TypeRecord,
+        ParsePayload, ProjectIndexPayload, PropertyShape, ReferenceKind, ReferenceQuery,
+        ReferenceQueryPayload, ReferenceRecord, SignatureParameterRecord, SourceError,
+        SourceFactKind, SourceFactQuery, SourceFactQueryPayload, SourceFactRecord,
+        SourceFileIdentityRecord, SourceFileRecord, SourceInputError, SourceMetadata, SpanRecord,
+        TargetKind, TokenQuery, TokenQueryPayload, TokenRecord, TypeKind, TypeQuery,
+        TypeQueryPayload, TypeQueryWarningRecord, TypeRecord, VendorScope, Visibility,
+        WriteVisibility,
     };
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
