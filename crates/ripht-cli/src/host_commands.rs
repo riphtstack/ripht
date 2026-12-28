@@ -27,8 +27,8 @@ use ripht::advanced::extension::SignalStop;
 use ripht::advanced::runtime::RuntimeError;
 use ripht::advanced::serve::ServeBuilder;
 use ripht::advanced::serve::{
-    HostRouterConfig, PoolConfig, ResolverConfig, RestartPolicy, RollSignal, ServePlan,
-    ServeRequest, ServeResolver, StopSignal, StopSignals, WorkerCount, serve_directory,
+    HostRouterConfig, PoolConfig, ResolverConfig, RollSignal, ServePlan, ServeRequest,
+    ServeResolver, StopSignal, StopSignals, WorkerCount, serve_directory,
 };
 use ripht::config::ConfigOverrides;
 use ripht::extension::RegisteredExtensions;
@@ -948,12 +948,8 @@ fn check_fork_ini(
 
 fn host_pool_config(workers: NonZeroU32) -> Result<PoolConfig, Box<dyn Error>> {
     let builder = PoolConfig::builder(WorkerCount::Fixed(workers))
-        .queue(NonZeroU32::new(128).expect("nonzero queue"))
-        .max_requests(NonZeroU32::new(1_000_000).expect("nonzero request limit"))
-        .request_timeout(Duration::from_secs(30))
         .startup_timeout(WORKER_STARTUP_TIMEOUT)
-        .shutdown_grace(Duration::from_secs(5))
-        .restart(RestartPolicy::OnCrash);
+        .shutdown_grace(Duration::from_secs(5));
     // The CLI test worker answers only an executed worker's handshake.
     #[cfg(feature = "test-support")]
     let builder = if std::env::var_os("RIPHT_TEST_EXEC_WORKERS").is_some() {

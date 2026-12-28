@@ -739,7 +739,7 @@ fn serve_forces_on_a_second_group_signal_and_reports_abandoned_requests() {
     wait_for_marker(&started);
 
     // A refusal proves the pool queue is full while the sole worker is active.
-    let queued = (0..129).map(|_| server.request("/")).collect::<Vec<_>>();
+    let queued = (0..65).map(|_| server.request("/")).collect::<Vec<_>>();
     for stream in &queued {
         stream.set_nonblocking(true).expect("poll queued clients");
     }
@@ -785,7 +785,7 @@ fn serve_forces_on_a_second_group_signal_and_reports_abandoned_requests() {
         .and_then(|message| message.split_once(" queued "))
         .and_then(|(count, _)| count.parse::<usize>().ok());
     assert!(
-        count.is_some_and(|count| (1..=128).contains(&count)),
+        count.is_some_and(|count| (1..=64).contains(&count)),
         "{error}"
     );
 }
