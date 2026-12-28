@@ -704,6 +704,7 @@ pub struct SourceFactRecord {
     pub property_shape: Option<PropertyShape>,
     /// Project-relative file path when the record came from a project index; `None` for
     /// single-source parses.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
 }
 

@@ -471,6 +471,32 @@ fn reports_typed_root_errors_and_final_expression_ranges() {
 }
 
 #[test]
+fn records_of_a_single_source_leave_the_file_out() {
+    let engine = engine();
+    let request = serde_json::json!({
+        "op": "parse_source",
+        "source": "<?php #[Route] final class Page { public function show(): int { return $this->id; } } }",
+    });
+    let response = JsonSourceAdapter::new(&engine).dispatch(&request.to_string());
+    let response = serde_json::from_str::<Value>(&response).expect("json response");
+
+    for records in [
+        "errors",
+        "tokens",
+        "declarations",
+        "types",
+        "nodes",
+        "references",
+        "source_facts",
+    ] {
+        let record = &response[records][0];
+
+        assert!(record.is_object(), "{records}");
+        assert!(record.get("file").is_none(), "{records}: {record}");
+    }
+}
+
+#[test]
 fn one_snapshot_serves_multiple_queries_from_one_revision() {
     let project = TempDir::new().expect("create project");
     fs::write(
