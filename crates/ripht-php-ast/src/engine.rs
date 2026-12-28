@@ -168,7 +168,7 @@ impl SourceEngine {
     ///
     /// If the scanned files and `descriptor_fingerprint` produce the same content hash as the
     /// previous snapshot, the rebuilt [`ProjectIndex`] keeps the same
-    /// [`generation`](ProjectIndex::generation); otherwise the generation increments.
+    /// [`revision`](ProjectIndex::revision); otherwise the revision increments.
     ///
     /// # Errors
     ///
@@ -700,7 +700,7 @@ impl SourceEngineBuilder {
     ///
     /// Defaults to `8`. Lightweight generation records are tracked in a separate bounded table so
     /// evicting a full snapshot does not immediately reset an unchanged project's
-    /// [`generation`](ProjectIndex::generation).
+    /// [`revision`](ProjectIndex::revision).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn cache_limit(mut self, limit: NonZeroUsize) -> Self {
         self.cache_limit = limit.get();

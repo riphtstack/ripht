@@ -11,7 +11,7 @@
 //! arrives, `SIGCHLD` fires, or a drain/kill deadline expires. It returns three
 //! handles:
 //!
-//! - [`Service::controller`] ([`Control`]): a cloneable
+//! - [`Service::control`] ([`Control`]): a cloneable
 //!   handle for reporting readiness/health, reading captured output, or
 //!   requesting graceful drain and stop.
 //! - [`Service::status`]: a [`tokio::sync::watch::Receiver`] that

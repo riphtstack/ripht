@@ -70,7 +70,7 @@ pub use owned::OwnedFunction;
 pub(super) use owned::ensure_slot as ensure_native_slot;
 pub use startup::{configure_startup, is_class_declared};
 
-/// Native function and class registrations applied alongside [`SapiConfig`]
+/// Native function and class registrations applied alongside [`crate::SapiConfig`]
 /// before PHP starts.
 #[derive(Default)]
 pub struct Registrations {
@@ -130,28 +130,28 @@ impl Registrations {
     /// PHP registers a function table all-or-nothing. Ripht checks for
     /// duplicate names (ASCII case-insensitively) before startup and verifies
     /// after startup that no configured name collided with a PHP or extension
-    /// function, failing startup with [`SapiError::NativeFunctionCollision`]
+    /// function, failing startup with [`crate::SapiError::NativeFunctionCollision`]
     /// instead of silently dropping the table.
     ///
     /// Each non-empty table claims one of PHP's reserved function slots
     /// (`zend_get_resource_handle`) so handlers run behind Ripht's C bailout
     /// trampoline; if no slot is free, startup fails with
-    /// [`SapiError::NativeSlotUnavailable`].
+    /// [`crate::SapiError::NativeSlotUnavailable`].
     ///
     /// # Errors
     ///
-    /// - [`SapiError::InvalidNativeClass`] — a static [`Class`] name is invalid
+    /// - [`crate::SapiError::InvalidNativeClass`] — a static [`Class`] name is invalid
     ///   (see [`class_name_problem`]) or repeated (ASCII case-insensitively), a
     ///   method table lacks [`Function::end`] or contains a non-static method,
     ///   or two methods on the same class share a name.
-    /// - [`SapiError::AlreadyInitialized`] — engine startup has already begun
+    /// - [`crate::SapiError::AlreadyInitialized`] — engine startup has already begun
     ///   (including from inside a [`configure_startup`] hook).
-    /// - [`SapiError::AlreadyConfigured`] — the engine was already configured.
+    /// - [`crate::SapiError::AlreadyConfigured`] — the engine was already configured.
     ///
     /// Collisions with functions or classes PHP or statically linked extensions
     /// already declare are caught at engine startup and return
-    /// [`SapiError::NativeFunctionCollision`] or
-    /// [`SapiError::NativeClassCollision`].
+    /// [`crate::SapiError::NativeFunctionCollision`] or
+    /// [`crate::SapiError::NativeClassCollision`].
     pub fn configure(
         self,
         config: crate::SapiConfig,
@@ -510,7 +510,7 @@ impl TryFrom<serde_json::Value> for PhpValue {
 /// A static PHP function-table entry (`zend_function_entry`) pairing a PHP
 /// function name, a C-ABI [`Callback`], and an [`ArgInfo`] table.
 ///
-/// Store entries in a `static` slice and pass them to [`configure`]; PHP holds
+/// Store entries in a `static` slice and pass them to [`Registrations::functions`]; PHP holds
 /// pointers into the table for the lifetime of the process. If you want to
 /// register Rust closures that capture state, use [`OwnedFunction`] and
 /// [`Registrations::owned_functions`] instead.
@@ -1604,10 +1604,10 @@ where
 /// latched, and the C trampoline re-raises it once the handler returns, as for
 /// [`invoke`].
 ///
-/// Returns the exception for diagnostics. [`PhpException::raised`] is `false`
+/// Returns the exception for diagnostics. [`PhpException::is_raised`] is `false`
 /// when nothing was thrown: the engine refused the callback, PHP supplied no
 /// call frame or return slot, or an exit was unwinding the request.
-/// [`PhpException::fell_back`] is `true` when PHP received a different
+/// [`PhpException::is_fallback`] is `true` when PHP received a different
 /// exception than the one built.
 ///
 /// # Safety

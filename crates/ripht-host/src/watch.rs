@@ -82,9 +82,9 @@ pub enum FilesystemEventKind {
 
 /// A raw filesystem notification delivered by [`FilesystemWatcher`].
 ///
-/// Check [`rescan`](Self::rescan) on every event: OS watcher queues can
+/// Check [`needs_rescan`](Self::needs_rescan) on every event: OS watcher queues can
 /// overflow during large operations (such as switching Git branches) and set
-/// `rescan = true` on any event kind to signal that callers should re-scan the
+/// `needs_rescan = true` on any event kind to signal that callers should re-scan the
 /// watched tree.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FilesystemEvent {
@@ -303,7 +303,7 @@ impl FilesystemWatcher {
     /// Creates a polling watcher that checks watched paths every `interval`
     /// and compares file contents to detect changes.
     ///
-    /// Prefer [`Self::recommended`] for normal local development; use polling
+    /// Prefer [`Self::native`] for normal local development; use polling
     /// on filesystems where native kernel events are not delivered (for
     /// example, some virtualized or network mounts) or in deterministic tests.
     ///

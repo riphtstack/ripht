@@ -186,9 +186,9 @@ impl PhpException {
     /// classes must already be loaded (all built-in SPL/core exceptions are
     /// always loaded). If the class is missing, not an instantiable
     /// `Throwable`, or lacks a public `(string, int)` constructor, PHP
-    /// receives an `Error` instead and [`fell_back`](Self::fell_back) returns
+    /// receives an `Error` instead and [`is_fallback`](Self::is_fallback) returns
     /// `true`. If the constructor itself throws, that exception is thrown and
-    /// [`fell_back`](Self::fell_back) also returns `true`.
+    /// [`is_fallback`](Self::is_fallback) also returns `true`.
     pub fn of_class(
         class: impl Into<String>,
         message: impl Into<String>,

@@ -119,7 +119,7 @@ impl Default for ResolverConfig {
 /// Strategy for resolving URLs to static files and PHP scripts.
 pub enum ServeMode {
     /// Serve matching static files or `.php` files under `public_root`, and
-    /// route every other path to [`ResolverConfig::entry`] (`public/index.php`).
+    /// route every other path to [`ResolverConfig::front_controller`] (`public/index.php`).
     FrontController,
     /// Execute only `.php` scripts that exist on disk under `public_root`
     /// (with trailing `PATH_INFO` support) and return `404` for missing paths.
@@ -130,7 +130,7 @@ pub enum ServeMode {
     /// `index.php` then `index.html` inside directories, passes remaining
     /// segments as `PATH_INFO`, runs any `.php` file, and serves everything else
     /// as a static file without requiring a front controller. When
-    /// [`ResolverConfig::router`] is set, the router runs first for every
+    /// [`ResolverConfig::router_script`] is set, the router runs first for every
     /// request. Hidden-file, precompressed, range, and conditional settings are
     /// ignored in this mode.
     ///
@@ -147,7 +147,7 @@ pub enum ServeMode {
 pub enum HiddenFiles {
     /// Reject with `403 Forbidden` any request that names a hidden path segment,
     /// or that leads to a file or folder with a hidden segment in its path
-    /// inside `public_root`. A link to the [`ResolverConfig::entry`] script runs
+    /// inside `public_root`. A link to the [`ResolverConfig::front_controller`] script runs
     /// it, wherever the script is, and a link may lead to a file or folder whose
     /// name starts with `..`, as in a mounted Kubernetes volume.
     Deny,

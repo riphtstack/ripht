@@ -104,7 +104,7 @@ impl HostSnapshotCursor {
 /// Point-in-time snapshot of a running host's phase, worker slots, queue depth,
 /// held SSE streams, and counters.
 ///
-/// Returned by [`ShutdownTracker::snapshot`](crate::ShutdownTracker::snapshot) and
+/// Returned by [`HostControl::snapshot`](crate::HostControl::snapshot) and
 /// passed to custom [`StatusBody`](crate::StatusBody) renderers for health and
 /// monitoring pages.
 #[derive(Clone, Debug, Eq, PartialEq)]

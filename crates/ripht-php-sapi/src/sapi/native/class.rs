@@ -51,7 +51,7 @@ const PUBLIC_STATIC: EntryFlags = PUBLIC | (1 << 4);
 ///
 /// Build `methods` in a `static` slice using
 /// [`Function::static_method_unchecked`], ending with [`Function::end`], and
-/// register with [`configure_classes`].
+/// register with [`Registrations::classes`](super::Registrations::classes).
 #[derive(Clone, Copy, Debug)]
 pub struct Class {
     /// Fully-qualified PHP class name without a leading `\` (for example
@@ -63,7 +63,7 @@ pub struct Class {
 
 impl Function {
     /// Creates a public static method entry for a [`Class`] registered with
-    /// [`configure_classes`].
+    /// [`Registrations::classes`](super::Registrations::classes).
     ///
     /// # Safety
     ///
@@ -100,7 +100,7 @@ impl Function {
 /// methods and PHP refuses `new`. Every `OwnedClass` is `final` and refuses
 /// cloning, serialization, and dynamic properties.
 ///
-/// Register with [`configure_owned_classes`](super::configure_owned_classes)
+/// Register with [`Registrations::owned_classes`](super::Registrations::owned_classes)
 /// before PHP starts. Clones share the underlying closures.
 #[derive(Clone)]
 pub struct OwnedClass {
@@ -400,9 +400,9 @@ unsafe impl Send for RawClasses {}
 // SAFETY: as above: the pointers are `'static` and nothing writes through them.
 unsafe impl Sync for RawClasses {}
 
-/// The classes [`configure_classes`] took, with the raw methods startup binds
+/// The classes [`Registrations::classes`](super::Registrations::classes) took, with the raw methods startup binds
 /// behind the trampoline. It mirrors PHP's one module startup
-/// per process: [`configure_classes`] takes no handle to hold them, and MINIT's
+/// per process: [`Registrations::classes`](super::Registrations::classes) takes no handle to hold them, and MINIT's
 /// C entry `ripht_pending_classes(size_t *)` (`csrc/ripht_module.c`) takes no
 /// context.
 static PENDING_CLASSES: OnceLock<(RawClasses, Vec<RawMethod>)> =

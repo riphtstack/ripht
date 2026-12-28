@@ -690,7 +690,7 @@ pub enum SapiError {
     )]
     NativeSlotUnavailable,
 
-    /// A native class passed to [`native::configure_classes`] or
+    /// A native class passed to [`native::Registrations::classes`] or
     /// [`native::OwnedClass`] is malformed (invalid name, duplicate method, or
     /// missing table terminator).
     #[error("native class {name:?} is invalid: {reason}")]

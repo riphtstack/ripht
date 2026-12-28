@@ -16,7 +16,7 @@ use crate::SapiError;
 static STARTUP_HOOK: OnceLock<extern "C" fn()> = OnceLock::new();
 
 /// Registers a callback to run once during PHP module startup (MINIT), right
-/// after [`configure_classes`](super::configure_classes) classes are
+/// after [`Registrations::classes`](super::Registrations::classes) classes are
 /// registered and before any PHP code runs.
 ///
 /// When `hook` runs on the startup thread, PHP's compiler globals and function
@@ -34,7 +34,7 @@ static STARTUP_HOOK: OnceLock<extern "C" fn()> = OnceLock::new();
 ///
 /// Inside `hook`, use [`is_class_declared`] to inspect declared PHP classes. Do
 /// not unwind out of `hook` (a panic crossing `extern "C"` aborts the process),
-/// and do not call [`configure_classes`](super::configure_classes) or
+/// and do not call [`Registrations::configure`](super::Registrations::configure) or
 /// `configure_startup` from inside it.
 ///
 /// # Errors
@@ -62,7 +62,7 @@ extern "C" fn ripht_startup_hook() -> Option<extern "C" fn()> {
 ///
 /// Inside a [`configure_startup`] hook, this sees core PHP classes, statically
 /// linked extensions' classes, and native classes registered with
-/// [`configure_classes`](super::configure_classes). Inside a native callback,
+/// [`Registrations::classes`](super::Registrations::classes). Inside a native callback,
 /// prefer the safe [`Call::is_class_declared`] method instead.
 ///
 /// # Safety

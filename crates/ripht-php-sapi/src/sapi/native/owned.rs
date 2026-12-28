@@ -41,8 +41,9 @@ enum Closure {
 /// Unlike [`Function`] (which requires a stateless `unsafe extern "C"`
 /// function), `OwnedFunction` lets your handler capture Rust state such as
 /// configuration, channels, or shared handles. Register standalone functions
-/// with [`configure_owned`], or attach them to a class with [`OwnedClass`] and
-/// [`configure_owned_classes`], before PHP starts.
+/// with [`Registrations::owned_functions`](super::Registrations::owned_functions),
+/// or attach them to a class with [`OwnedClass`](super::OwnedClass) and
+/// [`Registrations::owned_classes`](super::Registrations::owned_classes), before PHP starts.
 ///
 /// # Lifetime and panic containment
 ///

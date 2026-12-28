@@ -153,7 +153,7 @@ pub struct PhpTrace {
 /// Excludes take precedence over includes, and an empty selection disables
 /// recording. Apply live without restarting workers via
 /// [`HostControl::set_trace_patterns`] or at startup via
-/// [`ServerBuilder::trace_selection`](crate::ServerBuilder::trace_selection).
+/// [`ServerBuilder::trace_patterns`](crate::ServerBuilder::trace_patterns).
 ///
 /// # Examples
 ///

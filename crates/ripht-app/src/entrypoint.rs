@@ -141,7 +141,7 @@ impl Entrypoints {
 /// Scans `root` for console and web PHP entrypoints using `policy`.
 ///
 /// Use this when you need custom candidate paths instead of the defaults applied
-/// by [`App::discover`](crate::App::discover).
+/// by [`Project::discover`](crate::Project::discover).
 ///
 /// # Examples
 ///
