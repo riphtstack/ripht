@@ -699,7 +699,7 @@ where
             if actual != generation {
                 return Err(unsafe_path(
                     &generation_path,
-                    "generation directory content does not match its identity",
+                    "PHP build content does not match its build ID",
                 )
                 .into());
             }
@@ -946,8 +946,7 @@ where
             if actual != generation {
                 return Err(BuildPublicationStoreError::TransactionRetained {
                     path: transaction.path.clone(),
-                    reason: "transaction stage content does not match the transaction identity"
-                        .to_owned(),
+                    reason: "staged PHP build content does not match its build ID".to_owned(),
                 }
                 .into());
             }
@@ -963,7 +962,7 @@ where
         if self.freeze_generation(&generation)? != generation {
             return Err(BuildPublicationStoreError::TransactionRetained {
                 path: transaction.path.clone(),
-                reason: "generation content does not match the transaction identity".to_owned(),
+                reason: "PHP build content does not match its build ID".to_owned(),
             }
             .into());
         }
@@ -1104,7 +1103,7 @@ where
         if actual != generation {
             return Err(unsafe_path(
                 &generation_path,
-                "current generation content does not match its identity",
+                "PHP build content does not match its build ID",
             )
             .into());
         }
