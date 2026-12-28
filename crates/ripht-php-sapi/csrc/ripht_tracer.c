@@ -897,7 +897,10 @@ static zend_observer_fcall_handlers rt_init(zend_execute_data *execute_data) {
                               ZSTR_LEN(method))) {
         return declined;
     }
-    return rt_capture_types ? typed : observed;
+    /* A generator ends each resume with the value it yields, and starts each
+     * with whatever its parameters hold by then. */
+    return rt_capture_types && !(func->common.fn_flags & ZEND_ACC_GENERATOR) ? typed
+                                                                             : observed;
 }
 
 /* ---- lifecycle ----------------------------------------------------------- */

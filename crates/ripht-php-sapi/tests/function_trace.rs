@@ -717,6 +717,65 @@ fn closures_are_told_apart_by_their_declaration() {
     );
 }
 
+/// Each stretch of a generator, from a resume to the next yield, is one entry
+/// with the calls made in it below it, whether the generator returns, throws
+/// or is dropped at a yield. Its yielded values are no return types.
+fn a_generator_is_one_entry_per_resume() {
+    let _engine = engine();
+    let mut context = CliRequest::new()
+        .build(php_script_path("trace_generators.php"))
+        .expect("a request");
+    context.trace_patterns = Some(
+        TracePatterns::new()
+            .include("Generated\\*")
+            .capture_types(true),
+    );
+
+    let trace = Engine::execute(context)
+        .expect("the request runs")
+        .take_trace()
+        .expect("trace");
+
+    let calls: Vec<_> = trace
+        .nodes()
+        .iter()
+        .map(|node| {
+            (
+                node.name
+                    .trim_start_matches("Generated\\"),
+                node.parent,
+            )
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            ("rows", None),
+            ("step", Some(0)),
+            ("rows", None),
+            ("step", Some(2)),
+            ("rows", None),
+            ("failing", None),
+            ("failing", None),
+            ("guarded", None),
+            ("guarded", None),
+            ("step", Some(8)),
+            ("step", None),
+        ]
+    );
+    assert_eq!(trace.calls(), 11);
+    assert_eq!(trace.unbalanced(), 0);
+    let typed: Vec<_> = trace
+        .types()
+        .iter()
+        .filter(|function| {
+            !function.arguments.is_empty() || !function.returns.is_empty()
+        })
+        .map(|function| &*function.name)
+        .collect();
+    assert_eq!(typed, ["Generated\\step"]);
+}
+
 /// Builds the tracer fixture's request carrying its own selection.
 fn scoped_fixture(patterns: TracePatterns) -> ExecutionContext {
     let mut context = CliRequest::new()
@@ -1020,12 +1079,16 @@ static ENGINE_CASES: &[support::Case] = &[
         "closures_are_told_apart_by_their_declaration",
         closures_are_told_apart_by_their_declaration,
     ),
+    (
+        "a_generator_is_one_entry_per_resume",
+        a_generator_is_one_entry_per_resume,
+    ),
 ];
 
 #[cfg(feature = "tracer-test-hooks")]
-const EXPECTED_ENGINE_CASES: usize = 23;
+const EXPECTED_ENGINE_CASES: usize = 24;
 #[cfg(not(feature = "tracer-test-hooks"))]
-const EXPECTED_ENGINE_CASES: usize = 22;
+const EXPECTED_ENGINE_CASES: usize = 23;
 
 #[test]
 fn function_trace_cases_run_in_order() {

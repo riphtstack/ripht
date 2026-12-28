@@ -65,7 +65,8 @@ impl Drop for NameLimit {
     }
 }
 
-/// A single recorded PHP function or method call inside a [`FunctionTrace`].
+/// A single recorded PHP function or method call inside a [`FunctionTrace`],
+/// or one resume of a generator up to its next `yield`.
 ///
 /// [`parent`](Self::parent) points to the nearest *recorded* ancestor rather
 /// than the raw PHP caller: unselected functions are skipped, and if the node
@@ -140,7 +141,8 @@ impl FunctionTrace {
     }
 
     /// Returns per-function argument and return value type profiles when
-    /// [`TracePatterns::capture_types`] was enabled; empty otherwise.
+    /// [`TracePatterns::capture_types`] was enabled; empty otherwise. A
+    /// generator function's profile records no types.
     #[must_use]
     pub fn types(&self) -> &[FunctionTypes] {
         &self.types
@@ -148,6 +150,9 @@ impl FunctionTrace {
 
     /// Returns the total number of matched calls PHP executed, including any
     /// calls that could not be stored (see [`dropped`](Self::dropped)).
+    ///
+    /// PHP runs a generator once per resume, up to its next `yield`, and each
+    /// resume counts as one call.
     #[must_use]
     pub fn calls(&self) -> u64 {
         self.calls
@@ -775,7 +780,8 @@ impl TypeSet {
     }
 
     /// Returns `true` if no values were recorded here (an argument never
-    /// passed, or a return slot for a function whose every call threw).
+    /// passed, a return slot for a function whose every call threw, or any
+    /// position of a generator function).
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.kinds.is_empty()
@@ -823,7 +829,8 @@ pub struct FunctionTypes {
     pub name: Arc<str>,
     /// Observed types per argument position, up to the highest position passed.
     pub arguments: Vec<TypeSet>,
-    /// Observed return types (empty if every call threw an exception).
+    /// Observed return types (empty if every call threw an exception, or for a
+    /// generator function).
     pub returns: TypeSet,
 }
 
