@@ -370,7 +370,8 @@ pub fn ensure_prefix_release(
     let mut missing = None;
     let mut inspected = false;
     for header in config_headers {
-        let path = include_dir.join(header);
+        let mut path = include_dir.clone();
+        path.extend(Path::new(header));
         match fs::read(&path) {
             Ok(text) => {
                 if String::from_utf8_lossy(&text).lines().any(defines_zts) {

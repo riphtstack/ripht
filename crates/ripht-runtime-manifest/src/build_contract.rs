@@ -1200,7 +1200,8 @@ pub fn inspect_link_plan_from_bytes(
                 archive.path
             ));
         }
-        let archive_path = prefix.join(path);
+        let mut archive_path = prefix.to_path_buf();
+        archive_path.extend(path);
         if !regular_file(&archive_path) || sha256_file(&archive_path)? != archive.sha256 {
             return Err(format!(
                 "link plan archive {} is invalid or unavailable",

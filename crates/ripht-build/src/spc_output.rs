@@ -65,8 +65,8 @@ pub fn read_static_php_cli_output(
         &downloads_path,
         workspace_folder_snapshot,
     )?;
-    let manifest_path = workspace.join("buildroot/build-manifest.json");
-    let cache_path = workspace.join("downloads/.cache.json");
+    let manifest_path = buildroot_path.join("build-manifest.json");
+    let cache_path = downloads_path.join(".cache.json");
     let manifest = read_json(&buildroot, "build-manifest.json".as_ref(), &manifest_path)?;
     let cache = read_json(&downloads, ".cache.json".as_ref(), &cache_path)?;
 
