@@ -34,7 +34,6 @@ use ripht::command::{
 };
 use ripht::execution::{CliRequestError, ExecutionError, FunctionTrace};
 
-use crate::Problem;
 use crate::locations::settings_problem;
 
 const MAX_DISPLAY_NODES: usize = 200;
@@ -669,8 +668,8 @@ fn extract_child_entry(arguments: &[OsString]) -> Result<(Option<String>, Vec<Os
     Ok((entry, rest))
 }
 
-fn working_directory() -> Result<PathBuf, Problem> {
-    std::env::current_dir().map_err(|error| settings_problem(&error))
+fn working_directory() -> Result<PathBuf, Box<dyn Error>> {
+    std::env::current_dir().map_err(|error| settings_problem(&error).into())
 }
 
 /// Discovers the Composer `vendor/autoload.php` governing `directory` for
