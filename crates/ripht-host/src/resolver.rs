@@ -1199,6 +1199,11 @@ impl ServeResolver {
         &self,
         relative: &Path,
     ) -> Result<Option<StrictPath<PublicRoot>>, Box<ServePlan>> {
+        // On Windows a colon starts a drive or a stream name, never a file's.
+        if cfg!(windows) && relative.as_os_str().as_encoded_bytes().contains(&b':') {
+            return Ok(None);
+        }
+
         match strict_public_path(&self.public_root, relative) {
             Ok(path) => Ok(Some(path)),
             Err(error) if is_missing_path(&error) => Ok(None),
@@ -2619,6 +2624,35 @@ mod tests {
         } else {
             assert!(matches!(hidden, ServePlan::PhpFrontController(_)));
             assert!(matches!(script, ServePlan::PhpFrontController(_)));
+        }
+    }
+
+    /// A colon starts the name of a file's stream, such as the mark a browser
+    /// leaves on a download.
+    #[cfg(windows)]
+    #[test]
+    fn a_path_with_a_colon_names_no_file() {
+        for mode in [ServeMode::FrontController, ServeMode::ScriptFile] {
+            let fixture = Fixture::in_mode(mode);
+            for file in ["index.php", "assets/app.css"] {
+                let stream = fixture.public().join(format!("{file}:Zone.Identifier"));
+                fs::write(stream, "[ZoneTransfer]").expect("stream");
+            }
+
+            for uri in [
+                "/index.php:Zone.Identifier",
+                "/index.php::$DATA",
+                "/assets/app.css:Zone.Identifier",
+                "/users/urn:x:1",
+            ] {
+                match (mode, fixture.get(uri)) {
+                    (ServeMode::FrontController, ServePlan::PhpFrontController(plan)) => {
+                        assert_eq!(plan.script_name, "/index.php", "{uri}");
+                    }
+                    (ServeMode::ScriptFile, ServePlan::NotFound) => {}
+                    (mode, plan) => panic!("{mode:?} {uri}: {plan:?}"),
+                }
+            }
         }
     }
 
