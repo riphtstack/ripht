@@ -65,7 +65,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("added-later", ADDED_LATER),
         ("php-already-started", ALREADY_STARTED),
     ];
-    if cfg!(feature = "native-functions") {
+    if cfg!(feature = "native") {
         scenarios.push(("beside-functions-and-tracing", "hello Ana, traced"));
     }
     for (name, expected) in scenarios {
@@ -133,7 +133,7 @@ fn scenario(name: &str) -> Result<String, Box<dyn Error>> {
             assert_eq!(refusal(&traced.transform(HELLO))?, refused);
             Ok(refused)
         }
-        #[cfg(feature = "native-functions")]
+        #[cfg(feature = "native")]
         "beside-functions-and-tracing" => {
             let app = app
                 .function(ripht::PhpFunction::new("visitor", [], || "Ana".to_owned())?)?

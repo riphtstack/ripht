@@ -16,17 +16,7 @@ mod pack;
 #[cfg(feature = "build")]
 pub use pack::{EmbedApp, EmbedAppError, embed_app};
 
-#[cfg(all(
-    feature = "app",
-    feature = "run",
-    feature = "php-build",
-    any(target_os = "linux", target_os = "macos")
-))]
+#[cfg(all(feature = "embed", any(target_os = "linux", target_os = "macos")))]
 mod unpack;
-#[cfg(all(
-    feature = "app",
-    feature = "run",
-    feature = "php-build",
-    any(target_os = "linux", target_os = "macos")
-))]
+#[cfg(all(feature = "embed", any(target_os = "linux", target_os = "macos")))]
 pub use unpack::{EmbeddedApp, EmbeddedAppError};

@@ -81,7 +81,7 @@ Now initialize the Rust project in `hello-host/`:
 ```sh
 cd hello-host
 cargo init --name hello-host
-cargo add ripht --features serve,native-functions
+cargo add ripht --features serve,native
 ripht use 8.5
 ```
 

@@ -12,10 +12,10 @@
 //! | Capability | Runs in | What it adds | Feature |
 //! |---|---|---|---|
 //! | [`Capability::Host`] | HTTP server | Axum routes mounted under a URL prefix beside PHP | `serve` |
-//! | [`Capability::HostCall`] | HTTP server (Tokio) | Async Rust handlers called from PHP via `Ripht\Host\Native\call`, with shared server state (pools, caches, counters, secrets) | `serve` + `native-functions` |
-//! | [`Capability::PhpNative`] | PHP worker | Native PHP functions registered before the engine starts | `native-functions` |
-//! | [`Capability::Offload`] | PHP worker thread pool | Named Rust CPU/blocking jobs called from PHP (`ripht_offload_call`) | `native-functions` |
-//! | [`Capability::Duplex`] | PHP worker thread | Named bidirectional byte channels between PHP and Rust (`ripht_duplex_open`) | `native-functions` |
+//! | [`Capability::HostCall`] | HTTP server (Tokio) | Async Rust handlers called from PHP via `Ripht\Host\Native\call`, with shared server state (pools, caches, counters, secrets) | `serve` + `native` |
+//! | [`Capability::PhpNative`] | PHP worker | Native PHP functions registered before the engine starts | `native` |
+//! | [`Capability::Offload`] | PHP worker thread pool | Named Rust CPU/blocking jobs called from PHP (`ripht_offload_call`) | `native` |
+//! | [`Capability::Duplex`] | PHP worker thread | Named bidirectional byte channels between PHP and Rust (`ripht_duplex_open`) | `native` |
 //!
 //! # Why `App::extensions` takes a closure (`|| ...`)
 //!
@@ -75,22 +75,22 @@ mod descriptor;
 mod error;
 mod set;
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 pub(crate) mod duplex;
 pub(crate) mod fingerprint;
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 pub(crate) mod floor;
-#[cfg(all(feature = "serve", feature = "native-functions"))]
+#[cfg(all(feature = "serve", feature = "native"))]
 pub(crate) mod held_streams;
 #[cfg(feature = "serve")]
 pub(crate) mod host;
 #[cfg(feature = "serve")]
 pub(crate) mod host_call;
-#[cfg(all(feature = "serve", feature = "native-functions"))]
+#[cfg(all(feature = "serve", feature = "native"))]
 pub(crate) mod host_control;
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 pub(crate) mod offload;
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 pub(crate) mod php;
 
 pub use descriptor::{

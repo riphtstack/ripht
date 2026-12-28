@@ -187,7 +187,7 @@ impl App {
 }
 
 /// Where the process that started this PHP child unpacked its application.
-#[cfg(all(feature = "serve", feature = "native-functions"))]
+#[cfg(all(feature = "serve", feature = "native"))]
 fn parent_cache() -> Option<PathBuf> {
     use crate::extension::floor;
 
@@ -196,7 +196,7 @@ fn parent_cache() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-#[cfg(not(all(feature = "serve", feature = "native-functions")))]
+#[cfg(not(all(feature = "serve", feature = "native")))]
 fn parent_cache() -> Option<PathBuf> {
     None
 }

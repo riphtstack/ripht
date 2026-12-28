@@ -1,4 +1,4 @@
-#![cfg(all(feature = "serve", feature = "native-functions"))]
+#![cfg(all(feature = "serve", feature = "native"))]
 
 //! The recipe for an application that owns its worker: it configures the SAPI
 //! itself from the registry instead of calling `run_application_worker_with`.

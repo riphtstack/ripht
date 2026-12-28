@@ -388,9 +388,9 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
             &["ripht-php-ast"],
         ),
         (
-            "native-functions",
-            &["--no-default-features", "--features", "native-functions"],
-            // `native-functions` carries the PHP-runtime floor, whose process-events
+            "native",
+            &["--no-default-features", "--features", "native"],
+            // `native` carries the PHP-runtime floor, whose process-events
             // natives sit on `ripht-host`'s process layer without its `http` feature.
             // `ripht-php-sapi` depends on `ripht-runtime-manifest`, so this row allows it.
             &[
@@ -491,7 +491,7 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
 /// `extension` feature.
 ///
 /// The registry test target is the only place the `CapabilityNotCompiled` cases
-/// (`cfg(not(feature = "serve"))` and `cfg(not(feature = "native-functions"))`)
+/// (`cfg(not(feature = "serve"))` and `cfg(not(feature = "native"))`)
 /// compile and run.
 fn run_pure_extension_gates(workspace: &Path) -> DynResult<()> {
     run_cargo(
@@ -595,7 +595,7 @@ fn assert_minimal_consumer_full_features(workspace: &Path, manifest: &Path) -> D
         "php-build",
         "build",
         "build-contract",
-        "native-functions",
+        "native",
         "run",
         "runtime",
         "process",

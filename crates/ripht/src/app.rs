@@ -51,17 +51,9 @@ pub(crate) use request::configure_linked_worker;
 #[cfg(feature = "run")]
 pub use request::{AppCommand, AppRequestError, AppWebRequest};
 
-#[cfg(all(
-    feature = "run",
-    feature = "php-build",
-    any(target_os = "linux", target_os = "macos")
-))]
+#[cfg(all(feature = "embed", any(target_os = "linux", target_os = "macos")))]
 pub use crate::embedded::{EmbeddedApp, EmbeddedAppError};
-#[cfg(all(
-    feature = "run",
-    feature = "php-build",
-    any(target_os = "linux", target_os = "macos")
-))]
+#[cfg(all(feature = "embed", any(target_os = "linux", target_os = "macos")))]
 pub use ripht_build::ApplicationBundleError;
 
 #[cfg(all(feature = "ast", any(target_os = "linux", target_os = "macos")))]
@@ -80,7 +72,7 @@ pub use index::IndexRefresh;
 /// - [`App::php_ini`] adds startup INI entries applied before PHP boots.
 /// - `App::env_vars` and `App::trace` (with the `run` feature) attach default
 ///   environment variables and function-call tracing.
-/// - `App::function` and `App::class` (with the `native-functions` feature)
+/// - `App::function` and `App::class` (with the `native` feature)
 ///   register Rust closures and classes callable from PHP.
 /// - `App::transform` (with the `transform` feature) rewrites or rejects each
 ///   PHP file as PHP compiles it.
@@ -100,15 +92,15 @@ pub struct App {
     #[cfg(feature = "run")]
     pub(crate) trace: Option<crate::execution::TracePatterns>,
     pub(crate) php_ini: Vec<(String, String)>,
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     pub(crate) functions: Vec<crate::PhpFunction>,
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     pub(crate) classes: Vec<crate::php_class::NativeClass>,
     #[cfg(feature = "transform")]
     pub(crate) transforms: Vec<crate::transform::AppTransform>,
     #[cfg(feature = "serve")]
     pub(crate) extensions: Option<Extensions>,
-    #[cfg(all(feature = "serve", feature = "native-functions"))]
+    #[cfg(all(feature = "serve", feature = "native"))]
     pub(crate) children: Option<crate::extension::floor::ForkBoot>,
     /// Whether the files were unpacked from this executable.
     pub(crate) embedded: bool,
@@ -169,15 +161,15 @@ impl App {
             #[cfg(feature = "run")]
             trace: None,
             php_ini: Vec::new(),
-            #[cfg(feature = "native-functions")]
+            #[cfg(feature = "native")]
             functions: Vec::new(),
-            #[cfg(feature = "native-functions")]
+            #[cfg(feature = "native")]
             classes: Vec::new(),
             #[cfg(feature = "transform")]
             transforms: Vec::new(),
             #[cfg(feature = "serve")]
             extensions: None,
-            #[cfg(all(feature = "serve", feature = "native-functions"))]
+            #[cfg(all(feature = "serve", feature = "native"))]
             children: None,
             embedded: false,
         }
@@ -327,7 +319,7 @@ impl App {
     /// Registers statically linked Rust extensions for [`App::serve`].
     ///
     /// Extensions can mount Rust HTTP routes alongside PHP and, with the
-    /// `native-functions` feature, register native PHP functions, background
+    /// `native` feature, register native PHP functions, background
     /// offload jobs, and duplex byte channels inside workers.
     ///
     /// `build` runs once in the parent server process (to collect HTTP routes
@@ -377,7 +369,7 @@ impl App {
     /// Reap child processes from PHP with `ripht_process_reap` rather than
     /// installing custom `SIGCHLD` or `waitpid` handlers, so the runtime can
     /// track child exit status without racing PID reuse.
-    #[cfg(all(feature = "serve", feature = "native-functions"))]
+    #[cfg(all(feature = "serve", feature = "native"))]
     #[must_use]
     pub fn children(mut self, boot: crate::extension::floor::ForkBoot) -> Self {
         self.children = Some(boot);
@@ -386,7 +378,7 @@ impl App {
 
     #[cfg(feature = "serve")]
     fn needs_linked_extensions(&self) -> bool {
-        #[cfg(feature = "native-functions")]
+        #[cfg(feature = "native")]
         if self.children.is_some() {
             return true;
         }
@@ -398,7 +390,7 @@ impl App {
         env_vars: EnvVars,
         runtime: RuntimeIdentity,
     ) -> crate::Result<ApplicationPlan> {
-        #[cfg(feature = "native-functions")]
+        #[cfg(feature = "native")]
         if !self.functions.is_empty() || !self.classes.is_empty() {
             return Err(crate::PhpFunctionError::LinkedWorkerRequired.into());
         }

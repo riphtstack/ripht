@@ -67,7 +67,7 @@ ripht run --trace='App\*' --trace='PDO*' script.php
 **Or add Ripht to a Rust project:**
 
 ```sh
-cargo add ripht --features serve,native-functions
+cargo add ripht --features serve,native
 ripht use 8.5
 ```
 
@@ -113,7 +113,7 @@ fn invoice_endpoint_returns_json() -> ripht::Result<()> {
 
 ### 2. Hand PHP a real Rust class
 
-Expose a Rust struct with typed constructors, methods, and static methods (`native-functions`). PHP calls `new Quote(...)`, `php_declaration()` returns a stub for your IDE, and Rust drops each value when PHP frees its object, at the end of the request at the latest.
+Expose a Rust struct with typed constructors, methods, and static methods (`native`). PHP calls `new Quote(...)`, `php_declaration()` returns a stub for your IDE, and Rust drops each value when PHP frees its object, at the end of the request at the latest.
 
 ```rust,no_run
 use ripht::{App, PhpNamespace};
@@ -187,7 +187,7 @@ Already running your own Axum server? You can mount Ripht's worker pool as a fal
 
 ### 4. Persistent, non-blocking SSE streams
 
-With held streams (`serve`, `native-functions`), PHP authorizes the connection, names a channel, and returns immediately. The Rust host holds the persistent stream open without tying up a PHP worker—so any PHP worker (or Rust task) can emit events to that established connection whenever work happens, without maintaining the stream itself. Both `.workers(n)` and stream limits (`HeldStreams::default()`, 10,000 concurrent streams by default) are configurable.
+With held streams (`serve`, `native`), PHP authorizes the connection, names a channel, and returns immediately. The Rust host holds the persistent stream open without tying up a PHP worker—so any PHP worker (or Rust task) can emit events to that established connection whenever work happens, without maintaining the stream itself. Both `.workers(n)` and stream limits (`HeldStreams::default()`, 10,000 concurrent streams by default) are configurable.
 
 ```mermaid
 sequenceDiagram
@@ -266,7 +266,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 ### 5. Share pools, caches, and secrets across every worker
 
-PHP workers stay isolated per process. A `Capability::HostCall` handler runs once in the Rust host process on Tokio (`serve`, `native-functions`), so every worker shares one connection pool, counter, or signing key PHP never reads.
+PHP workers stay isolated per process. A `Capability::HostCall` handler runs once in the Rust host process on Tokio (`serve`, `native`), so every worker shares one connection pool, counter, or signing key PHP never reads.
 
 ```rust,no_run
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -396,7 +396,7 @@ Depend on `ripht`; it re-exports everything an application needs behind feature 
 |---|---|
 | `app`, `ast`, `env`, `run`, `runtime` *(default)* | Discovery, source indexing, layered env vars, embedded PHP execution |
 | `serve` | HTTP host, worker pool, static files, held SSE, Rust routes beside PHP |
-| `native-functions` | Rust functions & classes in PHP, offload jobs, duplex sockets, host calls (with `serve`) |
+| `native` | Rust functions & classes in PHP, offload jobs, duplex sockets, host calls (with `serve`) |
 | `transform` | Edits to PHP files as PHP compiles them (`App::transform`) |
 | `build` | The PHP app inside your executable (`embed_app`), PHP build recipes, app bundles (macOS and Linux) |
 | `full` | All public capabilities (macOS and Linux) |

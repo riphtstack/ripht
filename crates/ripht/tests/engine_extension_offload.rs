@@ -1,4 +1,4 @@
-#![cfg(feature = "native-functions")]
+#![cfg(feature = "native")]
 
 mod support;
 

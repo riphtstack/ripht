@@ -1,6 +1,6 @@
 # Extending the server
 
-Your server is a Rust program, so it can do things a PHP server can't: answer some routes in Rust on the same listener, run Rust jobs that PHP hands work to, and open byte channels between PHP and Rust code. These come as extensions, registered on the `App` with `App::extensions`. Routes need the `serve` feature; jobs and channels also need `native-functions`.
+Your server is a Rust program, so it can do things a PHP server can't: answer some routes in Rust on the same listener, run Rust jobs that PHP hands work to, and open byte channels between PHP and Rust code. These come as extensions, registered on the `App` with `App::extensions`. Routes need the `serve` feature; jobs and channels also need `native`.
 
 ## Rust routes beside PHP
 

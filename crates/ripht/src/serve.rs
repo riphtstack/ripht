@@ -171,10 +171,7 @@ impl ServeBuilder {
     ///
     /// Returns [`ServeErrorKind::RuntimePathNotUtf8`] if the bundle's
     /// `lib/php/extensions` path or `php_binary` is not valid UTF-8.
-    #[cfg(all(
-        feature = "native-functions",
-        any(target_os = "linux", target_os = "macos")
-    ))]
+    #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
     pub fn fork_ini_fits(&self, php_binary: Option<&Path>) -> Result<bool, ServeError> {
         let settings = WorkerSettings {
             function_tracing: false,
@@ -518,7 +515,7 @@ pub fn run_application_worker_with(
 /// already running, [`ApplicationWorkerErrorKind::Configure`] for a non-UTF-8
 /// extension directory, or [`ApplicationWorkerErrorKind::Worker`] for engine
 /// startup or protocol errors.
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 pub fn run_application_worker_in(
     process: &crate::extension::floor::EngineProcess,
 ) -> Result<(), ApplicationWorkerError> {
@@ -532,7 +529,7 @@ pub fn run_application_worker_in(
 /// # Errors
 ///
 /// Returns the same errors as [`run_application_worker_in`].
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 pub fn run_application_worker_in_with_php_binary(
     process: &crate::extension::floor::EngineProcess,
     php_binary: Option<&Path>,
@@ -833,7 +830,7 @@ pub fn is_development_worker() -> bool {
 /// # Errors
 ///
 /// Returns the same errors as [`run_application_worker_in`].
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 pub fn run_development_worker_in(
     process: &crate::extension::floor::EngineProcess,
 ) -> Result<(), ApplicationWorkerError> {
@@ -1006,7 +1003,7 @@ fn take_worker_markers() -> Result<WorkerSettings, ApplicationWorkerError> {
     Ok(settings)
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 fn configure_worker_engine(
     config: ripht_php_sapi::SapiConfig,
     extensions: &RegisteredExtensions,
@@ -1024,7 +1021,7 @@ fn configure_worker_engine(
         .configure(config)
 }
 
-#[cfg(not(feature = "native-functions"))]
+#[cfg(not(feature = "native"))]
 fn configure_worker_engine(
     config: ripht_php_sapi::SapiConfig,
     _extensions: &RegisteredExtensions,
@@ -2000,7 +1997,7 @@ enum ApplicationWorkerBootstrapError {
     EngineStartup(ripht_php_sapi::SapiError),
     EngineConfig(crate::command::CommandConfigError),
     PhpIni(crate::app::AppRequestError),
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     EngineProcess(crate::extension::floor::EngineProcessError),
     ExecutableMismatch {
         expected: std::path::PathBuf,
@@ -2025,7 +2022,7 @@ impl fmt::Display for ApplicationWorkerBootstrapError {
             Self::EngineStartup(error) => write!(formatter, "starting the PHP engine: {error}"),
             Self::EngineConfig(error) => write!(formatter, "configuring the PHP engine: {error}"),
             Self::PhpIni(error) => error.fmt(formatter),
-            #[cfg(feature = "native-functions")]
+            #[cfg(feature = "native")]
             Self::EngineProcess(error) => write!(formatter, "starting the engine process: {error}"),
             Self::ExecutableMismatch { expected, actual } => write!(
                 formatter,
@@ -2050,7 +2047,7 @@ impl Error for ApplicationWorkerBootstrapError {
             Self::EngineStartup(error) => Some(error),
             Self::EngineConfig(error) => Some(error),
             Self::PhpIni(error) => Some(error),
-            #[cfg(feature = "native-functions")]
+            #[cfg(feature = "native")]
             Self::EngineProcess(error) => Some(error),
             Self::ExecutableMismatch { .. } => None,
         }
@@ -2102,7 +2099,7 @@ impl From<ripht_php_sapi::SapiError> for ApplicationWorkerBootstrapError {
 /// An engine that would not start reads exactly as it does from
 /// [`run_application_worker_with`]; the other process failures keep their own
 /// variant.
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 impl From<crate::extension::floor::EngineProcessError> for ApplicationWorkerBootstrapError {
     fn from(error: crate::extension::floor::EngineProcessError) -> Self {
         match error {

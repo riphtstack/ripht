@@ -33,7 +33,7 @@ pub enum ExtensionError {
         extension: ExtensionName,
     },
     /// An extension declared a capability whose Cargo feature (`serve` or
-    /// `native-functions`) is disabled in this build.
+    /// `native`) is disabled in this build.
     #[non_exhaustive]
     CapabilityNotCompiled {
         /// The extension that declared the capability.

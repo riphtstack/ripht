@@ -452,7 +452,7 @@ pub fn accepts_watch(
 ) {
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 /// Accepts the opt-in native PHP implementation API.
 pub fn accepts_native_function(
     _: ripht::advanced::execution::native::Function,
@@ -460,7 +460,7 @@ pub fn accepts_native_function(
 ) {
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 /// Converts JSON through the native PHP value adapter.
 pub fn native_value(
     value: serde_json::Value,
@@ -713,7 +713,7 @@ pub fn announces_extensions(
     ))
 }
 
-#[cfg(all(feature = "serve", feature = "native-functions"))]
+#[cfg(all(feature = "serve", feature = "native"))]
 /// Adds the opt-in host control extension through the advanced extension module.
 ///
 /// This pins the type only. Running a set that holds it links the PHP engine,
@@ -723,7 +723,7 @@ pub fn host_control_set() -> ripht::extension::ExtensionSet {
         .extension(ripht::advanced::extension::HostControlExtension)
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 /// Registers native functions through the PHP registry of an extension registry.
 pub fn registers_natives(
     registry: &mut ripht::extension::ExtensionRegistry<'_>,
@@ -734,11 +734,11 @@ pub fn registers_natives(
         .functions(functions)
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 /// Accepts the PHP registry handle without naming an implementation crate.
 pub fn accepts_php_registry(_: &ripht::advanced::extension::PhpRegistry<'_>) {}
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 const _: fn(
     &ripht::extension::RegisteredExtensions,
 ) -> &'static [ripht::advanced::execution::native::Function] =

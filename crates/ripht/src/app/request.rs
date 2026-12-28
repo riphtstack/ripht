@@ -74,7 +74,7 @@ impl EngineSetup {
 fn already_configured(error: &crate::Error) -> bool {
     let error = match error {
         crate::Error::Initialization(error) => error,
-        #[cfg(feature = "native-functions")]
+        #[cfg(feature = "native")]
         crate::Error::Native(crate::PhpFunctionError::Engine(error)) => error,
         _ => return false,
     };
@@ -88,10 +88,10 @@ fn already_configured(error: &crate::Error) -> bool {
 /// Without a `config`, PHP keeps the one it has and must have the same
 /// functions and classes.
 fn configure_php(
-    #[cfg_attr(not(feature = "native-functions"), allow(unused_variables))] app: Option<&App>,
+    #[cfg_attr(not(feature = "native"), allow(unused_variables))] app: Option<&App>,
     config: Option<SapiConfig>,
 ) -> crate::Result<()> {
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     {
         let functions = app.map_or(&[][..], |app| &app.functions);
         let classes = app.map_or(&[][..], |app| &app.classes);
@@ -104,7 +104,7 @@ fn configure_php(
             configured => configured?,
         }
     }
-    #[cfg(not(feature = "native-functions"))]
+    #[cfg(not(feature = "native"))]
     if let Some(config) = config {
         Engine::configure(config)?;
     }
@@ -292,12 +292,12 @@ impl App {
     /// process's first app request PHP has its functions and classes already.
     fn start_tracing(
         &self,
-        #[cfg_attr(not(feature = "native-functions"), allow(unused_variables))] first_request: bool,
+        #[cfg_attr(not(feature = "native"), allow(unused_variables))] first_request: bool,
         config: Option<SapiConfig>,
     ) -> crate::Result<()> {
         let required = config.is_some();
         let tracing = config.unwrap_or_default().function_tracing(true);
-        #[cfg(feature = "native-functions")]
+        #[cfg(feature = "native")]
         let tracing = if self.functions.is_empty() && self.classes.is_empty() {
             crate::php_function::configure(&[], &[], None)?;
             Some(tracing)
@@ -305,7 +305,7 @@ impl App {
             configure_php(Some(self), first_request.then_some(tracing))?;
             None
         };
-        #[cfg(not(feature = "native-functions"))]
+        #[cfg(not(feature = "native"))]
         let tracing = Some(tracing);
         if let Some(tracing) = tracing {
             // An engine configured or started earlier keeps its configuration;

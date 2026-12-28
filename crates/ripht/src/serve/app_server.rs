@@ -410,7 +410,7 @@ impl AppServer {
     /// heartbeat comments every 15 seconds, and forwards messages published to
     /// that channel from:
     ///
-    /// - **PHP** (in any request on linked workers with `native-functions`):
+    /// - **PHP** (in any request on linked workers with `native`):
     ///   `Ripht\Stream\Native\publish(string $channel, string $data, ?string $event = null, ?string $id = null): int`
     ///   (returns receiver count; throws `\RuntimeException` on error).
     /// - **Rust** (from any task): [`RunningServer::streams`] (or
@@ -902,12 +902,12 @@ fn linked_builder(
         Some(extensions) => Some(extensions.build().map_err(ServeError::extension_build)?),
         None => None,
     };
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     let registered = match settings.held_streams {
         Some(_) => Some(with_held_streams(registered).map_err(ServeError::extension_build)?),
         None => registered,
     };
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     if let Some(registered) = &registered
         && let Some((function, extension)) = app.functions.iter().find_map(|function| {
             registered
@@ -934,7 +934,7 @@ fn linked_builder(
     };
     #[cfg(windows)]
     let commands = super::one_server(commands);
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     let commands = match settings.held_streams {
         Some(_) => commands
             .into_iter()
@@ -1176,11 +1176,11 @@ fn linked_command(function_tracing: bool, fingerprint: &str) -> Result<WorkerCom
 }
 
 fn is_child() -> bool {
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     {
         crate::extension::floor::is_fork_child()
     }
-    #[cfg(not(feature = "native-functions"))]
+    #[cfg(not(feature = "native"))]
     {
         false
     }
@@ -1235,7 +1235,7 @@ pub fn dispatch_with(app: &App) -> Result<bool> {
 }
 
 fn dispatch_linked(app: Option<&App>) -> Result<bool> {
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     if is_child() {
         let app = app.filter(|app| app.children.is_some()).ok_or_else(|| {
             ServeError::without_source(
@@ -1269,7 +1269,7 @@ fn dispatch_linked(app: Option<&App>) -> Result<bool> {
         return Ok(false);
     }
     let settings = take_worker_markers()?;
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     let held_streams = std::env::var_os(HELD_STREAMS_WORKER_ENV).is_some_and(|value| value == "1");
     crate::process_env::remove_while_single_threaded(&[LINKED_WORKER_ENV, HELD_STREAMS_WORKER_ENV])
         .map_err(ApplicationWorkerError::environment)?;
@@ -1281,7 +1281,7 @@ fn dispatch_linked(app: Option<&App>) -> Result<bool> {
         ),
         None => None,
     };
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     let registered = match held_streams {
         true => Some(with_held_streams(registered).map_err(ApplicationWorkerError::configure)?),
         false => registered,
@@ -1291,11 +1291,11 @@ fn dispatch_linked(app: Option<&App>) -> Result<bool> {
     if let Some(registered) = registered
         && !registered.linked_natives().is_empty()
     {
-        #[cfg(feature = "native-functions")]
+        #[cfg(feature = "native")]
         return extension_worker(app, registered, settings, registration).map(|()| true);
-        #[cfg(not(feature = "native-functions"))]
+        #[cfg(not(feature = "native"))]
         return Err(ApplicationWorkerError::configure(io::Error::other(
-            "extensions that run in the worker need the native-functions feature",
+            "extensions that run in the worker need the native feature",
         ))
         .into());
     }
@@ -1319,7 +1319,7 @@ fn dispatch_linked(app: Option<&App>) -> Result<bool> {
 
 /// A linked worker whose extensions run in it: the runtime floor, duplex
 /// endpoints, offload jobs or extension native functions.
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 fn extension_worker(
     app: Option<&App>,
     registered: crate::extension::RegisteredExtensions,
@@ -1368,7 +1368,7 @@ fn extension_worker(
 
 /// The app's extensions with the built-in one that registers
 /// `Ripht\Stream\Native\publish`.
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 fn with_held_streams(
     registered: Option<crate::extension::RegisteredExtensions>,
 ) -> std::result::Result<crate::extension::RegisteredExtensions, crate::extension::ExtensionError> {
@@ -1413,7 +1413,7 @@ fn linked_start_error(error: ripht_host::ServeError) -> ServeError {
 /// A linked worker boots the child program it announces to the host.
 struct LinkedRegistration {
     fingerprint: String,
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     children: Option<crate::extension::floor::ForkBoot>,
 }
 
@@ -1422,7 +1422,7 @@ fn linked_registration(
     registered: Option<&crate::extension::RegisteredExtensions>,
 ) -> Result<LinkedRegistration> {
     let mut parts = Vec::new();
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     let children = if let Some(app) = app {
         parts.push(crate::php_function::fingerprint(
             &app.functions,
@@ -1454,7 +1454,7 @@ fn linked_registration(
     if let Some(app) = app {
         parts.push(crate::transform::fingerprint(&app.transforms));
     }
-    #[cfg(not(any(feature = "native-functions", feature = "transform")))]
+    #[cfg(not(any(feature = "native", feature = "transform")))]
     let _ = app;
     if let Some(registered) = registered {
         parts.push(crate::extension::fingerprint::worker_fingerprint(
@@ -1464,7 +1464,7 @@ fn linked_registration(
     parts.retain(|part| !part.is_empty());
     Ok(LinkedRegistration {
         fingerprint: parts.join("|"),
-        #[cfg(feature = "native-functions")]
+        #[cfg(feature = "native")]
         children,
     })
 }

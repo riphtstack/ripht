@@ -13,7 +13,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let project = tempfile::tempdir()?;
     write_app(project.path())?;
     let app = App::discover(project.path())?;
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     let app = app.function(ripht::PhpFunction::new(
         "slugify",
         ["text"],
@@ -31,12 +31,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             .include("json_*"),
     );
 
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     assert_eq!(
         calls(traced.get("/?title=Hello+Rust").send()?),
         "slugify\ngreet\n  json_encode"
     );
-    #[cfg(not(feature = "native-functions"))]
+    #[cfg(not(feature = "native"))]
     assert_eq!(
         calls(traced.get("/?name=Rust").send()?),
         "greet\n  json_encode"
@@ -64,7 +64,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
     assert_eq!(calls(app.get("/?name=Rust").send()?), "json_encode");
 
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     {
         let without_functions = App::discover(project.path())?
             .trace(TracePatterns::new().include("greet"))

@@ -64,11 +64,11 @@ pub struct Observation {
     pub host_debug: Option<String>,
     /// The `Debug` text of the native handle, taken only when `PhpNative` was
     /// declared.
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     pub php_debug: Option<String>,
     /// The `Debug` text of the duplex handle, taken only when `Duplex` was
     /// declared.
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     pub duplex_debug: Option<String>,
 }
 
@@ -96,14 +96,14 @@ impl EngineExtension for Inspector {
             None
         };
 
-        #[cfg(feature = "native-functions")]
+        #[cfg(feature = "native")]
         let php_debug = if declared.contains(&Capability::PhpNative) {
             Some(format!("{:?}", registry.php()?))
         } else {
             None
         };
 
-        #[cfg(feature = "native-functions")]
+        #[cfg(feature = "native")]
         let duplex_debug = if declared.contains(&Capability::Duplex) {
             Some(format!("{:?}", registry.duplex()?))
         } else {
@@ -120,9 +120,9 @@ impl EngineExtension for Inspector {
                 registry_debug,
                 #[cfg(feature = "serve")]
                 host_debug,
-                #[cfg(feature = "native-functions")]
+                #[cfg(feature = "native")]
                 php_debug,
-                #[cfg(feature = "native-functions")]
+                #[cfg(feature = "native")]
                 duplex_debug,
             });
 

@@ -937,7 +937,7 @@ impl PreparedCommand {
     /// buffer; if fd 1 is non-blocking and full, writes wait for writability
     /// and fail with `TimedOut` only if 30 seconds pass without progress. On
     /// Windows, chunks flush through `std::io::stdout()`, waiting up to 2
-    /// seconds when `native-functions` is enabled for any pending stdout relay
+    /// seconds when `native` is enabled for any pending stdout relay
     /// bytes to drain first.
     ///
     /// Write failures behave the same as in [`Self::execute_to_writer`].

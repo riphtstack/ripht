@@ -1,5 +1,5 @@
 //! Async host calls: PHP requests invoking shared Rust handlers on the HTTP
-//! server's Tokio runtime (requires both `serve` and `native-functions` on
+//! server's Tokio runtime (requires both `serve` and `native` on
 //! `ripht` for PHP workers to call them).
 //!
 //! While offload jobs and duplex channels run inside each PHP worker process, a
@@ -44,7 +44,7 @@ use super::set::{ExtensionRegistry, RegisteredExtensions};
 
 /// Registry handle for async Rust handlers that run in the HTTP server process
 /// and are called from PHP via `Ripht\Host\Native\call` (requires both `serve`
-/// and `native-functions` on `ripht`).
+/// and `native` on `ripht`).
 ///
 /// Obtained from [`ExtensionRegistry::host_calls`] by an extension that
 /// declared [`Capability::HostCall`]. See [`HostCalls`] for the server-side
@@ -217,11 +217,11 @@ pub fn host_calls(registered: &RegisteredExtensions) -> HostCalls {
     registered.host_call_registrations().calls.clone()
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 pub(super) use native_call::{NATIVES, failure};
 
 /// `Ripht\Host\Native\call`, the worker side of a host call.
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 mod native_call {
     use std::ffi::c_void;
     use std::time::Duration;
@@ -428,7 +428,7 @@ mod tests {
     }
 
     /// Two extensions that declare host calls share the one native.
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     #[test]
     fn the_native_registers_once_for_every_extension_that_declares_host_calls() {
         let registered = ExtensionSet::default()

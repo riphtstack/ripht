@@ -2,20 +2,20 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use super::descriptor::{Capability, CapabilitySet, ExtensionDescriptor, ExtensionName};
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 use super::duplex::DuplexRegistrations;
 use super::error::ExtensionError;
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 use super::floor::Floor;
-#[cfg(all(unix, feature = "native-functions"))]
+#[cfg(all(unix, feature = "native"))]
 use super::floor::SignalSubscribers;
 #[cfg(feature = "serve")]
 use super::host::HostRegistrations;
 #[cfg(feature = "serve")]
 use super::host_call::HostCallRegistrations;
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 use super::offload::OffloadRegistrations;
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 use super::php::PhpRegistrations;
 
 /// A statically linked Rust extension that contributes routes, host calls,
@@ -59,10 +59,7 @@ impl<T: EngineExtension + ?Sized> EngineExtension for Box<T> {
 pub struct ExtensionRegistry<'registration> {
     extension: &'registration ExtensionName,
     declared: &'registration CapabilitySet,
-    #[cfg_attr(
-        not(any(feature = "serve", feature = "native-functions")),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(any(feature = "serve", feature = "native")), allow(dead_code))]
     registrations: &'registration mut Registrations,
 }
 
@@ -90,7 +87,7 @@ impl ExtensionRegistry<'_> {
     }
 
     /// Fails unless the extension declared `capability`.
-    #[cfg(any(feature = "serve", feature = "native-functions"))]
+    #[cfg(any(feature = "serve", feature = "native"))]
     pub(super) fn require(&self, capability: Capability) -> Result<(), ExtensionError> {
         if self.declared.contains(capability) {
             return Ok(());
@@ -110,17 +107,17 @@ pub(super) struct Registrations {
     host: HostRegistrations,
     #[cfg(feature = "serve")]
     host_calls: HostCallRegistrations,
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     php: PhpRegistrations,
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     duplex: DuplexRegistrations,
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     offload: OffloadRegistrations,
     /// The runtime floor's parts, handed over by the floor extension and taken by
     /// the engine entry.
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     floor: Option<Floor>,
-    #[cfg(all(unix, feature = "native-functions"))]
+    #[cfg(all(unix, feature = "native"))]
     signal_subscribers: Option<std::sync::Arc<SignalSubscribers>>,
 }
 
@@ -149,49 +146,49 @@ impl ExtensionRegistry<'_> {
     }
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 impl ExtensionRegistry<'_> {
     pub(super) fn php_parts(&mut self) -> (&ExtensionName, &mut PhpRegistrations) {
         (self.extension, &mut self.registrations.php)
     }
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 impl RegisteredExtensions {
     pub(super) fn php_registrations(&self) -> &PhpRegistrations {
         &self.registrations.php
     }
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 impl ExtensionRegistry<'_> {
     pub(super) fn duplex_parts(&mut self) -> (&ExtensionName, &mut DuplexRegistrations) {
         (self.extension, &mut self.registrations.duplex)
     }
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 impl RegisteredExtensions {
     pub(super) fn duplex_registrations(&self) -> &DuplexRegistrations {
         &self.registrations.duplex
     }
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 impl ExtensionRegistry<'_> {
     pub(super) fn offload_parts(&mut self) -> (&ExtensionName, &mut OffloadRegistrations) {
         (self.extension, &mut self.registrations.offload)
     }
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 impl RegisteredExtensions {
     pub(super) fn offload_registrations(&self) -> &OffloadRegistrations {
         &self.registrations.offload
     }
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 impl ExtensionRegistry<'_> {
     pub(super) fn hand_floor(&mut self, floor: Floor) {
         self.registrations.floor = Some(floor);
@@ -206,7 +203,7 @@ impl ExtensionRegistry<'_> {
     }
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 impl RegisteredExtensions {
     #[cfg(feature = "serve")]
     pub(crate) fn has_floor(&self) -> bool {
@@ -232,10 +229,7 @@ impl RegisteredExtensions {
 #[derive(Default)]
 pub struct RegisteredExtensions {
     descriptors: Vec<ExtensionDescriptor>,
-    #[cfg_attr(
-        not(any(feature = "serve", feature = "native-functions")),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(any(feature = "serve", feature = "native")), allow(dead_code))]
     registrations: Registrations,
 }
 
@@ -413,9 +407,9 @@ fn check_capability(
 ) -> Result<(), ExtensionError> {
     let compiled = match capability {
         Capability::Host => cfg!(feature = "serve"),
-        Capability::PhpNative => cfg!(feature = "native-functions"),
-        Capability::Duplex => cfg!(feature = "native-functions"),
-        Capability::Offload => cfg!(feature = "native-functions"),
+        Capability::PhpNative => cfg!(feature = "native"),
+        Capability::Duplex => cfg!(feature = "native"),
+        Capability::Offload => cfg!(feature = "native"),
         Capability::HostCall => cfg!(feature = "serve"),
     };
 
@@ -597,7 +591,7 @@ fn register_in_order(
 impl RegisteredExtensions {
     /// Registers `extension` after the extensions already here, as a set
     /// whose last extension it was would have.
-    #[cfg(all(feature = "serve", feature = "native-functions"))]
+    #[cfg(all(feature = "serve", feature = "native"))]
     pub(crate) fn with_builtin(
         mut self,
         extension: impl EngineExtension,
@@ -632,7 +626,7 @@ impl RegisteredExtensions {
 
         // The first extension that declares host calls brings the one native
         // they all share, before it registers anything of its own.
-        #[cfg(all(feature = "serve", feature = "native-functions"))]
+        #[cfg(all(feature = "serve", feature = "native"))]
         if entry
             .descriptor
             .capabilities()

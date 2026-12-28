@@ -1,5 +1,5 @@
 //! `App::extensions` on a served app: Rust routes beside PHP and, with
-//! `native-functions`, offload jobs, duplex endpoints and extension natives in
+//! `native`, offload jobs, duplex endpoints and extension natives in
 //! the linked workers.
 //!
 //! Each scenario runs in a child process of this binary, because `App::serve`
@@ -72,7 +72,7 @@ impl EngineExtension for Broken {
     }
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 mod worker_extensions {
     use std::ffi::c_void;
     use std::io::{Read, Write};
@@ -170,7 +170,7 @@ mod worker_extensions {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     if std::env::var_os("RIPHT_FORK_CHILD").is_some() {
         return child("floor", "");
     }
@@ -227,13 +227,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     assert!(stdout.contains("retry served: ok from rust"), "{stdout}");
 
     // The worker scenarios fork children and probe them by pid.
-    #[cfg(all(feature = "native-functions", unix))]
+    #[cfg(all(feature = "native", unix))]
     worker_scenarios(project.path())?;
 
     Ok(())
 }
 
-#[cfg(all(feature = "native-functions", unix))]
+#[cfg(all(feature = "native", unix))]
 fn worker_scenarios(project: &Path) -> Result<(), Box<dyn Error>> {
     let root = project.join("app");
     let address = unused_address()?;
@@ -516,25 +516,25 @@ fn extensions_for(kind: &str) -> Result<RegisteredExtensions, ExtensionError> {
     match kind {
         "parent-build-error" => set.extension(Broken).build(),
         "worker-build-error" if worker => set.extension(Broken).build(),
-        #[cfg(feature = "native-functions")]
+        #[cfg(feature = "native")]
         "floor" | "spares" | "pool" | "unwired" | "children-mismatch" | "child-limit"
         | "child-program" => set
             .extension(ripht::advanced::extension::RuntimeFloorExtension)
             .extension(worker_extensions::Jobs)
             .extension(worker_extensions::Echo)
             .build(),
-        #[cfg(feature = "native-functions")]
+        #[cfg(feature = "native")]
         "mismatch" if worker => set
             .extension(ripht::advanced::extension::RuntimeFloorExtension)
             .extension(worker_extensions::Echo)
             .build(),
-        #[cfg(feature = "native-functions")]
+        #[cfg(feature = "native")]
         "mismatch" => set
             .extension(ripht::advanced::extension::RuntimeFloorExtension)
             .extension(worker_extensions::Jobs)
             .extension(worker_extensions::Echo)
             .build(),
-        #[cfg(feature = "native-functions")]
+        #[cfg(feature = "native")]
         "collision" => set.extension(worker_extensions::Colliding).build(),
         _ => set.build(),
     }
@@ -549,7 +549,7 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
     let owned_kind = kind.to_owned();
     let root = std::env::var_os("RIPHT_TEST_APP_ROOT").expect("test app root");
     let app = App::discover(root)?.extensions(move || extensions_for(&owned_kind));
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     let app = if matches!(kind, "floor" | "spares" | "pool" | "collision") {
         let php = ripht::PhpNamespace::new("Acme\\Text")?;
         let slugify = php.function("slugify", ["text"], |text: &str| {
@@ -572,7 +572,7 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
             .map_err(|error| report(error).into());
     }
 
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     let app = if matches!(
         kind,
         "floor" | "spares" | "pool" | "without-floor" | "child-limit" | "child-program"
@@ -610,7 +610,7 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
         .enable_all()
         .build()?;
     runtime.block_on(async move {
-        #[cfg(feature = "native-functions")]
+        #[cfg(feature = "native")]
         if kind == "pool" {
             use axum::{
                 body::{Body, to_bytes},
@@ -868,7 +868,7 @@ fn unused_address() -> io::Result<String> {
     Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.to_string())
 }
 
-#[cfg(all(feature = "native-functions", unix))]
+#[cfg(all(feature = "native", unix))]
 fn assert_exited(pid: i32) {
     assert!(pid > 0);
     let end = Instant::now() + Duration::from_secs(2);

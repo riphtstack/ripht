@@ -32,12 +32,7 @@ pub enum Error {
     Request(#[from] crate::app::AppRequestError),
     /// The application inside this executable could not be unpacked, or its
     /// unpacked files are damaged.
-    #[cfg(all(
-        feature = "app",
-        feature = "run",
-        feature = "php-build",
-        any(target_os = "linux", target_os = "macos")
-    ))]
+    #[cfg(all(feature = "embed", any(target_os = "linux", target_os = "macos")))]
     #[error("{0}")]
     Embedded(#[from] crate::app::EmbeddedAppError),
     /// A linked PHP worker process could not start or complete its worker loop.
@@ -57,7 +52,7 @@ pub enum Error {
     #[error("{0}")]
     EnvVarValue(#[from] ripht_app::VarError),
     /// Building or registering a `PhpFunction`, `PhpClass`, or `PhpNamespace` failed.
-    #[cfg(all(feature = "app", feature = "native-functions"))]
+    #[cfg(all(feature = "app", feature = "native"))]
     #[error("{0}")]
     Native(#[from] crate::PhpFunctionError),
     /// The application's transforms cannot apply to PHP in this process.
@@ -119,12 +114,7 @@ impl Error {
             Self::Plan(_) => "app.invalid_plan",
             #[cfg(all(feature = "app", feature = "run"))]
             Self::Request(_) => "request.invalid",
-            #[cfg(all(
-                feature = "app",
-                feature = "run",
-                feature = "php-build",
-                any(target_os = "linux", target_os = "macos")
-            ))]
+            #[cfg(all(feature = "embed", any(target_os = "linux", target_os = "macos")))]
             Self::Embedded(_) => "embedded_app.failed",
             #[cfg(feature = "serve")]
             Self::Worker(_) => "worker.failed",
@@ -142,7 +132,7 @@ impl Error {
                 feature = "ast"
             )))]
             _ => match *self {},
-            #[cfg(all(feature = "app", feature = "native-functions"))]
+            #[cfg(all(feature = "app", feature = "native"))]
             Self::Native(_) => "native.registration_failed",
             #[cfg(feature = "transform")]
             Self::Transform(_) => "transform.failed",

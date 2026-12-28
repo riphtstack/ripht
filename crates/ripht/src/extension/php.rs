@@ -272,7 +272,7 @@ impl RegisteredExtensions {
     }
 
     /// The extension that registered a native function PHP keys as `name`.
-    #[cfg(all(feature = "serve", feature = "native-functions"))]
+    #[cfg(all(feature = "serve", feature = "native"))]
     pub(crate) fn php_function_owner(&self, name: &str) -> Option<&ExtensionName> {
         self.php_registrations()
             .owners

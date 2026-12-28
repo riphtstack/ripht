@@ -150,17 +150,17 @@ pub enum Capability {
     /// `serve` feature).
     Host,
     /// Registers native PHP functions in each PHP worker (requires the
-    /// `native-functions` feature).
+    /// `native` feature).
     PhpNative,
     /// Registers named bidirectional byte channels PHP opens with
-    /// `ripht_duplex_open` (requires the `native-functions` feature).
+    /// `ripht_duplex_open` (requires the `native` feature).
     Duplex,
     /// Registers named worker-local background Rust jobs PHP calls with
-    /// `ripht_offload_call` (requires the `native-functions` feature).
+    /// `ripht_offload_call` (requires the `native` feature).
     Offload,
     /// Registers named async handlers running on the HTTP server's Tokio
     /// runtime that PHP calls with `Ripht\Host\Native\call` (requires `serve`
-    /// in the host and `native-functions` in workers).
+    /// in the host and `native` in workers).
     HostCall,
 }
 

@@ -1,4 +1,4 @@
-#![cfg(all(feature = "native-functions", feature = "app"))]
+#![cfg(all(feature = "native", feature = "app"))]
 
 use std::fs;
 use std::sync::Arc;

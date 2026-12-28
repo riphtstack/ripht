@@ -422,7 +422,7 @@ fn refuses_the_host_capability_when_serve_is_not_compiled() {
     ));
 }
 
-#[cfg(not(feature = "native-functions"))]
+#[cfg(not(feature = "native"))]
 #[test]
 fn refuses_php_natives_when_native_functions_are_not_compiled() {
     let error = refusal([descriptor("alpha", 1).declares(Capability::PhpNative)]);
@@ -435,8 +435,8 @@ fn refuses_php_natives_when_native_functions_are_not_compiled() {
     ));
 }
 
-/// `Duplex` needs `native-functions`.
-#[cfg(not(feature = "native-functions"))]
+/// `Duplex` needs `native`.
+#[cfg(not(feature = "native"))]
 #[test]
 fn refuses_duplex_when_it_is_not_compiled() {
     let error = refusal([descriptor("alpha", 1).declares(Capability::Duplex)]);
@@ -453,7 +453,7 @@ fn refuses_duplex_when_it_is_not_compiled() {
     );
 }
 
-#[cfg(not(feature = "native-functions"))]
+#[cfg(not(feature = "native"))]
 #[test]
 fn an_uncompiled_duplex_capability_registers_nothing() {
     let (outcome, registrations) =
@@ -466,8 +466,8 @@ fn an_uncompiled_duplex_capability_registers_nothing() {
     assert_eq!(registrations, 0);
 }
 
-/// `Offload` needs `native-functions`.
-#[cfg(not(feature = "native-functions"))]
+/// `Offload` needs `native`.
+#[cfg(not(feature = "native"))]
 #[test]
 fn refuses_offload_when_it_is_not_compiled() {
     let error = refusal([descriptor("alpha", 1).declares(Capability::Offload)]);
@@ -526,7 +526,7 @@ fn an_uncompiled_host_capability_registers_nothing() {
     assert_eq!(registrations, 0);
 }
 
-#[cfg(not(feature = "native-functions"))]
+#[cfg(not(feature = "native"))]
 #[test]
 fn an_uncompiled_native_capability_registers_nothing() {
     let (outcome, registrations) =
@@ -646,8 +646,8 @@ fn a_registry_of_an_extension_that_declares_nothing_lists_no_capabilities() {
 }
 
 /// Every declaration this build compiles: `Host` needs `serve` and `PhpNative`
-/// needs `native-functions`.
-#[cfg(any(feature = "serve", feature = "native-functions"))]
+/// needs `native`.
+#[cfg(any(feature = "serve", feature = "native"))]
 fn assert_lists_declared(declared: &[Capability]) {
     let extension = declared
         .iter()
@@ -664,13 +664,13 @@ fn a_registry_lists_a_declared_host_capability() {
     assert_lists_declared(&[Capability::Host]);
 }
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 #[test]
 fn a_registry_lists_a_declared_native_capability() {
     assert_lists_declared(&[Capability::PhpNative]);
 }
 
-#[cfg(all(feature = "serve", feature = "native-functions"))]
+#[cfg(all(feature = "serve", feature = "native"))]
 #[test]
 fn a_registry_lists_both_declared_capabilities() {
     assert_lists_declared(&[Capability::Host, Capability::PhpNative]);
