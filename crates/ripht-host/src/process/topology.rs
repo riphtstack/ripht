@@ -158,6 +158,15 @@ impl ProcessTopology {
     ) -> Result<Self, ProcessTopologyError> {
         let root =
             ProcessIdentity::read(root_pid)?.ok_or(ProcessTopologyError::RootMissing(root_pid))?;
+
+        Self::capture_tree(root, advertised)
+    }
+
+    fn capture_tree(
+        root: ProcessIdentity,
+        advertised: &BTreeSet<u32>,
+    ) -> Result<Self, ProcessTopologyError> {
+        let root_pid = root.pid().get();
         let system = process_census();
         // The census names the root by PID alone.
         if !root.is_current()? {
@@ -348,7 +357,7 @@ pub(super) fn signal_exact(
     let pid = identity.pid().get() as libc::pid_t;
 
     #[cfg(target_os = "linux")]
-    let process = match open_process(pid) {
+    let process = match HeldProcess::open(pid) {
         Ok(process) => process,
         Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return Ok(()),
         Err(error) => return Err(refused(error)),
@@ -362,10 +371,7 @@ pub(super) fn signal_exact(
     }
 
     #[cfg(target_os = "linux")]
-    let sent = match process {
-        Some(process) => signal_open_process(&process, signal),
-        None => signal_pid(pid, signal),
-    };
+    let sent = process.signal(signal);
     #[cfg(not(target_os = "linux"))]
     let sent = signal_pid(pid, signal);
 
@@ -375,45 +381,58 @@ pub(super) fn signal_exact(
     }
 }
 
-/// Opens the process `pid` names now. The descriptor never names another one,
-/// so a signal sent through it can't reach a process that took the PID.
-///
-/// Returns `None` where the kernel (before 5.3) or a seccomp filter has no
-/// `pidfd_open`.
+/// The process a PID named when it was opened. The descriptor never names
+/// another one, so a signal sent through it can't reach a process that took the
+/// PID.
 #[cfg(target_os = "linux")]
-fn open_process(pid: libc::pid_t) -> io::Result<Option<std::os::fd::OwnedFd>> {
-    use rustix::io::Errno;
-    use rustix::process::{Pid, PidfdFlags, pidfd_open};
-
-    let pid = Pid::from_raw(pid).ok_or(Errno::SRCH)?;
-
-    match pidfd_open(pid, PidfdFlags::empty()) {
-        Ok(process) => Ok(Some(process)),
-        Err(Errno::NOSYS | Errno::PERM) => Ok(None),
-        Err(error) => Err(error.into()),
-    }
+struct HeldProcess {
+    pid: libc::pid_t,
+    /// `None` where the kernel (before 5.3) or a seccomp filter has no
+    /// `pidfd_open`.
+    descriptor: Option<std::os::fd::OwnedFd>,
 }
 
 #[cfg(target_os = "linux")]
-fn signal_open_process(process: &std::os::fd::OwnedFd, signal: ProcessSignal) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
+impl HeldProcess {
+    fn open(pid: libc::pid_t) -> io::Result<Self> {
+        use rustix::io::Errno;
+        use rustix::process::{Pid, PidfdFlags, pidfd_open};
 
-    // SAFETY: the descriptor is open, and a null `siginfo_t` asks for the
-    // information `kill` sends.
-    let sent = unsafe {
-        libc::syscall(
-            libc::SYS_pidfd_send_signal,
-            process.as_raw_fd(),
-            signal.native(),
-            std::ptr::null::<libc::siginfo_t>(),
-            0,
-        )
-    };
-    if sent == -1 {
-        return Err(io::Error::last_os_error());
+        let process = Pid::from_raw(pid).ok_or(Errno::SRCH)?;
+        let descriptor = match pidfd_open(process, PidfdFlags::empty()) {
+            Ok(descriptor) => Some(descriptor),
+            Err(Errno::NOSYS | Errno::PERM) => None,
+            Err(error) => return Err(error.into()),
+        };
+
+        Ok(Self { pid, descriptor })
     }
 
-    Ok(())
+    fn signal(&self, signal: ProcessSignal) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+
+        let Some(descriptor) = &self.descriptor else {
+            return signal_pid(self.pid, signal);
+        };
+
+        // SAFETY: the descriptor is open, and a null `siginfo_t` asks for the
+        // information `kill` sends.
+        let sent = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                descriptor.as_raw_fd(),
+                signal.native(),
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        };
+
+        if sent == -1 {
+            return Err(io::Error::last_os_error());
+        }
+
+        Ok(())
+    }
 }
 
 #[cfg(unix)]
@@ -582,6 +601,51 @@ mod tests {
         assert!(live.is_current().expect("revalidate sentinel"));
         sentinel.kill().expect("stop sentinel");
         sentinel.wait().expect("reap sentinel");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_held_process_that_ended_is_not_confused_with_the_new_owner_of_its_pid() {
+        let sleep = || {
+            std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .expect("spawn sleep")
+        };
+        let mut ended = sleep();
+        let mut new_owner = sleep();
+        let mut held = HeldProcess::open(ended.id() as libc::pid_t).expect("open the process");
+
+        ended.kill().expect("end the process");
+        ended.wait().expect("reap the process");
+        held.pid = new_owner.id() as libc::pid_t;
+
+        let signaled = held.signal(ProcessSignal::Kill);
+        let still_runs = new_owner.try_wait().expect("check the new owner").is_none();
+
+        new_owner.kill().expect("stop the new owner");
+        new_owner.wait().expect("reap the new owner");
+
+        assert_eq!(
+            signaled.expect_err("the held process ended").raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        assert!(still_runs);
+    }
+
+    #[test]
+    fn a_root_that_ends_during_the_capture_is_missing() {
+        let current = ProcessIdentity::current().expect("current identity");
+        let ended = ProcessIdentity::from_start_token(
+            current.pid().get(),
+            current.start_token().wrapping_add(1),
+        )
+        .expect("identity of an ended root");
+
+        assert!(matches!(
+            ProcessTopology::capture_tree(ended, &BTreeSet::new()),
+            Err(ProcessTopologyError::RootMissing(pid)) if pid == ended.pid().get()
+        ));
     }
 
     #[test]
