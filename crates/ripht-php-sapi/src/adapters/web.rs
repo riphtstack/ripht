@@ -146,7 +146,7 @@ impl Method {
 /// with the path to your PHP script or front controller.
 ///
 /// Its [`Debug`](std::fmt::Debug) output holds names, the path, and the body's
-/// length, never values or the query string.
+/// length, never values, the host, or the query string.
 #[derive(Clone)]
 pub struct WebRequest {
     https: bool,
@@ -173,7 +173,7 @@ impl std::fmt::Debug for WebRequest {
         let path = self
             .uri
             .as_deref()
-            .map(|uri| parse_uri(uri).0);
+            .map(path_of);
 
         formatter
             .debug_struct("WebRequest")
@@ -525,7 +525,7 @@ impl WebRequest {
         #[cfg(feature = "tracing")]
         debug!(
             method = %method,
-            path = ?self.uri.as_deref().map(|uri| parse_uri(uri).0),
+            path = ?self.uri.as_deref().map(path_of),
             "Building Web request"
         );
 
@@ -677,6 +677,26 @@ fn parse_uri(uri: &str) -> (String, Option<String>) {
     }
 }
 
+/// The path of `uri` for logs, without the host, which can hold a password, as
+/// in `http://user:password@host/path`.
+fn path_of(uri: &str) -> &str {
+    let end = uri
+        .find(['?', '#'])
+        .unwrap_or(uri.len());
+    let uri = &uri[..end];
+
+    if uri.starts_with('/') && !uri.starts_with("//") {
+        return uri;
+    }
+
+    let host = uri
+        .split_once("//")
+        .map_or(uri, |(_, host)| host);
+
+    host.find('/')
+        .map_or("", |path| &host[path..])
+}
+
 #[cfg(feature = "http")]
 mod http_compat {
     use super::*;
@@ -764,6 +784,26 @@ pub(crate) mod tests {
             format!("{request:?}"),
             r#"WebRequest { method: Some("POST"), path: Some("/reset"), headers: ["Authorization"], cookies: ["sid"], body_len: 12, env_vars: ["APP_KEY"], ini_overrides: ["session.save_path"], .. }"#
         );
+    }
+
+    #[test]
+    fn debug_output_gives_only_the_path_of_the_uri() {
+        for (uri, path) in [
+            ("/a//b?token=abc", "/a//b"),
+            ("/a#token=abc", "/a"),
+            ("http://ana:abc@example.test/a?token=abc", "/a"),
+            ("http://ana:abc@example.test?next=/b", ""),
+            ("//ana:abc@example.test/a", "/a"),
+            ("ana:abc@example.test:443", ""),
+        ] {
+            let request = WebRequest::get().uri(uri);
+
+            assert!(
+                format!("{request:?}")
+                    .contains(&format!("path: Some({path:?}), ")),
+                "{uri}: {request:?}"
+            );
+        }
     }
 
     #[cfg(feature = "http")]

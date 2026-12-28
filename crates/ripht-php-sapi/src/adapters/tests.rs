@@ -480,7 +480,7 @@ fn test_large_configuration_validation() {
 
 #[cfg(feature = "tracing")]
 #[test]
-fn log_lines_leave_out_the_query_string_and_the_arguments() {
+fn log_lines_give_the_path_and_the_argument_count() {
     let script_path = php_script_path("hello.php");
     let log = tempfile::NamedTempFile::new().expect("log file");
     let subscriber = tracing_subscriber::fmt()
@@ -494,7 +494,7 @@ fn log_lines_leave_out_the_query_string_and_the_arguments() {
 
     tracing::subscriber::with_default(subscriber, || {
         WebRequest::get()
-            .uri("/reset?token=abc")
+            .uri("http://ana:abc@example.test/reset?token=abc")
             .build(&script_path)
             .expect("web request");
         CliRequest::new()
