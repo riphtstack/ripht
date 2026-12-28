@@ -29,6 +29,7 @@ use ripht_terminal::{
     TerminalKeyEventKind, TerminalKeyEventState, TerminalKeyModifiers, TerminalNamedKey,
     TerminalSize, event_feed, inspect_terminal, resolve_color,
 };
+use rustix::event::{PollFd, PollFlags, poll};
 use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM, SIGTSTP};
 use signal_hook::iterator::Signals;
 
@@ -138,8 +139,23 @@ impl PtyChild {
         }
     }
 
-    fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.master.write_all(bytes)
+    /// The terminal accepts about a kilobyte before the fixture has to read it.
+    fn send(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+        let deadline = Instant::now() + DEADLINE;
+
+        while !bytes.is_empty() {
+            match self.master.write(bytes) {
+                Ok(written) => bytes = &bytes[written..],
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+
+        Ok(())
     }
 
     fn mode(&self) -> io::Result<ModeSnapshot> {
@@ -341,6 +357,22 @@ fn color_measurement_is_explicit() {
         ColorCapability::Ansi256
     );
     assert_eq!(
+        resolve_color(Some(OsStr::new("xterm-direct")), None, false),
+        ColorCapability::TrueColor
+    );
+    assert_eq!(
+        resolve_color(Some(OsStr::new("Foot-Direct")), None, false),
+        ColorCapability::TrueColor
+    );
+    assert_eq!(
+        resolve_color(Some(OsStr::new("PUTTY-256COLOR")), None, false),
+        ColorCapability::Ansi256
+    );
+    assert_eq!(
+        resolve_color(Some(OsStr::new("putty-256")), None, false),
+        ColorCapability::Ansi256
+    );
+    assert_eq!(
         resolve_color(
             Some(OsStr::new("xterm")),
             Some(OsStr::new("truecolor")),
@@ -523,6 +555,100 @@ fn normalized_key_and_resize_are_observed() -> io::Result<()> {
 }
 
 #[test]
+fn a_passed_deadline_still_reports_a_wake_and_waiting_input() -> io::Result<()> {
+    let mut fixture = PtyChild::spawn("passed-deadline", 24, 80)?;
+
+    fixture.wait_for("WAITS [Woken, Deadline]")?;
+    fixture.send(b"\x1b[A")?;
+    fixture.wait_for("KEY up")?;
+
+    fixture.send(&[0x04])?;
+    assert!(fixture.wait_for_exit()?.success());
+
+    Ok(())
+}
+
+#[test]
+fn a_deadline_years_ahead_is_accepted() -> io::Result<()> {
+    let mut fixture = PtyChild::spawn("far-deadline", 24, 80)?;
+
+    fixture.wait_for("WAIT Woken")?;
+    assert!(fixture.wait_for_exit()?.success());
+
+    Ok(())
+}
+
+#[test]
+fn a_key_pressed_after_a_wake_is_read_at_once() -> io::Result<()> {
+    let mut fixture = PtyChild::spawn("wake-then-key", 24, 80)?;
+
+    fixture.wait_for("READY")?;
+    fixture.send(b"\x1b[A")?;
+    fixture.wait_for("KEY up")?;
+    fixture.wait_for("WOKEN")?;
+
+    assert!(fixture.wait_for_exit()?.success());
+
+    Ok(())
+}
+
+#[test]
+fn a_wake_while_a_key_waits_loses_neither() -> io::Result<()> {
+    let mut fixture = PtyChild::spawn("key-then-wake", 24, 80)?;
+
+    fixture.wait_for("READY")?;
+    fixture.send(b"\x1b[A")?;
+    fixture.wait_for("KEY up")?;
+    fixture.wait_for("WOKEN")?;
+
+    assert!(fixture.wait_for_exit()?.success());
+
+    Ok(())
+}
+
+#[test]
+fn many_wakes_before_a_wait_count_as_one() -> io::Result<()> {
+    let mut fixture = PtyChild::spawn("many-wakes", 24, 80)?;
+
+    fixture.wait_for("WAITS [Woken, Deadline]")?;
+    assert!(fixture.wait_for_exit()?.success());
+
+    Ok(())
+}
+
+#[test]
+fn a_bracketed_paste_arrives_whole() -> io::Result<()> {
+    for length in [3_000, 100_000] {
+        let mut fixture = PtyChild::spawn("bracketed-paste", 24, 80)?;
+
+        fixture.wait_for("READY")?;
+        fixture.send(format!("\x1b[200~{}\x1b[201~", pasted_text(length)).as_bytes())?;
+        fixture.wait_for(&format!("PASTED {length} intact"))?;
+
+        fixture.send(&[0x04])?;
+        assert!(fixture.wait_for_exit()?.success());
+    }
+
+    Ok(())
+}
+
+#[test]
+fn a_paste_without_brackets_arrives_whole() -> io::Result<()> {
+    for length in [3_000, 100_000] {
+        let mut fixture = PtyChild::spawn("plain-paste", 24, 80)?;
+
+        fixture.wait_for("READY")?;
+        fixture.send(pasted_text(length).as_bytes())?;
+        fixture.wait_for(&format!("PASTED {length} intact"))?;
+
+        fixture.send(&[0x04])?;
+        assert!(fixture.wait_for_exit()?.success());
+    }
+
+    Ok(())
+}
+
+#[test]
 fn normal_error_and_panic_restore_the_terminal() -> io::Result<()> {
     for mode in ["normal", "error", "panic"] {
         let mut fixture = PtyChild::spawn(mode, 24, 80)?;
@@ -639,6 +765,13 @@ fn run_fixture(mode: &str) -> io::Result<()> {
     match mode {
         "probe" => probe(),
         "events" => events(),
+        "passed-deadline" => passed_deadline(),
+        "far-deadline" => far_deadline(),
+        "wake-then-key" => wake_then_key(),
+        "key-then-wake" => key_then_wake(),
+        "many-wakes" => many_wakes(),
+        "bracketed-paste" => paste(TerminalInputConfig::default().bracketed_paste()),
+        "plain-paste" => paste(TerminalInputConfig::default()),
         "normal" => exit_path(ExitPath::Normal),
         "error" => exit_path(ExitPath::Error),
         "panic" => exit_path(ExitPath::Panic),
@@ -760,6 +893,146 @@ fn events() -> io::Result<()> {
             _ => {}
         }
     }
+}
+
+/// Every wait here starts after its deadline.
+fn passed_deadline() -> io::Result<()> {
+    let mut input = configured_input()?;
+    let waker = input.waker();
+    let mut wait = || input.wait(Some(Instant::now())).map_err(io::Error::other);
+
+    waker.wake().map_err(io::Error::other)?;
+    println!("WAITS {:?}", [wait()?, wait()?]);
+    io::stdout().flush()?;
+
+    loop {
+        match wait()? {
+            TerminalInputWait::Event(TerminalEvent::Key(event)) if is_end_of_input(event) => {
+                return Ok(());
+            }
+            TerminalInputWait::Event(TerminalEvent::Key(event)) => {
+                println!("KEY {}", key_name(event));
+                io::stdout().flush()?;
+            }
+            _ => thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+
+fn far_deadline() -> io::Result<()> {
+    let mut input = configured_input()?;
+    let years_ahead = Instant::now() + Duration::from_secs(4_000 * 24 * 60 * 60);
+
+    input.waker().wake().map_err(io::Error::other)?;
+    println!(
+        "WAIT {:?}",
+        input.wait(Some(years_ahead)).map_err(io::Error::other)?
+    );
+
+    io::stdout().flush()
+}
+
+fn wake_then_key() -> io::Result<()> {
+    let mut input = configured_input()?;
+
+    input.waker().wake().map_err(io::Error::other)?;
+    ready()?;
+    wait_until_readable()?;
+
+    report_two_waits(&mut input)
+}
+
+fn key_then_wake() -> io::Result<()> {
+    let mut input = configured_input()?;
+
+    ready()?;
+    wait_until_readable()?;
+    input.waker().wake().map_err(io::Error::other)?;
+
+    report_two_waits(&mut input)
+}
+
+fn many_wakes() -> io::Result<()> {
+    let mut input = configured_input()?;
+    let waker = input.waker();
+
+    for _ in 0..10_000 {
+        waker.wake().map_err(io::Error::other)?;
+    }
+
+    let mut wait = || input.wait(Some(Instant::now())).map_err(io::Error::other);
+
+    println!("WAITS {:?}", [wait()?, wait()?]);
+    io::stdout().flush()
+}
+
+/// Returns once the terminal holds input, without reading it.
+fn wait_until_readable() -> io::Result<()> {
+    let stdin = io::stdin();
+
+    poll(&mut [PollFd::new(&stdin, PollFlags::IN)], None)?;
+
+    Ok(())
+}
+
+/// Neither wait has a deadline, so a key or a wake that is left behind hangs.
+fn report_two_waits(input: &mut TerminalInput) -> io::Result<()> {
+    for _ in 0..2 {
+        match input.wait(None).map_err(io::Error::other)? {
+            TerminalInputWait::Event(TerminalEvent::Key(event)) => {
+                println!("KEY {}", key_name(event));
+            }
+            TerminalInputWait::Woken => println!("WOKEN"),
+            other => println!("{other:?}"),
+        }
+
+        io::stdout().flush()?;
+    }
+
+    Ok(())
+}
+
+/// Reports the text received so far each time the input pauses.
+fn paste(config: TerminalInputConfig) -> io::Result<()> {
+    let mut input = TerminalInput::open(config, io::stdout()).map_err(io::Error::other)?;
+    let mut text = String::new();
+    let mut reported = 0;
+
+    ready()?;
+
+    loop {
+        match input
+            .wait(Some(Instant::now() + Duration::from_millis(50)))
+            .map_err(io::Error::other)?
+        {
+            TerminalInputWait::Event(TerminalEvent::Paste(pasted)) => text.push_str(&pasted),
+            TerminalInputWait::Event(TerminalEvent::Key(event)) if is_end_of_input(event) => {
+                return Ok(());
+            }
+            TerminalInputWait::Event(TerminalEvent::Key(event)) => {
+                if let TerminalKeyCode::Character(character) = event.code() {
+                    text.push(character);
+                }
+            }
+            TerminalInputWait::Deadline if text.len() != reported => {
+                reported = text.len();
+
+                let state = if text == pasted_text(reported) {
+                    "intact"
+                } else {
+                    "changed"
+                };
+
+                println!("PASTED {reported} {state}");
+                io::stdout().flush()?;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn pasted_text(length: usize) -> String {
+    ('a'..='z').cycle().take(length).collect()
 }
 
 fn configured_input() -> io::Result<TerminalInput> {

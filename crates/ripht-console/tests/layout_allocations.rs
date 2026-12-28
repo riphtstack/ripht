@@ -6,7 +6,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use ripht_console::element::{Direction, Element, Size};
+use ripht_console::element::{Direction, Element, MAX_LAYOUT_DEPTH, Size};
 use ripht_console::human;
 use ripht_console::terminal::Viewport;
 use ripht_console::theme::{Brand, Depth, Glyphs, Ground, Theme};
@@ -68,6 +68,17 @@ fn screen() -> [Element; 3] {
     ]
 }
 
+/// One line inside `depth` rows, each the only child of the one around it.
+fn nested_rows(depth: usize) -> [Element; 1] {
+    [
+        (0..depth).fold(Element::line("item"), |child, _| Element::Layout {
+            direction: Direction::Row,
+            gap: 0,
+            children: vec![(Size::Fit, child)],
+        }),
+    ]
+}
+
 fn terminal() -> Viewport {
     Viewport {
         theme: Theme::new(Depth::Basic, Glyphs::Ascii, Ground::Dark, Brand::default()),
@@ -116,6 +127,17 @@ fn layouts_stay_within_their_allocation_budgets() {
     assert!(
         with <= without * 4,
         "the layout allocates {with} bytes a frame, against {without} for its children alone"
+    );
+
+    let shallow = nested_rows(MAX_LAYOUT_DEPTH / 2);
+    let deep = nested_rows(MAX_LAYOUT_DEPTH);
+
+    let shallow = allocated_by(|| drop(human::render(&shallow, viewport)));
+    let deep = allocated_by(|| drop(human::render(&deep, viewport)));
+
+    assert!(
+        deep <= shallow * 4,
+        "twice the rows inside each other allocate {deep} bytes a frame, against {shallow}"
     );
 
     {
