@@ -354,6 +354,39 @@ fn generic_redaction_preserves_safe_text_and_line_endings() {
     assert!(!redactor.is_sensitive_key(OsStr::new("MONKEY")));
 }
 
+#[test]
+fn sensitive_key_detection_reads_camel_case_and_joined_names() {
+    let redactor = Redactor::default();
+    let sensitive = [
+        "PGPASSWORD",
+        "accessToken",
+        "apiKey",
+        "clientSecret",
+        "passwd",
+        "DB_PASSWD",
+        "passphrase",
+        "SSH_PASSPHRASE",
+    ];
+    let ordinary = [
+        "MONKEY",
+        "keyboard",
+        "tokenizer",
+        "author",
+        "authorName",
+        "compass",
+        "bypass",
+    ];
+
+    assert_eq!(
+        sensitive.map(|name| (name, redactor.is_sensitive_key(name))),
+        sensitive.map(|name| (name, true))
+    );
+    assert_eq!(
+        ordinary.map(|name| (name, redactor.is_sensitive_key(name))),
+        ordinary.map(|name| (name, false))
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn sensitive_key_detection_handles_non_utf8_names() {

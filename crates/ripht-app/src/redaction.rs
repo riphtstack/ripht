@@ -59,36 +59,45 @@ impl Redactor {
     /// Reports whether an environment variable name contains a secret-bearing
     /// word.
     ///
-    /// The name is split on non-alphanumeric separators (such as `_` and `-`)
-    /// and matched case-insensitively against: `key`, `apikey`, `token`,
-    /// `secret`, `password`, `pass`, `pwd`, `dsn`, `credential`,
-    /// `credentials`, `private`, `signature`, `auth`, `authorization`, and
-    /// `cookie`.
+    /// The name is split into words at non-alphanumeric separators (such as `_`
+    /// and `-`) and where a lowercase letter or digit is followed by an
+    /// uppercase letter, so `accessToken` is `access` and `Token`. It is
+    /// sensitive when a word ends in `password` (as in `PGPASSWORD`) or is,
+    /// in any letter case: `key`, `apikey`, `token`, `secret`, `pass`,
+    /// `passwd`, `passphrase`, `pwd`, `dsn`, `credential`, `credentials`,
+    /// `private`, `signature`, `auth`, `authorization`, or `cookie`.
     pub fn is_sensitive_key(&self, key: impl AsRef<OsStr>) -> bool {
         key.as_ref()
             .as_encoded_bytes()
             .split(|byte| !byte.is_ascii_alphanumeric())
-            .filter(|part| !part.is_empty())
-            .any(|part| {
-                [
-                    b"key".as_slice(),
-                    b"apikey",
-                    b"token",
-                    b"secret",
-                    b"password",
-                    b"pass",
-                    b"pwd",
-                    b"dsn",
-                    b"credential",
-                    b"credentials",
-                    b"private",
-                    b"signature",
-                    b"auth",
-                    b"authorization",
-                    b"cookie",
-                ]
-                .iter()
-                .any(|word| part.eq_ignore_ascii_case(word))
+            .flat_map(|part| {
+                part.chunk_by(|left, right| {
+                    left.is_ascii_uppercase() || !right.is_ascii_uppercase()
+                })
+            })
+            .any(|word| {
+                word.last_chunk::<8>()
+                    .is_some_and(|ending| ending.eq_ignore_ascii_case(b"password"))
+                    || [
+                        b"key".as_slice(),
+                        b"apikey",
+                        b"token",
+                        b"secret",
+                        b"pass",
+                        b"passwd",
+                        b"passphrase",
+                        b"pwd",
+                        b"dsn",
+                        b"credential",
+                        b"credentials",
+                        b"private",
+                        b"signature",
+                        b"auth",
+                        b"authorization",
+                        b"cookie",
+                    ]
+                    .iter()
+                    .any(|sensitive| word.eq_ignore_ascii_case(sensitive))
             })
     }
 
