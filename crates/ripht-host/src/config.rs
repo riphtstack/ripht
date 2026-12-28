@@ -141,7 +141,8 @@ pub enum HiddenFiles {
     /// Reject with `403 Forbidden` any request that names a hidden path segment,
     /// or that leads to a file or folder with a hidden segment in its path
     /// inside `public_root`. A link to the [`ResolverConfig::entry`] script runs
-    /// it, wherever the script is.
+    /// it, wherever the script is, and a link may lead through a folder whose
+    /// name starts with `..`, as those in a mounted Kubernetes volume do.
     Deny,
     /// Allow hidden path segments inside `public_root`.
     Allow,

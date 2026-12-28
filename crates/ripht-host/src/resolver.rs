@@ -1057,7 +1057,7 @@ impl ServeResolver {
 
         ServePlan::StaticFile(StaticPlan {
             source: self.public_source(selected_path),
-            mime: mime_guess::from_path(path.interop_path())
+            mime: mime_guess::from_path(segments_to_relative(segments))
                 .first_or_octet_stream()
                 .essence_str()
                 .to_string(),
@@ -1131,13 +1131,15 @@ impl ServeResolver {
     }
 
     /// Whether `canonical` has a hidden segment below the public root. The root
-    /// itself may lie inside a hidden folder.
+    /// itself may lie inside a hidden folder, and a segment that starts with
+    /// `..` belongs to a mounted Kubernetes volume.
     fn is_hidden(&self, canonical: &Path) -> bool {
         self.hidden_files == HiddenFiles::Deny
-            && self
-                .below_root(canonical)
-                .components()
-                .any(|segment| segment.as_os_str().as_encoded_bytes().starts_with(b"."))
+            && self.below_root(canonical).components().any(|segment| {
+                let name = segment.as_os_str().as_encoded_bytes();
+
+                name.starts_with(b".") && !name.starts_with(b"..")
+            })
     }
 
     fn precompressed_variant(
@@ -2598,6 +2600,50 @@ mod tests {
         });
         link_file(".env", &allowed.public().join("note.txt"));
         assert!(matches!(allowed.get("/note.txt"), ServePlan::StaticFile(_)));
+    }
+
+    #[test]
+    fn a_linked_file_has_the_type_of_the_requested_name() {
+        let fixture = Fixture::front_controller();
+        let public = fixture.public();
+        for (link, target, mime) in [
+            ("site.css", "app.css.20261228", "text/css"),
+            ("notes.txt", "page.html", "text/plain"),
+        ] {
+            fs::write(public.join(target), "content").expect("file");
+            link_file(target, &public.join(link));
+
+            let ServePlan::StaticFile(plan) = fixture.get(&format!("/{link}")) else {
+                panic!("expected static file");
+            };
+            assert_eq!(plan.mime, mime, "{link}");
+        }
+    }
+
+    /// Kubernetes mounts a ConfigMap as `env.js -> ..data/env.js`, where
+    /// `..data` leads to a folder named `..2026_12_28`.
+    #[test]
+    fn a_link_through_a_folder_with_two_leading_dots_is_served() {
+        for mode in [ServeMode::FrontController, ServeMode::ScriptFile] {
+            let fixture = Fixture::in_mode(mode);
+            let conf = fixture.public().join("conf");
+            fs::create_dir_all(conf.join("..2026_12_28")).expect("mounted folder");
+            fs::write(conf.join("..2026_12_28/env.js"), "content").expect("file");
+            fs::write(conf.join("..2026_12_28/.env"), "hidden").expect("hidden file");
+            link_file("..2026_12_28/env.js", &conf.join("env.js"));
+            link_file("..2026_12_28/.env", &conf.join("note.txt"));
+
+            assert!(matches!(
+                fixture.get("/conf/env.js"),
+                ServePlan::StaticFile(_)
+            ));
+            for uri in ["/conf/..2026_12_28/env.js", "/conf/note.txt"] {
+                assert!(
+                    matches!(fixture.get(uri), ServePlan::Forbidden(_)),
+                    "{mode:?} {uri}"
+                );
+            }
+        }
     }
 
     /// A volume that keeps no short names has no such file, and the request

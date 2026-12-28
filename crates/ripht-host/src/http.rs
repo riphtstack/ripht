@@ -3155,8 +3155,7 @@ mod tests {
                 .await
                 .expect("response");
 
-            // The type is that of the file the link leads to.
-            assert_eq!(response.headers()[CONTENT_TYPE], "text/css");
+            assert_eq!(response.headers()[CONTENT_TYPE], "text/plain");
             assert_eq!(body(response).await, content);
         }
     }
