@@ -12,6 +12,7 @@ use std::io;
 use std::num::NonZeroU32;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, Once, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -32,6 +33,10 @@ static GROUPS: Mutex<Groups> = Mutex::new(Groups {
     launching: 0,
     exiting: false,
 });
+
+/// The process that launched last. A forked copy inherits `GROUPS`, perhaps
+/// locked, and owns none of its children.
+static LAUNCHER: AtomicU32 = AtomicU32::new(0);
 
 struct Groups {
     leaders: BTreeSet<u32>,
@@ -70,6 +75,8 @@ impl Leader {
             // and takes no lock without a limit.
             unsafe { libc::atexit(kill_groups_at_exit) };
         });
+
+        LAUNCHER.store(std::process::id(), Ordering::Release);
 
         {
             let mut groups = groups();
@@ -238,9 +245,12 @@ impl Leader {
 }
 
 impl Drop for Leader {
-    /// Forgets a child that other code reaped before [`Leader::retire`] could.
+    /// Forgets a child that other code reaped. After [`Leader::retire`] the PID
+    /// may already be a newer leader's.
     fn drop(&mut self) {
-        groups().leaders.remove(&self.id());
+        if matches!(self.state, State::Unreaped) {
+            groups().leaders.remove(&self.id());
+        }
     }
 }
 
@@ -400,6 +410,10 @@ fn groups() -> MutexGuard<'static, Groups> {
 }
 
 extern "C" fn kill_groups_at_exit() {
+    if LAUNCHER.load(Ordering::Acquire) != std::process::id() {
+        return;
+    }
+
     let deadline = Instant::now() + EXIT_LIMIT;
 
     loop {

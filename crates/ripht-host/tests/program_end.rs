@@ -98,7 +98,7 @@ mod native {
 
                 return ExitCode::SUCCESS;
             }
-            Some("--forked-copy") => return drop_a_forked_copy(),
+            Some("--forked-copy") => return end_a_forked_copy(),
             _ => {}
         }
 
@@ -141,22 +141,20 @@ mod native {
 
     /// Drops the registry in a forked copy, then ends the child with `SIGTERM`
     /// to see that no signal came first.
-    fn drop_a_forked_copy() -> ExitCode {
+    fn end_a_forked_copy() -> ExitCode {
         let registry = OwnedProcessRegistry::default();
         let child = registry
             .launch(ProcessLaunchSpec::new("sleep").arguments(["60"]))
             .expect("launch the child")
             .identity();
 
-        // SAFETY: the copy only drops its registry and leaves without running
-        // anything else of this program.
+        // SAFETY: the copy only drops its registry and exits.
         let copy = unsafe { libc::fork() };
 
         if copy == 0 {
             drop(registry);
 
-            // SAFETY: ends the copy at once.
-            unsafe { libc::_exit(0) };
+            std::process::exit(0);
         }
 
         // SAFETY: `copy` is this program's own child.
