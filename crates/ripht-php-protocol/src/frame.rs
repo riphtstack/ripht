@@ -1854,9 +1854,7 @@ mod trace_frame_tests {
             "the name was repeated per node instead of shared"
         );
 
-        // And it is worth doing. Measured at 1,000 nodes the saving is about
-        // half the frame — node JSON dominates the rest, so this is nearer 2x
-        // than the order of magnitude a names-only comparison would suggest.
+        // At 1,000 nodes sharing saves about half the frame.
         let inlined = serde_json::to_vec(&frame(
             (0..1_000)
                 .map(|index| WorkerTraceNode {
