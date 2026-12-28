@@ -202,13 +202,13 @@ impl std::error::Error for SecretError {
     }
 }
 
-/// Installs the process's secret. The first install wins.
-///
-/// # Errors
-///
-/// Returns [`SecretError::AlreadyInstalled`] when a secret is already installed;
-/// the installed secret is unchanged.
 impl FingerprintState {
+    /// Installs the process's secret. The first install wins.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretError::AlreadyInstalled`] when a secret is already installed;
+    /// the installed secret is unchanged.
     pub(crate) fn install(&self, secret: FingerprintSecret) -> Result<(), SecretError> {
         install_into(&self.installed, secret)
     }

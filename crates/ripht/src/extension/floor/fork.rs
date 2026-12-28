@@ -322,13 +322,14 @@ pub(crate) fn is_php_child() -> bool {
 /// Spawns the child behind `ripht_process_run` and returns its parent-end handle
 /// and pid, or a refusal reason.
 ///
-/// Refuses `child_entry_unwired` until `EngineProcess::enter` ran and
-/// `child_boot_unavailable` until a child boot is set. The child is this same executable, so it links the same static PHP and
-/// extensions. It holds exactly stdin on `/dev/null`, the inherited stdout and
-/// stderr, and its socket: no other descriptor reaches it, even one another thread
-/// opened without `CLOEXEC` during the spawn. The pid is recorded in the children
-/// table before it is returned, so `ripht_process_kill` and `ripht_process_reap`
-/// accept it; PHP reaps it through that table.
+/// Refuses `child_entry_unwired` until `EngineProcess::enter` ran,
+/// `child_boot_unavailable` until a child boot is set, and `child_capacity` while
+/// the limit of children runs. The child is this same executable, so it links the
+/// same static PHP and extensions. It holds exactly stdin on `/dev/null`, the
+/// inherited stdout and stderr, and its socket: no other descriptor reaches it, even
+/// one another thread opened without `CLOEXEC` during the spawn. The pid is recorded
+/// in the children table before it is returned, so `ripht_process_kill` and
+/// `ripht_process_reap` accept it; PHP reaps it through that table.
 pub(crate) fn spawn_child(
     state: &ForkState,
     fingerprints: &FingerprintState,

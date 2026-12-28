@@ -183,9 +183,10 @@ impl Floor {
         move || fork::ready(&facts)
     }
 
-    /// The serve worker's after-request hook: [`reset`](Self::reset), so no
-    /// handle a request opened — including one a PHP fatal abandoned — can be named
-    /// by the next.
+    /// The serve worker's after-request hook. It ends the request's PHP children and
+    /// closes the handles the request opened, those a PHP fatal error abandoned
+    /// included, so the next request can't name them. Then it starts new ready
+    /// children for the ones the request used.
     #[cfg(feature = "serve")]
     pub(crate) fn request_reset(&self) -> impl Fn() + Send + Sync + 'static {
         let reactor = self.reactor();
