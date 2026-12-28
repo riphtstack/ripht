@@ -3,8 +3,8 @@ use tokio::time::Instant;
 
 use super::*;
 
-/// How many body timeouts an upload may run before it has to make room for
-/// others.
+/// How many body timeouts an upload may take for a hundredth of the size limit
+/// before it has to make room for others.
 const SLOW_AFTER_TIMEOUTS: u32 = 5;
 /// How long the rest of an unread body is still taken off the connection.
 const DISCARD_TIME: Duration = Duration::from_secs(30);
@@ -86,12 +86,13 @@ pub(super) async fn read_request_body(
     let mut bytes = Vec::new();
     let mut lease = ByteLease::new(limits.budget.clone());
     let slow_after = limits.timeout.saturating_mul(SLOW_AFTER_TIMEOUTS);
-    let started = Instant::now();
+    let mut kept_up_at = Instant::now();
+    let mut kept_up_bytes = 0;
     let mut refusals = limits.refusals.subscribe();
     loop {
         let read = tokio::select! {
             biased;
-            () = refusal_after(&mut refusals, started, slow_after) => {
+            () = refusal_after(&mut refusals, kept_up_at, slow_after) => {
                 discard_body(body);
                 return Err(RequestBodyError::TimedOut);
             }
@@ -116,6 +117,10 @@ pub(super) async fn read_request_body(
             RequestBodyError::BudgetExhausted
         } else {
             bytes.extend_from_slice(&chunk);
+            if bytes.len() - kept_up_bytes >= limits.size / 100 {
+                kept_up_at = Instant::now();
+                kept_up_bytes = bytes.len();
+            }
             continue;
         };
         discard_body(body);
@@ -128,14 +133,14 @@ pub(super) async fn read_request_body(
     })
 }
 
-/// Waits for the first refusal more than `age` after `started`.
-async fn refusal_after(refusals: &mut watch::Receiver<()>, started: Instant, age: Duration) {
+/// Waits for the first refusal more than `time` after `start`.
+async fn refusal_after(refusals: &mut watch::Receiver<()>, start: Instant, time: Duration) {
     loop {
         refusals
             .changed()
             .await
             .expect("the limits keep the sender");
-        if started.elapsed() > age {
+        if start.elapsed() > time {
             return;
         }
     }

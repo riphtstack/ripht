@@ -116,46 +116,48 @@ fn upload(
     (chunks, read)
 }
 
-/// The clock is paused: it moves only while every task waits.
-#[tokio::test(start_paused = true)]
-async fn a_slow_upload_ends_only_when_another_needs_its_bytes() {
-    let bytes = |count| NonZeroUsize::new(count).expect("byte count");
-    let limits = HostRouterConfig::new(bytes(1000))
-        .request_body_budget(bytes(1000))
+/// Room for 1,000 bytes, whether from one upload or from several.
+fn narrow_body_limits() -> RequestBodyLimits {
+    let bytes = NonZeroUsize::new(1000).expect("byte count");
+
+    HostRouterConfig::new(bytes)
+        .request_body_budget(bytes)
         .request_body_timeout(Duration::from_secs(60))
-        .request_body_limits();
-    let chunk = || Ok(Bytes::from_static(&[b'x'; 100]));
-    let refused_upload = async || {
-        let (chunks, read) = upload(&limits);
-        for _ in 0..8 {
-            chunks.send(chunk()).await.expect("chunk");
-        }
-        assert!(matches!(
-            read.await.expect("upload"),
-            Err(RequestBodyError::BudgetExhausted)
-        ));
-    };
+        .request_body_limits()
+}
 
-    let (chunks, read) = upload(&limits);
+fn chunk(length: usize) -> io::Result<Bytes> {
+    Ok(Bytes::from(vec![b'x'; length]))
+}
+
+async fn refused_upload(limits: &RequestBodyLimits) {
+    let (chunks, read) = upload(limits);
     for _ in 0..8 {
-        chunks.send(chunk()).await.expect("chunk");
-        tokio::time::sleep(Duration::from_secs(50)).await;
+        chunks.send(chunk(100)).await.expect("chunk");
     }
-    drop(chunks);
-    assert_eq!(read.await.expect("upload").expect("a slow upload"), 800);
+    assert!(matches!(
+        read.await.expect("upload"),
+        Err(RequestBodyError::BudgetExhausted)
+    ));
+}
 
+/// The clock is paused in these tests: it moves only while every task waits.
+#[tokio::test(start_paused = true)]
+async fn a_trickling_upload_makes_room_for_a_refused_one() {
+    let limits = narrow_body_limits();
     let (chunks, read) = upload(&limits);
+    chunks.send(chunk(700)).await.expect("chunk");
     for second in (0..350).step_by(50) {
-        chunks.send(chunk()).await.expect("chunk");
+        chunks.send(chunk(1)).await.expect("chunk");
         if second == 200 {
-            refused_upload().await;
+            refused_upload(&limits).await;
         }
         tokio::time::sleep(Duration::from_secs(50)).await;
     }
     assert!(!read.is_finished(), "no upload was refused since 300 s");
 
     let refused_at = tokio::time::Instant::now();
-    refused_upload().await;
+    refused_upload(&limits).await;
     assert!(matches!(
         read.await.expect("upload"),
         Err(RequestBodyError::TimedOut)
@@ -163,11 +165,36 @@ async fn a_slow_upload_ends_only_when_another_needs_its_bytes() {
     assert_eq!(refused_at.elapsed(), Duration::ZERO);
 
     let (chunks, read) = upload(&limits);
-    for _ in 0..8 {
-        chunks.send(chunk()).await.expect("chunk");
-    }
+    chunks.send(chunk(800)).await.expect("chunk");
     drop(chunks);
     assert_eq!(read.await.expect("upload").expect("the next upload"), 800);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_upload_that_keeps_up_outlives_every_refusal() {
+    let limits = narrow_body_limits();
+    let (chunks, read) = upload(&limits);
+    chunks.send(chunk(700)).await.expect("chunk");
+    for _ in 0..40 {
+        chunks.send(chunk(2)).await.expect("chunk");
+        refused_upload(&limits).await;
+        tokio::time::sleep(Duration::from_secs(50)).await;
+    }
+    drop(chunks);
+
+    assert_eq!(read.await.expect("upload").expect("a slow upload"), 780);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_trickling_upload_goes_on_while_none_is_refused() {
+    let (chunks, read) = upload(&narrow_body_limits());
+    for _ in 0..40 {
+        chunks.send(chunk(1)).await.expect("chunk");
+        tokio::time::sleep(Duration::from_secs(50)).await;
+    }
+    drop(chunks);
+
+    assert_eq!(read.await.expect("upload").expect("a slow upload"), 40);
 }
 
 #[test]

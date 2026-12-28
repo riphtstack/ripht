@@ -89,9 +89,10 @@ impl HostRouterConfig {
     /// A request is read whole before it takes a worker or a place in the
     /// queue. One whose next bytes don't fit gets `503 Service Unavailable` with
     /// `Retry-After`, so the uploads already here can finish. Each such refusal
-    /// also ends the uploads that have run longer than five times
-    /// [`Self::request_body_timeout`] with `408 Request Timeout`, so the next one
-    /// finds room. A budget under the size limit counts as the size limit.
+    /// also ends every upload that hasn't received another hundredth of the size
+    /// limit within five times [`Self::request_body_timeout`] with
+    /// `408 Request Timeout`, so the next one finds room. A budget under the size
+    /// limit counts as the size limit.
     #[must_use]
     pub fn request_body_budget(mut self, budget: NonZeroUsize) -> Self {
         self.request_body_budget = Some(budget);
@@ -102,8 +103,9 @@ impl HostRouterConfig {
     /// (default 60 seconds) before it answers `408 Request Timeout`.
     ///
     /// An upload that keeps sending may take any time while
-    /// [`Self::request_body_budget`] has room. Past five times this timeout, it
-    /// ends with `408` as soon as another upload is refused for lack of budget.
+    /// [`Self::request_body_budget`] has room. When another upload is refused for
+    /// lack of budget, one that hasn't received another hundredth of the size
+    /// limit within five times this timeout ends with `408`.
     ///
     /// The time PHP takes counts from the end of the body, against
     /// [`PoolConfigBuilder::request_timeout`](crate::PoolConfigBuilder::request_timeout).
