@@ -886,6 +886,11 @@ impl ChildWorker {
 
     /// Executes one request and forwards each validated frame to the caller.
     ///
+    /// A caller that drops the receiver of `frames` has lost its client. A
+    /// request not sent yet then stays unsent. A running script goes on to its
+    /// end, and the host discards its answer. An event stream could go on
+    /// forever, so its worker is told that the client left.
+    ///
     /// A worker-initiated host request is not forwarded. It is answered on the
     /// spot, through `sinks.host_port` when the request has one and with
     /// [`HostRefusal::NotSupported`] otherwise, and the worker's next frame is
@@ -896,14 +901,14 @@ impl ChildWorker {
     pub(crate) async fn execute<T, R, F>(
         &mut self,
         request_id: u64,
-        payload: &T,
+        payload: T,
         trace: bool,
         deadline: tokio::time::Instant,
         mut canceled: watch::Receiver<Option<WorkerStopReason>>,
         sinks: RequestSinks<'_, R>,
     ) -> Result<(), RuntimeError>
     where
-        T: Serialize + Sync + ?Sized,
+        T: Serialize,
         R: Fn(u32) -> F,
         F: Future<Output = ()>,
     {
@@ -913,6 +918,9 @@ impl ChildWorker {
             host_port,
             children_ready,
         } = sinks;
+        if frames.is_closed() {
+            return Ok(());
+        }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let request =
             WorkerInputFrame::request(request_id, self.identity, Some(remaining), payload);
@@ -925,16 +933,16 @@ impl ChildWorker {
                     .await?;
                 pending.take()
             };
+            drop(request);
             if let Some(control) = control {
-                control
-                    .send(WorkerRequestControl {
-                        request_id,
-                        identity: self.identity,
-                        input: self.input.clone(),
-                    })
-                    .map_err(|_| RuntimeError::ControlReceiverClosed)?;
+                let _ = control.send(WorkerRequestControl {
+                    request_id,
+                    identity: self.identity,
+                    input: self.input.clone(),
+                });
             }
             let mut sequence = ResponseSequence::new(request_id, self.identity);
+            let mut event_stream = false;
             let mut read_during_call = VecDeque::new();
             while !sequence.is_reusable() {
                 let frame = match read_during_call.pop_front() {
@@ -1033,10 +1041,15 @@ impl ChildWorker {
                     )?;
                     continue;
                 }
-                frames
-                    .send(frame)
-                    .await
-                    .map_err(|_| RuntimeError::ResponseReceiverClosed)?;
+                if let WorkerResponseFrame::Head { headers, .. } = &frame {
+                    event_stream = is_event_stream(headers);
+                }
+                let client_left = frames.send(frame).await.is_err();
+                if client_left && std::mem::take(&mut event_stream) {
+                    self.input
+                        .control(request_id, self.identity, WorkerControlAction::ClientClosed)
+                        .await?;
+                }
             }
             Ok::<_, RuntimeError>(())
         };

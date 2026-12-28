@@ -315,8 +315,6 @@ impl ExitAction {
 pub enum WorkerStopReason {
     /// The worker's request exceeded the request timeout.
     RequestTimeout,
-    /// The client closed the connection before the request completed.
-    ClientClosed,
     /// The host could not forward the worker's response.
     ResponseRefused,
     /// The worker sent an invalid protocol frame.
@@ -350,7 +348,6 @@ impl WorkerStopReason {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::RequestTimeout => "request_timeout",
-            Self::ClientClosed => "client_closed",
             Self::ResponseRefused => "response_refused",
             Self::ProtocolError => "protocol_error",
             Self::MaxRequests => "max_requests",
@@ -373,8 +370,7 @@ impl WorkerStopReason {
             | Self::MemoryLimit { .. }
             | Self::TraceSelectionFailed
             | Self::StartFailed => true,
-            Self::ClientClosed
-            | Self::MaxRequests
+            Self::MaxRequests
             | Self::IdleTimeout
             | Self::RequestedByPhp
             | Self::Roll
@@ -1628,7 +1624,6 @@ mod tests {
     fn a_stop_reason_has_the_same_name_in_facts_and_logs() {
         for reason in [
             WorkerStopReason::RequestTimeout,
-            WorkerStopReason::ClientClosed,
             WorkerStopReason::ResponseRefused,
             WorkerStopReason::ProtocolError,
             WorkerStopReason::MaxRequests,

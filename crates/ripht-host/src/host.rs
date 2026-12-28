@@ -963,6 +963,11 @@ where
     }
 
     /// Projects, admits, dispatches, and completes one dynamic request.
+    ///
+    /// A caller that drops the future gives up the response. A request still
+    /// in the queue then never starts. One a worker runs goes on to its end
+    /// within the request timeout, except an event stream, which stops at its
+    /// next output.
     pub async fn dispatch<Request, Adapter>(
         &self,
         request: Request,
@@ -1073,6 +1078,10 @@ where
         let payload = adapter.project(request)?;
         validate_payload_size(&payload, self.frame_limit)?;
         let (frames_tx, frames_rx) = mpsc::channel(1);
+        let frames = ResponseFrames {
+            receiver: frames_rx,
+            maintenance: self.maintenance.clone(),
+        };
         let (completion_tx, completion_rx) = oneshot::channel();
         let wants_control = require_control || adapter.accepts_control();
         let (worker_control_tx, worker_control_rx) = if wants_control {
@@ -1102,7 +1111,6 @@ where
             admitted: admitted_tx,
         };
 
-        let mut cancellation = CancellationGuard::new(cancel_tx, self.maintenance.clone());
         self.admission
             .send(command)
             .map_err(|_| RuntimeError::SupervisorClosed)?;
@@ -1118,13 +1126,13 @@ where
                         .await
                         .map_err(|_| RuntimeError::SupervisorClosed)??;
 
-                    return Err(RuntimeError::ControlReceiverClosed);
+                    return Err(RuntimeError::SupervisorClosed);
                 }
             };
             if adapter.accepts_control()
                 && let Err(operation) = adapter.control(worker_control.clone())
             {
-                cancellation.refuse_response();
+                cancel_request(&cancel_tx, WorkerStopReason::ResponseRefused);
                 let cleanup = completion_rx
                     .await
                     .map_err(|_| RuntimeError::SupervisorClosed);
@@ -1141,9 +1149,9 @@ where
         }
         Ok(OwnedDispatch {
             adapter: Some(adapter),
-            frames: frames_rx,
+            frames,
             completion: Some(completion_rx),
-            cancellation,
+            cancellation: cancel_tx,
             control,
             observer,
             _request: PhantomData,
@@ -1468,38 +1476,17 @@ fn cancel_request(cancellation: &Cancellation, reason: WorkerStopReason) {
     });
 }
 
-/// Cancels its request when the client's side of it goes away.
-struct CancellationGuard {
-    sender: Cancellation,
+/// The frames of one response. Dropping them before the request ends says that
+/// its client left, which takes the request out of the queue.
+struct ResponseFrames {
+    receiver: mpsc::Receiver<WorkerResponseFrame>,
     maintenance: MaintenanceWake,
-    armed: bool,
 }
 
-impl CancellationGuard {
-    fn new(sender: Cancellation, maintenance: MaintenanceWake) -> Self {
-        Self {
-            sender,
-            maintenance,
-            armed: true,
-        }
-    }
-
-    /// Cancels the request because the host can't use its response.
-    fn refuse_response(&mut self) {
-        cancel_request(&self.sender, WorkerStopReason::ResponseRefused);
-        self.maintenance.notify();
-        self.armed = false;
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for CancellationGuard {
+impl Drop for ResponseFrames {
     fn drop(&mut self) {
-        if self.armed {
-            cancel_request(&self.sender, WorkerStopReason::ClientClosed);
+        if !self.receiver.is_closed() {
+            self.receiver.close();
             self.maintenance.notify();
         }
     }
@@ -1507,9 +1494,9 @@ impl Drop for CancellationGuard {
 
 pub(crate) struct OwnedDispatch<Request, Adapter> {
     adapter: Option<Adapter>,
-    frames: mpsc::Receiver<WorkerResponseFrame>,
+    frames: ResponseFrames,
     completion: Option<oneshot::Receiver<Result<(), RuntimeError>>>,
-    cancellation: CancellationGuard,
+    cancellation: Cancellation,
     control: Option<WorkerRequestControl>,
     observer: Option<AccessObserver>,
     _request: PhantomData<fn(Request)>,
@@ -1521,7 +1508,7 @@ where
     Adapter: RuntimeAdapter<Request>,
 {
     pub(crate) async fn next_frame(&mut self) -> Option<WorkerResponseFrame> {
-        self.frames.recv().await
+        self.frames.receiver.recv().await
     }
 
     pub(crate) fn emit(&mut self, frame: &WorkerResponseFrame) -> Result<(), RuntimeError> {
@@ -1575,7 +1562,6 @@ where
             }
             return Err(error);
         }
-        self.cancellation.disarm();
         let result = self
             .adapter
             .take()
@@ -1593,7 +1579,7 @@ where
     }
 
     pub(crate) async fn abort_cleanup(mut self, operation: RuntimeError) -> RuntimeError {
-        self.cancellation.refuse_response();
+        cancel_request(&self.cancellation, WorkerStopReason::ResponseRefused);
         let result = match self.await_completion().await {
             Ok(()) => operation,
             Err(cleanup) => RuntimeError::Cleanup {

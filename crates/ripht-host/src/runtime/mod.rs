@@ -63,7 +63,7 @@ use ripht_php_protocol::{
     HostCallFailure, HostCallResult, HostDecision, HostRefusal, ProtocolError,
     TRACE_CONFIGURATION_FRAME_LIMIT, TraceSelectionRefusal, WorkerControlAction, WorkerIdentity,
     WorkerInit, WorkerInputFrame, WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity,
-    WorkerStartupFailed, encode_frame_with_limit,
+    WorkerStartupFailed, encode_frame_with_limit, is_event_stream,
 };
 
 mod child;

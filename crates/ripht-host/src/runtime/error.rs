@@ -77,14 +77,11 @@ pub enum RuntimeError {
     WorkerStartupFailed(String),
     /// Request exchange exceeded its deadline.
     RequestTimeout,
-    /// Request execution was canceled by its caller or host shutdown.
+    /// The host canceled the request: it is stopping, or it can't use the
+    /// response.
     RequestCanceled,
     /// A lifecycle deadline cannot be represented by Tokio's monotonic clock.
     DeadlineOverflow(TimeoutPhase),
-    /// The request response receiver was dropped before completion.
-    ResponseReceiverClosed,
-    /// The request control receiver was dropped before handoff.
-    ControlReceiverClosed,
     /// The dedicated worker input owner is no longer available.
     InputWriterClosed,
     /// A new request was submitted before the prior input epoch completed.
@@ -225,12 +222,6 @@ impl std::fmt::Display for RuntimeError {
                     formatter,
                     "{phase:?} deadline exceeds the monotonic clock range"
                 )
-            }
-            Self::ResponseReceiverClosed => {
-                formatter.write_str("worker response receiver closed before completion")
-            }
-            Self::ControlReceiverClosed => {
-                formatter.write_str("worker control receiver closed before handoff")
             }
             Self::InputWriterClosed => formatter.write_str("worker input writer is closed"),
             Self::RequestControlActive => {

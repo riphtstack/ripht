@@ -393,7 +393,7 @@ where
         let result = current
             .execute(
                 request_id,
-                &payload,
+                payload,
                 trace,
                 deadline,
                 canceled,

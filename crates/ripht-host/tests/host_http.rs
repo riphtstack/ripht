@@ -4075,6 +4075,86 @@ async fn an_expected_body_nothing_reads_is_refused_unsent() {
         .expect("runtime shutdown");
 }
 
+#[tokio::test]
+async fn a_client_that_leaves_frees_its_bytes_while_its_script_runs_on() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        start_runtime(
+            config(2, 2, Duration::from_secs(30)),
+            vec![command(&marker), command(&marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let upload = NonZeroUsize::new(1024).expect("body limit");
+    let (address, shutdown, task) = server_with_config(
+        Arc::clone(&runtime),
+        HostRouterConfig::new(upload)
+            .request_body_budget(upload)
+            .response_buffer_budget(NonZeroUsize::new(b"ordinary".len()).expect("budget")),
+    )
+    .await;
+    let answered = async |status: u16| {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !request_body(address, "POST", "/ordinary", &[b'x'; 1024])
+                .await
+                .starts_with(&format!("HTTP/1.1 {status}"))
+            {}
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no request was answered {status}"));
+    };
+    let states = || {
+        let snapshot = runtime.snapshot().expect("host snapshot");
+        snapshot
+            .workers()
+            .iter()
+            .map(|worker| (worker.state, worker.generation.get()))
+            .collect::<Vec<_>>()
+    };
+
+    let mut client = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("connect");
+    client
+        .write_all(
+            b"POST /ordinary-barrier HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1024\r\n\r\n",
+        )
+        .await
+        .expect("request");
+    client.write_all(&[b'x'; 1024]).await.expect("request body");
+    wait_for_marker(&marker, "ordinary_body").await;
+    answered(503).await;
+
+    drop(client);
+    answered(201).await;
+    assert!(
+        states().contains(&(ripht_host::WorkerState::Leased, 1)),
+        "{:?}",
+        states()
+    );
+    signal_marker(&marker, "ordinary_end");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while states() != [(ripht_host::WorkerState::Idle, 1); 2] {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the script didn't end: {:?}", states()));
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
 /// However an upload ends, the bytes it held are free for the next one.
 #[tokio::test]
 async fn uploads_share_a_byte_budget() {
@@ -4286,20 +4366,13 @@ async fn requests_their_clients_abandon_are_logged_as_client_closed() {
 
     let mut waiting = connect().await;
     waiting
-        .write_all(b"GET /await-control HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .write_all(b"GET /ordinary-barrier HTTP/1.1\r\nHost: localhost\r\n\r\n")
         .await
         .expect("request");
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while runtime.snapshot().expect("host snapshot").workers()[0].state
-            != ripht_host::WorkerState::Leased
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the script runs");
+    wait_for_marker(&marker, "ordinary_body").await;
     drop(waiting);
-    let abandoned = wait_for_completion("/await-control", |_| true).await;
+    signal_marker(&marker, "ordinary_end");
+    let abandoned = wait_for_completion("/ordinary-barrier", |_| true).await;
     assert_eq!(
         (
             abandoned.status_code,

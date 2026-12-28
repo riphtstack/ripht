@@ -2,7 +2,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ripht_host::{
     AdmissionError, HostFact, HostRuntime, HostSnapshotChange, PhpResponseEvent, PoolConfig,
@@ -679,34 +679,103 @@ async fn request_deadline_covers_blocked_pipe_write() {
     assert_all_reaped(&marker);
 }
 
+/// Starts `path` on the only worker, leaves, and returns when that was.
+async fn leave(
+    runtime: &Arc<HostRuntime<TestInit, TestRequest>>,
+    path: &str,
+    after: Duration,
+) -> Instant {
+    let client = spawn_dispatch(runtime, path);
+    wait_for_state(runtime, WorkerState::Leased).await;
+    tokio::time::sleep(after).await;
+    client.abort();
+    client.await.expect_err("an aborted client");
+
+    Instant::now()
+}
+
 #[tokio::test]
-async fn dropped_dispatch_reaps_before_replacement() {
+async fn a_request_whose_client_left_times_out_from_its_start() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let timeout = Duration::from_secs(1);
+    let runtime = Arc::new(
+        HostRuntime::start(
+            config(1, 1, 10, timeout, Duration::from_secs(1)),
+            vec![command("normal", &marker)],
+            init("left timeout"),
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let mut facts = runtime.control().subscribe_facts();
+
+    let left = leave(&runtime, "/hang", timeout / 2).await;
+    let reason = loop {
+        if let HostFact::WorkerExited { reason, .. } = facts.receive().await.expect("a fact") {
+            break reason;
+        }
+    };
+
+    assert_eq!(reason, Some(WorkerStopReason::RequestTimeout));
+    assert!(left.elapsed() < timeout, "{:?}", left.elapsed());
+    stop(&runtime).await;
+    assert_all_reaped(&marker);
+}
+
+#[tokio::test]
+async fn a_forced_stop_ends_a_request_whose_client_left() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         HostRuntime::start(
             config(1, 1, 10, Duration::from_secs(30), Duration::from_secs(1)),
             vec![command("normal", &marker)],
-            init("cancel"),
+            init("left stop"),
             resolver(&temp),
         )
         .await
         .expect("runtime"),
     );
-    let task = spawn_dispatch(&runtime, "/hang");
-    wait_for_state(&runtime, WorkerState::Leased).await;
 
-    task.abort();
-    let _ = task.await;
-    wait_for_generation(&runtime, 2).await;
-    assert_eq!(
-        runtime.snapshot().expect("host snapshot").workers()[0]
-            .generation
-            .get(),
-        2
-    );
-    stop(&runtime).await;
+    leave(&runtime, "/hang", Duration::ZERO).await;
+    tokio::time::timeout(Duration::from_secs(10), stop(&runtime))
+        .await
+        .expect("a stop that doesn't wait for the request");
     assert_all_reaped(&marker);
+}
+
+#[tokio::test]
+async fn a_roll_and_a_drain_wait_for_a_request_whose_client_left() {
+    for rolls in [true, false] {
+        let temp = TempDir::new().expect("tempdir");
+        let (runtime, marker) = start_holding(&temp, 1).await;
+        let (client, _) = hold(&runtime, &marker).await;
+        client.abort();
+        client.await.expect_err("an aborted client");
+
+        let replaced: Pin<Box<dyn Future<Output = ()>>> = if rolls {
+            let roll = request_roll(&runtime).await;
+            Box::pin(async move {
+                roll.await.expect("roll");
+            })
+        } else {
+            Box::pin(async {
+                runtime.shutdown(drain()).await.expect("drain");
+            })
+        };
+        let running = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(workers(&runtime)[0].state, WorkerState::Leased);
+            release(&marker);
+        };
+        tokio::join!(replaced, running);
+
+        assert_eq!(workers(&runtime)[0].request_count, 1, "roll: {rolls}");
+        stop(&runtime).await;
+        assert_all_reaped(&marker);
+    }
 }
 
 #[tokio::test]
@@ -940,35 +1009,23 @@ async fn active_worker_rss_breach_waits_for_request_done() {
 }
 
 #[tokio::test]
-async fn queued_cancellation_is_pruned_without_touching_worker() {
+async fn a_queued_request_whose_client_left_never_starts() {
     let temp = TempDir::new().expect("tempdir");
-    let marker = temp.path().join("pids");
-    let runtime = Arc::new(
-        HostRuntime::start(
-            config(1, 1, 10, Duration::from_secs(5), Duration::from_secs(1)),
-            vec![command("normal", &marker)],
-            init("queued cancellation"),
-            resolver(&temp),
-        )
-        .await
-        .expect("runtime"),
-    );
-    let active = spawn_dispatch(&runtime, "/hang");
-    wait_for_state(&runtime, WorkerState::Leased).await;
+    let (runtime, marker) = start_holding(&temp, 1).await;
+    let (held, _) = hold(&runtime, &marker).await;
     let queued = spawn_dispatch(&runtime, "/queued");
     wait_for_queue(&runtime, 1).await;
 
     queued.abort();
-    let _ = queued.await;
+    queued.await.expect_err("an aborted client");
     wait_for_queue(&runtime, 0).await;
-    assert_eq!(
-        runtime.snapshot().expect("host snapshot").workers()[0]
-            .generation
-            .get(),
-        1
-    );
+    release(&marker);
+    held.await.expect("request task").expect("the held request");
+    wait_for_state(&runtime, WorkerState::Idle).await;
+
+    let worker = &workers(&runtime)[0];
+    assert_eq!((worker.generation.get(), worker.request_count), (1, 1));
     stop(&runtime).await;
-    assert!(active.await.expect("active task").is_err());
     assert_all_reaped(&marker);
 }
 
@@ -1689,13 +1746,6 @@ async fn the_exit_line_of_a_worker_says_why_the_host_stopped_it() {
         timed_out.await,
         ["WARN worker 0 stopped reason=request_timeout"]
     );
-
-    let left = exit_lines(1, pool(), "normal", async |runtime, _| {
-        let client = spawn_dispatch(runtime, "/hang");
-        wait_for_state(runtime, WorkerState::Leased).await;
-        client.abort();
-    });
-    assert_eq!(left.await, ["INFO worker 0 stopped reason=client_closed"]);
 
     let refused = exit_lines(1, pool(), "normal", async |runtime, _| {
         runtime

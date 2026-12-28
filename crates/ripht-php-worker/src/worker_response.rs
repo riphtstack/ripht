@@ -24,8 +24,8 @@ use ripht_php_protocol::{
     DEFAULT_FRAME_LIMIT, ProtocolError, TraceFunctionTypes, TraceTypeSet, TraceValueKind,
     WorkerAbortReason, WorkerExecutionMessage, WorkerExecutionReport, WorkerIdentity,
     WorkerMessageLevel, WorkerResponseFrame, WorkerTraceNode, encode_frame_with_limit,
-    ensure_worker_body_frame_size_with_limit, worker_body_frame_chunk_capacity_with_limit,
-    write_frame,
+    ensure_worker_body_frame_size_with_limit, is_event_stream,
+    worker_body_frame_chunk_capacity_with_limit, write_frame,
 };
 use ripht_php_sapi::{
     AbortReason, ExecutionMessage, ExecutionReport, ResponseHeader, ResponseSink, SinkResult,
@@ -640,17 +640,6 @@ fn record_failure<W>(shared: &Shared<W>, error: WorkerResponseError) {
 
 fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, WorkerResponseError> {
     mutex.lock().map_err(|_| WorkerResponseError::StatePoisoned)
-}
-
-fn is_event_stream(headers: &[(String, Vec<u8>)]) -> bool {
-    headers.iter().any(|(name, value)| {
-        name.eq_ignore_ascii_case("content-type")
-            && value
-                .split(|byte| *byte == b';')
-                .next()
-                .map(<[u8]>::trim_ascii)
-                .is_some_and(|mime| mime.eq_ignore_ascii_case(b"text/event-stream"))
-    })
 }
 
 fn worker_report(report: ExecutionReport) -> WorkerExecutionReport {

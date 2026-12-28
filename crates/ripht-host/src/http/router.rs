@@ -895,6 +895,7 @@ pub(super) fn project_response_head(
         ));
     }
 
+    let streaming = is_event_stream(&fields);
     let mut headers = HeaderMap::new();
     let mut content_length = None;
     let mut content_type_seen = false;
@@ -950,12 +951,6 @@ pub(super) fn project_response_head(
         headers.append(name, value);
     }
 
-    let streaming = headers
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .map(str::trim)
-        .is_some_and(|value| value.eq_ignore_ascii_case("text/event-stream"));
     if status == StatusCode::RESET_CONTENT {
         headers.insert(CONTENT_LENGTH, HeaderValue::from(0));
     } else if status == StatusCode::NO_CONTENT || streaming {

@@ -804,6 +804,32 @@ async fn a_request_delivers_a_report_that_a_canceled_wait_began_to_read() {
     assert_eq!(kinds, ["head", "response_end", "request_done"]);
 }
 
+/// This worker answers nothing, so a request it gets ends at the deadline.
+#[tokio::test]
+async fn a_request_whose_client_left_already_is_not_sent_to_the_worker() {
+    let (mut worker, _output) = scripted_worker();
+    let (frames, client) = mpsc::channel(8);
+    let (_cancel, canceled) = watch::channel(None);
+    drop(client);
+
+    worker
+        .execute(
+            7,
+            &(),
+            true,
+            tokio::time::Instant::now() + Duration::from_secs(1),
+            canceled,
+            RequestSinks {
+                frames,
+                control: None,
+                host_port: None,
+                children_ready: |_| std::future::ready(()),
+            },
+        )
+        .await
+        .expect("nothing to run");
+}
+
 /// The call ends only once the report was delivered.
 #[tokio::test]
 async fn a_report_during_a_host_call_is_delivered_at_once() {

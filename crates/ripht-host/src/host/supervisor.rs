@@ -2036,9 +2036,6 @@ fn failure_reason(
     match error {
         RuntimeError::RequestTimeout => Some(WorkerStopReason::RequestTimeout),
         RuntimeError::RequestCanceled => canceled,
-        RuntimeError::ResponseReceiverClosed | RuntimeError::ControlReceiverClosed => {
-            Some(WorkerStopReason::ClientClosed)
-        }
         RuntimeError::Protocol(_) => Some(WorkerStopReason::ProtocolError),
         RuntimeError::Cleanup { operation, .. } => failure_reason(operation, canceled),
         _ => None,
@@ -2985,15 +2982,14 @@ fn flush_pending_spawns<P>(
 
 fn prune_queued<P>(pool: &mut WorkerPool<Work<P>>) {
     let now = tokio::time::Instant::now();
-    for job in pool.remove_queued_if(|job| {
-        job.payload.cancel_tx.borrow().is_some() || now >= job.payload.deadline
-    }) {
-        let error = if job.payload.cancel_tx.borrow().is_some() {
-            RuntimeError::RequestCanceled
-        } else {
-            RuntimeError::RequestTimeout
-        };
-        let _ = job.payload.completion.send(Err(error));
+    // Nobody reads the error of a request whose client left.
+    for job in
+        pool.remove_queued_if(|job| job.payload.frames.is_closed() || now >= job.payload.deadline)
+    {
+        let _ = job
+            .payload
+            .completion
+            .send(Err(RuntimeError::RequestTimeout));
     }
 }
 

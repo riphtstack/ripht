@@ -996,6 +996,20 @@ pub enum WorkerMessageLevel {
     Debug,
 }
 
+/// Whether these response headers announce an event stream
+/// (`Content-Type: text/event-stream`), which is sent as PHP writes it.
+#[must_use]
+pub fn is_event_stream(headers: &[(String, Vec<u8>)]) -> bool {
+    headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("content-type")
+            && value
+                .split(|byte| *byte == b';')
+                .next()
+                .map(<[u8]>::trim_ascii)
+                .is_some_and(|mime| mime.eq_ignore_ascii_case(b"text/event-stream"))
+    })
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 /// One PHP error or diagnostic message captured during request execution.
 pub struct WorkerExecutionMessage {

@@ -13,7 +13,6 @@ use super::{
     reserve_admission,
 };
 use crate::host_call::HostCalls;
-use crate::pool::WorkerStopReason;
 use crate::status::{HostSnapshotOrigin, HostSnapshotPublication};
 use crate::traced_slots::TraceSample;
 use crate::{
@@ -146,15 +145,21 @@ fn a_stopped_listener_finds_its_stop_reason_delivered() {
 }
 
 #[test]
-fn cancellation_records_state_before_coalesced_maintenance_wake() {
-    let (maintenance, mut maintenance_rx) = super::MaintenanceWake::channel();
-    let (sender, receiver) = watch::channel(None);
-    let guard = super::CancellationGuard::new(sender, maintenance);
+fn only_a_client_that_leaves_early_wakes_the_supervisor() {
+    for left_early in [true, false] {
+        let (maintenance, mut wakes) = super::MaintenanceWake::channel();
+        let (sender, receiver) = mpsc::channel(1);
+        let frames = super::ResponseFrames {
+            receiver,
+            maintenance,
+        };
+        let worker = left_early.then_some(sender);
 
-    drop(guard);
+        drop(frames);
 
-    assert_eq!(*receiver.borrow(), Some(WorkerStopReason::ClientClosed));
-    assert_eq!(maintenance_rx.try_recv(), Ok(()));
+        assert_eq!(worker.is_some_and(|worker| worker.is_closed()), left_early);
+        assert_eq!(wakes.try_recv().is_ok(), left_early);
+    }
 }
 
 #[tokio::test]
