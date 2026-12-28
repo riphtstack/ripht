@@ -73,7 +73,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`main.rs` opens it with `App::embedded` in place of `App::discover`:
+`main.rs` opens it with `App::embedded` in place of `App::discover` (requires the `embed` feature, which `serve` enables):
 
 ```rust,no_run
 // src/main.rs

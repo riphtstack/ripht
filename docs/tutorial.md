@@ -141,7 +141,7 @@ HELLO, RUST
 exit status 0
 ```
 
-`input` fills `php://input`, which the script reads first. The same script also reads STDIN, which is how it works under a real `php` in [Ripht as your php](php-command.md).
+`input` fills `php://input`, which the script reads first. The same script also reads STDIN, which is how it works under the `php` command in [Ripht as your `php`](php-command.md).
 
 ## 3. Serve it
 

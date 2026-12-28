@@ -14,7 +14,7 @@
 
 | Capability | Main types | What you get |
 | --- | --- | --- |
-| **Composer project layout** | `App`, `Project`, `ComposerProject` | Package name, PSR-0 / PSR-4 roots, and declared requirements from `composer.json` |
+| **Composer project layout** | `Project`, `ComposerProject` | Package name, PSR-0 / PSR-4 roots, and declared requirements from `composer.json` |
 | **Entrypoints** | `Entrypoints`, `WebEntrypoint`, `ConsoleEntrypoint` | `public/index.php` front controller and console script paths |
 | **`ripht.toml` configuration** | `ConfigBuilder`, `Config`, `ConfigOrigin` | Typed settings plus which layer (default, file, env, override) won |
 | **Layered environment variables** | `EnvVars`, `EnvVarsBuilder`, `Redactor` | Ordered `.env`/override layers without mutating your process environment |
@@ -29,14 +29,13 @@
 use ripht_app::Project;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let app = Project::discover(".")?;
-    let descriptor = app;
+    let project = Project::discover(".")?;
 
-    println!("package: {}", descriptor.composer().package().unwrap_or("<unnamed>"));
-    if let Some(web) = descriptor.entrypoints().web() {
+    println!("package: {}", project.composer().package().unwrap_or("<unnamed>"));
+    if let Some(web) = project.entrypoints().web() {
         println!("public: {}", web.public_root().declared().display());
     }
-    if let Some(console) = descriptor.entrypoints().console() {
+    if let Some(console) = project.entrypoints().console() {
         println!("console: {}", console.script().declared().display());
     }
     Ok(())
