@@ -221,6 +221,8 @@ where
         return finalize_response(is_head, response, observer);
     }
 
+    // The file lookups stay on this thread, like nginx's: on a local disk,
+    // handing them to a blocking thread costs as much as they do.
     let plan = state.runtime.resolve(&serve_request);
     let development = state.runtime.is_development_server();
     let logged = development.then(|| {
@@ -347,7 +349,7 @@ where
         }
         ServePlan::NotFound if development => {
             observer.set_route(route_kind);
-            php_error_page(StatusCode::NOT_FOUND, &uri.to_string())
+            php_error_page(StatusCode::NOT_FOUND, &uri)
         }
         ServePlan::NotFound => {
             observer.set_route(route_kind);
@@ -356,7 +358,7 @@ where
         ServePlan::MethodNotAllowed { allow } => {
             observer.set_route(route_kind);
             let mut response = if development {
-                php_error_page(StatusCode::METHOD_NOT_ALLOWED, &uri.to_string())
+                php_error_page(StatusCode::METHOD_NOT_ALLOWED, &uri)
             } else {
                 text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n")
             };
