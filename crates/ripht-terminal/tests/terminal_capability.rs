@@ -361,7 +361,15 @@ fn color_measurement_is_explicit() {
         ColorCapability::TrueColor
     );
     assert_eq!(
+        resolve_color(Some(OsStr::new("Foot-Direct")), None, false),
+        ColorCapability::TrueColor
+    );
+    assert_eq!(
         resolve_color(Some(OsStr::new("PUTTY-256COLOR")), None, false),
+        ColorCapability::Ansi256
+    );
+    assert_eq!(
+        resolve_color(Some(OsStr::new("putty-256")), None, false),
         ColorCapability::Ansi256
     );
     assert_eq!(
