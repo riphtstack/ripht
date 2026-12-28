@@ -51,13 +51,13 @@ fn main() {
 
 ```rust
 use std::path::Path;
-use ripht_php_ast::{DeclarationQuery, SourceEngine};
+use ripht_php_ast::{DeclarationKind, DeclarationQuery, SourceEngine, VendorScope};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let engine = SourceEngine::builder().build()?;
-    let index = engine.index(Path::new("."), false, None)?;
+    let index = engine.index(Path::new("."), VendorScope::Exclude, None)?;
     let classes = index.query_declarations(&DeclarationQuery {
-        kind: Some("class".to_string()),
+        kind: Some(DeclarationKind::Class),
         ..DeclarationQuery::default()
     });
 

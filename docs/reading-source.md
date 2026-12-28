@@ -12,7 +12,7 @@ use ripht::ast::DeclarationKind;
 
 fn main() -> ripht::Result<()> {
     let index = App::discover("hello")?.index()?;
-    for function in index.declarations(DeclarationKind::Function) {
+    for function in index.declarations_of_kind(DeclarationKind::Function) {
         println!("{}() declared on line {} of {}", function.name, function.span.start_line, function.file.as_deref().unwrap_or("?"));
     }
     for reference in index.references().iter().filter(|reference| reference.name == "greet") {

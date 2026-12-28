@@ -435,6 +435,12 @@ impl DeclarationKind {
     }
 }
 
+impl std::fmt::Display for DeclarationKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 /// A declared PHP class, interface, trait, enum, function, constant, method, or property.
 #[derive(Clone, Debug, Serialize)]
 pub struct DeclarationRecord {

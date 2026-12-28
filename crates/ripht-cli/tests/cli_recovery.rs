@@ -27,7 +27,7 @@ fn global_selection_uses_home_or_the_environment_store() {
     fs::create_dir_all(&project_store).unwrap();
     fs::write(
         project.join("ripht.toml"),
-        "[runtime]\nstore = \"php-builds\"\n",
+        "[build]\nstore = \"php-builds\"\n",
     )
     .unwrap();
     let name = BuildName::parse("cedar").unwrap();
@@ -77,7 +77,7 @@ fn global_selection_uses_home_or_the_environment_store() {
     );
     assert_eq!(
         fs::read_to_string(project.join("ripht.toml")).unwrap(),
-        "[runtime]\nstore = \"php-builds\"\n"
+        "[build]\nstore = \"php-builds\"\n"
     );
     let removal = ripht_command(&project)
         .args(["remove", "cedar", "--json"])

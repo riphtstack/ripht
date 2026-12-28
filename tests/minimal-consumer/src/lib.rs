@@ -95,7 +95,7 @@ pub fn app_error_source(
 #[cfg(feature = "app")]
 /// Accepts lower-level application discovery controls.
 pub fn accepts_app_discovery(
-    _: ripht::app::ProjectDescriptor,
+    _: ripht::app::Project,
     _: ripht::advanced::app::EntrypointPolicy,
     _: ripht::advanced::app::ComposerLocation,
 ) {
@@ -184,7 +184,7 @@ pub fn transformed(app: ripht::App, transform: impl ripht::Transform + 'static) 
 
 #[cfg(feature = "runtime")]
 /// Accepts a provider-neutral runtime manifest.
-pub fn accepts_runtime(_: ripht::runtime::RuntimeProfileMetadata) {}
+pub fn accepts_runtime(_: ripht::runtime::RuntimeProfile) {}
 
 #[cfg(feature = "runtime")]
 /// Accepts the typed PHP extension records of a runtime profile.
@@ -224,11 +224,11 @@ pub fn runtime_error_source(
 pub fn accepts_runtime_build(
     _: ripht::build::RuntimeRecipe,
     _: ripht::build::RuntimeBuildLock,
-    _: ripht::advanced::build::StaticPhpCliPlatformInputs,
+    _: ripht::advanced::build::static_php_cli::PlatformInputs,
 ) {
     let _ = (
         ripht::build::RUNTIME_RECIPE_SCHEMA_VERSION,
-        ripht::build::RESOLVED_BUILD_LOCK_SCHEMA_VERSION,
+        ripht::build::RUNTIME_BUILD_LOCK_SCHEMA_VERSION,
     );
 }
 
@@ -248,13 +248,13 @@ pub fn accepts_runtime_store_read_values(
 #[cfg(feature = "build")]
 /// Accepts the runtime store selection and collection values.
 pub fn accepts_runtime_store_write_values(
-    _: ripht::build::RuntimeGcKeepReason,
-    _: ripht::build::RuntimeGcKept,
-    _: ripht::build::RuntimeGcLeftover,
-    _: ripht::build::RuntimeGcLeftoverOutcome,
-    _: ripht::build::RuntimeGcReport,
-    _: ripht::build::RuntimeSelectDisposition,
-    _: ripht::build::RuntimeSelectOutcome,
+    _: ripht::build::BuildKeepReason,
+    _: ripht::build::KeptBuild,
+    _: ripht::build::CleanLeftover,
+    _: ripht::build::CleanLeftoverOutcome,
+    _: ripht::build::BuildCleanReport,
+    _: ripht::build::BuildSelectDisposition,
+    _: ripht::build::BuildSelectOutcome,
 ) {
 }
 
@@ -262,10 +262,10 @@ pub fn accepts_runtime_store_write_values(
 /// Accepts the runtime store, its lease, options, and error.
 pub fn accepts_runtime_store(
     _: ripht::advanced::build::BuildLease,
-    _: ripht::advanced::build::RuntimeGcOptions,
+    _: ripht::advanced::build::BuildCleanMode,
     _: ripht::advanced::build::BuildStore<fn(&std::path::Path) -> Result<(), std::io::Error>>,
     _: ripht::advanced::build::BuildStoreError<std::io::Error>,
-    _: ripht::advanced::build::RuntimeVerification,
+    _: ripht::advanced::build::BuildVerificationMode,
 ) {
 }
 
@@ -276,7 +276,7 @@ const _: fn(
     ripht::runtime::BuiltExtensions,
     Vec<ripht::build::ResolvedArtifact>,
 ) -> Result<ripht::build::RuntimeBuildLock, ripht::build::RuntimeBuildLockCreateError> =
-    ripht::build::RuntimeBuildLock::new_with_resolved_extensions;
+    ripht::build::RuntimeBuildLock::new;
 
 #[cfg(feature = "build")]
 /// Accepts application bundle values and the extractor through facade-owned paths.
@@ -324,11 +324,11 @@ pub fn accepts_build_contract(
 ) {
 }
 
-#[cfg(feature = "runtime-bundle")]
+#[cfg(feature = "php-build")]
 /// Accepts a runtime bundle without enabling execution.
 pub fn accepts_bundle(_: ripht::PhpBuild) {}
 
-#[cfg(feature = "runtime-bundle")]
+#[cfg(feature = "php-build")]
 /// Loads a bundle and creates its worker command through facade-owned paths.
 pub fn bundle_worker_command(
     path: &std::path::Path,
@@ -336,10 +336,10 @@ pub fn bundle_worker_command(
     ripht::PhpBuild::open(path)?.worker_command(path)
 }
 
-#[cfg(feature = "runtime-bundle")]
+#[cfg(feature = "php-build")]
 /// Accepts the complete bundle support type graph.
 pub fn accepts_bundle_support(
-    _: ripht::advanced::build::GenerateError,
+    _: ripht::advanced::build::LinkPlanGenerateError,
     _: ripht::advanced::runtime::RuntimeError,
     _: ripht::advanced::runtime::WorkerRuntimeIdentity,
     _: ripht::advanced::runtime::WorkerRuntimeIdentityError,
@@ -448,7 +448,7 @@ pub fn inspect_standard_output() -> ripht::terminal::TerminalFacts {
 /// Accepts filesystem observation through the advanced facade.
 pub fn accepts_watch(
     _: &ripht::advanced::watch::FilesystemWatcher,
-    _: ripht::advanced::watch::WatchBatch,
+    _: ripht::advanced::watch::Batch,
 ) {
 }
 
@@ -498,21 +498,21 @@ pub fn accepts_failure(_: ripht::advanced::process::failure::FailureNotice) {}
 #[cfg(all(feature = "serve", unix))]
 /// Accepts all supporting managed-service completion values.
 pub fn accepts_managed_service_support(
-    _: ripht::advanced::serve::managed_service::ManagedServiceCleanupCompletion,
-    _: ripht::advanced::serve::managed_service::ManagedServiceCleanupError,
-    _: ripht::advanced::serve::managed_service::ManagedServiceCompletion,
-    _: ripht::host::ManagedServiceExit,
-    _: ripht::advanced::serve::managed_service::ManagedServiceHealth,
+    _: ripht::advanced::serve::managed_service::CleanupCompletion,
+    _: ripht::advanced::serve::managed_service::CleanupError,
+    _: ripht::advanced::serve::managed_service::Completion,
+    _: ripht::host::Exit,
+    _: ripht::advanced::serve::managed_service::Health,
 ) {
 }
 
 #[cfg(all(feature = "serve", unix))]
 /// Accepts all supporting managed-service outcome values.
 pub fn accepts_managed_service_outcomes(
-    _: ripht::advanced::serve::managed_service::ManagedServiceLaunchError,
-    _: ripht::advanced::serve::managed_service::ManagedServicePhase,
-    _: ripht::host::ManagedServiceRefusal,
-    _: ripht::advanced::serve::managed_service::ManagedServiceWaitError,
+    _: ripht::advanced::serve::managed_service::LaunchError,
+    _: ripht::advanced::serve::managed_service::Phase,
+    _: ripht::host::Refusal,
+    _: ripht::advanced::serve::managed_service::WaitError,
 ) {
 }
 
@@ -554,12 +554,12 @@ pub async fn reserve_endpoint(
 #[cfg(all(feature = "serve", unix))]
 /// Launches a managed service through facade-owned paths.
 pub async fn launch_managed_service(
-    config: ripht::advanced::serve::managed_service::ManagedServiceConfig,
+    config: ripht::advanced::serve::managed_service::Config,
 ) -> Result<
-    ripht::advanced::serve::managed_service::ManagedService,
-    ripht::advanced::serve::managed_service::ManagedServiceLaunchError,
+    ripht::advanced::serve::managed_service::Service,
+    ripht::advanced::serve::managed_service::LaunchError,
 > {
-    ripht::advanced::serve::managed_service::ManagedService::launch(config).await
+    ripht::advanced::serve::managed_service::Service::launch(config).await
 }
 
 #[cfg(all(feature = "serve", unix))]
@@ -568,17 +568,16 @@ pub fn assert_managed_service_wait_output<F>()
 where
     F: std::future::Future<
             Output = Result<
-                ripht::advanced::serve::managed_service::ManagedServiceCompletion,
-                ripht::advanced::serve::managed_service::ManagedServiceWaitError,
+                ripht::advanced::serve::managed_service::Completion,
+                ripht::advanced::serve::managed_service::WaitError,
             >,
         >,
 {
 }
 
 #[cfg(all(feature = "serve", unix))]
-const _: fn() = assert_managed_service_wait_output::<
-    ripht::advanced::serve::managed_service::ManagedServiceWait,
->;
+const _: fn() =
+    assert_managed_service_wait_output::<ripht::advanced::serve::managed_service::Wait>;
 
 #[cfg(feature = "extension")]
 struct Named(&'static str);
@@ -664,7 +663,7 @@ const _: fn(
 const _: fn(&ripht::extension::RegisteredExtensions) -> String =
     ripht::advanced::extension::worker_fingerprint;
 
-#[cfg(any(feature = "serve", feature = "runtime-bundle"))]
+#[cfg(any(feature = "serve", feature = "php-build"))]
 /// Reads the fingerprints of an extension mismatch without naming a leaf crate.
 pub fn extension_mismatch(
     error: &ripht::advanced::runtime::RuntimeError,
@@ -679,7 +678,7 @@ pub fn extension_mismatch(
 
 #[cfg(all(
     feature = "extension",
-    any(feature = "serve", feature = "runtime-bundle")
+    any(feature = "serve", feature = "php-build")
 ))]
 /// Requires a worker to link exactly the native extensions of a registration.
 pub fn expects_extensions(
@@ -691,7 +690,7 @@ pub fn expects_extensions(
     ))
 }
 
-#[cfg(any(feature = "serve", feature = "runtime-bundle"))]
+#[cfg(any(feature = "serve", feature = "php-build"))]
 const _: fn(&ripht::advanced::runtime::WorkerCommand) -> &str =
     ripht::advanced::runtime::WorkerCommand::expected_extension_fingerprint;
 
@@ -746,7 +745,7 @@ const _: fn(
     ripht::advanced::extension::native_functions;
 
 #[cfg(feature = "consumer-contract")]
-const _: fn(ripht_console::session::SessionSocket) = ripht_console::session::console_session;
+const _: fn(ripht_console::session::Socket) = ripht_console::session::serve;
 
 #[cfg(feature = "consumer-contract")]
 /// Accepts the public process, floor, duplex, allocator, and console types a downstream consumer relies on.

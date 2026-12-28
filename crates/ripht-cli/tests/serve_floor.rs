@@ -957,7 +957,7 @@ fn serve_logs_each_startup_step_in_order() {
     let workers = &steps[5..7];
     let slots = workers
         .iter()
-        .map(|worker| worker["slot"].as_u64().unwrap())
+        .map(|worker| worker["slot_id"].as_u64().unwrap())
         .collect::<Vec<_>>();
     let pids = workers
         .iter()

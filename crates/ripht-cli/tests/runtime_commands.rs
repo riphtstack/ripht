@@ -334,7 +334,7 @@ fn builds_uses_the_configured_store_and_a_flag_can_override_it() {
     let config = root.join("ripht.toml");
     let custom = root.join("custom");
     let id = install_unselected_generation(&custom, |tree| write_variant_bundle(tree, "custom"));
-    fs::write(&config, "[runtime]\nstore = 'custom'\n").unwrap();
+    fs::write(&config, "[build]\nstore = 'custom'\n").unwrap();
     let reply = fixture.json(&["builds"], true);
     assert_eq!(reply["data"]["generations"][0]["id"], id.as_str());
     let reply = fixture.json(

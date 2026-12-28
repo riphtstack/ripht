@@ -48,14 +48,14 @@ PHP has to start with the tracer in place, so trace before anything else runs PH
 
 ## Trace a served app
 
-On a served app, `App::trace` applies in every worker, and each traced request arrives as a `HostFact::RequestTrace` on the server's event stream. The same patterns can come from `ripht.toml`, read by `App::load_config()`; `App::trace` wins when both are set:
+On a served app, `App::trace` applies in every worker, and each traced request arrives as a `HostFact::RequestTraced` on the server's event stream. The same patterns can come from `ripht.toml`, read by `App::load_config()`; `App::trace` wins when both are set:
 
 ```toml
 [serve.trace]
 include = ["greet", "json_*"]
 ```
 
-`ServerControl::set_trace_selection` changes the patterns for future requests, with no restart, on workers that started with tracing. To start a server with tracing on and nothing selected yet, use `App::trace(TracePatterns::new())`.
+`ServerControl::set_trace_patterns` changes the patterns for future requests, with no restart, on workers that started with tracing. To start a server with tracing on and nothing selected yet, use `App::trace(TracePatterns::new())`.
 
 ## Trace part of the pool
 
@@ -151,7 +151,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     Ok(HostFact::RequestCompleted(request)) => {
                         println!("{} {} {} {} µs", request.method, request.path, request.status_code, request.duration_ns / 1_000);
                     }
-                    Ok(HostFact::RequestTrace(request)) => {
+                    Ok(HostFact::RequestTraced(request)) => {
                         let names = request.trace.nodes.iter().map(|node| request.trace.names[node.name as usize].as_str());
                         println!("  calls: {}", names.collect::<Vec<_>>().join(", "));
                     }
@@ -256,7 +256,7 @@ The same request line with `--log-format json`:
 |---|---|
 | CLI multi-fiber call tree + `--trace-exclude` (no Rust) | `ripht run --trace='Acme\TraceDemo\*' --trace='PDO*' --trace='json_encode' --trace-exclude='Acme\TraceDemo\Internal\*' crates/ripht/examples/php/trace/bin/report.php` |
 | In-process `App::trace`, span offsets, and `capture_types(true)` | `cargo run -p ripht --features app,run --example trace_in_process` |
-| Served pool (`traced_workers`), W3C `traceparent` sampling, `HostFact::RequestTrace` correlation, and live `set_trace_selection` | `cargo run -p ripht --features serve --example observe_served_traces` |
+| Served pool (`traced_workers`), W3C `traceparent` sampling, `HostFact::RequestTraced` correlation, and live `set_trace_patterns` | `cargo run -p ripht --features serve --example observe_served_traces` |
 | SAPI-level manual `begin_trace_session` / `finish_trace_session` | `cargo run -p ripht-php-sapi --example function_tracing` |
 
 ## Related
