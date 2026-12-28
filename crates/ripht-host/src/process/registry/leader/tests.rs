@@ -11,8 +11,31 @@ fn retire(mut child: Leader) {
 }
 
 #[test]
+fn a_newer_child_with_the_pid_is_neither_signaled_nor_reaped() {
+    let mut child = sleeping();
+    let newer = child.identity;
+
+    child.identity =
+        ProcessIdentity::from_start_token(child.id(), newer.start_token() - 1).unwrap();
+
+    let signaled = child.signal(Recipient::Group, ProcessSignal::Kill).unwrap();
+    let retired = child.retire(cleanup::deadline(), cleanup::retire_group);
+
+    assert_eq!(signaled, ProcessSignalOutcome::Gone);
+
+    assert_eq!(retired.unwrap_err().raw_os_error(), Some(libc::ECHILD));
+
+    assert!(!has_exited(newer).unwrap());
+
+    child.identity = newer;
+
+    retire(child);
+}
+
+#[test]
 fn a_dropped_child_that_other_code_reaped_is_forgotten() {
     let child = sleeping();
+    let identity = child.identity;
     let pid = child.id() as libc::pid_t;
 
     // SAFETY: `pid` is this fixture's unreaped child.
@@ -25,7 +48,7 @@ fn a_dropped_child_that_other_code_reaped_is_forgotten() {
 
     let owned = OwnedGroups::current().unwrap();
 
-    assert!(!owned.lock().leaders.contains(&(pid as u32)));
+    assert!(!owned.lock().leaders.contains(&identity));
 }
 
 /// macOS refuses the signal for a moment while the last member exits.

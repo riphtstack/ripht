@@ -39,7 +39,7 @@ struct OwnedGroups {
 
 #[derive(Default)]
 struct Groups {
-    leaders: HashSet<u32>,
+    leaders: HashSet<ProcessIdentity>,
     /// Launches whose child isn't in `leaders` yet.
     launching: usize,
     exiting: bool,
@@ -117,6 +117,7 @@ impl Drop for Launch {
 pub(super) struct Leader {
     program: OsString,
     child: Child,
+    identity: ProcessIdentity,
     state: State,
 }
 
@@ -143,15 +144,29 @@ impl Leader {
         prepare_child(&mut command);
 
         #[cfg(target_os = "linux")]
-        let child = spawn_from_lasting_thread(command)?;
+        let mut child = spawn_from_lasting_thread(command)?;
         #[cfg(not(target_os = "linux"))]
-        let child = command.spawn()?;
+        let mut child = command.spawn()?;
+        let identity = match unreaped_identity(child.id()) {
+            Ok(identity) => identity,
+            Err(error) => {
+                if pid_has_exited(child.id()).is_ok() {
+                    // SAFETY: the unreaped child reserves its group's number.
+                    unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
 
-        launch.owned.lock().leaders.insert(child.id());
+                    child.wait()?;
+                }
+
+                return Err(io::Error::other(error));
+            }
+        };
+
+        launch.owned.lock().leaders.insert(identity);
 
         Ok(Self {
             program,
             child,
+            identity,
             state: State::Unreaped,
         })
     }
@@ -173,14 +188,8 @@ impl Leader {
         self.child.id()
     }
 
-    /// Also answers for a child that has exited and isn't reaped, which
-    /// [`ProcessIdentity::read`] reports as missing on macOS.
-    pub(super) fn identity(&self) -> Result<ProcessIdentity, ProcessIdentityError> {
-        #[cfg(target_os = "macos")]
-        return unreaped_identity(self.child.id());
-        #[cfg(not(target_os = "macos"))]
-        ProcessIdentity::read(self.id())?
-            .ok_or(ProcessIdentityError::IdentityUnavailable(self.id()))
+    pub(super) fn identity(&self) -> ProcessIdentity {
+        self.identity
     }
 
     pub(super) fn take_output(&mut self) -> io::Result<(ChildStdout, ChildStderr)> {
@@ -198,8 +207,10 @@ impl Leader {
         }
     }
 
+    /// Leaves the child unreaped. Fails with `ECHILD` once other code has reaped
+    /// it, also when its PID names a newer child.
     pub(super) fn has_exited(&self) -> io::Result<bool> {
-        has_exited(self.id())
+        has_exited(self.identity)
     }
 
     pub(super) fn signal(
@@ -271,7 +282,7 @@ impl Leader {
     /// Takes the group out of what `exit` kills.
     fn forget(&self) {
         if let Some(owned) = OwnedGroups::current() {
-            owned.lock().leaders.remove(&self.id());
+            owned.lock().leaders.remove(&self.identity);
         }
     }
 
@@ -300,12 +311,9 @@ impl Leader {
 }
 
 impl Drop for Leader {
-    /// Forgets a child that other code reaped. After [`Leader::retire`] the PID
-    /// may already be a newer leader's.
+    /// Also forgets a child that other code reaped.
     fn drop(&mut self) {
-        if matches!(self.state, State::Unreaped) {
-            self.forget();
-        }
+        self.forget();
     }
 }
 
@@ -395,11 +403,20 @@ fn wait_for_exit(pid: u32) {
     }
 }
 
-/// Whether the child `pid` has exited, leaving it unreaped.
-///
-/// Fails with `ECHILD` when `pid` is no longer this process's child: other
-/// code reaped it, or this is a forked copy of its parent.
-fn has_exited(pid: u32) -> io::Result<bool> {
+fn has_exited(child: ProcessIdentity) -> io::Result<bool> {
+    let exited = pid_has_exited(child.pid().get())?;
+    let is_newer = unreaped_identity(child.pid().get()).is_ok_and(|current| current != child);
+
+    if is_newer {
+        return Err(io::Error::from_raw_os_error(libc::ECHILD));
+    }
+
+    Ok(exited)
+}
+
+/// Fails with `ECHILD` when `pid` is no child of this process: other code reaped
+/// it, or this is a forked copy of its parent.
+fn pid_has_exited(pid: u32) -> io::Result<bool> {
     let mut information = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
     // SAFETY: `information` is writable, and `WNOWAIT` leaves the child to be
     // reaped later.
@@ -420,10 +437,15 @@ fn has_exited(pid: u32) -> io::Result<bool> {
     Ok(unsafe { information.assume_init().si_pid() } != 0)
 }
 
-/// Reads `pid` in the form [`ProcessIdentity::read`] gives it: the start time in
-/// microseconds.
+#[cfg(not(target_os = "macos"))]
+pub(super) fn unreaped_identity(pid: u32) -> Result<ProcessIdentity, ProcessIdentityError> {
+    ProcessIdentity::read(pid)?.ok_or(ProcessIdentityError::IdentityUnavailable(pid))
+}
+
+/// Reads `pid` as [`ProcessIdentity::read`] does, with the start time in
+/// microseconds, and also answers for a child that has exited and isn't reaped.
 #[cfg(target_os = "macos")]
-fn unreaped_identity(pid: u32) -> Result<ProcessIdentity, ProcessIdentityError> {
+pub(super) fn unreaped_identity(pid: u32) -> Result<ProcessIdentity, ProcessIdentityError> {
     /// The `arg` of `PROC_PIDTBSDINFO` that also finds exited processes.
     const INCLUDE_EXITED: u64 = 1;
 
@@ -476,7 +498,7 @@ extern "C" fn kill_groups_at_exit() {
 
             for leader in &groups.leaders {
                 if has_exited(*leader).is_ok() {
-                    let group = *leader as libc::pid_t;
+                    let group = leader.pid().get() as libc::pid_t;
 
                     // SAFETY: the child is unreaped, and `Leader::retire` takes
                     // it out of `leaders` before it reaps it.

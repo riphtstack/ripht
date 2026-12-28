@@ -396,7 +396,7 @@ fn an_exited_child_keeps_its_identity_until_it_is_reaped() {
         .unwrap();
     ending_signal(child.id());
 
-    assert_eq!(child.identity(), Ok(running));
+    assert_eq!(leader::unreaped_identity(child.id()), Ok(running));
 
     child
         .retire(cleanup::deadline(), cleanup::retire_group)

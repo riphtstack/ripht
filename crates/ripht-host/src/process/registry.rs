@@ -589,20 +589,9 @@ impl OwnedProcessRegistry {
             program: specification.program.clone(),
             source,
         })?;
+        let identity = leader.identity();
         let mut pending =
             PendingChild::new(retention::OwnedChild::new(leader, self.retention.clone()));
-        let identity = match pending.child().identity() {
-            Ok(identity) => identity,
-            Err(error) => {
-                return Err(FailedLaunch {
-                    started: Some(Box::new(pending)),
-                    error: ProcessRegistryError::Spawn {
-                        program: specification.program,
-                        source: io::Error::other(error),
-                    },
-                });
-            }
-        };
         let capture = if specification.capture_output {
             match Capture::start(pending.child()) {
                 Ok(capture) => Some(capture),
