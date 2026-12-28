@@ -2745,6 +2745,24 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_script_may_have_its_extension_in_any_letter_case() {
+        let temp = TempDir::new().expect("tempdir");
+        fs::create_dir(temp.path().join("public")).expect("public");
+        fs::write(temp.path().join("public/index.PHP"), "<?php").expect("entry");
+        let config = ResolverConfig {
+            entry: PathBuf::from("public/index.PHP"),
+            ..ResolverConfig::default()
+        };
+        let resolver = ServeResolver::new(temp.path(), &config).expect("resolver");
+
+        let ServePlan::PhpFrontController(plan) = resolver.resolve(&ServeRequest::get("/foo"))
+        else {
+            panic!("expected the front controller");
+        };
+        assert_eq!(plan.script_name, "/index.PHP");
+    }
+
+    #[test]
     fn a_public_root_inside_a_hidden_folder_is_served() {
         for mode in MODES {
             let temp = TempDir::new().expect("tempdir");

@@ -1064,8 +1064,18 @@ mod tests {
             context.router.as_ref().map(|router| router.then_script),
             Some(false)
         );
+    }
 
-        let context = execution_context(&frame(&root, &script)).expect("a production request");
+    #[test]
+    fn a_production_request_runs_a_php_script_in_any_letter_case() {
+        let temp = tempdir().expect("temporary app");
+        let root = temp.path().join("public");
+        fs::create_dir(&root).expect("public directory");
+        let script = root.join("Index.PHP");
+        fs::write(&script, "<?php echo 'ok';").expect("PHP script");
+
+        let context = execution_context(&frame(&root, &script)).expect("execution context");
+
         assert_eq!(context.script_path, dunce::canonicalize(&script).unwrap());
     }
 
