@@ -564,14 +564,11 @@ impl OwnedProcessRegistry {
             });
         }
 
-        let child = command
-            .spawn()
-            .map_err(|source| ProcessRegistryError::Spawn {
-                program: specification.program,
-                source,
-            })?;
-        let mut pending =
-            PendingChild::new(retention::OwnedChild::new(Leader::new(child), retention));
+        let leader = Leader::spawn(&mut command).map_err(|source| ProcessRegistryError::Spawn {
+            program: specification.program,
+            source,
+        })?;
+        let mut pending = PendingChild::new(retention::OwnedChild::new(leader, retention));
         let pid = pending.child().id();
         #[cfg(test)]
         {

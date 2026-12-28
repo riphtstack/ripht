@@ -23,11 +23,21 @@ mod native {
     enum Ending {
         Return,
         Panic,
+        /// `exit` runs no destructor.
+        Exit,
+        /// `exit` while another thread is launching.
+        ExitDuringLaunches,
         Service,
     }
 
     impl Ending {
-        const ALL: &[Self] = &[Self::Return, Self::Panic, Self::Service];
+        const ALL: &[Self] = &[
+            Self::Return,
+            Self::Panic,
+            Self::Exit,
+            Self::ExitDuringLaunches,
+            Self::Service,
+        ];
 
         fn run(self) {
             let registry = OwnedProcessRegistry::default();
@@ -38,6 +48,23 @@ mod native {
                     launch(&registry, TREE);
 
                     panic!("the program fails");
+                }
+                Self::Exit => {
+                    launch(&registry, TREE);
+
+                    std::process::exit(0);
+                }
+                Self::ExitDuringLaunches => {
+                    launch(&registry, TREE);
+
+                    std::thread::spawn(move || {
+                        loop {
+                            let _ =
+                                registry.launch(ProcessLaunchSpec::new("sleep").arguments(["20"]));
+                        }
+                    });
+                    std::thread::sleep(Duration::from_millis(20));
+                    std::process::exit(0);
                 }
                 Self::Service => launch_service(),
             }
