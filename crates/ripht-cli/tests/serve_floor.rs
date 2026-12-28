@@ -1546,6 +1546,44 @@ fn serve_refuses_a_bundle_recording_another_php() {
     );
 }
 
+#[test]
+fn serve_names_the_worker_program_it_cannot_run() {
+    let fixture = Fixture::new();
+    let script = fixture.temp.path().join("worker");
+    fs::write(&script, "#!/ripht/missing-interpreter\n").expect("write worker script");
+    install_current_build(&fixture.store, |build| {
+        support::write_bundle_with_worker_binary(build, &script, PHP_VERSION);
+    });
+    let output = finish_bounded(
+        fixture
+            .ripht(
+                "serve",
+                &["--log-format", "json", "--address", "127.0.0.1:0"],
+            )
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("ripht serve starts"),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let failure = stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|event| event["event"] == "server.error")
+        .unwrap_or_else(|| panic!("no server.error event; stderr:\n{stderr}"));
+    let worker = fs::canonicalize(fixture.store.join("current/worker")).expect("worker path");
+
+    assert!(!output.status.success(), "{failure}");
+    assert_eq!(failure["reason_code"], "serve_worker_failed", "{failure}");
+    assert_eq!(
+        failure["error"],
+        format!(
+            "cannot run {}: No such file or directory (os error 2).",
+            worker.display()
+        ),
+    );
+}
+
 /// `ripht doctor` reports a runtime bundle that records another PHP release as
 /// a failed `php_version` check, and starts no worker.
 #[test]

@@ -298,6 +298,17 @@ pub(super) fn serve_problem(error: &ServeError, selected: &str) -> Problem {
         .next_build(["ripht", "use"])
         .debug(error);
     }
+    if let Some(startup) =
+        std::iter::successors(error.source(), |error| (*error).source()).find(|error| {
+            matches!(
+                error.downcast_ref::<RuntimeError>(),
+                Some(RuntimeError::WorkerStartupFailed(_) | RuntimeError::WorkerNotStarted { .. })
+            )
+        })
+    {
+        return Problem::reported(CliProblemCode::ServeWorkerFailed, format!("{startup}."))
+            .debug(error);
+    }
     if let Some(source) = std::iter::successors(error.source(), |error| (*error).source())
         .find_map(|error| error.downcast_ref::<io::Error>())
     {
@@ -307,17 +318,6 @@ pub(super) fn serve_problem(error: &ServeError, selected: &str) -> Problem {
             "Ripht couldn't start or keep the web server running."
         };
         return Problem::io(CliProblemCode::ServeStartFailed, message, source).debug(error);
-    }
-    if let Some(startup) =
-        std::iter::successors(error.source(), |error| (*error).source()).find(|error| {
-            matches!(
-                error.downcast_ref::<RuntimeError>(),
-                Some(RuntimeError::WorkerStartupFailed(_))
-            )
-        })
-    {
-        return Problem::reported(CliProblemCode::ServeWorkerFailed, format!("{startup}."))
-            .debug(error);
     }
     if is_startup_timeout(error) {
         return Problem::reported(
