@@ -14,9 +14,9 @@
 
 | Capability | Main types | What you get |
 | --- | --- | --- |
-| **Composer project layout** | `App`, `ProjectDescriptor`, `ComposerProject` | Package name, PSR-0 / PSR-4 roots, and declared requirements from `composer.json` |
+| **Composer project layout** | `App`, `Project`, `ComposerProject` | Package name, PSR-0 / PSR-4 roots, and declared requirements from `composer.json` |
 | **Entrypoints** | `Entrypoints`, `WebEntrypoint`, `ConsoleEntrypoint` | `public/index.php` front controller and console script paths |
-| **`ripht.toml` configuration** | `ConfigBuilder`, `RiphtConfig`, `ConfigOrigin` | Typed settings plus which layer (default, file, env, override) won |
+| **`ripht.toml` configuration** | `ConfigBuilder`, `Config`, `ConfigOrigin` | Typed settings plus which layer (default, file, env, override) won |
 | **Layered environment variables** | `EnvVars`, `EnvVarsBuilder`, `Redactor` | Ordered `.env`/override layers without mutating your process environment |
 
 ---
@@ -26,11 +26,11 @@
 ### Discover a Composer project
 
 ```rust,no_run
-use ripht_app::App;
+use ripht_app::Project;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let app = App::discover(".")?;
-    let descriptor = app.descriptor();
+    let app = Project::discover(".")?;
+    let descriptor = app;
 
     println!("package: {}", descriptor.composer().package().unwrap_or("<unnamed>"));
     if let Some(web) = descriptor.entrypoints().web() {

@@ -328,7 +328,7 @@ compile_error!("ripht's serve and php-build features require macOS, Linux, or Wi
 pub use app::App;
 
 #[cfg(feature = "app")]
-pub use ripht_app::RiphtConfig;
+pub use ripht_app::Config;
 
 #[cfg(feature = "ast")]
 pub use ripht_php_ast::SourceEngine;
@@ -354,7 +354,7 @@ pub mod app;
 pub mod config {
     //! Typed `ripht.toml` and `RIPHT_*` configuration with per-key origin tracking.
     //!
-    //! Use [`RiphtConfig`](crate::RiphtConfig) (or [`App::load_config`](crate::App::load_config))
+    //! Use [`Config`](crate::Config) (or [`App::load_config`](crate::App::load_config))
     //! to read settings and inspect [`ConfigOrigin`] to see whether each key came
     //! from a built-in default, `ripht.toml`, an environment variable, the CLI, or
     //! Rust code.

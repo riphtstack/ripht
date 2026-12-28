@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use ripht_app::{
-    App, DiscoveryError, DiscoveryFingerprint, EntrypointPolicy, RequirementScope,
+    DiscoveryError, DiscoveryFingerprint, EntrypointPolicy, Project, RequirementScope,
     discover_entrypoints, locate_composer_from, parse_composer,
 };
 use tempfile::TempDir;
@@ -28,9 +28,9 @@ fn project(composer: &str) -> TempDir {
 }
 
 fn fingerprint(root: &Path) -> DiscoveryFingerprint {
-    let app = App::discover(root).expect("app");
+    let app = Project::discover(root).expect("app");
 
-    app.descriptor().fingerprint().clone()
+    app.fingerprint().clone()
 }
 
 #[test]
@@ -41,13 +41,13 @@ fn discovery_walks_up_to_the_project_root() {
     directory(&nested);
     file(&root, "composer.json", r#"{"name":"acme/app"}"#);
 
-    let app = App::discover(&nested).expect("app");
+    let app = Project::discover(&nested).expect("app");
 
     assert_eq!(
-        app.descriptor().root().path(),
+        app.root().path(),
         root.canonicalize().expect("canonical root")
     );
-    assert_eq!(app.descriptor().composer().package(), Some("acme/app"));
+    assert_eq!(app.composer().package(), Some("acme/app"));
 }
 
 #[test]
@@ -57,14 +57,14 @@ fn a_project_read_at_its_root_is_never_the_one_above() {
     directory(&inner);
 
     assert!(matches!(
-        App::at(&inner),
+        Project::at(&inner),
         Err(DiscoveryError::ReadComposer { path, .. })
             if path == inner.canonicalize().expect("canonical root").join("composer.json")
     ));
 
     file(&inner, "composer.json", r#"{"name":"acme/inner"}"#);
-    let app = App::at(&inner).expect("project at its root");
-    assert_eq!(app.descriptor().composer().package(), Some("acme/inner"));
+    let app = Project::at(&inner).expect("project at its root");
+    assert_eq!(app.composer().package(), Some("acme/inner"));
 }
 
 #[test]
@@ -72,7 +72,7 @@ fn discovery_requires_a_project() {
     let missing = tempfile::tempdir().expect("missing project");
 
     assert!(matches!(
-        App::discover(missing.path()),
+        Project::discover(missing.path()),
         Err(DiscoveryError::ProjectNotFound { path })
             if path == missing.path().canonicalize().expect("canonical directory")
     ));
@@ -85,7 +85,7 @@ fn a_file_is_not_a_project_path() {
     let ordinary_file = root.path().join("ordinary-file");
 
     assert!(matches!(
-        App::discover(&ordinary_file),
+        Project::discover(&ordinary_file),
         Err(DiscoveryError::ProjectPathNotDirectory { path })
             if path == ordinary_file.canonicalize().expect("canonical file")
     ));
@@ -100,7 +100,7 @@ fn nul_project_path_returns_a_typed_failure() {
     let invalid = PathBuf::from(OsString::from_vec(b"/bad\0path".to_vec()));
 
     assert!(matches!(
-        App::discover(&invalid),
+        Project::discover(&invalid),
         Err(DiscoveryError::PathContainsNul { path }) if path == invalid
     ));
 }
@@ -108,7 +108,7 @@ fn nul_project_path_returns_a_typed_failure() {
 #[test]
 fn invalid_composer_json_preserves_the_parse_source() {
     let root = project("{");
-    let error = App::discover(root.path()).expect_err("invalid manifest");
+    let error = Project::discover(root.path()).expect_err("invalid manifest");
 
     assert!(matches!(error, DiscoveryError::InvalidComposer { .. }));
     assert!(std::error::Error::source(&error).is_some());
@@ -118,7 +118,7 @@ fn invalid_composer_json_preserves_the_parse_source() {
 fn invalid_utf8_composer_json_is_a_read_failure() {
     let root = project("{}");
     file(root.path(), "composer.json", b"{\"name\":\"\xff\"}");
-    let error = App::discover(root.path()).expect_err("invalid UTF-8 manifest");
+    let error = Project::discover(root.path()).expect_err("invalid UTF-8 manifest");
 
     assert!(matches!(error, DiscoveryError::ReadComposer { .. }));
     assert!(std::error::Error::source(&error).is_some());
@@ -160,8 +160,8 @@ fn package_and_vendor_metadata_preserve_composer_path_semantics() {
         ),
     ] {
         file(&root, "composer.json", manifest);
-        let app = App::discover(&root).expect("app");
-        let composer = app.descriptor().composer();
+        let app = Project::discover(&root).expect("app");
+        let composer = app.composer();
 
         assert_eq!(composer.package(), expected_package);
         assert_eq!(composer.vendor_directory(), expected_vendor);
@@ -176,11 +176,8 @@ fn package_and_vendor_metadata_preserve_composer_path_semantics() {
             serde_json::to_string(&absolute_vendor).expect("path json")
         ),
     );
-    let app = App::discover(&root).expect("app");
-    assert_eq!(
-        app.descriptor().composer().vendor_directory(),
-        absolute_vendor
-    );
+    let app = Project::discover(&root).expect("app");
+    assert_eq!(app.composer().vendor_directory(), absolute_vendor);
 }
 
 #[test]
@@ -203,8 +200,8 @@ fn composer_source_maps_and_requirements_are_typed() {
         }"#,
     );
 
-    let app = App::discover(root.path()).expect("app");
-    let composer = app.descriptor().composer();
+    let app = Project::discover(root.path()).expect("app");
+    let composer = app.composer();
     let psr0 = composer.autoload().psr0();
     let psr4 = composer.autoload().psr4();
 
@@ -249,8 +246,8 @@ fn composer_preserves_absolute_psr4_declarations() {
         "autoload": { "psr-4": { "Greeter\\": &absolute } }
     });
     let app = project(&manifest.to_string());
-    let app = App::discover(app.path()).expect("app");
-    let path = app.descriptor().composer().autoload().psr4()[0].path();
+    let app = Project::discover(app.path()).expect("app");
+    let path = app.composer().autoload().psr4()[0].path();
 
     assert_eq!(path.declared(), absolute);
     assert_eq!(path.absolute(), absolute);
@@ -269,8 +266,8 @@ fn malformed_optional_composer_shapes_are_ignored() {
         }"#,
     );
 
-    let app = App::discover(root.path()).expect("app");
-    let composer = app.descriptor().composer();
+    let app = Project::discover(root.path()).expect("app");
+    let composer = app.composer();
 
     assert_eq!(composer.package(), None);
     assert_eq!(
@@ -458,8 +455,8 @@ fn descriptors_retain_resolved_entrypoint_targets_after_link_changes() {
     let declared = root.join("bin/console");
     symlink(&inside, &declared).expect("inside link");
 
-    let app = App::discover(&root).expect("app");
-    let descriptor = app.descriptor();
+    let app = Project::discover(&root).expect("app");
+    let descriptor = app;
     let entrypoint = descriptor.entrypoints().console().expect("console");
     let fingerprint = descriptor.fingerprint().clone();
 

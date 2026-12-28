@@ -11,7 +11,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use ripht::advanced::build::{BuildLease, BuildStore, BuildStoreError, LINK_PLAN_SCHEMA_VERSION};
-use ripht::{PhpBuild, PhpBuildError, RiphtConfig};
+use ripht::{Config, PhpBuild, PhpBuildError};
 use ripht_runtime_manifest::{BuildId, BuildName};
 use sha2::{Digest, Sha256};
 
@@ -40,7 +40,7 @@ pub(crate) fn store_failure(
 
 pub(crate) fn install(
     executable: &Path,
-    config: &RiphtConfig,
+    config: &Config,
     announce: bool,
 ) -> Result<Option<BuildLease>, Box<Problem>> {
     let Some(runtime) = locate(executable)? else {

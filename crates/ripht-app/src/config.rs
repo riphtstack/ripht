@@ -17,9 +17,9 @@ mod selection;
 
 pub use selection::PhpSelection;
 
-/// Identifies one setting managed by [`RiphtConfig`].
+/// Identifies one setting managed by [`Config`].
 ///
-/// Pass a `ConfigKey` to [`RiphtConfig::origin`] to inspect which layer
+/// Pass a `ConfigKey` to [`Config::origin`] to inspect which layer
 /// supplied a setting's effective value and which layers it replaced.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
@@ -32,7 +32,7 @@ pub enum ConfigKey {
     /// `RIPHT_APP_FRONT_CONTROLLER`).
     FrontController,
     /// `[build] store` — directory where the project stores PHP runtime
-    /// builds (default: `.ripht/runtime/default`, env override:
+    /// builds (default: none, env override:
     /// `RIPHT_BUILD_STORE`).
     BuildStore,
     /// `[php] build` — PHP build pinned by the project (default: none;
@@ -77,7 +77,7 @@ pub enum ConfigSource {
     /// Explicit command-line flag.
     Cli,
     /// Value passed from Rust code via [`ConfigBuilder::overrides`] or
-    /// [`RiphtConfig::with_php_ini`].
+    /// [`Config::with_php_ini`].
     Builder,
 }
 
@@ -162,7 +162,7 @@ impl fmt::Display for ConfigSourceSite {
 /// Tracks which layer supplied a setting's active value and every earlier
 /// layer it replaced, oldest first.
 ///
-/// Returned by [`RiphtConfig::origin`] and by [`RiphtConfig::php_ini`].
+/// Returned by [`Config::origin`] and by [`Config::php_ini`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConfigOrigin {
     /// The source of the effective setting.
@@ -220,8 +220,6 @@ impl<T> Setting<T> {
 /// [`ConfigBuilder::overrides`].
 ///
 /// Leave fields as `None` (or empty for `php_ini`) to inherit lower layers.
-/// Setting both `front_controller` and `entry_script` in the same
-/// `ConfigOverrides` returns [`ConfigError::ConflictingScripts`].
 ///
 /// Its [`fmt::Debug`] implementation reports only whether each field was set,
 /// never the raw values.
@@ -240,7 +238,7 @@ pub struct ConfigOverrides {
     pub entry_script: Option<PathBuf>,
     /// Runtime build store directory (relative to the invocation directory
     /// unless absolute).
-    pub runtime_store: Option<PathBuf>,
+    pub build_store: Option<PathBuf>,
     /// Listener `host:port` (for example, `"127.0.0.1:8747"`).
     pub address: Option<String>,
     /// Number of PHP worker processes (must be at least `1`).
@@ -263,8 +261,7 @@ impl fmt::Debug for ConfigOverrides {
             .debug_struct("ConfigOverrides")
             .field("public_root", &self.public_root.is_some())
             .field("front_controller", &self.front_controller.is_some())
-            .field("entry_script", &self.entry_script.is_some())
-            .field("runtime_store", &self.runtime_store.is_some())
+            .field("build_store", &self.build_store.is_some())
             .field("address", &self.address.is_some())
             .field("workers", &self.workers.is_some())
             .field("trace_include", &self.trace_include.is_some())
@@ -294,7 +291,7 @@ pub enum ConfigError {
         reason: io::ErrorKind,
     },
     /// A `ripht.toml` file could not be read from disk.
-    #[error("configuration file {file:?} cannot be read ({reason})")]
+    #[error("configuration file {} cannot be read ({reason})", file.display())]
     ReadFile {
         /// Path to the unreadable configuration file.
         file: PathBuf,
@@ -302,7 +299,7 @@ pub enum ConfigError {
         reason: io::ErrorKind,
     },
     /// `ripht.toml` contained a TOML syntax error.
-    #[error("configuration file {file:?} has invalid TOML at {location:?}")]
+    #[error("configuration file {} has invalid TOML at {}", file.display(), format_location(location))]
     MalformedFile {
         /// Path to the malformed configuration file.
         file: PathBuf,
@@ -313,7 +310,7 @@ pub enum ConfigError {
     ///
     /// Unknown keys are rejected rather than silently ignored so typos fail
     /// fast.
-    #[error("configuration file {file:?} has an unknown section or key at {location:?}")]
+    #[error("configuration file {} has an unknown section or key at {}", file.display(), format_location(location))]
     UnknownKey {
         /// Path to the configuration file.
         file: PathBuf,
@@ -323,7 +320,7 @@ pub enum ConfigError {
     /// A top-level section (`[app]`, `[php]`, `[runtime]`, `[serve]`) or
     /// nested table (`[serve.trace]`, `[php.ini]`) was not written as a TOML
     /// table.
-    #[error("configuration section in {file:?} must be a table at {location:?}")]
+    #[error("configuration section in {} must be a table at {}", file.display(), format_location(location))]
     InvalidSection {
         /// Path to the configuration file.
         file: PathBuf,
@@ -333,7 +330,7 @@ pub enum ConfigError {
     /// A recognized setting had the wrong type or failed validation (for
     /// example, `workers = 0`, an invalid `write_timeout` duration, or a
     /// `public` path containing `..`).
-    #[error("invalid configuration value for {key:?} from {site:?}")]
+    #[error("invalid configuration value for {key} from {site}")]
     InvalidValue {
         /// Which setting failed validation.
         key: ConfigKey,
@@ -342,29 +339,25 @@ pub enum ConfigError {
     },
     /// The same `RIPHT_*` environment variable appeared more than once in the
     /// iterator passed to [`ConfigBuilder::environment`].
-    #[error("environment setting for {key:?} was supplied more than once")]
+    #[error("environment setting for {key} was supplied more than once")]
     DuplicateEnvironment {
         /// Which setting was duplicated.
         key: ConfigKey,
     },
     /// The selected front controller does not live inside the selected public
     /// directory.
-    #[error("front controller must be inside the public directory: {front_controller:?}")]
+    #[error("front controller must be inside the public directory: {front_controller}")]
     FrontControllerOutsidePublic {
         /// Where the front controller setting came from, without exposing its value.
         front_controller: ConfigSourceSite,
     },
-    /// Both `front_controller` and `entry_script` were set in the same
-    /// [`ConfigOverrides`] layer.
-    #[error("front controller and entry script cannot be set in the same layer")]
-    ConflictingScripts,
     /// A value under `[php.ini]` was written as a bare number, boolean, or
     /// other non-string TOML type instead of a quoted string.
     ///
     /// `quoted` suggests the corrected TOML entry (for example,
     /// `opcache.enable = "1"`).
     #[error(
-        "configuration file {file:?}: [php.ini] {directive} must be a string at {location:?}; write {quoted}"
+        "configuration file {}: [php.ini] {directive} must be a string at {}; write {quoted}", file.display(), format_location(location)
     )]
     PhpIniNotString {
         /// Path to the configuration file.
@@ -390,7 +383,6 @@ impl ConfigError {
         "config_value_invalid",
         "config_environment_duplicate",
         "config_front_controller_outside_public",
-        "config_scripts_conflict",
         "config_php_ini_not_string",
     ];
 
@@ -405,9 +397,46 @@ impl ConfigError {
             Self::InvalidValue { .. } => "config_value_invalid",
             Self::DuplicateEnvironment { .. } => "config_environment_duplicate",
             Self::FrontControllerOutsidePublic { .. } => "config_front_controller_outside_public",
-            Self::ConflictingScripts => "config_scripts_conflict",
             Self::PhpIniNotString { .. } => "config_php_ini_not_string",
         }
+    }
+}
+
+impl fmt::Display for ConfigKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::PublicRoot => "[app] public",
+            Self::FrontController => "[app] front_controller",
+            Self::BuildStore => "[build] store",
+            Self::PhpBuild => "[php] build",
+            Self::Address => "[serve] address",
+            Self::Workers => "[serve] workers",
+            Self::TraceInclude => "[serve.trace] include",
+            Self::TraceExclude => "[serve.trace] exclude",
+            Self::WriteTimeout => "[serve] write_timeout",
+        })
+    }
+}
+
+impl fmt::Display for SourceLocation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}:{}", self.line, self.column)
+    }
+}
+
+impl fmt::Display for ConfigDirectory {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Application => "application root",
+            Self::Invocation => "working directory",
+        })
+    }
+}
+
+fn format_location(location: &Option<SourceLocation>) -> String {
+    match location {
+        Some(location) => format!("line {location}"),
+        None => "unknown location".to_string(),
     }
 }
 
@@ -423,7 +452,7 @@ pub enum ConfigDirectory {
 /// Validated, immutable `ripht.toml` configuration for one PHP application,
 /// together with source history for every setting.
 ///
-/// `RiphtConfig` holds Ripht's own serving and runtime settings—separate from
+/// `Config` holds Ripht's own serving and runtime settings—separate from
 /// the `.env` variables your PHP code reads with `getenv()` (see
 /// [`EnvVars`](crate::EnvVars)).
 ///
@@ -435,7 +464,7 @@ pub enum ConfigDirectory {
 /// | `[app] front_controller` | `public/index.php` | `RIPHT_APP_FRONT_CONTROLLER` | PHP script answering non-file requests (moves to `<public>/index.php` automatically if only `public` changes) |
 /// | `[php] build` | none | `RIPHT_PHP_BUILD` (via [`PhpSelection::resolve`]) | Pinned PHP build name or ID |
 /// | `[php.ini]` | none | — | Startup PHP INI directives (all values must be TOML strings) |
-/// | `[build] store` | `.ripht/runtime/default` | `RIPHT_BUILD_STORE` | Directory holding project PHP runtime builds |
+/// | `[build] store` | none | `RIPHT_BUILD_STORE` | Directory holding project PHP runtime builds |
 /// | `[serve] address` | `127.0.0.1:8747` | `RIPHT_SERVE_ADDRESS` | Listener `host:port` |
 /// | `[serve] workers` | `1` | `RIPHT_SERVE_WORKERS` | Number of PHP workers (must be >= 1) |
 /// | `[serve] write_timeout` | unset | `RIPHT_SERVE_WRITE_TIMEOUT` | Stalled connection write timeout (for example, `"30s"`) |
@@ -453,7 +482,7 @@ pub enum ConfigDirectory {
 /// take effect) and override `php.ini`, `PHPRC`, and `PHP_INI_SCAN_DIR`.
 /// Command-line `-d NAME=VALUE` entries ([`ConfigBuilder::cli`]) override both
 /// `[php.ini]` and Rust entries ([`ConfigBuilder::overrides`] /
-/// [`RiphtConfig::with_php_ini`]).
+/// [`Config::with_php_ini`]).
 ///
 /// # Precedence and provenance
 ///
@@ -512,14 +541,14 @@ pub enum ConfigDirectory {
 /// # }
 /// ```
 #[derive(Clone)]
-pub struct RiphtConfig {
+pub struct Config {
     app_root: PathBuf,
     config_file: Option<PathBuf>,
     public: Setting<PathBuf>,
     front_controller: Setting<PathBuf>,
-    runtime_store: Setting<PathBuf>,
+    build_store: Setting<Option<PathBuf>>,
     php_build: Setting<Option<String>>,
-    runtime_store_path: PathBuf,
+    build_store_path: Option<PathBuf>,
     address: Setting<String>,
     workers: Setting<NonZeroU32>,
     trace_include: Setting<Vec<String>>,
@@ -528,13 +557,13 @@ pub struct RiphtConfig {
     php_ini: Vec<(String, Setting<String>)>,
 }
 
-impl fmt::Debug for RiphtConfig {
+impl fmt::Debug for Config {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("RiphtConfig")
+            .debug_struct("Config")
             .field("public", &self.public.origin)
             .field("front_controller", &self.front_controller.origin)
-            .field("runtime_store", &self.runtime_store.origin)
+            .field("runtime_store", &self.build_store.origin)
             .field("php_build", &self.php_build.origin)
             .field("address", &self.address.origin)
             .field("workers", &self.workers.origin)
@@ -553,13 +582,13 @@ impl fmt::Debug for RiphtConfig {
     }
 }
 
-impl RiphtConfig {
+impl Config {
     /// Loads `ripht.toml` for `path` (searching upward through parent
     /// directories up to the user's home directory) and applies any `RIPHT_*`
     /// variables from the current process environment.
     ///
     /// For deterministic tests or explicit CLI/Rust overrides, use
-    /// [`RiphtConfig::builder`] or [`ConfigBuilder::new`].
+    /// [`Config::builder`] or [`ConfigBuilder::new`].
     ///
     /// # Errors
     ///
@@ -607,8 +636,8 @@ impl RiphtConfig {
     /// If `[build] store` is relative, it is resolved against the directory
     /// containing the `ripht.toml` file that set it, or against the invocation
     /// directory otherwise.
-    pub fn runtime_store_path(&self) -> &Path {
-        &self.runtime_store_path
+    pub fn build_store(&self) -> Option<&Path> {
+        self.build_store_path.as_deref()
     }
 
     /// Returns the HTTP listener `host:port` string (default:
@@ -679,7 +708,7 @@ impl RiphtConfig {
         match key {
             ConfigKey::PublicRoot => &self.public.origin,
             ConfigKey::FrontController => &self.front_controller.origin,
-            ConfigKey::BuildStore => &self.runtime_store.origin,
+            ConfigKey::BuildStore => &self.build_store.origin,
             ConfigKey::PhpBuild => &self.php_build.origin,
             ConfigKey::Address => &self.address.origin,
             ConfigKey::Workers => &self.workers.origin,
@@ -690,7 +719,7 @@ impl RiphtConfig {
     }
 }
 
-/// Assembles a [`RiphtConfig`] from defaults, `ripht.toml`, `RIPHT_*`
+/// Assembles a [`Config`] from defaults, `ripht.toml`, `RIPHT_*`
 /// environment variables, CLI flags, and Rust overrides.
 ///
 /// Nothing touches the process environment unless you pass
@@ -802,7 +831,7 @@ impl ConfigBuilder {
     }
 
     /// Resolves and validates every layer, returning an immutable
-    /// [`RiphtConfig`].
+    /// [`Config`].
     ///
     /// # Errors
     ///
@@ -810,7 +839,7 @@ impl ConfigBuilder {
     /// configuration file is unreadable or invalid, an unknown key appears, or
     /// any setting fails validation (including a front controller outside the
     /// public directory).
-    pub fn build(self) -> Result<RiphtConfig, ConfigError> {
+    pub fn build(self) -> Result<Config, ConfigError> {
         self.build_config(false)
     }
 
@@ -825,21 +854,21 @@ impl ConfigBuilder {
     ///
     /// Returns a [`ConfigError`] if directories cannot be resolved or the
     /// `[php]` / `[runtime]` sections are invalid.
-    pub fn build_php_selection(mut self) -> Result<RiphtConfig, ConfigError> {
+    pub fn build_php_selection(mut self) -> Result<Config, ConfigError> {
         self.environment
             .retain(|(key, _)| environment_key(key) == Some(ConfigKey::BuildStore));
         self.cli = ConfigOverrides {
-            runtime_store: self.cli.runtime_store,
+            build_store: self.cli.build_store,
             ..ConfigOverrides::default()
         };
         self.builder = ConfigOverrides {
-            runtime_store: self.builder.runtime_store,
+            build_store: self.builder.build_store,
             ..ConfigOverrides::default()
         };
         self.build_config(true)
     }
 
-    fn build_config(mut self, php_selection_only: bool) -> Result<RiphtConfig, ConfigError> {
+    fn build_config(mut self, php_selection_only: bool) -> Result<Config, ConfigError> {
         let invocation_dir = resolve_directory(&self.invocation_dir, ConfigDirectory::Invocation)?;
         let app_path = resolve_from(&invocation_dir, &self.app_root);
         let app_root = if app_path == invocation_dir {
@@ -860,7 +889,7 @@ impl ConfigBuilder {
             })?;
             let file = parse_file(&contents, path, php_selection_only)?;
             settings.apply_file(file, path)?;
-            settings.validate_paths()?;
+            settings.ensure_valid_paths()?;
         }
 
         settings.apply_environment(self.environment)?;
@@ -869,30 +898,32 @@ impl ConfigBuilder {
         settings.apply_overrides(self.builder, ConfigSource::Builder)?;
         // `-d` wins over Rust entries, as php-cli puts it over php.ini.
         settings.apply_php_ini(cli_php_ini, ConfigSource::Cli);
-        settings.validate_paths()?;
+        settings.ensure_valid_paths()?;
 
-        let runtime_store_path = if settings.runtime_store.value.is_absolute() {
-            settings.runtime_store.value.clone()
-        } else {
-            let base = settings
-                .runtime_store
-                .origin
-                .winner
-                .file
-                .as_ref()
-                .and_then(|file| file.parent())
-                .unwrap_or(&invocation_dir);
-            base.join(&settings.runtime_store.value)
-        };
+        let build_store_path = settings.build_store.value.as_ref().map(|value| {
+            if value.is_absolute() {
+                value.clone()
+            } else {
+                let base = settings
+                    .build_store
+                    .origin
+                    .winner
+                    .file
+                    .as_ref()
+                    .and_then(|file| file.parent())
+                    .unwrap_or(&invocation_dir);
+                base.join(value)
+            }
+        });
 
-        Ok(RiphtConfig {
+        Ok(Config {
             app_root,
             config_file: path,
             public: settings.public,
             front_controller: settings.front_controller,
-            runtime_store: settings.runtime_store,
+            build_store: settings.build_store,
             php_build: settings.php_build,
-            runtime_store_path,
+            build_store_path,
             address: settings.address,
             workers: settings.workers,
             trace_include: settings.trace_include,
@@ -906,7 +937,7 @@ impl ConfigBuilder {
 struct Settings {
     public: Setting<PathBuf>,
     front_controller: Setting<PathBuf>,
-    runtime_store: Setting<PathBuf>,
+    build_store: Setting<Option<PathBuf>>,
     php_build: Setting<Option<String>>,
     address: Setting<String>,
     workers: Setting<NonZeroU32>,
@@ -921,7 +952,7 @@ impl Default for Settings {
         Self {
             public: Setting::new(PathBuf::from("public")),
             front_controller: Setting::new(PathBuf::from("public/index.php")),
-            runtime_store: Setting::new(PathBuf::from(".ripht/runtime/default")),
+            build_store: Setting::new(None),
             php_build: Setting::new(None),
             address: Setting::new(String::from("127.0.0.1:8747")),
             workers: Setting::new(NonZeroU32::MIN),
@@ -940,7 +971,7 @@ impl Settings {
             match setting.value {
                 FileValue::Public(value) => self.set_public(value, site)?,
                 FileValue::FrontController(value) => self.set_front_controller(value, site)?,
-                FileValue::BuildStore(value) => self.set_runtime_store(value, site)?,
+                FileValue::BuildStore(value) => self.set_build_store(value, site)?,
                 FileValue::PhpBuild(value) => self.php_build.replace(Some(value), site),
                 FileValue::Address(value) => self.set_address(value, site)?,
                 FileValue::Workers(value) => self.set_workers(value, site)?,
@@ -975,7 +1006,7 @@ impl Settings {
                 ConfigKey::FrontController => {
                     self.set_front_controller(PathBuf::from(value), site)?
                 }
-                ConfigKey::BuildStore => self.set_runtime_store(PathBuf::from(value), site)?,
+                ConfigKey::BuildStore => self.set_build_store(PathBuf::from(value), site)?,
                 ConfigKey::PhpBuild => unreachable!("PHP selection resolves its own override"),
                 ConfigKey::Address => {
                     self.set_address(os_string(value, ConfigKey::Address, &site)?, site)?
@@ -1010,10 +1041,6 @@ impl Settings {
         overrides: ConfigOverrides,
         source: ConfigSource,
     ) -> Result<(), ConfigError> {
-        if overrides.front_controller.is_some() && overrides.entry_script.is_some() {
-            return Err(ConfigError::ConflictingScripts);
-        }
-
         let site = ConfigSourceSite::new(source);
         if let Some(value) = overrides.public_root {
             self.set_public(value, site.clone())?;
@@ -1021,15 +1048,8 @@ impl Settings {
         if let Some(value) = overrides.front_controller {
             self.set_front_controller(value, site.clone())?;
         }
-        if let Some(value) = overrides.entry_script {
-            if !valid_script_path(&value) {
-                return Err(invalid(ConfigKey::FrontController, &site));
-            }
-            let script = normalized_relative_path(&self.public.value.join(value));
-            self.set_front_controller(script, site.clone())?;
-        }
-        if let Some(value) = overrides.runtime_store {
-            self.set_runtime_store(value, site.clone())?;
+        if let Some(value) = overrides.build_store {
+            self.set_build_store(value, site.clone())?;
         }
         if let Some(value) = overrides.address {
             self.set_address(value, site.clone())?;
@@ -1063,7 +1083,7 @@ impl Settings {
     }
 
     fn set_public(&mut self, value: PathBuf, site: ConfigSourceSite) -> Result<(), ConfigError> {
-        if !valid_relative_path(&value) {
+        if !is_valid_relative_path(&value) {
             return Err(invalid(ConfigKey::PublicRoot, &site));
         }
         let value = normalized_relative_path(&value);
@@ -1079,7 +1099,7 @@ impl Settings {
         value: PathBuf,
         site: ConfigSourceSite,
     ) -> Result<(), ConfigError> {
-        if !valid_script_path(&value) {
+        if !is_valid_script_path(&value) {
             return Err(invalid(ConfigKey::FrontController, &site));
         }
         self.front_controller
@@ -1087,7 +1107,7 @@ impl Settings {
         Ok(())
     }
 
-    fn set_runtime_store(
+    fn set_build_store(
         &mut self,
         value: PathBuf,
         site: ConfigSourceSite,
@@ -1095,12 +1115,12 @@ impl Settings {
         if value.as_os_str().is_empty() || value.as_os_str().as_encoded_bytes().contains(&0) {
             return Err(invalid(ConfigKey::BuildStore, &site));
         }
-        self.runtime_store.replace(value, site);
+        self.build_store.replace(Some(value), site);
         Ok(())
     }
 
     fn set_address(&mut self, value: String, site: ConfigSourceSite) -> Result<(), ConfigError> {
-        if !valid_address(&value) {
+        if !is_valid_address(&value) {
             return Err(invalid(ConfigKey::Address, &site));
         }
         self.address.replace(value, site);
@@ -1120,7 +1140,7 @@ impl Settings {
         value: Vec<String>,
         site: ConfigSourceSite,
     ) -> Result<(), ConfigError> {
-        if !valid_trace_patterns(&value) {
+        if !is_valid_trace_patterns(&value) {
             return Err(invalid(ConfigKey::TraceInclude, &site));
         }
         self.trace_include.replace(value, site);
@@ -1132,7 +1152,7 @@ impl Settings {
         value: Vec<String>,
         site: ConfigSourceSite,
     ) -> Result<(), ConfigError> {
-        if !valid_trace_patterns(&value) {
+        if !is_valid_trace_patterns(&value) {
             return Err(invalid(ConfigKey::TraceExclude, &site));
         }
         self.trace_exclude.replace(value, site);
@@ -1154,7 +1174,7 @@ impl Settings {
         Ok(())
     }
 
-    fn validate_paths(&self) -> Result<(), ConfigError> {
+    fn ensure_valid_paths(&self) -> Result<(), ConfigError> {
         let script = if self.public.value == Path::new(".") {
             Some(self.front_controller.value.as_path())
         } else {
@@ -1163,7 +1183,7 @@ impl Settings {
                 .strip_prefix(&self.public.value)
                 .ok()
         };
-        if !script.is_some_and(valid_script_path) {
+        if !script.is_some_and(is_valid_script_path) {
             return Err(ConfigError::FrontControllerOutsidePublic {
                 front_controller: self.front_controller.origin.winner.clone(),
             });
@@ -1527,25 +1547,25 @@ pub fn parse_duration(value: &str) -> Option<Duration> {
     }
 }
 
-fn valid_trace_patterns(patterns: &[String]) -> bool {
+fn is_valid_trace_patterns(patterns: &[String]) -> bool {
     patterns
         .iter()
         .all(|pattern| !pattern.is_empty() && !pattern.contains('\0'))
 }
 
-fn valid_relative_path(path: &Path) -> bool {
+fn is_valid_relative_path(path: &Path) -> bool {
     let bytes = path.as_os_str().as_encoded_bytes();
     !bytes.contains(&0)
         && !bytes.contains(&b'\\')
-        && !windows_drive_prefix(bytes)
+        && !has_windows_drive_prefix(bytes)
         && !path.as_os_str().is_empty()
         && path
             .components()
             .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
 }
 
-fn valid_script_path(path: &Path) -> bool {
-    valid_relative_path(path)
+fn is_valid_script_path(path: &Path) -> bool {
+    is_valid_relative_path(path)
         && path
             .components()
             .any(|component| matches!(component, Component::Normal(_)))
@@ -1570,7 +1590,7 @@ fn normalized_relative_path(path: &Path) -> PathBuf {
     }
 }
 
-fn valid_address(address: &str) -> bool {
+fn is_valid_address(address: &str) -> bool {
     let Some((host, port)) = address.rsplit_once(':') else {
         return false;
     };
@@ -1589,7 +1609,7 @@ fn valid_address(address: &str) -> bool {
         && port.parse::<u16>().is_ok()
 }
 
-fn windows_drive_prefix(bytes: &[u8]) -> bool {
+fn has_windows_drive_prefix(bytes: &[u8]) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 

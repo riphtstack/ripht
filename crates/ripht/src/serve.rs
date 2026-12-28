@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ripht_app::{ApplicationPlan, PlanError, RiphtConfig, WebEntrypoint};
+use ripht_app::{ApplicationPlan, Config, PlanError, WebEntrypoint};
 use ripht_host::{
     DynamicRequest, HeldStreams, HostCalls, HostRouterConfig, PhpBuild, PhpBuildError,
     PhpRequestPayload, PhpResponseEvent, PoolConfig, ResolverConfig, RouteMount, RuntimeAdapter,
@@ -122,7 +122,7 @@ impl ServeBuilder {
         let (php_ini, write_timeout) = match &application {
             ServeApplication::Plan(plan) => (
                 php_ini::entries(plan.config(), &[]),
-                plan.config().and_then(RiphtConfig::write_timeout),
+                plan.config().and_then(Config::write_timeout),
             ),
             ServeApplication::Directory(_) => (Vec::new(), None),
         };
@@ -151,13 +151,13 @@ impl ServeBuilder {
         }
     }
 
-    /// Applies `config`'s PHP INI entries ([`RiphtConfig::php_ini`]) to every
+    /// Applies `config`'s PHP INI entries ([`Config::php_ini`]) to every
     /// worker at startup, replacing any entries from the application plan.
     ///
     /// If PHP does not recognize a directive name, worker startup fails with an
     /// error naming both the directive and its source.
     #[must_use]
-    pub fn php_ini(mut self, config: &RiphtConfig) -> Self {
+    pub fn php_ini(mut self, config: &Config) -> Self {
         self.php_ini = php_ini::entries(Some(config), &[]);
         self
     }
@@ -1448,14 +1448,11 @@ impl RuntimeAdapter<DynamicRequest> for StandardPhpAdapter {
 }
 
 fn resolver_config(application: &ApplicationPlan) -> Result<ResolverConfig, ServeError> {
-    project_resolver_config(
-        application.config(),
-        application.descriptor().entrypoints().web(),
-    )
+    project_resolver_config(application.config(), application.project().entrypoints().web())
 }
 
 fn project_resolver_config(
-    config: Option<&RiphtConfig>,
+    config: Option<&Config>,
     web: Option<&WebEntrypoint>,
 ) -> Result<ResolverConfig, ServeError> {
     let (public_root, entry) = match config {
@@ -2120,7 +2117,7 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddrV4};
     use std::path::Path;
 
-    use ripht_app::{App, RuntimeIdentity};
+    use ripht_app::{Project, RuntimeIdentity};
 
     use super::*;
 
@@ -2201,7 +2198,7 @@ mod tests {
 
     fn application_plan() -> ApplicationPlan {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/project");
-        let app = App::discover(fixture).expect("application fixture");
+        let app = Project::discover(fixture).expect("application fixture");
         let env_vars = crate::EnvVars::builder().values(
             "test",
             [

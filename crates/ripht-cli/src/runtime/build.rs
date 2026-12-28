@@ -146,7 +146,7 @@ impl Session {
             ))
         })?;
         let interpreter = match &selected {
-            PhpSelection::Builtin { .. } => launcher,
+            PhpSelection::ExplicitBuiltin | PhpSelection::FallbackBuiltin => launcher,
             PhpSelection::Environment(lease)
             | PhpSelection::Project { build: lease, .. }
             | PhpSelection::GlobalDefault(lease) => lease.worker(),

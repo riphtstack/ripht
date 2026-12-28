@@ -21,7 +21,7 @@ use ripht_runtime_manifest::{
 use serde::Serialize;
 
 use crate::locations::{
-    global_runtime_store_path, home_problem, resolve_php_config, ripht_home, runtime_store_path,
+    global_build_store, home_problem, resolve_php_config, ripht_home, runtime_store_path,
     settings_problem,
 };
 use crate::prefix_store::Store;
@@ -57,7 +57,7 @@ pub(crate) fn select(
         )));
     }
     let (project, store_root) = if args.global {
-        let root = global_runtime_store_path()
+        let root = global_build_store()
             .and_then(|store| {
                 store.ok_or_else(|| io::Error::other("Cannot find your home directory."))
             })
@@ -65,7 +65,7 @@ pub(crate) fn select(
         (None, root)
     } else {
         let mut overrides = ConfigOverrides::default();
-        overrides.runtime_store = args.options.runtime_store;
+        overrides.build_store = args.options.runtime_store;
         let config = resolve_php_config(Path::new("."), config_file, overrides)
             .map_err(|error| failed(settings_problem(error.as_ref())))?;
         let root = runtime_store_path(&config).map_err(|error| failed(home_problem(&error)))?;

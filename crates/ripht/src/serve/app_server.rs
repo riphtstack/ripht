@@ -662,7 +662,7 @@ impl AppServer {
             self.app
                 .config
                 .as_ref()
-                .and_then(ripht_app::RiphtConfig::write_timeout)
+                .and_then(ripht_app::Config::write_timeout)
         });
 
         match self.source {

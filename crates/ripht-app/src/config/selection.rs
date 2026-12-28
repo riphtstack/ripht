@@ -4,27 +4,26 @@
 use std::ffi::OsStr;
 use std::path::PathBuf;
 
-use super::{ConfigError, ConfigKey, ConfigSourceSite, RiphtConfig, invalid};
+use super::{Config, ConfigError, ConfigKey, ConfigSourceSite, invalid};
 
 /// Which PHP build will run an application and which layer selected it.
 ///
 /// Produced by [`PhpSelection::resolve`], which checks sources in precedence
 /// order:
 /// 1. `RIPHT_PHP_BUILD` environment variable ([`PhpSelection::Environment`],
-///    or [`PhpSelection::Builtin`] with `explicit: true` when set to
-///    `"builtin"`).
+///    or [`PhpSelection::ExplicitBuiltin`] when set to `"builtin"`).
 /// 2. `[php] build` pinned in `ripht.toml` ([`PhpSelection::Project`]).
 /// 3. The user's global default build ([`PhpSelection::GlobalDefault`]).
 /// 4. The PHP linked directly into the running binary
-///    ([`PhpSelection::Builtin`] with `explicit: false`).
+///    ([`PhpSelection::FallbackBuiltin`]).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PhpSelection<T> {
-    /// The PHP runtime linked directly into the running executable.
-    Builtin {
-        /// `true` when `RIPHT_PHP_BUILD=builtin` explicitly asked for it;
-        /// `false` when it was chosen as the fallback.
-        explicit: bool,
-    },
+    /// The PHP runtime linked directly into the running executable, chosen
+    /// explicitly via `RIPHT_PHP_BUILD=builtin`.
+    ExplicitBuiltin,
+    /// The PHP runtime linked directly into the running executable, chosen
+    /// as the fallback when no build is pinned or defaulted.
+    FallbackBuiltin,
     /// A PHP build selected by the `RIPHT_PHP_BUILD` environment variable.
     Environment(T),
     /// A PHP build pinned under `[php] build` in `ripht.toml`.
@@ -64,7 +63,7 @@ impl<T> PhpSelection<T> {
     ///     |id| Ok::<_, ConfigError>(id.to_owned()),
     ///     || Ok(Some(String::from("8.5-default"))),
     /// )?;
-    /// assert_eq!(selected, PhpSelection::Builtin { explicit: true });
+    /// assert_eq!(selected, PhpSelection::ExplicitBuiltin);
     ///
     /// // Without RIPHT_PHP_BUILD or a project pin, the per-user default wins:
     /// let selected = PhpSelection::resolve(
@@ -84,7 +83,7 @@ impl<T> PhpSelection<T> {
     /// `environment` is empty, whitespace-only, or not valid UTF-8, or returns
     /// any error produced by `resolve_build` or `default_build`.
     pub fn resolve<E: From<ConfigError>>(
-        config: &RiphtConfig,
+        config: &Config,
         environment: Option<&OsStr>,
         resolve_build: impl FnOnce(&str) -> Result<T, E>,
         default_build: impl FnOnce() -> Result<Option<T>, E>,
@@ -96,7 +95,7 @@ impl<T> PhpSelection<T> {
                 .filter(|build| !build.trim().is_empty())
                 .ok_or_else(|| invalid(ConfigKey::PhpBuild, &site))?;
             if requested == "builtin" {
-                return Ok(Self::Builtin { explicit: true });
+                return Ok(Self::ExplicitBuiltin);
             }
             return resolve_build(requested).map(Self::Environment);
         }
@@ -115,7 +114,7 @@ impl<T> PhpSelection<T> {
         }
         Ok(match default_build()? {
             Some(build) => Self::GlobalDefault(build),
-            None => Self::Builtin { explicit: false },
+            None => Self::FallbackBuiltin,
         })
     }
 }

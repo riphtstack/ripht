@@ -145,13 +145,13 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<Worker>, Box<Proble
     };
     let environment = matches!(selection, PhpSelection::Environment(_));
     let lease = match selection {
-        PhpSelection::Builtin { explicit: false } if app.is_some() => {
+        PhpSelection::FallbackBuiltin if app.is_some() => {
             let Some(lease) = crate::bundled::install(&executable, &config, announce)? else {
                 return Ok(None);
             };
             lease
         }
-        PhpSelection::Builtin { .. } => return Ok(None),
+        PhpSelection::ExplicitBuiltin | PhpSelection::FallbackBuiltin => return Ok(None),
         PhpSelection::Environment(lease)
         | PhpSelection::Project { build: lease, .. }
         | PhpSelection::GlobalDefault(lease) => lease,
@@ -204,12 +204,10 @@ pub(crate) fn running_executable() -> Result<PathBuf, Box<Problem>> {
         })
 }
 
-pub(crate) fn select_php(
-    config: &ripht::RiphtConfig,
-) -> Result<PhpSelection<BuildLease>, Box<Problem>> {
+pub(crate) fn select_php(config: &ripht::Config) -> Result<PhpSelection<BuildLease>, Box<Problem>> {
     let choice = std::env::var_os("RIPHT_PHP_BUILD");
     if choice.as_deref().is_some_and(|value| value == "builtin") {
-        return Ok(PhpSelection::Builtin { explicit: true });
+        return Ok(PhpSelection::ExplicitBuiltin);
     }
     let store = served_store_path_if_available(config)
         .map_err(|error| Box::new(crate::locations::home_problem(&error)))?

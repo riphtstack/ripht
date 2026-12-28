@@ -39,7 +39,7 @@ fn environment_then_project_then_global_then_builtin() {
             unused_default
         )
         .unwrap(),
-        PhpSelection::Builtin { explicit: true }
+        PhpSelection::ExplicitBuiltin
     );
     assert_eq!(
         PhpSelection::resolve(&pinned, None, lookup, unused_default).unwrap(),
@@ -54,7 +54,7 @@ fn environment_then_project_then_global_then_builtin() {
     );
     assert_eq!(
         PhpSelection::resolve(&unpinned, None, lookup, || Ok(None)).unwrap(),
-        PhpSelection::Builtin { explicit: false }
+        PhpSelection::FallbackBuiltin
     );
     assert!(
         PhpSelection::resolve(&pinned, Some(OsStr::new("missing")), lookup, unused_default)
@@ -154,7 +154,7 @@ fn ancestor_discovery_includes_home_and_stops_there() {
         .unwrap()
     };
 
-    assert_eq!(resolve(), PhpSelection::Builtin { explicit: false });
+    assert_eq!(resolve(), PhpSelection::FallbackBuiltin);
 
     let home_file = home.join("ripht.toml");
     fs::write(&home_file, "[php]\nbuild = '8.4'").unwrap();
@@ -190,7 +190,7 @@ fn an_application_outside_home_reads_only_its_own_config() {
         .unwrap()
     };
 
-    assert_eq!(resolve(), PhpSelection::Builtin { explicit: false });
+    assert_eq!(resolve(), PhpSelection::FallbackBuiltin);
 
     let app_file = app.join("ripht.toml");
     fs::write(&app_file, "[php]\nbuild = '8.5'").unwrap();

@@ -260,11 +260,8 @@ impl Session {
         let selected = crate::handoff::select_php(self.config.as_ref().expect("project session"))
             .map_err(|error| self.problem(None, *error))?;
         let (lease, file, source) = match &selected {
-            PhpSelection::Builtin { explicit } => (
-                None,
-                None,
-                if *explicit { "environment" } else { "builtin" },
-            ),
+            PhpSelection::ExplicitBuiltin => (None, None, "environment"),
+            PhpSelection::FallbackBuiltin => (None, None, "builtin"),
             PhpSelection::Environment(lease) => (Some(lease), None, "environment"),
             PhpSelection::Project { file, build } => (Some(build), Some(file.as_path()), "project"),
             PhpSelection::GlobalDefault(lease) => (Some(lease), None, "global"),

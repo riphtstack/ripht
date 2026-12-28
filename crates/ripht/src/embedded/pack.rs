@@ -6,14 +6,14 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use ripht_app::{App, ConfigBuilder, ConfigError, DiscoveryError};
+use ripht_app::{ConfigBuilder, ConfigError, DiscoveryError, Project};
 use ripht_build::{ApplicationBundleBuilder, ApplicationBundleError};
 
 use super::LIMITS;
 
 /// Puts the PHP application in `dir` inside the executable being built.
 ///
-/// Call it from `build.rs`, and pass `ripht::include_app!` to `App::embedded`
+/// Call it from `build.rs`, and pass `ripht::include_app!` to `Project::embedded`
 /// in the program. The build script needs `ripht` with the `build` feature
 /// alone, which links no PHP:
 ///
@@ -129,7 +129,7 @@ impl EmbedApp {
         writeln!(cargo, "cargo:rerun-if-changed={}", self.dir.display())
             .map_err(|error| io_error(Path::new("stdout"), error))?;
 
-        let app = App::at(&self.dir)?;
+        let app = Project::at(&self.dir)?;
         let left_out = self.left_out()?;
         let entrypoint = self.entrypoint(&app, &left_out)?;
 
@@ -187,7 +187,7 @@ impl EmbedApp {
 
         for path in &self.excluded {
             let reason = match path.as_str() {
-                "composer.json" => "App::embedded reads it",
+                "composer.json" => "Project::embedded reads it",
                 path if !left_out.iter().any(|found| found == path) => {
                     "the application has no such path; paths look like \"vendor/bin\""
                 }
@@ -208,12 +208,12 @@ impl EmbedApp {
 
     /// The file that shows the application can run: its web front controller,
     /// or its console script.
-    fn entrypoint(&self, app: &App, left_out: &[String]) -> Result<String, EmbedAppError> {
+    fn entrypoint(&self, app: &Project, left_out: &[String]) -> Result<String, EmbedAppError> {
         let embedded = |path: &&Path| !left_out.iter().any(|left_out| path.starts_with(left_out));
         let nothing_to_run = || EmbedAppError::NothingToRun {
             dir: self.dir.clone(),
         };
-        let found = app.descriptor().entrypoints();
+        let found = app.entrypoints();
         let front_controller = found.web().map(|web| web.front_controller().declared());
         let script = found.console().map(|console| console.script().declared());
 

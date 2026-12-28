@@ -33,12 +33,12 @@
 
 use std::path::Path;
 
-use ripht_app::{ApplicationPlan, ConfigError, EnvVars, RiphtConfig};
+use ripht_app::{ApplicationPlan, Config, ConfigError, EnvVars};
 
 pub use ripht_app::{
     ComposerAutoload, ComposerProject, ConsoleEntrypoint, DiscoveryError, DiscoveryFingerprint,
-    Entrypoints, PlanError, ProjectDescriptor, ProjectPath, ProjectRoot, Psr0Root, Psr4Root,
-    Requirement, RequirementScope, RuntimeIdentity, WebEntrypoint,
+    Entrypoints, PlanError, Project, ProjectPath, ProjectRoot, Psr0Root, Psr4Root, Requirement,
+    RequirementScope, RuntimeIdentity, WebEntrypoint,
 };
 
 #[cfg(feature = "run")]
@@ -91,10 +91,10 @@ pub use index::IndexRefresh;
 /// any registered Rust closures.
 #[derive(Clone, Debug)]
 pub struct App {
-    project: ripht_app::App,
+    project: ripht_app::Project,
     #[cfg(all(feature = "ast", any(target_os = "linux", target_os = "macos")))]
     source: std::sync::Arc<std::sync::Mutex<Option<crate::SourceEngine>>>,
-    pub(crate) config: Option<RiphtConfig>,
+    pub(crate) config: Option<Config>,
     #[cfg(feature = "run")]
     pub(crate) env_vars: Option<EnvVars>,
     #[cfg(feature = "run")]
@@ -155,10 +155,10 @@ impl App {
     /// Returns [`DiscoveryError`] if `path` does not exist, no `composer.json`
     /// is found, or `composer.json` cannot be parsed.
     pub fn discover(path: impl AsRef<Path>) -> Result<Self, DiscoveryError> {
-        ripht_app::App::discover(path).map(Self::from_project)
+        ripht_app::Project::discover(path).map(Self::from_project)
     }
 
-    pub(crate) fn from_project(project: ripht_app::App) -> Self {
+    pub(crate) fn from_project(project: ripht_app::Project) -> Self {
         Self {
             project,
             #[cfg(all(feature = "ast", any(target_os = "linux", target_os = "macos")))]
@@ -186,35 +186,35 @@ impl App {
     /// Returns the application's canonical root directory (the directory
     /// containing `composer.json`).
     pub fn root(&self) -> &Path {
-        self.descriptor().root().path()
+        self.project().root().path()
     }
 
     /// Returns the parsed `composer.json` metadata (package name, autoload
     /// roots, and requirements).
     pub fn composer(&self) -> &ComposerProject {
-        self.descriptor().composer()
+        self.project().composer()
     }
 
     /// Returns the discovered web entrypoint (`public/` and front controller),
     /// or `None` if no conventional front controller was found.
     pub fn web(&self) -> Option<&WebEntrypoint> {
-        self.descriptor().entrypoints().web()
+        self.project().entrypoints().web()
     }
 
     /// Returns the discovered console script (`artisan`, `bin/console`,
     /// `console`, or `bin/app`), or `None` if none exists.
     pub fn console(&self) -> Option<&ConsoleEntrypoint> {
-        self.descriptor().entrypoints().console()
+        self.project().entrypoints().console()
     }
 
     /// Returns the deterministic fingerprint of the discovered project layout.
     pub fn fingerprint(&self) -> &DiscoveryFingerprint {
-        self.descriptor().fingerprint()
+        self.project().fingerprint()
     }
 
     /// Returns the full immutable metadata produced by project discovery.
-    pub fn descriptor(&self) -> &ProjectDescriptor {
-        self.project.descriptor()
+    pub fn project(&self) -> &Project {
+        &self.project
     }
 
     /// Loads `ripht.toml` from [`App::root`] (walking up parent directories to
@@ -234,18 +234,18 @@ impl App {
     /// unknown key, or an invalid override value.
     pub fn load_config(mut self) -> Result<Self, ConfigError> {
         self.config = Some(if self.embedded {
-            RiphtConfig::builder(self.root())
+            Config::builder(self.root())
                 .environment(std::env::vars_os())
                 .build()?
         } else {
-            RiphtConfig::load(self.root())?
+            Config::load(self.root())?
         });
         Ok(self)
     }
 
     /// Returns the configuration loaded by [`App::load_config`], or `None` if
     /// configuration has not been loaded.
-    pub fn config(&self) -> Option<&RiphtConfig> {
+    pub fn config(&self) -> Option<&Config> {
         self.config.as_ref()
     }
 

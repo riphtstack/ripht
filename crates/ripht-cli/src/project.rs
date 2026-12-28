@@ -13,7 +13,7 @@ pub(crate) mod cargo;
 /// Finds the `ripht.toml` that pins this project's PHP build: the active
 /// config file if one was found, or `ripht.toml` beside the nearest
 /// `composer.json` or `Cargo.toml` up to the user's home directory.
-pub(crate) fn project_file(config: &ripht::RiphtConfig) -> Option<PathBuf> {
+pub(crate) fn project_file(config: &ripht::Config) -> Option<PathBuf> {
     if let Some(path) = config.config_file() {
         return Some(dunce::simplified(path).to_path_buf());
     }

@@ -46,7 +46,6 @@ fn catalog_message(code: &str) -> Option<&'static str> {
         "config_front_controller_outside_public" => {
             "The PHP entry script must be inside the public directory."
         }
-        "config_scripts_conflict" => "Choose one PHP entry script.",
         "config_php_ini_not_string" => "Each [php.ini] value in the project settings is a string.",
         "build_file_unavailable" => "A file needed by the PHP build is missing or unreadable.",
         "build_manifest_invalid" => "The PHP build information is missing or invalid.",
@@ -663,7 +662,9 @@ mod tests {
             assert_plain(catalog_message(code).expect("publication error message"));
         }
 
-        let error = ConfigError::ConflictingScripts;
+        let error = ConfigError::DuplicateEnvironment {
+            key: ripht::config::ConfigKey::Workers,
+        };
         let classified = Problem::from_library(&error).unwrap();
         assert_eq!(classified.code, error.code());
         assert_eq!(classified.message(), "Choose one PHP entry script.");

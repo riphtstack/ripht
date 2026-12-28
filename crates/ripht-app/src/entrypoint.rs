@@ -45,8 +45,8 @@ impl EntrypointPolicy {
         public_root_candidates: Vec<PathBuf>,
     ) -> Result<Self, DiscoveryError> {
         Ok(Self {
-            console_candidates: validate_candidates(console_candidates)?,
-            public_root_candidates: validate_candidates(public_root_candidates)?,
+            console_candidates: normalize_candidates(console_candidates)?,
+            public_root_candidates: normalize_candidates(public_root_candidates)?,
         })
     }
 }
@@ -290,11 +290,11 @@ fn canonical_project_root(path: &Path) -> Result<PathBuf, DiscoveryError> {
     Ok(path)
 }
 
-fn validate_candidates(candidates: Vec<PathBuf>) -> Result<Vec<PathBuf>, DiscoveryError> {
-    candidates.into_iter().map(validate_candidate).collect()
+fn normalize_candidates(candidates: Vec<PathBuf>) -> Result<Vec<PathBuf>, DiscoveryError> {
+    candidates.into_iter().map(normalize_candidate).collect()
 }
 
-fn validate_candidate(path: PathBuf) -> Result<PathBuf, DiscoveryError> {
+fn normalize_candidate(path: PathBuf) -> Result<PathBuf, DiscoveryError> {
     if path.as_os_str().as_encoded_bytes().contains(&0) {
         return Err(DiscoveryError::EntrypointPathContainsNul { path });
     }

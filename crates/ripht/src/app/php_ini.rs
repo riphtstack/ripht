@@ -2,7 +2,7 @@
 
 use std::error::Error;
 
-use ripht_app::{ConfigSource, RiphtConfig};
+use ripht_app::{Config, ConfigSource};
 use ripht_php_sapi::{Engine, SapiConfig, SapiError};
 
 use super::AppRequestError;
@@ -20,10 +20,10 @@ pub(crate) struct PhpIniEntry {
 /// Merges the INI entries of `config` with `App::php_ini` overrides, keeping
 /// `App::php_ini` on top for any repeated directive. A value from the command
 /// line is written as `php -d` writes it.
-pub(crate) fn entries(config: Option<&RiphtConfig>, app: &[(String, String)]) -> Vec<PhpIniEntry> {
+pub(crate) fn entries(config: Option<&Config>, app: &[(String, String)]) -> Vec<PhpIniEntry> {
     let mut entries = config
         .into_iter()
-        .flat_map(RiphtConfig::php_ini)
+        .flat_map(Config::php_ini)
         .map(|(name, value, origin)| PhpIniEntry {
             name: name.to_owned(),
             value: match origin.winner().source {

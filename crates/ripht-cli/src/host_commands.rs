@@ -35,8 +35,8 @@ use ripht::extension::RegisteredExtensions;
 use ripht::host::{FactReceiveError, FactSubscriber, HostFact, RequestCompletion};
 use ripht::process::ObservedSignal;
 use ripht::runtime::{BuiltExtensions, RuntimeProfile};
+use ripht::{Config, RollRequest, ShutdownOutcome, ShutdownRequest, TracePatterns};
 use ripht::{PhpBuild, PhpBuildError};
-use ripht::{RiphtConfig, RollRequest, ShutdownOutcome, ShutdownRequest, TracePatterns};
 use ripht::{ServeError, ServeErrorKind, ServerControl};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -180,8 +180,8 @@ impl ServeArgs {
     pub(crate) fn config_overrides(&self) -> ConfigOverrides {
         let mut overrides = ConfigOverrides::default();
         overrides.public_root = self.document_root.clone();
-        overrides.entry_script = self.entry_script.clone();
-        overrides.runtime_store = self.runtime_store.clone();
+        overrides.front_controller = self.entry_script.clone();
+        overrides.build_store = self.runtime_store.clone();
         overrides.address = self.addr.clone();
         overrides.workers = self.workers;
         overrides.write_timeout = self.write_timeout;
@@ -197,8 +197,8 @@ impl DoctorArgs {
     pub(crate) fn config_overrides(&self) -> ConfigOverrides {
         let mut overrides = ConfigOverrides::default();
         overrides.public_root = self.document_root.clone();
-        overrides.entry_script = self.entry_script.clone();
-        overrides.runtime_store = self.runtime_store.clone();
+        overrides.front_controller = self.entry_script.clone();
+        overrides.build_store = self.runtime_store.clone();
         overrides
     }
 }
@@ -207,7 +207,7 @@ pub(crate) fn resolve_config(
     app_root: &Path,
     config_file: Option<&Path>,
     overrides: ConfigOverrides,
-) -> Result<RiphtConfig, Box<dyn Error>> {
+) -> Result<Config, Box<dyn Error>> {
     Ok(config_builder(app_root, config_file)?
         .cli(overrides)
         .build()?)
@@ -270,7 +270,7 @@ pub(crate) fn run_ext(args: ExtArgs, config_file: Option<&Path>) -> Result<(), B
         ExtCommand::List(args) => {
             let report = |phase, problem| render_problem(args.json, "ext.list", phase, problem);
             let mut overrides = ConfigOverrides::default();
-            overrides.runtime_store = args.runtime_store;
+            overrides.build_store = args.runtime_store;
             let config = resolve_config(Path::new("."), config_file, overrides)
                 .map_err(|error| report(Some("config"), settings_problem(error.as_ref())))?;
             let bundle = load_config_runtime(&config, !args.json)
@@ -315,7 +315,7 @@ pub(crate) fn run_ext(args: ExtArgs, config_file: Option<&Path>) -> Result<(), B
                 .canonicalize()
                 .map_err(|error| report(None, application_problem(&args.app, &error)))?;
             let mut overrides = ConfigOverrides::default();
-            overrides.runtime_store = args.runtime_store;
+            overrides.build_store = args.runtime_store;
             let config = resolve_config(&app, config_file, overrides)
                 .map_err(|error| report(Some("config"), settings_problem(error.as_ref())))?;
             let bundle = load_config_runtime(&config, !args.json)
@@ -349,12 +349,12 @@ fn missing_build() -> Problem {
     ])
 }
 
-fn load_config_runtime(config: &RiphtConfig, announce: bool) -> Result<PhpBuild, Box<Problem>> {
+fn load_config_runtime(config: &Config, announce: bool) -> Result<PhpBuild, Box<Problem>> {
     use ripht::config::PhpSelection;
     let selection = crate::handoff::select_php(config)?;
     let store = served_store_path(config).map_err(|error| Box::new(home_problem(&error)))?;
     let lease = match selection {
-        PhpSelection::Builtin { explicit: false } => {
+        PhpSelection::FallbackBuiltin => {
             let executable = std::env::current_exe()
                 .and_then(|path| path.canonicalize())
                 .map_err(|error| {
@@ -366,7 +366,7 @@ fn load_config_runtime(config: &RiphtConfig, announce: bool) -> Result<PhpBuild,
                 })?;
             crate::bundled::install(&executable, config, announce)?
         }
-        PhpSelection::Builtin { explicit: true } => None,
+        PhpSelection::ExplicitBuiltin => None,
         PhpSelection::Environment(lease)
         | PhpSelection::Project { build: lease, .. }
         | PhpSelection::GlobalDefault(lease) => Some(lease),
@@ -896,7 +896,7 @@ fn roll_workers_in_background(control: &ServerControl) {
 fn application_server(
     app: &Path,
     bundle: &PhpBuild,
-    config: &RiphtConfig,
+    config: &Config,
     resolver: ResolverConfig,
     pool: PoolConfig,
     extensions: &RegisteredExtensions,
@@ -965,7 +965,7 @@ fn probe_application(
     app: &Path,
     bundle: &PhpBuild,
     worker: Option<&Worker>,
-    app_config: &RiphtConfig,
+    app_config: &Config,
     resolver_config: &ResolverConfig,
     extensions: &RegisteredExtensions,
     probe_path: &str,

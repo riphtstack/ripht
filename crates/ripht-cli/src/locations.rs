@@ -9,7 +9,7 @@ use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use ripht::RiphtConfig;
+use ripht::Config;
 use ripht::config::{ConfigBuilder, ConfigKey, ConfigOverrides, ConfigSource};
 
 use crate::problem::Problem;
@@ -18,7 +18,7 @@ pub(crate) fn resolve_php_config(
     app_root: &Path,
     config_file: Option<&Path>,
     overrides: ConfigOverrides,
-) -> Result<RiphtConfig, Box<dyn Error>> {
+) -> Result<Config, Box<dyn Error>> {
     Ok(config_builder(app_root, config_file)?
         .cli(overrides)
         .build_php_selection()?)
@@ -35,16 +35,16 @@ pub(crate) fn config_builder(
         .environment(std::env::vars_os()))
 }
 
-pub(crate) fn runtime_store_path(config: &RiphtConfig) -> io::Result<PathBuf> {
+pub(crate) fn runtime_store_path(config: &Config) -> io::Result<PathBuf> {
     runtime_store_path_if_available(config)?
         .ok_or_else(|| io::Error::other("Cannot find your home directory. Set RIPHT_HOME."))
 }
 
-pub(crate) fn runtime_store_path_if_available(config: &RiphtConfig) -> io::Result<Option<PathBuf>> {
+pub(crate) fn runtime_store_path_if_available(config: &Config) -> io::Result<Option<PathBuf>> {
     if uses_global_runtime_store(config) {
-        global_runtime_store_path()
+        global_build_store()
     } else {
-        Ok(Some(config.runtime_store_path().to_path_buf()))
+        Ok(config.build_store().map(Path::to_path_buf))
     }
 }
 
@@ -56,7 +56,7 @@ pub(crate) const SERVED_STORE_DIR: &str = if cfg!(windows) { "runtimes" } else {
 
 /// Returns the build store directory used by `ripht serve`, `ripht doctor`,
 /// and `ripht ext`, failing if no home directory can be resolved.
-pub(crate) fn served_store_path(config: &RiphtConfig) -> io::Result<PathBuf> {
+pub(crate) fn served_store_path(config: &Config) -> io::Result<PathBuf> {
     served_store_path_if_available(config)?
         .ok_or_else(|| io::Error::other("Cannot find your home directory. Set RIPHT_HOME."))
 }
@@ -66,7 +66,7 @@ pub(crate) fn served_store_path(config: &RiphtConfig) -> io::Result<PathBuf> {
 ///
 /// On Windows only `RIPHT_HOME` relocates this directory; on macOS and Linux
 /// it follows the configured runtime store.
-pub(crate) fn served_store_path_if_available(config: &RiphtConfig) -> io::Result<Option<PathBuf>> {
+pub(crate) fn served_store_path_if_available(config: &Config) -> io::Result<Option<PathBuf>> {
     if cfg!(windows) {
         Ok(ripht_home()?.map(|home| home.join(SERVED_STORE_DIR)))
     } else {
@@ -74,14 +74,14 @@ pub(crate) fn served_store_path_if_available(config: &RiphtConfig) -> io::Result
     }
 }
 
-pub(crate) fn uses_global_runtime_store(config: &RiphtConfig) -> bool {
+pub(crate) fn uses_global_runtime_store(config: &Config) -> bool {
     matches!(
         config.origin(ConfigKey::BuildStore).winner().source,
         ConfigSource::Default | ConfigSource::Environment
     )
 }
 
-pub(crate) fn global_runtime_store_path() -> io::Result<Option<PathBuf>> {
+pub(crate) fn global_build_store() -> io::Result<Option<PathBuf>> {
     use ripht_runtime_manifest::cargo_selection::{STORE_ENV, absolute_path};
 
     if let Some(value) = std::env::var_os(STORE_ENV) {

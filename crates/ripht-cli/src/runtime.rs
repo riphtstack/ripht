@@ -14,8 +14,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use ripht::Config;
 use ripht::PhpBuildError;
-use ripht::RiphtConfig;
 use ripht::advanced::build::{
     BuildCleanMode, BuildPublicationDisposition, BuildPublicationOutcome, BuildStore,
     BuildVerificationMode, PhpRelease,
@@ -29,7 +29,7 @@ use serde::Serialize;
 
 use crate::bundled::{StoreError, Validator, load_bundle, made_by_older_ripht, store_failure};
 use crate::locations::{
-    global_runtime_store_path, home_problem, resolve_php_config, ripht_home, runtime_store_path,
+    global_build_store, home_problem, resolve_php_config, ripht_home, runtime_store_path,
     settings_problem,
 };
 use crate::problem::{JsonProblem, Problem};
@@ -48,7 +48,7 @@ pub(crate) use build::build;
 pub(crate) struct Session {
     label: &'static str,
     json: bool,
-    config: Option<RiphtConfig>,
+    config: Option<Config>,
     store: BuildStore<Validator>,
 }
 
@@ -223,7 +223,7 @@ impl Session {
     ) -> Result<Self, Box<dyn Error>> {
         let failed = |problem| render_problem(json, label, Some("config"), problem);
         let (config, store_path) = if global {
-            let store_path = global_runtime_store_path()
+            let store_path = global_build_store()
                 .and_then(|store| {
                     store.ok_or_else(|| io::Error::other("Cannot find your home directory."))
                 })
@@ -231,7 +231,7 @@ impl Session {
             (None, store_path)
         } else {
             let mut overrides = ConfigOverrides::default();
-            overrides.runtime_store = runtime_store;
+            overrides.build_store = runtime_store;
             let config = resolve_php_config(Path::new("."), config_file, overrides)
                 .map_err(|error| failed(settings_problem(error.as_ref())))?;
             let store_path =

@@ -76,7 +76,7 @@ impl EmbeddedApp {
     }
 
     /// The application's files, unpacked on first use.
-    fn open(self) -> Result<ripht_app::App, EmbeddedAppError> {
+    fn open(self) -> Result<ripht_app::Project, EmbeddedAppError> {
         let id = ApplicationBundleId::parse(self.id).expect("`embed_app` writes a valid identity");
         let manifest = ApplicationManifest::from_archive(self.archive)?;
         let (preferred, fallback) = match parent_cache().or(self.cache_dir) {
@@ -105,7 +105,7 @@ impl EmbeddedApp {
             return Err(damaged(format!("{entrypoint} is missing").into()));
         }
 
-        ripht_app::App::at(root).map_err(|error| damaged(error.into()))
+        ripht_app::Project::at(root).map_err(|error| damaged(error.into()))
     }
 }
 

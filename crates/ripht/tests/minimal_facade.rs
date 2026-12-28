@@ -62,7 +62,7 @@ fn application_plan_is_available_from_the_facade() {
 #[cfg(feature = "app")]
 #[test]
 fn typed_configuration_is_available_from_the_facade() {
-    fn accepts_config(_: ripht::RiphtConfig) {}
+    fn accepts_config(_: ripht::Config) {}
     fn accepts_builder(_: ripht::config::ConfigBuilder) {}
     fn accepts_error(_: ripht::config::ConfigError) {}
 

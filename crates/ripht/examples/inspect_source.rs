@@ -22,14 +22,14 @@ fn main() {
 fn main() -> Result<(), Box<dyn Error>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/project");
     let app = App::discover(&root)?;
-    let descriptor = app.descriptor();
+    let descriptor = app;
     let source = SourceEngine::builder()
         .worker_count(NonZeroUsize::MIN)
         .project_policy(ProjectSourcePolicy::common())
         .fact_policy(SourceFactPolicy::default().executable_method("execute"))
         .build()?;
     let index = source.index(
-        descriptor.root().path(),
+        descriptor.root(),
         false,
         Some(descriptor.fingerprint().as_str()),
     )?;
