@@ -425,7 +425,7 @@ impl fmt::Display for ProcessRegistryError {
                 source,
             } => write!(
                 formatter,
-                "could not collect {} (process {pid}): {source}",
+                "could not wait for {} (process {pid}): {source}",
                 program.to_string_lossy()
             ),
             Self::ExactSignal(error) => error.fmt(formatter),

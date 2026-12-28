@@ -295,7 +295,7 @@ fn a_child_reaped_by_other_code_is_not_signaled_and_ends_its_cleanup() {
 
     assert_eq!(
         registry.poll(identity).unwrap_err().to_string(),
-        format!("could not collect /bin/sh (process {pid}): No child processes (os error 10)"),
+        format!("could not wait for /bin/sh (process {pid}): No child processes (os error 10)"),
     );
 
     drop(registry);
