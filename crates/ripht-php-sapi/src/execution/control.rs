@@ -1,7 +1,7 @@
 use std::any::{Any, TypeId};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::AbortReason;
@@ -80,9 +80,13 @@ impl ExecutionControl {
     /// Sets or replaces the request deadline, including while the request is
     /// already running.
     pub fn set_deadline(&self, deadline: Instant) {
-        if let Ok(mut current) = self.deadline.lock() {
-            *current = Some(deadline);
-        }
+        *self.locked_deadline() = Some(deadline);
+    }
+
+    fn locked_deadline(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.deadline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Returns `true` if [`cancel`](Self::cancel) was called.
@@ -119,12 +123,7 @@ impl ExecutionControl {
             return true;
         }
 
-        let Some(deadline) = self
-            .deadline
-            .lock()
-            .ok()
-            .and_then(|deadline| *deadline)
-        else {
+        let Some(deadline) = *self.locked_deadline() else {
             return false;
         };
 
@@ -151,10 +150,7 @@ impl ExecutionControl {
             return Some(Duration::ZERO);
         }
 
-        let deadline = (*self
-            .deadline
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner))?;
+        let deadline = (*self.locked_deadline())?;
 
         Some(deadline.saturating_duration_since(now))
     }
@@ -323,6 +319,21 @@ impl ExecutionOptions {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn a_deadline_holds_after_a_thread_panicked_with_it_locked() {
+        let control = ExecutionControl::default();
+        let panicked = std::panic::catch_unwind(|| {
+            let _locked = control.deadline.lock();
+            panic!("while the deadline is locked");
+        });
+        assert!(panicked.is_err());
+
+        let now = Instant::now();
+        control.set_deadline(now);
+
+        assert!(control.expire_if_past(now));
+    }
 
     #[test]
     fn options_reject_reused_canceled_control() {
