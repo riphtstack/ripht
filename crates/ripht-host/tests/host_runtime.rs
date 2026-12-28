@@ -7,9 +7,9 @@ use std::time::Duration;
 use ripht_host::{
     AdmissionError, HostFact, HostRuntime, HostSnapshotChange, PhpResponseEvent, PoolConfig,
     PoolConfigBuilder, ProcessModel, ResolverConfig, RestartPolicy, RollError, RollOutcome,
-    RollRequest, RuntimeAdapter, RuntimeError, ServePlan, ServeRequest, ServeResolver,
-    ShutdownPhase, ShutdownRequest, WorkerCommand, WorkerControlAction, WorkerCount, WorkerExit,
-    WorkerMemoryPolicy, WorkerRequestControl, WorkerRuntimeIdentity, WorkerState, WorkerStatus,
+    RollRequest, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownPhase, ShutdownRequest,
+    WorkerCommand, WorkerControlAction, WorkerCount, WorkerExit, WorkerMemoryPolicy,
+    WorkerRequestControl, WorkerRuntimeIdentity, WorkerState, WorkerStatus,
 };
 use serde::Serialize;
 use sysinfo::{Pid as SystemPid, ProcessesToUpdate, System};
@@ -1232,8 +1232,8 @@ async fn a_roll_serves_the_release_its_root_link_names() {
     )
     .await
     .expect("runtime");
-    let script = || match runtime.resolve(&ServeRequest::get("/")) {
-        ServePlan::PhpScriptFile(plan) => plan.script_filename.as_path().to_owned(),
+    let script = || match runtime.resolve(&ripht_host::ServeRequest::get("/")) {
+        ripht_host::ServePlan::PhpScriptFile(plan) => plan.script_filename.as_path().to_owned(),
         other => panic!("not a PHP request: {other:?}"),
     };
 
