@@ -16,11 +16,11 @@ use std::os::unix::process::CommandExt;
 use std::process::Stdio;
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use nix::pty::{OpenptyResult, Winsize, openpty};
 use serde_json::Value;
-use support::isolated_command;
+use support::{exit_within, isolated_command};
 
 const DEADLINE: Duration = Duration::from_secs(30);
 
@@ -86,17 +86,7 @@ fn run_on_pty(application: &std::path::Path, slave: &OwnedFd, master: OwnedFd) -
         }
     });
 
-    let started = Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("ripht run is waitable") {
-            break status;
-        }
-        if started.elapsed() > DEADLINE {
-            let _ = child.kill();
-            panic!("ripht run did not finish within {DEADLINE:?}");
-        }
-        thread::sleep(Duration::from_millis(20));
-    };
+    let status = exit_within(&mut child, DEADLINE);
 
     // Collect what the drain has seen so far, allowing the last writes to arrive.
     let mut output = Vec::new();

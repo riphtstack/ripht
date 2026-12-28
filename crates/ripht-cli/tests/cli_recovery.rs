@@ -214,7 +214,7 @@ fn cargo_doctor_uses_the_invocation_directory_without_loading_an_app() {
         "[env]\nRIPHT_PHP_SAPI_PREFIX = { value = \"missing-php\", relative = true, force = true }\n",
     )
     .unwrap();
-    let prefix = std::env::var("RIPHT_PHP_SAPI_PREFIX").unwrap();
+    let prefix = support::build_prefix();
     let projection = format!(
         "[env]\nRIPHT_PHP_SAPI_PREFIX = {{ value = {}, force = true }}\n",
         json!(prefix)
@@ -270,7 +270,7 @@ fn cargo_doctor_names_the_settings_that_ask_for_different_php_versions() {
         "[package]\nname = \"cedar-web\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
     )
     .unwrap();
-    let prefix = std::env::var("RIPHT_PHP_SAPI_PREFIX").unwrap();
+    let prefix = support::build_prefix();
     let store = root.path().join("builds");
     let id = "a".repeat(64);
     let build = store.join("generations").join(&id);
@@ -294,7 +294,7 @@ fn cargo_doctor_names_the_settings_that_ask_for_different_php_versions() {
         report["error"]["message"].as_str().unwrap().to_owned()
     };
 
-    let explicit = doctor(&[("RIPHT_PHP_SAPI_PREFIX", &prefix)]);
+    let explicit = doctor(&[("RIPHT_PHP_SAPI_PREFIX", prefix.to_str().unwrap())]);
     assert!(
         explicit.contains(&format!(
             "RIPHT_PHP_SAPI_PREFIX selects this prefix. Unset RIPHT_PHP_VERSION to link PHP {PHP_VERSION}, or set RIPHT_PHP_SAPI_PREFIX to a PHP {requested} prefix."

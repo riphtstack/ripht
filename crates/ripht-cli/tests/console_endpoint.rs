@@ -8,14 +8,15 @@
 
 #![cfg(feature = "console")]
 
+mod support;
+
 use std::fs;
-use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process::Stdio;
+use std::time::Duration;
 
 use serde_json::Value;
+use support::{isolated_command, json_output, output_within};
 use tempfile::TempDir;
 
 const DEADLINE: Duration = Duration::from_secs(30);
@@ -54,59 +55,17 @@ fn ripht_run(application: &Path) -> Value {
 }
 
 fn ripht_run_with(application: &Path, extra: &[&str]) -> Value {
-    // The `support` module is macOS and Linux only, so this file isolates the home itself.
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ripht"))
-        .env("RIPHT_HOME", application.join(".ripht-test-home"))
-        .env_remove("RIPHT_PHP_BUILD")
-        .env_remove("RIPHT_BUILD_STORE")
-        .env_remove("RIPHT_LEASE_FD")
+    json_output(&output_within(
+        isolated_command(
+            env!("CARGO_BIN_EXE_ripht"),
+            &application.join(".ripht-test-home"),
+        )
         .arg("run")
         .args(extra)
         .arg(application.join("main.php"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("ripht run starts");
-
-    let started = Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("ripht run is waitable") {
-            break status;
-        }
-        if started.elapsed() > DEADLINE {
-            let _ = child.kill();
-            panic!("ripht run did not finish within {DEADLINE:?}");
-        }
-        thread::sleep(Duration::from_millis(20));
-    };
-
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    child
-        .stdout
-        .take()
-        .unwrap()
-        .read_to_end(&mut stdout)
-        .unwrap();
-    child
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_end(&mut stderr)
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&stderr);
-
-    assert!(
-        status.success(),
-        "ripht run failed: {status:?}; stderr {stderr}"
-    );
-    serde_json::from_slice(&stdout).unwrap_or_else(|error| {
-        panic!(
-            "stdout is exactly one JSON document ({error}): {}; stderr {stderr}",
-            String::from_utf8_lossy(&stdout)
-        )
-    })
+        .stdin(Stdio::null()),
+        DEADLINE,
+    ))
 }
 
 /// The one reply frame the handler sent, parsed.

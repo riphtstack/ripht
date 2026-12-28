@@ -10,28 +10,18 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::process::{Child, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use support::isolated_command;
+use support::{isolated_command, output_within, stock_php};
 
 /// The bound on every wait: a server's banner, a response, an exit.
 const DEADLINE: Duration = Duration::from_secs(30);
 
 fn ripht() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ripht"))
-}
-
-fn stock_php() -> PathBuf {
-    std::env::var_os("RIPHT_STOCK_PHP")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("RIPHT_PHP_SAPI_PREFIX")
-                .map(|prefix| PathBuf::from(prefix).join("bin/php"))
-        })
-        .expect("RIPHT_STOCK_PHP or RIPHT_PHP_SAPI_PREFIX names a stock php")
 }
 
 fn free_port() -> u16 {
@@ -201,30 +191,6 @@ fn connect(port: u16) -> TcpStream {
         .set_write_timeout(Some(DEADLINE))
         .expect("write timeout");
     stream
-}
-
-/// `command`'s output once it exits; past [`DEADLINE`] it is killed and the
-/// test fails.
-fn output_within_deadline(command: &mut Command) -> Output {
-    let child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("the command starts");
-    let id = child.id();
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = sender.send(child.wait_with_output());
-    });
-    match receiver.recv_timeout(DEADLINE) {
-        Ok(output) => output.expect("the command's output"),
-        Err(_) => {
-            // SAFETY: the child is not reaped while `wait_with_output` waits.
-            unsafe { libc::kill(id as libc::pid_t, libc::SIGKILL) };
-            panic!("{command:?} ran past {DEADLINE:?}");
-        }
-    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -538,16 +504,20 @@ fn a_bad_document_root_or_address_is_refused_as_php_refuses_it() {
         vec!["-S".to_string(), "127.0.0.1:-1".to_string()],
         vec!["-S".to_string(), "[::1]8080".to_string()],
     ] {
-        let stock = output_within_deadline(
+        let stock = output_within(
             isolated_command(stock_php(), &directory.path().join(".ripht-test-home"))
+                .stdin(Stdio::null())
                 .args(&args)
                 .current_dir(directory.path()),
+            DEADLINE,
         );
-        let ripht = output_within_deadline(
+        let ripht = output_within(
             isolated_command(ripht(), &directory.path().join(".ripht-test-home"))
+                .stdin(Stdio::null())
                 .arg("run")
                 .args(&args)
                 .current_dir(directory.path()),
+            DEADLINE,
         );
         assert_eq!(
             String::from_utf8_lossy(&ripht.stderr),
@@ -562,12 +532,14 @@ fn a_bad_document_root_or_address_is_refused_as_php_refuses_it() {
 #[test]
 fn a_define_php_cannot_read_stops_the_server() {
     let directory = fixture();
-    let ripht = output_within_deadline(
+    let ripht = output_within(
         isolated_command(ripht(), &directory.path().join(".ripht-test-home"))
+            .stdin(Stdio::null())
             .args(["run", "-d", "user_agent=Mozilla (x)", "-S"])
             .arg(format!("127.0.0.1:{}", free_port()))
             .args(["-t", "root"])
             .current_dir(directory.path()),
+        DEADLINE,
     );
     let stderr = String::from_utf8_lossy(&ripht.stderr);
 
@@ -588,8 +560,9 @@ fn the_server_never_starts_with_upload_progress_on() {
         "session.upload_progress.enabled=1\n",
     )
     .expect("write on.ini");
-    let ripht = output_within_deadline(
+    let ripht = output_within(
         isolated_command(ripht(), &directory.path().join(".ripht-test-home"))
+            .stdin(Stdio::null())
             .args([
                 "run",
                 "-c",
@@ -601,6 +574,7 @@ fn the_server_never_starts_with_upload_progress_on() {
             .arg(format!("127.0.0.1:{}", free_port()))
             .args(["-t", "root"])
             .current_dir(directory.path()),
+        DEADLINE,
     );
     let stderr = String::from_utf8_lossy(&ripht.stderr);
 

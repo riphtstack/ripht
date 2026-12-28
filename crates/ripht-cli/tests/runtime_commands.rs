@@ -458,15 +458,7 @@ fn clean_keeps_the_build_serve_is_using_until_serve_exits() {
         unsafe { libc::kill(server.0.id().try_into().unwrap(), libc::SIGTERM) },
         0
     );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if let Some(status) = server.0.try_wait().unwrap() {
-            assert!(status.success());
-            break;
-        }
-        assert!(Instant::now() < deadline, "serve did not stop");
-        thread::sleep(Duration::from_millis(20));
-    }
+    assert!(support::exit_within(&mut server.0, Duration::from_secs(30)).success());
     let released = fixture.json(&["clean"], true);
     assert_eq!(
         released["data"]["removed"],

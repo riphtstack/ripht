@@ -1104,16 +1104,6 @@ fn serve_starts_shutdown_before_an_active_request_finishes() {
             .unwrap()
             .success()
     );
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "serve did not drain active request"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    };
+    let status = support::exit_within(&mut child, Duration::from_secs(20));
     assert!(status.success(), "serve exited with {status}");
 }

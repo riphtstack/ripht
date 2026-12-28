@@ -21,7 +21,7 @@ use std::num::NonZeroU64;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -34,7 +34,10 @@ use ripht_php_protocol::{
 };
 use serde_json::Value;
 
-use support::{TempDirectory, install_current_build, json_report, tempdir};
+use support::{
+    TempDirectory, exit_within, finish_within, install_current_build, json_report, output_within,
+    tempdir,
+};
 
 /// How long `ripht serve` may take to report its listener, worker start included.
 const READY_BOUND: Duration = Duration::from_secs(60);
@@ -408,7 +411,7 @@ impl Server {
     fn stop(mut self) {
         assert_eq!(self.signal(false, libc::SIGTERM), 0);
 
-        let status = wait_bounded(&mut self.child).expect("ripht serve exits");
+        let status = exit_within(&mut self.child, EXIT_BOUND);
 
         if status.success() {
             return;
@@ -504,7 +507,7 @@ exec /bin/sleep 30
             .parse::<libc::pid_t>()
             .expect("valid worker pid");
         assert_eq!(server.signal(group, signal), 0);
-        let status = wait_bounded(&mut server.child).expect("ripht serve exits");
+        let status = exit_within(&mut server.child, EXIT_BOUND);
         let mut stderr = Vec::new();
         let deadline = Instant::now() + REQUEST_BOUND;
         while let Ok(line) = server
@@ -542,11 +545,7 @@ fn serve_drains_an_in_flight_request_on_group_signals() {
             Server::read_response(response),
             (200, b"request finished".to_vec())
         );
-        assert!(
-            wait_bounded(&mut server.child)
-                .expect("ripht serve exits")
-                .success()
-        );
+        assert!(exit_within(&mut server.child, EXIT_BOUND).success());
         fs::remove_file(&started).expect("reset started marker");
         fs::remove_file(&release).expect("reset release marker");
     }
@@ -643,11 +642,7 @@ fn serve_holds_a_sigterm_the_request_blocks_through_a_drain() {
         (status, String::from_utf8_lossy(&body).as_ref()),
         (200, "early=0 after=1")
     );
-    assert!(
-        wait_bounded(&mut server.child)
-            .expect("ripht serve exits")
-            .success()
-    );
+    assert!(exit_within(&mut server.child, EXIT_BOUND).success());
 }
 
 /// SIGHUP replaces every worker while `ripht serve` keeps serving, and a
@@ -685,11 +680,7 @@ fn serve_rolls_its_workers_on_sighup_and_drains_on_sigterm_mid_roll() {
     fs::write(fixture.app.join("hold-release"), "").expect("release PHP");
 
     assert_eq!(Server::read_response(held).0, 200);
-    assert!(
-        wait_bounded(&mut server.child)
-            .expect("ripht serve exits")
-            .success()
-    );
+    assert!(exit_within(&mut server.child, EXIT_BOUND).success());
 }
 
 #[test]
@@ -720,7 +711,7 @@ fn serve_forces_on_a_second_group_signal_and_reports_abandoned_requests() {
     server.signal_group(libc::SIGINT);
     server.wait_for_listener_to_close(Instant::now() + REQUEST_BOUND);
     server.signal_group(libc::SIGINT);
-    let status = wait_bounded(&mut server.child).expect("ripht serve exits");
+    let status = exit_within(&mut server.child, EXIT_BOUND);
     assert!(!status.success(), "shutdown abandoned queued requests");
     let log_deadline = Instant::now() + REQUEST_BOUND;
     let mut forced_by_signal = false;
@@ -752,33 +743,6 @@ fn serve_forces_on_a_second_group_signal_and_reports_abandoned_requests() {
     );
 }
 
-/// Waits for `child` within [`EXIT_BOUND`], reading its piped stdout and stderr.
-fn finish_bounded(mut child: Child) -> Output {
-    let mut stdout = child.stdout.take().expect("stdout pipe");
-    let mut stderr = child.stderr.take().expect("stderr pipe");
-    let stdout = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stdout.read_to_end(&mut bytes);
-        bytes
-    });
-    let stderr = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stderr.read_to_end(&mut bytes);
-        bytes
-    });
-    let status = wait_bounded(&mut child).unwrap_or_else(|| {
-        let _ = child.kill();
-        let _ = child.wait();
-        panic!("ripht exceeded {EXIT_BOUND:?}");
-    });
-
-    Output {
-        status,
-        stdout: stdout.join().expect("stdout reader"),
-        stderr: stderr.join().expect("stderr reader"),
-    }
-}
-
 /// A supported PHP release other than the one `ripht` links.
 fn another_php() -> &'static str {
     PHP_SECURITY_FLOOR
@@ -786,22 +750,6 @@ fn another_php() -> &'static str {
         .map(|(_, release)| *release)
         .find(|release| *release != PHP_VERSION)
         .expect("the security floor names more than one release")
-}
-
-fn wait_bounded(child: &mut Child) -> Option<ExitStatus> {
-    let deadline = Instant::now() + EXIT_BOUND;
-
-    loop {
-        if let Some(status) = child.try_wait().expect("wait for ripht") {
-            return Some(status);
-        }
-
-        if Instant::now() >= deadline {
-            return None;
-        }
-
-        thread::sleep(Duration::from_millis(10));
-    }
 }
 
 fn dechunk(mut body: &[u8]) -> Vec<u8> {
@@ -1110,11 +1058,7 @@ fn serve_logs_a_request_that_finishes_during_shutdown() {
     fs::write(release, "").expect("release PHP");
 
     assert_eq!(Server::read_response(held).0, 200);
-    assert!(
-        wait_bounded(&mut server.child)
-            .expect("ripht serve exits")
-            .success()
-    );
+    assert!(exit_within(&mut server.child, EXIT_BOUND).success());
 
     let events = server.logged_request();
     assert_eq!(events.len(), 1, "{events:?}");
@@ -1148,17 +1092,14 @@ fn serve_starts_workers_with_php_ini_and_defines_win() {
 fn serve_refuses_an_ini_entry_php_does_not_know_or_cannot_read() {
     let fixture = Fixture::new();
     let refused = |flags: &[&str], error: &str| {
-        let output = finish_bounded(
+        let output = output_within(
             fixture
                 .ripht(
                     "serve",
                     &["--log-format", "json", "--address", "127.0.0.1:0"],
                 )
-                .args(flags)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("ripht serve starts"),
+                .args(flags),
+            EXIT_BOUND,
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -1268,14 +1209,7 @@ fn serve_and_doctor_refuse_php_ini_too_long_for_a_forking_worker() {
         ),
     ] {
         let started = Instant::now();
-        let output = finish_bounded(
-            fixture
-                .ripht(command, &flags)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("ripht starts"),
-        );
+        let output = output_within(&mut fixture.ripht(command, &flags), EXIT_BOUND);
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
@@ -1298,14 +1232,7 @@ fn serve_and_doctor_refuse_php_ini_too_long_for_a_forking_worker() {
 #[test]
 fn doctor_probes_a_ripht_worker() {
     let fixture = Fixture::new();
-    let output = finish_bounded(
-        fixture
-            .ripht("doctor", &["--json"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("ripht doctor starts"),
-    );
+    let output = output_within(&mut fixture.ripht("doctor", &["--json"]), EXIT_BOUND);
 
     assert!(
         output.status.success(),
@@ -1400,14 +1327,7 @@ fn serve_and_doctor_refuse_invalid_child_entry() {
         ("doctor", vec!["--json", "--child-entry", "not-a-method"]),
     ] {
         let started = Instant::now();
-        let output = finish_bounded(
-            fixture
-                .ripht(command, &flags)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("ripht starts"),
-        );
+        let output = output_within(&mut fixture.ripht(command, &flags), EXIT_BOUND);
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
@@ -1444,14 +1364,7 @@ fn serve_and_doctor_refuse_child_entry_without_autoload() {
         ),
     ] {
         let started = Instant::now();
-        let output = finish_bounded(
-            fixture
-                .ripht(command, &flags)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("ripht starts"),
-        );
+        let output = output_within(&mut fixture.ripht(command, &flags), EXIT_BOUND);
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
@@ -1470,16 +1383,12 @@ fn serve_refuses_a_bundle_recording_another_php() {
     let recorded = another_php();
     let fixture = Fixture::recording(recorded);
     let started = Instant::now();
-    let output = finish_bounded(
-        fixture
-            .ripht(
-                "serve",
-                &["--log-format", "json", "--address", "127.0.0.1:0"],
-            )
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("ripht serve starts"),
+    let output = output_within(
+        &mut fixture.ripht(
+            "serve",
+            &["--log-format", "json", "--address", "127.0.0.1:0"],
+        ),
+        EXIT_BOUND,
     );
     let elapsed = started.elapsed();
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1513,14 +1422,7 @@ fn serve_refuses_a_bundle_recording_another_php() {
 fn doctor_refuses_a_bundle_recording_another_php() {
     let recorded = another_php();
     let fixture = Fixture::recording(recorded);
-    let output = finish_bounded(
-        fixture
-            .ripht("doctor", &["--json"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("ripht doctor starts"),
-    );
+    let output = output_within(&mut fixture.ripht("doctor", &["--json"]), EXIT_BOUND);
     let report = json_report(&output, "doctor", false);
     let probe = &report["data"]["application_probe"];
     let message = probe["error"].as_str().unwrap_or_default();
@@ -1582,7 +1484,7 @@ fn a_worker_refuses_a_bundle_recording_another_php() {
     .expect("send the init frame");
     drop(stdin);
 
-    let output = finish_bounded(worker);
+    let output = finish_within(worker, EXIT_BOUND);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
     assert!(

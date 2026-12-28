@@ -5,13 +5,13 @@
 
 mod support;
 
-use std::io::{BufRead, BufReader, Read, pipe};
+use std::io::{BufRead, BufReader, pipe};
 use std::process::Stdio;
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use support::isolated_command;
+use support::{finish_within, isolated_command};
 
 const DEADLINE: Duration = Duration::from_secs(30);
 
@@ -46,28 +46,10 @@ fn run_until_the_reader_closes(script: &str) -> (String, Option<i32>, String) {
         child.wait().expect("reap the silent script");
         panic!("ripht run wrote no line within {DEADLINE:?}");
     };
-    let mut stderr_pipe = child.stderr.take().expect("stderr pipe");
-    let stderr = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stderr_pipe.read_to_end(&mut bytes).expect("read stderr");
-        bytes
-    });
+    let output = finish_within(child, DEADLINE);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
-    let started = Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("wait for ripht run") {
-            break status;
-        }
-        if started.elapsed() >= DEADLINE {
-            child.kill().expect("stop the runaway script");
-            child.wait().expect("reap the runaway script");
-            panic!("ripht run kept running {DEADLINE:?} after its reader closed");
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
-    let stderr = String::from_utf8_lossy(&stderr.join().expect("stderr reader")).into_owned();
-
-    (first_line, status.code(), stderr)
+    (first_line, output.status.code(), stderr)
 }
 
 #[test]

@@ -13,40 +13,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-/// The static prefix the build links, selected as the build selects it.
-fn build_prefix() -> PathBuf {
-    let home = env::var("HOME").ok();
-    let version = env::var_os(ripht_runtime_manifest::PHP_VERSION_ENV)
-        .map(|value| value.to_string_lossy().into_owned());
-    let explicit = env::var_os(ripht_runtime_manifest::PHP_PREFIX_ENV).map(PathBuf::from);
-    let candidates = ripht_runtime_manifest::prefix_candidates(
-        home.as_deref(),
-        version.as_deref(),
-        explicit.as_deref(),
-    )
-    .expect("prefix candidates");
-    let target_env = if cfg!(target_env = "musl") {
-        "musl"
-    } else if cfg!(target_os = "linux") {
-        "gnu"
-    } else {
-        ""
-    };
-    ripht_runtime_manifest::select_php_prefix(
-        env::consts::OS,
-        env::consts::ARCH,
-        target_env,
-        &candidates,
-        ripht_runtime_manifest::query_libs,
-    )
-    .expect("the prefix the build links")
-    .path()
-    .to_path_buf()
-}
-
 /// Compiles the probe extension against the prefix's headers into `directory`.
 fn build_probe(directory: &Path) {
-    let include = build_prefix().join("include/php");
+    let include = support::build_prefix().join("include/php");
     let source =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dl_probe/ripht_dl_probe.c");
     let mut command = Command::new(env::var_os("CC").unwrap_or_else(|| "cc".into()));

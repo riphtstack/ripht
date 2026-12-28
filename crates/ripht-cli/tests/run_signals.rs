@@ -24,7 +24,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use nix::pty::openpty;
-use support::isolated_command;
+use support::{exit_within, isolated_command};
 use tempfile::TempDir;
 
 const CASE_DEADLINE: Duration = Duration::from_secs(30);
@@ -150,7 +150,7 @@ fn signal_and_wait(child: &mut Child, signal: libc::c_int, stderr: Stderr) -> Ex
     send(child, signal);
 
     let signaled = Instant::now();
-    let status = wait_bounded(child);
+    let status = exit_within(child, CASE_DEADLINE);
     let after_signal = signaled.elapsed();
 
     Exited {
@@ -166,24 +166,6 @@ fn send(child: &Child, signal: libc::c_int) {
     // SAFETY: `kill` only sends a signal to the child this test spawned and has
     // not yet reaped, so the pid cannot name another process.
     assert_eq!(unsafe { libc::kill(pid, signal) }, 0, "signal ripht run");
-}
-
-fn wait_bounded(child: &mut Child) -> ExitStatus {
-    let deadline = Instant::now() + CASE_DEADLINE;
-
-    loop {
-        if let Some(status) = child.try_wait().expect("wait for ripht run") {
-            return status;
-        }
-
-        if Instant::now() >= deadline {
-            child.kill().expect("stop the timed-out ripht run");
-            child.wait().expect("reap the timed-out ripht run");
-            panic!("ripht run exceeded {CASE_DEADLINE:?}");
-        }
-
-        thread::sleep(Duration::from_millis(10));
-    }
 }
 
 fn open_file_flags(fd: &impl AsRawFd) -> io::Result<i32> {
@@ -360,7 +342,7 @@ fn a_full_unread_stderr_cannot_extend_the_forced_exit_deadline() {
 
     send(&child, libc::SIGTERM);
     let signaled = Instant::now();
-    let status = wait_bounded(&mut child);
+    let status = exit_within(&mut child, CASE_DEADLINE);
     let after_signal = signaled.elapsed();
 
     drop(stderr_reader);
@@ -1261,7 +1243,7 @@ fn a_php_time_limit_ends_an_indefinite_wait_by_exit_124() {
     let stderr = child.stderr.take().expect("stderr pipe");
     let stderr = await_ready(&mut child, stderr);
 
-    let status = wait_bounded(&mut child);
+    let status = exit_within(&mut child, CASE_DEADLINE);
     let elapsed = started.elapsed();
     let stderr = text(&stderr.drain.join().expect("stderr reader"));
 

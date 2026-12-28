@@ -10,7 +10,7 @@ mod support;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 
-use support::{external_tool, isolated_command};
+use support::{external_tool, isolated_command, stock_php};
 
 fn ripht() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ripht"))
@@ -271,16 +271,6 @@ fn setup_reports_json_and_refuses_an_unreadable_directory() {
         String::from_utf8_lossy(&output.stderr).contains("couldn't read"),
         "{output:?}"
     );
-}
-
-fn stock_php() -> PathBuf {
-    std::env::var_os("RIPHT_STOCK_PHP")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("RIPHT_PHP_SAPI_PREFIX")
-                .map(|prefix| PathBuf::from(prefix).join("bin/php"))
-        })
-        .expect("RIPHT_STOCK_PHP or RIPHT_PHP_SAPI_PREFIX names a stock php")
 }
 
 /// opcache's preload runs inside engine startup and compiles against the

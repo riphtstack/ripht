@@ -1,5 +1,5 @@
-//! The fixtures shared by the `ripht-cli` command tests: runtime generations
-//! and the external tools some tests run.
+//! The fixtures shared by the `ripht-cli` command tests: PHP builds, the
+//! external tools some tests run, and waits with a limit.
 
 #![allow(
     dead_code,
@@ -10,12 +10,13 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fmt::Debug;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::thread;
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use ripht::advanced::build::{BuildStore, BuildStoreError, PhpRelease, REQUIRED_PHP_HEADERS};
 use ripht::execution::PHP_VERSION;
@@ -115,6 +116,115 @@ pub fn isolated_command(program: impl AsRef<OsStr>, home: &Path) -> Command {
         .env_remove("RIPHT_LEASE_FD")
         .env_remove("RIPHT_TEST_EXEC_WORKERS");
     command
+}
+
+/// `child`'s exit status.
+///
+/// # Panics
+///
+/// When `child` still runs after `limit`. It is killed first.
+pub fn exit_within(child: &mut Child, limit: Duration) -> ExitStatus {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait().expect("the process is waitable") {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("process {} did not end within {limit:?}", child.id());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Runs `command` and returns its exit status and output.
+///
+/// # Panics
+///
+/// As [`exit_within`].
+pub fn output_within(command: &mut Command, limit: Duration) -> Output {
+    let child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the command starts");
+    finish_within(child, limit)
+}
+
+/// `child`'s exit status and what it wrote to its piped output streams.
+///
+/// # Panics
+///
+/// As [`exit_within`].
+pub fn finish_within(mut child: Child, limit: Duration) -> Output {
+    let stdout = child.stdout.take().map(read_to_end);
+    let stderr = child.stderr.take().map(read_to_end);
+    let status = exit_within(&mut child, limit);
+    let written = |stream: Option<JoinHandle<Vec<u8>>>| {
+        stream.map_or_else(Vec::new, |stream| stream.join().expect("stream reader"))
+    };
+
+    Output {
+        status,
+        stdout: written(stdout),
+        stderr: written(stderr),
+    }
+}
+
+/// The one JSON document a successful command printed.
+pub fn json_output(output: &Output) -> serde_json::Value {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{}; {stderr}", output.status);
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "stdout is not JSON ({error}): {}; {stderr}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    })
+}
+
+/// Reads `source` on its own thread, so its writer never waits on a full pipe.
+pub fn read_to_end(mut source: impl Read + Send + 'static) -> JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        source.read_to_end(&mut bytes).expect("read the stream");
+        bytes
+    })
+}
+
+/// php's own command: `RIPHT_STOCK_PHP`, else the one in the PHP prefix this
+/// build links.
+#[cfg(unix)]
+pub fn stock_php() -> PathBuf {
+    std::env::var_os("RIPHT_STOCK_PHP")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| build_prefix().join("bin/php"))
+}
+
+/// The PHP prefix this build links, selected as the build selects it.
+#[cfg(unix)]
+pub fn build_prefix() -> PathBuf {
+    let home = std::env::var("HOME").ok();
+    let version = std::env::var_os(ripht_runtime_manifest::PHP_VERSION_ENV)
+        .map(|value| value.to_string_lossy().into_owned());
+    let explicit = std::env::var_os(ripht_runtime_manifest::PHP_PREFIX_ENV).map(PathBuf::from);
+    let candidates = ripht_runtime_manifest::prefix_candidates(
+        home.as_deref(),
+        version.as_deref(),
+        explicit.as_deref(),
+    )
+    .expect("prefix candidates");
+    ripht_runtime_manifest::select_php_prefix(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        target_env(),
+        &candidates,
+        ripht_runtime_manifest::query_libs,
+    )
+    .expect("the prefix the build links")
+    .path()
+    .to_path_buf()
 }
 
 /// The external tool `variable` names, else an executable `name` on `PATH`.
