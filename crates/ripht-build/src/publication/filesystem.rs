@@ -137,7 +137,7 @@ mod platform {
 }
 
 /// Resolves the handle's final path to its volume, so a `subst` drive of a
-/// local folder classifies as the local volume it names.
+/// local directory classifies as the local volume it names.
 #[cfg(windows)]
 mod platform {
     use std::fs::File;
@@ -213,7 +213,7 @@ mod platform {
     pub(super) fn classify(_file: &File) -> io::Result<FilesystemKind> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "filesystem classification requires Linux or macOS",
+            "Ripht recognizes network filesystems only on macOS, Linux, and Windows",
         ))
     }
 }

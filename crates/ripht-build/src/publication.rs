@@ -21,12 +21,10 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
-use std::time::Duration;
 
 #[cfg(windows)]
 use cap_fs_ext::MetadataExt as _;
@@ -42,7 +40,7 @@ use cap_std::fs::MetadataExt as CapMetadataExt;
 use cap_std::fs::OpenOptionsExt as _;
 #[cfg(windows)]
 use cap_std::fs::OpenOptionsExt as _;
-use cap_std::fs::{Dir, Metadata as CapMetadata, OpenOptions as CapOpenOptions};
+use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 #[cfg(windows)]
@@ -51,6 +49,7 @@ use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
 pub use ripht_runtime_manifest::{BuildId, BuildIdError};
 use ripht_runtime_manifest::{LicenseManifestError, RuntimeLicenseManifest};
 
+use crate::file_snapshot::{FileSnapshot, cap_snapshot, std_snapshot};
 use crate::{RuntimeBuildLock, RuntimeBuildLockError, directory_sync};
 
 #[cfg(any(unix, windows))]
@@ -85,19 +84,18 @@ pub use store::{
 const PUBLICATION_INTENT_SCHEMA_VERSION: u32 = 2;
 const CURRENT_POINTER: &str = "current";
 const GENERATIONS_DIRECTORY: &str = "generations";
+const INTENT_FILE: &str = "intent.json";
 const LOCK_FILE: &str = ".publication.lock";
 const PUBLICATION_INTENT_BYTE_LIMIT: u64 = 64 * 1024;
+#[cfg(unix)]
+const PHP_LINKS_DIRECTORY: &str = "php";
 const RUNTIME_TREE_DEPTH_LIMIT: usize = 128;
 const RUNTIME_TREE_ENTRY_LIMIT: usize = 16_384;
+const STAGED_INTENT_FILE: &str = ".intent.json.tmp";
+const STAGE_PREFIX: &str = ".stage-";
 const STAGING_DIRECTORY: &str = "staging";
+const TRANSACTION_PREFIX: &str = ".txn-";
 const TRANSACTIONS_DIRECTORY: &str = "transactions";
-
-/// Attempts for [`LockWait::Bounded`], matching the lease module's own
-/// bounded-backoff attempt count.
-const PUBLISHER_LOCK_ATTEMPTS: usize = 64;
-
-/// Backoff for [`LockWait::Bounded`], matching the lease module's own backoff.
-const PUBLISHER_LOCK_BACKOFF: Duration = Duration::from_millis(5);
 
 #[derive(Debug)]
 struct PublisherIdentity;
@@ -115,7 +113,7 @@ impl PathSequence {
     }
 }
 
-/// Whether publishing a new PHP generation may replace an already-active `current`
+/// Whether publishing a new PHP build may replace an already-active `current`
 /// pointer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BuildActivationMode {
@@ -315,7 +313,7 @@ pub enum BuildPublicationStoreError {
 
 impl BuildPublicationStoreError {
     /// Every stable error code returned by this type.
-    pub const ALL_CODES: &[&'static str] = &["store_busy", "store_failed"];
+    pub const ALL_CODES: &[&'static str] = &["store_busy", "store_failed", "store_unsupported"];
 
     /// The stable snake_case code `ripht` emits as `error.code`.
     pub fn code(&self) -> &'static str {
@@ -324,8 +322,8 @@ impl BuildPublicationStoreError {
             Self::CurrentBuildExists { .. }
             | Self::UnsafePath { .. }
             | Self::TransactionRetained { .. }
-            | Self::UnsupportedPlatform
             | Self::Io { .. } => "store_failed",
+            Self::UnsupportedPlatform => "store_unsupported",
         }
     }
 }
@@ -393,7 +391,7 @@ impl BuildPublicationStore {
         let opened = directory
             .dir_metadata()
             .map_err(|source| io_error("inspect opened store root", &root, source))?;
-        if !same_identity(&cap_snapshot(&opened), &std_snapshot(&metadata)) {
+        if !cap_snapshot(&opened).is_same_file(&std_snapshot(&metadata)) {
             return Err(unsafe_path(&root, "store root changed while resolving"));
         }
 
@@ -414,9 +412,7 @@ impl BuildPublicationStore {
     ///
     /// [`Acquisition::Lenient`] skips the revalidation of the current generation
     /// after recovery, so a damaged `current` does not block the operations that
-    /// repair or collect around it. `lock_wait` decides how long a contended
-    /// publication lock is retried before reporting
-    /// [`BuildPublicationStoreError::PublisherBusy`]; see [`LockWait`].
+    /// repair or collect around it.
     fn try_publisher<V, E>(
         &self,
         validator: V,
@@ -426,12 +422,7 @@ impl BuildPublicationStore {
     where
         V: FnMut(&Path) -> Result<BuildId, E>,
     {
-        let (lock, lock_identity) = lock_publication(
-            &self.root,
-            &self.directory,
-            lock_wait,
-            PublicationAccess::Write,
-        )?;
+        let lock = PublicationLock::acquire(&self.root, &self.directory, lock_wait)?;
         ensure_managed_directory(&self.root, &self.directory, GENERATIONS_DIRECTORY)?;
         ensure_managed_directory(&self.root, &self.directory, STAGING_DIRECTORY)?;
         ensure_managed_directory(&self.root, &self.directory, TRANSACTIONS_DIRECTORY)?;
@@ -443,8 +434,7 @@ impl BuildPublicationStore {
                 .map_err(|source| io_error("clone publication root", &self.root, source))?,
             root: self.root.clone(),
             validator,
-            _lock: lock,
-            lock_identity,
+            lock,
             owner: Arc::new(PublisherIdentity),
             paths: PathSequence::new(),
             acquisition,
@@ -473,8 +463,7 @@ struct BuildPublisher<V> {
     directory: Dir,
     root: PathBuf,
     validator: V,
-    _lock: File,
-    lock_identity: FileSnapshot,
+    lock: PublicationLock,
     owner: Arc<PublisherIdentity>,
     paths: PathSequence,
     acquisition: Acquisition,
@@ -490,117 +479,97 @@ enum Acquisition {
     Lenient,
 }
 
-/// How long [`BuildPublicationStore::try_publisher`] waits for a contended
-/// publication lock before reporting
-/// [`BuildPublicationStoreError::PublisherBusy`].
+/// What a writer does while another one holds the publication lock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LockWait {
-    /// One non-blocking attempt.
-    ///
-    /// Garbage collection acquires the lock this way: a collection that
-    /// blocked behind an install or a select, either of which can run for
-    /// minutes while it copies a runtime tree, would hold up a caller that
-    /// only wants to retire generations that are neither current nor leased.
-    Immediate,
+    /// Report [`BuildPublicationStoreError::PublisherBusy`] at once.
+    Refuse,
 
-    /// Bounded backoff, mirroring the lease module's own retry: up to
-    /// [`PUBLISHER_LOCK_ATTEMPTS`] attempts, [`PUBLISHER_LOCK_BACKOFF`] apart.
-    ///
-    /// Installation and selection acquire the lock this way, so two callers
-    /// racing to publish or activate the same generation converge on one
-    /// that does the work and one that reuses the result, instead of the
-    /// loser failing at once with a busy store.
-    Bounded,
+    /// Wait until the lock is free, for as long as that takes. The operating
+    /// system releases the lock of a process that dies.
+    UntilFree,
 }
 
-#[derive(Clone, Copy)]
-enum PublicationAccess {
-    #[cfg(any(unix, windows))]
-    Read,
-    Write,
+/// The store's exclusive lock. Every writer holds it, and no reader takes it.
+struct PublicationLock {
+    file: File,
+    identity: FileSnapshot,
 }
 
-fn lock_publication(
-    root: &Path,
-    directory: &Dir,
-    wait: LockWait,
-    access: PublicationAccess,
-) -> Result<(File, FileSnapshot), BuildPublicationStoreError> {
-    let path = root.join(LOCK_FILE);
-    let (lock, original, created) = match access {
-        #[cfg(any(unix, windows))]
-        PublicationAccess::Read => {
-            let (file, identity) =
-                open_verified_file(directory, LOCK_FILE.as_ref(), &path, "publication lock")?;
-            (file, identity, false)
+impl PublicationLock {
+    fn acquire(
+        root: &Path,
+        directory: &Dir,
+        wait: LockWait,
+    ) -> Result<Self, BuildPublicationStoreError> {
+        let path = root.join(LOCK_FILE);
+        let (file, original, created) = open_lock_file(root, directory)?;
+
+        match wait {
+            LockWait::Refuse => match file.try_lock() {
+                Ok(()) => {}
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Err(BuildPublicationStoreError::PublisherBusy {
+                        root: root.to_path_buf(),
+                    });
+                }
+                Err(fs::TryLockError::Error(source)) => {
+                    return Err(io_error("lock publication store", &path, source));
+                }
+            },
+            LockWait::UntilFree => wait_for_lock(&file)
+                .map_err(|source| io_error("lock publication store", &path, source))?,
         }
-        PublicationAccess::Write => open_lock_file(root, directory)?,
-    };
 
-    if !acquire_publication_lock(&lock, wait, access)
-        .map_err(|source| io_error("lock publication store", &path, source))?
-    {
-        return Err(BuildPublicationStoreError::PublisherBusy {
-            root: root.to_path_buf(),
-        });
-    }
-    if created {
-        lock.sync_all()
-            .map_err(|source| io_error("sync publication lock", &path, source))?;
-        sync_cap_directory(directory, root)?;
-    }
-    let identity = std_snapshot(
-        &lock
-            .metadata()
-            .map_err(|source| io_error("inspect publication lock", &path, source))?,
-    );
-    if !same_identity(&original, &identity) {
-        return Err(unsafe_path(&path, "publication lock changed while open"));
+        if created {
+            file.sync_all()
+                .map_err(|source| io_error("sync publication lock", &path, source))?;
+            sync_cap_directory(directory, root)?;
+        }
+
+        let identity = std_snapshot(
+            &file
+                .metadata()
+                .map_err(|source| io_error("inspect publication lock", &path, source))?,
+        );
+        if !original.is_same_file(&identity) {
+            return Err(unsafe_path(&path, "publication lock changed while open"));
+        }
+
+        let lock = Self { file, identity };
+        lock.verify(root, directory)?;
+
+        Ok(lock)
     }
 
-    verify_opened_file(
-        directory,
-        LOCK_FILE.as_ref(),
-        &path,
-        &lock,
-        &identity,
-        "publication lock",
-    )?;
-    Ok((lock, identity))
+    /// Refuses to go on when the store's lock file is no longer the locked one.
+    fn verify(&self, root: &Path, directory: &Dir) -> Result<(), BuildPublicationStoreError> {
+        verify_opened_file(
+            directory,
+            LOCK_FILE.as_ref(),
+            &root.join(LOCK_FILE),
+            &self.file,
+            &self.identity,
+            "publication lock",
+        )
+    }
 }
 
-/// Attempts the publication lock under `wait`, sleeping [`PUBLISHER_LOCK_BACKOFF`]
-/// between attempts.
-///
-/// Returns `Ok(true)` once the lock is held and `Ok(false)` when every attempt
-/// found it held by another publisher.
-fn acquire_publication_lock(
-    lock: &File,
-    wait: LockWait,
-    access: PublicationAccess,
-) -> io::Result<bool> {
-    let attempts = match wait {
-        LockWait::Immediate => 1,
-        LockWait::Bounded => PUBLISHER_LOCK_ATTEMPTS,
-    };
+impl Drop for PublicationLock {
+    /// A child process that has not yet replaced its image holds a copy of the
+    /// descriptor, which would keep the lock after this file closes.
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
 
-    for attempt in 0..attempts {
-        let result = match access {
-            #[cfg(any(unix, windows))]
-            PublicationAccess::Read => lock.try_lock_shared(),
-            PublicationAccess::Write => lock.try_lock(),
-        };
-        match result {
-            Ok(()) => return Ok(true),
-            Err(fs::TryLockError::WouldBlock) if attempt + 1 < attempts => {
-                thread::sleep(PUBLISHER_LOCK_BACKOFF);
-            }
-            Err(fs::TryLockError::WouldBlock) => return Ok(false),
-            Err(fs::TryLockError::Error(source)) => return Err(source),
+fn wait_for_lock(file: &File) -> io::Result<()> {
+    loop {
+        match file.lock() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
         }
     }
-
-    Ok(false)
 }
 
 impl<V> fmt::Debug for BuildPublisher<V> {
@@ -621,7 +590,7 @@ impl<V> BuildPublisher<V> {
 
         for _ in 0..128 {
             let sequence = self.paths.next();
-            let name = format!(".stage-{}-{sequence}", std::process::id());
+            let name = format!("{STAGE_PREFIX}{}-{sequence}", std::process::id());
             let path = staging.join(&name);
 
             match staging_directory.create_dir(&name) {
@@ -712,8 +681,6 @@ where
             });
         }
 
-        sync_tree(stage.path())?;
-
         let generation_path = self.build_path(&generation);
         let generation_exists = path_exists(&generation_path)?;
         let disposition = if generation_exists {
@@ -722,20 +689,27 @@ where
                 "generation must be a non-symlink directory",
             )?;
             validate_tree_shape(&generation_path)?;
-            validate_tree_frozen(&generation_path)?;
 
-            let actual = self.validate(&generation_path)?;
+            let mut actual = self.validate(&generation_path)?;
+
+            if actual == generation && validate_tree_frozen(&generation_path).is_err() {
+                actual = self.freeze_generation(&generation)?;
+            }
 
             if actual != generation {
                 return Err(unsafe_path(
                     &generation_path,
-                    "generation directory content does not match its identity",
+                    "PHP build content does not match its build ID",
                 )
                 .into());
             }
 
             BuildPublicationDisposition::Reused
         } else {
+            // A later command may publish this stage after a power loss, so its
+            // content is on disk before the transaction names it.
+            sync_tree(stage.path())?;
+
             BuildPublicationDisposition::Published
         };
 
@@ -851,9 +825,9 @@ where
             TRANSACTIONS_DIRECTORY.as_ref(),
             &transactions,
         )?;
-        let names = read_directory_names(&transactions_directory, &transactions)?;
+        let entries = managed_entries(&transactions_directory, &transactions, TRANSACTION_PREFIX)?;
 
-        for name in names {
+        for name in entries.created {
             let path = transactions.join(&name);
             let directory = open_child_directory(&transactions_directory, &name, &path)?;
             let transaction = PublicationTransaction {
@@ -961,24 +935,8 @@ where
                 &generation_path,
                 "generation must be a non-symlink directory",
             )?;
-            freeze_child_tree(
-                &generations_directory,
-                generation.as_str().as_ref(),
-                &generation_path,
-            )?;
-            validate_tree_shape(&generation_path)?;
-            validate_tree_frozen(&generation_path)?;
-
-            let actual = self.validate(&generation_path)?;
-
-            if actual != generation {
-                return Err(BuildPublicationStoreError::TransactionRetained {
-                    path: transaction.path.clone(),
-                    reason: "published generation content does not match the transaction identity"
-                        .to_owned(),
-                }
-                .into());
-            }
+            // The writer that moved it here may have died before this sync.
+            sync_cap_directory(&generations_directory, &generations)?;
         } else {
             ensure_directory(&stage, "transaction stage must be a non-symlink directory")?;
             validate_tree_shape(&stage)?;
@@ -988,38 +946,25 @@ where
             if actual != generation {
                 return Err(BuildPublicationStoreError::TransactionRetained {
                     path: transaction.path.clone(),
-                    reason: "transaction stage content does not match the transaction identity"
-                        .to_owned(),
+                    reason: "staged PHP build content does not match its build ID".to_owned(),
                 }
                 .into());
             }
 
-            sync_tree(&stage)?;
             transaction
                 .directory
                 .rename("stage", &generations_directory, generation.as_str())
                 .map_err(|source| io_error("publish PHP build", &generation_path, source))?;
             sync_cap_directory(&generations_directory, &generations)?;
             sync_cap_directory(&transaction.directory, transaction.path())?;
+        }
 
-            freeze_child_tree(
-                &generations_directory,
-                generation.as_str().as_ref(),
-                &generation_path,
-            )?;
-            validate_tree_shape(&generation_path)?;
-            validate_tree_frozen(&generation_path)?;
-
-            let actual = self.validate(&generation_path)?;
-
-            if actual != generation {
-                return Err(BuildPublicationStoreError::TransactionRetained {
-                    path: transaction.path.clone(),
-                    reason: "frozen generation content does not match the transaction identity"
-                        .to_owned(),
-                }
-                .into());
+        if self.freeze_generation(&generation)? != generation {
+            return Err(BuildPublicationStoreError::TransactionRetained {
+                path: transaction.path.clone(),
+                reason: "PHP build content does not match its build ID".to_owned(),
             }
+            .into());
         }
 
         intent_binding.verify(&transaction.directory)?;
@@ -1037,6 +982,25 @@ where
         transaction.remove("finalize publication transaction")?;
 
         Ok(())
+    }
+
+    /// Makes `generations/<id>` read-only and returns the identity of its content.
+    fn freeze_generation(
+        &mut self,
+        generation: &BuildId,
+    ) -> Result<BuildId, BuildPublicationError<E>> {
+        let generations = open_child_directory(
+            &self.directory,
+            GENERATIONS_DIRECTORY.as_ref(),
+            &self.root.join(GENERATIONS_DIRECTORY),
+        )?;
+        let path = self.build_path(generation);
+
+        freeze_child_tree(&generations, generation.as_str().as_ref(), &path)?;
+        validate_tree_shape(&path)?;
+        validate_tree_frozen(&path)?;
+
+        self.validate(&path)
     }
 
     /// Points `current` at `generation` when the pointer is where the intent expects.
@@ -1109,7 +1073,6 @@ where
             GENERATIONS_DIRECTORY.as_ref(),
             &generations_path,
         )?;
-        let generations_identity = directory_snapshot(&generations, &generations_path)?;
         let generation_path = self.build_path(&generation);
         let generation_directory =
             open_child_directory(&generations, generation.as_str().as_ref(), &generation_path)?;
@@ -1121,7 +1084,6 @@ where
             generation_identity,
             generation_path: generation_path.clone(),
             generations,
-            generations_identity,
             generations_path,
             pointer_identity,
             pointer_path: current,
@@ -1141,7 +1103,7 @@ where
         if actual != generation {
             return Err(unsafe_path(
                 &generation_path,
-                "current generation content does not match its identity",
+                "PHP build content does not match its build ID",
             )
             .into());
         }
@@ -1204,7 +1166,7 @@ where
 
         for _ in 0..128 {
             let sequence = self.paths.next();
-            let name = format!(".txn-{}-{sequence}", std::process::id());
+            let name = format!("{TRANSACTION_PREFIX}{}-{sequence}", std::process::id());
             let path = transactions.join(&name);
 
             match transactions_directory.create_dir(&name) {
@@ -1251,7 +1213,7 @@ where
                 .path
                 .file_name()
                 .and_then(|value| value.to_str())
-                .is_some_and(|value| value.starts_with(".stage-"))
+                .is_some_and(|value| value.starts_with(STAGE_PREFIX))
         {
             return Err(unsafe_path(
                 stage.path(),
@@ -1264,14 +1226,7 @@ where
 
     fn verify_lock_binding(&self) -> Result<(), BuildPublicationStoreError> {
         self.verify_root_binding()?;
-        verify_opened_file(
-            &self.directory,
-            LOCK_FILE.as_ref(),
-            &self.root.join(LOCK_FILE),
-            &self._lock,
-            &self.lock_identity,
-            "publication lock",
-        )
+        self.lock.verify(&self.root, &self.directory)
     }
 
     fn verify_root_binding(&self) -> Result<(), BuildPublicationStoreError> {
@@ -1284,7 +1239,7 @@ where
 
         if current.file_type().is_symlink()
             || !current.is_dir()
-            || !same_identity(&std_snapshot(&current), &cap_snapshot(&opened))
+            || !std_snapshot(&current).is_same_file(&cap_snapshot(&opened))
         {
             return Err(unsafe_path(
                 &self.root,
@@ -1309,9 +1264,9 @@ where
         let staging = self.root.join(STAGING_DIRECTORY);
         let staging_directory =
             open_child_directory(&self.directory, STAGING_DIRECTORY.as_ref(), &staging)?;
-        let names = read_directory_names(&staging_directory, &staging)?;
+        let entries = managed_entries(&staging_directory, &staging, STAGE_PREFIX)?;
 
-        for name in names {
+        for name in entries.created {
             let path = staging.join(&name);
             let orphan = open_child_directory(&staging_directory, &name, &path)?;
             verify_opened_directory(
@@ -1514,7 +1469,8 @@ impl PublicationTransaction {
         &self,
         intent: &PublicationIntent,
     ) -> Result<PublicationIntentBinding, BuildPublicationStoreError> {
-        let path = self.path.join("intent.json");
+        let path = self.path.join(INTENT_FILE);
+        let staging_path = self.path.join(STAGED_INTENT_FILE);
         let contents =
             serde_json::to_vec_pretty(intent).map_err(|source| BuildPublicationStoreError::Io {
                 operation: "serialize publication intent",
@@ -1529,17 +1485,20 @@ impl PublicationTransaction {
             .follow(FollowSymlinks::No);
         let mut file = self
             .directory
-            .open_with("intent.json", &options)
+            .open_with(STAGED_INTENT_FILE, &options)
             .map(cap_std::fs::File::into_std)
-            .map_err(|source| io_error("create publication intent", &path, source))?;
+            .map_err(|source| io_error("create publication intent", &staging_path, source))?;
 
         file.write_all(&contents)
-            .map_err(|source| io_error("write publication intent", &path, source))?;
+            .map_err(|source| io_error("write publication intent", &staging_path, source))?;
         file.sync_all()
-            .map_err(|source| io_error("sync publication intent", &path, source))?;
+            .map_err(|source| io_error("sync publication intent", &staging_path, source))?;
+        rename_file(&self.directory, STAGED_INTENT_FILE, INTENT_FILE)
+            .map_err(|source| io_error("record publication intent", &path, source))?;
+
         let identity = verify_new_file(
             &self.directory,
-            "intent.json".as_ref(),
+            INTENT_FILE.as_ref(),
             &path,
             &file,
             "publication intent",
@@ -1558,24 +1517,15 @@ impl PublicationTransaction {
     }
 
     /// Whether the writer that created this directory died before recording
-    /// anything: the directory is empty, or holds an empty `intent.json`.
+    /// anything: the directory is empty, or holds only the temporary intent.
     ///
-    /// `begin_transaction` creates the directory, then `record` creates
-    /// `intent.json` and writes it whole, and nothing else enters the directory
-    /// until the intent is recorded. A directory in either state therefore
-    /// never named a generation and has nothing to resume.
+    /// Nothing else enters the directory until `record` has renamed the whole
+    /// intent into place, so such a directory never named a generation and has
+    /// nothing to resume.
     fn is_unrecorded(&self) -> Result<bool, BuildPublicationStoreError> {
-        match read_directory_names(&self.directory, &self.path)?.as_slice() {
-            [] => Ok(true),
-            [name] if name == "intent.json" => Ok(open_verified_file(
-                &self.directory,
-                name,
-                &self.path.join(name),
-                "publication intent",
-            )
-            .is_ok_and(|(_, snapshot)| snapshot.length == 0)),
-            _ => Ok(false),
-        }
+        let names = read_directory_names(&self.directory, &self.path)?;
+
+        Ok(names.iter().all(|name| name == STAGED_INTENT_FILE))
     }
 
     fn verify_binding(&self) -> Result<(), BuildPublicationStoreError> {
@@ -1616,10 +1566,10 @@ fn read_intent(
     directory: &Dir,
     path: &Path,
 ) -> Result<(PublicationIntent, PublicationIntentBinding), BuildPublicationStoreError> {
-    let intent_path = path.join("intent.json");
+    let intent_path = path.join(INTENT_FILE);
     let (mut file, identity) = open_verified_file(
         directory,
-        "intent.json".as_ref(),
+        INTENT_FILE.as_ref(),
         &intent_path,
         "publication intent",
     )?;
@@ -1642,7 +1592,7 @@ fn read_intent(
     }
     verify_opened_file(
         directory,
-        "intent.json".as_ref(),
+        INTENT_FILE.as_ref(),
         &intent_path,
         &file,
         &identity,
@@ -1680,7 +1630,7 @@ impl PublicationIntentBinding {
     fn verify(&self, directory: &Dir) -> Result<(), BuildPublicationStoreError> {
         verify_opened_file(
             directory,
-            "intent.json".as_ref(),
+            INTENT_FILE.as_ref(),
             &self.path,
             &self.file,
             &self.identity,
@@ -1717,7 +1667,6 @@ struct CurrentGenerationBinding {
     generation_identity: FileSnapshot,
     generation_path: PathBuf,
     generations: Dir,
-    generations_identity: FileSnapshot,
     generations_path: PathBuf,
     pointer_identity: FileSnapshot,
     pointer_path: PathBuf,
@@ -1748,13 +1697,13 @@ impl CurrentGenerationBinding {
         )
     }
 
+    /// Another program may add a file to `generations/` at any moment.
     fn verify_generations(&self, root: &Dir) -> Result<(), BuildPublicationStoreError> {
-        verify_directory_snapshot(
+        verify_opened_directory(
             root,
             GENERATIONS_DIRECTORY.as_ref(),
             &self.generations_path,
             &self.generations,
-            self.generations_identity,
             "generations directory",
         )
     }
@@ -1781,129 +1730,12 @@ impl CurrentGenerationBinding {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct FileSnapshot {
-    device: u64,
-    inode: u64,
-    length: u64,
-    links: u64,
-    mode: u32,
-    modified_seconds: i64,
-    modified_nanoseconds: i64,
-    changed_seconds: i64,
-    changed_nanoseconds: i64,
-}
-
-#[cfg(unix)]
-fn std_snapshot(metadata: &fs::Metadata) -> FileSnapshot {
-    FileSnapshot {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-        length: metadata.len(),
-        links: metadata.nlink(),
-        mode: metadata.mode(),
-        modified_seconds: metadata.mtime(),
-        modified_nanoseconds: metadata.mtime_nsec(),
-        changed_seconds: metadata.ctime(),
-        changed_nanoseconds: metadata.ctime_nsec(),
-    }
-}
-
-#[cfg(unix)]
-fn cap_snapshot(metadata: &CapMetadata) -> FileSnapshot {
-    FileSnapshot {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-        length: metadata.len(),
-        links: metadata.nlink(),
-        mode: metadata.mode(),
-        modified_seconds: metadata.mtime(),
-        modified_nanoseconds: metadata.mtime_nsec(),
-        changed_seconds: metadata.ctime(),
-        changed_nanoseconds: metadata.ctime_nsec(),
-    }
-}
-
-/// std exposes no file id on Windows, so the identity fields stay zero and each
-/// identity check compares the volume serial number and file id of two handles.
-/// The attributes stand in for the mode.
-#[cfg(windows)]
-fn std_snapshot(metadata: &fs::Metadata) -> FileSnapshot {
-    use std::os::windows::fs::MetadataExt as _;
-
-    windows_snapshot(
-        metadata.len(),
-        metadata.file_attributes(),
-        metadata.last_write_time(),
-    )
-}
-
-#[cfg(windows)]
-fn cap_snapshot(metadata: &CapMetadata) -> FileSnapshot {
-    use cap_std::fs::MetadataExt as _;
-
-    windows_snapshot(
-        metadata.len(),
-        metadata.file_attributes(),
-        metadata.last_write_time(),
-    )
-}
-
-#[cfg(windows)]
-fn windows_snapshot(length: u64, attributes: u32, written: u64) -> FileSnapshot {
-    FileSnapshot {
-        device: 0,
-        inode: 0,
-        length,
-        links: 0,
-        mode: attributes,
-        modified_seconds: written as i64,
-        modified_nanoseconds: 0,
-        changed_seconds: 0,
-        changed_nanoseconds: 0,
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn std_snapshot(metadata: &fs::Metadata) -> FileSnapshot {
-    FileSnapshot {
-        device: 0,
-        inode: 0,
-        length: metadata.len(),
-        links: 1,
-        mode: 0,
-        modified_seconds: 0,
-        modified_nanoseconds: 0,
-        changed_seconds: 0,
-        changed_nanoseconds: 0,
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn cap_snapshot(metadata: &CapMetadata) -> FileSnapshot {
-    FileSnapshot {
-        device: 0,
-        inode: 0,
-        length: metadata.len(),
-        links: 1,
-        mode: 0,
-        modified_seconds: 0,
-        modified_nanoseconds: 0,
-        changed_seconds: 0,
-        changed_nanoseconds: 0,
-    }
-}
-
-fn same_identity(left: &FileSnapshot, right: &FileSnapshot) -> bool {
-    left.device == right.device && left.inode == right.inode
-}
-
 fn open_ambient_directory(path: &Path) -> Result<Dir, BuildPublicationStoreError> {
     let before =
         fs::symlink_metadata(path).map_err(|source| io_error("inspect directory", path, source))?;
 
     if before.file_type().is_symlink() || !before.is_dir() {
-        return Err(unsafe_path(path, "directory must not be a symbolic link"));
+        return Err(not_a_directory(path, before.file_type().is_symlink()));
     }
 
     let directory = Dir::open_ambient_dir(path, ambient_authority())
@@ -1916,8 +1748,8 @@ fn open_ambient_directory(path: &Path) -> Result<Dir, BuildPublicationStoreError
 
     if after.file_type().is_symlink()
         || !after.is_dir()
-        || !same_identity(&std_snapshot(&before), &cap_snapshot(&opened))
-        || !same_identity(&cap_snapshot(&opened), &std_snapshot(&after))
+        || !std_snapshot(&before).is_same_file(&cap_snapshot(&opened))
+        || !cap_snapshot(&opened).is_same_file(&std_snapshot(&after))
     {
         return Err(unsafe_path(path, "directory changed while opening"));
     }
@@ -1943,7 +1775,7 @@ fn open_child_directory(
         .map_err(|source| io_error("inspect directory", path, source))?;
 
     if before.file_type().is_symlink() || !before.is_dir() {
-        return Err(unsafe_path(path, "directory must not be a symbolic link"));
+        return Err(not_a_directory(path, before.file_type().is_symlink()));
     }
 
     let directory = parent
@@ -1969,7 +1801,7 @@ fn open_child_directory(
         .map_err(|source| io_error("inspect directory", path, source))?;
 
     if before.file_type().is_symlink() || !before.is_dir() {
-        return Err(unsafe_path(path, "directory must not be a symbolic link"));
+        return Err(not_a_directory(path, before.file_type().is_symlink()));
     }
 
     let mut options = CapOpenOptions::new();
@@ -2002,7 +1834,7 @@ fn verify_opened_directory(
 
     if current.file_type().is_symlink()
         || !current.is_dir()
-        || !same_identity(&cap_snapshot(&opened), &cap_snapshot(&current))
+        || !cap_snapshot(&opened).is_same_file(&cap_snapshot(&current))
     {
         return Err(unsafe_path(path, format!("{label} changed while opening")));
     }
@@ -2118,7 +1950,7 @@ fn open_verified_file(
 
     let mut options = CapOpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
-    let file = crate::windows_file::retry_while_held(|| directory.open_with(name, &options))
+    let file = crate::windows_file::open_file(directory, name, &options)
         .map(cap_std::fs::File::into_std)
         .map_err(|source| io_error("open file", path, source))?;
     let identity = cap_snapshot(&before);
@@ -2136,6 +1968,16 @@ fn open_verified_file(
     _label: &str,
 ) -> Result<(File, FileSnapshot), BuildPublicationStoreError> {
     Err(BuildPublicationStoreError::UnsupportedPlatform)
+}
+
+/// Renames a file within `directory`, replacing `to` if it exists.
+fn rename_file(directory: &Dir, from: &str, to: &str) -> io::Result<()> {
+    // Another program, such as a virus scanner, can hold either file.
+    #[cfg(windows)]
+    return crate::windows_file::rename_file(directory, from, to);
+
+    #[cfg(not(windows))]
+    directory.rename(from, directory, to)
 }
 
 fn verify_new_file(
@@ -2513,8 +2355,12 @@ fn freeze_directory(
                 .map_err(|source| io_error("inspect runtime tree file", &entry_path, source))?
                 .permissions()
                 .mode();
-            file.set_permissions(fs::Permissions::from_mode(mode & !0o222))
-                .map_err(|source| io_error("freeze runtime tree file", &entry_path, source))?;
+            // A chmod of a frozen file changes its change time, and a lookup in
+            // another process refuses a build that changes while it reads.
+            if mode & 0o222 != 0 {
+                file.set_permissions(fs::Permissions::from_mode(mode & !0o222))
+                    .map_err(|source| io_error("freeze runtime tree file", &entry_path, source))?;
+            }
             file.sync_all()
                 .map_err(|source| io_error("sync runtime tree file", &entry_path, source))?;
 
@@ -2525,8 +2371,8 @@ fn freeze_directory(
                 io_error("inspect frozen runtime tree file", &entry_path, source)
             })?;
 
-            if !same_identity(&identity, &std_snapshot(&frozen))
-                || !same_identity(&identity, &cap_snapshot(&current))
+            if !identity.is_same_file(&std_snapshot(&frozen))
+                || !identity.is_same_file(&cap_snapshot(&current))
                 || frozen.permissions().mode() & 0o222 != 0
             {
                 return Err(unsafe_path(
@@ -2549,8 +2395,10 @@ fn freeze_directory(
         .map_err(|source| io_error("inspect runtime tree directory", path, source))?
         .permissions()
         .mode();
-    file.set_permissions(fs::Permissions::from_mode(mode & !0o222))
-        .map_err(|source| io_error("freeze runtime tree directory", path, source))?;
+    if mode & 0o222 != 0 {
+        file.set_permissions(fs::Permissions::from_mode(mode & !0o222))
+            .map_err(|source| io_error("freeze runtime tree directory", path, source))?;
+    }
     file.sync_all()
         .map_err(|source| io_error("sync runtime tree directory", path, source))
 }
@@ -2611,10 +2459,9 @@ fn freeze_directory(
 
             let mut options = CapOpenOptions::new();
             options.read(true).write(true).follow(FollowSymlinks::No);
-            let file =
-                crate::windows_file::retry_while_held(|| directory.open_with(&name, &options))
-                    .map(cap_std::fs::File::into_std)
-                    .map_err(|source| io_error("open runtime tree file", &entry_path, source))?;
+            let file = crate::windows_file::open_file(directory, &name, &options)
+                .map(cap_std::fs::File::into_std)
+                .map_err(|source| io_error("open runtime tree file", &entry_path, source))?;
             let opened = file
                 .metadata()
                 .map_err(|source| io_error("inspect runtime tree file", &entry_path, source))?;
@@ -2806,6 +2653,43 @@ fn read_directory_names(
     Ok(names)
 }
 
+/// The entries of one of the store's directories, each list in byte order.
+#[derive(Default)]
+struct ManagedEntries {
+    /// Directories whose prefix says that the store made them.
+    created: Vec<OsString>,
+
+    /// Every other entry, such as the `.DS_Store` that Finder writes.
+    others: Vec<OsString>,
+}
+
+/// Splits the entries of `directory` by whether the store created them as
+/// `<prefix>*` directories. An entry that vanishes meanwhile is left out.
+fn managed_entries(
+    directory: &Dir,
+    path: &Path,
+    prefix: &str,
+) -> Result<ManagedEntries, BuildPublicationStoreError> {
+    let mut entries = ManagedEntries::default();
+
+    for name in read_directory_names(directory, path)? {
+        match directory.symlink_metadata(&name) {
+            Ok(entry)
+                if name.as_encoded_bytes().starts_with(prefix.as_bytes())
+                    && entry.is_dir()
+                    && !entry.file_type().is_symlink() =>
+            {
+                entries.created.push(name);
+            }
+            Ok(_) => entries.others.push(name),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => return Err(io_error("inspect", &path.join(&name), source)),
+        }
+    }
+
+    Ok(entries)
+}
+
 fn path_exists(path: &Path) -> Result<bool, BuildPublicationStoreError> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -2846,6 +2730,17 @@ fn create_relative_pointer(
     _target: &Path,
 ) -> Result<(), BuildPublicationStoreError> {
     Err(BuildPublicationStoreError::UnsupportedPlatform)
+}
+
+fn not_a_directory(path: &Path, is_symlink: bool) -> BuildPublicationStoreError {
+    unsafe_path(
+        path,
+        if is_symlink {
+            "is a symbolic link, not a directory"
+        } else {
+            "is not a directory"
+        },
+    )
 }
 
 fn unsafe_path(path: &Path, reason: impl Into<String>) -> BuildPublicationStoreError {

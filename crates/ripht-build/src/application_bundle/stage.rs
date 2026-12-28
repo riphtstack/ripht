@@ -140,11 +140,11 @@ impl Stage {
     }
 }
 
-/// Removes every stage whose extractor is gone. Returns how many were removed.
+/// Removes every stage whose extractor is gone.
 ///
 /// A stage is dead when its lock file is absent, or present and free to take.
 /// A stage whose lock is held by a live extractor is left alone.
-pub(super) fn remove_orphans(root: &Path) -> Result<u64, ApplicationBundleError> {
+pub(super) fn remove_orphans(root: &Path) -> Result<(), ApplicationBundleError> {
     let read_error = |source| ApplicationBundleError::io("read", root, source);
     let mut bases = BTreeSet::new();
 
@@ -159,8 +159,6 @@ pub(super) fn remove_orphans(root: &Path) -> Result<u64, ApplicationBundleError>
             bases.insert(base.to_owned());
         }
     }
-
-    let mut removed = 0;
 
     for base in bases {
         let stage_path = root.join(&base);
@@ -208,11 +206,9 @@ pub(super) fn remove_orphans(root: &Path) -> Result<u64, ApplicationBundleError>
                 }
             }
         }
-
-        removed += 1;
     }
 
-    Ok(removed)
+    Ok(())
 }
 
 /// Hashes every byte read through it.

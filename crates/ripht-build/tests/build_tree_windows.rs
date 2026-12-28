@@ -12,15 +12,18 @@ use std::path::{Path, PathBuf};
 
 use ripht_build::{
     BuildSapi, BuildTree, BuildTreeError, PackageSourcePolicy, RuntimeBuildLock, RuntimeRecipe,
-    static_php_cli::{self, WindowsProvenanceError},
+    static_php_cli,
 };
 use ripht_runtime_manifest::{
     ExtensionInputs, LINK_PLAN, ProviderPin, REQUIRED_PHP_HEADERS, RuntimeTargetTriple,
     WINDOWS_REQUIRED_PHP_HEADERS,
 };
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tempfile::TempDir;
+
+mod support;
+
+use support::sha256;
 
 const PHP_VERSION: &str = "8.5.14";
 const PHP_VERSION_ID: &str = "80514";
@@ -251,10 +254,6 @@ fn write_prefix(artifact: &Path) {
     );
     write(&licenses.join("php-src_LICENSE.txt"), b"PHP license\n");
     write(&licenses.join("zlib_LICENSE.txt"), b"zlib license\n");
-}
-
-fn sha256(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
 }
 
 #[test]

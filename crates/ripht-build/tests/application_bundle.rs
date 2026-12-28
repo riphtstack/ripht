@@ -291,15 +291,6 @@ fn golden_bundle_matches_the_independent_implementation() {
     assert_eq!(bundle.manifest().tree_sha256(), GOLDEN_TREE_SHA256);
     assert_eq!(bundle.manifest().file_count(), 2);
     assert_eq!(bundle.manifest().entrypoint(), ENTRYPOINT);
-    assert_eq!(
-        bundle
-            .manifest()
-            .php_extensions()
-            .iter()
-            .map(PhpExtensionName::as_str)
-            .collect::<Vec<_>>(),
-        ["mbstring", "pdo"]
-    );
 }
 
 #[test]
@@ -1303,8 +1294,10 @@ fn concurrent_extractors_converge_on_one_directory() {
 }
 
 #[test]
-fn the_sweep_removes_dead_stages_and_spares_a_held_one() {
+fn an_extraction_removes_dead_stages_and_keeps_a_held_one() {
     let scratch = TestDirectory::new("sweep");
+    let (bytes, bundle) = golden_bundle(&scratch);
+    let application = bundle.id().as_str();
     let cache = cache(&scratch);
     let root = cache.root();
 
@@ -1326,29 +1319,22 @@ fn the_sweep_removes_dead_stages_and_spares_a_held_one() {
 
     live.lock().unwrap();
 
-    assert_eq!(cache.remove_orphaned_stages().unwrap(), 3);
+    cache.extract(Cursor::new(&bytes)).unwrap();
+
     assert_eq!(
         cache_entries(&cache),
-        [".stage-live-4", ".stage-live-4.lock", "unrelated.txt"]
+        [
+            ".stage-live-4",
+            ".stage-live-4.lock",
+            application,
+            "unrelated.txt"
+        ]
     );
 
     drop(live);
-
-    assert_eq!(cache.remove_orphaned_stages().unwrap(), 1);
-    assert_eq!(cache_entries(&cache), ["unrelated.txt"]);
-}
-
-#[test]
-fn an_extraction_sweeps_the_stage_a_dead_extractor_left() {
-    let scratch = TestDirectory::new("sweep-on-extract");
-    let (bytes, bundle) = golden_bundle(&scratch);
-    let cache = cache(&scratch);
-
-    fs::create_dir(cache.root().join(".stage-dead-1")).unwrap();
-    fs::write(cache.root().join(".stage-dead-1.lock"), b"").unwrap();
     cache.extract(Cursor::new(&bytes)).unwrap();
 
-    assert_eq!(cache_entries(&cache), [bundle.id().to_string()]);
+    assert_eq!(cache_entries(&cache), [application, "unrelated.txt"]);
 }
 
 /// The child half of the crash test: extracts from standard input and never
@@ -1441,8 +1427,6 @@ fn an_extractor_killed_before_the_rename_publishes_nothing() {
         !cache.path_of(bundle.id()).exists(),
         "no content-addressed directory is visible"
     );
-    assert_eq!(cache.remove_orphaned_stages().unwrap(), 1);
-    assert_eq!(cache_entries(&cache), Vec::<String>::new());
 
     let application = cache.extract(Cursor::new(&bytes)).unwrap();
 

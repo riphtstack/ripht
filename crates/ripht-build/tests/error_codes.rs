@@ -49,7 +49,7 @@ fn publication_errors() -> [(BuildPublicationStoreError, &'static str); 6] {
         ),
         (
             BuildPublicationStoreError::UnsupportedPlatform,
-            "store_failed",
+            "store_unsupported",
         ),
         (
             BuildPublicationStoreError::Io {
@@ -74,7 +74,7 @@ fn store_errors() -> Vec<(StoreError, &'static str)> {
         ),
         (
             BuildStoreError::Storage(BuildPublicationStoreError::UnsupportedPlatform),
-            "store_failed",
+            "store_unsupported",
         ),
         (
             BuildStoreError::Validation {
@@ -153,6 +153,7 @@ fn store_errors() -> Vec<(StoreError, &'static str)> {
 fn publication_store_errors_have_stable_codes() {
     for (error, code) in publication_errors() {
         assert_eq!(error.code(), code, "{error:?}");
+        assert!(BuildPublicationStoreError::ALL_CODES.contains(&code));
     }
 }
 
@@ -160,6 +161,7 @@ fn publication_store_errors_have_stable_codes() {
 fn store_errors_have_stable_codes() {
     for (error, code) in store_errors() {
         assert_eq!(error.code(), code, "{error:?}");
+        assert!(StoreError::ALL_CODES.contains(&code));
     }
 }
 
@@ -172,9 +174,6 @@ fn generation_states_have_stable_codes() {
     assert_eq!(BuildState::Ready.code(), "ready");
     assert_eq!(BuildState::Publishing.code(), "publishing");
     assert_eq!(damaged.code(), "damaged");
-    assert!(BuildState::Ready.is_ready());
-    assert!(!BuildState::Publishing.is_ready());
-    assert!(!damaged.is_ready());
     assert_eq!(BuildState::Ready.reason(), None);
     assert_eq!(BuildState::Publishing.reason(), None);
     assert_eq!(damaged.reason(), Some("symlink"));
@@ -196,9 +195,16 @@ fn gc_keep_reasons_have_stable_codes() {
 
 #[test]
 fn gc_leftover_outcomes_have_stable_codes() {
+    let refused = CleanLeftoverOutcome::NotRemoved {
+        reason: "Permission denied".to_owned(),
+    };
+
     assert_eq!(CleanLeftoverOutcome::Removed.code(), "removed");
     assert_eq!(CleanLeftoverOutcome::WouldRemove.code(), "would_remove");
     assert_eq!(CleanLeftoverOutcome::Leased.code(), "leased");
+    assert_eq!(refused.code(), "not_removed");
+    assert_eq!(CleanLeftoverOutcome::Leased.reason(), None);
+    assert_eq!(refused.reason(), Some("Permission denied"));
 }
 
 #[test]

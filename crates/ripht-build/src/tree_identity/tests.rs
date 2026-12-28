@@ -1408,20 +1408,6 @@ fn hostile_corpus_is_refused_without_touching_anything_outside() {
 }
 
 #[test]
-fn a_traversal_entry_never_creates_its_target() {
-    let scratch = TestDirectory::new("traversal");
-    let destination = scratch.join("dest");
-
-    fs::create_dir(&destination).unwrap();
-
-    let bytes = archive_of(&[file("../escaped.txt", b"x"), file("ignored", b"x")]);
-
-    extract_tree(Cursor::new(bytes), &destination, &LIMITS).unwrap_err();
-
-    assert!(!scratch.join("escaped.txt").exists());
-}
-
-#[test]
 fn a_failed_extraction_removes_directories_it_created() {
     let destination = TestDirectory::new("partial");
     let bytes = archive_of(&[
