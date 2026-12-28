@@ -285,6 +285,12 @@ impl RuntimeAdapter<DynamicRequest> for TextAdapter {
     fn project(&mut self, request: DynamicRequest) -> Result<Self::Payload, RuntimeError> {
         self.fail_request_done = request.path == "/background-emit-failure";
         self.fail_finish = request.path == "/background-finish-failure";
+        if request.path == "/too-large-for-a-worker" {
+            return Err(RuntimeError::RequestPayloadTooLarge {
+                length: 2,
+                limit: 1,
+            });
+        }
         Ok(TestPayload { path: request.path })
     }
 
@@ -3152,6 +3158,8 @@ async fn production_router_maps_overload_and_drain_to_service_unavailable() {
     assert!(head_rejected.starts_with("HTTP/1.1 413"));
     assert!(head_rejected.contains("content-length: 23"));
     assert!(head_rejected.ends_with("\r\n\r\n"));
+    let undeliverable = request(address, "/too-large-for-a-worker").await;
+    assert!(undeliverable.starts_with("HTTP/1.1 413"), "{undeliverable}");
     let active = tokio::spawn(request(address, "/hang"));
 
     tokio::time::timeout(Duration::from_secs(1), async {
@@ -3206,6 +3214,7 @@ async fn production_router_maps_overload_and_drain_to_service_unavailable() {
         "/oversized",
         "/broken-chunk",
         "/huge-chunk",
+        "/too-large-for-a-worker",
         "/excess",
         "/after-drain",
     ] {
