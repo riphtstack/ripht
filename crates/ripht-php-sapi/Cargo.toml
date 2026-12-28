@@ -23,7 +23,6 @@ tracing = { workspace = true, optional = true }
 thiserror.workspace = true
 http = { workspace = true, optional = true }
 memchr = "2.7"
-ripht-runtime-manifest.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

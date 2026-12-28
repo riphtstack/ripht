@@ -8,14 +8,6 @@
 # Linux requires the staged current-name schema-5 plan.
 #RIPHT_PHP_SAPI_PREFIX = "/path/to/php-prefix"
 
-#### Runtime tuning (optional)
-
-# initial output buffer (bytes)
-SAPI_INIT_BUF = "65536"     
-
-# x4 (default), x2, fixed32k
-SAPI_BUF_GROWTH = "x4"      
-
 #### Testing
 
 # We're using the non-ZTS build of PHP, the tests must be run serially

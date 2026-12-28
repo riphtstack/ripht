@@ -117,15 +117,13 @@ typedef struct {
 } ripht_trace_name;
 
 /* Starts a trace session on the active Fiber and returns its opaque token.
+ * Its node, name, and arena storage all share the bound `max_nodes`; zero is
+ * refused, as is a value above the engine maximum.
  *
  * A child Fiber created while this session is active inherits it. A sibling
  * root Fiber must start its own session. Zero means the current Fiber was
  * already bound, observer storage was unavailable, or observer registration
  * was not completed. */
-uint64_t ripht_tracer_session_begin(void);
-
-/* Starts a session whose node, name, and arena storage all share this bound.
- * Zero is refused, as is a value above the engine maximum. */
 uint64_t ripht_tracer_session_begin_limited(uint32_t max_nodes);
 
 /* Closes all frames bound to this session, detaches every participating Fiber,
