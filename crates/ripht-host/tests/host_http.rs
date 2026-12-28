@@ -527,7 +527,17 @@ fn command(marker: &Path) -> WorkerCommand {
 }
 
 fn command_mode(mode: &str, marker: &Path) -> WorkerCommand {
-    WorkerCommand::new(PathBuf::from(env!("CARGO_BIN_EXE_ripht-host-smoke")))
+    static FIRST_RUN: std::sync::Once = std::sync::Once::new();
+    let program = env!("CARGO_BIN_EXE_ripht-host-smoke");
+
+    // macOS checks a new executable on its first run, which can outlast a start limit.
+    FIRST_RUN.call_once(|| {
+        std::process::Command::new(program)
+            .output()
+            .expect("run the smoke program");
+    });
+
+    WorkerCommand::new(PathBuf::from(program))
         .expect("command")
         .arg("--worker")
         .arg(mode)
