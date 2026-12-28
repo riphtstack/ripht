@@ -175,11 +175,11 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
 
     fn ctrl_break_to_the_group_drains(project: &Path) -> Outcome {
         let mut host = Host::start(project, CREATE_NEW_PROCESS_GROUP)?;
-        host.ready()?;
+        host.wait_until_ready()?;
         let held = host.hold("/?hold")?;
         let sent = Instant::now();
         host.ctrl_break()?;
-        host.draining()?;
+        host.wait_until_draining()?;
         eprintln!(
             "app_server_windows: the host stopped accepting {:?} after Ctrl-Break",
             sent.elapsed()
@@ -187,57 +187,57 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
         host.release()?;
 
         let response = join(held)?;
-        host.check(
+        host.ensure(
             response == "held",
             &format!("in-flight request: {response}"),
         )?;
         let status = host.exit_within(DEADLINE)?;
-        host.check(status.code() == Some(0), &format!("exit: {status:?}"))
+        host.ensure(status.code() == Some(0), &format!("exit: {status:?}"))
     }
 
     fn a_second_ctrl_break_stops_at_once(project: &Path) -> Outcome {
         let mut host = Host::start(project, CREATE_NEW_PROCESS_GROUP)?;
-        host.ready()?;
+        host.wait_until_ready()?;
         let held = host.hold("/?hold")?;
         host.ctrl_break()?;
-        host.draining()?;
+        host.wait_until_draining()?;
         host.ctrl_break()?;
 
         host.exit_within(CLOSE_BOUND)?;
         let response = join(held)?;
-        host.check(response != "held", "the request outlived a forced stop")
+        host.ensure(response != "held", "the request outlived a forced stop")
     }
 
     fn ctrl_c_on_its_console_drains_and_scripts_send_no_event(project: &Path) -> Outcome {
         let mut host = Host::start(project, CREATE_NEW_CONSOLE)?;
-        host.ready()?;
+        host.wait_until_ready()?;
         let refused = host.get("/?ctrl")?;
-        host.check(
+        host.ensure(
             refused == "false|false|Call to undefined function sapi_windows_generate_ctrl_event()",
             &format!("console event from a script: {refused}"),
         )?;
-        host.check(host.get("/")? == "ready", "serving after the script's call")?;
+        host.ensure(host.get("/")? == "ready", "serving after the script's call")?;
 
         let held = host.hold("/?hold")?;
         host.send("ctrl-c")?;
-        host.draining()?;
+        host.wait_until_draining()?;
         host.release()?;
 
         let response = join(held)?;
-        host.check(
+        host.ensure(
             response == "held",
             &format!("in-flight request: {response}"),
         )?;
         let status = host.exit_within(DEADLINE)?;
-        host.check(status.code() == Some(0), &format!("exit: {status:?}"))
+        host.ensure(status.code() == Some(0), &format!("exit: {status:?}"))
     }
 
     fn closing_the_console_answers_the_request_in_flight(project: &Path) -> Outcome {
         let mut host = Host::start(project, CREATE_NEW_CONSOLE)?;
-        host.ready()?;
+        host.wait_until_ready()?;
         let held = host.hold("/?hold")?;
         if !host.send("close")? {
-            host.check(
+            host.ensure(
                 std::env::var_os("CI").is_none(),
                 "CI opens closable consoles",
             )?;
@@ -246,16 +246,16 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
             );
             return Ok(());
         }
-        host.draining()?;
+        host.wait_until_draining()?;
         host.release()?;
 
         let response = join(held)?;
-        host.check(
+        host.ensure(
             response == "held",
             &format!("in-flight request: {response}"),
         )?;
         let status = host.exit_within(CLOSE_BOUND)?;
-        host.check(
+        host.ensure(
             status.code() == Some(0) && host.root.join("finished").is_file(),
             &format!("exit before the code after run finished: {status:?}"),
         )
@@ -263,11 +263,11 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
 
     fn closing_the_console_stops_inside_the_bound(project: &Path) -> Outcome {
         let mut host = Host::start(project, CREATE_NEW_CONSOLE)?;
-        host.ready()?;
+        host.wait_until_ready()?;
         let held = host.hold("/?hold")?;
         let closed = Instant::now();
         if !host.send("close")? {
-            host.check(
+            host.ensure(
                 std::env::var_os("CI").is_none(),
                 "CI opens closable consoles",
             )?;
@@ -281,23 +281,23 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
         let elapsed = closed.elapsed();
         eprintln!("app_server_windows: the host stopped {elapsed:?} after its console closed");
         let response = join(held)?;
-        host.check(response != "held", "the request outlived the console")?;
-        host.check(
+        host.ensure(response != "held", "the request outlived the console")?;
+        host.ensure(
             status.code().map(i32::cast_unsigned) != Some(STATUS_CONTROL_C_EXIT),
             "Windows ended the host before it stopped",
         )?;
-        host.check(elapsed < CLOSE_BOUND, &format!("stopped after {elapsed:?}"))
+        host.ensure(elapsed < CLOSE_BOUND, &format!("stopped after {elapsed:?}"))
     }
 
     fn the_workers_of_one_server_share_one_opcache(project: &Path) -> Outcome {
         let mut host = Host::start(project, 0)?;
-        host.ready()?;
+        host.wait_until_ready()?;
         let held = host.hold("/?seen&hold")?;
         let seen = host.get("/?seen")?;
         host.release()?;
 
         join(held)?;
-        host.check(
+        host.ensure(
             seen == "true",
             &format!("the other worker's script: {seen}"),
         )
@@ -312,12 +312,12 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
         fs::copy(&original, &copy)?;
 
         let mut first = Host::start(project, 0)?;
-        first.ready()?;
+        first.wait_until_ready()?;
         first.get("/?seen")?;
         let mut second = Host::start_program(&copy, project, 0)?;
-        second.ready()?;
+        second.wait_until_ready()?;
         let seen = second.get("/?seen")?;
-        second.check(
+        second.ensure(
             !seen.is_empty() && !seen.contains("true"),
             &format!("the other server's scripts: {seen}"),
         )
@@ -403,7 +403,7 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
             })
         }
 
-        fn ready(&mut self) -> Outcome {
+        fn wait_until_ready(&mut self) -> Outcome {
             let deadline = Instant::now() + DEADLINE;
             loop {
                 let answer = self.get("/");
@@ -439,7 +439,7 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
         }
 
         /// Waits until the host stops accepting, as it does once it begins to stop.
-        fn draining(&self) -> Outcome {
+        fn wait_until_draining(&self) -> Outcome {
             let deadline = Instant::now() + DEADLINE;
             while TcpStream::connect_timeout(&self.address, Duration::from_millis(200)).is_ok() {
                 if Instant::now() >= deadline {
@@ -481,7 +481,7 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
             if status.code() == Some(NO_WINDOW_TO_CLOSE) {
                 return Ok(false);
             }
-            self.check(status.success(), &format!("--send {event}: {error}"))?;
+            self.ensure(status.success(), &format!("--send {event}: {error}"))?;
             Ok(true)
         }
 
@@ -493,7 +493,7 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
         }
 
         /// Fails with `message` and the host's log unless `condition` holds.
-        fn check(&self, condition: bool, message: &str) -> Outcome {
+        fn ensure(&self, condition: bool, message: &str) -> Outcome {
             if condition {
                 Ok(())
             } else {

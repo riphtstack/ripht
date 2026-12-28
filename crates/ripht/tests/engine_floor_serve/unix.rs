@@ -573,7 +573,7 @@ const APPLICATION: &str = r#"<?php
 
 declare(strict_types=1);
 
-function floor_read_exact(int $handle, int $length): ?string
+function floorReadExact(int $handle, int $length): ?string
 {
     $buffer = '';
 
@@ -593,7 +593,7 @@ function floor_read_exact(int $handle, int $length): ?string
 /**
  * @return array<string, mixed>
  */
-function floor_fork_round_trip(): array
+function floorForkRoundTrip(): array
 {
     $run = ripht_process_run();
 
@@ -614,8 +614,8 @@ function floor_fork_round_trip(): array
         $frame = substr($frame, $written['written']);
     }
 
-    $prefix = floor_read_exact($run['handle'], 4);
-    $reply = $prefix === null ? null : floor_read_exact($run['handle'], unpack('N', $prefix)[1]);
+    $prefix = floorReadExact($run['handle'], 4);
+    $reply = $prefix === null ? null : floorReadExact($run['handle'], unpack('N', $prefix)[1]);
 
     ripht_fd_close($run['handle']);
     $status = ripht_process_reap($run['pid']);
@@ -630,7 +630,7 @@ function floor_fork_round_trip(): array
 
 switch ($_GET['case'] ?? '') {
     case 'fork':
-        echo json_encode(floor_fork_round_trip());
+        echo json_encode(floorForkRoundTrip());
         break;
     case 'ping':
         echo 'pong';

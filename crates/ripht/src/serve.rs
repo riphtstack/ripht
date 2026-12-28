@@ -44,11 +44,11 @@ type RouterTransform = Box<dyn FnOnce(axum::Router) -> axum::Router + Send + 'st
 const DEFAULT_BODY_LIMIT: usize = 128 * 1024 * 1024;
 
 /// Starts configuring an HTTP server for a validated [`ApplicationPlan`] using
-/// a standalone [`PhpBuild`] runtime bundle.
+/// a standalone [`PhpBuild`].
 ///
 /// Most applications use [`App::serve`](crate::App::serve) instead, which runs
 /// workers from the same binary. Use `serve` when your server binary ships PHP
-/// workers as a separate runtime bundle.
+/// workers as a separate build.
 ///
 /// The returned [`PhpBuildServer`] performs no I/O until [`PhpBuildServer::start`]
 /// is called. Set a bind address or listener via [`PhpBuildServer::bind`] or
@@ -59,7 +59,7 @@ pub fn serve(application: ApplicationPlan, runtime: PhpBuild) -> PhpBuildServer 
 }
 
 /// Starts configuring an HTTP server for a PHP application directory using a
-/// standalone [`PhpBuild`] runtime bundle, without Composer discovery.
+/// standalone [`PhpBuild`], without Composer discovery.
 ///
 /// Workers run with `root` as their working directory and receive no
 /// application environment variables. Requests resolve using
@@ -229,7 +229,7 @@ impl PhpBuildServer {
     /// [`HostRouterConfig::held_streams`]).
     ///
     /// A later [`router_config`](Self::router_config) call replaces this setting. Workers
-    /// launched from a standalone runtime bundle hold streams without
+    /// launched from a standalone PHP build hold streams without
     /// registering `Ripht\Stream\Native\publish`; publish to them from Rust
     /// through [`RunningServer::streams`].
     #[must_use]
@@ -377,7 +377,7 @@ impl PhpBuildServer {
     /// # Errors
     ///
     /// Returns the errors of [`Self::start`], or
-    /// [`ServeErrorKind::StartupInterrupted`] if cancelled before ready.
+    /// [`ServeErrorKind::StartupInterrupted`] if canceled before ready.
     #[doc(hidden)]
     pub async fn start_with_cancellation(
         self,
@@ -398,7 +398,7 @@ impl PhpBuildServer {
 /// Initialization payload sent from [`PhpBuildServer::start`] to a standalone
 /// php-build worker during the startup handshake.
 ///
-/// Carries the runtime bundle root path and the startup PHP INI entries.
+/// Carries the PHP build root path and the startup PHP INI entries.
 /// Decoded automatically by [`run_application_worker`],
 /// [`run_application_worker_with`], and `run_application_worker_in`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -419,7 +419,7 @@ impl ApplicationWorkerInit {
         })
     }
 
-    /// Returns the runtime bundle directory the worker validates and loads
+    /// Returns the PHP build directory the worker validates and loads
     /// PHP extensions from.
     #[must_use]
     pub fn runtime_root(&self) -> &Path {
@@ -432,7 +432,7 @@ impl ApplicationWorkerInit {
 /// Call this at the top of `main` (before argument parsing or spawning any
 /// threads) when [`is_worker_process`] returns `true`. It strips Ripht's
 /// worker environment markers so child processes spawned by PHP are not
-/// mistaken for workers, verifies the runtime bundle layout and PHP version via
+/// mistaken for workers, verifies the PHP build layout and PHP version via
 /// [`PhpBuild::open_in_worker`], starts the embedded PHP engine, and serves
 /// requests until the host closes the connection.
 ///
@@ -839,7 +839,7 @@ pub fn is_development_worker() -> bool {
 /// [`EngineProcess`](crate::advanced::extension::EngineProcess).
 ///
 /// Mirrors [`run_application_worker_in`], applying the `ripht run -S` startup
-/// options received from the development server instead of a runtime bundle.
+/// options received from the development server instead of a PHP build.
 ///
 /// # Errors
 ///
@@ -1497,7 +1497,7 @@ fn project_resolver_config(
     Ok(config)
 }
 
-/// A runtime bundle recording a PHP release other than the one this binary
+/// A PHP build recording a PHP release other than the one this binary
 /// links. Releases compare as whole `PHP_VERSION` strings, so `8.6.0RC6` is
 /// not `8.6.0`.
 #[derive(Debug)]
@@ -1521,7 +1521,7 @@ impl fmt::Display for PhpVersionMismatch {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "runtime bundle records PHP {}, but this binary links PHP {}",
+            "PHP build records PHP {}, but this binary links PHP {}",
             self.bundle,
             ripht_php_sapi::PHP_VERSION
         )
@@ -1700,7 +1700,7 @@ impl ServeError {
     fn runtime_identity_mismatch(field: &'static str, expected: &str, actual: &str) -> Self {
         Self::without_source(
             ServeErrorKind::RuntimeIdentityMismatch,
-            format!("application {field} {expected} does not match runtime bundle {actual}"),
+            format!("application {field} {expected} does not match PHP build {actual}"),
         )
     }
 
@@ -1711,7 +1711,7 @@ impl ServeError {
     fn runtime_path_not_utf8() -> Self {
         Self::without_source(
             ServeErrorKind::PhpBuildPathNotUtf8,
-            "runtime generation path is not valid UTF-8",
+            "PHP build path is not valid UTF-8",
         )
     }
 
@@ -1726,7 +1726,7 @@ impl ServeError {
     fn runtime_bundle(error: ripht_host::PhpBuildError) -> Self {
         Self::with_source(
             ServeErrorKind::PhpBuild,
-            format!("preparing the runtime bundle worker: {error}"),
+            format!("preparing the PHP build worker: {error}"),
             error,
         )
     }
@@ -1786,7 +1786,7 @@ impl ServeError {
         Self {
             kind: ServeErrorKind::WorkerNotReady,
             message: format!(
-                "{}: the PHP worker ended before its handshake. A runtime bundle made by an earlier Ripht has a worker that cannot read this Ripht's init frame; replace or rebuild the bundle with this Ripht",
+                "{}: the PHP worker ended before its handshake. A PHP build made by an earlier Ripht has a worker that cannot read this Ripht's init frame; replace or rebuild the PHP build with this Ripht",
                 serve.message
             ),
             source: serve.source,
@@ -1823,7 +1823,7 @@ pub enum ServeErrorKind {
     /// A worker exited, timed out, wrote to stdout, or failed startup before
     /// completing its handshake.
     WorkerNotReady,
-    /// Server startup was cancelled and spawned workers were reaped.
+    /// Server startup was canceled and spawned workers were reaped.
     StartupInterrupted,
     /// A worker process reached server startup without calling worker dispatch first.
     WorkerDispatch,
@@ -1837,13 +1837,13 @@ pub enum ServeErrorKind {
     Pool,
     /// The application plan is missing a required serving input (such as a web entrypoint).
     Application,
-    /// The runtime bundle's PHP version or fingerprint does not match the
+    /// The PHP build's PHP version or fingerprint does not match the
     /// application plan.
     RuntimeIdentityMismatch,
-    /// The runtime bundle's `PHP_VERSION` differs from the PHP version linked
+    /// The PHP build's `PHP_VERSION` differs from the PHP version linked
     /// into this binary.
     PhpVersionMismatch,
-    /// The runtime bundle directory path is not valid UTF-8 and cannot be sent
+    /// The PHP build directory path is not valid UTF-8 and cannot be sent
     /// to workers.
     PhpBuildPathNotUtf8,
     /// The static-file and PHP entrypoint resolver could not be constructed
@@ -1869,7 +1869,7 @@ pub enum ServeErrorKind {
 
 impl ServeErrorKind {
     /// Returns `true` when the failure happened while preparing the worker
-    /// command from a runtime bundle (`PhpBuild` or `PhpBuildPathNotUtf8`).
+    /// command from a PHP build (`PhpBuild` or `PhpBuildPathNotUtf8`).
     #[must_use]
     pub fn is_worker_command_failure(self) -> bool {
         match self {
@@ -2023,7 +2023,7 @@ impl fmt::Display for ApplicationWorkerBootstrapError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::PhpBuild(error) => {
-                write!(formatter, "validating the runtime bundle: {error}")
+                write!(formatter, "validating the PHP build: {error}")
             }
             Self::PhpVersion(error) => error.fmt(formatter),
             Self::Io(error) => error.fmt(formatter),
@@ -2356,9 +2356,7 @@ mod tests {
             assert_eq!(error.kind(), ServeErrorKind::PhpVersionMismatch);
             assert_eq!(
                 error.to_string(),
-                format!(
-                    "runtime bundle records PHP {recorded}, but this binary links PHP {linked}"
-                )
+                format!("PHP build records PHP {recorded}, but this binary links PHP {linked}")
             );
             assert!(Error::source(&error).is_some_and(|source| source.is::<PhpVersionMismatch>()));
         }

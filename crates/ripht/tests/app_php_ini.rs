@@ -98,7 +98,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("plan-without-config", &["configuration"]),
         (
             "earlier-bundle",
-            &["made by an earlier Ripht", "rebuild the bundle"],
+            &["made by an earlier Ripht", "rebuild the PHP build"],
         ),
     ] {
         let outcome = run(project.path(), name)?;

@@ -75,7 +75,7 @@ impl From<tokio::net::TcpListener> for ListenAddress {
 ///
 /// Most applications use the default [`WorkerSource::Linked`], where your own
 /// compiled binary re-executes itself as the worker pool. Use
-/// [`WorkerSource::Build`] only when you ship a standalone PHP runtime bundle
+/// [`WorkerSource::Build`] only when you ship a standalone PHP build
 /// separately from the server binary.
 #[derive(Default)]
 pub enum WorkerSource {
@@ -690,7 +690,7 @@ impl AppServer {
                 if self.settings.traced_workers.is_some() || self.settings.trace_sample.is_some() {
                     return Err(ServeError::without_source(
                         ServeErrorKind::Pool,
-                        "traced_workers and trace_sample apply to linked workers; a runtime bundle's workers all start traced.",
+                        "traced_workers and trace_sample apply to linked workers; a PHP build's workers all start traced.",
                     )
                     .into());
                 }

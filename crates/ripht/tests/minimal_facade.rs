@@ -310,7 +310,7 @@ fn application_bundle_types_are_available_from_the_facade() {
 
 #[cfg(feature = "build")]
 #[test]
-fn runtime_store_types_are_available_from_the_facade() {
+fn build_store_types_are_available_from_the_facade() {
     type Validator = fn(&std::path::Path) -> Result<(), std::io::Error>;
 
     fn accepts_read_values(
@@ -405,7 +405,7 @@ impl Drop for TempDirectory {
 
 #[cfg(all(feature = "build", unix))]
 #[test]
-fn a_runtime_store_installs_selects_and_lists_through_facade_paths() {
+fn a_build_store_installs_selects_and_lists_through_facade_paths() {
     use ripht::advanced::build::{BuildStore, BuildVerificationMode};
     use ripht::build::{BuildSelector, CurrentBuild};
 
