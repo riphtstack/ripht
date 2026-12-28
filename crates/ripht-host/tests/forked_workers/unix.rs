@@ -333,6 +333,7 @@ async fn prove_forked_workers() -> Outcome {
     std::fs::write(public.join("warm.php"), WARM)?;
     std::fs::write(public.join("hold.php"), HOLD)?;
     std::fs::write(public.join("stress.php"), STRESS)?;
+    std::fs::write(public.join("crash.php"), "<?php posix_kill(getmypid(), 9);")?;
     for class in 0..40 {
         std::fs::write(
             public.join(format!("src/C{class}.php")),
@@ -346,6 +347,9 @@ async fn prove_forked_workers() -> Outcome {
     a_replacement_worker_compiles_nothing(root.path()).await?;
     exec_workers_are_the_hosts_children_and_forked_ones_are_not(root.path()).await?;
     a_pool_whose_template_fails_answers_again_once_one_starts(root.path()).await?;
+    for process_model in [ProcessModel::Fork, ProcessModel::Exec] {
+        a_page_that_crashes_php_takes_down_no_other_request(root.path(), process_model).await?;
+    }
     a_forked_worker_over_its_memory_limit_stays_stopped_until_a_roll(root.path()).await?;
     a_kill_reaches_only_the_worker_it_names(root.path()).await?;
     a_lost_template_takes_its_workers_and_a_new_one_serves_new_code(root.path()).await?;
@@ -490,6 +494,34 @@ async fn a_pool_whose_template_fails_answers_again_once_one_starts(root: &Path) 
     std::fs::remove_file(&refuse)?;
     served.idle_pids(&before).await?;
     assert_eq!(served.get("/index.php").await?.0, 200);
+
+    served.stop().await
+}
+
+async fn a_page_that_crashes_php_takes_down_no_other_request(
+    root: &Path,
+    process_model: ProcessModel,
+) -> Outcome {
+    lib(root, "v1")?;
+    let served = Pool {
+        process_model,
+        ..Pool::forked(1)
+    }
+    .start(root)
+    .await?;
+
+    for crash in 1..=10 {
+        let (status, _) = served.get("/crash.php").await?;
+        assert_eq!(status, 502, "crash {crash} in a row");
+    }
+    for crash in 1..=10 {
+        let (status, _) = served.get("/crash.php").await?;
+        assert_eq!(status, 502, "crash {crash} between good pages");
+        served.json("/warm.php").await?;
+    }
+
+    let generation = served.runtime.snapshot()?.workers()[0].generation.get();
+    assert_eq!(generation, 21, "one start for each crash");
 
     served.stop().await
 }

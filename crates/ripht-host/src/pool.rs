@@ -20,7 +20,7 @@ use crate::control::{
 use ripht_php_protocol::WorkerIdentity;
 
 const MAX_MEMORY_RECYCLES: u8 = 3;
-/// Pause before the second start of a slot that completes no request between
+/// Pause before the second start of a slot that takes no request between
 /// starts. Each further start doubles it, up to [`MAX_RESTART_PAUSE`].
 const FIRST_RESTART_PAUSE: Duration = Duration::from_millis(100);
 const MAX_RESTART_PAUSE: Duration = Duration::from_secs(10);
@@ -43,7 +43,7 @@ pub enum WorkerState {
     /// Worker process is still alive after a failed stop or spawn and cannot take requests.
     Unavailable,
     /// No worker process is running; the host starts another after a pause,
-    /// because workers in this slot keep ending before they complete a request.
+    /// because workers in this slot keep ending before they take a request.
     Waiting,
     /// No worker process is running in this slot and none is due to start.
     Dead,
@@ -99,7 +99,7 @@ struct WorkerSlot {
     host_recycle_pending: bool,
     memory_recycle_streak: u8,
     memory_recycle_triggered: bool,
-    /// Replacements started since this slot last completed a request.
+    /// Replacements started since this slot last took a request.
     restarts: u32,
     /// Roll epoch the current generation was started in.
     epoch: u64,
@@ -125,7 +125,7 @@ impl WorkerSlot {
     }
 
     /// Moves to the next generation: at once for the first replacement since
-    /// the slot last completed a request, after a growing pause for later ones.
+    /// the slot last took a request, after a growing pause for later ones.
     fn restart(&mut self) -> Result<ExitAction, PoolError> {
         let generation = self
             .status
@@ -534,6 +534,7 @@ impl<T> WorkerPool<T> {
         slot.status.state = WorkerState::Leased;
         slot.status.last_request_id = Some(request_id);
         slot.active_request = Some(request_id);
+        slot.restarts = 0;
 
         Ok(Some(Lease { worker, job }))
     }
@@ -562,7 +563,6 @@ impl<T> WorkerPool<T> {
 
         let roll_pending = std::mem::take(&mut slot.roll_pending);
         slot.active_request = None;
-        slot.restarts = 0;
         slot.status.request_count = slot.status.request_count.saturating_add(1);
         slot.requests_in_generation = slot.requests_in_generation.saturating_add(1);
 
@@ -2167,7 +2167,7 @@ mod tests {
     }
 
     #[test]
-    fn a_completed_request_ends_the_pauses() {
+    fn a_request_ends_the_pauses() {
         let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
         let identity = ready(&mut pool);
         pool.worker_exited(identity, WorkerExit::Crash)
@@ -2183,7 +2183,6 @@ mod tests {
         );
         pool.mark_ready(replacement).expect("replacement ready");
         lease(&mut pool, 7);
-        pool.complete(replacement, 7).expect("completed request");
 
         assert_eq!(
             pool.worker_exited(replacement, WorkerExit::Crash),
@@ -2196,7 +2195,7 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_that_crashes_before_completing_a_request_pauses_like_a_failed_start() {
+    fn a_worker_that_exits_before_any_request_pauses_like_a_failed_start() {
         let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
         let identity = ready(&mut pool);
         pool.worker_exited(identity, WorkerExit::Crash)
@@ -2207,7 +2206,6 @@ mod tests {
             NonZeroU32::new(43).expect("pid"),
         );
         pool.mark_ready(replacement).expect("replacement ready");
-        lease(&mut pool, 7);
 
         assert_eq!(
             pool.worker_exited(replacement, WorkerExit::Crash),
