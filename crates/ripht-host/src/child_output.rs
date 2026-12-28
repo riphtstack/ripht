@@ -24,7 +24,7 @@
 //! ```rust,no_run
 //! use std::io::{self, Read};
 //! use std::process::{Command, Stdio};
-//! use ripht_host::child_output::{Cancel, Woken, set_nonblocking, wait_for_output};
+//! use ripht_host::child_output::{CancelSignal, OutputWait, set_nonblocking, wait_for_output};
 //!
 //! # fn example() -> io::Result<()> {
 //! let mut child = Command::new("/bin/echo")
