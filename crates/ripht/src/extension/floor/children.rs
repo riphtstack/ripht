@@ -995,6 +995,27 @@ mod tests {
     }
 
     #[test]
+    fn a_child_that_ended_is_not_active_before_it_is_reaped() {
+        let _globals = test_globals();
+        let (running, _stdin) = owned("pause");
+        let (ended, _) = owned("exit 0");
+        let before = active();
+
+        track(running as u32, None, None).expect("running child");
+        track(ended as u32, None, None).expect("ended child");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while active() > before + 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(active(), before + 1);
+        assert_eq!(reap(ended), Ok(Exit::Exited(0)));
+        assert_eq!(kill(running), Ok(Kill::Sent));
+        assert_eq!(reap(running), Ok(Exit::Exited(1)));
+        assert_eq!(active(), before);
+    }
+
+    #[test]
     fn a_kill_after_the_reap_sends_nothing() {
         let _globals = test_globals();
         let (pid, _stdin) = owned("pause");
