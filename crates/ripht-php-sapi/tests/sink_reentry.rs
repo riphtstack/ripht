@@ -36,16 +36,21 @@ fn run_the_error_handler() {
 struct Recorder {
     calls: Rc<RefCell<Vec<String>>>,
     ran_handler: bool,
-    /// Whether the first write panics once the handler ran.
-    panics: bool,
+    /// How many writes panic, from the first on.
+    failing_writes: usize,
 }
 
 impl Recorder {
     fn record(&mut self, call: String) -> SinkResult {
-        if call.starts_with("write") && !self.ran_handler {
-            self.ran_handler = true;
-            run_the_error_handler();
-            assert!(!self.panics, "the sink's own failure");
+        if call.starts_with("write") {
+            if !self.ran_handler {
+                self.ran_handler = true;
+                run_the_error_handler();
+            }
+            if self.failing_writes > 0 {
+                self.failing_writes -= 1;
+                panic!("the sink's own failure");
+            }
         }
         self.calls
             .borrow_mut()
@@ -111,18 +116,28 @@ fn output_written_inside_a_sinks_write_follows_that_write() {
     );
 }
 
+/// Output that waits when a write panics is delivered in order, and a write
+/// that panics again costs only its own bytes.
 #[test]
 fn output_written_inside_a_write_that_panics_comes_before_the_next_step() {
-    for (output, delivered) in [
+    for (failing_writes, output, delivered) in [
         (
+            1,
             "echo 'one'; echo 'two';",
-            &["headers 200", "write handled", "write two", "finish"][..],
+            &["write handled", "flush", "write two", "finish"][..],
         ),
-        ("echo 'one';", &["headers 200", "write handled", "finish"]),
+        (1, "echo 'one';", &["write handled", "flush", "finish"]),
+        (2, "echo 'one';", &["flush", "finish"]),
+        (
+            2,
+            "echo 'one'; fastcgi_finish_request(); echo 'late';",
+            &["flush", "finish"],
+        ),
+        (2, "echo 'one'; flush();", &["flush", "flush", "finish"]),
     ] {
         let directory = tempfile::tempdir().expect("script directory");
         let sink = Recorder {
-            panics: true,
+            failing_writes,
             ..Recorder::default()
         };
         let calls = Rc::clone(&sink.calls);
@@ -132,7 +147,7 @@ fn output_written_inside_a_write_that_panics_comes_before_the_next_step() {
                 &directory,
                 &format!(
                     "<?php
-                    set_error_handler(function () {{ echo 'handled'; return true; }});
+                    set_error_handler(function () {{ echo 'handled'; flush(); return true; }});
                     {output}"
                 ),
             ),
@@ -140,8 +155,17 @@ fn output_written_inside_a_write_that_panics_comes_before_the_next_step() {
         )
         .expect("the request runs");
 
-        assert_eq!(report.callback_panics, ["ripht_sapi_ub_write"]);
-        assert_eq!(calls.take(), delivered, "{output}");
+        assert_eq!(
+            report.callback_panics,
+            vec!["ripht_sapi_ub_write"; failing_writes],
+            "{output}"
+        );
+        assert_eq!(calls.borrow()[0], "headers 200");
+        assert_eq!(
+            calls.borrow()[1..],
+            *delivered,
+            "{failing_writes} failing: {output}"
+        );
     }
 }
 

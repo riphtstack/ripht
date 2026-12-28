@@ -13,6 +13,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::CString;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -183,6 +184,17 @@ impl DeliveryStep<'_> {
             Self::Flush => DeliveryStep::Flush,
             Self::Decline => DeliveryStep::Decline,
             Self::Finish { early } => DeliveryStep::Finish { early },
+        }
+    }
+
+    /// The name a panic in this step is recorded under.
+    fn site(&self) -> &'static str {
+        match self {
+            Self::Headers => "ripht_sapi_send_headers",
+            Self::Body(_) => "ripht_sapi_ub_write",
+            Self::Flush => "ripht_sapi_flush",
+            Self::Decline => "decline_response",
+            Self::Finish { .. } => "finish_current_request",
         }
     }
 }
@@ -432,6 +444,8 @@ impl ServerContext {
         accepted
     }
 
+    /// Runs every waiting step. A step that panics is recorded, and the next
+    /// one still runs.
     fn run_waiting(&self, receiver: &mut Receiver) {
         loop {
             let waiting = self
@@ -441,7 +455,13 @@ impl ServerContext {
             let Some(step) = waiting else {
                 return;
             };
-            self.run_step(receiver, step);
+            let site = step.site();
+            super::forget_panic_or_else(
+                catch_unwind(AssertUnwindSafe(|| {
+                    self.run_step(receiver, step);
+                })),
+                || self.record_callback_panic(site),
+            );
         }
     }
 
