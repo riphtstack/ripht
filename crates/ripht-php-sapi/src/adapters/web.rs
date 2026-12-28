@@ -253,9 +253,10 @@ impl WebRequest {
     /// `Content-Type` and `Content-Length` map to `CONTENT_TYPE` and
     /// `CONTENT_LENGTH` following CGI/1.1 rules, and the last value set for
     /// either counts. The values of any other repeated header are joined, with
-    /// `; ` for `Cookie` and `, ` otherwise. PHP receives each value's bytes
-    /// unchanged. From `Authorization`, PHP also sets `PHP_AUTH_USER` and
-    /// `PHP_AUTH_PW`, or `PHP_AUTH_DIGEST`.
+    /// `; ` for `Cookie` and `, ` otherwise. `X_Name` gives the same variable as
+    /// `X-Name`, so it is left out when the request has both. PHP receives each
+    /// value's bytes unchanged. From `Authorization`, PHP also sets
+    /// `PHP_AUTH_USER` and `PHP_AUTH_PW`, or `PHP_AUTH_DIGEST`.
     #[must_use]
     pub fn header(
         mut self,
@@ -570,6 +571,9 @@ impl WebRequest {
         let mut has_content_length = false;
 
         for (name, value) in &self.headers {
+            if has_hyphen_spelling(name, &self.headers) {
+                continue;
+            }
             if name.eq_ignore_ascii_case("Content-Type") {
                 has_content_type = true;
             } else if name.eq_ignore_ascii_case("Content-Length") {
@@ -626,6 +630,18 @@ impl WebRequest {
                 .iter()
                 .map(|(name, value)| (name.as_str(), value)),
         )
+    }
+}
+
+/// Whether `headers` also has `name`, which holds an underscore, with hyphens
+/// alone. Both give one PHP variable, and a proxy that sets the usual spelling
+/// may pass a client's other one on.
+fn has_hyphen_spelling(name: &str, headers: &[(String, Vec<u8>)]) -> bool {
+    name.contains('_') && {
+        let hyphens = name.replace('_', "-");
+        headers
+            .iter()
+            .any(|(other, _)| other.eq_ignore_ascii_case(&hyphens))
     }
 }
 
@@ -830,6 +846,46 @@ mod tests {
                 .get_content_type(),
             Some(b"application/json".as_slice())
         );
+    }
+
+    #[test]
+    fn a_header_spelled_with_hyphens_replaces_one_with_underscores() {
+        for (headers, name, expected) in [
+            (
+                &[
+                    ("X_Forwarded_For", "203.0.113.9"),
+                    ("X-Forwarded-For", "192.0.2.1"),
+                    ("x-forwarded-for", "192.0.2.2"),
+                    ("x-forwarded_for", "203.0.113.9"),
+                ][..],
+                "HTTP_X_FORWARDED_FOR",
+                "192.0.2.1, 192.0.2.2",
+            ),
+            (
+                &[("X_Trace_Id", "a"), ("x_trace_id", "b")],
+                "HTTP_X_TRACE_ID",
+                "a, b",
+            ),
+            (
+                &[
+                    ("Content-Type", "text/plain"),
+                    ("Content_Type", "text/html"),
+                ],
+                "CONTENT_TYPE",
+                "text/plain",
+            ),
+        ] {
+            let context = WebRequest::get()
+                .headers(headers.iter().copied())
+                .build(php_script_path("hello.php"))
+                .expect("web execution context");
+            let values: Vec<_> = context
+                .server_vars()
+                .filter(|(key, _)| *key == name)
+                .collect();
+
+            assert_eq!(values, [(name, expected.as_bytes())], "{headers:?}");
+        }
     }
 
     #[cfg(feature = "http")]
