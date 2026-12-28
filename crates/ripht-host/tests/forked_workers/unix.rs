@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 
 use ripht_host::{
     DynamicRequest, HostRouterConfig, HostRuntime, PhpRequestPayload, PhpResponseEvent, PoolConfig,
-    ProcessModel, ResolverConfig, RestartPolicy, RollError, RollRequest, RuntimeAdapter,
-    RuntimeError, ServeResolver, ShutdownRequest, WorkerCommand, WorkerCount, WorkerMemoryPolicy,
-    WorkerState, WorkerStatus, host_router, project_request, serve_router,
+    ProcessModel, ResolverConfig, RollError, RollRequest, RuntimeAdapter, RuntimeError,
+    ServeResolver, ShutdownRequest, WorkerCommand, WorkerCount, WorkerMemoryPolicy, WorkerState,
+    WorkerStatus, host_router, project_request, serve_router,
 };
 use ripht_php_sapi::{Engine, SapiConfig};
 use ripht_php_worker::{
@@ -160,7 +160,6 @@ impl Pool {
         .request_timeout(self.request_timeout)
         .startup_timeout(self.startup_timeout)
         .shutdown_grace(Duration::from_millis(50))
-        .restart(RestartPolicy::OnCrash)
         .process_model(self.process_model);
         let config = match self.memory {
             Some(policy) => config.worker_memory(policy),

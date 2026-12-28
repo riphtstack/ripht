@@ -31,9 +31,9 @@ use crate::traced_slots::TracedSlots;
 use crate::worker_memory::WorkerMemoryProbe;
 use crate::{
     FactPublisher, HostSnapshot, HostSnapshotCursor, HostSnapshotUnavailable, PoolConfig,
-    PoolConfigBuilder, ResolverConfig, RestartPolicy, RollError, RollOutcome, RollRequest,
-    ServeMode, ServeResolver, ShutdownPhase, ShutdownRequest, WorkerCount, WorkerExit,
-    WorkerMemoryPolicy, WorkerState, fact_channel,
+    PoolConfigBuilder, ResolverConfig, RollError, RollOutcome, RollRequest, ServeMode,
+    ServeResolver, ShutdownPhase, ShutdownRequest, WorkerCount, WorkerExit, WorkerMemoryPolicy,
+    WorkerState, fact_channel,
 };
 use ripht_php_protocol::{HostDecision, HostRefusal, WorkerIdentity};
 #[cfg(unix)]
@@ -143,7 +143,6 @@ fn test_config_builder() -> PoolConfigBuilder {
         .request_timeout(Duration::from_secs(1))
         .startup_timeout(Duration::from_secs(1))
         .shutdown_grace(Duration::from_secs(1))
-        .restart(RestartPolicy::Never)
 }
 
 fn test_config() -> PoolConfig {
@@ -192,7 +191,6 @@ async fn trace_fanout_attempts_later_slots_and_retains_a_valid_desired_revision(
         .request_timeout(Duration::from_secs(1))
         .startup_timeout(Duration::from_secs(1))
         .shutdown_grace(Duration::from_secs(1))
-        .restart(RestartPolicy::Never)
         .build()
         .expect("pool config");
     let mut pool = WorkerPool::<Work<()>>::from_fixed(config.clone()).expect("fixed pool");
@@ -795,7 +793,6 @@ fn runtime_with_real_children(
         .request_timeout(Duration::from_secs(1))
         .startup_timeout(Duration::from_secs(1))
         .shutdown_grace(Duration::from_secs(1))
-        .restart(RestartPolicy::Never)
         .build()
         .expect("pool config");
     let command = WorkerCommand::new(std::path::PathBuf::from("/bin/sleep"))
@@ -1225,7 +1222,6 @@ async fn enabled_memory_sampling_adds_a_running_deadline() {
 async fn memory_sample_recycles_exact_idle_worker() {
     let config = test_config_builder()
         .worker_memory(memory_policy())
-        .restart(RestartPolicy::OnCrash)
         .build()
         .expect("pool config");
     let mut pool = WorkerPool::from_fixed(config.clone()).expect("fixed pool");
@@ -1264,7 +1260,6 @@ async fn memory_sample_recycles_exact_idle_worker() {
 async fn unavailable_memory_sample_is_fail_open() {
     let config = test_config_builder()
         .worker_memory(memory_policy())
-        .restart(RestartPolicy::OnCrash)
         .build()
         .expect("pool config");
     let mut pool = WorkerPool::from_fixed(config.clone()).expect("fixed pool");
@@ -1474,16 +1469,11 @@ async fn allocator_exhaustion_reaps_all_owned_slots_before_failure_completion() 
 
 #[tokio::test]
 async fn stale_stop_rejection_never_mutates_or_commands_replacement() {
-    let config = test_config_builder()
-        .restart(RestartPolicy::OnCrash)
-        .build()
-        .expect("pool config");
+    let config = test_config_builder().build().expect("pool config");
     let mut pool = WorkerPool::<Work<()>>::from_fixed(config).expect("fixed pool");
     let stale = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
     pool.mark_ready(stale).expect("initial ready");
-    let ExitAction::Restart { generation } = pool
-        .worker_exited(stale, WorkerExit::Crash)
-        .expect("initial exit")
+    let ExitAction::Restart { generation } = pool.worker_exited(stale).expect("initial exit")
     else {
         panic!("crashed worker did not restart");
     };
@@ -1534,16 +1524,11 @@ async fn stale_stop_rejection_never_mutates_or_commands_replacement() {
 
 #[tokio::test]
 async fn stale_run_rejection_never_mutates_replacement() {
-    let config = test_config_builder()
-        .restart(RestartPolicy::OnCrash)
-        .build()
-        .expect("pool config");
+    let config = test_config_builder().build().expect("pool config");
     let mut pool = WorkerPool::<Work<()>>::from_fixed(config).expect("fixed pool");
     let stale = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
     pool.mark_ready(stale).expect("initial ready");
-    let ExitAction::Restart { generation } = pool
-        .worker_exited(stale, WorkerExit::Crash)
-        .expect("initial exit")
+    let ExitAction::Restart { generation } = pool.worker_exited(stale).expect("initial exit")
     else {
         panic!("crashed worker did not restart");
     };
@@ -1615,16 +1600,11 @@ async fn stale_run_rejection_never_mutates_replacement() {
 
 #[tokio::test]
 async fn stale_spawn_rejection_never_mutates_replacement() {
-    let config = test_config_builder()
-        .restart(RestartPolicy::OnCrash)
-        .build()
-        .expect("pool config");
+    let config = test_config_builder().build().expect("pool config");
     let mut pool = WorkerPool::<Work<()>>::from_fixed(config).expect("fixed pool");
     let initial = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
     pool.mark_ready(initial).expect("initial ready");
-    let ExitAction::Restart { generation } = pool
-        .worker_exited(initial, WorkerExit::Crash)
-        .expect("initial exit")
+    let ExitAction::Restart { generation } = pool.worker_exited(initial).expect("initial exit")
     else {
         panic!("crashed worker did not restart");
     };
@@ -1681,16 +1661,11 @@ async fn stale_spawn_rejection_never_mutates_replacement() {
 
 #[tokio::test]
 async fn matching_spawn_rejection_preserves_and_reconciles_actual_child() {
-    let config = test_config_builder()
-        .restart(RestartPolicy::OnCrash)
-        .build()
-        .expect("pool config");
+    let config = test_config_builder().build().expect("pool config");
     let mut pool = WorkerPool::<Work<()>>::from_fixed(config).expect("fixed pool");
     let initial = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
     pool.mark_ready(initial).expect("initial ready");
-    let ExitAction::Restart { generation } = pool
-        .worker_exited(initial, WorkerExit::Crash)
-        .expect("initial exit")
+    let ExitAction::Restart { generation } = pool.worker_exited(initial).expect("initial exit")
     else {
         panic!("crashed worker did not restart");
     };
@@ -1747,16 +1722,11 @@ async fn matching_spawn_rejection_preserves_and_reconciles_actual_child() {
 
 #[tokio::test]
 async fn matching_spawn_rejection_reconciles_different_live_generation() {
-    let config = test_config_builder()
-        .restart(RestartPolicy::OnCrash)
-        .build()
-        .expect("pool config");
+    let config = test_config_builder().build().expect("pool config");
     let mut pool = WorkerPool::<Work<()>>::from_fixed(config.clone()).expect("fixed pool");
     let initial = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
     pool.mark_ready(initial).expect("initial ready");
-    let ExitAction::Restart { generation } = pool
-        .worker_exited(initial, WorkerExit::Crash)
-        .expect("initial exit")
+    let ExitAction::Restart { generation } = pool.worker_exited(initial).expect("initial exit")
     else {
         panic!("crashed worker did not restart");
     };
@@ -1876,8 +1846,8 @@ async fn confirmed_exact_exit_resolves_prior_stop_failure() {
     assert!(failures.is_empty());
     assert!(failures.public_failures().is_empty());
     assert_eq!(
-        pool.status().next().expect("stopped worker").state,
-        WorkerState::Dead
+        pool.status().next().expect("slot").state,
+        WorkerState::Starting
     );
 }
 
@@ -1916,7 +1886,7 @@ async fn exact_worker_exit_fact_precedes_the_resulting_status_fact() {
     );
     assert!(matches!(
         subscriber.try_receive(),
-        Ok(crate::HostFact::WorkerChanged(worker)) if worker.state == WorkerState::Dead
+        Ok(crate::HostFact::WorkerChanged(worker)) if worker.state == WorkerState::Starting
     ));
 }
 
@@ -1950,7 +1920,7 @@ fn cleanup_worker_exit_fact_precedes_the_resulting_status_fact() {
     );
     assert!(matches!(
         subscriber.try_receive(),
-        Ok(crate::HostFact::WorkerChanged(worker)) if worker.state == WorkerState::Dead
+        Ok(crate::HostFact::WorkerChanged(worker)) if worker.state == WorkerState::Starting
     ));
 }
 
@@ -2004,7 +1974,10 @@ async fn failed_spawn_cleanup_success_resolves_only_its_operation() {
     )
     .await;
 
-    assert_eq!(pool.status().next().expect("slot").state, WorkerState::Dead);
+    assert_eq!(
+        pool.status().next().expect("slot").state,
+        WorkerState::Starting
+    );
     assert!(
         failures
             .0
@@ -2237,10 +2210,7 @@ async fn crashed_runtime() -> (
     DeadlineSenders,
     mpsc::Receiver<SlotCommand<()>>,
 ) {
-    let config = test_config_builder()
-        .restart(RestartPolicy::OnCrash)
-        .build()
-        .expect("pool config");
+    let config = test_config_builder().build().expect("pool config");
     let mut pool = WorkerPool::<Work<()>>::from_fixed(config.clone()).expect("fixed pool");
     let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
     pool.mark_ready(identity).expect("ready worker");
@@ -2514,8 +2484,7 @@ async fn failed_shutdown_finalizes_after_later_successful_reap() {
         "stop failed".to_string(),
     );
     let mut completion = None;
-    pool.worker_exited(identity, WorkerExit::Clean)
-        .expect("later successful reap");
+    pool.worker_exited(identity).expect("later successful reap");
     let mut waiters = Vec::new();
     let mut abandoned_request_ids = Vec::new();
     let snapshot = finalize_shutdown_lifecycle(&mut pool, &mut abandoned_request_ids);
@@ -2549,8 +2518,7 @@ async fn graceful_shutdown_publishes_after_control_already_reaches_stopped() {
         std::time::Instant::now(),
     )
     .expect("graceful shutdown");
-    pool.worker_exited(identity, WorkerExit::Clean)
-        .expect("worker reap");
+    pool.worker_exited(identity).expect("worker reap");
 
     assert_eq!(
         pool.advance_shutdown(Duration::ZERO).phase,
@@ -2791,8 +2759,7 @@ async fn a_recycle_request_after_cancellation_starts_is_refused() {
 
 /// The whole path from the request to the fact: the reducer accepts the mark,
 /// the request finishing stops the worker with the recycle exit, and the exit
-/// fact carries that reason. A restart policy of never does not restart a
-/// crash, so a replacement here can only come from the recycle.
+/// fact carries that reason.
 #[tokio::test]
 async fn a_recycle_request_finishing_stops_the_worker_and_reports_the_recycle_exit() {
     let (mut runtime, _senders, identity) = leased_runtime();

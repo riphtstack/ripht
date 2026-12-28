@@ -202,7 +202,7 @@ mod write_deadline;
 #[cfg(feature = "http")]
 pub use config::{
     HiddenFiles, PoolConfig, PoolConfigBuilder, PoolConfigError, PrecompressedEncoding,
-    ProcessModel, ResolverConfig, RestartPolicy, ServeMode, SymlinkPolicy, TryFile, WorkerCount,
+    ProcessModel, ResolverConfig, ServeMode, SymlinkPolicy, TryFile, WorkerCount,
     WorkerMemoryPolicy, WorkerMemoryPolicyError,
 };
 #[cfg(feature = "http")]

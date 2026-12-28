@@ -10,16 +10,15 @@
 use std::num::{NonZeroU32, NonZeroU64};
 use std::time::Duration;
 
-use ripht_host::{PoolConfig, RestartPolicy, WorkerCount, WorkerMemoryPolicy};
+use ripht_host::{PoolConfig, WorkerCount, WorkerMemoryPolicy};
 
 fn describe(label: &str, config: &PoolConfig) {
     println!(
-        "{label:<22} workers={:?} queue={} max_requests={} request_timeout={:?} restart={:?} memory={}",
+        "{label:<22} workers={:?} queue={} max_requests={} request_timeout={:?} memory={}",
         config.workers(),
         config.queue(),
         config.max_requests(),
         config.request_timeout(),
-        config.restart(),
         config
             .worker_memory()
             .map(|policy| format!(
@@ -42,7 +41,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .queue(NonZeroU32::new(16).expect("queue"))
         .request_timeout(Duration::from_secs(5))
         .shutdown_grace(Duration::from_secs(2))
-        .restart(RestartPolicy::OnCrash)
         .build()?;
     describe("latency-sensitive", &api);
 

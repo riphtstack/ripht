@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use ripht_host::{
     DynamicRequest, HostRouterConfig, HostRuntime, PhpRequestPayload, PhpResponseEvent, PoolConfig,
-    ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeError, ServeMode, ServeResolver,
-    ServerBuilder, ShutdownRequest, SymlinkPolicy, WorkerCommand, WorkerCount, host_router,
-    project_request, serve_router,
+    ResolverConfig, RuntimeAdapter, RuntimeError, ServeMode, ServeResolver, ServerBuilder,
+    ShutdownRequest, SymlinkPolicy, WorkerCommand, WorkerCount, host_router, project_request,
+    serve_router,
 };
 use ripht_php_sapi::{
     AbortReason, Engine, ExecutionControl, ExecutionOptions, ExecutionReport, ResponseHeader,
@@ -580,7 +580,6 @@ echo json_encode([
     .request_timeout(Duration::from_secs(3))
     .startup_timeout(Duration::from_secs(1))
     .shutdown_grace(Duration::from_millis(50))
-    .restart(RestartPolicy::OnCrash)
     .build()?;
     let runtime = Arc::new(
         HostRuntime::start(

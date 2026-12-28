@@ -10,9 +10,9 @@ use axum::http::{Request, StatusCode};
 use axum::routing::get;
 use ripht_host::{
     DynamicRequest, HostCall, HostCalls, HostFact, HostRouterConfig, MountPrefix, PhpResponseEvent,
-    PoolConfig, ProcessModel, ResolverConfig, RestartPolicy, RouteMount, RouteMountError,
-    RuntimeAdapter, RuntimeError, ServeError, ServeResolver, ServerBuilder, ShutdownPhase,
-    ShutdownRequest, TracePatterns, WorkerCommand, WorkerCount, WorkerState,
+    PoolConfig, ProcessModel, ResolverConfig, RouteMount, RouteMountError, RuntimeAdapter,
+    RuntimeError, ServeError, ServeResolver, ServerBuilder, ShutdownPhase, ShutdownRequest,
+    TracePatterns, WorkerCommand, WorkerCount, WorkerState,
 };
 use ripht_php_worker::{HostCallResult, HostDecision};
 use serde::Serialize;
@@ -97,7 +97,6 @@ fn drain_config() -> PoolConfig {
         .request_timeout(Duration::from_secs(5))
         .startup_timeout(Duration::from_secs(5))
         .shutdown_grace(Duration::from_secs(5))
-        .restart(RestartPolicy::OnCrash)
         .process_model(ProcessModel::Exec)
         .build()
         .expect("pool config")
@@ -111,7 +110,6 @@ fn zero_grace_config() -> PoolConfig {
         .request_timeout(Duration::from_secs(30))
         .startup_timeout(Duration::from_secs(5))
         .shutdown_grace(Duration::ZERO)
-        .restart(RestartPolicy::OnCrash)
         .process_model(ProcessModel::Exec)
         .build()
         .expect("pool config")
@@ -130,7 +128,6 @@ fn flood_config() -> PoolConfig {
         .request_timeout(Duration::from_secs(1))
         .startup_timeout(Duration::from_secs(5))
         .shutdown_grace(Duration::from_millis(50))
-        .restart(RestartPolicy::OnCrash)
         .process_model(ProcessModel::Exec)
         .build()
         .expect("pool config")
@@ -143,7 +140,6 @@ fn config() -> PoolConfig {
         .request_timeout(Duration::from_secs(1))
         .startup_timeout(Duration::from_secs(5))
         .shutdown_grace(Duration::from_millis(50))
-        .restart(RestartPolicy::OnCrash)
         .process_model(ProcessModel::Exec)
         .build()
         .expect("pool config")

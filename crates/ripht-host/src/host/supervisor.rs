@@ -38,8 +38,7 @@ use super::{
 };
 use crate::access::AccessObserver;
 use crate::pool::{
-    CompletionAction, ConfigurationFailureAction, ExitAction, Job, Lease, RollTally, StopReason,
-    WorkerPool,
+    CompletionAction, ConfigurationFailureAction, ExitAction, Job, Lease, StopReason, WorkerPool,
 };
 use crate::roll::{RollError, RollOutcome, RollRequest};
 use crate::runtime::{
@@ -339,7 +338,9 @@ struct ActiveRoll {
 
 /// How a roll ended, for every caller waiting on it.
 enum RollEnd {
-    Complete(RollTally),
+    Complete {
+        replaced: u32,
+    },
     NotRunning,
     PublicRoot(Arc<ResolverBuildError>),
     Failed {
@@ -1038,7 +1039,7 @@ where
             return;
         };
         let losses = self.rolls.template_losses() - roll.losses;
-        if losses >= 2 || (losses == 1 && self.config.restart() == crate::RestartPolicy::Never) {
+        if losses >= 2 {
             self.end_roll(RollEnd::Failed {
                 slot: None,
                 source: RuntimeError::WorkerTemplateLost,
@@ -1048,8 +1049,9 @@ where
         if !self.pool.is_replacing() {
             return;
         }
-        if let Some(tally) = self.pool.roll_progress() {
-            self.end_roll(RollEnd::Complete(tally));
+        if self.pool.roll_is_complete() {
+            let replaced = u32::try_from(self.pool.status().len()).unwrap_or(u32::MAX);
+            self.end_roll(RollEnd::Complete { replaced });
             return;
         }
         for identity in self.pool.roll_stops() {
@@ -1086,7 +1088,7 @@ where
         let latest = waiters.pop();
         for (started, waiter) in waiters {
             let answer = match &end {
-                RollEnd::Complete(tally) => Ok(roll_outcome(*tally, started)),
+                RollEnd::Complete { replaced } => Ok(roll_outcome(*replaced, started)),
                 RollEnd::NotRunning => Err(RollError::NotRunning),
                 RollEnd::PublicRoot(source) => Err(RollError::PublicRoot(Arc::clone(source))),
                 RollEnd::Failed { slot, source } => Err(RollError::ReplacementFailed {
@@ -1098,7 +1100,7 @@ where
         }
         if let Some((started, waiter)) = latest {
             let _ = waiter.send(match end {
-                RollEnd::Complete(tally) => Ok(roll_outcome(tally, started)),
+                RollEnd::Complete { replaced } => Ok(roll_outcome(replaced, started)),
                 RollEnd::NotRunning => Err(RollError::NotRunning),
                 RollEnd::PublicRoot(source) => Err(RollError::PublicRoot(source)),
                 RollEnd::Failed { slot, source } => {
@@ -2056,7 +2058,7 @@ fn worker_ended<P>(
     operations: &mut OperationAllocator,
     facts: &FactPublisher,
 ) {
-    if let Ok(action) = pool.worker_exited(ended.identity, ended.exit()) {
+    if let Ok(action) = pool.worker_exited(ended.identity) {
         report_exit(facts, &ended, action);
         apply_exit(ended.identity.slot_id(), action, pending_spawns, operations);
     }
@@ -2118,10 +2120,9 @@ fn report_exit(facts: &FactPublisher, ended: &EndedWorker, action: ExitAction) {
     );
 }
 
-fn roll_outcome(tally: RollTally, started: tokio::time::Instant) -> RollOutcome {
+fn roll_outcome(replaced: u32, started: tokio::time::Instant) -> RollOutcome {
     RollOutcome {
-        replaced: tally.replaced,
-        stopped_by_policy: tally.stopped_by_policy,
+        replaced,
         elapsed: started.elapsed(),
     }
 }
@@ -2413,7 +2414,7 @@ fn handle_run_rejected<P>(
     active_cancellations.remove(&expected.slot_id());
     idle_since.remove(&expected.slot_id());
     if pool.cleanup_pending(expected, lease.job.request_id).is_ok()
-        && let Ok(action) = pool.worker_exited(expected, WorkerExit::Crash)
+        && let Ok(action) = pool.worker_exited(expected)
     {
         apply_exit(expected.slot_id(), action, pending_spawns, operations);
     }

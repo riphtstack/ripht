@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use ripht_host::{
     AdmissionError, HostFact, HostRuntime, HostSnapshotChange, PhpResponseEvent, PoolConfig,
-    PoolConfigBuilder, ProcessModel, ResolverConfig, RestartPolicy, RollError, RollOutcome,
-    RollRequest, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownPhase, ShutdownRequest,
-    WorkerCommand, WorkerControlAction, WorkerCount, WorkerExit, WorkerMemoryPolicy,
-    WorkerRequestControl, WorkerRuntimeIdentity, WorkerState, WorkerStatus,
+    PoolConfigBuilder, ProcessModel, ResolverConfig, RollError, RollOutcome, RollRequest,
+    RuntimeAdapter, RuntimeError, ServeResolver, ShutdownPhase, ShutdownRequest, WorkerCommand,
+    WorkerControlAction, WorkerCount, WorkerExit, WorkerMemoryPolicy, WorkerRequestControl,
+    WorkerRuntimeIdentity, WorkerState, WorkerStatus,
 };
 use serde::Serialize;
 use sysinfo::{Pid as SystemPid, ProcessesToUpdate, System};
@@ -179,7 +179,6 @@ fn config_builder(
     .request_timeout(request_timeout)
     .startup_timeout(startup_timeout)
     .shutdown_grace(Duration::from_millis(50))
-    .restart(RestartPolicy::OnCrash)
     .process_model(ProcessModel::Exec)
 }
 
@@ -503,7 +502,6 @@ async fn forced_shutdown_ignores_configured_long_worker_grace() {
         .request_timeout(Duration::from_secs(1))
         .startup_timeout(Duration::from_secs(1))
         .shutdown_grace(Duration::from_secs(30))
-        .restart(RestartPolicy::OnCrash)
         .process_model(ProcessModel::Exec)
         .build()
         .expect("pool config");
@@ -676,7 +674,7 @@ async fn request_deadline_covers_blocked_pipe_write() {
     let (result, ()) = tokio::join!(dispatch, wait_for_state(&runtime, WorkerState::Leased));
 
     assert!(matches!(result, Err(RuntimeError::RequestTimeout)));
-    wait_for_generation_or_dead(&runtime, 2).await;
+    wait_for_generation(&runtime, 2).await;
     stop(&runtime).await;
     assert_all_reaped(&marker);
 }
@@ -700,7 +698,7 @@ async fn dropped_dispatch_reaps_before_replacement() {
 
     task.abort();
     let _ = task.await;
-    wait_for_generation_or_dead(&runtime, 2).await;
+    wait_for_generation(&runtime, 2).await;
     assert_eq!(
         runtime.snapshot().expect("host snapshot").workers()[0]
             .generation
@@ -782,7 +780,7 @@ async fn configured_idle_timeout_recycles_without_polling() {
     .await
     .expect("runtime");
 
-    wait_for_generation_or_dead(&runtime, 2).await;
+    wait_for_generation(&runtime, 2).await;
     assert!(
         runtime.snapshot().expect("host snapshot").workers()[0]
             .generation
@@ -823,26 +821,25 @@ async fn a_worker_over_its_memory_limit_is_replaced_every_time() {
 }
 
 #[tokio::test]
-async fn a_roll_starts_a_worker_its_restart_policy_left_stopped() {
+async fn a_roll_replaces_a_worker_that_could_not_start_again() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
-    let config = config_builder(1, 1, 10, Duration::from_secs(5), Duration::from_secs(5))
-        .restart(RestartPolicy::Never)
-        .build()
-        .expect("pool config");
+    let refuse = temp.path().join("pids.refuse");
     let runtime = HostRuntime::<TestInit, TestRequest>::start(
-        config,
-        vec![command("normal", &marker)],
-        init("roll after a crash"),
+        config(1, 1, 10, Duration::from_secs(5), Duration::from_secs(5)),
+        vec![command("refusable", &marker)],
+        init("roll after failed starts"),
         resolver(&temp),
     )
     .await
     .expect("runtime");
+    std::fs::write(&refuse, "").expect("refuse signal");
     runtime
         .dispatch("/crash".to_string(), TextAdapter::new())
         .await
         .expect_err("a crash");
-    wait_for_state(&runtime, WorkerState::Dead).await;
+    wait_for_state(&runtime, WorkerState::Retrying).await;
+    std::fs::remove_file(&refuse).expect("lift the refusal");
 
     let outcome = runtime
         .control()
@@ -899,7 +896,6 @@ async fn active_worker_rss_breach_waits_for_request_done() {
         .request_timeout(Duration::from_secs(1))
         .startup_timeout(Duration::from_secs(1))
         .shutdown_grace(Duration::from_millis(50))
-        .restart(RestartPolicy::Always)
         .worker_memory(memory)
         .process_model(ProcessModel::Exec)
         .build()
@@ -931,7 +927,7 @@ async fn active_worker_rss_breach_waits_for_request_done() {
 
     std::fs::write(format!("{}.release", marker.display()), "release").expect("release signal");
     assert!(request.await.expect("request task").is_ok());
-    wait_for_generation_or_dead(&runtime, 2).await;
+    wait_for_generation(&runtime, 2).await;
     assert_eq!(
         runtime.snapshot().expect("host snapshot").workers()[0]
             .generation
@@ -1000,7 +996,7 @@ async fn queued_deadline_expires_without_leasing_replacement() {
         Err(RuntimeError::RequestTimeout)
     ));
     assert!(active.await.expect("active task").is_err());
-    wait_for_generation_or_dead(&runtime, 2).await;
+    wait_for_generation(&runtime, 2).await;
     assert_eq!(
         runtime.snapshot().expect("host snapshot").workers()[0]
             .generation
@@ -1209,7 +1205,6 @@ async fn a_roll_replaces_a_busy_worker_after_its_request() {
     let after = workers(&runtime);
 
     assert_eq!(outcome.replaced(), 2);
-    assert_eq!(outcome.stopped_by_policy(), 0);
     for (old, new) in before.iter().zip(&after) {
         assert_eq!(new.generation.get(), 2, "{after:?}");
         assert_ne!(new.pid, old.pid, "{after:?}");
@@ -1930,15 +1925,12 @@ async fn wait_for_queue(runtime: &HostRuntime<TestInit, TestRequest>, queued: us
     .expect("queue deadline");
 }
 
-async fn wait_for_generation_or_dead(
-    runtime: &HostRuntime<TestInit, TestRequest>,
-    generation: u64,
-) {
+async fn wait_for_generation(runtime: &HostRuntime<TestInit, TestRequest>, generation: u64) {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let snapshot = runtime.snapshot().expect("host snapshot");
             let worker = &snapshot.workers()[0];
-            if worker.generation.get() >= generation || worker.state == WorkerState::Dead {
+            if worker.generation.get() >= generation {
                 break;
             }
 

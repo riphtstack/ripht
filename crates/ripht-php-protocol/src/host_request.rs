@@ -108,7 +108,8 @@ pub struct HostWorkerCounts {
     pub stopping: u32,
     /// Running worker processes that cannot currently accept requests.
     pub unavailable: u32,
-    /// Slots with no live process that will not be restarted.
+    /// Slots with no live process, where none starts because the host is
+    /// shutting down.
     pub dead: u32,
 }
 

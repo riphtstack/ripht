@@ -14,8 +14,8 @@
 //!   moment the first new worker is ready.
 //! - A fresh realpath cache.
 //!
-//! A roll also starts every slot that has no worker: one that pauses before a
-//! start, and one its restart policy left stopped.
+//! A roll also starts, without a pause, every slot whose workers keep ending
+//! before they take a request.
 //!
 //! Changes to Rust code, the worker command, or INI settings baked into the
 //! server startup init payload require restarting the server process.
@@ -87,7 +87,6 @@ impl RollRequest {
 #[non_exhaustive]
 pub struct RollOutcome {
     pub(crate) replaced: u32,
-    pub(crate) stopped_by_policy: u32,
     pub(crate) elapsed: Duration,
 }
 
@@ -96,13 +95,6 @@ impl RollOutcome {
     #[must_use]
     pub fn replaced(&self) -> u32 {
         self.replaced
-    }
-
-    /// Number of worker slots whose new worker exited before the roll ended and
-    /// stays stopped under [`RestartPolicy`](crate::RestartPolicy).
-    #[must_use]
-    pub fn stopped_by_policy(&self) -> u32 {
-        self.stopped_by_policy
     }
 
     /// Total wall-clock time from the roll request until the final replacement

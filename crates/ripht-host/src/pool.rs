@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{PoolConfig, RestartPolicy, WorkerCount};
+use crate::config::{PoolConfig, WorkerCount};
 use crate::control::{
     ShutdownError, ShutdownPhase, ShutdownRequest, ShutdownSnapshot, ShutdownTracker,
 };
@@ -44,7 +44,8 @@ pub enum WorkerState {
     /// No worker process is running; the host starts another after a pause,
     /// because workers in this slot keep ending before they take a request.
     Retrying,
-    /// No worker process is running in this slot and none is due to start.
+    /// No worker process is running in this slot, and none starts because the
+    /// host is shutting down.
     Dead,
 }
 
@@ -147,13 +148,6 @@ impl WorkerSlot {
                 .min(MAX_RESTART_PAUSE),
         })
     }
-}
-
-/// How a roll left every slot once none is stale.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct RollTally {
-    pub(crate) replaced: u32,
-    pub(crate) stopped_by_policy: u32,
 }
 
 /// The generation every slot must reach, and while a roll runs, how many
@@ -663,8 +657,9 @@ impl<T> WorkerPool<T> {
         Ok(action)
     }
 
-    /// Records process exit and decides whether to start another generation.
-    /// A drain starts one while requests are queued, unless it needs a pause.
+    /// Records process exit and starts another generation unless the host shuts
+    /// down. A drain still starts one while requests are queued, unless it needs
+    /// a pause.
     ///
     /// # Errors
     ///
@@ -673,12 +668,7 @@ impl<T> WorkerPool<T> {
     ///   not match the slot.
     /// - [`PoolError::GenerationExhausted`] — the next `u64` generation
     ///   number would overflow.
-    pub fn worker_exited(
-        &mut self,
-        worker: WorkerIdentity,
-        exit: WorkerExit,
-    ) -> Result<ExitAction, PoolError> {
-        let restart = self.config.restart();
+    pub fn worker_exited(&mut self, worker: WorkerIdentity) -> Result<ExitAction, PoolError> {
         let phase = self.control.snapshot().phase;
         let has_queued_jobs = !self.queue.is_empty();
         let slot = self.slot_mut(worker.slot_id())?;
@@ -701,9 +691,8 @@ impl<T> WorkerPool<T> {
             ShutdownPhase::Draining => has_queued_jobs && slot.restarts == 0,
             ShutdownPhase::Canceling | ShutdownPhase::Forced | ShutdownPhase::Stopped => false,
         };
-        let is_replaced = exit == WorkerExit::Recycled || restart != RestartPolicy::Never;
 
-        if may_restart && is_replaced {
+        if may_restart {
             slot.restart()
         } else {
             slot.status.state = WorkerState::Dead;
@@ -760,7 +749,7 @@ impl<T> WorkerPool<T> {
         slot_id: u32,
         generation: NonZeroU64,
     ) -> Result<ExitAction, PoolError> {
-        let may_retry = self.may_retry_starts();
+        let may_retry = self.control.snapshot().admits_work();
         let slot = self.failed_start(slot_id, generation)?;
 
         if may_retry {
@@ -808,10 +797,6 @@ impl<T> WorkerPool<T> {
         Ok(slot)
     }
 
-    fn may_retry_starts(&self) -> bool {
-        self.control.snapshot().admits_work() && self.config.restart() != RestartPolicy::Never
-    }
-
     /// Starts a retrying slot's next generation once its pause has ended.
     pub(crate) fn start_retry(&mut self, slot_id: u32) -> Result<(), PoolError> {
         let slot = self.slot_mut(slot_id)?;
@@ -852,7 +837,7 @@ impl<T> WorkerPool<T> {
         slot_id: u32,
         generation: NonZeroU64,
     ) -> Result<ExitAction, PoolError> {
-        let may_retry = self.may_retry_starts();
+        let may_retry = self.control.snapshot().admits_work();
         let slot = self.slot_mut(slot_id)?;
         if slot.status.generation != generation || slot.status.state != WorkerState::Unavailable {
             return Err(PoolError::InvalidState);
@@ -1067,17 +1052,13 @@ impl<T> WorkerPool<T> {
         self.roll.max_unavailable.is_some() && self.roll.start_epoch == self.roll.epoch
     }
 
-    /// Starts every stale slot that has no worker: one waiting for its pause
-    /// to end, or stopped by its restart policy.
+    /// Starts every stale slot that waits for its pause to end.
     pub(crate) fn roll_starts(&mut self) -> Vec<(u32, ExitAction)> {
         let epoch = self.roll.epoch;
 
         self.slots
             .iter_mut()
-            .filter(|slot| {
-                slot.epoch < epoch
-                    && matches!(slot.status.state, WorkerState::Retrying | WorkerState::Dead)
-            })
+            .filter(|slot| slot.epoch < epoch && slot.status.state == WorkerState::Retrying)
             .filter_map(|slot| {
                 slot.restarts = 0;
                 slot.restart()
@@ -1134,24 +1115,13 @@ impl<T> WorkerPool<T> {
         stops
     }
 
-    /// Returns how the roll left the pool once every slot serves a generation
-    /// of the current epoch or is dead.
-    pub(crate) fn roll_progress(&self) -> Option<RollTally> {
-        let mut tally = RollTally::default();
-
-        for slot in &self.slots {
-            match slot.status.state {
-                WorkerState::Dead => tally.stopped_by_policy += 1,
-                WorkerState::Idle | WorkerState::Leased
-                    if slot.epoch >= self.roll.epoch && !slot.roll_pending =>
-                {
-                    tally.replaced += 1;
-                }
-                _ => return None,
-            }
-        }
-
-        Some(tally)
+    /// Whether every slot serves a generation of the current epoch.
+    pub(crate) fn roll_is_complete(&self) -> bool {
+        self.slots.iter().all(|slot| {
+            matches!(slot.status.state, WorkerState::Idle | WorkerState::Leased)
+                && slot.epoch >= self.roll.epoch
+                && !slot.roll_pending
+        })
     }
 
     /// How many slots a roll may hold out of service: its budget, less one
@@ -1389,7 +1359,6 @@ mod tests {
             .request_timeout(Duration::from_secs(1))
             .startup_timeout(Duration::from_secs(2))
             .shutdown_grace(Duration::from_secs(1))
-            .restart(RestartPolicy::OnCrash)
     }
 
     fn config(max_requests: u32) -> PoolConfig {
@@ -1440,7 +1409,6 @@ mod tests {
             .request_timeout(Duration::from_secs(1))
             .startup_timeout(Duration::from_secs(2))
             .shutdown_grace(Duration::from_secs(1))
-            .restart(RestartPolicy::OnCrash)
             .build()
             .expect("auto config");
 
@@ -1498,7 +1466,7 @@ mod tests {
             Ok(CompletionAction::Stop(StopReason::MaxRequests))
         );
         assert_eq!(
-            pool.worker_exited(identity, WorkerExit::Recycled),
+            pool.worker_exited(identity),
             Ok(ExitAction::Restart {
                 generation: NonZeroU64::new(2).expect("generation")
             })
@@ -1594,10 +1562,7 @@ mod tests {
                 pool.complete(identity, 7),
                 Ok(CompletionAction::Stop(OVER_LIMIT))
             );
-            assert_eq!(
-                pool.worker_exited(identity, WorkerExit::Recycled),
-                Ok(restart(generation.into()))
-            );
+            assert_eq!(pool.worker_exited(identity), Ok(restart(generation.into())));
             identity = ready_replacement(&mut pool, generation);
         }
     }
@@ -1613,7 +1578,7 @@ mod tests {
                 Ok(MemoryAction::Recycle)
             );
             let next = u64::from(generation);
-            let action = pool.worker_exited(identity, WorkerExit::Recycled);
+            let action = pool.worker_exited(identity);
             if pause == 0 {
                 assert_eq!(action, Ok(restart(next)));
             } else {
@@ -1638,10 +1603,7 @@ mod tests {
                 pool.recycle_if_idle(identity, Duration::from_secs(1)),
                 Ok(true)
             );
-            assert_eq!(
-                pool.worker_exited(identity, WorkerExit::Recycled),
-                Ok(restart(generation.into()))
-            );
+            assert_eq!(pool.worker_exited(identity), Ok(restart(generation.into())));
             identity = ready_replacement(&mut pool, generation);
         }
     }
@@ -1683,30 +1645,6 @@ mod tests {
         assert_eq!(status.state, WorkerState::Unavailable);
         assert_eq!(status.pid, Some(identity.pid().get()));
         assert!(pool.has_owned_workers());
-    }
-
-    #[test]
-    fn a_worker_that_exits_on_its_own_is_replaced_unless_the_policy_is_never() {
-        for (policy, action) in [
-            (RestartPolicy::Never, ExitAction::Stop),
-            (RestartPolicy::OnCrash, restart(2)),
-            (RestartPolicy::Always, restart(2)),
-        ] {
-            for exit in [WorkerExit::Clean, WorkerExit::Crash] {
-                let config = config_builder(10)
-                    .restart(policy)
-                    .build()
-                    .expect("pool config");
-                let mut pool = WorkerPool::from_fixed(config).expect("fixed pool");
-                let identity = ready(&mut pool);
-
-                assert_eq!(
-                    pool.worker_exited(identity, exit),
-                    Ok(action),
-                    "{exit:?} under {policy:?}"
-                );
-            }
-        }
     }
 
     #[test]
@@ -1761,8 +1699,7 @@ mod tests {
             ShutdownPhase::Draining,
             "live worker PID keeps the pool draining"
         );
-        pool.worker_exited(identity, WorkerExit::Clean)
-            .expect("worker stopped");
+        pool.worker_exited(identity).expect("worker stopped");
         assert_eq!(
             pool.advance_shutdown(Duration::ZERO).phase,
             ShutdownPhase::Stopped
@@ -1856,8 +1793,7 @@ mod tests {
             pool.complete(identity, 8),
             Ok(CompletionAction::Stop(StopReason::Shutdown))
         );
-        pool.worker_exited(identity, WorkerExit::Clean)
-            .expect("worker stopped");
+        pool.worker_exited(identity).expect("worker stopped");
         assert_eq!(
             pool.advance_shutdown(Duration::ZERO).phase,
             ShutdownPhase::Stopped
@@ -1880,7 +1816,7 @@ mod tests {
             .expect("shutdown");
 
         assert_eq!(
-            pool.worker_exited(identity, WorkerExit::Crash),
+            pool.worker_exited(identity),
             Ok(ExitAction::Restart {
                 generation: NonZeroU64::new(2).expect("generation")
             })
@@ -1908,7 +1844,7 @@ mod tests {
 
     #[test]
     fn failed_spawn_remains_owned_until_confirmed_reap() {
-        let mut pool = WorkerPool::<()>::from_fixed(never_restart_config()).expect("fixed pool");
+        let mut pool = WorkerPool::<()>::from_fixed(config(10)).expect("fixed pool");
         let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
 
         pool.retain_failed_start(0, NonZeroU64::MIN, Some(identity))
@@ -1919,6 +1855,10 @@ mod tests {
             WorkerState::Unavailable
         );
 
+        pool.request_shutdown_at(ShutdownRequest::forced(None), Instant::now())
+            .expect("shutdown");
+        assert!(pool.has_owned_workers());
+
         pool.failed_spawn_reaped(0, NonZeroU64::MIN)
             .expect("confirmed reap");
         assert!(!pool.has_owned_workers());
@@ -1927,7 +1867,7 @@ mod tests {
 
     #[test]
     fn failed_spawn_without_pid_is_unavailable_until_confirmed_reap() {
-        let mut pool = WorkerPool::<()>::from_fixed(never_restart_config()).expect("fixed pool");
+        let mut pool = WorkerPool::<()>::from_fixed(config(10)).expect("fixed pool");
 
         pool.retain_failed_start(0, NonZeroU64::MIN, None)
             .expect("retained failed spawn without pid");
@@ -1936,22 +1876,14 @@ mod tests {
         assert_eq!(status.pid, None);
         assert!(pool.has_owned_workers());
 
+        pool.request_shutdown_at(ShutdownRequest::forced(None), Instant::now())
+            .expect("shutdown");
+        assert!(pool.has_owned_workers());
+
         pool.failed_spawn_reaped(0, NonZeroU64::MIN)
             .expect("confirmed reap");
         assert_eq!(pool.status().next().expect("slot").state, WorkerState::Dead);
         assert!(!pool.has_owned_workers());
-    }
-
-    fn never_restart_config() -> PoolConfig {
-        PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
-            .queue(NonZeroU32::MIN)
-            .max_requests(NonZeroU32::new(10).expect("max requests"))
-            .request_timeout(Duration::from_secs(1))
-            .startup_timeout(Duration::from_secs(2))
-            .shutdown_grace(Duration::from_secs(1))
-            .restart(RestartPolicy::Never)
-            .build()
-            .expect("pool config")
     }
 
     fn lease(pool: &mut WorkerPool<&'static str>, request_id: u64) {
@@ -1964,8 +1896,8 @@ mod tests {
     }
 
     #[test]
-    fn a_host_recycle_mark_is_consumed_at_completion_and_restarts_under_never() {
-        let mut pool = WorkerPool::from_fixed(never_restart_config()).expect("fixed pool");
+    fn a_host_recycle_mark_stops_the_worker_once_its_request_completes() {
+        let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
         let identity = ready(&mut pool);
         lease(&mut pool, 7);
 
@@ -1985,13 +1917,7 @@ mod tests {
             pool.status().next().expect("slot").state,
             WorkerState::Stopping
         );
-        assert_eq!(
-            pool.worker_exited(identity, WorkerExit::Recycled),
-            Ok(ExitAction::Restart {
-                generation: NonZeroU64::new(2).expect("generation")
-            }),
-            "a recycle restarts even when the restart policy is never"
-        );
+        assert_eq!(pool.worker_exited(identity), Ok(restart(2)));
     }
 
     #[test]
@@ -2038,11 +1964,9 @@ mod tests {
         pool.recycle_after_request(identity, 7)
             .expect("recycle mark");
 
-        let ExitAction::Restart { generation } = pool
-            .worker_exited(identity, WorkerExit::Crash)
-            .expect("crash exit")
+        let ExitAction::Restart { generation } = pool.worker_exited(identity).expect("crash exit")
         else {
-            panic!("on-crash policy restarts a crash");
+            panic!("a crashed worker is replaced");
         };
         let replacement = WorkerIdentity::new(0, generation, NonZeroU32::new(43).expect("pid"));
 
@@ -2070,7 +1994,7 @@ mod tests {
             Ok(CompletionAction::Stop(StopReason::AskedByPhp))
         );
         assert_eq!(
-            pool.worker_exited(identity, WorkerExit::Recycled),
+            pool.worker_exited(identity),
             Ok(ExitAction::Stop),
             "a drain with no queued work has nothing to restart for"
         );
@@ -2100,10 +2024,7 @@ mod tests {
     fn failed_starts_double_the_pause_up_to_ten_seconds() {
         let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
         let identity = ready(&mut pool);
-        assert_eq!(
-            pool.worker_exited(identity, WorkerExit::Crash),
-            Ok(restart(2))
-        );
+        assert_eq!(pool.worker_exited(identity), Ok(restart(2)));
 
         for (generation, pause) in
             (2..).zip([100, 200, 400, 800, 1_600, 3_200, 6_400, 10_000, 10_000])
@@ -2122,8 +2043,7 @@ mod tests {
     fn a_request_ends_the_pauses() {
         let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
         let identity = ready(&mut pool);
-        pool.worker_exited(identity, WorkerExit::Crash)
-            .expect("crash");
+        pool.worker_exited(identity).expect("crash");
         for generation in 2..5 {
             fail_start(&mut pool, generation);
             pool.start_retry(0).expect("start after the pause");
@@ -2136,10 +2056,7 @@ mod tests {
         pool.mark_ready(replacement).expect("replacement ready");
         lease(&mut pool, 7);
 
-        assert_eq!(
-            pool.worker_exited(replacement, WorkerExit::Crash),
-            Ok(restart(6))
-        );
+        assert_eq!(pool.worker_exited(replacement), Ok(restart(6)));
         assert_eq!(
             fail_start(&mut pool, 6),
             retry(7, Duration::from_millis(100))
@@ -2150,8 +2067,7 @@ mod tests {
     fn a_worker_that_exits_before_any_request_pauses_like_a_failed_start() {
         let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
         let identity = ready(&mut pool);
-        pool.worker_exited(identity, WorkerExit::Crash)
-            .expect("crash");
+        pool.worker_exited(identity).expect("crash");
         let replacement = WorkerIdentity::new(
             0,
             NonZeroU64::new(2).expect("generation"),
@@ -2160,7 +2076,7 @@ mod tests {
         pool.mark_ready(replacement).expect("replacement ready");
 
         assert_eq!(
-            pool.worker_exited(replacement, WorkerExit::Crash),
+            pool.worker_exited(replacement),
             Ok(retry(3, Duration::from_millis(100)))
         );
     }
@@ -2169,8 +2085,7 @@ mod tests {
     fn a_retrying_slot_neither_serves_nor_owns_a_process() {
         let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
         let identity = ready(&mut pool);
-        pool.worker_exited(identity, WorkerExit::Crash)
-            .expect("crash");
+        pool.worker_exited(identity).expect("crash");
         assert!(
             pool.has_serviceable_workers(),
             "requests wait for a crashed worker's first replacement"
@@ -2195,8 +2110,7 @@ mod tests {
     fn a_shutdown_starts_no_retrying_slot() {
         let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
         let identity = ready(&mut pool);
-        pool.worker_exited(identity, WorkerExit::Crash)
-            .expect("crash");
+        pool.worker_exited(identity).expect("crash");
         fail_start(&mut pool, 2);
 
         pool.request_shutdown_at(
@@ -2223,10 +2137,7 @@ mod tests {
             Instant::now(),
         )
         .expect("shutdown");
-        assert_eq!(
-            pool.worker_exited(identity, WorkerExit::Crash),
-            Ok(restart(2))
-        );
+        assert_eq!(pool.worker_exited(identity), Ok(restart(2)));
         assert!(pool.has_serviceable_workers());
 
         assert_eq!(fail_start(&mut pool, 2), ExitAction::Stop);
@@ -2239,10 +2150,7 @@ mod tests {
     fn a_drain_replaces_no_unused_worker_whose_replacement_needs_a_pause() {
         let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
         let identity = ready(&mut pool);
-        assert_eq!(
-            pool.worker_exited(identity, WorkerExit::Crash),
-            Ok(restart(2))
-        );
+        assert_eq!(pool.worker_exited(identity), Ok(restart(2)));
         let replacement = ready_replacement(&mut pool, 2);
         pool.admit_reserved(Job {
             request_id: 7,
@@ -2255,22 +2163,7 @@ mod tests {
         )
         .expect("shutdown");
 
-        assert_eq!(
-            pool.worker_exited(replacement, WorkerExit::Crash),
-            Ok(ExitAction::Stop)
-        );
-        assert_eq!(state(&pool, 0), WorkerState::Dead);
-    }
-
-    #[test]
-    fn a_failed_start_stays_dead_when_the_policy_never_restarts() {
-        let config = config_builder(10)
-            .restart(RestartPolicy::Never)
-            .build()
-            .expect("pool config");
-        let mut pool = WorkerPool::<&'static str>::from_fixed(config).expect("fixed pool");
-
-        assert_eq!(fail_start(&mut pool, 1), ExitAction::Stop);
+        assert_eq!(pool.worker_exited(replacement), Ok(ExitAction::Stop));
         assert_eq!(state(&pool, 0), WorkerState::Dead);
     }
 
@@ -2278,8 +2171,7 @@ mod tests {
     fn a_failed_start_pauses_once_its_process_is_reaped() {
         let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
         let identity = ready(&mut pool);
-        pool.worker_exited(identity, WorkerExit::Crash)
-            .expect("crash");
+        pool.worker_exited(identity).expect("crash");
         let generation = NonZeroU64::new(2).expect("generation");
 
         pool.retain_failed_start(0, generation, None)
@@ -2291,10 +2183,7 @@ mod tests {
         );
     }
 
-    fn roll_pool(
-        workers: u32,
-        restart: RestartPolicy,
-    ) -> (WorkerPool<&'static str>, Vec<WorkerIdentity>) {
+    fn roll_pool(workers: u32) -> (WorkerPool<&'static str>, Vec<WorkerIdentity>) {
         let config = PoolConfig::builder(WorkerCount::Fixed(
             NonZeroU32::new(workers).expect("workers"),
         ))
@@ -2303,7 +2192,6 @@ mod tests {
         .request_timeout(Duration::from_secs(1))
         .startup_timeout(Duration::from_secs(2))
         .shutdown_grace(Duration::from_secs(1))
-        .restart(restart)
         .build()
         .expect("pool config");
         let mut pool = WorkerPool::from_fixed(config).expect("fixed pool");
@@ -2335,9 +2223,7 @@ mod tests {
         worker: WorkerIdentity,
         epoch: u64,
     ) -> WorkerIdentity {
-        let ExitAction::Restart { generation } = pool
-            .worker_exited(worker, WorkerExit::Recycled)
-            .expect("recycle exit")
+        let ExitAction::Restart { generation } = pool.worker_exited(worker).expect("recycle exit")
         else {
             panic!("a recycle restarts");
         };
@@ -2358,7 +2244,7 @@ mod tests {
 
     #[test]
     fn a_roll_replaces_idle_workers_one_at_a_time() {
-        let (mut pool, workers) = roll_pool(3, RestartPolicy::OnCrash);
+        let (mut pool, workers) = roll_pool(3);
         let epoch = pool.begin_roll(NonZeroU32::MIN).expect("roll");
 
         assert_eq!(pool.roll_stops(), vec![workers[0]]);
@@ -2367,7 +2253,7 @@ mod tests {
             "the stopping worker fills the budget"
         );
         assert_eq!(
-            pool.worker_exited(workers[0], WorkerExit::Recycled),
+            pool.worker_exited(workers[0]),
             Ok(ExitAction::Restart {
                 generation: NonZeroU64::new(2).expect("generation")
             })
@@ -2386,22 +2272,16 @@ mod tests {
             .expect("replacement ready");
         assert_eq!(pool.roll_stops(), vec![workers[1]]);
         replace(&mut pool, workers[1], epoch);
-        assert_eq!(pool.roll_progress(), None);
+        assert!(!pool.roll_is_complete());
         assert_eq!(pool.roll_stops(), vec![workers[2]]);
         replace(&mut pool, workers[2], epoch);
 
-        assert_eq!(
-            pool.roll_progress(),
-            Some(RollTally {
-                replaced: 3,
-                stopped_by_policy: 0,
-            })
-        );
+        assert!(pool.roll_is_complete());
     }
 
     #[test]
     fn a_leased_stale_worker_is_replaced_after_its_request() {
-        let (mut pool, workers) = roll_pool(1, RestartPolicy::OnCrash);
+        let (mut pool, workers) = roll_pool(1);
         lease_slot(&mut pool, 0, 7);
         pool.begin_roll(NonZeroU32::MIN).expect("roll");
 
@@ -2419,7 +2299,7 @@ mod tests {
 
     #[test]
     fn stale_requests_ending_together_take_out_no_more_than_the_budget() {
-        let (mut pool, workers) = roll_pool(4, RestartPolicy::OnCrash);
+        let (mut pool, workers) = roll_pool(4);
         for slot_id in 0..4 {
             lease_slot(&mut pool, slot_id, 10 + u64::from(slot_id));
         }
@@ -2445,7 +2325,7 @@ mod tests {
 
     #[test]
     fn a_second_roll_marks_slots_the_first_replaced() {
-        let (mut pool, workers) = roll_pool(2, RestartPolicy::OnCrash);
+        let (mut pool, workers) = roll_pool(2);
         let first = pool.begin_roll(NonZeroU32::MIN).expect("roll");
         assert_eq!(pool.roll_stops(), vec![workers[0]]);
         let replacement = replace(&mut pool, workers[0], first);
@@ -2458,38 +2338,40 @@ mod tests {
 
     #[test]
     fn a_worker_forked_from_the_previous_template_is_not_a_replacement() {
-        let (mut pool, workers) = roll_pool(1, RestartPolicy::OnCrash);
+        let (mut pool, workers) = roll_pool(1);
         let previous = pool.roll_epoch();
         let epoch = pool.begin_roll(NonZeroU32::MIN).expect("roll");
         assert_eq!(pool.roll_stops(), vec![workers[0]]);
 
         let late = replace(&mut pool, workers[0], previous);
 
-        assert_eq!(pool.roll_progress(), None);
+        assert!(!pool.roll_is_complete());
         assert_eq!(pool.roll_stops(), vec![late]);
         replace(&mut pool, late, epoch);
-        assert_eq!(pool.roll_progress().map(|tally| tally.replaced), Some(1));
+        assert!(pool.roll_is_complete());
     }
 
     #[test]
-    fn a_roll_starts_stopped_workers_before_it_stops_others() {
-        let (mut pool, workers) = roll_pool(3, RestartPolicy::Never);
+    fn a_roll_starts_retrying_slots_before_it_stops_workers() {
+        let (mut pool, workers) = roll_pool(3);
         for worker in &workers[1..] {
+            assert_eq!(pool.worker_exited(*worker), Ok(restart(2)));
+            let failed = NonZeroU64::new(2).expect("generation");
             assert_eq!(
-                pool.worker_exited(*worker, WorkerExit::Crash),
-                Ok(ExitAction::Stop)
+                pool.start_failed(worker.slot_id(), failed),
+                Ok(retry(3, Duration::from_millis(100)))
             );
         }
         let epoch = pool.begin_roll(NonZeroU32::MIN).expect("roll");
 
         let starts = pool.roll_starts();
 
-        assert_eq!(starts, vec![(1, restart(2)), (2, restart(2))]);
+        assert_eq!(starts, vec![(1, restart(4)), (2, restart(4))]);
         assert!(pool.roll_starts().is_empty(), "each slot starts once");
         assert!(pool.roll_stops().is_empty(), "two slots are out of service");
         for worker in &workers[1..] {
             let pid = NonZeroU32::new(worker.pid().get() + 1_000).expect("pid");
-            let generation = NonZeroU64::new(2).expect("generation");
+            let generation = NonZeroU64::new(4).expect("generation");
             pool.mark_ready_from(
                 WorkerIdentity::new(worker.slot_id(), generation, pid),
                 epoch,
@@ -2500,33 +2382,8 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_that_stops_again_during_a_roll_completes_it() {
-        let (mut pool, workers) = roll_pool(2, RestartPolicy::Never);
-        let epoch = pool
-            .begin_roll(NonZeroU32::new(2).expect("budget"))
-            .expect("roll");
-        let replacements = workers
-            .iter()
-            .map(|worker| replace(&mut pool, *worker, epoch))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            pool.worker_exited(replacements[1], WorkerExit::Crash),
-            Ok(ExitAction::Stop)
-        );
-
-        assert!(pool.roll_starts().is_empty());
-        assert_eq!(
-            pool.roll_progress(),
-            Some(RollTally {
-                replaced: 1,
-                stopped_by_policy: 1,
-            })
-        );
-    }
-
-    #[test]
     fn a_whole_pool_roll_keeps_one_worker_serving_until_a_replacement_is_ready() {
-        let (mut pool, workers) = roll_pool(3, RestartPolicy::OnCrash);
+        let (mut pool, workers) = roll_pool(3);
         let epoch = pool
             .begin_roll(NonZeroU32::new(3).expect("budget"))
             .expect("roll");
@@ -2538,7 +2395,7 @@ mod tests {
 
     #[test]
     fn an_ended_roll_leaves_no_mark_behind() {
-        let (mut pool, workers) = roll_pool(1, RestartPolicy::OnCrash);
+        let (mut pool, workers) = roll_pool(1);
         lease_slot(&mut pool, 0, 7);
         pool.begin_roll(NonZeroU32::MIN).expect("roll");
         assert!(pool.roll_stops().is_empty());

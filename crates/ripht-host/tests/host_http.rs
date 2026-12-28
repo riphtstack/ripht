@@ -12,9 +12,9 @@ use std::time::Duration;
 
 use ripht_host::{
     DynamicRequest, HostFact, HostRouterConfig, HostRuntime, PhpRequestPayload, PhpResponseEvent,
-    PoolConfig, ProcessModel, RequestCompletion, RequestTrace, ResolverConfig, RestartPolicy,
-    RuntimeAdapter, RuntimeError, ServeResolver, ServerBuilder, ShutdownRequest, TracePatterns,
-    WorkerCommand, WorkerCount, host_router, project_request, serve_router,
+    PoolConfig, ProcessModel, RequestCompletion, RequestTrace, ResolverConfig, RuntimeAdapter,
+    RuntimeError, ServeResolver, ServerBuilder, ShutdownRequest, TracePatterns, WorkerCommand,
+    WorkerCount, host_router, project_request, serve_router,
 };
 use ripht_php_worker::{
     HostDecision, HostPhase, HostStatusFacts, HostWorkerCounts, PhpRequestFrame, ProtocolError,
@@ -553,7 +553,6 @@ fn config(workers: u32, queue: u32, timeout: Duration) -> PoolConfig {
     .request_timeout(timeout)
     .startup_timeout(Duration::from_secs(5))
     .shutdown_grace(Duration::from_millis(50))
-    .restart(RestartPolicy::OnCrash)
     .process_model(ProcessModel::Exec)
     .build()
     .expect("config")
@@ -2396,21 +2395,6 @@ async fn host_request_decisions(
     )
 }
 
-fn never_restart_config(workers: u32, queue: u32, timeout: Duration) -> PoolConfig {
-    PoolConfig::builder(WorkerCount::Fixed(
-        NonZeroU32::new(workers).expect("workers"),
-    ))
-    .queue(NonZeroU32::new(queue).expect("queue"))
-    .max_requests(NonZeroU32::new(100).expect("requests"))
-    .request_timeout(timeout)
-    .startup_timeout(Duration::from_secs(5))
-    .shutdown_grace(Duration::from_millis(50))
-    .restart(RestartPolicy::Never)
-    .process_model(ProcessModel::Exec)
-    .build()
-    .expect("config")
-}
-
 async fn host_request_runtime(
     config: PoolConfig,
     temp: &TempDir,
@@ -2478,13 +2462,11 @@ async fn a_host_status_request_is_answered_and_never_reaches_the_adapter() {
 }
 
 /// A worker asks for its own replacement. The request finishes on the worker it
-/// ran on, the pool then recycles that generation, and a restart policy of
-/// never does not stand in the way of a recycle.
+/// ran on, and the pool then recycles that generation.
 #[tokio::test]
 async fn a_recycle_request_replaces_the_asking_worker_after_the_request_completes() {
     let temp = TempDir::new().expect("tempdir");
-    let (runtime, marker) =
-        host_request_runtime(never_restart_config(1, 1, Duration::from_secs(5)), &temp).await;
+    let (runtime, marker) = host_request_runtime(config(1, 1, Duration::from_secs(5)), &temp).await;
     let before = runtime.snapshot().expect("host snapshot").workers()[0].clone();
     let started = std::time::Instant::now();
 

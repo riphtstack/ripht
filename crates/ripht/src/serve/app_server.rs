@@ -825,7 +825,6 @@ fn roll_in_background(control: &super::HostControl) {
                 target: "ripht::server",
                 event = "server.workers_rolled",
                 replaced = outcome.replaced(),
-                stopped_by_policy = outcome.stopped_by_policy(),
                 duration_ms = u64::try_from(outcome.elapsed().as_millis()).unwrap_or(u64::MAX),
                 "replaced {} PHP workers",
                 outcome.replaced()

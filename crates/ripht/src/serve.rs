@@ -91,7 +91,7 @@ impl ServeApplication {
 /// bundle.
 ///
 /// Created by [`serve`] or [`serve_directory`]. Provides full access to
-/// [`PoolConfig`] (including memory ceilings and restart policies),
+/// [`PoolConfig`] (including memory ceilings),
 /// [`ResolverConfig`], [`HostRouterConfig`], custom worker initialization via
 /// [`worker`](Self::worker), and extension mounts via
 /// [`extensions`](Self::extensions).
@@ -316,7 +316,7 @@ impl PhpBuildServer {
     }
 
     /// Replaces the worker pool configuration (worker count, queue size,
-    /// timeouts, memory ceilings, restart policy, and process model).
+    /// timeouts, memory ceilings, and process model).
     #[must_use]
     pub fn pool(mut self, pool: PoolConfig) -> Self {
         self.pool = pool;
@@ -1410,10 +1410,10 @@ impl HostControl {
     ///
     /// A roll picks up fresh `PHPRC` / `php.ini` files, a fresh OPcache
     /// (including preloading on macOS/Linux), a fresh realpath cache, and the
-    /// release that a link in the application's path names now. It also starts
-    /// workers that had stopped. It does **not** reload `App::php_ini`,
-    /// `[php.ini]` from `ripht.toml`, or a newly compiled Rust executable—those
-    /// require restarting the server.
+    /// release that a link in the application's path names now. It also starts,
+    /// without a pause, workers whose earlier starts failed. It does **not**
+    /// reload `App::php_ini`, `[php.ini]` from `ripht.toml`, or a newly compiled
+    /// Rust executable—those require restarting the server.
     ///
     /// # Errors
     ///
