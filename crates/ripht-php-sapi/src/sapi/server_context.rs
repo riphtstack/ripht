@@ -191,13 +191,6 @@ impl ResponseSink for ResponseTarget {
             Self::Host(sink) => sink.abort(reason),
         }
     }
-
-    fn is_finished(&self) -> bool {
-        match self {
-            Self::Buffered(sink) => sink.is_finished(),
-            Self::Host(sink) => sink.is_finished(),
-        }
-    }
 }
 
 /// Per-request state stored in PHP's `SG(server_context)` during script
@@ -666,8 +659,6 @@ impl ServerContext {
         if finalized_early {
             self.post_finish_started_at = Some(Instant::now());
         }
-
-        debug_assert!(self.sink.is_finished());
 
         true
     }

@@ -92,7 +92,6 @@ struct RecordingSink {
     events: Arc<Mutex<Vec<SinkEvent>>>,
     write_reaction: Box<dyn FnMut() -> SinkResult>,
     finish_reaction: Box<dyn FnMut() -> SinkResult>,
-    finished: bool,
 }
 
 impl RecordingSink {
@@ -101,7 +100,6 @@ impl RecordingSink {
             events,
             write_reaction: Box::new(|| SinkResult::Continue),
             finish_reaction: Box::new(|| SinkResult::Continue),
-            finished: false,
         }
     }
 
@@ -161,7 +159,6 @@ impl ResponseSink for RecordingSink {
     }
 
     fn finish(&mut self) -> SinkResult {
-        self.finished = true;
         self.record(SinkEvent::Finish);
 
         (self.finish_reaction)()
@@ -169,10 +166,6 @@ impl ResponseSink for RecordingSink {
 
     fn abort(&mut self, reason: AbortReason) {
         self.record(SinkEvent::Abort(reason));
-    }
-
-    fn is_finished(&self) -> bool {
-        self.finished
     }
 }
 

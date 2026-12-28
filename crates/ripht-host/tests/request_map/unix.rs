@@ -513,14 +513,12 @@ impl Write for SharedBuffer {
 }
 
 struct FinishSignalSink {
-    finished: bool,
     finished_tx: Option<mpsc::SyncSender<()>>,
 }
 
 impl FinishSignalSink {
     fn new(finished_tx: mpsc::SyncSender<()>) -> Self {
         Self {
-            finished: false,
             finished_tx: Some(finished_tx),
         }
     }
@@ -540,8 +538,6 @@ impl ResponseSink for FinishSignalSink {
     }
 
     fn finish(&mut self) -> SinkResult {
-        self.finished = true;
-
         if let Some(finished) = self.finished_tx.take() {
             let _ = finished.send(());
         }
@@ -549,13 +545,7 @@ impl ResponseSink for FinishSignalSink {
         SinkResult::Continue
     }
 
-    fn abort(&mut self, _reason: AbortReason) {
-        self.finished = true;
-    }
-
-    fn is_finished(&self) -> bool {
-        self.finished
-    }
+    fn abort(&mut self, _reason: AbortReason) {}
 }
 
 fn verify_bidirectional_execution_control() -> Result<(), Box<dyn std::error::Error>> {

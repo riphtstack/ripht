@@ -18,7 +18,6 @@ use ripht_php_sapi::{
 #[derive(Default)]
 struct EarlySink {
     body: Vec<u8>,
-    finished: bool,
 }
 
 impl ResponseSink for EarlySink {
@@ -42,7 +41,6 @@ impl ResponseSink for EarlySink {
     }
 
     fn finish(&mut self) -> SinkResult {
-        self.finished = true;
         println!(
             "response finished early with {} body bytes; script still running",
             self.body.len()
@@ -51,10 +49,6 @@ impl ResponseSink for EarlySink {
     }
 
     fn abort(&mut self, _reason: AbortReason) {}
-
-    fn is_finished(&self) -> bool {
-        self.finished
-    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

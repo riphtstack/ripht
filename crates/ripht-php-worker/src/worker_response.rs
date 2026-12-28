@@ -606,14 +606,6 @@ where
         }
     }
 
-    fn is_finished(&self) -> bool {
-        self.shared
-            .state
-            .lock()
-            .map(|state| state.finished || state.aborted)
-            .unwrap_or(true)
-    }
-
     /// Drops what the router buffered and tells the host it answers the
     /// request. A streamed head is already sent, and the response stands.
     fn decline(&mut self) {
@@ -981,7 +973,6 @@ mod tests {
         );
         assert_eq!(sink.write(b"router output"), SinkResult::Continue);
         sink.decline();
-        assert!(sink.is_finished());
         assert_eq!(sink.write(b"late"), SinkResult::Closed);
         assert_eq!(sink.finish(), SinkResult::Closed);
 
@@ -1007,7 +998,6 @@ mod tests {
             SinkResult::Continue
         );
         sink.decline();
-        assert!(!sink.is_finished());
         assert_eq!(sink.finish(), SinkResult::Continue);
 
         let frames = writer.frames();
@@ -1171,7 +1161,6 @@ mod tests {
 
         assert_eq!(sink.write(b"body"), SinkResult::Continue);
         assert_eq!(sink.finish(), SinkResult::Abort);
-        assert!(!sink.is_finished());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert!(matches!(
             &writer.frames()[..],
@@ -1246,7 +1235,6 @@ mod tests {
 
         assert_eq!(sink.write(b"12345"), SinkResult::Abort);
         sink.abort(AbortReason::SinkFailure);
-        assert!(sink.is_finished());
         assert_eq!(sink.finish(), SinkResult::Abort);
 
         let frames = writer.frames();
@@ -1273,7 +1261,6 @@ mod tests {
         assert_eq!(sink.flush(), SinkResult::Abort);
         sink.abort(AbortReason::SinkFailure);
         assert_eq!(sink.finish(), SinkResult::Abort);
-        assert!(!sink.is_finished());
     }
 
     #[test]
@@ -1289,7 +1276,6 @@ mod tests {
         assert_eq!(sink.send_headers(200, &headers), SinkResult::Abort);
         sink.abort(AbortReason::SinkFailure);
         assert_eq!(sink.finish(), SinkResult::Abort);
-        assert!(!sink.is_finished());
         assert!(writer.frames().is_empty());
     }
 

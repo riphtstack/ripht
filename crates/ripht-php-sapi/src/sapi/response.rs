@@ -301,10 +301,6 @@ where
     fn abort(&mut self, _reason: AbortReason) {
         self.state.abort();
     }
-
-    fn is_finished(&self) -> bool {
-        self.state.finished
-    }
 }
 
 /// A [`ResponseSink`] whose closure decides, per body chunk, whether delivery
@@ -361,10 +357,6 @@ where
 
     fn abort(&mut self, _reason: AbortReason) {
         self.state.abort();
-    }
-
-    fn is_finished(&self) -> bool {
-        self.state.finished
     }
 }
 
@@ -424,10 +416,6 @@ impl ResponseSink for BufferedResponseSink {
 
         self.aborted = true;
         self.output.clear();
-    }
-
-    fn is_finished(&self) -> bool {
-        self.finished
     }
 }
 

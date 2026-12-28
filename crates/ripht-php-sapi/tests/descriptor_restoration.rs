@@ -192,7 +192,6 @@ fn the_process_keeps_its_own_standard_streams() {
 #[derive(Default)]
 struct CountingSink {
     bytes: usize,
-    finished: bool,
 }
 
 impl ResponseSink for CountingSink {
@@ -214,15 +213,10 @@ impl ResponseSink for CountingSink {
     }
 
     fn finish(&mut self) -> SinkResult {
-        self.finished = true;
         SinkResult::Continue
     }
 
     fn abort(&mut self, _reason: AbortReason) {}
-
-    fn is_finished(&self) -> bool {
-        self.finished
-    }
 }
 
 /// The path the worker actually runs.

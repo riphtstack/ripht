@@ -115,10 +115,6 @@ impl ResponseSink for ClosesAfterFlush {
     }
 
     fn abort(&mut self, _: AbortReason) {}
-
-    fn is_finished(&self) -> bool {
-        false
-    }
 }
 
 #[test]

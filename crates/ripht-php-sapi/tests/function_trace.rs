@@ -837,10 +837,7 @@ fn a_request_selection_is_restored_after_a_php_error() {
 }
 
 /// A response sink that keeps nothing.
-#[derive(Default)]
-struct DiscardingSink {
-    finished: bool,
-}
+struct DiscardingSink;
 
 impl ResponseSink for DiscardingSink {
     fn send_headers(
@@ -860,15 +857,10 @@ impl ResponseSink for DiscardingSink {
     }
 
     fn finish(&mut self) -> SinkResult {
-        self.finished = true;
         SinkResult::Continue
     }
 
     fn abort(&mut self, _reason: AbortReason) {}
-
-    fn is_finished(&self) -> bool {
-        self.finished
-    }
 }
 
 /// Response-sink execution honors a request's selection too.
@@ -879,7 +871,7 @@ fn a_sink_request_honors_its_selection() {
         .expect("patterns");
     let mut report = Engine::execute_with_sink(
         scoped_fixture(TracePatterns::new().include("Traced\\Outer::*")),
-        DiscardingSink::default(),
+        DiscardingSink,
     )
     .expect("sink request");
     let trace = report

@@ -19,11 +19,8 @@ use ripht_php_sapi::{
     SinkResult, WebRequest,
 };
 
-/// Prints everything PHP sends and remembers whether the response finished.
-#[derive(Default)]
-struct PrintingSink {
-    finished: bool,
-}
+/// Prints everything PHP sends.
+struct PrintingSink;
 
 impl ResponseSink for PrintingSink {
     fn send_headers(
@@ -48,17 +45,12 @@ impl ResponseSink for PrintingSink {
     }
 
     fn finish(&mut self) -> SinkResult {
-        self.finished = true;
         println!("response finished");
         SinkResult::Continue
     }
 
     fn abort(&mut self, reason: AbortReason) {
         println!("response aborted: {reason:?}");
-    }
-
-    fn is_finished(&self) -> bool {
-        self.finished
     }
 }
 
@@ -74,7 +66,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ctx = WebRequest::get().build(script("sink_events.php"))?;
     let report = Engine::execute_with_sink_and_options(
         ctx,
-        PrintingSink::default(),
+        PrintingSink,
         ExecutionOptions::default()
             .deadline(Instant::now() + Duration::from_secs(30)),
     )?;

@@ -67,10 +67,6 @@ impl ResponseSink for PanicOnDrop {
     }
 
     fn abort(&mut self, _reason: AbortReason) {}
-
-    fn is_finished(&self) -> bool {
-        false
-    }
 }
 
 impl Drop for PanicOnDrop {

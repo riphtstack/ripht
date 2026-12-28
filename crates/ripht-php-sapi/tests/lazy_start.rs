@@ -51,10 +51,6 @@ impl ResponseSink for DiscardSink {
     }
 
     fn abort(&mut self, _reason: AbortReason) {}
-
-    fn is_finished(&self) -> bool {
-        false
-    }
 }
 
 fn script_path() -> PathBuf {

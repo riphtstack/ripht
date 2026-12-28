@@ -22,7 +22,6 @@ use ripht_php_sapi::{
 struct CollectingSink {
     body: Arc<Mutex<Vec<u8>>>,
     aborted: Arc<AtomicBool>,
-    finished: Arc<AtomicBool>,
 }
 
 impl ResponseSink for CollectingSink {
@@ -47,19 +46,12 @@ impl ResponseSink for CollectingSink {
     }
 
     fn finish(&mut self) -> SinkResult {
-        self.finished
-            .store(true, Ordering::SeqCst);
         SinkResult::Continue
     }
 
     fn abort(&mut self, _reason: AbortReason) {
         self.aborted
             .store(true, Ordering::SeqCst);
-    }
-
-    fn is_finished(&self) -> bool {
-        self.finished
-            .load(Ordering::SeqCst)
     }
 }
 

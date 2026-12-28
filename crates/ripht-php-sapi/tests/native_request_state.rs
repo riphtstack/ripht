@@ -12,7 +12,7 @@
 
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -66,7 +66,6 @@ struct Unrelated;
 #[derive(Clone, Default)]
 struct CollectingSink {
     body: Arc<Mutex<Vec<u8>>>,
-    finished: Arc<AtomicBool>,
 }
 
 impl ResponseSink for CollectingSink {
@@ -92,18 +91,10 @@ impl ResponseSink for CollectingSink {
     }
 
     fn finish(&mut self) -> SinkResult {
-        self.finished
-            .store(true, Ordering::SeqCst);
-
         SinkResult::Continue
     }
 
     fn abort(&mut self, _reason: AbortReason) {}
-
-    fn is_finished(&self) -> bool {
-        self.finished
-            .load(Ordering::SeqCst)
-    }
 }
 
 unsafe extern "C" fn zif_ripht_state_label(

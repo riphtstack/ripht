@@ -216,16 +216,11 @@ enum DeliveryStop {
 struct StoppingSink {
     stop: DeliveryStop,
     control: Arc<ExecutionControl>,
-    finished: bool,
 }
 
 impl StoppingSink {
     fn new(stop: DeliveryStop, control: Arc<ExecutionControl>) -> Self {
-        Self {
-            stop,
-            control,
-            finished: false,
-        }
+        Self { stop, control }
     }
 }
 
@@ -253,15 +248,10 @@ impl ResponseSink for StoppingSink {
     }
 
     fn finish(&mut self) -> SinkResult {
-        self.finished = true;
         SinkResult::Continue
     }
 
     fn abort(&mut self, _reason: AbortReason) {}
-
-    fn is_finished(&self) -> bool {
-        self.finished
-    }
 }
 
 struct DuplicateRegistrationHooks {

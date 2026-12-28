@@ -51,7 +51,6 @@ struct DisconnectSink {
     disconnect: Disconnect,
     writes: usize,
     flushes: usize,
-    finished: bool,
 }
 
 impl DisconnectSink {
@@ -98,7 +97,6 @@ impl ResponseSink for DisconnectSink {
     }
 
     fn finish(&mut self) -> SinkResult {
-        self.finished = true;
         self.push(Event::Finish);
         if self.disconnect == Disconnect::DuringFinish {
             self.control
@@ -109,10 +107,6 @@ impl ResponseSink for DisconnectSink {
 
     fn abort(&mut self, reason: AbortReason) {
         self.push(Event::Abort(reason));
-    }
-
-    fn is_finished(&self) -> bool {
-        self.finished
     }
 }
 
@@ -234,7 +228,6 @@ fn run(query: &str, disconnect: Disconnect) -> Run {
             disconnect,
             writes: 0,
             flushes: 0,
-            finished: false,
         },
         ExecutionOptions::default().control(Arc::clone(&control)),
     )
@@ -404,7 +397,6 @@ fn a_client_gone_during_request_startup_leaves_the_engine_serving() {
             disconnect: Disconnect::ClosedHeaders,
             writes: 0,
             flushes: 0,
-            finished: false,
         },
         ExecutionOptions::default().control(control),
     )
