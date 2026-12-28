@@ -429,7 +429,7 @@ fn the_app_s_paths_take_backslashes() {
             "--document-root",
             r".\public\",
             "--entry-script",
-            r".\index.php",
+            r".\public\index.php",
         ],
         CREATE_NEW_PROCESS_GROUP,
     );

@@ -667,7 +667,10 @@ mod tests {
         };
         let classified = Problem::from_library(&error).unwrap();
         assert_eq!(classified.code, error.code());
-        assert_eq!(classified.message(), "Choose one PHP entry script.");
+        assert_eq!(
+            classified.message(),
+            "An environment setting was supplied twice."
+        );
     }
 
     fn assert_plain(message: &str) {

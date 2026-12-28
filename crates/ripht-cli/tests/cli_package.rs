@@ -410,7 +410,7 @@ fn doctor_uses_project_config_then_environment_then_one_run_flag() {
     assert_eq!(invalid["data"]["application_probe"]["outcome"], "failed");
     assert_eq!(invalid["data"]["application_probe"]["phase"], "resolver");
     assert_eq!(
-        probe(Some("web/absent.php"), Some("app.php"), true)["data"]["application_probe"]["status"],
+        probe(Some("web/absent.php"), Some("web/app.php"), true)["data"]["application_probe"]["status"],
         200
     );
 }
@@ -494,7 +494,7 @@ fn doctor_uses_custom_document_root_entry_and_accepts_application_error_status()
             "--document-root",
             "web",
             "--entry-script",
-            "app.php",
+            "web/app.php",
             "--probe-path",
             "/status-500",
             "--runtime-store",
