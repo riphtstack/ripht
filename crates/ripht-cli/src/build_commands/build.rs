@@ -20,12 +20,16 @@ use std::time::Duration;
 use processkit::{
     CancellationToken, Command, JobRunner, Outcome, OutputBufferPolicy, ProcessRunner, StdioMode,
 };
+use ripht::advanced::extension::exit_by_signal;
 use ripht::build::{BuildName, BuildSapi};
 use ripht::config::PhpSelection;
-use ripht_build::{BuildTree, RuntimeRecipe, static_php_cli};
+use ripht::process::ObservedSignal;
+use ripht_build::{BuildPublicationOutcome, BuildStore, BuildTree, RuntimeRecipe, static_php_cli};
+use tempfile::TempDir;
 
 use super::{Session, StoreError, add::extract_release_source, download::source_archive};
 use crate::build_args::BuildArgs;
+use crate::bundled::{Validator, ensure_php_build};
 use crate::locations::{home_problem, ripht_home};
 use crate::problem::{CliProblemCode, CommandName, Problem, ProblemPhase, Source};
 
@@ -233,19 +237,10 @@ impl Session {
             "Checking the C build tools. Build log: {}",
             log.display()
         ));
+        let cancel = runtime
+            .block_on(async { cancel_on_interrupt() })
+            .map_err(|error| self.build_problem("listen for Ctrl-C", &log, &error))?;
         let tree = runtime.block_on(async {
-            let cancel = CancellationToken::new();
-            let mut interrupt =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-                    .map_err(|error| self.build_problem("listen for Ctrl-C", &log, &error))?;
-            let watcher = tokio::spawn({
-                let cancel = cancel.clone();
-                async move {
-                    if interrupt.recv().await.is_some() {
-                        cancel.cancel();
-                    }
-                }
-            });
             let result = async {
                 let tools = platform_tools(&tool, &cancel).await.map_err(|error| {
                     self.problem(
@@ -294,18 +289,25 @@ impl Session {
                     .map_err(|error| self.build_problem("verify the new PHP build", &log, &error))
             }
             .await;
-            watcher.abort();
             if cancel.is_cancelled() {
                 Err(self.canceled(&log))
             } else {
                 result
             }
         })?;
-        let outcome = self
-            .store
-            .install_named(tree.path(), &name)
+        let outcome = runtime
+            .block_on(install(
+                self.store.root(),
+                ensure_php_build,
+                tree.path(),
+                &name,
+                scratch,
+                &cancel,
+            ))
+            .ok_or_else(|| self.canceled(&log))?
             .map_err(|error| self.fail(&error))?;
         if args.select {
+            runtime.spawn(end_on_cancel(cancel));
             self.select_installed_build(&name, &outcome.build_id)
         } else {
             self.render_publication(&outcome, &name)
@@ -334,7 +336,7 @@ impl Session {
         Ok(())
     }
 
-    fn scratch(&self, home: &Path) -> Result<tempfile::TempDir, Box<dyn Error>> {
+    fn scratch(&self, home: &Path) -> Result<TempDir, Box<dyn Error>> {
         let work = home.join("work");
         let io_error = |error| {
             self.problem(
@@ -494,6 +496,65 @@ impl Session {
     }
 }
 
+/// A token that Ctrl-C cancels, for as long as the runtime that called this lives.
+fn cancel_on_interrupt() -> io::Result<CancellationToken> {
+    let cancel = CancellationToken::new();
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    tokio::spawn({
+        let cancel = cancel.clone();
+        async move {
+            if interrupt.recv().await.is_some() {
+                cancel.cancel();
+            }
+        }
+    });
+
+    Ok(cancel)
+}
+
+/// Ends the process as Ctrl-C does by default.
+async fn end_on_cancel(cancel: CancellationToken) {
+    cancel.cancelled().await;
+    exit_by_signal(ObservedSignal::Interrupt)
+}
+
+/// Installs the build at `source`, a folder in `scratch`, as `name`. `None` when
+/// `cancel` ended it first.
+///
+/// An install that waits for another command has written nothing, so it is left
+/// waiting on its thread until this process ends.
+async fn install(
+    store: &Path,
+    validate: Validator,
+    source: &Path,
+    name: &BuildName,
+    scratch: TempDir,
+    cancel: &CancellationToken,
+) -> Option<Result<BuildPublicationOutcome, StoreError>> {
+    let (finished, mut installed) = tokio::sync::oneshot::channel();
+    std::thread::spawn({
+        let (store, source, name) = (store.to_path_buf(), source.to_path_buf(), name.clone());
+        move || {
+            let outcome = BuildStore::open(store, validate)
+                .and_then(|store| store.install_named(&source, &name));
+            let _ = finished.send(outcome);
+        }
+    });
+    tokio::select! {
+        outcome = &mut installed => {
+            return Some(outcome.expect("the install thread sends its outcome"));
+        }
+        () = cancel.cancelled() => {}
+    }
+
+    // An install that is copying fails without its source and removes its copy.
+    drop(scratch);
+    match tokio::time::timeout(SHUTDOWN_GRACE, installed).await {
+        Ok(Ok(Ok(outcome))) => Some(Ok(outcome)),
+        _ => None,
+    }
+}
+
 fn source_problem(
     error: &static_php_cli::SourceError,
     build_arguments: &[String],
@@ -648,5 +709,262 @@ async fn platform_tools(
             clang.trim(),
             sdk.trim(),
         )?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
+    use std::sync::LazyLock;
+    use std::thread;
+    use std::time::Instant;
+
+    use ripht_build::BuildPublicationDisposition;
+
+    use super::*;
+
+    const STORE: &str = "RIPHT_TEST_STORE";
+    const SCRATCH: &str = "RIPHT_TEST_SCRATCH";
+    const ACCEPT: Validator = |_| Ok(());
+
+    /// A store that holds the build `custom-cedar`.
+    fn store_with_a_build(root: &Path) -> BuildStore<Validator> {
+        let store = BuildStore::open(root.join("builds"), ACCEPT).unwrap();
+        store
+            .install_named(&source(root, "cedar"), &name("custom-cedar"))
+            .unwrap();
+        store
+    }
+
+    fn source(root: &Path, name: &str) -> PathBuf {
+        let source = root.join(name);
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("worker"), name).unwrap();
+        source
+    }
+
+    fn name(name: &str) -> BuildName {
+        BuildName::parse(name).unwrap()
+    }
+
+    /// The store's lock, held as another command holds it.
+    fn lock(store: &BuildStore<Validator>) -> File {
+        let lock = File::open(store.root().join(".publication.lock")).unwrap();
+        lock.lock().unwrap();
+        lock
+    }
+
+    fn entries(folder: &Path) -> usize {
+        fs::read_dir(folder).unwrap().count()
+    }
+
+    fn assert_holds_only_the_first_build(store: &BuildStore<Validator>) {
+        for (folder, expected) in [("generations", 1), ("staging", 0), ("transactions", 0)] {
+            assert_eq!(entries(&store.root().join(folder)), expected, "{folder}");
+        }
+        assert!(
+            store
+                .named_builds()
+                .unwrap()
+                .keys()
+                .eq([&name("custom-cedar")])
+        );
+    }
+
+    /// Another process that runs one of this module's ignored tests.
+    struct Process {
+        child: Child,
+        /// Open until the process ends, because its test harness writes a result.
+        _output: BufReader<ChildStdout>,
+    }
+
+    impl Process {
+        /// Starts `test` and waits until it listens for Ctrl-C.
+        fn start(test: &str, store: &BuildStore<Validator>, scratch: &Path) -> Self {
+            let mut child = Command::new(env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "--nocapture", "--test-threads=1"])
+                .arg(format!("build_commands::build::tests::{test}"))
+                .env(STORE, store.root())
+                .env(SCRATCH, scratch)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut output = BufReader::new(child.stdout.take().unwrap());
+            let listens = output
+                .by_ref()
+                .lines()
+                .any(|line| line.unwrap().ends_with("listening"));
+            let process = Self {
+                child,
+                _output: output,
+            };
+            assert!(listens, "{test} ended before it listened");
+            thread::sleep(Duration::from_millis(200));
+            process
+        }
+
+        fn press_ctrl_c(&mut self) -> ExitStatus {
+            // SAFETY: the PID names the live child this value owns.
+            let sent = unsafe { libc::kill(self.child.id().try_into().unwrap(), libc::SIGINT) };
+            assert_eq!(sent, 0);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                if let Some(status) = self.child.try_wait().unwrap() {
+                    return status;
+                }
+                assert!(Instant::now() < deadline, "Ctrl-C didn't end the process");
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    impl Drop for Process {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn ctrl_c_ends_an_install_that_waits_for_another_command() {
+        let root = TempDir::new().unwrap();
+        let store = store_with_a_build(root.path());
+        let scratch = root.path().join("work");
+        fs::create_dir(&scratch).unwrap();
+        let _other = lock(&store);
+        let mut installing = Process::start("installing_process", &store, &scratch);
+
+        let status = installing.press_ctrl_c();
+
+        assert!(status.success(), "{status}");
+        assert_eq!(entries(&scratch), 0);
+        assert_holds_only_the_first_build(&store);
+    }
+
+    #[test]
+    #[ignore = "started by ctrl_c_ends_an_install_that_waits_for_another_command"]
+    fn installing_process() {
+        let (Some(store), Some(scratch)) = (env::var_os(STORE), env::var_os(SCRATCH)) else {
+            return;
+        };
+        let runtime = runtime();
+        let cancel = runtime.block_on(async { cancel_on_interrupt() }).unwrap();
+        let scratch = TempDir::new_in(scratch).unwrap();
+        let source = source(scratch.path(), "pine");
+        println!("listening");
+
+        let outcome = runtime.block_on(install(
+            store.as_ref(),
+            ACCEPT,
+            &source,
+            &name("custom-pine"),
+            scratch,
+            &cancel,
+        ));
+
+        assert!(outcome.is_none(), "{outcome:?}");
+    }
+
+    #[test]
+    fn ctrl_c_ends_a_selection_that_waits_for_another_command() {
+        let root = TempDir::new().unwrap();
+        let store = store_with_a_build(root.path());
+        let _other = lock(&store);
+        let mut selecting = Process::start("selecting_process", &store, root.path());
+
+        let status = selecting.press_ctrl_c();
+
+        assert_eq!(status.signal(), Some(libc::SIGINT), "{status}");
+    }
+
+    #[test]
+    #[ignore = "started by ctrl_c_ends_a_selection_that_waits_for_another_command"]
+    fn selecting_process() {
+        let Some(store) = env::var_os(STORE) else {
+            return;
+        };
+        let store = BuildStore::open(store, ACCEPT).unwrap();
+        let name = name("custom-cedar");
+        let lease = store.lease_named(&name).unwrap();
+        let runtime = runtime();
+        let cancel = runtime.block_on(async { cancel_on_interrupt() }).unwrap();
+        runtime.spawn(end_on_cancel(cancel));
+        println!("listening");
+
+        let selection = store.select_named(&name, lease.build_id());
+
+        panic!("Ctrl-C didn't end the selection: {selection:?}");
+    }
+
+    #[tokio::test]
+    async fn a_canceled_install_whose_turn_comes_leaves_no_files() {
+        let root = TempDir::new().unwrap();
+        let store = store_with_a_build(root.path());
+        let scratch = TempDir::new_in(root.path()).unwrap();
+        let work = scratch.path().to_path_buf();
+        let source = source(&work, "pine");
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let other = lock(&store);
+        let other = thread::spawn(move || {
+            while work.exists() {
+                thread::sleep(Duration::from_millis(1));
+            }
+            drop(other);
+        });
+
+        let outcome = install(
+            store.root(),
+            ACCEPT,
+            &source,
+            &name("custom-pine"),
+            scratch,
+            &cancel,
+        )
+        .await;
+
+        other.join().unwrap();
+        assert!(outcome.is_none(), "{outcome:?}");
+        assert_holds_only_the_first_build(&store);
+    }
+
+    #[tokio::test]
+    async fn an_install_that_finishes_after_ctrl_c_is_reported() {
+        static CANCEL: LazyLock<CancellationToken> = LazyLock::new(CancellationToken::new);
+        let root = TempDir::new().unwrap();
+        let store = store_with_a_build(root.path());
+        let scratch = TempDir::new_in(root.path()).unwrap();
+        let source = source(scratch.path(), "pine");
+        let name = name("custom-pine");
+
+        let outcome = install(
+            store.root(),
+            |_| {
+                CANCEL.cancel();
+                Ok(())
+            },
+            &source,
+            &name,
+            scratch,
+            &CANCEL,
+        )
+        .await;
+
+        let outcome = outcome.expect("an outcome").unwrap();
+        assert_eq!(outcome.disposition, BuildPublicationDisposition::Published);
+        assert_eq!(
+            store.named_builds().unwrap().get(&name),
+            Some(&outcome.build_id)
+        );
     }
 }
