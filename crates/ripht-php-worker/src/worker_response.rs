@@ -39,6 +39,10 @@ use crate::host_port::{HostFrameWrite, HostFrameWriter, HostWriter};
 /// Default maximum byte size buffered for an ordinary (non-streaming) response.
 pub use ripht_php_protocol::DEFAULT_RESPONSE_BUFFER_LIMIT;
 
+/// The most body bytes one frame carries. Decoding a frame takes the host many
+/// times its size in memory.
+const BODY_FRAME_BYTES: usize = 64 * 1024;
+
 struct ResponseHead {
     status: u16,
     headers: Vec<(String, Vec<u8>)>,
@@ -619,7 +623,7 @@ fn body_chunk_length<W>(shared: &Shared<W>, bytes: &[u8]) -> Result<usize, Worke
         shared.identity,
         shared.frame_limit,
     )?;
-    let length = bytes.len().min(capacity);
+    let length = bytes.len().min(capacity).min(BODY_FRAME_BYTES);
     ensure_worker_body_frame_size_with_limit(
         shared.request_id,
         shared.identity,
@@ -1211,6 +1215,31 @@ mod tests {
             frames.last(),
             Some(WorkerResponseFrame::ResponseEnd { .. })
         ));
+    }
+
+    #[test]
+    fn a_large_answer_leaves_in_small_frames() {
+        let writer = SharedWriter::default();
+        let mut session = WorkerResponseSession::new(writer.clone(), 7, identity());
+        let mut sink = session.take_sink().expect("response sink");
+        let body = vec![b'x'; 1024 * 1024 + 1];
+
+        assert_eq!(sink.write(&body), SinkResult::Continue);
+        assert_eq!(sink.finish(), SinkResult::Continue);
+
+        let lengths = writer
+            .frames()
+            .iter()
+            .filter_map(|frame| match frame {
+                WorkerResponseFrame::Body { bytes, .. } => Some(bytes.len()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(lengths.iter().sum::<usize>(), body.len());
+        assert!(
+            lengths.iter().all(|length| *length <= 64 * 1024),
+            "{lengths:?}"
+        );
     }
 
     #[test]
