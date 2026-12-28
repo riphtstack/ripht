@@ -33,6 +33,7 @@
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
+use std::ops::RangeInclusive;
 
 use axum::http::HeaderMap;
 use axum::http::HeaderValue;
@@ -81,39 +82,36 @@ pub struct ProxyNetwork {
 impl ProxyNetwork {
     /// Creates a network from an address and prefix length.
     ///
+    /// An IPv4-mapped network is the IPv4 network it names: `::ffff:10.0.0.0/104`
+    /// is `10.0.0.0/8`.
+    ///
     /// # Errors
     ///
-    /// When the prefix is longer than the address family allows, which would
-    /// otherwise produce a network matching nothing or everything depending on
-    /// how the mask overflowed.
+    /// When the prefix is longer than the address, or when an IPv4-mapped
+    /// address has a prefix under 96, which would take in addresses that aren't
+    /// IPv4.
     pub fn new(addr: IpAddr, prefix: u8) -> Result<Self, ProxyNetworkError> {
-        let width = match addr {
-            IpAddr::V4(_) => 32,
-            IpAddr::V6(_) => 128,
-        };
-
-        if prefix > width {
-            return Err(ProxyNetworkError {
-                addr,
-                prefix,
-                width,
-            });
+        let allowed = allowed_prefixes(addr);
+        if !allowed.contains(&prefix) {
+            return Err(ProxyNetworkError { addr, prefix });
         }
 
-        Ok(Self { addr, prefix })
+        Ok(Self {
+            addr: unmap(addr),
+            prefix: prefix - allowed.start(),
+        })
     }
 
     /// Whether `ip` falls inside this network.
     ///
     /// Mixed families never match: a v4 proxy does not vouch for a v6 peer.
     /// A v4-mapped v6 address is not a mixed family — `::ffff:127.0.0.1` *is*
-    /// `127.0.0.1`, and a dual-stack listener reports every v4 peer that way —
-    /// so both sides are unmapped before comparing. Without that, a host
-    /// listening on `[::]` silently trusts nobody and attributes every request
-    /// to its own proxy.
+    /// `127.0.0.1`, and a dual-stack listener reports every v4 peer that way.
+    /// Without that, a host listening on `[::]` silently trusts nobody and
+    /// attributes every request to its own proxy.
     #[must_use]
     pub fn contains(&self, ip: IpAddr) -> bool {
-        match (unmap(self.addr), unmap(ip)) {
+        match (self.addr, unmap(ip)) {
             (IpAddr::V4(network), IpAddr::V4(candidate)) => {
                 let mask = mask_v4(self.prefix);
 
@@ -128,24 +126,22 @@ impl ProxyNetwork {
         }
     }
 
-    /// The network in CIDR notation, as it was configured.
+    /// The network in CIDR notation, with an IPv4-mapped address as IPv4.
     ///
     /// Echoes the address it was built from rather than the network base, so
-    /// `10.1.2.3/8` renders as written. That makes it a faithful diagnostic —
-    /// an operator sees the entry they typed — but it is not a normal form,
-    /// and two networks that match identically can render differently.
+    /// `10.1.2.3/8` renders as written, and two networks that match identically
+    /// can render differently.
     #[must_use]
     pub fn as_cidr(&self) -> String {
         format!("{}/{}", self.addr, self.prefix)
     }
 }
 
-/// A prefix length the address family cannot represent.
+/// A prefix length its address can't have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProxyNetworkError {
     addr: IpAddr,
     prefix: u8,
-    width: u8,
 }
 
 impl ProxyNetworkError {
@@ -164,15 +160,30 @@ impl ProxyNetworkError {
 
 impl std::fmt::Display for ProxyNetworkError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let allowed = allowed_prefixes(self.addr);
+
         write!(
             f,
-            "{}/{} exceeds the {}-bit address it applies to",
-            self.addr, self.prefix, self.width
+            "the prefix of {} must be from {} to {}, not {}",
+            self.addr,
+            allowed.start(),
+            allowed.end(),
+            self.prefix
         )
     }
 }
 
 impl std::error::Error for ProxyNetworkError {}
+
+/// The prefix lengths a network at `addr` can have. The first 96 bits of a
+/// v4-mapped address are the same for every v4 address.
+fn allowed_prefixes(addr: IpAddr) -> RangeInclusive<u8> {
+    match addr {
+        IpAddr::V4(_) => 0..=32,
+        IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some() => 96..=128,
+        IpAddr::V6(_) => 0..=128,
+    }
+}
 
 /// Reduces a v4-mapped v6 address to the v4 address it denotes.
 fn unmap(addr: IpAddr) -> IpAddr {
@@ -925,6 +936,21 @@ mod tests {
 
             assert!(matches!(failure, RuntimeError::Io(_)), "{name}: {failure}");
         }
+    }
+
+    #[test]
+    fn a_v4_mapped_network_is_its_v4_network() {
+        let mapped =
+            |prefix| ProxyNetwork::new("::ffff:10.0.0.0".parse().expect("network address"), prefix);
+        let network = mapped(104).expect("network");
+
+        assert!(network.contains("10.200.0.1".parse().expect("member")));
+        assert!(!network.contains("11.0.0.1".parse().expect("outsider")));
+        assert_eq!(network.as_cidr(), "10.0.0.0/8");
+        assert_eq!(
+            mapped(95).expect_err("a wider network").to_string(),
+            "the prefix of ::ffff:10.0.0.0 must be from 96 to 128, not 95"
+        );
     }
 
     /// A dual-stack listener reports v4 peers as v4-mapped; they still match.
