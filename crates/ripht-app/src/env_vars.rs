@@ -827,7 +827,7 @@ impl DotenvValue {
 /// The `NAME` of a `${NAME}` that `text` starts with.
 fn reference_name(text: &[u8]) -> Option<&str> {
     let text = text.strip_prefix(b"${")?;
-    // Without the `$`, each `${` of an unclosed row would search to the end of the text.
+    // Stops at `$` too, so a long row of unclosed `${` isn't searched to its end for each one.
     let length = text.iter().position(|byte| matches!(byte, b'}' | b'$'))?;
     if text[length] == b'$' {
         return None;

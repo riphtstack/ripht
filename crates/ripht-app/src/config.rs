@@ -960,6 +960,7 @@ impl ConfigBuilder {
             })?;
             let file = parse_file(&contents, path, php_selection_only)?;
             settings.apply_file(file, path)?;
+            // A path the file leaves out can still come from a variable, a flag or code.
             if !settings.public.is_default() && !settings.front_controller.is_default() {
                 settings.ensure_valid_paths()?;
             }
