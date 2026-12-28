@@ -628,7 +628,7 @@ fn verify_cap_directory_binding(
     Ok(())
 }
 
-fn sync_cap_tree(directory: &Dir, path: &Path) -> Result<String, PrefixTreeError> {
+fn digest_prefix_tree(directory: &Dir, path: &Path) -> Result<String, PrefixTreeError> {
     let mut digest = Sha256::new();
     let root = directory
         .dir_metadata()
@@ -734,8 +734,6 @@ fn digest_cap_tree(
                 }
                 digest.update(&buffer[..read]);
             }
-            file.sync_all()
-                .map_err(|source| tree_io("sync prefix file", &entry_path, source))?;
             let opened = file
                 .metadata()
                 .map_err(|source| tree_io("reinspect opened prefix file", &entry_path, source))?;
@@ -769,14 +767,15 @@ fn digest_cap_tree(
     if directory_after != directory_before {
         return Err(unsafe_tree(path, "prefix directory changed while reading"));
     }
-    sync_cap_directory(directory, path)
+
+    Ok(())
 }
 
 fn capture_prefix_tree(path: &Path) -> Result<(PrefixDirectoryIdentity, String), PrefixTreeError> {
     let (parent, name, _) = open_prefix_parent(path)?;
     let directory = open_bound_directory(&parent, &name, path, None)?;
     let identity = cap_directory_identity(&directory, path)?;
-    let digest = sync_cap_tree(&directory, path)?;
+    let digest = digest_prefix_tree(&directory, path)?;
     verify_cap_directory_binding(&parent, &name, path, &directory, identity)?;
 
     Ok((identity, digest))
@@ -1892,9 +1891,7 @@ fn stream_to_new_file(
             .map_err(|error| io_error(destination, error))?;
     }
 
-    destination_file
-        .sync_all()
-        .map_err(|error| io_error(destination, error))
+    Ok(())
 }
 
 fn digest_open_file(file: &mut File, path: &Path) -> Result<String, StaticPhpCliPrefixError> {
@@ -1919,9 +1916,7 @@ fn write_new(path: &Path, bytes: &[u8], mode: u32) -> Result<(), StaticPhpCliPre
         .mode(mode)
         .open(path)
         .map_err(|error| io_error(path, error))?;
-    file.write_all(bytes)
-        .map_err(|error| io_error(path, error))?;
-    file.sync_all().map_err(|error| io_error(path, error))
+    file.write_all(bytes).map_err(|error| io_error(path, error))
 }
 
 fn read_sorted(root: &Path) -> Result<Vec<PathBuf>, StaticPhpCliPrefixError> {
@@ -2439,9 +2434,6 @@ fn copy_verified_executable(
             .map_err(|error| io_error(destination, error))?;
         digest.update(&buffer[..read]);
     }
-    output
-        .sync_all()
-        .map_err(|error| io_error(destination, error))?;
 
     let current = parent
         .symlink_metadata(name)
@@ -2611,11 +2603,7 @@ fn merge_archives(prefix: &Path, archives: &[String]) -> Result<(), StaticPhpCli
     let mut output = io::BufWriter::new(file);
     write_archive_to_stream(&mut output, &members, ArchiveKind::Gnu, false, None)
         .map_err(|source| io_error(&merged, source))?;
-    output
-        .into_inner()
-        .map_err(|error| io_error(&merged, error.into_error()))?
-        .sync_all()
-        .map_err(|source| io_error(&merged, source))
+    output.flush().map_err(|source| io_error(&merged, source))
 }
 
 fn unsupported(token: &str) -> StaticPhpCliPrefixError {
