@@ -65,8 +65,8 @@ static ENGINE_SHUT_DOWN: AtomicBool = AtomicBool::new(false);
 static ENGINE_RETIRED: AtomicBool = AtomicBool::new(false);
 /// Set when the first initialization begins, before `php_module_startup`.
 /// `PHP_INIT_RESULT` is written only once startup returns, so this is what
-/// closes the startup-only seams to a call made while modules start, such as
-/// one from a host startup hook.
+/// refuses a configuration given while modules start, as from a host startup
+/// hook.
 /// It mirrors the engine, which starts once per process.
 static ENGINE_STARTUP_BEGUN: AtomicBool = AtomicBool::new(false);
 
@@ -485,8 +485,8 @@ impl Drop for EngineHandoff {
     }
 }
 
-/// Whether the first engine initialization has been attempted, which closes
-/// every startup-only configuration seam.
+/// Whether the first engine initialization has been attempted, after which
+/// nothing can be configured.
 fn engine_init_attempted() -> bool {
     ENGINE_STARTUP_BEGUN.load(Ordering::Acquire)
         || PHP_INIT_RESULT
@@ -1049,17 +1049,10 @@ impl Engine {
                             .to_string(),
                     ))
                 } else if ffi::ripht_sapi_minit_calls() != 1 {
-                    // A module can be rejected without `php_module_startup`
-                    // failing — a duplicate name is the documented case — and the
-                    // symptom is simply that nothing registered from MINIT ever
-                    // works, forever, silently. One comparison at boot turns that
-                    // into a typed error.
-                    //
-                    // Unlike the branch above, module startup *succeeded* here:
-                    // MINIT has run and module globals, opcache and the interned
-                    // string table are live. Tearing down with `sapi_shutdown`
-                    // alone would strand all of it and skip MSHUTDOWN, which is
-                    // where module-owned allocations are released.
+                    // PHP can refuse a module, for a duplicate name, without
+                    // `php_module_startup` failing. Module startup succeeded
+                    // here, so `php_module_shutdown` has to release what the
+                    // modules hold.
                     ffi::php_module_shutdown();
                     ffi::sapi_shutdown();
 
@@ -1070,9 +1063,7 @@ impl Engine {
                 } else if resolved.function_tracing
                     && ffi::ripht_tracer_registered() == 0
                 {
-                    // Requested but not registered. Without this the engine
-                    // would run happily and trace nothing, forever, with no
-                    // symptom to notice.
+                    // Without the observer every trace would be empty.
                     ffi::php_module_shutdown();
                     ffi::sapi_shutdown();
 

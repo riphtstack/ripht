@@ -103,7 +103,7 @@ static CLASSES: [Class; 1] = [Class {
     methods: &METHODS,
 }];
 
-/// Records which classes exist and whether the startup-only seams are closed,
+/// Records which classes exist and whether PHP can still be configured,
 /// as seen from inside the hook.
 fn record_startup_view() {
     let mut seen = SEEN_FROM_HOOK
@@ -175,7 +175,7 @@ fn the_startup_hook_installs_an_engine_hook_from_rust() {
             "registrations_configure=true",
             "configure_startup=true",
         ],
-        "the hook sees its own classes and finds the startup seams closed"
+        "the hook sees its own classes and can configure nothing"
     );
 
     let script = php_script_path("native_startup_hook.php");

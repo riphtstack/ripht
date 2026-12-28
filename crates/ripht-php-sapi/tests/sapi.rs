@@ -3074,13 +3074,7 @@ fn sink_write_panic_is_contained_and_recorded_on_report() {
     );
 }
 
-/// The module seam that `zend_observer_fcall_register` depends on.
-///
-/// A host-side MINIT counter proves the function ran; it cannot prove PHP
-/// accepted the entry into its module registry. `zend_register_module_ex`
-/// validates only dependencies and duplicate names, so a rejected or misshapen
-/// module can leave startup reporting success while everything registered from
-/// MINIT silently never works. Ask PHP directly instead.
+/// PHP lists Ripht's module under its name and version.
 fn module_entry_is_registered_with_the_engine() {
     Engine::start().expect("engine failed to start");
     let script_path = php_script_path("module_registered.php");

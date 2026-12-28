@@ -1045,9 +1045,9 @@ impl RequestGuard {
                 |config| config.automatic_trace_node_limit,
             );
             if automatic_trace_sessions {
-                // Belt-and-braces against a bailout inside a previous request's
-                // shutdown, which can skip ordinary trace release. Reset detaches
-                // every surviving Fiber before freeing any session it inherited.
+                // A fatal error inside the previous request's shutdown can skip
+                // the release of its trace. Reset detaches every surviving Fiber
+                // before it frees the session the Fiber inherited.
                 ffi::ripht_tracer_reset();
             }
             Self {
@@ -1186,9 +1186,8 @@ impl RequestGuard {
             // reaches the caller of the execute method.
             let request_state = (*ctx_ptr).take_request_state();
 
-            // Drained *after* `php_request_shutdown`, deliberately. Destructors and
-            // `register_shutdown_function` callbacks remain inside the session, and
-            // finishing detaches every Fiber before the copied storage is released.
+            // Finished after `php_request_shutdown`, so destructors and shutdown
+            // functions are in the trace.
             let trace = trace_session
                 .and_then(crate::execution::FunctionTrace::finish_session);
             if reset_trace_state {

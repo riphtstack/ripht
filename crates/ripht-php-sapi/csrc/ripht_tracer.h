@@ -35,13 +35,8 @@ void ripht_tracer_minit(void);
 /* Called from the module's MSHUTDOWN. Releases the arenas. */
 void ripht_tracer_mshutdown(void);
 
-/* Non-zero once the observer is registered.
- *
- * Narrower than it looks, and worth stating: `zend_observer_fcall_register`
- * returns void, so this is set unconditionally after calling it. The flag
- * distinguishes "MINIT never ran" and "the capability never reached C" from a
- * successful registration. It cannot detect an engine-side refusal, because
- * the engine does not report one. */
+/* Non-zero once MINIT called `zend_observer_fcall_register`, which returns
+ * void: PHP reports no refusal. */
 int ripht_tracer_registered(void);
 
 /* ---- selection ----------------------------------------------------------
@@ -51,30 +46,24 @@ int ripht_tracer_registered(void);
  * function has one and the bare function name when it does not — so `App\*`
  * catches every method of every App class *and* a plain `app_helper()`.
  *
- * Matching is case-sensitive. PHP class names are not, but every pattern comes
- * from source the author is reading, and folding case would cost a per-character
- * branch inside the engine's per-function budget. Recorded as a limit, not
- * hidden.
+ * Matching is case-sensitive, unlike PHP's own class names.
  */
 
 #define RIPHT_TRACE_INCLUDE 0
 #define RIPHT_TRACE_EXCLUDE 1
 
-/* How many patterns each list holds. Exported because a host that hits the
- * ceiling needs to say so, and the number is the only useful thing to say. */
+/* How many patterns each list holds. */
 #define RIPHT_TRACE_MAX_PATTERNS 32
 
 /* Bytes available to either parsed pattern segment, including its terminator. */
 #define RIPHT_TRACE_SEGMENT_CAPACITY 160
 
-/* Outcomes of `ripht_tracer_add_pattern`. Malformed and full are distinct
- * because they are different problems with different fixes, and reporting a
- * full table as a malformed pattern blames a pattern that is fine. */
+/* What `ripht_tracer_add_pattern` answers. */
 #define RIPHT_TRACE_PATTERN_MALFORMED 0
 #define RIPHT_TRACE_PATTERN_ADDED 1
 #define RIPHT_TRACE_PATTERN_FULL 2
 
-/* Refused, never silently truncated into something matching more than intended. */
+/* A pattern that doesn't fit is refused, never shortened. */
 int ripht_tracer_add_pattern(int kind, const char *text);
 
 void ripht_tracer_clear_patterns(void);
@@ -84,9 +73,8 @@ void ripht_tracer_clear_patterns(void);
  * inside them pays full dispatch to do nothing. */
 void ripht_tracer_set_enabled(int enabled);
 
-/* The matcher, with `zend_string` deliberately absent so the entire selection
- * contract is testable without booting PHP. `scope` may be NULL for a plain
- * function. */
+/* Whether the patterns select a function. `scope` is NULL for a plain function.
+ * It takes no `zend_string`, so a test can call it without starting PHP. */
 int ripht_tracer_selects(const char *scope, size_t scope_len, const char *method,
                          size_t method_len);
 

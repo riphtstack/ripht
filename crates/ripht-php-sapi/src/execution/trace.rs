@@ -43,12 +43,8 @@ pub const MAX_TRACE_PATTERNS: usize = 32;
 /// Bytes available to one parsed pattern segment, including its terminator.
 const TRACE_PATTERN_SEGMENT_CAPACITY: usize = 160;
 
-/// Restores the default name-table ceiling when dropped.
-///
-/// The ceiling is process-global, whichever thread runs the next execution, so
-/// a lowered value that outlives its exclusive test scope silently
-/// truncates later traces. Restoring on drop means a failing assertion cannot
-/// leak it.
+/// Restores the default limit on trace names when dropped. The limit holds for
+/// the whole process.
 #[doc(hidden)]
 #[must_use = "the ceiling is restored when this is dropped"]
 #[cfg(feature = "tracer-test-hooks")]
@@ -308,15 +304,11 @@ impl FunctionTrace {
         Some(trace)
     }
 
-    /// Lowers the ceiling on interned names, so a test can reach the path
-    /// where a frame goes unrecorded because the table is full.
+    /// Lowers the number of names a trace holds, so that a test can fill the
+    /// table without a script declaring thousands of functions.
     ///
-    /// Filling the table honestly needs a fixture declaring thousands of
-    /// functions. The path this reaches decides whether a call nested beneath
-    /// an unrecorded one still joins the tree, which is otherwise unchecked.
-    ///
-    /// Not part of the supported surface. Dropping the returned guard restores
-    /// the default.
+    /// Not part of the supported API. Dropping the returned guard restores the
+    /// default.
     ///
     /// # Safety
     ///
@@ -327,8 +319,8 @@ impl FunctionTrace {
     #[doc(hidden)]
     #[cfg(feature = "tracer-test-hooks")]
     pub unsafe fn set_name_limit(limit: u32) -> NameLimit {
-        // SAFETY: the caller owns exclusive access to the process-global test
-        // seam for the full lifetime of the returned guard.
+        // SAFETY: the caller excludes every concurrent use of the limit until
+        // the returned guard drops.
         unsafe { ffi::ripht_tracer_set_name_limit(limit) };
 
         NameLimit {
@@ -1075,12 +1067,6 @@ mod tests {
         ));
     }
 
-    /// The Rust mirror of the C node must agree byte for byte.
-    ///
-    /// Unlike `zend_module_entry`, this layout is ours — declared in our own
-    /// header with no upstream drift — so mirroring it is safe *provided* the
-    /// two stay the same size. A padding difference would silently misread
-    /// every node after the first.
     #[test]
     fn the_node_layout_matches_c() {
         // SAFETY: both read a compile-time `sizeof`.
@@ -1098,11 +1084,6 @@ mod tests {
         }
     }
 
-    /// The whole selection contract, with no PHP boot.
-    ///
-    /// This is the part of the tracer most likely to be subtly wrong and the
-    /// only part that can be tested fast, which is why the matcher's signature
-    /// deliberately omits `zend_string`.
     #[test]
     fn selection_contract() {
         fn selects(scope: Option<&str>, method: &str) -> bool {

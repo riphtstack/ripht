@@ -638,17 +638,6 @@ void ripht_sapi_error_shim(int type, const char *format, ...) {
     zend_string_release(message);
 }
 
-/* The SAPI's INI defaults, which `php_init_config` stores before it parses
- * php.ini, the scan directory and the SAPI's own entries, so each of those
- * overrides them.
- *
- * `error_reporting` defaults to the E_ALL of the headers built against. A
- * fiber takes its level from this entry when it starts. On PHP 8.6 an entry
- * nobody set reads as the empty string rather than NULL, so the fiber's E_ALL
- * fallback never fires and it runs at level 0, silencing every warning and
- * fatal raised inside it. The value is written as a number because constant
- * names are expanded only in parsed INI text, never in these defaults; the
- * host's defaults are stored the same way, as written. */
 /* Rust (`callbacks.rs`): the host's defaults below php.ini, each through
  * `ripht_sapi_ini_default`. */
 void ripht_sapi_apply_ini_defaults(HashTable *configuration_hash);
@@ -667,6 +656,17 @@ void ripht_sapi_ini_default(
     zend_hash_str_update(configuration_hash, key, key_len, &entry);
 }
 
+/* The SAPI's INI defaults, which `php_init_config` stores before it parses
+ * php.ini, the scan directory and the SAPI's own entries, so each of those
+ * overrides them.
+ *
+ * `error_reporting` defaults to the E_ALL of the headers built against. A
+ * fiber takes its level from this entry when it starts. On PHP 8.6 an entry
+ * nobody set reads as the empty string rather than NULL, so the fiber's E_ALL
+ * fallback never fires and it runs at level 0, silencing every warning and
+ * fatal raised inside it. The value is written as a number because constant
+ * names are expanded only in parsed INI text, never in these defaults; the
+ * host's defaults are stored the same way, as written. */
 void ripht_sapi_ini_defaults(HashTable *configuration_hash) {
     char digits[24];
     int length = snprintf(digits, sizeof(digits), "%d", E_ALL);

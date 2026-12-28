@@ -10,21 +10,11 @@
  * this module, runs the MINITs, and freezes the observers' handle offsets with
  * `zend_observer_post_startup()`.
  *
- * The entry is defined in C rather than Rust, and that is not a style choice.
- * `STANDARD_MODULE_HEADER` expands to `ZEND_MODULE_API_NO`, `ZEND_DEBUG`,
- * `USING_ZTS` and `ZEND_MODULE_BUILD_ID` -- compile-time macros only the
- * compiler holding php-src's headers can produce. And a wrong layout does not
- * fail safely: `zend_register_module_ex` (Zend/zend_API.c) checks dependencies
- * and duplicate names, but the api/debug/zts/build-id comparison lives in
- * `php_load_extension` and fires only for dlopen'd modules. A hand-rolled Rust
- * struct with a shifted field would therefore be *accepted*, and
- * `zend_startup_module_ex` would then call `module->module_startup_func` read
- * from whatever offset Rust happened to place there -- an indirect jump through
- * a garbage pointer during boot, in every process, before any test runs.
- *
- * The entry is also deliberately non-const and file-scope: `zend_hash_add_ptr`
- * stores the pointer, and `zend_startup_module_ex` writes `module_started`,
- * `module_number` and `type` back through it.
+ * The entry is defined in C because `STANDARD_MODULE_HEADER` expands to
+ * constants from php-src's headers, and PHP doesn't check the entry's layout:
+ * `zend_register_module_ex` (Zend/zend_API.c) compares only dependencies and
+ * names. PHP keeps the pointer and writes `module_started`, `module_number` and
+ * `type` through it, so the entry is static and not const.
  */
 
 #include <stddef.h>
@@ -391,9 +381,8 @@ static void ripht_wrap_opcache_startup(void) {
 }
 #endif
 
-/* Proof that MINIT ran. Rust asserts on this after `php_module_startup`
- * returns, which converts "the module was silently never registered" -- the
- * failure mode with no symptom -- into a loud one. */
+/* How often MINIT ran. Startup is refused unless it ran once: PHP can refuse a
+ * module without `php_module_startup` failing. */
 static int ripht_minit_calls = 0;
 
 static PHP_MINIT_FUNCTION(ripht) {
@@ -460,7 +449,7 @@ static PHP_RINIT_FUNCTION(ripht) {
     return SUCCESS;
 }
 
-/* `functions` is deliberately NULL. Native functions arrive through
+/* `functions` is NULL. Native functions arrive through
  * `sapi_module.additional_functions`; registering them here would change their
  * registration order and module attribution. */
 static zend_module_entry ripht_module = {

@@ -515,7 +515,7 @@ static void rt_fiber_init(zend_fiber_context *initializing) {
     /* Zend notifies while the creating Fiber is still active, making this the
      * only point at which a child can inherit the request session without any
      * host-specific knowledge. A sibling created from the unbound main Fiber
-     * deliberately receives NULL. */
+     * receives NULL. */
     if (state != NULL && rt_active_fiber != NULL
         && rt_active_fiber->session != NULL) {
         (void) rt_fiber_bind(state, rt_active_fiber->session);
