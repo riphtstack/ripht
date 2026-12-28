@@ -45,6 +45,13 @@ while (!file_exists(__DIR__ . '/release')) {
 echo getmypid();
 "#;
 
+const LARGE: &str = r#"<?php
+ini_set('memory_limit', '-1');
+$held = str_repeat('x', 200 << 20);
+usleep(500_000);
+echo 'done';
+"#;
+
 const STRESS: &str = r#"<?php
 spl_autoload_register(static function (string $class): void {
     require __DIR__ . '/src/' . substr($class, 7) . '.php';
@@ -334,6 +341,7 @@ async fn prove_forked_workers() -> Outcome {
     std::fs::write(public.join("hold.php"), HOLD)?;
     std::fs::write(public.join("stress.php"), STRESS)?;
     std::fs::write(public.join("crash.php"), "<?php posix_kill(getmypid(), 9);")?;
+    std::fs::write(public.join("large.php"), LARGE)?;
     for class in 0..40 {
         std::fs::write(
             public.join(format!("src/C{class}.php")),
@@ -349,8 +357,8 @@ async fn prove_forked_workers() -> Outcome {
     a_pool_whose_template_fails_answers_again_once_one_starts(root.path()).await?;
     for process_model in [ProcessModel::Fork, ProcessModel::Exec] {
         a_page_that_crashes_php_takes_down_no_other_request(root.path(), process_model).await?;
+        a_page_over_the_memory_limit_costs_only_its_worker(root.path(), process_model).await?;
     }
-    a_forked_worker_over_its_memory_limit_stays_stopped_until_a_roll(root.path()).await?;
     a_kill_reaches_only_the_worker_it_names(root.path()).await?;
     a_lost_template_takes_its_workers_and_a_new_one_serves_new_code(root.path()).await?;
     workers_killed_while_compiling_leave_the_cache_whole(root.path()).await?;
@@ -526,27 +534,38 @@ async fn a_page_that_crashes_php_takes_down_no_other_request(
     served.stop().await
 }
 
-async fn a_forked_worker_over_its_memory_limit_stays_stopped_until_a_roll(root: &Path) -> Outcome {
+/// The page stays over the limit for longer than two samples are apart, so
+/// every request costs its worker.
+async fn a_page_over_the_memory_limit_costs_only_its_worker(
+    root: &Path,
+    process_model: ProcessModel,
+) -> Outcome {
     let served = Pool {
+        process_model,
         memory: Some(WorkerMemoryPolicy::new(
-            NonZeroU64::MIN,
-            Duration::from_millis(10),
+            NonZeroU64::new(160 << 20).ok_or("memory limit")?,
+            Duration::from_millis(200),
         )?),
         ..Pool::forked(1)
     }
     .start(root)
     .await?;
 
-    let stopped = served
-        .wait_for_workers("the worker to stay stopped", |workers| {
-            workers[0].state == WorkerState::Dead
-        })
-        .await?[0]
-        .generation;
-    assert!(stopped.get() >= 3, "replaced twice first: {stopped}");
+    for request in 1..=5 {
+        let (status, body) = served.get("/large.php").await?;
+        assert_eq!((status, body.as_str()), (200, "done"), "request {request}");
+    }
 
-    served.roll().await??;
-    assert!(served.workers()?[0].generation > stopped);
+    let workers = served
+        .wait_for_workers("the last replacement", |workers| {
+            workers[0].state == WorkerState::Idle
+        })
+        .await?;
+    assert_eq!(
+        workers[0].generation.get(),
+        6,
+        "one replacement for each request"
+    );
 
     served.stop().await
 }

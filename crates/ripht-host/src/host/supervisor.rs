@@ -1454,12 +1454,7 @@ where
                     self.memory_unavailable.remove(&identity.slot_id());
                     match self.pool.worker_memory_exceeded(identity) {
                         Ok(crate::pool::MemoryAction::Recycle) => {
-                            self.stop_for_memory(identity, WorkerExit::Recycled, rss_bytes)
-                                .await;
-                        }
-                        Ok(crate::pool::MemoryAction::Retire) => {
-                            self.stop_for_memory(identity, WorkerExit::Retired, rss_bytes)
-                                .await;
+                            self.stop_for_memory(identity, rss_bytes).await;
                         }
                         Ok(crate::pool::MemoryAction::Deferred) => {}
                         Err(error) => tracing::debug!(
@@ -1472,21 +1467,8 @@ where
                         ),
                     }
                 }
-                WorkerMemoryObservation::Measured {
-                    identity,
-                    rss_bytes: _,
-                } => {
+                WorkerMemoryObservation::Measured { identity, .. } => {
                     self.memory_unavailable.remove(&identity.slot_id());
-                    if let Err(error) = self.pool.worker_memory_healthy(identity) {
-                        tracing::debug!(
-                            target: "ripht::worker",
-                            event = "worker.memory_observation_stale",
-                            slot_id = identity.slot_id(),
-                            generation = identity.generation().get(),
-                            pid = identity.pid().get(),
-                            error = %error,
-                        );
-                    }
                 }
                 WorkerMemoryObservation::Unavailable { identity, reason } => {
                     let entry = self.memory_unavailable.entry(identity.slot_id());
@@ -1530,12 +1512,7 @@ where
         }
     }
 
-    async fn stop_for_memory(
-        &mut self,
-        identity: WorkerIdentity,
-        exit: WorkerExit,
-        rss_bytes: u64,
-    ) {
+    async fn stop_for_memory(&mut self, identity: WorkerIdentity, rss_bytes: u64) {
         let Some(policy) = self.config.worker_memory() else {
             return;
         };
@@ -1553,13 +1530,12 @@ where
             pid = identity.pid().get(),
             rss_bytes,
             rss_limit_bytes = policy.rss_limit_bytes().get(),
-            action = ?exit,
         );
         let intent = StopIntent {
             operation,
             expected: identity,
             grace: Duration::ZERO,
-            exit,
+            exit: WorkerExit::Recycled,
         };
         if let Err(error) = send_stop(intent, &self.slots, &mut self.stopping).await {
             if self.pool.shutdown_snapshot().phase == ShutdownPhase::Running {
@@ -2086,7 +2062,6 @@ fn report_exit(
 fn roll_outcome(tally: RollTally, started: tokio::time::Instant) -> RollOutcome {
     RollOutcome {
         replaced: tally.replaced,
-        retired: tally.retired,
         stopped_by_policy: tally.stopped_by_policy,
         elapsed: started.elapsed(),
     }
@@ -2611,14 +2586,13 @@ async fn handle_request_finished<P>(
                 }
                 return;
             }
-            let exit = match action {
+            match action {
                 CompletionAction::Reuse => {
                     idle_since.insert(identity.slot_id(), tokio::time::Instant::now());
                     return;
                 }
-                CompletionAction::Retire => WorkerExit::Retired,
-                CompletionAction::Recycle | CompletionAction::Stop => WorkerExit::Recycled,
-            };
+                CompletionAction::Recycle | CompletionAction::Stop => {}
+            }
             let Some(operation) = operations.next() else {
                 let _ = pool.stop_failed(identity);
                 return;
@@ -2627,7 +2601,7 @@ async fn handle_request_finished<P>(
                 operation,
                 expected: identity,
                 grace: Duration::ZERO,
-                exit,
+                exit: WorkerExit::Recycled,
             };
             if let Err(error) = send_stop(intent, slots, stopping).await {
                 if pool.shutdown_snapshot().phase == ShutdownPhase::Running {

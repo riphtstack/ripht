@@ -793,44 +793,7 @@ async fn configured_idle_timeout_recycles_without_polling() {
 }
 
 #[tokio::test]
-async fn repeated_worker_rss_breaches_retire_the_slot() {
-    let temp = TempDir::new().expect("tempdir");
-    let marker = temp.path().join("pids");
-    let memory =
-        WorkerMemoryPolicy::new(NonZeroU64::MIN, Duration::from_millis(10)).expect("memory policy");
-    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
-        .queue(NonZeroU32::MIN)
-        .max_requests(NonZeroU32::new(10).expect("request budget"))
-        .request_timeout(Duration::from_secs(1))
-        .startup_timeout(Duration::from_secs(1))
-        .shutdown_grace(Duration::from_millis(50))
-        .restart(RestartPolicy::Always)
-        .worker_memory(memory)
-        .process_model(ProcessModel::Exec)
-        .build()
-        .expect("pool config");
-    let runtime = HostRuntime::<TestInit, TestRequest>::start(
-        config,
-        vec![command("normal", &marker)],
-        init("memory retirement"),
-        resolver(&temp),
-    )
-    .await
-    .expect("runtime");
-
-    wait_for_state(&runtime, WorkerState::Dead).await;
-    assert!(
-        runtime.snapshot().expect("host snapshot").workers()[0]
-            .generation
-            .get()
-            >= 3
-    );
-    stop(&runtime).await;
-    assert_all_reaped(&marker);
-}
-
-#[tokio::test]
-async fn a_roll_restarts_a_worker_stopped_for_memory() {
+async fn a_worker_over_its_memory_limit_is_replaced_every_time() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let config = config_builder(1, 1, 10, Duration::from_secs(5), Duration::from_secs(5))
@@ -843,21 +806,54 @@ async fn a_roll_restarts_a_worker_stopped_for_memory() {
     let runtime = HostRuntime::<TestInit, TestRequest>::start(
         config,
         vec![command("normal", &marker)],
-        init("roll after a memory stop"),
+        init("memory limit"),
         resolver(&temp),
     )
     .await
     .expect("runtime");
-    wait_for_state(&runtime, WorkerState::Dead).await;
-    let stopped = workers(&runtime)[0].generation;
 
+    wait_for_workers(&runtime, "four replacements", |workers| {
+        workers[0].generation.get() == 5
+    })
+    .await;
+
+    stop(&runtime).await;
+    assert_all_reaped(&marker);
+}
+
+#[tokio::test]
+async fn a_roll_starts_a_worker_its_restart_policy_left_stopped() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let config = config_builder(1, 1, 10, Duration::from_secs(5), Duration::from_secs(5))
+        .restart(RestartPolicy::Never)
+        .build()
+        .expect("pool config");
+    let runtime = HostRuntime::<TestInit, TestRequest>::start(
+        config,
+        vec![command("normal", &marker)],
+        init("roll after a crash"),
+        resolver(&temp),
+    )
+    .await
+    .expect("runtime");
     runtime
+        .dispatch("/crash".to_string(), TextAdapter::new())
+        .await
+        .expect_err("a crash");
+    wait_for_state(&runtime, WorkerState::Dead).await;
+
+    let outcome = runtime
         .control()
         .roll_workers(RollRequest::default())
         .await
         .expect("roll");
 
-    assert!(workers(&runtime)[0].generation > stopped);
+    assert_eq!(outcome.replaced(), 1);
+    runtime
+        .dispatch("/after-roll".to_string(), TextAdapter::new())
+        .await
+        .expect("a request after the roll");
     stop(&runtime).await;
     assert_all_reaped(&marker);
 }
@@ -1212,7 +1208,7 @@ async fn a_roll_replaces_a_busy_worker_after_its_request() {
     let after = workers(&runtime);
 
     assert_eq!(outcome.replaced(), 2);
-    assert_eq!((outcome.retired(), outcome.stopped_by_policy()), (0, 0));
+    assert_eq!(outcome.stopped_by_policy(), 0);
     for (old, new) in before.iter().zip(&after) {
         assert_eq!(new.generation.get(), 2, "{after:?}");
         assert_ne!(new.pid, old.pid, "{after:?}");

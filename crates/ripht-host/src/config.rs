@@ -455,12 +455,14 @@ pub enum PoolConfigError {
 /// The host samples each worker's RSS at [`Self::sample_interval`]. When a
 /// worker meets or exceeds [`Self::rss_limit_bytes`]:
 ///
-/// - If it is idle, the host recycles it immediately.
-/// - If it is running a request, the host lets the request finish and recycles
+/// - If it is idle, the host replaces it.
+/// - If it is running a request, the host lets the request finish and replaces
 ///   the worker afterward (never killing an in-flight request).
-/// - If the same slot hits the memory limit three consecutive times without
-///   returning a healthy sample, the pool retires the slot instead of
-///   recycling in a loop.
+///
+/// A worker is replaced every time, however often it meets the limit. One that
+/// meets it before it takes a request is replaced like a worker that exits
+/// before then: at once the first time, then after a pause that doubles from
+/// 100 ms up to 10 seconds until a worker takes a request.
 ///
 /// # Examples
 ///
@@ -582,8 +584,7 @@ pub enum RestartPolicy {
     /// Spawn a replacement only after an unexpected crash (such as a fatal
     /// signal, segfault, or non-zero exit). Intentional recycles still restart.
     OnCrash,
-    /// Spawn a replacement after both clean exits and crashes (except slots
-    /// retired by the memory circuit breaker).
+    /// Spawn a replacement after both clean exits and crashes.
     Always,
 }
 
