@@ -254,7 +254,8 @@ impl WebRequest {
     /// `CONTENT_LENGTH` following CGI/1.1 rules, and the last value set for
     /// either counts. The values of any other repeated header are joined, with
     /// `; ` for `Cookie` and `, ` otherwise. PHP receives each value's bytes
-    /// unchanged.
+    /// unchanged. From `Authorization`, PHP also sets `PHP_AUTH_USER` and
+    /// `PHP_AUTH_PW`, or `PHP_AUTH_DIGEST`.
     #[must_use]
     pub fn header(
         mut self,

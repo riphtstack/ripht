@@ -931,7 +931,7 @@ impl Engine {
                 ffi::sapi_module.shutdown =
                     Some(callbacks::ripht_sapi_shutdown);
                 ffi::sapi_module.activate =
-                    Some(callbacks::ripht_sapi_activate);
+                    Some(ffi::ripht_sapi_activate);
                 ffi::sapi_module.deactivate =
                     Some(callbacks::ripht_sapi_deactivate);
 

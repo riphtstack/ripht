@@ -115,7 +115,7 @@ pub enum ExecutionError {
 
     /// A `$_SERVER` entry contains a NUL byte in its name or in a value PHP
     /// reads as a C string (`REQUEST_METHOD`, `QUERY_STRING`, `CONTENT_TYPE`,
-    /// or `HTTP_COOKIE`).
+    /// `HTTP_COOKIE`, or a web request's `HTTP_AUTHORIZATION`).
     #[error(
         "server variable {name:?} holds a NUL byte where PHP reads a C string"
     )]

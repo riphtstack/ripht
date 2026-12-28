@@ -180,14 +180,19 @@ impl ServerVars {
 
     /// `SCRIPT_FILENAME` of a web request.
     pub fn web_script(&self) -> Option<&[u8]> {
+        self.web_var("SCRIPT_FILENAME")
+    }
+
+    /// The value PHP reads for `name` in a web request.
+    fn web_var(&self, name: &str) -> Option<&[u8]> {
         if self.cli {
             return None;
         }
         self.vars
             .iter()
             .rev()
-            .find(|(name, _)| name == "SCRIPT_FILENAME")
-            .map(|(_, path)| path.as_slice())
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_slice())
     }
 
     /// Consumes the builder and returns the recorded `(key, value)` pairs.
@@ -460,8 +465,8 @@ impl ServerVars {
 
     /// The variables as PHP takes them: each name a C string and each value
     /// its bytes, a NUL included. The request fields PHP reads as C strings,
-    /// `REQUEST_METHOD`, `QUERY_STRING`, `CONTENT_TYPE` and `HTTP_COOKIE`, are
-    /// C strings as well.
+    /// `REQUEST_METHOD`, `QUERY_STRING`, `CONTENT_TYPE`, `HTTP_COOKIE` and a web
+    /// request's `HTTP_AUTHORIZATION`, are C strings as well.
     ///
     /// # Errors
     ///
@@ -470,6 +475,11 @@ impl ServerVars {
     pub fn into_cstring_pairs(
         self,
     ) -> Result<ServerVarsCString, ExecutionError> {
+        let authorization = request_field(
+            "HTTP_AUTHORIZATION",
+            self.web_var("HTTP_AUTHORIZATION")
+                .map(<[u8]>::to_vec),
+        )?;
         let vars = self
             .vars
             .into_iter()
@@ -514,6 +524,7 @@ impl ServerVars {
             query_string,
             cookie,
             request_method,
+            authorization,
         })
     }
 }
@@ -558,6 +569,9 @@ pub struct ServerVarsCString {
     pub cookie: Option<CString>,
     /// NUL-terminated `REQUEST_METHOD` value passed to `SG(request_info).request_method`.
     pub request_method: Option<CString>,
+    /// NUL-terminated `HTTP_AUTHORIZATION` value of a web request, from which
+    /// PHP reads `PHP_AUTH_USER`, `PHP_AUTH_PW` and `PHP_AUTH_DIGEST`.
+    authorization: Option<CString>,
 }
 
 impl ServerVarsCString {
@@ -608,6 +622,14 @@ impl ServerVarsCString {
             .as_ref()
             .map(|c| c.as_ptr() as *mut _)
             .unwrap_or(std::ptr::null_mut())
+    }
+
+    /// Returns a pointer to a web request's NUL-terminated `HTTP_AUTHORIZATION`
+    /// value, or null if unset. Valid while `self` lives.
+    pub fn authorization_ptr(&self) -> *const std::ffi::c_char {
+        self.authorization
+            .as_ref()
+            .map_or(std::ptr::null(), |value| value.as_ptr())
     }
 
     /// Returns a pointer to the NUL-terminated `REQUEST_METHOD` string for
@@ -879,6 +901,7 @@ mod tests {
             "QUERY_STRING",
             "CONTENT_TYPE",
             "HTTP_COOKIE",
+            "HTTP_AUTHORIZATION",
         ] {
             assert_eq!(refused(name, b"a\0b"), name);
         }

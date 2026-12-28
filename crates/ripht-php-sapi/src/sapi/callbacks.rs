@@ -158,14 +158,18 @@ pub unsafe extern "C" fn ripht_sapi_shutdown(
     ffi::SUCCESS
 }
 
-/// SAPI `activate` callback invoked at the start of each PHP request.
+/// The `Authorization` header of a web request, or null, for the registered
+/// `activate` (`ripht_sapi_activate`, `csrc/ripht_sapi_shim.c`).
 #[unsafe(no_mangle)]
-pub extern "C" fn ripht_sapi_activate() -> c_int {
-    // SAFETY: stores the current time; PHP runs this callback on the engine's
-    // thread.
-    unsafe { ffi::ripht_sapi_timeout_arming() };
-
-    ffi::SUCCESS
+pub extern "C" fn ripht_sapi_authorization() -> *const c_char {
+    // SAFETY: PHP activates the SAPI while the request whose context owns the
+    // returned string starts, or while modules start, without a context.
+    unsafe {
+        contain_panic("ripht_sapi_authorization", std::ptr::null(), || {
+            get_context()
+                .map_or(std::ptr::null(), |ctx| ctx.authorization_ptr())
+        })
+    }
 }
 
 /// SAPI `deactivate` callback invoked at the end of each PHP request.

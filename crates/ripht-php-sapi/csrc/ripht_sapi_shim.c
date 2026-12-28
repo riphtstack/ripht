@@ -1285,8 +1285,8 @@ static ZEND_INI_MH(ripht_on_update_timeout) {
 }
 #endif
 
-/* PHP arms the timeout after the SAPI's `activate` callback, which calls this,
- * and on each change of `max_execution_time`. */
+/* PHP arms the timeout right after `ripht_sapi_activate`, and on each change of
+ * `max_execution_time`. */
 void ripht_sapi_timeout_arming(void) {
 #ifdef PHP_WIN32
     ripht_timeout_armed_at = GetTickCount64();
@@ -1299,6 +1299,19 @@ void ripht_sapi_script_arming(void) {
     if (PG(max_input_time) != -1) {
         ripht_sapi_timeout_arming();
     }
+}
+
+/* The Rust callback (`src/sapi/callbacks.rs`). */
+const char *ripht_sapi_authorization(void);
+
+/* The registered `activate`. PHP reads PHP_AUTH_USER, PHP_AUTH_PW and
+ * PHP_AUTH_DIGEST from the `Authorization` header here, as php-fpm does before
+ * the request starts (sapi/fpm/fpm/fpm_main.c). It keeps them in request
+ * memory, which `sapi_deactivate_module` frees when the request ends. */
+int ripht_sapi_activate(void) {
+    ripht_sapi_timeout_arming();
+    php_handle_auth_data(ripht_sapi_authorization());
+    return SUCCESS;
 }
 
 /* Called from the Ripht module's MINIT, once PHP has its own directives. */

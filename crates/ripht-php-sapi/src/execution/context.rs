@@ -127,9 +127,9 @@ impl ExecutionContext {
     ///
     /// Accepts strings or raw byte slices (PHP strings are arbitrary bytes, so
     /// embedded NUL bytes are allowed in ordinary values). A NUL byte in `key`,
-    /// or in `REQUEST_METHOD`, `QUERY_STRING`, `CONTENT_TYPE`, or
-    /// `HTTP_COOKIE` (which PHP reads as C strings), fails the request with
-    /// [`ExecutionError::InvalidServerVariable`].
+    /// or in `REQUEST_METHOD`, `QUERY_STRING`, `CONTENT_TYPE`, `HTTP_COOKIE`, or
+    /// a web request's `HTTP_AUTHORIZATION` (which PHP reads as C strings),
+    /// fails the request with [`ExecutionError::InvalidServerVariable`].
     #[must_use]
     pub fn var(
         mut self,

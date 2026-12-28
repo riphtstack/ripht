@@ -754,14 +754,13 @@ unsafe extern "C" {
         len: *mut usize,
     ) -> *const c_char;
 
-    /// Records on Windows that PHP is about to arm its timeout, which
-    /// [`ripht_sapi_execution_time_remaining`] counts from. Must run on the
-    /// engine's thread.
-    pub fn ripht_sapi_timeout_arming();
+    /// The registered `activate`.
+    pub fn ripht_sapi_activate() -> c_int;
 
-    /// [`ripht_sapi_timeout_arming`] for the script about to run, when
-    /// `max_input_time` makes PHP arm the timeout for it. Must run inside an
-    /// engine entry.
+    /// Records on Windows that PHP is about to arm its timeout for the script
+    /// about to run, as `max_input_time` makes it do;
+    /// [`ripht_sapi_execution_time_remaining`] counts from there. Must run
+    /// inside an engine entry.
     pub fn ripht_sapi_script_arming();
 
     /// What remains of the timeout timer PHP armed for `max_execution_time`.

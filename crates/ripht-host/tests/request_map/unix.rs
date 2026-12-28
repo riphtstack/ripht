@@ -564,6 +564,8 @@ echo json_encode([
         'content_type' => $_SERVER['CONTENT_TYPE'] ?? null,
         'content_length' => $_SERVER['CONTENT_LENGTH'] ?? null,
         'te' => $_SERVER['HTTP_TE'] ?? null,
+        'user' => $_SERVER['PHP_AUTH_USER'] ?? null,
+        'password' => $_SERVER['PHP_AUTH_PW'] ?? null,
     ],
     'cookies' => $_COOKIE,
 ]);
@@ -615,7 +617,7 @@ echo json_encode([
 
     let response = request(
         address,
-        "POST http://target.test:8443/users?active=1 HTTP/1.1\r\nHost: stale.test:8080\r\nX-Feature: first\r\nX-Feature: second\r\nCookie: first=1\r\nCookie: second=2\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        "POST http://target.test:8443/users?active=1 HTTP/1.1\r\nHost: stale.test:8080\r\nX-Feature: first\r\nX-Feature: second\r\nCookie: first=1\r\nCookie: second=2\r\nAuthorization: Basic dXNlcjpwYXNz\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
     )
     .await?;
     assert_eq!(response.status, 200);
@@ -629,6 +631,8 @@ echo json_encode([
     assert_eq!(mapped["server"]["content_length"], "2");
     assert_eq!(mapped["cookies"]["first"], "1");
     assert_eq!(mapped["cookies"]["second"], "2");
+    assert_eq!(mapped["server"]["user"], "user");
+    assert_eq!(mapped["server"]["password"], "pass");
     let worker_pid = mapped["pid"].clone();
 
     let rapid_request = "GET / HTTP/1.1\r\nHost: target.test\r\nConnection: close\r\n\r\n";
@@ -640,6 +644,7 @@ echo json_encode([
         assert_eq!(response.status, 200);
         let mapped: Value = serde_json::from_slice(&response.body)?;
         assert_eq!(mapped["pid"], worker_pid);
+        assert_eq!(mapped["server"]["user"], Value::Null);
     }
 
     let response = request(

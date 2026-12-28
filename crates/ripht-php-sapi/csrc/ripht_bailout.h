@@ -37,11 +37,12 @@
  *
  * These have nothing to re-raise. They run none of that host code and make no
  * guarded call:
- * - `sapi_module`'s `startup`, `shutdown`, `activate`, `deactivate`,
- *   `header_handler`, `send_header`, `read_post`, `read_cookies`,
- *   `get_request_time` and `getenv`.
- * - `ripht_sapi_finish_request_begin`, `ripht_sapi_take_delivery_refusal`,
- *   `ripht_compile_transform_identity`, `ripht_transformed_release`.
+ * - `sapi_module`'s `startup`, `shutdown`, `deactivate`, `header_handler`,
+ *   `send_header`, `read_post`, `read_cookies`, `get_request_time` and
+ *   `getenv`.
+ * - `ripht_sapi_authorization`, `ripht_sapi_finish_request_begin`,
+ *   `ripht_sapi_take_delivery_refusal`, `ripht_compile_transform_identity`,
+ *   `ripht_transformed_release`.
  *
  * Nor have these, which run while modules start, before any PHP code:
  * `ripht_sapi_apply_ini_defaults`, `ripht_startup_hook` and the hook it

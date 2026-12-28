@@ -357,6 +357,14 @@ impl ServerContext {
             .unwrap_or(std::ptr::null_mut())
     }
 
+    /// Returns a pointer to a web request's NUL-terminated `HTTP_AUTHORIZATION`
+    /// value, or null if unset.
+    pub fn authorization_ptr(&self) -> *const std::ffi::c_char {
+        self.vars
+            .as_ref()
+            .map_or(std::ptr::null(), |vars| vars.authorization_ptr())
+    }
+
     /// Returns a pointer to the NUL-terminated `REQUEST_METHOD` string for
     /// `SG(request_info).request_method`, defaulting to `"GET"` when unset.
     pub fn request_method_ptr(&self) -> *const std::ffi::c_char {
