@@ -342,7 +342,6 @@ enum Resolution {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RequestPath {
     request_uri: String,
-    decoded_path: String,
     query_string: String,
     segments: Vec<String>,
     trailing_slash: bool,
@@ -571,18 +570,13 @@ impl ServeResolver {
 
     /// Selects a serving plan without opening or executing the target.
     pub fn resolve(&self, request: &ServeRequest) -> ServePlan {
-        // php's server normalizes the path itself and lets the router see
-        // every request.
-        if let Resolution::DevelopmentServer { router, .. } = &self.resolution {
-            let request_path = parse_development_uri(&request.uri);
-            if request_path.decoded_path.contains('\0') {
-                return ServePlan::BadRequest(
-                    "request URI path must not contain a NUL byte".to_string(),
-                );
+        let parsed = match &self.resolution {
+            Resolution::FrontController(_) | Resolution::ScriptFile(_) => {
+                parse_request_uri(&request.uri)
             }
-            return self.resolve_development(router.as_deref(), &request_path, request);
-        }
-        let request_path = match parse_request_uri(&request.uri) {
+            Resolution::DevelopmentServer { .. } => parse_development_uri(&request.uri),
+        };
+        let request_path = match parsed {
             Ok(path) => path,
             Err(error) => return ServePlan::BadRequest(error),
         };
@@ -648,7 +642,7 @@ impl ServeResolver {
                 return ServePlan::NotFound;
             };
             return ServePlan::PhpScriptFile(self.development_php_plan(
-                Located::PublicRoot(self.public_root_path()),
+                Located::Linked(self.public_root_path().to_path_buf()),
                 format!("/{}", segments.join("/")),
                 String::new(),
                 request_path,
@@ -725,9 +719,8 @@ impl ServeResolver {
         ))
     }
 
-    fn public_root_path(&self) -> StrictPath<PublicRoot> {
-        strict_public_path(&self.public_root, Path::new("."))
-            .expect("the public root resolves inside itself")
+    fn public_root_path(&self) -> &Path {
+        Path::new(self.public_root.interop_path())
     }
 
     /// The development server's candidate for `segments`, as php stats the
@@ -737,9 +730,7 @@ impl ServeResolver {
     fn development_path(&self, segments: &[String]) -> Option<Located> {
         let relative = requested_path(segments)?;
         if self.symlinks == SymlinkPolicy::Allow {
-            return Some(Located::Linked(
-                boundary_path_buf(&self.public_root).join(relative),
-            ));
+            return Some(Located::Linked(self.public_root_path().join(relative)));
         }
         if self.refuses_link(&relative) {
             return None;
@@ -806,36 +797,21 @@ impl ServeResolver {
         request_path: &RequestPath,
         request: &ServeRequest,
     ) -> ServePlan {
+        let segments = &request_path.segments;
+        let target = match self.requested_target(segments) {
+            Ok(target) => target,
+            Err(refusal) => return *refusal,
+        };
         for candidate in &self.try_files {
-            match candidate {
-                TryFile::Path => {
-                    if let Some(plan) = self.resolve_public_candidate(
-                        request_path,
-                        &request_path.segments,
-                        request,
-                        false,
-                    ) {
-                        return plan;
-                    }
+            match (candidate, &target) {
+                (TryFile::Path, Some(file)) if file.is_file() => {
+                    return self.file_plan(file.clone(), segments, request_path, request);
                 }
-                TryFile::Directory => {
-                    if let Some(plan) = self.resolve_public_candidate(
-                        request_path,
-                        &request_path.segments,
-                        request,
-                        true,
-                    ) {
-                        return plan;
-                    }
+                (TryFile::Directory, Some(folder)) if folder.is_dir() => {
+                    return self.folder_plan(folder, request_path, request);
                 }
-                TryFile::FrontController => {
-                    return ServePlan::PhpFrontController(self.php_plan(
-                        entry.script.clone().into(),
-                        entry.script_name.clone(),
-                        "",
-                        request_path,
-                    ));
-                }
+                (TryFile::Path | TryFile::Directory, _) => {}
+                (TryFile::FrontController, _) => break,
             }
         }
 
@@ -848,34 +824,29 @@ impl ServeResolver {
     }
 
     fn resolve_script_file(&self, request_path: &RequestPath, request: &ServeRequest) -> ServePlan {
-        if let Some(plan) =
-            self.resolve_public_candidate(request_path, &request_path.segments, request, false)
-        {
-            return plan;
+        let segments = &request_path.segments;
+        match self.requested_target(segments) {
+            Ok(Some(file)) if file.is_file() => {
+                return self.file_plan(file, segments, request_path, request);
+            }
+            Ok(Some(folder)) if folder.is_dir() => {
+                return self.folder_plan(&folder, request_path, request);
+            }
+            Ok(_) => {}
+            Err(refusal) => return *refusal,
         }
 
-        for index in 1..=request_path.segments.len() {
-            let script_segments = &request_path.segments[..index];
-            let Some(last) = script_segments.last() else {
-                continue;
-            };
-
-            if !has_php_extension(Path::new(last)) {
+        for (index, name) in segments.iter().enumerate() {
+            if !has_php_extension(Path::new(name)) {
                 continue;
             }
 
-            let Some(relative) = requested_path(script_segments) else {
-                break;
-            };
-            let script = match self.strict_existing(&relative) {
+            let (script_segments, rest) = segments.split_at(index + 1);
+            let script = match self.requested_target(script_segments) {
                 Ok(Some(path)) if path.is_file() => path,
                 Ok(_) => continue,
-                Err(plan) => return *plan,
+                Err(refusal) => return *refusal,
             };
-
-            if self.refuses_link(&relative) {
-                return ServePlan::Forbidden("symlink path segments are denied".to_string());
-            }
 
             if let FileAccess::Denied(reason) =
                 self.file_access(Path::new(script.interop_path()), script_segments)
@@ -883,78 +854,68 @@ impl ServeResolver {
                 return ServePlan::Forbidden(reason.to_string());
             }
 
-            let path_info = if index < request_path.segments.len() {
-                format!("/{}", request_path.segments[index..].join("/"))
-            } else {
-                String::new()
-            };
-
-            return ServePlan::PhpScriptFile(self.php_plan(
-                script.into(),
-                format!("/{}", script_segments.join("/")),
-                path_info,
-                request_path,
-            ));
+            return ServePlan::PhpScriptFile(
+                self.php_plan(
+                    script.into(),
+                    format!("/{}", script_segments.join("/")),
+                    rest.iter()
+                        .map(|name| format!("/{name}"))
+                        .collect::<String>(),
+                    request_path,
+                ),
+            );
         }
 
         ServePlan::NotFound
     }
 
-    fn resolve_public_candidate(
+    /// What `segments` lead to inside the public root, or why they are refused.
+    fn requested_target(
         &self,
-        request_path: &RequestPath,
         segments: &[String],
-        request: &ServeRequest,
-        directory_form: bool,
-    ) -> Option<ServePlan> {
-        let mut relative = requested_path(segments)?;
-        if directory_form {
-            relative.push(".");
-        }
-
-        let path = match self.strict_existing(&relative) {
-            Ok(Some(path)) => path,
-            Ok(None) => return None,
-            Err(plan) => return Some(*plan),
+    ) -> Result<Option<StrictPath<PublicRoot>>, Box<ServePlan>> {
+        let Some(relative) = requested_path(segments) else {
+            return Ok(None);
         };
-
-        if self.refuses_link(&relative) {
-            return Some(ServePlan::Forbidden(
+        let target = self.strict_existing(&relative)?;
+        if target.is_some() && self.refuses_link(&relative) {
+            return Err(Box::new(ServePlan::Forbidden(
                 "symlink path segments are denied".to_string(),
-            ));
+            )));
         }
 
-        if path.is_dir() {
-            if self.is_hidden(Path::new(path.interop_path()), &relative) {
-                return Some(ServePlan::Forbidden(HIDDEN_PATH.to_string()));
-            }
+        Ok(target)
+    }
 
-            if !request_path.trailing_slash {
-                return Some(ServePlan::Redirect {
-                    status: 308,
-                    location: slash_redirect_location(request_path),
-                });
-            }
-
-            return Some(self.resolve_directory_index(path, segments, request_path, request));
+    fn folder_plan(
+        &self,
+        folder: &StrictPath<PublicRoot>,
+        request_path: &RequestPath,
+        request: &ServeRequest,
+    ) -> ServePlan {
+        let relative = segments_to_relative(&request_path.segments);
+        if self.is_hidden(Path::new(folder.interop_path()), &relative) {
+            return ServePlan::Forbidden(HIDDEN_PATH.to_string());
         }
 
-        if path.is_file() {
-            return Some(self.file_plan(path, segments, request_path, request));
+        if !request_path.trailing_slash {
+            return ServePlan::Redirect {
+                status: 308,
+                location: slash_redirect_location(request_path),
+            };
         }
 
-        None
+        self.resolve_directory_index(folder, request_path, request)
     }
 
     fn resolve_directory_index(
         &self,
-        directory: StrictPath<PublicRoot>,
-        directory_segments: &[String],
+        directory: &StrictPath<PublicRoot>,
         request_path: &RequestPath,
         request: &ServeRequest,
     ) -> ServePlan {
         for index in &self.index {
-            let mut index_segments = directory_segments.to_vec();
+            let mut index_segments = request_path.segments.clone();
             index_segments.push(index.to_string());
             let relative = segments_to_relative(&index_segments);
 
@@ -1035,8 +996,7 @@ impl ServeResolver {
 
     /// `path` relative to the public root, or `path` itself when it lies outside.
     fn below_root<'a>(&self, path: &'a Path) -> &'a Path {
-        path.strip_prefix(self.public_root.interop_path())
-            .unwrap_or(path)
+        path.strip_prefix(self.public_root_path()).unwrap_or(path)
     }
 
     /// Decides how the file at `canonical` answers a request for `segments`. The
@@ -1050,7 +1010,7 @@ impl ServeResolver {
         // Past the number of links the system follows, a path comes back with
         // links still in it.
         if canonical
-            .strip_prefix(self.public_root.interop_path())
+            .strip_prefix(self.public_root_path())
             .is_ok_and(|relative| self.has_symlink_component(relative))
         {
             return FileAccess::Denied("path goes through too many symlinks");
@@ -1196,7 +1156,7 @@ impl ServeResolver {
     }
 
     fn has_symlink_component(&self, relative: &Path) -> bool {
-        let mut current = boundary_path_buf(&self.public_root);
+        let mut current = self.public_root_path().to_path_buf();
 
         for component in relative.components() {
             match component {
@@ -1302,14 +1262,6 @@ fn resolve_project_path(project_root: &Path, path: &Path) -> PathBuf {
     }
 }
 
-fn boundary_path_buf(boundary: &PathBoundary<PublicRoot>) -> PathBuf {
-    boundary
-        .clone()
-        .into_strictpath()
-        .expect("validated boundary converts to strict path")
-        .unstrict()
-}
-
 fn entry_relative_to_public_root(
     project_root: &Path,
     public_root_path: &Path,
@@ -1349,11 +1301,14 @@ fn strict_public_path(
 /// php's `normalize_vpath`: the path percent-decoded (an invalid escape stays
 /// as written), repeated slashes collapsed, `.` dropped, and `..` removing the
 /// segment before it but never leaving the root; a trailing slash is kept.
-fn parse_development_uri(uri: &str) -> RequestPath {
+fn parse_development_uri(uri: &str) -> Result<RequestPath, String> {
     let (raw_path, query_string) = uri.split_once('?').unwrap_or((uri, ""));
     let decoded = percent_decode_str(raw_path)
         .decode_utf8_lossy()
         .into_owned();
+    if decoded.contains('\0') {
+        return Err("request URI path contains a null byte".to_string());
+    }
     #[cfg(windows)]
     let decoded = decoded.replace('\\', "/");
     let mut segments = Vec::new();
@@ -1368,13 +1323,12 @@ fn parse_development_uri(uri: &str) -> RequestPath {
     }
     let trailing_slash = decoded.ends_with('/') && !segments.is_empty();
 
-    RequestPath {
+    Ok(RequestPath {
         request_uri: uri.to_string(),
-        decoded_path: decoded,
         query_string: query_string.to_string(),
         trailing_slash,
         segments,
-    }
+    })
 }
 
 fn parse_request_uri(uri: &str) -> Result<RequestPath, String> {
@@ -1400,14 +1354,10 @@ fn parse_request_uri(uri: &str) -> Result<RequestPath, String> {
         .map(ToString::to_string)
         .collect::<Vec<_>>();
 
-    let decoded_path = decoded.into_owned();
-    let trailing_slash = decoded_path.ends_with('/');
-
     Ok(RequestPath {
         request_uri: uri.to_string(),
-        decoded_path,
         query_string: query_string.to_string(),
-        trailing_slash,
+        trailing_slash: decoded.ends_with('/'),
         segments,
     })
 }
@@ -2013,6 +1963,63 @@ mod tests {
     }
 
     #[test]
+    fn the_development_router_runs_after_the_public_root_is_replaced() {
+        let temp = TempDir::new().expect("tempdir");
+        let public = temp.path().join("public");
+        fs::create_dir_all(&public).expect("public");
+        fs::write(temp.path().join("router.php"), "<?php").expect("router");
+        let config = ResolverConfig {
+            mode: ServeMode::DevelopmentServer,
+            router_script: Some(PathBuf::from("router.php")),
+            ..ResolverConfig::default()
+        };
+        let resolver = ServeResolver::new(temp.path(), &config).expect("resolver");
+        let root = public.canonicalize().expect("canonical root");
+        fs::rename(&public, temp.path().join("moved")).expect("move the root");
+        link_folder("moved", &public);
+
+        let plan = php(resolver.resolve(&ServeRequest::get("/a/b")));
+
+        assert_eq!(plan.script_filename.as_path(), root);
+        assert_eq!(plan.script_name, "/a/b");
+    }
+
+    #[test]
+    fn a_folder_is_served_only_where_try_files_asks_for_one() {
+        for (try_files, served) in [
+            (vec![TryFile::Path, TryFile::Directory], true),
+            (vec![TryFile::Directory, TryFile::Path], true),
+            (vec![TryFile::Path], false),
+        ] {
+            let fixture = Fixture::with_config(ResolverConfig {
+                try_files,
+                ..ResolverConfig::default()
+            });
+
+            assert!(matches!(
+                fixture.get("/assets/app.css"),
+                ServePlan::StaticFile(_)
+            ));
+            for uri in ["/docs/", "/docs"] {
+                assert_eq!(
+                    matches!(fixture.get(uri), ServePlan::PhpFrontController(_)),
+                    !served,
+                    "{uri}"
+                );
+            }
+        }
+
+        let fixture = Fixture::with_config(ResolverConfig {
+            try_files: vec![TryFile::Directory],
+            ..ResolverConfig::default()
+        });
+        assert!(matches!(
+            fixture.get("/assets/app.css"),
+            ServePlan::PhpFrontController(_)
+        ));
+    }
+
+    #[test]
     fn a_missing_development_router_is_refused() {
         let temp = TempDir::new().expect("tempdir");
         fs::create_dir_all(temp.path().join("public")).expect("public");
@@ -2253,7 +2260,7 @@ mod tests {
         assert!(plan.script_filename.as_path().ends_with("public/index.php"));
         assert_eq!(plan.script_name, "/index.php");
         assert_eq!(plan.path_info, "");
-        assert!(boundary_path_buf(&plan.document_root).ends_with("public"));
+        assert!(Path::new(plan.document_root.interop_path()).ends_with("public"));
         assert_eq!(plan.request_uri, "/missing?x=1");
         assert_eq!(plan.query_string, "x=1");
     }

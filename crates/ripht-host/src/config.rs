@@ -58,7 +58,8 @@ pub struct ResolverConfig {
     pub mode: ServeMode,
     /// Directory index filenames tried in order when a request targets a directory.
     pub index: Vec<String>,
-    /// Ordered lookup candidates equivalent to nginx's `try_files`.
+    /// Ordered lookup candidates, as in nginx's `try_files`. When none matches,
+    /// the front controller runs.
     pub try_files: Vec<TryFile>,
     /// Whether path segments starting with `.` (such as `/.env`) are refused or allowed.
     pub hidden_files: HiddenFiles,
