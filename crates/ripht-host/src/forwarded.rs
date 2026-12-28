@@ -26,8 +26,8 @@
 //! # Why `X-Forwarded-For` is walked from right to left
 //!
 //! Proxies append hops left to right (e.g. nginx's `$proxy_add_x_forwarded_for`),
-//! so a client-forged header always appears on the left. [`TrustedProxies::project`]
-//! walks from the rightmost hop, skips hops belonging to trusted networks, and
+//! so a client-forged header always appears on the left. [`TrustedProxies`] walks
+//! from the rightmost hop, skips hops belonging to trusted networks, and
 //! selects the first untrusted IP address — matching nginx's `real_ip_recursive`
 //! and RFC 7239.
 
@@ -40,7 +40,7 @@ use axum::http::HeaderValue;
 use axum::http::header::HOST;
 use axum::http::uri::{Authority, Scheme};
 
-use crate::{ConnectionMetadata, RuntimeError};
+use crate::ConnectionMetadata;
 
 /// A forwarded header a trusted proxy is permitted to set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -212,8 +212,15 @@ fn mask_v6(prefix: u8) -> u128 {
 /// Configured trusted reverse proxies and the `X-Forwarded-*` headers they are
 /// allowed to set.
 ///
+/// Set them with
+/// [`HostRouterConfig::trusted_proxies`](crate::HostRouterConfig::trusted_proxies).
 /// [`Default::default`] trusts no peers and honors no headers, so PHP sees the
 /// direct TCP peer address and connection scheme.
+///
+/// `X-Forwarded-For` is read from right to left, and the first address outside
+/// the trusted networks is the client, as with nginx's `real_ip_recursive on`.
+/// List only headers the proxy sets on every request: one it passes through is
+/// the client's own.
 ///
 /// # Examples
 ///
@@ -283,13 +290,13 @@ impl TrustedProxies {
     /// misconfigured proxy rather than a hostile client — the peer already
     /// passed the trust gate — and answering the request as though the header
     /// were absent would silently attribute it to the wrong client.
-    pub fn project(
+    pub(crate) fn project(
         &self,
         headers: &mut HeaderMap,
         connection: &mut Option<ConnectionMetadata>,
         authority: &mut Option<Authority>,
         target_scheme: &mut Option<Scheme>,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<(), ForwardedHeaderError> {
         if self.is_empty() {
             return Ok(());
         }
@@ -302,11 +309,11 @@ impl TrustedProxies {
             return Ok(());
         }
 
-        let forwarded_for = self
-            .read(headers, ForwardedHeader::For)?
-            .map(|value| self.client_of(value))
-            .transpose()?
-            .flatten();
+        let forwarded_for = if self.honors(ForwardedHeader::For) {
+            self.client_of(headers)?
+        } else {
+            None
+        };
         let forwarded_host = self
             .read(headers, ForwardedHeader::Host)?
             .map(forwarded_authority)
@@ -316,7 +323,9 @@ impl TrustedProxies {
             .map(|value| match single(value, ForwardedHeader::Proto)? {
                 "http" => Ok(Scheme::HTTP),
                 "https" => Ok(Scheme::HTTPS),
-                _ => Err(projection_error("invalid x-forwarded-proto header")),
+                _ => Err(ForwardedHeaderError::new(
+                    "invalid x-forwarded-proto header",
+                )),
             })
             .transpose()?;
         let forwarded_port = self
@@ -326,7 +335,7 @@ impl TrustedProxies {
                     .parse::<u16>()
                     .ok()
                     .filter(|port| *port != 0)
-                    .ok_or_else(|| projection_error("invalid x-forwarded-port header"))
+                    .ok_or_else(|| ForwardedHeaderError::new("invalid x-forwarded-port header"))
             })
             .transpose()?;
 
@@ -373,7 +382,8 @@ impl TrustedProxies {
         Ok(())
     }
 
-    /// The nearest address in `value` that no trusted network vouches for.
+    /// The nearest address in `x-forwarded-for` that no trusted network vouches
+    /// for. Several field lines are one list, in the order they arrived.
     ///
     /// Walks right to left, discarding hops written by peers already trusted to
     /// speak, and stops at the first address that is not one of them — the
@@ -382,29 +392,29 @@ impl TrustedProxies {
     /// `None` when every hop is a trusted proxy, which means the request never
     /// carried a client address distinct from the infrastructure's own. The
     /// observed peer stands in that case.
-    fn client_of(&self, value: &str) -> Result<Option<IpAddr>, RuntimeError> {
-        let mut client = None;
+    fn client_of(&self, headers: &HeaderMap) -> Result<Option<IpAddr>, ForwardedHeaderError> {
+        let invalid = || ForwardedHeaderError::new("invalid x-forwarded-for header");
 
-        for hop in value.rsplit(',') {
-            let hop = hop
-                .trim()
-                .parse::<IpAddr>()
-                .map_err(|_| projection_error("invalid x-forwarded-for header"))?;
+        for line in headers.get_all(ForwardedHeader::For.name()).iter().rev() {
+            let line = line.to_str().map_err(|_| invalid())?;
 
-            if !self.trusts(hop) {
-                client = Some(hop);
-                break;
+            for hop in line.rsplit(',') {
+                let hop = hop_address(hop.trim()).ok_or_else(invalid)?;
+
+                if !self.trusts(hop) {
+                    return Ok(Some(hop));
+                }
             }
         }
 
-        Ok(client)
+        Ok(None)
     }
 
     fn read<'a>(
         &self,
         headers: &'a HeaderMap,
         header: ForwardedHeader,
-    ) -> Result<Option<&'a str>, RuntimeError> {
+    ) -> Result<Option<&'a str>, ForwardedHeaderError> {
         if !self.honors(header) {
             return Ok(None);
         }
@@ -419,19 +429,26 @@ impl TrustedProxies {
         // client's line and the proxy's line both arrive, and picking either
         // one silently is picking whether to believe the client.
         if values.next().is_some() {
-            return Err(projection_error(format!("repeated {name} header")));
+            return Err(ForwardedHeaderError::new(format!("repeated {name} header")));
         }
         let value = value
             .to_str()
-            .map_err(|_| projection_error(format!("invalid {name} header")))?
+            .map_err(|_| ForwardedHeaderError::new(format!("invalid {name} header")))?
             .trim();
 
         if value.is_empty() {
-            return Err(projection_error(format!("empty {name} header")));
+            return Err(ForwardedHeaderError::new(format!("empty {name} header")));
         }
 
         Ok(Some(value))
     }
+}
+
+/// The address of one hop, which some proxies write with its port.
+fn hop_address(hop: &str) -> Option<IpAddr> {
+    hop.parse::<IpAddr>()
+        .or_else(|_| hop.parse::<SocketAddr>().map(|hop| hop.ip()))
+        .ok()
 }
 
 /// The single value of a header that carries exactly one.
@@ -439,9 +456,9 @@ impl TrustedProxies {
 /// Only `x-forwarded-for` is a list. The other three describe the client's own
 /// leg, so a comma means some hop appended instead of overwriting and this host
 /// cannot tell which entry is current.
-fn single(value: &str, header: ForwardedHeader) -> Result<&str, RuntimeError> {
+fn single(value: &str, header: ForwardedHeader) -> Result<&str, ForwardedHeaderError> {
     if value.contains(',') {
-        return Err(projection_error(format!(
+        return Err(ForwardedHeaderError::new(format!(
             "{} header carries more than one value",
             header.name()
         )));
@@ -457,13 +474,15 @@ fn single(value: &str, header: ForwardedHeader) -> Result<&str, RuntimeError> {
 /// `good.test@evil.test` in `HTTP_HOST` and `evil.test` in `SERVER_NAME` —
 /// one header, two different hosts, and an application that validates the
 /// first builds links to the second.
-fn forwarded_authority(value: &str) -> Result<Authority, RuntimeError> {
+fn forwarded_authority(value: &str) -> Result<Authority, ForwardedHeaderError> {
     let authority = single(value, ForwardedHeader::Host)?
         .parse::<Authority>()
-        .map_err(|_| projection_error("invalid x-forwarded-host header"))?;
+        .map_err(|_| ForwardedHeaderError::new("invalid x-forwarded-host header"))?;
 
     if authority.as_str().contains('@') {
-        return Err(projection_error("x-forwarded-host header carries userinfo"));
+        return Err(ForwardedHeaderError::new(
+            "x-forwarded-host header carries userinfo",
+        ));
     }
 
     Ok(authority)
@@ -474,19 +493,19 @@ fn projected_authority_with_port(
     headers: &HeaderMap,
     authority: &Option<Authority>,
     port: u16,
-) -> Result<Authority, RuntimeError> {
+) -> Result<Authority, ForwardedHeaderError> {
     let projected = if let Some(projected) = authority.as_ref() {
         projected.clone()
     } else {
         headers
             .get(HOST)
             .ok_or_else(|| {
-                projection_error("x-forwarded-port requires an authority or host header")
+                ForwardedHeaderError::new("x-forwarded-port requires an authority or host header")
             })?
             .to_str()
-            .map_err(|_| projection_error("invalid host header"))?
+            .map_err(|_| ForwardedHeaderError::new("invalid host header"))?
             .parse::<Authority>()
-            .map_err(|_| projection_error("invalid host header"))?
+            .map_err(|_| ForwardedHeaderError::new("invalid host header"))?
     };
     let host = projected.host();
     let host_and_port = if host.starts_with('[') || !host.contains(':') {
@@ -497,16 +516,16 @@ fn projected_authority_with_port(
 
     host_and_port
         .parse::<Authority>()
-        .map_err(|_| projection_error("invalid projected authority"))
+        .map_err(|_| ForwardedHeaderError::new("invalid projected authority"))
 }
 
 fn set_authority(
     headers: &mut HeaderMap,
     authority: &mut Option<Authority>,
     projected: Authority,
-) -> Result<(), RuntimeError> {
+) -> Result<(), ForwardedHeaderError> {
     let value = HeaderValue::from_str(projected.as_str())
-        .map_err(|_| projection_error("invalid projected host header"))?;
+        .map_err(|_| ForwardedHeaderError::new("invalid projected host header"))?;
 
     headers.insert(HOST, value);
 
@@ -517,16 +536,23 @@ fn set_authority(
     Ok(())
 }
 
-/// A trusted proxy sent something unparseable.
-///
-/// Reported as invalid data rather than as a client fault: the peer passed the
-/// trust gate, so this is the deployment disagreeing with itself.
-fn projection_error(detail: impl Into<String>) -> RuntimeError {
-    RuntimeError::Io(std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        detail.into(),
-    ))
+/// A trusted proxy sent a header that can't be read.
+#[derive(Debug)]
+pub(crate) struct ForwardedHeaderError(String);
+
+impl ForwardedHeaderError {
+    fn new(detail: impl Into<String>) -> Self {
+        Self(detail.into())
+    }
 }
+
+impl std::fmt::Display for ForwardedHeaderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ForwardedHeaderError {}
 
 #[cfg(test)]
 mod tests {
@@ -761,7 +787,7 @@ mod tests {
             let mut authority = None;
             let mut target_scheme = None;
 
-            let failure = with_port()
+            with_port()
                 .project(
                     &mut headers,
                     &mut connection,
@@ -769,8 +795,6 @@ mod tests {
                     &mut target_scheme,
                 )
                 .expect_err("a trusted malformed header must be refused");
-
-            assert!(matches!(failure, RuntimeError::Io(_)), "{name}: {failure}");
         }
     }
 
@@ -864,7 +888,7 @@ mod tests {
         let mut authority = None;
         let mut target_scheme = None;
 
-        let failure = standard()
+        standard()
             .project(
                 &mut headers,
                 &mut connection,
@@ -873,11 +897,37 @@ mod tests {
             )
             .expect_err("userinfo must be refused");
 
-        assert!(matches!(failure, RuntimeError::Io(_)), "{failure}");
         assert_eq!(
             headers[HOST], "direct.test",
             "a refused projection leaves the request as it arrived"
         );
+    }
+
+    /// A proxy that adds its own line leaves the client's line above it.
+    #[test]
+    fn repeated_forwarded_for_lines_are_one_list() {
+        for (lines, client) in [
+            (["1.2.3.4", "203.0.113.10"], "203.0.113.10"),
+            (["1.2.3.4, 203.0.113.10", "127.0.0.1"], "203.0.113.10"),
+            (["1.2.3.4", "203.0.113.10:51320"], "203.0.113.10"),
+            (["1.2.3.4", "[2001:db8::7]:51320"], "2001:db8::7"),
+        ] {
+            let mut headers = HeaderMap::new();
+            for line in lines {
+                headers.append("x-forwarded-for", HeaderValue::from_static(line));
+            }
+            let mut connection = Some(peer());
+
+            standard()
+                .project(&mut headers, &mut connection, &mut None, &mut None)
+                .expect("a list over two lines");
+
+            assert_eq!(
+                connection.expect("connection").remote_addr().ip(),
+                client.parse::<IpAddr>().expect("client address"),
+                "{lines:?}"
+            );
+        }
     }
 
     /// A repeated field line means one of the two lines is the client's.
@@ -885,13 +935,13 @@ mod tests {
     fn a_repeated_forwarded_header_is_refused() {
         let mut headers = HeaderMap::new();
         headers.insert("host", HeaderValue::from_static("direct.test"));
-        headers.append("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
-        headers.append("x-forwarded-for", HeaderValue::from_static("203.0.113.10"));
+        headers.append("x-forwarded-proto", HeaderValue::from_static("http"));
+        headers.append("x-forwarded-proto", HeaderValue::from_static("https"));
         let mut connection = Some(peer());
         let mut authority = None;
         let mut target_scheme = None;
 
-        let failure = standard()
+        standard()
             .project(
                 &mut headers,
                 &mut connection,
@@ -899,8 +949,6 @@ mod tests {
                 &mut target_scheme,
             )
             .expect_err("a repeated forwarded header must be refused");
-
-        assert!(matches!(failure, RuntimeError::Io(_)), "{failure}");
     }
 
     /// The single-value headers refuse a list rather than picking from it.
@@ -925,7 +973,7 @@ mod tests {
             let mut authority = None;
             let mut target_scheme = None;
 
-            let failure = with_port()
+            with_port()
                 .project(
                     &mut headers,
                     &mut connection,
@@ -933,8 +981,6 @@ mod tests {
                     &mut target_scheme,
                 )
                 .expect_err("a list in a single-value header must be refused");
-
-            assert!(matches!(failure, RuntimeError::Io(_)), "{name}: {failure}");
         }
     }
 

@@ -56,6 +56,7 @@ use crate::write_deadline::WriteDeadlineListener;
 use crate::{
     AdmissionError, HostSnapshot, PhpPlan, RequestOutcome, RequestRoute, RouterDecline,
     RuntimeAdapter, RuntimeError, ServePlan, ServeRequest, SharedHostRuntime, StaticPlan,
+    TrustedProxies,
 };
 use ripht_php_protocol::{DEFAULT_RESPONSE_BUFFER_LIMIT, WorkerControlAction, WorkerResponseFrame};
 

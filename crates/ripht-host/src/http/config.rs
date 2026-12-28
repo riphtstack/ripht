@@ -18,6 +18,8 @@ pub type StatusBody = Arc<dyn Fn(&HostSnapshot) -> serde_json::Value + Send + Sy
 ///   for all of them together ([`Self::response_buffer_budget`]).
 /// - Optional built-in status endpoint ([`Self::with_status_path`], [`Self::status_body`]).
 /// - Optional held Server-Sent Events streams ([`Self::held_streams`]).
+/// - Reverse proxies that name the client in `X-Forwarded-*` headers
+///   ([`Self::trusted_proxies`]).
 ///
 /// # Examples
 ///
@@ -42,6 +44,7 @@ pub struct HostRouterConfig {
     pub(super) status_path: Option<String>,
     pub(super) status_body: Option<StatusBody>,
     pub(super) held_streams: Option<HeldStreams>,
+    pub(super) trusted_proxies: TrustedProxies,
 }
 
 impl std::fmt::Debug for HostRouterConfig {
@@ -56,6 +59,7 @@ impl std::fmt::Debug for HostRouterConfig {
             .field("status_path", &self.status_path)
             .field("status_body", &self.status_body.as_ref().map(|_| "custom"))
             .field("held_streams", &self.held_streams)
+            .field("trusted_proxies", &self.trusted_proxies)
             .finish()
     }
 }
@@ -75,6 +79,7 @@ impl HostRouterConfig {
             status_path: None,
             status_body: None,
             held_streams: None,
+            trusted_proxies: TrustedProxies::default(),
         }
     }
 
@@ -168,6 +173,20 @@ impl HostRouterConfig {
     pub fn held_streams(mut self, limits: HeldStreams) -> Self {
         self.held_streams = Some(limits);
 
+        self
+    }
+
+    /// Sets the reverse proxies whose `X-Forwarded-*` headers are believed
+    /// (default: none).
+    ///
+    /// For a request from one of them, PHP sees the client the headers name in
+    /// `REMOTE_ADDR`, `HTTPS` and `HTTP_HOST` instead of the proxy. A header
+    /// that can't be read, such as `X-Forwarded-Proto: gopher`, gets
+    /// `400 Bad Request`, because the request would otherwise count as the
+    /// proxy's own.
+    #[must_use]
+    pub fn trusted_proxies(mut self, proxies: TrustedProxies) -> Self {
+        self.trusted_proxies = proxies;
         self
     }
 
@@ -278,6 +297,7 @@ pub(super) struct HostRouterState<I, P, F> {
     pub(super) response_buffer_budget: Arc<ByteBudget>,
     pub(super) status_body: Option<StatusBody>,
     pub(super) streams: StreamGrants,
+    pub(super) trusted_proxies: Arc<TrustedProxies>,
 }
 
 /// What a server does with a `Ripht-Stream` grant: hold it on the hub, or, with
@@ -318,6 +338,7 @@ impl<I, P, F: Clone> Clone for HostRouterState<I, P, F> {
             response_buffer_budget: self.response_buffer_budget.clone(),
             status_body: self.status_body.clone(),
             streams: self.streams.clone(),
+            trusted_proxies: self.trusted_proxies.clone(),
         }
     }
 }

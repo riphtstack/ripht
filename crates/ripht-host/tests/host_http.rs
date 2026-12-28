@@ -11,10 +11,11 @@ use std::thread;
 use std::time::Duration;
 
 use ripht_host::{
-    DynamicRequest, HostFact, HostRouterConfig, HostRuntime, PhpRequestPayload, PhpResponseEvent,
-    PoolConfig, ProcessModel, RequestCompletion, RequestTrace, ResolverConfig, RestartPolicy,
-    RuntimeAdapter, RuntimeError, ServeResolver, ServerBuilder, ShutdownRequest, TracePatterns,
-    WorkerCommand, WorkerCount, host_router, project_request, serve_router,
+    DynamicRequest, ForwardedHeader, HostFact, HostRouterConfig, HostRuntime, PhpRequestPayload,
+    PhpResponseEvent, PoolConfig, ProcessModel, ProxyNetwork, RequestCompletion, RequestTrace,
+    ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver, ServerBuilder,
+    ShutdownRequest, TracePatterns, TrustedProxies, WorkerCommand, WorkerCount, host_router,
+    project_request, serve_router,
 };
 use ripht_php_worker::{
     HostDecision, HostPhase, HostStatusFacts, HostWorkerCounts, PhpRequestFrame, ProtocolError,
@@ -2521,6 +2522,7 @@ async fn slow_sse_reader_backpressures_the_worker_pipe() {
 
 async fn request_frame_server(
     runtime: Arc<HostRuntime<TestInit, PhpRequestPayload>>,
+    trusted_proxies: TrustedProxies,
 ) -> (
     std::net::SocketAddr,
     oneshot::Sender<()>,
@@ -2529,7 +2531,8 @@ async fn request_frame_server(
     let router = host_router(
         runtime,
         || RequestFrameAdapter(Vec::new()),
-        HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("body limit")),
+        HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("body limit"))
+            .trusted_proxies(trusted_proxies),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -2559,7 +2562,8 @@ async fn real_tcp_request_projects_listener_and_resolver_facts() {
         .await
         .expect("runtime"),
     );
-    let (address, shutdown, task) = request_frame_server(Arc::clone(&runtime)).await;
+    let (address, shutdown, task) =
+        request_frame_server(Arc::clone(&runtime), TrustedProxies::default()).await;
 
     let response = raw_request(
         address,
@@ -2603,6 +2607,64 @@ async fn real_tcp_request_projects_listener_and_resolver_facts() {
 }
 
 #[tokio::test]
+async fn a_trusted_proxys_headers_name_the_client() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let loopback = ProxyNetwork::new([127, 0, 0, 0].into(), 8).expect("proxy network");
+    let trusted = TrustedProxies::new([loopback], [ForwardedHeader::For, ForwardedHeader::Proto]);
+
+    for (proxies, client, tls) in [
+        (TrustedProxies::default(), "127.0.0.1", false),
+        (trusted.clone(), "203.0.113.9", true),
+    ] {
+        let runtime = Arc::new(
+            start_runtime(
+                config(1, 1, Duration::from_secs(1)),
+                vec![command(&marker)],
+                TestInit {
+                    application: "request-map",
+                },
+                resolver(&temp),
+            )
+            .await
+            .expect("runtime"),
+        );
+        let (address, shutdown, task) =
+            request_frame_server(Arc::clone(&runtime), proxies.clone()).await;
+
+        let response = raw_request(
+            address,
+            "GET /users HTTP/1.1\r\nHost: example.test\r\nX-Forwarded-For: 198.51.100.1, 203.0.113.9\r\nX-Forwarded-Proto: https\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let (_, body) = response.split_once("\r\n\r\n").expect("HTTP response body");
+        let frame: PhpRequestFrame = serde_json::from_str(body).expect("request frame response");
+        let connection = frame.connection().expect("connection metadata");
+        assert_eq!(connection.remote_addr().ip().to_string(), client);
+        assert_eq!(connection.is_tls(), tls);
+
+        let unreadable = raw_request(
+            address,
+            "GET /users HTTP/1.1\r\nHost: example.test\r\nX-Forwarded-Proto: gopher\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        if proxies.is_empty() {
+            assert!(unreadable.starts_with("HTTP/1.1 200"), "{unreadable}");
+        } else {
+            assert!(unreadable.starts_with("HTTP/1.1 400"), "{unreadable}");
+            assert!(unreadable.ends_with("invalid x-forwarded-proto header\n"));
+        }
+
+        shutdown.send(()).expect("server shutdown");
+        task.await.expect("server task").expect("server");
+        runtime
+            .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+            .await
+            .expect("runtime shutdown");
+    }
+}
+
+#[tokio::test]
 async fn chunked_transfer_coding_is_consumed_before_worker_projection() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
@@ -2618,7 +2680,8 @@ async fn chunked_transfer_coding_is_consumed_before_worker_projection() {
         .await
         .expect("runtime"),
     );
-    let (address, shutdown, task) = request_frame_server(Arc::clone(&runtime)).await;
+    let (address, shutdown, task) =
+        request_frame_server(Arc::clone(&runtime), TrustedProxies::default()).await;
 
     let chunked = raw_request(
         address,

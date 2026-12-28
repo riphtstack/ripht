@@ -61,6 +61,7 @@ where
         response_buffer_budget,
         status_body: config.status_body.clone(),
         streams,
+        trusted_proxies: Arc::new(config.trusted_proxies),
     };
     let mut router =
         Router::<HostRouterState<I, P, F>>::new().fallback(route_host_request::<I, P, F, A>);
@@ -162,9 +163,9 @@ where
     parts.headers.remove(TRANSFER_ENCODING);
     let method = parts.method.clone();
     let version = parts.version;
-    let authority = parts.uri.authority().cloned();
-    let target_scheme = parts.uri.scheme().cloned();
-    let connection = parts
+    let mut authority = parts.uri.authority().cloned();
+    let mut target_scheme = parts.uri.scheme().cloned();
+    let mut connection = parts
         .extensions
         .get::<ConnectInfo<Connection>>()
         .and_then(|facts| facts.0.metadata());
@@ -205,6 +206,19 @@ where
         observer.record_failure(error.outcome());
         observer.mark_dispatch_terminal(None);
         return finalize_response(is_head, error.response(), observer);
+    }
+    if let Err(error) = state.trusted_proxies.project(
+        &mut parts.headers,
+        &mut connection,
+        &mut authority,
+        &mut target_scheme,
+    ) {
+        discard_unread_body(body, &parts.headers);
+        observer.set_route(RequestRoute::RequestError);
+        observer.mark_rejected();
+        observer.mark_dispatch_terminal(None);
+        let response = text_response(StatusCode::BAD_REQUEST, format!("{error}\n"));
+        return finalize_response(is_head, response, observer);
     }
 
     let plan = state.runtime.resolve(&serve_request);
