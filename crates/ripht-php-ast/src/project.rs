@@ -26,8 +26,8 @@ use super::{
     parse_project_file, project_file_tokens, source_fingerprint,
 };
 
-/// Reading `1 . 1 . 1` calls one function per operator, so a file of long expressions needs more than
-/// the 2 MiB a thread gets by default.
+/// Reading `1 . 1 . 1` calls a function per operator, so a file with a long expression needs more
+/// than the 2 MiB a thread gets by default.
 const PARSER_STACK_BYTES: usize = 16 << 20;
 
 #[derive(Clone, Debug)]
