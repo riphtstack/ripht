@@ -2134,20 +2134,20 @@ async fn sse_flush_order_is_incremental_and_response_end_precedes_request_done()
     );
     wait_for_worker_idle(runtime.as_ref()).await;
 
-    let response = tokio::spawn(request(address, "/response-end-barrier"));
-    wait_for_marker(&marker, "response_end").await;
-    let completed = tokio::time::timeout(Duration::from_secs(1), response)
-        .await
-        .expect("HTTP response closes at response_end")
-        .expect("request task");
-    assert!(completed.starts_with("HTTP/1.1 200"));
-    assert_eq!(
-        runtime.snapshot().expect("host snapshot").workers()[0].state,
-        ripht_host::WorkerState::Leased
-    );
-    assert_eq!(runtime.snapshot().expect("host snapshot").queued(), 0);
-    std::fs::write(format!("{}.done", marker.display()), "done").expect("done signal");
-    wait_for_worker_idle(runtime.as_ref()).await;
+    for path in ["/response-end-barrier", "/sse-end-barrier"] {
+        let completed = tokio::time::timeout(Duration::from_secs(1), request(address, path))
+            .await
+            .unwrap_or_else(|_| panic!("{path} is still open after response_end"));
+        assert!(completed.starts_with("HTTP/1.1 200"));
+        assert_eq!(
+            runtime.snapshot().expect("host snapshot").workers()[0].state,
+            ripht_host::WorkerState::Leased
+        );
+        assert_eq!(runtime.snapshot().expect("host snapshot").queued(), 0);
+        signal_marker(&marker, "done");
+        wait_for_worker_idle(runtime.as_ref()).await;
+        std::fs::remove_file(format!("{}.done", marker.display())).expect("clear the signal");
+    }
 
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task").expect("server");

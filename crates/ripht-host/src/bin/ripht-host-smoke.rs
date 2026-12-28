@@ -1134,6 +1134,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/status-204" => (204, vec![("content-length".to_string(), "0".to_string())]),
             "/status-205" => (205, vec![("content-length".to_string(), "9".to_string())]),
             "/status-304" => (304, vec![("content-length".to_string(), "42".to_string())]),
+            "/sse-end-barrier" => (
+                200,
+                vec![("content-type".to_string(), "text/event-stream".to_string())],
+            ),
             "/status-404" => (404, Vec::new()),
             "/status-500" => (500, Vec::new()),
             "/status-mismatch" => (200, Vec::new()),
@@ -1175,7 +1179,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 identity,
             },
         )?;
-        if path == "/response-end-barrier" {
+        if matches!(path, "/response-end-barrier" | "/sse-end-barrier") {
             marker_event(marker.as_ref(), "response_end")?;
             wait_for_signal(marker.as_ref(), "done")?;
         }

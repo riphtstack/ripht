@@ -828,8 +828,11 @@ async fn pump_streaming_response<A>(
             WorkerResponseFrame::Body { .. } | WorkerResponseFrame::Flush { .. } => {}
             WorkerResponseFrame::ResponseEnd { .. } => {
                 response_ended = true;
-                if let Some(hold) = hold.take() {
-                    tokio::spawn(hold.serve(body_tx));
+                match hold.take() {
+                    Some(hold) => {
+                        tokio::spawn(hold.serve(body_tx));
+                    }
+                    None => drop(body_tx),
                 }
                 break;
             }
