@@ -70,7 +70,7 @@ where
         Router::<HostRouterState<I, P, F>>::new().fallback(route_host_request::<I, P, F, A>);
 
     if let Some(path) = status_path {
-        router = router.route(&path, axum::routing::get(host_status::<I, P, F>));
+        router = router.route(&path, axum::routing::any(host_status::<I, P, F>));
     }
 
     router.with_state(state)
@@ -85,17 +85,28 @@ where
     P: Serialize + Send + Sync + 'static,
     F: Clone + Send + Sync + 'static,
 {
-    let is_head = request.method() == Method::HEAD;
+    let (parts, body) = request.into_parts();
+    let is_head = parts.method == Method::HEAD;
     let request_id = match state.runtime.next_request_id() {
         Ok(request_id) => request_id,
         Err(error) => return runtime_error_response(error),
     };
     let observer = AccessObserver::new(
         request_id,
-        request.method().as_str(),
-        request.uri().path(),
+        parts.method.as_str(),
+        parts.uri.path(),
         state.runtime.fact_publisher(),
     );
+    discard_unread_body(body, &parts.headers).await;
+    if !is_head && parts.method != Method::GET {
+        observer.set_route(RequestRoute::MethodNotAllowed);
+        observer.mark_dispatch_terminal(None);
+        let mut response = text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n");
+        response
+            .headers_mut()
+            .insert(ALLOW, HeaderValue::from_static("GET, HEAD"));
+        return finalize_response(is_head, response, observer);
+    }
     observer.set_route(RequestRoute::Status);
     let (response_status, body) = match state.runtime.snapshot() {
         Ok(snapshot) => {

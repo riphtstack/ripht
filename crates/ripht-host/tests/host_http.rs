@@ -3943,6 +3943,12 @@ async fn every_request_body_leaves_its_connection_ready_for_the_next_request() {
             vec![b'x'; 4 * limit],
             405,
         ),
+        (
+            "/_ripht/status",
+            "Content-Length: 4194304",
+            vec![b'x'; 4 * limit],
+            405,
+        ),
     ] {
         let case = format!("{path} {fields}");
         let mut stream = tokio::net::TcpStream::connect(address)
@@ -3982,6 +3988,11 @@ async fn every_request_body_leaves_its_connection_ready_for_the_next_request() {
         );
         wait_for_worker_idle(runtime.as_ref()).await;
     }
+    wait_for_completion("/_ripht/status", |completion| {
+        completion.status_code == 405
+            && completion.route == ripht_host::RequestRoute::MethodNotAllowed
+    })
+    .await;
 
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task").expect("server");
@@ -4012,7 +4023,11 @@ async fn an_expected_body_nothing_reads_is_refused_unsent() {
     );
     let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
 
-    for (path, length, status) in [("/upload", 4 * 1024 * 1024, 413), ("/asset.txt", 5, 405)] {
+    for (path, length, status) in [
+        ("/upload", 4 * 1024 * 1024, 413),
+        ("/asset.txt", 5, 405),
+        ("/_ripht/status", 5, 405),
+    ] {
         let request = format!(
             "POST {path} HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: {length}\r\n\r\n"
         );
