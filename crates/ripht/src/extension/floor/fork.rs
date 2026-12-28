@@ -41,6 +41,7 @@ use super::children;
 use super::mac::{self, FingerprintSecret, FingerprintState};
 use super::process;
 use super::reactor::Reactor;
+use crate::command::stdout::ChunkStdout;
 use crate::extension::RegisteredExtensions;
 
 #[cfg(feature = "serve")]
@@ -1097,19 +1098,29 @@ fn boot_child(
     Ok(run_boot_php(&preamble.program, handle, told.spare))
 }
 
-/// Runs the boot PHP and returns the process exit status. PHP output goes straight
-/// to the inherited stdout, flushed per chunk, because the child entry may end the
-/// process without returning.
+/// Runs the boot PHP and returns the process exit status. Each piece of PHP output
+/// reaches the inherited stdout before PHP goes on, because the child entry may end
+/// the process without returning. The task answers over its socket, so it goes on
+/// when nobody reads its stdout any more.
 fn run_boot_php(program: &Program, handle: u64, spare: bool) -> i32 {
     let command = CliRequest::new()
         .env(CHILD_HANDLE_ENV, handle.to_string())
         .build_inline(boot_code(program, spare));
 
-    let executed = Engine::execute_cli_streaming(command, |chunk| {
-        let mut stdout = io::stdout().lock();
-
-        let _ = stdout.write_all(chunk);
-        let _ = stdout.flush();
+    let mut stdout = ChunkStdout::new().ok();
+    let executed = Engine::execute_cli_streaming(command, move |chunk| {
+        let written = stdout
+            .as_mut()
+            .map_or(Ok(()), |stdout| stdout.write_all(chunk));
+        if let Err(error) = written {
+            stdout = None;
+            if error.kind() != io::ErrorKind::BrokenPipe {
+                let _ = writeln!(
+                    io::stderr(),
+                    "ripht: the rest of a PHP child's output is lost: {error}"
+                );
+            }
+        }
     });
 
     match executed {

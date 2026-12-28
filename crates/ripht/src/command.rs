@@ -38,7 +38,7 @@
 //! ```
 
 mod getopt;
-mod stdout;
+pub(crate) mod stdout;
 
 use std::borrow::Cow;
 use std::cell::RefCell;

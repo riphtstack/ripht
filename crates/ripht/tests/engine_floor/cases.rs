@@ -200,6 +200,11 @@ const CASES: &[Case] = &[
     ),
     #[cfg(unix)]
     (
+        "a_child_loses_no_output_to_a_slow_reader",
+        a_child_loses_no_output_to_a_slow_reader,
+    ),
+    #[cfg(unix)]
+    (
         "a_process_a_preload_script_starts_holds_no_socket",
         a_process_a_preload_script_starts_holds_no_socket,
     ),
@@ -800,7 +805,7 @@ fn crafted_preamble(autoload: &Path, entries: &[(&str, &str)]) -> Result<Vec<u8>
 /// closes the parent end so the child sees EOF after it.
 #[cfg(unix)]
 fn spawn_crafted_child(preamble: &[u8]) -> Result<Finished, Box<dyn Error>> {
-    let (child, parent) = start_crafted_child(preamble)?;
+    let (child, parent) = start_crafted_child(preamble, Stdio::piped())?;
 
     drop(parent);
 
@@ -809,7 +814,10 @@ fn spawn_crafted_child(preamble: &[u8]) -> Result<Finished, Box<dyn Error>> {
 
 /// Starts the child of [`spawn_crafted_child`] and returns the parent's end open.
 #[cfg(unix)]
-fn start_crafted_child(preamble: &[u8]) -> Result<(Child, UnixStream), Box<dyn Error>> {
+fn start_crafted_child(
+    preamble: &[u8],
+    stdout: Stdio,
+) -> Result<(Child, UnixStream), Box<dyn Error>> {
     use std::io::Write;
 
     let (mut parent, child_end) = UnixStream::pair()?;
@@ -821,7 +829,7 @@ fn start_crafted_child(preamble: &[u8]) -> Result<(Child, UnixStream), Box<dyn E
         .env("RIPHT_CHILD_PROCESS", "1")
         .env("RIPHT_CHILD_FD", child_end.as_raw_fd().to_string())
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(stdout)
         .stderr(Stdio::piped())
         .spawn()?;
 
@@ -1458,7 +1466,7 @@ fn a_process_a_preload_script_starts_holds_no_socket(_process: EngineProcess) ->
             ("opcache.preload_user", "root"),
         ],
     )?;
-    let (child, mut parent) = start_crafted_child(&preamble)?;
+    let (child, mut parent) = start_crafted_child(&preamble, Stdio::piped())?;
     // macOS refuses the option once the child has closed its end.
     parent.set_read_timeout(Some(Duration::from_secs(2)))?;
     let (status, _, stderr) = wait_bounded(child, CASE_BOUND)?;
@@ -1480,6 +1488,43 @@ fn a_process_a_preload_script_starts_holds_no_socket(_process: EngineProcess) ->
     })?;
     ensure(matches!(read, Ok(0)), || {
         format!("the parent read no end-of-file: {read:?}")
+    })
+}
+
+/// A child shares its parent's stdout, which a stream handle can have made
+/// non-blocking. The child then waits for a slow reader and loses no output.
+#[cfg(unix)]
+fn a_child_loses_no_output_to_a_slow_reader(_process: EngineProcess) -> CaseResult {
+    const LENGTH: usize = 1_000_000;
+
+    let directory = tempfile::tempdir()?;
+    let autoload = directory.path().join("autoload.php");
+    fs::write(
+        &autoload,
+        format!(
+            "<?php namespace TestChild; final class Entry {{ public static function main(): int {{ echo str_repeat(\"line\\n\", {}); return 0; }} }}",
+            LENGTH / 5
+        ),
+    )?;
+    let (mut reader, writer) = std::io::pipe()?;
+    // SAFETY: F_SETFL only sets the status flags of a pipe this case owns.
+    if unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let (child, parent) = start_crafted_child(&crafted_preamble(&autoload, &[])?, writer.into())?;
+    // The pipe is full by now.
+    std::thread::sleep(Duration::from_millis(500));
+    let mut output = Vec::new();
+    reader.read_to_end(&mut output)?;
+    drop(parent);
+    let (status, _, stderr) = wait_bounded(child, CASE_BOUND)?;
+
+    ensure(output.len() == LENGTH && status == Some(0), || {
+        format!(
+            "{} of {LENGTH} bytes arrived; exit {status:?}; stderr {}",
+            output.len(),
+            String::from_utf8_lossy(&stderr)
+        )
     })
 }
 
