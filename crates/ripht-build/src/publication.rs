@@ -2653,10 +2653,10 @@ fn read_directory_names(
     Ok(names)
 }
 
-/// The entries of one of the store's folders, each list in byte order.
+/// The entries of one of the store's directories, each list in byte order.
 #[derive(Default)]
 struct ManagedEntries {
-    /// Directories that carry the store's prefix for the folder.
+    /// Directories whose prefix says that the store made them.
     created: Vec<OsString>,
 
     /// Every other entry, such as the `.DS_Store` that Finder writes.

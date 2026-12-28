@@ -274,7 +274,7 @@ pub enum StaticPhpCliSourceError {
     },
     /// The checkout export does not match the pinned Git archive.
     #[error(
-        "Git exports other files from the static-php-cli checkout at '{}' than Ripht uses: SHA-256 {found} instead of {SOURCE_SHA256}. Clone static-php-cli into a new folder.",
+        "Git exports other files from the static-php-cli checkout at '{}' than Ripht uses: SHA-256 {found} instead of {SOURCE_SHA256}. Clone static-php-cli into a new directory.",
         .checkout.display()
     )]
     Digest {

@@ -207,7 +207,7 @@ pub fn selection_diagnostic(error: &io::Error, target_os: &str) -> String {
 /// # Errors
 ///
 /// Returns an `io::Error` if any path environment variable is relative,
-/// [`STORE_ENV`] doesn't name an existing folder, a config or build-store file
+/// [`STORE_ENV`] doesn't name an existing directory, a config or build-store file
 /// is unreadable or malformed, `[php] build` is `"builtin"`, or the requested
 /// build is not installed.
 pub fn managed_php_prefix(
@@ -338,7 +338,7 @@ fn store_path(
             Ok(entry) if entry.is_dir() => Ok(Some(store)),
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(at_path(&store, error)),
             _ => Err(invalid(format!(
-                "{STORE_ENV} must name an existing folder: {}",
+                "{STORE_ENV} must name an existing directory: {}",
                 store.display()
             ))),
         };

@@ -248,14 +248,15 @@ where
         }
     }
 
-    let stages = managed_folder(&root_dir, root, STAGING_DIRECTORY, STAGE_PREFIX)?;
-    let transactions = managed_folder(&root_dir, root, TRANSACTIONS_DIRECTORY, TRANSACTION_PREFIX)?;
+    let stages = managed_directory(&root_dir, root, STAGING_DIRECTORY, STAGE_PREFIX)?;
+    let transactions =
+        managed_directory(&root_dir, root, TRANSACTIONS_DIRECTORY, TRANSACTION_PREFIX)?;
 
-    for (folder, others) in [
+    for (directory, others) in [
         (STAGING_DIRECTORY, &stages.others),
         (TRANSACTIONS_DIRECTORY, &transactions.others),
     ] {
-        unrecognized.extend(others.iter().map(|name| store_relative(folder, name)));
+        unrecognized.extend(others.iter().map(|name| store_relative(directory, name)));
     }
 
     Ok(BuildStoreListing {
@@ -304,16 +305,16 @@ where
     })
 }
 
-/// The entries of `<root>/<folder>`, none when the folder does not exist.
-pub(super) fn managed_folder(
+/// The entries of `<root>/<name>`, none when the directory does not exist.
+pub(super) fn managed_directory(
     root_dir: &Dir,
     root: &Path,
-    folder: &str,
+    name: &str,
     prefix: &str,
 ) -> Result<ManagedEntries, BuildPublicationStoreError> {
-    let path = root.join(folder);
+    let path = root.join(name);
 
-    match open_optional_child(root_dir, folder, &path)? {
+    match open_optional_child(root_dir, name, &path)? {
         Some(directory) => managed_entries(&directory, &path, prefix),
         None => Ok(ManagedEntries::default()),
     }
@@ -324,6 +325,6 @@ pub(super) fn parse_generation_name(name: &OsStr) -> Option<BuildId> {
     BuildId::parse(name.to_str()?.to_owned()).ok()
 }
 
-fn store_relative(folder: &str, name: &OsStr) -> String {
-    format!("{folder}/{}", name.to_string_lossy())
+fn store_relative(directory: &str, name: &OsStr) -> String {
+    format!("{directory}/{}", name.to_string_lossy())
 }

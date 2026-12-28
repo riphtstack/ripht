@@ -34,7 +34,7 @@ use super::lease::{ensure_local_filesystem, is_not_found};
 use super::named::{read_names, read_selection};
 use super::publishing::{identity_validator, publication_error};
 use super::reader::{
-    RETIRED_PREFIX, classify_generation, managed_folder, open_optional_child, open_root,
+    RETIRED_PREFIX, classify_generation, managed_directory, open_optional_child, open_root,
     parse_generation_name, read_pointer_view,
 };
 use super::store::{
@@ -122,7 +122,7 @@ where
         )
     };
     let pending_transactions = if dry_run {
-        managed_folder(&root_dir, root, TRANSACTIONS_DIRECTORY, TRANSACTION_PREFIX)?
+        managed_directory(&root_dir, root, TRANSACTIONS_DIRECTORY, TRANSACTION_PREFIX)?
             .created
             .len()
     } else {

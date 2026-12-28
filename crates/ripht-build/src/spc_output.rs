@@ -56,14 +56,14 @@ pub fn read_static_php_cli_output(
         &workspace_directory,
         "buildroot".as_ref(),
         &buildroot_path,
-        workspace_folder_snapshot,
+        workspace_directory_snapshot,
     )?;
     let downloads_path = workspace.join("downloads");
     let (downloads, downloads_snapshot) = open_verified_directory(
         &workspace_directory,
         "downloads".as_ref(),
         &downloads_path,
-        workspace_folder_snapshot,
+        workspace_directory_snapshot,
     )?;
     let manifest_path = buildroot_path.join("build-manifest.json");
     let cache_path = downloads_path.join(".cache.json");
@@ -281,7 +281,7 @@ pub fn read_static_php_cli_output(
         &buildroot_path,
         &buildroot,
         &buildroot_snapshot,
-        workspace_folder_snapshot,
+        workspace_directory_snapshot,
     )?;
     verify_opened_directory(
         &workspace_directory,
@@ -289,7 +289,7 @@ pub fn read_static_php_cli_output(
         &downloads_path,
         &downloads,
         &downloads_snapshot,
-        workspace_folder_snapshot,
+        workspace_directory_snapshot,
     )?;
     verify_ambient_directory(workspace, &workspace_directory, &workspace_snapshot)?;
 
@@ -978,9 +978,9 @@ struct DirectoryArtifactIdentity {
 }
 
 /// The snapshot of the workspace, `buildroot` or `downloads`. They stay open while
-/// every download is hashed, and a backup that puts back the times of a folder it
+/// every download is hashed, and a backup that puts back the times of a directory it
 /// has read moves the change time.
-fn workspace_folder_snapshot(metadata: &CapMetadata) -> FileSnapshot {
+fn workspace_directory_snapshot(metadata: &CapMetadata) -> FileSnapshot {
     cap_snapshot(metadata).without_change_time()
 }
 
@@ -1009,7 +1009,7 @@ fn verify_ambient_directory(
     let current = symlink_metadata(path).map_err(|source| io_error("inspect", path, source))?;
     if current.file_type().is_symlink()
         || !current.is_dir()
-        || workspace_folder_snapshot(&opened) != *expected
+        || workspace_directory_snapshot(&opened) != *expected
         || snapshot(&current).without_change_time() != *expected
     {
         return Err(StaticPhpCliOutputReadError::UnsafePath {

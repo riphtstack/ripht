@@ -137,7 +137,7 @@ mod platform {
 }
 
 /// Resolves the handle's final path to its volume, so a `subst` drive of a
-/// local folder classifies as the local volume it names.
+/// local directory classifies as the local volume it names.
 #[cfg(windows)]
 mod platform {
     use std::fs::File;

@@ -349,7 +349,7 @@ pub enum BuildKeepReason {
 
     /// A lease is held on it.
     ///
-    /// On Windows, another program holding its folder open without sharing
+    /// On Windows, another program holding its directory open without sharing
     /// delete, such as Explorer, also keeps it; a later collection retries.
     Leased,
 
@@ -402,7 +402,7 @@ pub enum CleanLeftoverOutcome {
     /// A lease still holds it, so it stays.
     ///
     /// On Windows, a file in it that is still in use, such as a running
-    /// `worker.exe`, or another program holding its folder open also keeps it;
+    /// `worker.exe`, or another program holding its directory open also keeps it;
     /// a later collection retries.
     Leased,
 
@@ -703,7 +703,7 @@ pub enum BuildStoreError<E> {
     /// changing.
     ///
     /// On Windows, [`BuildStore::remove_name`] also returns it while another
-    /// program holds the build's folder open.
+    /// program holds the build's directory open.
     #[cfg_attr(unix, error("the PHP build is busy"))]
     #[cfg_attr(not(unix), error("the PHP build is in use"))]
     LeaseContended,
@@ -1076,7 +1076,7 @@ where
 
     /// Removes a build name. Collection removes the generation when nothing uses it.
     ///
-    /// On Windows, another program holding the build's folder open without
+    /// On Windows, another program holding the build's directory open without
     /// sharing delete, such as Explorer, refuses the removal as in use.
     pub fn remove_name(&self, name: &BuildName) -> Result<BuildId, BuildStoreError<E>> {
         #[cfg(any(unix, windows))]
@@ -1209,7 +1209,7 @@ where
     /// error. A `current` that is not a pointer to any generation stops it with
     /// [`BuildStoreError::CurrentUnusable`]; [`BuildStore::select`] repairs it.
     ///
-    /// On Windows, another program holding a generation's folder open without
+    /// On Windows, another program holding a generation's directory open without
     /// sharing delete, such as Explorer, keeps it as
     /// [`BuildKeepReason::Leased`], and a retired directory whose files are
     /// still in use, such as a running `worker.exe`, stays for a later
