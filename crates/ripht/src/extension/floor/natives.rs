@@ -239,7 +239,7 @@ static STD_STREAM_ARGINFO: [ArgInfo; 2] = [
 
 /// How long this run may still take: what is left of `max_execution_time` or until
 /// the deadline the host set, whichever ends first. PHP can't interrupt a native
-/// function, so every native that waits stays within it.
+/// function, so each native with a timeout stays within it.
 fn time_remaining(call: &Call<'_>) -> Option<Duration> {
     let deadline = call
         .request_state::<Weak<ExecutionControl>>()
@@ -836,6 +836,9 @@ fn fd_poll(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
 }
 
 /// `ripht_fd_read(int $handle, int $max): array` → `{ok, data}`
+///
+/// A child's handle blocks until its data arrives, and no time limit ends that wait,
+/// so PHP reads after `ripht_fd_poll` reported the handle readable.
 fn fd_read(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
     let handle = handle_arg(call, 1)?;
     let max = call.arg_value(2)?.int()?;
@@ -945,7 +948,8 @@ fn net_connect_result(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpVal
 /// Leases a booted child or starts one on demand. PHP exchanges one task and
 /// reply over the handle and calls `ripht_process_reap` with the pid. A supplied
 /// `timeout_ms` (1 through 3,600,000) counts from this call. When the deadline
-/// kills the child, reaping it returns `timed_out: true`.
+/// kills the child, reaping it returns `timed_out: true`. `ripht_process_reap` waits
+/// until the child ended, and only `timeout_ms` bounds that wait.
 fn process_run(
     facts: &super::ProcessFacts,
     reactor: &Reactor,
