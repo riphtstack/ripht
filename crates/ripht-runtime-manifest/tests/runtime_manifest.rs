@@ -611,6 +611,34 @@ fn prefix_validation_refuses_thread_safe_php() {
 }
 
 #[test]
+fn a_config_header_that_cannot_be_read_is_named() {
+    let (_prefix_dir, prefix) = prefix("config-header");
+    let header = prefix.join("include/php/main/php_config.h");
+    fs::remove_file(&header).unwrap();
+    let missing = ensure_php_prefix(&prefix, "macos", "aarch64", "", never_queried);
+    fs::create_dir(&header).unwrap();
+    let unreadable = ensure_php_prefix(&prefix, "macos", "aarch64", "", never_queried);
+
+    for error in [missing.unwrap_err(), unreadable.unwrap_err()] {
+        assert!(
+            error.starts_with("RIPHT_PHP_CONFIG_HEADER_UNREADABLE")
+                && error.contains(header.to_str().unwrap()),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_config_header_with_text_that_is_not_utf_8_is_still_checked_for_zts() {
+    let (_prefix_dir, prefix) = prefix("zts-latin-1");
+    write_php_config_header_contents(&prefix, b"/* caf\xe9 */\n#define ZTS 1\n");
+
+    let error = ensure_php_prefix(&prefix, "macos", "aarch64", "", never_queried).unwrap_err();
+
+    assert!(error.starts_with("RIPHT_PHP_ZTS_UNSUPPORTED"), "{error}");
+}
+
+#[test]
 fn prefix_validation_refuses_a_release_that_disagrees_with_its_version_id() {
     let (_prefix_dir, prefix) = prefix("version-id-mismatch");
     fs::write(

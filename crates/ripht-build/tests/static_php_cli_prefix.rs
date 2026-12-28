@@ -576,6 +576,33 @@ fn rejects_replaced_compiler_rt_before_copy() {
 
 #[test]
 fn proves_runtime_extensions_and_compiled_configuration() {
+    materialize_configured(
+        "'--with-config-file-path=/etc/ripht/php' '--with-config-file-scan-dir=/etc/ripht/php/conf.d'",
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_longer_configuration_path_is_not_the_requested_one() {
+    let error = materialize_configured(
+        "--with-config-file-path=/etc/ripht/php8 --with-config-file-scan-dir=/etc/ripht/php/conf.d",
+    )
+    .unwrap_err();
+
+    assert!(
+        error.to_string().ends_with(
+            "expected --with-config-file-path=/etc/ripht/php, \
+             found --with-config-file-path=/etc/ripht/php8"
+        ),
+        "{error}"
+    );
+}
+
+/// Materializes a prefix for a recipe that reads its settings from
+/// `/etc/ripht/php`, from a PHP configured with `configure_options`.
+fn materialize_configured(
+    configure_options: &str,
+) -> Result<static_php_cli::Prefix, static_php_cli::PrefixError> {
     let fixture = Fixture::new("-Lplaceholder -lphp -lz");
     let buildroot = fixture.workspace.join("buildroot");
     let config = fs::read_to_string(buildroot.join("bin/php-config")).unwrap();
@@ -585,7 +612,7 @@ fn proves_runtime_extensions_and_compiled_configuration() {
             .replace("-Lplaceholder", &format!("-L{}/lib", buildroot.display()))
             .replace(
                 "configure_options=\"\"",
-                "configure_options=\"--with-config-file-path=/etc/ripht/php --with-config-file-scan-dir=/etc/ripht/php/conf.d\"",
+                &format!("configure_options=\"{configure_options}\""),
             ),
     )
     .unwrap();
@@ -625,7 +652,6 @@ fn proves_runtime_extensions_and_compiled_configuration() {
             compiler_rt_sha256,
         },
     )
-    .unwrap();
 }
 
 /// Materializes a Linux prefix for a PHP `version` whose `bin/php` reports

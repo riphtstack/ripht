@@ -2117,7 +2117,16 @@ fn validate_configuration_layout(
     prefix: &Path,
 ) -> Result<(), StaticPhpCliPrefixError> {
     let script = php_config_script(prefix)?;
-    let options = php_config_literal(&script, "configure_options")?;
+    // The options between single quotes are whole, whatever they contain.
+    let options = php_config_literal(&script, "configure_options")?
+        .split('\'')
+        .enumerate()
+        .flat_map(|(index, text)| match index % 2 {
+            0 => text.split_whitespace().collect(),
+            _ => vec![text],
+        })
+        .collect::<Vec<_>>();
+
     for (flag, expected) in [
         (
             "--with-config-file-path=",
@@ -2130,9 +2139,13 @@ fn validate_configuration_layout(
     ] {
         if let Some(expected) = expected {
             let selection = format!("{flag}{expected}");
-            if !options.contains(&selection) {
+            let found = options.iter().rfind(|option| option.starts_with(flag));
+            if found != Some(&selection.as_str()) {
                 return Err(StaticPhpCliPrefixError::InvalidPhpConfig {
-                    detail: format!("provider output omitted {selection:?}"),
+                    detail: format!(
+                        "expected {selection}, found {}",
+                        found.unwrap_or(&"no such option")
+                    ),
                 });
             }
         }
