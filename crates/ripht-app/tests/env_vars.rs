@@ -199,40 +199,30 @@ D="q\" s\\ d\$ t\t.""#,
 
 #[test]
 fn dotenv_refuses_what_php_refuses_and_names_the_line() {
+    let invalid_name = "expected NAME=value, where NAME uses only letters, digits, '_', and '.'";
     let files = [
+        ("hunter2=b c\n", "the value has a space and needs quotes"),
+        ("A=b hunter2\n", "the value has a space and needs quotes"),
         (
-            "A=b hunter2\n",
-            "A has a space in its value, which needs quotes",
+            "A=\"abc\"hunter2\n",
+            "the value has text after its closing quote",
         ),
-        ("A=\"abc\"hunter2\n", "A has text after its closing quote"),
-        ("A='hunter2''s'\n", "A has text after its closing quote"),
-        ("A=\"hunter2\n", "A has no closing quote"),
-        ("A='hunter2\n", "A has no closing quote"),
+        (
+            "A='hunter2''s'\n",
+            "the value has text after its closing quote",
+        ),
+        ("A=\"hunter2\n", "the value has no closing quote"),
+        ("A='hunter2\n", "the value has no closing quote"),
         (
             "A=\"C:\\Users\\hunter2\"\n",
-            "A has a backslash in double quotes that starts no escape; write \\\\, or use single quotes",
+            "the value has an unknown escape sequence in double quotes; write \\\\, or use single quotes",
         ),
-        ("A=hunter2\0\n", "A has a NUL byte in its value"),
-        (
-            "hunter2 LINE\n",
-            "a line must be NAME=value, with a name of letters, digits, _ and .",
-        ),
-        (
-            "hunter2 NAME=1\n",
-            "a line must be NAME=value, with a name of letters, digits, _ and .",
-        ),
-        (
-            "A-hunter2=1\n",
-            "a line must be NAME=value, with a name of letters, digits, _ and .",
-        ),
-        (
-            "=hunter2\n",
-            "a line must be NAME=value, with a name of letters, digits, _ and .",
-        ),
-        (
-            "export A hunter2=1\n",
-            "a line must be NAME=value, with a name of letters, digits, _ and .",
-        ),
+        ("A=hunter2\0\n", "the value has a NUL byte"),
+        ("hunter2 LINE\n", invalid_name),
+        ("hunter2 NAME=1\n", invalid_name),
+        ("A-hunter2=1\n", invalid_name),
+        ("=hunter2\n", invalid_name),
+        ("export A hunter2=1\n", invalid_name),
     ];
 
     for (line, problem) in files {
