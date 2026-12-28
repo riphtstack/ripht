@@ -8,6 +8,7 @@
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::rc::Rc;
 
 use tempfile::TempDir;
@@ -297,4 +298,47 @@ fn a_closed_reader_stops_phpinfo() {
 
     assert_eq!(result.exit_status(), 255);
     assert_eq!(*chunks.borrow(), 1);
+}
+
+/// Set on the child whose stderr has no reader.
+const NO_STDERR_READER: &str = "RIPHT_TEST_NO_STDERR_READER";
+
+#[test]
+fn a_message_php_logs_is_kept_when_stderr_has_no_reader() {
+    if std::env::var_os(NO_STDERR_READER).is_some() {
+        Engine::start().unwrap();
+        let scratch = Scratch::new("stderr");
+        let result = Engine::execute(cli(
+            &scratch.script("<?php error_log('kept'); echo 'ran on';")
+        ))
+        .unwrap();
+        let messages: Vec<_> = result
+            .messages()
+            .map(|message| message.message.as_str())
+            .collect();
+
+        assert_eq!(messages, ["kept"]);
+        assert_eq!(result.text(), "ran on");
+        assert_eq!(result.callback_panics(), [""; 0]);
+        return;
+    }
+
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_message_php_logs_is_kept_when_stderr_has_no_reader",
+            "--nocapture",
+        ])
+        .env(NO_STDERR_READER, "1")
+        .stderr(writer)
+        .output()
+        .unwrap();
+
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stdout)
+    );
 }

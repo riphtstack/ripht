@@ -26,6 +26,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 use std::ffi::{CStr, CString};
+use std::io::Write as _;
 use std::os::raw::{c_char, c_double, c_int, c_void};
 
 #[cfg(feature = "tracing")]
@@ -516,7 +517,8 @@ pub unsafe extern "C" fn ripht_sapi_log_message(
                 .unwrap_or(false);
 
             if should_log_to_stderr {
-                eprintln!("{msg}");
+                // `eprintln!` panics where stderr has no reader.
+                let _ = writeln!(std::io::stderr(), "{msg}");
             }
 
             let message = ExecutionMessage::from_syslog(syslog_type, msg);

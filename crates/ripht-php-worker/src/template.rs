@@ -24,7 +24,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::error::Error as StdError;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write as _};
 use std::num::NonZeroU32;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -453,7 +453,11 @@ impl Template {
         match self.worker_setup(identity, descriptors) {
             Ok(worker) => worker,
             Err(error) => {
-                eprintln!("ripht worker: forked worker setup failed: {error}");
+                // `eprintln!` panics where stderr has no reader.
+                let _ = writeln!(
+                    io::stderr(),
+                    "ripht worker: forked worker setup failed: {error}"
+                );
                 // SAFETY: ends this forked process without running the
                 // template's exit handlers.
                 unsafe { libc::_exit(1) }
