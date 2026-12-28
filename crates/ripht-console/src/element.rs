@@ -1079,6 +1079,13 @@ mod tests {
                 rows: vec![vec![Text::new("c")]],
                 hidden: 0,
             },
+            Element::Child {
+                text: Text {
+                    text: broken.to_owned(),
+                    muted: false,
+                    spans: Vec::new(),
+                },
+            },
         ];
 
         for element in elements {
