@@ -13,9 +13,9 @@
  *   that path allocates: patterns are parsed at set time into fixed segments and
  *   compared against the engine's own `zend_string` bytes in place.
  *
- *   Functions are keyed by `zend_function*`, never by name. Keying on names
- *   merges every "get" in a framework into one entry -- 1,015 calls across
- *   every container, collection and repository in one measured request.
+ *   Functions are keyed by class and name. A bare name merges the "get" of
+ *   every class into one entry, and a closure's `zend_function` is freed with
+ *   the closure, so another closure can take its address.
  *
  *   Names are copied inside the request. `php_request_shutdown` frees the
  *   op_arrays of non-cached functions, so reading `common.scope` at report time
@@ -269,8 +269,9 @@ void ripht_tracer_set_enabled(int enabled) {
  * neither path reallocates in `rt_begin`.
  */
 typedef struct {
-    const void *key;
-    uint32_t name; /* index into rt_name_table */
+    zend_ulong hash;
+    uint32_t name; /* index into the session's name table */
+    uint8_t used;
 } rt_name_slot;
 
 /* A class the session's type profile names, keyed by its name: a class entry's
@@ -570,53 +571,66 @@ static void rt_session_free(rt_trace_session *session) {
     free(session);
 }
 
-/* Copies the name into this session's arena and returns its table index, or -1
- * when either is full. `Class::method`, because a bare method name is not an
- * identity. */
+/* Whether `stored`, as long as `Class::method` or `function`, spells it. */
+static int rt_name_equals(const char *stored, const zend_string *scope,
+                          const zend_string *method) {
+    if (scope != NULL) {
+        if (memcmp(stored, ZSTR_VAL(scope), ZSTR_LEN(scope)) != 0
+            || memcmp(stored + ZSTR_LEN(scope), "::", 2) != 0) {
+            return 0;
+        }
+        stored += ZSTR_LEN(scope) + 2;
+    }
+    return memcmp(stored, ZSTR_VAL(method), ZSTR_LEN(method)) == 0;
+}
+
+/* The function's index in the session's name table, where its first call copies
+ * `Class::method`, or -1 when the table or the arena is full. */
 static int32_t rt_intern(rt_trace_session *session, const zend_function *func) {
-    size_t index = ((uintptr_t) func >> 4) % session->name_slots;
+    zend_string *scope = func->common.scope != NULL ? func->common.scope->name : NULL;
+    zend_string *method = func->common.function_name;
+    zend_ulong hash = zend_string_hash_val(method)
+                      + (scope != NULL ? 31 * zend_string_hash_val(scope) : 0);
+    size_t need = ZSTR_LEN(method) + (scope != NULL ? ZSTR_LEN(scope) + 2 : 0);
     size_t probe;
 
     for (probe = 0; probe < session->name_slots; probe++) {
-        size_t at = (index + probe) % session->name_slots;
-        rt_name_slot *slot = &session->names[at];
+        rt_name_slot *slot = &session->names[(hash + probe) % session->name_slots];
+        char *out;
 
-        if (slot->key == func) {
-            return (int32_t) slot->name;
+        if (slot->used) {
+            const ripht_trace_name *known = &session->name_table[slot->name];
+
+            if (slot->hash == hash && known->len == need
+                && rt_name_equals(session->name_arena + known->offset, scope, method)) {
+                return (int32_t) slot->name;
+            }
+            continue;
         }
-        if (slot->key == NULL) {
-            const zend_string *scope = func->common.scope != NULL
-                                           ? func->common.scope->name
-                                           : NULL;
-            const zend_string *method = func->common.function_name;
-            size_t need = ZSTR_LEN(method) + (scope != NULL ? ZSTR_LEN(scope) + 2 : 0);
-            char *out;
-
-            if (
+        if (
 #ifdef RIPHT_TRACER_TEST_HOOKS
-                session->name_count >= rt_name_limit ||
+            session->name_count >= rt_name_limit ||
 #endif
-                session->name_count >= session->name_capacity
-                || session->arena_used + need > session->arena_capacity) {
-                return -1;
-            }
-            out = session->name_arena + session->arena_used;
-            if (scope != NULL) {
-                memcpy(out, ZSTR_VAL(scope), ZSTR_LEN(scope));
-                memcpy(out + ZSTR_LEN(scope), "::", 2);
-                memcpy(out + ZSTR_LEN(scope) + 2, ZSTR_VAL(method), ZSTR_LEN(method));
-            } else {
-                memcpy(out, ZSTR_VAL(method), ZSTR_LEN(method));
-            }
-
-            session->name_table[session->name_count].offset = session->arena_used;
-            session->name_table[session->name_count].len = (uint32_t) need;
-            session->arena_used += (uint32_t) need;
-
-            slot->key = func;
-            slot->name = session->name_count;
-            return (int32_t) session->name_count++;
+            session->name_count >= session->name_capacity
+            || session->arena_used + need > session->arena_capacity) {
+            return -1;
         }
+        out = session->name_arena + session->arena_used;
+        if (scope != NULL) {
+            memcpy(out, ZSTR_VAL(scope), ZSTR_LEN(scope));
+            memcpy(out + ZSTR_LEN(scope), "::", 2);
+            out += ZSTR_LEN(scope) + 2;
+        }
+        memcpy(out, ZSTR_VAL(method), ZSTR_LEN(method));
+
+        session->name_table[session->name_count].offset = session->arena_used;
+        session->name_table[session->name_count].len = (uint32_t) need;
+        session->arena_used += (uint32_t) need;
+
+        slot->hash = hash;
+        slot->used = 1;
+        slot->name = session->name_count;
+        return (int32_t) session->name_count++;
     }
     return -1;
 }

@@ -336,8 +336,7 @@ impl FunctionTrace {
     ///
     /// Useful when serializing or streaming a trace prefix so each function
     /// name is sent once and each node references it by index. Entries appear
-    /// in first-seen order and are deduplicated by distinct PHP function
-    /// (so two closures with identical text can have distinct entries).
+    /// in first-seen order.
     #[must_use]
     pub fn interned(&self, count: usize) -> (Vec<Arc<str>>, Vec<u32>) {
         let count = count.min(self.nodes.len());
@@ -812,7 +811,8 @@ impl TypeSet {
 }
 
 /// Aggregated argument and return value types observed for one PHP function
-/// across a [`FunctionTrace`].
+/// across a [`FunctionTrace`]. Closures PHP gives the same name, such as two
+/// declared on one line, share one profile.
 ///
 /// Populated when [`TracePatterns::capture_types`] is `true`. Keeps the first
 /// eight argument positions separately and folds any later arguments into the

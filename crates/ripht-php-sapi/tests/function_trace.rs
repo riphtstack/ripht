@@ -671,6 +671,52 @@ fn captured_types_describe_each_selected_function() {
     );
 }
 
+/// PHP puts a closure in the memory of the one freed before it. Each closure
+/// keeps its own name and types, and one declaration has one profile however
+/// many closure objects it makes.
+fn closures_are_told_apart_by_their_declaration() {
+    let _engine = engine();
+    let mut context = CliRequest::new()
+        .build(php_script_path("trace_closures.php"))
+        .expect("a request");
+    context.trace_patterns = Some(
+        TracePatterns::new()
+            .include("{closure:*")
+            .capture_types(true),
+    );
+
+    let trace = Engine::execute(context)
+        .expect("the request runs")
+        .take_trace()
+        .expect("trace");
+
+    assert_eq!(
+        names(&trace),
+        [
+            "{closure:Closures\\run():14}",
+            "{closure:Closures\\run():15}",
+            "{closure:Closures\\run():19}",
+            "{closure:Closures\\run():19}",
+            "{closure:Closures\\run():19}",
+        ]
+    );
+    let profiles: Vec<_> = trace
+        .types()
+        .iter()
+        .map(|function| {
+            (function.arguments[0].kinds(), function.returns.kinds())
+        })
+        .collect();
+    assert_eq!(
+        profiles,
+        [
+            (&[ValueKind::Int][..], &[ValueKind::Int][..]),
+            (&[ValueKind::String][..], &[ValueKind::String][..]),
+            (&[ValueKind::Int][..], &[ValueKind::Float][..]),
+        ]
+    );
+}
+
 /// Builds the tracer fixture's request carrying its own selection.
 fn scoped_fixture(patterns: TracePatterns) -> ExecutionContext {
     let mut context = CliRequest::new()
@@ -970,12 +1016,16 @@ static ENGINE_CASES: &[support::Case] = &[
         "captured_types_describe_each_selected_function",
         captured_types_describe_each_selected_function,
     ),
+    (
+        "closures_are_told_apart_by_their_declaration",
+        closures_are_told_apart_by_their_declaration,
+    ),
 ];
 
 #[cfg(feature = "tracer-test-hooks")]
-const EXPECTED_ENGINE_CASES: usize = 22;
+const EXPECTED_ENGINE_CASES: usize = 23;
 #[cfg(not(feature = "tracer-test-hooks"))]
-const EXPECTED_ENGINE_CASES: usize = 21;
+const EXPECTED_ENGINE_CASES: usize = 22;
 
 #[test]
 fn function_trace_cases_run_in_order() {
