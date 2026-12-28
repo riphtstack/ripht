@@ -910,8 +910,9 @@ fn std_stream(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
 /// `ripht_net_connect(string $host, int $port, bool $tls): array` → `{ok, handle}`
 ///
 /// Opens a non-blocking outbound TCP connection in Rust and returns an opaque
-/// reactor handle. TLS is not supported and is refused with `tls_unsupported`;
-/// an out-of-range port is refused with `bad_port`.
+/// reactor handle. The addresses of `$host` are tried one after another while PHP
+/// polls ([`Reactor::connect`]). TLS is not supported and is refused with
+/// `tls_unsupported`; an out-of-range port is refused with `bad_port`.
 fn net_connect(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
     let host = call.arg_value(1)?.string()?;
     let raw_port = call.arg_value(2)?.int()?;
@@ -928,12 +929,12 @@ fn net_connect(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
     Ok(handle_value(reactor.connect(host, port)))
 }
 
-/// `ripht_net_connect_result(int $handle): array` → `{ok: true}` once the connect
-/// initiated by `ripht_net_connect` has completed, or a refusal on failure.
+/// `ripht_net_connect_result(int $handle): array` → `{ok: true}` once the connection
+/// `ripht_net_connect` started is open.
 ///
-/// The PHP side calls this after parking the handle on WRITABLE: `ripht_net_connect`
-/// → arm/park writable → `ripht_net_connect_result`. A bad handle is refused
-/// (`bad_handle`).
+/// PHP calls it after `ripht_fd_poll` reported the handle writable, and is refused
+/// with `connect_pending` before that. `connect_failed: ` is followed by each
+/// address and why it failed. A bad handle is refused with `bad_handle`.
 fn net_connect_result(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
     Ok(match handle_arg(call, 1)? {
         Ok(id) => answered(reactor.connect_result(id)),

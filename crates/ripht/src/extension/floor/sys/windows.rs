@@ -118,12 +118,12 @@ pub(crate) fn connect_tcp(addr: SocketAddr) -> Result<OwnedSocket, String> {
 }
 
 /// How a connect started by [`connect_tcp`] ended, read from the socket's pending
-/// `SO_ERROR`. Call it after a WRITABLE readiness event. `peer_addr` is never a
+/// `SO_ERROR`, which the read clears. Call it after a readiness event. `peer_addr` is never a
 /// substitute: it names the target while the connect is still pending.
 pub(crate) fn connect_outcome(socket: &OwnedSocket) -> Result<(), String> {
     match SockRef::from(socket).take_error() {
         Ok(None) => Ok(()),
-        Ok(Some(error)) => Err(format!("connect_failed: {error}")),
+        Ok(Some(error)) => Err(error.to_string()),
         Err(error) => Err(format!("getsockopt: {error}")),
     }
 }

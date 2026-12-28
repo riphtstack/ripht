@@ -106,8 +106,8 @@ pub(crate) fn connect_tcp(addr: SocketAddr) -> Result<OwnedFd, String> {
 }
 
 /// How a connect started by [`connect_tcp`] ended, read from the socket's pending
-/// `SO_ERROR`. Call it after a WRITABLE readiness event — before the socket is
-/// writable `SO_ERROR` is still `0` and this would report success prematurely.
+/// `SO_ERROR`, which the read clears. Call it after a readiness event: before one,
+/// `SO_ERROR` is still `0` and this would report success prematurely.
 pub(crate) fn connect_outcome(fd: &OwnedFd) -> Result<(), String> {
     use nix::sys::socket::{getsockopt, sockopt::SocketError};
 
@@ -115,10 +115,7 @@ pub(crate) fn connect_outcome(fd: &OwnedFd) -> Result<(), String> {
     if pending == 0 {
         Ok(())
     } else {
-        Err(format!(
-            "connect_failed: {}",
-            std::io::Error::from_raw_os_error(pending)
-        ))
+        Err(io::Error::from_raw_os_error(pending).to_string())
     }
 }
 

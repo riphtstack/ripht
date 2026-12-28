@@ -20,12 +20,11 @@
 //! across resets, so stale IDs always fail with `unknown_handle`.
 
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 #[cfg(unix)]
 use std::sync::TryLockError;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
-#[cfg(unix)]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use polling::{Event, Events, PollMode, Poller};
 
@@ -52,7 +51,10 @@ struct Handles {
     /// Shared so [`Reactor::poll`] can wait on it without holding the reactor lock.
     poller: Arc<Poller>,
     fds: HashMap<u64, Owned>,
-    armed: HashSet<u64>,
+    /// What each armed handle is watched for.
+    armed: HashMap<u64, Event>,
+    /// The handles [`Reactor::connect`] returned whose connection is not open.
+    connecting: HashMap<u64, Connect>,
     /// Handles whose descriptor is NOT a socket (a std-stream pipe/tty adopted by
     /// [`Reactor::adopt_std`]). [`Reactor::read`] and [`Reactor::write`] pass this to
     /// [`sys::recv`] and [`sys::send`], which choose the call a standard stream needs.
@@ -62,6 +64,117 @@ struct Handles {
     /// next [`Reactor::adopt_std`] duplicates the stream again.
     std_handles: [Option<u64>; 3],
     next: u64,
+}
+
+/// A TCP connection that is not open.
+enum Connect {
+    /// The handle's socket is connecting to `address`.
+    Trying {
+        address: SocketAddr,
+        untried: std::vec::IntoIter<SocketAddr>,
+        /// Each address that failed, with its reason.
+        failures: Vec<String>,
+    },
+    /// No address is left; the reason names every one.
+    Failed(String),
+}
+
+/// Starts connecting to the first of `untried` that a connection can be started to,
+/// and adds each address before it to `failures`.
+fn start_connect(
+    untried: &mut std::vec::IntoIter<SocketAddr>,
+    failures: &mut Vec<String>,
+) -> Option<(SocketAddr, Owned)> {
+    for address in untried {
+        match sys::connect_tcp(address) {
+            Ok(socket) => return Some((address, socket)),
+            Err(reason) => failures.push(format!("{address}: {reason}")),
+        }
+    }
+
+    None
+}
+
+fn connect_failed(failures: &[String]) -> String {
+    format!("connect_failed: {}", failures.join("; "))
+}
+
+impl Handles {
+    /// Watches a handle for `interest`, in place of what it was watched for.
+    fn watch(&mut self, id: u64, interest: Event) -> Result<(), String> {
+        let fd = self
+            .fds
+            .get(&id)
+            .ok_or_else(|| "unknown_handle".to_string())?;
+
+        if self.armed.contains_key(&id) {
+            self.poller
+                .modify_with_mode(fd, interest, PollMode::Level)
+                .map_err(|error| format!("modify: {error}"))?;
+        } else {
+            // Level mode is supported on every backend the floor builds for: epoll,
+            // kqueue, and Windows IOCP (`polling` 3.11 `iocp/mod.rs`
+            // `supports_level` is `true`; an undrained socket re-reports readable
+            // there, measured).
+            //
+            // SAFETY: the fd is owned and kept alive in `fds`; it is deleted before
+            // being dropped (see `replace`, `Reactor::disarm` and `Reactor::close`).
+            unsafe {
+                self.poller
+                    .add_with_mode(fd, interest, PollMode::Level)
+                    .map_err(|error| format!("add: {error}"))?;
+            }
+        }
+        self.armed.insert(id, interest);
+
+        Ok(())
+    }
+
+    /// Moves a connecting handle on after its socket reported readiness: to an open
+    /// connection, to the next address, or to a failure once every address was
+    /// tried. Returns whether PHP should see the event, which is always so for a
+    /// handle that is not connecting.
+    fn settle(&mut self, id: u64) -> Result<bool, String> {
+        let Some(Connect::Trying {
+            address,
+            untried,
+            failures,
+        }) = self.connecting.get_mut(&id)
+        else {
+            return Ok(true);
+        };
+        let Some(socket) = self.fds.get(&id) else {
+            return Ok(true);
+        };
+        let Err(reason) = sys::connect_outcome(socket) else {
+            self.connecting.remove(&id);
+            return Ok(true);
+        };
+
+        failures.push(format!("{address}: {reason}"));
+        let Some((next, socket)) = start_connect(untried, failures) else {
+            let failed = Connect::Failed(connect_failed(failures));
+            self.connecting.insert(id, failed);
+            return Ok(true);
+        };
+        *address = next;
+        self.replace(id, socket)?;
+
+        Ok(false)
+    }
+
+    /// Puts `socket` in the place of the handle's own, watched for the same.
+    fn replace(&mut self, id: u64, socket: Owned) -> Result<(), String> {
+        let interest = self.armed.remove(&id);
+        if interest.is_some()
+            && let Some(replaced) = self.fds.get(&id)
+        {
+            let _ = self.poller.delete(replaced);
+        }
+        self.fds.insert(id, socket);
+
+        interest.map_or(Ok(()), |interest| self.watch(id, interest))
+    }
 }
 
 /// One readiness event returned by [`Reactor::poll`].
@@ -92,13 +205,14 @@ fn close_all(slot: &mut Option<Handles>) {
     if let Some(reactor) = slot.as_mut() {
         let _ = reactor.poller.notify();
 
-        for id in reactor.armed.drain() {
+        for (id, _) in reactor.armed.drain() {
             if let Some(fd) = reactor.fds.get(&id) {
                 let _ = reactor.poller.delete(fd);
             }
         }
 
         reactor.fds.clear();
+        reactor.connecting.clear();
         reactor.non_socket.clear();
         reactor.std_handles = [None; 3];
     }
@@ -125,7 +239,8 @@ impl Reactor {
             *slot = Some(Handles {
                 poller: Arc::new(poller),
                 fds: HashMap::new(),
-                armed: HashSet::new(),
+                armed: HashMap::new(),
+                connecting: HashMap::new(),
                 non_socket: HashSet::new(),
                 std_handles: [None; 3],
                 next: 1,
@@ -256,84 +371,75 @@ impl Reactor {
     ///
     /// Returns immediately while the handshake may still be in flight: arm the
     /// handle for writable readiness and call [`connect_result`](Self::connect_result)
-    /// once ready. Closing the handle cancels an in-flight connect. DNS
-    /// resolution is synchronous; TLS is not supported.
+    /// once ready. The addresses of `host` are tried one after another, in the
+    /// order the system returned them: when one fails, [`poll`](Self::poll) goes on to
+    /// the next, and reports the handle once it is connected or every address
+    /// failed. Closing the handle cancels an in-flight connect. DNS resolution is
+    /// synchronous; TLS is not supported.
     pub fn connect(&self, host: &str, port: u16) -> Result<u64, String> {
         use std::net::ToSocketAddrs;
 
-        let addr = (host, port)
+        let addresses = (host, port)
             .to_socket_addrs()
-            .map_err(|error| format!("resolve: {error}"))?
-            .next()
-            .ok_or_else(|| "resolve: no address".to_string())?;
-        let fd = sys::connect_tcp(addr)?;
+            .map_err(|error| format!("resolve: {error}"))?;
+
+        self.connect_to(addresses)
+    }
+
+    fn connect_to(&self, mut untried: std::vec::IntoIter<SocketAddr>) -> Result<u64, String> {
+        if untried.as_slice().is_empty() {
+            return Err("resolve: no address".to_string());
+        }
+        let mut failures = Vec::new();
+        let (address, socket) =
+            start_connect(&mut untried, &mut failures).ok_or_else(|| connect_failed(&failures))?;
 
         self.with_handles(|reactor| {
             let id = reactor.next;
             reactor.next += 1;
-            reactor.fds.insert(id, fd);
+            reactor.fds.insert(id, socket);
+            reactor.connecting.insert(
+                id,
+                Connect::Trying {
+                    address,
+                    untried,
+                    failures,
+                },
+            );
             Ok(id)
         })
     }
 
     /// Reports the outcome of a connect initiated by [`connect`](Self::connect): `Ok(())` once
-    /// connected, `Err(reason)` on failure ([`sys::connect_outcome`]). Call it after
-    /// a WRITABLE readiness event.
+    /// connected, and `Err(reason)` with every address and why it failed. Call it
+    /// after [`poll`](Self::poll) reported the handle writable; before that the answer is
+    /// `connect_pending`.
     pub fn connect_result(&self, id: u64) -> Result<(), String> {
-        self.with_handles(|reactor| {
-            let fd = reactor
-                .fds
-                .get(&id)
-                .ok_or_else(|| "unknown_handle".to_string())?;
-
-            sys::connect_outcome(fd)
+        self.with_handles(|reactor| match reactor.connecting.get(&id) {
+            Some(Connect::Trying { .. }) => Err("connect_pending".to_string()),
+            Some(Connect::Failed(reason)) => Err(reason.clone()),
+            None if reactor.fds.contains_key(&id) => Ok(()),
+            None => Err("unknown_handle".to_string()),
         })
     }
 
     /// Arms level-triggered readable/writable interest on a handle.
     pub fn arm(&self, id: u64, readable: bool, writable: bool) -> Result<(), String> {
-        self.with_handles(|reactor| {
-            let fd = reactor
-                .fds
-                .get(&id)
-                .ok_or_else(|| "unknown_handle".to_string())?;
-            let key = id as usize;
-            let event = match (readable, writable) {
-                (true, true) => Event::all(key),
-                (true, false) => Event::readable(key),
-                (false, true) => Event::writable(key),
-                (false, false) => Event::none(key),
-            };
+        let key = id as usize;
+        let interest = match (readable, writable) {
+            (true, true) => Event::all(key),
+            (true, false) => Event::readable(key),
+            (false, true) => Event::writable(key),
+            (false, false) => Event::none(key),
+        };
 
-            if reactor.armed.contains(&id) {
-                reactor
-                    .poller
-                    .modify_with_mode(fd, event, PollMode::Level)
-                    .map_err(|error| format!("modify: {error}"))?;
-            } else {
-                // Level mode is supported on every backend the floor builds for: epoll,
-                // kqueue, and Windows IOCP (`polling` 3.11 `iocp/mod.rs`
-                // `supports_level` is `true`; an undrained socket re-reports readable
-                // there, measured).
-                //
-                // SAFETY: the fd is owned and kept alive in `fds`; it is deleted
-                // before being dropped (see `disarm`/`close`).
-                unsafe {
-                    reactor
-                        .poller
-                        .add_with_mode(fd, event, PollMode::Level)
-                        .map_err(|error| format!("add: {error}"))?;
-                }
-                reactor.armed.insert(id);
-            }
-            Ok(())
-        })
+        self.with_handles(|reactor| reactor.watch(id, interest))
     }
 
     /// Removes a handle's interest from the poller (keeps the fd open).
     pub fn disarm(&self, id: u64) -> Result<(), String> {
         self.with_handles(|reactor| {
-            if reactor.armed.remove(&id)
+            if reactor.armed.remove(&id).is_some()
                 && let Some(fd) = reactor.fds.get(&id)
             {
                 reactor
@@ -347,22 +453,39 @@ impl Reactor {
 
     /// Blocks until a handle is ready or the timeout elapses; `None` blocks forever.
     /// The reactor lock is released before the wait blocks (see the module docs).
+    /// A connection that goes on to its next address is not ready, so the wait
+    /// continues for the time left.
     pub fn poll(&self, timeout: Option<Duration>) -> Result<Vec<Readiness>, String> {
         let poller = self.with_handles(|reactor| Ok(Arc::clone(&reactor.poller)))?;
+        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         let mut events = Events::new();
 
-        poller
-            .wait(&mut events, timeout)
-            .map_err(|error| format!("wait: {error}"))?;
+        loop {
+            events.clear();
+            let left = deadline.map(|at| at.saturating_duration_since(Instant::now()));
+            poller
+                .wait(&mut events, left)
+                .map_err(|error| format!("wait: {error}"))?;
 
-        Ok(events
-            .iter()
-            .map(|event| Readiness {
-                id: event.key as u64,
-                readable: event.readable,
-                writable: event.writable,
-            })
-            .collect())
+            let mut ready = Vec::new();
+            self.with_handles(|reactor| {
+                for event in events.iter() {
+                    let id = event.key as u64;
+                    if reactor.settle(id)? {
+                        ready.push(Readiness {
+                            id,
+                            readable: event.readable,
+                            writable: event.writable,
+                        });
+                    }
+                }
+                Ok(())
+            })?;
+
+            if !ready.is_empty() || events.is_empty() {
+                return Ok(ready);
+            }
+        }
     }
 
     /// Reads up to `min(max, READ_CAP)` bytes from a handle (nonblocking-safe after a
@@ -558,12 +681,13 @@ impl Reactor {
     /// Closes a handle (disarms then drops the fd).
     pub fn close(&self, id: u64) -> Result<(), String> {
         self.with_handles(|reactor| {
-            if reactor.armed.remove(&id)
+            if reactor.armed.remove(&id).is_some()
                 && let Some(fd) = reactor.fds.get(&id)
             {
                 let _ = reactor.poller.delete(fd);
             }
             reactor.fds.remove(&id);
+            reactor.connecting.remove(&id);
             reactor.non_socket.remove(&id);
             for slot in &mut reactor.std_handles {
                 if *slot == Some(id) {
@@ -601,6 +725,56 @@ mod tests {
     #[cfg(unix)]
     use crate::extension::floor::sys::unix::restore_std_flags;
     use crate::extension::floor::test_globals;
+
+    /// An address nothing listens on.
+    fn closed_address() -> SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+
+        listener.local_addr().expect("address")
+    }
+
+    /// Connects through `addresses` as PHP does: arm for writing, poll until the
+    /// handle is reported, ask for the result.
+    fn connect_through(reactor: &Reactor, addresses: &[SocketAddr]) -> (u64, Result<(), String>) {
+        reactor.open().expect("open");
+        let id = reactor
+            .connect_to(addresses.to_vec().into_iter())
+            .expect("an attempt");
+        assert_eq!(reactor.connect_result(id), Err("connect_pending".into()));
+        reactor.arm(id, false, true).expect("arm");
+        let ready = reactor.poll(Some(Duration::from_secs(20))).expect("poll");
+
+        assert_eq!(ready.iter().map(|one| one.id).collect::<Vec<_>>(), [id]);
+        (id, reactor.connect_result(id))
+    }
+
+    #[test]
+    fn a_connect_goes_on_to_the_next_address_under_the_same_handle() {
+        let reactor = Reactor::new();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let open = listener.local_addr().expect("address");
+        let (id, result) = connect_through(&reactor, &[closed_address(), closed_address(), open]);
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(reactor.write(id, b"ping"), Ok(4));
+        let (mut accepted, _) = listener.accept().expect("accept");
+        let mut received = [0; 4];
+        std::io::Read::read_exact(&mut accepted, &mut received).expect("read");
+        assert_eq!(&received, b"ping");
+    }
+
+    #[test]
+    fn a_failed_connect_names_every_address_with_its_reason() {
+        let reactor = Reactor::new();
+        let closed = [closed_address(), closed_address()];
+        let (_, result) = connect_through(&reactor, &closed);
+        let reason = result.expect_err("nothing listens");
+
+        assert!(reason.starts_with("connect_failed: "), "{reason}");
+        for address in closed {
+            assert!(reason.contains(&format!("{address}: ")), "{reason}");
+        }
+    }
 
     /// Puts a reactor handle's socket into non-blocking mode.
     fn set_nonblocking(reactor: &Reactor, id: u64) {
