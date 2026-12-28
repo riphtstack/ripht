@@ -561,14 +561,6 @@ impl OwnedProcessRegistry {
         &self,
         specification: ProcessLaunchSpec,
     ) -> Result<ProcessLaunch, ProcessRegistryError> {
-        self.launch_with(specification, &mut ReaderThreads::default())
-    }
-
-    fn launch_with(
-        &self,
-        specification: ProcessLaunchSpec,
-        readers: &mut ReaderThreads,
-    ) -> Result<ProcessLaunch, ProcessRegistryError> {
         let retention = self
             .retention_owner()
             .map_err(|source| ProcessRegistryError::Spawn {
@@ -596,10 +588,6 @@ impl OwnedProcessRegistry {
             source,
         })?;
         let mut pending = PendingChild::new(retention::OwnedChild::new(leader, retention));
-        #[cfg(test)]
-        {
-            readers.child_pid = Some(pending.child().id());
-        }
         let identity = match pending.child().identity() {
             Ok(identity) => identity,
             Err(error) => {
@@ -612,7 +600,7 @@ impl OwnedProcessRegistry {
             }
         };
         let capture = if specification.capture_output {
-            match Capture::start(pending.child(), readers) {
+            match Capture::start(pending.child()) {
                 Ok(capture) => Some(capture),
                 Err(error) => {
                     let CaptureStartError { source, capture } = error;
@@ -1161,48 +1149,6 @@ struct CaptureStartError {
     capture: Option<Capture>,
 }
 
-#[derive(Default)]
-struct ReaderThreads {
-    #[cfg(test)]
-    attempts: usize,
-    #[cfg(test)]
-    fail_at: Option<usize>,
-    #[cfg(test)]
-    child_pid: Option<u32>,
-}
-
-impl ReaderThreads {
-    fn spawn(
-        &mut self,
-        source: impl Read + AsRawFd + Send + 'static,
-        stream: ProcessOutputStream,
-        transcript: &Arc<Mutex<Transcript>>,
-        activity: watch::Sender<ProcessOutputActivity>,
-        launched: Instant,
-        cancel: child_output::CancelWatch,
-    ) -> io::Result<thread::JoinHandle<io::Result<()>>> {
-        #[cfg(test)]
-        {
-            self.attempts += 1;
-
-            if self.fail_at == Some(self.attempts) {
-                return Err(io::Error::other("injected reader thread failure"));
-            }
-        }
-
-        spawn_reader(source, stream, transcript, activity, launched, cancel)
-    }
-
-    #[cfg(test)]
-    fn failing_at(attempt: usize) -> Self {
-        Self {
-            attempts: 0,
-            fail_at: Some(attempt),
-            child_pid: None,
-        }
-    }
-}
-
 impl CaptureStartError {
     fn before_capture(source: io::Error) -> Self {
         Self {
@@ -1213,7 +1159,7 @@ impl CaptureStartError {
 }
 
 impl Capture {
-    fn start(child: &mut Leader, readers: &mut ReaderThreads) -> Result<Self, CaptureStartError> {
+    fn start(child: &mut Leader) -> Result<Self, CaptureStartError> {
         let (stdout, stderr) = child
             .take_output()
             .map_err(CaptureStartError::before_capture)?;
@@ -1235,7 +1181,7 @@ impl Capture {
             cancel,
         };
 
-        let reader = readers.spawn(
+        let reader = spawn_reader(
             stdout,
             ProcessOutputStream::Stdout,
             &capture.transcript,
@@ -1244,7 +1190,7 @@ impl Capture {
             stdout_cancel,
         );
         let capture = capture.with_reader(reader)?;
-        let reader = readers.spawn(
+        let reader = spawn_reader(
             stderr,
             ProcessOutputStream::Stderr,
             &capture.transcript,
@@ -1406,6 +1352,9 @@ fn spawn_reader(
     launched: Instant,
     cancel: child_output::CancelWatch,
 ) -> io::Result<thread::JoinHandle<io::Result<()>>> {
+    #[cfg(test)]
+    retirement_tests::fail_injected_reader()?;
+
     let transcript = Arc::clone(transcript);
 
     thread::Builder::new()

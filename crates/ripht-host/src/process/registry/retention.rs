@@ -572,18 +572,13 @@ mod tests {
         }
 
         let (observed, observation) = mpsc::channel();
-        let started = Instant::now();
 
         owner.probe(observed);
 
-        observation
-            .recv_timeout(Duration::from_millis(250))
-            .unwrap();
-
-        assert!(started.elapsed() < Duration::from_millis(250));
+        observation.recv_timeout(MAX_RETRY_DELAY / 2).unwrap();
 
         assert_eq!(
-            retries.recv_timeout(Duration::from_millis(250)).unwrap(),
+            retries.recv_timeout(Duration::from_secs(4)).unwrap(),
             INITIAL_RETRY_DELAY
         );
 

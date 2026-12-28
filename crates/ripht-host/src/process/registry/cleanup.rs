@@ -16,19 +16,12 @@ pub(super) fn deadline() -> Instant {
 }
 
 pub(super) fn retire_group(leader: u32, deadline: Instant) -> io::Result<()> {
-    ensure_within_budget(deadline)?;
-
     let (_wake, receiver) = wake_channel().map_err(io::Error::other)?;
     let mut observer = ProcessEventWait::observer(receiver).map_err(io::Error::other)?;
     let mut terminal = HashSet::new();
 
     loop {
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "owned cleanup budget expired",
-            ));
-        }
+        ensure_within_budget(deadline)?;
 
         let mut pending = HashSet::new();
 
@@ -93,7 +86,6 @@ pub(super) fn retire_group(leader: u32, deadline: Instant) -> io::Result<()> {
         // Recheck after every observed exit set: a producer could have forked
         // between the initial census and SIGKILL. Exited identities are kept
         // until the leader is reaped, without collecting descendant statuses.
-        ensure_within_budget(deadline)?;
     }
 }
 

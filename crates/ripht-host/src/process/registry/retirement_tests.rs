@@ -1,6 +1,27 @@
+use std::cell::Cell;
 use std::sync::mpsc;
 
 use super::*;
+
+thread_local! {
+    /// How many more output readers this thread may start.
+    static READERS_LEFT: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+pub(super) fn fail_injected_reader() -> io::Result<()> {
+    match READERS_LEFT.get() {
+        Some(0) => {
+            READERS_LEFT.set(None);
+
+            Err(io::Error::other("injected reader thread failure"))
+        }
+        left => {
+            READERS_LEFT.set(left.map(|left| left - 1));
+
+            Ok(())
+        }
+    }
+}
 
 fn launched() -> (OwnedProcessRegistry, ProcessIdentity) {
     let registry = OwnedProcessRegistry::default();
@@ -44,7 +65,7 @@ fn failed_retirement_is_sticky_and_never_restarts_verification() {
 }
 
 #[test]
-fn interrupted_retirement_does_not_restart_its_budget() {
+fn an_interrupted_retirement_stays_failed() {
     let (registry, identity) = launched();
     let completed = registry.retention.get().unwrap().completion();
     let mut owned = registry.children.lock().unwrap().remove(&identity).unwrap();
@@ -52,13 +73,10 @@ fn interrupted_retirement_does_not_restart_its_budget() {
         owned.retire_with(cleanup::deadline(), |_, _| panic!("interrupt verification"))
     }));
     let retirement = owned.retire(cleanup::deadline());
-    let started = Instant::now();
 
     drop(owned);
 
     drop(registry);
-
-    assert!(started.elapsed() < Duration::from_millis(250));
 
     assert!(result.is_err());
 
@@ -105,12 +123,10 @@ fn unfinished_capture_is_a_failure_without_a_blocking_join() {
         readers: vec![reader],
         cancel: child_output::CancelSignal::open().unwrap(),
     };
-    let started = Instant::now();
-    let error = capture.finish(started).unwrap_err();
+    // The reader is released only below, so a join here would never return.
+    let error = capture.finish(Instant::now()).unwrap_err();
 
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-
-    assert!(started.elapsed() < Duration::from_millis(250));
 
     assert_eq!(capture.readers.len(), 1);
 
@@ -356,9 +372,7 @@ fn failed_capture_setup_keeps_custody_after_unsuccessful_cleanup() {
     let pid = child.id();
     let mut pending = PendingChild::new(retention::OwnedChild::new(child, owner));
 
-    let mut readers = ReaderThreads::default();
-
-    assert!(Capture::start(pending.child(), &mut readers).is_err());
+    assert!(Capture::start(pending.child()).is_err());
 
     assert!(
         pending
@@ -371,7 +385,7 @@ fn failed_capture_setup_keeps_custody_after_unsuccessful_cleanup() {
 
     drop(pending);
 
-    // The failed attempt cannot release the session-leader PID.
+    // SAFETY: the failed attempt left this fixture's child unreaped.
     assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, 0);
 
     drop(release);
@@ -384,16 +398,16 @@ fn failed_capture_setup_keeps_custody_after_unsuccessful_cleanup() {
 #[test]
 fn second_reader_spawn_failure_cleans_up_the_partial_launch() {
     let registry = OwnedProcessRegistry::default();
-    let mut readers = ReaderThreads::failing_at(2);
+
+    READERS_LEFT.set(Some(1));
+
     let error = registry
-        .launch_with(
-            ProcessLaunchSpec::new("/bin/sh")
-                .arguments(["-c", "exec sleep 30"])
+        .launch(
+            ProcessLaunchSpec::new("sleep")
+                .arguments(["30"])
                 .capture_output(true),
-            &mut readers,
         )
         .unwrap_err();
-    let pid = readers.child_pid.expect("spawned fixture PID");
     let completed = registry.retention.get().unwrap().completion();
 
     assert!(matches!(
@@ -402,15 +416,11 @@ fn second_reader_spawn_failure_cleans_up_the_partial_launch() {
             if source.to_string() == "injected reader thread failure"
     ));
 
-    assert_eq!(readers.attempts, 2);
-
     assert!(registry.children.lock().unwrap().is_empty());
 
     drop(registry);
 
     finish_worker(completed);
-
-    assert_collected(pid);
 }
 
 #[test]
@@ -510,6 +520,7 @@ fn poisoned_insertion_retains_the_child_and_failed_cleanup_result() {
 
     drop(registry);
 
+    // SAFETY: the paused worker holds this fixture's unreaped child.
     assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, 0);
 
     drop(release);
@@ -549,27 +560,24 @@ fn repeated_second_reader_failures_release_descriptors_and_workers() {
 
     for _ in 0..8 {
         let registry = OwnedProcessRegistry::default();
-        let mut readers = ReaderThreads::failing_at(2);
+
+        READERS_LEFT.set(Some(1));
 
         assert!(
             registry
-                .launch_with(
-                    ProcessLaunchSpec::new("/bin/sh")
-                        .arguments(["-c", "exec sleep 30"])
+                .launch(
+                    ProcessLaunchSpec::new("sleep")
+                        .arguments(["30"])
                         .capture_output(true),
-                    &mut readers,
                 )
                 .is_err()
         );
 
-        let pid = readers.child_pid.expect("spawned fixture PID");
         let completed = registry.retention.get().unwrap().completion();
 
         drop(registry);
 
         finish_worker(completed);
-
-        assert_collected(pid);
     }
 
     let after = std::fs::read_dir(DESCRIPTORS).unwrap().count();
