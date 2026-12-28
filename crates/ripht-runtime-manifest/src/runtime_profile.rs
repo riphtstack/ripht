@@ -450,8 +450,8 @@ pub struct RuntimeTargetTriple {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RuntimeTargetTripleWire {
-    triple: String,
+pub(crate) struct RuntimeTargetTripleWire {
+    pub(crate) triple: String,
 }
 
 impl<'de> Deserialize<'de> for RuntimeTargetTriple {

@@ -2391,11 +2391,18 @@ fn link_directives(
             index += 2;
             continue;
         }
+        // `libphp.a` is linked above, and macOS links libc++ in libstdc++'s place.
+        if token == "-lphp"
+            || Path::new(token) == buildroot.join("lib/libphp.a")
+            || (os == "macos" && token == "-lstdc++")
+        {
+            index += 1;
+            continue;
+        }
         if let Some(path) = token.strip_prefix("-L") {
             if Path::new(path) != buildroot.join("lib") && path != "${prefix}/lib" {
                 return Err(unsupported(token));
             }
-        } else if token == "-lphp" || Path::new(token) == buildroot.join("lib/libphp.a") {
         } else if token == "-pthread" || token.starts_with("-Wl,") {
             directives.push(format!("rustc-link-arg={token}"));
         } else if let Some(library) = token.strip_prefix("-l") {
@@ -2412,7 +2419,6 @@ fn link_directives(
                 dependencies.push(format!("lib/lib{library}.a"));
             } else if os == "macos" && library == "c++" {
                 push_once(&mut directives, "rustc-link-lib=dylib=c++".to_string());
-            } else if os == "macos" && library == "stdc++" {
             } else {
                 directives.push(format!("rustc-link-lib=dylib={library}"));
             }

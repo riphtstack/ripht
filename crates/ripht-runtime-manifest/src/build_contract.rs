@@ -115,11 +115,14 @@ pub fn ensure_windows_crt_static(target_features: &str) -> Result<(), String> {
             .to_string(),
     )
 }
+
 /// File name of the staged link plan inside `<prefix>/lib/`
 /// (`"ripht-link-plan.json"`).
 pub const LINK_PLAN: &str = "ripht-link-plan.json";
+
 /// Link-plan JSON schema version written and accepted by this crate (`6`).
 pub const LINK_PLAN_SCHEMA_VERSION: u32 = 6;
+
 /// Minimum macOS Cargo link directives every validated macOS link plan must
 /// declare exactly once.
 pub const MACOS_REQUIRED_LINK_DIRECTIVES: [&str; 4] = [
