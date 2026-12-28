@@ -502,7 +502,7 @@ fn errors_name_what_php_names_at_the_position_php_names() {
 #[test]
 fn a_server_option_reads_the_rest_as_php_s_development_server_does() {
     let command = parse(&[
-        "-v",
+        "-C",
         "-S",
         "localhost:8000",
         "-t",
@@ -531,8 +531,6 @@ fn a_server_option_reads_the_rest_as_php_s_development_server_does() {
         parse(&["-n", "-S", "x:1"]).startup.ini,
         IniSelection::Ignore
     );
-    // php's main reads -h first; the server's own options never see it.
-    assert_eq!(parse(&["-S", "x:1", "-h"]).action, CommandAction::Help);
     assert!(matches!(
         parse(&["-S", "x:1"]).action,
         CommandAction::Serve {
@@ -541,6 +539,44 @@ fn a_server_option_reads_the_rest_as_php_s_development_server_does() {
             ..
         }
     ));
+}
+
+#[test]
+fn an_option_that_answers_at_once_starts_no_server() {
+    for (option, action) in [
+        ("-h", CommandAction::Help),
+        ("-i", CommandAction::Info),
+        ("-m", CommandAction::Modules),
+        ("-v", CommandAction::Version),
+    ] {
+        assert_eq!(parse(&["-S", "x:1", option]).action, action);
+        assert_eq!(parse(&[option, "-S", "x:1"]).action, action);
+    }
+}
+
+#[test]
+fn a_document_root_without_a_server_is_ignored() {
+    assert_eq!(
+        parse(&["-t", "public", "-r", "echo 1;"]).action,
+        CommandAction::Inline {
+            code: "echo 1;".into(),
+            arguments: Vec::new(),
+        }
+    );
+}
+
+#[test]
+fn a_server_refuses_trace_options() {
+    for arguments in [
+        ["--trace", "App\\*", "-S", "x:1"],
+        ["-S", "x:1", "--trace", "App\\*"],
+    ] {
+        let arguments = arguments.map(OsString::from);
+        assert_eq!(
+            Command::parse_with_trace(&arguments),
+            Err(CommandParseError::UnsupportedTraceAction)
+        );
+    }
 }
 
 #[test]

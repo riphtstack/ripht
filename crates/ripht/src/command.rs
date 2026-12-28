@@ -110,7 +110,7 @@ impl Command {
     /// first non-option, a lone `-`, or `--`.
     fn parse_options(args: &[OsString], trace_options: bool) -> Result<Self, CommandParseError> {
         if has_server_flag(args) {
-            return Self::parse_server(args);
+            return Self::parse_server(args, trace_options);
         }
         let mut startup = CommandStartup::default();
         let mut scan = getopt::Getopt::new(args);
@@ -161,7 +161,8 @@ impl Command {
                 b'i' => return finish(CommandAction::Info, startup),
                 b'v' => return finish(CommandAction::Version, startup),
                 b'm' => return finish(CommandAction::Modules, startup),
-                b'C' | b'q' => {}
+                // php reads -t only with -S.
+                b'C' | b'q' | b't' => {}
                 b'e' => startup.extended_info = true,
                 b'a' => {
                     if !interactive {
@@ -266,6 +267,8 @@ impl Command {
                     Some(value) if value == "diff" => mode = Mode::Ini { diff: true },
                     Some(_) => param_error = Some("Unknown argument for --ini"),
                 },
+                // Without a trace option before it, -S has gone to `parse_server`.
+                b'S' => return Err(CommandParseError::UnsupportedTraceAction),
                 // php's main() still acts on a later -h, -v, -i, -m, or invalid
                 // option, so the refusal waits for the scan to end.
                 code => {
@@ -392,15 +395,18 @@ impl Command {
     /// php's development server (`do_cli_server`): `-S` names the address,
     /// `-t` the document root, `-q` quiets it, and the first operand is the
     /// router; `-c`, `-n` and `-d` configure the engine, and php-cli's other
-    /// options are ignored. `-h` and an invalid option still win in order, as
-    /// php's `main` reads them first.
-    fn parse_server(args: &[OsString]) -> Result<Self, CommandParseError> {
+    /// options are ignored. The first of `-h`, `-i`, `-m`, `-v` and an invalid
+    /// option wins, as php's `main` reads them before it starts the server.
+    fn parse_server(args: &[OsString], trace_options: bool) -> Result<Self, CommandParseError> {
         let mut startup = CommandStartup::default();
         let mut scan = getopt::Getopt::new(args);
         let mut address = OsString::new();
         let mut document_root = None;
         let mut quiet = false;
         loop {
+            if trace_options && scan.peek().is_some_and(|token| is_trace_option(token)) {
+                return Err(CommandParseError::UnsupportedTraceAction);
+            }
             let (code, operand) = match scan.next() {
                 getopt::Scanned::End => break,
                 getopt::Scanned::Invalid(error) => return Err(CommandParseError::Option(error)),
@@ -419,6 +425,9 @@ impl Command {
                 b'd' => startup.directives.push(operand.unwrap_or_default()),
                 b'e' => startup.extended_info = true,
                 b'h' | b'?' => return finish(CommandAction::Help, startup),
+                b'i' => return finish(CommandAction::Info, startup),
+                b'v' => return finish(CommandAction::Version, startup),
+                b'm' => return finish(CommandAction::Modules, startup),
                 _ => {}
             }
         }
