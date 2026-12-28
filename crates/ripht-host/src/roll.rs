@@ -126,6 +126,8 @@ pub enum RollError {
     /// A replacement worker or fresh fork template failed to start.
     ///
     /// No further workers are stopped; remaining healthy workers keep serving.
+    /// Requests keep going to the earlier public root unless a new worker was
+    /// ready before the failure.
     ReplacementFailed {
         /// Zero-based worker slot whose replacement failed, or `None` if a
         /// shared fork template failed before any slot stopped.

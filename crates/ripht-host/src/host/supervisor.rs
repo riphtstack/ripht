@@ -1069,13 +1069,15 @@ where
         }
     }
 
-    /// Answers every caller of the roll. A failure's typed source goes to the
+    /// Answers every caller of the roll, and drops its document root if none of
+    /// its workers was ready to serve it. A failure's typed source goes to the
     /// latest caller; earlier callers get its message.
     fn end_roll(&mut self, end: RollEnd) {
         let Some(roll) = self.rolls.active.take() else {
             return;
         };
         self.rolls.cancel();
+        self.rolls.next_resolver = None;
         self.pool.end_roll();
         let mut waiters = roll.waiters;
         let latest = waiters.pop();

@@ -1216,36 +1216,69 @@ async fn a_roll_replaces_a_busy_worker_after_its_request() {
     assert_all_reaped(&marker);
 }
 
+/// Two releases, and the link that names the one to serve.
+#[cfg(unix)]
+struct Releases {
+    current: PathBuf,
+    entries: [PathBuf; 2],
+}
+
+#[cfg(unix)]
+impl Releases {
+    fn create(temp: &TempDir) -> Self {
+        let releases = ["release-a", "release-b"].map(|name| {
+            let release = temp.path().join(name);
+            std::fs::create_dir_all(release.join("public")).expect("public root");
+            std::fs::write(release.join("public/index.php"), "<?php").expect("entry");
+            release.canonicalize().expect("release")
+        });
+        let current = temp.path().join("current");
+        std::os::unix::fs::symlink(&releases[0], &current).expect("link");
+
+        Self {
+            current,
+            entries: releases.map(|release| release.join("public/index.php")),
+        }
+    }
+
+    fn resolver(&self) -> ServeResolver {
+        ServeResolver::new(&self.current, &ResolverConfig::default()).expect("resolver")
+    }
+
+    fn link_second(&self) {
+        let release = self.entries[1].ancestors().nth(2).expect("release");
+        let next = self.current.with_extension("next");
+        std::os::unix::fs::symlink(release, &next).expect("next link");
+        std::fs::rename(&next, &self.current).expect("swap the link");
+    }
+}
+
+/// The script the runtime answers `/` with.
+#[cfg(unix)]
+fn served_entry(runtime: &HostRuntime<TestInit, TestRequest>) -> PathBuf {
+    match runtime.resolve(&ripht_host::ServeRequest::get("/")) {
+        ripht_host::ServePlan::PhpScriptFile(plan) => plan.script_filename.as_path().to_owned(),
+        other => panic!("not a PHP request: {other:?}"),
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_roll_serves_the_release_its_root_link_names() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
-    let releases = ["release-a", "release-b"].map(|name| {
-        let release = temp.path().join(name);
-        std::fs::create_dir_all(release.join("public")).expect("public root");
-        std::fs::write(release.join("public/index.php"), "<?php").expect("entry");
-        release.canonicalize().expect("release")
-    });
-    let current = temp.path().join("current");
-    std::os::unix::fs::symlink(&releases[0], &current).expect("link");
+    let releases = Releases::create(&temp);
     let runtime = HostRuntime::<TestInit, TestRequest>::start(
         config(2, 1, 10, Duration::from_secs(5), Duration::from_secs(5)),
         vec![command("normal", &marker), command("normal", &marker)],
         init("release link"),
-        ServeResolver::new(&current, &ResolverConfig::default()).expect("resolver"),
+        releases.resolver(),
     )
     .await
     .expect("runtime");
-    let script = || match runtime.resolve(&ripht_host::ServeRequest::get("/")) {
-        ripht_host::ServePlan::PhpScriptFile(plan) => plan.script_filename.as_path().to_owned(),
-        other => panic!("not a PHP request: {other:?}"),
-    };
 
-    let next = temp.path().join("next");
-    std::os::unix::fs::symlink(&releases[1], &next).expect("next link");
-    std::fs::rename(&next, &current).expect("swap the link");
-    assert_eq!(script(), releases[0].join("public/index.php"));
+    releases.link_second();
+    assert_eq!(served_entry(&runtime), releases.entries[0]);
 
     runtime
         .control()
@@ -1253,7 +1286,53 @@ async fn a_roll_serves_the_release_its_root_link_names() {
         .await
         .expect("roll");
 
-    assert_eq!(script(), releases[1].join("public/index.php"));
+    assert_eq!(served_entry(&runtime), releases.entries[1]);
+    stop(&runtime).await;
+    assert_all_reaped(&marker);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_roll_leaves_the_release_until_the_next_one() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let refuse = temp.path().join("pids.refuse");
+    let releases = Releases::create(&temp);
+    let runtime = HostRuntime::<TestInit, TestRequest>::start(
+        config(2, 1, 10, Duration::from_secs(5), Duration::from_secs(5)),
+        vec![command("refusable", &marker), command("refusable", &marker)],
+        init("failed roll"),
+        releases.resolver(),
+    )
+    .await
+    .expect("runtime");
+
+    releases.link_second();
+    std::fs::write(&refuse, "").expect("refuse starts");
+    let rolled = runtime.control().roll_workers(RollRequest::default()).await;
+    assert!(
+        matches!(rolled, Err(RollError::ReplacementFailed { .. })),
+        "{rolled:?}"
+    );
+    std::fs::remove_file(&refuse).expect("allow starts");
+    wait_for_workers(&runtime, "a start after the failed roll", |workers| {
+        workers
+            .iter()
+            .all(|worker| worker.state == WorkerState::Idle)
+    })
+    .await;
+    runtime
+        .dispatch("/after-failed-roll".to_string(), TextAdapter::new())
+        .await
+        .expect("a request after the failed roll");
+
+    assert_eq!(served_entry(&runtime), releases.entries[0]);
+    runtime
+        .control()
+        .roll_workers(RollRequest::default())
+        .await
+        .expect("roll");
+    assert_eq!(served_entry(&runtime), releases.entries[1]);
     stop(&runtime).await;
     assert_all_reaped(&marker);
 }
