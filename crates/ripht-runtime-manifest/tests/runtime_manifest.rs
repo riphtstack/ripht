@@ -16,8 +16,8 @@ use ripht_runtime_manifest::{
     complete_generated_platform_directives, docs_rs_enabled, fallback_prefixes,
     generate_link_plan as generate, inspect_link_plan, invalid_prefix_message,
     libphp_archives_cli_sapi, link_plan_input, link_plan_schema, missing_prefix_message,
-    php_version_id, prefix_candidates, propagating_directive, query_libs, sapi_shim_defines,
-    select_php_prefix, selected_prefix_message, validate_runtime_prefix,
+    php_version_id, prefix_candidates, query_libs, sapi_shim_defines, select_php_prefix,
+    selected_prefix_message, validate_runtime_prefix,
 };
 use ripht_runtime_manifest::{
     WINDOWS_EMBED_LIBRARY, WINDOWS_REQUIRED_LINK_DIRECTIVES, WINDOWS_REQUIRED_PHP_HEADERS,
@@ -237,17 +237,24 @@ fn linux_archive_groups_are_refused() {
 #[test]
 fn archive_linker_args_become_propagating_link_libs() {
     assert_eq!(
-        propagating_directive("rustc-link-arg=-Wl,-force_load,/opt/php/lib/libphp.a".to_string())
-            .expect("force_load"),
+        propagating_directive_for_target(
+            "macos",
+            "rustc-link-arg=-Wl,-force_load,/opt/php/lib/libphp.a".to_string()
+        )
+        .expect("force_load"),
         "rustc-link-lib=static:+whole-archive,-bundle=php"
     );
     assert_eq!(
-        propagating_directive("rustc-link-arg=/opt/php/lib/libclang_rt.osx.a".to_string())
-            .expect("plain archive"),
+        propagating_directive_for_target(
+            "macos",
+            "rustc-link-arg=/opt/php/lib/libclang_rt.osx.a".to_string()
+        )
+        .expect("plain archive"),
         "rustc-link-lib=static:-bundle=clang_rt.osx"
     );
     assert_eq!(
-        propagating_directive(
+        propagating_directive_for_target(
+            "macos",
             "rustc-link-arg=-Wl,--whole-archive,/opt/php/lib/libphp.a,--no-whole-archive"
                 .to_string()
         )
@@ -265,7 +272,7 @@ fn non_archive_directives_pass_through_unchanged() {
         "rustc-link-arg=/opt/php/lib/notanarchive.txt",
     ] {
         assert_eq!(
-            propagating_directive(directive.to_string()).expect("pass-through"),
+            propagating_directive_for_target("macos", directive.to_string()).expect("pass-through"),
             directive
         );
     }
@@ -280,7 +287,7 @@ fn unrecognized_archive_linker_args_are_rejected() {
         "rustc-link-arg=-Wl,/opt/php/lib/extra.a",
     ] {
         assert!(
-            propagating_directive(directive.to_string()).is_err(),
+            propagating_directive_for_target("macos", directive.to_string()).is_err(),
             "expected rejection: {directive}"
         );
     }
@@ -2080,14 +2087,11 @@ fn windows_archive_directives_propagate_without_a_lib_prefix() {
         propagating_directive_for_target("windows", "rustc-link-arg=/x/.lib".to_string()).is_err()
     );
     assert!(
-        propagating_directive("rustc-link-arg=-Wl,/opt/php/lib/php8embed.lib".to_string()).is_err()
-    );
-    assert_eq!(
         propagating_directive_for_target(
             "macos",
-            "rustc-link-arg=/opt/php/lib/libclang_rt.osx.a".to_string()
-        ),
-        propagating_directive("rustc-link-arg=/opt/php/lib/libclang_rt.osx.a".to_string())
+            "rustc-link-arg=-Wl,/opt/php/lib/php8embed.lib".to_string()
+        )
+        .is_err()
     );
 }
 

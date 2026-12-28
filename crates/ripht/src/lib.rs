@@ -538,7 +538,7 @@ pub mod runtime {
 
     pub use ripht_runtime_manifest::{
         ArtifactReference, ArtifactReferenceError, BuiltExtension, BuiltExtensions,
-        ExtensionArtifact, ExtensionInputs, ExtensionNameError, ExtensionOrigin, ExtensionPreset,
+        ExtensionArtifact, ExtensionInputs, ExtensionNameError, ExtensionOrigin,
         ExtensionResolutionError, ExtensionSource, LicenseBundleError, LicenseManifestCreateError,
         LicenseManifestError, LicenseManifestJsonError, LicenseManifestProfileError,
         PhpExtensionName, PhpExtensionNameError, ProviderPin,
@@ -907,9 +907,9 @@ pub mod advanced {
             complete_generated_platform_directives, derive_link_plan, docs_rs_enabled,
             fallback_prefixes, generate_link_plan, inspect_link_plan, inspect_link_plan_from_bytes,
             invalid_prefix_message, link_plan_input, link_plan_schema, missing_prefix_message,
-            php_include_dir, php_version, prefix_candidates, propagating_directive, query_libs,
-            sapi_shim_defines, security_floor, select_php_prefix, selected_prefix_message,
-            staged_link_plan, staged_link_plan_entry, validate_runtime_prefix,
+            php_include_dir, php_version, prefix_candidates, query_libs, sapi_shim_defines,
+            security_floor, select_php_prefix, selected_prefix_message, staged_link_plan,
+            staged_link_plan_entry, validate_runtime_prefix,
         };
     }
 

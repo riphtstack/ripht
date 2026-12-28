@@ -3,9 +3,9 @@
 //! This module works purely on configuration and JSON metadata without
 //! building or running PHP:
 //!
-//! - [`ExtensionInputs`] and [`ExtensionPreset`] merge extension lists from
-//!   presets, Composer's `ext-*` requirements, and explicit config into a
-//!   sorted [`ResolvedExtensions`] list.
+//! - [`ExtensionInputs`] merges extension lists from a baseline, Composer's
+//!   `ext-*` requirements, and explicit config into a sorted
+//!   [`ResolvedExtensions`] list.
 //! - [`RuntimeTargetTriple`] parses and inspects Rust target triples such as
 //!   `"aarch64-apple-darwin"` or `"x86_64-unknown-linux-gnu"`.
 //! - [`RuntimeProfileMetadata`] serializes and validates the complete JSON
@@ -34,7 +34,7 @@ pub const RUNTIME_PROFILE_METADATA_SCHEMA_VERSION: u32 = 5;
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExtensionSource {
-    /// Included by a starting baseline or [`ExtensionPreset`].
+    /// Included by the starting baseline.
     Baseline,
     /// Required by the project's `composer.json` (`ext-*` entries).
     Composer,
@@ -56,7 +56,7 @@ impl fmt::Display for ExtensionSource {
     }
 }
 
-/// Unnormalized PHP extension lists collected from a baseline preset,
+/// Unnormalized PHP extension lists collected from a baseline,
 /// Composer requirements, and explicit project additions.
 ///
 /// Call [`ExtensionInputs::resolve`] to lowercase names, strip Composer's
@@ -83,8 +83,8 @@ impl fmt::Display for ExtensionSource {
 /// ```
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ExtensionInputs {
-    /// Extensions included by the starting baseline or [`ExtensionPreset`]
-    /// (bare names without `ext-`).
+    /// Extensions included by the starting baseline (bare names without
+    /// `ext-`).
     pub baseline: Vec<String>,
     /// Extensions required by `composer.json` (accepts both `ext-mbstring` and
     /// `mbstring`).
@@ -141,103 +141,6 @@ impl ExtensionInputs {
                 })
                 .collect(),
         ))
-    }
-}
-
-/// Named starting PHP extension bundle, mirroring `static-php-cli`'s
-/// distribution tiers (`None`, `Basic`, `Common`, `Bulk`).
-///
-/// Pass a preset to [`ExtensionInputs::from_preset`] to populate
-/// [`ExtensionInputs::baseline`], then append any project-specific extensions
-/// to [`ExtensionInputs::explicit_additions`]. Each tier is a superset of the
-/// tier before it.
-///
-/// ```rust
-/// use ripht_runtime_manifest::{ExtensionInputs, ExtensionPreset};
-///
-/// let mut inputs = ExtensionInputs::from_preset(ExtensionPreset::Common);
-/// inputs.explicit_additions.push("redis".into());
-///
-/// let resolved = inputs.resolve()?;
-/// assert!(resolved.iter().any(|ext| ext.name() == "opcache"));
-/// assert!(resolved.iter().any(|ext| ext.name() == "redis"));
-/// # Ok::<(), ripht_runtime_manifest::ExtensionResolutionError>(())
-/// ```
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ExtensionPreset {
-    /// No extensions — bare PHP core only.
-    None,
-    /// Core essentials (`ctype`, `filter`, `mbstring`, `openssl`, `pdo`,
-    /// `pdo_sqlite`, `sqlite3`, `tokenizer`).
-    Basic,
-    /// Typical web-app set: [`Basic`](Self::Basic) plus `bcmath`, `curl`,
-    /// `dom`, `fileinfo`, `gd`, `iconv`, `opcache`, `pdo_mysql`, `phar`,
-    /// `session`, `simplexml`, `sockets`, `xml`, and `zlib`.
-    Common,
-    /// Broad set: [`Common`](Self::Common) plus `bz2`, `exif`, `ffi`, `gmp`,
-    /// `intl`, `readline`, `redis`, `sodium`, and `zip`.
-    Bulk,
-}
-
-impl ExtensionPreset {
-    /// Returns the sorted canonical extension names included in this preset.
-    #[must_use]
-    pub fn extensions(self) -> Vec<&'static str> {
-        const BASIC: &[&str] = &[
-            "ctype",
-            "filter",
-            "mbstring",
-            "openssl",
-            "pdo",
-            "pdo_sqlite",
-            "sqlite3",
-            "tokenizer",
-        ];
-        const COMMON_EXTRA: &[&str] = &[
-            "bcmath",
-            "curl",
-            "dom",
-            "fileinfo",
-            "gd",
-            "iconv",
-            "opcache",
-            "pdo_mysql",
-            "phar",
-            "session",
-            "simplexml",
-            "sockets",
-            "xml",
-            "zlib",
-        ];
-        const BULK_EXTRA: &[&str] = &[
-            "bz2", "exif", "ffi", "gmp", "intl", "readline", "redis", "sodium", "zip",
-        ];
-
-        let mut names: Vec<&'static str> = match self {
-            Self::None => return Vec::new(),
-            Self::Basic => BASIC.to_vec(),
-            Self::Common => BASIC.iter().chain(COMMON_EXTRA).copied().collect(),
-            Self::Bulk => BASIC
-                .iter()
-                .chain(COMMON_EXTRA)
-                .chain(BULK_EXTRA)
-                .copied()
-                .collect(),
-        };
-        names.sort_unstable();
-        names
-    }
-}
-
-impl ExtensionInputs {
-    /// Creates inputs with [`ExtensionInputs::baseline`] populated from
-    /// `preset` and empty `composer_required` and `explicit_additions` lists.
-    #[must_use]
-    pub fn from_preset(preset: ExtensionPreset) -> Self {
-        Self {
-            baseline: preset.extensions().into_iter().map(str::to_owned).collect(),
-            ..Self::new()
-        }
     }
 }
 
@@ -1590,46 +1493,5 @@ impl Error for RuntimeProfileJsonError {
 impl From<RuntimeProfileError> for RuntimeProfileJsonError {
     fn from(error: RuntimeProfileError) -> Self {
         Self::Invalid(error)
-    }
-}
-
-#[cfg(test)]
-mod preset_tests {
-    use super::{ExtensionInputs, ExtensionPreset};
-
-    #[test]
-    fn none_is_empty_and_tiers_are_nested_and_sorted() {
-        assert!(ExtensionPreset::None.extensions().is_empty());
-
-        let basic = ExtensionPreset::Basic.extensions();
-        let common = ExtensionPreset::Common.extensions();
-        let bulk = ExtensionPreset::Bulk.extensions();
-
-        // Each tier contains the smaller one, and each list is sorted + unique.
-        for (inner, outer) in [(&basic, &common), (&common, &bulk)] {
-            for name in inner {
-                assert!(outer.contains(name), "{name} missing from the wider tier");
-            }
-            assert!(
-                outer.windows(2).all(|w| w[0] < w[1]),
-                "tier not sorted+unique"
-            );
-        }
-        assert!(basic.windows(2).all(|w| w[0] < w[1]));
-    }
-
-    #[test]
-    fn from_preset_fills_the_baseline_and_resolves() {
-        let inputs = ExtensionInputs::from_preset(ExtensionPreset::Common);
-        assert!(inputs.composer_required.is_empty());
-        assert!(inputs.explicit_additions.is_empty());
-        assert!(inputs.baseline.iter().any(|name| name == "curl"));
-
-        let resolved = inputs.resolve().expect("a preset resolves");
-        assert!(
-            resolved
-                .iter()
-                .any(|extension| extension.name() == "openssl")
-        );
     }
 }

@@ -1332,7 +1332,7 @@ pub fn inspect_link_plan_from_bytes(
         return Err("link plan has invalid directive or platform identity".to_string());
     }
 
-    validate_platform_directives(target_os, target_arch, &plan.directives)?;
+    validate_platform_directives(target_os, &plan.directives)?;
 
     if let Some(source) = &plan.source_inputs
         && (source.php_version.trim().is_empty()
@@ -1379,7 +1379,7 @@ pub fn inspect_link_plan_from_bytes(
     let directives = plan
         .directives
         .iter()
-        .map(|directive| resolve_directive(directive, &expanded, &paths, target_os, target_arch))
+        .map(|directive| resolve_directive(directive, &expanded, &paths, target_os))
         .collect::<Result<Vec<_>, _>>()?;
     let directives = propagating_directives(target_os, directives)?;
 
@@ -1447,11 +1447,7 @@ fn schema_message(label: &str, found: u32) -> String {
     }
 }
 
-fn validate_platform_directives(
-    target_os: &str,
-    _target_arch: &str,
-    directives: &[String],
-) -> Result<(), String> {
+fn validate_platform_directives(target_os: &str, directives: &[String]) -> Result<(), String> {
     let required = match target_os {
         "macos" => MACOS_REQUIRED_LINK_DIRECTIVES.to_vec(),
         "linux" => LINUX_REQUIRED_LINK_DIRECTIVES.to_vec(),
@@ -1486,7 +1482,7 @@ fn validate_platform_directives(
 /// each. On Windows this ensures [`WINDOWS_REQUIRED_LINK_DIRECTIVES`] plus
 /// additional system libraries (`secur32`, `crypt32`, `gdi32`, `userenv`)
 /// omitted by `spc spc-config --libs` are present once each. Callers
-/// validating an existing signed plan must never mutate directives after
+/// validating an existing plan must never mutate directives after
 /// reading them.
 pub fn complete_generated_platform_directives(target_os: &str, directives: &mut Vec<String>) {
     let required: Vec<&str> = match target_os {
@@ -1704,7 +1700,6 @@ fn resolve_directive(
     prefix: &str,
     archives: &BTreeSet<String>,
     target_os: &str,
-    _target_arch: &str,
 ) -> Result<String, String> {
     if !directive.starts_with("rustc-link-") || directive.contains(['\n', '\r']) {
         return Err("link plan contains an invalid Cargo directive".to_string());
@@ -1827,19 +1822,6 @@ fn propagating_directives(target_os: &str, resolved: Vec<String>) -> Result<Vec<
     }
 
     Ok(propagated)
-}
-
-/// Converts a macOS or Linux `rustc-link-arg=` archive directive into a
-/// propagating `rustc-link-lib=` directive that reaches downstream binaries.
-///
-/// Equivalent to `propagating_directive_for_target("macos", resolved)`.
-///
-/// # Errors
-///
-/// Returns an error description if `resolved` carries a static archive in an
-/// unsupported flag form.
-pub fn propagating_directive(resolved: String) -> Result<String, String> {
-    propagating_directive_for_target("macos", resolved)
 }
 
 /// Converts an archive-bearing `rustc-link-arg=` directive into a propagating
