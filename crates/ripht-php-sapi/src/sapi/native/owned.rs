@@ -215,13 +215,14 @@ impl OwnedFunction {
             ));
         }
 
+        // SAFETY: returns the address of a C function; no state is read.
+        let handler = unsafe { ffi::ripht_owned_trampoline_handler() };
+        let handler = handler
+            .ok_or_else(|| invalid("the owned trampoline is unavailable"))?;
         // SAFETY: `name` and `arg_info` are `'static`, and the table holds a
         // row 0 plus `num_args` rows after it, checked above. The callers of
         // `new` and `throwing` guarantee those rows are Zend-compatible
         // arginfo. The trampoline follows PHP's `zif_handler` convention.
-        let handler = unsafe { ffi::ripht_owned_trampoline_handler() };
-        let handler = handler
-            .ok_or_else(|| invalid("the owned trampoline is unavailable"))?;
         let function = unsafe {
             Function::new_unchecked(
                 name.as_ptr(),

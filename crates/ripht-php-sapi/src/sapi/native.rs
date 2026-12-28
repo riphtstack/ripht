@@ -1161,12 +1161,12 @@ impl<'frame> ZvalRef<'frame> {
     /// type is a [`NativeError::ValueTypeMismatch`].
     pub fn float(&self) -> NativeResult<f64> {
         match self.kind() {
-            // SAFETY: a live zval holding a float.
             ffi::IS_DOUBLE => {
+                // SAFETY: a live zval holding a float.
                 Ok(unsafe { ffi::ripht_zval_double(self.value.as_ptr()) })
             }
-            // SAFETY: a live zval holding an int.
             ffi::IS_LONG => {
+                // SAFETY: a live zval holding an int.
                 Ok(unsafe { ffi::ripht_zval_long(self.value.as_ptr()) as f64 })
             }
             actual => Err(NativeError::ValueTypeMismatch {

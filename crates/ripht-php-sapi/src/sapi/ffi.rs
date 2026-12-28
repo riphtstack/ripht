@@ -245,6 +245,7 @@ pub struct zend_function_entry {
 // SAFETY: zend_function_entry is a read-only static table registered once at MINIT.
 // The raw pointers within point to static data (function names, handler fns).
 unsafe impl Sync for zend_function_entry {}
+// SAFETY: as above.
 unsafe impl Send for zend_function_entry {}
 
 impl zend_function_entry {
