@@ -70,8 +70,6 @@
 pub mod element;
 /// Thread-safe terminal facts resolved from an explicit snapshot of environment variables.
 pub mod facts;
-/// Styling for parser-generated command help screens.
-pub mod help;
 /// Pure renderer turning [`element::Element`] trees into styled or plain text.
 pub mod human;
 /// Schema-stamped JSON document assembly for `--json` command output.
