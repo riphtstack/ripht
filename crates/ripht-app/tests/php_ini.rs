@@ -87,7 +87,7 @@ fn php_ini_refuses_a_number_or_boolean_showing_the_quoted_form() {
 }
 
 #[test]
-fn a_refused_php_ini_value_is_shown_only_when_it_holds_no_text() {
+fn a_refused_php_ini_value_that_may_be_a_secret_is_not_shown() {
     let root = tempfile::tempdir().expect("root");
     let path = root.path().join("ripht.toml");
     let hidden = [
