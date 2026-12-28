@@ -1,8 +1,10 @@
-//! The engine refuses to start with an INI entry PHP can't read, and names it.
+//! The engine refuses to start with an INI entry PHP can't read, and names it,
+//! unless `SapiConfig::ignore_ini_errors` is set.
 //!
 //! PHP starts anyway after a syntax error, without the entries that follow, so
-//! each case ends in an entry a started engine must hold. A failed startup is
-//! final for the process, so each case runs in its own child.
+//! each case ends in `max_input_vars=77`, which PHP holds only when it read
+//! them all. A failed startup is final for the process, so each case runs in
+//! its own child.
 
 use std::process::Command;
 
@@ -12,8 +14,9 @@ const CHILD: &str = "RIPHT_UNREADABLE_INI_CASE";
 
 struct Case {
     entries: &'static [(&'static str, &'static str)],
-    /// The directive startup refuses, or the `user_agent` PHP starts with.
-    outcome: Result<&'static str, &'static str>,
+    /// The `user_agent` and `max_input_vars` PHP starts with, or the directive
+    /// startup refuses.
+    outcome: Result<(&'static str, &'static str), &'static str>,
 }
 
 const fn refused(
@@ -32,11 +35,21 @@ const fn starts(
 ) -> Case {
     Case {
         entries,
-        outcome: Ok(user_agent),
+        outcome: Ok((user_agent, "77")),
     }
 }
 
-const CASES: &[Case] = &[
+const fn starts_without_the_rest(
+    entries: &'static [(&'static str, &'static str)],
+    user_agent: &'static str,
+) -> Case {
+    Case {
+        entries,
+        outcome: Ok((user_agent, "1000")),
+    }
+}
+
+const REFUSING: &[Case] = &[
     refused(&[("user_agent", "/logs/a~1")], "user_agent"),
     refused(&[("user_agent", "/logs/a(1)")], "user_agent"),
     refused(&[("user_agent", "a=b")], "user_agent"),
@@ -80,22 +93,50 @@ const CASES: &[Case] = &[
     starts(&[("zend_extension", "absent")], "/default~1"),
 ];
 
+const IGNORING: &[Case] = &[
+    starts_without_the_rest(&[("user_agent", "/logs/a~1")], "/logs/a"),
+    starts_without_the_rest(&[("user_agent", "/logs/a(1)")], "/logs/a"),
+    starts_without_the_rest(&[("user_agent", "it's")], "it"),
+    starts_without_the_rest(&[("user_agent", "\"/logs/a")], "/default~1"),
+    starts_without_the_rest(&[("user_agent", "${")], "/default~1"),
+    starts_without_the_rest(
+        &[("user_agent", "a"), ("date.timezone", "b~1")],
+        "a",
+    ),
+    starts(&[("user_agent", "'/logs/a~1'")], "/logs/a~1"),
+];
+
 #[test]
 fn startup_refuses_the_entry_php_cannot_read() {
+    run("startup_refuses_the_entry_php_cannot_read", REFUSING, false);
+}
+
+#[test]
+fn ignoring_ini_errors_starts_php_without_the_lost_entries() {
+    run(
+        "ignoring_ini_errors_starts_php_without_the_lost_entries",
+        IGNORING,
+        true,
+    );
+}
+
+/// Runs each case in its own child, as `test` alone.
+fn run(test: &str, cases: &[Case], ignore_ini_errors: bool) {
     if let Some(case) = std::env::var_os(CHILD) {
         let case = case
             .to_str()
             .expect("a case number");
         return check(
-            &CASES[case
+            &cases[case
                 .parse::<usize>()
                 .expect("a case number")],
+            ignore_ini_errors,
         );
     }
 
-    for (index, case) in CASES.iter().enumerate() {
+    for (index, case) in cases.iter().enumerate() {
         let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "startup_refuses_the_entry_php_cannot_read"])
+            .args(["--exact", test])
             .env(CHILD, index.to_string())
             .output()
             .expect("the case runs");
@@ -121,7 +162,7 @@ fn startup_refuses_the_entry_php_cannot_read() {
 
 /// Starts PHP with the case's entries over a php.ini and a default that set the
 /// same directives, so PHP knows each name whether or not it reads the entry.
-fn check(case: &Case) {
+fn check(case: &Case, ignore_ini_errors: bool) {
     let directory = tempfile::tempdir().expect("INI directory");
     let ini = directory
         .path()
@@ -132,6 +173,7 @@ fn check(case: &Case) {
     )
     .expect("write php.ini");
     let config = SapiConfig::new()
+        .ignore_ini_errors(ignore_ini_errors)
         .ini_path(
             ini.to_str()
                 .expect("UTF-8 INI path"),
@@ -154,8 +196,8 @@ fn check(case: &Case) {
             matches!(&started, Err(SapiError::UnreadableIniDirective(name)) if name == directive),
             "{started:?}"
         ),
-        Ok(user_agent) => {
-            started.expect("PHP reads every entry");
+        Ok((user_agent, max_input_vars)) => {
+            started.expect("PHP starts");
             let script = directory
                 .path()
                 .join("settings.php");
@@ -171,7 +213,7 @@ fn check(case: &Case) {
             )
             .expect("the script runs")
             .text();
-            assert_eq!(settings, format!("{user_agent}|77|0"));
+            assert_eq!(settings, format!("{user_agent}|{max_input_vars}|0"));
         }
     }
 }

@@ -17,7 +17,7 @@
 //! TCP socket on Windows. Children inherit only stdin (`null`), stdout, stderr,
 //! and their single control socket (`fork/unix.rs`, `fork/windows.rs`).
 //!
-//! The binary preamble (`[u32-BE len]["RPF"][version=5][autoload][bootstrap][entry][secret][InheritedIni]`)
+//! The binary preamble (`[u32-BE len]["RPF"][version=6][autoload][bootstrap][entry][secret][InheritedIni]`)
 //! transfers boot paths, HMAC secret, and startup INI settings without exposing
 //! them in `argv` or environment variables. Children read the exact preamble
 //! bytes so any subsequent PHP task frame stays intact on the socket. Invalid
@@ -72,7 +72,7 @@ pub(crate) const FORK_EMBEDDED_CACHE: &str = "RIPHT_FORK_EMBEDDED_CACHE";
 const MAGIC: &[u8; 3] = b"RPF";
 
 /// The preamble layout this build writes and accepts.
-const VERSION: u8 = 5;
+const VERSION: u8 = 6;
 
 /// The longest autoload path a preamble carries, in bytes.
 pub(crate) const MAX_AUTOLOAD_LENGTH: usize = 4096;
@@ -117,9 +117,15 @@ const FLAG_CLI_FUNCTIONS: u8 = 4;
 /// Flag bit: the host leaves `fastcgi_finish_request()` out.
 const FLAG_NO_FASTCGI_FINISH_REQUEST: u8 = 8;
 
+/// Flag bit: the host starts PHP even if it can't read an INI entry.
+const FLAG_IGNORE_INI_ERRORS: u8 = 16;
+
 /// Every flag bit this build defines.
-const KNOWN_FLAGS: u8 =
-    FLAG_IGNORE_PHP_INI | FLAG_IGNORE_CWD_INI | FLAG_CLI_FUNCTIONS | FLAG_NO_FASTCGI_FINISH_REQUEST;
+const KNOWN_FLAGS: u8 = FLAG_IGNORE_PHP_INI
+    | FLAG_IGNORE_CWD_INI
+    | FLAG_CLI_FUNCTIONS
+    | FLAG_NO_FASTCGI_FINISH_REQUEST
+    | FLAG_IGNORE_INI_ERRORS;
 
 /// How long a child waits for its whole preamble.
 const PREAMBLE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -422,7 +428,8 @@ fn launch(preamble: &[u8], mode: Launch, inherited: &Environment) -> Result<Chil
 /// A child is a new process, so nothing of the parent's engine reaches it unless it
 /// is sent. Inherited: every entry of `SapiConfig::ini_entries` and
 /// `SapiConfig::ini_defaults` (the defaults and the host's, in order); the three settings that choose which `php.ini` files load
-/// (`ignore_php_ini`, `ignore_cwd_ini`, `ini_path`); and the three identity strings
+/// (`ignore_php_ini`, `ignore_cwd_ini`, `ini_path`); whether an entry PHP can't read
+/// stops it (`ignore_ini_errors`); and the three identity strings
 /// `executable_location` (`PHP_BINARY`), `pretty_name` (`phpinfo()`'s Server API) and
 /// `server_software` (`SERVER_SOFTWARE`); and which compatibility functions it
 /// registers (`cli_functions`, `fastcgi_finish_request_compatibility`). Not
@@ -446,6 +453,7 @@ pub(crate) struct InheritedIni {
     defaults: Vec<(String, String)>,
     ignore_php_ini: bool,
     ignore_cwd_ini: bool,
+    ignore_ini_errors: bool,
     cli_functions: bool,
     fastcgi_finish_request: bool,
     ini_path: Option<String>,
@@ -462,6 +470,7 @@ impl InheritedIni {
             defaults: config.ini_defaults.clone(),
             ignore_php_ini: config.ignore_php_ini,
             ignore_cwd_ini: config.ignore_cwd_ini,
+            ignore_ini_errors: config.ignore_ini_errors,
             cli_functions: config.cli_functions,
             fastcgi_finish_request: config.fastcgi_finish_request_compatibility,
             ini_path: config.ini_path.clone(),
@@ -495,6 +504,7 @@ impl InheritedIni {
             .ini_defaults(self.defaults)
             .ignore_php_ini(self.ignore_php_ini)
             .ignore_cwd_ini(self.ignore_cwd_ini)
+            .ignore_ini_errors(self.ignore_ini_errors)
             .cli_functions(self.cli_functions)
             .fastcgi_finish_request_compatibility(self.fastcgi_finish_request);
 
@@ -551,6 +561,10 @@ impl InheritedIni {
             flags |= FLAG_NO_FASTCGI_FINISH_REQUEST;
         }
 
+        if self.ignore_ini_errors {
+            flags |= FLAG_IGNORE_INI_ERRORS;
+        }
+
         frame.push(flags);
 
         for field in [
@@ -590,6 +604,7 @@ impl InheritedIni {
             defaults,
             ignore_php_ini: flags & FLAG_IGNORE_PHP_INI != 0,
             ignore_cwd_ini: flags & FLAG_IGNORE_CWD_INI != 0,
+            ignore_ini_errors: flags & FLAG_IGNORE_INI_ERRORS != 0,
             cli_functions: flags & FLAG_CLI_FUNCTIONS != 0,
             fastcgi_finish_request: flags & FLAG_NO_FASTCGI_FINISH_REQUEST == 0,
             ini_path: (!path.is_empty()).then(|| text(path)).transpose()?,
@@ -1320,6 +1335,7 @@ mod tests {
                 .ini_entry("memory_limit", "-1")
                 .ini_defaults(vec![("precision".into(), "5".into())])
                 .ignore_php_ini(true)
+                .ignore_ini_errors(true)
                 .ini_path("/etc/host"),
         )
     }
@@ -1341,6 +1357,7 @@ mod tests {
 
         assert_eq!(config.sapi_name, "cli");
         assert!(config.ignore_php_ini);
+        assert!(config.ignore_ini_errors);
         assert_eq!(config.ini_path.as_deref(), Some("/etc/host"));
         assert!(
             config

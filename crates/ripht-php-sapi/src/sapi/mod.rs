@@ -545,8 +545,8 @@ unsafe fn foreign_native_function(
     None
 }
 
-/// The first directive in `entries`, the startup INI text PHP parsed, whose
-/// value PHP can't read, or `None` when it read every entry.
+/// The first directive in `entries` (the startup INI text) whose value PHP
+/// can't read, or `None` if PHP read every entry.
 ///
 /// # Safety
 ///
@@ -625,8 +625,8 @@ pub enum SapiError {
     /// ([`SapiConfig::ini_entries`]) as `php.ini` text, and would start without
     /// the entries after it.
     #[error(
-        "PHP can't read the value of the INI directive {0:?}: write it as in \
-         php.ini, with characters such as ~ and ( in quotes"
+        "PHP can't read the value of the INI directive {0:?}: put a value with \
+         characters such as ~, ( or & in quotes, as in php.ini"
     )]
     UnreadableIniDirective(String),
 
@@ -1022,10 +1022,11 @@ impl Engine {
                     Err(SapiError::InitializationFailed(
                         "SAPI module initialization failed".to_string(),
                     ))
-                } else if let Some(directive) =
-                    // SAFETY: module startup succeeded, and `_entry` holds the
-                    // engine for this whole initialization.
-                    unreadable_ini_directive(resolved.ini_entries)
+                } else if !resolved.ignore_ini_errors
+                    && let Some(directive) =
+                        // SAFETY: module startup succeeded, and `_entry` holds
+                        // the engine for this whole initialization.
+                        unreadable_ini_directive(resolved.ini_entries)
                 {
                     // PHP ignores the syntax error and starts without the
                     // entries after it, `disable_functions` or Ripht's own

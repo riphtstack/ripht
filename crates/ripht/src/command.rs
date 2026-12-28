@@ -1160,7 +1160,8 @@ impl CommandStartup {
     /// default of `lib/php/extensions` relative to the directory above the
     /// executable's directory (for example, `<prefix>/lib/php/extensions` for
     /// `<prefix>/bin/ripht`), and applies `-c` / `-n` and each `-d` entry in
-    /// order.
+    /// order. As `php-cli` does, PHP starts even if it can't read a `-d` entry,
+    /// and ignores every one after it.
     ///
     /// # Errors
     ///
@@ -1210,6 +1211,7 @@ impl CommandStartup {
             .pretty_name("Command Line Interface")
             .phpinfo_as_text(true)
             .ignore_cwd_ini(true)
+            .ignore_ini_errors(true)
             .fastcgi_finish_request_compatibility(false)
             .cli_functions(true)
             .extended_info(self.extended_info)

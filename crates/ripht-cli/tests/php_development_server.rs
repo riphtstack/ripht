@@ -546,6 +546,26 @@ fn a_bad_document_root_or_address_is_refused_as_php_refuses_it() {
     }
 }
 
+/// php's own server starts without the entries it loses.
+#[test]
+fn a_define_php_cannot_read_stops_the_server() {
+    let directory = fixture();
+    let ripht = output_within_deadline(
+        isolated_command(ripht(), &directory.path().join(".ripht-test-home"))
+            .args(["run", "-d", "user_agent=Mozilla (x)", "-S"])
+            .arg(format!("127.0.0.1:{}", free_port()))
+            .args(["-t", "root"])
+            .current_dir(directory.path()),
+    );
+    let stderr = String::from_utf8_lossy(&ripht.stderr);
+
+    assert_eq!(ripht.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains(r#"PHP can't read the value of the INI directive "user_agent""#),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn the_engine_takes_php_defaults_and_the_command_line_ini() {
     let directory = fixture();
