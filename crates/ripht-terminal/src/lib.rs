@@ -5,7 +5,7 @@
 //! `ripht-terminal` gives you direct, cross-platform control over an attached
 //! terminal:
 //!
-//! - **Inspect a stream** with [`inspect_terminal`] and [`measure_color`] to
+//! - **Inspect a stream** with [`inspect_terminal`] and [`resolve_color`] to
 //!   check whether a descriptor is a real terminal or redirected to a pipe/file,
 //!   how many rows and columns it has, how much color it advertises, and (on
 //!   Unix) whether your process is in the foreground.
@@ -34,9 +34,9 @@
 //!
 //! ```rust
 //! use std::ffi::OsStr;
-//! use ripht_terminal::{ColorCapability, measure_color};
+//! use ripht_terminal::{ColorCapability, resolve_color};
 //!
-//! let depth = measure_color(
+//! let depth = resolve_color(
 //!     Some(OsStr::new("xterm-256color")),
 //!     Some(OsStr::new("truecolor")),
 //!     false,
@@ -76,7 +76,7 @@ pub use event::{
 };
 pub use facts::{
     AttachedTerminalFacts, ColorCapability, ForegroundStatus, ProcessGroupId, TerminalFacts,
-    inspect_terminal, measure_color,
+    inspect_terminal, resolve_color,
 };
 pub use feed::{EventReceiver, EventSender, PublishError, ReceiveError, event_feed};
 pub use input::{

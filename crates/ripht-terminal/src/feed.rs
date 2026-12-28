@@ -49,7 +49,7 @@ impl std::error::Error for PublishError {}
 #[non_exhaustive]
 pub enum ReceiveError {
     /// No event arrived before the requested timeout elapsed.
-    Timeout,
+    TimedOut,
     /// Every [`EventSender`] for this feed has been dropped.
     Closed,
 }
@@ -57,7 +57,7 @@ pub enum ReceiveError {
 impl fmt::Display for ReceiveError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Timeout => formatter.write_str("terminal event deadline elapsed"),
+            Self::TimedOut => formatter.write_str("terminal event deadline elapsed"),
             Self::Closed => formatter.write_str("terminal event feed closed"),
         }
     }
@@ -124,14 +124,14 @@ impl EventReceiver {
     ///
     /// # Errors
     ///
-    /// Returns [`ReceiveError::Timeout`] if `timeout` elapses first or
+    /// Returns [`ReceiveError::TimedOut`] if `timeout` elapses first or
     /// [`ReceiveError::Closed`] if all [`EventSender`] handles have been
     /// dropped and no buffered events remain.
     pub fn receive_timeout(&self, timeout: Duration) -> Result<TerminalEvent, ReceiveError> {
         self.receiver
             .recv_timeout(timeout)
             .map_err(|error| match error {
-                mpsc::RecvTimeoutError::Timeout => ReceiveError::Timeout,
+                mpsc::RecvTimeoutError::Timeout => ReceiveError::TimedOut,
                 mpsc::RecvTimeoutError::Disconnected => ReceiveError::Closed,
             })
     }

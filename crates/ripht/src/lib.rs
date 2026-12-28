@@ -628,7 +628,7 @@ pub mod terminal {
         TerminalInputState, TerminalKeyCode, TerminalKeyEvent, TerminalKeyEventKind,
         TerminalKeyEventState, TerminalKeyModifiers, TerminalMediaKey, TerminalModifierKey,
         TerminalMouseButton, TerminalMouseEvent, TerminalMouseEventKind, TerminalNamedKey,
-        TerminalSize, UnsupportedInputMode, event_feed, measure_color,
+        TerminalSize, UnsupportedInputMode, event_feed, resolve_color,
     };
 
     #[cfg(any(unix, windows))]

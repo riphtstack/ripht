@@ -225,7 +225,12 @@ impl fmt::Display for TerminalInputError {
             Self::Unsupported(UnsupportedInputMode::KeyboardEnhancement) => formatter
                 .write_str("progressive keyboard enhancement is unsupported on this platform"),
             Self::InvalidState(state) => {
-                write!(formatter, "terminal input is not active: {state:?}")
+                let description = match state {
+                    TerminalInputState::Active => "active",
+                    TerminalInputState::Suspended => "suspended",
+                    TerminalInputState::RestorationPending => "waiting for restoration",
+                };
+                write!(formatter, "terminal input is {description}")
             }
             Self::Backend(error) => error.fmt(formatter),
         }
@@ -339,16 +344,16 @@ impl TerminalInput {
     where
         W: IsTerminal + Write + 'static,
     {
-        validate_input_config(config)?;
+        ensure_supported_config(config)?;
 
         #[cfg(unix)]
-        if requires_control_terminal(config) && !control.is_terminal() {
+        if needs_control_terminal(config) && !control.is_terminal() {
             return Err(TerminalInputError::ControlNotTerminal);
         }
 
         let mouse = config.modes().contains(TerminalInputModes::MOUSE);
         #[cfg(windows)]
-        if mouse && !sys::standard_output_is_console() {
+        if mouse && !sys::is_standard_output_console() {
             return Err(TerminalInputError::MouseOutputNotTerminal);
         }
         let raw = RawMode::enable_with_input(true, mouse)?;
@@ -510,7 +515,7 @@ impl TerminalInput {
         #[cfg(windows)]
         let mode_error: Option<io::Error> = None;
 
-        let raw_error = self.raw.restore().err().map(TerminalInputError::from);
+        let raw_error = self.raw.suspend().err().map(TerminalInputError::from);
 
         mode_error
             .map(TerminalInputError::Backend)
@@ -541,14 +546,14 @@ impl TerminalInput {
             return Err(TerminalInputError::InvalidState(self.state));
         }
 
-        self.raw.reenter()?;
+        self.raw.resume()?;
         #[cfg(windows)]
         self.alt_codes.reset();
 
         #[cfg(unix)]
         if let Err(error) = self.modes.activate(self.control.as_mut(), self.config) {
             let modes_restored = self.modes.restore(self.control.as_mut()).is_ok();
-            let raw_restored = self.raw.restore().is_ok();
+            let raw_restored = self.raw.suspend().is_ok();
 
             self.state = if modes_restored && raw_restored {
                 TerminalInputState::Suspended
@@ -574,11 +579,11 @@ impl Drop for TerminalInput {
 }
 
 #[cfg(unix)]
-fn requires_control_terminal(config: TerminalInputConfig) -> bool {
+fn needs_control_terminal(config: TerminalInputConfig) -> bool {
     !config.modes().is_empty() || !config.keyboard().is_empty()
 }
 
-fn validate_input_config(config: TerminalInputConfig) -> Result<(), TerminalInputError> {
+fn ensure_supported_config(config: TerminalInputConfig) -> Result<(), TerminalInputError> {
     #[cfg(windows)]
     if config.modes().contains(TerminalInputModes::BRACKETED_PASTE) {
         return Err(TerminalInputError::Unsupported(

@@ -4,6 +4,40 @@
 
 ### Changed
 
+- App, AST, console, and terminal renames:
+  - `ripht_app::App` and `ProjectDescriptor` merged into `ripht_app::Project`;
+    `RiphtConfig` -> `Config`; `ConfigOverrides::runtime_store` ->
+    `build_store` (removed `entry_script` and `ConfigError::ConflictingScripts`);
+    `Config::runtime_store_path` -> `build_store(&self) -> Option<&Path>`;
+    `PhpSelection::Builtin { explicit }` -> `ExplicitBuiltin` /
+    `FallbackBuiltin`; `SourceIdentity::generation` -> `revision`;
+    `PlanError::InvalidSourceGeneration` -> `InvalidSourceRevision`;
+    `ApplicationPlan::{require_console, require_web}` -> `{console_entrypoint,
+    web_entrypoint}`; `VarError::NotUnicode` -> `NotUtf8`;
+    `EnvVarIssueKind::code` uses `snake_case`;
+    `EnvVarsView::{replace_command, overlay_command}` -> `{replace_env,
+    overlay_env}`.
+  - `ripht::ast`: `SOURCE_SCHEMA_VERSION` bumped `1` -> `2`
+    (`SourceMetadata::generation` -> `revision`, `relative_file` -> `file`);
+    `ProjectIndex::{all_declarations -> declarations, declarations ->
+    declarations_of_kind, generation -> revision}`;
+    `SourceError::GenerationOverflow` -> `RevisionOverflow`;
+    `SourceEngine::index_project` -> `project_summary`; closed `VendorScope`
+    replaces `include_vendor: bool`; closed enums (`DeclarationKind`, `TypeKind`,
+    `CodeNodeKind`, `ReferenceKind`, `SourceFactKind`, `TargetKind`,
+    `TypeQueryFilter`, `Visibility`, `WriteVisibility`, `PropertyShape`) replace
+    closed string fields.
+  - `ripht_console`: `mod facts` -> `mod profile` (`Facts` ->
+    `TerminalProfile`, `Viewport::from_facts` -> `from_profile`);
+    `session::{console_session -> serve, session -> serve_with, SessionTerminal
+    -> Terminal, SessionWaker -> Waker, SessionSocket -> Socket}`; implemented
+    `std::error::Error` for `session::Refusal`; `Element::facts` and
+    `Element::listing` methods; `Element::hinting` split into `with_hint` and
+    `with_detail`; `Element::input` split into `input` and `password`.
+  - `ripht::terminal`: `measure_color` -> `resolve_color`;
+    `RawMode::{restore -> suspend, reenter -> resume}`; `DRAIN_BOUND` ->
+    `TerminalOutput::DRAIN_TIMEOUT` (Unix); `ReceiveError::Timeout` ->
+    `TimedOut`; plain-word `TerminalInputError::InvalidState` Display.
 - `App::discover` takes a path of only spaces as a directory with that name, not
   as the current directory. An empty path is still the current directory.
 - Host, control, resolver, service, endpoint, and watch renames (keeping

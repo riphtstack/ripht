@@ -2,10 +2,19 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** Renamed `measure_color` to `resolve_color`.
+- **Breaking:** Renamed `RawMode::restore` to `RawMode::suspend` and
+  `RawMode::reenter` to `RawMode::resume`.
+- **Breaking:** Moved `DRAIN_BOUND` to `TerminalOutput::DRAIN_TIMEOUT` (Unix).
+- **Breaking:** Renamed `ReceiveError::Timeout` to `ReceiveError::TimedOut`.
+- `TerminalInputError::InvalidState` formats its state in plain words instead
+  of `Debug` output.
+
 ### Removed
 
 - `TerminalInput::restore`. Use `TerminalInput::suspend`, which does the same.
-- `DRAIN_BOUND`. `TerminalOutput::write_all` waits up to one second.
 
 ## [0.4.0-beta.13] - 2026-12-28
 

@@ -1448,7 +1448,10 @@ impl RuntimeAdapter<DynamicRequest> for StandardPhpAdapter {
 }
 
 fn resolver_config(application: &ApplicationPlan) -> Result<ResolverConfig, ServeError> {
-    project_resolver_config(application.config(), application.project().entrypoints().web())
+    project_resolver_config(
+        application.config(),
+        application.project().entrypoints().web(),
+    )
 }
 
 fn project_resolver_config(

@@ -27,7 +27,7 @@ use crate::TerminalSize;
 
 /// Color depth advertised by the terminal environment.
 ///
-/// Returned by [`measure_color`] and stored on [`AttachedTerminalFacts`].
+/// Returned by [`resolve_color`] and stored on [`AttachedTerminalFacts`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ColorCapability {
@@ -244,7 +244,7 @@ pub fn inspect_terminal<Fd: AsFd>(
 
     TerminalFacts::Attached(AttachedTerminalFacts::new(
         size,
-        measure_color(term, colorterm, no_color),
+        resolve_color(term, colorterm, no_color),
         foreground,
     ))
 }
@@ -293,7 +293,7 @@ pub fn inspect_terminal<Handle: AsHandle>(
 
     TerminalFacts::Attached(AttachedTerminalFacts::new(
         size,
-        measure_color(term, colorterm, no_color),
+        resolve_color(term, colorterm, no_color),
         ForegroundStatus::Unsupported,
     ))
 }
@@ -312,22 +312,22 @@ pub fn inspect_terminal<Handle: AsHandle>(
 ///
 /// ```rust
 /// use std::ffi::OsStr;
-/// use ripht_terminal::{ColorCapability, measure_color};
+/// use ripht_terminal::{ColorCapability, resolve_color};
 ///
 /// assert_eq!(
-///     measure_color(Some(OsStr::new("xterm")), Some(OsStr::new("truecolor")), false),
+///     resolve_color(Some(OsStr::new("xterm")), Some(OsStr::new("truecolor")), false),
 ///     ColorCapability::TrueColor,
 /// );
 /// assert_eq!(
-///     measure_color(Some(OsStr::new("xterm-256color")), None, false),
+///     resolve_color(Some(OsStr::new("xterm-256color")), None, false),
 ///     ColorCapability::Ansi256,
 /// );
 /// assert_eq!(
-///     measure_color(Some(OsStr::new("xterm-256color")), Some(OsStr::new("truecolor")), true),
+///     resolve_color(Some(OsStr::new("xterm-256color")), Some(OsStr::new("truecolor")), true),
 ///     ColorCapability::None,
 /// );
 /// ```
-pub fn measure_color(
+pub fn resolve_color(
     term: Option<&OsStr>,
     colorterm: Option<&OsStr>,
     no_color: bool,

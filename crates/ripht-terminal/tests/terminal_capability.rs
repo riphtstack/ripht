@@ -27,7 +27,7 @@ use ripht_terminal::{
     TerminalFacts, TerminalInput, TerminalInputConfig, TerminalInputError, TerminalInputModes,
     TerminalInputState, TerminalInputWait, TerminalInputWaker, TerminalKeyCode, TerminalKeyEvent,
     TerminalKeyEventKind, TerminalKeyEventState, TerminalKeyModifiers, TerminalNamedKey,
-    TerminalSize, event_feed, inspect_terminal, measure_color,
+    TerminalSize, event_feed, inspect_terminal, resolve_color,
 };
 use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM, SIGTSTP};
 use signal_hook::iterator::Signals;
@@ -321,7 +321,7 @@ fn bounded_feed_reports_capacity_deadline_and_closure() {
     assert_eq!(receiver.receive_timeout(Duration::ZERO), Ok(event));
     assert_eq!(
         receiver.receive_timeout(Duration::ZERO),
-        Err(ReceiveError::Timeout)
+        Err(ReceiveError::TimedOut)
     );
 
     drop(receiver);
@@ -337,11 +337,11 @@ fn bounded_feed_reports_capacity_deadline_and_closure() {
 #[test]
 fn color_measurement_is_explicit() {
     assert_eq!(
-        measure_color(Some(OsStr::new("xterm-256color")), None, false),
+        resolve_color(Some(OsStr::new("xterm-256color")), None, false),
         ColorCapability::Ansi256
     );
     assert_eq!(
-        measure_color(
+        resolve_color(
             Some(OsStr::new("xterm")),
             Some(OsStr::new("truecolor")),
             false,
@@ -349,28 +349,28 @@ fn color_measurement_is_explicit() {
         ColorCapability::TrueColor
     );
     assert_eq!(
-        measure_color(Some(OsStr::new("xterm")), None, true),
+        resolve_color(Some(OsStr::new("xterm")), None, true),
         ColorCapability::None
     );
     assert_eq!(
-        measure_color(Some(OsStr::new("dumb")), None, false),
+        resolve_color(Some(OsStr::new("dumb")), None, false),
         ColorCapability::None
     );
     assert_eq!(
-        measure_color(None, Some(OsStr::new("truecolor")), false),
+        resolve_color(None, Some(OsStr::new("truecolor")), false),
         ColorCapability::TrueColor
     );
     assert_eq!(
-        measure_color(None, Some(OsStr::new("unknown")), false),
+        resolve_color(None, Some(OsStr::new("unknown")), false),
         ColorCapability::None
     );
-    assert_eq!(measure_color(None, None, false), ColorCapability::None);
+    assert_eq!(resolve_color(None, None, false), ColorCapability::None);
     assert_eq!(
-        measure_color(Some(OsStr::from_bytes(b"xterm-\xff")), None, false),
+        resolve_color(Some(OsStr::from_bytes(b"xterm-\xff")), None, false),
         ColorCapability::Ansi16
     );
     assert_eq!(
-        measure_color(
+        resolve_color(
             Some(OsStr::new("xterm-256color")),
             Some(OsStr::new("truecolor")),
             true,

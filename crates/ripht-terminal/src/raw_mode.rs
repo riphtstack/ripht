@@ -149,8 +149,8 @@ impl From<io::Error> for TerminalControlError {
 ///     assert!(raw.is_active());
 ///
 ///     // Temporarily hand the terminal back to a child process or suspension.
-///     raw.restore()?;
-///     raw.reenter()?;
+///     raw.suspend()?;
+///     raw.resume()?;
 ///
 ///     // Dropping `raw` restores cooked mode automatically.
 ///     Ok(())
@@ -243,7 +243,7 @@ impl RawMode {
 
     /// Restores the saved terminal mode while keeping ownership of the lease.
     ///
-    /// Calling `restore` when raw mode is already restored is a no-op. If
+    /// Calling `suspend` when raw mode is already restored is a no-op. If
     /// restoration fails, the guard stays active so you (or [`Drop`]) can try
     /// again.
     ///
@@ -251,7 +251,7 @@ impl RawMode {
     ///
     /// Returns [`TerminalControlError::Backend`] when the OS fails to restore
     /// the terminal mode.
-    pub fn restore(&mut self) -> Result<(), TerminalControlError> {
+    pub fn suspend(&mut self) -> Result<(), TerminalControlError> {
         #[cfg(unix)]
         if self.active {
             crossterm::terminal::disable_raw_mode()?;
@@ -264,16 +264,16 @@ impl RawMode {
         Ok(())
     }
 
-    /// Turns raw mode back on after a successful [`Self::restore`].
+    /// Turns raw mode back on after a successful [`Self::suspend`].
     ///
-    /// Calling `reenter` when raw mode is already active is a no-op.
+    /// Calling `resume` when raw mode is already active is a no-op.
     ///
     /// # Errors
     ///
     /// Returns [`TerminalControlError::ExternalRawMode`] if something else
     /// enabled raw mode while this guard was restored, or
     /// [`TerminalControlError::Backend`] if enabling raw mode fails.
-    pub fn reenter(&mut self) -> Result<(), TerminalControlError> {
+    pub fn resume(&mut self) -> Result<(), TerminalControlError> {
         if !self.is_active() && crossterm::terminal::is_raw_mode_enabled()? {
             return Err(TerminalControlError::ExternalRawMode);
         }
@@ -301,7 +301,7 @@ impl RawMode {
 
 impl Drop for RawMode {
     fn drop(&mut self) {
-        if !self.drop_handled && self.restore().is_err() {
+        if !self.drop_handled && self.suspend().is_err() {
             self.lease.poison();
         }
     }
