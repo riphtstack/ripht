@@ -58,13 +58,8 @@
     `build_store` (removed `entry_script` and `ConfigError::ConflictingScripts`);
     `Config::runtime_store_path` -> `build_store(&self) -> Option<&Path>`;
     `PhpSelection::Builtin { explicit }` -> `ExplicitBuiltin` /
-    `FallbackBuiltin`; `SourceIdentity::generation` -> `revision`;
-    `PlanError::InvalidSourceGeneration` -> `InvalidSourceRevision`;
-    `ApplicationPlan::{require_console, require_web}` -> `{console_entrypoint,
-    web_entrypoint}`; `VarError::NotUnicode` -> `NotUtf8`;
-    `EnvVarIssueKind::code` uses `snake_case`;
-    `EnvVarsView::{replace_command, overlay_command}` -> `{replace_env,
-    overlay_env}`.
+    `FallbackBuiltin`; `ApplicationPlan::{require_console, require_web}` ->
+    `{console_entrypoint, web_entrypoint}`; `VarError::NotUnicode` -> `NotUtf8`.
   - `ripht::ast`: `SOURCE_SCHEMA_VERSION` bumped `1` -> `2`
     (`SourceMetadata::generation` -> `revision`, `relative_file` -> `file`);
     `ProjectIndex::{all_declarations -> declarations, declarations ->

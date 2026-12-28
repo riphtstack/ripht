@@ -257,14 +257,15 @@ pub(super) fn execute_arguments(
                     remaining = rest;
                 }
                 Err(message) => {
-                    eprintln!("{message}");
+                    let _ = writeln!(io::stderr(), "{message}");
                     return Ok(ExitCode::from(1));
                 }
             }
             if let Some(entry) = child_entry.as_deref()
                 && !ChildBoot::is_valid_entry(entry)
             {
-                eprintln!(
+                let _ = writeln!(
+                    io::stderr(),
                     "Invalid --child-entry `{entry}`: expected Class::method or Namespace\\Class::method."
                 );
                 return Ok(ExitCode::from(1));
@@ -343,7 +344,8 @@ pub(super) fn execute_arguments(
         match directory_child_boot(base, entry) {
             Some(boot) => Some(boot),
             None => {
-                eprintln!(
+                let _ = writeln!(
+                    io::stderr(),
                     "No vendor/autoload.php was found for --child-entry {entry}. Run `composer install` first."
                 );
                 return Ok(ExitCode::from(1));

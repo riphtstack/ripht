@@ -496,16 +496,16 @@ pub(crate) fn run_doctor(
             .map_err(|error| failed("resolver", *error))?;
     let builds = DoctorBuilds::inspect(&config, config_file, &bundle, worker);
     let composer = composer::check(&app, &bundle, args.composer_bin.as_deref(), args.dev);
-    let probe = probe_application(
-        &app,
-        &bundle,
+    let probe = probe_application(ProbeRequest {
+        app: &app,
+        bundle: &bundle,
         worker,
-        &config,
-        &resolver_config,
+        app_config: &config,
+        resolver_config: &resolver_config,
         extensions,
-        args.probe_path.as_str(),
-        args.child_entry.as_deref(),
-    );
+        probe_path: args.probe_path.as_str(),
+        child_entry: args.child_entry.as_deref(),
+    });
     let worker_error = probe
         .as_ref()
         .err()
@@ -990,16 +990,28 @@ fn host_pool_config(workers: NonZeroU32) -> Result<PoolConfig, Box<dyn Error>> {
     Ok(builder.build()?)
 }
 
-fn probe_application(
-    app: &Path,
-    bundle: &PhpBuild,
-    worker: Option<&Worker>,
-    app_config: &Config,
-    resolver_config: &ResolverConfig,
-    extensions: &RegisteredExtensions,
-    probe_path: &str,
-    child_entry: Option<&str>,
-) -> Result<ProbeOutcome, ProbeFailure> {
+struct ProbeRequest<'a> {
+    app: &'a Path,
+    bundle: &'a PhpBuild,
+    worker: Option<&'a Worker>,
+    app_config: &'a Config,
+    resolver_config: &'a ResolverConfig,
+    extensions: &'a RegisteredExtensions,
+    probe_path: &'a str,
+    child_entry: Option<&'a str>,
+}
+
+fn probe_application(request: ProbeRequest<'_>) -> Result<ProbeOutcome, ProbeFailure> {
+    let ProbeRequest {
+        app,
+        bundle,
+        worker,
+        app_config,
+        resolver_config,
+        extensions,
+        probe_path,
+        child_entry,
+    } = request;
     let resolver = ServeResolver::new(app, resolver_config).map_err(|error| {
         ProbeFailure::new(
             ProbePhase::Resolver,

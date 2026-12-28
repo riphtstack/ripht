@@ -13,6 +13,9 @@
 
 ### Changed
 
+- **Breaking:** `--entry-script` is relative to the application root (for
+  example, `public/index.php`), not the document root; a bare value like
+  `index.php` is refused when the public directory is `public`.
 - **Breaking:** `RIPHT_RUNTIME_STORE` -> `RIPHT_BUILD_STORE` and `[runtime]
   store` -> `[build] store`.
 - **Breaking:** JSON and log field/value renames: `request_trace` ->

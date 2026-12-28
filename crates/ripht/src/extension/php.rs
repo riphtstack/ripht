@@ -128,15 +128,15 @@ impl PhpRegistry<'_> {
     /// throws [`PhpException`](crate::PhpException) on `Err` (or PHP `Error` on
     /// panic).
     ///
-    /// Same lifetime, slot, and safety rules as [`function`](Self::function).
+    /// Same lifetime, slot, and safety rules as [`register_function`](Self::register_function).
     ///
     /// # Safety
     ///
-    /// Same `arg_info` layout contract as [`function`](Self::function).
+    /// Same `arg_info` layout contract as [`register_function`](Self::register_function).
     ///
     /// # Errors
     ///
-    /// Same validation and conflict errors as [`function`](Self::function).
+    /// Same validation and conflict errors as [`register_function`](Self::register_function).
     pub unsafe fn function_throwing(
         &mut self,
         name: &'static CStr,

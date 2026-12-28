@@ -44,7 +44,7 @@ fn catalog_message(code: &str) -> Option<&'static str> {
         "config_value_invalid" => "A project setting has an invalid value.",
         "config_environment_duplicate" => "An environment setting was supplied twice.",
         "config_front_controller_outside_public" => {
-            "The PHP entry script must be inside the public directory."
+            "The front-controller script (relative to the application root, such as public/index.php) must be inside the public directory."
         }
         "config_php_ini_not_string" => "Each [php.ini] value in the project settings is a string.",
         "build_file_unavailable" => "A file needed by the PHP build is missing or unreadable.",

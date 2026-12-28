@@ -412,7 +412,7 @@ impl App {
     ///
     /// # Errors
     ///
-    /// Returns [`PhpNativeError::Duplicate`] if this `App` already registers
+    /// Returns [`PhpNativeError::DuplicateFunction`] if this `App` already registers
     /// a function with the same case-insensitive PHP name.
     pub fn function(self, function: PhpFunction) -> Result<Self, PhpNativeError> {
         let mut app = self;

@@ -194,7 +194,7 @@ struct ServeArgs {
     /// Document root relative to the application root.
     #[arg(long, value_name = "DIR", value_parser = OsStringValueParser::new().map(slash_separated))]
     document_root: Option<PathBuf>,
-    /// Front-controller script relative to the document root.
+    /// Front-controller script relative to the application root (for example, public/index.php).
     #[arg(long, value_name = "FILE", value_parser = OsStringValueParser::new().map(slash_separated))]
     entry_script: Option<PathBuf>,
     /// Runtime store containing `current`.
@@ -340,7 +340,7 @@ struct DoctorArgs {
     /// Document root relative to the application root.
     #[arg(long, value_name = "DIR", value_parser = OsStringValueParser::new().map(slash_separated))]
     document_root: Option<PathBuf>,
-    /// Front-controller script relative to the document root.
+    /// Front-controller script relative to the application root (for example, public/index.php).
     #[arg(long, value_name = "FILE", value_parser = OsStringValueParser::new().map(slash_separated))]
     entry_script: Option<PathBuf>,
     /// Origin-form path used for the application probe.

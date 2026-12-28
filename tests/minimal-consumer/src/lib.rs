@@ -731,7 +731,7 @@ pub fn registers_natives(
 ) -> Result<(), ripht::extension::ExtensionError> {
     registry
         .php()?
-        .functions(functions)
+        .register_functions(functions)
 }
 
 #[cfg(feature = "native")]

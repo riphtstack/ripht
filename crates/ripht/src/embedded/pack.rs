@@ -13,7 +13,7 @@ use super::LIMITS;
 
 /// Puts the PHP application in `dir` inside the executable being built.
 ///
-/// Call it from `build.rs`, and pass `ripht::include_app!` to `Project::embedded`
+/// Call it from `build.rs`, and pass `ripht::include_app!` to `App::embedded`
 /// in the program. The build script needs `ripht` with the `build` feature
 /// alone, which links no PHP:
 ///
@@ -187,7 +187,7 @@ impl AppEmbedder {
 
         for path in &self.excluded {
             let reason = match path.as_str() {
-                "composer.json" => "Project::embedded reads it",
+                "composer.json" => "App::embedded reads it",
                 path if !left_out.iter().any(|found| found == path) => {
                     "the application has no such path; paths look like \"vendor/bin\""
                 }

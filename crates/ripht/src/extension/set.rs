@@ -22,7 +22,7 @@ use super::php::PhpRegistrations;
 /// background jobs, duplex channels, or native PHP functions to a Ripht server.
 ///
 /// Implement this trait and register your extension via
-/// [`ExtensionSet::extension`]. Your code runs directly in the host and/or
+/// [`ExtensionSet::add`]. Your code runs directly in the host and/or
 /// worker process that links it, with that process's privileges.
 pub trait Extension: Send + Sync + 'static {
     /// Returns the extension's name, version, declared capabilities, and
@@ -333,6 +333,7 @@ impl ExtensionSet {
     /// Order of calls does not affect validation or registration order:
     /// [`build`](Self::build) sorts by dependency order, breaking ties
     /// alphabetically by extension name.
+    #[allow(clippy::should_implement_trait)]
     #[must_use]
     pub fn add(mut self, extension: impl Extension) -> Self {
         self.extensions.push(Box::new(extension));

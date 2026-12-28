@@ -443,7 +443,7 @@ impl ApplicationWorkerInit {
 /// Runs a standalone php-build worker with no custom extensions.
 ///
 /// Call this at the top of `main` (before argument parsing or spawning any
-/// threads) when [`is_worker_process`] returns `true`. It strips Ripht's
+/// threads) when [`ripht_php_worker::is_worker_process`] returns `true`. It strips Ripht's
 /// worker environment markers so child processes spawned by PHP are not
 /// mistaken for workers, verifies the PHP build layout and PHP version via
 /// [`PhpBuild::open_in_worker`], starts the embedded PHP engine, and serves
@@ -462,7 +462,7 @@ pub fn run_application_worker() -> Result<(), ApplicationWorkerError> {
 /// Runs a standalone php-build worker with the given `extensions` linked.
 ///
 /// Call this at the top of `main` before spawning any threads when
-/// [`is_worker_process`] is `true`. Registers native PHP functions from
+/// [`ripht_php_worker::is_worker_process`] is `true`. Registers native PHP functions from
 /// `extensions`, defaults `extension_dir` to the bundle's `lib/php/extensions`,
 /// and announces the worker-side extension fingerprint during the handshake.
 /// Build `extensions` with the same code the server uses in
@@ -529,7 +529,7 @@ pub fn run_application_worker_with(
 /// floor support (offload jobs, duplex channels, and forked PHP children).
 ///
 /// Enter `EngineProcess::enter` at the very start of `main`—before checking
-/// [`is_worker_process`] and before spawning any threads—so forked PHP children
+/// [`ripht_php_worker::is_worker_process`] and before spawning any threads—so forked PHP children
 /// are dispatched before worker mode is entered. Configure any fork boot and
 /// fingerprint secret on `process` before calling this.
 ///
@@ -857,7 +857,7 @@ impl RuntimeAdapter<DynamicRequest> for DevelopmentPhpAdapter {
 /// Returns `true` when this process was launched as a [`DevelopmentServer`]
 /// worker.
 ///
-/// Check this after [`is_worker_process`] and before dispatching standard
+/// Check this after [`ripht_php_worker::is_worker_process`] and before dispatching standard
 /// application workers.
 #[must_use]
 pub fn is_development_worker() -> bool {
