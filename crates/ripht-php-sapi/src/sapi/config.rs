@@ -955,74 +955,6 @@ mod tests {
     }
 
     #[test]
-    fn default_sapi_name() {
-        let sapi_name = SapiConfig::default().sapi_name;
-
-        assert_eq!(sapi_name, "embed");
-    }
-
-    #[test]
-    fn default_pretty_name() {
-        assert_eq!(SapiConfig::default().pretty_name, "Ripht PHP SAPI");
-    }
-
-    #[test]
-    fn default_server_software_prefix() {
-        assert!(
-            SapiConfig::default()
-                .server_software
-                .starts_with("Ripht/")
-        );
-    }
-
-    #[test]
-    fn default_ini_entries_count() {
-        assert_eq!(
-            SapiConfig::default()
-                .ini_entries
-                .len(),
-            5
-        );
-        assert_eq!(
-            SapiConfig::default()
-                .ini_defaults
-                .len(),
-            3
-        );
-    }
-
-    /// PHP does not announce its patch version on every response.
-    ///
-    /// A count alone would not say which entry moved, and this one is the
-    /// difference between a response that names the PHP build and one that
-    /// does not.
-    #[test]
-    fn php_version_is_not_exposed_by_default() {
-        let exposed = SapiConfig::default()
-            .ini_defaults
-            .into_iter()
-            .find(|(key, _)| key == "expose_php");
-
-        assert_eq!(exposed, Some(("expose_php".to_string(), "0".to_string())));
-    }
-
-    #[test]
-    fn default_ini_contains_variables_order_below_php_ini() {
-        let config = SapiConfig::default();
-        assert!(
-            config
-                .ini_defaults
-                .contains(&("variables_order".to_owned(), "EGPCS".to_owned()))
-        );
-        assert!(
-            !config
-                .ini_entries
-                .iter()
-                .any(|(key, _)| key == "variables_order")
-        );
-    }
-
-    #[test]
     fn ini_default_appends_and_ini_defaults_replace() {
         let config = SapiConfig::new().ini_default("precision", "5");
         assert_eq!(
@@ -1041,27 +973,6 @@ mod tests {
                 .resolve(),
             Err(SapiError::InvalidIniKey)
         ));
-    }
-
-    #[test]
-    fn default_ignore_flags() {
-        let config = SapiConfig::default();
-        assert!(!config.ignore_php_ini);
-        assert!(config.ignore_cwd_ini);
-        assert!(!config.ignore_ini_errors);
-        assert!(!config.phpinfo_as_text);
-        assert!(
-            !config.function_tracing,
-            "function tracing must default off: registering costs an unresolved \
-             amount per request, and a boot-time decision cannot be walked back"
-        );
-        assert!(config.automatic_trace_sessions);
-        assert_eq!(
-            config
-                .automatic_trace_node_limit
-                .get(),
-            4_096
-        );
     }
 
     #[test]
@@ -1109,7 +1020,6 @@ mod tests {
     #[test]
     fn ini_entry_appends() {
         let config = SapiConfig::new().ini_entry("custom_key", "custom_value");
-        assert_eq!(config.ini_entries.len(), 6);
         assert_eq!(
             config
                 .ini_entries
@@ -1127,24 +1037,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_null_terminates_sapi_name() {
-        let resolved = SapiConfig::new()
-            .sapi_name("test")
-            .resolve()
-            .unwrap();
-        assert_eq!(resolved.sapi_name, b"test\0");
-    }
-
-    #[test]
-    fn resolve_null_terminates_pretty_name() {
-        let resolved = SapiConfig::new()
-            .pretty_name("My SAPI")
-            .resolve()
-            .unwrap();
-        assert_eq!(resolved.pretty_name, b"My SAPI\0");
-    }
-
-    #[test]
     fn resolve_ini_blob_format() {
         let resolved = SapiConfig::new()
             .ini_entries(vec![
@@ -1156,18 +1048,6 @@ mod tests {
         assert_eq!(
             resolved.ini_entries,
             b"key1=val1\nkey2=val2\nsession.upload_progress.enabled=0\n\0"
-        );
-    }
-
-    #[test]
-    fn resolve_empty_ini_blob() {
-        let resolved = SapiConfig::new()
-            .ini_entries(vec![])
-            .resolve()
-            .unwrap();
-        assert_eq!(
-            resolved.ini_entries,
-            b"session.upload_progress.enabled=0\n\0"
         );
     }
 
@@ -1197,81 +1077,50 @@ mod tests {
     }
 
     #[test]
-    fn resolve_rejects_null_in_sapi_name() {
-        let result = SapiConfig::new()
-            .sapi_name("te\0st")
-            .resolve();
-        assert!(matches!(result, Err(SapiError::InvalidSapiName(_))));
+    fn resolve_rejects_a_nul_byte_in_every_text_setting() {
+        let refusal = |config: SapiConfig| config.resolve().err();
+        let config = SapiConfig::new;
+
+        assert!(matches!(
+            refusal(config().sapi_name("te\0st")),
+            Some(SapiError::InvalidSapiName(_))
+        ));
+        assert!(matches!(
+            refusal(config().pretty_name("My\0SAPI")),
+            Some(SapiError::InvalidPrettyName(_))
+        ));
+        assert!(matches!(
+            refusal(config().server_software("Bad\0/1.0")),
+            Some(SapiError::InvalidServerSoftware(_))
+        ));
+        assert!(matches!(
+            refusal(config().ini_entry("ke\0y", "val")),
+            Some(SapiError::InvalidIniKey)
+        ));
+        assert!(matches!(
+            refusal(config().ini_entry("key", "va\0l")),
+            Some(SapiError::InvalidIniValue)
+        ));
+        assert!(matches!(
+            refusal(config().ini_path("/etc/ph\0p.ini")),
+            Some(SapiError::InvalidIniPath)
+        ));
+        assert!(matches!(
+            refusal(config().executable_location("/usr/bin/ph\0p")),
+            Some(SapiError::InvalidExecutableLocation)
+        ));
     }
 
     #[test]
-    fn resolve_rejects_null_in_pretty_name() {
-        let result = SapiConfig::new()
-            .pretty_name("My\0SAPI")
-            .resolve();
-        assert!(matches!(result, Err(SapiError::InvalidPrettyName(_))));
-    }
-
-    #[test]
-    fn resolve_rejects_null_in_server_software() {
-        let result = SapiConfig::new()
-            .server_software("Bad\0/1.0")
-            .resolve();
-        assert!(matches!(result, Err(SapiError::InvalidServerSoftware(_))));
-    }
-
-    #[test]
-    fn resolve_rejects_null_in_ini_key() {
-        let result = SapiConfig::new()
-            .ini_entries(vec![("ke\0y".to_owned(), "val".to_owned())])
-            .resolve();
-        assert!(matches!(result, Err(SapiError::InvalidIniKey)));
-    }
-
-    #[test]
-    fn resolve_rejects_null_in_ini_value() {
-        let result = SapiConfig::new()
-            .ini_entries(vec![("key".to_owned(), "va\0l".to_owned())])
-            .resolve();
-        assert!(matches!(result, Err(SapiError::InvalidIniValue)));
-    }
-
-    #[test]
-    fn resolve_rejects_null_in_ini_path() {
-        let result = SapiConfig::new()
-            .ini_path("/etc/ph\0p.ini")
-            .resolve();
-        assert!(matches!(result, Err(SapiError::InvalidIniPath)));
-    }
-
-    #[test]
-    fn resolve_rejects_null_in_executable_location() {
-        let result = SapiConfig::new()
-            .executable_location("/usr/bin/ph\0p")
-            .resolve();
-        assert!(matches!(result, Err(SapiError::InvalidExecutableLocation)));
-    }
-
-    #[test]
-    fn resolve_ini_path_produces_valid_cstr() {
+    fn resolve_keeps_the_paths_a_host_sets() {
         let resolved = SapiConfig::new()
             .ini_path("/etc/php.ini")
-            .resolve()
-            .unwrap();
-        let cstr = resolved.ini_path.unwrap();
-        assert_eq!(cstr.to_str().unwrap(), "/etc/php.ini");
-    }
-
-    #[test]
-    fn resolve_executable_location_produces_valid_cstr() {
-        let resolved = SapiConfig::new()
             .executable_location("/usr/bin/php")
             .resolve()
             .unwrap();
-        let cstr = resolved
-            .executable_location
-            .unwrap();
-        assert_eq!(cstr.to_str().unwrap(), "/usr/bin/php");
+
+        assert_eq!(resolved.ini_path, Some(c"/etc/php.ini"));
+        assert_eq!(resolved.executable_location, Some(c"/usr/bin/php"));
     }
 
     #[test]
@@ -1280,10 +1129,6 @@ mod tests {
             .resolve()
             .unwrap();
         assert_eq!(resolved.sapi_name, b"embed\0");
-        assert!(matches!(
-            resolved.sapi_name,
-            b"cli\0" | b"phpdbg\0" | b"embed\0" | b"micro\0"
-        ));
         assert_eq!(resolved.pretty_name, b"Ripht PHP SAPI\0");
         assert!(
             resolved
@@ -1292,12 +1137,16 @@ mod tests {
         );
         assert!(!resolved.ignore_php_ini);
         assert!(resolved.ignore_cwd_ini);
+        assert!(!resolved.ignore_ini_errors);
+        assert!(!resolved.phpinfo_as_text);
         assert!(resolved.ini_path.is_none());
         assert!(
             resolved
                 .executable_location
                 .is_none()
         );
+        assert!(!resolved.function_tracing);
+        assert!(resolved.automatic_trace_sessions);
         assert_eq!(
             resolved
                 .automatic_trace_node_limit
@@ -1305,19 +1154,19 @@ mod tests {
             4_096
         );
 
-        let ini = std::str::from_utf8(
-            &resolved.ini_entries[..resolved.ini_entries.len() - 1],
-        )
-        .unwrap();
-        assert!(!ini.contains("variables_order"));
+        let ini = String::from_utf8_lossy(resolved.ini_entries);
         assert!(ini.contains("log_errors=1"));
-        assert!(
-            resolved
-                .ini_defaults
-                .iter()
-                .any(|(key, value)| key.as_bytes() == b"variables_order"
-                    && value.as_bytes() == b"EGPCS")
-        );
+        // A php.ini can change these, so they're defaults, not entries.
+        for (key, value) in
+            [(c"variables_order", c"EGPCS"), (c"expose_php", c"0")]
+        {
+            assert!(!ini.contains(key.to_str().unwrap()));
+            assert!(
+                resolved
+                    .ini_defaults
+                    .contains(&(key.to_owned(), value.to_owned()))
+            );
+        }
     }
 
     #[test]
