@@ -18,9 +18,10 @@
 //! - **Pointer lifetime**: Pointers supplied by PHP are borrowed only for the
 //!   duration of the callback.
 //! - **Bailout containment**: No Rust callback directly invokes a PHP function
-//!   that can `longjmp`. Output-buffer teardown, header sends, and `$_SERVER`
-//!   registration go through C shims in `csrc/ripht_bailout.c` that latch any
-//!   fatal error and re-raise it after Rust returns.
+//!   that can `longjmp`. Output-buffer teardown, header sends, `$_SERVER`
+//!   registration, and a host's setting changes go through C shims in
+//!   `csrc/ripht_bailout.c` that latch any fatal error and re-raise it after
+//!   Rust returns. `csrc/ripht_bailout.h` lists where.
 
 #![allow(clippy::missing_safety_doc)]
 
@@ -269,7 +270,8 @@ pub unsafe extern "C" fn ripht_sapi_header_handler(
     }
 }
 
-/// Send all response headers callback.
+/// Send all response headers callback, called by
+/// `ripht_sapi_send_headers_entry`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ripht_sapi_send_headers(
     sapi_headers: *mut ffi::sapi_headers_struct,
