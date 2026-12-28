@@ -10,7 +10,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 #[cfg(unix)]
 use std::fs::{Metadata, symlink_metadata};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
@@ -637,67 +637,17 @@ fn hash_directory(
     path: &Path,
 ) -> Result<DirectoryArtifactIdentity, StaticPhpCliOutputReadError> {
     let (directory, snapshot) = open_verified_directory(parent, name, path)?;
-    let identity = archive_directory(&directory, path, io::sink())?;
+    let identity = archive_directory(&directory, path)?;
     verify_opened_directory(parent, name, path, &directory, &snapshot)?;
     Ok(identity)
-}
-
-#[cfg(unix)]
-pub(crate) fn stage_directory_replay_archive(
-    source: &Path,
-    destination: impl Write,
-) -> Result<DirectoryArtifactIdentity, StaticPhpCliOutputReadError> {
-    let (directory, snapshot) = open_ambient_directory(source)?;
-    let identity = archive_directory(&directory, source, destination)?;
-    verify_ambient_directory(source, &directory, &snapshot)?;
-    Ok(identity)
-}
-
-#[cfg(unix)]
-pub(crate) fn stage_regular_replay_file(
-    source: &Path,
-    mut destination: impl Write,
-) -> Result<String, StaticPhpCliOutputReadError> {
-    let name = source
-        .file_name()
-        .ok_or_else(|| StaticPhpCliOutputReadError::UnsafePath {
-            path: source.to_path_buf(),
-        })?;
-    let parent_path = source
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let (parent, parent_snapshot) = open_ambient_directory(parent_path)?;
-    let (mut input, input_snapshot) = open_verified_regular(&parent, name, source)?;
-    let mut digest = Sha256::new();
-    let mut buffer = [0_u8; 16 * 1024];
-    loop {
-        let read = input
-            .read(&mut buffer)
-            .map_err(|source_error| io_error("read", source, source_error))?;
-        if read == 0 {
-            break;
-        }
-        digest.update(&buffer[..read]);
-        destination
-            .write_all(&buffer[..read])
-            .map_err(|source_error| io_error("write replay artifact for", source, source_error))?;
-    }
-    destination
-        .flush()
-        .map_err(|source_error| io_error("flush replay artifact for", source, source_error))?;
-    verify_unchanged(&parent, name, source, &input, &input_snapshot)?;
-    verify_ambient_directory(parent_path, &parent, &parent_snapshot)?;
-    Ok(format!("{:x}", digest.finalize()))
 }
 
 fn archive_directory(
     directory: &Dir,
     path: &Path,
-    destination: impl Write,
 ) -> Result<DirectoryArtifactIdentity, StaticPhpCliOutputReadError> {
     let mut digest = Sha256::new();
-    let mut archive = tar::Builder::new(DigestWriter::new(destination));
+    let mut archive = tar::Builder::new(Sha256::new());
     archive.mode(tar::HeaderMode::Deterministic);
     let files = hash_directory_files(
         directory,
@@ -717,7 +667,7 @@ fn archive_directory(
         .map_err(|source| io_error("write replay archive for", path, source))?;
     Ok(DirectoryArtifactIdentity {
         tree_sha256: format!("{:x}", digest.finalize()),
-        replay_sha256: archive.sha256(),
+        replay_sha256: format!("{:x}", archive.finalize()),
     })
 }
 
@@ -727,7 +677,7 @@ fn hash_directory_files(
     root: &Path,
     relative: &Path,
     digest: &mut Sha256,
-    archive: &mut tar::Builder<DigestWriter<impl Write>>,
+    archive: &mut tar::Builder<Sha256>,
 ) -> Result<u64, StaticPhpCliOutputReadError> {
     let mut names = directory
         .entries()
@@ -968,7 +918,7 @@ fn append_directory_file(
     path: &Path,
     bytes: &[u8],
     digest: &mut Sha256,
-    archive: &mut tar::Builder<DigestWriter<impl Write>>,
+    archive: &mut tar::Builder<Sha256>,
 ) -> Result<(), StaticPhpCliOutputReadError> {
     let relative_text =
         relative
@@ -995,39 +945,9 @@ fn append_directory_file(
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct DirectoryArtifactIdentity {
-    pub(crate) tree_sha256: String,
-    pub(crate) replay_sha256: String,
-}
-
-struct DigestWriter<W> {
-    inner: W,
-    digest: Sha256,
-}
-
-impl<W> DigestWriter<W> {
-    fn new(inner: W) -> Self {
-        Self {
-            inner,
-            digest: Sha256::new(),
-        }
-    }
-
-    fn sha256(self) -> String {
-        format!("{:x}", self.digest.finalize())
-    }
-}
-
-impl<W: Write> Write for DigestWriter<W> {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        let written = self.inner.write(buffer)?;
-        self.digest.update(&buffer[..written]);
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
+struct DirectoryArtifactIdentity {
+    tree_sha256: String,
+    replay_sha256: String,
 }
 
 fn open_ambient_directory(path: &Path) -> Result<(Dir, FileSnapshot), StaticPhpCliOutputReadError> {

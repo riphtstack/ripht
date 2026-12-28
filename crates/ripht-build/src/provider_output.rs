@@ -2,10 +2,7 @@
 //!
 //! After `static-php-cli` finishes building PHP, [`read_static_php_cli_output`](crate::read_static_php_cli_output)
 //! reads its workspace into a [`StaticPhpCliOutput`]. Calling
-//! [`source_build_lock`] (for builds run from a `static-php-cli` source checkout)
-//! or [`StaticPhpCliProvider::build_lock`](crate::StaticPhpCliProvider::build_lock)
-//! (for builds run from a pinned executable) turns that output into a
-//! [`RuntimeBuildLock`].
+//! [`source_build_lock`] turns that output into a [`RuntimeBuildLock`].
 
 use std::io::Write as _;
 use std::path::Path;
@@ -14,8 +11,6 @@ use ripht_runtime_manifest::{BuiltExtensions, ProviderPin, RuntimeTargetTriple};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-#[cfg(unix)]
-use crate::ProviderPlanError;
 use crate::{
     ResolvedArtifact, ResolvedArtifactKind, RuntimeBuildLock, RuntimeBuildLockCreateError,
     RuntimeRecipe,
@@ -83,19 +78,12 @@ impl StaticPhpCliOutput {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ProviderOutputError {
-    /// The recipe cannot be built by this native provider.
-    #[cfg(unix)]
-    #[error(transparent)]
-    Plan(#[from] ProviderPlanError),
     /// The supplied recipe identity could not be computed.
     #[error("could not compute runtime recipe identity: {0}")]
     RecipeIdentity(#[source] crate::RuntimeRecipeJsonError),
     /// Provider output was validated against another recipe.
     #[error("provider output belongs to another runtime recipe")]
     RecipeMismatch,
-    /// A replay resolved bytes or identities different from its build lock.
-    #[error("provider replay output differs from the runtime build lock")]
-    ReplayMismatch,
     /// Provider output came from another Static PHP CLI release.
     #[error("provider version mismatch: expected {expected:?}, found {found:?}")]
     ProviderVersionMismatch {

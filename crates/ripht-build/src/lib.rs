@@ -122,19 +122,14 @@ pub use build_lock::{
 };
 #[cfg(feature = "custom-build")]
 pub use craft::{CraftImportError, ImportedCraft, import_static_php_cli_craft};
-#[cfg(target_os = "macos")]
-pub use platform::resolve_macos_developer_tool;
 #[cfg(unix)]
 pub use platform::{
-    CapturedBuildTool, StaticPhpCliPlatformCommandFailure, StaticPhpCliPlatformError,
-    StaticPhpCliPlatformExecution, StaticPhpCliPlatformTools,
-    collect_static_php_cli_platform_inputs,
+    StaticPhpCliPlatformCommandFailure, StaticPhpCliPlatformError, StaticPhpCliPlatformExecution,
+    StaticPhpCliPlatformTools, collect_static_php_cli_platform_inputs,
 };
 #[cfg(unix)]
 pub use provider::{
-    ProviderCommandCancellation, ProviderCommandExecution, ProviderCommandExecutionError,
-    ProviderCommandOutcome, ProviderCommandOutput, ProviderCommandPlan, ProviderExecutableError,
-    ProviderPlanError, StaticPhpCliBuildPlan, StaticPhpCliProvider, render_static_php_cli_craft,
+    ProviderExecutableError, ProviderPlanError, render_static_php_cli_craft,
     static_php_cli_execution_target,
 };
 #[cfg(any(unix, windows))]

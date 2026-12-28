@@ -882,26 +882,20 @@ pub mod advanced {
 
         #[cfg(feature = "build")]
         pub use ripht_build::{
-            BuildPublicationStore, BuildPublisher, BuildStage, CapturedBuildTool,
-            ProviderCommandCancellation, ProviderCommandExecution, ProviderCommandExecutionError,
-            ProviderCommandOutcome, ProviderCommandOutput, ProviderCommandPlan,
-            ProviderExecutableError, ProviderOutputError, ProviderPlanError, RuntimeActivationMode,
+            BuildPublicationStore, BuildPublisher, BuildStage, ProviderExecutableError,
+            ProviderOutputError, ProviderPlanError, RuntimeActivationMode,
             RuntimePublicationDisposition, RuntimePublicationError, RuntimePublicationInputsError,
-            StaticPhpCliBuildPlan, StaticPhpCliLicenseError, StaticPhpCliOutput,
-            StaticPhpCliOutputReadError, StaticPhpCliPlatformCommandFailure,
-            StaticPhpCliPlatformError, StaticPhpCliPlatformExecution, StaticPhpCliPlatformInputs,
-            StaticPhpCliPlatformTools, StaticPhpCliPrefix, StaticPhpCliPrefixActivation,
-            StaticPhpCliPrefixActivationError, StaticPhpCliPrefixBackup, StaticPhpCliPrefixError,
-            StaticPhpCliPrefixIdentity, StaticPhpCliProbeExecution, StaticPhpCliProvider,
-            activate_static_php_cli_prefix, collect_static_php_cli_platform_inputs,
-            ingest_static_php_cli_licenses, materialize_static_php_cli_prefix,
-            materialize_static_php_cli_prefix_with_execution, read_static_php_cli_output,
-            render_static_php_cli_craft, source_build_lock, static_php_cli_execution_target,
-            validate_runtime_publication_inputs,
+            StaticPhpCliLicenseError, StaticPhpCliOutput, StaticPhpCliOutputReadError,
+            StaticPhpCliPlatformCommandFailure, StaticPhpCliPlatformError,
+            StaticPhpCliPlatformExecution, StaticPhpCliPlatformInputs, StaticPhpCliPlatformTools,
+            StaticPhpCliPrefix, StaticPhpCliPrefixActivation, StaticPhpCliPrefixActivationError,
+            StaticPhpCliPrefixBackup, StaticPhpCliPrefixError, StaticPhpCliPrefixIdentity,
+            StaticPhpCliProbeExecution, activate_static_php_cli_prefix,
+            collect_static_php_cli_platform_inputs, ingest_static_php_cli_licenses,
+            materialize_static_php_cli_prefix, materialize_static_php_cli_prefix_with_execution,
+            read_static_php_cli_output, render_static_php_cli_craft, source_build_lock,
+            static_php_cli_execution_target, validate_runtime_publication_inputs,
         };
-
-        #[cfg(all(feature = "build", target_os = "macos"))]
-        pub use ripht_build::resolve_macos_developer_tool;
 
         #[cfg(any(feature = "build-contract", feature = "runtime-bundle"))]
         pub use ripht_runtime_manifest::{

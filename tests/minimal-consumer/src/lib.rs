@@ -227,7 +227,6 @@ pub fn accepts_runtime_build(
     _: ripht::build::RuntimeBuildLock,
     _: ripht::build::ResolvedArtifactRepresentation,
     _: ripht::advanced::build::BuildPublicationStore,
-    _: ripht::advanced::build::StaticPhpCliProvider,
     _: ripht::advanced::build::StaticPhpCliPlatformInputs,
     _: fn(
         ripht::advanced::build::StaticPhpCliPrefix,

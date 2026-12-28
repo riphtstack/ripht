@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use ripht_build::{BuildSapi, ProviderPlanError, RuntimeRecipe, render_static_php_cli_craft};
+use ripht_build::{
+    BuildSapi, PackageSourcePolicy, ProviderPlanError, RuntimeRecipe, render_static_php_cli_craft,
+};
 use ripht_runtime_manifest::{ExtensionInputs, RuntimeTargetTriple};
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
@@ -31,6 +33,84 @@ fn a_recipe_without_overrides_renders_its_pinned_release() {
     assert!(craft.starts_with("php-version: \"8.5.14\"\n"), "{craft}");
     assert!(craft.contains("sapi:\n  - \"embed\"\n"), "{craft}");
     assert!(!craft.contains("custom-url"), "{craft}");
+    assert_eq!(fs::read_dir(staging.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn a_recipe_renders_every_section_with_quoted_values() {
+    let recipe = RuntimeRecipe::builder(
+        "8.5.14",
+        RuntimeTargetTriple::new("aarch64-apple-darwin").unwrap(),
+        ExtensionInputs {
+            baseline: vec!["igbinary".into(), "opcache".into()],
+            composer_required: vec!["ext-curl".into()],
+            explicit_additions: vec![],
+        }
+        .resolve()
+        .unwrap(),
+    )
+    .sapi(BuildSapi::Cli)
+    .sapi(BuildSapi::Embed)
+    .package("libjpeg")
+    .package_source_policy(PackageSourcePolicy::PreferBinary)
+    .configuration_file_path("/etc/php: #literal")
+    .unwrap()
+    .configuration_scan_directory("/etc/php/conf.d")
+    .unwrap()
+    .build()
+    .unwrap();
+    let staging = tempdir().unwrap();
+
+    assert_eq!(
+        render_static_php_cli_craft(&recipe, &BTreeMap::new(), staging.path()).unwrap(),
+        concat!(
+            "php-version: \"8.5.14\"\n",
+            "clean-build: true\n",
+            "extensions:\n",
+            "  - \"curl\"\n",
+            "  - \"igbinary\"\n",
+            "  - \"opcache\"\n",
+            "packages:\n",
+            "  - \"libjpeg\"\n",
+            "sapi:\n",
+            "  - \"cli\"\n",
+            "  - \"embed\"\n",
+            "build-options:\n",
+            "  with-config-file-path: \"/etc/php: #literal\"\n",
+            "  with-config-file-scan-dir: \"/etc/php/conf.d\"\n",
+            "download-options:\n",
+            "  prefer-binary: true\n",
+            "craft-options:\n",
+            "  doctor: true\n",
+            "  download: true\n",
+        )
+    );
+}
+
+#[test]
+fn an_override_needs_an_archive_suffix_static_php_cli_reads() {
+    let sources = tempdir().unwrap();
+    let archive = sources.path().join("openssl.source");
+    fs::write(&archive, b"openssl source").unwrap();
+    let recipe = builder()
+        .source_override(
+            "openssl",
+            "https://example.com/openssl.source",
+            format!("{:x}", Sha256::digest(b"openssl source")),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+    let staging = tempdir().unwrap();
+
+    assert!(matches!(
+        render_static_php_cli_craft(
+            &recipe,
+            &BTreeMap::from([("openssl".to_string(), archive)]),
+            staging.path(),
+        ),
+        Err(ProviderPlanError::UnsupportedSourceArchiveFormat { .. })
+    ));
     assert_eq!(fs::read_dir(staging.path()).unwrap().count(), 0);
 }
 

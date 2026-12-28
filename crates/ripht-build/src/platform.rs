@@ -297,64 +297,6 @@ pub async fn collect_static_php_cli_platform_inputs(
     }
 }
 
-/// Looks up a developer tool (such as `"clang"` or `"git"`) in the active
-/// macOS Xcode / Command Line Tools directory using `/usr/bin/xcrun -f`.
-///
-/// The returned path is a lookup result only; capture it with
-/// [`CapturedBuildTool::capture`] or [`StaticPhpCliPlatformTools::macos`]
-/// before relying on it as a build input.
-///
-/// # Errors
-///
-/// Returns an error if `xcrun` fails, times out, exceeds the output limit, or
-/// does not print an absolute path to a regular file.
-#[cfg(target_os = "macos")]
-pub async fn resolve_macos_developer_tool(
-    tool: &'static str,
-    execution: &StaticPhpCliPlatformExecution,
-) -> Result<PathBuf, StaticPhpCliPlatformError> {
-    let command = Command::new("/usr/bin/xcrun")
-        .args(["-f", tool])
-        .timeout(execution.timeout)
-        .timeout_grace(execution.shutdown_grace)
-        .output_buffer(
-            OutputBufferPolicy::unbounded().with_max_bytes(execution.output_limit_bytes),
-        );
-    let result = JobRunner::new()
-        .output_bytes(&command)
-        .await
-        .map_err(|error| command_error("xcrun", error))?;
-    if result.truncated() {
-        return Err(StaticPhpCliPlatformError::OutputTooLarge {
-            tool: "xcrun",
-            limit: execution.output_limit_bytes,
-        });
-    }
-    if !result.is_success() {
-        return Err(command_error(
-            "xcrun",
-            result
-                .ensure_success()
-                .expect_err("unsuccessful process result"),
-        ));
-    }
-
-    let path = parse_absolute_path("xcrun", result.stdout())?;
-    let metadata = fs::symlink_metadata(&path).map_err(|source| StaticPhpCliPlatformError::Io {
-        operation: "inspect resolved macOS developer tool",
-        path: path.clone(),
-        source,
-    })?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(StaticPhpCliPlatformError::UnsafeInput {
-            input: "resolved macOS developer tool",
-            path,
-        });
-    }
-
-    Ok(path)
-}
-
 fn collect_linux_inputs(
     compiler: &CapturedBuildTool,
 ) -> Result<StaticPhpCliPlatformInputs, StaticPhpCliPlatformError> {
@@ -992,7 +934,7 @@ fn validate_sdk_symlink(
 /// Call [`Self::validate`] before and after invoking the executable to verify
 /// it was not tampered with.
 #[derive(Clone)]
-pub struct CapturedBuildTool {
+struct CapturedBuildTool {
     inner: Arc<StagedExecutableInner>,
 }
 
@@ -1010,7 +952,7 @@ struct StagedExecutableInner {
 
 impl CapturedBuildTool {
     /// Copies an absolute executable into private storage and records its exact content identity.
-    pub fn capture(
+    fn capture(
         role: &'static str,
         source: impl AsRef<Path>,
     ) -> Result<Self, StaticPhpCliPlatformError> {
@@ -1094,27 +1036,27 @@ impl CapturedBuildTool {
     }
 
     /// Returns the caller-defined role used in diagnostics.
-    pub fn role(&self) -> &'static str {
+    fn role(&self) -> &'static str {
         self.inner.role
     }
 
     /// Returns the private executable path.
-    pub fn path(&self) -> &Path {
+    fn path(&self) -> &Path {
         &self.inner.path
     }
 
     /// Returns the source path captured for diagnostics and process `argv[0]`.
-    pub fn source(&self) -> &Path {
+    fn source(&self) -> &Path {
         &self.inner.source
     }
 
     /// Returns the SHA-256 digest of the captured executable bytes.
-    pub fn sha256(&self) -> &str {
+    fn sha256(&self) -> &str {
         &self.inner.sha256
     }
 
     /// Revalidates the retained file, private path identity, mode, and content digest.
-    pub fn validate(&self) -> Result<(), StaticPhpCliPlatformError> {
+    fn validate(&self) -> Result<(), StaticPhpCliPlatformError> {
         self.inner.validate_directory()?;
         let path_metadata = fs::symlink_metadata(&self.inner.path).map_err(|source| {
             StaticPhpCliPlatformError::Io {
@@ -1821,8 +1763,6 @@ mod tests {
     use ripht_runtime_manifest::RuntimeTargetTriple;
     use sha2::{Digest, Sha256};
 
-    #[cfg(target_os = "macos")]
-    use super::resolve_macos_developer_tool;
     use super::{
         BoundDirectory, CapturedBuildTool, PlatformToolKind, SdkIdentityBudget,
         StaticPhpCliPlatformCommandFailure, StaticPhpCliPlatformError,
@@ -2407,18 +2347,6 @@ mod tests {
             mismatch_error,
             StaticPhpCliPlatformError::ToolTargetMismatch { .. }
         ));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn resolves_an_installed_macos_developer_tool() {
-        let path = resolve_macos_developer_tool("git", &execution())
-            .await
-            .unwrap();
-
-        assert!(path.is_absolute());
-        assert!(path.is_file());
-        CapturedBuildTool::capture("git", path).unwrap();
     }
 
     #[cfg(target_os = "macos")]
