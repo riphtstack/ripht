@@ -19,7 +19,8 @@ use ripht::build::BuildName;
 use ripht::build::BuildTree;
 use tempfile::TempDir;
 
-use super::{Session, StoreError};
+use super::Session;
+use crate::bundled::install_named;
 use crate::host::php_build_problem;
 use crate::older_ripht::older_php_version;
 use crate::problem::{CliProblemCode, Problem, ProblemCode, Source};
@@ -97,18 +98,8 @@ impl Session {
             ));
         }
         let name = self.parse_name(actual)?;
-        let outcome = self
-            .store
-            .install(source)
+        let outcome = install_named(self.store_to_change(), source, &name)
             .map_err(|error| self.fail(&error))?;
-        match self.store.name_build(&name, &outcome.build_id) {
-            Ok(()) => {}
-            Err(StoreError::BuildNameTaken { .. }) => {
-                crate::bundled::replace_older_build(&self.store, &name, &outcome.build_id)
-                    .map_err(|error| self.fail(&error))?;
-            }
-            Err(error) => return Err(self.fail(&error)),
-        }
         Ok((outcome, name))
     }
 }

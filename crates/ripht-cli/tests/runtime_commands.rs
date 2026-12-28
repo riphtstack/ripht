@@ -4,9 +4,11 @@ use std::fs::{self, File};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ripht::advanced::build::BuildCleanMode;
 use ripht::build::BuildName;
 use ripht::execution::PHP_VERSION;
 use serde_json::Value;
@@ -14,8 +16,8 @@ use serde_json::Value;
 mod support;
 
 use support::{
-    TempDirectory, install_unselected_build, json_report, open_store, tempdir,
-    write_bundle_with_worker_binary, write_variant_bundle,
+    TempDirectory, WAITING, change_builds, finish_after_waiting, install_unselected_build,
+    json_report, open_store, tempdir, write_bundle_with_worker_binary, write_variant_bundle,
 };
 
 struct Fixture {
@@ -644,6 +646,79 @@ fn killing_add_during_its_worker_probe_leaves_installed_builds_unchanged() {
     child.0.wait().unwrap();
     fs::write(release, b"").unwrap();
     assert_eq!(fixture.json(&["builds"], true), before);
+}
+
+#[test]
+fn a_command_says_once_that_it_waits_for_another_one() {
+    let fixture = Fixture::new();
+    let store = open_store(&fixture.store()).unwrap();
+    let bundle = fixture.bundle();
+    let build = store.install(&bundle).unwrap().build_id;
+    for name in ["cedar", "maple"] {
+        store
+            .name_build(&BuildName::parse(name).unwrap(), &build)
+            .unwrap();
+    }
+    for args in [
+        &["use", "cedar", "--global"][..],
+        &["add", bundle.to_str().unwrap()],
+        &["remove", "maple"],
+    ] {
+        let mut command = fixture.command(fixture.root.path());
+        let (status, stderr) = finish_after_waiting(command.args(args), store.root());
+
+        assert_eq!(stderr, WAITING, "{args:?}");
+        assert!(status.success(), "{args:?}: {status}");
+    }
+}
+
+#[test]
+fn a_waiting_command_writes_only_its_json() {
+    let fixture = Fixture::new();
+    let store = open_store(&fixture.store()).unwrap();
+    store
+        .install_named(&fixture.bundle(), &BuildName::parse("cedar").unwrap())
+        .unwrap();
+    let lock = change_builds(store.root());
+    let child = fixture
+        .command(fixture.root.path())
+        .args(["use", "cedar", "--global", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Long enough for the command to reach the lock.
+    thread::sleep(Duration::from_secs(2));
+    lock.unlock().unwrap();
+    let output = support::finish_within(child, Duration::from_secs(60));
+
+    json_report(&output, "use", true);
+}
+
+#[test]
+fn clean_never_removes_a_build_that_is_being_added() {
+    let fixture = Fixture::new();
+    let bundle = fixture.bundle();
+    let store = open_store(&fixture.store()).unwrap();
+    let added = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            while !added.load(Ordering::Relaxed) {
+                let _ = store.clean(BuildCleanMode::Apply);
+            }
+        });
+        let outputs = (0..5)
+            .map(|_| {
+                let output = fixture.run(&["add", bundle.to_str().unwrap()]);
+                let _ = store.remove_name(&BuildName::parse(PHP_VERSION).unwrap());
+                output
+            })
+            .collect::<Vec<_>>();
+        added.store(true, Ordering::Relaxed);
+        for output in outputs {
+            assert!(output.status.success(), "{output:?}");
+        }
+    });
 }
 
 struct TestChild(Child);

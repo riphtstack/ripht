@@ -74,6 +74,7 @@ mod setup;
 mod spc;
 #[cfg(all(unix, feature = "console"))]
 mod terminal_signals;
+mod waiting;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod windows_use;

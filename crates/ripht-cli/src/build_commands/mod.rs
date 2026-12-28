@@ -36,6 +36,7 @@ use crate::older_ripht::{older_php_version, php_branch};
 use crate::problem::{
     CliProblemCode, CommandName, JsonProblem, Problem, ProblemCode, ProblemPhase,
 };
+use crate::waiting::announce_store_wait;
 use crate::{JsonAlreadyRendered, command_error, emit_json_response, render_problem, write_stdout};
 
 mod add;
@@ -255,6 +256,14 @@ impl Session {
             config,
             store,
         })
+    }
+
+    /// The store, for a change that waits while another command makes one.
+    fn store_to_change(&self) -> &BuildStore<Validator> {
+        if !self.json {
+            announce_store_wait(self.store.root());
+        }
+        &self.store
     }
 
     fn error(

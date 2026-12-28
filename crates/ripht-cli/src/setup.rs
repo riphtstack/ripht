@@ -33,6 +33,7 @@ use crate::bundled::{
 use crate::locations::{SERVED_STORE_DIR, home_problem, ripht_home};
 use crate::older_ripht::older_php_version;
 use crate::problem::{CliProblemCode, CommandName, Problem, ProblemPhase};
+use crate::waiting::announce_store_wait;
 use crate::{emit_json_response, render_problem, write_stdout};
 
 const LAUNCHER: &str = if cfg!(windows) { "ripht.exe" } else { "ripht" };
@@ -123,6 +124,9 @@ impl Release<'_> {
         let validator: Validator = ensure_php_build;
         let store =
             BuildStore::open(self.home.join(SERVED_STORE_DIR), validator).map_err(store_error)?;
+        if !self.json {
+            announce_store_wait(store.root());
+        }
         let published = match store.lease_named(name) {
             Ok(existing) => {
                 let is_older = matches!(older_php_version(existing.path()), Ok(Some(_)));
@@ -205,8 +209,7 @@ fn install_launcher(
         .truncate(false)
         .open(&lock_path)
         .map_err(|error| file_problem(json, &lock_path, &error))?;
-    lock.lock()
-        .map_err(|error| file_problem(json, &lock_path, &error))?;
+    crate::waiting::lock(&lock, !json).map_err(|error| file_problem(json, &lock_path, &error))?;
 
     let previous =
         installed_launcher(destination).map_err(|error| file_problem(json, destination, &error))?;
@@ -230,6 +233,9 @@ fn install_launcher(
     let php = directory.join("php");
     let managed_php =
         ensure_php_link(&php, destination).map_err(|error| file_problem(json, &php, &error))?;
+    if !json {
+        announce_store_wait(store.root());
+    }
     let selected = store
         .select_named_if_unset(&name, published.lease.build_id())
         .map_err(|error| store_failure(json, CommandName::Setup, &error))?;
@@ -282,6 +288,9 @@ fn publish_only(release: &Release<'_>, destination: &Path) -> Result<(), Box<dyn
     let name = BuildName::parse(PHP_VERSION).expect("PHP version is a valid build name");
     let (store, published) = release.publish(&name, previous.as_deref())?;
     let previous_default = store.default_build().ok().flatten();
+    if !json {
+        announce_store_wait(store.root());
+    }
     let default = store
         .select_named(&name, published.lease.build_id())
         .map_err(|error| store_failure(json, CommandName::Setup, &error))?;

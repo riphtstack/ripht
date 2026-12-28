@@ -151,7 +151,7 @@ impl Session {
             default
         } else {
             Some(
-                self.store
+                self.store_to_change()
                     .select_named(name, lease.build_id())
                     .map_err(|error| self.fail(&error))?,
             )
@@ -183,7 +183,7 @@ impl Session {
             }
             Ok(directory)
         }).transpose()?;
-        let id = self.store.remove_name(&name).map_err(|error| match error {
+        let id = self.store_to_change().remove_name(&name).map_err(|error| match error {
             StoreError::BuildIsDefault { .. } => {
                 let mut command = Vec::new();
                 if self.config.as_ref().is_some_and(|config| !uses_global_build_store(config)) {

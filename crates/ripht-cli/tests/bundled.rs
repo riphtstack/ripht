@@ -18,8 +18,8 @@ use ripht::{
 mod support;
 
 use support::{
-    TempDirectory, json_report, stage_under_schema, tempdir, write_bundle,
-    write_bundle_with_worker_binary,
+    TempDirectory, WAITING, finish_after_waiting, json_report, stage_under_schema, tempdir,
+    write_bundle, write_bundle_with_worker_binary,
 };
 
 struct Release {
@@ -51,16 +51,20 @@ impl Release {
         }
     }
 
-    fn run_as(&self, executable: &Path, args: &[&str]) -> Output {
-        Command::new(executable)
+    fn command(&self, executable: &Path, args: &[&str]) -> Command {
+        let mut command = Command::new(executable);
+        command
             .current_dir(self.root.path())
             .env("HOME", &self.home)
             .env_remove("RIPHT_HOME")
             .env_remove("RIPHT_PHP_BUILD")
             .env_remove("RIPHT_BUILD_STORE")
-            .args(args)
-            .output()
-            .unwrap()
+            .args(args);
+        command
+    }
+
+    fn run_as(&self, executable: &Path, args: &[&str]) -> Output {
+        self.command(executable, args).output().unwrap()
     }
 
     fn run(&self, args: &[&str]) -> Output {
@@ -395,6 +399,26 @@ fn bundled_php_stays_read_only_until_a_managed_build_is_needed() {
     assert_eq!(selected["data"]["default"], PHP_VERSION);
     assert_eq!(selected["data"]["source"], "global");
     json_report(&release.run(&["ext", "list", "--json"]), "ext.list", true);
+}
+
+#[test]
+fn a_first_use_says_that_it_waits_for_another_command() {
+    let release = Release::new(true);
+    let other = release.root.path().join("other");
+    write_bundle(&other);
+    let store = release.store();
+    store
+        .install_named(&other, &BuildName::parse("cedar").unwrap())
+        .unwrap();
+    let mut first = release.command(&release.launcher, &["ext", "list"]);
+    let (status, stderr) = finish_after_waiting(&mut first, store.root());
+
+    assert!(status.success(), "{status}: {stderr}");
+    assert_eq!(stderr.matches(WAITING).count(), 1, "{stderr}");
+    assert_eq!(
+        store.default_build().unwrap().unwrap().name.as_str(),
+        PHP_VERSION
+    );
 }
 
 #[test]

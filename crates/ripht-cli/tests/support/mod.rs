@@ -9,7 +9,7 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fmt::Debug;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, Read};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -171,6 +171,45 @@ pub fn finish_within(mut child: Child, limit: Duration) -> Output {
         stdout: written(stdout),
         stderr: written(stderr),
     }
+}
+
+/// What a command says when it waits for another one.
+pub const WAITING: &str =
+    "Waiting for another Ripht command to finish changing your PHP builds...\n";
+
+/// Holds the lock of the build store at `store`, as a command that changes its
+/// builds does.
+pub fn change_builds(store: &Path) -> File {
+    let lock = File::open(store.join(".publication.lock")).expect("open the store's lock");
+    lock.lock().expect("lock the store");
+    lock
+}
+
+/// `command`'s exit status and stderr, with the build store at `store` locked
+/// until it says that it waits.
+///
+/// # Panics
+///
+/// When it does not say so within 30 seconds, or still runs a minute later.
+pub fn finish_after_waiting(command: &mut Command, store: &Path) -> (ExitStatus, String) {
+    let lock = change_builds(store);
+    let stderr = tempfile::NamedTempFile::new().expect("create the stderr file");
+    let written = || fs::read_to_string(stderr.path()).expect("read stderr");
+    let mut child = command
+        .stdout(Stdio::null())
+        .stderr(stderr.reopen().expect("reopen the stderr file"))
+        .spawn()
+        .expect("the command starts");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !written().contains(WAITING) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let said = written().contains(WAITING);
+    lock.unlock().expect("unlock the store");
+    let status = exit_within(&mut child, Duration::from_secs(60));
+
+    assert!(said, "{command:?} did not say that it waits: {}", written());
+    (status, written())
 }
 
 /// The one JSON document a successful command printed.

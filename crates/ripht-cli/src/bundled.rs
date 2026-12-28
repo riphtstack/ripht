@@ -10,15 +10,16 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use ripht::advanced::build::{BuildLease, BuildStore, BuildStoreError};
+use ripht::advanced::build::{BuildLease, BuildPublicationOutcome, BuildStore, BuildStoreError};
 use ripht::{Config, PhpBuild, PhpBuildError};
-use ripht_runtime_manifest::{BuildId, BuildName};
+use ripht_runtime_manifest::BuildName;
 use sha2::{Digest, Sha256};
 
 use crate::locations::served_store_path_if_available;
 use crate::older_ripht::older_php_version;
 use crate::problem::{CliProblemCode, Problem};
 use crate::render_problem;
+use crate::waiting::announce_store_wait;
 
 pub(crate) type StoreError = BuildStoreError<PhpBuildError>;
 pub(crate) type Validator = fn(&Path) -> Result<(), PhpBuildError>;
@@ -72,17 +73,15 @@ pub(crate) fn install(
             "Setting up PHP {version} that came with Ripht (one time)…"
         );
     }
-    let outcome = store.install(&runtime).map_err(|error| failure(&error))?;
+    if announce {
+        announce_store_wait(&path);
+    }
+    let outcome = install_named(&store, &runtime, &name).map_err(|error| failure(&error))?;
     let lease = store
         .lease_build_worker(&outcome.build_id)
         .map_err(|error| failure(&error))?;
-    match store.name_build(&name, lease.build_id()) {
-        Ok(()) => {}
-        Err(BuildStoreError::BuildNameTaken { .. }) => {
-            replace_older_build(&store, &name, lease.build_id())
-                .map_err(|error| failure(&error))?;
-        }
-        Err(error) => return Err(failure(&error)),
+    if announce {
+        announce_store_wait(&path);
     }
     if store
         .select_named_if_unset(&name, lease.build_id())
@@ -101,23 +100,34 @@ pub(crate) fn install(
         .map_err(|error| failure(&error))
 }
 
-/// Reassigns `name` to `replacement` only if the build currently holding `name`
-/// was created by an older Ripht; otherwise returns `BuildNameTaken`.
-pub(crate) fn replace_older_build<V, E>(
+/// Installs the build at `source` as `name`. Another build that holds the name
+/// loses it only when an older Ripht made it.
+pub(crate) fn install_named<V, E>(
     store: &BuildStore<V>,
+    source: &Path,
     name: &BuildName,
-    replacement: &BuildId,
-) -> Result<bool, BuildStoreError<E>>
+) -> Result<BuildPublicationOutcome, BuildStoreError<E>>
 where
     V: Fn(&Path) -> Result<(), E>,
     E: std::fmt::Display,
 {
-    match store.named_builds()?.get(name) {
-        Some(held) if matches!(older_php_version(&store.build_path(held)), Ok(Some(_))) => {
-            store.replace_name(name, held, replacement)
-        }
-        _ => Err(BuildStoreError::BuildNameTaken { name: name.clone() }),
+    // A build without a name is one `ripht clean` removes, so both go in together.
+    match store.install_named(source, name) {
+        Err(BuildStoreError::BuildNameTaken { .. }) => {}
+        outcome => return outcome,
     }
+    let outcome = store.install(source)?;
+    match store.name_build(name, &outcome.build_id) {
+        Err(BuildStoreError::BuildNameTaken { .. }) => {}
+        named => return named.map(|()| outcome),
+    }
+    let older = store
+        .named_builds()?
+        .remove(name)
+        .filter(|held| matches!(older_php_version(&store.build_path(held)), Ok(Some(_))))
+        .ok_or_else(|| BuildStoreError::BuildNameTaken { name: name.clone() })?;
+    store.replace_name(name, &older, &outcome.build_id)?;
+    Ok(outcome)
 }
 
 pub(crate) fn locate(executable: &Path) -> Result<Option<PathBuf>, Box<Problem>> {

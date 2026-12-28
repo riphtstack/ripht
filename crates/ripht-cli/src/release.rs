@@ -176,7 +176,7 @@ impl Release {
     ) -> io::Result<File> {
         let checksum = self.checksum(file)?;
         fs::create_dir_all(directory)?;
-        let lock = lock_directory(directory)?;
+        let lock = lock_directory(directory, announcement.is_some())?;
         let path = directory.join(file);
         let mut stage = tempfile::tempfile_in(directory)?;
         if let Ok(cached) = open_cached(&path)
@@ -220,23 +220,23 @@ impl Release {
 
 /// Holds `directory`'s exclusive lock while the returned file stays open.
 #[cfg(unix)]
-fn lock_directory(directory: &Path) -> io::Result<File> {
+fn lock_directory(directory: &Path, announces: bool) -> io::Result<File> {
     let lock = File::open(directory)?;
-    lock.lock()?;
+    crate::waiting::lock(&lock, announces)?;
     Ok(lock)
 }
 
 /// Holds `directory`'s exclusive lock while the returned file stays open. Windows
 /// can't lock a directory, so a lock file inside it stands in.
 #[cfg(windows)]
-fn lock_directory(directory: &Path) -> io::Result<File> {
+fn lock_directory(directory: &Path, announces: bool) -> io::Result<File> {
     let lock = File::options()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .open(directory.join(".lock"))?;
-    lock.lock()?;
+    crate::waiting::lock(&lock, announces)?;
     Ok(lock)
 }
 

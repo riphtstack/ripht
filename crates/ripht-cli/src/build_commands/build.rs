@@ -298,7 +298,7 @@ impl Session {
         })?;
         let outcome = runtime
             .block_on(install(
-                self.store.root(),
+                self.store_to_change().root(),
                 ensure_php_build,
                 tree.path(),
                 &name,
