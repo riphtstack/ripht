@@ -1,0 +1,329 @@
+//! Worker process spawning, framed stdin/stdout IPC, HTTP serving, and
+//! [`RuntimeError`].
+//!
+//! - [`WorkerCommand`] defines the executable, arguments, clean environment,
+//!   working directory, runtime identity, and extension fingerprint used to
+//!   spawn each PHP worker slot.
+//! - [`WorkerRequestControl`] lets a [`RuntimeAdapter`](crate::RuntimeAdapter)
+//!   send cooperative abort/disconnect signals to a running PHP request.
+//! - [`serve_router`] serves an axum `Router` over TCP with `TCP_NODELAY` and
+//!   [`Connection`] metadata attached for PHP.
+//! - [`RuntimeError`] covers every worker startup, protocol, pool, timeout,
+//!   and cleanup error.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::ffi::OsString;
+use std::num::{NonZeroU32, NonZeroU64};
+use std::path::PathBuf;
+use std::process::ExitStatus;
+#[cfg(unix)]
+use std::process::Stdio;
+use std::time::Duration;
+
+#[cfg(unix)]
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
+
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use axum::Router;
+use axum::serve::Listener;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::net::TcpStream;
+#[cfg(unix)]
+use tokio::process::{Child, Command};
+#[cfg(test)]
+use tokio::sync::Semaphore;
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
+
+use crate::TimeoutPhase;
+use crate::host::HostRequestPort;
+use crate::http::Connection;
+#[cfg(unix)]
+use crate::process::inheritance::ChildDescriptors;
+use crate::process::{ProcessSignal, ProcessTopology};
+#[cfg(windows)]
+use crate::windows_worker::{FramePipes, JobProcess, WorkerLaunch};
+use crate::worker::ResponseSequence;
+#[cfg(unix)]
+use crate::worker_template::{ForkedWorker, WorkerTemplate};
+use crate::write_deadline::WriteDeadlineListener;
+use crate::{AdmissionError, ControlError, PoolBuildError, PoolError};
+#[cfg(unix)]
+use ripht_php_protocol::WORKER_APPLICATION_STDOUT_FD;
+#[cfg(windows)]
+use ripht_php_protocol::WORKER_CHANNEL_ENV;
+use ripht_php_protocol::{
+    DEFAULT_FRAME_LIMIT, HOST_CALL_FRAME_LIMIT, HOST_REPLY_FRAME_LIMIT, HOST_REQUEST_FRAME_LIMIT,
+    HostCallFailure, HostCallResult, HostDecision, HostRefusal, ProtocolError,
+    TRACE_CONFIGURATION_FRAME_LIMIT, TraceSelectionRefusal, WorkerControlAction, WorkerIdentity,
+    WorkerInit, WorkerInputFrame, WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity,
+    WorkerStartupFailed, encode_frame_with_limit,
+};
+
+mod child;
+mod command;
+mod error;
+mod serve;
+
+pub use child::WorkerRequestControl;
+pub use command::WorkerCommand;
+pub use error::RuntimeError;
+pub use serve::serve_router;
+
+pub(crate) use child::{ChildWorker, FailedSpawnChild, RequestSinks, WorkerTraceConfigurator};
+#[cfg(all(test, unix))]
+pub(crate) use command::ProcessFaultControl;
+pub(crate) use serve::{NoDelayTcpListener, serve_tcp, serve_with_acceptor};
+
+use child::*;
+use command::*;
+use error::*;
+
+pub(crate) async fn write_frame_async<W: AsyncWrite + Unpin, T: Serialize>(
+    writer: &mut W,
+    value: &T,
+) -> Result<(), RuntimeError> {
+    let bytes = encode_frame(value)?;
+
+    write_encoded_frame(writer, &bytes).await
+}
+
+pub(crate) fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, RuntimeError> {
+    encode_frame_with_limit(value, DEFAULT_FRAME_LIMIT).map_err(RuntimeError::from_wire_protocol)
+}
+
+/// Frames a worker may write while its native waits on a host call: one
+/// trace-selection refusal and one trace, the most a request carries.
+const MAX_FRAMES_DURING_CALL: usize = 2;
+
+/// Where a host call's reply goes.
+struct HostCallReplyTo {
+    request_id: u64,
+    identity: WorkerIdentity,
+    call_id: u64,
+}
+
+/// Runs one host call while the worker's output is still read, and returns the
+/// frames read meanwhile, in order, for the frame loop to handle.
+///
+/// The worker's native is parked on the reply, so a frame of its request that
+/// arrives means PHP stopped waiting (its client closed, its wait or deadline
+/// ran out). That frame ends the exchange and drops `call`, which aborts the
+/// handler. A trace or trace-selection refusal is not that proof, so the read
+/// continues past one; a request carries at most one of each
+/// ([`ResponseSequence`]), so a third such frame ends the request as a protocol
+/// error instead of growing the queue. When the handler answers first, the
+/// reply is written and the read already in flight is finished, never
+/// restarted: a read cut short after its length prefix would split a frame.
+async fn host_call_exchange(
+    call: impl Future<Output = HostCallResult>,
+    stdout: &mut WorkerStdout,
+    input: &WorkerInputWriter,
+    reply_to: HostCallReplyTo,
+) -> Result<VecDeque<WorkerResponseFrame>, RuntimeError> {
+    let HostCallReplyTo {
+        request_id,
+        identity,
+        call_id,
+    } = reply_to;
+    let mut read = VecDeque::new();
+
+    tokio::pin!(call);
+
+    loop {
+        let next = read_response_frame(stdout);
+
+        tokio::pin!(next);
+
+        tokio::select! {
+            biased;
+            result = &mut call => {
+                let reply = encode_host_call_reply(request_id, identity, call_id, result)?;
+
+                input.host_reply(request_id, identity, reply).await?;
+                read.push_back(next.await?);
+
+                return Ok(read);
+            }
+            frame = &mut next => {
+                let frame = frame?;
+                let still_waiting = frame.request_id() == request_id
+                    && frame.identity() == identity
+                    && matches!(
+                        frame,
+                        WorkerResponseFrame::Trace { .. }
+                            | WorkerResponseFrame::TraceSelectionRefused { .. }
+                    );
+
+                if !still_waiting {
+                    read.push_back(frame);
+
+                    return Ok(read);
+                }
+
+                if read.len() == MAX_FRAMES_DURING_CALL {
+                    return Err(RuntimeError::from_wire_protocol(ProtocolError::FrameOrder {
+                        expected: "host_call_reply",
+                        actual: frame.kind(),
+                    }));
+                }
+
+                read.push_back(frame);
+            }
+        }
+    }
+}
+
+/// Encodes a host call reply, refusing one past [`HOST_CALL_FRAME_LIMIT`].
+fn encode_host_call_reply(
+    request_id: u64,
+    identity: WorkerIdentity,
+    call_id: u64,
+    result: HostCallResult,
+) -> Result<Vec<u8>, RuntimeError> {
+    encode_frame_with_limit(
+        &WorkerInputFrame::<()>::host_call_reply(request_id, identity, call_id, result),
+        HOST_CALL_FRAME_LIMIT,
+    )
+    .map_err(RuntimeError::from_wire_protocol)
+}
+
+fn encode_host_reply(
+    request_id: u64,
+    identity: WorkerIdentity,
+    call_id: u64,
+    decision: HostDecision,
+) -> Result<Vec<u8>, RuntimeError> {
+    encode_frame_with_limit(
+        &WorkerInputFrame::<()>::host_reply(request_id, identity, call_id, decision),
+        HOST_REPLY_FRAME_LIMIT,
+    )
+    .map_err(RuntimeError::from_wire_protocol)
+}
+
+pub(crate) fn encode_trace_configuration(
+    generation: u64,
+    identity: WorkerIdentity,
+    include: &[String],
+    exclude: &[String],
+    capture_types: bool,
+) -> Result<Vec<u8>, RuntimeError> {
+    encode_frame_with_limit(
+        &WorkerInputFrame::<()>::ConfigureTrace {
+            revision: generation,
+            identity,
+            include: include.to_vec(),
+            exclude: exclude.to_vec(),
+            capture_types,
+        },
+        TRACE_CONFIGURATION_FRAME_LIMIT,
+    )
+    .map_err(RuntimeError::from_wire_protocol)
+}
+
+async fn write_encoded_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: &[u8],
+) -> Result<(), RuntimeError> {
+    writer
+        .write_all(&(bytes.len() as u32).to_be_bytes())
+        .await?;
+    writer.write_all(bytes).await?;
+    writer.flush().await?;
+
+    Ok(())
+}
+
+/// Reads one worker response frame and applies the bound a host request or a
+/// host call has.
+///
+/// Every frame is bounded by [`DEFAULT_FRAME_LIMIT`] while it is read, before
+/// its kind is known. A host request carries only fixed-width fields, so one
+/// longer than [`HOST_REQUEST_FRAME_LIMIT`] is refused with a typed
+/// frame-too-large error before [`ResponseSequence::accept`] sees it, and a
+/// host call longer than [`HOST_CALL_FRAME_LIMIT`] the same way.
+async fn read_response_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<WorkerResponseFrame, RuntimeError> {
+    let bytes = read_frame_bytes(reader).await?;
+    let frame: WorkerResponseFrame = decode_frame(&bytes)?;
+    let limit = match frame {
+        WorkerResponseFrame::HostRequest { .. } => HOST_REQUEST_FRAME_LIMIT,
+        WorkerResponseFrame::HostCall { .. } => HOST_CALL_FRAME_LIMIT,
+        _ => DEFAULT_FRAME_LIMIT,
+    };
+
+    if bytes.len() > limit {
+        return Err(RuntimeError::from_wire_protocol(
+            ProtocolError::FrameTooLarge {
+                length: bytes.len(),
+                limit,
+            },
+        ));
+    }
+
+    Ok(frame)
+}
+
+pub(crate) async fn read_frame_bytes<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<Vec<u8>, RuntimeError> {
+    let mut length = [0_u8; 4];
+    reader
+        .read_exact(&mut length)
+        .await
+        .map_err(|error| match error.kind() {
+            // Linux ends a Unix socket whose peer closed with input unread
+            // with a reset, once the frames the peer sent have been read.
+            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset => {
+                RuntimeError::UnexpectedEof
+            }
+            _ => RuntimeError::Io(error),
+        })?;
+    let length = u32::from_be_bytes(length) as usize;
+
+    if length > DEFAULT_FRAME_LIMIT {
+        return Err(RuntimeError::from_wire_protocol(
+            ProtocolError::FrameTooLarge {
+                length,
+                limit: DEFAULT_FRAME_LIMIT,
+            },
+        ));
+    }
+
+    let mut bytes = vec![0_u8; length];
+    reader.read_exact(&mut bytes).await?;
+
+    Ok(bytes)
+}
+
+/// Reads a worker's handshake, or the startup failure the `expected` worker
+/// sent in its place.
+async fn read_handshake<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    expected: WorkerIdentity,
+) -> Result<WorkerReady, RuntimeError> {
+    let bytes = read_frame_bytes(reader).await?;
+    if let Ok(failed) = ripht_php_protocol::decode_versioned_frame::<WorkerStartupFailed>(&bytes) {
+        failed
+            .ensure_valid(expected.slot_id(), expected.generation(), expected.pid())
+            .map_err(RuntimeError::from_wire_protocol)?;
+        return Err(RuntimeError::WorkerStartupFailed(failed.startup_failure));
+    }
+
+    ripht_php_protocol::decode_versioned_frame(&bytes).map_err(RuntimeError::from_wire_protocol)
+}
+
+pub(crate) fn decode_frame<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, RuntimeError> {
+    serde_json::from_slice(bytes)
+        .map_err(ProtocolError::from)
+        .map_err(RuntimeError::from_wire_protocol)
+}
+
+#[cfg(all(test, unix))]
+mod tests;
