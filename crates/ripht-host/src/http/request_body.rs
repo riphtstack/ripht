@@ -71,7 +71,7 @@ pub(super) async fn read_request_body(
     limits: &RequestBodyLimits,
 ) -> Result<RequestBody, RequestBodyError> {
     if body.size_hint().lower() > limits.size as u64 {
-        discard_unread_body(body, headers);
+        discard_unread_body(body, headers).await;
         return Err(RequestBodyError::TooLarge);
     }
 
@@ -82,7 +82,10 @@ pub(super) async fn read_request_body(
             Ok(Some(Ok(frame))) => frame,
             Ok(Some(Err(_))) => return Err(RequestBodyError::Read),
             Ok(None) => break,
-            Err(_) => return Err(RequestBodyError::TimedOut),
+            Err(_) => {
+                drop_body(body).await;
+                return Err(RequestBodyError::TimedOut);
+            }
         };
         let Ok(chunk) = frame.into_data() else {
             return Err(RequestBodyError::Trailers);
@@ -109,10 +112,22 @@ pub(super) async fn read_request_body(
 ///
 /// A client that expects `100 Continue` may never send its body once it has the
 /// response, so what follows could be the next request: that connection closes.
-pub(super) fn discard_unread_body(body: Body, headers: &HeaderMap) {
-    if !body.is_end_stream() && !headers.contains_key(EXPECT) {
+pub(super) async fn discard_unread_body(body: Body, headers: &HeaderMap) {
+    if body.is_end_stream() {
+        return;
+    }
+    if headers.contains_key(EXPECT) {
+        drop_body(body).await;
+    } else {
         discard_body(body);
     }
+}
+
+/// Drops the rest of a body, which closes an HTTP/1.1 connection. Hyper gets to
+/// see that before the response, so it sends `Connection: close`.
+async fn drop_body(body: Body) {
+    drop(body);
+    tokio::task::yield_now().await;
 }
 
 /// Takes the rest of a body off the connection in the background. A client cut

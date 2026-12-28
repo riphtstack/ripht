@@ -202,7 +202,7 @@ where
 
     if parts.headers.contains_key(TRAILER) {
         let error = RequestBodyError::Trailers;
-        discard_unread_body(body, &parts.headers);
+        discard_unread_body(body, &parts.headers).await;
         observer.set_route(RequestRoute::RequestError);
         observer.record_failure(error.outcome());
         observer.mark_dispatch_terminal(None);
@@ -214,7 +214,7 @@ where
         &mut authority,
         &mut target_scheme,
     ) {
-        discard_unread_body(body, &parts.headers);
+        discard_unread_body(body, &parts.headers).await;
         observer.set_route(RequestRoute::RequestError);
         observer.mark_rejected();
         observer.mark_dispatch_terminal(None);
@@ -247,7 +247,7 @@ where
     let body = if route_kind.needs_php() {
         body
     } else {
-        discard_unread_body(body, &parts.headers);
+        discard_unread_body(body, &parts.headers).await;
         Body::empty()
     };
     let response = match plan {

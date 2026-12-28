@@ -3955,6 +3955,10 @@ async fn an_expected_body_nothing_reads_is_refused_unsent() {
             response.starts_with(&format!("HTTP/1.1 {status}")),
             "{path}: {response}"
         );
+        assert!(
+            response.contains("\r\nconnection: close\r\n"),
+            "{path}: {response}"
+        );
     }
 
     shutdown.send(()).expect("server shutdown");
@@ -4036,6 +4040,7 @@ async fn uploads_share_a_byte_budget() {
                     .await
                     .expect("timeout response");
                 assert!(response.starts_with("HTTP/1.1 408"), "{response}");
+                assert!(response.contains("\r\nconnection: close\r\n"), "{response}");
                 assert!(response.ends_with("request body timed out\n"));
             }
         }
