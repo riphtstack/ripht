@@ -7,7 +7,7 @@ use std::path::Path;
 use ripht_php_ast::{
     CodeNodeKind, DeclarationKind, DeclarationQuery, JsonSourceAdapter, NodeQuery, ReferenceKind,
     ReferenceQuery, SourceEngine, SourceFactKind, SourceFactPolicy, SourceFactQuery, TargetKind,
-    TokenQuery, TypeKind, TypeQuery, VendorScope, final_expression_range,
+    TokenQuery, TypeKind, TypeQuery, TypeQueryFilter, VendorScope, final_expression_range,
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -435,7 +435,7 @@ fn missing_type_filter_target_emits_a_machine_readable_warning() {
 
     assert!(payload.types.is_empty());
     assert_eq!(payload.warnings[0].code, "type_target_not_indexed");
-    assert_eq!(payload.warnings[0].filter, "implements");
+    assert_eq!(payload.warnings[0].filter, TypeQueryFilter::Implements);
     assert_eq!(payload.warnings[0].target, "Missing\\Boundary");
 }
 

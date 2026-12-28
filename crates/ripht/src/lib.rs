@@ -393,8 +393,8 @@ pub mod ast {
         SourceFactKind, SourceFactQuery, SourceFactQueryPayload, SourceFactRecord,
         SourceFileIdentityRecord, SourceFileRecord, SourceInputError, SourceMetadata, SpanRecord,
         TargetKind, TokenQuery, TokenQueryPayload, TokenRecord, TypeKind, TypeQuery,
-        TypeQueryPayload, TypeQueryWarningRecord, TypeRecord, VendorScope, Visibility,
-        WriteVisibility,
+        TypeQueryFilter, TypeQueryPayload, TypeQueryWarningRecord, TypeRecord, VendorScope,
+        Visibility, WriteVisibility,
     };
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

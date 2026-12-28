@@ -777,18 +777,43 @@ pub struct TypeQueryPayload {
     pub errors: Vec<ParseErrorRecord>,
 }
 
+/// Relationship filter named in a [`TypeQueryWarningRecord`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TypeQueryFilter {
+    /// Filter matching types extending a named parent class or interface.
+    Extends,
+    /// Filter matching types implementing a named interface.
+    Implements,
+    /// Filter matching types using a named trait.
+    Trait,
+    /// Filter matching types carrying a named attribute.
+    Attribute,
+}
+
+impl TypeQueryFilter {
+    /// Returns the wire string for this filter.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Extends => "extends",
+            Self::Implements => "implements",
+            Self::Trait => "trait",
+            Self::Attribute => "attribute",
+        }
+    }
+}
+
 /// Warning emitted in [`TypeQueryPayload::warnings`] when a query returns no matches and a
 /// relationship filter (`extends`, `implements`, `trait`, or `attribute`) refers to a type not
-/// present in the index (for example, a vendor interface when `include_vendor` is `false`).
+/// present in the index (for example, a vendor interface when [`VendorScope::Exclude`] is used).
 #[derive(Debug, Serialize)]
 pub struct TypeQueryWarningRecord {
     /// Machine-readable warning code (currently `"type_target_not_indexed"`).
     pub code: &'static str,
     /// Human-readable warning message explaining which target was missing.
     pub message: String,
-    /// Query filter that named the unindexed type (`"extends"`, `"implements"`, `"trait"`, or
-    /// `"attribute"`).
-    pub filter: &'static str,
+    /// Query filter that named the unindexed type.
+    pub filter: TypeQueryFilter,
     /// The missing fully qualified type name from the query.
     pub target: String,
 }

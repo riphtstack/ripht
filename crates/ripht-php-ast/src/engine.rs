@@ -17,7 +17,8 @@ use super::project::ProjectIndexCache;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::records::{
     DeclarationQueryPayload, NodeQueryPayload, ProjectIndexPayload, ReferenceQueryPayload,
-    SourceFactQueryPayload, TokenQueryPayload, TypeQueryPayload, TypeQueryWarningRecord,
+    SourceFactQueryPayload, TokenQueryPayload, TypeQueryFilter, TypeQueryPayload,
+    TypeQueryWarningRecord,
 };
 use super::records::{ErrorPayload, ParsePayload, SourceMetadata, VendorScope};
 use super::request::SourceRequest;
@@ -805,10 +806,10 @@ fn type_query_warnings(
     types_by_fqn: &BTreeMap<&str, &super::records::TypeRecord>,
 ) -> Vec<TypeQueryWarningRecord> {
     [
-        ("extends", query.extends.as_deref()),
-        ("implements", query.implements.as_deref()),
-        ("trait", query.trait_name.as_deref()),
-        ("attribute", query.attribute.as_deref()),
+        (TypeQueryFilter::Extends, query.extends.as_deref()),
+        (TypeQueryFilter::Implements, query.implements.as_deref()),
+        (TypeQueryFilter::Trait, query.trait_name.as_deref()),
+        (TypeQueryFilter::Attribute, query.attribute.as_deref()),
     ]
     .into_iter()
     .filter_map(|(filter, target)| {
@@ -820,7 +821,10 @@ fn type_query_warnings(
 
         Some(TypeQueryWarningRecord {
             code: "type_target_not_indexed",
-            message: format!("`{filter}` target `{target}` was not found in indexed source"),
+            message: format!(
+                "`{}` target `{target}` was not found in indexed source",
+                filter.as_str()
+            ),
             filter,
             target: target.to_string(),
         })

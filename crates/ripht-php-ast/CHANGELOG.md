@@ -18,8 +18,8 @@
 - **Breaking:** Replaced closed-set `&'static str` / `Option<String>` `kind`
   fields with closed typed enums (preserving the exact JSON strings):
   `DeclarationKind` (now `Serialize`/`Deserialize`), `TypeKind`, `CodeNodeKind`,
-  `ReferenceKind`, `SourceFactKind`, `TargetKind`, `Visibility`,
-  `WriteVisibility`, and `PropertyShape`.
+  `ReferenceKind`, `SourceFactKind`, `TargetKind`, `TypeQueryFilter`,
+  `Visibility`, `WriteVisibility`, and `PropertyShape`.
 
 ### Removed
 

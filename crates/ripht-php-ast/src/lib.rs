@@ -166,8 +166,8 @@ pub use records::{
     ReferenceKind, ReferenceQueryPayload, ReferenceRecord, SignatureParameterRecord,
     SourceFactKind, SourceFactQueryPayload, SourceFactRecord, SourceFileIdentityRecord,
     SourceFileRecord, SourceMetadata, SpanRecord, TargetKind, TokenQueryPayload, TokenRecord,
-    TypeKind, TypeQueryPayload, TypeQueryWarningRecord, TypeRecord, VendorScope, Visibility,
-    WriteVisibility,
+    TypeKind, TypeQueryFilter, TypeQueryPayload, TypeQueryWarningRecord, TypeRecord, VendorScope,
+    Visibility, WriteVisibility,
 };
 pub use request::{
     DeclarationQuery, NodeQuery, ReferenceQuery, SourceFactQuery, SourceRequest, TokenQuery,
