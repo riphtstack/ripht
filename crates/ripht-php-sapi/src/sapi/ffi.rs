@@ -23,12 +23,6 @@ pub const SAPI_HEADER_SEND_FAILED: c_int = 3;
 pub const SAPI_HEADER_ADD: c_int = 1;
 #[doc(hidden)]
 pub const ZEND_HANDLE_FILENAME: u8 = 0;
-#[doc(hidden)]
-pub const ZEND_INI_USER: c_int = 1;
-#[doc(hidden)]
-pub const ZEND_INI_SYSTEM: c_int = 4;
-#[doc(hidden)]
-pub const ZEND_INI_STAGE_RUNTIME: c_int = 16;
 
 #[doc(hidden)]
 pub const IS_UNDEF: u32 = 0;
@@ -1479,14 +1473,6 @@ unsafe extern "C" {
     );
     #[doc(hidden)]
     pub fn zend_destroy_file_handle(handle: *mut zend_file_handle);
-    #[doc(hidden)]
-    pub fn zend_alter_ini_entry_chars(
-        name: *mut zend_string,
-        value: *const c_char,
-        value_length: usize,
-        modify_type: c_int,
-        stage: c_int,
-    ) -> c_int;
     #[doc(hidden)]
     pub fn zend_ini_string(
         name: *const c_char,

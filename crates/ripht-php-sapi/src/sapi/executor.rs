@@ -916,16 +916,12 @@ impl Executor {
                     return Err(failed_key());
                 }
 
-                // SAFETY: zend_alter_ini_entry_chars modifies PHP's INI settings.
-                // This is safe to call after php_request_startup().
-                // ZEND_INI_USER | ZEND_INI_SYSTEM allows changing most settings.
-                // ZEND_INI_STAGE_RUNTIME indicates we're in script execution.
-                let result = ffi::zend_alter_ini_entry_chars(
+                // SAFETY: `name` is interned and `value` outlives the call; the
+                // request has started, so PHP accepts runtime changes.
+                let result = ffi::ripht_sapi_change_ini_entry(
                     name,
                     value.as_ptr(),
                     value.as_bytes().len(),
-                    ffi::ZEND_INI_USER | ffi::ZEND_INI_SYSTEM,
-                    ffi::ZEND_INI_STAGE_RUNTIME,
                 );
 
                 if result != ffi::SUCCESS {

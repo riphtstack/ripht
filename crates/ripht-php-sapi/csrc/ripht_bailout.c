@@ -170,7 +170,8 @@ bool ripht_sapi_finish_output(void) {
 
 /* Changes a setting for Rust. A fatal error is latched when PHP code called the
  * native or the sink that changes it. Outside PHP code, as in a host hook after
- * the script, nothing would re-raise it, and the change only fails. */
+ * the script or for a request's own settings, nothing would re-raise it, and
+ * the change only fails. */
 zend_result ripht_sapi_change_ini_entry(zend_string *name, const char *value, size_t value_len) {
     /* Written inside `zend_try` and read after a possible bailout. */
     volatile zend_result changed = FAILURE;
