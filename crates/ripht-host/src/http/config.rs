@@ -116,11 +116,12 @@ impl HostRouterConfig {
     }
 
     pub(super) fn response_budget(&self) -> Arc<ByteBudget> {
-        let budget = self
-            .response_buffer_budget
-            .unwrap_or(self.response_buffer_limit);
+        let budget = self.response_buffer_budget.map_or(
+            self.response_buffer_limit.get().saturating_mul(4),
+            NonZeroUsize::get,
+        );
 
-        Arc::new(ByteBudget::new(budget.get()))
+        Arc::new(ByteBudget::new(budget))
     }
 
     /// Sets the maximum buffered body size in bytes for a single non-streaming
@@ -136,7 +137,7 @@ impl HostRouterConfig {
     /// Sets the total byte budget shared across all concurrently buffered
     /// non-streaming PHP responses handled by this router.
     ///
-    /// Defaults to the value set by [`Self::response_buffer_limit`]. Does not
+    /// Defaults to four times [`Self::response_buffer_limit`]. Does not
     /// count SSE streams or memory inside PHP worker processes. Requests that
     /// exceed the budget receive `503 Service Unavailable`.
     pub fn response_buffer_budget(mut self, budget: NonZeroUsize) -> Self {

@@ -77,13 +77,24 @@ fn status_path_must_be_one_absolute_origin_path() {
 }
 
 #[test]
-fn response_buffer_budget_follows_limit_unless_overridden() {
-    let config = HostRouterConfig::new(NonZeroUsize::new(8).expect("body limit"))
-        .response_buffer_limit(NonZeroUsize::new(4).expect("response limit"));
-    assert_eq!(config.response_budget().limit, 4);
+fn each_byte_budget_defaults_to_four_times_its_limit() {
+    let bytes = |count| NonZeroUsize::new(count).expect("byte count");
+    let config = HostRouterConfig::new(bytes(8)).response_buffer_limit(bytes(4));
+    assert_eq!(config.body_limits().budget.limit, 32);
+    assert_eq!(config.response_budget().limit, 16);
 
-    let config = config.response_buffer_budget(NonZeroUsize::new(12).expect("budget"));
+    let config = config
+        .body_budget(bytes(9))
+        .response_buffer_budget(bytes(12));
+    assert_eq!(config.body_limits().budget.limit, 9);
     assert_eq!(config.response_budget().limit, 12);
+
+    let config = config.body_budget(bytes(1));
+    assert_eq!(
+        config.body_limits().budget.limit,
+        8,
+        "one body of the size limit always fits"
+    );
 }
 
 #[test]
