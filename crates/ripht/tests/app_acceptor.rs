@@ -300,13 +300,17 @@ async fn reset_one_stream(
     assert_eq!(event, b"data: started\n\n");
     stream.send_reset(h2::Reason::CANCEL);
     fs::write(release, "")?;
-    tokio::time::timeout(Duration::from_secs(4), async {
-        while !aborted.is_file() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    // PHP creates the file before it writes to it.
+    let recorded = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            match fs::read_to_string(&aborted) {
+                Ok(recorded) if !recorded.is_empty() => return recorded,
+                _ => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
         }
     })
     .await?;
-    assert_eq!(fs::read_to_string(aborted)?, "1");
+    assert_eq!(recorded, "1");
 
     let (response, _) = client.send_request(Request::get(format!("{origin}/")).body(())?, true)?;
     let response = response.await?;

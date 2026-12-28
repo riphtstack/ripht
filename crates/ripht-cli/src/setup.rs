@@ -28,11 +28,11 @@ use serde::Serialize;
 use tempfile::NamedTempFile;
 
 use crate::bundled::{
-    StoreError, Validator, executable_digest, load_bundle, made_by_older_ripht, store_failure,
+    StoreError, Validator, ensure_php_build, executable_digest, made_by_older_ripht, store_failure,
     verify,
 };
 use crate::locations::{SERVED_STORE_DIR, home_problem, ripht_home};
-use crate::problem::Problem;
+use crate::problem::{CliProblemCode, CommandName, Problem, ProblemPhase};
 use crate::{emit_json_response, render_problem, write_stdout};
 
 const LAUNCHER: &str = if cfg!(windows) { "ripht.exe" } else { "ripht" };
@@ -49,11 +49,24 @@ pub(crate) fn install(
         windows,
         expect(unused_variables, reason = "Windows installs no launcher")
     )]
-    let (digest, build) = verify(&launcher, &runtime)
-        .map_err(|problem| render_problem(json, "setup", Some("inputs"), *problem))?;
+    let (digest, build) = verify(&launcher, &runtime).map_err(|problem| {
+        render_problem(
+            json,
+            CommandName::Setup,
+            Some(ProblemPhase::Inputs),
+            *problem,
+        )
+    })?;
     let home = ripht_home()
         .and_then(|home| home.ok_or_else(|| io::Error::other("Set RIPHT_HOME.")))
-        .map_err(|error| render_problem(json, "setup", Some("config"), home_problem(&error)))?;
+        .map_err(|error| {
+            render_problem(
+                json,
+                CommandName::Setup,
+                Some(ProblemPhase::Config),
+                home_problem(&error),
+            )
+        })?;
     let bin = bin.map_or_else(|| home.join("bin"), Path::to_path_buf);
     let directory = std::path::absolute(&bin).map_err(|error| file_problem(json, &bin, &error))?;
     let destination = directory.join(LAUNCHER);
@@ -106,8 +119,8 @@ impl Release<'_> {
         name: &BuildName,
         previous: Option<&str>,
     ) -> Result<(BuildStore<Validator>, Published), Box<dyn Error>> {
-        let store_error = |error: StoreError| store_failure(self.json, "setup", &error);
-        let validator: Validator = load_bundle;
+        let store_error = |error: StoreError| store_failure(self.json, CommandName::Setup, &error);
+        let validator: Validator = ensure_php_build;
         let store =
             BuildStore::open(self.home.join(SERVED_STORE_DIR), validator).map_err(store_error)?;
         let published = match store.lease_named(name) {
@@ -161,7 +174,7 @@ impl Release<'_> {
         name: &BuildName,
         named: &BuildId,
     ) -> Result<Published, Box<dyn Error>> {
-        let store_error = |error: StoreError| store_failure(self.json, "setup", &error);
+        let store_error = |error: StoreError| store_failure(self.json, CommandName::Setup, &error);
         let outcome = store.install(self.runtime).map_err(store_error)?;
         store
             .replace_name(name, named, &outcome.build_id)
@@ -221,7 +234,7 @@ fn install_launcher(
         ensure_php_link(&php, destination).map_err(|error| file_problem(json, &php, &error))?;
     let selected = store
         .select_named_if_unset(&name, published.lease.build_id())
-        .map_err(|error| store_failure(json, "setup", &error))?;
+        .map_err(|error| store_failure(json, CommandName::Setup, &error))?;
     let Published {
         replaced,
         kept_existing,
@@ -229,9 +242,9 @@ fn install_launcher(
     } = published;
     if json {
         emit_json_response(
-            "setup",
+            CommandName::Setup,
             true,
-            Some(&Installation {
+            Some(&SetupInstallReport {
                 launcher: destination.to_path_buf(),
                 php,
                 managed_php,
@@ -273,15 +286,15 @@ fn publish_only(release: &Release<'_>, destination: &Path) -> Result<(), Box<dyn
     let previous_default = store.default_build().ok().flatten();
     let default = store
         .select_named(&name, published.lease.build_id())
-        .map_err(|error| store_failure(json, "setup", &error))?;
+        .map_err(|error| store_failure(json, CommandName::Setup, &error))?;
     let selected = previous_default.as_ref() != Some(&default);
-    let generation = published.lease.build_id().as_str();
+    let build_id = published.lease.build_id().as_str();
     if json {
         return emit_json_response(
-            "setup",
+            CommandName::Setup,
             true,
-            Some(&Publication {
-                generation,
+            Some(&SetupBuildReport {
+                build_id,
                 already_installed: published.already_installed,
                 selected,
                 replaced: published.replaced,
@@ -294,12 +307,12 @@ fn publish_only(release: &Release<'_>, destination: &Path) -> Result<(), Box<dyn
         if published.already_installed {
             writeln!(
                 stdout,
-                "PHP {name} from this release is already installed as build {generation}."
+                "PHP {name} from this release is already installed as build {build_id}."
             )?;
         } else if !published.kept_existing {
             writeln!(
                 stdout,
-                "PHP {name} from this release is installed as build {generation}."
+                "PHP {name} from this release is installed as build {build_id}."
             )?;
         }
         write_outcome(stdout, &name, published.replaced, published.kept_existing)?;
@@ -334,8 +347,8 @@ fn write_outcome(
 
 #[cfg(windows)]
 #[derive(Serialize)]
-struct Publication<'a> {
-    generation: &'a str,
+struct SetupBuildReport<'a> {
+    build_id: &'a str,
     already_installed: bool,
     selected: bool,
     replaced: bool,
@@ -344,7 +357,7 @@ struct Publication<'a> {
 
 #[cfg(unix)]
 #[derive(Serialize)]
-struct Installation {
+struct SetupInstallReport {
     launcher: PathBuf,
     php: PathBuf,
     managed_php: bool,
@@ -359,7 +372,7 @@ fn installed_launcher(destination: &Path) -> io::Result<Option<String>> {
         Ok(metadata) if !metadata.is_file() => {
             Err(io::Error::other("The destination is not a regular file."))
         }
-        Ok(metadata) if launches(&metadata) => executable_digest(destination).map(Some),
+        Ok(metadata) if is_executable(&metadata) => executable_digest(destination).map(Some),
         Ok(_) => Ok(None),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -367,12 +380,12 @@ fn installed_launcher(destination: &Path) -> io::Result<Option<String>> {
 }
 
 #[cfg(unix)]
-fn launches(metadata: &fs::Metadata) -> bool {
+fn is_executable(metadata: &fs::Metadata) -> bool {
     metadata.permissions().mode() & 0o111 != 0
 }
 
 #[cfg(windows)]
-fn launches(_metadata: &fs::Metadata) -> bool {
+fn is_executable(_metadata: &fs::Metadata) -> bool {
     true
 }
 
@@ -408,10 +421,10 @@ fn ensure_php_link(link: &Path, launcher: &Path) -> io::Result<bool> {
 fn file_problem(json: bool, path: &Path, error: &io::Error) -> Box<dyn Error> {
     render_problem(
         json,
-        "setup",
-        Some("link"),
+        CommandName::Setup,
+        Some(ProblemPhase::Link),
         Problem::io(
-            "link_failed",
+            CliProblemCode::LinkFailed,
             format!("Ripht couldn't set up '{}'.", path.display()),
             error,
         ),

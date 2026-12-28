@@ -50,6 +50,10 @@ fn application(script: &str, fork_child: bool) -> TempDir {
 
 /// Runs `ripht run main.php` with no terminal on any descriptor and returns its parsed stdout.
 fn ripht_run(application: &Path) -> Value {
+    ripht_run_with(application, &[])
+}
+
+fn ripht_run_with(application: &Path, extra: &[&str]) -> Value {
     // The `support` module is macOS and Linux only, so this file isolates the home itself.
     let mut child = Command::new(env!("CARGO_BIN_EXE_ripht"))
         .env("RIPHT_HOME", application.join(".ripht-test-home"))
@@ -57,6 +61,7 @@ fn ripht_run(application: &Path) -> Value {
         .env_remove("RIPHT_BUILD_STORE")
         .env_remove("RIPHT_LEASE_FD")
         .arg("run")
+        .args(extra)
         .arg(application.join("main.php"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -143,7 +148,7 @@ fn ripht_run_off_tty_refuses_terminal_unavailable() {
 fn a_fork_child_reaches_the_console_endpoint_and_is_refused_off_tty() {
     let app = application(FORK_PARENT, true);
 
-    let parent = ripht_run(app.path());
+    let parent = ripht_run_with(app.path(), &["--child-entry", "TestChild\\Entry::main"]);
 
     assert_eq!(parent["child_exit"], 0, "the fork child ran: {parent}");
     let reply = only_reply(&parent["reply"]);

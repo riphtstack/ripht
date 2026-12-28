@@ -1,11 +1,13 @@
-Check the selected runtime against the application's Composer lock file
+Check the selected PHP build against the application's Composer lock file
 
-Usage: ripht ext check [OPTIONS]
+Usage: ripht ext check [OPTIONS] [APP]
+
+Arguments:
+  [APP]  Application root containing `composer.json` [default: .]
 
 Options:
-      --config <PATH>        Configuration file; otherwise discover ripht.toml for this command
-      --app <APP>            Application root containing `composer.json` [default: .]
-      --dev                  Include Composer require-dev platform requirements
-      --composer-bin <PATH>  Composer executable or PHAR used for the application platform check
-      --json                 Emit machine-readable output
-  -h, --help                 Print help (see more with '--help')
+      --config <PATH>    Configuration file; otherwise discover ripht.toml for this command
+      --dev              Include Composer require-dev platform requirements
+      --composer <PATH>  Composer executable or PHAR used for the application platform check
+      --json             Emit machine-readable output
+  -h, --help             Print help (see more with '--help')

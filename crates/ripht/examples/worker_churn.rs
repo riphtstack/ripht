@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use ripht::host::WorkerState;
-use ripht::{App, ServerControl, ShutdownRequest};
+use ripht::{App, HostControl, ShutdownRequest};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -182,7 +182,7 @@ async fn serve(app: App, requests: usize) -> Result<(), Failure> {
 /// Runs the barrage and the probes and prints each check.
 async fn churn(
     address: SocketAddr,
-    control: &ServerControl,
+    control: &HostControl,
     dir: &Path,
     requests: usize,
 ) -> Result<(), Failure> {
@@ -460,7 +460,7 @@ async fn count_sockets(listener: TcpListener, sockets: Arc<Sockets>) {
 }
 
 /// Waits until all four workers are idle and nothing is queued.
-async fn idle(control: &ServerControl) -> Result<(), Failure> {
+async fn idle(control: &HostControl) -> Result<(), Failure> {
     loop {
         let snapshot = control.snapshot()?;
         let workers = snapshot.workers();

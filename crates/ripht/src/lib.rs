@@ -23,7 +23,7 @@
 //! Then add `ripht` to your Cargo project with the features you need:
 //!
 //! ```sh
-//! cargo add ripht --features serve,native-functions
+//! cargo add ripht --features serve,native
 //! ```
 //!
 //! ## Call PHP in-process
@@ -73,10 +73,10 @@
 //!
 //! Register a typed Rust closure so PHP can call it like any built-in function,
 //! with PHP checking parameter types under the caller's `strict_types`
-//! (requires the `native-functions` feature):
+//! (requires the `native` feature):
 //!
 //! ```rust,no_run
-//! # #[cfg(all(feature = "app", feature = "native-functions"))]
+//! # #[cfg(all(feature = "app", feature = "native"))]
 //! # fn main() -> ripht::Result<()> {
 //! use ripht::{App, PhpException, PhpFunction};
 //!
@@ -96,7 +96,7 @@
 //! println!("{}", response.text());
 //! # Ok(())
 //! # }
-//! # #[cfg(not(all(feature = "app", feature = "native-functions")))]
+//! # #[cfg(not(all(feature = "app", feature = "native")))]
 //! # fn main() {}
 //! ```
 //!
@@ -115,7 +115,7 @@
 //! | `run` | — | Static PHP engine (`Engine`), in-process web/CLI requests, PHP CLI parsing (`Command`), and function tracing. |
 //! | `runtime` | — | PHP runtime identity, extension records, and license manifests. |
 //! | `serve` | `app`, `run`, `runtime`, `process`, `php-build`, `extension` | Multi-process HTTP server (`App::serve`, `AppServer`), worker pools, static files, Tower service, and held SSE streams. |
-//! | `native-functions` | `run`, `extension`, `process` | Typed `PhpFunction` / `PhpClass` / `PhpNamespace` closures (with `app`), `PhpValue`, `PhpException`, and the `ripht_*` runtime floor. |
+//! | `native` | `run`, `extension`, `process` | Typed `PhpFunction` / `PhpClass` / `PhpNamespace` closures (with `app`), `PhpValue`, `PhpException`, and the `ripht_*` runtime floor. |
 //! | `transform` | `app`, `run` | Edits to PHP files as PHP compiles them (`App::transform`). |
 //! | `build` | `runtime` | An app inside your executable (`embed_app`), static PHP build recipes, build locks, build store, and application bundles. macOS and Linux only. |
 //! | `terminal` | — | Raw terminal input, key/mouse events, and automatic terminal restoration. |
@@ -168,7 +168,7 @@
 //!   recycle workers with `max_requests`; dynamic pool autoscaling is not
 //!   built in.
 //! - **Restart for Rust or startup-INI changes**: Rolling workers via `SIGHUP`
-//!   (or `ServerControl::roll_workers`) re-reads changed PHP files and
+//!   (or `HostControl::roll_workers`) re-reads changed PHP files and
 //!   `php.ini`. Updating Rust code, `App::php_ini`, or `[php.ini]` in
 //!   `ripht.toml` requires restarting the server (`SIGTERM` drains in-flight
 //!   requests first).
@@ -191,7 +191,7 @@
 //!   subcommands (`ripht build`, `builds`, `add`, `remove`, `clean`, `app`,
 //!   `spc`) require macOS or Linux. Windows PHP builds omit `readline`,
 //!   `pcntl`, and `posix` (and Windows PHP 8.6 omits `zip`; use 8.4 or 8.5 if
-//!   you need `zip`). Windows has no `SIGHUP` (use `ServerControl::roll_workers`
+//!   you need `zip`). Windows has no `SIGHUP` (use `HostControl::roll_workers`
 //!   or restart) and PHP's OPcache rejects `opcache.preload` on Windows. Each
 //!   Windows `ripht.exe` runs the PHP version it was compiled with (`ripht use`
 //!   still selects the PHP version Cargo links).
@@ -428,26 +428,21 @@ mod error;
 
 #[cfg(any(
     feature = "build",
-    all(
-        feature = "app",
-        feature = "run",
-        feature = "php-build",
-        any(target_os = "linux", target_os = "macos")
-    )
+    all(feature = "embed", any(target_os = "linux", target_os = "macos"))
 ))]
 mod embedded;
 
-#[cfg(all(feature = "app", feature = "native-functions"))]
+#[cfg(all(feature = "app", feature = "native"))]
 mod php_class;
-#[cfg(all(feature = "app", feature = "native-functions"))]
+#[cfg(all(feature = "app", feature = "native"))]
 mod php_function;
 
-#[cfg(all(feature = "app", feature = "native-functions"))]
+#[cfg(all(feature = "app", feature = "native"))]
 pub use php_class::PhpClass;
-#[cfg(all(feature = "app", feature = "native-functions"))]
-pub use php_function::{PhpFunction, PhpFunctionError, PhpNamespace};
+#[cfg(all(feature = "app", feature = "native"))]
+pub use php_function::{PhpFunction, PhpNamespace, PhpNativeError};
 
-#[cfg(feature = "native-functions")]
+#[cfg(feature = "native")]
 pub use ripht_php_sapi::native::{PhpException, PhpValue};
 
 #[cfg(feature = "transform")]
@@ -459,7 +454,7 @@ pub use transform::{Edit, Rejection, SourceFile, Transform, TransformError};
 #[cfg(feature = "serve")]
 mod serve;
 
-#[cfg(any(feature = "serve", feature = "native-functions"))]
+#[cfg(any(feature = "serve", feature = "native"))]
 mod process_env;
 
 #[cfg(feature = "serve")]
@@ -469,8 +464,8 @@ pub use ripht_host::{
 };
 #[cfg(feature = "serve")]
 pub use serve::{
-    AppPool, AppServer, ApplicationWorkerError, ApplicationWorkerErrorKind, ListenAddress,
-    RunningServer, ServeError, ServeErrorKind, ServerControl, WorkerSource,
+    AppPool, AppServer, ApplicationWorkerError, ApplicationWorkerErrorKind, HostControl,
+    ListenAddress, RunningServer, ServeError, ServeErrorKind, WorkerSource,
 };
 
 #[cfg(feature = "serve")]
@@ -559,7 +554,7 @@ pub mod runtime {
 /// `ripht::PhpBuild`, which represents a validated PHP runtime build.
 #[cfg(feature = "build")]
 pub mod build {
-    pub use crate::embedded::{EmbedApp, EmbedAppError, embed_app};
+    pub use crate::embedded::{AppEmbedder, EmbedError, embed_app};
     pub use ripht_app::{ConfigError, DiscoveryError};
 
     #[cfg(unix)]
@@ -726,7 +721,7 @@ pub mod advanced {
         pub use ripht_php_sapi::php_path;
 
         /// Native PHP function registration through the host's SAPI config.
-        #[cfg(feature = "native-functions")]
+        #[cfg(feature = "native")]
         pub mod native {
             pub use ripht_php_sapi::native::{
                 ArgInfo, Call, Callback, Class, Function, NativeError, NativeResult, NativeType,
@@ -765,54 +760,48 @@ pub mod advanced {
 
         // Advanced-tier only: the extension's behavior is written against the
         // worker crate's host port, so it stays off the stable `extension` module.
-        #[cfg(all(feature = "serve", feature = "native-functions"))]
+        #[cfg(all(feature = "serve", feature = "native"))]
         pub use crate::extension::host_control::HostControlExtension;
 
         /// The extension that registers `Ripht\Stream\Native\publish`.
-        #[cfg(all(feature = "serve", feature = "native-functions"))]
+        #[cfg(all(feature = "serve", feature = "native"))]
         pub use crate::extension::held_streams::HeldStreamsExtension;
 
         /// The duplex endpoint registry handle.
-        #[cfg(feature = "native-functions")]
+        #[cfg(feature = "native")]
         pub use crate::extension::duplex::DuplexRegistry;
 
         /// The socket a duplex handler receives, and its std and tokio forms.
-        #[cfg(feature = "native-functions")]
+        #[cfg(feature = "native")]
         pub use crate::extension::floor::{
             DuplexReadHalf, DuplexSocket, DuplexStdStream, DuplexStream, DuplexWriteHalf,
         };
 
         /// The offload job registry handle and the job type it registers.
-        #[cfg(all(
-            feature = "native-functions",
-            any(target_os = "linux", target_os = "macos")
-        ))]
+        #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
         pub use crate::extension::offload::{OffloadJob, OffloadRegistry};
 
         /// The PHP-runtime floor's native functions, the secret its operation
         /// fingerprint is keyed with, the engine process entry that wires the
         /// floor's fork, endpoints, and secret, and its SIGINT/SIGTERM
         /// observation with the `"signals"` endpoint.
-        #[cfg(all(
-            feature = "native-functions",
-            any(target_os = "linux", target_os = "macos")
-        ))]
+        #[cfg(all(feature = "native", any(target_os = "linux", target_os = "macos")))]
         pub use crate::extension::floor::{
-            CapabilityError, CapabilityScope, EngineProcess, EngineProcessError, FingerprintSecret,
-            ForkBoot, RuntimeFloorExtension, SecretError, SignalEndpoint, SignalShutdown,
-            SignalShutdownWatch, SignalStop, SignalWatch, exit_by_signal,
+            CapabilityError, CapabilityScope, ChildBoot, EngineProcess, EngineProcessError,
+            FingerprintSecret, RuntimeFloorExtension, SecretError, SignalEndpointExtension,
+            SignalShutdown, SignalShutdownWatch, SignalStop, SignalWatch, exit_by_signal,
         };
 
         /// The offload job registry handle and the job type it registers.
-        #[cfg(all(feature = "native-functions", windows))]
+        #[cfg(all(feature = "native", windows))]
         pub use crate::extension::offload::{OffloadJob, OffloadRegistry};
 
         /// The PHP-runtime floor's native functions, the secret its operation
         /// fingerprint is keyed with, and the engine process entry that wires
         /// the floor's fork, offload jobs, and secret.
-        #[cfg(all(feature = "native-functions", windows))]
+        #[cfg(all(feature = "native", windows))]
         pub use crate::extension::floor::{
-            EngineProcess, EngineProcessError, FingerprintSecret, ForkBoot, RuntimeFloorExtension,
+            ChildBoot, EngineProcess, EngineProcessError, FingerprintSecret, RuntimeFloorExtension,
             SecretError, SignalShutdown, SignalStop,
         };
 
@@ -820,7 +809,7 @@ pub mod advanced {
         #[cfg(feature = "serve")]
         pub use axum::{Router, routing};
 
-        #[cfg(feature = "native-functions")]
+        #[cfg(feature = "native")]
         pub use crate::extension::php::{PhpRegistry, native_functions, owned_native_functions};
     }
 
@@ -900,13 +889,13 @@ pub mod advanced {
         #[doc(hidden)]
         pub use crate::serve::opcache_cache_id;
         pub use crate::serve::{
-            ApplicationWorkerInit, ConfiguredServeBuilder, DevelopmentServer,
-            DevelopmentWorkerInit, ServeBuilder, is_development_worker, is_worker_process,
-            run_application_worker, run_application_worker_with, serve, serve_directory,
+            ApplicationWorkerInit, ConfiguredPhpBuildServer, DevelopmentServer,
+            DevelopmentWorkerInit, PhpBuildServer, is_development_worker, run_application_worker,
+            run_application_worker_with, serve, serve_directory, take_worker_child_entry,
         };
         #[doc(hidden)]
         pub use crate::serve::{RollSignal, StopSignal, StopSignals};
-        #[cfg(feature = "native-functions")]
+        #[cfg(feature = "native")]
         pub use crate::serve::{
             run_application_worker_in, run_application_worker_in_with_php_binary,
             run_development_worker_in,
@@ -963,6 +952,7 @@ pub mod advanced {
             pub use ripht_php_worker::{
                 DEFAULT_RESPONSE_BUFFER_LIMIT, PhpWorker, WORKER_ENV, WORKER_TOKEN, WorkerEngine,
                 WorkerError, WorkerInputError, WorkerResponseError, is_trace_observer_requested,
+                is_worker_process,
             };
         }
     }

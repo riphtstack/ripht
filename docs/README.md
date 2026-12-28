@@ -22,7 +22,7 @@ Every guide uses the `hello` app from the [Tutorial](tutorial.md). Pick the page
 
 ## Tools and internals
 
-- [Ripht as your php](php-command.md): the `php` command, the development server, tracing a script.
+- [Ripht as your `php`](php-command.md): the `php` command, the development server, tracing a script.
 - [Reading PHP source](reading-source.md): declarations and references from Rust, with no PHP build.
 - [How Ripht works](how-it-works.md): the embedded engine, worker processes, safety, and the full crate map.
 - [Limits](limits.md): what Ripht doesn't do yet, and what to use meanwhile.

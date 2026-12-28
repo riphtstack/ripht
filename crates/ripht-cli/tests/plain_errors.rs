@@ -53,7 +53,7 @@ fn an_unreadable_application_names_the_os_error() {
     let temp = tempdir().unwrap();
     let output = ripht_command(temp.path())
         .env("RIPHT_STRICT_ERRORS", "1")
-        .args(["ext", "check", "--app", "missing", "--json"])
+        .args(["ext", "check", "missing", "--json"])
         .output()
         .unwrap();
     let report = json_report(&output, "ext.check", false);

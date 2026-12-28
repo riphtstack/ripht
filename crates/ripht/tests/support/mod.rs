@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "extension")]
 use ripht::extension::{
-    Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
-    ExtensionRegistry, ExtensionSet,
+    Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName, ExtensionRegistry,
+    ExtensionSet,
 };
 
 #[cfg(feature = "serve")]
@@ -35,12 +35,10 @@ pub fn inner_code(error: &ExtensionError) -> Option<&'static str> {
 
 /// Adds `extensions` to one set, in the order given.
 #[cfg(feature = "extension")]
-pub fn set_of<E: EngineExtension>(extensions: impl IntoIterator<Item = E>) -> ExtensionSet {
+pub fn set_of<E: Extension>(extensions: impl IntoIterator<Item = E>) -> ExtensionSet {
     extensions
         .into_iter()
-        .fold(ExtensionSet::default(), |set, extension| {
-            set.extension(extension)
-        })
+        .fold(ExtensionSet::default(), |set, extension| set.add(extension))
 }
 
 /// Builds `set` and returns the error that refuses it.
@@ -64,11 +62,11 @@ pub struct Observation {
     pub host_debug: Option<String>,
     /// The `Debug` text of the native handle, taken only when `PhpNative` was
     /// declared.
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     pub php_debug: Option<String>,
     /// The `Debug` text of the duplex handle, taken only when `Duplex` was
     /// declared.
-    #[cfg(feature = "native-functions")]
+    #[cfg(feature = "native")]
     pub duplex_debug: Option<String>,
 }
 
@@ -79,13 +77,13 @@ struct Inspector {
 }
 
 #[cfg(feature = "extension")]
-impl EngineExtension for Inspector {
+impl Extension for Inspector {
     fn descriptor(&self) -> ExtensionDescriptor {
         self.descriptor.clone()
     }
 
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
-        let declared: Vec<Capability> = registry.declared().iter().collect();
+        let declared: Vec<Capability> = registry.capabilities().iter().collect();
         let registry_debug = format!("{registry:?}");
         let extension = registry.extension().clone();
 
@@ -96,14 +94,14 @@ impl EngineExtension for Inspector {
             None
         };
 
-        #[cfg(feature = "native-functions")]
+        #[cfg(feature = "native")]
         let php_debug = if declared.contains(&Capability::PhpNative) {
             Some(format!("{:?}", registry.php()?))
         } else {
             None
         };
 
-        #[cfg(feature = "native-functions")]
+        #[cfg(feature = "native")]
         let duplex_debug = if declared.contains(&Capability::Duplex) {
             Some(format!("{:?}", registry.duplex()?))
         } else {
@@ -120,9 +118,9 @@ impl EngineExtension for Inspector {
                 registry_debug,
                 #[cfg(feature = "serve")]
                 host_debug,
-                #[cfg(feature = "native-functions")]
+                #[cfg(feature = "native")]
                 php_debug,
-                #[cfg(feature = "native-functions")]
+                #[cfg(feature = "native")]
                 duplex_debug,
             });
 
@@ -143,7 +141,7 @@ pub fn inspect(descriptor: ExtensionDescriptor) -> Observation {
     };
 
     ExtensionSet::default()
-        .extension(inspector)
+        .add(inspector)
         .build()
         .expect("the extension registers");
 

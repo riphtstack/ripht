@@ -366,7 +366,7 @@ impl BlockingDispatch {
     ) -> (oneshot::Receiver<()>, Self) {
         let (entered, entered_rx) = oneshot::channel();
         let (control, project_control) = mpsc::channel();
-        let (cancel, cancelled) = oneshot::channel();
+        let (cancel, canceled) = oneshot::channel();
         let (result, result_rx) = oneshot::channel();
         let runtime_handle = tokio::runtime::Handle::current();
         let thread = thread::spawn(move || {
@@ -379,7 +379,7 @@ impl BlockingDispatch {
                             control: project_control,
                         },
                     ) => result,
-                    _ = cancelled => Err(RuntimeError::RequestCanceled),
+                    _ = canceled => Err(RuntimeError::RequestCanceled),
                 }
             });
             let _ = result.send(outcome);
@@ -3320,7 +3320,7 @@ async fn blocking_dispatch_timeout_cancels_async_dispatch_before_join() {
         }
     })
     .await
-    .expect("cancelled blocker replacement");
+    .expect("canceled blocker replacement");
 
     let response = runtime
         .dispatch("/after-blocker-cancel", PathAdapter(Vec::new()))

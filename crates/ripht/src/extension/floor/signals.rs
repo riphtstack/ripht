@@ -46,7 +46,7 @@ use crate::extension::descriptor::{
     Capability, ExtensionDescriptor, ExtensionName, ExtensionVersion,
 };
 use crate::extension::error::ExtensionError;
-use crate::extension::set::{EngineExtension, ExtensionRegistry};
+use crate::extension::set::{Extension, ExtensionRegistry};
 
 /// How long the forced exit sleeps between reactor lock attempts.
 const RESET_RETRY: Duration = Duration::from_millis(2);
@@ -1128,9 +1128,9 @@ fn wake_deadline_change() {
 /// Named `ripht-signal-endpoint` (version `1.0.0`); declares
 /// [`Capability::Duplex`] and requires `ripht-runtime-floor`.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct SignalEndpoint;
+pub struct SignalEndpointExtension;
 
-impl EngineExtension for SignalEndpoint {
+impl Extension for SignalEndpointExtension {
     fn descriptor(&self) -> ExtensionDescriptor {
         ExtensionDescriptor::new(
             ExtensionName::new("ripht-signal-endpoint").expect("the extension name is valid"),
@@ -1149,7 +1149,7 @@ impl EngineExtension for SignalEndpoint {
 
         registry
             .duplex()?
-            .endpoint(ENDPOINT, move |socket| subscribers.serve(socket))
+            .register(ENDPOINT, move |socket| subscribers.serve(socket))
     }
 }
 

@@ -27,13 +27,13 @@ use ripht::advanced::execution::native;
 use ripht::advanced::execution::native::{ArgInfo, NativeType};
 use ripht::advanced::execution::{CompileTransform, Compiled, SapiConfig};
 use ripht::advanced::extension::{
-    DuplexSocket, EngineProcess, EngineProcessError, FingerprintSecret, ForkBoot,
+    ChildBoot, DuplexSocket, EngineProcess, EngineProcessError, FingerprintSecret,
     RuntimeFloorExtension, native_functions, owned_native_functions,
 };
 use ripht::execution::CliRequest;
 use ripht::extension::{
-    Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
-    ExtensionRegistry, ExtensionSet, ExtensionVersion, RegisteredExtensions,
+    Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName, ExtensionRegistry,
+    ExtensionSet, ExtensionVersion, RegisteredExtensions,
 };
 use serde_json::Value;
 
@@ -233,7 +233,7 @@ fn linger_after_eof(endpoint: DuplexSocket) {
 /// Declares `Duplex` and serves [`EOF_ENDPOINT`].
 struct EofMarker;
 
-impl EngineExtension for EofMarker {
+impl Extension for EofMarker {
     fn descriptor(&self) -> ExtensionDescriptor {
         ExtensionDescriptor::new(
             ExtensionName::new("floor-test-eof").expect("the extension name is valid"),
@@ -245,8 +245,8 @@ impl EngineExtension for EofMarker {
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
         let mut duplex = registry.duplex()?;
 
-        duplex.endpoint(EOF_ENDPOINT, mark_on_eof)?;
-        duplex.endpoint(LINGER_ENDPOINT, linger_after_eof)
+        duplex.register(EOF_ENDPOINT, mark_on_eof)?;
+        duplex.register(LINGER_ENDPOINT, linger_after_eof)
     }
 }
 
@@ -256,7 +256,7 @@ static OWNED_ARGINFO: [ArgInfo; 1] = [ArgInfo::return_type(NativeType::String, 0
 /// returns a value naming the process that built it.
 struct OwnedNative;
 
-impl EngineExtension for OwnedNative {
+impl Extension for OwnedNative {
     fn descriptor(&self) -> ExtensionDescriptor {
         ExtensionDescriptor::new(
             ExtensionName::new("floor-test-owned").expect("the extension name is valid"),
@@ -271,7 +271,7 @@ impl EngineExtension for OwnedNative {
         // SAFETY: `OWNED_ARGINFO` is a static holding one
         // `ArgInfo::return_type` row.
         unsafe {
-            registry.php()?.function(
+            registry.php()?.register_function(
                 c"floor_test_owned",
                 &OWNED_ARGINFO,
                 0,
@@ -288,7 +288,7 @@ const SECOND_ENDPOINT: &str = "second-only";
 /// Declares `Duplex` and serves [`SECOND_ENDPOINT`].
 struct SecondEndpoint;
 
-impl EngineExtension for SecondEndpoint {
+impl Extension for SecondEndpoint {
     fn descriptor(&self) -> ExtensionDescriptor {
         ExtensionDescriptor::new(
             ExtensionName::new("floor-test-second").expect("the extension name is valid"),
@@ -298,15 +298,15 @@ impl EngineExtension for SecondEndpoint {
     }
 
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
-        registry.duplex()?.endpoint(SECOND_ENDPOINT, drop)
+        registry.duplex()?.register(SECOND_ENDPOINT, drop)
     }
 }
 
 fn extensions() -> RegisteredExtensions {
     ExtensionSet::default()
-        .extension(RuntimeFloorExtension)
-        .extension(EofMarker)
-        .extension(OwnedNative)
+        .add(RuntimeFloorExtension)
+        .add(EofMarker)
+        .add(OwnedNative)
         .build()
         .expect("the test extension set builds")
 }
@@ -547,7 +547,7 @@ fn start_forking_with(
     secret: FingerprintSecret,
     config: SapiConfig,
 ) -> CaseResult {
-    process.fork_boot(ForkBoot::autoload(fixture_autoload()))?;
+    process.child_boot(ChildBoot::new(fixture_autoload(), "TestChild\\Entry::main"))?;
     process.fingerprint_secret(secret)?;
     process.start(config)?;
 
@@ -594,8 +594,8 @@ fn process_run_refuses_when_the_entry_is_not_wired() -> CaseResult {
 
     let value = run_json("echo json_encode(ripht_process_run());")?;
 
-    ensure(value["reason"] == "fork_entry_unwired", || {
-        format!("expected fork_entry_unwired, got {value}")
+    ensure(value["reason"] == "child_entry_unwired", || {
+        format!("expected child_entry_unwired, got {value}")
     })
 }
 
@@ -604,8 +604,8 @@ fn process_run_refuses_without_a_fork_boot(process: EngineProcess) -> CaseResult
 
     let value = run_json("echo json_encode(ripht_process_run());")?;
 
-    ensure(value["reason"] == "fork_boot_unavailable", || {
-        format!("expected fork_boot_unavailable, got {value}")
+    ensure(value["reason"] == "child_boot_unavailable", || {
+        format!("expected child_boot_unavailable, got {value}")
     })
 }
 
@@ -636,7 +636,11 @@ fn preamble_rejects_bad_version_before_engine_start(_process: EngineProcess) -> 
     body.push(PREAMBLE_VERSION + 1);
     body.extend_from_slice(&u32::try_from(autoload.len())?.to_be_bytes());
     body.extend_from_slice(autoload);
-    body.extend_from_slice(&[0; 12]);
+    body.extend_from_slice(&[0; 4]);
+    let entry = b"TestChild\\Entry::main";
+    body.extend_from_slice(&u32::try_from(entry.len())?.to_be_bytes());
+    body.extend_from_slice(entry);
+    body.extend_from_slice(&[0; 4]);
 
     let mut frame = u32::try_from(body.len())?.to_be_bytes().to_vec();
 
@@ -678,7 +682,11 @@ fn crafted_preamble(autoload: &Path, entries: &[(&str, &str)]) -> Result<Vec<u8>
     body.push(PREAMBLE_VERSION);
     body.extend_from_slice(&u32::try_from(autoload.len())?.to_be_bytes());
     body.extend_from_slice(autoload);
-    body.extend_from_slice(&[0; 12]);
+    body.extend_from_slice(&[0; 4]);
+    let entry = b"TestChild\\Entry::main";
+    body.extend_from_slice(&u32::try_from(entry.len())?.to_be_bytes());
+    body.extend_from_slice(entry);
+    body.extend_from_slice(&[0; 4]);
     // Flags, then five empty strings (ini_path, executable_location, pretty_name,
     // server_software, the compile transforms), then the entries.
     body.push(0);
@@ -717,8 +725,8 @@ fn spawn_crafted_child(preamble: &[u8]) -> Result<Finished, Box<dyn Error>> {
     parent.write_all(preamble)?;
 
     let child = Command::new(env::current_exe()?)
-        .env("RIPHT_FORK_CHILD", "1")
-        .env("RIPHT_FORK_CHILD_FD", child_end.as_raw_fd().to_string())
+        .env("RIPHT_CHILD_PROCESS", "1")
+        .env("RIPHT_CHILD_FD", child_end.as_raw_fd().to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -762,8 +770,8 @@ fn spawn_crafted_child(preamble: &[u8]) -> Result<Finished, Box<dyn Error>> {
     parent.write_all(preamble)?;
 
     let child = Command::new(env::current_exe()?)
-        .env("RIPHT_FORK_CHILD", "1")
-        .env("RIPHT_FORK_CHILD_FD", raw.to_string())
+        .env("RIPHT_CHILD_PROCESS", "1")
+        .env("RIPHT_CHILD_FD", raw.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -977,8 +985,8 @@ fn a_second_enter_is_refused_and_the_natives_keep_the_first_floor(
     }
 
     let second = ExtensionSet::default()
-        .extension(RuntimeFloorExtension)
-        .extension(SecondEndpoint)
+        .add(RuntimeFloorExtension)
+        .add(SecondEndpoint)
         .build()?;
 
     ensure(
@@ -1282,7 +1290,7 @@ fn child_does_not_inherit_ini_set(process: EngineProcess) -> CaseResult {
 }
 
 /// A prepend PHP cannot open is fatal in the child, as it is for a primary script:
-/// the child exits 255 before `ForkChild::main`, so no reply frame is sent.
+/// the child exits 255 before the child entry runs, so no reply frame is sent.
 fn child_with_a_missing_prepend_exits_fatal(process: EngineProcess) -> CaseResult {
     start_forking_with(
         &process,
@@ -1300,8 +1308,8 @@ fn child_with_a_missing_prepend_exits_fatal(process: EngineProcess) -> CaseResul
     })
 }
 
-/// An autoload that loads but declares no `Ripht\Runtime\ForkChild` ends the child
-/// with the boot-refused status and one stderr line naming the file and the package.
+/// An autoload that loads without defining a callable child entry ends the child
+/// with the boot-refused status and a stderr diagnostic naming the refusal.
 fn a_child_whose_autoload_lacks_fork_child_reports_it(_process: EngineProcess) -> CaseResult {
     let autoload = boot_error_fixture("no_fork_child.php");
     let (status, stdout, stderr) = spawn_crafted_child(&crafted_preamble(&autoload, &[])?)?;
@@ -1313,21 +1321,15 @@ fn a_child_whose_autoload_lacks_fork_child_reports_it(_process: EngineProcess) -
     ensure(stdout.is_empty(), || {
         format!("stdout was {:?}", String::from_utf8_lossy(&stdout))
     })?;
-    for needle in [
-        autoload.to_string_lossy().as_ref(),
-        "Ripht\\Runtime\\ForkChild",
-        "ripht/ripht-php",
-    ] {
-        ensure(stderr.contains(needle), || {
-            format!("stderr names no {needle}: {stderr}")
-        })?;
-    }
+    ensure(stderr.contains("child entry is not callable"), || {
+        format!("stderr names no non-callable entry diagnostic: {stderr}")
+    })?;
 
     Ok(())
 }
 
 /// A missing autoload file ends the child with the boot-refused status and a stderr
-/// line naming the path, not a fatal error.
+/// diagnostic naming the refusal, not a fatal error.
 fn a_child_with_a_missing_autoload_reports_it(_process: EngineProcess) -> CaseResult {
     let autoload = boot_error_fixture("missing.php");
     let (status, _stdout, stderr) = spawn_crafted_child(&crafted_preamble(&autoload, &[])?)?;
@@ -1336,26 +1338,26 @@ fn a_child_with_a_missing_autoload_reports_it(_process: EngineProcess) -> CaseRe
     ensure(status == Some(98), || {
         format!("expected exit 98, got {status:?}; stderr {stderr}")
     })?;
-    ensure(stderr.contains(autoload.to_string_lossy().as_ref()), || {
-        format!("stderr names no autoload path: {stderr}")
+    ensure(stderr.contains("child entry is not callable"), || {
+        format!("stderr names no non-callable entry diagnostic: {stderr}")
     })
 }
 
 /// The autoload's return value is not part of the boot contract: one that declares
-/// the entry and returns `false` still reaches `ForkChild::main`.
+/// the entry and returns `false` still reaches the child entry.
 fn an_autoload_returning_false_still_boots(_process: EngineProcess) -> CaseResult {
     let autoload = boot_error_fixture("returns_false.php");
     let (status, _stdout, stderr) = spawn_crafted_child(&crafted_preamble(&autoload, &[])?)?;
 
     ensure(status == Some(93), || {
         format!(
-            "expected ForkChild::main's 93, got {status:?}; stderr {}",
+            "expected child entry's 93, got {status:?}; stderr {}",
             String::from_utf8_lossy(&stderr)
         )
     })
 }
 
-/// An autoload the prepend already included still reaches `ForkChild::main`.
+/// An autoload the prepend already included still reaches the child entry.
 fn an_autoload_the_prepend_included_still_boots(_process: EngineProcess) -> CaseResult {
     let autoload = boot_error_fixture("stand_in.php");
     let prepend = autoload.to_string_lossy().into_owned();
@@ -1364,7 +1366,7 @@ fn an_autoload_the_prepend_included_still_boots(_process: EngineProcess) -> Case
 
     ensure(status == Some(93), || {
         format!(
-            "expected ForkChild::main's 93, got {status:?}; stderr {}",
+            "expected child entry's 93, got {status:?}; stderr {}",
             String::from_utf8_lossy(&stderr)
         )
     })
@@ -1394,7 +1396,10 @@ fn a_broken_autoload_stays_fatal(_process: EngineProcess) -> CaseResult {
 /// Through `ripht_process_run`, a child whose autoload lacks the entry exits with the
 /// boot-refused status and sends no reply.
 fn a_child_without_fork_child_sends_no_reply(process: EngineProcess) -> CaseResult {
-    process.fork_boot(ForkBoot::autoload(boot_error_fixture("no_fork_child.php")))?;
+    process.child_boot(ChildBoot::new(
+        boot_error_fixture("no_fork_child.php"),
+        "TestChild\\Entry::main",
+    ))?;
     process.fingerprint_secret(FingerprintSecret::ephemeral()?)?;
     process.start(cli_config())?;
 
@@ -1487,14 +1492,14 @@ fn child_refuses_ini_php_cannot_hold(_process: EngineProcess) -> CaseResult {
 /// INI too large for the preamble is an error at `start`, not a refusal at the first
 /// crossing, when a fork boot is set.
 fn oversized_ini_refuses_at_start(process: EngineProcess) -> CaseResult {
-    process.fork_boot(ForkBoot::autoload(fixture_autoload()))?;
+    process.child_boot(ChildBoot::new(fixture_autoload(), "TestChild\\Entry::main"))?;
 
     let error = process
         .start(cli_config().ini_entry("auto_prepend_file", "x".repeat(4096)))
         .expect_err("an oversized INI must not start a forking engine");
 
-    ensure(error.to_string().contains("fork_ini_bound"), || {
-        format!("expected fork_ini_bound, got {error}")
+    ensure(error.to_string().contains("child_ini_too_large"), || {
+        format!("expected child_ini_too_large, got {error}")
     })
 }
 
@@ -1517,41 +1522,41 @@ impl CompileTransform for Untouched {
 /// `EngineProcess::enter` boots a child before the host can hand it a config, so its
 /// files would compile without the host's transforms.
 fn compile_transforms_refuse_at_start(process: EngineProcess) -> CaseResult {
-    process.fork_boot(ForkBoot::autoload(fixture_autoload()))?;
+    process.child_boot(ChildBoot::new(fixture_autoload(), "TestChild\\Entry::main"))?;
 
     let error = process
         .start(cli_config().compile_transform(Untouched))
         .expect_err("a forking engine must not start with transforms its children lack");
 
     ensure(
-        matches!(error, EngineProcessError::ForkCompileTransforms),
-        || format!("expected ForkCompileTransforms, got {error}"),
+        matches!(error, EngineProcessError::ChildCompileTransforms),
+        || format!("expected ChildCompileTransforms, got {error}"),
     )
 }
 
-/// The same check when the fork boot is set after the engine has started.
+/// The same check when the child boot is set after the engine has started.
 fn compile_transforms_refuse_a_later_fork_boot(process: EngineProcess) -> CaseResult {
     process.start(cli_config().compile_transform(Untouched))?;
 
     let error = process
-        .fork_boot(ForkBoot::autoload(fixture_autoload()))
-        .expect_err("an engine with transforms must refuse the fork boot");
+        .child_boot(ChildBoot::new(fixture_autoload(), "TestChild\\Entry::main"))
+        .expect_err("an engine with transforms must refuse the child boot");
 
     ensure(
-        matches!(error, EngineProcessError::ForkCompileTransforms),
-        || format!("expected ForkCompileTransforms, got {error}"),
+        matches!(error, EngineProcessError::ChildCompileTransforms),
+        || format!("expected ChildCompileTransforms, got {error}"),
     )
 }
 
-/// The same check when the fork boot is set after the engine has started.
+/// The same check when the child boot is set after the engine has started.
 fn oversized_ini_refuses_a_later_fork_boot(process: EngineProcess) -> CaseResult {
     process.start(cli_config().ini_entry("auto_prepend_file", "x".repeat(4096)))?;
 
     let error = process
-        .fork_boot(ForkBoot::autoload(fixture_autoload()))
-        .expect_err("an oversized INI must refuse the fork boot");
+        .child_boot(ChildBoot::new(fixture_autoload(), "TestChild\\Entry::main"))
+        .expect_err("an oversized INI must refuse the child boot");
 
-    ensure(error.to_string().contains("fork_ini_bound"), || {
-        format!("expected fork_ini_bound, got {error}")
+    ensure(error.to_string().contains("child_ini_too_large"), || {
+        format!("expected child_ini_too_large, got {error}")
     })
 }

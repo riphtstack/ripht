@@ -68,7 +68,7 @@ pub type OffloadJob = fn(&[u8]) -> Result<Vec<u8>, String>;
 /// ```
 /// use ripht::advanced::extension::RuntimeFloorExtension;
 /// use ripht::extension::{
-///     Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
+///     Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName,
 ///     ExtensionRegistry, ExtensionSet, ExtensionVersion,
 /// };
 ///
@@ -78,7 +78,7 @@ pub type OffloadJob = fn(&[u8]) -> Result<Vec<u8>, String>;
 ///
 /// struct Shout;
 ///
-/// impl EngineExtension for Shout {
+/// impl Extension for Shout {
 ///     fn descriptor(&self) -> ExtensionDescriptor {
 ///         let name = ExtensionName::new("shout").expect("valid name");
 ///         ExtensionDescriptor::new(name, ExtensionVersion::new(1, 0, 0))
@@ -86,13 +86,13 @@ pub type OffloadJob = fn(&[u8]) -> Result<Vec<u8>, String>;
 ///     }
 ///
 ///     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
-///         registry.offload()?.job("shout", shout)
+///         registry.offload()?.register("shout", shout)
 ///     }
 /// }
 ///
 /// let registered = ExtensionSet::default()
-///     .extension(RuntimeFloorExtension)
-///     .extension(Shout)
+///     .add(RuntimeFloorExtension)
+///     .add(Shout)
 ///     .build()?;
 /// assert_eq!(registered.descriptors().len(), 2);
 /// # Ok::<(), ExtensionError>(())
@@ -119,7 +119,7 @@ impl OffloadRegistry<'_> {
     /// Returns [`ExtensionError::InvalidRegistration`] if `name` breaks the
     /// extension-name rule, or [`ExtensionError::RegistrationConflict`] if any
     /// extension (including this one) already registered `name`.
-    pub fn job(&mut self, name: &str, job: OffloadJob) -> Result<(), ExtensionError> {
+    pub fn register(&mut self, name: &str, job: OffloadJob) -> Result<(), ExtensionError> {
         if let Some(reason) = name_problem(name) {
             return Err(ExtensionError::InvalidRegistration {
                 extension: self.extension.clone(),
@@ -170,7 +170,7 @@ impl ExtensionRegistry<'_> {
     /// Returns [`ExtensionError::UndeclaredCapability`] unless the extension
     /// declared [`Capability::Offload`].
     pub fn offload(&mut self) -> Result<OffloadRegistry<'_>, ExtensionError> {
-        self.require(Capability::Offload)?;
+        self.ensure_declared(Capability::Offload)?;
 
         let (extension, registrations) = self.offload_parts();
 

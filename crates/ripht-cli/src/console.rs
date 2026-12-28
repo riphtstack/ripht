@@ -10,8 +10,8 @@
 
 use ripht::advanced::extension::DuplexSocket;
 use ripht::extension::{
-    Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
-    ExtensionRegistry, ExtensionVersion,
+    Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName, ExtensionRegistry,
+    ExtensionVersion,
 };
 
 /// Endpoint name opened from PHP via `Duplex::open($ctx, 'console', ...)`.
@@ -21,7 +21,7 @@ const ENDPOINT: &str = "console";
 /// to the `"console"` duplex endpoint.
 pub(crate) struct ConsoleEndpoint;
 
-impl EngineExtension for ConsoleEndpoint {
+impl Extension for ConsoleEndpoint {
     fn descriptor(&self) -> ExtensionDescriptor {
         ExtensionDescriptor::new(
             name("ripht-console-endpoint"),
@@ -34,7 +34,7 @@ impl EngineExtension for ConsoleEndpoint {
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
         registry
             .duplex()?
-            .endpoint(ENDPOINT, |socket: DuplexSocket| {
+            .register(ENDPOINT, |socket: DuplexSocket| {
                 // A socket that cannot be made a blocking stream is dropped, so PHP reads
                 // end-of-file, as it does when the session's own socket setup fails.
                 if let Ok(stream) = socket.into_std() {
@@ -58,8 +58,8 @@ mod tests {
     #[test]
     fn the_console_endpoint_registers_beside_the_runtime_floor() {
         let registered = ExtensionSet::default()
-            .extension(RuntimeFloorExtension)
-            .extension(ConsoleEndpoint)
+            .add(RuntimeFloorExtension)
+            .add(ConsoleEndpoint)
             .build()
             .expect("the console endpoint registers on top of the floor");
 
@@ -72,10 +72,10 @@ mod tests {
     #[test]
     fn the_console_endpoint_requires_the_runtime_floor() {
         let error = ExtensionSet::default()
-            .extension(ConsoleEndpoint)
+            .add(ConsoleEndpoint)
             .build()
             .expect_err("without the floor there is no duplex to open");
 
-        assert_eq!(error.code(), "extension.missing_dependency");
+        assert_eq!(error.code(), "extension_missing_dependency");
     }
 }

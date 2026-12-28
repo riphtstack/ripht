@@ -80,7 +80,7 @@ impl RuntimeIdentity {
 ///
 /// ```rust
 /// use std::fs;
-/// use ripht_app::{ConfigBuilder, Project, EnvVars, RuntimeIdentity};
+/// use ripht_app::{ConfigBuilder, EnvVars, Project, RuntimeIdentity};
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let dir = tempfile::tempdir()?;
@@ -88,14 +88,14 @@ impl RuntimeIdentity {
 /// fs::create_dir_all(dir.path().join("public"))?;
 /// fs::write(dir.path().join("public/index.php"), "<?php echo 'ok';")?;
 ///
-/// let app = App::discover(dir.path())?;
+/// let project = Project::discover(dir.path())?;
 /// let env_vars = EnvVars::builder()
 ///     .values("defaults", [("APP_ENV", "production")])
 ///     .build()?;
 /// let runtime = RuntimeIdentity::new("8.4.29", format!("sha256:{}", "a".repeat(64)))?;
 /// let config = ConfigBuilder::new(dir.path(), dir.path()).build()?;
 ///
-/// let plan = app.into_plan(env_vars, runtime).with_config(config)?;
+/// let plan = project.into_plan(env_vars, runtime).with_config(config)?;
 /// assert_eq!(plan.web_entrypoint()?.public_root().declared().to_str(), Some("public"));
 /// assert_eq!(plan.env_vars().var("APP_ENV")?, "production");
 /// # Ok(())

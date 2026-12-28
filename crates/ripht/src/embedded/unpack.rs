@@ -17,7 +17,7 @@ use crate::App;
 ///
 /// Expands to an [`EmbeddedApp`](crate::app::EmbeddedApp) for
 /// [`App::embedded`](crate::App::embedded). The package's `build.rs` must call
-/// `ripht::build::embed_app` or `ripht::build::EmbedApp`.
+/// `ripht::build::embed_app` or `ripht::build::AppEmbedder`.
 #[macro_export]
 macro_rules! include_app {
     () => {
@@ -187,7 +187,7 @@ impl App {
 }
 
 /// Where the process that started this PHP child unpacked its application.
-#[cfg(all(feature = "serve", feature = "native-functions"))]
+#[cfg(all(feature = "serve", feature = "native"))]
 fn parent_cache() -> Option<PathBuf> {
     use crate::extension::floor;
 
@@ -196,7 +196,7 @@ fn parent_cache() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-#[cfg(not(all(feature = "serve", feature = "native-functions")))]
+#[cfg(not(all(feature = "serve", feature = "native")))]
 fn parent_cache() -> Option<PathBuf> {
     None
 }

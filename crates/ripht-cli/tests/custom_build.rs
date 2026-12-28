@@ -138,7 +138,7 @@ fn standalone_spc_reports_its_version_and_checkout_setup() {
         report["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("StaticPHP 3.0.0")
+            .contains("static-php-cli 3.0.0")
     );
     assert_eq!(report["error"]["next"][0], "sh");
     assert!(
@@ -170,7 +170,7 @@ fn an_older_checkout_is_updated_in_place_with_the_same_build_options() {
             "--json",
         ])
         .args(["--spc", "static-php-cli", "--name", "nightly"])
-        .args(["--no-iconv-overlay", "--runtime-store", "php builds"])
+        .args(["--no-iconv-overlay", "--build-store", "php builds"])
         .output()
         .unwrap();
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -208,7 +208,7 @@ fn an_older_checkout_is_updated_in_place_with_the_same_build_options() {
             "git|-C|{checkout}|fetch|--|https://github.com/crazywhalecc/static-php-cli.git|{commit}|\n\
              git|-C|{checkout}|checkout|{commit}|\n\
              composer|--working-dir|{checkout}|install|--no-dev|\n\
-             ripht|build|--spc|{checkout}|--config|app/ripht.toml|--name|nightly|--runtime-store|php builds|--no-iconv-overlay|--|my craft.yml|\n"
+             ripht|build|--spc|{checkout}|--config|app/ripht.toml|--name|nightly|--build-store|php builds|--no-iconv-overlay|--|my craft.yml|\n"
         )
     );
 }

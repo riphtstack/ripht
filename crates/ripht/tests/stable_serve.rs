@@ -15,7 +15,7 @@ mod support;
 use support::serve_fixture::{PHP_VERSION, request, stop, write_runtime_bundle};
 
 fn main() -> Result<(), Box<dyn Error>> {
-    if ripht::advanced::serve::is_worker_process() {
+    if ripht::advanced::serve::worker::is_worker_process() {
         ripht::advanced::serve::run_application_worker()?;
         return Ok(());
     }

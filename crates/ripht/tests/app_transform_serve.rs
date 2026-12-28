@@ -9,10 +9,10 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use ripht::advanced::extension::{ForkBoot, RuntimeFloorExtension};
+use ripht::advanced::extension::{ChildBoot, RuntimeFloorExtension};
 use ripht::extension::{ExtensionError, ExtensionSet, RegisteredExtensions};
 use ripht::{
-    App, AppServer, Edit, PhpBuild, PhpFunction, PhpFunctionError, ProcessModel, Rejection,
+    App, AppServer, Edit, PhpBuild, PhpFunction, PhpNativeError, ProcessModel, Rejection,
     SourceFile, Transform,
 };
 
@@ -55,7 +55,7 @@ impl Transform for Greet {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    if std::env::var_os("RIPHT_FORK_CHILD").is_some() {
+    if std::env::var_os("RIPHT_CHILD_PROCESS").is_some() {
         let greeting = match std::env::var_os(OTHER_CHILD) {
             Some(_) => "goodbye",
             None => "hello",
@@ -144,7 +144,7 @@ fn scenario(name: &str) -> Result<String, Box<dyn Error>> {
         "send-then-transform-with-a-function" => send_then_transform(app()?.function(visitor()?)?),
         "children" | "children-mismatch" => serve(app_with_children(HELLO)?, "/child"),
         "mismatch" => {
-            let greeting = match ripht::advanced::serve::is_worker_process() {
+            let greeting = match ripht::advanced::serve::worker::is_worker_process() {
                 true => "goodbye",
                 false => "hello",
             };
@@ -188,7 +188,7 @@ fn send_then_transform(app: App) -> Result<String, Box<dyn Error>> {
     refusal(serve(app.transform(HELLO), "/"))
 }
 
-fn visitor() -> Result<PhpFunction, PhpFunctionError> {
+fn visitor() -> Result<PhpFunction, PhpNativeError> {
     PhpFunction::new("visitor", [], || "Ana".to_owned())
 }
 
@@ -213,13 +213,11 @@ fn app_with_children(transform: Greet) -> Result<App, Box<dyn Error>> {
     Ok(app()?
         .transform(transform)
         .extensions(floor)
-        .children(ForkBoot::autoload("Task.php").entry("Task::run")))
+        .children(ChildBoot::new("Task.php", "Task::run")))
 }
 
 fn floor() -> Result<RegisteredExtensions, ExtensionError> {
-    ExtensionSet::default()
-        .extension(RuntimeFloorExtension)
-        .build()
+    ExtensionSet::default().add(RuntimeFloorExtension).build()
 }
 
 fn serve(app: App, path: &str) -> Result<String, Box<dyn Error>> {
@@ -288,7 +286,7 @@ final class Task
 {
     public static function run(): int
     {
-        ripht_fd_write((int) getenv('RIPHT_FORK_CHILD_HANDLE'), 'ORIGINAL from a child');
+        ripht_fd_write((int) getenv('RIPHT_CHILD_HANDLE'), 'ORIGINAL from a child');
         return 0;
     }
 }

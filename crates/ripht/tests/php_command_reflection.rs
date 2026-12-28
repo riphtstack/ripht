@@ -140,7 +140,7 @@ fn reflection_modes_match_php_cli_output_and_failure_shapes() {
                     parsed,
                     Err(CommandParseError::Option(ripht::command::OptionError {
                         argument: 1,
-                        char: 1,
+                        column: 1,
                         kind: ripht::command::OptionErrorKind::MissingOperand(b'-'),
                     }))
                 ),

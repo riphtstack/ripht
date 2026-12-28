@@ -22,7 +22,7 @@ mod support;
 
 use support::{
     WORKER, install_generation, static_library, tempdir, write_bundle, write_bundle_with_worker,
-    write_variant_bundle,
+    write_variant_build,
 };
 
 fn replace_runtime_metadata(root: &Path, metadata: serde_json::Value) {
@@ -336,7 +336,7 @@ fn install_variant(
     activation: Option<BuildActivationMode>,
 ) -> BuildId {
     install_generation(store, ensure_php_build, activation, |root| {
-        write_variant_bundle(root, variant)
+        write_variant_build(root, variant)
     })
 }
 

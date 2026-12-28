@@ -11,6 +11,8 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
 
+use crate::problem::CliProblemCode;
+
 use ripht::advanced::build::PhpRelease;
 
 use super::Session;
@@ -30,16 +32,17 @@ impl Session {
                 .and_then(|path| path.canonicalize())
                 .map_err(|error| {
                     self.problem(
-                        Some("inputs"),
+                        Some(crate::problem::ProblemPhase::Inputs),
                         crate::problem::Problem::io(
-                            "php_executable_missing",
+                            CliProblemCode::PhpExecutableMissing,
                             "Ripht couldn't find its running executable.",
                             &error,
                         ),
                     )
                 })?;
-            let bundled_error =
-                |error: Box<crate::problem::Problem>| self.problem(Some("inputs"), *error);
+            let bundled_error = |error: Box<crate::problem::Problem>| {
+                self.problem(Some(crate::problem::ProblemPhase::Inputs), *error)
+            };
             if let Some(runtime) = crate::bundled::locate(&executable).map_err(bundled_error)? {
                 crate::bundled::verify(&executable, &runtime).map_err(bundled_error)?;
                 self.publish(&runtime, Some(linked))?;
@@ -52,24 +55,28 @@ impl Session {
             ("linux", "x86_64") if cfg!(target_env = "gnu") => "linux-glibc-x86_64",
             ("linux", "aarch64") if cfg!(target_env = "gnu") => "linux-glibc-arm64",
             _ => return Err(self.error(
-                "unsupported_platform",
-                Some("download"),
+                CliProblemCode::UnsupportedPlatform,
+                Some(crate::problem::ProblemPhase::Download),
                 "Ripht's PHP downloads are available for macOS and for Linux with glibc, on arm64 and x86_64."
                     .to_owned(),
             )),
         };
         let fail = |error: io::Error| {
-            use crate::problem::{Problem, Source};
+            use crate::problem::{Problem, ProblemCode, Source};
             let code = "php_download_failed";
             let what = format!("Ripht couldn't download PHP {name}.");
             let problem = match error.kind() {
-                io::ErrorKind::InvalidData => Problem::reported(code, format!("{what} {error}")),
-                io::ErrorKind::NotFound if error.raw_os_error().is_none() => {
-                    Problem::reported(code, format!("{what} {error}"))
+                io::ErrorKind::InvalidData => {
+                    Problem::reported(ProblemCode::Library(code), format!("{what} {error}"))
                 }
-                _ => Problem::reported(code, what).external(Source::Os, error),
+                io::ErrorKind::NotFound if error.raw_os_error().is_none() => {
+                    Problem::reported(ProblemCode::Library(code), format!("{what} {error}"))
+                }
+                _ => {
+                    Problem::reported(ProblemCode::Library(code), what).external(Source::Os, error)
+                }
             };
-            self.problem(Some("download"), problem)
+            self.problem(Some(crate::problem::ProblemPhase::Download), problem)
         };
         let home = crate::locations::ripht_home()
             .and_then(|home| {
@@ -88,8 +95,8 @@ impl Session {
             release.php_file(requested, ARCHIVE_PREFIX, &format!("-{platform}.tar.gz"))
         else {
             return Err(self.error(
-                "php_download_unavailable",
-                Some("download"),
+                CliProblemCode::PhpDownloadUnavailable,
+                Some(crate::problem::ProblemPhase::Download),
                 format!("Ripht {RELEASE_TAG} has no PHP {name} download for this computer."),
             ));
         };

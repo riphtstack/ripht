@@ -19,7 +19,7 @@ use ripht::advanced::build::{BuildCleanMode, BuildStore};
 use ripht::build::BuildKeepReason;
 use ripht::execution::PHP_VERSION;
 use support::{
-    install_unselected_generation, isolated_command, ripht_command, tempdir,
+    install_unselected_build, isolated_command, ripht_command, tempdir,
     write_bundle_with_worker_binary,
 };
 
@@ -27,7 +27,7 @@ use support::{
 fn handoff_keeps_an_unregistered_build_leased_and_hides_the_descriptor() {
     let root = tempdir().unwrap();
     let builds = root.path().join(".ripht-test-home/builds");
-    let id = install_unselected_generation(&builds, |generation| {
+    let id = install_unselected_build(&builds, |generation| {
         write_bundle_with_worker_binary(
             generation,
             Path::new(env!("CARGO_BIN_EXE_ripht")),
@@ -103,7 +103,7 @@ fn handoff_keeps_an_unregistered_build_leased_and_hides_the_descriptor() {
 fn a_worker_ignores_a_lease_descriptor_for_another_directory_or_file() {
     let root = tempdir().unwrap();
     let builds = root.path().join(".ripht-test-home/builds");
-    let id = install_unselected_generation(&builds, |generation| {
+    let id = install_unselected_build(&builds, |generation| {
         write_bundle_with_worker_binary(
             generation,
             Path::new(env!("CARGO_BIN_EXE_ripht")),
@@ -149,7 +149,7 @@ fn php_selection_ignores_serve_settings_and_uses_the_explicit_run_config() {
     let root = tempdir().unwrap();
     let home = root.path().join(".ripht-test-home");
     let builds = home.join("builds");
-    let id = install_unselected_generation(&builds, |generation| {
+    let id = install_unselected_build(&builds, |generation| {
         write_bundle_with_worker_binary(
             generation,
             Path::new(env!("CARGO_BIN_EXE_ripht")),

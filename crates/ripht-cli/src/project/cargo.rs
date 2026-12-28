@@ -93,7 +93,7 @@ pub(crate) fn reference_in(file: &Path, workspace: &Path) -> io::Result<()> {
     let lock = lock_project(&target, true)?;
     let (mut config, permissions) = project_document(&target)?;
     let referenced = set_project_env(&mut config, file, workspace, &path)?;
-    let linked = cfg!(windows) && require_crt_static(&mut config)?;
+    let linked = cfg!(windows) && add_crt_static(&mut config)?;
     if referenced || linked {
         write_project_document(&target, &config, permissions, &lock)?;
     }
@@ -162,7 +162,7 @@ fn set_project_env(
 /// Adds `-C target-feature=+crt-static` to the Windows target's rustflags, keeping
 /// the flags already there, returning whether the settings changed. A flag that
 /// turns `crt-static` off is refused.
-fn require_crt_static(config: &mut DocumentMut) -> io::Result<bool> {
+fn add_crt_static(config: &mut DocumentMut) -> io::Result<bool> {
     let target = config
         .entry("target")
         .or_insert_with(|| {
@@ -266,12 +266,12 @@ pub(crate) fn crt_static_conflict(
 ) -> io::Result<Option<String>> {
     let own = config_path(workspace)?;
     let (original, _) = project_document(&own)?;
-    if !require_crt_static(&mut original.clone())? {
+    if !add_crt_static(&mut original.clone())? {
         return Ok(None);
     }
     let mut build =
         std::env::var_os("CARGO_BUILD_RUSTFLAGS").map(|_| "CARGO_BUILD_RUSTFLAGS".to_owned());
-    let mut targeted = sets_target_rustflags(&original);
+    let mut targeted = has_target_rustflags(&original);
     let mut seen = std::collections::BTreeSet::from([own.clone()]);
     let folders = directory
         .ancestors()
@@ -296,7 +296,7 @@ pub(crate) fn crt_static_conflict(
                     path.display()
                 )));
             }
-            targeted |= sets_target_rustflags(&config);
+            targeted |= has_target_rustflags(&config);
             if build.is_none()
                 && config
                     .get("build")
@@ -327,7 +327,7 @@ fn windows_rustflags(config: &DocumentMut) -> Option<&Item> {
 /// Whether the settings give the Windows target rustflags, directly or through a
 /// `cfg(..)` target.
 #[cfg(any(windows, test))]
-fn sets_target_rustflags(config: &DocumentMut) -> bool {
+fn has_target_rustflags(config: &DocumentMut) -> bool {
     config
         .get("target")
         .and_then(Item::as_table_like)
@@ -347,7 +347,7 @@ mod tests {
 
     fn crt_static(config: &str) -> io::Result<(bool, String)> {
         let mut config = config.parse::<DocumentMut>().unwrap();
-        let changed = require_crt_static(&mut config)?;
+        let changed = add_crt_static(&mut config)?;
         Ok((changed, config.to_string()))
     }
 

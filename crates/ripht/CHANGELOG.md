@@ -4,19 +4,63 @@
 
 ### Changed
 
+- Ripht facade, extension, child-boot, server, command, and PHP-surface renames:
+  - Cargo features: `native-functions` -> `native`; added standalone `embed`
+    feature (`app`, `run`, `dep:ripht-build`) decoupling `EmbeddedApp` from
+    `php-build` (enabled by `serve` and `full`).
+  - `EmbedApp` -> `AppEmbedder`; `EmbedAppError` -> `EmbedError`;
+    `AppRequestError` -> `RequestError`.
+  - `PhpFunctionError` -> `PhpNativeError` (variants: `InvalidFunction`,
+    `InvalidNamespace`, `InvalidParameter`, `ParameterCountMismatch`,
+    `DuplicateFunction`, `InvalidClass`, `InvalidMethod`);
+    `php_function::Handler` -> `Callable`; added `PhpClass::new`,
+    `PhpClass::namespace`, and `PhpNamespace::name`.
+  - `EngineExtension` -> `Extension`; added `ExtensionSet::new()`;
+    `ExtensionSet::extension` -> `add`; `ExtensionRegistry::declared` ->
+    `capabilities`; `HostCallRegistry::handler`, `DuplexRegistry::endpoint`,
+    and `OffloadRegistry::job` -> `register`; `PhpRegistry::functions` ->
+    `register_functions` and `PhpRegistry::function` -> `register_function`;
+    `SignalEndpoint` -> `SignalEndpointExtension`; `"held-streams"` ->
+    `"ripht-held-streams"`.
+  - `Error::code()` and `ExtensionError::code()` use `snake_case`.
+  - `ForkBoot` -> `ChildBoot` with `ChildBoot::new(autoload, entry)` (required
+    `entry`) and `ChildBoot::is_valid_entry`; removed the
+    `\Ripht\Runtime\ForkChild` fallback; `EngineProcess::fork_boot` ->
+    `child_boot`; `EngineProcessError::{AutoloadPath -> InvalidChildBoot,
+    ForkBootAlreadySet -> ChildBootAlreadySet, ForkIniBound ->
+    ChildIniTooLarge, ForkCompileTransforms -> ChildCompileTransforms}`.
+  - Child environment variables and refusal codes: `RIPHT_FORK_CHILD_HANDLE` ->
+    `RIPHT_CHILD_HANDLE`, `RIPHT_FORK_CHILD` -> `RIPHT_CHILD_PROCESS`,
+    `RIPHT_FORK_CHILD_FD` -> `RIPHT_CHILD_FD`, `RIPHT_FORK_EMBEDDED_CACHE` ->
+    `RIPHT_CHILD_EMBEDDED_CACHE`, `RIPHT_FORK_OWNER` -> `RIPHT_CHILD_OWNER`,
+    `RIPHT_FORK_SPARE` -> `RIPHT_CHILD_SPARE`; `"fork_entry_unwired"` ->
+    `"child_entry_unwired"`, `"fork_boot_unavailable"` ->
+    `"child_boot_unavailable"`, `"fork_ini_unavailable"` ->
+    `"child_ini_unavailable"`, `"fork_ini_bound"` -> `"child_ini_too_large"`,
+    `"fork_preamble_bound"` -> `"child_preamble_too_large"`.
+  - `ServerControl` -> `HostControl` (`set_trace_selection` ->
+    `set_trace_patterns`); `ServeBuilder` -> `PhpBuildServer` (added `new` and
+    `directory`, `router` -> `router_config`, `trace_selection` ->
+    `trace_patterns`, `fork_ini_fits` -> `fits_child_ini`, added
+    `child_entry`); `ConfiguredServeBuilder` -> `ConfiguredPhpBuildServer`;
+    `AppServer::router` -> `router_transform`; `DevelopmentServer::router` ->
+    `router_script` (added `child_entry`); `ServeErrorKind::RuntimePathNotUtf8`
+    -> `PhpBuildPathNotUtf8`; `is_worker_process` is exported once at
+    `ripht::advanced::serve::worker::is_worker_process`; added
+    `ripht::advanced::serve::take_worker_child_entry`.
+  - `CommandAction::Serve::router` -> `router_script`;
+    `CommandTraceSelection` -> `CommandTracePatterns`;
+    `CommandParseError::NonUnicodeTracePattern` -> `NonUtf8TracePattern`;
+    `OptionError::char` -> `column`.
+  - Structured server log field `elapsed_ms` -> `duration_ms`.
 - App, AST, console, and terminal renames:
   - `ripht_app::App` and `ProjectDescriptor` merged into `ripht_app::Project`;
     `RiphtConfig` -> `Config`; `ConfigOverrides::runtime_store` ->
     `build_store` (removed `entry_script` and `ConfigError::ConflictingScripts`);
     `Config::runtime_store_path` -> `build_store(&self) -> Option<&Path>`;
     `PhpSelection::Builtin { explicit }` -> `ExplicitBuiltin` /
-    `FallbackBuiltin`; `SourceIdentity::generation` -> `revision`;
-    `PlanError::InvalidSourceGeneration` -> `InvalidSourceRevision`;
-    `ApplicationPlan::{require_console, require_web}` -> `{console_entrypoint,
-    web_entrypoint}`; `VarError::NotUnicode` -> `NotUtf8`;
-    `EnvVarIssueKind::code` uses `snake_case`;
-    `EnvVarsView::{replace_command, overlay_command}` -> `{replace_env,
-    overlay_env}`.
+    `FallbackBuiltin`; `ApplicationPlan::{require_console, require_web}` ->
+    `{console_entrypoint, web_entrypoint}`; `VarError::NotUnicode` -> `NotUtf8`.
   - `ripht::ast`: `SOURCE_SCHEMA_VERSION` bumped `1` -> `2`
     (`SourceMetadata::generation` -> `revision`, `relative_file` -> `file`);
     `ProjectIndex::{all_declarations -> declarations, declarations ->
@@ -40,8 +84,7 @@
     `TimedOut`; plain-word `TerminalInputError::InvalidState` Display.
 - `App::discover` takes a path of only spaces as a directory with that name, not
   as the current directory. An empty path is still the current directory.
-- Host, control, resolver, service, endpoint, and watch renames (keeping
-  `ripht::ServerControl` for `RunningServer::control()`):
+- Host, control, resolver, service, endpoint, and watch renames:
   - Cargo feature `runtime-bundle` -> `php-build`.
   - `TraceSelection` -> `TracePatterns` (`new()` builder plus `from_lists()`);
     `set_trace_selection` -> `set_trace_patterns`; `trace_selection` ->
@@ -227,7 +270,7 @@
 - `ripht::host::PhpShutdownState` and
   `ripht::advanced::serve::worker::ShutdownRelay`, with
   `PhpWorker::shutdown_relay_source` and the `shutdown` fields of
-  `PhpResponseEvent`. `ServerControl::snapshot` reports a shutdown's phase.
+  `PhpResponseEvent`. `HostControl::snapshot` reports a shutdown's phase.
 - From `ripht::advanced::execution`: `TraceError` and `TracePatterns`. Use
   `ripht::execution`.
 - From `ripht::advanced::extension`: `MountPrefix`, `MountPrefixError` and
@@ -235,7 +278,8 @@
 - From `ripht::advanced::extension`: `ForkBoot::autoload_path` and
   `CapabilityEvent`.
 - From `ripht::advanced::serve`: `WorkerPool`, `Job`, `Lease`,
-  `CompletionAction`, `ExitAction`, `HostControl`, `PhaseDeadline`,
+  `CompletionAction`, `ExitAction`, the former `HostControl` (a pool state
+  machine), `PhaseDeadline`,
   `DeadlineError`, `TimeoutPhase::Queue` and `TimeoutPhase::Shutdown`.
   `ripht-host`'s changelog names what to use instead, and lists the methods that
   are gone.
@@ -243,10 +287,10 @@
   `ripht::advanced::serve::HostRuntime`. Call them on `HostRuntime::control`.
 - The PHP function `ripht_offload_thread`, which ran a busy loop. Register a
   Rust job and call it with `ripht_offload_call`.
-- `ripht::advanced::extension::signal_subscriber`. The `SignalEndpoint`
+- `ripht::advanced::extension::signal_subscriber`. The `SignalEndpointExtension`
   extension registers the `"signals"` endpoint.
-- `ripht::advanced::serve::worker::is_worker_process`. Use
-  `ripht::advanced::serve::is_worker_process`.
+- `ripht::advanced::serve::is_worker_process`. Use
+  `ripht::advanced::serve::worker::is_worker_process`.
 - `ripht::app::{ProjectDiscovery, ProjectSelection, ProjectCandidate}` and
   `ripht::advanced::app::{discover_from, ComposerManifestMatch}`. Use
   `App::discover`, or `ripht::advanced::app::locate_composer_from`, which takes
