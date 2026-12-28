@@ -120,6 +120,9 @@ impl SignalSubscribers {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Serves one `"signals"` subscription. Without a live watcher (signals were
+    /// never observed, or this is a forked child), or once PHP replaced both
+    /// handlers, it returns at once and PHP reads end-of-file.
     fn serve(&self, socket: DuplexSocket) {
         if !watcher_is_live() || !(handler_is_ours(libc::SIGINT) || handler_is_ours(libc::SIGTERM))
         {
@@ -160,14 +163,8 @@ enum Observation {
     Observed = 2,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SetupStep {
-    Pipe,
-    Interrupt,
-    Terminate,
-    Watcher,
-}
-
+/// The parts of [`observe`] that an error undoes: dropping it before
+/// [`commit`](Self::commit) restores the handlers and closes the pipe.
 struct SignalSetup {
     write: Option<OwnedFd>,
     installed: Vec<(c_int, libc::sigaction)>,
@@ -176,6 +173,10 @@ struct SignalSetup {
 
 impl SignalSetup {
     fn new(write: OwnedFd) -> Self {
+        // SAFETY: `getpid` has no preconditions.
+        OWNER_PID.store(unsafe { libc::getpid() }, Ordering::Relaxed);
+        PIPE_WRITE.store(write.as_raw_fd(), Ordering::Release);
+
         Self {
             write: Some(write),
             installed: Vec::with_capacity(2),
@@ -632,16 +633,6 @@ pub(crate) fn observe(
     floor: Option<&Floor>,
     subscribers: Arc<SignalSubscribers>,
 ) -> Result<SignalWatch, ObserveError> {
-    observe_at(stop_bound, cleanup_bound, floor, subscribers, None)
-}
-
-fn observe_at(
-    stop_bound: Duration,
-    cleanup_bound: Option<Duration>,
-    floor: Option<&Floor>,
-    subscribers: Arc<SignalSubscribers>,
-    fail_at: Option<SetupStep>,
-) -> Result<SignalWatch, ObserveError> {
     if OBSERVATION
         .compare_exchange(
             Observation::Idle as u8,
@@ -654,12 +645,6 @@ fn observe_at(
         return Err(ObserveError::AlreadyObserved);
     }
 
-    if fail_at == Some(SetupStep::Pipe) {
-        OBSERVATION.store(Observation::Idle as u8, Ordering::Release);
-
-        return Err(ObserveError::Setup(injected_setup_error(SetupStep::Pipe)));
-    }
-
     let (read, write) = match self_pipe() {
         Ok(pipe) => pipe,
         Err(error) => {
@@ -669,41 +654,12 @@ fn observe_at(
         }
     };
     let mut setup = SignalSetup::new(write);
-
-    // SAFETY: `getpid` has no preconditions.
-    OWNER_PID.store(unsafe { libc::getpid() }, Ordering::Relaxed);
-    PIPE_WRITE.store(
-        setup
-            .write
-            .as_ref()
-            .expect("signal setup owns its write end")
-            .as_raw_fd(),
-        Ordering::Release,
-    );
-
-    if fail_at == Some(SetupStep::Interrupt) {
-        return Err(ObserveError::Setup(injected_setup_error(
-            SetupStep::Interrupt,
-        )));
-    }
     setup.install(libc::SIGINT).map_err(ObserveError::Setup)?;
-
-    if fail_at == Some(SetupStep::Terminate) {
-        return Err(ObserveError::Setup(injected_setup_error(
-            SetupStep::Terminate,
-        )));
-    }
     setup.install(libc::SIGTERM).map_err(ObserveError::Setup)?;
 
     let held: Held = floor.map(Floor::release_parts);
     let timing = Arc::new(WatchTiming::default());
     let watcher_timing = Arc::clone(&timing);
-
-    if fail_at == Some(SetupStep::Watcher) {
-        return Err(ObserveError::Setup(injected_setup_error(
-            SetupStep::Watcher,
-        )));
-    }
 
     sys::spawn_masked(
         thread::Builder::new().name("ripht-signals".to_string()),
@@ -724,10 +680,6 @@ fn observe_at(
     setup.commit();
 
     Ok(SignalWatch { timing })
-}
-
-fn injected_setup_error(step: SetupStep) -> io::Error {
-    io::Error::other(format!("injected {step:?} setup failure"))
 }
 
 /// The watcher: reads signal bytes and the expiry of `stop_bound`, and acts on
@@ -1192,43 +1144,13 @@ impl EngineExtension for SignalEndpoint {
     }
 
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
-        let subscriber = signal_subscriber(registry);
+        let subscribers = Arc::new(SignalSubscribers::default());
+        registry.hand_signal_subscribers(Arc::clone(&subscribers));
 
         registry
             .duplex()?
-            .endpoint(ENDPOINT, move |socket| subscriber(socket))
+            .endpoint(ENDPOINT, move |socket| subscribers.serve(socket))
     }
-}
-
-/// Serves one `"signals"` subscription: registers a duplicate of the socket as
-/// a subscriber and writes the `subscribed` frame under one hold of the
-/// subscriber lock, reads until PHP closes its end, then deregisters; a
-/// `subscribed` frame that cannot be written ends the subscription instead.
-/// Bytes PHP sends are discarded. In a process whose watcher is not live — one that never
-/// observed signals, or a forked child — it returns at once and PHP reads
-/// end-of-file.
-///
-/// [`deliver`] takes the same lock, so a signal frame never precedes the
-/// `subscribed` frame: a signal PHP sees after it is cooperative, and a signal
-/// before it met no subscriber and forced the exit.
-///
-/// The read waits in `poll(2)` with no timeout and then reads without blocking, so
-/// an idle subscriber never wakes: a blocking `recv` can miss the end-of-stream
-/// wakeup on macOS, and a receive timeout that works around it wakes the thread
-/// twenty times a second for as long as the subscription lives. The socket is in
-/// non-blocking mode, so the watcher's writes never block on it either.
-///
-/// Builds the `"signals"` handler and hands its subscriber list to the engine
-/// process that will observe signals. Public for a host that registers the
-/// endpoint under its own extension and wraps this handler with host policy.
-#[doc(hidden)]
-pub fn signal_subscriber(
-    registry: &mut ExtensionRegistry<'_>,
-) -> Arc<dyn Fn(DuplexSocket) + Send + Sync + 'static> {
-    let subscribers = Arc::new(SignalSubscribers::default());
-    registry.hand_signal_subscribers(Arc::clone(&subscribers));
-
-    Arc::new(move |socket| subscribers.serve(socket))
 }
 
 /// Registers `writer` with the list the watcher frames signals to under an id no other
@@ -1391,9 +1313,9 @@ mod tests {
 
     use super::{
         Action, DEADLINE_CHANGED, Event, FIRST, Held, NonBlockingRead, OBSERVATION, OWNER_PID,
-        Observation, PIPE_WRITE, STATE, SUBSCRIBED_BODY, SetupStep, SignalDelivery,
+        Observation, PIPE_WRITE, STATE, SUBSCRIBED_BODY, SignalDelivery, SignalSetup,
         SignalShutdownWatch, SignalSubscribers, SignalWatch, State, WATCHING, WatchTiming,
-        cleanup_reset_deadline, frame, observe_at, on_cleanup, on_event, on_settle, on_signal,
+        cleanup_reset_deadline, frame, on_cleanup, on_event, on_settle, on_signal,
         one_budget_cleanup_start, read_subscriber, read_until_end, release, self_pipe,
         serve_registered, signal_delivery, signal_frame, subscriber_wait, transition,
     };
@@ -1501,31 +1423,24 @@ mod tests {
     }
 
     #[test]
-    fn every_signal_setup_failure_rolls_back_and_allows_a_retry() {
+    fn a_dropped_signal_setup_restores_the_handlers_and_allows_a_retry() {
         let _globals = test_globals();
         let interrupt = disposition(libc::SIGINT);
         let terminate = disposition(libc::SIGTERM);
 
-        for step in [
-            SetupStep::Pipe,
-            SetupStep::Interrupt,
-            SetupStep::Terminate,
-            SetupStep::Watcher,
-        ] {
-            let error = observe_at(
-                Duration::from_secs(1),
-                None,
-                None,
-                Arc::new(SignalSubscribers::default()),
-                Some(step),
-            )
-            .expect_err("the injected setup step fails");
+        for installed in [&[][..], &[libc::SIGINT], &[libc::SIGINT, libc::SIGTERM]] {
+            let (_read, write) = self_pipe().expect("self-pipe");
+            OBSERVATION.store(Observation::Installing as u8, Ordering::Release);
+            let mut setup = SignalSetup::new(write);
+            for signo in installed {
+                setup.install(*signo).expect("install the handler");
+            }
+            drop(setup);
 
-            assert!(matches!(error, super::ObserveError::Setup(_)));
             assert_eq!(
                 OBSERVATION.load(Ordering::Acquire),
                 Observation::Idle as u8,
-                "{step:?} left observation claimed"
+                "{installed:?} left observation claimed"
             );
             assert_eq!(PIPE_WRITE.load(Ordering::Acquire), -1);
             assert_eq!(OWNER_PID.load(Ordering::Relaxed), 0);

@@ -60,9 +60,7 @@ pub use ripht_host::process::capabilities::{
 #[cfg(unix)]
 pub(crate) use signals::SignalSubscribers;
 #[cfg(unix)]
-pub use signals::{
-    SignalEndpoint, SignalShutdownWatch, SignalWatch, exit_by_signal, signal_subscriber,
-};
+pub use signals::{SignalEndpoint, SignalShutdownWatch, SignalWatch, exit_by_signal};
 
 use std::fmt;
 use std::sync::Arc;

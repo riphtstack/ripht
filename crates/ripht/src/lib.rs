@@ -812,13 +812,6 @@ pub mod advanced {
             SignalShutdown, SignalShutdownWatch, SignalStop, SignalWatch, exit_by_signal,
         };
 
-        #[doc(hidden)]
-        #[cfg(all(
-            feature = "native-functions",
-            any(target_os = "linux", target_os = "macos")
-        ))]
-        pub use crate::extension::floor::signal_subscriber;
-
         /// The offload job registry handle and the job type it registers.
         #[cfg(all(feature = "native-functions", windows))]
         pub use crate::extension::offload::{OffloadJob, OffloadRegistry};
