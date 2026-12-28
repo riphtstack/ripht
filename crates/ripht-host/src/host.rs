@@ -343,8 +343,9 @@ pub enum PhpResponseEvent {
     Head {
         /// HTTP response status code.
         status: u16,
-        /// Response headers in the order PHP emitted them.
-        headers: Vec<(String, String)>,
+        /// Response headers in the order PHP emitted them, each value the bytes
+        /// PHP sent.
+        headers: Vec<(String, Vec<u8>)>,
     },
     /// One chunk of response body bytes written by PHP.
     Body {

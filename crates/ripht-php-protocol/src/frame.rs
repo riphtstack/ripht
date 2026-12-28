@@ -15,8 +15,8 @@
 //!
 //! Two details matter when writing or debugging a protocol peer:
 //!
-//! - **Body bytes serialize as a JSON array of integers (`0`–`255`)**, not
-//!   base64. In the worst case each byte encodes as four characters (`"255,"`),
+//! - **Body bytes and header values serialize as a JSON array of integers
+//!   (`0`–`255`)**, not base64. In the worst case each byte encodes as four characters (`"255,"`),
 //!   which is why [`worker_body_frame_chunk_capacity_with_limit`] divides the
 //!   remaining frame budget by four.
 //! - **The inherited stdout pipe carries protocol frames only.** On startup,
@@ -1204,8 +1204,8 @@ pub enum WorkerResponseFrame {
         identity: WorkerIdentity,
         /// HTTP response status code.
         status: u16,
-        /// Ordered HTTP response headers.
-        headers: Vec<(String, String)>,
+        /// Ordered HTTP response headers, each value the bytes PHP sent.
+        headers: Vec<(String, Vec<u8>)>,
     },
     /// Carries one response-body chunk.
     Body {

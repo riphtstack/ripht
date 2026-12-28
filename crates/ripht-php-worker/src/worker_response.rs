@@ -41,7 +41,7 @@ pub use ripht_php_protocol::DEFAULT_RESPONSE_BUFFER_LIMIT;
 
 struct ResponseHead {
     status: u16,
-    headers: Vec<(String, String)>,
+    headers: Vec<(String, Vec<u8>)>,
 }
 
 enum WireDeliveryPhase {
@@ -398,7 +398,7 @@ where
             status,
             headers: headers
                 .iter()
-                .map(|header| (header.name().to_string(), header.value().to_string()))
+                .map(|header| (header.name().to_string(), header.value_bytes().to_vec()))
                 .collect(),
         };
         let streaming = is_event_stream(&head.headers);
@@ -659,14 +659,14 @@ fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, WorkerResponseError> {
     mutex.lock().map_err(|_| WorkerResponseError::StatePoisoned)
 }
 
-fn is_event_stream(headers: &[(String, String)]) -> bool {
+fn is_event_stream(headers: &[(String, Vec<u8>)]) -> bool {
     headers.iter().any(|(name, value)| {
         name.eq_ignore_ascii_case("content-type")
             && value
-                .split(';')
+                .split(|byte| *byte == b';')
                 .next()
-                .map(str::trim)
-                .is_some_and(|mime| mime.eq_ignore_ascii_case("text/event-stream"))
+                .map(<[u8]>::trim_ascii)
+                .is_some_and(|mime| mime.eq_ignore_ascii_case(b"text/event-stream"))
     })
 }
 
@@ -962,7 +962,7 @@ mod tests {
         let mut sink = session.take_sink().expect("response sink");
         let headers = [
             ResponseHeader::new("set-cookie", "one=1"),
-            ResponseHeader::new("set-cookie", "two=2"),
+            ResponseHeader::new("set-cookie", b"two=\xe9"),
             ResponseHeader::new("content-type", "text/plain"),
         ];
 
@@ -981,9 +981,9 @@ mod tests {
             &frames[0],
             WorkerResponseFrame::Head { status: 201, headers, .. }
                 if headers == &[
-                    ("set-cookie".to_string(), "one=1".to_string()),
-                    ("set-cookie".to_string(), "two=2".to_string()),
-                    ("content-type".to_string(), "text/plain".to_string()),
+                    ("set-cookie".to_string(), b"one=1".to_vec()),
+                    ("set-cookie".to_string(), b"two=\xe9".to_vec()),
+                    ("content-type".to_string(), b"text/plain".to_vec()),
                 ]
         ));
         assert!(matches!(

@@ -17,7 +17,7 @@ use ripht::{
 #[derive(Default)]
 struct ResponseState {
     status: Option<u16>,
-    headers: Vec<(String, String)>,
+    headers: Vec<(String, Vec<u8>)>,
     body: Vec<u8>,
     flushes: usize,
     finished: bool,
@@ -34,7 +34,7 @@ impl ResponseSink for TransportSink {
         state.status = Some(status);
         state.headers = headers
             .iter()
-            .map(|header| (header.name().to_owned(), header.value().to_owned()))
+            .map(|header| (header.name().to_owned(), header.value_bytes().to_vec()))
             .collect();
         SinkResult::Continue
     }
@@ -79,7 +79,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let content_type_seen = state.headers.iter().any(|(name, value)| {
-        name.eq_ignore_ascii_case("Content-Type") && value.starts_with("text/plain")
+        name.eq_ignore_ascii_case("Content-Type") && value.starts_with(b"text/plain")
     });
     if !report.succeeded
         || state.status != Some(200)

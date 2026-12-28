@@ -135,8 +135,8 @@ echo 'late';
             WorkerResponseFrame::ResponseEnd { .. },
             WorkerResponseFrame::RequestDone { report, .. },
         ] if headers.windows(2).any(|headers| headers == [
-            ("X-Order".to_string(), "first".to_string()),
-            ("X-Order".to_string(), "second".to_string()),
+            ("X-Order".to_string(), b"first".to_vec()),
+            ("X-Order".to_string(), b"second".to_vec()),
         ]) && bytes == b"before" && report.finalized_early && !report.aborted
     ));
 

@@ -2624,6 +2624,21 @@ fn test_header_edge_cases_duplicate_set_cookie_headers() {
     );
 }
 
+fn a_header_value_reaches_the_host_byte_for_byte() {
+    let request = WebRequest::get()
+        .uri("/header_edge_cases.php?test=bytes")
+        .build(php_script_path("header_edge_cases.php"))
+        .expect("bytes request");
+    let result = Engine::execute(request).expect("bytes request");
+    let header = result
+        .headers()
+        .find(|header| header.name() == "X-Bytes")
+        .expect("X-Bytes header");
+
+    assert_eq!(header.value_bytes(), b"caf\xe9");
+    assert_eq!(header.value(), "caf\u{FFFD}");
+}
+
 fn test_header_edge_cases_header_remove() {
     Engine::start().expect("engine failed to start");
     let script_path = php_script_path("header_edge_cases.php");
@@ -3635,6 +3650,10 @@ static ENGINE_CASES: &[support::Case] = &[
         test_header_edge_cases_duplicate_set_cookie_headers,
     ),
     (
+        "a_header_value_reaches_the_host_byte_for_byte",
+        a_header_value_reaches_the_host_byte_for_byte,
+    ),
+    (
         "test_header_edge_cases_header_remove",
         test_header_edge_cases_header_remove,
     ),
@@ -3710,5 +3729,5 @@ static ENGINE_CASES: &[support::Case] = &[
 
 #[test]
 fn sapi_cases_run_in_order() {
-    support::run_cases("sapi", ENGINE_CASES, 94, || {});
+    support::run_cases("sapi", ENGINE_CASES, 95, || {});
 }

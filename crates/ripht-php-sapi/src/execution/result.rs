@@ -180,7 +180,8 @@ impl ExecutionResult {
         self.headers.iter()
     }
 
-    /// Returns the first header value matching `name` (ASCII case-insensitive).
+    /// Returns the first header value matching `name` (ASCII case-insensitive)
+    /// as text ([`ResponseHeader::value`]).
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -191,8 +192,8 @@ impl ExecutionResult {
             .map(|h| h.value())
     }
 
-    /// Iterates over all header values matching `name` (ASCII case-insensitive),
-    /// useful for multi-value headers such as `Set-Cookie`.
+    /// Iterates over all header values matching `name` (ASCII case-insensitive)
+    /// as text, useful for multi-value headers such as `Set-Cookie`.
     pub fn header_values<'a>(
         &'a self,
         name: &'a str,
@@ -241,8 +242,7 @@ impl ExecutionResult {
 
         for header in &self.headers {
             let name = http::HeaderName::from_bytes(header.name().as_bytes());
-            let value =
-                http::HeaderValue::from_bytes(header.value().as_bytes());
+            let value = http::HeaderValue::from_bytes(header.value_bytes());
             if let (Ok(name), Ok(value)) = (name, value) {
                 response
                     .headers_mut()
