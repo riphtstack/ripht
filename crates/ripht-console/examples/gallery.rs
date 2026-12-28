@@ -14,7 +14,7 @@ use std::io::Write;
 use std::thread::sleep;
 use std::time::Duration;
 
-use ripht_console::element::{self, Column, Element, StatusEmphasis, Text, Tone, TreeNode};
+use ripht_console::element::{Column, Element, StatusEmphasis, Text, Tone, TreeNode};
 use ripht_console::human;
 use ripht_console::report::Stream;
 use ripht_console::terminal::Viewport;
