@@ -77,6 +77,16 @@ const CHILD_OWNER_ENV: &str = "RIPHT_CHILD_OWNER";
 /// once.
 const CHILD_SPARE_ENV: &str = "RIPHT_CHILD_SPARE";
 
+/// Every variable that tells a PHP child how to start.
+pub(crate) const CHILD_ENV: [&str; 6] = [
+    CHILD_PROCESS_ENV,
+    CHILD_SOCKET_ENV,
+    CHILD_HANDLE_ENV,
+    CHILD_EMBEDDED_CACHE_ENV,
+    CHILD_OWNER_ENV,
+    CHILD_SPARE_ENV,
+];
+
 /// The preamble's leading bytes.
 const MAGIC: &[u8; 3] = b"RPF";
 
@@ -434,7 +444,7 @@ fn environment(state: &ForkState) -> Environment {
         .map(|cache| (CHILD_EMBEDDED_CACHE_ENV.into(), cache.into()));
 
     env::vars_os()
-        .filter(|(name, _)| name != CHILD_EMBEDDED_CACHE_ENV)
+        .filter(|(name, _)| !crate::process_env::is_one_of(name, &CHILD_ENV))
         .chain(cache)
         .collect()
 }
@@ -967,45 +977,39 @@ pub(crate) fn run_child(
         .ok()
         .and_then(|pid| pid.parse::<u32>().ok());
 
-    let booted = crate::process_env::remove_while_single_threaded(&[
-        CHILD_PROCESS_ENV,
-        CHILD_SOCKET_ENV,
-        CHILD_EMBEDDED_CACHE_ENV,
-        CHILD_OWNER_ENV,
-        CHILD_SPARE_ENV,
-    ])
-    .map(|()| {
-        // For `cli_set_process_title()` in a host that registers it.
-        // SAFETY: the process still runs one thread, and a child takes
-        // its arguments from the preamble, never from `std::env::args`.
-        unsafe { ripht_php_sapi::capture_process_title() };
-    })
-    .map_err(ChildBootError::Environment)
-    .and_then(|()| {
-        #[cfg(unix)]
-        if let Some(owner) = owner {
-            super::sys::spawn_masked(
-                std::thread::Builder::new().name("ripht-child-owner".into()),
-                move || loop {
-                    // SAFETY: getppid has no arguments and returns the current parent.
-                    if unsafe { libc::getppid() }.unsigned_abs() != owner {
-                        // SAFETY: the worker is gone. Stop even if PHP is spinning.
-                        unsafe { libc::_exit(137) }
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                },
+    let booted = crate::process_env::remove_while_single_threaded(&CHILD_ENV)
+        .map(|()| {
+            // For `cli_set_process_title()` in a host that registers it.
+            // SAFETY: the process still runs one thread, and a child takes
+            // its arguments from the preamble, never from `std::env::args`.
+            unsafe { ripht_php_sapi::capture_process_title() };
+        })
+        .map_err(ChildBootError::Environment)
+        .and_then(|()| {
+            #[cfg(unix)]
+            if let Some(owner) = owner {
+                super::sys::spawn_masked(
+                    std::thread::Builder::new().name("ripht-child-owner".into()),
+                    move || loop {
+                        // SAFETY: getppid has no arguments and returns the current parent.
+                        if unsafe { libc::getppid() }.unsigned_abs() != owner {
+                            // SAFETY: the worker is gone. Stop even if PHP is spinning.
+                            unsafe { libc::_exit(137) }
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    },
+                )
+                .map_err(|error| ChildBootError::Reactor(error.to_string()))?;
+            }
+            boot_child(
+                told,
+                &registered,
+                floor.as_ref(),
+                config,
+                functions,
+                classes,
             )
-            .map_err(|error| ChildBootError::Reactor(error.to_string()))?;
-        }
-        boot_child(
-            told,
-            &registered,
-            floor.as_ref(),
-            config,
-            functions,
-            classes,
-        )
-    });
+        });
     let status = match booted {
         Ok(status) => status,
         Err(error) => {

@@ -38,6 +38,8 @@ mod fork;
 #[cfg(all(feature = "serve", any(target_os = "linux", target_os = "macos")))]
 pub(crate) use fork::CHILD_EMBEDDED_CACHE_ENV;
 #[cfg(feature = "serve")]
+pub(crate) use fork::CHILD_ENV;
+#[cfg(feature = "serve")]
 pub(crate) use fork::is_php_child;
 mod mac;
 mod memory;
