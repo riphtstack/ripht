@@ -839,12 +839,14 @@ impl<E> BuildStoreError<E> {
 ///
 /// # Locking, reads, and leases
 ///
-/// - [`Self::list`] and [`Self::show`] never take the publisher lock or modify
-///   the store; they work even while another process is installing a build.
-/// - [`Self::install`] and [`Self::select`] retry a busy lock with bounded
-///   backoff so concurrent callers installing or selecting the same build
-///   converge cleanly. [`Self::clean`] fails fast when the lock is busy so
-///   cleanup never stalls behind a slow copy.
+/// - Listing, looking up and leasing builds never takes the publisher lock or
+///   modifies the store, so it works while another process installs a build.
+/// - Installing, selecting and naming a build waits, without a time limit, until
+///   no other process writes to the store. A second install of the same build
+///   then reuses the first one's. The validator runs under the lock, so it must
+///   not write to the same store.
+/// - [`Self::clean`] doesn't wait: it returns
+///   [`BuildPublicationStoreError::PublisherBusy`] while another process writes.
 /// - [`Self::lease_current`] holds a shared `flock` (on Unix) or non-delete
 ///   handle (on Windows) on the generation directory so [`Self::clean`] skips
 ///   builds that active workers are using. Leases and garbage collection
@@ -952,6 +954,7 @@ where
     /// anything is published.
     ///
     /// The lock is taken here, after the source exists, and released on return.
+    /// While another process writes to the store, this call waits for it.
     pub fn install(&self, source: &Path) -> Result<BuildPublicationOutcome, BuildStoreError<E>> {
         #[cfg(any(unix, windows))]
         {

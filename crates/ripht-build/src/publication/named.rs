@@ -1,8 +1,11 @@
 //! Managing named PHP builds (`names.toml`) and the default selection
-//! (`selection.toml`) under the store's publication lock.
+//! (`selection.toml`).
 //!
-//! Writes go to a temporary file, call `sync_all`, and atomically rename into
-//! place so readers always see either the previous record or the new one.
+//! A writer holds the store's publication lock. It writes to a temporary file,
+//! calls `sync_all`, and atomically renames it into place, so a reader sees
+//! either the previous record or the new one and needs no lock. A lookup reads
+//! its record again once it holds the lease, and starts over when the record
+//! names another build by then.
 
 #[cfg_attr(
     windows,
@@ -12,7 +15,9 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::Path;
 
-use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+use cap_fs_ext::{FollowSymlinks, MetadataExt as _, OpenOptionsFollowExt};
+#[cfg(unix)]
+use cap_std::fs::OpenOptionsExt as _;
 use cap_std::fs::{Dir, OpenOptions};
 use ripht_runtime_manifest::{
     BuildNames as Names, NAMES_FILE, PhpRelease, RECORD_BYTE_LIMIT, SELECTION_FILE,
@@ -25,18 +30,17 @@ use super::lease::{self, is_not_found};
 use super::reader::{classify_generation, open_optional_child, open_root};
 use super::store::{BuildLease, BuildName, BuildSelection, BuildState, BuildStoreError};
 use super::{
-    BuildId, BuildPublicationStoreError, BuildPublisher, FileSnapshot, GENERATIONS_DIRECTORY,
-    LOCK_FILE, LockWait, PublicationAccess, io_error, lock_publication, open_child_directory,
-    open_verified_file, sync_cap_directory, verify_new_file, verify_opened_file,
+    BuildId, BuildPublicationStoreError, BuildPublisher, GENERATIONS_DIRECTORY, LockWait,
+    PublicationLock, io_error, open_child_directory, sync_cap_directory, unsafe_path,
+    verify_new_file,
 };
 #[cfg(unix)]
 use crate::directory_sync;
+#[cfg(windows)]
+use crate::windows_file;
 
 pub(super) fn list<E>(root: &Path) -> Result<Names, BuildStoreError<E>> {
     let Some(directory) = open_root(root)? else {
-        return Ok(Names::new());
-    };
-    let Some(_lock) = read_lock(root, &directory)? else {
         return Ok(Names::new());
     };
     Ok(read_names(root, &directory)?)
@@ -44,9 +48,6 @@ pub(super) fn list<E>(root: &Path) -> Result<Names, BuildStoreError<E>> {
 
 pub(super) fn default_build<E>(root: &Path) -> Result<Option<BuildSelection>, BuildStoreError<E>> {
     let Some(directory) = open_root(root)? else {
-        return Ok(None);
-    };
-    let Some(_lock) = read_lock(root, &directory)? else {
         return Ok(None);
     };
     Ok(read_selection(root, &directory)?)
@@ -176,20 +177,14 @@ pub(super) fn write_under_publisher<V>(
     publisher: &BuildPublisher<V>,
     names: &Names,
 ) -> Result<(), BuildPublicationStoreError> {
-    let root = &publisher.root;
-    let writer = RecordWriter {
-        root,
-        directory: publisher
-            .directory
-            .try_clone()
-            .map_err(|error| io_error("duplicate", root, error))?,
-        lock: publisher
-            ._lock
-            .try_clone()
-            .map_err(|error| io_error("duplicate", root, error))?,
-        identity: publisher.lock_identity,
-    };
-    writer.write_names(names)
+    replace_record(
+        &publisher.root,
+        &publisher.directory,
+        &publisher.lock,
+        NAMES_FILE,
+        &format_build_names(names),
+        || Ok(()),
+    )
 }
 
 pub(super) fn remove<E>(root: &Path, name: &BuildName) -> Result<BuildId, BuildStoreError<E>> {
@@ -252,9 +247,6 @@ pub(super) fn acquire<E>(
     let Some(directory) = open_root(root)? else {
         return Err(build_not_found(name));
     };
-    let Some(_lock) = read_lock(root, &directory)? else {
-        return Err(build_not_found(name));
-    };
 
     lease::acquire_from(
         root,
@@ -276,21 +268,22 @@ pub(super) fn acquire_default<E>(
     let Some(directory) = open_root(root)? else {
         return Ok(None);
     };
-    let Some(_lock) = read_lock(root, &directory)? else {
-        return Ok(None);
-    };
-    let Some(selection) = read_selection(root, &directory)? else {
-        return Ok(None);
-    };
-    lease::acquire_from(
+
+    let lease = lease::acquire_from(
         root,
         &directory,
-        // The shared publication lock keeps this selection stable until the inode is leased.
-        |_, _| Ok(selection.build_id.clone()),
+        |directory, root| {
+            read_selection(root, directory)?
+                .map(|selection| selection.build_id)
+                .ok_or(BuildStoreError::NoCurrentBuild)
+        },
         check,
         &mut |_| {},
-    )
-    .map(Some)
+    );
+    match lease {
+        Err(BuildStoreError::NoCurrentBuild) => Ok(None),
+        lease => lease.map(Some),
+    }
 }
 
 fn build_not_found<E>(name: &BuildName) -> BuildStoreError<E> {
@@ -383,22 +376,14 @@ fn lock_for_removal<E>(
     }
 }
 
-fn read_lock(root: &Path, directory: &Dir) -> Result<Option<File>, BuildPublicationStoreError> {
-    match lock_publication(root, directory, LockWait::Bounded, PublicationAccess::Read) {
-        Ok((lock, _)) => Ok(Some(lock)),
-        Err(error) if is_not_found(&error) => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
 fn read_record(
     root: &Path,
     directory: &Dir,
     name: &str,
 ) -> Result<Option<DocumentMut>, BuildPublicationStoreError> {
     let path = root.join(name);
-    let file = match open_verified_file(directory, name.as_ref(), &path, "build record") {
-        Ok((file, _)) => file,
+    let file = match open_record(directory, name, &path) {
+        Ok(file) => file,
         Err(error) if is_not_found(&error) => return Ok(None),
         Err(error) => return Err(error),
     };
@@ -417,6 +402,39 @@ fn read_record(
     Ok(Some(doc))
 }
 
+/// Opens a record that a writer may replace at any moment.
+///
+/// The checks are on the opened file alone: a replacement takes its name and
+/// leaves it with no link.
+fn open_record(
+    directory: &Dir,
+    name: &str,
+    path: &Path,
+) -> Result<File, BuildPublicationStoreError> {
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+
+    #[cfg(unix)]
+    let opened = directory.open_with(name, &options);
+    #[cfg(windows)]
+    let opened = windows_file::retry_while_held(|| directory.open_with(name, &options));
+
+    let file = opened.map_err(|source| io_error("open build record", path, source))?;
+    let metadata = file
+        .metadata()
+        .map_err(|source| io_error("inspect build record", path, source))?;
+    if !metadata.is_file() || metadata.nlink() > 1 {
+        return Err(unsafe_path(
+            path,
+            "build record must be one non-symlink regular file",
+        ));
+    }
+
+    Ok(file.into_std())
+}
+
 fn invalid_record(path: &Path, reason: impl ToString) -> BuildPublicationStoreError {
     io_error(
         "parse build record",
@@ -428,8 +446,7 @@ fn invalid_record(path: &Path, reason: impl ToString) -> BuildPublicationStoreEr
 struct RecordWriter<'a> {
     root: &'a Path,
     directory: Dir,
-    lock: File,
-    identity: FileSnapshot,
+    lock: PublicationLock,
 }
 
 impl<'a> RecordWriter<'a> {
@@ -437,18 +454,12 @@ impl<'a> RecordWriter<'a> {
         let Some(directory) = open_root(root)? else {
             return Ok(None);
         };
-        let (lock, identity) = lock_publication(
-            root,
-            &directory,
-            LockWait::Bounded,
-            PublicationAccess::Write,
-        )?;
+        let lock = PublicationLock::acquire(root, &directory, LockWait::UntilFree)?;
 
         Ok(Some(Self {
             root,
             directory,
             lock,
-            identity,
         }))
     }
 
@@ -462,63 +473,79 @@ impl<'a> RecordWriter<'a> {
         contents: &str,
         before_rename: impl FnOnce() -> io::Result<()>,
     ) -> Result<(), BuildPublicationStoreError> {
-        let path = self.root.join(name);
-        if contents.len() as u64 > RECORD_BYTE_LIMIT {
-            return Err(invalid_record(&path, "build record exceeds the size limit"));
-        }
-
-        // A killed writer can leave this file without publishing the record.
-        let stage = format!(".{name}.tmp");
-        let staging_path = self.root.join(&stage);
-        match self.directory.remove_file(&stage) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(source) => {
-                return Err(io_error(
-                    "discard staged build record",
-                    &staging_path,
-                    source,
-                ));
-            }
-        }
-
-        let mut options = OpenOptions::new();
-        options
-            .write(true)
-            .create_new(true)
-            .follow(FollowSymlinks::No);
-        let mut file = self
-            .directory
-            .open_with(&stage, &options)
-            .map(cap_std::fs::File::into_std)
-            .map_err(|source| io_error("stage build record", &staging_path, source))?;
-        file.write_all(contents.as_bytes())
-            .map_err(|source| io_error("write build record", &staging_path, source))?;
-        file.sync_all()
-            .map_err(|source| io_error("sync build record", &staging_path, source))?;
-        before_rename()
-            .map_err(|source| io_error("finish staged build record", &staging_path, source))?;
-
-        verify_new_file(
+        replace_record(
+            self.root,
             &self.directory,
-            stage.as_ref(),
-            &staging_path,
-            &file,
-            "staged build record",
-        )?;
-        verify_opened_file(
-            &self.directory,
-            LOCK_FILE.as_ref(),
-            &self.root.join(LOCK_FILE),
             &self.lock,
-            &self.identity,
-            "publication lock",
-        )?;
-        self.directory
-            .rename(&stage, &self.directory, name)
-            .map_err(|source| io_error("replace build record", &path, source))?;
-        sync_cap_directory(&self.directory, self.root)
+            name,
+            contents,
+            before_rename,
+        )
     }
+}
+
+fn replace_record(
+    root: &Path,
+    directory: &Dir,
+    lock: &PublicationLock,
+    name: &str,
+    contents: &str,
+    before_rename: impl FnOnce() -> io::Result<()>,
+) -> Result<(), BuildPublicationStoreError> {
+    let path = root.join(name);
+    if contents.len() as u64 > RECORD_BYTE_LIMIT {
+        return Err(invalid_record(&path, "build record exceeds the size limit"));
+    }
+
+    // A killed writer can leave this file without publishing the record.
+    let stage = format!(".{name}.tmp");
+    let staging_path = root.join(&stage);
+    match directory.remove_file(&stage) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(io_error(
+                "discard staged build record",
+                &staging_path,
+                source,
+            ));
+        }
+    }
+
+    let mut options = OpenOptions::new();
+    options
+        .write(true)
+        .create_new(true)
+        .follow(FollowSymlinks::No);
+    let mut file = directory
+        .open_with(&stage, &options)
+        .map(cap_std::fs::File::into_std)
+        .map_err(|source| io_error("stage build record", &staging_path, source))?;
+    file.write_all(contents.as_bytes())
+        .map_err(|source| io_error("write build record", &staging_path, source))?;
+    file.sync_all()
+        .map_err(|source| io_error("sync build record", &staging_path, source))?;
+    before_rename()
+        .map_err(|source| io_error("finish staged build record", &staging_path, source))?;
+
+    verify_new_file(
+        directory,
+        stage.as_ref(),
+        &staging_path,
+        &file,
+        "staged build record",
+    )?;
+    lock.verify(root, directory)?;
+
+    let rename = || directory.rename(&stage, directory, name);
+    #[cfg(unix)]
+    let renamed = rename();
+    // Another program, such as a virus scanner, can hold either file.
+    #[cfg(windows)]
+    let renamed = windows_file::retry_while_held(rename);
+    renamed.map_err(|source| io_error("replace build record", &path, source))?;
+
+    sync_cap_directory(directory, root)
 }
 
 #[cfg(unix)]
@@ -540,6 +567,23 @@ mod tests {
     fn record(name: &str, id: char) -> String {
         let generation = id.to_string().repeat(64);
         format!("name = \"{name}\"\ngeneration = \"{generation}\"\n")
+    }
+
+    #[test]
+    fn a_record_that_links_to_another_file_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("builds");
+        let elsewhere = temp.path().join("elsewhere.toml");
+        let selection = root.join(SELECTION_FILE);
+        fs::create_dir(&root).unwrap();
+        fs::write(&elsewhere, record("stable", 'a')).unwrap();
+
+        std::os::unix::fs::symlink(&elsewhere, &selection).unwrap();
+        default_build::<io::Error>(&root).unwrap_err();
+
+        fs::remove_file(&selection).unwrap();
+        fs::hard_link(&elsewhere, &selection).unwrap();
+        default_build::<io::Error>(&root).unwrap_err();
     }
 
     #[test]

@@ -455,6 +455,12 @@ impl Problem {
             BuildStoreError::BuildIsDefault { .. } => {
                 problem.next_build(["ripht", "use", "--global"])
             }
+            BuildStoreError::Storage(BuildPublicationStoreError::PublisherBusy { .. }) => {
+                Self::reported(
+                    code,
+                    "Another Ripht command is changing your PHP builds. Try again when it ends.",
+                )
+            }
             BuildStoreError::Storage(BuildPublicationStoreError::Io { source, .. }) => {
                 problem.external(Source::Os, source)
             }
@@ -731,6 +737,22 @@ mod tests {
             assert_eq!(problem.message(), "PHP build '8.5' is not installed.");
             assert_eq!(problem.next.unwrap().0, ["ripht", "builds"]);
         }
+    }
+
+    #[test]
+    fn a_running_install_is_named_as_another_command() {
+        let error =
+            BuildStoreError::<PhpBuildError>::Storage(BuildPublicationStoreError::PublisherBusy {
+                root: "builds".into(),
+            });
+
+        let problem = Problem::store(&error);
+
+        assert_eq!(problem.code, "store_busy");
+        assert_eq!(
+            problem.message(),
+            "Another Ripht command is changing your PHP builds. Try again when it ends."
+        );
     }
 
     #[test]

@@ -25,8 +25,6 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
-use std::time::Duration;
 
 #[cfg(windows)]
 use cap_fs_ext::MetadataExt as _;
@@ -91,13 +89,6 @@ const RUNTIME_TREE_DEPTH_LIMIT: usize = 128;
 const RUNTIME_TREE_ENTRY_LIMIT: usize = 16_384;
 const STAGING_DIRECTORY: &str = "staging";
 const TRANSACTIONS_DIRECTORY: &str = "transactions";
-
-/// Attempts for [`LockWait::Bounded`], matching the lease module's own
-/// bounded-backoff attempt count.
-const PUBLISHER_LOCK_ATTEMPTS: usize = 64;
-
-/// Backoff for [`LockWait::Bounded`], matching the lease module's own backoff.
-const PUBLISHER_LOCK_BACKOFF: Duration = Duration::from_millis(5);
 
 #[derive(Debug)]
 struct PublisherIdentity;
@@ -414,9 +405,7 @@ impl BuildPublicationStore {
     ///
     /// [`Acquisition::Lenient`] skips the revalidation of the current generation
     /// after recovery, so a damaged `current` does not block the operations that
-    /// repair or collect around it. `lock_wait` decides how long a contended
-    /// publication lock is retried before reporting
-    /// [`BuildPublicationStoreError::PublisherBusy`]; see [`LockWait`].
+    /// repair or collect around it.
     fn try_publisher<V, E>(
         &self,
         validator: V,
@@ -426,12 +415,7 @@ impl BuildPublicationStore {
     where
         V: FnMut(&Path) -> Result<BuildId, E>,
     {
-        let (lock, lock_identity) = lock_publication(
-            &self.root,
-            &self.directory,
-            lock_wait,
-            PublicationAccess::Write,
-        )?;
+        let lock = PublicationLock::acquire(&self.root, &self.directory, lock_wait)?;
         ensure_managed_directory(&self.root, &self.directory, GENERATIONS_DIRECTORY)?;
         ensure_managed_directory(&self.root, &self.directory, STAGING_DIRECTORY)?;
         ensure_managed_directory(&self.root, &self.directory, TRANSACTIONS_DIRECTORY)?;
@@ -443,8 +427,7 @@ impl BuildPublicationStore {
                 .map_err(|source| io_error("clone publication root", &self.root, source))?,
             root: self.root.clone(),
             validator,
-            _lock: lock,
-            lock_identity,
+            lock,
             owner: Arc::new(PublisherIdentity),
             paths: PathSequence::new(),
             acquisition,
@@ -473,8 +456,7 @@ struct BuildPublisher<V> {
     directory: Dir,
     root: PathBuf,
     validator: V,
-    _lock: File,
-    lock_identity: FileSnapshot,
+    lock: PublicationLock,
     owner: Arc<PublisherIdentity>,
     paths: PathSequence,
     acquisition: Acquisition,
@@ -490,117 +472,97 @@ enum Acquisition {
     Lenient,
 }
 
-/// How long [`BuildPublicationStore::try_publisher`] waits for a contended
-/// publication lock before reporting
-/// [`BuildPublicationStoreError::PublisherBusy`].
+/// What a writer does while another one holds the publication lock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LockWait {
-    /// One non-blocking attempt.
-    ///
-    /// Garbage collection acquires the lock this way: a collection that
-    /// blocked behind an install or a select, either of which can run for
-    /// minutes while it copies a runtime tree, would hold up a caller that
-    /// only wants to retire generations that are neither current nor leased.
-    Immediate,
+    /// Report [`BuildPublicationStoreError::PublisherBusy`] at once.
+    Refuse,
 
-    /// Bounded backoff, mirroring the lease module's own retry: up to
-    /// [`PUBLISHER_LOCK_ATTEMPTS`] attempts, [`PUBLISHER_LOCK_BACKOFF`] apart.
-    ///
-    /// Installation and selection acquire the lock this way, so two callers
-    /// racing to publish or activate the same generation converge on one
-    /// that does the work and one that reuses the result, instead of the
-    /// loser failing at once with a busy store.
-    Bounded,
+    /// Wait until the lock is free, for as long as that takes. The operating
+    /// system releases the lock of a process that dies.
+    UntilFree,
 }
 
-#[derive(Clone, Copy)]
-enum PublicationAccess {
-    #[cfg(any(unix, windows))]
-    Read,
-    Write,
+/// The store's exclusive lock. Every writer holds it, and no reader takes it.
+struct PublicationLock {
+    file: File,
+    identity: FileSnapshot,
 }
 
-fn lock_publication(
-    root: &Path,
-    directory: &Dir,
-    wait: LockWait,
-    access: PublicationAccess,
-) -> Result<(File, FileSnapshot), BuildPublicationStoreError> {
-    let path = root.join(LOCK_FILE);
-    let (lock, original, created) = match access {
-        #[cfg(any(unix, windows))]
-        PublicationAccess::Read => {
-            let (file, identity) =
-                open_verified_file(directory, LOCK_FILE.as_ref(), &path, "publication lock")?;
-            (file, identity, false)
+impl PublicationLock {
+    fn acquire(
+        root: &Path,
+        directory: &Dir,
+        wait: LockWait,
+    ) -> Result<Self, BuildPublicationStoreError> {
+        let path = root.join(LOCK_FILE);
+        let (file, original, created) = open_lock_file(root, directory)?;
+
+        match wait {
+            LockWait::Refuse => match file.try_lock() {
+                Ok(()) => {}
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Err(BuildPublicationStoreError::PublisherBusy {
+                        root: root.to_path_buf(),
+                    });
+                }
+                Err(fs::TryLockError::Error(source)) => {
+                    return Err(io_error("lock publication store", &path, source));
+                }
+            },
+            LockWait::UntilFree => wait_for_lock(&file)
+                .map_err(|source| io_error("lock publication store", &path, source))?,
         }
-        PublicationAccess::Write => open_lock_file(root, directory)?,
-    };
 
-    if !acquire_publication_lock(&lock, wait, access)
-        .map_err(|source| io_error("lock publication store", &path, source))?
-    {
-        return Err(BuildPublicationStoreError::PublisherBusy {
-            root: root.to_path_buf(),
-        });
-    }
-    if created {
-        lock.sync_all()
-            .map_err(|source| io_error("sync publication lock", &path, source))?;
-        sync_cap_directory(directory, root)?;
-    }
-    let identity = std_snapshot(
-        &lock
-            .metadata()
-            .map_err(|source| io_error("inspect publication lock", &path, source))?,
-    );
-    if !same_identity(&original, &identity) {
-        return Err(unsafe_path(&path, "publication lock changed while open"));
+        if created {
+            file.sync_all()
+                .map_err(|source| io_error("sync publication lock", &path, source))?;
+            sync_cap_directory(directory, root)?;
+        }
+
+        let identity = std_snapshot(
+            &file
+                .metadata()
+                .map_err(|source| io_error("inspect publication lock", &path, source))?,
+        );
+        if !same_identity(&original, &identity) {
+            return Err(unsafe_path(&path, "publication lock changed while open"));
+        }
+
+        let lock = Self { file, identity };
+        lock.verify(root, directory)?;
+
+        Ok(lock)
     }
 
-    verify_opened_file(
-        directory,
-        LOCK_FILE.as_ref(),
-        &path,
-        &lock,
-        &identity,
-        "publication lock",
-    )?;
-    Ok((lock, identity))
+    /// Refuses to go on when the store's lock file is no longer the locked one.
+    fn verify(&self, root: &Path, directory: &Dir) -> Result<(), BuildPublicationStoreError> {
+        verify_opened_file(
+            directory,
+            LOCK_FILE.as_ref(),
+            &root.join(LOCK_FILE),
+            &self.file,
+            &self.identity,
+            "publication lock",
+        )
+    }
 }
 
-/// Attempts the publication lock under `wait`, sleeping [`PUBLISHER_LOCK_BACKOFF`]
-/// between attempts.
-///
-/// Returns `Ok(true)` once the lock is held and `Ok(false)` when every attempt
-/// found it held by another publisher.
-fn acquire_publication_lock(
-    lock: &File,
-    wait: LockWait,
-    access: PublicationAccess,
-) -> io::Result<bool> {
-    let attempts = match wait {
-        LockWait::Immediate => 1,
-        LockWait::Bounded => PUBLISHER_LOCK_ATTEMPTS,
-    };
+impl Drop for PublicationLock {
+    /// A child process that has not yet replaced its image holds a copy of the
+    /// descriptor, which would keep the lock after this file closes.
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
 
-    for attempt in 0..attempts {
-        let result = match access {
-            #[cfg(any(unix, windows))]
-            PublicationAccess::Read => lock.try_lock_shared(),
-            PublicationAccess::Write => lock.try_lock(),
-        };
-        match result {
-            Ok(()) => return Ok(true),
-            Err(fs::TryLockError::WouldBlock) if attempt + 1 < attempts => {
-                thread::sleep(PUBLISHER_LOCK_BACKOFF);
-            }
-            Err(fs::TryLockError::WouldBlock) => return Ok(false),
-            Err(fs::TryLockError::Error(source)) => return Err(source),
+fn wait_for_lock(file: &File) -> io::Result<()> {
+    loop {
+        match file.lock() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
         }
     }
-
-    Ok(false)
 }
 
 impl<V> fmt::Debug for BuildPublisher<V> {
@@ -1264,14 +1226,7 @@ where
 
     fn verify_lock_binding(&self) -> Result<(), BuildPublicationStoreError> {
         self.verify_root_binding()?;
-        verify_opened_file(
-            &self.directory,
-            LOCK_FILE.as_ref(),
-            &self.root.join(LOCK_FILE),
-            &self._lock,
-            &self.lock_identity,
-            "publication lock",
-        )
+        self.lock.verify(&self.root, &self.directory)
     }
 
     fn verify_root_binding(&self) -> Result<(), BuildPublicationStoreError> {

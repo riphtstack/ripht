@@ -97,14 +97,11 @@ where
         Some(_) => Acquisition::Strict,
         None => Acquisition::Lenient,
     };
-    // Bounded backoff: two callers installing the same content should
-    // converge on one `Published` and one `Reused`, not a losing caller
-    // failing at once with a busy store.
     let mut publisher = store
         .try_publisher(
             identity_validator(validator),
             acquisition,
-            LockWait::Bounded,
+            LockWait::UntilFree,
         )
         .map_err(publication_error)?;
     let mut names = if let Some(name) = name {
@@ -158,15 +155,11 @@ where
     };
     let generation = reader::resolve(&reader::generation_ids(&root_dir, root)?, selector)?;
     let store = BuildPublicationStore::open(root)?;
-    // `select` acquires the publisher the way `install` does and gets the
-    // same bounded backoff, for the same reason: two callers racing
-    // to activate the same generation should converge on one `Switched` and
-    // one `AlreadyCurrent`, not a losing caller failing at once.
     let mut publisher = store
         .try_publisher(
             identity_validator(validator),
             Acquisition::Lenient,
-            LockWait::Bounded,
+            LockWait::UntilFree,
         )
         .map_err(publication_error)?;
     let generations_path = root.join(GENERATIONS_DIRECTORY);

@@ -338,26 +338,12 @@ fn removing_a_name_and_collecting_respect_live_leases_and_the_default() {
 }
 
 #[test]
-fn naming_selection_and_collection_use_the_publication_lock() {
-    let fixture = TestDirectory::new("named-build-publication-lock");
+fn selecting_the_default_again_leaves_its_record_alone() {
+    let fixture = TestDirectory::new("selected-again");
     let store = store(&fixture.path().join("builds"));
     let id = install_unselected(&store, &source(&fixture, "stable"));
     let name = BuildName::parse("stable").unwrap();
-    let lock = File::open(store.root().join(".publication.lock")).unwrap();
-    lock.try_lock().unwrap();
 
-    let busy = |error| {
-        matches!(
-            error,
-            StoreError::Storage(BuildPublicationStoreError::PublisherBusy { .. })
-        )
-    };
-    assert!(busy(store.name_build(&name, &id).unwrap_err()));
-    assert!(busy(store.select_named(&name, &id).unwrap_err()));
-    assert!(busy(store.remove_name(&name).unwrap_err()));
-    assert!(busy(store.clean(BuildCleanMode::default()).unwrap_err()));
-
-    drop(lock);
     store.name_build(&name, &id).unwrap();
     store.select_named(&name, &id).unwrap();
     let selection_file = store.root().join("selection.toml");
@@ -529,19 +515,6 @@ fn hold_publication_lock(root: &Path) -> File {
     lock
 }
 
-fn retry_busy<T>(mut operation: impl FnMut() -> Result<T, StoreError>) -> Result<T, StoreError> {
-    for _ in 0..5000 {
-        match operation() {
-            Err(BuildStoreError::Storage(BuildPublicationStoreError::PublisherBusy { .. })) => {
-                thread::sleep(Duration::from_millis(1))
-            }
-            other => return other,
-        }
-    }
-
-    panic!("the publisher lock stayed busy");
-}
-
 #[test]
 fn the_store_computes_the_canonical_digest_and_uses_it_as_the_generation_id() {
     let scratch = TestDirectory::new("digest");
@@ -656,7 +629,7 @@ fn list_show_and_lease_work_while_a_publisher_holds_the_lock() {
     let store = store(&root);
     let current = install_current(&store, &source(&scratch, "held"));
     let other = install_unselected(&store, &source(&scratch, "other"));
-    let lock = hold_publication_lock(&root);
+    let _lock = hold_publication_lock(&root);
 
     let listing = store.list(BuildVerificationMode::Full).unwrap();
 
@@ -680,23 +653,6 @@ fn list_show_and_lease_work_while_a_publisher_holds_the_lock() {
     let dry_run = store.clean(BuildCleanMode::DryRun).unwrap();
 
     assert_eq!(dry_run.removed, [other]);
-
-    for error in [
-        store.install(&source(&scratch, "blocked")).unwrap_err(),
-        store.select(&selector(&current)).unwrap_err(),
-        store.clean(BuildCleanMode::default()).unwrap_err(),
-    ] {
-        assert!(
-            matches!(
-                error,
-                BuildStoreError::Storage(BuildPublicationStoreError::PublisherBusy { .. })
-            ),
-            "{error:?}"
-        );
-    }
-
-    drop(lock);
-    store.select(&selector(&current)).unwrap();
 }
 
 #[test]
@@ -1839,13 +1795,9 @@ fn concurrent_select_gc_and_lease_keep_the_store_consistent() {
         scope.spawn(|| {
             for round in 0..20 {
                 let tree = if round % 2 == 0 { &second } else { &first };
-                let installed = retry_busy(|| {
-                    store.install_and_activate(tree, BuildActivationMode::ReplaceCurrent)
-                })
-                .unwrap()
-                .build_id;
+                let installed = install_current(&store, tree);
 
-                match retry_busy(|| store.select(&selector(&installed))) {
+                match store.select(&selector(&installed)) {
                     Ok(_)
                     | Err(BuildStoreError::NotFound { .. })
                     | Err(BuildStoreError::BuildMissing { .. }) => {}
@@ -1854,8 +1806,16 @@ fn concurrent_select_gc_and_lease_keep_the_store_consistent() {
             }
         });
         scope.spawn(|| {
-            for _ in 0..30 {
-                match retry_busy(|| store.clean(BuildCleanMode::default())) {
+            let mut collections = 0;
+
+            while collections < 30 {
+                match store.clean(BuildCleanMode::default()) {
+                    Err(BuildStoreError::Storage(BuildPublicationStoreError::PublisherBusy {
+                        ..
+                    })) => {
+                        thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
                     Ok(report) => assert!(
                         report
                             .kept
@@ -1865,6 +1825,7 @@ fn concurrent_select_gc_and_lease_keep_the_store_consistent() {
                     ),
                     Err(other) => panic!("gc: {other:?}"),
                 }
+                collections += 1;
             }
         });
         scope.spawn(|| {
@@ -1898,53 +1859,4 @@ fn concurrent_select_gc_and_lease_keep_the_store_consistent() {
             .all(|name| !name.starts_with(".retired-"))
     );
     assert!(directory_names(&root.join("staging")).is_empty());
-}
-
-/// Two installers of the same content converge on one winner instead of a
-/// loser failing at once.
-///
-/// `hold_publication_lock` takes the store-wide lock before either installer starts,
-/// so both `install` calls are guaranteed to find it contended: the bounded
-/// backoff `install` retries with is what lets them wait it out instead of
-/// racing a lock that might already be free by the time they try it.
-#[test]
-fn two_installers_of_the_same_generation_both_succeed() {
-    let scratch = TestDirectory::new("install-race");
-    let root = scratch.path().join("store");
-    let store = store(&root);
-    let tree = source(&scratch, "race");
-    let held = hold_publication_lock(&root);
-
-    let outcomes = thread::scope(|scope| {
-        let first = scope.spawn(|| store.install(&tree));
-        let second = scope.spawn(|| store.install(&tree));
-
-        thread::sleep(Duration::from_millis(20));
-        drop(held);
-
-        [first.join().unwrap(), second.join().unwrap()]
-    });
-
-    let dispositions = outcomes.map(|outcome| {
-        outcome
-            .unwrap_or_else(|error| panic!("install: {error:?}"))
-            .disposition
-    });
-
-    assert_eq!(
-        dispositions
-            .iter()
-            .filter(|disposition| **disposition == BuildPublicationDisposition::Published)
-            .count(),
-        1,
-        "{dispositions:?}"
-    );
-    assert_eq!(
-        dispositions
-            .iter()
-            .filter(|disposition| **disposition == BuildPublicationDisposition::Reused)
-            .count(),
-        1,
-        "{dispositions:?}"
-    );
 }

@@ -113,7 +113,7 @@ where
                 .try_publisher(
                     identity_validator(validator),
                     Acquisition::Lenient,
-                    LockWait::Immediate,
+                    LockWait::Refuse,
                 )
                 .map_err(publication_error)?,
         )
