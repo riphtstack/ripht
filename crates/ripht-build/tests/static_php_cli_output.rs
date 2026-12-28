@@ -1,7 +1,15 @@
 #![cfg(any(unix, windows))]
 
 use std::fs;
+#[cfg(unix)]
+use std::fs::{File, FileTimes};
 use std::path::Path;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
+use std::sync::mpsc;
+#[cfg(unix)]
+use std::thread;
 
 use ripht_build::{
     BuildSapi, PackageSourcePolicy, ResolvedArtifactKind, RuntimeRecipe, static_php_cli,
@@ -492,6 +500,45 @@ fn directory_backed_output_records_stable_tree_and_replay_archive_identities() {
         serde_json::to_value(first).unwrap()["representation"],
         "directory"
     );
+}
+
+/// A backup that puts back the times of a folder it has read moves the change time.
+#[cfg(unix)]
+#[test]
+fn output_is_read_while_another_program_puts_back_folder_times() {
+    let workspace = tempdir().unwrap();
+    fixture(workspace.path(), false);
+    let recipe = recipe(PackageSourcePolicy::SourceOnly);
+    let folders = ["", "buildroot", "downloads"].map(|folder| {
+        let folder = File::open(workspace.path().join(folder)).unwrap();
+        let metadata = folder.metadata().unwrap();
+        let times = FileTimes::new()
+            .set_accessed(metadata.accessed().unwrap())
+            .set_modified(metadata.modified().unwrap());
+
+        (folder, times)
+    });
+    let (started, running) = mpsc::channel();
+    let finished = AtomicBool::new(false);
+
+    let refused = thread::scope(|scope| {
+        scope.spawn(|| {
+            while !finished.load(Ordering::Relaxed) {
+                for (folder, times) in &folders {
+                    folder.set_times(*times).unwrap();
+                }
+                let _ = started.send(());
+            }
+        });
+        running.recv().unwrap();
+        let refused =
+            (0..50).find_map(|_| static_php_cli::read_output(&recipe, workspace.path()).err());
+        finished.store(true, Ordering::Relaxed);
+
+        refused
+    });
+
+    assert!(refused.is_none(), "{refused:?}");
 }
 
 #[test]
