@@ -87,18 +87,18 @@ jobs:
           cargo install --locked cargo-about --version "$CARGO_ABOUT_VERSION" --features cli
           cargo about generate --locked --manifest-path crates/ripht-cli/Cargo.toml about.hbs -o "$RUNNER_TEMP/rust.txt"
 
-      - name: Assemble the matching runtime generation
+      - name: Assemble the matching PHP build
         run: |
           store="$RUNNER_TEMP/release-runtime"
-          if ! result=$(target/release/ripht add "$RUNNER_TEMP/artifact" --ripht target/release/ripht --runtime-store "$store" --json); then
+          if ! result=$(target/release/ripht add "$RUNNER_TEMP/artifact" --ripht target/release/ripht --build-store "$store" --json); then
             printf '%s\n' "$result" >&2
             exit 1
           fi
-          generation=$(jq -er '.data.generation | select(type == "string" and test("^[0-9a-f]{64}$"))' <<< "$result")
-          echo "RIPHT_RELEASE_GENERATION=$store/generations/$generation" >> "$GITHUB_ENV"
+          build_id=$(jq -er '.data.build_id | select(type == "string" and test("^[0-9a-f]{64}$"))' <<< "$result")
+          echo "RIPHT_RELEASE_BUILD=$store/generations/$build_id" >> "$GITHUB_ENV"
 
       - name: Package
-        run: cargo xtask package-release --binary target/release/ripht --artifact "$RUNNER_TEMP/artifact" --runtime-generation "$RIPHT_RELEASE_GENERATION" --rust-notices "$RUNNER_TEMP/rust.txt" --output dist
+        run: cargo xtask package-release --binary target/release/ripht --artifact "$RUNNER_TEMP/artifact" --runtime-generation "$RIPHT_RELEASE_BUILD" --rust-notices "$RUNNER_TEMP/rust.txt" --output dist
 
       - name: Install Composer and PHPUnit
         run: .github/scripts/php-test-tools.sh
