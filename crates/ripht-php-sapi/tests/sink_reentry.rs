@@ -145,6 +145,42 @@ fn output_written_inside_a_write_that_panics_comes_before_the_next_step() {
     }
 }
 
+/// A fiber that left the sink's write would come back to it after another write
+/// had begun.
+#[test]
+fn an_error_handler_inside_a_sinks_write_cannot_switch_fibers() {
+    let directory = tempfile::tempdir().expect("script directory");
+    let sink = Recorder::default();
+    let calls = Rc::clone(&sink.calls);
+
+    Engine::execute_with_sink(
+        request(
+            &directory,
+            "<?php
+            set_error_handler(function () {
+                try { Fiber::suspend(); } catch (FiberError $error) { echo $error->getMessage(); }
+                return true;
+            });
+            $fiber = new Fiber(function () { echo 'one'; });
+            $fiber->start();
+            echo $fiber->isTerminated() ? 'ended' : 'suspended';",
+        ),
+        sink,
+    )
+    .expect("the request runs");
+
+    assert_eq!(
+        calls.take(),
+        [
+            "headers 200",
+            "write one",
+            "write Cannot switch fibers in current execution context",
+            "write ended",
+            "finish",
+        ]
+    );
+}
+
 #[test]
 fn a_response_finished_inside_a_sinks_write_ends_after_that_write() {
     assert_eq!(
