@@ -327,8 +327,8 @@ pub enum WorkerExit {
 pub(crate) enum StopReason {
     /// Its request ran past the request timeout.
     RequestTimeout,
-    /// The client left before its request completed.
-    ClientLeft,
+    /// The client closed the request before it completed.
+    ClientClosed,
     /// The host couldn't send its response on.
     ResponseRefused,
     /// It sent something the worker protocol doesn't allow.
@@ -340,9 +340,9 @@ pub(crate) enum StopReason {
     /// It waited longer for a request than one worker may.
     IdleTimeout,
     /// Its own request asked for a new worker.
-    AskedByPhp,
+    RequestedByPhp,
     /// It didn't confirm the trace selection.
-    TraceSelection,
+    TraceSelectionFailed,
     /// Its process ran, but its start failed.
     StartFailed,
     /// A roll replaces it.
@@ -356,14 +356,14 @@ impl StopReason {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::RequestTimeout => "request_timeout",
-            Self::ClientLeft => "client_left",
+            Self::ClientClosed => "client_closed",
             Self::ResponseRefused => "response_refused",
             Self::ProtocolError => "protocol_error",
             Self::MaxRequests => "max_requests",
             Self::MemoryLimit { .. } => "memory_limit",
             Self::IdleTimeout => "idle_timeout",
-            Self::AskedByPhp => "asked_by_php",
-            Self::TraceSelection => "trace_selection",
+            Self::RequestedByPhp => "requested_by_php",
+            Self::TraceSelectionFailed => "trace_selection_failed",
             Self::StartFailed => "start_failed",
             Self::Roll => "roll",
             Self::Shutdown => "shutdown",
@@ -377,12 +377,12 @@ impl StopReason {
             | Self::ResponseRefused
             | Self::ProtocolError
             | Self::MemoryLimit { .. }
-            | Self::TraceSelection
+            | Self::TraceSelectionFailed
             | Self::StartFailed => true,
-            Self::ClientLeft
+            Self::ClientClosed
             | Self::MaxRequests
             | Self::IdleTimeout
-            | Self::AskedByPhp
+            | Self::RequestedByPhp
             | Self::Roll
             | Self::Shutdown => false,
         }
@@ -393,15 +393,15 @@ impl StopReason {
     pub(crate) const fn exit(self) -> WorkerExit {
         match self {
             Self::RequestTimeout
-            | Self::ClientLeft
+            | Self::ClientClosed
             | Self::ResponseRefused
             | Self::ProtocolError
             | Self::StartFailed => WorkerExit::Crash,
             Self::MaxRequests
             | Self::MemoryLimit { .. }
             | Self::IdleTimeout
-            | Self::AskedByPhp
-            | Self::TraceSelection
+            | Self::RequestedByPhp
+            | Self::TraceSelectionFailed
             | Self::Roll
             | Self::Shutdown => WorkerExit::Recycled,
         }
@@ -722,7 +722,7 @@ impl<T> WorkerPool<T> {
         let slot = self.slot_mut(worker.slot_id())?;
 
         ensure_lease(slot, worker, request_id)?;
-        slot.stop_pending.get_or_insert(StopReason::AskedByPhp);
+        slot.stop_pending.get_or_insert(StopReason::RequestedByPhp);
 
         Ok(())
     }
@@ -997,7 +997,8 @@ impl<T> WorkerPool<T> {
                 Ok(ConfigurationFailureAction::Recycle)
             }
             WorkerState::Leased => {
-                slot.stop_pending.get_or_insert(StopReason::TraceSelection);
+                slot.stop_pending
+                    .get_or_insert(StopReason::TraceSelectionFailed);
                 Ok(ConfigurationFailureAction::Deferred)
             }
             WorkerState::Stopping | WorkerState::Unavailable => {
@@ -1911,7 +1912,7 @@ mod tests {
         );
         assert_eq!(
             pool.complete(identity, 7),
-            Ok(CompletionAction::Stop(StopReason::AskedByPhp))
+            Ok(CompletionAction::Stop(StopReason::RequestedByPhp))
         );
         assert_eq!(
             pool.status().next().expect("slot").state,
@@ -1991,7 +1992,7 @@ mod tests {
 
         assert_eq!(
             pool.complete(identity, 7),
-            Ok(CompletionAction::Stop(StopReason::AskedByPhp))
+            Ok(CompletionAction::Stop(StopReason::RequestedByPhp))
         );
         assert_eq!(
             pool.worker_exited(identity),

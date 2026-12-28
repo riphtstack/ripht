@@ -153,7 +153,7 @@ fn cancellation_records_state_before_coalesced_maintenance_wake() {
 
     drop(guard);
 
-    assert_eq!(*receiver.borrow(), Some(StopReason::ClientLeft));
+    assert_eq!(*receiver.borrow(), Some(StopReason::ClientClosed));
     assert_eq!(maintenance_rx.try_recv(), Ok(()));
 }
 

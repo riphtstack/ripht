@@ -1254,7 +1254,7 @@ where
                 operation,
                 expected: *identity,
                 grace: Duration::ZERO,
-                reason: Some(StopReason::TraceSelection),
+                reason: Some(StopReason::TraceSelectionFailed),
             };
             if let Err(error) = send_stop(intent, &self.slots, &mut self.stopping).await {
                 let _ = self.pool.stop_failed(*identity);
@@ -2041,7 +2041,7 @@ fn failure_reason(error: &RuntimeError, canceled: Option<StopReason>) -> Option<
         RuntimeError::RequestTimeout => Some(StopReason::RequestTimeout),
         RuntimeError::RequestCanceled => canceled,
         RuntimeError::ResponseReceiverClosed | RuntimeError::ControlReceiverClosed => {
-            Some(StopReason::ClientLeft)
+            Some(StopReason::ClientClosed)
         }
         RuntimeError::Protocol(_) => Some(StopReason::ProtocolError),
         RuntimeError::Cleanup { operation, .. } => failure_reason(operation, canceled),

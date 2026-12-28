@@ -1504,7 +1504,7 @@ impl CancellationGuard {
 impl Drop for CancellationGuard {
     fn drop(&mut self) {
         if self.armed {
-            cancel_request(&self.sender, StopReason::ClientLeft);
+            cancel_request(&self.sender, StopReason::ClientClosed);
             self.maintenance.notify();
         }
     }

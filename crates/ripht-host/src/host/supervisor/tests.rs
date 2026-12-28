@@ -2802,7 +2802,7 @@ async fn a_recycle_request_finishing_stops_the_worker_and_reports_the_recycle_ex
     assert_eq!(expected, identity);
     assert_eq!(
         stop_reason(&runtime.stopping, identity),
-        Some(StopReason::AskedByPhp)
+        Some(StopReason::RequestedByPhp)
     );
 
     runtime

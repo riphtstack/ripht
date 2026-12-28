@@ -1695,7 +1695,7 @@ async fn the_exit_line_of_a_worker_says_why_the_host_stopped_it() {
         wait_for_state(runtime, WorkerState::Leased).await;
         client.abort();
     });
-    assert_eq!(left.await, ["INFO worker 0 stopped reason=client_left"]);
+    assert_eq!(left.await, ["INFO worker 0 stopped reason=client_closed"]);
 
     let refused = exit_lines(1, pool(), "normal", async |runtime, _| {
         runtime
@@ -1727,7 +1727,10 @@ async fn the_exit_line_of_a_worker_says_why_the_host_stopped_it() {
             .await
             .expect("a request that asks for a new worker");
     });
-    assert_eq!(asked.await, ["INFO worker 0 stopped reason=asked_by_php"]);
+    assert_eq!(
+        asked.await,
+        ["INFO worker 0 stopped reason=requested_by_php"]
+    );
 
     let idle = pool().idle_timeout(Duration::from_millis(25));
     let idle = exit_lines(1, idle, "normal", async |_, _| {});
