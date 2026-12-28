@@ -45,8 +45,9 @@
 //! collects the same structured records:
 //!
 //! - **Declarations** ([`DeclarationRecord`], [`DeclarationKind`], [`DeclarationQuery`]): classes,
-//!   interfaces, traits, enums, functions, constants, class constants, methods, and properties,
-//!   each with its namespace, fully qualified name, and line/column span.
+//!   interfaces, traits, enums, functions, constants, class constants, methods, properties, and
+//!   enum cases, at any depth in the file, each with its namespace, fully qualified name, and
+//!   line/column span.
 //! - **Types** ([`TypeRecord`], [`TypeQuery`]): `abstract`, `final`, and `readonly` modifiers,
 //!   parent classes/interfaces (`extends`), implemented interfaces (`implements`), used traits,
 //!   PHP attributes, and declared member names.
@@ -131,16 +132,14 @@ use std::path::Path;
 use mago_allocator::LocalArena;
 use mago_database::file::File;
 use mago_span::{HasSpan, Span};
-use mago_syntax::cst::{
-    ClassLikeMember, Constant, Enum, Function, Method, Modifier, Namespace, Program, Property,
-    PropertyItem, Statement, Trait,
-};
+use mago_syntax::cst::Program;
 use mago_syntax::lexer::Lexer;
 use mago_syntax::parser::parse_file;
 use mago_syntax::settings::LexerSettings;
 use mago_syntax_core::input::Input;
 use serde::Serialize;
 
+mod collector;
 mod engine;
 mod error;
 mod inline;
@@ -148,12 +147,12 @@ mod names;
 mod policy;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod project;
-mod projection;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod query;
 mod records;
 mod request;
 mod source_facts;
+mod type_syntax;
 
 pub use engine::{JsonSourceAdapter, SourceEngine, SourceEngineBuilder};
 pub use error::{InvalidRootReason, SourceError, SourceInputError};
@@ -175,8 +174,6 @@ pub use request::{
     TypeQuery,
 };
 
-use names::{Names, identifier_name, local_name, member_name};
-
 const INLINE_PREFIX: &str = "<?php\n";
 const DEFAULT_INLINE_NAME: &str = "ripht://source.php";
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -192,12 +189,6 @@ struct SourceMap {
     lines: Vec<u32>,
     prefix_len: u32,
     wrapped: bool,
-}
-
-#[derive(Clone, Default)]
-struct DeclarationContext {
-    namespace: Option<String>,
-    declaring_type: Option<String>,
 }
 
 fn parse_source_bytes(
@@ -315,11 +306,7 @@ fn parse_file_payload_record(
             .collect(),
     );
 
-    let declarations = collect_declarations(source, program);
-    let types = collect_types(source, program);
-
-    let (nodes, references) = projection::collect_search_projection(source, program);
-    let source_facts = source_facts::collect_source_facts(source, program, fact_policy);
+    let collected = collector::collect(source, program, fact_policy);
 
     ParsePayload {
         meta: SourceMetadata::source(source_fingerprint(source.map.original.as_slice())),
@@ -332,11 +319,11 @@ fn parse_file_payload_record(
         has_errors: program.has_errors() || !errors.is_empty(),
         errors,
         tokens,
-        declarations,
-        types,
-        nodes,
-        references,
-        source_facts,
+        declarations: collected.declarations,
+        types: collected.types,
+        nodes: collected.nodes,
+        references: collected.references,
+        source_facts: collected.source_facts,
     }
 }
 
@@ -525,629 +512,6 @@ fn collect_tokens(source: &AnalysisSource) -> (Vec<TokenRecord>, Vec<ParseErrorR
     }
 
     (tokens, errors)
-}
-
-fn collect_declarations(source: &AnalysisSource, program: &Program<'_>) -> Vec<DeclarationRecord> {
-    let mut declarations = Vec::new();
-    collect_statement_declarations(
-        source,
-        &DeclarationContext::default(),
-        program.statements.as_slice(),
-        &mut declarations,
-    );
-    declarations
-}
-
-fn collect_statement_declarations(
-    source: &AnalysisSource,
-    context: &DeclarationContext,
-    statements: &[Statement<'_>],
-    declarations: &mut Vec<DeclarationRecord>,
-) {
-    for statement in statements {
-        match statement {
-            Statement::Namespace(namespace) => {
-                collect_namespace_declarations(source, namespace, declarations)
-            }
-            Statement::Class(class) => {
-                let name = local_name(&class.name);
-
-                let fqn = qualified_name(context.namespace.as_deref(), &name);
-
-                declarations.push(declaration(
-                    source,
-                    DeclarationKind::Class,
-                    &name,
-                    context.namespace.clone(),
-                    None,
-                    fqn.clone(),
-                    class.span(),
-                    class.name.span(),
-                ));
-
-                collect_member_declarations(
-                    source,
-                    &context.for_type(fqn),
-                    class.members.as_slice(),
-                    declarations,
-                );
-            }
-            Statement::Interface(interface) => {
-                let name = local_name(&interface.name);
-
-                let fqn = qualified_name(context.namespace.as_deref(), &name);
-
-                declarations.push(declaration(
-                    source,
-                    DeclarationKind::Interface,
-                    &name,
-                    context.namespace.clone(),
-                    None,
-                    fqn.clone(),
-                    interface.span(),
-                    interface.name.span(),
-                ));
-
-                collect_member_declarations(
-                    source,
-                    &context.for_type(fqn),
-                    interface.members.as_slice(),
-                    declarations,
-                );
-            }
-            Statement::Trait(r#trait) => {
-                collect_trait_declarations(source, r#trait, context, declarations)
-            }
-            Statement::Enum(r#enum) => {
-                collect_enum_declarations(source, r#enum, context, declarations)
-            }
-            Statement::Function(function) => {
-                collect_function_declaration(source, function, context, declarations)
-            }
-            Statement::Constant(constant) => {
-                collect_constant_declarations(source, constant, context, declarations)
-            }
-            _ => {}
-        }
-    }
-}
-
-fn collect_namespace_declarations(
-    source: &AnalysisSource,
-    namespace: &Namespace<'_>,
-    declarations: &mut Vec<DeclarationRecord>,
-) {
-    let context = DeclarationContext {
-        namespace: namespace.name.as_ref().map(identifier_name),
-        declaring_type: None,
-    };
-
-    collect_statement_declarations(
-        source,
-        &context,
-        namespace.statements().as_slice(),
-        declarations,
-    );
-}
-
-fn collect_types(source: &AnalysisSource, program: &Program<'_>) -> Vec<TypeRecord> {
-    let mut types = Vec::new();
-    collect_statement_types(
-        source,
-        &Names::new(None, program.statements.as_slice()),
-        program.statements.as_slice(),
-        &mut types,
-    );
-    types
-}
-
-fn collect_statement_types(
-    source: &AnalysisSource,
-    context: &Names,
-    statements: &[Statement<'_>],
-    types: &mut Vec<TypeRecord>,
-) {
-    for statement in statements {
-        match statement {
-            Statement::Namespace(namespace) => collect_namespace_types(source, namespace, types),
-            Statement::Class(class) => {
-                let name = local_name(&class.name);
-                let fqn = qualified_name(context.namespace.as_deref(), &name);
-                let members = collect_type_members(context, class.members.as_slice());
-
-                types.push(type_record(
-                    source,
-                    TypeKind::Class,
-                    &name,
-                    context.namespace.clone(),
-                    fqn,
-                    class.span(),
-                    class.name.span(),
-                    class.modifiers.as_slice(),
-                    class
-                        .extends
-                        .as_ref()
-                        .map(|extends| {
-                            extends
-                                .types
-                                .iter()
-                                .map(|name| context.class(name))
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    class
-                        .implements
-                        .as_ref()
-                        .map(|implements| {
-                            implements
-                                .types
-                                .iter()
-                                .map(|name| context.class(name))
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    members.traits,
-                    collect_attribute_names(context, class.attribute_lists.as_slice()),
-                    members.methods,
-                    members.properties,
-                    members.constants,
-                ));
-            }
-            Statement::Interface(interface) => {
-                let name = local_name(&interface.name);
-                let fqn = qualified_name(context.namespace.as_deref(), &name);
-                let members = collect_type_members(context, interface.members.as_slice());
-
-                types.push(type_record(
-                    source,
-                    TypeKind::Interface,
-                    &name,
-                    context.namespace.clone(),
-                    fqn,
-                    interface.span(),
-                    interface.name.span(),
-                    &[],
-                    interface
-                        .extends
-                        .as_ref()
-                        .map(|extends| {
-                            extends
-                                .types
-                                .iter()
-                                .map(|name| context.class(name))
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    Vec::new(),
-                    members.traits,
-                    collect_attribute_names(context, interface.attribute_lists.as_slice()),
-                    members.methods,
-                    members.properties,
-                    members.constants,
-                ));
-            }
-            Statement::Trait(r#trait) => {
-                let name = local_name(&r#trait.name);
-                let fqn = qualified_name(context.namespace.as_deref(), &name);
-                let members = collect_type_members(context, r#trait.members.as_slice());
-
-                types.push(type_record(
-                    source,
-                    TypeKind::Trait,
-                    &name,
-                    context.namespace.clone(),
-                    fqn,
-                    r#trait.span(),
-                    r#trait.name.span(),
-                    &[],
-                    Vec::new(),
-                    Vec::new(),
-                    members.traits,
-                    collect_attribute_names(context, r#trait.attribute_lists.as_slice()),
-                    members.methods,
-                    members.properties,
-                    members.constants,
-                ));
-            }
-            Statement::Enum(r#enum) => {
-                let name = local_name(&r#enum.name);
-                let fqn = qualified_name(context.namespace.as_deref(), &name);
-                let members = collect_type_members(context, r#enum.members.as_slice());
-
-                types.push(type_record(
-                    source,
-                    TypeKind::Enum,
-                    &name,
-                    context.namespace.clone(),
-                    fqn,
-                    r#enum.span(),
-                    r#enum.name.span(),
-                    &[],
-                    Vec::new(),
-                    Vec::new(),
-                    members.traits,
-                    collect_attribute_names(context, r#enum.attribute_lists.as_slice()),
-                    members.methods,
-                    members.properties,
-                    members.constants,
-                ));
-            }
-            _ => {}
-        }
-    }
-}
-
-fn collect_namespace_types(
-    source: &AnalysisSource,
-    namespace: &Namespace<'_>,
-    types: &mut Vec<TypeRecord>,
-) {
-    let statements = namespace.statements();
-    let context = Names::new(
-        namespace.name.as_ref().map(identifier_name),
-        statements.as_slice(),
-    );
-
-    collect_statement_types(source, &context, statements.as_slice(), types);
-}
-
-#[derive(Default)]
-struct TypeMembers {
-    traits: Vec<String>,
-    methods: Vec<String>,
-    properties: Vec<String>,
-    constants: Vec<String>,
-}
-
-fn collect_type_members(context: &Names, members: &[ClassLikeMember<'_>]) -> TypeMembers {
-    let mut collected = TypeMembers::default();
-
-    for member in members {
-        match member {
-            ClassLikeMember::TraitUse(trait_use) => {
-                collected
-                    .traits
-                    .extend(trait_use.trait_names.iter().map(|name| context.class(name)));
-            }
-            ClassLikeMember::Method(method) => {
-                collected.methods.push(local_name(&method.name));
-            }
-            ClassLikeMember::Property(property) => match property {
-                Property::Plain(plain) => {
-                    collected
-                        .properties
-                        .extend(plain.items.iter().map(type_property_item_name));
-                }
-                Property::Hooked(hooked) => {
-                    collected
-                        .properties
-                        .push(type_property_item_name(&hooked.item));
-                }
-            },
-            ClassLikeMember::Constant(constant) => {
-                collected
-                    .constants
-                    .extend(constant.items.iter().map(|item| local_name(&item.name)));
-            }
-            ClassLikeMember::EnumCase(enum_case) => {
-                collected.constants.push(local_name(enum_case.item.name()));
-            }
-        }
-    }
-
-    collected.traits.sort();
-    collected.methods.sort();
-    collected.properties.sort();
-    collected.constants.sort();
-
-    collected
-}
-
-fn type_property_item_name(item: &PropertyItem<'_>) -> String {
-    let variable = match item {
-        PropertyItem::Abstract(item) => &item.variable,
-        PropertyItem::Concrete(item) => &item.variable,
-    };
-
-    String::from_utf8_lossy(variable.name).into_owned()
-}
-
-fn collect_attribute_names(
-    context: &Names,
-    attribute_lists: &[mago_syntax::cst::AttributeList<'_>],
-) -> Vec<String> {
-    let mut attributes = attribute_lists
-        .iter()
-        .flat_map(|list| list.attributes.iter())
-        .map(|attribute| context.class(&attribute.name))
-        .collect::<Vec<_>>();
-    attributes.sort();
-    attributes
-}
-
-#[allow(clippy::too_many_arguments)]
-fn type_record(
-    source: &AnalysisSource,
-    kind: TypeKind,
-    name: &str,
-    namespace: Option<String>,
-    fqn: String,
-    span: Span,
-    name_span: Span,
-    modifiers: &[Modifier<'_>],
-    extends: Vec<String>,
-    implements: Vec<String>,
-    traits: Vec<String>,
-    attributes: Vec<String>,
-    methods: Vec<String>,
-    properties: Vec<String>,
-    constants: Vec<String>,
-) -> TypeRecord {
-    TypeRecord {
-        kind,
-        name: name.to_string(),
-        namespace,
-        fqn,
-        span: source.map.span_record(span),
-        name_span: source.map.span_record(name_span),
-        is_abstract: modifiers.iter().any(Modifier::is_abstract),
-        is_final: modifiers.iter().any(Modifier::is_final),
-        is_readonly: modifiers.iter().any(Modifier::is_readonly),
-        extends,
-        implements,
-        traits,
-        attributes,
-        methods,
-        properties,
-        constants,
-        file: None,
-    }
-}
-
-fn collect_trait_declarations(
-    source: &AnalysisSource,
-    r#trait: &Trait<'_>,
-    context: &DeclarationContext,
-    declarations: &mut Vec<DeclarationRecord>,
-) {
-    let name = local_name(&r#trait.name);
-
-    let fqn = qualified_name(context.namespace.as_deref(), &name);
-
-    declarations.push(declaration(
-        source,
-        DeclarationKind::Trait,
-        &name,
-        context.namespace.clone(),
-        None,
-        fqn.clone(),
-        r#trait.span(),
-        r#trait.name.span(),
-    ));
-
-    collect_member_declarations(
-        source,
-        &context.for_type(fqn),
-        r#trait.members.as_slice(),
-        declarations,
-    );
-}
-
-fn collect_enum_declarations(
-    source: &AnalysisSource,
-    r#enum: &Enum<'_>,
-    context: &DeclarationContext,
-    declarations: &mut Vec<DeclarationRecord>,
-) {
-    let name = local_name(&r#enum.name);
-
-    let fqn = qualified_name(context.namespace.as_deref(), &name);
-
-    declarations.push(declaration(
-        source,
-        DeclarationKind::Enum,
-        &name,
-        context.namespace.clone(),
-        None,
-        fqn.clone(),
-        r#enum.span(),
-        r#enum.name.span(),
-    ));
-
-    collect_member_declarations(
-        source,
-        &context.for_type(fqn),
-        r#enum.members.as_slice(),
-        declarations,
-    );
-}
-
-fn collect_function_declaration(
-    source: &AnalysisSource,
-    function: &Function<'_>,
-    context: &DeclarationContext,
-    declarations: &mut Vec<DeclarationRecord>,
-) {
-    let name = local_name(&function.name);
-    declarations.push(declaration(
-        source,
-        DeclarationKind::Function,
-        &name,
-        context.namespace.clone(),
-        None,
-        qualified_name(context.namespace.as_deref(), &name),
-        function.span(),
-        function.name.span(),
-    ));
-}
-
-fn collect_constant_declarations(
-    source: &AnalysisSource,
-    constant: &Constant<'_>,
-    context: &DeclarationContext,
-    declarations: &mut Vec<DeclarationRecord>,
-) {
-    for item in &constant.items {
-        let name = local_name(&item.name);
-        declarations.push(declaration(
-            source,
-            DeclarationKind::Constant,
-            &name,
-            context.namespace.clone(),
-            None,
-            qualified_name(context.namespace.as_deref(), &name),
-            item.span(),
-            item.name.span(),
-        ));
-    }
-}
-
-fn collect_member_declarations(
-    source: &AnalysisSource,
-    context: &DeclarationContext,
-    members: &[ClassLikeMember<'_>],
-    declarations: &mut Vec<DeclarationRecord>,
-) {
-    let Some(declaring_type) = context.declaring_type.as_deref() else {
-        return;
-    };
-
-    for member in members {
-        match member {
-            ClassLikeMember::Method(method) => {
-                collect_method_declaration(source, context, method, declarations)
-            }
-            ClassLikeMember::Property(property) => {
-                collect_property_declarations(source, context, property, declarations)
-            }
-            ClassLikeMember::Constant(constant) => {
-                for item in &constant.items {
-                    let name = local_name(&item.name);
-                    declarations.push(declaration(
-                        source,
-                        DeclarationKind::ClassConstant,
-                        &name,
-                        context.namespace.clone(),
-                        Some(declaring_type.to_string()),
-                        member_name(declaring_type, &name),
-                        item.span(),
-                        item.name.span(),
-                    ));
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn collect_method_declaration(
-    source: &AnalysisSource,
-    context: &DeclarationContext,
-    method: &Method<'_>,
-    declarations: &mut Vec<DeclarationRecord>,
-) {
-    let Some(declaring_type) = context.declaring_type.as_deref() else {
-        return;
-    };
-
-    let name = local_name(&method.name);
-
-    declarations.push(declaration(
-        source,
-        DeclarationKind::Method,
-        &name,
-        context.namespace.clone(),
-        Some(declaring_type.to_string()),
-        member_name(declaring_type, &name),
-        method.span(),
-        method.name.span(),
-    ));
-}
-
-fn collect_property_declarations(
-    source: &AnalysisSource,
-    context: &DeclarationContext,
-    property: &Property<'_>,
-    declarations: &mut Vec<DeclarationRecord>,
-) {
-    match property {
-        Property::Plain(plain) => {
-            for item in &plain.items {
-                collect_property_item(source, context, item, declarations);
-            }
-        }
-        Property::Hooked(hooked) => {
-            collect_property_item(source, context, &hooked.item, declarations)
-        }
-    }
-}
-
-fn collect_property_item(
-    source: &AnalysisSource,
-    context: &DeclarationContext,
-    item: &PropertyItem<'_>,
-    declarations: &mut Vec<DeclarationRecord>,
-) {
-    let Some(declaring_type) = context.declaring_type.as_deref() else {
-        return;
-    };
-
-    let variable = match item {
-        PropertyItem::Abstract(item) => &item.variable,
-        PropertyItem::Concrete(item) => &item.variable,
-    };
-
-    let name = String::from_utf8_lossy(variable.name).into_owned();
-
-    declarations.push(declaration(
-        source,
-        DeclarationKind::Property,
-        &name,
-        context.namespace.clone(),
-        Some(declaring_type.to_string()),
-        member_name(declaring_type, &name),
-        item.span(),
-        variable.span(),
-    ));
-}
-
-#[allow(clippy::too_many_arguments)]
-fn declaration(
-    source: &AnalysisSource,
-    kind: DeclarationKind,
-    name: &str,
-    namespace: Option<String>,
-    declaring_type: Option<String>,
-    fqn: String,
-    span: Span,
-    name_span: Span,
-) -> DeclarationRecord {
-    DeclarationRecord {
-        kind,
-        name: name.to_string(),
-        namespace,
-        declaring_type,
-        fqn,
-        span: source.map.span_record(span),
-        name_span: source.map.span_record(name_span),
-        file: None,
-    }
-}
-
-fn qualified_name(namespace: Option<&str>, name: &str) -> String {
-    match namespace {
-        Some(namespace) if !namespace.is_empty() => format!("{namespace}\\{name}"),
-        _ => name.to_string(),
-    }
-}
-
-impl DeclarationContext {
-    fn for_type(&self, declaring_type: String) -> Self {
-        Self {
-            namespace: self.namespace.clone(),
-            declaring_type: Some(declaring_type),
-        }
-    }
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

@@ -135,7 +135,7 @@ pub enum SourceRequest {
 ///
 /// Valid `kind` values match [`DeclarationKind::as_str`](crate::DeclarationKind::as_str):
 /// `"class"`, `"interface"`, `"trait"`, `"enum"`, `"function"`, `"constant"`,
-/// `"class-constant"`, `"method"`, and `"property"`.
+/// `"class-constant"`, `"method"`, `"property"`, and `"enum-case"`.
 ///
 /// # Example
 ///

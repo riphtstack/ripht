@@ -168,6 +168,33 @@ impl TypeKind {
             Self::Enum => "enum",
         }
     }
+
+    pub(crate) const fn declaration(self) -> DeclarationKind {
+        match self {
+            Self::Class => DeclarationKind::Class,
+            Self::Interface => DeclarationKind::Interface,
+            Self::Trait => DeclarationKind::Trait,
+            Self::Enum => DeclarationKind::Enum,
+        }
+    }
+
+    pub(crate) const fn node(self) -> CodeNodeKind {
+        match self {
+            Self::Class => CodeNodeKind::Class,
+            Self::Interface => CodeNodeKind::Interface,
+            Self::Trait => CodeNodeKind::Trait,
+            Self::Enum => CodeNodeKind::Enum,
+        }
+    }
+
+    pub(crate) const fn fact_target(self) -> TargetKind {
+        match self {
+            Self::Class => TargetKind::Class,
+            Self::Interface => TargetKind::Interface,
+            Self::Trait => TargetKind::Trait,
+            Self::Enum => TargetKind::Enum,
+        }
+    }
 }
 
 /// Kind of structural PHP syntax node.
@@ -413,8 +440,11 @@ pub enum DeclarationKind {
     ClassConstant,
     /// A method declared inside a class, interface, trait, or enum (`"method"`).
     Method,
-    /// A property declared inside a class, interface, trait, or enum (`"property"`).
+    /// A property declared inside a class, interface, trait, or enum, or by a constructor
+    /// parameter with a modifier or a hook (`"property"`).
     Property,
+    /// A `case` of an enum (`"enum-case"`).
+    EnumCase,
 }
 
 impl DeclarationKind {
@@ -431,6 +461,7 @@ impl DeclarationKind {
             Self::ClassConstant => "class-constant",
             Self::Method => "method",
             Self::Property => "property",
+            Self::EnumCase => "enum-case",
         }
     }
 }
@@ -441,7 +472,12 @@ impl std::fmt::Display for DeclarationKind {
     }
 }
 
-/// A declared PHP class, interface, trait, enum, function, constant, method, or property.
+/// A declared PHP class, interface, trait, enum, function, constant, method, property, or enum
+/// case, at any depth in the file.
+///
+/// An anonymous class has the name PHP gives it: `App\Base@anonymous` after the class it extends
+/// or the first interface it implements, and `class@anonymous` without either. Several of them can
+/// share a name, so tell them apart by `span`.
 #[derive(Clone, Debug, Serialize)]
 pub struct DeclarationRecord {
     /// Declaration kind (for example, [`DeclarationKind::Class`] or [`DeclarationKind::Method`]).
@@ -450,15 +486,16 @@ pub struct DeclarationRecord {
     pub name: String,
     /// Enclosing namespace without a leading `\`, or `None` in the global namespace.
     pub namespace: Option<String>,
-    /// Fully qualified enclosing type for methods, properties, and class constants (for example,
-    /// `"App\\Greeter"`), or `None` for top-level declarations.
+    /// Fully qualified enclosing type for methods, properties, class constants, and enum cases (for
+    /// example, `"App\\Greeter"`), or `None` for every other declaration.
     pub declaring_type: Option<String>,
     /// Fully qualified name without a leading `\` (for example, `"App\\Greeter"` or
     /// `"App\\Greeter::greet"`).
     pub fqn: String,
     /// Span covering the full declaration.
     pub span: SpanRecord,
-    /// Span covering only the declared identifier (or property variable).
+    /// Span covering only the declared identifier (or property variable), or the `class` keyword of
+    /// an anonymous class.
     pub name_span: SpanRecord,
     /// Project-relative file path when the record came from a project index; `None` for
     /// single-source parses.
@@ -492,7 +529,7 @@ pub struct TypeRecord {
     pub fqn: String,
     /// Span covering the full type declaration.
     pub span: SpanRecord,
-    /// Span covering only the type's identifier.
+    /// Span covering only the type's identifier, or the `class` keyword of an anonymous class.
     pub name_span: SpanRecord,
     /// `true` if declared with the `abstract` modifier.
     pub is_abstract: bool,
@@ -510,8 +547,8 @@ pub struct TypeRecord {
     pub attributes: Vec<String>,
     /// Names of methods declared directly on this type.
     pub methods: Vec<String>,
-    /// Names of properties declared directly on this type (including leading `$`, such as
-    /// `"$id"`).
+    /// Names of properties declared directly on this type, promoted constructor parameters
+    /// included (with the leading `$`, such as `"$id"`).
     pub properties: Vec<String>,
     /// Names of class constants declared directly on this type, plus enum case names for enums.
     pub constants: Vec<String>,

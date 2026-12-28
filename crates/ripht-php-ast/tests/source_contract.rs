@@ -125,6 +125,188 @@ fn class_names_resolve_as_in_php() {
     assert_eq!(last.attributes, ["App\\Tag"]);
 }
 
+fn declared(source: &str) -> Vec<(DeclarationKind, String)> {
+    engine()
+        .parse(source.as_bytes(), Some("demo.php"))
+        .declarations
+        .into_iter()
+        .map(|record| (record.kind, record.fqn))
+        .collect()
+}
+
+#[test]
+fn declarations_inside_blocks_and_bodies_are_found() {
+    use DeclarationKind::{Class, Constant, Function, Interface, Method};
+
+    let found = declared(
+        r#"<?php
+        namespace App;
+        if (!function_exists('App\helper')) {
+            function helper(): void {}
+            interface InIf {}
+        }
+        { function in_block(): void {} }
+        const LIMIT = 1;
+        function outer(): void {
+            function inner(): void {}
+            class InFunction {}
+        }
+        class Model {
+            public function run(): void { function in_method(): void {} }
+        }
+        "#,
+    );
+
+    assert_eq!(
+        found,
+        [
+            (Function, "App\\helper"),
+            (Interface, "App\\InIf"),
+            (Function, "App\\in_block"),
+            (Constant, "App\\LIMIT"),
+            (Function, "App\\outer"),
+            (Function, "App\\inner"),
+            (Class, "App\\InFunction"),
+            (Class, "App\\Model"),
+            (Method, "App\\Model::run"),
+            (Function, "App\\in_method"),
+        ]
+        .map(|(kind, fqn)| (kind, fqn.to_string()))
+    );
+}
+
+#[test]
+fn promoted_constructor_parameters_are_properties() {
+    let engine = SourceEngine::builder()
+        .worker_count(NonZeroUsize::MIN)
+        .fact_policy(SourceFactPolicy::default().injection_attribute("Inject"))
+        .build()
+        .expect("build source engine");
+    let payload = engine.parse(
+        br#"<?php
+        class Model {
+            public function __construct(
+                #[Inject] private string $name,
+                readonly int $id,
+                public private(set) int $count,
+                protected(set) int $limit,
+                string $hooked { set => $value; },
+                string $plain = '',
+            ) {}
+        }"#,
+        Some("model.php"),
+    );
+    let properties = payload
+        .declarations
+        .iter()
+        .filter(|record| record.kind == DeclarationKind::Property)
+        .map(|record| record.fqn.as_str())
+        .collect::<Vec<_>>();
+    let facts = payload
+        .source_facts
+        .iter()
+        .map(|fact| (fact.kind, fact.target_kind, fact.target_name.as_str()))
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        properties,
+        [
+            "Model::$name",
+            "Model::$id",
+            "Model::$count",
+            "Model::$limit",
+            "Model::$hooked",
+        ]
+    );
+    assert_eq!(
+        payload.types[0].properties,
+        ["$count", "$hooked", "$id", "$limit", "$name"]
+    );
+    assert_eq!(
+        facts,
+        [
+            (
+                SourceFactKind::Attribute,
+                TargetKind::Parameter,
+                "Model::__construct"
+            ),
+            (
+                SourceFactKind::Attribute,
+                TargetKind::Property,
+                "Model::$name"
+            ),
+            (
+                SourceFactKind::InjectProperty,
+                TargetKind::Property,
+                "Model::$name"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn enum_cases_and_interfaces_are_recorded() {
+    let payload = engine().parse(
+        b"<?php namespace App; enum Suit: string implements HasLabel { case Hearts = 'h'; const Wild = self::Hearts; }",
+        Some("suit.php"),
+    );
+    let case = payload
+        .declarations
+        .iter()
+        .find(|record| record.fqn == "App\\Suit::Hearts")
+        .expect("enum case");
+
+    assert_eq!(case.kind.as_str(), "enum-case");
+    assert_eq!(case.declaring_type.as_deref(), Some("App\\Suit"));
+    assert_eq!(payload.types[0].implements, ["App\\HasLabel"]);
+    assert_eq!(payload.types[0].constants, ["Hearts", "Wild"]);
+}
+
+#[test]
+fn anonymous_classes_have_the_name_php_gives_them() {
+    let payload = engine().parse(
+        br#"<?php
+        namespace App;
+        return [
+            new class($outer->value) { public function up(): void { run(); } },
+            new class extends Migration implements Reversible {},
+            new class implements Reversible, \Countable {},
+        ];"#,
+        Some("migration.php"),
+    );
+    let types = payload
+        .types
+        .iter()
+        .map(|record| (record.fqn.as_str(), record.implements.len()))
+        .collect::<Vec<_>>();
+    let context_of = |name: &str| {
+        let reference = payload
+            .references
+            .iter()
+            .find(|reference| reference.name == name)
+            .expect(name);
+        reference.context.as_deref()
+    };
+    let up = payload
+        .nodes
+        .iter()
+        .find(|node| node.kind == CodeNodeKind::Method)
+        .expect("method node");
+
+    assert_eq!(
+        types,
+        [
+            ("class@anonymous", 0),
+            ("App\\Migration@anonymous", 1),
+            ("App\\Reversible@anonymous", 2),
+        ]
+    );
+    assert_eq!(payload.types[0].methods, ["up"]);
+    assert_eq!(up.context.as_deref(), Some("class@anonymous"));
+    assert_eq!(context_of("run"), Some("class@anonymous::up"));
+    assert_eq!(context_of("value"), None);
+}
+
 #[test]
 fn projection_records_calls_accesses_and_receivers() {
     let payload = engine().parse(

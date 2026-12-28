@@ -398,7 +398,7 @@ impl ProjectIndex {
     }
 
     /// Returns all declarations across every indexed file (classes, interfaces, traits, enums,
-    /// functions, constants, class constants, methods, and properties).
+    /// functions, constants, class constants, methods, properties, and enum cases).
     pub fn declarations(&self) -> &[DeclarationRecord] {
         &self.0.declarations
     }
