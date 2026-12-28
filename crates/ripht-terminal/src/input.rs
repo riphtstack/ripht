@@ -169,16 +169,23 @@ impl TerminalInputWaker {
     /// return [`TerminalInputWait::Woken`].
     ///
     /// If the terminal thread is not currently inside `wait`, the next `wait`
-    /// call wakes immediately.
+    /// call wakes immediately. Any number of calls before it count as one wake.
     ///
     /// # Errors
     ///
     /// Returns [`TerminalInputError::Backend`] if the platform wake primitive
     /// fails.
     pub fn wake(&self) -> Result<(), TerminalInputError> {
-        self.woken.store(true, Ordering::Release);
+        // One wake is enough, and the poll fails when too many are waiting.
+        if self.woken.swap(true, Ordering::Release) {
+            return Ok(());
+        }
 
-        self.poll.wake().map_err(Into::into)
+        self.poll.wake().map_err(|error| {
+            self.woken.store(false, Ordering::Release);
+
+            error.into()
+        })
     }
 }
 

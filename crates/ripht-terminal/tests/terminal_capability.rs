@@ -545,6 +545,16 @@ fn a_passed_deadline_still_reports_a_wake_and_waiting_input() -> io::Result<()> 
 }
 
 #[test]
+fn many_wakes_before_a_wait_count_as_one() -> io::Result<()> {
+    let mut fixture = PtyChild::spawn("many-wakes", 24, 80)?;
+
+    fixture.wait_for("WAITS [Woken, Deadline]")?;
+    assert!(fixture.wait_for_exit()?.success());
+
+    Ok(())
+}
+
+#[test]
 fn normal_error_and_panic_restore_the_terminal() -> io::Result<()> {
     for mode in ["normal", "error", "panic"] {
         let mut fixture = PtyChild::spawn(mode, 24, 80)?;
@@ -662,6 +672,7 @@ fn run_fixture(mode: &str) -> io::Result<()> {
         "probe" => probe(),
         "events" => events(),
         "passed-deadline" => passed_deadline(),
+        "many-wakes" => many_wakes(),
         "normal" => exit_path(ExitPath::Normal),
         "error" => exit_path(ExitPath::Error),
         "panic" => exit_path(ExitPath::Panic),
@@ -807,6 +818,20 @@ fn passed_deadline() -> io::Result<()> {
             _ => thread::sleep(Duration::from_millis(5)),
         }
     }
+}
+
+fn many_wakes() -> io::Result<()> {
+    let mut input = configured_input()?;
+    let waker = input.waker();
+
+    for _ in 0..10_000 {
+        waker.wake().map_err(io::Error::other)?;
+    }
+
+    let mut wait = || input.wait(Some(Instant::now())).map_err(io::Error::other);
+
+    println!("WAITS {:?}", [wait()?, wait()?]);
+    io::stdout().flush()
 }
 
 fn configured_input() -> io::Result<TerminalInput> {

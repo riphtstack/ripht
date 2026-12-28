@@ -315,6 +315,7 @@ fn prove_input_events_and_resize(
         TerminalInputWait::Event(TerminalEvent::Key(_))
     ));
     input.waker().wake().map_err(io::Error::other)?;
+    input.waker().wake().map_err(io::Error::other)?;
     assert_eq!(
         input.wait(Some(Instant::now())).map_err(io::Error::other)?,
         TerminalInputWait::Woken
