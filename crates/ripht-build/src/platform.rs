@@ -622,7 +622,7 @@ fn hash_sdk_directory(
                     path: child,
                 });
             }
-            hashed.push((child, cap_snapshot(&before)));
+            hashed.push((child, expected));
         } else if before.is_file() && !before.is_symlink() {
             hasher.update(b"file");
             let mut options = CapOpenOptions::new();

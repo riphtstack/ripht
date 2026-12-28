@@ -29,6 +29,7 @@ use crate::build_contract::{PHP_VERSION_HEADER, php_include_dir, php_version_id}
 /// ```
 pub const PHP_SECURITY_FLOOR: [(&str, &str); 3] =
     [("8.4", "8.4.29"), ("8.5", "8.5.14"), ("8.6", "8.6.1")];
+
 /// Parsed PHP release number, ordered the same way `php-src` orders release
 /// tags.
 ///

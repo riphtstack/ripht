@@ -109,7 +109,8 @@ impl ExtensionInputs {
     ///
     /// Trims surrounding whitespace and lowercases every input. Composer's
     /// `ext-` prefix is stripped from [`composer_required`](Self::composer_required)
-    /// entries, where `ext-zend-opcache` names `opcache`, and rejected in [`baseline`](Self::baseline) and
+    /// entries, where `ext-zend-opcache` names `opcache`, and rejected in
+    /// [`baseline`](Self::baseline) and
     /// [`explicit_additions`](Self::explicit_additions). Returns extensions
     /// sorted alphabetically by canonical name, with each extension's
     /// [`ExtensionSource`] list sorted in enum order.
