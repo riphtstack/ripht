@@ -1762,8 +1762,9 @@ mod tests {
     fn link_file(target: &str, link: &Path) {
         #[cfg(unix)]
         std::os::unix::fs::symlink(target, link).expect("file link");
+        // Windows follows no link whose target is written with `/`.
         #[cfg(windows)]
-        std::os::windows::fs::symlink_file(target, link).expect("file link");
+        std::os::windows::fs::symlink_file(target.replace('/', r"\"), link).expect("file link");
     }
 
     const MODES: [ServeMode; 3] = [
