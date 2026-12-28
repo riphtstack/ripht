@@ -1188,6 +1188,10 @@ impl Engine {
     /// down, prefer [`ExecutionContext::ini`] for per-request overrides or
     /// [`SapiConfig::ini_entry`] for permanent startup overrides.
     ///
+    /// PHP can warn about the value. Inside a native, the script's error handler
+    /// for that warning can't switch fibers: `Fiber::start()`, `suspend()`,
+    /// `resume()` and `throw()` there throw `FiberError`.
+    ///
     /// # Errors
     ///
     /// Returns [`SapiError::NotInitialized`] before [`start`](Self::start),

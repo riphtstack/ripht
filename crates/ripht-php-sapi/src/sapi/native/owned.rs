@@ -154,7 +154,8 @@ impl OwnedFunction {
     /// `strict_types` rules before invoking `handler`.
     ///
     /// PHP code a coercion runs, such as an object's `__toString()`, can't
-    /// switch fibers: `Fiber::suspend()` there throws `FiberError`.
+    /// switch fibers: `Fiber::start()`, `suspend()`, `resume()` and `throw()`
+    /// there throw `FiberError`.
     ///
     /// # Safety
     ///
