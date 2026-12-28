@@ -1962,6 +1962,8 @@ mod tests {
         );
     }
 
+    // Windows renames no folder that is held open.
+    #[cfg(unix)]
     #[test]
     fn the_development_router_runs_after_the_public_root_is_replaced() {
         let temp = TempDir::new().expect("tempdir");
