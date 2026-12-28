@@ -7,7 +7,7 @@ use std::fmt;
 use std::future::Future;
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::{Command, Stdio};
@@ -19,7 +19,6 @@ use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
 
 use crate::child_output;
-use crate::process::inheritance::ChildDescriptors;
 
 use self::leader::{Leader, Recipient};
 use super::topology::signal_exact;
@@ -545,26 +544,7 @@ impl OwnedProcessRegistry {
             command.current_dir(directory);
         }
 
-        let mut descriptors = ChildDescriptors::prepare();
-        // SAFETY: this runs after fork and before exec using async-signal-safe
-        // libc calls and `close_on_exec_above`, which does not allocate.
-        unsafe {
-            command.pre_exec(move || {
-                if libc::setsid() == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                let mut empty: libc::sigset_t = std::mem::zeroed();
-                libc::sigemptyset(&raw mut empty);
-                libc::pthread_sigmask(libc::SIG_SETMASK, &raw const empty, std::ptr::null_mut());
-                for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGPIPE] {
-                    libc::signal(signal, libc::SIG_DFL);
-                }
-                descriptors.close_on_exec_above(libc::STDERR_FILENO);
-                Ok(())
-            });
-        }
-
-        let leader = Leader::spawn(&mut command).map_err(|source| ProcessRegistryError::Spawn {
+        let leader = Leader::spawn(command).map_err(|source| ProcessRegistryError::Spawn {
             program: specification.program,
             source,
         })?;
@@ -1764,13 +1744,9 @@ mod tests {
     #[test]
     fn child_outside_the_registry_has_no_authority() {
         let registry = OwnedProcessRegistry::default();
-        let child = Command::new("sleep")
-            .arg("30")
-            .process_group(0)
-            .spawn()
-            .expect("spawn child");
+        let child = retirement_tests::sleeping();
         let owner = retention::Owner::prepare().unwrap();
-        let mut pending = PendingChild::new(retention::OwnedChild::new(Leader::new(child), owner));
+        let mut pending = PendingChild::new(retention::OwnedChild::new(child, owner));
         let identity = ProcessIdentity::read(pending.child().id())
             .expect("read child identity")
             .expect("live child");

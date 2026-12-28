@@ -87,12 +87,8 @@ fn partial_launch_guard_transfers_its_child_during_unwind() {
     let completed = owner.completion();
     let mut identity = None;
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let child = Command::new("sleep")
-            .arg("30")
-            .process_group(0)
-            .spawn()
-            .unwrap();
-        let mut pending = PendingChild::new(retention::OwnedChild::new(Leader::new(child), owner));
+        let child = sleeping();
+        let mut pending = PendingChild::new(retention::OwnedChild::new(child, owner));
 
         identity = ProcessIdentity::read(pending.child().id()).unwrap();
 
@@ -208,14 +204,10 @@ fn a_completed_reader_panic_drops_its_payload() {
 fn a_handover_kills_the_child_before_the_worker_acts() {
     let (owner, release) = retention::Owner::paused().unwrap();
     let completed = owner.completion();
-    let child = Command::new("sleep")
-        .arg("30")
-        .process_group(0)
-        .spawn()
-        .unwrap();
+    let child = sleeping();
     let pid = child.id();
 
-    drop(retention::OwnedChild::new(Leader::new(child), owner));
+    drop(retention::OwnedChild::new(child, owner));
 
     assert_eq!(ending_signal(pid), libc::SIGKILL);
 
@@ -304,17 +296,42 @@ fn a_child_reaped_by_other_code_is_not_signaled_and_ends_its_cleanup() {
     finish_worker(completed);
 }
 
+/// Linux sends the parent-death signal when the thread that forked ends.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_child_outlives_the_thread_that_launched_it() {
+    let registry = OwnedProcessRegistry::default();
+    let (identity, launcher) = thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let launched = registry
+                    .launch(ProcessLaunchSpec::new("sleep").arguments(["30"]))
+                    .unwrap();
+
+                // SAFETY: gettid only reads the caller's identity.
+                (launched.identity(), unsafe { libc::gettid() })
+            })
+            .join()
+            .unwrap()
+    });
+    let launcher = PathBuf::from(format!("/proc/self/task/{launcher}"));
+
+    while launcher.exists() {
+        thread::yield_now();
+    }
+
+    registry.signal(identity, ProcessSignal::Terminate).unwrap();
+
+    assert_eq!(ending_signal(identity.pid().get()), libc::SIGTERM);
+}
+
 #[test]
 fn failed_capture_setup_keeps_custody_after_unsuccessful_cleanup() {
     let (owner, release) = retention::Owner::paused().unwrap();
     let completed = owner.completion();
-    let child = Command::new("sleep")
-        .arg("30")
-        .process_group(0)
-        .spawn()
-        .unwrap();
+    let child = sleeping();
     let pid = child.id();
-    let mut pending = PendingChild::new(retention::OwnedChild::new(Leader::new(child), owner));
+    let mut pending = PendingChild::new(retention::OwnedChild::new(child, owner));
 
     let mut readers = ReaderThreads::default();
 
@@ -377,13 +394,9 @@ fn second_reader_spawn_failure_cleans_up_the_partial_launch() {
 fn partial_capture_spawn_failure_retains_the_started_reader_and_child() {
     let (owner, start_worker) = retention::Owner::paused().unwrap();
     let completed = owner.completion();
-    let child = Command::new("sleep")
-        .arg("30")
-        .process_group(0)
-        .spawn()
-        .unwrap();
+    let child = sleeping();
     let pid = child.id();
-    let mut pending = PendingChild::new(retention::OwnedChild::new(Leader::new(child), owner));
+    let mut pending = PendingChild::new(retention::OwnedChild::new(child, owner));
     let (release_reader, wait_for_reader) = mpsc::channel::<()>();
     let reader = thread::spawn(move || {
         let _ = wait_for_reader.recv();
@@ -438,15 +451,11 @@ fn poisoned_insertion_retains_the_child_and_failed_cleanup_result() {
         .set(owner.clone())
         .unwrap_or_else(|_| panic!("fresh retention owner"));
 
-    let child = Command::new("sleep")
-        .arg("30")
-        .process_group(0)
-        .spawn()
-        .unwrap();
+    let child = sleeping();
     let pid = child.id();
     let identity = ProcessIdentity::read(pid).unwrap().unwrap();
     let launched = Launched {
-        child: retention::OwnedChild::new(Leader::new(child), owner),
+        child: retention::OwnedChild::new(child, owner),
         identity,
         capture: None,
         retirement: None,
@@ -543,6 +552,15 @@ fn repeated_second_reader_failures_release_descriptors_and_workers() {
     let after = std::fs::read_dir(DESCRIPTORS).unwrap().count();
 
     assert_eq!(after, before);
+}
+
+/// A child that sleeps until it is signaled.
+pub(super) fn sleeping() -> Leader {
+    let mut command = Command::new("sleep");
+
+    command.arg("30");
+
+    Leader::spawn(command).unwrap()
 }
 
 pub(super) fn finish_worker(worker: Arc<thread::JoinHandle<()>>) {

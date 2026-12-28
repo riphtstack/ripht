@@ -425,13 +425,9 @@ mod tests {
     use super::*;
 
     fn block_capture(owner: &Owner) -> (u32, mpsc::Sender<()>) {
-        let child = Command::new("sleep")
-            .arg("30")
-            .process_group(0)
-            .spawn()
-            .unwrap();
+        let child = retirement_tests::sleeping();
         let pid = child.id();
-        let mut owned = OwnedChild::new(Leader::new(child), owner.clone());
+        let mut owned = OwnedChild::new(child, owner.clone());
 
         owned
             .retire(cleanup::deadline(), cleanup::retire_group)
@@ -479,12 +475,8 @@ mod tests {
     fn a_registry_acknowledgment_waits_for_earlier_partial_capture_retention() {
         let owner = Owner::prepare().unwrap();
         let completed = owner.completion();
-        let child = Command::new("sleep")
-            .arg("30")
-            .process_group(0)
-            .spawn()
-            .unwrap();
-        let mut owned = OwnedChild::new(Leader::new(child), owner.clone());
+        let child = retirement_tests::sleeping();
+        let mut owned = OwnedChild::new(child, owner.clone());
 
         owned
             .retire(cleanup::deadline(), cleanup::retire_group)
@@ -537,15 +529,11 @@ mod tests {
         let owner = Owner::prepare().unwrap();
         let completed = owner.completion();
         let (blocked_pid, release) = block_capture(&owner);
-        let child = Command::new("sleep")
-            .arg("30")
-            .process_group(0)
-            .spawn()
-            .unwrap();
+        let child = retirement_tests::sleeping();
         let later_pid = child.id();
         let (observed, observation) = mpsc::channel();
 
-        drop(OwnedChild::new(Leader::new(child), owner.clone()));
+        drop(OwnedChild::new(child, owner.clone()));
 
         owner.probe(observed);
 

@@ -28,6 +28,9 @@ mod native {
         /// `exit` while another thread is launching.
         ExitDuringLaunches,
         Service,
+        /// Linux ends the child itself, and nothing below it.
+        #[cfg(target_os = "linux")]
+        Killed,
     }
 
     impl Ending {
@@ -37,6 +40,8 @@ mod native {
             Self::Exit,
             Self::ExitDuringLaunches,
             Self::Service,
+            #[cfg(target_os = "linux")]
+            Self::Killed,
         ];
 
         fn run(self) {
@@ -67,6 +72,13 @@ mod native {
                     std::process::exit(0);
                 }
                 Self::Service => launch_service(),
+                #[cfg(target_os = "linux")]
+                Self::Killed => {
+                    launch(&registry, "echo ready; exec sleep 60");
+
+                    // SAFETY: the signal ends this program.
+                    unsafe { libc::raise(libc::SIGKILL) };
+                }
             }
         }
     }

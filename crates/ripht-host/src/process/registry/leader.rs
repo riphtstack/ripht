@@ -7,11 +7,13 @@
 
 use std::collections::BTreeSet;
 use std::io;
+use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus};
 use std::sync::{Mutex, MutexGuard, Once, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::process::inheritance::ChildDescriptors;
 use crate::process::{ProcessSignal, ProcessSignalOutcome};
 
 /// How long `exit` waits for launches that other threads have started.
@@ -52,8 +54,8 @@ pub(super) enum Recipient {
 }
 
 impl Leader {
-    /// Starts `command`, which must make its child lead a process group.
-    pub(super) fn spawn(command: &mut Command) -> io::Result<Self> {
+    /// Starts `command` as the leader of a session and process group of its own.
+    pub(super) fn spawn(mut command: Command) -> io::Result<Self> {
         static EXIT_HANDLER: Once = Once::new();
 
         EXIT_HANDLER.call_once(|| {
@@ -72,6 +74,11 @@ impl Leader {
             groups.launching += 1;
         }
 
+        prepare_child(&mut command);
+
+        #[cfg(target_os = "linux")]
+        let child = spawn_from_lasting_thread(command);
+        #[cfg(not(target_os = "linux"))]
         let child = command.spawn();
         let mut groups = groups();
 
@@ -81,15 +88,10 @@ impl Leader {
 
         groups.leaders.insert(child.id());
 
-        Ok(Self::new(child))
-    }
-
-    /// Takes a child that leads a process group of its own.
-    pub(super) fn new(child: Child) -> Self {
-        Self {
+        Ok(Self {
             child,
             state: State::Unreaped,
-        }
+        })
     }
 
     pub(super) fn id(&self) -> u32 {
@@ -207,6 +209,94 @@ impl Drop for Leader {
     fn drop(&mut self) {
         groups().leaders.remove(&self.id());
     }
+}
+
+fn prepare_child(command: &mut Command) {
+    #[cfg(target_os = "linux")]
+    let host = std::process::id();
+    let mut descriptors = ChildDescriptors::prepare();
+
+    // SAFETY: this runs after fork and before exec, and makes only
+    // async-signal-safe libc calls that don't allocate.
+    unsafe {
+        command.pre_exec(move || {
+            #[cfg(target_os = "linux")]
+            {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                // The host ended before the call above took effect.
+                if libc::getppid().unsigned_abs() != host {
+                    return Err(io::Error::from_raw_os_error(libc::ESRCH));
+                }
+            }
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut empty: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&raw mut empty);
+            libc::pthread_sigmask(libc::SIG_SETMASK, &raw const empty, std::ptr::null_mut());
+            for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGPIPE] {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+            descriptors.close_on_exec_above(libc::STDERR_FILENO);
+            Ok(())
+        });
+    }
+}
+
+/// Spawns on one thread that lasts as long as the process, because Linux sends
+/// the parent-death signal when the thread that forked ends.
+#[cfg(target_os = "linux")]
+fn spawn_from_lasting_thread(command: Command) -> io::Result<Child> {
+    use std::sync::mpsc;
+
+    type Request = (Command, mpsc::Sender<io::Result<Child>>);
+
+    struct Spawner {
+        process: u32,
+        requests: mpsc::Sender<Request>,
+    }
+
+    static SPAWNER: Mutex<Option<Spawner>> = Mutex::new(None);
+
+    let (started, child) = mpsc::channel();
+
+    {
+        let mut spawner = SPAWNER.lock().unwrap_or_else(|error| error.into_inner());
+
+        // A forked process inherits the value without the thread.
+        if spawner
+            .as_ref()
+            .is_none_or(|spawner| spawner.process != std::process::id())
+        {
+            let (requests, received) = mpsc::channel::<Request>();
+
+            thread::Builder::new()
+                .name("owned-launch".to_owned())
+                .spawn(move || {
+                    for (mut command, started) in received {
+                        let _ = started.send(command.spawn());
+                    }
+                })?;
+
+            *spawner = Some(Spawner {
+                process: std::process::id(),
+                requests,
+            });
+        }
+
+        let spawner = spawner.as_ref().expect("started above");
+
+        spawner
+            .requests
+            .send((command, started))
+            .map_err(|_| io::Error::other("the launch thread ended"))?;
+    }
+
+    child
+        .recv()
+        .map_err(|_| io::Error::other("the launch thread ended"))?
 }
 
 /// Whether the child `pid` has exited, leaving it unreaped.
