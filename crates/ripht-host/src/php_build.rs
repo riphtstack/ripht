@@ -391,7 +391,7 @@ impl PhpBuild {
 
         let mut include_dir = None;
         for relative in PHP_INCLUDE_DIRS {
-            let candidate = prefix.join(relative);
+            let candidate = joined(&prefix, relative);
             if has_required_headers(&self.root, &candidate)? {
                 include_dir = Some(candidate);
                 break;
@@ -401,15 +401,16 @@ impl PhpBuild {
             include_dir.ok_or_else(|| PhpBuildError::IncompletePrefix(prefix.clone()))?;
 
         for relative in REQUIRED_PREFIX_FILES {
-            require_file(&self.root, &include_dir.join(relative), relative)?;
+            require_file(&self.root, &joined(&include_dir, relative), relative)?;
         }
-        require_file(&self.root, &prefix.join(static_library), static_library)?;
+        require_file(&self.root, &joined(&prefix, static_library), static_library)?;
 
         // A staged plan is optional only on macOS, where the manifest crate can
         // derive it from php-config. Linux and Windows validation below require
         // one. Any staged plan is an attestation whose recorded digest must match.
-        let link_plan_relative =
-            Path::new(self.metadata.artifacts().prefix().as_str()).join("lib/ripht-link-plan.json");
+        let link_plan_relative = Path::new(self.metadata.artifacts().prefix().as_str())
+            .join("lib")
+            .join("ripht-link-plan.json");
         let link_plan_path = self.root.join(&link_plan_relative);
         let staged_plan =
             read_optional_verified_file(&self.root, directory, &link_plan_relative, "link plan")?;
@@ -511,8 +512,9 @@ fn ensure_link_plan_schema(
     directory: &Dir,
     metadata: &RuntimeProfile,
 ) -> Result<(), PhpBuildError> {
-    let relative =
-        Path::new(metadata.artifacts().prefix().as_str()).join("lib/ripht-link-plan.json");
+    let relative = Path::new(metadata.artifacts().prefix().as_str())
+        .join("lib")
+        .join("ripht-link-plan.json");
     let Some(plan) = read_optional_verified_file(root, directory, &relative, "link plan")? else {
         return Ok(());
     };
@@ -908,9 +910,16 @@ fn ensure_beneath(root: &Path, path: &Path) -> Result<(), PhpBuildError> {
     Ok(())
 }
 
+/// `relative`, written with `/`, inside `directory`, with this platform's separators.
+fn joined(directory: &Path, relative: &str) -> PathBuf {
+    let mut path = directory.to_path_buf();
+    path.extend(Path::new(relative));
+    path
+}
+
 fn has_required_headers(root: &Path, include_dir: &Path) -> Result<bool, PhpBuildError> {
     for relative in REQUIRED_PREFIX_FILES {
-        let path = include_dir.join(relative);
+        let path = joined(include_dir, relative);
         reject_symlink_components(root, &path, relative)?;
         if !fs::metadata(path)
             .map(|metadata| metadata.is_file())

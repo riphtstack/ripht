@@ -643,7 +643,8 @@ fn prefix_validation_refuses_thread_safe_php() {
 #[test]
 fn a_config_header_that_cannot_be_read_is_named() {
     let (_prefix_dir, prefix) = prefix("config-header");
-    let header = prefix.join("include/php/main/php_config.h");
+    let main = prefix.join("include").join("php").join("main");
+    let header = main.join("php_config.h");
     fs::remove_file(&header).unwrap();
     let missing = ensure_php_prefix(&prefix, "macos", "aarch64", "", never_queried);
     fs::create_dir(&header).unwrap();
