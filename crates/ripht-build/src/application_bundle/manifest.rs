@@ -5,11 +5,11 @@ use std::collections::BTreeSet;
 
 use ripht_runtime_manifest::PhpExtensionName;
 #[cfg(unix)]
+use ripht_runtime_manifest::is_sha256;
+#[cfg(unix)]
 use serde::{Deserialize, Serialize};
 
 use super::error::ApplicationBundleError;
-#[cfg(unix)]
-use super::id::is_lowercase_sha256;
 
 /// Schema version tag written into every `ripht-bundle.json` manifest.
 pub const APPLICATION_BUNDLE_SCHEMA: &str = "ripht.application-bundle.v1";
@@ -109,7 +109,7 @@ impl ApplicationManifest {
             });
         }
 
-        if !is_lowercase_sha256(&wire.tree_sha256) {
+        if !is_sha256(&wire.tree_sha256) {
             return Err(ApplicationBundleError::ManifestTreeDigest {
                 found: wire.tree_sha256,
             });

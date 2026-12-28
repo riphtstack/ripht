@@ -15,7 +15,7 @@ use std::fmt;
 
 use ripht_runtime_manifest::{
     PhpReleaseError, ResolvedExtensions, RuntimeTargetTriple, RuntimeTargetTripleError,
-    ThreadModel, ensure_php_release,
+    ThreadModel, ensure_php_release, is_sha256,
 };
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
@@ -757,11 +757,7 @@ fn validate_location(
 }
 
 fn validate_sha256(field: &'static str, name: &str, value: &str) -> Result<(), RuntimeRecipeError> {
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-    {
+    if !is_sha256(value) {
         return Err(RuntimeRecipeError::InvalidSha256 {
             field,
             name: name.to_string(),

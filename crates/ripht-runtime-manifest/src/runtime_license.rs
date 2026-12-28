@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
+use crate::digest::is_sha256;
 use crate::runtime_profile::SchemaJsonObject;
 use crate::{
     ArtifactReference, ArtifactReferenceError, RuntimeProfile, RuntimeProfileJsonError,
@@ -815,11 +816,7 @@ fn validate_artifact_name(value: &str) -> Result<(), LicenseManifestError> {
 }
 
 fn validate_sha256(field: &'static str, value: &str) -> Result<(), LicenseManifestError> {
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-    {
+    if !is_sha256(value) {
         return Err(LicenseManifestError::InvalidDigest { field });
     }
     Ok(())

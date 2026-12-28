@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use ripht_runtime_manifest::is_sha256;
 use thiserror::Error;
 
 /// Lowercase 64-character SHA-256 hash of an uncompressed application bundle archive.
@@ -17,7 +18,7 @@ impl ApplicationBundleId {
     pub fn parse(value: impl Into<String>) -> Result<Self, ApplicationBundleIdError> {
         let value = value.into();
 
-        if !is_lowercase_sha256(&value) {
+        if !is_sha256(&value) {
             return Err(ApplicationBundleIdError { value });
         }
 
@@ -32,7 +33,7 @@ impl ApplicationBundleId {
     /// Wraps a digest this crate computed itself.
     #[cfg(unix)]
     pub(super) fn from_digest(hex: String) -> Self {
-        debug_assert!(is_lowercase_sha256(&hex));
+        debug_assert!(is_sha256(&hex));
 
         Self(hex)
     }
@@ -55,12 +56,4 @@ impl AsRef<str> for ApplicationBundleId {
 #[error("application bundle identity must be one lowercase SHA-256 value, got `{value}`")]
 pub struct ApplicationBundleIdError {
     value: String,
-}
-
-/// Whether `value` is exactly 64 lowercase hexadecimal digits.
-pub(super) fn is_lowercase_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }

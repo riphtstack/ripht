@@ -18,6 +18,7 @@ use std::fmt;
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
 
+use crate::digest::is_sha256;
 use crate::runtime_profile::{ExtensionSource, RuntimeProfileError};
 
 /// Canonical PHP extension name: lowercase ASCII `[a-z0-9_]` with no `ext-`
@@ -240,12 +241,7 @@ impl ExtensionArtifact {
     }
 
     fn validate(&self) -> Result<(), RuntimeProfileError> {
-        if self.sha256.len() != 64
-            || !self
-                .sha256
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-        {
+        if !is_sha256(&self.sha256) {
             return Err(RuntimeProfileError::InvalidDigest {
                 field: "extensions[].artifact.sha256",
             });

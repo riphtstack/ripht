@@ -21,6 +21,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::digest::{directives_sha256, is_sha256};
 use crate::php_config::{PHP_CONFIG, PhpConfigQueryError};
 use crate::php_release::{PhpRelease, PrefixReleaseError, ensure_prefix_release};
 use sha2::{Digest, Sha256};
@@ -1805,22 +1806,6 @@ fn sha256_file(path: &Path) -> Result<String, String> {
         .map_err(|error| format!("read {}: {error}", path.display()))
 }
 
-fn is_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-}
-
 fn optional_sha256(value: &str) -> bool {
     value.is_empty() || is_sha256(value)
-}
-
-fn directives_sha256(directives: &[String]) -> String {
-    let mut digest = Sha256::new();
-    for directive in directives {
-        digest.update(directive);
-        digest.update(b"\n");
-    }
-    format!("{:x}", digest.finalize())
 }

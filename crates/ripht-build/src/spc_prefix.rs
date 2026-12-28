@@ -30,7 +30,8 @@ use cap_std::fs::{
 use object::read::archive::ArchiveFile;
 use processkit::{Command, JobRunner, OutputBufferPolicy, ProcessRunner};
 use ripht_runtime_manifest::{
-    LINK_PLAN, LINK_PLAN_SCHEMA_VERSION, PHP_CONFIG, inspect_link_plan_from_bytes,
+    LINK_PLAN, LINK_PLAN_SCHEMA_VERSION, PHP_CONFIG, directives_sha256,
+    inspect_link_plan_from_bytes, is_sha256,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -379,7 +380,7 @@ pub fn materialize_static_php_cli_prefix(
     if !dependencies.is_empty() {
         merge_archives(prefix, &dependencies)?;
     }
-    let directives_sha256 = digest_lines(&directives);
+    let directives_sha256 = directives_sha256(&directives);
     let archives = link_plan_archives(prefix)?;
     let build_lock_sha256 = build_lock.sha256()?;
     let recipe_sha256 = recipe.sha256()?;
@@ -2575,25 +2576,12 @@ fn sha256_file(path: &Path) -> Result<String, StaticPhpCliPrefixError> {
     Ok(digest)
 }
 
-fn digest_lines(lines: &[String]) -> String {
-    let mut digest = Sha256::new();
-    for line in lines {
-        digest.update(line);
-        digest.update(b"\n");
-    }
-    format!("{:x}", digest.finalize())
-}
-
 fn validate_sha256(field: &'static str, value: &str) -> Result<(), StaticPhpCliPrefixError> {
-    if value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        Ok(())
-    } else {
-        Err(StaticPhpCliPrefixError::InvalidDigest { field })
+    if !is_sha256(value) {
+        return Err(StaticPhpCliPrefixError::InvalidDigest { field });
     }
+
+    Ok(())
 }
 
 fn sync_directory(path: &Path) -> Result<(), StaticPhpCliPrefixError> {

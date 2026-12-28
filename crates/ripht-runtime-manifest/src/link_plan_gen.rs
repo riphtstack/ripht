@@ -63,6 +63,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::build_contract::complete_generated_platform_directives;
+use crate::digest::directives_sha256;
 
 /// File name of the Windows embed SAPI library inside the prefix's `lib/`.
 const EMBED_LIBRARY: &str = "php8embed.lib";
@@ -191,7 +192,7 @@ pub fn generate(
         "target": { "os": target_os, "arch": target_arch, "env": target_env },
         "archives": archives,
         "directives": directives,
-        "directives_sha256": directives_digest(&directives),
+        "directives_sha256": directives_sha256(&directives),
         // Both keys are required by the contract and empty is legal. Ripht
         // records no compiler or SDK identity because it did not build the
         // prefix and will not claim to know what did.
@@ -344,18 +345,6 @@ fn archive_record(prefix: &Path, name: &str) -> Result<serde_json::Value, LinkPl
     }))
 }
 
-/// sha256 over each directive followed by a newline — the contract's own
-/// definition, restated here because the plan has to carry the seal it will be
-/// checked against.
-fn directives_digest(directives: &[String]) -> String {
-    let mut hasher = Sha256::new();
-    for directive in directives {
-        hasher.update(directive.as_bytes());
-        hasher.update(b"\n");
-    }
-    format!("{:x}", hasher.finalize())
-}
-
 /// Generates a schema-6 Windows MSVC link plan as JSON bytes from `prefix` and
 /// `spc spc-config --libs` output.
 ///
@@ -439,7 +428,7 @@ pub fn generate_windows(
         "target": { "os": "windows", "arch": target_arch, "env": target_env },
         "archives": archives,
         "directives": directives,
-        "directives_sha256": directives_digest(&directives),
+        "directives_sha256": directives_sha256(&directives),
         // Ripht records no compiler or SDK identity; the prefix's provenance
         // lives beside it, not in the plan.
         "platform_inputs": { "compiler_sha256": "", "sdk_sha256": "" },

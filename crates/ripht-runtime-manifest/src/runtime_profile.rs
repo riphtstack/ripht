@@ -20,6 +20,7 @@ use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
+use crate::digest::is_sha256;
 use crate::php_extension::{
     BuiltExtension, BuiltExtensionWire, BuiltExtensions, PhpExtensionName, PhpExtensionNameError,
 };
@@ -1289,11 +1290,7 @@ fn validate_nonempty(field: &'static str, value: &str) -> Result<(), RuntimeProf
 }
 
 fn validate_sha256(field: &'static str, value: &str) -> Result<(), RuntimeProfileError> {
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-    {
+    if !is_sha256(value) {
         return Err(RuntimeProfileError::InvalidDigest { field });
     }
 

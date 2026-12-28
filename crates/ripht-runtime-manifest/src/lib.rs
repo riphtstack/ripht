@@ -59,6 +59,7 @@
 mod build_contract;
 mod build_selection;
 pub mod cargo_selection;
+mod digest;
 mod link_plan_gen;
 mod php_config;
 mod php_extension;
@@ -85,6 +86,7 @@ pub use build_selection::{
     RECORD_BYTE_LIMIT, SELECTION_FILE, format_build_names, format_build_selection,
     parse_build_names, parse_build_selection, resolve_build_name,
 };
+pub use digest::{directives_sha256, is_sha256};
 pub use link_plan_gen::{
     LinkPlanGenerateError, archive_name, generate as generate_link_plan,
     generate_windows as generate_windows_link_plan,
