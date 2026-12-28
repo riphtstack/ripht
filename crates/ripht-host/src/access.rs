@@ -315,14 +315,18 @@ impl Drop for ObserverLease {
 pub(crate) struct ObservedBody {
     inner: Body,
     observer: AccessObserver,
+    /// Bytes of the declared `Content-Length` not sent yet. Hyper stops reading
+    /// a body at that length, before the body itself reports its end.
+    unsent: Option<u64>,
     terminal: bool,
 }
 
 impl ObservedBody {
-    pub(crate) fn new(inner: Body, observer: AccessObserver) -> Self {
+    pub(crate) fn new(inner: Body, length: Option<u64>, observer: AccessObserver) -> Self {
         Self {
             inner,
             observer,
+            unsent: length,
             terminal: false,
         }
     }
@@ -340,6 +344,9 @@ impl HttpBody for ObservedBody {
             std::task::Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
                     self.observer.add_response_bytes(data.len());
+                    if let Some(unsent) = &mut self.unsent {
+                        *unsent = unsent.saturating_sub(data.len() as u64);
+                    }
                 }
                 std::task::Poll::Ready(Some(Ok(frame)))
             }
@@ -358,7 +365,7 @@ impl HttpBody for ObservedBody {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
+        self.unsent == Some(0) || self.inner.is_end_stream()
     }
 
     fn size_hint(&self) -> SizeHint {
@@ -369,7 +376,7 @@ impl HttpBody for ObservedBody {
 impl Drop for ObservedBody {
     fn drop(&mut self) {
         if !self.terminal {
-            if self.inner.is_end_stream() {
+            if self.is_end_stream() {
                 self.terminal = true;
                 self.observer.mark_body_complete();
             } else {
@@ -576,7 +583,7 @@ mod tests {
         observer.set_status(200);
         observer.mark_response_finalized();
         observer.mark_dispatch_terminal(None);
-        let mut body = ObservedBody::new(Body::empty(), observer.clone());
+        let mut body = ObservedBody::new(Body::empty(), None, observer.clone());
         assert!(body.frame().await.is_none());
         drop(body);
 

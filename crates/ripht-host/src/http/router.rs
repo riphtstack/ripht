@@ -83,6 +83,7 @@ where
     P: Serialize + Send + Sync + 'static,
     F: Clone + Send + Sync + 'static,
 {
+    let is_head = request.method() == Method::HEAD;
     let request_id = match state.runtime.next_request_id() {
         Ok(request_id) => request_id,
         Err(error) => return runtime_error_response(error),
@@ -137,7 +138,7 @@ where
         .headers_mut()
         .insert(CONTENT_LENGTH, header_value(length.to_string()));
 
-    finalize_response(false, response, observer)
+    finalize_response(is_head, response, observer)
 }
 
 async fn route_host_request<I, P, F, A>(

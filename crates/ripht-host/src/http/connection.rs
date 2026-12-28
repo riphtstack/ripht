@@ -93,8 +93,12 @@ pub(super) fn finalize_response(
     }
     observer.set_status(response.status().as_u16());
     observer.mark_response_finalized();
+    let length = response
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|length| length.to_str().ok()?.parse().ok());
 
-    response.map(|body| Body::new(ObservedBody::new(body, observer)))
+    response.map(|body| Body::new(ObservedBody::new(body, length, observer)))
 }
 
 /// Whether HTTP lets the response carry a body (RFC 9110, sections 9.3.2,

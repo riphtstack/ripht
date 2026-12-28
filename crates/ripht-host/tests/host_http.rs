@@ -2914,8 +2914,11 @@ async fn production_router_emits_one_redacted_access_event_per_request() {
 
     let static_response = request(address, &format!("{prefix}/asset.txt?token=secret")).await;
     assert!(static_response.starts_with("HTTP/1.1 200"));
-    let status_response = request(address, &format!("{prefix}/_ripht/status")).await;
-    assert!(status_response.starts_with("HTTP/1.1 200"));
+    for method in ["GET", "HEAD"] {
+        let status_response =
+            request_method(address, method, &format!("{prefix}/_ripht/status")).await;
+        assert!(status_response.starts_with("HTTP/1.1 200"));
+    }
     let php_response = request(address, &format!("{prefix}/ordinary?token=secret")).await;
     assert!(php_response.starts_with("HTTP/1.1 200"));
 
@@ -2931,15 +2934,21 @@ async fn production_router_emits_one_redacted_access_event_per_request() {
     })
     .await;
     let events = completion_events_for(&prefix);
-    assert_eq!(events.len(), 3, "one completion event per HTTP request");
+    assert_eq!(events.len(), 4, "one completion event per HTTP request");
     let request_ids = events
         .iter()
         .map(|completion| completion.request_id.get())
         .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(request_ids.len(), 3);
-    assert!(events.iter().all(|completion| {
-        completion.response_bytes != 0 && !completion.path.contains("secret")
-    }));
+    assert_eq!(request_ids.len(), 4);
+    for completion in &events {
+        assert_eq!(completion.response_bytes == 0, completion.method == "HEAD");
+        assert!(!completion.path.contains("secret"));
+        assert_eq!(
+            (completion.outcome, completion.client_closed),
+            (ripht_host::RequestOutcome::Completed, false),
+            "{completion:?}"
+        );
+    }
     assert!(events.iter().any(|completion| {
         completion.route == ripht_host::RequestRoute::Static
             && completion.path == format!("{prefix}/asset.txt")
