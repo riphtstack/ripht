@@ -206,9 +206,10 @@ pub fn selection_diagnostic(error: &io::Error, target_os: &str) -> String {
 ///
 /// # Errors
 ///
-/// Returns an `io::Error` if any path environment variable is relative, a
-/// config or build-store file is unreadable or malformed, `[php] build` is
-/// `"builtin"`, or the requested build is not installed.
+/// Returns an `io::Error` if any path environment variable is relative,
+/// [`STORE_ENV`] doesn't name an existing folder, a config or build-store file
+/// is unreadable or malformed, `[php] build` is `"builtin"`, or the requested
+/// build is not installed.
 pub fn managed_php_prefix(
     home: Option<&Path>,
     env: impl Fn(&str) -> Option<OsString>,
@@ -331,7 +332,16 @@ fn store_path(
     env: impl Fn(&str) -> Option<OsString>,
 ) -> io::Result<Option<PathBuf>> {
     if let Some(value) = env(STORE_ENV) {
-        return absolute_path(STORE_ENV, value.into()).map(Some);
+        let store = absolute_path(STORE_ENV, value.into())?;
+
+        return match store.metadata() {
+            Ok(entry) if entry.is_dir() => Ok(Some(store)),
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(at_path(&store, error)),
+            _ => Err(invalid(format!(
+                "{STORE_ENV} must name an existing folder: {}",
+                store.display()
+            ))),
+        };
     }
     if let Some(config) = config {
         let path = project.expect("project configuration has a path");
