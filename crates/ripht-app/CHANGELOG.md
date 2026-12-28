@@ -1,5 +1,35 @@
 # Changelog
 
+## [Unreleased]
+
+### Removed
+
+- `discover_from`, `ProjectDiscovery`, `ProjectSelection` and
+  `ProjectCandidate`. `App::discover` reads the Composer project at or above a
+  directory, and `App::at` reads the one in it.
+- `ComposerManifestMatch`. `locate_composer_from` takes only the directory, and
+  skips a directory named `composer.json`.
+- `DiscoveryError::CurrentDirectoryNotDirectory`, and the path in
+  `DiscoveryError::ResolveCurrentDirectory`, which holds the `io::Error` alone.
+- `SourceIdentity`, `ApplicationPlan::with_source`, `ApplicationPlan::source`
+  and four `PlanError` variants: `InvalidSourceFingerprint`,
+  `InvalidSourceGeneration`, `SourceRootMismatch` and `SourceAlreadyAttached`.
+  Nothing read a plan's source identity.
+- `EnvVars::history` and `EnvVars::histories`. `EnvVars::get` returns the value
+  in effect, and `EnvVar::source` the layer that set it.
+- `EnvVars::issues`, `EnvVarIssue`, `EnvVarIssueKind`, `EnvVarIssueSeverity`,
+  `EnvVarsBuilder::issue`, `EnvVarsBuilder::duplicate_keys` and
+  `DuplicateKeyPolicy`. A key set twice in a `.env` file keeps its later value.
+- `EnvVars::select`, `EnvVarSelection`, `EnvVarPattern`, `EnvVarsView` and
+  `EnvVarInputError::InvalidPattern`. Filter `EnvVars::entries` instead.
+- `RiphtConfig::to_toml_string` and `ConfigError::NotPortable`.
+  `RiphtConfig::origin` names the layer that set a value.
+
+### Changed
+
+- `App::discover` takes a path of only spaces as a directory with that name, not
+  as the current directory. An empty path is still the current directory.
+
 ## [0.4.0-beta.12] - 2026-12-27
 
 ### Changed

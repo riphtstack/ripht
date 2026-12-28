@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased]
+
+### Removed
+
+- `RuntimeError::NoQueuedRequest` and `RuntimeError::StartupCleanup`, which
+  nothing returned. `RuntimeError::Cleanup` reports a worker that could not be
+  stopped after a failure.
+- `FilesystemWatcher::watch_verified`, `watch::DirectoryIdentity`,
+  `watch::ContentFingerprint` and `watch::relative_watch_path`.
+  `FilesystemWatcher::watch` watches a path, and a watcher from
+  `FilesystemWatcher::polling` compares file contents.
+
 ## [0.4.0-beta.12] - 2026-12-27
 
 ### Changed

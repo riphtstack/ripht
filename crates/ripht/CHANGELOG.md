@@ -1,5 +1,45 @@
 # Changelog
 
+## [Unreleased]
+
+### Removed
+
+- The PHP function `ripht_offload_thread`, which ran a busy loop. Register a
+  Rust job and call it with `ripht_offload_call`.
+- `ripht::advanced::extension::signal_subscriber`. The `SignalEndpoint`
+  extension registers the `"signals"` endpoint.
+- `ripht::advanced::serve::worker::is_worker_process`. Use
+  `ripht::advanced::serve::is_worker_process`.
+- `ripht::app::{ProjectDiscovery, ProjectSelection, ProjectCandidate}` and
+  `ripht::advanced::app::{discover_from, ComposerManifestMatch}`. Use
+  `App::discover`, or `ripht::advanced::app::locate_composer_from`, which takes
+  only the directory.
+- `ripht::app::SourceIdentity`, with the `ApplicationPlan` methods and
+  `PlanError` variants that used it.
+- `EnvVars::history`, `histories`, `issues` and `select`, with
+  `ripht::env_vars::{EnvVarIssue, EnvVarIssueKind, EnvVarIssueSeverity}` and
+  `ripht::advanced::env_vars::{DuplicateKeyPolicy, EnvVarPattern,
+  EnvVarSelection, EnvVarsView}`. `EnvVars::entries` lists every variable with
+  its source.
+- `RiphtConfig::to_toml_string` and `ConfigError::NotPortable`.
+- `FilesystemWatcher::watch_verified` and
+  `ripht::advanced::watch::{ContentFingerprint, DirectoryIdentity,
+  relative_watch_path}`. Use `FilesystemWatcher::watch`.
+- `AdapterError::ScriptNotFound`, `MissingConfiguration` and
+  `InvalidConfiguration`. A missing script is in `AdapterError::Web` or
+  `AdapterError::Cli`.
+- `WebRequestError::InvalidMethod`, `RuntimeError::NoQueuedRequest`,
+  `RuntimeError::StartupCleanup`, `ExecutionHooks::is_connection_alive` and
+  `ResponseSink::is_finished`, which Ripht never returned or called.
+- `TerminalInput::restore`. Use `TerminalInput::suspend`.
+- The `SAPI_INIT_BUF` and `SAPI_BUF_GROWTH` environment variables. A buffered
+  response starts at 64 KiB and grows fourfold.
+
+### Changed
+
+- `App::discover` takes a path of only spaces as a directory with that name, not
+  as the current directory. An empty path is still the current directory.
+
 ## [0.4.0-beta.12] - 2026-12-27
 
 ### Removed
