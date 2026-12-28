@@ -571,7 +571,12 @@ echo json_encode([
     )?;
 
     let resolver = ServeResolver::new(temp.path(), &ResolverConfig::default())?;
-    let command = WorkerCommand::new(std::env::current_exe()?)?.arg("--worker");
+    let worker_log = temp.path().join("worker.log");
+    let command = WorkerCommand::new(PathBuf::from("/bin/sh"))?
+        .arg("-c")
+        .arg(r#"exec "$0" --worker 2>"$1""#)
+        .arg(std::env::current_exe()?)
+        .arg(&worker_log);
     let pool = PoolConfig::builder(WorkerCount::Fixed(
         NonZeroU32::new(1).ok_or("worker count")?,
     ))
@@ -648,6 +653,13 @@ echo json_encode([
         "{}",
         String::from_utf8_lossy(&response.body)
     );
+    let logged = std::fs::read_to_string(&worker_log)?;
+    assert!(
+        logged.contains(
+            "ripht worker: request 4 answered 400: request headers `x-foo` and `x_foo` both map to CGI variable `HTTP_X_FOO`\n"
+        ),
+        "{logged}"
+    );
 
     let response = request(
         address,
@@ -661,10 +673,13 @@ echo json_encode([
 
     let response = request(
         address,
-        "POST / HTTP/1.1\r\nHost: target.test\r\nContent-Type: not a media type\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: target.test\r\nContent-Type: not a media type\r\nCookie: city=Orléans\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
     )
     .await?;
-    assert_eq!(response.status, 400);
+    assert_eq!(response.status, 200);
+    let mapped: Value = serde_json::from_slice(&response.body)?;
+    assert_eq!(mapped["server"]["content_type"], "not a media type");
+    assert_eq!(mapped["cookies"]["city"], "Orléans");
 
     shutdown.send(()).map_err(|_| "server already stopped")?;
     server.await??;

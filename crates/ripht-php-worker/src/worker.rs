@@ -508,6 +508,10 @@ impl RequestLoop {
                 }
                 Err(error) => {
                     let status = mapping_status(error.classification());
+                    let _ = writeln!(
+                        io::stderr(),
+                        "ripht worker: request {request_id} answered {status}: {error}"
+                    );
 
                     let mut sink = sink;
 
