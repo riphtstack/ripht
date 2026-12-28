@@ -680,8 +680,6 @@ where
             });
         }
 
-        sync_tree(stage.path())?;
-
         let generation_path = self.build_path(&generation);
         let generation_exists = path_exists(&generation_path)?;
         let disposition = if generation_exists {
@@ -707,6 +705,10 @@ where
 
             BuildPublicationDisposition::Reused
         } else {
+            // A later command may publish this stage after a power loss, so its
+            // content is on disk before the transaction names it.
+            sync_tree(stage.path())?;
+
             BuildPublicationDisposition::Published
         };
 
@@ -947,7 +949,6 @@ where
                 .into());
             }
 
-            sync_tree(&stage)?;
             transaction
                 .directory
                 .rename("stage", &generations_directory, generation.as_str())
