@@ -42,8 +42,8 @@ pub fn now_ns(clock: &ProtocolClock) -> i64 {
     i64::try_from(clock.base.elapsed().as_nanos()).unwrap_or(i64::MAX)
 }
 
-/// Clamps a PHP-requested nanosecond wait timeout against the request's
-/// remaining `max_execution_time` budget so a blocking wait cannot outlive PHP.
+/// Clamps a PHP-requested nanosecond wait timeout to the time this run may still
+/// take, so a blocking wait cannot outlive PHP.
 pub fn clamp_timeout(requested: Option<i64>, remaining: Option<Duration>) -> Option<i64> {
     let budget_ns = remaining.map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
     match (requested, budget_ns) {

@@ -38,8 +38,8 @@
 //! static entries in [`FUNCTIONS`].
 
 use std::ffi::{CStr, c_void};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use ripht_host::process::ProcessIdentity;
@@ -47,6 +47,7 @@ use ripht_host::process::ProcessIdentity;
 use ripht_host::process::capabilities::CapabilityRuntime;
 #[cfg(unix)]
 use ripht_host::process::events::WakeStatus;
+use ripht_php_sapi::ExecutionControl;
 use ripht_php_sapi::native::{
     self, ArgInfo, Call, Callback, Function, NativeResult, NativeType, PhpValue, ReturnValue,
 };
@@ -238,10 +239,25 @@ static STD_STREAM_ARGINFO: [ArgInfo; 2] = [
     ArgInfo::required(c"which".as_ptr(), NativeType::Int),
 ];
 
+/// How long this run may still take: what is left of `max_execution_time` or until
+/// the deadline the host set, whichever ends first. PHP can't interrupt a native
+/// function, so every native that waits stays within it.
+fn time_remaining(call: &Call<'_>) -> Option<Duration> {
+    let deadline = call
+        .request_state::<Weak<ExecutionControl>>()
+        .and_then(Weak::upgrade)
+        .and_then(|control| control.deadline_remaining(Instant::now()));
+
+    [call.execution_time_remaining(), deadline]
+        .into_iter()
+        .flatten()
+        .min()
+}
+
 fn capability_wait(facts: &ProcessFacts, call: &Call<'_>) -> NativeResult<PhpValue> {
     let waiter = call.arg_value(1)?.string()?;
     let requested = optional_int(call, 2)?;
-    let timeout = protocol::clamp_timeout(requested, call.execution_time_remaining());
+    let timeout = protocol::clamp_timeout(requested, time_remaining(call));
 
     #[cfg(unix)]
     return Ok(reactor_wait(
@@ -795,10 +811,12 @@ fn fd_disarm(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
     })
 }
 
-/// `ripht_fd_poll(?int $timeout_ns): array` → `{ok, events:[{handle,readable,writable}]}`
+/// `ripht_fd_poll(?int $timeout_ns = null): array` → `{ok, events:[{handle,readable,writable}]}`,
+/// with no events once the timeout or the time this run may take is over.
 fn fd_poll(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
     let requested = optional_int(call, 1)?;
-    let timeout = requested.map(|ns| Duration::from_nanos(ns.max(0) as u64));
+    let timeout = protocol::clamp_timeout(requested, time_remaining(call))
+        .map(|ns| Duration::from_nanos(ns.max(0) as u64));
 
     Ok(match reactor.poll(timeout) {
         Ok(events) => {
@@ -942,10 +960,7 @@ fn process_run(
                 [(native::PhpKey::String(key), PhpValue::Int(ms))]
                     if key == b"timeout_ms" && (1..=3_600_000).contains(ms) =>
                 {
-                    Some(
-                        std::time::Instant::now()
-                            + std::time::Duration::from_millis(ms.unsigned_abs()),
-                    )
+                    Some(Instant::now() + Duration::from_millis(ms.unsigned_abs()))
                 }
                 _ => return Ok(protocol::refused_value("invalid_options")),
             },
@@ -953,9 +968,7 @@ fn process_run(
         },
         _ => return Ok(protocol::refused_value("invalid_options")),
     };
-    let control = call
-        .request_state::<std::sync::Weak<ripht_php_sapi::ExecutionControl>>()
-        .cloned();
+    let control = call.request_state::<Weak<ExecutionControl>>().cloned();
     Ok(
         match fork::spawn_child(&facts.fork, &facts.fingerprints, reactor, deadline, control) {
             Ok((handle, pid)) => protocol::ok_value([

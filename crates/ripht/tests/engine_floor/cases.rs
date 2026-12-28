@@ -19,18 +19,22 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ripht::Engine;
 use ripht::PhpValue;
 use ripht::advanced::execution::native;
 use ripht::advanced::execution::native::{ArgInfo, NativeType};
-use ripht::advanced::execution::{CompileTransform, Compiled, SapiConfig};
+use ripht::advanced::execution::{
+    BufferedResponseSink, CompileTransform, Compiled, ExecutionControl, ExecutionOptions,
+    SapiConfig,
+};
 use ripht::advanced::extension::{
     ChildBoot, DuplexSocket, EngineProcess, EngineProcessError, FingerprintSecret,
     RuntimeFloorExtension, native_functions, owned_native_functions,
 };
-use ripht::execution::CliRequest;
+use ripht::execution::{CliRequest, WebRequest};
 use ripht::extension::{
     Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName, ExtensionRegistry,
     ExtensionSet, ExtensionVersion, RegisteredExtensions,
@@ -217,6 +221,14 @@ const CASES: &[Case] = &[
     (
         "children_start_in_the_directory_php_started_in",
         children_start_in_the_directory_php_started_in,
+    ),
+    (
+        "a_poll_ends_at_the_execution_time_limit",
+        a_poll_ends_at_the_execution_time_limit,
+    ),
+    (
+        "a_poll_ends_at_the_hosts_deadline",
+        a_poll_ends_at_the_hosts_deadline,
     ),
 ];
 
@@ -1692,4 +1704,51 @@ fn children_start_in_the_directory_php_started_in(process: EngineProcess) -> Cas
     }
 
     Ok(())
+}
+
+/// A poll without a timeout returns when `max_execution_time` runs out, so PHP
+/// raises its own error instead of being ended by its hard timeout.
+fn a_poll_ends_at_the_execution_time_limit(process: EngineProcess) -> CaseResult {
+    process.start(cli_config().ini_entry("display_errors", "0"))?;
+
+    let started = Instant::now();
+    let value = run_json(
+        r#"
+        register_shutdown_function(fn () => print json_encode(['ended' => true]));
+        ripht_fd_open();
+        ripht_fd_arm(ripht_fd_socketpair()['read'], true, false);
+        set_time_limit(1);
+        ripht_fd_poll(null);
+        "#,
+    )?;
+
+    ensure(value["ended"] == true, || format!("no shutdown: {value}"))?;
+    ensure(started.elapsed() < Duration::from_secs(5), || {
+        format!("the poll returned after {:?}", started.elapsed())
+    })
+}
+
+/// A poll without a timeout returns at the deadline the host set for the request.
+fn a_poll_ends_at_the_hosts_deadline(process: EngineProcess) -> CaseResult {
+    process.start(cli_config())?;
+
+    let directory = tempfile::tempdir()?;
+    let script = directory.path().join("poll.php");
+    fs::write(&script, "<?php ripht_fd_open(); ripht_fd_poll(null);")?;
+    let started = Instant::now();
+    let control = Arc::new(ExecutionControl::with_deadline(
+        started + Duration::from_millis(300),
+    ));
+
+    Engine::execute_with_sink_and_options(
+        WebRequest::get().build(&script)?,
+        BufferedResponseSink::with_capacity(64),
+        ExecutionOptions::default()
+            .request_state(Arc::new(Arc::downgrade(&control)))
+            .control(control),
+    )?;
+
+    ensure(started.elapsed() < Duration::from_secs(5), || {
+        format!("the poll returned after {:?}", started.elapsed())
+    })
 }
