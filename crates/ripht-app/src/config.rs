@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use thiserror::Error;
-use toml_edit::{Document, Item, Key, Table, TableLike, Value};
+use toml_edit::{Document, Item, Key, TableLike, Value};
 
 use crate::entrypoint::discover_from_root;
 use crate::{EntrypointPolicy, Redactor};
@@ -614,6 +614,7 @@ pub struct Config {
     trace_exclude: Setting<Vec<String>>,
     write_timeout: Setting<Option<Duration>>,
     php_ini: Vec<(String, Setting<String>)>,
+    unknown_variables: Vec<OsString>,
 }
 
 impl fmt::Debug for Config {
@@ -760,6 +761,16 @@ impl Config {
             _ => set_php_ini(&mut self.php_ini, name, value.into(), site),
         }
         self
+    }
+
+    /// Returns the names of the environment variables that start like a setting
+    /// (`RIPHT_APP_`, `RIPHT_PHP_` or `RIPHT_SERVE_`) and that Ripht doesn't read,
+    /// such as a misspelled `RIPHT_SERVE_WORKER`.
+    ///
+    /// They change nothing, so a program that reads the process environment
+    /// prints a warning for each one.
+    pub fn unknown_variables(&self) -> &[OsString] {
+        &self.unknown_variables
     }
 
     /// Returns the winning source and overridden-layer history for `key`.
@@ -951,6 +962,13 @@ impl ConfigBuilder {
             settings.ensure_valid_paths()?;
         }
 
+        let unknown_variables = self
+            .environment
+            .iter()
+            .map(|(name, _)| name)
+            .filter(|name| is_unknown_variable(name))
+            .cloned()
+            .collect();
         settings.apply_environment(self.environment)?;
         let cli_php_ini = std::mem::take(&mut self.cli.php_ini);
         settings.apply_overrides(self.cli, ConfigSource::Cli)?;
@@ -999,6 +1017,7 @@ impl ConfigBuilder {
             trace_exclude: settings.trace_exclude,
             write_timeout: settings.write_timeout,
             php_ini: settings.php_ini,
+            unknown_variables,
         })
     }
 }
@@ -1325,11 +1344,13 @@ fn parse_file(
                 name: format!("[{section}]"),
             });
         }
-        let table = item.as_table().ok_or_else(|| ConfigError::InvalidSection {
-            file: path.to_path_buf(),
-            location: item.span().map(|span| locate(contents, span.start)),
-            name: format!("[{section}]"),
-        })?;
+        let table = item
+            .as_table_like()
+            .ok_or_else(|| ConfigError::InvalidSection {
+                file: path.to_path_buf(),
+                location: item.span().map(|span| locate(contents, span.start)),
+                name: format!("[{section}]"),
+            })?;
         parse_section(
             section,
             table,
@@ -1345,7 +1366,7 @@ fn parse_file(
 
 fn parse_section(
     section: &str,
-    table: &Table,
+    table: &dyn TableLike,
     contents: &str,
     path: &Path,
     php_selection_only: bool,
@@ -1357,11 +1378,13 @@ fn parse_section(
             .or_else(|| table.get_key_value(name).and_then(|(key, _)| key.span()))
             .map(|span| locate(contents, span.start));
         if section == "serve" && name == "trace" {
-            let trace = item.as_table().ok_or_else(|| ConfigError::InvalidSection {
-                file: path.to_path_buf(),
-                location,
-                name: "[serve.trace]".to_string(),
-            })?;
+            let trace = item
+                .as_table_like()
+                .ok_or_else(|| ConfigError::InvalidSection {
+                    file: path.to_path_buf(),
+                    location,
+                    name: "[serve.trace]".to_string(),
+                })?;
             parse_trace_section(trace, contents, path, settings)?;
             continue;
         }
@@ -1433,7 +1456,7 @@ fn parse_section(
 }
 
 fn parse_trace_section(
-    table: &Table,
+    table: &dyn TableLike,
     contents: &str,
     path: &Path,
     settings: &mut Vec<FileSetting>,
@@ -1545,7 +1568,7 @@ fn string_item<'a>(
     item.as_str().ok_or_else(|| invalid(key, source))
 }
 
-fn key_location(table: &Table, key: &str, contents: &str) -> Option<SourceLocation> {
+fn key_location(table: &dyn TableLike, key: &str, contents: &str) -> Option<SourceLocation> {
     table
         .get_key_value(key)
         .and_then(|(key, _)| key.span())
@@ -1586,6 +1609,27 @@ fn environment_key(name: &OsStr) -> Option<ConfigKey> {
         "RIPHT_SERVE_WRITE_TIMEOUT" => Some(ConfigKey::WriteTimeout),
         _ => None,
     }
+}
+
+/// Variables with a setting's prefix that Ripht reads outside [`Config`]: the
+/// PHP build selection, the build scripts and the app server's workers.
+const OTHER_VARIABLES: [&str; 6] = [
+    "RIPHT_APP_SERVER_WORKER",
+    "RIPHT_PHP_BUILD",
+    "RIPHT_PHP_PROJECT",
+    "RIPHT_PHP_SAPI_LINK_OWNER",
+    "RIPHT_PHP_SAPI_PREFIX",
+    "RIPHT_PHP_VERSION",
+];
+
+fn is_unknown_variable(name: &OsStr) -> bool {
+    let text = name.to_string_lossy();
+
+    ["RIPHT_APP_", "RIPHT_PHP_", "RIPHT_SERVE_"]
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
+        && environment_key(name).is_none()
+        && !OTHER_VARIABLES.contains(&text.as_ref())
 }
 
 fn environment_patterns(

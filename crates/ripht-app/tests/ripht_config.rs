@@ -593,6 +593,59 @@ fn an_unquoted_secret_directive_is_refused_without_its_value() {
 }
 
 #[test]
+fn a_section_reads_the_same_as_an_inline_table() {
+    let root = tempfile::tempdir().expect("root");
+    fs::write(
+        root.path().join("ripht.toml"),
+        "app = { public = 'web' }\n\
+         php = { build = '8.5', ini = { precision = '5' } }\n\
+         build.store = 'php'\n\
+         serve = { workers = 3, trace = { include = ['strlen'] } }\n",
+    )
+    .expect("config");
+    let config = ConfigBuilder::new(root.path(), root.path())
+        .build()
+        .expect("inline tables");
+
+    assert_eq!(config.public_root(), Path::new("web"));
+    assert_eq!(config.php_ini().count(), 1);
+    assert!(config.build_store().expect("store").ends_with("php"));
+    assert_eq!(config.workers().get(), 3);
+    assert_eq!(config.trace_includes(), ["strlen"]);
+    assert_eq!(
+        config.origin(ConfigKey::Workers).winner().location,
+        Some(SourceLocation {
+            line: 4,
+            column: 21
+        })
+    );
+}
+
+#[test]
+fn misspelled_environment_settings_are_listed() {
+    let root = tempfile::tempdir().expect("root");
+    let config = ConfigBuilder::new(root.path(), root.path())
+        .environment([
+            pair("RIPHT_SERVE_WORKER", "4"),
+            pair("RIPHT_SERVE_WORKERS", "4"),
+            pair("RIPHT_APP_FOLDER", "web"),
+            pair("RIPHT_PHP_BUILT", "8.5"),
+            pair("RIPHT_PHP_BUILD", "8.5"),
+            pair("RIPHT_PHP_VERSION", "8.5"),
+            pair("RIPHT_HOME", "/srv/ripht"),
+            pair("APP_ENV", "local"),
+        ])
+        .build()
+        .expect("config");
+
+    assert_eq!(
+        config.unknown_variables(),
+        ["RIPHT_SERVE_WORKER", "RIPHT_APP_FOLDER", "RIPHT_PHP_BUILT"]
+    );
+    assert!(!format!("{config:?}").contains("web"));
+}
+
+#[test]
 fn relative_application_root_is_based_on_invocation_directory() {
     let invocation = tempfile::tempdir().expect("invocation");
     let app = invocation.path().join("relative-app");
