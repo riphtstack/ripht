@@ -25,6 +25,17 @@ pub enum ProcessSignal {
     Kill,
 }
 
+#[cfg(unix)]
+impl ProcessSignal {
+    pub(super) fn native(self) -> libc::c_int {
+        match self {
+            Self::Terminate => libc::SIGTERM,
+            Self::Urgent => libc::SIGURG,
+            Self::Kill => libc::SIGKILL,
+        }
+    }
+}
+
 /// Error returned when delivering a [`ProcessSignal`] to a specific
 /// [`ProcessIdentity`] failed.
 #[derive(Debug)]
@@ -316,13 +327,8 @@ pub(super) fn signal_exact(
         return Ok(());
     }
 
-    let native = match signal {
-        ProcessSignal::Terminate => libc::SIGTERM,
-        ProcessSignal::Urgent => libc::SIGURG,
-        ProcessSignal::Kill => libc::SIGKILL,
-    };
     // SAFETY: the PID is coupled to a start token and revalidated in this call.
-    let result = unsafe { libc::kill(identity.pid().get() as libc::pid_t, native) };
+    let result = unsafe { libc::kill(identity.pid().get() as libc::pid_t, signal.native()) };
     let error = io::Error::last_os_error();
     if result == 0 || error.raw_os_error() == Some(libc::ESRCH) {
         Ok(())

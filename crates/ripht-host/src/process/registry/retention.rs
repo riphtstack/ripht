@@ -240,7 +240,7 @@ impl Work {
     fn advance(&mut self, may_complete: bool) -> Advancement {
         match self {
             Self::Child(child) => {
-                if child.advance() {
+                if finish_owned(&mut child.leader, child.capture.as_mut()) {
                     Advancement::Finished
                 } else {
                     Advancement::Pending
@@ -335,48 +335,26 @@ impl Work {
 }
 
 pub(super) struct OwnedChild {
-    child: Option<Child>,
+    leader: Option<Leader>,
     owner: Owner,
-    pub(super) group_verified: bool,
 }
 
 impl OwnedChild {
-    pub(super) fn new(child: Child, owner: Owner) -> Self {
+    pub(super) fn new(leader: Leader, owner: Owner) -> Self {
         Self {
-            child: Some(child),
+            leader: Some(leader),
             owner,
-            group_verified: false,
         }
     }
 
-    pub(super) fn finish(&mut self, capture: Option<&mut Capture>) -> bool {
-        finish_owned(
-            self.child
-                .as_mut()
-                .expect("child custody has not transferred"),
-            &mut self.group_verified,
-            capture,
-        )
-    }
-
-    /// Kills the whole group, whose number only an unreaped leader reserves.
-    pub(super) fn kill_group(&mut self) {
-        if !self.group_verified
-            && let Some(child) = &mut self.child
-        {
-            let _ = force_owned_child(child);
-        }
-    }
-
+    /// Kills the group and leaves the rest of its cleanup to the worker, so a
+    /// program that ends now leaves no member running.
     pub(super) fn transfer(&mut self, capture: Option<Capture>) {
-        self.kill_group();
-
-        let Some(mut child) = self.child.take() else {
+        let Some(leader) = self.leader.take() else {
             return;
         };
 
-        if self.group_verified
-            && child.try_wait().ok().flatten().is_some()
+        if leader.exit_status().is_some()
             && capture
                 .as_ref()
                 .is_none_or(|capture| capture.readers.is_empty())
@@ -384,27 +362,26 @@ impl OwnedChild {
             return;
         }
 
-        self.owner.send(Work::Child(RetainedChild {
-            child,
-            capture,
-            group_verified: self.group_verified,
-        }));
+        let _ = leader.signal(Recipient::Group, ProcessSignal::Kill);
+
+        self.owner
+            .send(Work::Child(RetainedChild { leader, capture }));
     }
 }
 
 impl Deref for OwnedChild {
-    type Target = Child;
+    type Target = Leader;
 
-    fn deref(&self) -> &Child {
-        self.child
+    fn deref(&self) -> &Leader {
+        self.leader
             .as_ref()
             .expect("child custody has not transferred")
     }
 }
 
 impl DerefMut for OwnedChild {
-    fn deref_mut(&mut self) -> &mut Child {
-        self.child
+    fn deref_mut(&mut self) -> &mut Leader {
+        self.leader
             .as_mut()
             .expect("child custody has not transferred")
     }
@@ -417,40 +394,21 @@ impl Drop for OwnedChild {
 }
 
 struct RetainedChild {
-    child: Child,
+    leader: Leader,
     capture: Option<Capture>,
-    group_verified: bool,
 }
 
-impl RetainedChild {
-    fn advance(&mut self) -> bool {
-        finish_owned(
-            &mut self.child,
-            &mut self.group_verified,
-            self.capture.as_mut(),
-        )
-    }
-}
-
-fn finish_owned(
-    child: &mut Child,
-    group_verified: &mut bool,
-    capture: Option<&mut Capture>,
-) -> bool {
+/// Whether the group has ended, its leader is reaped and its output readers
+/// are done.
+pub(super) fn finish_owned(leader: &mut Leader, capture: Option<&mut Capture>) -> bool {
     let deadline = cleanup::deadline();
 
-    if !*group_verified {
-        if cleanup::retire_group(child.id(), deadline).is_err() {
-            let _ = force_owned_child(child);
-
-            return false;
-        }
-
-        *group_verified = true;
-    }
-
-    if collect_child_until(child, deadline).is_err() {
-        return false;
+    match leader.retire(deadline, cleanup::retire_group) {
+        Ok(_) => {}
+        // Other code in this process reaped the child, so its PID and group
+        // number may already name something else.
+        Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {}
+        Err(_) => return false,
     }
 
     if let Some(capture) = capture {
@@ -473,13 +431,11 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = child.id();
-        let mut owned = OwnedChild::new(child, owner.clone());
+        let mut owned = OwnedChild::new(Leader::new(child), owner.clone());
 
-        cleanup::retire_group(pid, cleanup::deadline()).unwrap();
-
-        owned.group_verified = true;
-
-        collect_child_until(&mut owned, cleanup::deadline()).unwrap();
+        owned
+            .retire(cleanup::deadline(), cleanup::retire_group)
+            .unwrap();
 
         let (release, blocked) = mpsc::channel::<()>();
         let reader = thread::spawn(move || {
@@ -528,13 +484,11 @@ mod tests {
             .process_group(0)
             .spawn()
             .unwrap();
-        let mut owned = OwnedChild::new(child, owner.clone());
+        let mut owned = OwnedChild::new(Leader::new(child), owner.clone());
 
-        cleanup::retire_group(owned.id(), cleanup::deadline()).unwrap();
-
-        owned.group_verified = true;
-
-        collect_child_until(&mut owned, cleanup::deadline()).unwrap();
+        owned
+            .retire(cleanup::deadline(), cleanup::retire_group)
+            .unwrap();
 
         let (release, blocked) = mpsc::channel::<()>();
         let reader = thread::spawn(move || {
@@ -591,7 +545,7 @@ mod tests {
         let later_pid = child.id();
         let (observed, observation) = mpsc::channel();
 
-        drop(OwnedChild::new(child, owner.clone()));
+        drop(OwnedChild::new(Leader::new(child), owner.clone()));
 
         owner.probe(observed);
 

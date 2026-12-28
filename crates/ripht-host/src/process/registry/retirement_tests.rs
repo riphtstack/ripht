@@ -27,27 +27,6 @@ fn registry_contention_cannot_extend_the_cleanup_budget() {
 }
 
 #[test]
-fn a_live_child_cannot_extend_an_expired_collection_budget() {
-    let (registry, identity) = launched();
-    let started = Instant::now();
-    let mut children = registry.children.lock().unwrap();
-    let child = children.get_mut(&identity).unwrap();
-    let error = collect_child_until(&mut child.child, started).unwrap_err();
-
-    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-
-    assert!(started.elapsed() < Duration::from_millis(250));
-
-    assert!(identity.is_current().unwrap());
-
-    drop(children);
-
-    registry.cleanup().unwrap();
-
-    assert!(!identity.is_current().unwrap());
-}
-
-#[test]
 fn failed_retirement_is_sticky_and_never_restarts_verification() {
     let (registry, identity) = launched();
     let completed = registry.retention.get().unwrap().completion();
@@ -69,7 +48,7 @@ fn failed_retirement_is_sticky_and_never_restarts_verification() {
 
     assert_eq!(first.to_string(), second.to_string());
 
-    assert!(child.exit.is_none());
+    assert!(child.exit().is_none());
 
     drop(children);
 
@@ -113,7 +92,7 @@ fn partial_launch_guard_transfers_its_child_during_unwind() {
             .process_group(0)
             .spawn()
             .unwrap();
-        let mut pending = PendingChild::new(retention::OwnedChild::new(child, owner));
+        let mut pending = PendingChild::new(retention::OwnedChild::new(Leader::new(child), owner));
 
         identity = ProcessIdentity::read(pending.child().id()).unwrap();
 
@@ -236,7 +215,7 @@ fn a_handover_kills_the_child_before_the_worker_acts() {
         .unwrap();
     let pid = child.id();
 
-    drop(retention::OwnedChild::new(child, owner));
+    drop(retention::OwnedChild::new(Leader::new(child), owner));
 
     assert_eq!(ending_signal(pid), libc::SIGKILL);
 
@@ -270,6 +249,62 @@ fn a_registry_handover_kills_its_children_before_the_worker_acts() {
 }
 
 #[test]
+fn a_signal_reaches_the_group_of_an_exited_leader() {
+    let registry = OwnedProcessRegistry::default();
+    let identity = registry
+        .launch(
+            ProcessLaunchSpec::new("/bin/sh")
+                .arguments([
+                    "-c",
+                    "exec 2>/dev/null; (trap 'echo stopped; exit' TERM; echo ready; while :; do sleep 0.01; done) &",
+                ])
+                .capture_output(true),
+        )
+        .unwrap()
+        .identity();
+
+    assert_eq!(next_line(&registry, identity), b"ready");
+
+    assert_eq!(ending_signal(identity.pid().get()), 0);
+
+    assert_eq!(
+        registry.signal(identity, ProcessSignal::Terminate).unwrap(),
+        ProcessSignalOutcome::Signaled
+    );
+
+    assert_eq!(next_line(&registry, identity), b"stopped");
+
+    assert_eq!(
+        registry
+            .signal_root(identity, ProcessSignal::Terminate)
+            .unwrap(),
+        ProcessSignalOutcome::Gone
+    );
+}
+
+#[test]
+fn a_child_reaped_by_other_code_is_not_signaled_and_ends_its_cleanup() {
+    let (registry, identity) = launched();
+    let completed = registry.retention.get().unwrap().completion();
+    let pid = identity.pid().get() as libc::pid_t;
+
+    // SAFETY: `pid` is this fixture's unreaped child.
+    unsafe {
+        assert_eq!(libc::kill(pid, libc::SIGKILL), 0);
+        assert_eq!(libc::waitpid(pid, std::ptr::null_mut(), 0), pid);
+    }
+
+    assert_eq!(
+        registry.signal(identity, ProcessSignal::Kill).unwrap(),
+        ProcessSignalOutcome::Gone
+    );
+
+    drop(registry);
+
+    finish_worker(completed);
+}
+
+#[test]
 fn failed_capture_setup_keeps_custody_after_unsuccessful_cleanup() {
     let (owner, release) = retention::Owner::paused().unwrap();
     let completed = owner.completion();
@@ -279,19 +314,18 @@ fn failed_capture_setup_keeps_custody_after_unsuccessful_cleanup() {
         .spawn()
         .unwrap();
     let pid = child.id();
-    let mut pending = PendingChild::new(retention::OwnedChild::new(child, owner));
+    let mut pending = PendingChild::new(retention::OwnedChild::new(Leader::new(child), owner));
 
     let mut readers = ReaderThreads::default();
 
     assert!(Capture::start(pending.child(), &mut readers).is_err());
 
-    let result = retire_partial_child_with(
-        pending.child.as_mut().unwrap(),
-        Instant::now(),
-        cleanup::retire_group,
+    assert!(
+        pending
+            .child()
+            .retire(Instant::now(), cleanup::retire_group)
+            .is_err()
     );
-
-    assert!(result.is_err());
 
     assert!(pending.child.is_some());
 
@@ -349,7 +383,7 @@ fn partial_capture_spawn_failure_retains_the_started_reader_and_child() {
         .spawn()
         .unwrap();
     let pid = child.id();
-    let mut pending = PendingChild::new(retention::OwnedChild::new(child, owner));
+    let mut pending = PendingChild::new(retention::OwnedChild::new(Leader::new(child), owner));
     let (release_reader, wait_for_reader) = mpsc::channel::<()>();
     let reader = thread::spawn(move || {
         let _ = wait_for_reader.recv();
@@ -412,10 +446,9 @@ fn poisoned_insertion_retains_the_child_and_failed_cleanup_result() {
     let pid = child.id();
     let identity = ProcessIdentity::read(pid).unwrap().unwrap();
     let launched = Launched {
-        child: retention::OwnedChild::new(child, owner),
+        child: retention::OwnedChild::new(Leader::new(child), owner),
         identity,
         capture: None,
-        exit: None,
         retirement: None,
         retained_cleanup_blocked: None,
     };
@@ -512,46 +545,6 @@ fn repeated_second_reader_failures_release_descriptors_and_workers() {
     assert_eq!(after, before);
 }
 
-#[test]
-fn process_gone_registration_uses_the_bounded_collection_handoff() {
-    let owner = retention::Owner::prepare().unwrap();
-    let completed = owner.completion();
-    let child = Command::new("sleep")
-        .arg("30")
-        .process_group(0)
-        .spawn()
-        .unwrap();
-    let pid = child.id();
-    let mut owned = retention::OwnedChild::new(child, owner);
-    let mut called = false;
-    let status = collect_child_until_with(&mut owned, cleanup::deadline(), |_, identity| {
-        called = true;
-
-        assert_eq!(identity.pid().get(), pid);
-
-        // SAFETY: the retained Child reserves this exact fixture PID.
-        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) }, 0);
-
-        Err(super::super::events::ProcessEventError::ProcessGone(
-            identity,
-        ))
-    })
-    .unwrap();
-
-    // This fixture execs sleep directly and cannot create descendants.
-    owned.group_verified = true;
-
-    drop(owned);
-
-    finish_worker(completed);
-
-    assert!(called);
-
-    assert_eq!(status.signal(), Some(libc::SIGKILL));
-
-    assert_collected(pid);
-}
-
 pub(super) fn finish_worker(worker: Arc<thread::JoinHandle<()>>) {
     assert_eq!(
         child_output::wait_for_threads(
@@ -565,6 +558,22 @@ pub(super) fn finish_worker(worker: Arc<thread::JoinHandle<()>>) {
         .expect("all senders released their worker handle")
         .join()
         .unwrap();
+}
+
+fn next_line(registry: &OwnedProcessRegistry, identity: ProcessIdentity) -> Vec<u8> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+
+    loop {
+        let output = registry.read_output(identity, 1).unwrap();
+
+        if let Some(line) = output.lines().first() {
+            return line.bytes().to_vec();
+        }
+
+        assert!(Instant::now() < deadline, "the child wrote no line");
+
+        thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// Waits for the child to end and leaves it for its owner to reap.

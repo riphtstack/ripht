@@ -1,7 +1,5 @@
-//! A program that ends takes the process groups it launched with it.
-//!
-//! Every process of a group holds this test's pipe, so the pipe closes when
-//! the last one has ended.
+//! A program that ends takes the process groups it launched with it, and a
+//! forked copy of it leaves them alone.
 
 #[cfg(unix)]
 mod native {
@@ -12,7 +10,9 @@ mod native {
     use std::time::Duration;
 
     use ripht_host::managed_service::{Config, Service};
-    use ripht_host::process::{OwnedProcessRegistry, ProcessLaunchSpec};
+    use ripht_host::process::{
+        OwnedProcessRegistry, ProcessLaunchSpec, ProcessSignal, ProcessWait,
+    };
 
     const HANG_LIMIT: Duration = Duration::from_secs(10);
 
@@ -47,34 +47,105 @@ mod native {
     pub fn run() -> ExitCode {
         let mut arguments = std::env::args().skip(1);
 
-        if arguments.next().as_deref() == Some("--end-by") {
-            let name = arguments.next().expect("ending");
+        match arguments.next().as_deref() {
+            Some("--end-by") => {
+                let name = arguments.next().expect("ending");
 
-            Ending::ALL
-                .iter()
-                .find(|ending| format!("{ending:?}") == name)
-                .expect("known ending")
-                .run();
+                Ending::ALL
+                    .iter()
+                    .find(|ending| format!("{ending:?}") == name)
+                    .expect("known ending")
+                    .run();
 
-            return ExitCode::SUCCESS;
+                return ExitCode::SUCCESS;
+            }
+            Some("--forked-copy") => return drop_a_forked_copy(),
+            _ => {}
         }
 
-        let mut failed = false;
+        let mut results = vec![("a forked copy".to_string(), leaves_its_parent_the_group())];
 
         for ending in Ending::ALL {
-            match leaves_nothing_behind(*ending) {
-                Ok(()) => println!("program_end: {ending:?} ok"),
-                Err(error) => {
-                    println!("program_end: {ending:?} FAILED: {error}");
+            results.push((format!("{ending:?}"), leaves_nothing_behind(*ending)));
+        }
 
-                    failed = true;
+        let mut code = ExitCode::SUCCESS;
+
+        for (case, result) in results {
+            match result {
+                Ok(()) => println!("program_end: {case} ok"),
+                Err(error) => {
+                    println!("program_end: {case} FAILED: {error}");
+
+                    code = ExitCode::FAILURE;
                 }
             }
         }
 
-        ExitCode::from(u8::from(failed))
+        code
     }
 
+    fn leaves_its_parent_the_group() -> io::Result<()> {
+        let output = Command::new(std::env::current_exe()?)
+            .arg("--forked-copy")
+            .stdin(Stdio::null())
+            .output()?;
+
+        if output.status.success() {
+            return Ok(());
+        }
+
+        Err(io::Error::other(
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+        ))
+    }
+
+    /// Drops the registry in a forked copy, then ends the child with `SIGTERM`
+    /// to see that no signal came first.
+    fn drop_a_forked_copy() -> ExitCode {
+        let registry = OwnedProcessRegistry::default();
+        let child = registry
+            .launch(ProcessLaunchSpec::new("sleep").arguments(["60"]))
+            .expect("launch the child")
+            .identity();
+
+        // SAFETY: the copy only drops its registry and leaves without running
+        // anything else of this program.
+        let copy = unsafe { libc::fork() };
+
+        if copy == 0 {
+            drop(registry);
+
+            // SAFETY: ends the copy at once.
+            unsafe { libc::_exit(0) };
+        }
+
+        // SAFETY: `copy` is this program's own child.
+        assert_eq!(
+            unsafe { libc::waitpid(copy, std::ptr::null_mut(), 0) },
+            copy
+        );
+
+        registry
+            .signal(child, ProcessSignal::Terminate)
+            .expect("signal the child");
+
+        let ended = loop {
+            match registry.poll(child).expect("poll the child") {
+                ProcessWait::Running => std::thread::sleep(Duration::from_millis(1)),
+                ended => break ended,
+            }
+        };
+
+        println!("{ended:?}");
+
+        ExitCode::from(u8::from(
+            !matches!(ended, ProcessWait::Exited { signal: Some(signal), .. } if signal == libc::SIGTERM),
+        ))
+    }
+
+    /// Every process of the group holds the program's output pipe, so the pipe
+    /// closes when the last one has ended.
     fn leaves_nothing_behind(ending: Ending) -> io::Result<()> {
         let mut program = Command::new(std::env::current_exe()?)
             .args(["--end-by", &format!("{ending:?}")])

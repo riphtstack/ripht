@@ -1036,10 +1036,7 @@ mod tests {
     impl Drop for FixtureChild {
         fn drop(&mut self) {
             let _ = self.0.kill();
-            let _ = super::super::registry::collect_child_until(
-                &mut self.0,
-                Instant::now() + Duration::from_secs(2),
-            );
+            let _ = self.0.wait();
         }
     }
 
@@ -1125,11 +1122,7 @@ mod tests {
                 process: identity
             }));
 
-            super::super::registry::collect_child_until(
-                &mut child.0,
-                Instant::now() + Duration::from_secs(2),
-            )
-            .unwrap();
+            child.0.wait().unwrap();
 
             drop(observer);
 
