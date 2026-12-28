@@ -11,12 +11,14 @@ use std::thread;
 use std::time::Duration;
 
 use cap_fs_ext::{FollowSymlinks, MetadataExt as _, OpenOptionsFollowExt};
-use cap_std::fs::{Dir, File, Metadata, MetadataExt as _, OpenOptions, OpenOptionsExt as _};
+use cap_std::fs::{Dir, File, Metadata, OpenOptions, OpenOptionsExt as _};
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FileIdInfo,
     GetFileInformationByHandleEx,
 };
+
+use crate::file_snapshot::{FileSnapshot, cap_snapshot};
 
 /// Opens a file or directory for its identity alone, without following a
 /// reparse point.
@@ -29,28 +31,14 @@ const IDENTITY_FLAGS: u32 = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_
 const HELD_ATTEMPTS: u32 = 50;
 const HELD_BACKOFF: Duration = Duration::from_millis(100);
 
-/// What one file's metadata records at a moment: its volume serial number and
-/// file index, which stand for a device and an inode, its size, link count,
-/// attributes and last write time.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct FileSnapshot {
-    pub(crate) device: u64,
-    pub(crate) inode: u64,
-    pub(crate) length: u64,
-    links: u64,
-    attributes: u32,
-    last_write: u64,
-}
-
 /// The snapshot of `metadata`, which must have been read through an open handle.
+/// The volume serial number and file index stand for a device and an inode.
 pub(crate) fn snapshot(metadata: &Metadata) -> FileSnapshot {
     FileSnapshot {
         device: metadata.dev(),
         inode: metadata.ino(),
-        length: metadata.len(),
         links: metadata.nlink(),
-        attributes: metadata.file_attributes(),
-        last_write: metadata.last_write_time(),
+        ..cap_snapshot(metadata)
     }
 }
 

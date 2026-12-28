@@ -19,9 +19,9 @@ use std::path::{Path, PathBuf};
 use cap_fs_ext::MetadataExt as _;
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
-use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
 #[cfg(unix)]
-use cap_std::fs::{Metadata as CapMetadata, MetadataExt};
+use cap_std::fs::MetadataExt;
+use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
 use ripht_runtime_manifest::{
     BuiltExtension, BuiltExtensions, ExtensionArtifact, ExtensionSource, PhpExtensionName,
     RuntimeProfileError,
@@ -30,11 +30,12 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::file_snapshot::FileSnapshot;
+#[cfg(unix)]
+use crate::file_snapshot::{cap_snapshot, std_snapshot as snapshot};
 use crate::provider_output::StaticPhpCliOutput;
 #[cfg(windows)]
-use crate::windows_file::{
-    FileSnapshot, file_metadata, snapshot, snapshot as cap_snapshot, symlink_metadata,
-};
+use crate::windows_file::{file_metadata, snapshot, snapshot as cap_snapshot, symlink_metadata};
 use crate::{
     PackageSourcePolicy, ResolvedArtifact, ResolvedArtifactKind, RuntimeBuildLockError,
     RuntimeRecipe,
@@ -1033,43 +1034,8 @@ fn verify_opened_directory(
 }
 
 #[cfg(unix)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct FileSnapshot {
-    device: u64,
-    inode: u64,
-    length: u64,
-    links: u64,
-    modified_seconds: i64,
-    modified_nanoseconds: i64,
-}
-
-#[cfg(unix)]
 fn file_metadata(file: &File) -> io::Result<Metadata> {
     file.metadata()
-}
-
-#[cfg(unix)]
-fn snapshot(metadata: &Metadata) -> FileSnapshot {
-    FileSnapshot {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-        length: metadata.len(),
-        links: metadata.nlink(),
-        modified_seconds: metadata.mtime(),
-        modified_nanoseconds: metadata.mtime_nsec(),
-    }
-}
-
-#[cfg(unix)]
-fn cap_snapshot(metadata: &CapMetadata) -> FileSnapshot {
-    FileSnapshot {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-        length: metadata.len(),
-        links: metadata.nlink(),
-        modified_seconds: metadata.mtime(),
-        modified_nanoseconds: metadata.mtime_nsec(),
-    }
 }
 
 fn safe_child(value: &str) -> Result<PathBuf, StaticPhpCliOutputReadError> {

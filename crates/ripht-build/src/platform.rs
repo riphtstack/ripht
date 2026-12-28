@@ -8,7 +8,7 @@
 
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::{self, File, Metadata, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -18,7 +18,7 @@ use std::time::Duration;
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
 use cap_std::fs::{
-    Dir, Metadata as CapMetadata, MetadataExt as CapMetadataExt, OpenOptions as CapOpenOptions,
+    Dir, MetadataExt as CapMetadataExt, OpenOptions as CapOpenOptions,
     OpenOptionsExt as CapOpenOptionsExt,
 };
 use processkit::{Command, JobRunner, OutputBufferPolicy, ProcessRunner};
@@ -26,6 +26,7 @@ use ripht_runtime_manifest::RuntimeTargetTriple;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::file_snapshot::{FileSnapshot, cap_snapshot, std_snapshot};
 use crate::spc_prefix::StaticPhpCliPlatformInputs;
 
 const SDK_IDENTITY_FILES: [&str; 3] = [
@@ -476,7 +477,7 @@ fn sdk_identity_with_hook(
                 source,
             })?;
 
-        if FileSnapshot::from_cap_metadata(&current) != snapshot {
+        if cap_snapshot(&current) != snapshot {
             return Err(StaticPhpCliPlatformError::InputChanged {
                 input: "macOS SDK",
                 path,
@@ -574,7 +575,7 @@ fn hash_sdk_directory(
 
         if before.is_dir() && !before.is_symlink() {
             hasher.update(b"directory");
-            let expected = DirectorySnapshot::from_cap_metadata(&before);
+            let expected = cap_snapshot(&before);
             let opened = directory.open_dir_nofollow(&name).map_err(|source| {
                 StaticPhpCliPlatformError::Io {
                     operation: "open macOS SDK directory",
@@ -590,7 +591,7 @@ fn hash_sdk_directory(
                         path: child.clone(),
                         source,
                     })?;
-            if DirectorySnapshot::from_cap_metadata(&opened_identity) != expected {
+            if cap_snapshot(&opened_identity) != expected {
                 return Err(StaticPhpCliPlatformError::InputChanged {
                     input: "macOS SDK",
                     path: child,
@@ -607,21 +608,21 @@ fn hash_sdk_directory(
                 }
             })?;
             if after.is_symlink()
-                || DirectorySnapshot::from_cap_metadata(&after) != expected
-                || DirectorySnapshot::from_cap_metadata(&opened.dir_metadata().map_err(
-                    |source| StaticPhpCliPlatformError::Io {
+                || cap_snapshot(&after) != expected
+                || cap_snapshot(&opened.dir_metadata().map_err(|source| {
+                    StaticPhpCliPlatformError::Io {
                         operation: "reinspect open macOS SDK directory",
                         path: child.clone(),
                         source,
-                    },
-                )?) != expected
+                    }
+                })?) != expected
             {
                 return Err(StaticPhpCliPlatformError::InputChanged {
                     input: "macOS SDK",
                     path: child,
                 });
             }
-            hashed.push((child, FileSnapshot::from_cap_metadata(&before)));
+            hashed.push((child, cap_snapshot(&before)));
         } else if before.is_file() && !before.is_symlink() {
             hasher.update(b"file");
             let mut options = CapOpenOptions::new();
@@ -637,7 +638,7 @@ fn hash_sdk_directory(
                     path: child.clone(),
                     source,
                 })?;
-            let expected = FileSnapshot::from_cap_metadata(&before);
+            let expected = cap_snapshot(&before);
             let digest = hash_open_sdk_file(&mut file, &child, budget)?;
             hasher.update(expected.length.to_be_bytes());
             hasher.update(digest);
@@ -657,8 +658,8 @@ fn hash_sdk_directory(
                 })?;
             if after.is_symlink()
                 || !after.is_file()
-                || FileSnapshot::from_cap_metadata(&after) != expected
-                || FileSnapshot::from_metadata(&opened) != expected
+                || cap_snapshot(&after) != expected
+                || std_snapshot(&opened) != expected
             {
                 return Err(StaticPhpCliPlatformError::InputChanged {
                     input: "macOS SDK",
@@ -687,16 +688,13 @@ fn hash_sdk_directory(
                     source,
                 }
             })?;
-            if !after.is_symlink()
-                || FileSnapshot::from_cap_metadata(&after)
-                    != FileSnapshot::from_cap_metadata(&before)
-            {
+            if !after.is_symlink() || cap_snapshot(&after) != cap_snapshot(&before) {
                 return Err(StaticPhpCliPlatformError::InputChanged {
                     input: "macOS SDK",
                     path: child,
                 });
             }
-            hashed.push((child, FileSnapshot::from_cap_metadata(&before)));
+            hashed.push((child, cap_snapshot(&before)));
         } else {
             return Err(StaticPhpCliPlatformError::UnsafeInput {
                 input: "macOS SDK",
@@ -914,8 +912,8 @@ impl CapturedBuildTool {
                     source,
                 })?;
         if path_metadata.file_type().is_symlink()
-            || FileSnapshot::from_metadata(&path_metadata) != self.inner.snapshot
-            || FileSnapshot::from_metadata(&open_metadata) != self.inner.snapshot
+            || std_snapshot(&path_metadata) != self.inner.snapshot
+            || std_snapshot(&open_metadata) != self.inner.snapshot
         {
             return Err(StaticPhpCliPlatformError::InputChanged {
                 input: self.inner.role,
@@ -963,8 +961,8 @@ impl StagedExecutableInner {
                 })?;
         if path_metadata.file_type().is_symlink()
             || !path_metadata.is_dir()
-            || FileSnapshot::from_metadata(&path_metadata) != self.directory_snapshot
-            || FileSnapshot::from_metadata(&open_metadata) != self.directory_snapshot
+            || std_snapshot(&path_metadata) != self.directory_snapshot
+            || std_snapshot(&open_metadata) != self.directory_snapshot
             || path_metadata.permissions().mode() & 0o777 != 0o500
         {
             return Err(StaticPhpCliPlatformError::InputChanged {
@@ -980,9 +978,7 @@ impl StagedExecutableInner {
 impl Drop for StagedExecutableInner {
     fn drop(&mut self) {
         let path_is_original = fs::symlink_metadata(self.directory.path())
-            .map(|metadata| {
-                FileSnapshot::from_metadata(&metadata).same_object(self.directory_snapshot)
-            })
+            .map(|metadata| std_snapshot(&metadata).is_same_file(&self.directory_snapshot))
             .unwrap_or(false);
         if !path_is_original {
             self.directory.disable_cleanup(true);
@@ -1032,10 +1028,10 @@ fn seal_private_tool_directory(
             });
         }
     };
-    let snapshot = FileSnapshot::from_metadata(&path_metadata);
+    let snapshot = std_snapshot(&path_metadata);
     if path_metadata.file_type().is_symlink()
         || !path_metadata.is_dir()
-        || snapshot != FileSnapshot::from_metadata(&open_metadata)
+        || snapshot != std_snapshot(&open_metadata)
         || path_metadata.permissions().mode() & 0o777 != 0o500
     {
         let _ = directory_file.set_permissions(fs::Permissions::from_mode(0o700));
@@ -1114,53 +1110,6 @@ fn command_error(tool: &'static str, error: processkit::Error) -> StaticPhpCliPl
         tool,
         failure,
         diagnostic,
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct FileSnapshot {
-    device: u64,
-    inode: u64,
-    length: u64,
-    links: u64,
-    mode: u32,
-    modified_seconds: i64,
-    modified_nanoseconds: i64,
-    changed_seconds: i64,
-    changed_nanoseconds: i64,
-}
-
-impl FileSnapshot {
-    fn same_object(self, other: Self) -> bool {
-        self.device == other.device && self.inode == other.inode
-    }
-
-    fn from_metadata(metadata: &Metadata) -> Self {
-        Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            length: metadata.len(),
-            links: metadata.nlink(),
-            mode: metadata.mode(),
-            modified_seconds: metadata.mtime(),
-            modified_nanoseconds: metadata.mtime_nsec(),
-            changed_seconds: metadata.ctime(),
-            changed_nanoseconds: metadata.ctime_nsec(),
-        }
-    }
-
-    fn from_cap_metadata(metadata: &CapMetadata) -> Self {
-        Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            length: metadata.len(),
-            links: metadata.nlink(),
-            mode: metadata.mode(),
-            modified_seconds: metadata.mtime(),
-            modified_nanoseconds: metadata.mtime_nsec(),
-            changed_seconds: metadata.ctime(),
-            changed_nanoseconds: metadata.ctime_nsec(),
-        }
     }
 }
 
@@ -1249,9 +1198,9 @@ impl BoundRegularFile {
             path: path.to_path_buf(),
             source,
         })?;
-        let before = FileSnapshot::from_metadata(&before);
-        let opened = FileSnapshot::from_metadata(&opened);
-        let after = FileSnapshot::from_metadata(&after);
+        let before = std_snapshot(&before);
+        let opened = std_snapshot(&opened);
+        let after = std_snapshot(&after);
         if before != opened || opened != after || (require_single_link && opened.links != 1) {
             return Err(StaticPhpCliPlatformError::UnsafeInput {
                 input,
@@ -1325,8 +1274,8 @@ impl BoundRegularFile {
                     source,
                 })?;
         if path_metadata.file_type().is_symlink()
-            || FileSnapshot::from_metadata(&path_metadata) != self.snapshot
-            || FileSnapshot::from_metadata(&open_metadata) != self.snapshot
+            || std_snapshot(&path_metadata) != self.snapshot
+            || std_snapshot(&open_metadata) != self.snapshot
         {
             return Err(StaticPhpCliPlatformError::InputChanged {
                 input: self.input,
@@ -1338,45 +1287,11 @@ impl BoundRegularFile {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct DirectorySnapshot {
-    device: u64,
-    inode: u64,
-    modified_seconds: i64,
-    modified_nanoseconds: i64,
-    changed_seconds: i64,
-    changed_nanoseconds: i64,
-}
-
-impl DirectorySnapshot {
-    fn from_metadata(metadata: &Metadata) -> Self {
-        Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            modified_seconds: metadata.mtime(),
-            modified_nanoseconds: metadata.mtime_nsec(),
-            changed_seconds: metadata.ctime(),
-            changed_nanoseconds: metadata.ctime_nsec(),
-        }
-    }
-
-    fn from_cap_metadata(metadata: &CapMetadata) -> Self {
-        Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            modified_seconds: metadata.mtime(),
-            modified_nanoseconds: metadata.mtime_nsec(),
-            changed_seconds: metadata.ctime(),
-            changed_nanoseconds: metadata.ctime_nsec(),
-        }
-    }
-}
-
 struct BoundDirectory {
     input: &'static str,
     path: PathBuf,
     directory: Dir,
-    snapshot: DirectorySnapshot,
+    snapshot: FileSnapshot,
 }
 
 impl BoundDirectory {
@@ -1406,8 +1321,8 @@ impl BoundDirectory {
                 path: path.to_path_buf(),
                 source,
             })?;
-        let before = DirectorySnapshot::from_metadata(&before);
-        let opened = DirectorySnapshot::from_cap_metadata(&opened);
+        let before = std_snapshot(&before);
+        let opened = cap_snapshot(&opened);
         if before != opened {
             return Err(StaticPhpCliPlatformError::InputChanged {
                 input,
@@ -1488,10 +1403,8 @@ impl BoundDirectory {
             })?;
             if before.is_symlink()
                 || after.is_symlink()
-                || DirectorySnapshot::from_cap_metadata(&before)
-                    != DirectorySnapshot::from_cap_metadata(&opened)
-                || DirectorySnapshot::from_cap_metadata(&opened)
-                    != DirectorySnapshot::from_cap_metadata(&after)
+                || cap_snapshot(&before) != cap_snapshot(&opened)
+                || cap_snapshot(&opened) != cap_snapshot(&after)
             {
                 return Err(StaticPhpCliPlatformError::InputChanged {
                     input,
@@ -1547,9 +1460,9 @@ impl BoundDirectory {
                     path: path.clone(),
                     source,
                 })?;
-        let before = FileSnapshot::from_cap_metadata(&before);
-        let opened = FileSnapshot::from_metadata(&opened);
-        let after = FileSnapshot::from_cap_metadata(&after);
+        let before = cap_snapshot(&before);
+        let opened = std_snapshot(&opened);
+        let after = cap_snapshot(&after);
         if before != opened || opened != after || opened.links != 1 {
             return Err(StaticPhpCliPlatformError::UnsafeInput { input, path });
         }
@@ -1580,8 +1493,8 @@ impl BoundDirectory {
                     source,
                 })?;
         if path_metadata.file_type().is_symlink()
-            || DirectorySnapshot::from_metadata(&path_metadata) != self.snapshot
-            || DirectorySnapshot::from_cap_metadata(&open_metadata) != self.snapshot
+            || std_snapshot(&path_metadata) != self.snapshot
+            || cap_snapshot(&open_metadata) != self.snapshot
         {
             return Err(StaticPhpCliPlatformError::InputChanged {
                 input: self.input,

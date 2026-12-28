@@ -21,10 +21,10 @@ use cap_std::ambient_authority;
 #[cfg(windows)]
 use cap_std::fs::Metadata;
 #[cfg(unix)]
+use cap_std::fs::MetadataExt;
+#[cfg(unix)]
 use cap_std::fs::OpenOptionsExt as _;
 use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
-#[cfg(unix)]
-use cap_std::fs::{Metadata as CapMetadata, MetadataExt};
 use ripht_runtime_manifest::{
     LicenseManifestCreateError, LicenseNoticesError, RuntimeLicenseEntry, RuntimeLicenseManifest,
     RuntimeProfile, RuntimeProfileError,
@@ -34,10 +34,11 @@ use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::file_snapshot::FileSnapshot;
+#[cfg(unix)]
+use crate::file_snapshot::{cap_snapshot, std_snapshot as snapshot};
 #[cfg(windows)]
-use crate::windows_file::{
-    FileSnapshot, file_metadata, snapshot, snapshot as cap_snapshot, symlink_metadata,
-};
+use crate::windows_file::{file_metadata, snapshot, snapshot as cap_snapshot, symlink_metadata};
 use crate::{
     BuildPublicationInputsError, RuntimeBuildLock, RuntimeBuildLockError,
     RuntimeBuildLockJsonError, directory_sync, ensure_build_publication_inputs,
@@ -442,7 +443,7 @@ fn open_directory(path: &Path) -> Result<Dir, StaticPhpCliLicenseError> {
     if after.file_type().is_symlink()
         || !after.is_dir()
         || !same_file(&before, &after)
-        || !same_snapshot(&opened, &snapshot(&after))
+        || snapshot(&after) != opened
     {
         return Err(StaticPhpCliLicenseError::UnsafeProviderPath {
             path: path.to_path_buf(),
@@ -527,8 +528,8 @@ fn verify_opened_file(
         || current.file_type().is_symlink()
         || !current.is_file()
         || current.nlink() != 1
-        || !same_snapshot(expected, &snapshot(&opened))
-        || !same_snapshot(expected, &cap_snapshot(&current))
+        || snapshot(&opened) != *expected
+        || cap_snapshot(&current) != *expected
     {
         return Err(StaticPhpCliLicenseError::UnsafeProviderPath {
             path: path.to_path_buf(),
@@ -539,62 +540,8 @@ fn verify_opened_file(
 }
 
 #[cfg(unix)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct FileSnapshot {
-    device: u64,
-    inode: u64,
-    length: u64,
-    links: u64,
-    mode: u32,
-    modified_seconds: i64,
-    modified_nanoseconds: i64,
-    changed_seconds: i64,
-    changed_nanoseconds: i64,
-}
-
-#[cfg(unix)]
 fn file_metadata(file: &File) -> io::Result<Metadata> {
     file.metadata()
-}
-
-#[cfg(unix)]
-fn snapshot(metadata: &Metadata) -> FileSnapshot {
-    use std::os::unix::fs::MetadataExt as _;
-
-    FileSnapshot {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-        length: metadata.len(),
-        links: metadata.nlink(),
-        mode: metadata.mode(),
-        modified_seconds: metadata.mtime(),
-        modified_nanoseconds: metadata.mtime_nsec(),
-        changed_seconds: metadata.ctime(),
-        changed_nanoseconds: metadata.ctime_nsec(),
-    }
-}
-
-#[cfg(unix)]
-fn cap_snapshot(metadata: &CapMetadata) -> FileSnapshot {
-    FileSnapshot {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-        length: metadata.len(),
-        links: metadata.nlink(),
-        mode: metadata.mode(),
-        modified_seconds: metadata.mtime(),
-        modified_nanoseconds: metadata.mtime_nsec(),
-        changed_seconds: metadata.ctime(),
-        changed_nanoseconds: metadata.ctime_nsec(),
-    }
-}
-
-fn same_snapshot(left: &FileSnapshot, right: &FileSnapshot) -> bool {
-    left == right
-}
-
-fn same_identity(left: &FileSnapshot, right: &FileSnapshot) -> bool {
-    left.device == right.device && left.inode == right.inode
 }
 
 fn directory_snapshot(
@@ -617,7 +564,7 @@ fn same_file(left: &Metadata, right: &Metadata) -> bool {
 
 #[cfg(windows)]
 fn same_file(left: &Metadata, right: &Metadata) -> bool {
-    same_identity(&snapshot(left), &snapshot(right))
+    snapshot(left).is_same_file(&snapshot(right))
 }
 
 fn sync_directory(directory: &Dir, path: &Path) -> Result<(), StaticPhpCliLicenseError> {
@@ -659,11 +606,10 @@ impl DestinationGuard {
 
         if current.file_type().is_symlink()
             || !current.is_dir()
-            || !same_identity(&self.identity, &cap_snapshot(&current))
-            || !same_identity(
-                &self.identity,
-                &directory_snapshot(&self.directory, &self.path)?,
-            )
+            || !self.identity.is_same_file(&cap_snapshot(&current))
+            || !self
+                .identity
+                .is_same_file(&directory_snapshot(&self.directory, &self.path)?)
         {
             return Err(StaticPhpCliLicenseError::UnsafeProviderPath {
                 path: self.path.clone(),

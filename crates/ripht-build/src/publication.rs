@@ -21,7 +21,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -40,7 +40,7 @@ use cap_std::fs::MetadataExt as CapMetadataExt;
 use cap_std::fs::OpenOptionsExt as _;
 #[cfg(windows)]
 use cap_std::fs::OpenOptionsExt as _;
-use cap_std::fs::{Dir, Metadata as CapMetadata, OpenOptions as CapOpenOptions};
+use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 #[cfg(windows)]
@@ -49,6 +49,7 @@ use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
 pub use ripht_runtime_manifest::{BuildId, BuildIdError};
 use ripht_runtime_manifest::{LicenseManifestError, RuntimeLicenseManifest};
 
+use crate::file_snapshot::{FileSnapshot, cap_snapshot, std_snapshot};
 use crate::{RuntimeBuildLock, RuntimeBuildLockError, directory_sync};
 
 #[cfg(any(unix, windows))]
@@ -390,7 +391,7 @@ impl BuildPublicationStore {
         let opened = directory
             .dir_metadata()
             .map_err(|source| io_error("inspect opened store root", &root, source))?;
-        if !same_identity(&cap_snapshot(&opened), &std_snapshot(&metadata)) {
+        if !cap_snapshot(&opened).is_same_file(&std_snapshot(&metadata)) {
             return Err(unsafe_path(&root, "store root changed while resolving"));
         }
 
@@ -531,7 +532,7 @@ impl PublicationLock {
                 .metadata()
                 .map_err(|source| io_error("inspect publication lock", &path, source))?,
         );
-        if !same_identity(&original, &identity) {
+        if !original.is_same_file(&identity) {
             return Err(unsafe_path(&path, "publication lock changed while open"));
         }
 
@@ -1239,7 +1240,7 @@ where
 
         if current.file_type().is_symlink()
             || !current.is_dir()
-            || !same_identity(&std_snapshot(&current), &cap_snapshot(&opened))
+            || !std_snapshot(&current).is_same_file(&cap_snapshot(&opened))
         {
             return Err(unsafe_path(
                 &self.root,
@@ -1731,123 +1732,6 @@ impl CurrentGenerationBinding {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct FileSnapshot {
-    device: u64,
-    inode: u64,
-    length: u64,
-    links: u64,
-    mode: u32,
-    modified_seconds: i64,
-    modified_nanoseconds: i64,
-    changed_seconds: i64,
-    changed_nanoseconds: i64,
-}
-
-#[cfg(unix)]
-fn std_snapshot(metadata: &fs::Metadata) -> FileSnapshot {
-    FileSnapshot {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-        length: metadata.len(),
-        links: metadata.nlink(),
-        mode: metadata.mode(),
-        modified_seconds: metadata.mtime(),
-        modified_nanoseconds: metadata.mtime_nsec(),
-        changed_seconds: metadata.ctime(),
-        changed_nanoseconds: metadata.ctime_nsec(),
-    }
-}
-
-#[cfg(unix)]
-fn cap_snapshot(metadata: &CapMetadata) -> FileSnapshot {
-    FileSnapshot {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-        length: metadata.len(),
-        links: metadata.nlink(),
-        mode: metadata.mode(),
-        modified_seconds: metadata.mtime(),
-        modified_nanoseconds: metadata.mtime_nsec(),
-        changed_seconds: metadata.ctime(),
-        changed_nanoseconds: metadata.ctime_nsec(),
-    }
-}
-
-/// std exposes no file id on Windows, so the identity fields stay zero and each
-/// identity check compares the volume serial number and file id of two handles.
-/// The attributes stand in for the mode.
-#[cfg(windows)]
-fn std_snapshot(metadata: &fs::Metadata) -> FileSnapshot {
-    use std::os::windows::fs::MetadataExt as _;
-
-    windows_snapshot(
-        metadata.len(),
-        metadata.file_attributes(),
-        metadata.last_write_time(),
-    )
-}
-
-#[cfg(windows)]
-fn cap_snapshot(metadata: &CapMetadata) -> FileSnapshot {
-    use cap_std::fs::MetadataExt as _;
-
-    windows_snapshot(
-        metadata.len(),
-        metadata.file_attributes(),
-        metadata.last_write_time(),
-    )
-}
-
-#[cfg(windows)]
-fn windows_snapshot(length: u64, attributes: u32, written: u64) -> FileSnapshot {
-    FileSnapshot {
-        device: 0,
-        inode: 0,
-        length,
-        links: 0,
-        mode: attributes,
-        modified_seconds: written as i64,
-        modified_nanoseconds: 0,
-        changed_seconds: 0,
-        changed_nanoseconds: 0,
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn std_snapshot(metadata: &fs::Metadata) -> FileSnapshot {
-    FileSnapshot {
-        device: 0,
-        inode: 0,
-        length: metadata.len(),
-        links: 1,
-        mode: 0,
-        modified_seconds: 0,
-        modified_nanoseconds: 0,
-        changed_seconds: 0,
-        changed_nanoseconds: 0,
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn cap_snapshot(metadata: &CapMetadata) -> FileSnapshot {
-    FileSnapshot {
-        device: 0,
-        inode: 0,
-        length: metadata.len(),
-        links: 1,
-        mode: 0,
-        modified_seconds: 0,
-        modified_nanoseconds: 0,
-        changed_seconds: 0,
-        changed_nanoseconds: 0,
-    }
-}
-
-fn same_identity(left: &FileSnapshot, right: &FileSnapshot) -> bool {
-    left.device == right.device && left.inode == right.inode
-}
-
 fn open_ambient_directory(path: &Path) -> Result<Dir, BuildPublicationStoreError> {
     let before =
         fs::symlink_metadata(path).map_err(|source| io_error("inspect directory", path, source))?;
@@ -1866,8 +1750,8 @@ fn open_ambient_directory(path: &Path) -> Result<Dir, BuildPublicationStoreError
 
     if after.file_type().is_symlink()
         || !after.is_dir()
-        || !same_identity(&std_snapshot(&before), &cap_snapshot(&opened))
-        || !same_identity(&cap_snapshot(&opened), &std_snapshot(&after))
+        || !std_snapshot(&before).is_same_file(&cap_snapshot(&opened))
+        || !cap_snapshot(&opened).is_same_file(&std_snapshot(&after))
     {
         return Err(unsafe_path(path, "directory changed while opening"));
     }
@@ -1952,7 +1836,7 @@ fn verify_opened_directory(
 
     if current.file_type().is_symlink()
         || !current.is_dir()
-        || !same_identity(&cap_snapshot(&opened), &cap_snapshot(&current))
+        || !cap_snapshot(&opened).is_same_file(&cap_snapshot(&current))
     {
         return Err(unsafe_path(path, format!("{label} changed while opening")));
     }
@@ -2485,8 +2369,8 @@ fn freeze_directory(
                 io_error("inspect frozen runtime tree file", &entry_path, source)
             })?;
 
-            if !same_identity(&identity, &std_snapshot(&frozen))
-                || !same_identity(&identity, &cap_snapshot(&current))
+            if !identity.is_same_file(&std_snapshot(&frozen))
+                || !identity.is_same_file(&cap_snapshot(&current))
                 || frozen.permissions().mode() & 0o222 != 0
             {
                 return Err(unsafe_path(
