@@ -487,8 +487,9 @@ pub fn run_application_worker_with(
             extensions,
         )
         .map_err(ApplicationWorkerBootstrapError::Configure)?;
-        ripht_php_sapi::Engine::start()?;
-        php_ini::check_known(&init.php_ini)?;
+        let started = ripht_php_sapi::Engine::start();
+        php_ini::check(&init.php_ini, &started)?;
+        started?;
 
         Ok(ripht_php_worker::WorkerEngine::new(runtime))
     });
@@ -565,13 +566,14 @@ pub fn run_application_worker_in_with_php_binary(
             php_extensions,
         )?;
 
-        process.start(bundled_worker_config(
+        let started = process.start(bundled_worker_config(
             bundle.root(),
             &settings,
             php_binary,
             &init.php_ini,
-        )?)?;
-        php_ini::check_known(&init.php_ini)?;
+        )?);
+        php_ini::check(&init.php_ini, &started)?;
+        started?;
 
         Ok(ripht_php_worker::WorkerEngine::new(runtime))
     })

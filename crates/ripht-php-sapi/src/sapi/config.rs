@@ -167,8 +167,14 @@ pub struct SapiConfig {
     /// Default value for `$_SERVER['SERVER_SOFTWARE']`.
     pub server_software: String,
     /// Startup INI entries applied after `php.ini` (override `php.ini`).
+    ///
+    /// PHP reads each value as `php.ini` text, so one that holds characters
+    /// such as `~`, `(` or `;` needs quotes of its own: `"'/logs/a~1'"`.
+    /// Startup fails with [`SapiError::UnreadableIniDirective`] at the first
+    /// value PHP can't read.
     pub ini_entries: Vec<(String, String)>,
-    /// Startup INI defaults applied before `php.ini` (`php.ini` overrides them).
+    /// Startup INI defaults applied before `php.ini` (`php.ini` overrides
+    /// them), each value taken as written.
     pub ini_defaults: Vec<(String, String)>,
     /// When `true`, skip loading any system `php.ini`. Default: `false`.
     pub ignore_php_ini: bool,
@@ -222,7 +228,7 @@ pub struct SapiConfig {
     ///
     /// Disabled by default to mitigate CVE-2026-115560: unless this is `true`,
     /// Ripht forces `session.upload_progress.enabled=0` after all other
-    /// startup entries and fails startup if the directive remains enabled.
+    /// startup entries.
     pub session_upload_progress: bool,
     /// Register `php-cli`'s extra functions (`dl`, `cli_set_process_title`,
     /// `cli_get_process_title`) and define `PHP_CLI_PROCESS_TITLE`. Default:
@@ -313,7 +319,8 @@ impl SapiConfig {
     }
 
     /// Appends one startup INI entry after the defaults (overrides `php.ini`;
-    /// later entries win).
+    /// later entries win). The value is `php.ini` text, as in
+    /// [`ini_entries`](Self::ini_entries).
     #[must_use]
     pub fn ini_entry(
         mut self,
@@ -694,7 +701,6 @@ impl SapiConfig {
             server_software,
             ini_entries,
             ini_defaults,
-            session_upload_progress: self.session_upload_progress,
             cli_functions: self.cli_functions,
             extended_info: self.extended_info,
             compile_transform_identity: self
@@ -787,7 +793,6 @@ pub(crate) struct ResolvedConfig {
     pub server_software: &'static str,
     pub ini_entries: &'static [u8],
     pub ini_defaults: &'static [(CString, CString)],
-    pub session_upload_progress: bool,
     pub cli_functions: bool,
     pub extended_info: bool,
     pub compile_transforms: CompileTransforms,

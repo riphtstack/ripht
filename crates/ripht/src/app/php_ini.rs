@@ -1,7 +1,9 @@
 //! Startup PHP INI entries applied before an application's PHP engine boots.
 
+use std::error::Error;
+
 use ripht_app::RiphtConfig;
-use ripht_php_sapi::{Engine, SapiConfig};
+use ripht_php_sapi::{Engine, SapiConfig, SapiError};
 
 use super::AppRequestError;
 
@@ -64,8 +66,36 @@ pub(crate) fn first_difference<'a>(
     missing(left, right).or_else(|| missing(right, left))
 }
 
-/// Verifies that PHP recognizes every startup INI directive; call after PHP starts.
-pub(crate) fn check_known(entries: &[PhpIniEntry]) -> Result<(), AppRequestError> {
+/// Names the first of `entries` that PHP can't read or doesn't know, once PHP
+/// has `started` with them. Any other startup error is the caller's to return.
+pub(crate) fn check<E: Error + 'static>(
+    entries: &[PhpIniEntry],
+    started: &Result<(), E>,
+) -> Result<(), AppRequestError> {
+    match started {
+        Ok(()) => check_known(entries),
+        Err(error) => unreadable(entries, error).map_or(Ok(()), Err),
+    }
+}
+
+/// The one of `entries` whose value PHP can't read, when that caused `error`.
+pub(crate) fn unreadable(
+    entries: &[PhpIniEntry],
+    error: &(dyn Error + 'static),
+) -> Option<AppRequestError> {
+    let mut causes = std::iter::successors(Some(error), |&error| error.source());
+    let directive = causes.find_map(|error| match error.downcast_ref() {
+        Some(SapiError::UnreadableIniDirective(directive)) => Some(directive),
+        _ => None,
+    })?;
+    let entry = entries.iter().find(|entry| entry.name == *directive)?;
+    Some(AppRequestError::UnreadableIniDirective {
+        directive: entry.name.clone(),
+        origin: entry.origin.clone(),
+    })
+}
+
+fn check_known(entries: &[PhpIniEntry]) -> Result<(), AppRequestError> {
     match entries
         .iter()
         .find(|entry| Engine::get_ini(&entry.name).is_none())

@@ -1350,8 +1350,13 @@ unsafe extern "C" {
     pub fn ripht_sapi_capture_process_title() -> bool;
     #[doc(hidden)]
     pub fn ripht_sapi_signal_startup();
+    /// Whether PHP reads `line`, one `name=value` startup entry of `length`
+    /// bytes, and then the entry after it; call once PHP has started.
     #[doc(hidden)]
-    pub fn ripht_sapi_session_upload_progress_enabled() -> c_int;
+    pub fn ripht_sapi_reads_ini_entry(
+        line: *const c_char,
+        length: usize,
+    ) -> bool;
 
     /// Sets `name` to `value`, or removes it when `value` is null, in the C
     /// runtime's environment and the process environment. Both strings are

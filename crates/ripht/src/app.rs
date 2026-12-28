@@ -263,8 +263,9 @@ impl App {
     /// PHP reads `value` as it reads a line of `php.ini`, so put a path that
     /// holds `~`, `(` or `&` in single quotes: `"'C:/Logs~1/php.log'"`.
     ///
-    /// If PHP does not recognize a directive name, the first request or server
-    /// startup fails with an error naming both the directive and `App::php_ini`.
+    /// If PHP does not recognize a directive name or can't read its value, the
+    /// first request or server startup fails with an error naming both the
+    /// directive and `App::php_ini`.
     /// When converting an `App` into an `ApplicationPlan`, call
     /// [`load_config`](Self::load_config) first so the plan has a configuration
     /// object to carry these entries.

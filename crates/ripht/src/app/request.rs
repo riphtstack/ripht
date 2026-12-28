@@ -41,13 +41,13 @@ impl EngineSetup {
     }
 
     /// `error` from configuring PHP with this setup, which names its transforms
-    /// when they are what PHP starts without.
+    /// when they are what PHP starts without, or the INI entry PHP can't read.
     fn unapplied(&self, error: crate::Error) -> crate::Error {
         #[cfg(feature = "transform")]
         if !self.transforms.is_empty() && already_configured(&error) {
             return crate::TransformError::PhpAlreadyStarted.into();
         }
-        error
+        php_ini::unreadable(&self.ini, &error).map_or(error, Into::into)
     }
 
     fn ensure_same(&self, engine: &Self) -> crate::Result<()> {
@@ -263,8 +263,9 @@ impl App {
         .map_err(|error| setup.unapplied(error))?;
         let ini = &applied.insert(setup).ini;
         if !ini.is_empty() {
-            Engine::start()?;
-            php_ini::check_known(ini)?;
+            let started = Engine::start();
+            php_ini::check(ini, &started)?;
+            started?;
         }
         Ok(())
     }
@@ -469,8 +470,9 @@ impl AppWebRequest<'_> {
     /// - [`Error::Request`](crate::Error::Request) if the public directory or
     ///   front controller cannot be resolved inside [`App::root`], an
     ///   environment variable is not valid UTF-8, a startup INI directive is
-    ///   unknown or conflicts with an earlier app in the same process, or the
-    ///   app has extensions registered for `App::serve`.
+    ///   unknown, has a value PHP can't read or conflicts with an earlier app
+    ///   in the same process, or the app has extensions registered for
+    ///   `App::serve`.
     /// - [`Error::ConcurrentEntry`](crate::Error::ConcurrentEntry) if another
     ///   thread is currently inside PHP.
     /// - [`Error::Trace`](crate::Error::Trace),
@@ -615,6 +617,14 @@ pub enum AppRequestError {
         /// Where the directive came from (for example, `ripht.toml line 4` or `App::php_ini`).
         origin: String,
     },
+    /// PHP can't read the value of a startup INI directive from `[php.ini]` or
+    /// [`App::php_ini`] as `php.ini` text.
+    UnreadableIniDirective {
+        /// The PHP INI directive name.
+        directive: String,
+        /// Where the directive came from (for example, `ripht.toml line 4` or `App::php_ini`).
+        origin: String,
+    },
     /// The process's PHP engine was already started for an earlier app with
     /// different startup INI directives (`[php.ini]` / [`App::php_ini`]).
     ///
@@ -646,6 +656,10 @@ impl fmt::Display for AppRequestError {
             Self::UnknownIniDirective { directive, origin } => {
                 write!(f, "PHP does not know the INI directive {directive:?} from {origin}")
             }
+            Self::UnreadableIniDirective { directive, origin } => write!(
+                f,
+                "PHP can't read the value of the INI directive {directive:?} from {origin}: write it as in php.ini, with characters such as ~ and ( in quotes",
+            ),
             Self::PhpIniConflict { directive } => write!(
                 f,
                 "PHP in this process was configured with other INI entries than this app's [php.ini] and App::php_ini, starting at {directive:?}; run apps with different entries in separate processes",
@@ -664,6 +678,7 @@ impl Error for AppRequestError {
             | Self::EnvVarKey(_)
             | Self::EnvVarValue(_)
             | Self::UnknownIniDirective { .. }
+            | Self::UnreadableIniDirective { .. }
             | Self::PhpIniConflict { .. } => None,
             #[cfg(feature = "serve")]
             Self::ExtensionsNeedServe => None,

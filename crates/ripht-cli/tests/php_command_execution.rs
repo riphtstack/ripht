@@ -858,6 +858,33 @@ fn display_errors_directive_and_php_ini_win_over_run_defaults() {
     );
 }
 
+/// php-cli runs the script without the `-d` entries after the one it can't read.
+#[test]
+fn run_refuses_a_define_php_cannot_read() {
+    let result = run_bounded(
+        &ripht(),
+        &os(&[
+            "run",
+            "-d",
+            "user_agent=it's",
+            "-d",
+            "disable_functions=exec",
+            "-r",
+            "echo 'ran';",
+        ]),
+        None,
+        None,
+    );
+    let stderr = String::from_utf8_lossy(&result.stderr);
+
+    assert_eq!(result.status.code(), Some(1), "{stderr}");
+    assert!(result.stdout.is_empty());
+    assert!(
+        stderr.contains(r#"PHP can't read the value of the INI directive "user_agent""#),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn runtime_behavior_matches_stock_php() {
     let directory = tempfile::tempdir().expect("directory with a php.ini");

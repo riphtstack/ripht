@@ -1302,8 +1302,9 @@ fn dispatch_linked(app: Option<&App>) -> Result<bool> {
         let config = linked_worker_config(app, &settings, &php_ini);
         crate::app::configure_linked_worker(app, &php_ini, config)
             .map_err(ApplicationWorkerBootstrapError::App)?;
-        ripht_php_sapi::Engine::start()?;
-        php_ini::check_known(&php_ini)?;
+        let started = ripht_php_sapi::Engine::start();
+        php_ini::check(&php_ini, &started)?;
+        started?;
         Ok::<_, ApplicationWorkerBootstrapError>(WorkerEngine::new(linked_runtime()?))
     });
     let worker = worker
@@ -1338,12 +1339,13 @@ fn extension_worker(
     let worker = PhpWorker::new(move |mut init: LinkedWorkerInit| {
         let php_ini = std::mem::take(&mut init.php_ini);
         init.apply()?;
-        engine.start_with(
+        let started = engine.start_with(
             linked_worker_config(app, &settings, &php_ini),
             typed,
             classes,
-        )?;
-        php_ini::check_known(&php_ini)?;
+        );
+        php_ini::check(&php_ini, &started)?;
+        started?;
         Ok::<_, ApplicationWorkerBootstrapError>(WorkerEngine::new(linked_runtime()?))
     })
     .drain_on_signal(true)

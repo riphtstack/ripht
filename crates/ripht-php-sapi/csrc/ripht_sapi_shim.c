@@ -25,6 +25,7 @@
 #include <Zend/zend_highlight.h>
 #include <ext/standard/basic_functions.h>
 #include <Zend/zend_ini.h>
+#include <Zend/zend_ini_scanner.h>
 #include <Zend/zend_signal.h>
 /* After the PHP headers: they include winsock2.h ahead of windows.h, and a
  * windows.h included first would pull in the conflicting winsock.h. */
@@ -542,8 +543,6 @@ int ripht_test_signal_in_critical_section(int signo) {
 }
 #endif
 
-/* Whether session upload progress ended up enabled; 0 when the session
- * extension is absent. */
 #ifdef PHP_WIN32
 /* Sets `name` to `value` (NULL removes it) in the C runtime's environment,
  * which PHP's `getenv` reads; `_wputenv_s` updates the process environment
@@ -554,12 +553,40 @@ int ripht_sapi_crt_setenv(const wchar_t *name, const wchar_t *value) {
 }
 #endif
 
-int ripht_sapi_session_upload_progress_enabled(void) {
-    return zend_ini_long(
-        "session.upload_progress.enabled",
-        sizeof("session.upload_progress.enabled") - 1,
-        0
-    ) != 0;
+static void ripht_ini_entry_read(zval *name, zval *value, zval *offset, int kind, void *next_read) {
+    (void) offset;
+    (void) kind;
+    *(bool *) next_read = value != NULL && zend_string_equals_literal(Z_STR_P(name), "next");
+}
+
+static void ripht_ignore_error(int type, zend_string *file, const uint32_t line, zend_string *message) {
+    (void) type;
+    (void) file;
+    (void) line;
+    (void) message;
+}
+
+/* Whether PHP reads `line`, one `name=value` startup entry, and then the entry
+ * after it; call once PHP has started.
+ *
+ * Looking the entry up by name can't tell. A syntax error keeps what PHP read
+ * before it, so `error_log=/a~1` stores "/a"; an open double quote can take in
+ * the lines after it, and a lone single quote can end the text, both without
+ * an error. This reads the line again with a known entry after it, and ignores
+ * the syntax error PHP printed when it started. */
+bool ripht_sapi_reads_ini_entry(const char *line, size_t length) {
+    bool next_read = false;
+    zend_string *text = zend_string_concat2(line, length, ZEND_STRL("\nnext=1\n"));
+
+    void (*report_error)(int, zend_string *, const uint32_t, zend_string *) = zend_error_cb;
+    zend_error_cb = ripht_ignore_error;
+    zend_result read = zend_parse_ini_string(
+        ZSTR_VAL(text), false, ZEND_INI_SCANNER_NORMAL, ripht_ini_entry_read, &next_read
+    );
+    zend_error_cb = report_error;
+    zend_string_release(text);
+
+    return read == SUCCESS && next_read;
 }
 
 /* Shuts down a request whose startup failed. The startup may have published

@@ -870,7 +870,9 @@ impl<'frame> Call<'frame> {
     /// Finalizes the active HTTP response while letting the PHP script keep
     /// running (the Rust equivalent of calling `fastcgi_finish_request()`).
     ///
-    /// Returns `false` if no open response can be finalized.
+    /// Returns `false` if no open response can be finalized. The output
+    /// handlers and header callback this runs can't switch fibers:
+    /// `Fiber::suspend()` there throws `FiberError`.
     pub fn finish_current_request(&self) -> bool {
         super::callbacks::finish_current_request()
     }
