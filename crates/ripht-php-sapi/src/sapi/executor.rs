@@ -19,7 +19,7 @@ use super::SapiError;
 use super::ffi;
 use super::response::{FallibleStreamingSink, StreamingResponseSink};
 use super::server_context::ServerContext;
-use crate::adapters::cli::{CliCommand, CliCommandMode, CliLineAction};
+use crate::adapters::cli::{CliCommand, CliCommandMode, CliLineAction, Source};
 use crate::execution::{
     ExecutionContext, ExecutionHooks, ExecutionOptions, ExecutionReport,
     ExecutionResult, NoOpHooks, OutputAction, ResponseHeader, ResponseSink,
@@ -299,10 +299,12 @@ impl Executor {
 
             let handoff = super::EngineHandoff::begin();
             let result = match &mode {
-                CliCommandMode::Inline(code) => ffi::ripht_sapi_execute_inline(
-                    code.as_ptr().cast(),
-                    code.len(),
-                ),
+                CliCommandMode::Inline(Source(code)) => {
+                    ffi::ripht_sapi_execute_inline(
+                        code.as_ptr().cast(),
+                        code.len(),
+                    )
+                }
                 CliCommandMode::Stdin => ffi::ripht_sapi_execute_stdin(),
                 CliCommandMode::LintFile(_) => ffi::ripht_sapi_lint_file(
                     path.as_ref()
@@ -311,7 +313,11 @@ impl Executor {
                 ),
                 CliCommandMode::LintStdin => ffi::ripht_sapi_lint_stdin(),
                 CliCommandMode::LineLoop { begin, each, end } => {
-                    let (begin, begin_len) = code_parts(begin.as_deref());
+                    let (begin, begin_len) = code_parts(
+                        begin
+                            .as_ref()
+                            .map(|Source(code)| code.as_slice()),
+                    );
                     let run = match each {
                         Some(CliLineAction::Code(code)) => {
                             Some(code.as_slice())
@@ -319,7 +325,10 @@ impl Executor {
                         _ => None,
                     };
                     let (run, run_len) = code_parts(run);
-                    let (end, end_len) = code_parts(end.as_deref());
+                    let (end, end_len) = code_parts(
+                        end.as_ref()
+                            .map(|Source(code)| code.as_slice()),
+                    );
                     ffi::ripht_sapi_process_stdin(
                         begin, begin_len, run, run_len, path_ptr, end, end_len,
                     )
