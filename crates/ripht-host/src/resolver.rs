@@ -337,7 +337,7 @@ enum FileAccess {
 #[derive(Clone)]
 enum Resolution {
     FrontController(Entry),
-    ScriptFile,
+    ScriptFile(Entry),
     DevelopmentServer {
         router: Option<PathBuf>,
         server_name: Option<String>,
@@ -562,7 +562,7 @@ impl ServeResolver {
                 let entry = validated_entry(project_root, &public_root_path, &public_root, config)?;
                 match mode {
                     ServeMode::FrontController => Resolution::FrontController(entry),
-                    _ => Resolution::ScriptFile,
+                    _ => Resolution::ScriptFile(entry),
                 }
             }
         };
@@ -611,7 +611,7 @@ impl ServeResolver {
             Resolution::FrontController(entry) => {
                 self.resolve_front_controller(entry, &request_path, request)
             }
-            Resolution::ScriptFile => self.resolve_script_file(&request_path, request),
+            Resolution::ScriptFile(_) => self.resolve_script_file(&request_path, request),
             Resolution::DevelopmentServer { router, .. } => {
                 self.resolve_development(router.as_deref(), &request_path, request)
             }
@@ -1088,8 +1088,12 @@ impl ServeResolver {
 
     /// Decides how the file at `canonical` answers a request for `segments`. The
     /// canonical path names the file as the disk does, past links, letter case
-    /// and Windows short names.
+    /// and Windows short names. The configured entry script runs wherever it is.
     fn file_access(&self, canonical: &Path, segments: &[String]) -> FileAccess {
+        if self.is_entry_script(canonical) {
+            return FileAccess::Php;
+        }
+
         // Past the number of links the system follows, a path comes back with
         // links still in it.
         if canonical
@@ -1115,6 +1119,15 @@ impl ServeResolver {
         }
 
         FileAccess::Static
+    }
+
+    fn is_entry_script(&self, canonical: &Path) -> bool {
+        match &self.resolution {
+            Resolution::FrontController(entry) | Resolution::ScriptFile(entry) => {
+                Path::new(entry.script.interop_path()) == canonical
+            }
+            Resolution::DevelopmentServer { .. } => false,
+        }
     }
 
     /// Whether `canonical` has a hidden segment below the public root. The root
@@ -2658,6 +2671,42 @@ mod tests {
                 panic!("expected static file");
             };
             assert_eq!(plan.encoding, encoding, "{symlinks:?}");
+        }
+    }
+
+    #[test]
+    fn the_entry_script_runs_from_a_hidden_folder() {
+        for mode in [ServeMode::FrontController, ServeMode::ScriptFile] {
+            let temp = TempDir::new().expect("tempdir");
+            let public = temp.path().join("public");
+            fs::create_dir_all(public.join(".app")).expect("hidden folder");
+            for script in ["front.php", "other.php"] {
+                fs::write(public.join(".app").join(script), "<?php").expect("script");
+            }
+            link_file(".app/front.php", &public.join("index.php"));
+            link_file(".app/other.php", &public.join("other.php"));
+            let config = ResolverConfig {
+                mode,
+                ..ResolverConfig::default()
+            };
+            let resolver = ServeResolver::new(temp.path(), &config).expect("resolver");
+            let get = |uri: &str| resolver.resolve(&ServeRequest::get(uri));
+
+            for uri in ["/", "/index.php"] {
+                let plan = php(get(uri));
+                assert_eq!(plan.script_name, "/index.php", "{mode:?} {uri}");
+                assert!(plan.script_filename.as_path().ends_with(".app/front.php"));
+            }
+            match mode {
+                ServeMode::ScriptFile => assert_eq!(php(get("/index.php/x")).path_info, "/x"),
+                _ => assert!(matches!(get("/foo"), ServePlan::PhpFrontController(_))),
+            }
+            for uri in ["/other.php", "/.app/other.php"] {
+                assert!(
+                    matches!(get(uri), ServePlan::Forbidden(_)),
+                    "{mode:?} {uri}"
+                );
+            }
         }
     }
 
