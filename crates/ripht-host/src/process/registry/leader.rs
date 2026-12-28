@@ -13,7 +13,7 @@ use std::num::NonZeroU32;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard, Once, TryLockError};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,22 +26,25 @@ use crate::process::{
 /// How long `exit` waits for launches that other threads have started.
 const EXIT_LIMIT: Duration = Duration::from_secs(1);
 
-/// The groups `exit` kills. `exit` ends every thread without running a
-/// destructor, so a [`Leader`] alone can't.
+/// The groups `exit` kills; mirrors the process's one table of children. `exit`
+/// ends every thread without running a destructor, so a [`Leader`] alone can't.
 static GROUPS: Mutex<Groups> = Mutex::new(Groups {
     leaders: BTreeSet::new(),
     launching: 0,
+    handles_exit: false,
     exiting: false,
 });
 
-/// The process that launched last. A forked copy inherits `GROUPS`, perhaps
-/// locked, and owns none of its children.
+/// The process that launched last; mirrors which process `GROUPS` belongs to. A
+/// forked copy inherits `GROUPS`, perhaps locked, and owns none of its children.
 static LAUNCHER: AtomicU32 = AtomicU32::new(0);
 
 struct Groups {
     leaders: BTreeSet<u32>,
     /// Launches whose child isn't in `leaders` yet.
     launching: usize,
+    /// Whether `exit` calls [`kill_groups_at_exit`].
+    handles_exit: bool,
     exiting: bool,
 }
 
@@ -68,14 +71,6 @@ pub(super) enum Recipient {
 impl Leader {
     /// Starts `command` as the leader of a session and process group of its own.
     pub(super) fn spawn(mut command: Command) -> io::Result<Self> {
-        static EXIT_HANDLER: Once = Once::new();
-
-        EXIT_HANDLER.call_once(|| {
-            // SAFETY: the handler is a function of this program, never unwinds
-            // and takes no lock without a limit.
-            unsafe { libc::atexit(kill_groups_at_exit) };
-        });
-
         LAUNCHER.store(std::process::id(), Ordering::Release);
 
         {
@@ -83,6 +78,12 @@ impl Leader {
 
             if groups.exiting {
                 return Err(io::Error::other("the program is exiting"));
+            }
+
+            if !groups.handles_exit {
+                // SAFETY: the handler is a function of this program, never
+                // unwinds and takes no lock without a limit.
+                groups.handles_exit = unsafe { libc::atexit(kill_groups_at_exit) } == 0;
             }
 
             groups.launching += 1;
@@ -301,6 +302,7 @@ fn spawn_from_lasting_thread(command: Command) -> io::Result<Child> {
         requests: mpsc::Sender<Request>,
     }
 
+    // It mirrors the kernel's record of which thread forked each child.
     static SPAWNER: Mutex<Option<Spawner>> = Mutex::new(None);
 
     let (started, child) = mpsc::channel();
