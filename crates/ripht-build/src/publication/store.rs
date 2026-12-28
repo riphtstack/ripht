@@ -287,12 +287,13 @@ pub struct BuildStoreListing {
     /// The generations, ordered by id. `.retired-*` entries are not listed.
     pub builds: Vec<BuildEntry>,
 
-    /// `generations/` entries whose names are neither a generation id nor
-    /// `.retired-*`.
+    /// Entries of `generations/`, `staging/` and `transactions/` that the store
+    /// did not create, such as a `.DS_Store`, relative to its root. The store
+    /// leaves them alone.
     pub unrecognized: Vec<String>,
 
-    /// Entries in `transactions/`. A publisher or selection resumes each one the
-    /// next time it acquires the lock.
+    /// Transactions in `transactions/`. A publisher or selection resumes each one
+    /// the next time it acquires the lock.
     pub pending_transactions: usize,
 }
 
@@ -458,7 +459,7 @@ pub struct BuildCleanReport {
     /// `.retired-*` entries from an interrupted collection.
     pub leftovers: Vec<CleanLeftover>,
 
-    /// Entries in `transactions/` at the time of a dry run; always 0 after a real
+    /// Transactions in `transactions/` at the time of a dry run; always 0 after a real
     /// collection, which resumes them first.
     pub pending_transactions: usize,
 }

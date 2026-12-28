@@ -965,6 +965,64 @@ fn a_transaction_that_recorded_nothing_is_discarded_and_blocks_no_command() {
 }
 
 #[test]
+fn an_entry_the_store_did_not_create_is_skipped_and_named() {
+    let scratch = TestDirectory::new("strays");
+    let root = scratch.path().join("store");
+    let store = store(&root);
+    let current = install_current(&store, &source(&scratch, "current"));
+    let mut strays = Vec::new();
+    for (folder, prefix) in [
+        ("generations", ".retired-"),
+        ("staging", ".stage-"),
+        ("transactions", ".txn-"),
+    ] {
+        let folder_path = root.join(folder);
+        let file = format!("{prefix}file");
+        let link = format!("{prefix}link");
+        fs::write(folder_path.join(".DS_Store"), b"finder").unwrap();
+        fs::write(folder_path.join(&file), b"file").unwrap();
+        fs::create_dir(folder_path.join("notes")).unwrap();
+        std::os::unix::fs::symlink(scratch.path(), folder_path.join(&link)).unwrap();
+        strays.extend([".DS_Store", &file, &link, "notes"].map(|name| format!("{folder}/{name}")));
+    }
+
+    install_unselected(&store, &source(&scratch, "second"));
+    store.select(&selector(&current)).unwrap();
+    store.clean(BuildCleanMode::default()).unwrap();
+
+    let listing = store.list(BuildVerificationMode::Structural).unwrap();
+    assert_eq!(listing.unrecognized, strays);
+    assert_eq!(listing.pending_transactions, 0);
+    for stray in strays {
+        assert!(root.join(&stray).symlink_metadata().is_ok(), "{stray}");
+    }
+}
+
+#[test]
+fn collection_keeps_a_generation_name_that_is_not_a_directory_and_says_what_it_is() {
+    let scratch = TestDirectory::new("not-a-directory");
+    let store = store(&scratch.path().join("store"));
+    install_current(&store, &source(&scratch, "current"));
+    let file = id(&"1".repeat(64));
+    let link = id(&"2".repeat(64));
+    fs::write(store.build_path(&file), b"file").unwrap();
+    std::os::unix::fs::symlink(scratch.path(), store.build_path(&link)).unwrap();
+
+    let kept = store.clean(BuildCleanMode::default()).unwrap().kept;
+
+    for (build, reason) in [
+        (file, "is not a directory"),
+        (link, "is a symbolic link, not a directory"),
+    ] {
+        assert!(
+            kept.iter()
+                .any(|kept| kept.build_id == build && kept.reason.reason() == Some(reason)),
+            "{kept:?}"
+        );
+    }
+}
+
+#[test]
 fn a_transaction_with_a_torn_intent_or_extra_content_is_still_retained() {
     for (label, intent, extra) in [
         ("torn-intent", Some(&b"{\"schema_ver"[..]), None),
@@ -1249,7 +1307,7 @@ fn unfrozen_and_damaged_entries_are_classified_and_never_selectable() {
         Some(BuildState::Damaged { .. })
     ));
     assert_eq!(state_of(&ready), Some(BuildState::Ready));
-    assert_eq!(listing.unrecognized, ["not-an-id"]);
+    assert_eq!(listing.unrecognized, ["generations/not-an-id"]);
     assert_eq!(listing.builds.len(), 3);
 
     for name in [&publishing, &damaged] {

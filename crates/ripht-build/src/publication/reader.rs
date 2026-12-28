@@ -20,9 +20,10 @@ use super::store::{
     BuildVerificationMode, CurrentBuild, IDENTITY_LIMITS,
 };
 use super::{
-    BuildId, BuildPublicationStoreError, CurrentPointer, GENERATIONS_DIRECTORY,
-    TRANSACTIONS_DIRECTORY, io_error, open_ambient_directory, open_child_directory,
-    read_current_pointer, read_directory_names, validate_tree_frozen, validate_tree_shape,
+    BuildId, BuildPublicationStoreError, CurrentPointer, GENERATIONS_DIRECTORY, ManagedEntries,
+    STAGE_PREFIX, STAGING_DIRECTORY, TRANSACTION_PREFIX, TRANSACTIONS_DIRECTORY, io_error,
+    managed_entries, open_ambient_directory, open_child_directory, read_current_pointer,
+    read_directory_names, validate_tree_frozen, validate_tree_shape,
 };
 
 /// The prefix of a generation directory that a collection has retired.
@@ -65,8 +66,7 @@ pub(super) fn generation_ids(
 
     Ok(names
         .iter()
-        .filter_map(|name| name.to_str())
-        .filter_map(|name| BuildId::parse(name.to_owned()).ok())
+        .filter_map(|name| parse_generation_name(name))
         .collect())
 }
 
@@ -214,25 +214,15 @@ where
     let mut current_state = None;
 
     if let Some(generations) = &generations {
-        let names = read_directory_names(generations, &generations_path)?;
+        let names = managed_entries(generations, &generations_path, RETIRED_PREFIX)?;
 
-        for name in names {
-            let Some(text) = name.to_str() else {
-                unrecognized.push(name.to_string_lossy().into_owned());
-
-                continue;
-            };
-
-            if text.starts_with(RETIRED_PREFIX) {
-                continue;
-            }
-
-            let Ok(id) = BuildId::parse(text.to_owned()) else {
-                unrecognized.push(text.to_owned());
+        for name in names.others {
+            let Some(id) = parse_generation_name(&name) else {
+                unrecognized.push(store_relative(GENERATIONS_DIRECTORY, &name));
 
                 continue;
             };
-            let path = generations_path.join(text);
+            let path = generations_path.join(id.as_str());
             let Some(state) = classify_generation(generations, &name, &path)? else {
                 continue;
             };
@@ -258,11 +248,21 @@ where
         }
     }
 
+    let stages = managed_folder(&root_dir, root, STAGING_DIRECTORY, STAGE_PREFIX)?;
+    let transactions = managed_folder(&root_dir, root, TRANSACTIONS_DIRECTORY, TRANSACTION_PREFIX)?;
+
+    for (folder, others) in [
+        (STAGING_DIRECTORY, &stages.others),
+        (TRANSACTIONS_DIRECTORY, &transactions.others),
+    ] {
+        unrecognized.extend(others.iter().map(|name| store_relative(folder, name)));
+    }
+
     Ok(BuildStoreListing {
         current: pointer_view(&pointer, current_state.as_ref()),
         builds: entries,
         unrecognized,
-        pending_transactions: count_transactions(&root_dir, root)?,
+        pending_transactions: transactions.created.len(),
     })
 }
 
@@ -345,15 +345,26 @@ where
     })
 }
 
-/// Counts the entries in `transactions/`.
-pub(super) fn count_transactions(
+/// The entries of `<root>/<folder>`, none when the folder does not exist.
+pub(super) fn managed_folder(
     root_dir: &Dir,
     root: &Path,
-) -> Result<usize, BuildPublicationStoreError> {
-    let path = root.join(TRANSACTIONS_DIRECTORY);
+    folder: &str,
+    prefix: &str,
+) -> Result<ManagedEntries, BuildPublicationStoreError> {
+    let path = root.join(folder);
 
-    match open_optional_child(root_dir, TRANSACTIONS_DIRECTORY, &path)? {
-        Some(transactions) => Ok(read_directory_names(&transactions, &path)?.len()),
-        None => Ok(0),
+    match open_optional_child(root_dir, folder, &path)? {
+        Some(directory) => managed_entries(&directory, &path, prefix),
+        None => Ok(ManagedEntries::default()),
     }
+}
+
+/// The generation id `name` spells, if it is one.
+pub(super) fn parse_generation_name(name: &OsStr) -> Option<BuildId> {
+    BuildId::parse(name.to_str()?.to_owned()).ok()
+}
+
+fn store_relative(folder: &str, name: &OsStr) -> String {
+    format!("{folder}/{}", name.to_string_lossy())
 }

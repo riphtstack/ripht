@@ -87,7 +87,9 @@ const LOCK_FILE: &str = ".publication.lock";
 const PUBLICATION_INTENT_BYTE_LIMIT: u64 = 64 * 1024;
 const RUNTIME_TREE_DEPTH_LIMIT: usize = 128;
 const RUNTIME_TREE_ENTRY_LIMIT: usize = 16_384;
+const STAGE_PREFIX: &str = ".stage-";
 const STAGING_DIRECTORY: &str = "staging";
+const TRANSACTION_PREFIX: &str = ".txn-";
 const TRANSACTIONS_DIRECTORY: &str = "transactions";
 
 #[derive(Debug)]
@@ -583,7 +585,7 @@ impl<V> BuildPublisher<V> {
 
         for _ in 0..128 {
             let sequence = self.paths.next();
-            let name = format!(".stage-{}-{sequence}", std::process::id());
+            let name = format!("{STAGE_PREFIX}{}-{sequence}", std::process::id());
             let path = staging.join(&name);
 
             match staging_directory.create_dir(&name) {
@@ -813,9 +815,9 @@ where
             TRANSACTIONS_DIRECTORY.as_ref(),
             &transactions,
         )?;
-        let names = read_directory_names(&transactions_directory, &transactions)?;
+        let entries = managed_entries(&transactions_directory, &transactions, TRANSACTION_PREFIX)?;
 
-        for name in names {
+        for name in entries.created {
             let path = transactions.join(&name);
             let directory = open_child_directory(&transactions_directory, &name, &path)?;
             let transaction = PublicationTransaction {
@@ -1166,7 +1168,7 @@ where
 
         for _ in 0..128 {
             let sequence = self.paths.next();
-            let name = format!(".txn-{}-{sequence}", std::process::id());
+            let name = format!("{TRANSACTION_PREFIX}{}-{sequence}", std::process::id());
             let path = transactions.join(&name);
 
             match transactions_directory.create_dir(&name) {
@@ -1213,7 +1215,7 @@ where
                 .path
                 .file_name()
                 .and_then(|value| value.to_str())
-                .is_some_and(|value| value.starts_with(".stage-"))
+                .is_some_and(|value| value.starts_with(STAGE_PREFIX))
         {
             return Err(unsafe_path(
                 stage.path(),
@@ -1264,9 +1266,9 @@ where
         let staging = self.root.join(STAGING_DIRECTORY);
         let staging_directory =
             open_child_directory(&self.directory, STAGING_DIRECTORY.as_ref(), &staging)?;
-        let names = read_directory_names(&staging_directory, &staging)?;
+        let entries = managed_entries(&staging_directory, &staging, STAGE_PREFIX)?;
 
-        for name in names {
+        for name in entries.created {
             let path = staging.join(&name);
             let orphan = open_child_directory(&staging_directory, &name, &path)?;
             verify_opened_directory(
@@ -1858,7 +1860,7 @@ fn open_ambient_directory(path: &Path) -> Result<Dir, BuildPublicationStoreError
         fs::symlink_metadata(path).map_err(|source| io_error("inspect directory", path, source))?;
 
     if before.file_type().is_symlink() || !before.is_dir() {
-        return Err(unsafe_path(path, "directory must not be a symbolic link"));
+        return Err(not_a_directory(path, before.file_type().is_symlink()));
     }
 
     let directory = Dir::open_ambient_dir(path, ambient_authority())
@@ -1898,7 +1900,7 @@ fn open_child_directory(
         .map_err(|source| io_error("inspect directory", path, source))?;
 
     if before.file_type().is_symlink() || !before.is_dir() {
-        return Err(unsafe_path(path, "directory must not be a symbolic link"));
+        return Err(not_a_directory(path, before.file_type().is_symlink()));
     }
 
     let directory = parent
@@ -1924,7 +1926,7 @@ fn open_child_directory(
         .map_err(|source| io_error("inspect directory", path, source))?;
 
     if before.file_type().is_symlink() || !before.is_dir() {
-        return Err(unsafe_path(path, "directory must not be a symbolic link"));
+        return Err(not_a_directory(path, before.file_type().is_symlink()));
     }
 
     let mut options = CapOpenOptions::new();
@@ -2761,6 +2763,43 @@ fn read_directory_names(
     Ok(names)
 }
 
+/// The entries of one of the store's folders, each list in byte order.
+#[derive(Default)]
+struct ManagedEntries {
+    /// Directories that carry the store's prefix for the folder.
+    created: Vec<OsString>,
+
+    /// Every other entry, such as the `.DS_Store` that Finder writes.
+    others: Vec<OsString>,
+}
+
+/// Splits the entries of `directory` by whether the store created them as
+/// `<prefix>*` directories. An entry that vanishes meanwhile is left out.
+fn managed_entries(
+    directory: &Dir,
+    path: &Path,
+    prefix: &str,
+) -> Result<ManagedEntries, BuildPublicationStoreError> {
+    let mut entries = ManagedEntries::default();
+
+    for name in read_directory_names(directory, path)? {
+        match directory.symlink_metadata(&name) {
+            Ok(entry)
+                if name.as_encoded_bytes().starts_with(prefix.as_bytes())
+                    && entry.is_dir()
+                    && !entry.file_type().is_symlink() =>
+            {
+                entries.created.push(name);
+            }
+            Ok(_) => entries.others.push(name),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => return Err(io_error("inspect", &path.join(&name), source)),
+        }
+    }
+
+    Ok(entries)
+}
+
 fn path_exists(path: &Path) -> Result<bool, BuildPublicationStoreError> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -2801,6 +2840,17 @@ fn create_relative_pointer(
     _target: &Path,
 ) -> Result<(), BuildPublicationStoreError> {
     Err(BuildPublicationStoreError::UnsupportedPlatform)
+}
+
+fn not_a_directory(path: &Path, is_symlink: bool) -> BuildPublicationStoreError {
+    unsafe_path(
+        path,
+        if is_symlink {
+            "is a symbolic link, not a directory"
+        } else {
+            "is not a directory"
+        },
+    )
 }
 
 fn unsafe_path(path: &Path, reason: impl Into<String>) -> BuildPublicationStoreError {

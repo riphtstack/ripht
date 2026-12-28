@@ -34,8 +34,8 @@ use super::lease::{ensure_local_filesystem, is_not_found};
 use super::named::{read_names, read_selection};
 use super::publishing::{identity_validator, publication_error};
 use super::reader::{
-    RETIRED_PREFIX, classify_generation, count_transactions, open_optional_child, open_root,
-    read_pointer_view,
+    RETIRED_PREFIX, classify_generation, managed_folder, open_optional_child, open_root,
+    parse_generation_name, read_pointer_view,
 };
 use super::store::{
     BuildCleanMode, BuildCleanReport, BuildKeepReason, BuildState, BuildStoreError, CleanLeftover,
@@ -43,8 +43,9 @@ use super::store::{
 };
 use super::{
     Acquisition, BuildId, BuildPublicationStore, BuildPublicationStoreError, CurrentPointer,
-    GENERATIONS_DIRECTORY, LockWait, io_error, open_child_directory, read_directory_names,
-    sync_cap_directory, unsafe_path, verify_opened_directory,
+    GENERATIONS_DIRECTORY, LockWait, TRANSACTION_PREFIX, TRANSACTIONS_DIRECTORY, io_error,
+    managed_entries, open_child_directory, read_directory_names, sync_cap_directory, unsafe_path,
+    verify_opened_directory,
 };
 
 /// The deepest directory nesting collection will thaw and delete.
@@ -119,7 +120,9 @@ where
         )
     };
     let pending_transactions = if dry_run {
-        count_transactions(&root_dir, root)?
+        managed_folder(&root_dir, root, TRANSACTIONS_DIRECTORY, TRANSACTION_PREFIX)?
+            .created
+            .len()
     } else {
         0
     };
@@ -156,33 +159,24 @@ where
         &generations_path,
     )?;
 
-    let names = read_directory_names(&generations, &generations_path)?;
+    let names = managed_entries(&generations, &generations_path, RETIRED_PREFIX)?;
 
-    for name in &names {
-        if name
-            .to_str()
-            .is_some_and(|name| name.starts_with(RETIRED_PREFIX))
-        {
-            let outcome =
-                finish_leftover(&generations, &generations_path, name, dry_run, interrupt)?;
+    for name in &names.created {
+        let outcome = finish_leftover(&generations, &generations_path, name, dry_run, interrupt)?;
 
-            if let Some(outcome) = outcome {
-                report.leftovers.push(CleanLeftover {
-                    name: name.to_string_lossy().into_owned(),
-                    outcome,
-                });
-            }
+        if let Some(outcome) = outcome {
+            report.leftovers.push(CleanLeftover {
+                name: name.to_string_lossy().into_owned(),
+                outcome,
+            });
         }
     }
 
-    for name in &names {
-        let Some(id) = name
-            .to_str()
-            .and_then(|name| BuildId::parse(name.to_owned()).ok())
-        else {
-            continue;
-        };
-
+    for id in names
+        .others
+        .iter()
+        .filter_map(|name| parse_generation_name(name))
+    {
         let reason = if protected.as_ref() == Some(&id) || default.as_ref() == Some(&id) {
             Some(BuildKeepReason::Current)
         } else if named_ids.contains(&id) {
