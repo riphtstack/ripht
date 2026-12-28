@@ -139,16 +139,16 @@ $repeat = $repeatJson | ConvertFrom-Json
 $published = $repeat.ok -and $repeat.PSObject.Properties['data'] -and $repeat.data.already_installed
 Assert-That $published 'a second ripht setup --from reports already_installed'
 $store = Join-Path $riphtHome 'runtimes'
-$generation = @(if ($published) { Get-ChildItem -LiteralPath $store -Recurse -Directory -Filter $repeat.data.generation })
-Assert-That ($generation.Count -eq 1) "the runtime store holds the installed build"
-if ($generation.Count -eq 1) {
-    $worker = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $generation[0].FullName 'worker.exe')).Hash.ToLowerInvariant()
+$build = @(if ($published) { Get-ChildItem -LiteralPath $store -Recurse -Directory -Filter $repeat.data.build_id })
+Assert-That ($build.Count -eq 1) "the build store holds the installed build"
+if ($build.Count -eq 1) {
+    $worker = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $build[0].FullName 'worker.exe')).Hash.ToLowerInvariant()
     $launcher = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $release 'bin\ripht.exe')).Hash.ToLowerInvariant()
-    $runtimeProfile = Get-Content -Raw -LiteralPath (Join-Path $generation[0].FullName 'ripht-runtime.json') | ConvertFrom-Json
+    $runtimeProfile = Get-Content -Raw -LiteralPath (Join-Path $build[0].FullName 'ripht-runtime.json') | ConvertFrom-Json
     Assert-That ($worker -eq $launcher -and $worker -eq $runtimeProfile.artifact_digests.worker) "worker.exe is bin\ripht.exe, and ripht-runtime.json records its sha256 ($worker)"
 }
 $longest = (Get-ChildItem -LiteralPath $store -Recurse -Force | ForEach-Object { $_.FullName.Length } | Measure-Object -Maximum).Maximum
-Assert-That ($longest -lt 248) "every runtime store path is shorter than 248 characters (longest $longest)"
+Assert-That ($longest -lt 248) "every build store path is shorter than 248 characters (longest $longest)"
 
 $app = Join-Path $env:RUNNER_TEMP "serve-app-$Php"
 New-Item -ItemType Directory -Force -Path (Join-Path $app 'public') | Out-Null
@@ -157,7 +157,7 @@ $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
 $listener.Start()
 $port = $listener.LocalEndpoint.Port
 $listener.Stop()
-$server = Start-Process -FilePath $riphtExe -ArgumentList @('serve', "`"$app`"", '--addr', "127.0.0.1:$port") -PassThru -NoNewWindow `
+$server = Start-Process -FilePath $riphtExe -ArgumentList @('serve', "`"$app`"", '--address', "127.0.0.1:$port") -PassThru -NoNewWindow `
     -RedirectStandardOutput (Join-Path $env:RUNNER_TEMP "serve-$Php.out") -RedirectStandardError (Join-Path $env:RUNNER_TEMP "serve-$Php.err")
 $body = $null
 try {
