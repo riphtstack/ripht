@@ -2357,8 +2357,12 @@ fn freeze_directory(
                 .map_err(|source| io_error("inspect runtime tree file", &entry_path, source))?
                 .permissions()
                 .mode();
-            file.set_permissions(fs::Permissions::from_mode(mode & !0o222))
-                .map_err(|source| io_error("freeze runtime tree file", &entry_path, source))?;
+            // A chmod of a frozen file changes its change time, and a lookup in
+            // another process refuses a build that changes while it reads.
+            if mode & 0o222 != 0 {
+                file.set_permissions(fs::Permissions::from_mode(mode & !0o222))
+                    .map_err(|source| io_error("freeze runtime tree file", &entry_path, source))?;
+            }
             file.sync_all()
                 .map_err(|source| io_error("sync runtime tree file", &entry_path, source))?;
 
@@ -2393,8 +2397,10 @@ fn freeze_directory(
         .map_err(|source| io_error("inspect runtime tree directory", path, source))?
         .permissions()
         .mode();
-    file.set_permissions(fs::Permissions::from_mode(mode & !0o222))
-        .map_err(|source| io_error("freeze runtime tree directory", path, source))?;
+    if mode & 0o222 != 0 {
+        file.set_permissions(fs::Permissions::from_mode(mode & !0o222))
+            .map_err(|source| io_error("freeze runtime tree directory", path, source))?;
+    }
     file.sync_all()
         .map_err(|source| io_error("sync runtime tree directory", path, source))
 }
