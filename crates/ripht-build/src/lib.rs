@@ -161,10 +161,8 @@ pub use spc_license::{StaticPhpCliLicenseError, ingest_static_php_cli_licenses};
 pub use spc_output::{StaticPhpCliOutputReadError, read_static_php_cli_output};
 #[cfg(unix)]
 pub use spc_prefix::{
-    StaticPhpCliPlatformInputs, StaticPhpCliPrefix, StaticPhpCliPrefixActivation,
-    StaticPhpCliPrefixActivationError, StaticPhpCliPrefixBackup, StaticPhpCliPrefixError,
-    StaticPhpCliPrefixIdentity, StaticPhpCliProbeExecution, activate_static_php_cli_prefix,
-    materialize_static_php_cli_prefix, materialize_static_php_cli_prefix_with_execution,
+    StaticPhpCliPlatformInputs, StaticPhpCliPrefix, StaticPhpCliPrefixError,
+    StaticPhpCliPrefixIdentity, materialize_static_php_cli_prefix,
 };
 #[cfg(all(unix, feature = "custom-build"))]
 pub use spc_source::{StaticPhpCliSource, StaticPhpCliSourceError, static_php_cli_source_commit};

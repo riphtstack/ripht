@@ -888,13 +888,11 @@ pub mod advanced {
             StaticPhpCliLicenseError, StaticPhpCliOutput, StaticPhpCliOutputReadError,
             StaticPhpCliPlatformCommandFailure, StaticPhpCliPlatformError,
             StaticPhpCliPlatformExecution, StaticPhpCliPlatformInputs, StaticPhpCliPlatformTools,
-            StaticPhpCliPrefix, StaticPhpCliPrefixActivation, StaticPhpCliPrefixActivationError,
-            StaticPhpCliPrefixBackup, StaticPhpCliPrefixError, StaticPhpCliPrefixIdentity,
-            StaticPhpCliProbeExecution, activate_static_php_cli_prefix,
+            StaticPhpCliPrefix, StaticPhpCliPrefixError, StaticPhpCliPrefixIdentity,
             collect_static_php_cli_platform_inputs, ingest_static_php_cli_licenses,
-            materialize_static_php_cli_prefix, materialize_static_php_cli_prefix_with_execution,
-            read_static_php_cli_output, render_static_php_cli_craft, source_build_lock,
-            static_php_cli_execution_target, validate_runtime_publication_inputs,
+            materialize_static_php_cli_prefix, read_static_php_cli_output,
+            render_static_php_cli_craft, source_build_lock, static_php_cli_execution_target,
+            validate_runtime_publication_inputs,
         };
 
         #[cfg(any(feature = "build-contract", feature = "runtime-bundle"))]

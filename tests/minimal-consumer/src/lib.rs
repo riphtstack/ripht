@@ -228,13 +228,6 @@ pub fn accepts_runtime_build(
     _: ripht::build::ResolvedArtifactRepresentation,
     _: ripht::advanced::build::BuildPublicationStore,
     _: ripht::advanced::build::StaticPhpCliPlatformInputs,
-    _: fn(
-        ripht::advanced::build::StaticPhpCliPrefix,
-        &std::path::Path,
-    ) -> Result<
-        ripht::advanced::build::StaticPhpCliPrefixActivation,
-        ripht::advanced::build::StaticPhpCliPrefixActivationError,
-    >,
 ) {
     let _ = (
         ripht::build::RUNTIME_RECIPE_SCHEMA_VERSION,
