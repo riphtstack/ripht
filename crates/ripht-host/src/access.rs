@@ -56,6 +56,9 @@ struct AccessState {
 
 impl AccessState {
     fn record_failure(&self, failure: RequestOutcome) {
+        if failure == RequestOutcome::ClientClosed {
+            self.client_closed.store(true, Ordering::Release);
+        }
         let mut current = lock(&self.failure);
         if current.is_none_or(|existing| failure.rank() > existing.rank()) {
             *current = Some(failure);
@@ -261,7 +264,6 @@ impl AccessObserver {
     }
 
     pub(crate) fn mark_body_dropped(&self) {
-        self.0.client_closed.store(true, Ordering::Release);
         self.record_failure(RequestOutcome::ClientClosed);
         self.0.body_terminal.store(true, Ordering::Release);
         self.try_emit();

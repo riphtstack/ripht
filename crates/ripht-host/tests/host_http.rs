@@ -3141,6 +3141,12 @@ async fn production_router_maps_overload_and_drain_to_service_unavailable() {
     )
     .await;
     assert!(malformed.starts_with("HTTP/1.1 400"), "{malformed}");
+    let overflowing = raw_request(
+        address,
+        "POST /huge-chunk HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\nfffffffffffffffff\r\n",
+    )
+    .await;
+    assert!(overflowing.starts_with("HTTP/1.1 400"), "{overflowing}");
     let head_rejected = request_body(address, "HEAD", "/upload", &oversized).await;
     assert!(head_rejected.starts_with("HTTP/1.1 413"));
     assert!(head_rejected.contains("content-length: 23"));
@@ -3195,7 +3201,13 @@ async fn production_router_maps_overload_and_drain_to_service_unavailable() {
     assert_eq!(status.phase(), ripht_host::ShutdownPhase::Stopped);
     assert_eq!(status.queued(), 0);
     assert!(status.workers().iter().all(|worker| worker.pid.is_none()));
-    for path in ["/oversized", "/broken-chunk", "/excess", "/after-drain"] {
+    for path in [
+        "/oversized",
+        "/broken-chunk",
+        "/huge-chunk",
+        "/excess",
+        "/after-drain",
+    ] {
         let refused = wait_for_completion(path, |_| true).await;
         assert_eq!(
             refused.outcome,
@@ -4164,6 +4176,106 @@ async fn uploads_share_a_byte_budget() {
     })
     .await;
 
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+#[tokio::test]
+async fn an_upload_its_client_abandons_is_logged_as_client_closed() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        start_runtime(
+            config(1, 1, Duration::from_secs(5)),
+            vec![command(&marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+    let connect = async || {
+        tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect")
+    };
+
+    for (body, framing, sent) in [
+        ("declared", "Content-Length: 5000", "abc"),
+        ("chunked", "Transfer-Encoding: chunked", "3\r\nabc\r\n"),
+        ("mid-chunk", "Transfer-Encoding: chunked", "9\r\nabc"),
+    ] {
+        for ending in ["closed", "reset"] {
+            let mut stream = connect().await;
+            stream
+                .write_all(
+                    format!("POST /abandoned-{body}-{ending} HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\n{framing}\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .expect("request");
+            read_until(&mut stream, b"100 Continue\r\n\r\n").await;
+            stream.write_all(sent.as_bytes()).await.expect("body");
+            if ending == "reset" {
+                stream.set_zero_linger().expect("reset on close");
+            }
+            drop(stream);
+        }
+    }
+
+    let (mut client, connection) = h2::client::handshake(connect().await)
+        .await
+        .expect("HTTP/2 handshake");
+    let connection = tokio::spawn(connection);
+    let (_response, mut upload) = client
+        .send_request(
+            axum::http::Request::post("http://localhost/abandoned-h2-reset")
+                .body(())
+                .expect("request"),
+            false,
+        )
+        .expect("send request");
+    upload
+        .send_data(axum::body::Bytes::from_static(b"abc"), false)
+        .expect("send data");
+    // Its answer comes after the server has the upload's first bytes.
+    let (next, _) = client
+        .send_request(
+            axum::http::Request::get("http://localhost/_ripht/status")
+                .body(())
+                .expect("request"),
+            true,
+        )
+        .expect("send request");
+    next.await.expect("next answer");
+    upload.send_reset(h2::Reason::CANCEL);
+
+    for path in [
+        "/abandoned-declared-closed",
+        "/abandoned-declared-reset",
+        "/abandoned-chunked-closed",
+        "/abandoned-chunked-reset",
+        "/abandoned-mid-chunk-closed",
+        "/abandoned-mid-chunk-reset",
+        "/abandoned-h2-reset",
+    ] {
+        let abandoned = wait_for_completion(path, |_| true).await;
+        assert_eq!(
+            (abandoned.outcome, abandoned.client_closed),
+            (ripht_host::RequestOutcome::ClientClosed, true),
+            "{abandoned:?}"
+        );
+    }
+
+    drop(client);
+    connection.abort();
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task").expect("server");
     runtime

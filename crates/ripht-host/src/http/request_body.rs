@@ -1,3 +1,6 @@
+use std::error::Error;
+use std::iter::successors;
+
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -35,13 +38,36 @@ pub(super) enum RequestBodyError {
     TooLarge,
     BudgetExhausted,
     TimedOut,
-    Read,
+    ClientLeft,
+    Malformed,
+}
+
+impl From<axum::Error> for RequestBodyError {
+    /// Hyper gives a body it can't decode, such as a broken chunk, one of these
+    /// two kinds. Any other error is the connection's end.
+    fn from(error: axum::Error) -> Self {
+        let malformed = successors(error.source(), |&error| error.source())
+            .filter_map(|error| error.downcast_ref::<io::Error>())
+            .any(|error| {
+                matches!(
+                    error.kind(),
+                    io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData
+                )
+            });
+
+        if malformed {
+            Self::Malformed
+        } else {
+            Self::ClientLeft
+        }
+    }
 }
 
 impl RequestBodyError {
     pub(super) fn outcome(&self) -> RequestOutcome {
         match self {
-            Self::Trailers | Self::TooLarge | Self::Read => RequestOutcome::Rejected,
+            Self::Trailers | Self::TooLarge | Self::Malformed => RequestOutcome::Rejected,
+            Self::ClientLeft => RequestOutcome::ClientClosed,
             Self::BudgetExhausted => RequestOutcome::RequestBodyBudgetExhausted,
             Self::TimedOut => RequestOutcome::Timeout,
         }
@@ -59,7 +85,9 @@ impl RequestBodyError {
                 "server busy reading request bodies\n",
             ),
             Self::TimedOut => (StatusCode::REQUEST_TIMEOUT, "request body timed out\n"),
-            Self::Read => (StatusCode::BAD_REQUEST, "invalid request body\n"),
+            Self::ClientLeft | Self::Malformed => {
+                (StatusCode::BAD_REQUEST, "invalid request body\n")
+            }
         };
         let mut response = text_response(status, message);
         if matches!(self, Self::BudgetExhausted) {
@@ -100,7 +128,7 @@ pub(super) async fn read_request_body(
         };
         let frame = match read {
             Ok(Some(Ok(frame))) => frame,
-            Ok(Some(Err(_))) => return Err(RequestBodyError::Read),
+            Ok(Some(Err(error))) => return Err(error.into()),
             Ok(None) => break,
             Err(_) => {
                 drop_body(body).await;
