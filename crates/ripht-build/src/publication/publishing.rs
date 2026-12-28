@@ -20,7 +20,7 @@ use super::store::{
 use super::{
     Acquisition, BuildActivationMode, BuildId, BuildIdError, BuildPublicationError,
     BuildPublicationOutcome, BuildPublicationStore, GENERATIONS_DIRECTORY, LockWait,
-    SelectionFailure, open_child_directory,
+    SelectionFailure, open_child_directory, unsafe_path,
 };
 use super::{named, reader};
 
@@ -75,6 +75,7 @@ pub(super) fn install<V, E>(
 ) -> Result<BuildPublicationOutcome, BuildStoreError<E>>
 where
     V: Fn(&Path) -> Result<(), E>,
+    E: fmt::Display,
 {
     install_with_name(root, validator, source, activation, None)
 }
@@ -88,6 +89,7 @@ pub(super) fn install_with_name<V, E>(
 ) -> Result<BuildPublicationOutcome, BuildStoreError<E>>
 where
     V: Fn(&Path) -> Result<(), E>,
+    E: fmt::Display,
 {
     if let Some(name) = name {
         named::ensure_concrete_name(name)?;
@@ -124,12 +126,20 @@ where
     if let Some(name) = name {
         named::ensure_name_matches_version(name, &stage.path().join("prefix"))?;
     }
+    let staged = stage.path().to_path_buf();
 
     let outcome = match activation {
         Some(mode) => publisher.publish(stage, mode),
         None => publisher.publish_without_activation(stage),
     }
-    .map_err(publication_error)?;
+    .map_err(|error| match error {
+        // The build being installed is fine; one already in the store is damaged.
+        BuildPublicationError::Validation {
+            path,
+            source: StoreValidation::Structure(source),
+        } if path != staged => unsafe_path(&path, source.to_string()).into(),
+        error => publication_error(error),
+    })?;
     if let (Some(name), Some(names)) = (name, &mut names) {
         names.insert(name.clone(), outcome.build_id.clone());
         named::write_under_publisher(&publisher, names)?;
