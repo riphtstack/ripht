@@ -176,7 +176,7 @@ fn startup_credentials_round_trip_without_loss_or_relaxing_validation() {
     let credentials = listener.credentials();
     let restored = FailureCredentials::from_transport(
         credentials.path().to_owned(),
-        credentials.generation(),
+        credentials.run_id(),
         &credentials.token_hex(),
     )
     .unwrap();

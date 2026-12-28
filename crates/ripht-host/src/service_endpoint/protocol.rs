@@ -7,8 +7,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::managed_service::{
-    ManagedServiceDrain, ManagedServiceHealth, ManagedServiceOutcome, ManagedServicePhase,
-    ManagedServiceReadiness, ManagedServiceRefusal, ManagedServiceStatus, ManagedServiceStop,
+    Drain as ServiceDrain, Health as ServiceHealth, Outcome as ServiceOutcome,
+    Phase as ServicePhase, Readiness as ServiceReadiness, Refusal as ServiceRefusal,
+    Status as ServiceStatus, Stop as ServiceStop,
 };
 use crate::process::ProcessIdentity;
 
@@ -16,14 +17,29 @@ pub(super) const MAGIC: &[u8; 8] = b"RIPHTMS1";
 pub(super) const TOKEN_BYTES: usize = 32;
 pub(super) const PREFACE_BYTES: usize = MAGIC.len() + TOKEN_BYTES;
 pub(super) const FRAME_LIMIT: usize = 16 * 1024;
-pub(super) const PROTOCOL_VERSION: u16 = 2;
+pub(super) const PROTOCOL_VERSION: u16 = 3;
 const MAX_ROLE_BYTES: usize = 64;
 const MAX_DETAIL_BYTES: usize = 512;
+
+#[derive(Deserialize)]
+pub(super) struct RequestHeader {
+    pub version: u16,
+    #[serde(default)]
+    pub sequence: u64,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ResponseHeader {
+    pub version: u16,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub sequence: u64,
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct Request {
     pub version: u16,
-    pub generation: u64,
+    pub run_id: u64,
     pub client: ClientIdentity,
     pub sequence: u64,
     pub command: Command,
@@ -63,29 +79,33 @@ pub(super) enum Command {
         stop_after_ms: Option<u64>,
         kill_after_ms: Option<u64>,
     },
-    Stop {
-        forced: bool,
-        kill_after_ms: Option<u64>,
-    },
+    Stop(StopWire),
     Wait {
         revision: u64,
     },
     Observe,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub(super) enum StopWire {
+    Graceful { kill_after_ms: Option<u64> },
+    Forced,
+}
+
 impl Command {
-    pub(super) fn validate(&self) -> Result<(), ProtocolError> {
+    pub(super) fn ensure_valid(&self) -> Result<(), ProtocolError> {
         match self {
-            Self::Attach { role } => validate_role(role),
-            Self::Refused { message, .. } => validate_detail("refusal", message),
+            Self::Attach { role } => ensure_valid_role(role),
+            Self::Refused { message, .. } => ensure_valid_detail("refusal", message),
             Self::Health {
                 health: Health::Unhealthy { detail },
-            } => validate_detail("health", detail),
+            } => ensure_valid_detail("health", detail),
             Self::Health { .. }
             | Self::Ready
             | Self::AcceptStop
             | Self::Drain { .. }
-            | Self::Stop { .. }
+            | Self::Stop(_)
             | Self::Wait { .. }
             | Self::Observe => Ok(()),
         }
@@ -109,7 +129,7 @@ pub enum Health {
     },
 }
 
-impl From<Health> for ManagedServiceHealth {
+impl From<Health> for ServiceHealth {
     fn from(health: Health) -> Self {
         match health {
             Health::Unknown => Self::Unknown,
@@ -122,30 +142,30 @@ impl From<Health> for ManagedServiceHealth {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct Response {
     pub version: u16,
-    pub generation: u64,
+    pub run_id: u64,
     pub sequence: u64,
     pub result: ResponseResult,
 }
 
 impl Response {
-    pub(super) fn state(generation: u64, sequence: u64, state: Snapshot) -> Self {
+    pub(super) fn state(run_id: u64, sequence: u64, state: Snapshot) -> Self {
         Self {
             version: PROTOCOL_VERSION,
-            generation,
+            run_id,
             sequence,
             result: ResponseResult::State { state },
         }
     }
 
     pub(super) fn error(
-        generation: u64,
+        run_id: u64,
         sequence: u64,
         code: ErrorCode,
         message: impl Into<String>,
     ) -> Self {
         Self {
             version: PROTOCOL_VERSION,
-            generation,
+            run_id,
             sequence,
             result: ResponseResult::Error {
                 code,
@@ -162,16 +182,26 @@ pub(super) enum ResponseResult {
     Error { code: ErrorCode, message: String },
 }
 
+/// Machine-readable error code returned by a managed-service endpoint.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum ErrorCode {
+#[non_exhaustive]
+pub enum ErrorCode {
+    /// The request protocol version does not match the endpoint's version.
     WrongVersion,
-    WrongGeneration,
+    /// The request run ID does not match the endpoint's run ID.
+    WrongRunId,
+    /// The frame could not be decoded or failed validation.
     InvalidMessage,
+    /// The client has not attached before sending a lifecycle command.
     NotAttached,
+    /// The command sequence number is older than the last accepted command.
     StaleSequence,
+    /// The endpoint has reached its attached-client limit.
     ClientLimit,
+    /// The endpoint command or observer queue is full.
     Backpressure,
+    /// The managed service could not apply the requested lifecycle transition.
     Lifecycle,
 }
 
@@ -179,13 +209,13 @@ pub(super) enum ErrorCode {
 /// [`super::Observer`] calls.
 ///
 /// Reflects the current state of the backing
-/// [`crate::managed_service::ManagedService`] without exposing PIDs, start
+/// [`crate::managed_service::Service`] without exposing PIDs, start
 /// tokens, or process-control handles.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Snapshot {
     /// Service generation number for this endpoint.
-    pub generation: u64,
+    pub run_id: u64,
     /// Current lifecycle phase.
     pub phase: Phase,
     /// Monotonic counter incremented only when a lifecycle field changes.
@@ -207,17 +237,17 @@ pub struct Snapshot {
     pub kill_after_ms: Option<u64>,
     /// `true` if teardown has escalated to `SIGKILL`.
     pub forced: bool,
-    /// Final outcome once [`phase`](Self::phase) reaches [`Phase::Stopped`] or
-    /// [`Phase::Failed`].
+    /// Final outcome once [`phase`](Self::phase) reaches [`ServicePhase::Stopped`] or
+    /// [`ServicePhase::Failed`].
     pub outcome: Option<Outcome>,
 }
 
 impl Snapshot {
-    pub(super) fn from_status(status: &ManagedServiceStatus) -> Self {
+    pub(super) fn from_status(status: &ServiceStatus) -> Self {
         let now = tokio::time::Instant::now();
 
         Self {
-            generation: status.generation.get(),
+            run_id: status.run_id.get(),
             phase: status.phase.into(),
             revision: status.revision,
             readiness: (&status.readiness).into(),
@@ -260,15 +290,15 @@ pub enum Phase {
     Failed,
 }
 
-impl From<ManagedServicePhase> for Phase {
-    fn from(phase: ManagedServicePhase) -> Self {
+impl From<ServicePhase> for Phase {
+    fn from(phase: ServicePhase) -> Self {
         match phase {
-            ManagedServicePhase::Booting => Self::Booting,
-            ManagedServicePhase::Ready => Self::Ready,
-            ManagedServicePhase::Draining => Self::Draining,
-            ManagedServicePhase::Stopping => Self::Stopping,
-            ManagedServicePhase::Stopped => Self::Stopped,
-            ManagedServicePhase::Failed => Self::Failed,
+            ServicePhase::Booting => Self::Booting,
+            ServicePhase::Ready => Self::Ready,
+            ServicePhase::Draining => Self::Draining,
+            ServicePhase::Stopping => Self::Stopping,
+            ServicePhase::Stopped => Self::Stopped,
+            ServicePhase::Failed => Self::Failed,
         }
     }
 }
@@ -290,12 +320,12 @@ pub enum Readiness {
     },
 }
 
-impl From<&ManagedServiceReadiness> for Readiness {
-    fn from(readiness: &ManagedServiceReadiness) -> Self {
+impl From<&ServiceReadiness> for Readiness {
+    fn from(readiness: &ServiceReadiness) -> Self {
         match readiness {
-            ManagedServiceReadiness::Pending => Self::Pending,
-            ManagedServiceReadiness::Ready => Self::Ready,
-            ManagedServiceReadiness::Refused(refusal) => Self::Refused {
+            ServiceReadiness::Pending => Self::Pending,
+            ServiceReadiness::Ready => Self::Ready,
+            ServiceReadiness::Refused(refusal) => Self::Refused {
                 message: refusal.message.clone(),
                 exit_code: refusal.exit_code,
             },
@@ -303,12 +333,12 @@ impl From<&ManagedServiceReadiness> for Readiness {
     }
 }
 
-impl From<&ManagedServiceHealth> for Health {
-    fn from(health: &ManagedServiceHealth) -> Self {
+impl From<&ServiceHealth> for Health {
+    fn from(health: &ServiceHealth) -> Self {
         match health {
-            ManagedServiceHealth::Unknown => Self::Unknown,
-            ManagedServiceHealth::Healthy => Self::Healthy,
-            ManagedServiceHealth::Unhealthy(detail) => Self::Unhealthy {
+            ServiceHealth::Unknown => Self::Unknown,
+            ServiceHealth::Healthy => Self::Healthy,
+            ServiceHealth::Unhealthy(detail) => Self::Unhealthy {
                 detail: detail.clone(),
             },
         }
@@ -357,25 +387,25 @@ pub enum Outcome {
     },
 }
 
-impl From<&ManagedServiceOutcome> for Outcome {
-    fn from(outcome: &ManagedServiceOutcome) -> Self {
+impl From<&ServiceOutcome> for Outcome {
+    fn from(outcome: &ServiceOutcome) -> Self {
         match outcome {
-            ManagedServiceOutcome::Stopped { exit, forced } => Self::Stopped {
+            ServiceOutcome::Stopped { exit, forced } => Self::Stopped {
                 code: exit.code,
                 signal: exit.signal,
                 forced: *forced,
             },
-            ManagedServiceOutcome::Refused { refusal, exit } => Self::Refused {
+            ServiceOutcome::Refused { refusal, exit } => Self::Refused {
                 message: refusal.message.clone(),
                 exit_code: refusal.exit_code,
                 code: exit.code,
                 signal: exit.signal,
             },
-            ManagedServiceOutcome::Exited { exit } => Self::Exited {
+            ServiceOutcome::Exited { exit } => Self::Exited {
                 code: exit.code,
                 signal: exit.signal,
             },
-            ManagedServiceOutcome::Failed { message } => Self::Failed {
+            ServiceOutcome::Failed { message } => Self::Failed {
                 message: message.clone(),
             },
         }
@@ -405,28 +435,27 @@ impl fmt::Display for ProtocolError {
 pub(super) fn drain_from_wire(
     stop_after_ms: Option<u64>,
     kill_after_ms: Option<u64>,
-) -> ManagedServiceDrain {
-    ManagedServiceDrain {
+) -> ServiceDrain {
+    ServiceDrain {
         stop_after: stop_after_ms.map(Duration::from_millis),
         kill_after: kill_after_ms.map(Duration::from_millis),
     }
 }
 
-pub(super) fn stop_from_wire(forced: bool, kill_after_ms: Option<u64>) -> ManagedServiceStop {
-    if forced {
-        ManagedServiceStop::Forced
-    } else {
-        ManagedServiceStop::Graceful {
+pub(super) fn stop_from_wire(wire: StopWire) -> ServiceStop {
+    match wire {
+        StopWire::Forced => ServiceStop::Forced,
+        StopWire::Graceful { kill_after_ms } => ServiceStop::Graceful {
             kill_after: kill_after_ms.map(Duration::from_millis),
-        }
+        },
     }
 }
 
-pub(super) fn refusal_from_wire(message: String, exit_code: Option<u8>) -> ManagedServiceRefusal {
-    ManagedServiceRefusal { message, exit_code }
+pub(super) fn refusal_from_wire(message: String, exit_code: Option<u8>) -> ServiceRefusal {
+    ServiceRefusal { message, exit_code }
 }
 
-fn validate_role(role: &str) -> Result<(), ProtocolError> {
+fn ensure_valid_role(role: &str) -> Result<(), ProtocolError> {
     if role.is_empty()
         || role.len() > MAX_ROLE_BYTES
         || !role
@@ -439,7 +468,7 @@ fn validate_role(role: &str) -> Result<(), ProtocolError> {
     Ok(())
 }
 
-fn validate_detail(kind: &'static str, detail: &str) -> Result<(), ProtocolError> {
+fn ensure_valid_detail(kind: &'static str, detail: &str) -> Result<(), ProtocolError> {
     if detail.trim().is_empty() || detail.len() > MAX_DETAIL_BYTES || detail.contains(['\r', '\n'])
     {
         return Err(ProtocolError::InvalidDetail(kind));
@@ -456,7 +485,7 @@ mod tests {
     fn attach_request_has_a_stable_versioned_wire_shape() {
         let request = Request {
             version: PROTOCOL_VERSION,
-            generation: 41,
+            run_id: 41,
             client: ClientIdentity {
                 pid: 72,
                 start_token: 93,
@@ -477,7 +506,7 @@ mod tests {
     fn accept_stop_request_has_a_stable_versioned_wire_shape() {
         let request = Request {
             version: PROTOCOL_VERSION,
-            generation: 41,
+            run_id: 41,
             client: ClientIdentity {
                 pid: 72,
                 start_token: 93,
@@ -498,7 +527,7 @@ mod tests {
             41,
             5,
             Snapshot {
-                generation: 41,
+                run_id: 41,
                 phase: Phase::Draining,
                 revision: 3,
                 readiness: Readiness::Ready,

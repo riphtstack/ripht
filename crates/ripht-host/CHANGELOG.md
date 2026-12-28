@@ -6,6 +6,70 @@
 
 - **Breaking:** Worker protocol 12: the host refuses a worker or template from
   protocol 11.
+- **Breaking:** Cargo feature `runtime-bundle` -> `php-build`.
+- **Breaking:** `ripht_host::ServerControl` -> `HostControl` (and internal
+  `control::HostControl` -> `ShutdownTracker`).
+- **Breaking:** `ControlSnapshot` -> `ShutdownSnapshot` (`generation` ->
+  `revision`); `ControlError` -> `ShutdownError` (`GenerationExhausted` ->
+  `RevisionExhausted`); `ShutdownPhase::Cancelling` -> `Canceling`
+  (`"canceling"`). Merged `HostSnapshotState` into `ShutdownPhase` (use
+  `HostSnapshot::phase()` and `ShutdownPhase::{admits_work, is_terminal}`).
+- **Breaking:** `RequestOutcome::Cancelled` -> `Canceled` (`"canceled"`);
+  `HostFact::RequestTrace` -> `RequestTraced`; `PhpExecutionReport::php_success`
+  -> `succeeded`.
+- **Breaking:** `TraceSelection` -> `TracePatterns` (`new()` empty builder,
+  `include()`, `exclude()`, `capture_types()`, plus `from_lists()`);
+  `set_trace_selection` -> `set_trace_patterns`; `ServerBuilder::trace_selection`
+  -> `trace_patterns`.
+- **Breaking:** `RuntimeError::{RequestCancelled -> RequestCanceled,
+  Control -> Shutdown, TraceSelectionGenerationExhausted ->
+  TraceRevisionExhausted, TraceSelectionDelivery { generation, .. } ->
+  TraceDelivery { revision, .. }}`.
+- **Breaking:** `WorkerExit::Recycle` -> `Recycled`;
+  `PoolConfigError::InvalidIdleTimeout` -> `IdleTimeoutRequired`. Worker
+  `generation` stays exclusively for worker processes.
+- **Breaking:** `ResolverConfig::{entry -> front_controller, router ->
+  router_script, try_files: Vec<String> -> Vec<TryFile>}` (`TryFile::{Path,
+  Directory, FrontController}`); dropped `"/index.php"` and
+  `ResolverBuildError::UnsupportedTryFile`.
+- **Breaking:** `RouterPlan::then_script` -> `runs_script_on_decline`;
+  `ResolverBuildError::{Entry* -> FrontController*, RouterNotAFile ->
+  RouterScriptNotAFile}`.
+- **Breaking:** `HostRouterConfig::status_route` -> `with_status_path`;
+  `Connection::tls` -> `is_tls`; `HostCalls::handler` -> `register`;
+  `HeldStreamsError::Queue` -> `QueueTooLarge`; `ServeError::AddressRequired`
+  -> `ListenerRequired`; `ProxyNetworkError::addr` -> `address`.
+- **Breaking:** `MountPrefixError::code()` and `RouteMountError::code()` now
+  return `snake_case` instead of dot-separated names.
+- **Breaking:** `PhpBuild::check_link_plan_schema` -> `ensure_link_plan_schema`;
+  `PhpBuildError::LicenseBundle` -> `LicenseNotices`; `PhpBuildError::code()`
+  and `ALL_CODES` renamed from `runtime_*` to `build_*` (in lockstep with CLI
+  error codes).
+- **Breaking:** `child_output::{Cancel -> CancelSignal, Woken -> OutputWait,
+  Woken::Cancelled -> OutputWait::Canceled}`.
+- **Breaking:** `ProcessLaunch::captured` -> `captures_output`;
+  `ProcessOutputBatch::{known -> is_known, captured -> is_captured, more ->
+  has_more}`; `FailureCredentials::generation` -> `run_id`;
+  `CapabilityError::receiver_consumed` -> `is_receiver_consumed`.
+- **Breaking:** Dropped `ManagedService*` prefix across all 21 exports in
+  `managed_service`; `Service::controller` -> `control`; `Control::generation`
+  -> `run_id`; `Status::generation` -> `run_id` (`forced` unchanged).
+- **Breaking:** Managed-service endpoint protocol v2 -> v3 with version-first
+  decoding in both directions: `"generation"` -> `"run_id"`,
+  `ErrorCode::WrongGeneration` -> `WrongRunId` (`"wrong_run_id"`),
+  `Command::Stop(StopWire)`, `Client::request_stop(managed_service::Stop)`,
+  public `service_endpoint::ErrorCode` on `ClientError::Remote`,
+  `EndpointError::RunIdMismatch { reserved, control }`,
+  `RIPHT_MANAGED_SERVICE_ADDR` -> `RIPHT_MANAGED_SERVICE_ADDRESS`, and
+  `ENDPOINT_GENERATION_ENV` (`RIPHT_MANAGED_SERVICE_GENERATION`) ->
+  `ENDPOINT_RUN_ID_ENV` (`RIPHT_MANAGED_SERVICE_RUN_ID`).
+- **Breaking:** `watch` renames: `FilesystemKind` -> `FilesystemEventKind`,
+  `WatchError` -> `Error`, `WatchMode` -> `Mode`, `FilesystemWatcher::recommended`
+  -> `native`, `WatchChangeKind` -> `ChangeKind`, `WatchChange` -> `Change`,
+  `WatchBatch` -> `Batch` (`events` -> `changes`, `rescan` -> `needs_rescan`),
+  and `WatchBatcher` -> `Batcher`.
+- Split `runtime.rs` into `runtime/{mod,command,child,serve,error,tests}.rs` and
+  `http.rs` into `http/{mod,config,router,connection,static_files,tests}.rs`.
 
 ### Removed
 

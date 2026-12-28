@@ -6,6 +6,27 @@
 
 - `App::discover` takes a path of only spaces as a directory with that name, not
   as the current directory. An empty path is still the current directory.
+- Host, control, resolver, service, endpoint, and watch renames (keeping
+  `ripht::ServerControl` for `RunningServer::control()`):
+  - Cargo feature `runtime-bundle` -> `php-build`.
+  - `TraceSelection` -> `TracePatterns` (`new()` builder plus `from_lists()`);
+    `set_trace_selection` -> `set_trace_patterns`; `trace_selection` ->
+    `trace_patterns`.
+  - `ControlSnapshot` -> `ShutdownSnapshot` (`generation` -> `revision`);
+    `ShutdownPhase::Cancelling` -> `Canceling`; removed `HostSnapshotState` in
+    favor of `ShutdownPhase`.
+  - `RequestOutcome::Cancelled` -> `Canceled`; `HostFact::RequestTrace` ->
+    `RequestTraced`; `PhpExecutionReport::php_success` -> `succeeded`;
+    `WorkerExit::Recycle` -> `Recycled`.
+  - `ResolverConfig::{entry -> front_controller, router -> router_script,
+    try_files: Vec<TryFile>}`; `HostRouterConfig::status_route` ->
+    `with_status_path`; `Connection::tls` -> `is_tls`; `HostCalls::handler` ->
+    `register`.
+  - Dropped `ManagedService*` prefix in `ripht::host` and
+    `ripht::advanced::managed_service`; `service_endpoint` v3 renames
+    (`ENDPOINT_RUN_ID_ENV`, public `ErrorCode`, `Client::request_stop(Stop)`);
+    `child_output::{CancelSignal, OutputWait}`.
+  - `PhpBuildError` codes renamed from `runtime_*` to `build_*`.
 - Runtime manifest and build store renames:
   - `RIPHT_RUNTIME_STORE` / `[runtime] store` -> `RIPHT_BUILD_STORE` /
     `[build] store`.

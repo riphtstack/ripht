@@ -157,23 +157,20 @@ fn php_host_report_remains_an_owned_cross_process_projection() {
 #[cfg(unix)]
 #[test]
 fn managed_child_terminal_facts_are_owned_values() {
-    use ripht_host::managed_service::{
-        ManagedServiceExit, ManagedServiceOutcome, ManagedServiceReadiness,
-    };
+    use ripht_host::managed_service::{Exit, Outcome, Readiness};
 
     assert_eq!(
-        serde_json::to_value(ManagedServiceReadiness::Ready).expect("readiness"),
+        serde_json::to_value(Readiness::Ready).expect("readiness"),
         json!({"kind": "ready"})
     );
-    let outcome = ManagedServiceOutcome::Exited {
-        exit: ManagedServiceExit {
+    let outcome = Outcome::Exited {
+        exit: Exit {
             code: Some(12),
             signal: None,
         },
     };
     let encoded = serde_json::to_vec(&outcome).expect("serialize outcome");
-    let decoded: ManagedServiceOutcome =
-        serde_json::from_slice(&encoded).expect("deserialize outcome");
+    let decoded: Outcome = serde_json::from_slice(&encoded).expect("deserialize outcome");
 
     assert_eq!(decoded, outcome);
 }

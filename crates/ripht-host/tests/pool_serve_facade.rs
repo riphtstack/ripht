@@ -249,7 +249,7 @@ async fn router_transform_panics_before_binding_or_starting_workers() {
 }
 
 #[tokio::test]
-async fn cancelled_startup_reaps_ready_and_booting_workers_before_returning() {
+async fn canceled_startup_reaps_ready_and_booting_workers_before_returning() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let held = WorkerCommand::new(PathBuf::from(env!("CARGO_BIN_EXE_ripht-host-smoke")))

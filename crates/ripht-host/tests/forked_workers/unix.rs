@@ -395,7 +395,7 @@ async fn a_second_worker_finds_the_first_workers_scripts_cached(root: &Path) -> 
     };
 
     assert_ne!(second["pid"], first["pid"], "{second}");
-    if caching(&first) {
+    if is_caching(&first) {
         assert_eq!(second["misses"], first["misses"], "{first} then {second}");
     }
 
@@ -415,7 +415,7 @@ async fn a_replacement_worker_compiles_nothing(root: &Path) -> Outcome {
     let replacement = served.json("/warm.php").await?;
 
     assert_ne!(replacement["pid"], first["pid"], "{replacement}");
-    if caching(&first) {
+    if is_caching(&first) {
         assert_eq!(
             replacement["misses"], first["misses"],
             "{first} then {replacement}"
@@ -477,8 +477,8 @@ async fn a_kill_reaches_only_the_worker_it_names(root: &Path) -> Outcome {
     assert_eq!(status, 504);
     assert_eq!(killed.len(), 1, "before {before:?}, after {after:?}");
     assert_eq!(kept.len(), 1, "before {before:?}, after {after:?}");
-    wait_for(|| !alive(killed[0]), "the timed-out worker to exit").await?;
-    assert!(alive(kept[0]));
+    wait_for(|| !is_alive(killed[0]), "the timed-out worker to exit").await?;
+    assert!(is_alive(kept[0]));
 
     served.stop().await
 }
@@ -500,7 +500,7 @@ async fn a_lost_template_takes_its_workers_and_a_new_one_serves_new_code(root: &
     let workers = served.idle_pids(&BTreeSet::new()).await?;
     let template = parent(pid(&recycled)?)?;
 
-    let kept = if caching(&first) { "v1" } else { "v2" };
+    let kept = if is_caching(&first) { "v1" } else { "v2" };
 
     assert_eq!(first["version"], "v1");
     assert_eq!(cached["version"], kept, "{cached}");
@@ -512,20 +512,24 @@ async fn a_lost_template_takes_its_workers_and_a_new_one_serves_new_code(root: &
 
     signal(template, libc::SIGKILL);
     for worker in &workers {
-        wait_for(|| !alive(*worker), "a worker of the lost template to exit").await?;
+        wait_for(
+            || !is_alive(*worker),
+            "a worker of the lost template to exit",
+        )
+        .await?;
     }
     let replacements = served.idle_pids(&workers).await?;
     let fresh = served.json("/warm.php").await?;
     let new_template = parent(pid(&fresh)?)?;
 
     assert_eq!(replacements.len(), 1);
-    assert!(!alive(template), "the lost template was reaped");
+    assert!(!is_alive(template), "the lost template was reaped");
     assert_ne!(new_template, template);
     assert_eq!(fresh["version"], "v2", "{fresh}");
 
     served.stop().await?;
     wait_for(
-        || !alive(new_template),
+        || !is_alive(new_template),
         "the template to exit with the pool",
     )
     .await
@@ -727,7 +731,7 @@ async fn a_roll_forks_every_worker_from_a_new_template_and_the_old_one_exits(
         let new_template = parent(replacement)?;
 
         assert_ne!(new_template, old_template);
-        assert!(alive(old_template), "the busy worker keeps its template");
+        assert!(is_alive(old_template), "the busy worker keeps its template");
         assert!(!roll.is_finished(), "the roll waits for the busy worker");
         Ok(new_template)
     })
@@ -747,11 +751,11 @@ async fn a_roll_forks_every_worker_from_a_new_template_and_the_old_one_exits(
             "{pid} forked from the new template"
         );
     }
-    wait_for(|| !alive(old_template), "the old template to exit").await?;
+    wait_for(|| !is_alive(old_template), "the old template to exit").await?;
 
     served.stop().await?;
     wait_for(
-        || !alive(new_template),
+        || !is_alive(new_template),
         "the new template to exit with the pool",
     )
     .await
@@ -876,7 +880,7 @@ async fn a_second_template_lost_mid_roll_ends_the_roll(root: &Path) -> Outcome {
             seen.insert(fresh);
             let template = parent(fresh)?;
             signal(template, libc::SIGKILL);
-            wait_for(|| !alive(template), "the killed template to be reaped").await?;
+            wait_for(|| !is_alive(template), "the killed template to be reaped").await?;
             if loss == 1 {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 assert!(
@@ -932,7 +936,11 @@ async fn a_template_still_starting_at_shutdown_is_stopped_unpublished(root: &Pat
     let ended = roll.await?;
 
     assert!(matches!(ended, Err(RollError::NotRunning)), "{ended:?}");
-    wait_for(|| !alive(starting), "the starting template to be stopped").await?;
+    wait_for(
+        || !is_alive(starting),
+        "the starting template to be stopped",
+    )
+    .await?;
     std::fs::remove_file(&slow)?;
     served.stop().await
 }
@@ -967,7 +975,7 @@ async fn an_older_preparation_never_publishes_after_a_newer_roll_fails(root: &Pa
         "{older:?}"
     );
     wait_for(
-        || !alive(starting),
+        || !is_alive(starting),
         "the older preparation's template to end",
     )
     .await?;
@@ -990,7 +998,7 @@ async fn an_older_preparation_never_publishes_after_a_newer_roll_fails(root: &Pa
 
 /// Whether OPcache ran for the request. PHP 8.4's OPcache refuses the `embed`
 /// SAPI, so there the scripts compile per request in every process model.
-fn caching(response: &Value) -> bool {
+fn is_caching(response: &Value) -> bool {
     !response["misses"].is_null()
 }
 
@@ -1005,7 +1013,7 @@ fn parent(pid: u32) -> Outcome<u32> {
     Ok(String::from_utf8(output.stdout)?.trim().parse()?)
 }
 
-fn alive(pid: u32) -> bool {
+fn is_alive(pid: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return false;
     };

@@ -16,7 +16,7 @@ pub(super) fn deadline() -> Instant {
 }
 
 pub(super) fn retire_group(leader: u32, deadline: Instant) -> io::Result<()> {
-    require_budget(deadline)?;
+    ensure_within_budget(deadline)?;
 
     let (_wake, receiver) = wake_channel().map_err(io::Error::other)?;
     let mut observer = ProcessEventWait::observer(receiver).map_err(io::Error::other)?;
@@ -33,7 +33,7 @@ pub(super) fn retire_group(leader: u32, deadline: Instant) -> io::Result<()> {
         let mut pending = HashSet::new();
 
         for process in members(leader, deadline)? {
-            require_budget(deadline)?;
+            ensure_within_budget(deadline)?;
 
             if terminal.contains(&process) {
                 continue;
@@ -93,11 +93,11 @@ pub(super) fn retire_group(leader: u32, deadline: Instant) -> io::Result<()> {
         // Recheck after every observed exit set: a producer could have forked
         // between the initial census and SIGKILL. Exited identities are kept
         // until the leader is reaped, without collecting descendant statuses.
-        require_budget(deadline)?;
+        ensure_within_budget(deadline)?;
     }
 }
 
-fn require_budget(deadline: Instant) -> io::Result<()> {
+fn ensure_within_budget(deadline: Instant) -> io::Result<()> {
     if Instant::now() >= deadline {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -120,7 +120,7 @@ fn members(leader: u32, deadline: Instant) -> io::Result<Vec<ProcessIdentity>> {
     let mut members = Vec::new();
 
     for pid in pids {
-        require_budget(deadline)?;
+        ensure_within_budget(deadline)?;
 
         let Some(identity) = ProcessIdentity::read(pid).map_err(io::Error::other)? else {
             continue;
@@ -155,7 +155,7 @@ fn group_pids(leader: u32, deadline: Instant) -> io::Result<Vec<u32>> {
     // best-effort snapshots as a complete ownership census.
     const PROC_PGRP_ONLY: u32 = 2;
 
-    require_budget(deadline)?;
+    ensure_within_budget(deadline)?;
 
     // SAFETY: a null buffer requests the kernel's required census size.
     let required = unsafe { libc::proc_listpids(PROC_PGRP_ONLY, leader, std::ptr::null_mut(), 0) };
@@ -169,7 +169,7 @@ fn group_pids(leader: u32, deadline: Instant) -> io::Result<Vec<u32>> {
     let mut pids = vec![0u32; required as usize / size_of::<u32>() + 64];
     let bytes = i32::try_from(pids.len() * size_of::<u32>()).map_err(io::Error::other)?;
 
-    require_budget(deadline)?;
+    ensure_within_budget(deadline)?;
 
     // SAFETY: pids owns writable storage for exactly the advertised byte count.
     let written =
@@ -192,7 +192,7 @@ fn group_pids(leader: u32, deadline: Instant) -> io::Result<Vec<u32>> {
     let mut members = Vec::new();
 
     for entry in std::fs::read_dir("/proc")? {
-        require_budget(deadline)?;
+        ensure_within_budget(deadline)?;
 
         let entry = entry?;
         let Some(pid) = entry

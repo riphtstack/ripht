@@ -481,7 +481,7 @@ mod tests {
             transcript: Arc::new(Mutex::new(Transcript::default())),
             activity,
             readers: vec![reader],
-            cancel: child_output::Cancel::open().unwrap(),
+            cancel: child_output::CancelSignal::open().unwrap(),
         };
 
         owned.transfer(Some(capture));
@@ -536,7 +536,7 @@ mod tests {
             transcript: Arc::new(Mutex::new(Transcript::default())),
             activity,
             readers: vec![reader],
-            cancel: child_output::Cancel::open().unwrap(),
+            cancel: child_output::CancelSignal::open().unwrap(),
         };
         let (acknowledged, acknowledgment) = mpsc::channel();
         let (result, _cleanup) = oneshot::channel();

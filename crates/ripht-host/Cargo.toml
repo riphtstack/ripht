@@ -131,8 +131,8 @@ harness = false
 required-features = ["http"]
 
 [[test]]
-name = "php_host_trace"
-path = "tests/php_host_trace.rs"
+name = "host_trace"
+path = "tests/host_trace.rs"
 harness = false
 required-features = ["http"]
 
@@ -143,8 +143,8 @@ harness = false
 required-features = ["http"]
 
 [[test]]
-name = "runtime_bundle"
-path = "tests/runtime_bundle.rs"
+name = "php_build"
+path = "tests/php_build.rs"
 required-features = ["php-build"]
 
 [[test]]

@@ -1533,8 +1533,7 @@ mod reload {
     use std::time::{Duration, Instant};
 
     use ripht_host::watch::{
-        FilesystemEvent, FilesystemKind, FilesystemWatcher, WatchBatcher, WatchChangeKind,
-        WatchError, WatchMode,
+        Batcher, ChangeKind, Error, FilesystemEvent, FilesystemEventKind, FilesystemWatcher, Mode,
     };
     use tokio::sync::mpsc;
 
@@ -1544,7 +1543,7 @@ mod reload {
     const QUIET_WINDOW: Duration = Duration::from_millis(150);
     const LONGEST_BATCH: Duration = Duration::from_secs(1);
 
-    type Event = std::result::Result<FilesystemEvent, WatchError>;
+    type Event = std::result::Result<FilesystemEvent, Error>;
 
     /// A watcher registered on every path, waiting for the server it rolls.
     pub(super) struct Watch {
@@ -1606,7 +1605,7 @@ mod reload {
 
     impl Running {
         async fn roll_on_change(mut self, control: ServerControl) {
-            let mut batcher = WatchBatcher::with_windows(QUIET_WINDOW, LONGEST_BATCH);
+            let mut batcher = Batcher::with_windows(QUIET_WINDOW, LONGEST_BATCH);
             let stopped = control.wait_stopped();
             tokio::pin!(stopped);
 
@@ -1641,17 +1640,17 @@ mod reload {
         }
     }
 
-    fn record(batcher: &mut WatchBatcher, event: FilesystemEvent) {
+    fn record(batcher: &mut Batcher, event: FilesystemEvent) {
         let now = Instant::now();
         if event.rescan {
             batcher.request_rescan(now);
         }
         // Linux reports every open, including a request reading a watched file.
-        if event.kind == FilesystemKind::Accessed {
+        if event.kind == FilesystemEventKind::Accessed {
             return;
         }
         for path in event.paths {
-            batcher.record(path, WatchChangeKind::Changed, now);
+            batcher.record(path, ChangeKind::Changed, now);
         }
     }
 
@@ -1665,15 +1664,15 @@ mod reload {
     fn own_watcher(
         paths: Vec<PathBuf>,
         events: mpsc::UnboundedSender<Event>,
-        registered: &std_mpsc::Sender<std::result::Result<(), WatchError>>,
+        registered: &std_mpsc::Sender<std::result::Result<(), Error>>,
         stop: &std_mpsc::Receiver<()>,
     ) {
-        let watcher = FilesystemWatcher::recommended(move |event| {
+        let watcher = FilesystemWatcher::native(move |event| {
             let _ = events.send(event);
         })
         .and_then(|mut watcher| {
             for path in &paths {
-                watcher.watch(path, WatchMode::Recursive)?;
+                watcher.watch(path, Mode::Recursive)?;
             }
             Ok(watcher)
         });
@@ -1699,12 +1698,12 @@ mod reload {
 
         #[test]
         fn a_read_is_not_a_change_and_a_write_is() {
-            let mut batcher = WatchBatcher::with_windows(QUIET_WINDOW, LONGEST_BATCH);
+            let mut batcher = Batcher::with_windows(QUIET_WINDOW, LONGEST_BATCH);
 
             record(
                 &mut batcher,
                 FilesystemEvent::new(
-                    FilesystemKind::Accessed,
+                    FilesystemEventKind::Accessed,
                     vec![PathBuf::from("routes/web.php")],
                 ),
             );
@@ -1713,7 +1712,7 @@ mod reload {
             record(
                 &mut batcher,
                 FilesystemEvent::new(
-                    FilesystemKind::WriteClosed,
+                    FilesystemEventKind::WriteClosed,
                     vec![PathBuf::from("routes/web.php")],
                 ),
             );

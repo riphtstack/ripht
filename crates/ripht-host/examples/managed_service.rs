@@ -4,29 +4,24 @@ use std::num::NonZeroU64;
 use std::time::Duration;
 
 #[cfg(unix)]
-use ripht_host::managed_service::{
-    ManagedService, ManagedServiceConfig, ManagedServiceDrain, ManagedServiceHealth,
-};
+use ripht_host::managed_service::{Config, Drain, Health, Service};
 #[cfg(unix)]
 use ripht_host::process::ProcessLaunchSpec;
 
 #[cfg(unix)]
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let configuration = ManagedServiceConfig::new(
+    let configuration = Config::new(
         ProcessLaunchSpec::new("/bin/sh").arguments(["-c", "exec sleep 30"]),
         NonZeroU64::new(1).expect("generation"),
     );
-    let service = ManagedService::launch(configuration).await?;
+    let service = Service::launch(configuration).await?;
 
-    service.controller.report_ready().await?;
+    service.control.report_ready().await?;
+    service.control.report_health(Health::Healthy).await?;
     service
-        .controller
-        .report_health(ManagedServiceHealth::Healthy)
-        .await?;
-    service
-        .controller
-        .request_drain(ManagedServiceDrain {
+        .control
+        .request_drain(Drain {
             stop_after: Some(Duration::ZERO),
             kill_after: Some(Duration::from_secs(2)),
         })

@@ -146,7 +146,7 @@ impl PlatformBackend {
         token: WatchToken,
         process: ProcessIdentity,
     ) -> Result<(), ProcessEventError> {
-        self.assert_owner()?;
+        self.ensure_owner()?;
         self.validate_initial_identity(process)?;
 
         let pid = process.pid().get();
@@ -193,7 +193,7 @@ impl PlatformBackend {
         token: WatchToken,
         process: ProcessIdentity,
     ) -> Result<(), ProcessEventError> {
-        self.assert_owner()?;
+        self.ensure_owner()?;
         let Some((&pid, watched)) = self.watched_by_pid.iter().find(|(_, watched)| {
             watched.state == ProcessWatchState::Active && watched.token == token
         }) else {
@@ -217,7 +217,7 @@ impl PlatformBackend {
         &mut self,
         deadline: Option<Instant>,
     ) -> Result<BackendBatch, ProcessEventError> {
-        self.assert_owner()?;
+        self.ensure_owner()?;
 
         loop {
             if self.pending_kernel_facts.is_empty() {
@@ -276,7 +276,7 @@ impl PlatformBackend {
     }
 
     pub(super) fn consume_work_notification(&mut self) -> Result<(), ProcessEventError> {
-        self.assert_owner()?;
+        self.ensure_owner()?;
         self.consume_work_notification_after_snapshot(|| {})
     }
 
@@ -537,7 +537,7 @@ impl PlatformBackend {
             .expect("the creating process must retain its kqueue")
     }
 
-    fn assert_owner(&self) -> Result<(), ProcessEventError> {
+    fn ensure_owner(&self) -> Result<(), ProcessEventError> {
         let current = NonZeroU32::new(std::process::id())
             .expect("the operating system process id must be nonzero");
         if current == self.owner.pid() {

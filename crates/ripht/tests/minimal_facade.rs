@@ -222,19 +222,19 @@ fn unix_service_types_are_available_from_the_facade() {
     fn accepts_endpoint(_: ripht::advanced::serve::service_endpoint::Snapshot) {}
     fn accepts_wait(_: ripht::advanced::serve::child_output::ThreadWait) {}
     fn accepts_managed_service_support(
-        _: ripht::advanced::serve::managed_service::ManagedServiceCleanupCompletion,
-        _: ripht::advanced::serve::managed_service::ManagedServiceCleanupError,
-        _: ripht::advanced::serve::managed_service::ManagedServiceCompletion,
-        _: ripht::host::ManagedServiceExit,
-        _: ripht::advanced::serve::managed_service::ManagedServiceHealth,
-        _: ripht::advanced::serve::managed_service::ManagedServiceStatus,
+        _: ripht::advanced::serve::managed_service::CleanupCompletion,
+        _: ripht::advanced::serve::managed_service::CleanupError,
+        _: ripht::advanced::serve::managed_service::Completion,
+        _: ripht::host::Exit,
+        _: ripht::advanced::serve::managed_service::Health,
+        _: ripht::advanced::serve::managed_service::Status,
     ) {
     }
     fn accepts_managed_service_outcomes(
-        _: ripht::advanced::serve::managed_service::ManagedServiceLaunchError,
-        _: ripht::advanced::serve::managed_service::ManagedServicePhase,
-        _: ripht::host::ManagedServiceRefusal,
-        _: ripht::advanced::serve::managed_service::ManagedServiceWaitError,
+        _: ripht::advanced::serve::managed_service::LaunchError,
+        _: ripht::advanced::serve::managed_service::Phase,
+        _: ripht::host::Refusal,
+        _: ripht::advanced::serve::managed_service::WaitError,
     ) {
     }
     fn accepts_process_launch(_: ripht::advanced::process::ProcessLaunch) {}
@@ -248,8 +248,8 @@ fn unix_service_types_are_available_from_the_facade() {
     where
         F: std::future::Future<
                 Output = Result<
-                    ripht::advanced::serve::managed_service::ManagedServiceCompletion,
-                    ripht::advanced::serve::managed_service::ManagedServiceWaitError,
+                    ripht::advanced::serve::managed_service::Completion,
+                    ripht::advanced::serve::managed_service::WaitError,
                 >,
             >,
     {
@@ -262,7 +262,7 @@ fn unix_service_types_are_available_from_the_facade() {
     let _ = accepts_managed_service_outcomes;
     let _ = accepts_process_launch;
     let _ = accepts_endpoint_support;
-    let _ = assert_wait_output::<ripht::advanced::serve::managed_service::ManagedServiceWait>;
+    let _ = assert_wait_output::<ripht::advanced::serve::managed_service::Wait>;
 }
 
 #[cfg(feature = "php-build")]

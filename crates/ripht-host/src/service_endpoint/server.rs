@@ -12,13 +12,14 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::managed_service::{ManagedServiceControlError, ManagedServiceController};
+use crate::managed_service::{Control, ControlError};
 use crate::process::{ProcessIdentity, ProcessIdentityError};
 
 use super::client::Credentials;
 use super::protocol::{
     ClientIdentity, Command, ErrorCode, FRAME_LIMIT, MAGIC, PREFACE_BYTES, PROTOCOL_VERSION,
-    Request, Response, Snapshot, TOKEN_BYTES, drain_from_wire, refusal_from_wire, stop_from_wire,
+    Request, RequestHeader, Response, Snapshot, TOKEN_BYTES, drain_from_wire, refusal_from_wire,
+    stop_from_wire,
 };
 
 const DEFAULT_IO_TIMEOUT: Duration = Duration::from_millis(250);
@@ -94,7 +95,7 @@ impl EndpointConfig {
         self
     }
 
-    fn validate(self) -> Result<Self, EndpointError> {
+    fn ensure_valid(&self) -> Result<(), EndpointError> {
         if self.observer_limit >= self.connection_limit {
             return Err(EndpointError::ObserverLimit {
                 observer: self.observer_limit,
@@ -102,12 +103,12 @@ impl EndpointConfig {
             });
         }
 
-        Ok(self)
+        Ok(())
     }
 }
 
 /// Running loopback TCP endpoint attached to one
-/// [`ManagedServiceController`].
+/// [`Control`].
 ///
 /// Accepts authenticated requests from [`super::Client`] and
 /// [`super::Observer`] processes on `127.0.0.1` and forwards lifecycle commands
@@ -161,7 +162,7 @@ impl EndpointCommandActivity {
 /// before spawning the managed child process.
 ///
 /// Reserve first so you can inject [`Self::credentials`] into the child's
-/// launch environment, spawn the [`crate::managed_service::ManagedService`],
+/// launch environment, spawn the [`crate::managed_service::Service`],
 /// and then call [`Self::start`] with the resulting controller.
 pub struct EndpointReservation {
     listener: TcpListener,
@@ -180,13 +181,13 @@ impl EndpointReservation {
     ///
     /// # Errors
     ///
-    /// Returns [`EndpointError::GenerationMismatch`] if `controller.generation()`
-    /// does not match the generation passed to [`Endpoint::reserve`].
-    pub fn start(self, controller: ManagedServiceController) -> Result<Endpoint, EndpointError> {
-        if controller.generation() != self.credentials.generation() {
-            return Err(EndpointError::GenerationMismatch {
-                reserved: self.credentials.generation(),
-                controller: controller.generation(),
+    /// Returns [`EndpointError::RunIdMismatch`] if `controller.run_id()`
+    /// does not match the run ID passed to [`Endpoint::reserve`].
+    pub fn start(self, controller: Control) -> Result<Endpoint, EndpointError> {
+        if controller.run_id() != self.credentials.run_id() {
+            return Err(EndpointError::RunIdMismatch {
+                reserved: self.credentials.run_id(),
+                control: controller.run_id(),
             });
         }
         let (shutdown, shutdown_rx) = watch::channel(false);
@@ -227,10 +228,10 @@ impl Endpoint {
     /// `observer_limit >= connection_limit`), binding loopback fails, or OS
     /// randomness is unavailable.
     pub async fn reserve(
-        generation: NonZeroU64,
+        run_id: NonZeroU64,
         config: EndpointConfig,
     ) -> Result<EndpointReservation, EndpointError> {
-        let config = config.validate()?;
+        config.ensure_valid()?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .map_err(EndpointError::Bind)?;
@@ -240,7 +241,7 @@ impl Endpoint {
 
         Ok(EndpointReservation {
             listener,
-            credentials: Credentials::new(address, token, generation),
+            credentials: Credentials::new(address, token, run_id),
             config,
         })
     }
@@ -297,11 +298,11 @@ pub enum EndpointError {
     },
     /// The controller passed to [`EndpointReservation::start`] belonged to a
     /// different generation than the reservation.
-    GenerationMismatch {
+    RunIdMismatch {
         /// Generation number supplied to [`Endpoint::reserve`].
         reserved: NonZeroU64,
-        /// Generation number owned by the [`ManagedServiceController`].
-        controller: NonZeroU64,
+        /// Generation number owned by the [`Control`].
+        control: NonZeroU64,
     },
 }
 
@@ -331,12 +332,9 @@ impl fmt::Display for EndpointError {
                 formatter,
                 "managed-service observer limit {observer} must be lower than connection limit {connections}"
             ),
-            Self::GenerationMismatch {
-                reserved,
-                controller,
-            } => write!(
+            Self::RunIdMismatch { reserved, control } => write!(
                 formatter,
-                "managed-service endpoint generation {reserved} cannot attach to controller generation {controller}"
+                "managed-service endpoint run ID {reserved} cannot attach to control run ID {control}"
             ),
         }
     }
@@ -346,7 +344,7 @@ impl std::error::Error for EndpointError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Bind(error) | Self::Address(error) => Some(error),
-            Self::Random(_) | Self::ObserverLimit { .. } | Self::GenerationMismatch { .. } => None,
+            Self::Random(_) | Self::ObserverLimit { .. } | Self::RunIdMismatch { .. } => None,
         }
     }
 }
@@ -364,10 +362,10 @@ struct ClientState {
 
 struct ConnectionContext {
     token: [u8; TOKEN_BYTES],
-    generation: NonZeroU64,
+    run_id: NonZeroU64,
     io_timeout: Duration,
     inbound: mpsc::Sender<Inbound>,
-    controller: ManagedServiceController,
+    controller: Control,
     observers: Arc<Semaphore>,
     shutdown: watch::Receiver<bool>,
     _connection_permit: OwnedSemaphorePermit,
@@ -376,13 +374,13 @@ struct ConnectionContext {
 async fn run_endpoint(
     listener: TcpListener,
     token: [u8; TOKEN_BYTES],
-    controller: ManagedServiceController,
+    controller: Control,
     config: EndpointConfig,
     mut shutdown: watch::Receiver<bool>,
     activity: watch::Sender<EndpointActivity>,
     commands: watch::Sender<EndpointCommandActivity>,
 ) {
-    let generation = controller.generation();
+    let run_id = controller.run_id();
     let connection_controller = controller.clone();
     let (inbound_tx, inbound_rx) = mpsc::channel(config.queue_capacity.get());
     let dispatcher = tokio::spawn(dispatch(
@@ -417,7 +415,7 @@ async fn run_endpoint(
                 let inbound = inbound_tx.clone();
                 connections.spawn(handle_connection(stream, ConnectionContext {
                     token,
-                    generation,
+                    run_id,
                     io_timeout: config.io_timeout,
                     inbound,
                     controller: connection_controller.clone(),
@@ -440,7 +438,7 @@ async fn run_endpoint(
 async fn handle_connection(mut stream: TcpStream, context: ConnectionContext) {
     let ConnectionContext {
         token,
-        generation,
+        run_id,
         io_timeout,
         inbound,
         controller,
@@ -455,8 +453,8 @@ async fn handle_connection(mut stream: TcpStream, context: ConnectionContext) {
 
     let request = match tokio::time::timeout(io_timeout, read_request(&mut stream)).await {
         Ok(Ok(request)) => request,
-        Ok(Err(message)) => {
-            let response = Response::error(generation.get(), 0, ErrorCode::InvalidMessage, message);
+        Ok(Err((sequence, code, message))) => {
+            let response = Response::error(run_id.get(), sequence, code, message);
             let _ = tokio::time::timeout(io_timeout, write_response(&mut stream, &response)).await;
             return;
         }
@@ -466,7 +464,7 @@ async fn handle_connection(mut stream: TcpStream, context: ConnectionContext) {
     if let Command::Wait { revision } = &request.command {
         let Ok(_observer_permit) = observers.try_acquire_owned() else {
             let response = Response::error(
-                generation.get(),
+                run_id.get(),
                 sequence,
                 ErrorCode::Backpressure,
                 "the managed-service endpoint observer limit is full",
@@ -493,7 +491,7 @@ async fn handle_connection(mut stream: TcpStream, context: ConnectionContext) {
         .is_err()
     {
         let response = Response::error(
-            generation.get(),
+            run_id.get(),
             sequence,
             ErrorCode::Backpressure,
             "the managed-service endpoint queue is full",
@@ -507,31 +505,27 @@ async fn handle_connection(mut stream: TcpStream, context: ConnectionContext) {
     let _ = tokio::time::timeout(io_timeout, write_response(&mut stream, &response)).await;
 }
 
-async fn wait_for_revision(
-    controller: ManagedServiceController,
-    request: Request,
-    revision: u64,
-) -> Response {
-    let generation = controller.generation().get();
+async fn wait_for_revision(controller: Control, request: Request, revision: u64) -> Response {
+    let run_id = controller.run_id().get();
     if request.version != PROTOCOL_VERSION {
         return Response::error(
-            generation,
+            run_id,
             request.sequence,
             ErrorCode::WrongVersion,
             "unsupported managed-service protocol version",
         );
     }
-    if request.generation != generation {
+    if request.run_id != run_id {
         return Response::error(
-            generation,
+            run_id,
             request.sequence,
-            ErrorCode::WrongGeneration,
+            ErrorCode::WrongRunId,
             "managed-service generation does not match this endpoint",
         );
     }
     if request.sequence == 0 {
         return Response::error(
-            generation,
+            run_id,
             0,
             ErrorCode::InvalidMessage,
             "managed-service sequence must be nonzero",
@@ -542,7 +536,7 @@ async fn wait_for_revision(
     let current_revision = status.borrow_and_update().revision;
     if current_revision == revision && status.changed().await.is_err() {
         return Response::error(
-            generation,
+            run_id,
             request.sequence,
             ErrorCode::Lifecycle,
             "the managed-service lifecycle source closed",
@@ -550,7 +544,7 @@ async fn wait_for_revision(
     }
     let snapshot = Snapshot::from_status(&status.borrow_and_update());
 
-    Response::state(generation, request.sequence, snapshot)
+    Response::state(run_id, request.sequence, snapshot)
 }
 
 async fn authenticate(
@@ -571,24 +565,41 @@ async fn authenticate(
     Ok(())
 }
 
-async fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
+async fn read_request(stream: &mut TcpStream) -> Result<Request, (u64, ErrorCode, String)> {
     let mut length = [0_u8; 4];
     stream
         .read_exact(&mut length)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| (0, ErrorCode::InvalidMessage, error.to_string()))?;
     let length = u32::from_be_bytes(length) as usize;
     if length == 0 || length > FRAME_LIMIT {
-        return Err(format!(
-            "managed-service frame length must be 1-{FRAME_LIMIT} bytes"
+        return Err((
+            0,
+            ErrorCode::InvalidMessage,
+            format!("managed-service frame length must be 1-{FRAME_LIMIT} bytes"),
         ));
     }
     let mut bytes = vec![0_u8; length];
     stream
         .read_exact(&mut bytes)
         .await
-        .map_err(|error| error.to_string())?;
-    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
+        .map_err(|error| (0, ErrorCode::InvalidMessage, error.to_string()))?;
+    let header: RequestHeader = serde_json::from_slice(&bytes)
+        .map_err(|error| (0, ErrorCode::InvalidMessage, error.to_string()))?;
+    if header.version != PROTOCOL_VERSION {
+        return Err((
+            header.sequence,
+            ErrorCode::WrongVersion,
+            "unsupported managed-service protocol version".to_string(),
+        ));
+    }
+    serde_json::from_slice(&bytes).map_err(|error| {
+        (
+            header.sequence,
+            ErrorCode::InvalidMessage,
+            error.to_string(),
+        )
+    })
 }
 
 async fn write_response(stream: &mut TcpStream, response: &Response) -> Result<(), std::io::Error> {
@@ -605,7 +616,7 @@ async fn write_response(stream: &mut TcpStream, response: &Response) -> Result<(
 }
 
 async fn dispatch(
-    controller: ManagedServiceController,
+    controller: Control,
     mut inbound: mpsc::Receiver<Inbound>,
     client_limit: usize,
     activity: watch::Sender<EndpointActivity>,
@@ -629,41 +640,41 @@ async fn dispatch(
 }
 
 async fn validate_and_apply(
-    controller: &ManagedServiceController,
+    controller: &Control,
     clients: &mut HashMap<ClientIdentity, ClientState>,
     client_limit: usize,
     request: Request,
     activity: &watch::Sender<EndpointActivity>,
     commands: &watch::Sender<EndpointCommandActivity>,
 ) -> Response {
-    let generation = controller.generation().get();
+    let run_id = controller.run_id().get();
     if request.version != PROTOCOL_VERSION {
         return Response::error(
-            generation,
+            run_id,
             request.sequence,
             ErrorCode::WrongVersion,
             "unsupported managed-service protocol version",
         );
     }
-    if request.generation != generation {
+    if request.run_id != run_id {
         return Response::error(
-            generation,
+            run_id,
             request.sequence,
-            ErrorCode::WrongGeneration,
+            ErrorCode::WrongRunId,
             "managed-service generation does not match this endpoint",
         );
     }
     if request.sequence == 0 {
         return Response::error(
-            generation,
+            run_id,
             0,
             ErrorCode::InvalidMessage,
             "managed-service sequence must be nonzero",
         );
     }
-    if let Err(error) = request.command.validate() {
+    if let Err(error) = request.command.ensure_valid() {
         return Response::error(
-            generation,
+            run_id,
             request.sequence,
             ErrorCode::InvalidMessage,
             error.to_string(),
@@ -676,7 +687,7 @@ async fn validate_and_apply(
         }
         if request.sequence < client.sequence {
             return Response::error(
-                generation,
+                run_id,
                 request.sequence,
                 ErrorCode::StaleSequence,
                 "managed-service sequence is older than the last accepted command",
@@ -686,7 +697,7 @@ async fn validate_and_apply(
             && role != &client.role
         {
             return Response::error(
-                generation,
+                run_id,
                 request.sequence,
                 ErrorCode::InvalidMessage,
                 "an attached client cannot change roles",
@@ -694,7 +705,7 @@ async fn validate_and_apply(
         }
     } else if !matches!(&request.command, Command::Attach { .. }) {
         return Response::error(
-            generation,
+            run_id,
             request.sequence,
             ErrorCode::NotAttached,
             "the exact client process must attach before sending lifecycle commands",
@@ -704,7 +715,7 @@ async fn validate_and_apply(
 
         if clients.len() >= client_limit {
             return Response::error(
-                generation,
+                run_id,
                 request.sequence,
                 ErrorCode::ClientLimit,
                 "the managed-service client limit is full",
@@ -718,9 +729,9 @@ async fn validate_and_apply(
     let applied = result.is_ok() && !matches!(&request.command, Command::Observe);
     let attached = new_attachment && result.is_ok();
     let response = match result {
-        Ok(status) => Response::state(generation, request.sequence, Snapshot::from_status(&status)),
+        Ok(status) => Response::state(run_id, request.sequence, Snapshot::from_status(&status)),
         Err(error) => Response::error(
-            generation,
+            run_id,
             request.sequence,
             ErrorCode::Lifecycle,
             error.to_string(),
@@ -770,9 +781,9 @@ fn client_identity_is_retained(current: Result<bool, ProcessIdentityError>) -> b
 }
 
 async fn apply(
-    controller: &ManagedServiceController,
+    controller: &Control,
     command: &Command,
-) -> Result<crate::managed_service::ManagedServiceStatus, ManagedServiceControlError> {
+) -> Result<crate::managed_service::Status, ControlError> {
     match command {
         Command::Attach { .. } | Command::Observe => Ok(controller.subscribe().borrow().clone()),
         Command::Ready => controller.report_ready().await,
@@ -791,14 +802,7 @@ async fn apply(
                 .request_drain(drain_from_wire(*stop_after_ms, *kill_after_ms))
                 .await
         }
-        Command::Stop {
-            forced,
-            kill_after_ms,
-        } => {
-            controller
-                .request_stop(stop_from_wire(*forced, *kill_after_ms))
-                .await
-        }
+        Command::Stop(stop) => controller.request_stop(stop_from_wire(*stop)).await,
         Command::Wait { .. } => unreachable!("wait commands bypass lifecycle dispatch"),
     }
 }
@@ -819,7 +823,7 @@ fn constant_time_equal(found: &[u8], expected: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::managed_service::{ManagedService, ManagedServiceConfig, ManagedServiceStop};
+    use crate::managed_service::{Config, Service, Stop};
     use crate::process::ProcessLaunchSpec;
     use tokio::net::TcpStream;
 
@@ -846,13 +850,13 @@ mod tests {
         let address = listener.local_addr().expect("test listener address");
         let token = [7_u8; TOKEN_BYTES];
         let generation = NonZeroU64::new(41).expect("generation");
-        let service = ManagedService::launch(ManagedServiceConfig::new(
+        let service = Service::launch(Config::new(
             ProcessLaunchSpec::new("/bin/sh").arguments(["-c", "while sleep 30; do :; done"]),
             generation,
         ))
         .await
         .expect("launch test service");
-        let controller = service.controller.clone();
+        let controller = service.control.clone();
         let (inbound, _queued) = mpsc::channel(1);
         let (unused_response, _) = oneshot::channel();
         inbound
@@ -871,7 +875,7 @@ mod tests {
                 stream,
                 ConnectionContext {
                     token,
-                    generation,
+                    run_id: generation,
                     io_timeout: Duration::from_secs(1),
                     inbound,
                     controller,
@@ -914,17 +918,17 @@ mod tests {
         ));
         server.await.expect("join test server");
         service
-            .controller
-            .request_stop(ManagedServiceStop::Forced)
+            .control
+            .request_stop(Stop::Forced)
             .await
             .expect("stop test service");
         service.completion.await.expect("complete test service");
     }
 
-    fn attach_request(generation: NonZeroU64) -> Request {
+    fn attach_request(run_id: NonZeroU64) -> Request {
         Request {
             version: PROTOCOL_VERSION,
-            generation: generation.get(),
+            run_id: run_id.get(),
             client: ClientIdentity {
                 pid: 72,
                 start_token: 93,

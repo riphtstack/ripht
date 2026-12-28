@@ -249,12 +249,12 @@ impl ProcessOutputActivity {
 
 impl ProcessOutputBatch {
     /// Returns `true` if `identity` is currently tracked by this registry.
-    pub fn known(&self) -> bool {
+    pub fn is_known(&self) -> bool {
         self.known
     }
 
     /// Returns `true` if this child was launched with output capture enabled.
-    pub fn captured(&self) -> bool {
+    pub fn is_captured(&self) -> bool {
         self.captured
     }
 
@@ -271,7 +271,7 @@ impl ProcessOutputBatch {
 
     /// Returns `true` if more captured lines remain buffered and ready for
     /// another [`OwnedProcessRegistry::read_output`] call.
-    pub fn more(&self) -> bool {
+    pub fn has_more(&self) -> bool {
         self.more
     }
 }
@@ -1140,7 +1140,7 @@ struct Capture {
     transcript: Arc<Mutex<Transcript>>,
     activity: watch::Sender<ProcessOutputActivity>,
     readers: Vec<thread::JoinHandle<io::Result<()>>>,
-    cancel: child_output::Cancel,
+    cancel: child_output::CancelSignal,
 }
 
 struct CaptureStartError {
@@ -1217,7 +1217,8 @@ impl Capture {
 
         let transcript = Arc::new(Mutex::new(Transcript::default()));
         let (activity, _) = watch::channel(ProcessOutputActivity::default());
-        let cancel = child_output::Cancel::open().map_err(CaptureStartError::before_capture)?;
+        let cancel =
+            child_output::CancelSignal::open().map_err(CaptureStartError::before_capture)?;
         let stdout_cancel = cancel.watch().map_err(CaptureStartError::before_capture)?;
         let stderr_cancel = cancel.watch().map_err(CaptureStartError::before_capture)?;
         let launched = Instant::now();
@@ -1421,8 +1422,8 @@ fn read_lines(
             Ok(read) => read,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 match child_output::wait_for_output(&source, cancel)? {
-                    child_output::Woken::Readable => continue,
-                    child_output::Woken::Cancelled => break,
+                    child_output::OutputWait::Readable => continue,
+                    child_output::OutputWait::Canceled => break,
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -1874,16 +1875,16 @@ mod tests {
         ));
         let output = registry.read_output(identity, 100).expect("drain output");
 
-        assert!(output.known());
-        assert!(output.captured());
+        assert!(output.is_known());
+        assert!(output.is_captured());
         assert_eq!(output.lines().len(), 3);
         assert_eq!(output.dropped(), 0);
-        assert!(!output.more());
+        assert!(!output.has_more());
         assert!(
             !registry
                 .read_output(identity, 100)
                 .expect("final drain")
-                .known()
+                .is_known()
         );
     }
 
@@ -1924,10 +1925,15 @@ mod tests {
             registry.poll(stale).expect("poll stale"),
             ProcessWait::Unknown
         );
-        assert!(!registry.read_output(stale, 10).expect("read stale").known());
+        assert!(
+            !registry
+                .read_output(stale, 10)
+                .expect("read stale")
+                .is_known()
+        );
 
         let retained = registry.read_output(identity, 10).expect("read exact");
-        assert!(retained.known());
+        assert!(retained.is_known());
         assert_eq!(retained.lines().len(), 1);
         assert_eq!(retained.lines()[0].bytes(), b"owned");
     }
@@ -2083,7 +2089,7 @@ mod tests {
             !registry
                 .read_output(identity, 1)
                 .expect("read removed child")
-                .known()
+                .is_known()
         );
     }
 

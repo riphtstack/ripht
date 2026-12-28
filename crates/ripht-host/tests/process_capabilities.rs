@@ -146,7 +146,7 @@ mod native {
                     .after_fork(&receiver, options())
                     .unwrap_err()
                     .reason(),
-                "receiver_consumed"
+                "is_receiver_consumed"
             );
             let duplicate = runtime.clone_sender(&sender).unwrap();
             runtime.notify(&duplicate).unwrap();
@@ -186,7 +186,7 @@ mod native {
             }
             Err(error) => {
                 assert_eq!(error.reason(), "receiver_already_claimed");
-                assert!(error.receiver_consumed());
+                assert!(error.is_receiver_consumed());
                 1
             }
         };
@@ -208,11 +208,11 @@ mod native {
                 .after_fork(&second, ProcessEventOptions::default())
                 .unwrap_err();
             assert_eq!(error.reason(), "signal_authority_in_use");
-            assert!(error.receiver_consumed());
+            assert!(error.is_receiver_consumed());
             runtime.close(&waiter).unwrap();
             assert_eq!(
                 runtime.after_fork(&second, options()).unwrap_err().reason(),
-                "receiver_consumed"
+                "is_receiver_consumed"
             );
             0
         });
@@ -466,7 +466,7 @@ mod native {
                     .after_fork(&receiver, options())
                     .unwrap_err()
                     .reason(),
-                "receiver_consumed"
+                "is_receiver_consumed"
             );
             owner_control.write_all(&[1]).unwrap();
             owner_control.read_exact(&mut [0]).unwrap();
@@ -484,7 +484,7 @@ mod native {
         let mut contender = fork(|| {
             let error = runtime.after_fork(&receiver, options()).unwrap_err();
             assert_eq!(error.reason(), "receiver_in_use");
-            assert!(!error.receiver_consumed());
+            assert!(!error.is_receiver_consumed());
             retry_control.write_all(&[1]).unwrap();
             retry_control.read_exact(&mut [0]).unwrap();
             let waiter = runtime.after_fork(&receiver, options()).unwrap();
@@ -564,7 +564,7 @@ mod native {
                 .after_fork(&receiver, ProcessEventOptions::default())
                 .unwrap_err();
             assert_eq!(error.reason(), "signal_authority_in_use");
-            assert!(error.receiver_consumed());
+            assert!(error.is_receiver_consumed());
             runtime.close(&waiter).unwrap();
             0
         });

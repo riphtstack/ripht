@@ -320,14 +320,14 @@ fn accepts_the_top_level_php_include_layout() {
     assert!(PhpBuild::open(temp.path()).is_ok());
 }
 
-fn load_bundle(path: &Path) -> Result<(), PhpBuildError> {
+fn ensure_php_build(path: &Path) -> Result<(), PhpBuildError> {
     PhpBuild::open(path).map(|_| ())
 }
 
 type Validator = fn(&Path) -> Result<(), PhpBuildError>;
 
 fn store_at(root: &Path) -> BuildStore<Validator> {
-    BuildStore::open(root, load_bundle as Validator).unwrap()
+    BuildStore::open(root, ensure_php_build as Validator).unwrap()
 }
 
 fn install_variant(
@@ -335,7 +335,7 @@ fn install_variant(
     variant: &str,
     activation: Option<BuildActivationMode>,
 ) -> BuildId {
-    install_generation(store, load_bundle, activation, |root| {
+    install_generation(store, ensure_php_build, activation, |root| {
         write_variant_bundle(root, variant)
     })
 }
@@ -365,7 +365,7 @@ fn current_must_be_a_relative_in_store_link() {
 
 #[cfg(unix)]
 #[test]
-fn load_current_refuses_a_generation_name_that_is_not_a_digest() {
+fn current_refuses_a_build_id_that_is_not_a_digest() {
     let temp = tempdir().unwrap();
     let generation = temp.path().join("generations/abc");
     write_bundle(&generation);
@@ -381,7 +381,7 @@ fn load_current_refuses_a_generation_name_that_is_not_a_digest() {
 
 #[cfg(unix)]
 #[test]
-fn load_current_refuses_a_generation_that_is_not_frozen() {
+fn current_refuses_a_build_that_is_not_frozen() {
     let temp = tempdir().unwrap();
     let name = "a".repeat(64);
     let generation = temp.path().join("generations").join(&name);
@@ -528,7 +528,7 @@ fn a_named_bundle_and_a_bundle_loaded_by_id_both_hold_leases() {
 }
 
 #[test]
-fn a_plain_load_holds_no_lease() {
+fn open_holds_no_lease() {
     let temp = tempdir().unwrap();
     let store = store_at(temp.path());
     let unleased = install_variant(temp.path(), "a", None);
@@ -549,7 +549,7 @@ fn a_published_build_starts_its_own_worker_and_stays_leased() {
     let application = tempdir().unwrap();
     let store = store_at(temp.path());
     let smoke = fs::read(env!("CARGO_BIN_EXE_ripht-host-smoke")).unwrap();
-    let id = install_generation(temp.path(), load_bundle, None, |root| {
+    let id = install_generation(temp.path(), ensure_php_build, None, |root| {
         write_bundle_with_worker(root, &smoke)
     });
     let bundle = PhpBuild::by_id(temp.path(), &id).unwrap();

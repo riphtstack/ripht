@@ -118,7 +118,7 @@ impl FailureCredentials {
     }
 
     /// Returns the nonzero service generation bound to these credentials.
-    pub fn generation(&self) -> NonZeroU64 {
+    pub fn run_id(&self) -> NonZeroU64 {
         self.generation
     }
 
@@ -169,7 +169,7 @@ fn hex_digit(byte: u8) -> Option<u8> {
 /// Convert this into a Tokio [`FailureReceiver`] with [`Self::into_async`] and
 /// keep the receiver alive until the entire child process group has exited
 /// (for example, by registering it with
-/// [`crate::managed_service::ManagedServiceConfig::with_failure_guard`]).
+/// [`crate::managed_service::Config::with_failure_guard`]).
 pub struct FailureListener {
     socket: UnixDatagram,
     credentials: FailureCredentials,
@@ -254,8 +254,8 @@ pub enum FailureNotice {
 ///
 /// Because Unix datagram sockets are connectionless, silence on `receive()`
 /// does not tell you when a child exits — pair this with
-/// [`crate::managed_service::ManagedService`] and
-/// [`crate::managed_service::ManagedServiceConfig::with_failure_guard`] so
+/// [`crate::managed_service::Service`] and
+/// [`crate::managed_service::Config::with_failure_guard`] so
 /// the directory stays alive until full process-group cleanup completes.
 pub struct FailureReceiver {
     socket: tokio::net::UnixDatagram,

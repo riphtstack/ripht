@@ -89,7 +89,7 @@ impl fmt::Debug for CapabilityRuntime {
 pub struct CapabilityError {
     reason: &'static str,
     message: String,
-    receiver_consumed: bool,
+    is_receiver_consumed: bool,
 }
 
 impl CapabilityError {
@@ -97,7 +97,7 @@ impl CapabilityError {
         Self {
             reason,
             message: message.into(),
-            receiver_consumed: false,
+            is_receiver_consumed: false,
         }
     }
 
@@ -110,12 +110,12 @@ impl CapabilityError {
 
     /// Returns `true` when [`CapabilityRuntime::after_fork`] already consumed
     /// the receiver handle even though creating the waiter failed afterward.
-    pub const fn receiver_consumed(&self) -> bool {
-        self.receiver_consumed
+    pub const fn is_receiver_consumed(&self) -> bool {
+        self.is_receiver_consumed
     }
 
     fn consumed(mut self) -> Self {
-        self.receiver_consumed = true;
+        self.is_receiver_consumed = true;
         self
     }
 }
@@ -524,7 +524,7 @@ impl<T> Table<T> {
         }
         if slot.value.is_none() {
             return Err(if slot.consumed {
-                CapabilityError::new("receiver_consumed", "receiver was consumed").consumed()
+                CapabilityError::new("is_receiver_consumed", "receiver was consumed").consumed()
             } else {
                 CapabilityError::new("closed", "capability is closed")
             });
@@ -888,7 +888,7 @@ impl CapabilityRuntime {
     ///
     /// Once claimed, the receiver handle is consumed even if constructing the
     /// underlying [`ProcessEventWait`] fails afterward (check
-    /// [`CapabilityError::receiver_consumed`]). The parent must fork while
+    /// [`CapabilityError::is_receiver_consumed`]). The parent must fork while
     /// single-threaded, and the child must call this before spawning threads.
     ///
     /// # Errors
@@ -997,7 +997,7 @@ impl CapabilityRuntime {
         }
     }
 
-    fn check_token_owner(id: Id, waiter: &Waiter) -> Result<(), CapabilityError> {
+    fn ensure_token_owner(id: Id, waiter: &Waiter) -> Result<(), CapabilityError> {
         if id.owner != waiter.owner {
             return Err(CapabilityError::new(
                 "foreign_token",
@@ -1018,7 +1018,7 @@ impl CapabilityRuntime {
             let id = state.validate(waiter, Some(Kind::Waiter))?;
             let token_id = state.validate(token, Some(Kind::Watch))?;
             let waiter = state.waiters.get(id)?;
-            Self::check_token_owner(token_id, waiter)?;
+            Self::ensure_token_owner(token_id, waiter)?;
             let token = waiter
                 .watches
                 .get(token_id)
@@ -1112,7 +1112,7 @@ impl CapabilityRuntime {
             let id = state.validate(waiter, Some(Kind::Waiter))?;
             let token_id = state.validate(token, Some(Kind::Work))?;
             let waiter = state.waiters.get(id)?;
-            Self::check_token_owner(token_id, waiter)?;
+            Self::ensure_token_owner(token_id, waiter)?;
             let token = waiter
                 .work
                 .get(token_id)

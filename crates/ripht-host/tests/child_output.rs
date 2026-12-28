@@ -7,14 +7,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ripht_host::child_output::{
-    Cancel, ThreadWait, Woken, set_nonblocking, wait_for_output, wait_for_threads,
+    CancelSignal, OutputWait, ThreadWait, set_nonblocking, wait_for_output, wait_for_threads,
 };
 
 #[test]
 fn preserves_binary_partial_output_until_eof() {
     let (mut source, mut child) = UnixStream::pair().expect("open child-output fixture");
     set_nonblocking(&source).expect("make source abandonable");
-    let cancel = Cancel::open().expect("open cancellation");
+    let cancel = CancelSignal::open().expect("open cancellation");
     let watch = cancel.watch().expect("watch cancellation");
 
     child
@@ -22,7 +22,10 @@ fn preserves_binary_partial_output_until_eof() {
         .expect("write binary partial output");
     drop(child);
 
-    assert_eq!(wait_for_output(&source, &watch).unwrap(), Woken::Readable);
+    assert_eq!(
+        wait_for_output(&source, &watch).unwrap(),
+        OutputWait::Readable
+    );
 
     let mut bytes = Vec::new();
     source.read_to_end(&mut bytes).expect("read through EOF");
@@ -33,7 +36,7 @@ fn preserves_binary_partial_output_until_eof() {
 fn cancellation_is_durable_coalesced_and_wins_over_output() {
     let (source, mut child) = UnixStream::pair().expect("open child-output fixture");
     set_nonblocking(&source).expect("make source abandonable");
-    let cancel = Cancel::open().expect("open cancellation");
+    let cancel = CancelSignal::open().expect("open cancellation");
 
     cancel.signal().expect("signal cancellation");
     cancel.signal().expect("coalesce cancellation");
@@ -42,25 +45,28 @@ fn cancellation_is_durable_coalesced_and_wins_over_output() {
         .write_all(b"pending")
         .expect("make output readable too");
 
-    assert_eq!(wait_for_output(&source, &watch).unwrap(), Woken::Cancelled);
+    assert_eq!(
+        wait_for_output(&source, &watch).unwrap(),
+        OutputWait::Canceled
+    );
 }
 
 #[test]
 fn dropping_cancellation_wakes_a_parked_reader() {
     let (source, _child) = UnixStream::pair().expect("open child-output fixture");
     set_nonblocking(&source).expect("make source abandonable");
-    let cancel = Cancel::open().expect("open cancellation");
+    let cancel = CancelSignal::open().expect("open cancellation");
     let watch = cancel.watch().expect("watch cancellation");
 
     let reader = thread::spawn(move || wait_for_output(&source, &watch));
     drop(cancel);
 
-    assert_eq!(reader.join().unwrap().unwrap(), Woken::Cancelled);
+    assert_eq!(reader.join().unwrap().unwrap(), OutputWait::Canceled);
 }
 
 #[test]
 fn cancellation_descriptors_are_close_on_exec() {
-    let cancel = Cancel::open().expect("open cancellation");
+    let cancel = CancelSignal::open().expect("open cancellation");
     let watch = cancel.watch().expect("watch cancellation");
 
     // SAFETY: the watch owns this live descriptor for the duration of `F_GETFD`.

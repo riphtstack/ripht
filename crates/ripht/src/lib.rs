@@ -650,9 +650,7 @@ pub mod host {
     };
 
     #[cfg(unix)]
-    pub use ripht_host::managed_service::{
-        ManagedServiceExit, ManagedServiceOutcome, ManagedServiceReadiness, ManagedServiceRefusal,
-    };
+    pub use ripht_host::managed_service::{Exit, Outcome, Readiness, Refusal};
 }
 
 #[cfg(feature = "extension")]
@@ -669,8 +667,8 @@ pub mod advanced {
     #[cfg(feature = "watch")]
     pub mod watch {
         pub use ripht_host::watch::{
-            FilesystemEvent, FilesystemKind, FilesystemWatcher, WatchBatch, WatchBatcher,
-            WatchChange, WatchChangeKind, WatchError, WatchMode,
+            Batch, Batcher, Change, ChangeKind, Error, FilesystemEvent, FilesystemEventKind,
+            FilesystemWatcher, Mode,
         };
     }
 
@@ -935,12 +933,9 @@ pub mod advanced {
         #[cfg(unix)]
         pub mod managed_service {
             pub use ripht_host::managed_service::{
-                ManagedService, ManagedServiceCleanup, ManagedServiceCleanupCompletion,
-                ManagedServiceCleanupError, ManagedServiceCompletion, ManagedServiceConfig,
-                ManagedServiceControlError, ManagedServiceController, ManagedServiceDrain,
-                ManagedServiceFailureGuard, ManagedServiceHealth, ManagedServiceLaunchError,
-                ManagedServicePhase, ManagedServiceStatus, ManagedServiceStop, ManagedServiceWait,
-                ManagedServiceWaitError,
+                Cleanup, CleanupCompletion, CleanupError, Completion, Config, Control,
+                ControlError, Drain, FailureGuard, Health, LaunchError, Phase, Service, Status,
+                Stop, Wait, WaitError,
             };
         }
 
@@ -948,10 +943,10 @@ pub mod advanced {
         #[cfg(unix)]
         pub mod service_endpoint {
             pub use ripht_host::service_endpoint::{
-                Client, ClientError, Credentials, ENDPOINT_ADDRESS_ENV, ENDPOINT_GENERATION_ENV,
+                Client, ClientError, Credentials, ENDPOINT_ADDRESS_ENV, ENDPOINT_RUN_ID_ENV,
                 ENDPOINT_TOKEN_ENV, Endpoint, EndpointActivity, EndpointCommandActivity,
-                EndpointConfig, EndpointError, EndpointReservation, Health, Observer, Outcome,
-                Phase, Readiness, Snapshot,
+                EndpointConfig, EndpointError, EndpointReservation, ErrorCode, Health, Observer,
+                Outcome, Phase, Readiness, Snapshot,
             };
         }
 
@@ -959,8 +954,8 @@ pub mod advanced {
         #[cfg(unix)]
         pub mod child_output {
             pub use ripht_host::child_output::{
-                Cancel, CancelWatch, ThreadWait, Woken, set_nonblocking, wait_for_output,
-                wait_for_threads,
+                CancelSignal, CancelWatch, OutputWait, ThreadWait, set_nonblocking,
+                wait_for_output, wait_for_threads,
             };
         }
 
