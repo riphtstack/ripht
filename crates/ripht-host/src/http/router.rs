@@ -8,7 +8,9 @@ use super::*;
 /// `Content-Length` header once PHP finishes (or calls `fastcgi_finish_request()`).
 /// Responses with `Content-Type: text/event-stream` stream chunks as PHP
 /// calls `flush()`, and can be handed off to [`StreamHub`] when
-/// [`HostRouterConfig::held_streams`] is enabled.
+/// [`HostRouterConfig::held_streams`] is enabled. `HEAD` is answered as soon as
+/// PHP has sent its headers: an ordinary script runs to its end, and an event
+/// stream stops as if its client had left.
 ///
 /// Pool and routing errors map to clean HTTP status codes: full queue or
 /// draining -> `503`, request timeout -> `504`, oversized request body -> `413`,
@@ -520,9 +522,16 @@ where
         Err(error) => return finalize_failed_dispatch(dispatch, error).await,
     };
 
-    if head.streaming && sends_body(is_head, head.status) {
-        let hold = match granted_channel(&head, is_head).and_then(|channel| streams.hold(&channel))
-        {
+    if is_head {
+        // A stream may never end by itself.
+        if head.streaming {
+            send_control(dispatch.control(), WorkerControlAction::ClientClosed).await;
+        }
+        tokio::spawn(complete_background_dispatch(dispatch, None));
+        return response_from_head(head, Body::empty());
+    }
+    if head.streaming && sends_body(head.status) {
+        let hold = match granted_channel(&head).and_then(|channel| streams.hold(&channel)) {
             Some(HoldAttempt::Held(hold, permit)) => Some((hold, permit)),
             Some(HoldAttempt::Refused) => {
                 send_control(dispatch.control(), WorkerControlAction::ClientClosed).await;
@@ -536,7 +545,6 @@ where
     prepare_buffered_response(
         dispatch,
         head,
-        is_head,
         response_buffer_limit,
         response_buffer_budget,
     )
@@ -546,7 +554,6 @@ where
 async fn prepare_buffered_response<A>(
     mut dispatch: OwnedDispatch<DynamicRequest, A>,
     mut head: ProjectedHead,
-    is_head: bool,
     response_buffer_limit: usize,
     response_buffer_budget: Arc<ByteBudget>,
 ) -> Response
@@ -576,7 +583,7 @@ where
         };
     }
 
-    if !sends_body(is_head, head.status) {
+    if !sends_body(head.status) {
         tokio::spawn(complete_background_dispatch(dispatch, None));
         return response_from_head(head, Body::empty());
     }
@@ -667,9 +674,9 @@ where
 
 /// The channel `head` grants a hold on, or `None` when it grants none.
 ///
-/// Logs a grant it refuses for its headers; a status or method that can't hold
-/// is refused silently.
-pub(super) fn granted_channel(head: &ProjectedHead, is_head: bool) -> Option<String> {
+/// Logs a grant it refuses for its headers; a status that can't hold is refused
+/// silently.
+pub(super) fn granted_channel(head: &ProjectedHead) -> Option<String> {
     let refused = |reason: &str| {
         tracing::warn!(
             target: "ripht::stream",
@@ -684,7 +691,7 @@ pub(super) fn granted_channel(head: &ProjectedHead, is_head: bool) -> Option<Str
         }
         return None;
     };
-    if is_head || head.status != StatusCode::OK || !head.streaming {
+    if head.status != StatusCode::OK || !head.streaming {
         return None;
     }
     let mut encodings = head.headers.get_all(CONTENT_ENCODING).iter();

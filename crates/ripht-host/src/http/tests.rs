@@ -275,7 +275,7 @@ fn response_head_keeps_a_declared_length_only_where_it_describes_the_response() 
     }
 }
 
-fn granted(status: u16, extra: &[(&str, &str)], is_head: bool) -> (ProjectedHead, Option<String>) {
+fn granted(status: u16, extra: &[(&str, &str)]) -> (ProjectedHead, Option<String>) {
     let mut fields = vec![("content-type".to_string(), "text/event-stream".to_string())];
 
     fields.extend(
@@ -285,32 +285,27 @@ fn granted(status: u16, extra: &[(&str, &str)], is_head: bool) -> (ProjectedHead
     );
 
     let head = project_response_head(status, fields).expect("a valid head");
-    let channel = granted_channel(&head, is_head);
+    let channel = granted_channel(&head);
 
     (head, channel)
 }
 
 #[test]
 fn a_grant_is_lifted_out_of_the_head_and_held_only_where_it_can_be() {
-    let (head, channel) = granted(200, &[("Ripht-Stream", "orders.7")], false);
+    let (head, channel) = granted(200, &[("Ripht-Stream", "orders.7")]);
 
     assert_eq!(channel.as_deref(), Some("orders.7"));
     assert!(!head.headers.contains_key(RIPHT_STREAM));
 
-    for (status, extra, is_head) in [
-        (
-            200,
-            &[("ripht-stream", "a"), ("ripht-stream", "b")][..],
-            false,
-        ),
-        (200, &[("ripht-stream", "has space")][..], false),
-        (404, &[("ripht-stream", "orders")][..], false),
-        (500, &[("ripht-stream", "orders")][..], false),
-        (200, &[("ripht-stream", "orders")][..], true),
+    for (status, extra) in [
+        (200, &[("ripht-stream", "a"), ("ripht-stream", "b")][..]),
+        (200, &[("ripht-stream", "has space")][..]),
+        (404, &[("ripht-stream", "orders")][..]),
+        (500, &[("ripht-stream", "orders")][..]),
     ] {
-        let (head, channel) = granted(status, extra, is_head);
+        let (head, channel) = granted(status, extra);
 
-        assert_eq!(channel, None, "{status} {extra:?} {is_head}");
+        assert_eq!(channel, None, "{status} {extra:?}");
         assert!(!head.headers.contains_key(RIPHT_STREAM));
     }
 
@@ -323,7 +318,7 @@ fn a_grant_is_lifted_out_of_the_head_and_held_only_where_it_can_be() {
     )
     .expect("a valid head");
 
-    assert_eq!(granted_channel(&html, false), None);
+    assert_eq!(granted_channel(&html), None);
     assert!(!html.headers.contains_key(RIPHT_STREAM));
 }
 
@@ -350,7 +345,7 @@ fn only_an_unencoded_or_identity_response_holds() {
 
         extra.push(grant);
 
-        let (head, channel) = granted(200, &extra, false);
+        let (head, channel) = granted(200, &extra);
 
         assert_eq!(channel.is_some(), holds, "{encodings:?}");
         assert!(!head.headers.contains_key(RIPHT_STREAM));

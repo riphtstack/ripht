@@ -2163,6 +2163,61 @@ async fn quiet_sse_disconnect_controls_cleanup_and_restores_exact_capacity() {
         .expect("runtime shutdown");
 }
 
+/// `HEAD` has its whole answer once PHP sent the headers. The script runs on,
+/// but an event stream may never end, so it stops as if its client had left.
+#[tokio::test]
+async fn a_head_request_is_answered_by_the_headers() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        start_runtime(
+            config(1, 1, Duration::from_secs(5)),
+            vec![command(&marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+    let head = async |path| {
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            request_method(address, "HEAD", path),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{path} is unanswered while its script runs"))
+    };
+
+    let stream = head("/sse-disconnect").await;
+    assert!(stream.starts_with("HTTP/1.1 200"), "{stream}");
+    wait_for_marker(&marker, "client_closed").await;
+    wait_for_worker_idle(runtime.as_ref()).await;
+
+    let ordinary = head("/ordinary-barrier").await;
+    assert!(ordinary.starts_with("HTTP/1.1 200"), "{ordinary}");
+    wait_for_marker(&marker, "ordinary_body").await;
+    signal_marker(&marker, "ordinary_end");
+    let completion = wait_for_completion("/ordinary-barrier", |completion| {
+        completion.method == "HEAD"
+    })
+    .await;
+    assert_eq!(
+        completion.outcome,
+        ripht_host::RequestOutcome::Completed,
+        "{completion:?}"
+    );
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
 #[tokio::test]
 async fn malformed_and_aborted_responses_fail_at_the_correct_commit_boundary() {
     let temp = TempDir::new().expect("tempdir");

@@ -88,7 +88,7 @@ pub(super) fn finalize_response(
     observer: AccessObserver,
 ) -> Response {
     insert_date_header(&mut response);
-    if !sends_body(is_head, response.status()) {
+    if is_head || !sends_body(response.status()) {
         *response.body_mut() = Body::new(HeadersOnly);
     }
     observer.set_status(response.status().as_u16());
@@ -101,14 +101,13 @@ pub(super) fn finalize_response(
     response.map(|body| Body::new(ObservedBody::new(body, length, observer)))
 }
 
-/// Whether HTTP lets the response carry a body (RFC 9110, sections 9.3.2,
-/// 15.3.5, 15.3.6 and 15.4.5).
-pub(super) fn sends_body(is_head: bool, status: StatusCode) -> bool {
-    !is_head
-        && !matches!(
-            status,
-            StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
-        )
+/// Whether HTTP lets a response with this status carry a body (RFC 9110,
+/// sections 15.3.5, 15.3.6 and 15.4.5).
+pub(super) fn sends_body(status: StatusCode) -> bool {
+    !matches!(
+        status,
+        StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
+    )
 }
 
 /// The end of a response that has no body. Its length is unknown, because axum
