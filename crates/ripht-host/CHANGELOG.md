@@ -6,17 +6,17 @@
 
 - **Breaking:** Worker protocol 12: the host refuses a worker or template from
   protocol 11.
-- **Breaking:** `PhpResponseEvent::ResponseEnd` has no fields.
 
 ### Removed
 
 - `PhpShutdownState`, and the `shutdown` field of `PhpResponseEvent::Head`,
-  `ResponseEnd` and `RequestDone`. `ServerControl::snapshot` reports a shutdown's
-  phase.
+  `ResponseEnd` and `RequestDone`, which leaves `ResponseEnd` with no fields.
+  `ServerControl::snapshot` reports a shutdown's phase.
 - `ExtensionPreset`. List the extensions in `ExtensionInputs::baseline`.
-- `RuntimeError::NoQueuedRequest` and `RuntimeError::StartupCleanup`, which
-  nothing returned. `RuntimeError::Cleanup` reports a worker that could not be
-  stopped after a failure.
+- `RuntimeError::{InvalidRuntimeProfile, MissingChild, NoIdleWorker,
+  NoQueuedRequest, StartupCleanup}`, which nothing returned.
+  `RuntimeError::Cleanup` reports a worker that could not be stopped after a
+  failure.
 - `WorkerPool`, `Job`, `Lease`, `CompletionAction`, `ExitAction` and
   `HostControl`. `HostRuntime` runs the pool, `HostRuntime::dispatch` sends it a
   request, and `ServerControl::shutdown` stops it.
@@ -25,8 +25,6 @@
 - `PhaseDeadline`, `DeadlineError`, `TimeoutPhase::Queue` and
   `TimeoutPhase::Shutdown`. Use `Instant::checked_add` for a deadline.
 - `PoolConfig::recycle_idle_after`. Use `PoolConfigBuilder::idle_timeout`.
-- `RuntimeError::InvalidRuntimeProfile`, `MissingChild` and `NoIdleWorker`, which
-  nothing returned.
 - `ManagedServiceController::refresh_child`. `ManagedServiceController::subscribe`
   reports the child's state.
 - `service_endpoint::Endpoint::bind`. Use `Endpoint::reserve`, then

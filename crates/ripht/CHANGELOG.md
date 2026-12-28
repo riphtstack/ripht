@@ -84,9 +84,10 @@
 - From `ripht::advanced::extension`: `ForkBoot::autoload_path` and
   `CapabilityEvent`.
 - From `ripht::advanced::serve`: `WorkerPool`, `Job`, `Lease`,
-  `CompletionAction`, `ExitAction`, `HostControl`, `PhaseDeadline` and
-  `DeadlineError`. `ripht-host`'s changelog names what to use instead, and lists
-  the methods that are gone.
+  `CompletionAction`, `ExitAction`, `HostControl`, `PhaseDeadline`,
+  `DeadlineError`, `TimeoutPhase::Queue` and `TimeoutPhase::Shutdown`.
+  `ripht-host`'s changelog names what to use instead, and lists the methods that
+  are gone.
 - `subscribe_facts`, `snapshot_after`, `request_shutdown` and `wait_stopped` of
   `ripht::advanced::serve::HostRuntime`. Call them on `HostRuntime::control`.
 - The PHP function `ripht_offload_thread`, which ran a busy loop. Register a
@@ -99,8 +100,7 @@
   `ripht::advanced::app::{discover_from, ComposerManifestMatch}`. Use
   `App::discover`, or `ripht::advanced::app::locate_composer_from`, which takes
   only the directory.
-- `ripht::app::SourceIdentity`, with the `ApplicationPlan` methods and
-  `PlanError` variants that used it.
+- `ripht::app::SourceIdentity`, with the `PlanError` variants that used it.
 - `EnvVars::history`, `histories`, `issues` and `select`, with
   `ripht::env_vars::{EnvVarIssue, EnvVarIssueKind, EnvVarIssueSeverity}` and
   `ripht::advanced::env_vars::{DuplicateKeyPolicy, EnvVarPattern,
@@ -110,12 +110,10 @@
 - `FilesystemWatcher::watch_verified` and
   `ripht::advanced::watch::{ContentFingerprint, DirectoryIdentity,
   relative_watch_path}`. Use `FilesystemWatcher::watch`.
-- `AdapterError::ScriptNotFound`, `MissingConfiguration` and
-  `InvalidConfiguration`. A missing script is in `AdapterError::Web` or
-  `AdapterError::Cli`.
-- `WebRequestError::InvalidMethod`, `RuntimeError::NoQueuedRequest`,
-  `RuntimeError::StartupCleanup`, `ExecutionHooks::is_connection_alive` and
-  `ResponseSink::is_finished`, which Ripht never returned or called.
+- `WebRequestError::InvalidMethod`, `RuntimeError::{InvalidRuntimeProfile,
+  MissingChild, NoIdleWorker, NoQueuedRequest, StartupCleanup}`,
+  `ExecutionHooks::is_connection_alive` and `ResponseSink::is_finished`, which
+  Ripht never returned or called.
 - `TerminalInput::restore`. Use `TerminalInput::suspend`.
 - The `SAPI_INIT_BUF` and `SAPI_BUF_GROWTH` environment variables. A buffered
   response starts at 64 KiB and grows fourfold.

@@ -4,8 +4,8 @@
 
 ### Changed
 
-- **Breaking:** Protocol 12: `WORKER_TOKEN` is `worker-v12`, so a worker needs a
-  host from the same release.
+- **Breaking:** Protocol 12: `WORKER_TOKEN` is `worker-v12`, and a worker refuses
+  a host on protocol 11.
 
 ### Removed
 
