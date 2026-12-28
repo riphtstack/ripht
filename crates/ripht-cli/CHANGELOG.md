@@ -13,6 +13,12 @@
 
 ### Changed
 
+- **Breaking:** No PHP child starts without `--child-entry <CLASS::METHOD>`
+  (scripts that relied on `\Ripht\Runtime\ForkChild` now receive
+  `child_boot_unavailable`). Child processes receive their IPC descriptor via
+  `RIPHT_CHILD_HANDLE`; refusal codes are `child_entry_unwired`,
+  `child_boot_unavailable`, `child_ini_unavailable`, `child_ini_too_large`, and
+  `child_preamble_too_large`.
 - **Breaking:** `CLI_SCHEMA_VERSION` bumped from `2` to `3`.
 - **Breaking:** CLI flags renamed:
   - `--runtime-store` -> `--build-store`
