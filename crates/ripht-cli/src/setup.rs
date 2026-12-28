@@ -30,7 +30,7 @@ use tempfile::NamedTempFile;
 use crate::bundled::{
     StoreError, Validator, ensure_php_build, executable_digest, store_failure, verify,
 };
-use crate::locations::{SERVED_STORE_DIR, home_problem, ripht_home};
+use crate::locations::{SERVED_STORE_DIR, home_problem, is_executable, ripht_home};
 use crate::older_ripht::older_php_version;
 use crate::problem::{CliProblemCode, CommandName, Problem, ProblemPhase};
 use crate::waiting::announce_store_wait;
@@ -379,21 +379,11 @@ fn installed_launcher(destination: &Path) -> io::Result<Option<String>> {
         Ok(metadata) if !metadata.is_file() => {
             Err(io::Error::other("The destination is not a regular file."))
         }
-        Ok(metadata) if is_executable(&metadata) => executable_digest(destination).map(Some),
+        Ok(_) if is_executable(destination) => executable_digest(destination).map(Some),
         Ok(_) => Ok(None),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
-}
-
-#[cfg(unix)]
-fn is_executable(metadata: &fs::Metadata) -> bool {
-    metadata.permissions().mode() & 0o111 != 0
-}
-
-#[cfg(windows)]
-fn is_executable(_metadata: &fs::Metadata) -> bool {
-    true
 }
 
 #[cfg(unix)]
