@@ -339,19 +339,62 @@ fn immutable_env_vars_support_concurrent_selection() {
 }
 
 #[test]
-fn generic_redaction_preserves_safe_text_and_line_endings() {
+fn sensitive_keys_contain_a_secret_word() {
     let redactor = Redactor::default();
-    let input = "safe=yes\r\nauth=opaque\nAuthorization: Bearer opaque\nhttps://user:pass@example.test/path";
-    let output = redactor.redact(input);
+    let sensitive = [
+        "SESSION_KEY",
+        "APIKEY",
+        "token",
+        "tokens",
+        "secret",
+        "secrets",
+        "password",
+        "passwords",
+        "PGPASSWORD",
+        "DB_PASS",
+        "DB_PASSWD",
+        "SSH_PASSPHRASE",
+        "DB_PWD",
+        "SENTRY_DSN",
+        "credential",
+        "credentials",
+        "private",
+        "X-Signature",
+        "auth",
+        "authorization",
+        "cookie",
+        "cookies",
+        "accessToken",
+        "apiKey",
+        "clientSecret",
+        "JWTSecret",
+        "SSHKey",
+        "PASSWORD1",
+        "APP_KEY2",
+        "tOKEN",
+        "AuTh",
+    ];
+    let ordinary = [
+        "MONKEY",
+        "keyboard",
+        "keys",
+        "tokenizer",
+        "secretary",
+        "author",
+        "authorName",
+        "authenticator",
+        "compass",
+        "bypass",
+    ];
 
-    assert_eq!(redactor.replacement(), "<redacted>");
     assert_eq!(
-        output,
-        "safe=yes\r\nauth=<redacted>\nAuthorization: <redacted>\nhttps://<redacted>@example.test/path"
+        sensitive.map(|name| (name, redactor.is_sensitive_key(name))),
+        sensitive.map(|name| (name, true))
     );
-    assert!(redactor.is_sensitive_key(OsStr::new("SESSION_KEY")));
-    assert!(redactor.is_sensitive_key(OsStr::new("APIKEY")));
-    assert!(!redactor.is_sensitive_key(OsStr::new("MONKEY")));
+    assert_eq!(
+        ordinary.map(|name| (name, redactor.is_sensitive_key(name))),
+        ordinary.map(|name| (name, false))
+    );
 }
 
 #[cfg(unix)]
@@ -366,66 +409,341 @@ fn sensitive_key_detection_handles_non_utf8_names() {
 }
 
 #[test]
-fn generic_redaction_preserves_empty_and_cr_only_lines() {
+fn redaction_hides_secrets_and_keeps_the_rest_of_the_line() {
     let redactor = Redactor::default();
-    let safe = "visible\r\n日本語\nlast\r";
-
-    assert_eq!(redactor.redact(safe), safe);
-    assert_eq!(redactor.redact(""), "");
-    assert_eq!(redactor.redact("\r\n\n"), "\r\n\n");
-    assert_eq!(
-        redactor.redact("auth=opaque\r\nAuthorization: Bearer opaque\nsafe=yes\r\n"),
-        "auth=<redacted>\r\nAuthorization: <redacted>\nsafe=yes\r\n"
-    );
-}
-
-#[test]
-fn generic_redaction_handles_nested_and_encoded_assignments_idempotently() {
-    let redactor = Redactor::default();
-
-    for (value, expected) in [
+    let lines = [
+        // URL credentials
         (
-            "tcp://localhost:6379?auth=opaque&database=2",
-            "tcp://localhost:6379?auth=<redacted>&database=2",
+            "https://user:hunter2@example.test/path",
+            "https://<redacted>@example.test/path",
         ),
         (
-            "auth[]=account&auth[]=opaque&timeout=1",
-            "auth[]=<redacted>&auth[]=<redacted>&timeout=1",
+            "CACHE_URL=redis://user:hunter2@cache:6379/0",
+            "CACHE_URL=redis://<redacted>@cache:6379/0",
+        ),
+        ("mysql://root:hunt@er2@db/app", "mysql://<redacted>@db/app"),
+        (
+            r#"{"app_url":"http://localhost","database_url":"mysql://root:hunter2@db/app"}"#,
+            r#"{"app_url":"http://localhost","database_url":"mysql://<redacted>@db/app"}"#,
         ),
         (
-            "auth[user]=account&auth[pass]=opaque&prefix=app",
-            "auth[user]=<redacted>&auth[pass]=<redacted>&prefix=app",
+            "hosts=https://u:p@es1.test:9200,https://u:hunter2@es2.test:9200",
+            "hosts=https://<redacted>@es1.test:9200,https://<redacted>@es2.test:9200",
         ),
         (
-            "%61uth%5B%5D=account&aUtH%5bpass%5d=p%26ss&timeout=1",
-            "%61uth%5B%5D=<redacted>&aUtH%5bpass%5d=<redacted>&timeout=1",
+            r#"{"database_url":"mysql:\/\/root:hunter2@db\/app"}"#,
+            r#"{"database_url":"mysql:\/\/<redacted>@db\/app"}"#,
         ),
         (
-            "auth[user.name]=account&auth[user name]=opaque&auth[日本語]=opaque&safe=yes",
-            "auth[user.name]=<redacted>&auth[user name]=<redacted>&auth[日本語]=<redacted>&safe=yes",
+            r#"{"body":"{\"database_url\":\"mysql:\\\/\\\/root:hunter2@db\"}"}"#,
+            r#"{"body":"{\"database_url\":\"mysql:\\\/\\\/<redacted>@db\"}"}"#,
+        ),
+        // Unquoted values
+        ("REDIS_PASSWORD=hunter2", "REDIS_PASSWORD=<redacted>"),
+        ("APP_KEY=base64:aHVudGVyMg==", "APP_KEY=<redacted>"),
+        (
+            "AWS_SECRET_ACCESS_KEY=hunter/2+1 AWS_REGION=us-east-1",
+            "AWS_SECRET_ACCESS_KEY=<redacted> AWS_REGION=us-east-1",
         ),
         (
-            "auth%5Buser.name%5D=account&auth%5Buser%20name%5D=opaque&auth%5B%E6%97%A5%E6%9C%AC%E8%AA%9E%5D=opaque&safe=yes",
-            "auth%5Buser.name%5D=<redacted>&auth%5Buser%20name%5D=<redacted>&auth%5B%E6%97%A5%E6%9C%AC%E8%AA%9E%5D=<redacted>&safe=yes",
+            "token=hunter2,page=2;token=hunter2;page=3",
+            "token=<redacted>,page=2;token=<redacted>;page=3",
         ),
         (
             "prefix=日本語&auth=密碼&database=2",
             "prefix=日本語&auth=<redacted>&database=2",
         ),
+        ("token_año=hunter2", "token_año=<redacted>"),
+        (r"C:\app\token=hunter2 a=b", r"C:\app\token=<redacted> a=b"),
+        // Values that are assignments themselves
         (
-            "authenticator=visible&tokenizer=visible&client_secretary=visible",
-            "authenticator=visible&tokenizer=visible&client_secretary=visible",
+            "DB_PASSWORD= Authorization: Bearer hunter2",
+            "DB_PASSWORD= <redacted>",
         ),
         (
-            "auth[bad=value&auth[]=opaque&safe=yes",
-            "auth[bad=value&auth[]=<redacted>&safe=yes",
+            "password= auth=\"Bearer hunter2\" a=b",
+            "password= <redacted> a=b",
         ),
-    ] {
-        let redacted = redactor.redact(value);
+        ("$password = $token = 'hunter2';", "$password = <redacted>;"),
+        ("password: MyPass=hunter2 a=b", "password: <redacted> a=b"),
+        (
+            "cache key: token:42 expired",
+            "cache key: <redacted> expired",
+        ),
+        // Query strings
+        (
+            "GET /reset?token=hunter2&a=b HTTP/1.1",
+            "GET /reset?token=<redacted>&a=b HTTP/1.1",
+        ),
+        (
+            r#"{"url":"/reset?a=b\u0026token=hunter2"}"#,
+            r#"{"url":"/reset?a=b\u0026token=<redacted>"#,
+        ),
+        (
+            "user[name]=ana&user[password]=hunter2&auth[]=hunter2&a=b",
+            "user[name]=ana&user[password]=<redacted>&auth[]=<redacted>&a=b",
+        ),
+        (
+            "auth[user.name]=hunter2&auth[user name]=hunter2&auth[日本語]=hunter2&a=b",
+            "auth[user.name]=<redacted>&auth[user name]=<redacted>&auth[日本語]=<redacted>&a=b",
+        ),
+        (
+            "%61uth%5B%5D=hunter2&aUtH%5buser.name%5d=p%26ss&%5Bauth%5D=hunter2&a=b",
+            "%61uth%5B%5D=<redacted>&aUtH%5buser.name%5d=<redacted>&%5Bauth%5D=<redacted>&a=b",
+        ),
+        (
+            "auth[bad=hunter2&auth[]=hunter2&a=b",
+            "auth[bad=<redacted>&auth[]=<redacted>&a=b",
+        ),
+        ("data[token: hunter2 a", "data[token: <redacted> a"),
+        ("token[a[b].c]=hunter2 a", "token[a[b].c]=<redacted> a"),
+        // Quoted values
+        ("password='hunter2 二' a=b", "password='<redacted>' a=b"),
+        ("password=\"hunter2 and more", "password=\"<redacted>"),
+        (
+            "SET password = 'it''s hunter2', name = 'ana'",
+            "SET password = '<redacted>', name = 'ana'",
+        ),
+        (
+            "update `users` set `password` = 'hunter2' where `id` = 1",
+            "update `users` set `password` = '<redacted>' where `id` = 1",
+        ),
+        // PHP source and dumps
+        (
+            "['password' => 'hunter2 x', 'a' => 'b']",
+            "['password' => '<redacted>', 'a' => 'b']",
+        ),
+        (
+            "if ($password === 'hunter2') {",
+            "if ($password === '<redacted>') {",
+        ),
+        (
+            "if ($password == 'hunter2') {",
+            "if ($password == '<redacted>') {",
+        ),
+        (
+            "if ($password !== 'hunter2') {",
+            "if ($password !== '<redacted>') {",
+        ),
+        (
+            "$password ??= 'hunter2'; $token .= 'hunter2';",
+            "$password ??= '<redacted>'; $token .= '<redacted>';",
+        ),
+        ("password := 'hunter2'", "password := '<redacted>'"),
+        (
+            "[password] => hunter2 [a] => b",
+            "[password] => <redacted> [a] => b",
+        ),
+        (
+            "[password:protected] => hunter2 [a] => b",
+            "[password:protected] => <redacted> [a] => b",
+        ),
+        (
+            r"[api_token:App\User:private] => hunter2 [a] => b",
+            r"[api_token:App\User:private] => <redacted> [a] => b",
+        ),
+        ("token:protected]hunter2", "token:<redacted>"),
+        (
+            "password: hunter2 a:private] => b",
+            "password: <redacted> a:private] => <redacted>",
+        ),
+        ("'auth' => array('ana', 'hunter2')", "'auth' => <redacted>"),
+        (
+            "[auth] => Array ( [0] => ana [1] => hunter2 )",
+            "[auth] => <redacted>",
+        ),
+        ("auth=('ana', 'hunter2')", "auth=<redacted>"),
+        (
+            "[token] => stdClass Object ( [value] => hunter2 )",
+            "[token] => <redacted>",
+        ),
+        // JSON
+        (
+            r#"[{"db":{"host":"h","password":"hunter2"},"a":1}]"#,
+            r#"[{"db":{"host":"h","password":"<redacted>"},"a":1}]"#,
+        ),
+        (
+            r#"{ "password" : "hunter2, and more", "a" : 1 }"#,
+            r#"{ "password" : "<redacted>", "a" : 1 }"#,
+        ),
+        (
+            r#"{"password":"a\", hunter2\\","a":1}"#,
+            r#"{"password":"<redacted>","a":1}"#,
+        ),
+        (
+            r#"{"authorization":"Bearer hunter2","a":1}"#,
+            r#"{"authorization":"<redacted>","a":1}"#,
+        ),
+        (
+            r#"{"a":1,"credentials":{"user":"ana","code":"hunter2"}}"#,
+            r#"{"a":1,"credentials":<redacted>"#,
+        ),
+        (
+            r#"{"a":1,"tokens":["one", "hunter2"]}"#,
+            r#"{"a":1,"tokens":<redacted>"#,
+        ),
+        (
+            r#"{"body":"{\"password\":\"a\\\", hunter2\\\\\",\"a\":1}"}"#,
+            r#"{"body":"{\"password\":\"<redacted>\",\"a\":1}"}"#,
+        ),
+        (
+            r#"{"body":"password=\"hunter2","a":1}"#,
+            r#"{"body":"password=\"<redacted>","a":1}"#,
+        ),
+        (
+            r#"{"body":"a=b\ntoken=hunter2"}"#,
+            r#"{"body":"a=b\ntoken=<redacted>"#,
+        ),
+        (
+            r#"{"body":"a\ttoken=hunter2 \rtoken=hunter2 "}"#,
+            r#"{"body":"a\ttoken=<redacted> \rtoken=<redacted> "}"#,
+        ),
+        // Headers
+        ("Authorization: Bearer hunter2", "Authorization: <redacted>"),
+        ("authorization=Bearer hunter2", "authorization=<redacted>"),
+        (
+            "Proxy-Authorization: Digest username=\"ana\", response=\"hunter2\"",
+            "Proxy-Authorization: <redacted>",
+        ),
+        ("X-Api-Key: abc,hunter2", "X-Api-Key: <redacted>"),
+        ("X-Auth-Token: Bearer hunter2", "X-Auth-Token: <redacted>"),
+        ("auth: basic hunter2", "auth: <redacted>"),
+        ("Cookie: theme=dark; sid=hunter2", "Cookie: <redacted>"),
+        ("Cookie: auth=ana; sid=hunter2", "Cookie: <redacted>"),
+        (
+            "Set-Cookie: sid=hunter2; Path=/; HttpOnly",
+            "Set-Cookie: <redacted>",
+        ),
+        (
+            "HTTP_COOKIE=theme=dark; sid=hunter2",
+            "HTTP_COOKIE=<redacted>",
+        ),
+        (
+            "$_SERVER['HTTP_AUTHORIZATION'] => Bearer hunter2",
+            "$_SERVER['HTTP_AUTHORIZATION'] => <redacted>",
+        ),
+        (
+            "$_SERVER['HTTP_COOKIE'] => theme=dark; sid=hunter2",
+            "$_SERVER['HTTP_COOKIE'] => <redacted>",
+        ),
+        (
+            "$_SERVER['HTTP_X_API_KEY'] => abc,hunter2",
+            "$_SERVER['HTTP_X_API_KEY'] => <redacted>",
+        ),
+        (
+            "headers[Authorization][0]=Bearer hunter2",
+            "headers[Authorization][0]=<redacted>",
+        ),
+        (
+            "authorizationHeader: Bearer hunter2",
+            "authorizationHeader: <redacted>",
+        ),
+        (
+            r#"{"request":"POST / HTTP/1.1\r\nhost: x\r\nauthorization: Bearer hunter2\r\n"}"#,
+            r#"{"request":"POST / HTTP/1.1\r\nhost: x\r\nauthorization: <redacted>"#,
+        ),
+        (
+            r#"{"request":"X-CSRF-Token: abc\r\nCookie: theme=dark; sid=hunter2\r\n"}"#,
+            r#"{"request":"X-CSRF-Token: <redacted>"#,
+        ),
+        (
+            r#"{"env":"DB_PASSWORD=abc\nMAIL_PASSWORD=\"two hunter2\" APP=x"}"#,
+            r#"{"env":"DB_PASSWORD=<redacted> APP=x"}"#,
+        ),
+        (
+            r#"{"env":"A_TOKEN=abc\nB=1\nC_SECRET='two hunter2' D=x"}"#,
+            r#"{"env":"A_TOKEN=<redacted> D=x"}"#,
+        ),
+    ];
+    let wrong = lines
+        .iter()
+        .map(|&(line, expected)| (line, expected, redactor.redact(line)))
+        .filter(|(_, expected, redacted)| {
+            redacted != expected || redactor.redact(redacted) != *redacted
+        })
+        .collect::<Vec<_>>();
 
-        assert_eq!(redacted, expected, "input: {value}");
-        assert_eq!(redactor.redact(&redacted), expected, "second pass: {value}");
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn redaction_leaves_ordinary_text_unchanged() {
+    let redactor = Redactor::default();
+    let lines = [
+        "",
+        "\r\n\n",
+        "visible\r\n日本語\nlast\r",
+        "KEYBOARD=us nkey=n monkey=1 tokenizer=on",
+        "Your password was changed.",
+        "Enter the password:",
+        r#"Undefined array key "password" in login.php:12"#,
+        "Auth::user() and Token::create() returned null",
+        r#"{"author":"ana","keys":[1,2]}"#,
+        "[name:protected] => ana",
+        "[name:User:private] => ana",
+        r"path\uabcé=ana",
+        "log[auth;user=ana",
+        "log[auth&user=ana",
+        "token[a.b] user=ana",
+        "token%5Ba.b%5D user=ana",
+        "%5Btoken user=ana",
+        "https://example.test/a@b?page=2",
+        "https://example.test?email=ana@example.test",
+        "https://example.test#ana@example.test",
+        r#"{"url":"https://example.test","email":"ana@example.test"}"#,
+    ];
+
+    assert_eq!(lines.map(|line| redactor.redact(line)), lines);
+}
+
+#[test]
+fn redaction_reads_each_line_and_keeps_its_ending() {
+    let redactor = Redactor::new("[hidden]");
+
+    assert_eq!(
+        redactor.redact("a=b\r\nauth=hunter2\r\nAuthorization: Bearer hunter2\nCookie: sid\r"),
+        "a=b\r\nauth=[hidden]\r\nAuthorization: [hidden]\nCookie: [hidden]"
+    );
+}
+
+#[test]
+fn redaction_stays_fast_on_a_long_line() {
+    let redactor = Redactor::default();
+
+    // Reading any of these lines more than once per character takes minutes.
+    for piece in [
+        "a[",
+        "[",
+        "\\",
+        "`",
+        ":",
+        "://",
+        r":\/\/",
+        "a:",
+        "a: ",
+        "a@://",
+        "key ",
+        "key\\",
+        "key[",
+        "key:",
+        "key::",
+        "key=",
+        "key= ",
+        "key=$",
+        "key= a[",
+        "key:A:private]",
+        "key=\"\\",
+        r"\nkey",
+    ] {
+        redactor.redact(&piece.repeat(200_000));
     }
+
+    let line = "token=x&page=2&".repeat(100_000);
+
+    assert_eq!(
+        redactor.redact(&line),
+        "token=<redacted>&page=2&".repeat(100_000)
+    );
 }
 
 #[cfg(windows)]

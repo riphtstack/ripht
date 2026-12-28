@@ -22,7 +22,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::execution::ExecutionContext;
+use crate::execution::{ExecutionContext, names};
 use crate::sapi::ServerVars;
 
 #[cfg(feature = "tracing")]
@@ -144,7 +144,10 @@ impl Method {
 /// [`header`](Self::header), [`cookie`](Self::cookie), [`body`](Self::body),
 /// [`env`](Self::env), and [`ini`](Self::ini), then call [`build`](Self::build)
 /// with the path to your PHP script or front controller.
-#[derive(Debug, Clone)]
+///
+/// Its [`Debug`](std::fmt::Debug) output holds names, the path, and the body's
+/// length, never values, the host, or the query string.
+#[derive(Clone)]
 pub struct WebRequest {
     https: bool,
     body: Vec<u8>,
@@ -163,6 +166,26 @@ pub struct WebRequest {
     document_root: Option<PathBuf>,
     env_vars: Vec<(String, String)>,
     ini_overrides: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for WebRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let path = self
+            .uri
+            .as_deref()
+            .map(path_of);
+
+        formatter
+            .debug_struct("WebRequest")
+            .field("method", &self.method)
+            .field("path", &path)
+            .field("headers", &names(&self.headers))
+            .field("cookies", &names(&self.cookies))
+            .field("body_len", &self.body.len())
+            .field("env_vars", &names(&self.env_vars))
+            .field("ini_overrides", &names(&self.ini_overrides))
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for WebRequest {
@@ -502,7 +525,7 @@ impl WebRequest {
         #[cfg(feature = "tracing")]
         debug!(
             method = %method,
-            uri = ?self.uri,
+            path = ?self.uri.as_deref().map(path_of),
             "Building Web request"
         );
 
@@ -654,6 +677,26 @@ fn parse_uri(uri: &str) -> (String, Option<String>) {
     }
 }
 
+/// The path of `uri` for logs, without the host, which can hold a password, as
+/// in `http://user:password@host/path`.
+fn path_of(uri: &str) -> &str {
+    let end = uri
+        .find(['?', '#'])
+        .unwrap_or(uri.len());
+    let uri = &uri[..end];
+
+    if uri.starts_with('/') && !uri.starts_with("//") {
+        return uri;
+    }
+
+    let host = uri
+        .split_once("//")
+        .map_or(uri, |(_, host)| host);
+
+    host.find('/')
+        .map_or("", |path| &host[path..])
+}
+
 #[cfg(feature = "http")]
 mod http_compat {
     use super::*;
@@ -722,6 +765,45 @@ pub(crate) mod tests {
             .iter()
             .find_map(|(key, value)| (key == name).then_some(value))
             .and_then(|value| std::str::from_utf8(value).ok())
+    }
+
+    #[test]
+    fn debug_output_names_request_data_without_its_values() {
+        let request = WebRequest {
+            ini_overrides: Vec::new(),
+            ..WebRequest::post()
+        }
+        .uri("/reset?token=abc")
+        .header("Authorization", "Bearer abc")
+        .cookie("sid", "abc")
+        .body("password=abc")
+        .env("APP_KEY", "abc")
+        .ini("session.save_path", "tcp://cache?auth=abc");
+
+        assert_eq!(
+            format!("{request:?}"),
+            r#"WebRequest { method: Some("POST"), path: Some("/reset"), headers: ["Authorization"], cookies: ["sid"], body_len: 12, env_vars: ["APP_KEY"], ini_overrides: ["session.save_path"], .. }"#
+        );
+    }
+
+    #[test]
+    fn debug_output_gives_only_the_path_of_the_uri() {
+        for (uri, path) in [
+            ("/a//b?token=abc", "/a//b"),
+            ("/a#token=abc", "/a"),
+            ("http://ana:abc@example.test/a?token=abc", "/a"),
+            ("http://ana:abc@example.test?next=/b", ""),
+            ("//ana:abc@example.test/a", "/a"),
+            ("ana:abc@example.test:443", ""),
+        ] {
+            let request = WebRequest::get().uri(uri);
+
+            assert!(
+                format!("{request:?}")
+                    .contains(&format!("path: Some({path:?}), ")),
+                "{uri}: {request:?}"
+            );
+        }
     }
 
     #[cfg(feature = "http")]

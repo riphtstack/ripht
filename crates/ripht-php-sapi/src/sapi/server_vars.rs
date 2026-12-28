@@ -87,7 +87,7 @@ pub(crate) fn path_from_bytes(bytes: &[u8]) -> Cow<'_, Path> {
 ///
 /// Implements CGI/1.1 meta-variable conventions from
 /// [RFC 3875 §4.1](https://datatracker.ietf.org/doc/html/rfc3875#section-4.1).
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct ServerVars {
     cookie: Option<Vec<u8>>,
     vars: Vec<(String, Vec<u8>)>,
@@ -159,11 +159,6 @@ impl ServerVars {
         self.vars
             .retain(|(name, _)| name != key);
         self
-    }
-
-    /// Returns the number of `$_SERVER` entries currently recorded.
-    pub fn len(&self) -> usize {
-        self.vars.len()
     }
 
     /// Iterates over the recorded `$_SERVER` `(key, value)` pairs in insertion
@@ -601,7 +596,7 @@ mod tests {
             .request_uri("/test")
             .query_string("foo=bar");
 
-        assert_eq!(vars.len(), 3);
+        assert_eq!(vars.iter().count(), 3);
         assert_eq!(vars.get_request_method(), Some(b"POST".as_slice()));
         assert_eq!(vars.get_query_string(), Some(b"foo=bar".as_slice()));
     }

@@ -2,7 +2,10 @@
 ///
 /// Header lines emitted by PHP without a valid `Name: Value` shape are skipped
 /// during capture.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Its [`Debug`](std::fmt::Debug) output holds the name and the value's length,
+/// never the value.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ResponseHeader {
     name: String,
     value: String,
@@ -66,6 +69,16 @@ impl ResponseHeader {
     }
 }
 
+impl std::fmt::Debug for ResponseHeader {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ResponseHeader")
+            .field("name", &self.name)
+            .field("value_len", &self.value.len())
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -75,6 +88,16 @@ mod tests {
         let h = ResponseHeader::new("Content-Type", "text/html");
         assert_eq!(h.name(), "Content-Type");
         assert_eq!(h.value(), "text/html");
+    }
+
+    #[test]
+    fn debug_output_names_the_header_without_its_value() {
+        let header = ResponseHeader::new("Set-Cookie", "sid=abc");
+
+        assert_eq!(
+            format!("{header:?}"),
+            r#"ResponseHeader { name: "Set-Cookie", value_len: 7 }"#
+        );
     }
 
     #[test]

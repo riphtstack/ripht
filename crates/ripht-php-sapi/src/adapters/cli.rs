@@ -22,7 +22,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::execution::ExecutionContext;
+use crate::execution::{ExecutionContext, names};
 use crate::sapi::{ServerVars, path_bytes};
 
 #[cfg(feature = "tracing")]
@@ -58,7 +58,10 @@ impl std::fmt::Display for CliRequestError {
 /// command executed with [`Engine::execute_cli`](crate::Engine::execute_cli).
 ///
 /// PHP runs in the host process's current directory.
-#[derive(Debug, Clone)]
+///
+/// Its [`Debug`](std::fmt::Debug) output holds names, the input's length, and
+/// the number of arguments, never their values.
+#[derive(Clone)]
 pub struct CliRequest {
     stdin: Vec<u8>,
     argv: Vec<Vec<u8>>,
@@ -73,6 +76,9 @@ pub struct CliRequest {
 /// `build_info`, `build_modules`, and siblings) and run it with
 /// [`Engine::execute_cli`](crate::Engine::execute_cli) or
 /// [`Engine::execute_cli_streaming`](crate::Engine::execute_cli_streaming).
+///
+/// Its [`Debug`](std::fmt::Debug) output holds the length of inline code,
+/// never the code.
 #[derive(Debug, Clone)]
 pub struct CliCommand {
     pub(crate) context: ExecutionContext,
@@ -81,14 +87,14 @@ pub struct CliCommand {
 
 #[derive(Debug, Clone)]
 pub(crate) enum CliCommandMode {
-    Inline(Vec<u8>),
+    Inline(Source),
     Stdin,
     LintFile(PathBuf),
     LintStdin,
     LineLoop {
-        begin: Option<Vec<u8>>,
+        begin: Option<Source>,
         each: Option<CliLineAction>,
-        end: Option<Vec<u8>>,
+        end: Option<Source>,
     },
     Strip(Option<PathBuf>),
     Highlight(Option<PathBuf>),
@@ -101,9 +107,22 @@ pub(crate) enum CliCommandMode {
     ModuleInfo(Vec<u8>),
 }
 
+/// Inline PHP code, which `Debug` prints as its length.
+#[derive(Clone)]
+pub(crate) struct Source(pub(crate) Vec<u8>);
+
+impl std::fmt::Debug for Source {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{} bytes", self.0.len())
+    }
+}
+
 /// Per-line action for a `php -R` or `php -F` stdin loop built with
 /// [`CliRequest::build_line_loop`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Its [`Debug`](std::fmt::Debug) output holds the length of the code, never
+/// the code.
+#[derive(Clone, PartialEq, Eq)]
 pub enum CliLineAction {
     /// `-R`: inline PHP code (without `<?php` tags), compiled as
     /// `Command line run code` and run once per line of process stdin.
@@ -112,9 +131,30 @@ pub enum CliLineAction {
     Script(PathBuf),
 }
 
+impl std::fmt::Debug for CliLineAction {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Code(code) => write!(formatter, "Code({} bytes)", code.len()),
+            Self::Script(path) => write!(formatter, "Script({path:?})"),
+        }
+    }
+}
+
 /// php-cli turns `register_argc_argv` on before PHP 8.5; from 8.5 it keeps
 /// PHP's default of off.
 const REGISTER_ARGC_ARGV: &str = if cfg!(php_8_5) { "0" } else { "1" };
+
+impl std::fmt::Debug for CliRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CliRequest")
+            .field("stdin_len", &self.stdin.len())
+            .field("arg_count", &self.argv.len())
+            .field("env_vars", &names(&self.env_vars))
+            .field("ini_overrides", &names(&self.ini_overrides))
+            .finish()
+    }
+}
 
 impl Default for CliRequest {
     fn default() -> Self {
@@ -244,7 +284,7 @@ impl CliRequest {
     /// `<?php` tags). `__FILE__` reports `Command line code`.
     #[must_use]
     pub fn build_inline(self, code: impl Into<Vec<u8>>) -> CliCommand {
-        self.command(CliCommandMode::Inline(code.into()), true)
+        self.command(CliCommandMode::Inline(Source(code.into())), true)
     }
 
     /// Builds a command that executes PHP source read from the host process's
@@ -302,7 +342,11 @@ impl CliRequest {
             Some(CliLineAction::Script(path)) => Some(path.clone()),
             _ => None,
         };
-        let mode = CliCommandMode::LineLoop { begin, each, end };
+        let mode = CliCommandMode::LineLoop {
+            begin: begin.map(Source),
+            each,
+            end: end.map(Source),
+        };
         match script {
             Some(path) => self.script_command(mode, &path),
             None => self.command(mode, true),
@@ -489,7 +533,7 @@ impl CliRequest {
         #[cfg(feature = "tracing")]
         debug!(
             script_path = %script_path.display(),
-            args = ?self.argv,
+            arg_count = self.argv.len(),
             "Building CLI request"
         );
 
@@ -579,6 +623,44 @@ pub(crate) mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/php_scripts")
             .join(name)
+    }
+
+    #[test]
+    fn debug_output_names_request_data_without_its_values() {
+        let request = CliRequest {
+            ini_overrides: Vec::new(),
+            ..CliRequest::new()
+        }
+        .arg("--password=abc")
+        .input("password=abc")
+        .env("APP_KEY", "abc")
+        .ini("session.save_path", "tcp://cache?auth=abc");
+
+        assert_eq!(
+            format!("{request:?}"),
+            r#"CliRequest { stdin_len: 12, arg_count: 1, env_vars: ["APP_KEY"], ini_overrides: ["session.save_path"] }"#
+        );
+    }
+
+    #[test]
+    fn debug_output_gives_the_length_of_inline_source() {
+        let inline = CliRequest::new().build_inline("login('abc');");
+        let line_loop = CliRequest::new().build_line_loop(
+            Some(b"$a = 1;".to_vec()),
+            Some(CliLineAction::Code(b"login('abc');".to_vec())),
+            None,
+        );
+
+        assert!(
+            format!("{inline:?}").ends_with("mode: Inline(13 bytes) }"),
+            "{inline:?}"
+        );
+        assert!(
+            format!("{line_loop:?}").ends_with(
+                "mode: LineLoop { begin: Some(7 bytes), each: Some(Code(13 bytes)), end: None } }"
+            ),
+            "{line_loop:?}"
+        );
     }
 
     #[test]

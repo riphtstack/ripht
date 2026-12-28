@@ -32,7 +32,10 @@ use crate::sapi::{RequestCStrings, ServerVars, path_bytes};
 /// let context = ExecutionContext::script("index.php");
 /// let _ = &context.server_vars;
 /// ```
-#[derive(Debug, Clone)]
+///
+/// Its [`fmt::Debug`] output holds variable names and the input's length, never
+/// their values.
+#[derive(Clone)]
 pub struct ExecutionContext {
     /// Raw request body bytes that PHP reads from `php://input` (and parses
     /// into `$_POST` for form or multipart content types).
@@ -271,64 +274,33 @@ fn c_string_pairs(
         .collect()
 }
 
-impl fmt::Display for ExecutionContext {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "ExecutionContext {{")?;
-        writeln!(f, "  script: {}", self.script_path.display())?;
+impl fmt::Debug for ExecutionContext {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let server_vars = self
+            .server_vars()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>();
 
-        let var_count = self.server_vars.len();
-        if var_count == 0 {
-            writeln!(f, "  server_vars: []")?;
-        } else {
-            writeln!(f, "  server_vars: [")?;
-
-            let display_count = var_count.min(15);
-            for (key, value) in self
-                .server_vars
-                .iter()
-                .take(display_count)
-            {
-                let escaped_value =
-                    escape_control_chars(&String::from_utf8_lossy(value));
-                let truncated = if escaped_value
-                    .chars()
-                    .nth(60)
-                    .is_some()
-                {
-                    format!(
-                        "{}...",
-                        escaped_value
-                            .chars()
-                            .take(57)
-                            .collect::<String>()
-                    )
-                } else {
-                    escaped_value
-                };
-                writeln!(f, "    {} = \"{}\"", key, truncated)?;
-            }
-
-            if var_count > display_count {
-                writeln!(f, "    ... ({} more)", var_count - display_count)?;
-            }
-            writeln!(f, "  ]")?;
-        }
-
-        writeln!(f, "  input: {} bytes", self.input.len())?;
-        write!(f, "}}")
+        formatter
+            .debug_struct("ExecutionContext")
+            .field("script_path", &self.script_path)
+            .field("server_vars", &server_vars)
+            .field("input_len", &self.input.len())
+            .field("env_vars", &names(&self.env_vars))
+            .field("ini_overrides", &names(&self.ini_overrides))
+            .field("log_to_stderr", &self.log_to_stderr)
+            .field("router", &self.router)
+            .field("trace_patterns", &self.trace_patterns)
+            .finish()
     }
 }
 
-fn escape_control_chars(s: &str) -> String {
-    let mut result = String::with_capacity(s.len());
-    for c in s.chars() {
-        if c.is_control() && c != '\t' && c != '\n' {
-            result.push_str(&format!("\\x{:02x}", c as u32));
-        } else {
-            result.push(c);
-        }
-    }
-    result
+/// The name in each `(name, value)` pair, for debug output.
+pub(crate) fn names(pairs: &[(String, String)]) -> Vec<&str> {
+    pairs
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect()
 }
 
 #[cfg(test)]
@@ -336,58 +308,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn display_truncates_a_long_value_on_a_character_boundary() {
-        let value = format!("{}{}", "a".repeat(56), "é".repeat(8));
-        let shown = ExecutionContext::script("index.php")
-            .var("LONG", value)
-            .to_string();
+    fn debug_output_names_request_data_without_its_values() {
+        let context = ExecutionContext::script("index.php")
+            .var("HTTP_COOKIE", "sid=abc")
+            .input("password=abc")
+            .env("APP_KEY", "abc")
+            .ini("session.save_path", "tcp://cache?auth=abc");
 
-        assert!(
-            shown.contains(&format!("LONG = \"{}é...\"", "a".repeat(56))),
-            "{shown}"
+        assert_eq!(
+            format!("{context:?}"),
+            r#"ExecutionContext { script_path: "index.php", server_vars: ["HTTP_COOKIE"], input_len: 12, env_vars: ["APP_KEY"], ini_overrides: ["session.save_path"], log_to_stderr: false, router: None, trace_patterns: None }"#
         );
-    }
-
-    #[test]
-    fn display_shows_sixty_characters_whole_and_cuts_sixty_one() {
-        let shown = |length: usize| {
-            ExecutionContext::script("index.php")
-                .var("V", "a".repeat(length))
-                .to_string()
-        };
-
-        assert!(
-            shown(60).contains(&format!("V = \"{}\"", "a".repeat(60))),
-            "{}",
-            shown(60)
-        );
-        assert!(
-            shown(61).contains(&format!("V = \"{}...\"", "a".repeat(57))),
-            "{}",
-            shown(61)
-        );
-    }
-
-    #[test]
-    fn display_lists_fifteen_variables_and_counts_the_rest() {
-        let shown = |count: usize| {
-            ExecutionContext::script("index.php")
-                .vars((0..count).map(|index| (format!("V{index}"), "v")))
-                .to_string()
-        };
-
-        assert!(!shown(15).contains("more)"), "{}", shown(15));
-        assert!(shown(16).contains("... (1 more)"), "{}", shown(16));
-        assert!(!shown(16).contains("V15"), "{}", shown(16));
-    }
-
-    #[test]
-    fn display_keeps_tab_and_newline_and_escapes_other_control_bytes() {
-        let shown = ExecutionContext::script("index.php")
-            .var("V", "a\tb\nc\rd")
-            .to_string();
-
-        assert!(shown.contains("V = \"a\tb\nc\\x0dd\""), "{shown}");
     }
 
     #[test]
@@ -423,14 +354,5 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("NAME", b"run\xff.php".as_slice()), ("MODE", b"cli")]
         );
-    }
-
-    #[test]
-    fn display_shows_bytes_that_are_not_utf8_as_replacements() {
-        let shown = ExecutionContext::script("index.php")
-            .var("NAME", b"run\xff.php")
-            .to_string();
-
-        assert!(shown.contains("NAME = \"run\u{fffd}.php\""), "{shown}");
     }
 }
