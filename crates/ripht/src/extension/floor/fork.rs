@@ -877,6 +877,7 @@ pub(crate) fn run_child(
     classes: Vec<ripht_php_sapi::native::OwnedClass>,
 ) -> ! {
     let named = env::var_os(FORK_CHILD_FD);
+    let embedded_cache = env::var_os(FORK_EMBEDDED_CACHE).map(PathBuf::from);
     let spare = env::var_os("RIPHT_CHILD_SPARE").is_some_and(|v| v == "1");
     #[cfg(unix)]
     let owner = env::var("RIPHT_CHILD_OWNER")
@@ -915,6 +916,7 @@ pub(crate) fn run_child(
         }
         boot_child(
             named.as_deref(),
+            embedded_cache,
             &registered,
             floor.as_ref(),
             config,
@@ -941,6 +943,7 @@ pub(crate) fn run_child(
 
 fn boot_child(
     named: Option<&std::ffi::OsStr>,
+    embedded_cache: Option<PathBuf>,
     registered: &RegisteredExtensions,
     floor: Option<&Floor>,
     config: SapiConfig,
@@ -961,10 +964,13 @@ fn boot_child(
         floor.ok_or_else(|| ChildBootError::Reactor("the set has no runtime floor".to_string()))?;
     let facts = floor.facts();
 
-    // A nested child gets the same program, limit and INI.
+    // A nested child gets the same program, limit, INI and embedded files.
     floor.install(registered);
     wire_entry(&facts.fork);
     let _ = facts.fork.boot.set(preamble.program.clone());
+    if let Some(cache) = embedded_cache {
+        let _ = facts.fork.embedded_cache.set(cache);
+    }
 
     if let Some(secret) = preamble.secret {
         let _ = facts
