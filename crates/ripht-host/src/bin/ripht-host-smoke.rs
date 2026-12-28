@@ -1097,7 +1097,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         };
 
-        let (status, headers, emit_body) = match path {
+        let (status, headers) = match path {
             "/ordinary" => (
                 201,
                 vec![
@@ -1106,38 +1106,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ("set-cookie".to_string(), b"one=1".to_vec()),
                     ("set-cookie".to_string(), b"two=2".to_vec()),
                 ],
-                true,
             ),
-            "/content-length-mismatch" => (
+            "/connection-headers" => (
                 200,
-                vec![("content-length".to_string(), b"1".to_vec())],
-                true,
+                [
+                    ("Connection", "close"),
+                    ("Keep-Alive", "timeout=5"),
+                    ("Proxy-Connection", "close"),
+                    ("TE", "trailers"),
+                    ("Trailer", "X-Sum"),
+                    ("Upgrade", "h2c"),
+                    ("X-Name", "caf\u{e9}"),
+                ]
+                .map(|(name, value)| (name.to_string(), value.as_bytes().to_vec()))
+                .to_vec(),
             ),
-            "/status-204-empty" => (204, Vec::new(), false),
-            "/status-204-body" => (204, Vec::new(), true),
-            "/status-205-empty" => (
-                205,
-                vec![("content-length".to_string(), b"0".to_vec())],
-                false,
+            "/content-length-mismatch" => {
+                (200, vec![("content-length".to_string(), b"1".to_vec())])
+            }
+            "/transfer-encoding" => (
+                200,
+                vec![("transfer-encoding".to_string(), b"chunked".to_vec())],
             ),
-            "/status-205-body" => (205, Vec::new(), true),
-            "/status-304-empty" => (
-                304,
-                vec![("content-length".to_string(), b"42".to_vec())],
-                false,
+            "/status-204" => (204, vec![("content-length".to_string(), b"0".to_vec())]),
+            "/status-205" => (205, vec![("content-length".to_string(), b"9".to_vec())]),
+            "/status-304" => (304, vec![("content-length".to_string(), b"42".to_vec())]),
+            "/sse-end-barrier" => (
+                200,
+                vec![("content-type".to_string(), b"text/event-stream".to_vec())],
             ),
-            "/status-304-body" => (
-                304,
-                vec![("content-length".to_string(), b"42".to_vec())],
-                true,
-            ),
-            "/status-404" => (404, Vec::new(), true),
-            "/status-500" => (500, Vec::new(), true),
-            "/status-mismatch" => (200, Vec::new(), true),
+            "/status-404" => (404, Vec::new()),
+            "/status-500" => (500, Vec::new()),
+            "/status-mismatch" => (200, Vec::new()),
             _ => (
                 200,
                 vec![("content-type".to_string(), b"text/plain".to_vec())],
-                true,
             ),
         };
         let body = match path {
@@ -1154,16 +1157,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 headers,
             },
         )?;
-        if emit_body {
-            write_frame(
-                &mut output,
-                &WorkerResponseFrame::Body {
-                    request_id,
-                    identity,
-                    bytes: body,
-                },
-            )?;
-        }
+        write_frame(
+            &mut output,
+            &WorkerResponseFrame::Body {
+                request_id,
+                identity,
+                bytes: body,
+            },
+        )?;
         if path == "/ordinary-barrier" {
             marker_event(marker.as_ref(), "ordinary_body")?;
             wait_for_signal(marker.as_ref(), "ordinary_end")?;
@@ -1175,7 +1176,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 identity,
             },
         )?;
-        if path == "/response-end-barrier" {
+        if matches!(path, "/response-end-barrier" | "/sse-end-barrier") {
             marker_event(marker.as_ref(), "response_end")?;
             wait_for_signal(marker.as_ref(), "done")?;
         }

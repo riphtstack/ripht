@@ -702,12 +702,6 @@ pub(crate) struct AdmissionReservation {
     deadline: tokio::time::Instant,
 }
 
-impl AdmissionReservation {
-    pub(crate) fn deadline(&self) -> tokio::time::Instant {
-        self.deadline
-    }
-}
-
 struct AdmissionCapacity {
     total: usize,
     limit: AtomicUsize,

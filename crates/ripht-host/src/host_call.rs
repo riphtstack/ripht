@@ -124,7 +124,8 @@ impl HostCall {
 /// calls.register("visits", |_call: HostCall| async {
 ///     let count = VISITS.fetch_add(1, Ordering::Relaxed) + 1;
 ///     Ok(Bytes::from(count.to_string()))
-/// });
+/// })?;
+/// # Ok::<(), ripht_host::HostCallNameError>(())
 /// ```
 #[derive(Clone, Default)]
 pub struct HostCalls {
@@ -134,15 +135,30 @@ pub struct HostCalls {
 impl HostCalls {
     /// Registers an async `handler` under `name`, replacing any existing handler
     /// with the same name.
-    pub fn register<F, Fut>(&mut self, name: impl Into<String>, handler: F)
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostCallNameError`] for a name PHP can't call.
+    pub fn register<F, Fut>(
+        &mut self,
+        name: impl Into<String>,
+        handler: F,
+    ) -> Result<(), HostCallNameError>
     where
         F: Fn(HostCall) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Bytes, String>> + Send + 'static,
     {
+        let name = name.into();
+        if !is_callable(&name) {
+            return Err(HostCallNameError { name });
+        }
+
         self.handlers.insert(
-            name.into(),
+            name,
             Arc::new(move |call| Box::pin(handler(call)) as HandlerFuture),
         );
+
+        Ok(())
     }
 
     /// Merges all handlers from `other` into `self`; matching names are replaced
@@ -159,5 +175,74 @@ impl HostCalls {
 impl fmt::Debug for HostCalls {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_set().entries(self.handlers.keys()).finish()
+    }
+}
+
+fn is_callable(name: &str) -> bool {
+    let is_name_byte = |byte: u8| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_');
+
+    name.len() <= 64
+        && name.starts_with(|first: char| first.is_ascii_lowercase())
+        && name.bytes().all(is_name_byte)
+}
+
+/// A host call name PHP can't call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostCallNameError {
+    name: String,
+}
+
+impl HostCallNameError {
+    /// The rule the name breaks.
+    #[must_use]
+    pub const fn reason(&self) -> &'static str {
+        "must be 1 to 64 characters (a-z, 0-9, '-' or '_') and start with a-z"
+    }
+}
+
+impl fmt::Display for HostCallNameError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "host call name {:?} {}",
+            self.name,
+            self.reason()
+        )
+    }
+}
+
+impl std::error::Error for HostCallNameError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_php_cannot_call_is_refused() {
+        let longest = "a".repeat(64);
+        let too_long = "a".repeat(65);
+        let mut calls = HostCalls::default();
+        let mut register = |name: &str| calls.register(name, |_| async { Ok(Bytes::new()) });
+
+        for name in ["visits", "send-mail_2", longest.as_str()] {
+            assert_eq!(register(name), Ok(()), "{name}");
+        }
+        for name in [
+            "",
+            "Send-Mail",
+            "2fast",
+            "-x",
+            "a b",
+            "caf\u{e9}",
+            &too_long,
+        ] {
+            assert!(register(name).is_err(), "{name}");
+        }
+        assert_eq!(
+            register("Send-Mail")
+                .expect_err("capital letters")
+                .to_string(),
+            "host call name \"Send-Mail\" must be 1 to 64 characters (a-z, 0-9, '-' or '_') and start with a-z"
+        );
     }
 }

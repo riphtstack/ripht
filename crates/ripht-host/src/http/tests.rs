@@ -1,3 +1,4 @@
+use super::router::*;
 use super::*;
 
 use std::fs;
@@ -6,7 +7,7 @@ use axum::body::to_bytes;
 use http_body_util::BodyExt;
 use tempfile::TempDir;
 
-use crate::{ResolverConfig, ServePlan, ServeRequest, ServeResolver};
+use crate::{ResolverConfig, ServePlan, ServeRequest, ServeResolver, SymlinkPolicy};
 
 #[tokio::test]
 async fn ordinary_body_drop_after_final_frame_is_complete() {
@@ -76,45 +77,148 @@ fn status_path_must_be_one_absolute_origin_path() {
 }
 
 #[test]
-fn response_buffer_budget_follows_limit_unless_overridden() {
-    let config = HostRouterConfig::new(NonZeroUsize::new(8).expect("body limit"))
-        .response_buffer_limit(NonZeroUsize::new(4).expect("response limit"));
-    assert_eq!(
-        config
-            .response_buffer_budget
-            .unwrap_or(config.response_buffer_limit),
-        NonZeroUsize::new(4).expect("response limit")
-    );
+fn each_byte_budget_defaults_to_four_times_its_limit() {
+    let bytes = |count| NonZeroUsize::new(count).expect("byte count");
+    let config = HostRouterConfig::new(bytes(8)).response_buffer_limit(bytes(4));
+    assert_eq!(config.request_body_limits().budget.limit, 32);
+    assert_eq!(config.response_budget().limit, 16);
 
-    let config = config.response_buffer_budget(NonZeroUsize::new(12).expect("budget"));
-    assert_eq!(config.response_buffer_budget, NonZeroUsize::new(12));
+    let config = config
+        .request_body_budget(bytes(9))
+        .response_buffer_budget(bytes(12));
+    assert_eq!(config.request_body_limits().budget.limit, 9);
+    assert_eq!(config.response_budget().limit, 12);
+
+    let config = config.request_body_budget(bytes(1));
+    assert_eq!(
+        config.request_body_limits().budget.limit,
+        8,
+        "one body of the size limit always fits"
+    );
+}
+
+/// An upload read against `limits`, and the sender of its chunks.
+fn upload(
+    limits: &RequestBodyLimits,
+) -> (
+    tokio::sync::mpsc::Sender<io::Result<Bytes>>,
+    tokio::task::JoinHandle<Result<usize, RequestBodyError>>,
+) {
+    let (chunks, received) = tokio::sync::mpsc::channel(1);
+    let body = Body::from_stream(ReceiverStream::new(received));
+    let limits = limits.clone();
+    let read = tokio::spawn(async move {
+        read_request_body(body, &HeaderMap::new(), &limits)
+            .await
+            .map(|body| body.bytes.len())
+    });
+
+    (chunks, read)
+}
+
+/// Room for 1,000 bytes, whether from one upload or from several.
+fn narrow_body_limits() -> RequestBodyLimits {
+    let bytes = NonZeroUsize::new(1000).expect("byte count");
+
+    HostRouterConfig::new(bytes)
+        .request_body_budget(bytes)
+        .request_body_timeout(Duration::from_secs(60))
+        .request_body_limits()
+}
+
+fn chunk(length: usize) -> io::Result<Bytes> {
+    Ok(Bytes::from(vec![b'x'; length]))
+}
+
+async fn refused_upload(limits: &RequestBodyLimits) {
+    let (chunks, read) = upload(limits);
+    for _ in 0..8 {
+        chunks.send(chunk(100)).await.expect("chunk");
+    }
+    assert!(matches!(
+        read.await.expect("upload"),
+        Err(RequestBodyError::BudgetExhausted)
+    ));
+}
+
+/// The clock is paused in these tests: it moves only while every task waits.
+#[tokio::test(start_paused = true)]
+async fn a_trickling_upload_makes_room_for_a_refused_one() {
+    let limits = narrow_body_limits();
+    let (chunks, read) = upload(&limits);
+    chunks.send(chunk(700)).await.expect("chunk");
+    for second in (0..350).step_by(50) {
+        chunks.send(chunk(1)).await.expect("chunk");
+        if second == 200 {
+            refused_upload(&limits).await;
+        }
+        tokio::time::sleep(Duration::from_secs(50)).await;
+    }
+    assert!(!read.is_finished(), "no upload was refused since 300 s");
+
+    let refused_at = tokio::time::Instant::now();
+    refused_upload(&limits).await;
+    assert!(matches!(
+        read.await.expect("upload"),
+        Err(RequestBodyError::TimedOut)
+    ));
+    assert_eq!(refused_at.elapsed(), Duration::ZERO);
+
+    let (chunks, read) = upload(&limits);
+    chunks.send(chunk(800)).await.expect("chunk");
+    drop(chunks);
+    assert_eq!(read.await.expect("upload").expect("the next upload"), 800);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_upload_that_keeps_up_outlives_every_refusal() {
+    let limits = narrow_body_limits();
+    let (chunks, read) = upload(&limits);
+    chunks.send(chunk(700)).await.expect("chunk");
+    for _ in 0..40 {
+        chunks.send(chunk(2)).await.expect("chunk");
+        refused_upload(&limits).await;
+        tokio::time::sleep(Duration::from_secs(50)).await;
+    }
+    drop(chunks);
+
+    assert_eq!(read.await.expect("upload").expect("a slow upload"), 780);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_trickling_upload_goes_on_while_none_is_refused() {
+    let (chunks, read) = upload(&narrow_body_limits());
+    for _ in 0..40 {
+        chunks.send(chunk(1)).await.expect("chunk");
+        tokio::time::sleep(Duration::from_secs(50)).await;
+    }
+    drop(chunks);
+
+    assert_eq!(read.await.expect("upload").expect("a slow upload"), 40);
 }
 
 #[test]
 fn response_buffer_budget_rejects_oversubscription_and_releases() {
-    let budget = Arc::new(ResponseBufferBudget::new(4));
-    let mut first = ResponseBufferLease::new(budget.clone());
-    let mut second = ResponseBufferLease::new(budget.clone());
+    let budget = Arc::new(ByteBudget::new(4));
+    let mut first = ByteLease::new(budget.clone());
+    let mut second = ByteLease::new(budget.clone());
 
-    assert!(first.try_reserve(2).is_ok());
-    assert!(second.try_reserve(2).is_ok());
-    assert!(matches!(
-        second.try_reserve(1),
-        Err(RuntimeError::ResponseBufferExhausted)
-    ));
+    assert!(first.try_reserve(2));
+    assert!(second.try_reserve(2));
+    assert!(!second.try_reserve(1));
 
     drop(first);
 
-    assert!(second.try_reserve(2).is_ok());
+    assert!(second.try_reserve(2));
     drop(second);
     assert_eq!(budget.used.load(Ordering::Acquire), 0);
 }
 
 #[tokio::test]
 async fn response_buffer_lease_releases_after_body_drain() {
-    let budget = Arc::new(ResponseBufferBudget::new(4));
-    let mut lease = ResponseBufferLease::new(budget.clone());
-    lease.try_reserve(4).expect("budget reservation");
+    let budget = Arc::new(ByteBudget::new(4));
+    let mut lease = ByteLease::new(budget.clone());
+    assert!(lease.try_reserve(4));
     let (mut body, dropped) = OrdinaryResponseBody::with_lease(Bytes::from_static(b"body"), lease);
 
     assert_eq!(budget.used.load(Ordering::Acquire), 4);
@@ -152,20 +256,13 @@ fn response_head_preserves_repeated_end_to_end_headers() {
 fn response_head_rejects_unsafe_final_metadata() {
     assert!(project_response_head(103, Vec::new()).is_err());
     assert!(project_response_head(999, Vec::new()).is_err());
-    for name in [
-        "connection",
-        "proxy-connection",
-        "keep-alive",
-        "transfer-encoding",
-        "upgrade",
-        "te",
-        "trailer",
-    ] {
-        assert!(
-            project_response_head(200, vec![(name.to_string(), b"value".to_vec())]).is_err(),
-            "{name} must be rejected"
-        );
-    }
+    assert!(
+        project_response_head(
+            200,
+            vec![("transfer-encoding".to_string(), b"chunked".to_vec())]
+        )
+        .is_err()
+    );
     assert!(
         project_response_head(
             200,
@@ -179,41 +276,33 @@ fn response_head_rejects_unsafe_final_metadata() {
 }
 
 #[test]
-fn response_head_applies_streaming_and_no_body_length_rules() {
-    let streaming = project_response_head(
-        200,
-        vec![
-            (
-                "content-type".to_string(),
-                b"text/event-stream; charset=utf-8".to_vec(),
-            ),
-            ("content-length".to_string(), b"12".to_vec()),
-        ],
-    )
-    .expect("streaming head");
-    assert!(streaming.streaming);
-    assert_eq!(streaming.content_length, Some(12));
-    assert_eq!(streaming.headers[CONTENT_LENGTH], "12");
-
-    assert!(
-        project_response_head(
-            204,
+fn response_head_keeps_a_declared_length_only_where_it_describes_the_response() {
+    for (status, content_type, sent) in [
+        (200, "text/plain", Some("42")),
+        (200, "text/event-stream; charset=utf-8", None),
+        (204, "text/plain", None),
+        (205, "text/plain", Some("0")),
+        (304, "text/plain", Some("42")),
+    ] {
+        let head = project_response_head(
+            status,
             vec![
-                ("content-type".to_string(), b"text/event-stream".to_vec()),
-                ("content-length".to_string(), b"0".to_vec()),
+                ("content-type".to_string(), content_type.as_bytes().to_vec()),
+                ("content-length".to_string(), b"42".to_vec()),
             ],
         )
-        .is_err()
-    );
-    assert!(
-        project_response_head(205, vec![("content-length".to_string(), b"1".to_vec())],).is_err()
-    );
-    assert!(
-        project_response_head(304, vec![("content-length".to_string(), b"42".to_vec())],).is_ok()
-    );
+        .expect("response head");
+        let length = head.headers.get(CONTENT_LENGTH);
+
+        assert_eq!(
+            length.map(|length| length.to_str().expect("length text")),
+            sent,
+            "{status} {content_type}"
+        );
+    }
 }
 
-fn granted(status: u16, extra: &[(&str, &str)], is_head: bool) -> (ProjectedHead, Option<String>) {
+fn granted(status: u16, extra: &[(&str, &str)]) -> (ProjectedHead, Option<String>) {
     let mut fields = vec![("content-type".to_string(), b"text/event-stream".to_vec())];
 
     fields.extend(
@@ -223,32 +312,27 @@ fn granted(status: u16, extra: &[(&str, &str)], is_head: bool) -> (ProjectedHead
     );
 
     let head = project_response_head(status, fields).expect("a valid head");
-    let channel = granted_channel(&head, is_head);
+    let channel = granted_channel(&head);
 
     (head, channel)
 }
 
 #[test]
 fn a_grant_is_lifted_out_of_the_head_and_held_only_where_it_can_be() {
-    let (head, channel) = granted(200, &[("Ripht-Stream", "orders.7")], false);
+    let (head, channel) = granted(200, &[("Ripht-Stream", "orders.7")]);
 
     assert_eq!(channel.as_deref(), Some("orders.7"));
     assert!(!head.headers.contains_key(RIPHT_STREAM));
 
-    for (status, extra, is_head) in [
-        (
-            200,
-            &[("ripht-stream", "a"), ("ripht-stream", "b")][..],
-            false,
-        ),
-        (200, &[("ripht-stream", "has space")][..], false),
-        (404, &[("ripht-stream", "orders")][..], false),
-        (500, &[("ripht-stream", "orders")][..], false),
-        (200, &[("ripht-stream", "orders")][..], true),
+    for (status, extra) in [
+        (200, &[("ripht-stream", "a"), ("ripht-stream", "b")][..]),
+        (200, &[("ripht-stream", "has space")][..]),
+        (404, &[("ripht-stream", "orders")][..]),
+        (500, &[("ripht-stream", "orders")][..]),
     ] {
-        let (head, channel) = granted(status, extra, is_head);
+        let (head, channel) = granted(status, extra);
 
-        assert_eq!(channel, None, "{status} {extra:?} {is_head}");
+        assert_eq!(channel, None, "{status} {extra:?}");
         assert!(!head.headers.contains_key(RIPHT_STREAM));
     }
 
@@ -261,7 +345,7 @@ fn a_grant_is_lifted_out_of_the_head_and_held_only_where_it_can_be() {
     )
     .expect("a valid head");
 
-    assert_eq!(granted_channel(&html, false), None);
+    assert_eq!(granted_channel(&html), None);
     assert!(!html.headers.contains_key(RIPHT_STREAM));
 }
 
@@ -288,7 +372,7 @@ fn only_an_unencoded_or_identity_response_holds() {
 
         extra.push(grant);
 
-        let (head, channel) = granted(200, &extra, false);
+        let (head, channel) = granted(200, &extra);
 
         assert_eq!(channel.is_some(), holds, "{encodings:?}");
         assert!(!head.headers.contains_key(RIPHT_STREAM));
@@ -313,23 +397,6 @@ fn response_head_requires_one_canonical_content_length() {
             ],
         )
         .is_err()
-    );
-}
-
-#[tokio::test]
-async fn body_read_errors_distinguish_limit_from_transport() {
-    let limit_error = to_bytes(Body::from("too large"), 1)
-        .await
-        .expect_err("body limit");
-    let limit_source = std::error::Error::source(&limit_error).expect("limit source");
-
-    assert_eq!(
-        body_read_error_status(limit_source),
-        StatusCode::PAYLOAD_TOO_LARGE
-    );
-    assert_eq!(
-        body_read_error_status(&io::Error::new(io::ErrorKind::UnexpectedEof, "truncated")),
-        StatusCode::BAD_REQUEST
     );
 }
 
@@ -904,59 +971,39 @@ async fn a_path_through_many_links_sends_the_file_that_was_checked() {
     }
 }
 
+/// The link may lead to a file the resolver refuses, such as `.env`.
 #[cfg(unix)]
 #[tokio::test]
-async fn replacement_symlink_cannot_escape_public_root() {
+async fn a_link_put_in_place_after_the_check_is_not_followed() {
     for policy in [SymlinkPolicy::Deny, SymlinkPolicy::DenyEscape] {
-        let fixture = Fixture::with_symlink_policy(policy);
-        let plan = fixture.plan("");
-        let public_file = fixture._temp.path().join("public/assets/app.css");
-        let outside_file = fixture._temp.path().join("outside-secret.txt");
+        for (replaced, target) in [
+            ("assets/app.css", ".env"),
+            ("assets/app.css", "../.env"),
+            ("assets/app.css", "../../outside.txt"),
+            ("assets", ".git"),
+        ] {
+            let fixture = Fixture::with_symlink_policy(policy);
+            let plan = fixture.plan("");
+            let public = fixture._temp.path().join("public");
+            fs::create_dir(public.join(".git")).expect("hidden folder");
+            fs::write(public.join(".git/app.css"), "secret").expect("hidden file");
+            fs::write(public.join(".env"), "secret").expect("hidden file");
+            fs::write(public.join("assets/.env"), "secret").expect("hidden file");
+            fs::write(public.join("../outside.txt"), "secret").expect("outside file");
+            fs::rename(public.join(replaced), public.join("moved")).expect("move away");
+            std::os::unix::fs::symlink(target, public.join(replaced)).expect("link");
 
-        fs::write(&outside_file, "outside secret").expect("outside file");
-        fs::remove_file(&public_file).expect("remove selected file");
-        std::os::unix::fs::symlink(&outside_file, &public_file).expect("replacement symlink");
+            let error = static_response(plan, &Method::GET, &HeaderMap::new())
+                .await
+                .expect_err("a link isn't followed");
 
-        let error = static_response(plan, &Method::GET, &HeaderMap::new())
-            .await
-            .expect_err("capability open must reject escape");
-
-        assert!(matches!(error, StaticFileError::Open(_)));
+            assert_eq!(
+                static_error_response(error).status(),
+                StatusCode::FORBIDDEN,
+                "{policy:?} {replaced}"
+            );
+        }
     }
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn replacement_internal_symlink_obeys_policy() {
-    let allowed = Fixture::with_symlink_policy(SymlinkPolicy::DenyEscape);
-    let allowed_plan = allowed.plan("");
-    let allowed_assets = allowed._temp.path().join("public/assets");
-
-    fs::write(allowed_assets.join("other.css"), "inside").expect("inside file");
-    fs::remove_file(allowed_assets.join("app.css")).expect("remove selected file");
-    std::os::unix::fs::symlink("other.css", allowed_assets.join("app.css"))
-        .expect("internal symlink");
-
-    let response = static_response(allowed_plan, &Method::GET, &HeaderMap::new())
-        .await
-        .expect("internal symlink remains beneath root");
-
-    assert_eq!(body(response).await.as_ref(), b"inside");
-
-    let denied = Fixture::with_symlink_policy(SymlinkPolicy::Deny);
-    let denied_plan = denied.plan("");
-    let denied_assets = denied._temp.path().join("public/assets");
-
-    fs::write(denied_assets.join("other.css"), "inside").expect("inside file");
-    fs::remove_file(denied_assets.join("app.css")).expect("remove selected file");
-    std::os::unix::fs::symlink("other.css", denied_assets.join("app.css"))
-        .expect("internal symlink");
-
-    let error = static_response(denied_plan, &Method::GET, &HeaderMap::new())
-        .await
-        .expect_err("deny policy must reject internal symlink");
-
-    assert!(matches!(error, StaticFileError::Open(_)));
 }
 
 fn headers(values: &[(axum::http::header::HeaderName, &str)]) -> HeaderMap {

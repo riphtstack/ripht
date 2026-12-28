@@ -11,10 +11,11 @@ use std::thread;
 use std::time::Duration;
 
 use ripht_host::{
-    DynamicRequest, HostFact, HostRouterConfig, HostRuntime, PhpRequestPayload, PhpResponseEvent,
-    PoolConfig, ProcessModel, RequestCompletion, RequestTrace, ResolverConfig, RestartPolicy,
-    RuntimeAdapter, RuntimeError, ServeResolver, ServerBuilder, ShutdownRequest, TracePatterns,
-    WorkerCommand, WorkerCount, host_router, project_request, serve_router,
+    DynamicRequest, ForwardedHeader, HostFact, HostRouterConfig, HostRuntime, PhpRequestPayload,
+    PhpResponseEvent, PoolConfig, ProcessModel, ProxyNetwork, RequestCompletion, RequestTrace,
+    ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver, ServerBuilder,
+    ShutdownRequest, TracePatterns, TrustedProxies, WorkerCommand, WorkerCount, host_router,
+    project_request, serve_router,
 };
 use ripht_php_worker::{
     HostDecision, HostPhase, HostStatusFacts, HostWorkerCounts, PhpRequestFrame, ProtocolError,
@@ -284,6 +285,12 @@ impl RuntimeAdapter<DynamicRequest> for TextAdapter {
     fn project(&mut self, request: DynamicRequest) -> Result<Self::Payload, RuntimeError> {
         self.fail_request_done = request.path == "/background-emit-failure";
         self.fail_finish = request.path == "/background-finish-failure";
+        if request.path == "/too-large-for-a-worker" {
+            return Err(RuntimeError::RequestPayloadTooLarge {
+                length: 2,
+                limit: 1,
+            });
+        }
         Ok(TestPayload { path: request.path })
     }
 
@@ -622,54 +629,6 @@ async fn request_body(
     String::from_utf8(response).expect("HTTP text")
 }
 
-struct SlowBodyRequest {
-    method: &'static str,
-    path: &'static str,
-    content_length: usize,
-    first_chunk: &'static [u8],
-    pause: Duration,
-    rest: &'static [u8],
-}
-
-async fn slow_body_request(
-    address: std::net::SocketAddr,
-    request: SlowBodyRequest,
-    started: oneshot::Sender<()>,
-) -> String {
-    let mut stream = tokio::net::TcpStream::connect(address)
-        .await
-        .expect("connect");
-    stream
-        .write_all(
-            format!(
-                "{} {} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                request.method, request.path, request.content_length
-            )
-                .as_bytes(),
-        )
-        .await
-        .expect("write request");
-    stream
-        .write_all(request.first_chunk)
-        .await
-        .expect("write first body");
-    started.send(()).expect("report partial body");
-    let (mut reader, mut writer) = stream.into_split();
-    let delayed_write = tokio::spawn(async move {
-        tokio::time::sleep(request.pause).await;
-        let _ = writer.write_all(request.rest).await;
-    });
-    let mut response = Vec::new();
-    reader
-        .read_to_end(&mut response)
-        .await
-        .expect("read response");
-    delayed_write.abort();
-    let _ = delayed_write.await;
-
-    String::from_utf8(response).expect("HTTP text")
-}
-
 async fn server(
     runtime: Arc<HostRuntime<TestInit, TestPayload>>,
 ) -> (
@@ -933,7 +892,7 @@ async fn the_development_server_serves_through_a_link_out_of_the_root_only_under
 }
 
 #[tokio::test]
-async fn dynamic_http_projects_buffered_headers_lengths_and_no_body_statuses() {
+async fn dynamic_http_projects_buffered_headers_and_lengths() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
@@ -962,30 +921,7 @@ async fn dynamic_http_projects_buffered_headers_lengths_and_no_body_statuses() {
     assert!(head.contains("content-length: 8"));
     assert!(head.ends_with("\r\n\r\n"));
 
-    for (path, status, length) in [
-        ("/status-204-empty", "204", None),
-        ("/status-205-empty", "205", Some("0")),
-        ("/status-304-empty", "304", None),
-    ] {
-        let response = request(address, path).await;
-        assert!(response.starts_with(&format!("HTTP/1.1 {status}")));
-        if let Some(length) = length {
-            assert!(
-                response.contains(&format!("content-length: {length}")),
-                "{path}: {response}"
-            );
-        } else {
-            assert!(!response.contains("content-length:"));
-        }
-        assert!(response.ends_with("\r\n\r\n"));
-    }
-
-    for path in [
-        "/content-length-mismatch",
-        "/status-204-body",
-        "/status-205-body",
-        "/status-304-body",
-    ] {
+    for path in ["/content-length-mismatch", "/transfer-encoding"] {
         let response = request(address, path).await;
         assert!(response.starts_with("HTTP/1.1 502"), "{path}: {response}");
         wait_for_worker_idle(runtime.as_ref()).await;
@@ -1200,7 +1136,7 @@ async fn held_semantic_streams_ignore_flush_without_permitting_no_body_bytes() {
 
     let head = request_method(address, "HEAD", "/sse-head-flush").await;
     assert!(head.starts_with("HTTP/1.1 200"));
-    assert!(head.contains("content-length: 12"));
+    assert!(!head.contains("content-length"), "{head}");
     assert!(head.ends_with("\r\n\r\n"));
     for (path, status) in [
         ("/sse-204-flush", "204"),
@@ -2157,20 +2093,20 @@ async fn sse_flush_order_is_incremental_and_response_end_precedes_request_done()
     );
     wait_for_worker_idle(runtime.as_ref()).await;
 
-    let response = tokio::spawn(request(address, "/response-end-barrier"));
-    wait_for_marker(&marker, "response_end").await;
-    let completed = tokio::time::timeout(Duration::from_secs(1), response)
-        .await
-        .expect("HTTP response closes at response_end")
-        .expect("request task");
-    assert!(completed.starts_with("HTTP/1.1 200"));
-    assert_eq!(
-        runtime.snapshot().expect("host snapshot").workers()[0].state,
-        ripht_host::WorkerState::Leased
-    );
-    assert_eq!(runtime.snapshot().expect("host snapshot").queued(), 0);
-    std::fs::write(format!("{}.done", marker.display()), "done").expect("done signal");
-    wait_for_worker_idle(runtime.as_ref()).await;
+    for path in ["/response-end-barrier", "/sse-end-barrier"] {
+        let completed = tokio::time::timeout(Duration::from_secs(1), request(address, path))
+            .await
+            .unwrap_or_else(|_| panic!("{path} is still open after response_end"));
+        assert!(completed.starts_with("HTTP/1.1 200"));
+        assert_eq!(
+            runtime.snapshot().expect("host snapshot").workers()[0].state,
+            ripht_host::WorkerState::Leased
+        );
+        assert_eq!(runtime.snapshot().expect("host snapshot").queued(), 0);
+        signal_marker(&marker, "done");
+        wait_for_worker_idle(runtime.as_ref()).await;
+        std::fs::remove_file(format!("{}.done", marker.display())).expect("clear the signal");
+    }
 
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task").expect("server");
@@ -2223,6 +2159,62 @@ async fn quiet_sse_disconnect_controls_cleanup_and_restores_exact_capacity() {
         request(address, "/follow-up")
             .await
             .starts_with("HTTP/1.1 200")
+    );
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+/// `HEAD` has its whole answer once the worker sent the headers. An ordinary
+/// script runs on, but an event stream may never end, so it stops as if its
+/// client had left.
+#[tokio::test]
+async fn a_head_request_is_answered_by_the_headers() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        start_runtime(
+            config(1, 1, Duration::from_secs(5)),
+            vec![command(&marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+    let head = async |path| {
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            request_method(address, "HEAD", path),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{path} is unanswered while its script runs"))
+    };
+
+    let stream = head("/sse-disconnect").await;
+    assert!(stream.starts_with("HTTP/1.1 200"), "{stream}");
+    wait_for_marker(&marker, "client_closed").await;
+    wait_for_worker_idle(runtime.as_ref()).await;
+
+    let ordinary = head("/ordinary-barrier").await;
+    assert!(ordinary.starts_with("HTTP/1.1 200"), "{ordinary}");
+    wait_for_marker(&marker, "ordinary_body").await;
+    signal_marker(&marker, "ordinary_end");
+    let completion = wait_for_completion("/ordinary-barrier", |completion| {
+        completion.method == "HEAD"
+    })
+    .await;
+    assert_eq!(
+        completion.outcome,
+        ripht_host::RequestOutcome::Completed,
+        "{completion:?}"
     );
 
     shutdown.send(()).expect("server shutdown");
@@ -2592,6 +2584,7 @@ async fn slow_sse_reader_backpressures_the_worker_pipe() {
 
 async fn request_frame_server(
     runtime: Arc<HostRuntime<TestInit, PhpRequestPayload>>,
+    trusted_proxies: TrustedProxies,
 ) -> (
     std::net::SocketAddr,
     oneshot::Sender<()>,
@@ -2600,7 +2593,8 @@ async fn request_frame_server(
     let router = host_router(
         runtime,
         || RequestFrameAdapter(Vec::new()),
-        HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("body limit")),
+        HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("body limit"))
+            .trusted_proxies(trusted_proxies),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -2630,7 +2624,8 @@ async fn real_tcp_request_projects_listener_and_resolver_facts() {
         .await
         .expect("runtime"),
     );
-    let (address, shutdown, task) = request_frame_server(Arc::clone(&runtime)).await;
+    let (address, shutdown, task) =
+        request_frame_server(Arc::clone(&runtime), TrustedProxies::default()).await;
 
     let response = raw_request(
         address,
@@ -2674,6 +2669,64 @@ async fn real_tcp_request_projects_listener_and_resolver_facts() {
 }
 
 #[tokio::test]
+async fn a_trusted_proxys_headers_name_the_client() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let loopback = ProxyNetwork::new([127, 0, 0, 0].into(), 8).expect("proxy network");
+    let trusted = TrustedProxies::new([loopback], [ForwardedHeader::For, ForwardedHeader::Proto]);
+
+    for (proxies, client, tls) in [
+        (TrustedProxies::default(), "127.0.0.1", false),
+        (trusted.clone(), "203.0.113.9", true),
+    ] {
+        let runtime = Arc::new(
+            start_runtime(
+                config(1, 1, Duration::from_secs(1)),
+                vec![command(&marker)],
+                TestInit {
+                    application: "request-map",
+                },
+                resolver(&temp),
+            )
+            .await
+            .expect("runtime"),
+        );
+        let (address, shutdown, task) =
+            request_frame_server(Arc::clone(&runtime), proxies.clone()).await;
+
+        let response = raw_request(
+            address,
+            "GET /users HTTP/1.1\r\nHost: example.test\r\nX-Forwarded-For: 198.51.100.1, 203.0.113.9\r\nX-Forwarded-Proto: https\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let (_, body) = response.split_once("\r\n\r\n").expect("HTTP response body");
+        let frame: PhpRequestFrame = serde_json::from_str(body).expect("request frame response");
+        let connection = frame.connection().expect("connection metadata");
+        assert_eq!(connection.remote_addr().ip().to_string(), client);
+        assert_eq!(connection.is_tls(), tls);
+
+        let unreadable = raw_request(
+            address,
+            "GET /users HTTP/1.1\r\nHost: example.test\r\nX-Forwarded-Proto: gopher\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        if proxies.is_empty() {
+            assert!(unreadable.starts_with("HTTP/1.1 200"), "{unreadable}");
+        } else {
+            assert!(unreadable.starts_with("HTTP/1.1 400"), "{unreadable}");
+            assert!(unreadable.ends_with("invalid x-forwarded-proto header\n"));
+        }
+
+        shutdown.send(()).expect("server shutdown");
+        task.await.expect("server task").expect("server");
+        runtime
+            .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+            .await
+            .expect("runtime shutdown");
+    }
+}
+
+#[tokio::test]
 async fn chunked_transfer_coding_is_consumed_before_worker_projection() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
@@ -2689,7 +2742,8 @@ async fn chunked_transfer_coding_is_consumed_before_worker_projection() {
         .await
         .expect("runtime"),
     );
-    let (address, shutdown, task) = request_frame_server(Arc::clone(&runtime)).await;
+    let (address, shutdown, task) =
+        request_frame_server(Arc::clone(&runtime), TrustedProxies::default()).await;
 
     let chunked = raw_request(
         address,
@@ -2937,8 +2991,11 @@ async fn production_router_emits_one_redacted_access_event_per_request() {
 
     let static_response = request(address, &format!("{prefix}/asset.txt?token=secret")).await;
     assert!(static_response.starts_with("HTTP/1.1 200"));
-    let status_response = request(address, &format!("{prefix}/_ripht/status")).await;
-    assert!(status_response.starts_with("HTTP/1.1 200"));
+    for method in ["GET", "HEAD"] {
+        let status_response =
+            request_method(address, method, &format!("{prefix}/_ripht/status")).await;
+        assert!(status_response.starts_with("HTTP/1.1 200"));
+    }
     let php_response = request(address, &format!("{prefix}/ordinary?token=secret")).await;
     assert!(php_response.starts_with("HTTP/1.1 200"));
 
@@ -2954,15 +3011,21 @@ async fn production_router_emits_one_redacted_access_event_per_request() {
     })
     .await;
     let events = completion_events_for(&prefix);
-    assert_eq!(events.len(), 3, "one completion event per HTTP request");
+    assert_eq!(events.len(), 4, "one completion event per HTTP request");
     let request_ids = events
         .iter()
         .map(|completion| completion.request_id.get())
         .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(request_ids.len(), 3);
-    assert!(events.iter().all(|completion| {
-        completion.response_bytes != 0 && !completion.path.contains("secret")
-    }));
+    assert_eq!(request_ids.len(), 4);
+    for completion in &events {
+        assert_eq!(completion.response_bytes == 0, completion.method == "HEAD");
+        assert!(!completion.path.contains("secret"));
+        assert_eq!(
+            (completion.outcome, completion.client_closed),
+            (ripht_host::RequestOutcome::Completed, false),
+            "{completion:?}"
+        );
+    }
     assert!(events.iter().any(|completion| {
         completion.route == ripht_host::RequestRoute::Static
             && completion.path == format!("{prefix}/asset.txt")
@@ -3074,15 +3137,29 @@ async fn production_router_maps_overload_and_drain_to_service_unavailable() {
     );
     let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
     let oversized = vec![b'x'; 1024 * 1024 + 1];
-    let rejected = request_body(address, "POST", "/upload", &oversized).await;
+    let rejected = request_body(address, "POST", "/oversized", &oversized).await;
     assert!(rejected.starts_with("HTTP/1.1 413"));
     assert!(rejected.ends_with("request body too large\n"));
     assert_has_date(&rejected);
     assert_eq!(runtime.snapshot().expect("host snapshot").queued(), 0);
+    let malformed = raw_request(
+        address,
+        "POST /broken-chunk HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+    )
+    .await;
+    assert!(malformed.starts_with("HTTP/1.1 400"), "{malformed}");
+    let overflowing = raw_request(
+        address,
+        "POST /huge-chunk HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\nfffffffffffffffff\r\n",
+    )
+    .await;
+    assert!(overflowing.starts_with("HTTP/1.1 400"), "{overflowing}");
     let head_rejected = request_body(address, "HEAD", "/upload", &oversized).await;
     assert!(head_rejected.starts_with("HTTP/1.1 413"));
     assert!(head_rejected.contains("content-length: 23"));
     assert!(head_rejected.ends_with("\r\n\r\n"));
+    let undeliverable = request(address, "/too-large-for-a-worker").await;
+    assert!(undeliverable.starts_with("HTTP/1.1 413"), "{undeliverable}");
     let active = tokio::spawn(request(address, "/hang"));
 
     tokio::time::timeout(Duration::from_secs(1), async {
@@ -3133,6 +3210,21 @@ async fn production_router_maps_overload_and_drain_to_service_unavailable() {
     assert_eq!(status.phase(), ripht_host::ShutdownPhase::Stopped);
     assert_eq!(status.queued(), 0);
     assert!(status.workers().iter().all(|worker| worker.pid.is_none()));
+    for path in [
+        "/oversized",
+        "/broken-chunk",
+        "/huge-chunk",
+        "/too-large-for-a-worker",
+        "/excess",
+        "/after-drain",
+    ] {
+        let refused = wait_for_completion(path, |_| true).await;
+        assert_eq!(
+            refused.outcome,
+            ripht_host::RequestOutcome::Rejected,
+            "{refused:?}"
+        );
+    }
 
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task").expect("server");
@@ -3332,103 +3424,6 @@ async fn blocking_dispatch_timeout_cancels_async_dispatch_before_join() {
     assert_eq!(status.workers()[0].generation.get(), 2);
     assert_eq!(status.workers()[0].state, ripht_host::WorkerState::Idle);
     assert_eq!(status.workers()[0].request_count, 1);
-    runtime
-        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
-        .await
-        .expect("runtime shutdown");
-}
-
-#[tokio::test]
-async fn body_timeout_releases_capacity_for_follow_up_dynamic_request() {
-    let temp = TempDir::new().expect("tempdir");
-    let marker = temp.path().join("pids");
-    let runtime = Arc::new(
-        start_runtime(
-            config(1, 1, Duration::from_millis(300)),
-            vec![command(&marker)],
-            TestInit {
-                application: "http",
-            },
-            resolver(&temp),
-        )
-        .await
-        .expect("runtime"),
-    );
-    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
-
-    let (blocker_entered_rx, mut blocker) =
-        BlockingDispatch::start(Arc::clone(&runtime), "/reservation-blocker");
-    blocker_entered_rx.await.expect("blocker reserved capacity");
-    let initial = runtime.snapshot().expect("host snapshot");
-    assert_eq!(initial.queued(), 0);
-    assert_eq!(initial.workers()[0].generation.get(), 1);
-    assert_eq!(initial.workers()[0].state, ripht_host::WorkerState::Idle);
-    assert_eq!(initial.workers()[0].request_count, 0);
-
-    let (body_started, body_started_rx) = oneshot::channel();
-    let slow = tokio::spawn(slow_body_request(
-        address,
-        SlowBodyRequest {
-            method: "POST",
-            path: "/upload",
-            content_length: 4,
-            first_chunk: b"a",
-            pause: Duration::from_millis(600),
-            rest: b"bcd",
-        },
-        body_started,
-    ));
-    body_started_rx.await.expect("partial body started");
-    let response = slow.await.expect("slow body task");
-
-    assert!(response.starts_with("HTTP/1.1 408"));
-    assert!(response.ends_with("request body timed out\n"));
-    assert_has_date(&response);
-    let after_timeout = runtime.snapshot().expect("host snapshot");
-    assert_eq!(after_timeout.queued(), 0);
-    assert_eq!(after_timeout.workers()[0].generation.get(), 1);
-    assert_eq!(
-        after_timeout.workers()[0].state,
-        ripht_host::WorkerState::Idle
-    );
-    assert_eq!(after_timeout.workers()[0].request_count, 0);
-
-    let follow_up_response = request(address, "/after-body-timeout").await;
-    assert!(follow_up_response.starts_with("HTTP/1.1 200"));
-    assert!(follow_up_response.ends_with("generation-1:/after-body-timeout"));
-    assert_has_date(&follow_up_response);
-    tokio::time::timeout(Duration::from_secs(1), async {
-        loop {
-            let status = runtime.snapshot().expect("host snapshot");
-            if status.queued() == 0
-                && status.workers()[0].state == ripht_host::WorkerState::Idle
-                && status.workers()[0].request_count == 1
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("follow-up completion status");
-
-    blocker.continue_project();
-    let blocker_result = blocker
-        .wait(Duration::from_secs(1))
-        .await
-        .expect("blocking dispatch completion");
-    assert!(matches!(blocker_result, Err(RuntimeError::RequestTimeout)));
-    let final_status = runtime.snapshot().expect("host snapshot");
-    assert_eq!(final_status.queued(), 0);
-    assert_eq!(final_status.workers()[0].generation.get(), 1);
-    assert_eq!(
-        final_status.workers()[0].state,
-        ripht_host::WorkerState::Idle
-    );
-    assert_eq!(final_status.workers()[0].request_count, 1);
-
-    shutdown.send(()).expect("server shutdown");
-    task.await.expect("server task").expect("server");
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -3811,29 +3806,627 @@ async fn keep_alive_request(stream: &mut tokio::net::TcpStream, path: &str) -> S
         .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
         .await
         .expect("request");
-    let head = read_until(stream, b"\r\n\r\n").await;
-    let split = head
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .expect("head end")
-        + 4;
-    let text = String::from_utf8_lossy(&head[..split]).to_ascii_lowercase();
-    assert!(text.starts_with("http/1.1 200"), "{text}");
-    let length: usize = text
-        .lines()
-        .find_map(|line| line.strip_prefix("content-length: "))
-        .expect("content length")
-        .trim()
-        .parse()
-        .expect("numeric content length");
-    let mut body = head[split..].to_vec();
-    body.resize(length, 0);
+    let (head, mut body) = read_head(stream).await;
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    let received = body.len();
+    body.resize(content_length(&head).expect("content length"), 0);
     stream
-        .read_exact(&mut body[head.len() - split..])
+        .read_exact(&mut body[received..])
         .await
         .expect("response body");
 
     String::from_utf8(body).expect("body text")
+}
+
+/// The next response's status line and headers in lower case, and the bytes
+/// received after them.
+async fn read_head(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+    let mut head = read_until(stream, b"\r\n\r\n").await;
+    let end = head
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("head end")
+        + 4;
+    let rest = head.split_off(end);
+
+    (String::from_utf8_lossy(&head).to_lowercase(), rest)
+}
+
+fn content_length(head: &str) -> Option<usize> {
+    head.lines()
+        .find_map(|line| line.strip_prefix("content-length: "))
+        .map(|length| length.parse().expect("numeric content length"))
+}
+
+/// The next request on the connection is answered by the bytes right after the
+/// first response, so a response that sends a body it may not, or a length
+/// that isn't its own, fails here.
+#[tokio::test]
+async fn every_response_leaves_its_connection_ready_for_the_next_request() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        start_runtime(
+            config(1, 1, Duration::from_secs(5)),
+            vec![command(&marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+
+    for (method, path, status, length) in [
+        ("HEAD", "/ordinary", 201, Some(8)),
+        ("HEAD", "/undeclared-length", 200, None),
+        ("HEAD", "/asset.txt", 200, Some(11)),
+        ("HEAD", "/status-204", 204, None),
+        ("GET", "/status-204", 204, None),
+        ("GET", "/status-205", 205, Some(0)),
+        ("GET", "/status-304", 304, None),
+        ("GET", "/sse-204-flush", 204, None),
+    ] {
+        let mut stream = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect");
+        stream
+            .write_all(format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .await
+            .expect("request");
+        let (head, rest) = read_head(&mut stream).await;
+
+        assert!(
+            head.starts_with(&format!("http/1.1 {status}")),
+            "{path}: {head}"
+        );
+        assert_eq!(content_length(&head), length, "{method} {path}: {head}");
+        assert!(!head.contains("transfer-encoding"), "{path}: {head}");
+        assert!(rest.is_empty(), "{path}: {rest:?}");
+        wait_for_worker_idle(runtime.as_ref()).await;
+        assert!(
+            keep_alive_request(&mut stream, "/follow-up")
+                .await
+                .ends_with(":/follow-up"),
+            "{method} {path}"
+        );
+        wait_for_worker_idle(runtime.as_ref()).await;
+    }
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+/// The whole body is taken off the connection, read by PHP or not, so the next
+/// request starts right after it.
+#[tokio::test]
+async fn every_request_body_leaves_its_connection_ready_for_the_next_request() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        start_runtime(
+            config(1, 1, Duration::from_secs(5)),
+            vec![command(&marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+    let limit = 1024 * 1024;
+
+    for (path, fields, body, status) in [
+        ("/upload", "Content-Length: 5", vec![b'x'; 5], 200),
+        (
+            "/upload",
+            "Content-Length: 300000",
+            vec![b'x'; 300_000],
+            200,
+        ),
+        (
+            "/upload",
+            "Transfer-Encoding: chunked",
+            b"5\r\nhello\r\n0\r\n\r\n".to_vec(),
+            200,
+        ),
+        (
+            "/upload",
+            "Expect: 100-continue\r\nContent-Length: 5",
+            vec![b'x'; 5],
+            200,
+        ),
+        (
+            "/upload",
+            "Expect: 100-continue\r\nTransfer-Encoding: chunked",
+            b"5\r\nhello\r\n0\r\n\r\n".to_vec(),
+            200,
+        ),
+        // Refused by its length, and answered while the client still sends.
+        (
+            "/upload",
+            "Content-Length: 4194304",
+            vec![b'x'; 4 * limit],
+            413,
+        ),
+        // No PHP script reads these.
+        ("/asset.txt", "Content-Length: 5", vec![b'x'; 5], 405),
+        (
+            "/asset.txt",
+            "Content-Length: 4194304",
+            vec![b'x'; 4 * limit],
+            405,
+        ),
+        (
+            "/_ripht/status",
+            "Content-Length: 4194304",
+            vec![b'x'; 4 * limit],
+            405,
+        ),
+    ] {
+        let case = format!("{path} {fields}");
+        let mut stream = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect");
+        stream
+            .write_all(
+                format!("POST {path} HTTP/1.1\r\nHost: localhost\r\n{fields}\r\n\r\n").as_bytes(),
+            )
+            .await
+            .expect("request");
+        if fields.starts_with("Expect") {
+            let (head, rest) = read_head(&mut stream).await;
+            assert_eq!(head, "http/1.1 100 continue\r\n\r\n", "{case}");
+            assert!(rest.is_empty(), "{case}");
+        }
+        stream.write_all(&body).await.expect("request body");
+        let (head, mut received) = read_head(&mut stream).await;
+
+        assert!(
+            head.starts_with(&format!("http/1.1 {status}")),
+            "{case}: {head}"
+        );
+        let length = content_length(&head).expect("content length");
+        while received.len() < length {
+            assert_ne!(
+                stream.read_buf(&mut received).await.expect("response body"),
+                0
+            );
+        }
+        wait_for_worker_idle(runtime.as_ref()).await;
+        assert!(
+            keep_alive_request(&mut stream, "/follow-up")
+                .await
+                .ends_with(":/follow-up"),
+            "{case}"
+        );
+        wait_for_worker_idle(runtime.as_ref()).await;
+    }
+    wait_for_completion("/_ripht/status", |completion| {
+        completion.status_code == 405
+            && completion.route == ripht_host::RequestRoute::MethodNotAllowed
+    })
+    .await;
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+/// A request that expects `100 Continue` is refused before its body is sent.
+/// The connection closes, since a body that may never come would be mistaken
+/// for the next request.
+#[tokio::test]
+async fn an_expected_body_nothing_reads_is_refused_unsent() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        start_runtime(
+            config(1, 1, Duration::from_secs(5)),
+            vec![command(&marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+
+    for (path, length, status) in [
+        ("/upload", 4 * 1024 * 1024, 413),
+        ("/asset.txt", 5, 405),
+        ("/_ripht/status", 5, 405),
+    ] {
+        let request = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: {length}\r\n\r\n"
+        );
+        let response = tokio::time::timeout(Duration::from_secs(5), raw_request(address, &request))
+            .await
+            .expect("the connection closes after the refusal");
+
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "{path}: {response}"
+        );
+        assert!(
+            response.contains("\r\nconnection: close\r\n"),
+            "{path}: {response}"
+        );
+    }
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+/// However an upload ends, the bytes it held are free for the next one.
+#[tokio::test]
+async fn uploads_share_a_byte_budget() {
+    access_events();
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        start_runtime(
+            config(1, 1, Duration::from_secs(5)),
+            vec![command(&marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let limit = NonZeroUsize::new(1024).expect("body limit");
+    let (address, shutdown, task) = server_with_config(
+        Arc::clone(&runtime),
+        HostRouterConfig::new(limit)
+            .request_body_budget(limit)
+            .request_body_timeout(Duration::from_secs(2)),
+    )
+    .await;
+    let small_upload = async |status: u16| {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let response = raw_request(
+                    address,
+                    "POST /small-upload HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 2\r\n\r\nab",
+                )
+                .await;
+                if response.starts_with(&format!("HTTP/1.1 {status}")) {
+                    break response;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no upload was answered {status}"))
+    };
+
+    // An upload in the queue still holds its bytes.
+    let active = tokio::spawn(request(address, "/ordinary-barrier"));
+    wait_for_marker(&marker, "ordinary_body").await;
+    let queued =
+        tokio::spawn(async move { request_body(address, "POST", "/upload", &[b'x'; 1024]).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while runtime.snapshot().expect("host snapshot").queued() != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("queued upload");
+    let refused = raw_request(
+        address,
+        "POST /small-upload HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 2\r\n\r\nab",
+    )
+    .await;
+    assert!(
+        refused.ends_with("server busy reading request bodies\n"),
+        "{refused}"
+    );
+    signal_marker(&marker, "ordinary_end");
+    for response in [active, queued] {
+        let response = response.await.expect("request task");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    }
+
+    for ending in ["finished", "abandoned", "stalled"] {
+        let mut large = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect");
+        large
+            .write_all(b"POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1024\r\n\r\n")
+            .await
+            .expect("request");
+        large.write_all(&[b'x'; 1023]).await.expect("request body");
+
+        let refused = small_upload(503).await;
+        assert!(refused.to_lowercase().contains("\r\nretry-after: 5\r\n"));
+        assert!(refused.ends_with("server busy reading request bodies\n"));
+
+        match ending {
+            "finished" => {
+                large.write_all(b"x").await.expect("last byte");
+                let (head, _) = read_head(&mut large).await;
+                assert!(head.starts_with("http/1.1 200"), "{head}");
+            }
+            "abandoned" => drop(large),
+            _ => {
+                let mut response = String::new();
+                tokio::time::timeout(Duration::from_secs(5), large.read_to_string(&mut response))
+                    .await
+                    .expect("a stalled upload times out")
+                    .expect("timeout response");
+                assert!(response.starts_with("HTTP/1.1 408"), "{response}");
+                assert!(response.contains("\r\nconnection: close\r\n"), "{response}");
+                assert!(response.ends_with("request body timed out\n"));
+            }
+        }
+        small_upload(200).await;
+    }
+    wait_for_completion("/small-upload", |completion| {
+        completion.path == "/small-upload"
+            && completion.status_code == 503
+            && completion.outcome == ripht_host::RequestOutcome::RequestBodyBudgetExhausted
+    })
+    .await;
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+#[tokio::test]
+async fn requests_their_clients_abandon_are_logged_as_client_closed() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        start_runtime(
+            config(1, 1, Duration::from_secs(5)),
+            vec![command(&marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+    let connect = async || {
+        tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect")
+    };
+
+    for (body, framing, sent) in [
+        ("declared", "Content-Length: 5000", "abc"),
+        ("chunked", "Transfer-Encoding: chunked", "3\r\nabc\r\n"),
+        ("mid-chunk", "Transfer-Encoding: chunked", "9\r\nabc"),
+    ] {
+        for ending in ["closed", "reset"] {
+            let mut stream = connect().await;
+            stream
+                .write_all(
+                    format!("POST /abandoned-{body}-{ending} HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\n{framing}\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .expect("request");
+            read_until(&mut stream, b"100 Continue\r\n\r\n").await;
+            stream.write_all(sent.as_bytes()).await.expect("body");
+            if ending == "reset" {
+                stream.set_zero_linger().expect("reset on close");
+            }
+            drop(stream);
+        }
+    }
+
+    let (mut client, connection) = h2::client::handshake(connect().await)
+        .await
+        .expect("HTTP/2 handshake");
+    let connection = tokio::spawn(connection);
+    let (_response, mut upload) = client
+        .send_request(
+            axum::http::Request::post("http://localhost/abandoned-h2-reset")
+                .body(())
+                .expect("request"),
+            false,
+        )
+        .expect("send request");
+    upload
+        .send_data(axum::body::Bytes::from_static(b"abc"), false)
+        .expect("send data");
+    // Its answer comes after the server has the upload's first bytes.
+    let (next, _) = client
+        .send_request(
+            axum::http::Request::get("http://localhost/_ripht/status")
+                .body(())
+                .expect("request"),
+            true,
+        )
+        .expect("send request");
+    next.await.expect("next answer");
+    upload.send_reset(h2::Reason::CANCEL);
+
+    for path in [
+        "/abandoned-declared-closed",
+        "/abandoned-declared-reset",
+        "/abandoned-chunked-closed",
+        "/abandoned-chunked-reset",
+        "/abandoned-mid-chunk-closed",
+        "/abandoned-mid-chunk-reset",
+        "/abandoned-h2-reset",
+    ] {
+        let abandoned = wait_for_completion(path, |_| true).await;
+        assert_eq!(
+            (abandoned.outcome, abandoned.client_closed),
+            (ripht_host::RequestOutcome::ClientClosed, true),
+            "{abandoned:?}"
+        );
+    }
+
+    let mut waiting = connect().await;
+    waiting
+        .write_all(b"GET /await-control HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .expect("request");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while runtime.snapshot().expect("host snapshot").workers()[0].state
+            != ripht_host::WorkerState::Leased
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the script runs");
+    drop(waiting);
+    let abandoned = wait_for_completion("/await-control", |_| true).await;
+    assert_eq!(
+        (
+            abandoned.status_code,
+            abandoned.outcome,
+            abandoned.client_closed
+        ),
+        (499, ripht_host::RequestOutcome::ClientClosed, true),
+        "{abandoned:?}"
+    );
+
+    drop(client);
+    connection.abort();
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+/// Each script gets the whole request timeout, however long its body took.
+#[tokio::test]
+async fn unfinished_uploads_leave_the_queue_and_the_request_timeout_alone() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let request_timeout = Duration::from_millis(500);
+    let runtime = Arc::new(
+        start_runtime(
+            config(1, 1, request_timeout),
+            vec![command(&marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+    let mut uploads = Vec::new();
+    for _ in 0..4 {
+        let mut upload = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect");
+        upload
+            .write_all(b"POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\na")
+            .await
+            .expect("half an upload");
+        uploads.push(upload);
+    }
+
+    tokio::time::sleep(request_timeout / 2).await;
+    let response = request(address, "/meanwhile").await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    tokio::time::sleep(request_timeout).await;
+
+    for mut upload in uploads {
+        wait_for_worker_idle(runtime.as_ref()).await;
+        upload.write_all(b"b").await.expect("the other half");
+        let (head, _) = read_head(&mut upload).await;
+        assert!(head.starts_with("http/1.1 200"), "{head}");
+    }
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+/// The connection belongs to the server, so a script can't close it or
+/// describe it.
+#[tokio::test]
+async fn a_scripts_connection_headers_are_not_sent() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        start_runtime(
+            config(1, 1, Duration::from_secs(5)),
+            vec![command(&marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+    let mut stream = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("connect");
+
+    stream
+        .write_all(b"GET /connection-headers HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .expect("request");
+    let (head, mut body) = read_head(&mut stream).await;
+    let received = body.len();
+    body.resize(content_length(&head).expect("content length"), 0);
+    stream
+        .read_exact(&mut body[received..])
+        .await
+        .expect("response body");
+
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert!(head.contains("x-name: café"), "{head}");
+    for dropped in [
+        "\nconnection:",
+        "keep-alive",
+        "proxy-connection",
+        "\nte:",
+        "trailer",
+        "upgrade",
+    ] {
+        assert!(!head.contains(dropped), "{dropped}: {head}");
+    }
+    wait_for_worker_idle(runtime.as_ref()).await;
+    keep_alive_request(&mut stream, "/follow-up").await;
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
 }
 
 /// The stalled client holds its stream's permit only until the timeout: the
