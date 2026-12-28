@@ -703,11 +703,12 @@ pub struct SourceEngineBuilder {
 }
 
 impl SourceEngineBuilder {
-    /// Sets the maximum number of full [`ProjectIndex`] snapshots kept in memory at once.
+    /// Sets how many projects keep their latest [`ProjectIndex`] in memory. The least recently
+    /// used one is dropped first.
     ///
-    /// Defaults to `8`. Lightweight generation records are tracked in a separate bounded table so
-    /// evicting a full snapshot does not immediately reset an unchanged project's
-    /// [`revision`](ProjectIndex::revision).
+    /// Defaults to `8`. A project indexed with and without `vendor/` counts twice. An unchanged
+    /// project whose index was dropped usually gets the same
+    /// [`revision`](ProjectIndex::revision) when it is indexed again.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn cache_limit(mut self, limit: NonZeroUsize) -> Self {
         self.cache_limit = limit.get();

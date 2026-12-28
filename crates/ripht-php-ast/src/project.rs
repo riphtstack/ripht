@@ -1,6 +1,6 @@
 //! Symlink-safe project scanning, parallel parsing, and immutable [`ProjectIndex`] snapshots.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 use std::mem::ManuallyDrop;
@@ -8,7 +8,7 @@ use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
 use cap_std::ambient_authority;
@@ -27,36 +27,17 @@ use super::{parse_project_file_payload, source_fingerprint};
 #[derive(Clone, Debug)]
 pub(crate) struct ProjectIndexCache {
     state: Arc<Mutex<ProjectCacheState>>,
-    gates: Arc<Mutex<HashMap<ProjectIdentityKey, Weak<Mutex<()>>>>>,
+    gates: Arc<Mutex<HashMap<ProjectKey, Weak<Mutex<()>>>>>,
     pool: Option<Arc<ProcessThreadPool>>,
-    limit: usize,
     fact_policy: Arc<SourceFactPolicy>,
     project_policy: ProjectSourcePolicy,
     policy_fingerprint: String,
-    identity_limit: usize,
 }
 
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-struct ProjectCacheKey {
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct ProjectKey {
     root: PathBuf,
     vendor_scope: VendorScope,
-    policy_fingerprint: String,
-}
-
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-struct ProjectIdentityKey {
-    root: PathBuf,
-    vendor_scope: VendorScope,
-}
-
-impl ProjectCacheKey {
-    fn new(root: PathBuf, vendor_scope: VendorScope, policy_fingerprint: String) -> Self {
-        Self {
-            root,
-            vendor_scope,
-            policy_fingerprint,
-        }
-    }
 }
 
 impl ProjectIndexCache {
@@ -84,16 +65,18 @@ impl ProjectIndexCache {
         let policy_fingerprint = analysis_policy_fingerprint(&project_policy, fact_policy.as_ref());
 
         Self {
-            state: Arc::new(Mutex::new(ProjectCacheState::default())),
+            state: Arc::new(Mutex::new(ProjectCacheState {
+                indexes: RecentProjects::new(limit),
+                revisions: RecentProjects::new(limit.saturating_mul(8).max(64)),
+                next_revision: 1,
+            })),
             gates: Arc::new(Mutex::new(HashMap::new())),
             pool: pool_factory(worker_count.get())
                 .map(ProcessThreadPool::new)
                 .map(Arc::new),
-            limit,
             fact_policy,
             project_policy,
             policy_fingerprint,
-            identity_limit: limit.saturating_mul(8).max(64),
         }
     }
 
@@ -105,14 +88,11 @@ impl ProjectIndexCache {
         rebuild: bool,
     ) -> Result<ProjectIndex, SourceError> {
         let root = normalize_root(root)?;
-        let request_fingerprint = self.request_fingerprint(project_descriptor_fingerprint);
-        let cache_key =
-            ProjectCacheKey::new(root.path.clone(), vendor_scope, request_fingerprint.clone());
-        let identity_key = ProjectIdentityKey {
+        let key = ProjectKey {
             root: root.path.clone(),
             vendor_scope,
         };
-        let gate = self.gate_for(&identity_key)?;
+        let gate = self.gate_for(&key)?;
         let _guard = gate.lock().map_err(|_| SourceError::CachePoisoned {
             resource: "project index gate",
         })?;
@@ -120,43 +100,43 @@ impl ProjectIndexCache {
             &root,
             vendor_scope,
             &self.project_policy,
-            &request_fingerprint,
+            &self.request_fingerprint(project_descriptor_fingerprint),
         )?;
 
-        let generation = {
-            let mut state = self.state.lock().map_err(|_| SourceError::CachePoisoned {
-                resource: "project cache state",
-            })?;
+        let revision = {
+            let mut state = self.state()?;
+            let revision = state.revision_for(&key, &scan.fingerprint)?;
+            let unchanged = state
+                .indexes
+                .take(&key)
+                .filter(|index| !rebuild && index.fingerprint() == scan.fingerprint);
 
-            let generation = state.revision_for(
-                &identity_key,
-                &scan.fingerprint,
-                &root.path,
-                self.identity_limit,
-            )?;
+            if let Some(index) = unchanged {
+                state.indexes.put(key, index.clone());
 
-            if !rebuild
-                && let Some(index) = state.entries.get(&cache_key)
-                && index.fingerprint() == scan.fingerprint
-                && index.revision() == generation
-            {
-                return Ok(index.clone());
+                return Ok(index);
             }
 
-            generation
+            revision
         };
 
         let index = build_project_index(
             &root,
-            generation,
+            revision,
             scan,
             self.pool.as_deref().map(Deref::deref),
             self.fact_policy.as_ref(),
         )?;
 
-        self.store(cache_key, index.clone())?;
+        self.state()?.indexes.put(key, index.clone());
 
         Ok(index)
+    }
+
+    fn state(&self) -> Result<MutexGuard<'_, ProjectCacheState>, SourceError> {
+        self.state.lock().map_err(|_| SourceError::CachePoisoned {
+            resource: "project cache state",
+        })
     }
 
     fn request_fingerprint(&self, project_descriptor_fingerprint: Option<&str>) -> String {
@@ -171,39 +151,21 @@ impl ProjectIndexCache {
         hasher.finalize().to_hex().to_string()
     }
 
-    fn gate_for(&self, identity_key: &ProjectIdentityKey) -> Result<Arc<Mutex<()>>, SourceError> {
+    fn gate_for(&self, key: &ProjectKey) -> Result<Arc<Mutex<()>>, SourceError> {
         let mut gates = self.gates.lock().map_err(|_| SourceError::CachePoisoned {
             resource: "project index gate registry",
         })?;
 
         gates.retain(|_, gate| gate.strong_count() > 0);
 
-        if let Some(gate) = gates.get(identity_key).and_then(Weak::upgrade) {
+        if let Some(gate) = gates.get(key).and_then(Weak::upgrade) {
             return Ok(gate);
         }
 
         let gate = Arc::new(Mutex::new(()));
-        gates.insert(identity_key.clone(), Arc::downgrade(&gate));
+        gates.insert(key.clone(), Arc::downgrade(&gate));
 
         Ok(gate)
-    }
-
-    fn store(&self, cache_key: ProjectCacheKey, index: ProjectIndex) -> Result<(), SourceError> {
-        let mut state = self.state.lock().map_err(|_| SourceError::CachePoisoned {
-            resource: "project cache state",
-        })?;
-
-        if !state.entries.contains_key(&cache_key) && state.entries.len() >= self.limit {
-            let evicted = state.entries.keys().min().cloned();
-
-            if let Some(evicted) = evicted {
-                state.entries.remove(&evicted);
-            }
-        }
-
-        state.entries.insert(cache_key, index);
-
-        Ok(())
     }
 }
 
@@ -242,69 +204,79 @@ impl Drop for ProcessThreadPool {
 
 #[derive(Debug)]
 struct ProjectCacheState {
-    entries: HashMap<ProjectCacheKey, ProjectIndex>,
-    identities: HashMap<ProjectIdentityKey, ProjectIdentity>,
-    identity_order: VecDeque<ProjectIdentityKey>,
-    next_generation: u64,
-}
-
-impl Default for ProjectCacheState {
-    fn default() -> Self {
-        Self {
-            entries: HashMap::new(),
-            identities: HashMap::new(),
-            identity_order: VecDeque::new(),
-            next_generation: 1,
-        }
-    }
+    indexes: RecentProjects<ProjectIndex>,
+    /// Holds more projects than `indexes`, so that one whose index was dropped keeps its revision.
+    revisions: RecentProjects<ProjectRevision>,
+    next_revision: u64,
 }
 
 impl ProjectCacheState {
-    fn revision_for(
-        &mut self,
-        key: &ProjectIdentityKey,
-        fingerprint: &str,
-        root: &Path,
-        identity_limit: usize,
-    ) -> Result<u64, SourceError> {
-        if let Some(identity) = self.identities.get(key)
-            && identity.fingerprint == fingerprint
-        {
-            return Ok(identity.generation);
-        }
+    fn revision_for(&mut self, key: &ProjectKey, fingerprint: &str) -> Result<u64, SourceError> {
+        let known = self
+            .revisions
+            .take(key)
+            .filter(|revision| revision.fingerprint == fingerprint);
+        let revision = match known {
+            Some(revision) => revision,
+            None => {
+                let number = self.next_revision;
+                self.next_revision =
+                    number
+                        .checked_add(1)
+                        .ok_or_else(|| SourceError::RevisionOverflow {
+                            root: key.root.clone(),
+                        })?;
 
-        let generation = self.next_generation;
-        self.next_generation =
-            generation
-                .checked_add(1)
-                .ok_or_else(|| SourceError::RevisionOverflow {
-                    root: root.to_path_buf(),
-                })?;
-
-        self.identities.insert(
-            key.clone(),
-            ProjectIdentity {
-                fingerprint: fingerprint.to_string(),
-                generation,
-            },
-        );
-        self.identity_order.retain(|candidate| candidate != key);
-        self.identity_order.push_back(key.clone());
-
-        while self.identities.len() > identity_limit {
-            if let Some(evicted) = self.identity_order.pop_front() {
-                self.identities.remove(&evicted);
+                ProjectRevision {
+                    fingerprint: fingerprint.to_string(),
+                    number,
+                }
             }
-        }
+        };
+        let number = revision.number;
+        self.revisions.put(key.clone(), revision);
 
-        Ok(generation)
+        Ok(number)
     }
 }
 
 #[derive(Debug)]
-struct ProjectIdentity {
+struct ProjectRevision {
     fingerprint: String,
-    generation: u64,
+    number: u64,
+}
+
+/// One value for each of the `limit` projects used last.
+#[derive(Debug)]
+struct RecentProjects<T> {
+    /// Least recently used first.
+    entries: Vec<(ProjectKey, T)>,
+    limit: usize,
+}
+
+impl<T> RecentProjects<T> {
+    fn new(limit: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            limit,
+        }
+    }
+
+    fn take(&mut self, key: &ProjectKey) -> Option<T> {
+        let position = self
+            .entries
+            .iter()
+            .position(|(project, _)| project == key)?;
+
+        Some(self.entries.remove(position).1)
+    }
+
+    fn put(&mut self, key: ProjectKey, value: T) {
+        self.entries.push((key, value));
+
+        let surplus = self.entries.len().saturating_sub(self.limit);
+        self.entries.drain(..surplus);
+    }
 }
 
 /// An immutable, cheap-to-clone snapshot of every indexed PHP file in a project.
@@ -312,7 +284,7 @@ struct ProjectIdentity {
 /// Build a `ProjectIndex` with [`SourceEngine::index`](crate::SourceEngine::index) (or force a
 /// fresh scan with [`SourceEngine::refresh_index`](crate::SourceEngine::refresh_index)). Holding
 /// a `ProjectIndex` pins one consistent view of the codebase while subsequent edits create newer
-/// generations.
+/// revisions.
 ///
 /// Every record inside the index carries its project-relative file path (such as
 /// `"src/Orders/OrderService.php"`), and all slices remain in deterministic path order.
@@ -355,7 +327,7 @@ pub struct ProjectIndex(Arc<ProjectIndexInner>);
 struct ProjectIndexInner {
     root: String,
     file_identities: Vec<SourceFileIdentityRecord>,
-    generation: u64,
+    revision: u64,
     fingerprint: String,
     files: Vec<SourceFileRecord>,
     declarations: Vec<DeclarationRecord>,
@@ -373,12 +345,14 @@ impl ProjectIndex {
         &self.0.root
     }
 
-    /// Returns the monotonic generation number for this project inside the [`SourceEngine`](crate::SourceEngine).
+    /// Returns the number of this version of the project.
     ///
-    /// Starts at `1` and stays the same while the scanned PHP files, policy, and descriptor
-    /// fingerprint are unchanged. Increments whenever any indexed input changes.
+    /// It stays the same while the PHP files, the policies, and the descriptor fingerprint are
+    /// unchanged, and grows when any of them changes. The projects of one
+    /// [`SourceEngine`](crate::SourceEngine) share one counter that starts at `1`, so a project's
+    /// first revision can be higher and its numbers can have gaps.
     pub fn revision(&self) -> u64 {
-        self.0.generation
+        self.0.revision
     }
 
     /// Returns the BLAKE3 fingerprint covering all scanned file hashes, scan errors, traversal
@@ -776,7 +750,7 @@ fn open_project_root(root: &CanonicalRoot) -> Result<Dir, SourceError> {
 
 fn build_project_index(
     root: &CanonicalRoot,
-    generation: u64,
+    revision: u64,
     scan: ProjectScan,
     pool: Option<&ThreadPool>,
     fact_policy: &SourceFactPolicy,
@@ -796,7 +770,7 @@ fn build_project_index(
             .iter()
             .map(|file| file.identity.clone())
             .collect(),
-        generation,
+        revision,
         fingerprint: scan.fingerprint,
         files: Vec::new(),
         declarations: Vec::new(),
@@ -926,8 +900,8 @@ fn project_fingerprint(
 ) -> String {
     let mut hasher = blake3::Hasher::new();
 
-    hasher.update(format!("include_vendor={}", vendor_scope.includes_vendor()).as_bytes());
-    hasher.update(&[0]);
+    hasher.update(b"vendor\0");
+    hasher.update(&[u8::from(vendor_scope.includes_vendor())]);
     hasher.update(policy_fingerprint.as_bytes());
     hasher.update(&[0]);
 
@@ -1051,7 +1025,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_same_key_indexes_publish_stable_generations() {
+    fn concurrent_indexes_of_one_project_share_a_revision() {
         let root = TempDir::new().expect("create project root");
         write_source(&root, "src/App.php", "<?php final class App {}");
         let cache = cache(8);
@@ -1080,7 +1054,52 @@ mod tests {
     }
 
     #[test]
-    fn entry_eviction_preserves_lightweight_project_identity() {
+    fn the_least_recently_used_index_leaves_the_cache() {
+        let folder = TempDir::new().expect("create folder");
+        for project in ["a", "b", "c"] {
+            write_source(&folder, &format!("{project}/App.php"), "<?php class App {}");
+        }
+        let cache = cache(2);
+        let index = |project| {
+            cache
+                .index(
+                    &folder.path().join(project),
+                    VendorScope::Exclude,
+                    None,
+                    false,
+                )
+                .expect("index project")
+        };
+
+        let first = index("a");
+        let second = index("b");
+        index("a");
+        index("c");
+
+        assert!(Arc::ptr_eq(&index("a").0, &first.0));
+        assert!(!Arc::ptr_eq(&index("b").0, &second.0));
+    }
+
+    #[test]
+    fn a_changed_descriptor_replaces_the_index_of_its_project() {
+        let root = TempDir::new().expect("create project root");
+        write_source(&root, "src/App.php", "<?php final class App {}");
+        let cache = cache(8);
+        let index = |descriptor| {
+            cache
+                .index(root.path(), VendorScope::Exclude, Some(descriptor), false)
+                .expect("index project")
+        };
+
+        let replaced = Arc::downgrade(&index("composer-a").0);
+        let current = index("composer-b");
+
+        assert_eq!(current.revision(), 2);
+        assert!(replaced.upgrade().is_none());
+    }
+
+    #[test]
+    fn a_project_whose_index_was_dropped_keeps_its_revision() {
         let first = TempDir::new().expect("create first project");
         let second = TempDir::new().expect("create second project");
         write_source(&first, "src/App.php", "<?php final class App {}");
@@ -1101,13 +1120,13 @@ mod tests {
         assert_eq!(second.revision(), 2);
         assert_eq!(rebuilt.revision(), 1);
         assert_eq!(rebuilt.fingerprint(), initial.fingerprint());
-        let state = cache.state.lock().expect("lock cache");
-        assert_eq!(state.entries.len(), 1);
-        assert_eq!(state.identities.len(), 2);
+        let state = cache.state().expect("lock cache");
+        assert_eq!(state.indexes.entries.len(), 1);
+        assert_eq!(state.revisions.entries.len(), 2);
     }
 
     #[test]
-    fn changed_content_after_eviction_advances_generation() {
+    fn a_changed_project_whose_index_was_dropped_gets_a_new_revision() {
         let first = TempDir::new().expect("create first project");
         let second = TempDir::new().expect("create second project");
         write_source(&first, "src/App.php", "<?php final class App {}");
@@ -1134,15 +1153,15 @@ mod tests {
     }
 
     #[test]
-    fn lightweight_project_identity_storage_is_bounded() {
+    fn the_number_of_kept_revisions_is_bounded() {
         let first = TempDir::new().expect("create first project");
         let second = TempDir::new().expect("create second project");
         let third = TempDir::new().expect("create third project");
         write_source(&first, "First.php", "<?php final class First {}");
         write_source(&second, "Second.php", "<?php final class Second {}");
         write_source(&third, "Third.php", "<?php final class Third {}");
-        let mut cache = cache(1);
-        cache.identity_limit = 2;
+        let cache = cache(1);
+        cache.state().expect("lock cache").revisions.limit = 2;
 
         let held = cache
             .index(first.path(), VendorScope::Exclude, None, false)
@@ -1162,10 +1181,9 @@ mod tests {
             .index(first.path(), VendorScope::Exclude, None, false)
             .expect("reindex evicted project");
 
-        let state = cache.state.lock().expect("lock cache");
-        assert_eq!(state.entries.len(), 1);
-        assert_eq!(state.identities.len(), 2);
-        assert_eq!(state.identity_order.len(), 2);
+        let state = cache.state().expect("lock cache");
+        assert_eq!(state.indexes.entries.len(), 1);
+        assert_eq!(state.revisions.entries.len(), 2);
         assert!(rebuilt.revision() > held.revision());
     }
 
@@ -1438,7 +1456,7 @@ mod tests {
         let cache = cache(8);
         let root_path = root.path().to_path_buf();
         let canonical = normalize_root(&root_path).expect("normalize root");
-        let key = ProjectIdentityKey {
+        let key = ProjectKey {
             root: canonical.path,
             vendor_scope: VendorScope::Exclude,
         };
@@ -1463,11 +1481,11 @@ mod tests {
     }
 
     #[test]
-    fn generation_overflow_is_explicit() {
+    fn revision_overflow_is_explicit() {
         let root = TempDir::new().expect("create project root");
         write_source(&root, "src/App.php", "<?php final class App {}");
         let cache = cache(8);
-        cache.state.lock().expect("lock state").next_generation = u64::MAX;
+        cache.state().expect("lock state").next_revision = u64::MAX;
 
         let error = cache
             .index(root.path(), VendorScope::Exclude, None, false)
