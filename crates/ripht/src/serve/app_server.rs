@@ -136,9 +136,10 @@ impl From<PhpBuild> for WorkerSource {
 ///   constants, just like PHP-FPM. With release PHP builds, OPcache stays warm
 ///   across requests (shared across all workers under [`ProcessModel::Fork`]).
 /// - **Static files:** `GET` and `HEAD` requests for files under `public/` are
-///   served without invoking PHP. Hidden path segments (such as `/.env`) and
-///   symlinks escaping `public/` are refused. Any `.php` file under `public/`
-///   runs as PHP, so keep user uploads outside `public/`.
+///   served without invoking PHP. Hidden path segments (such as `/.env`),
+///   symlinks to a hidden file, and symlinks escaping `public/` are refused.
+///   Any `.php` file under `public/`, in any letter case, runs as PHP, and so
+///   does a symlink to one, so keep user uploads outside `public/`.
 /// - **`php.ini`:** Without a `php.ini`, Ripht enables `display_errors` and
 ///   `log_errors` by default. For production, set `PHPRC=/path/to/php.ini`
 ///   with `display_errors = Off` and `error_log = ...` (if you pass custom

@@ -57,7 +57,7 @@ Workers inherit the server's environment, `PHPRC` included. An app that passes i
 
 ## Static files
 
-Requests for files under `public/` are answered by Ripht without starting PHP, for `GET` and `HEAD`. When the client accepts it, a precompressed sibling (`app.css.br`, `.gz` or `.zst`) is sent instead. Byte ranges and conditional requests work. Paths with a hidden part, like `/.env`, are refused, and so is a symlink that points outside `public/`. Any `.php` file under `public/` runs as PHP, the way `clock.php` does, so keep uploaded files outside `public/`.
+Requests for files under `public/` are answered by Ripht without starting PHP, for `GET` and `HEAD`. When the client accepts it, a precompressed sibling (`app.css.br`, `.gz` or `.zst`) is sent instead. Byte ranges and conditional requests work. Paths with a hidden part, like `/.env`, are refused, and so is a symlink that points outside `public/`. Any `.php` file under `public/`, in any letter case, runs as PHP, the way `clock.php` does, so keep uploaded files outside `public/`. A symlink is treated as the file it leads to: one to a PHP file runs, and one to a hidden file answers 403.
 
 ## Server-sent events
 

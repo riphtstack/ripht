@@ -122,9 +122,10 @@ pub enum ServeMode {
     /// Resolves the longest existing prefix of the request path, looks up
     /// `index.php` then `index.html` inside directories, passes remaining
     /// segments as `PATH_INFO`, runs any `.php` file, and serves everything else
-    /// as a static file without requiring a front controller. When [`ResolverConfig::router`] is set, the router runs
-    /// first for every request. Hidden-file, precompressed, range, and
-    /// conditional settings are ignored in this mode.
+    /// as a static file without requiring a front controller. When
+    /// [`ResolverConfig::router`] is set, the router runs first for every
+    /// request. Hidden-file, precompressed, range, and conditional settings are
+    /// ignored in this mode.
     ///
     /// Combined with [`SymlinkPolicy::Allow`], symlinks inside `public_root`
     /// are followed even when they point outside `public_root`, and one named
@@ -138,7 +139,9 @@ pub enum ServeMode {
 /// Policy for path segments that start with `.` (such as `/.env` or `/.git`).
 pub enum HiddenFiles {
     /// Reject with `403 Forbidden` any request that names a hidden path segment,
-    /// or whose symlinks lead through one inside `public_root`.
+    /// or that leads to a file or folder with a hidden segment in its path
+    /// inside `public_root`. A link to the [`ResolverConfig::entry`] script runs
+    /// it, wherever the script is.
     Deny,
     /// Allow hidden path segments inside `public_root`.
     Allow,
