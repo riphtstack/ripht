@@ -523,8 +523,9 @@ impl AppServer {
     /// File modifications (including metadata changes like `touch`, excluding
     /// plain reads) are debounced for 150 ms of quiet time (up to 1 second
     /// max), then every worker is replaced while keeping at least one old
-    /// worker serving until a replacement is ready. Roll errors are logged via
-    /// `tracing` and watching continues until shutdown.
+    /// worker serving until a replacement is ready. With one worker, requests
+    /// wait while it restarts. Roll errors are logged via `tracing` and
+    /// watching continues until shutdown.
     #[cfg(feature = "watch")]
     pub fn reload_on_change<P: Into<PathBuf>>(
         mut self,
