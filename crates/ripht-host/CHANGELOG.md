@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Removed
+
+- `ExtensionPreset`. List the extensions in `ExtensionInputs::baseline`.
+
 ## [0.4.0-beta.12] - 2026-12-27
 
 ### Changed
