@@ -40,6 +40,9 @@ pub enum RuntimeError {
     MissingStdout,
     /// Worker handshake exceeded its deadline.
     StartupTimeout,
+    /// The worker, or the template workers fork from, exited before its
+    /// handshake.
+    WorkerExitedBeforeReady(ExitStatus),
     /// Worker startup was canceled before the server began accepting traffic.
     StartupInterrupted,
     /// Worker reported a different static PHP runtime than requested.
@@ -85,8 +88,7 @@ pub enum RuntimeError {
     WorkerUnavailable,
     /// Worker stream ended before the required frame.
     UnexpectedEof,
-    /// A worker template ended while its workers served, and they ended with
-    /// it.
+    /// A worker template ended, and the workers it forked ended with it.
     WorkerTemplateLost,
     /// Axum server failed.
     Serve(std::io::Error),
@@ -173,6 +175,12 @@ impl std::fmt::Display for RuntimeError {
             Self::MissingStdin => formatter.write_str("spawned worker has no stdin pipe"),
             Self::MissingStdout => formatter.write_str("spawned worker has no stdout pipe"),
             Self::StartupTimeout => formatter.write_str("worker startup timed out"),
+            Self::WorkerExitedBeforeReady(status) => {
+                write!(
+                    formatter,
+                    "the worker exited before it was ready ({status})"
+                )
+            }
             Self::StartupInterrupted => formatter.write_str("worker startup interrupted"),
             Self::WorkerRuntimeMismatch { expected, actual } => write!(
                 formatter,

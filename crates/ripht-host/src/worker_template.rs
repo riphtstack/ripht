@@ -27,7 +27,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::process::inheritance::ChildDescriptors;
 use crate::runtime::{
-    RuntimeError, WorkerCommand, decode_frame, encode_frame, read_frame_bytes, write_frame_async,
+    EXIT_STATUS_WAIT, RuntimeError, WorkerCommand, decode_frame, encode_frame, exit_fields,
+    exited_before_ready, read_frame_bytes, write_frame_async,
 };
 use ripht_php_protocol::{
     FORK_DESCRIPTORS, ProtocolError, TemplateCommand, TemplateEvent, TemplateInit,
@@ -201,11 +202,16 @@ impl TemplateProcess {
         host.set_nonblocking(true)?;
         let (mut events, mut writer) = tokio::net::UnixStream::from_std(host)?.into_split();
 
-        write_frame_async(&mut writer, &TemplateInit::new(payload)).await?;
-        match ripht_php_protocol::decode_versioned_frame::<TemplateEvent>(
-            &read_frame_bytes(&mut events).await?,
-        )
-        .map_err(RuntimeError::from_wire_protocol)?
+        let answer = async {
+            write_frame_async(&mut writer, &TemplateInit::new(payload)).await?;
+            read_frame_bytes(&mut events).await
+        };
+        let answer = match answer.await {
+            Ok(answer) => answer,
+            Err(error) => return Err(exited_before_ready(error, child.wait()).await),
+        };
+        match ripht_php_protocol::decode_versioned_frame::<TemplateEvent>(&answer)
+            .map_err(RuntimeError::from_wire_protocol)?
         {
             TemplateEvent::Ready { .. } => {}
             TemplateEvent::StartupFailed {
@@ -261,7 +267,7 @@ impl TemplateProcess {
         {
             let mut state = lock(&self.state);
             if state.lost {
-                return Err(RuntimeError::UnexpectedEof);
+                return Err(RuntimeError::WorkerTemplateLost);
             }
             state.pending.insert((slot_id, generation), reply);
         }
@@ -273,8 +279,10 @@ impl TemplateProcess {
                 },
                 descriptors: vec![request_read.into(), response_write.into()],
             })
-            .map_err(|_| RuntimeError::UnexpectedEof)?;
-        let (pid, exit) = forked.await.map_err(|_| RuntimeError::UnexpectedEof)??;
+            .map_err(|_| RuntimeError::WorkerTemplateLost)?;
+        let (pid, exit) = forked
+            .await
+            .map_err(|_| RuntimeError::WorkerTemplateLost)??;
 
         Ok(ForkedLaunch {
             process: ForkedWorker {
@@ -464,6 +472,7 @@ async fn read_events(
     state: Arc<Mutex<TemplateState>>,
     losses: Arc<AtomicU64>,
 ) {
+    let pid = child.id();
     let mut exits: HashMap<NonZeroU32, watch::Sender<Option<ExitStatus>>> = HashMap::new();
 
     while let Ok(bytes) = read_frame_bytes(&mut events).await {
@@ -508,25 +517,34 @@ async fn read_events(
         state.lost = true;
         std::mem::take(&mut state.pending)
     };
+    // A template that closed its socket is exiting; one that broke the
+    // protocol is still running and is killed.
+    if tokio::time::timeout(EXIT_STATUS_WAIT, child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.start_kill();
+    }
+    let ended = child.wait().await;
     if !exits.is_empty() || !pending.is_empty() {
         losses.fetch_add(1, Ordering::SeqCst);
+        let (exit_code, signal) = ended.map_or((None, None), exit_fields);
         tracing::warn!(
             target: "ripht::worker",
             event = "worker.template_lost",
-            pid = child.id(),
+            pid,
+            exit_code,
+            signal,
             workers = exits.len(),
             "the worker template exited; its workers end with it and are replaced",
         );
     }
     for reply in pending.into_values() {
-        let _ = reply.send(Err(RuntimeError::UnexpectedEof));
+        let _ = reply.send(Err(RuntimeError::WorkerTemplateLost));
     }
     for exit in exits.into_values() {
         exit.send_replace(Some(template_lost_status()));
     }
-
-    let _ = child.start_kill();
-    let _ = child.wait().await;
 }
 
 /// Gives every command a template, one per distinct process the commands start.

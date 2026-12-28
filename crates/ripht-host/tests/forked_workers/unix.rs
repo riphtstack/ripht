@@ -339,6 +339,7 @@ async fn prove_forked_workers() -> Outcome {
     a_second_worker_finds_the_first_workers_scripts_cached(root.path()).await?;
     a_replacement_worker_compiles_nothing(root.path()).await?;
     exec_workers_are_the_hosts_children_and_forked_ones_are_not(root.path()).await?;
+    a_pool_whose_template_fails_answers_again_once_one_starts(root.path()).await?;
     a_kill_reaches_only_the_worker_it_names(root.path()).await?;
     a_lost_template_takes_its_workers_and_a_new_one_serves_new_code(root.path()).await?;
     workers_killed_while_compiling_leave_the_cache_whole(root.path()).await?;
@@ -456,6 +457,33 @@ async fn exec_workers_are_the_hosts_children_and_forked_ones_are_not(root: &Path
     );
 
     Ok(())
+}
+
+async fn a_pool_whose_template_fails_answers_again_once_one_starts(root: &Path) -> Outcome {
+    let refuse = root.join("refuse");
+    let served = Pool {
+        fail_while: Some(refuse.clone()),
+        ..Pool::forked(2)
+    }
+    .start(root)
+    .await?;
+    let before = served.idle_pids(&BTreeSet::new()).await?;
+    let template = parent(*before.first().ok_or("no worker")?)?;
+
+    std::fs::write(&refuse, "")?;
+    signal(template, libc::SIGKILL);
+    served
+        .wait_for_workers("two failed starts in each slot", |workers| {
+            workers.iter().all(|worker| worker.generation.get() >= 4)
+        })
+        .await?;
+    assert_eq!(served.get("/index.php").await?.0, 503);
+
+    std::fs::remove_file(&refuse)?;
+    served.idle_pids(&before).await?;
+    assert_eq!(served.get("/index.php").await?.0, 200);
+
+    served.stop().await
 }
 
 async fn a_kill_reaches_only_the_worker_it_names(root: &Path) -> Outcome {

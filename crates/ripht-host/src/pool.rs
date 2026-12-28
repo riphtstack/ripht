@@ -20,6 +20,10 @@ use crate::control::{
 use ripht_php_protocol::WorkerIdentity;
 
 const MAX_MEMORY_RECYCLES: u8 = 3;
+/// Pause before the second start of a slot that takes no request between
+/// starts. Each further start doubles it, up to [`MAX_RESTART_PAUSE`].
+const FIRST_RESTART_PAUSE: Duration = Duration::from_millis(100);
+const MAX_RESTART_PAUSE: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 /// Lifecycle state of one PHP worker slot in the pool.
@@ -38,7 +42,10 @@ pub enum WorkerState {
     Stopping,
     /// Worker process is still alive after a failed stop or spawn and cannot take requests.
     Unavailable,
-    /// No worker process is running in this slot and it will not restart.
+    /// No worker process is running; the host starts another after a pause,
+    /// because workers in this slot keep ending before they take a request.
+    Waiting,
+    /// No worker process is running in this slot and none is due to start.
     Dead,
 }
 
@@ -53,6 +60,7 @@ impl WorkerState {
             Self::Draining => "draining",
             Self::Stopping => "stopping",
             Self::Unavailable => "unavailable",
+            Self::Waiting => "waiting",
             Self::Dead => "dead",
         }
     }
@@ -87,12 +95,57 @@ struct WorkerSlot {
     host_recycle_pending: bool,
     memory_recycle_streak: u8,
     memory_recycle_triggered: bool,
+    /// Replacements started since this slot last took a request.
+    restarts: u32,
     /// Roll epoch the current generation was started in.
     epoch: u64,
     /// Set on a leased stale slot by a roll; consumed when its request completes.
     roll_pending: bool,
     /// The slot is dead because the memory circuit breaker retired it.
     retired: bool,
+}
+
+impl WorkerSlot {
+    /// Whether an admitted request can expect this slot to run it. A start
+    /// that follows a failed one doesn't count: requests would wait for as
+    /// long as the failure takes and still be refused.
+    fn is_serviceable(&self) -> bool {
+        match self.status.state {
+            WorkerState::Starting => self.restarts <= 1,
+            WorkerState::Idle | WorkerState::Leased | WorkerState::Stopping => true,
+            WorkerState::Draining
+            | WorkerState::Unavailable
+            | WorkerState::Waiting
+            | WorkerState::Dead => false,
+        }
+    }
+
+    /// Moves to the next generation: at once for the first replacement since
+    /// the slot last took a request, after a growing pause for later ones.
+    fn restart(&mut self) -> Result<ExitAction, PoolError> {
+        let generation = self
+            .status
+            .generation
+            .checked_add(1)
+            .ok_or(PoolError::GenerationExhausted)?;
+        let earlier = self.restarts;
+
+        self.status.generation = generation;
+        self.restarts = earlier.saturating_add(1);
+        self.retired = false;
+        if earlier == 0 {
+            self.status.state = WorkerState::Starting;
+            return Ok(ExitAction::Restart { generation });
+        }
+
+        self.status.state = WorkerState::Waiting;
+        Ok(ExitAction::Retry {
+            generation,
+            after: FIRST_RESTART_PAUSE
+                .saturating_mul(2_u32.saturating_pow(earlier - 1))
+                .min(MAX_RESTART_PAUSE),
+        })
+    }
 }
 
 /// How a roll left every slot once none is stale.
@@ -128,11 +181,6 @@ pub(crate) enum MemoryAction {
 pub(crate) enum ConfigurationFailureAction {
     Recycle,
     Deferred,
-}
-
-pub(crate) enum FailedSpawnOwnership {
-    Reaped,
-    Retained(Option<WorkerIdentity>),
 }
 
 /// One queued request waiting to be leased to an idle worker.
@@ -244,12 +292,21 @@ pub(crate) enum CompletionAction {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Whether the host should spawn a replacement after a worker process exits.
+/// Whether the host should spawn a replacement after a worker process exits or
+/// fails to start.
 pub(crate) enum ExitAction {
     /// Spawn a new worker process assigned `generation`.
     Restart {
         /// Next monotonic generation number for this slot.
         generation: NonZeroU64,
+    },
+    /// Spawn a new worker process assigned `generation` after a pause, during
+    /// which the slot is [`WorkerState::Waiting`].
+    Retry {
+        /// Next monotonic generation number for this slot.
+        generation: NonZeroU64,
+        /// The pause.
+        after: Duration,
     },
     /// Leave the slot [`WorkerState::Dead`] with no replacement.
     Stop,
@@ -341,6 +398,7 @@ impl<T> WorkerPool<T> {
                 host_recycle_pending: false,
                 memory_recycle_streak: 0,
                 memory_recycle_triggered: false,
+                restarts: 0,
                 epoch: 0,
                 roll_pending: false,
                 retired: false,
@@ -372,15 +430,7 @@ impl<T> WorkerPool<T> {
         let serviceable = self
             .slots
             .iter()
-            .filter(|slot| {
-                matches!(
-                    slot.status.state,
-                    WorkerState::Starting
-                        | WorkerState::Idle
-                        | WorkerState::Leased
-                        | WorkerState::Stopping
-                )
-            })
+            .filter(|slot| slot.is_serviceable())
             .count();
         let active = self
             .slots
@@ -465,6 +515,7 @@ impl<T> WorkerPool<T> {
         slot.status.state = WorkerState::Leased;
         slot.status.last_request_id = Some(request_id);
         slot.active_request = Some(request_id);
+        slot.restarts = 0;
 
         Ok(Some(Lease { worker, job }))
     }
@@ -599,12 +650,49 @@ impl<T> WorkerPool<T> {
         Ok(())
     }
 
+    /// Records a start that left no process behind and decides whether to
+    /// start another generation.
     pub(crate) fn start_failed(
         &mut self,
         slot_id: u32,
         generation: NonZeroU64,
-        ownership: FailedSpawnOwnership,
+    ) -> Result<ExitAction, PoolError> {
+        let may_retry = self.may_retry_starts();
+        let slot = self.failed_start(slot_id, generation)?;
+
+        if may_retry {
+            return slot.restart();
+        }
+        slot.status.state = WorkerState::Dead;
+
+        Ok(ExitAction::Stop)
+    }
+
+    /// Records a start whose process is still to be reaped.
+    pub(crate) fn retain_failed_start(
+        &mut self,
+        slot_id: u32,
+        generation: NonZeroU64,
+        identity: Option<WorkerIdentity>,
     ) -> Result<(), PoolError> {
+        let slot = self.failed_start(slot_id, generation)?;
+
+        if let Some(identity) = identity {
+            if identity.slot_id() != slot_id || identity.generation() != generation {
+                return Err(PoolError::InvalidWorkerIdentity);
+            }
+            slot.status.pid = Some(identity.pid().get());
+        }
+        slot.status.state = WorkerState::Unavailable;
+
+        Ok(())
+    }
+
+    fn failed_start(
+        &mut self,
+        slot_id: u32,
+        generation: NonZeroU64,
+    ) -> Result<&mut WorkerSlot, PoolError> {
         let slot = self.slot_mut(slot_id)?;
 
         if slot.status.generation != generation
@@ -614,18 +702,20 @@ impl<T> WorkerPool<T> {
             return Err(PoolError::InvalidState);
         }
 
-        match ownership {
-            FailedSpawnOwnership::Retained(identity) => {
-                if let Some(identity) = identity {
-                    if identity.slot_id() != slot_id || identity.generation() != generation {
-                        return Err(PoolError::InvalidWorkerIdentity);
-                    }
-                    slot.status.pid = Some(identity.pid().get());
-                }
-                slot.status.state = WorkerState::Unavailable;
-            }
-            FailedSpawnOwnership::Reaped => slot.status.state = WorkerState::Dead,
+        Ok(slot)
+    }
+
+    fn may_retry_starts(&self) -> bool {
+        self.control.snapshot().admits_work() && self.config.restart() != RestartPolicy::Never
+    }
+
+    /// Starts a waiting slot's next generation once its pause has ended.
+    pub(crate) fn start_waiting(&mut self, slot_id: u32) -> Result<(), PoolError> {
+        let slot = self.slot_mut(slot_id)?;
+        if slot.status.state != WorkerState::Waiting {
+            return Err(PoolError::InvalidState);
         }
+        slot.status.state = WorkerState::Starting;
 
         Ok(())
     }
@@ -652,19 +742,26 @@ impl<T> WorkerPool<T> {
         Ok(())
     }
 
+    /// Records the reaped process of a failed start and decides whether to
+    /// start another generation.
     pub(crate) fn failed_spawn_reaped(
         &mut self,
         slot_id: u32,
         generation: NonZeroU64,
-    ) -> Result<(), PoolError> {
+    ) -> Result<ExitAction, PoolError> {
+        let may_retry = self.may_retry_starts();
         let slot = self.slot_mut(slot_id)?;
         if slot.status.generation != generation || slot.status.state != WorkerState::Unavailable {
             return Err(PoolError::InvalidState);
         }
         slot.status.pid = None;
+
+        if may_retry {
+            return slot.restart();
+        }
         slot.status.state = WorkerState::Dead;
 
-        Ok(())
+        Ok(ExitAction::Stop)
     }
 
     pub(crate) fn stop_failed(&mut self, identity: WorkerIdentity) -> Result<(), PoolError> {
@@ -725,20 +822,11 @@ impl<T> WorkerPool<T> {
             };
 
         if should_restart {
-            slot.status.generation = NonZeroU64::new(
-                slot.status
-                    .generation
-                    .get()
-                    .checked_add(1)
-                    .ok_or(PoolError::GenerationExhausted)?,
-            )
-            .ok_or(PoolError::GenerationExhausted)?;
-            slot.status.state = WorkerState::Starting;
-            slot.retired = false;
+            if exit == WorkerExit::Recycled {
+                slot.restarts = 0;
+            }
 
-            Ok(ExitAction::Restart {
-                generation: slot.status.generation,
-            })
+            slot.restart()
         } else {
             slot.status.state = WorkerState::Dead;
             slot.retired = exit == WorkerExit::Retired;
@@ -761,8 +849,15 @@ impl<T> WorkerPool<T> {
         let snapshot = self.control.request_shutdown_at(request, origin)?;
 
         for slot in &mut self.slots {
-            if slot.status.state == WorkerState::Idle {
-                slot.status.state = WorkerState::Draining;
+            match slot.status.state {
+                WorkerState::Idle => slot.status.state = WorkerState::Draining,
+                WorkerState::Waiting => slot.status.state = WorkerState::Dead,
+                WorkerState::Starting
+                | WorkerState::Leased
+                | WorkerState::Draining
+                | WorkerState::Stopping
+                | WorkerState::Unavailable
+                | WorkerState::Dead => {}
             }
         }
 
@@ -1008,12 +1103,7 @@ impl<T> WorkerPool<T> {
         let serving = self
             .slots
             .iter()
-            .filter(|slot| {
-                !matches!(
-                    slot.status.state,
-                    WorkerState::Dead | WorkerState::Unavailable
-                )
-            })
+            .filter(|slot| slot.is_serviceable())
             .count();
 
         Some(budget.min(serving.saturating_sub(1).max(1)))
@@ -1127,15 +1217,7 @@ impl<T> WorkerPool<T> {
     }
 
     pub(crate) fn has_serviceable_workers(&self) -> bool {
-        self.slots.iter().any(|slot| {
-            matches!(
-                slot.status.state,
-                WorkerState::Starting
-                    | WorkerState::Idle
-                    | WorkerState::Leased
-                    | WorkerState::Stopping
-            )
-        })
+        self.slots.iter().any(WorkerSlot::is_serviceable)
     }
 
     pub(crate) fn unavailable_workers(&self) -> usize {
@@ -1144,7 +1226,7 @@ impl<T> WorkerPool<T> {
             .filter(|slot| {
                 matches!(
                     slot.status.state,
-                    WorkerState::Dead | WorkerState::Unavailable
+                    WorkerState::Dead | WorkerState::Unavailable | WorkerState::Waiting
                 )
             })
             .count()
@@ -1427,7 +1509,7 @@ mod tests {
                 .expect("recycle exit")
             {
                 ExitAction::Restart { generation } => generation,
-                ExitAction::Stop => panic!("recycle should restart"),
+                other => panic!("{other:?}: recycle should restart"),
             };
             identity = WorkerIdentity::new(0, next, NonZeroU32::new(42 + generation).expect("pid"));
             pool.mark_ready(identity).expect("replacement ready");
@@ -1478,7 +1560,7 @@ mod tests {
                 .expect("recycle exit");
             let next = match action {
                 ExitAction::Restart { generation } => generation,
-                ExitAction::Stop => panic!("recycle should restart"),
+                other => panic!("{other:?}: recycle should restart"),
             };
             identity = WorkerIdentity::new(0, next, NonZeroU32::new(42 + generation).expect("pid"));
             pool.mark_ready(identity).expect("replacement ready");
@@ -1548,7 +1630,7 @@ mod tests {
             .expect("recycle exit")
         {
             ExitAction::Restart { generation } => generation,
-            ExitAction::Stop => panic!("recycle should restart"),
+            other => panic!("{other:?}: recycle should restart"),
         };
         identity = WorkerIdentity::new(0, generation, NonZeroU32::new(43).expect("pid"));
         pool.mark_ready(identity).expect("replacement ready");
@@ -1584,7 +1666,7 @@ mod tests {
             .expect("clean exit")
         {
             ExitAction::Restart { generation } => generation,
-            ExitAction::Stop => panic!("always restart should replace the worker"),
+            other => panic!("{other:?}: always restart should replace the worker"),
         };
         let replacement = WorkerIdentity::new(0, generation, NonZeroU32::new(43).expect("pid"));
         pool.mark_ready(replacement).expect("replacement ready");
@@ -1798,15 +1880,11 @@ mod tests {
 
     #[test]
     fn failed_spawn_remains_owned_until_confirmed_reap() {
-        let mut pool = WorkerPool::<()>::from_fixed(config(10)).expect("fixed pool");
+        let mut pool = WorkerPool::<()>::from_fixed(never_restart_config()).expect("fixed pool");
         let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
 
-        pool.start_failed(
-            0,
-            NonZeroU64::MIN,
-            FailedSpawnOwnership::Retained(Some(identity)),
-        )
-        .expect("retained failed spawn");
+        pool.retain_failed_start(0, NonZeroU64::MIN, Some(identity))
+            .expect("retained failed spawn");
         assert!(pool.has_owned_workers());
         assert_eq!(
             pool.status().next().expect("slot").state,
@@ -1821,9 +1899,9 @@ mod tests {
 
     #[test]
     fn failed_spawn_without_pid_is_unavailable_until_confirmed_reap() {
-        let mut pool = WorkerPool::<()>::from_fixed(config(10)).expect("fixed pool");
+        let mut pool = WorkerPool::<()>::from_fixed(never_restart_config()).expect("fixed pool");
 
-        pool.start_failed(0, NonZeroU64::MIN, FailedSpawnOwnership::Retained(None))
+        pool.retain_failed_start(0, NonZeroU64::MIN, None)
             .expect("retained failed spawn without pid");
         let status = pool.status().next().expect("slot");
         assert_eq!(status.state, WorkerState::Unavailable);
@@ -1994,6 +2072,168 @@ mod tests {
             .expect("recycle mark");
 
         assert_eq!(pool.complete(identity, 7), Ok(CompletionAction::Retire));
+    }
+
+    /// Fails the start of `generation` and returns the action.
+    fn fail_start(pool: &mut WorkerPool<&'static str>, generation: u64) -> ExitAction {
+        pool.start_failed(0, NonZeroU64::new(generation).expect("generation"))
+            .expect("failed start")
+    }
+
+    fn restart(generation: u64) -> ExitAction {
+        ExitAction::Restart {
+            generation: NonZeroU64::new(generation).expect("generation"),
+        }
+    }
+
+    fn retry(generation: u64, after: Duration) -> ExitAction {
+        ExitAction::Retry {
+            generation: NonZeroU64::new(generation).expect("generation"),
+            after,
+        }
+    }
+
+    #[test]
+    fn failed_starts_double_the_pause_up_to_ten_seconds() {
+        let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
+        let identity = ready(&mut pool);
+        assert_eq!(
+            pool.worker_exited(identity, WorkerExit::Crash),
+            Ok(restart(2))
+        );
+
+        for (generation, pause) in
+            (2..).zip([100, 200, 400, 800, 1_600, 3_200, 6_400, 10_000, 10_000])
+        {
+            assert_eq!(
+                fail_start(&mut pool, generation),
+                retry(generation + 1, Duration::from_millis(pause))
+            );
+            assert_eq!(state(&pool, 0), WorkerState::Waiting);
+            pool.start_waiting(0).expect("start after the pause");
+            assert_eq!(state(&pool, 0), WorkerState::Starting);
+        }
+    }
+
+    #[test]
+    fn a_request_ends_the_pauses() {
+        let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
+        let identity = ready(&mut pool);
+        pool.worker_exited(identity, WorkerExit::Crash)
+            .expect("crash");
+        for generation in 2..5 {
+            fail_start(&mut pool, generation);
+            pool.start_waiting(0).expect("start after the pause");
+        }
+        let replacement = WorkerIdentity::new(
+            0,
+            NonZeroU64::new(5).expect("generation"),
+            NonZeroU32::new(43).expect("pid"),
+        );
+        pool.mark_ready(replacement).expect("replacement ready");
+        lease(&mut pool, 7);
+        pool.complete(replacement, 7).expect("completed request");
+
+        assert_eq!(
+            pool.worker_exited(replacement, WorkerExit::Crash),
+            Ok(restart(6))
+        );
+        assert_eq!(
+            fail_start(&mut pool, 6),
+            retry(7, Duration::from_millis(100))
+        );
+    }
+
+    #[test]
+    fn a_worker_that_crashes_before_any_request_pauses_like_a_failed_start() {
+        let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
+        let identity = ready(&mut pool);
+        pool.worker_exited(identity, WorkerExit::Crash)
+            .expect("crash");
+        let replacement = WorkerIdentity::new(
+            0,
+            NonZeroU64::new(2).expect("generation"),
+            NonZeroU32::new(43).expect("pid"),
+        );
+        pool.mark_ready(replacement).expect("replacement ready");
+
+        assert_eq!(
+            pool.worker_exited(replacement, WorkerExit::Crash),
+            Ok(retry(3, Duration::from_millis(100)))
+        );
+    }
+
+    #[test]
+    fn a_waiting_slot_neither_serves_nor_owns_a_process() {
+        let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
+        let identity = ready(&mut pool);
+        pool.worker_exited(identity, WorkerExit::Crash)
+            .expect("crash");
+        assert!(
+            pool.has_serviceable_workers(),
+            "requests wait for a crashed worker's first replacement"
+        );
+
+        fail_start(&mut pool, 2);
+
+        assert!(!pool.has_serviceable_workers());
+        assert!(!pool.has_owned_workers());
+        assert_eq!(pool.unavailable_workers(), 1);
+
+        pool.start_waiting(0).expect("start after the pause");
+
+        assert!(
+            !pool.has_serviceable_workers(),
+            "no request waits for a start that follows a failed one"
+        );
+        assert!(pool.has_owned_workers());
+    }
+
+    #[test]
+    fn a_shutdown_starts_no_waiting_slot() {
+        let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
+        let identity = ready(&mut pool);
+        pool.worker_exited(identity, WorkerExit::Crash)
+            .expect("crash");
+        fail_start(&mut pool, 2);
+
+        pool.request_shutdown_at(
+            ShutdownRequest::graceful().build().expect("shutdown"),
+            Instant::now(),
+        )
+        .expect("shutdown");
+
+        assert_eq!(state(&pool, 0), WorkerState::Dead);
+        assert_eq!(pool.start_waiting(0), Err(PoolError::InvalidState));
+    }
+
+    #[test]
+    fn a_failed_start_stays_dead_when_the_policy_never_restarts() {
+        let config = config_builder(10)
+            .restart(RestartPolicy::Never)
+            .build()
+            .expect("pool config");
+        let mut pool = WorkerPool::<&'static str>::from_fixed(config).expect("fixed pool");
+
+        assert_eq!(fail_start(&mut pool, 1), ExitAction::Stop);
+        assert_eq!(state(&pool, 0), WorkerState::Dead);
+    }
+
+    #[test]
+    fn a_failed_start_pauses_once_its_process_is_reaped() {
+        let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
+        let identity = ready(&mut pool);
+        pool.worker_exited(identity, WorkerExit::Crash)
+            .expect("crash");
+        let generation = NonZeroU64::new(2).expect("generation");
+
+        pool.retain_failed_start(0, generation, None)
+            .expect("retained failed start");
+        assert_eq!(state(&pool, 0), WorkerState::Unavailable);
+        assert_eq!(
+            pool.failed_spawn_reaped(0, generation),
+            Ok(retry(3, Duration::from_millis(100)))
+        );
     }
 
     fn roll_pool(

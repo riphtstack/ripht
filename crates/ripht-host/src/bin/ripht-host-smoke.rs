@@ -273,6 +273,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::thread::sleep(std::time::Duration::from_secs(60));
     }
 
+    if mode == "refusable"
+        && marker
+            .as_ref()
+            .is_some_and(|marker| std::path::Path::new(&format!("{marker}.refuse")).exists())
+    {
+        std::process::exit(3);
+    }
+
     if mode == "truncated-ready" {
         let (_, mut output) = frame_streams()?;
         output.write_all(&16_u32.to_be_bytes())?;

@@ -1,10 +1,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use std::process::ExitStatus;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
+use tracing_subscriber::prelude::*;
 
 use super::{
     ControlCommand, FailureLedger, FailureSubject, OperationAllocator, OperationId,
@@ -20,7 +22,7 @@ use crate::host::{
     ShutdownCompletion, ShutdownOutcome, Work,
 };
 use crate::host_call::HostCalls;
-use crate::pool::{CompletionAction, ExitAction, FailedSpawnOwnership, Job, Lease, WorkerPool};
+use crate::pool::{CompletionAction, ExitAction, Job, Lease, WorkerPool};
 use crate::runtime::RuntimeError;
 use crate::status::HostSnapshotPublication;
 use crate::stream::StreamHub;
@@ -68,6 +70,13 @@ fn published_phase(status: &watch::Receiver<HostSnapshotPublication>) -> Option<
 
 fn immediate_stop_deadline() -> watch::Receiver<tokio::time::Instant> {
     watch::channel(tokio::time::Instant::now()).1
+}
+
+fn exit_status(code: u8) -> ExitStatus {
+    #[cfg(unix)]
+    return std::os::unix::process::ExitStatusExt::from_raw(i32::from(code) << 8);
+    #[cfg(windows)]
+    return std::os::windows::process::ExitStatusExt::from_raw(u32::from(code));
 }
 
 fn stop_record(intent: StopIntent) -> StopRecord {
@@ -242,7 +251,8 @@ async fn failed_final_trace_sync_removes_a_starting_worker_from_service() {
             operation,
             slot_id: 0,
             generation: NonZeroU64::MIN,
-            dispatched: true,
+            due: None,
+            sent: Some(tokio::time::Instant::now()),
             epoch: 0,
         },
     );
@@ -253,9 +263,8 @@ async fn failed_final_trace_sync_removes_a_starting_worker_from_service() {
         )
         .expect("trace configuration"),
     );
-    let (closed, receiver) = mpsc::channel(1);
-    drop(receiver);
-    runtime.slots.insert(0, closed);
+    let (slot, mut commands) = mpsc::channel(1);
+    runtime.slots.insert(0, slot);
 
     runtime
         .handle_slot_event(SlotEvent::Spawned {
@@ -271,7 +280,10 @@ async fn failed_final_trace_sync_removes_a_starting_worker_from_service() {
     assert_eq!(status.state, WorkerState::Unavailable);
     assert_eq!(status.pid, Some(identity.pid().get()));
     assert!(!runtime.pending_spawns.contains_key(&0));
-    assert!(!runtime.slots.contains_key(&0));
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(SlotCommand::Stop { expected, exit: WorkerExit::Crash, .. }) if expected == identity
+    ));
 }
 
 #[cfg(unix)]
@@ -1617,7 +1629,8 @@ async fn stale_spawn_rejection_never_mutates_replacement() {
         operation: OperationId(2),
         slot_id: 0,
         generation,
-        dispatched: true,
+        due: None,
+        sent: Some(tokio::time::Instant::now()),
         epoch: 0,
     };
     let mut pending_spawns = BTreeMap::from([(0, pending)]);
@@ -1683,7 +1696,8 @@ async fn matching_spawn_rejection_preserves_and_reconciles_actual_child() {
         operation: OperationId(1),
         slot_id: 0,
         generation,
-        dispatched: true,
+        due: None,
+        sent: Some(tokio::time::Instant::now()),
         epoch: 0,
     };
     let mut pending_spawns = BTreeMap::from([(0, intent)]);
@@ -1752,7 +1766,8 @@ async fn matching_spawn_rejection_reconciles_different_live_generation() {
         operation: OperationId(1),
         slot_id: 0,
         generation,
-        dispatched: true,
+        due: None,
+        sent: Some(tokio::time::Instant::now()),
         epoch: 0,
     };
     let pending_spawns = BTreeMap::from([(0, intent)]);
@@ -1798,6 +1813,7 @@ async fn matching_spawn_rejection_reconciles_different_live_generation() {
         .handle_slot_event(SlotEvent::Exited {
             identity: actual,
             exit: WorkerExit::Crash,
+            status: exit_status(1),
         })
         .await;
     runtime.maintain_runtime().await;
@@ -1850,6 +1866,7 @@ async fn confirmed_exact_exit_resolves_prior_stop_failure() {
         SlotEvent::Exited {
             identity,
             exit: WorkerExit::Crash,
+            status: exit_status(1),
         },
         SlotEventContext {
             pool: &mut pool,
@@ -1889,6 +1906,7 @@ async fn exact_worker_exit_fact_precedes_the_resulting_status_fact() {
         .handle_slot_event(SlotEvent::Exited {
             identity,
             exit: WorkerExit::Crash,
+            status: exit_status(1),
         })
         .await;
     publish_status_if_changed(
@@ -1924,7 +1942,7 @@ fn cleanup_worker_exit_fact_precedes_the_resulting_status_fact() {
         fact_channel(NonZeroUsize::new(8).expect("fact capacity")).expect("test fact channel");
     runtime.facts = facts;
 
-    runtime.reconcile_slot_exit(0, Some(identity), Some(identity.generation()));
+    runtime.reconcile_slot_exit(0, Some(identity), Some(identity.generation()), None);
     publish_status_if_changed(
         &runtime.status_tx,
         &runtime.facts,
@@ -1959,7 +1977,7 @@ async fn failed_spawn_cleanup_success_resolves_only_its_operation() {
         .build()
         .expect("pool config");
     let mut pool = WorkerPool::<Work<()>>::from_fixed(config).expect("fixed pool");
-    pool.start_failed(0, NonZeroU64::MIN, FailedSpawnOwnership::Retained(None))
+    pool.retain_failed_start(0, NonZeroU64::MIN, None)
         .expect("retained failed spawn");
     let slots = BTreeMap::new();
     let mut stopping = BTreeMap::new();
@@ -2168,7 +2186,8 @@ async fn full_spawn_channel_remains_pending_until_capacity_returns() {
         operation: OperationId(1),
         slot_id: 0,
         generation,
-        dispatched: false,
+        due: None,
+        sent: None,
         epoch: 0,
     };
     let mut pending = BTreeMap::from([(0, intent)]);
@@ -2180,8 +2199,9 @@ async fn full_spawn_channel_remains_pending_until_capacity_returns() {
         &mut pending,
         None,
         &TracedSlots::new(&BTreeMap::new()),
+        &mut OperationAllocator::default(),
     );
-    assert!(!pending.get(&0).expect("pending spawn").dispatched);
+    assert_eq!(pending.get(&0).expect("pending spawn").sent, None);
     receiver.recv().await.expect("filled command");
     flush_pending_spawns(
         &mut pool,
@@ -2190,9 +2210,10 @@ async fn full_spawn_channel_remains_pending_until_capacity_returns() {
         &mut pending,
         None,
         &TracedSlots::new(&BTreeMap::new()),
+        &mut OperationAllocator::default(),
     );
 
-    assert!(pending.get(&0).expect("in-flight spawn").dispatched);
+    assert!(pending.get(&0).expect("in-flight spawn").sent.is_some());
     assert!(matches!(
         receiver.recv().await,
         Some(SlotCommand::Spawn {
@@ -2200,6 +2221,192 @@ async fn full_spawn_channel_remains_pending_until_capacity_returns() {
             trace_configuration: None,
         }) if actual.operation == intent.operation && actual.generation == generation
     ));
+}
+
+/// A runtime whose only worker crashed and whose first replacement was sent to
+/// the returned mailbox.
+async fn crashed_runtime() -> (
+    SupervisorRuntime<(), ()>,
+    DeadlineSenders,
+    mpsc::Receiver<SlotCommand<()>>,
+) {
+    let config = test_config_builder()
+        .restart(RestartPolicy::OnCrash)
+        .build()
+        .expect("pool config");
+    let mut pool = WorkerPool::<Work<()>>::from_fixed(config.clone()).expect("fixed pool");
+    let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
+    pool.mark_ready(identity).expect("ready worker");
+    let (mut runtime, senders) = deadline_runtime(config, pool);
+    let (slot, commands) = mpsc::channel(1);
+    runtime.slots.insert(0, slot);
+    runtime
+        .handle_slot_event(SlotEvent::Exited {
+            identity,
+            exit: WorkerExit::Crash,
+            status: exit_status(42),
+        })
+        .await;
+    runtime.maintain_runtime().await;
+
+    (runtime, senders, commands)
+}
+
+/// Takes the spawn the slot was sent, or `None` when it was sent nothing.
+fn sent_spawn(commands: &mut mpsc::Receiver<SlotCommand<()>>) -> Option<SpawnIntent> {
+    match commands.try_recv() {
+        Ok(SlotCommand::Spawn { intent, .. }) => Some(intent),
+        Ok(_) => panic!("the slot was sent something other than a spawn"),
+        Err(_) => None,
+    }
+}
+
+async fn fail_spawn(runtime: &mut SupervisorRuntime<(), ()>, spawn: SpawnIntent) {
+    runtime
+        .handle_slot_event(SlotEvent::SpawnFailed {
+            operation: spawn.operation,
+            slot_id: spawn.slot_id,
+            generation: spawn.generation,
+            error: RuntimeError::WorkerExitedBeforeReady(exit_status(3)),
+            child_retained: false,
+            retained: None,
+        })
+        .await;
+    runtime.maintain_runtime().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_start_is_tried_again_after_a_growing_pause() {
+    let (mut runtime, _senders, mut commands) = crashed_runtime().await;
+    let mut spawn = sent_spawn(&mut commands).expect("first replacement");
+
+    for pause in [100, 200, 400].map(Duration::from_millis) {
+        fail_spawn(&mut runtime, spawn).await;
+        assert_eq!(
+            sent_spawn(&mut commands).map(|spawn| spawn.generation),
+            None
+        );
+        assert_eq!(
+            runtime.next_deadline(),
+            Some(tokio::time::Instant::now() + pause)
+        );
+
+        tokio::time::advance(pause).await;
+        runtime.maintain_runtime().await;
+        let retry = sent_spawn(&mut commands).expect("another start");
+        assert_eq!(retry.generation.get(), spawn.generation.get() + 1);
+        assert_eq!(
+            runtime.pool.status().next().expect("slot").state,
+            WorkerState::Starting
+        );
+        spawn = retry;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shutdown_ends_the_pause_before_a_start_without_a_failure() {
+    let (mut runtime, _senders, mut commands) = crashed_runtime().await;
+    let spawn = sent_spawn(&mut commands).expect("first replacement");
+    fail_spawn(&mut runtime, spawn).await;
+
+    runtime
+        .transition_shutdown(ShutdownRequest::graceful().build().expect("shutdown"))
+        .expect("shutdown accepted");
+    runtime.maintain_runtime().await;
+
+    assert!(matches!(
+        runtime.completed_shutdown,
+        Some(ShutdownCompletion::Success(_))
+    ));
+    assert_eq!(
+        sent_spawn(&mut commands).map(|spawn| spawn.generation),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_failed_start_reaped_as_its_slot_ends_is_no_stop_failure() {
+    let (mut runtime, _senders, mut commands) = crashed_runtime().await;
+    let spawn = sent_spawn(&mut commands).expect("first replacement");
+    runtime
+        .handle_slot_event(SlotEvent::SpawnFailed {
+            operation: spawn.operation,
+            slot_id: 0,
+            generation: spawn.generation,
+            error: RuntimeError::StartupTimeout,
+            child_retained: true,
+            retained: None,
+        })
+        .await;
+    assert!(!runtime.stop_failures.is_empty());
+
+    runtime.reconcile_slot_exit(0, None, Some(spawn.generation), None);
+
+    assert!(runtime.stop_failures.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_exit_and_failed_start_is_logged_with_its_exit_code() {
+    let logged = LoggedEvents::default();
+    let _guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(logged.clone()));
+    let (mut runtime, _senders, mut commands) = crashed_runtime().await;
+    let spawn = sent_spawn(&mut commands).expect("first replacement");
+    fail_spawn(&mut runtime, spawn).await;
+
+    assert_eq!(
+        logged.lines(),
+        [
+            "WARN ripht::worker worker 0 exited event=worker.exited slot_id=0 generation=1 pid=1 exit_code=42",
+            "WARN ripht::worker worker 0 failed to start: the worker exited before it was ready (exit status: 3) \
+             event=worker.start_failed slot_id=0 generation=2 exit_code=3 retry_in_ms=100",
+        ]
+    );
+}
+
+/// The worker events logged while it is the subscriber, one line each.
+#[derive(Clone, Default)]
+struct LoggedEvents(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl LoggedEvents {
+    fn lines(&self) -> Vec<String> {
+        self.0.lock().expect("logged events").clone()
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LoggedEvents {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        let mut line = LoggedLine::default();
+        event.record(&mut line);
+        let metadata = event.metadata();
+        self.0.lock().expect("logged events").push(format!(
+            "{} {} {}{}",
+            metadata.level(),
+            metadata.target(),
+            line.message,
+            line.fields
+        ));
+    }
+}
+
+#[derive(Default)]
+struct LoggedLine {
+    message: String,
+    fields: String,
+}
+
+impl tracing::field::Visit for LoggedLine {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.message = format!("{value:?}");
+        } else {
+            self.fields += &format!(" {}={value:?}", field.name());
+        }
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.fields += &format!(" {}={value}", field.name());
+    }
 }
 
 #[tokio::test]
@@ -2555,7 +2762,7 @@ async fn a_recycle_request_finishing_stops_the_worker_and_reports_the_recycle_ex
             identity,
             request_id: 7,
             result: Ok(()),
-            child_live: true,
+            status: None,
             completion,
             observer: None,
         })
@@ -2582,7 +2789,7 @@ async fn a_recycle_request_finishing_stops_the_worker_and_reports_the_recycle_ex
             identity,
             exit,
             result: Ok(()),
-            child_live: false,
+            status: Some(exit_status(0)),
         })
         .await;
 

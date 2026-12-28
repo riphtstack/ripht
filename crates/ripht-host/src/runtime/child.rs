@@ -98,7 +98,8 @@ pub(crate) struct ChildWorker {
     pub(super) input: WorkerInputWriter,
     pub(super) input_owner: Option<tokio::task::JoinHandle<()>>,
     pub(super) stdout: WorkerStdout,
-    pub(super) live: bool,
+    /// How the process ended; `None` until it is reaped.
+    pub(super) exit_status: Option<ExitStatus>,
     pub(super) process_faults: ProcessFaults,
     pub(super) descendants: WorkerDescendants,
     pub(super) trace_state: Arc<Mutex<Option<u64>>>,
@@ -545,7 +546,7 @@ impl ChildWorker {
             input,
             input_owner: Some(input_owner),
             stdout: Box::new(stdout),
-            live: true,
+            exit_status: None,
             process_faults: command.process_faults.clone(),
             descendants,
             trace_state,
@@ -726,7 +727,7 @@ impl ChildWorker {
         mut cancelled: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
     ) -> Result<Self, Box<SpawnFailure>> {
         let Launch {
-            child,
+            mut child,
             mut stdin,
             mut stdout,
             init,
@@ -777,6 +778,8 @@ impl ChildWorker {
                 if let Some(expected) = expected_identity {
                     read_descendants(&mut descendants, expected.pid()).await;
                 }
+                let error =
+                    exited_before_ready(error, command.process_faults.wait(&mut child)).await;
 
                 return Err(Box::new(SpawnFailure {
                     error,
@@ -807,7 +810,7 @@ impl ChildWorker {
             input,
             input_owner: Some(input_owner),
             stdout,
-            live: true,
+            exit_status: None,
             process_faults: command.process_faults.clone(),
             descendants,
             trace_state,
@@ -842,13 +845,18 @@ impl ChildWorker {
 
     /// Reports whether this exact child still requires termination or reaping.
     pub(crate) fn is_live(&self) -> bool {
-        self.live
+        self.exit_status.is_none()
+    }
+
+    /// How the process ended; `None` until it is reaped.
+    pub(crate) fn exit_status(&self) -> Option<ExitStatus> {
+        self.exit_status
     }
 
     /// Reports whether this worker's process tree has gone unread long enough
     /// to be worth another census.
     pub(crate) fn is_descendant_read_due(&self) -> bool {
-        self.live && self.descendants.is_read_due(tokio::time::Instant::now())
+        self.is_live() && self.descendants.is_read_due(tokio::time::Instant::now())
     }
 
     /// Re-reads this worker's process tree without stalling the reactor.
@@ -1070,7 +1078,7 @@ impl ChildWorker {
 
     /// Records the first observed exit of this child.
     fn exited(&mut self, status: ExitStatus) {
-        if self.live && status.code() == Some(PHP_HARD_MEMORY_LIMIT_EXIT) {
+        if self.is_live() && status.code() == Some(PHP_HARD_MEMORY_LIMIT_EXIT) {
             tracing::warn!(
                 target: "ripht::worker",
                 event = "worker.hard_memory_limit",
@@ -1080,7 +1088,7 @@ impl ChildWorker {
                  (memory_hard_limit_percent) reports; it is replaced like any crashed worker",
             );
         }
-        self.live = false;
+        self.exit_status = Some(status);
     }
 
     /// Stops and reaps this exact child, escalating after the grace period.
@@ -1095,14 +1103,10 @@ impl ChildWorker {
         &mut self,
         mut deadline: watch::Receiver<tokio::time::Instant>,
     ) -> Result<ExitStatus, RuntimeError> {
-        if !self.live {
+        if let Some(status) = self.exit_status {
             self.close_input().await;
 
-            return self
-                .process_faults
-                .wait(&mut self.child)
-                .await
-                .map_err(RuntimeError::from);
+            return Ok(status);
         }
 
         // Last call for the process tree. The worker is still running here, and
@@ -1178,7 +1182,7 @@ impl ChildWorker {
     }
 
     async fn kill_and_reap(&mut self) -> Result<(), RuntimeError> {
-        if self.live {
+        if self.is_live() {
             self.read_descendants_before_teardown();
 
             if let Some(status) = self.process_faults.try_wait(&mut self.child)? {

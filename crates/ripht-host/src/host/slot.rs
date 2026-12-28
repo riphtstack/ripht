@@ -9,6 +9,7 @@ use std::any::Any;
 use std::future::Future;
 use std::num::NonZeroU64;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::process::ExitStatus;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -60,7 +61,8 @@ pub(super) enum SlotEvent<P> {
         identity: WorkerIdentity,
         request_id: u64,
         result: Result<(), RuntimeError>,
-        child_live: bool,
+        /// How the process ended; `None` while it runs.
+        status: Option<ExitStatus>,
         completion: oneshot::Sender<Result<(), RuntimeError>>,
         observer: Option<AccessObserver>,
     },
@@ -95,11 +97,13 @@ pub(super) enum SlotEvent<P> {
         identity: WorkerIdentity,
         exit: WorkerExit,
         result: Result<(), RuntimeError>,
-        child_live: bool,
+        /// How the process ended; `None` while it runs.
+        status: Option<ExitStatus>,
     },
     Exited {
         identity: WorkerIdentity,
         exit: WorkerExit,
+        status: ExitStatus,
     },
     StopRejected {
         operation: OperationId,
@@ -159,6 +163,8 @@ pub(super) struct SlotExit {
     pub(super) slot_id: u32,
     pub(super) identity: Option<WorkerIdentity>,
     pub(super) generation: Option<NonZeroU64>,
+    /// How the slot's process ended; `None` without a reaped worker.
+    pub(super) status: Option<ExitStatus>,
     pub(super) retained: Option<OwnedChild>,
     pub(super) cleanup: Result<(), RuntimeError>,
     pub(super) actor_failure: Option<String>,
@@ -190,7 +196,7 @@ struct SlotActor<I, P> {
 
 enum SlotWake<P> {
     Command(Option<SlotCommand<P>>),
-    ChildExited(Result<std::process::ExitStatus, RuntimeError>),
+    ChildExited(Result<ExitStatus, RuntimeError>),
     RetryChildWait,
 }
 
@@ -390,8 +396,8 @@ where
                 },
             )
             .await;
-        let child_live = current.is_live();
-        if !child_live {
+        let status = current.exit_status();
+        if status.is_some() {
             *child = None;
             self.clear_child_retry_state();
         }
@@ -400,7 +406,7 @@ where
                 identity,
                 request_id,
                 result,
-                child_live,
+                status,
                 completion,
                 observer: observer.into_observer(),
             })
@@ -500,7 +506,12 @@ where
                 .await
             }
             Err(failure) => {
-                let (error, retained_child) = failure.into_parts();
+                let (error, mut retained_child) = failure.into_parts();
+                if let Some(failed) = &mut retained_child
+                    && failed.stop().await.is_ok()
+                {
+                    retained_child = None;
+                }
                 let retained = retained_child.as_ref().and_then(FailedSpawnChild::identity);
                 let child_retained = retained_child.is_some();
                 if let Some(retained_child) = retained_child {
@@ -575,8 +586,8 @@ where
         }
         let identity = current.identity();
         let result = current.stop_until(deadline).await.map(|_| ());
-        let child_live = current.is_live();
-        if !child_live {
+        let status = current.exit_status();
+        if status.is_some() {
             *child = None;
             self.clear_child_retry_state();
         } else if result.is_err() {
@@ -587,7 +598,7 @@ where
             identity,
             exit,
             result,
-            child_live,
+            status,
         })
         .await
     }
@@ -622,7 +633,7 @@ where
 
     async fn handle_child_exit(
         &mut self,
-        result: Result<std::process::ExitStatus, RuntimeError>,
+        result: Result<ExitStatus, RuntimeError>,
         child: &mut Option<OwnedChild>,
     ) -> SlotFlow {
         let Some(OwnedChild::Ready(current)) = child.as_mut() else {
@@ -638,12 +649,17 @@ where
                 };
                 *child = None;
                 self.clear_child_retry_state();
-                self.send(SlotEvent::Exited { identity, exit }).await
+                self.send(SlotEvent::Exited {
+                    identity,
+                    exit,
+                    status,
+                })
+                .await
             }
             Err(operation) => {
                 let cleanup = current.stop(Duration::ZERO).await.map(|_| ());
-                let child_live = current.is_live();
-                if !child_live {
+                let status = current.exit_status();
+                if status.is_some() {
                     *child = None;
                     self.clear_child_retry_state();
                 } else {
@@ -662,7 +678,7 @@ where
                     identity,
                     exit: WorkerExit::Crash,
                     result,
-                    child_live,
+                    status,
                 })
                 .await
             }
@@ -696,6 +712,10 @@ pub(super) async fn finish_slot(
     } else {
         Ok(())
     };
+    let status = match child {
+        Some(OwnedChild::Ready(worker)) => worker.exit_status(),
+        Some(OwnedChild::Failed { .. }) | None => None,
+    };
     let retained = if cleanup.is_err() { child.take() } else { None };
     if cleanup.is_ok() {
         child.take();
@@ -704,6 +724,7 @@ pub(super) async fn finish_slot(
         slot_id,
         identity,
         generation,
+        status,
         retained,
         cleanup,
         actor_failure,

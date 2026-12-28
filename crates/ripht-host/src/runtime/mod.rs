@@ -302,6 +302,46 @@ pub(crate) async fn read_frame_bytes<R: AsyncRead + Unpin>(
     Ok(bytes)
 }
 
+/// How long a start that failed on a closed stream waits for the status of a
+/// process that is exiting.
+pub(crate) const EXIT_STATUS_WAIT: Duration = Duration::from_secs(1);
+
+/// Replaces the `error` of a start whose stream closed with how the process
+/// ended, when it ends within [`EXIT_STATUS_WAIT`].
+pub(crate) async fn exited_before_ready(
+    error: RuntimeError,
+    exit: impl Future<Output = std::io::Result<ExitStatus>>,
+) -> RuntimeError {
+    let stream_closed = match &error {
+        RuntimeError::UnexpectedEof => true,
+        RuntimeError::Io(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionReset
+        ),
+        _ => false,
+    };
+    if !stream_closed {
+        return error;
+    }
+
+    match tokio::time::timeout(EXIT_STATUS_WAIT, exit).await {
+        Ok(Ok(status)) => RuntimeError::WorkerExitedBeforeReady(status),
+        Ok(Err(_)) | Err(_) => error,
+    }
+}
+
+/// The exit code and the signal that ended a process, for its log line.
+pub(crate) fn exit_fields(status: ExitStatus) -> (Option<i32>, Option<i32>) {
+    #[cfg(unix)]
+    let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+    #[cfg(windows)]
+    let signal = None;
+
+    (status.code(), signal)
+}
+
 /// Reads a worker's handshake, or the startup failure the `expected` worker
 /// sent in its place.
 async fn read_handshake<R: AsyncRead + Unpin>(

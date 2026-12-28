@@ -1017,11 +1017,12 @@ where
         if !snapshot.admits_work() {
             return Err(RuntimeError::Admission(crate::AdmissionError::Draining));
         }
-        if snapshot
-            .workers()
-            .iter()
-            .all(|worker| matches!(worker.state, WorkerState::Dead | WorkerState::Unavailable))
-        {
+        if snapshot.workers().iter().all(|worker| {
+            matches!(
+                worker.state,
+                WorkerState::Dead | WorkerState::Unavailable | WorkerState::Waiting
+            )
+        }) {
             return Err(RuntimeError::WorkerUnavailable);
         }
         reserve_admission(&self.capacity, self.request_timeout)

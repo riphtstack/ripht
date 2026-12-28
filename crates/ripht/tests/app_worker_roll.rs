@@ -391,7 +391,6 @@ async fn a_failed_replacement_ends_the_roll_and_the_old_workers_answer(root: &Pa
     fs::write(&refuse, "")?;
 
     let rolled = control.roll_workers(RollRequest::default()).await;
-    fs::remove_file(&refuse)?;
 
     let Err(RollError::ReplacementFailed {
         slot: Some(slot), ..
@@ -406,13 +405,16 @@ async fn a_failed_replacement_ends_the_roll_and_the_old_workers_answer(root: &Pa
             "{reply:?} came from an old worker"
         );
     }
-    wait_for_workers(&control, "the failed replacement to be reaped", |workers| {
-        workers[slot as usize].state == WorkerState::Dead
+    fs::remove_file(&refuse)?;
+    let healed = wait_for_workers(&control, "a replacement in the failed slot", |workers| {
+        workers[slot as usize].state == WorkerState::Idle
     })
     .await?;
-    let survivors = pids(&workers(&control)?);
-    assert_eq!(survivors.len(), 2, "one slot failed, two old workers stay");
-    assert!(survivors.is_subset(&before));
+    assert_eq!(
+        pids(&healed).intersection(&before).count(),
+        2,
+        "the other two workers were not replaced"
+    );
 
     server.shutdown(ShutdownRequest::forced(None)).await?;
     Ok(())

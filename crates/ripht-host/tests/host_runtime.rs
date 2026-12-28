@@ -974,36 +974,6 @@ async fn queued_deadline_expires_without_leasing_replacement() {
 }
 
 #[tokio::test]
-async fn failed_replacement_refuses_new_work() {
-    let temp = TempDir::new().expect("tempdir");
-    let marker = temp.path().join("pids");
-    let runtime = HostRuntime::start(
-        config(1, 1, 10, Duration::from_secs(1), Duration::from_millis(500)),
-        vec![command("hang-replacement", &marker)],
-        init("failed replacement"),
-        resolver(&temp),
-    )
-    .await
-    .expect("runtime");
-
-    assert!(
-        runtime
-            .dispatch("/crash".to_string(), TextAdapter::new())
-            .await
-            .is_err()
-    );
-    wait_for_generation_or_dead(&runtime, 2).await;
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    let result = runtime
-        .dispatch("/after-failure".to_string(), TextAdapter::new())
-        .await;
-
-    assert!(matches!(result, Err(RuntimeError::WorkerUnavailable)));
-    stop(&runtime).await;
-    assert_all_reaped(&marker);
-}
-
-#[tokio::test]
 async fn dropping_final_handle_eventually_reaps_children() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
@@ -1025,6 +995,57 @@ async fn dropping_final_handle_eventually_reaps_children() {
     })
     .await
     .expect("drop cleanup deadline");
+}
+
+#[tokio::test]
+async fn a_pool_whose_replacements_fail_answers_again_once_one_starts() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let refuse = PathBuf::from(format!("{}.refuse", marker.display()));
+    let runtime = HostRuntime::start(
+        config(1, 4, 10, Duration::from_secs(30), Duration::from_secs(10)),
+        vec![command("refusable", &marker)],
+        init("refused replacements"),
+        resolver(&temp),
+    )
+    .await
+    .expect("runtime");
+
+    std::fs::write(&refuse, "").expect("refuse signal");
+    assert!(
+        runtime
+            .dispatch("/crash".to_string(), TextAdapter::new())
+            .await
+            .is_err()
+    );
+    wait_for_workers(&runtime, "three failed replacements", |_| {
+        marker_pids(&marker).len() >= 4
+    })
+    .await;
+    let refused = tokio::time::timeout(
+        Duration::from_secs(10),
+        runtime.dispatch("/while-down".to_string(), TextAdapter::new()),
+    )
+    .await
+    .expect("a prompt refusal");
+    assert!(
+        matches!(refused, Err(RuntimeError::WorkerUnavailable)),
+        "{refused:?}"
+    );
+
+    std::fs::remove_file(&refuse).expect("lift the refusal");
+    wait_for_workers(&runtime, "a replacement", |workers| {
+        workers[0].state == WorkerState::Idle
+    })
+    .await;
+    assert!(
+        runtime
+            .dispatch("/after".to_string(), TextAdapter::new())
+            .await
+            .is_ok()
+    );
+    stop(&runtime).await;
+    assert_all_reaped(&marker);
 }
 
 async fn start_holding(
@@ -1264,11 +1285,6 @@ async fn a_failed_replacement_ends_the_roll_and_the_other_workers_keep_serving()
             .map_err(|error| error.to_string()),
         Ok(())
     );
-    // The hung replacement is reaped before shutdown can report success.
-    wait_for_workers(&runtime, "the failed replacement to be reaped", |workers| {
-        workers[0].state == WorkerState::Dead
-    })
-    .await;
     stop(&runtime).await;
     for marker in &markers {
         assert_all_reaped(marker);

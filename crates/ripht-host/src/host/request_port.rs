@@ -388,7 +388,7 @@ fn status_facts(snapshot: &HostSnapshot) -> HostStatusFacts {
 
     for worker in snapshot.workers() {
         let count = match worker.state {
-            WorkerState::Starting => &mut workers.starting,
+            WorkerState::Starting | WorkerState::Waiting => &mut workers.starting,
             WorkerState::Idle => &mut workers.idle,
             WorkerState::Leased => &mut workers.leased,
             WorkerState::Draining => &mut workers.draining,
@@ -531,6 +531,7 @@ mod tests {
                 ShutdownPhase::Draining,
                 vec![
                     worker(0, WorkerState::Starting),
+                    worker(8, WorkerState::Waiting),
                     worker(1, WorkerState::Idle),
                     worker(2, WorkerState::Leased),
                     worker(3, WorkerState::Leased),
@@ -549,7 +550,7 @@ mod tests {
         );
 
         let mut workers = HostWorkerCounts::default();
-        workers.starting = 1;
+        workers.starting = 2;
         workers.idle = 1;
         workers.leased = 2;
         workers.draining = 1;

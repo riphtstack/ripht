@@ -1611,9 +1611,10 @@ fn observed_protocol_failure(error: &ripht_host::ServeError) -> bool {
 
 fn runtime_startup_failure(error: &RuntimeError) -> bool {
     match error {
-        RuntimeError::Protocol(_) | RuntimeError::StartupTimeout | RuntimeError::UnexpectedEof => {
-            true
-        }
+        RuntimeError::Protocol(_)
+        | RuntimeError::StartupTimeout
+        | RuntimeError::WorkerExitedBeforeReady(_)
+        | RuntimeError::UnexpectedEof => true,
         // A worker that exits before its init frame breaks the pipe instead of
         // closing it, depending on which side moves first.
         RuntimeError::Io(error) => matches!(
