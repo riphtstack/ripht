@@ -12,5 +12,6 @@ echo "response body, delivered before the finish\n";
 
 $finished = fastcgi_finish_request();
 
+// Post-finish work: the client already has the complete response here.
 usleep(150000);
 echo "this output is after the finish and is discarded";

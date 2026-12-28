@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 $included = require __DIR__ . '/native_startup_hook_included.php';
 
+// Declared by this script, so only a lookup during the request finds it.
 final class DeclaredByScript {}
 
 echo json_encode([

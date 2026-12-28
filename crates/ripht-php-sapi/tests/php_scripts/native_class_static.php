@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Host\Registry;
 
+// The third slot is refused.
 $slots = [Registry::slot('imports', 2), Registry::slot('imports', 2), Registry::slot('imports', 2)];
 $held = Registry::release('imports');
 $after = ['held' => $held, 'slot' => Registry::slot('imports', 2)];

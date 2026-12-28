@@ -172,6 +172,7 @@ namespace {
 
     echo json_encode($results), "\n";
 
+    // exit() is unwinding here; the native's exception must not replace it.
     ripht_throw_kind('exit');
     echo "unreachable\n";
 }

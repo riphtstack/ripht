@@ -25,11 +25,13 @@ $two = new ReflectionFunction('ripht_arity_two');
 $results['two_required'] = $two->getNumberOfRequiredParameters();
 $results['two_total'] = $two->getNumberOfParameters();
 
+// Handlers must still run and return their values after arity checks.
 $results['none_returns'] = ripht_arity_none();
 $results['two_returns'] = ripht_arity_two('a', 'b');
 $results['none_extra_returns'] = ripht_arity_none('extra');
 $results['two_extra_returns'] = ripht_arity_two('a', 'b', 'extra');
 
+// An extra argument throws and must not finish the active response; the JSON below proves it stayed open.
 try {
     $results['finish_extra_throws'] = fastcgi_finish_request('extra');
 } catch (ArgumentCountError $error) {

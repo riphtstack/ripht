@@ -23,6 +23,7 @@ namespace Traced;
 
 class Inner
 {
+    // Called from two parents, so a tracer that keys by name would merge them.
     public function leaf(int $n): int
     {
         $total = 0;

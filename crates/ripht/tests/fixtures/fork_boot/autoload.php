@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace TestChild;
 
+// Set while loading so tests can verify auto_prepend_file ran before this autoload file.
 $GLOBALS['ripht_autoload_saw_prepend'] = defined('RIPHT_TEST_PREPENDED');
 
 /**
@@ -52,12 +53,7 @@ final class Entry
         return self::writeFrame($handle, $reply) ? 0 : 94;
     }
 
-    /**
-     * Collects the engine INI snapshot; `max_execution_time_startup` reads the
-     * global value because CLI requests override the local value to 0.
-     *
-     * @return array<string, string|false>
-     */
+    /** @return array<string, string|false> */
     public static function iniSnapshot(): array
     {
         $snapshot = [
@@ -71,6 +67,7 @@ final class Entry
             $snapshot[$name] = ini_get($name);
         }
 
+        // A CLI request sets max_execution_time to 0, so only the global value shows the engine's.
         $snapshot['max_execution_time_startup'] = ini_get_all(null, true)['max_execution_time']['global_value'];
 
         return $snapshot;

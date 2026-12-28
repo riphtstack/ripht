@@ -20,6 +20,7 @@ declare(strict_types=1);
  * interned and records.
  */
 
+// A root at non-zero depth is not a tree: reading the parent straight from the frame stack breaks nesting.
 namespace Traced;
 
 class A

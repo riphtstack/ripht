@@ -13,7 +13,9 @@ declare(strict_types=1);
  */
 
 header('Content-Type: application/json');
+// Routed through SAPI log_message at LOG_NOTICE (5), not LOG_ERR.
 error_log('Sending an error log...');
+// With display_errors on, trigger_error writes straight to response output.
 trigger_error('Sending a warning...', E_USER_WARNING);
 trigger_error('Sending a notice...', E_USER_NOTICE);
 
