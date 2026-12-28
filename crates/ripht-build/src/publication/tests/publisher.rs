@@ -72,10 +72,11 @@ fn write_intent(
     fs::write(
         transaction.join("intent.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
-            "schema_version": 1,
+            "schema_version": 2,
             "generation": generation,
             "previous": previous,
             "replace_current": replace_current,
+            "activate": true,
         }))
         .unwrap(),
     )
@@ -615,10 +616,11 @@ fn replaced_lock_and_intent_paths_are_refused() {
     fs::write(
         &outside_intent,
         serde_json::to_vec(&serde_json::json!({
-            "schema_version": 1,
+            "schema_version": 2,
             "generation": ALPHA,
             "previous": null,
             "replace_current": false,
+            "activate": true,
         }))
         .unwrap(),
     )

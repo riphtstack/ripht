@@ -83,7 +83,6 @@ pub use store::{
 };
 
 const PUBLICATION_INTENT_SCHEMA_VERSION: u32 = 2;
-const IMPLICIT_ACTIVATE_INTENT_SCHEMA_VERSION: u32 = 1;
 const CURRENT_POINTER: &str = "current";
 const GENERATIONS_DIRECTORY: &str = "generations";
 const LOCK_FILE: &str = ".publication.lock";
@@ -754,7 +753,7 @@ where
             generation: generation.as_str().to_owned(),
             previous: previous.as_ref().map(|value| value.as_str().to_owned()),
             replace_current: mode == Some(RuntimeActivationMode::ReplaceCurrent),
-            activate: Some(mode.is_some()),
+            activate: mode.is_some(),
         };
 
         let intent_binding = transaction.record(&intent)?;
@@ -831,7 +830,7 @@ where
             generation: generation.as_str().to_owned(),
             previous: previous.generation().map(|value| value.as_str().to_owned()),
             replace_current: true,
-            activate: Some(true),
+            activate: true,
         };
         let intent_binding = transaction.record(&intent)?;
 
@@ -940,7 +939,7 @@ where
             .into());
         }
 
-        if !intent.activates() && (previous.is_some() || intent.replace_current) {
+        if !intent.activate && (previous.is_some() || intent.replace_current) {
             return Err(RuntimePublicationStoreError::TransactionRetained {
                 path: transaction.path.clone(),
                 reason: "non-activating transaction declares a current switch".to_owned(),
@@ -1027,7 +1026,7 @@ where
 
         intent_binding.verify(&transaction.directory)?;
 
-        if intent.activates() {
+        if intent.activate {
             self.activate_generation(
                 transaction,
                 &generation,
@@ -1386,11 +1385,9 @@ impl Drop for BuildStage {
 
 /// The durable record of one publication or selection.
 ///
-/// Schema 2 carries `activate`, which is `false` for a publication that leaves
-/// `current` untouched. A schema 1 intent has no `activate` field and is read as
-/// activating, the only kind schema 1 expresses; the field must be absent in a
-/// schema 1 intent and present in a schema 2 intent. Any other schema is refused
-/// as a retained transaction.
+/// `activate` is `false` for a publication that leaves `current` untouched. An
+/// intent of any schema but [`PUBLICATION_INTENT_SCHEMA_VERSION`] is refused as a
+/// retained transaction.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PublicationIntent {
@@ -1398,14 +1395,7 @@ struct PublicationIntent {
     generation: String,
     previous: Option<String>,
     replace_current: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    activate: Option<bool>,
-}
-
-impl PublicationIntent {
-    fn activates(&self) -> bool {
-        self.activate.unwrap_or(true)
-    }
+    activate: bool,
 }
 
 /// The `current` pointer read as text, without validating its generation.
@@ -1672,13 +1662,7 @@ fn read_intent(
         }
     })?;
 
-    let schema_matches_fields = match intent.schema_version {
-        IMPLICIT_ACTIVATE_INTENT_SCHEMA_VERSION => intent.activate.is_none(),
-        PUBLICATION_INTENT_SCHEMA_VERSION => intent.activate.is_some(),
-        _ => false,
-    };
-
-    if !schema_matches_fields {
+    if intent.schema_version != PUBLICATION_INTENT_SCHEMA_VERSION {
         return Err(unsafe_path(path, "unsupported publication intent schema"));
     }
 

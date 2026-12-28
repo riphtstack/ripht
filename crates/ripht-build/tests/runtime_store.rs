@@ -1059,40 +1059,6 @@ fn a_transaction_with_a_torn_intent_or_extra_content_is_still_retained() {
 }
 
 #[test]
-fn schema_one_intents_are_recovered_as_activating() {
-    let scratch = TestDirectory::new("schema-one");
-    let root = scratch.path().join("store");
-
-    fs::create_dir_all(&root).unwrap();
-
-    let staged = scratch.path().join("staged");
-
-    write_runtime(&staged, "schema-one");
-
-    let generation = id(&canonical_digest(&staged));
-    let transaction = write_transaction(
-        &root,
-        ".txn-schema-one",
-        serde_json::json!({
-            "schema_version": 1,
-            "generation": generation.as_str(),
-            "previous": null,
-            "replace_current": false,
-        }),
-    );
-
-    fs::rename(&staged, transaction.join("stage")).unwrap();
-
-    store(&root).gc(RuntimeGcOptions::default()).unwrap();
-
-    assert_eq!(
-        current_target(&root),
-        PathBuf::from("generations").join(generation.as_str())
-    );
-    assert!(!transaction.exists());
-}
-
-#[test]
 fn a_stale_or_inconsistent_intent_is_refused_without_bricking_the_read_path() {
     for (label, intent) in [
         (
@@ -1106,26 +1072,7 @@ fn a_stale_or_inconsistent_intent_is_refused_without_bricking_the_read_path() {
             }),
         ),
         (
-            "schema-zero",
-            serde_json::json!({
-                "schema_version": 0,
-                "generation": "a".repeat(64),
-                "previous": null,
-                "replace_current": false,
-            }),
-        ),
-        (
-            "schema-one-with-activate",
-            serde_json::json!({
-                "schema_version": 1,
-                "generation": "a".repeat(64),
-                "previous": null,
-                "replace_current": false,
-                "activate": false,
-            }),
-        ),
-        (
-            "schema-two-without-activate",
+            "without-activate",
             serde_json::json!({
                 "schema_version": 2,
                 "generation": "a".repeat(64),
