@@ -23,6 +23,10 @@ trap 'rm -rf "$work"' EXIT
 
 say() { printf '%s\n' "$@" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"; }
 
+# A build costs hours, so an answer that is missing or can't be read ends the
+# run. The outputs are written last, so nothing starts.
+fail() { say '' "**Stopped without starting anything:** $1" >&2; exit 1; }
+
 # The paths a prefix-artifact script lists after an opening line, one per line.
 listed() {
   local paths
@@ -45,15 +49,9 @@ staging_deps() {
 #
 # Prints what this checkout would build otherwise than the run's commit did.
 difference() {
-  local commit=$1 workflow=$2 reviewed=$3 changed status=0
+  local commit=$1 workflow=$2 reviewed=$3 changed
   shift 3
-  changed=$(staging_changes "$commit" "$reviewed" "$@") || status=$?
-  if [ "$status" = 2 ]; then
-    # The reviewed commit speaks for an older run than this one.
-    changed=$(staging_changes "$commit" '' "$@") || return 1
-  elif [ "$status" != 0 ]; then
-    return 1
-  fi
+  changed=$(staging_changes "$commit" "$reviewed" "$@") || return 1
   if [ -n "$changed" ]; then
     printf '%s\n' "$changed"
     return
@@ -76,55 +74,91 @@ difference() {
 # row failed on these inputs.
 compare() {
   local title=$1 workflow=$2 package=$3 selected_file=$4 reviewed_file=$5
-  local reviewed selected id commit state changed expires reason='' failed='' failures=0
+  local reviewed selected id commit state since changed packages built reason='' failed='' failures=0
   shift 5
   needed=false
   reviewed=$(tr -d '[:space:]' < "$reviewed_file")
   selected=$(tr -d '[:space:]' < "$selected_file")
   say '' "### $title"
-  gh api "$api/actions/workflows/$workflow/runs?per_page=50" \
+  gh api "$api/actions/workflows/$workflow/runs?per_page=100" \
     --jq '.workflow_runs[] | [.id, .head_sha, (if .status == "completed" then .conclusion else "running" end)] | @tsv' > "$work/runs"
+  grep -q "^$selected"$'\t' "$work/runs" ||
+    fail "GitHub lists no run '$selected' of $workflow, the one $selected_file names."
   while IFS=$'\t' read -r id commit state <&3; do
-    # A commit this checkout does not hold can't be selected.
-    git cat-file -e "$commit^{commit}" 2> /dev/null || continue
-    changed=$(difference "$commit" "$workflow" "$reviewed" "$@")
+    since=''
+    if [ "$id" = "$selected" ]; then
+      # The reviewed commit covers what changed since this run, and no other.
+      since=$reviewed
+    elif ! git cat-file -e "$commit^{commit}" 2> /dev/null; then
+      # A commit this checkout does not hold can't be selected.
+      continue
+    fi
+    changed=$(difference "$commit" "$workflow" "$since" "$@") ||
+      fail "Run $id can't be compared with this commit. Check $selected_file and $reviewed_file."
     if [ -n "$changed" ]; then
       if [ "$state" = success ] && [ -z "$reason" ]; then
-        reason="Run [$id]($runs_url/$id), the newest that succeeded, built ${commit:0:9}. Since then these changed:"$'\n\n```\n'"$(head -20 <<< "$changed")"$'\n```'
+        reason="Run [$id]($runs_url/$id), the newest that succeeded, used ${commit:0:9}. Since then these changed:"$'\n\n```\n'"$(head -20 <<< "$changed")"$'\n```'
       fi
       continue
     fi
     case $state in
       running)
-        say "Nothing to start: run [$id]($runs_url/$id) is building these inputs."
+        say "Nothing to start: run [$id]($runs_url/$id) is still running on these inputs."
         return
         ;;
       success)
-        expires=$(gh api "$api/actions/runs/$id/artifacts?per_page=100" |
-          jq -r --arg package "$package" '[.artifacts[] | select(.name | startswith($package)) | .expires_at] | min // empty')
-        # A Windows run that only smoked another run's packages holds none.
-        [ -n "$expires" ] || continue
-        if jq -en --arg expires "$expires" '($expires | fromdateiso8601) > now + 30 * 86400' > /dev/null; then
-          say "Nothing to build: run [$id]($runs_url/$id) built the same inputs at ${commit:0:9}, and its packages last until ${expires%T*}."
-          if [ "$id" = "$selected" ]; then
-            say "CI uses that run ($selected_file)."
-          else
-            say "CI uses run $selected. To select the newer one, write $id to $selected_file and empty $reviewed_file."
-            git merge-base --is-ancestor "$commit" HEAD || say "Merge ${commit:0:9} into main first; CI looks for the commit a run built."
-          fi
-          return
-        fi
-        reason="Run [$id]($runs_url/$id) built the same inputs, but its packages expire on ${expires%T*}."
-        break
+        # Whether the packages last another 30 days, or a third of their lifetime
+        # when that is shorter, and the day the first one expires.
+        packages=$(gh api "$api/actions/runs/$id/artifacts?per_page=100" | jq -r --arg package "$package" '
+          [.artifacts[] | select(.name | startswith($package))
+            | {created: (.created_at | fromdateiso8601), expires: (.expires_at | fromdateiso8601)}]
+          | if . == [] then "none" else
+              min_by(.expires)
+              | "\(.expires - now > ([30 * 86400, (.expires - .created) / 3] | min)) \((.expires | todate)[:10])"
+            end') || packages=unreadable
+        case $packages in
+          'true '*)
+            say "Nothing to build: run [$id]($runs_url/$id) built the same inputs at ${commit:0:9}, and its packages last until ${packages#* }."
+            if [ "$id" = "$selected" ]; then
+              say "CI uses that run ($selected_file)."
+            else
+              say "CI uses run $selected. To select this one, write $id to $selected_file and empty $reviewed_file."
+              git merge-base --is-ancestor "$commit" HEAD || say "Merge ${commit:0:9} into main first; CI looks for the commit a run built."
+            fi
+            return
+            ;;
+          'false '*)
+            reason="Run [$id]($runs_url/$id) built the same inputs, but its packages expire on ${packages#* }."
+            break
+            ;;
+          none)
+            # A Windows run that only smoked another run's packages holds none.
+            [ "$workflow" = windows-php-prefix.yml ] && [ "$id" != "$selected" ] ||
+              fail "Run $id succeeded but lists no packages."
+            ;;
+          *) fail "GitHub's answer about the packages of run $id can't be read." ;;
+        esac
         ;;
-      *)
-        failures=$((failures + 1))
-        failed="$failed [$id]($runs_url/$id)"
+      failure | timed_out | startup_failure)
+        # A failed smoke of another run's packages says nothing about building them.
+        built=$(gh api "$api/actions/runs/$id/jobs?per_page=100" \
+          --jq 'any(.jobs[]; (.name | startswith("smoke") | not) and .conclusion != "skipped")')
+        case $built in
+          true)
+            failures=$((failures + 1))
+            failed="$failed [$id]($runs_url/$id)"
+            ;;
+          false) ;;
+          *) fail "GitHub's answer about the jobs of run $id can't be read." ;;
+        esac
         ;;
+      cancelled) ;;
+      *) fail "Run $id has the unknown state '$state'." ;;
     esac
   done 3< "$work/runs"
 
-  say "${reason:-No run that succeeded is held by this checkout.}" ''
+  [ -n "$reason" ] || fail "No run of $workflow that this checkout holds has succeeded."
+  say "$reason" ''
   # One retry covers a download or runner that failed. A second failure needs a person.
   if [ "$failures" -ge 2 ]; then
     stuck="$stuck $workflow"
@@ -157,20 +191,33 @@ git restore .
 say '' '### PHP releases' '```' "$(cat "$work/releases")" '```'
 
 if [ -n "$branch" ]; then
-  existing=$(gh api "$api/git/matching-refs/heads/$branch" --jq ".[] | select(.ref == \"refs/heads/$branch\") | .ref")
-  if [ -n "$existing" ]; then
-    say "The recipes name an older PHP, and branch \`$branch\` already raises it. Nothing to start. Its runs:"
-    say "$(gh api "$api/actions/runs?branch=$branch&per_page=10" --jq '.workflow_runs[] | "- [\(.name) \(.id)](\(.html_url)): \(.conclusion // .status)"')"
-    branch=''
-  else
-    unix=true windows=true
-    say "The recipes name an older PHP. **Needs building:** every package, on the new branch \`$branch\`."
-  fi
+  existing=$(gh api "$api/git/matching-refs/heads/$branch" --jq "map(.ref == \"refs/heads/$branch\") | any")
+  case $existing in
+    true)
+      say "The recipes name an older PHP, and branch \`$branch\` already raises it. Nothing to start. Its builds:"
+      missing=''
+      for workflow in php-prefix.yml windows-php-prefix.yml; do
+        run=$(gh api "$api/actions/workflows/$workflow/runs?branch=$branch&per_page=100" --jq '
+          [.workflow_runs[] | select(.status != "completed" or .conclusion == "success")]
+          | if . == [] then "" else .[0] | "- [\(.name) \(.id)](\(.html_url)): \(.conclusion // .status)" end')
+        if [ -n "$run" ]; then say "$run"; else missing="$missing $workflow"; fi
+      done
+      [ -z "$missing" ] ||
+        fail "Branch $branch has no running or successful run of:$missing. Start each by hand: \`gh workflow run <workflow> --ref $branch\`."
+      branch=''
+      ;;
+    false)
+      unix=true windows=true
+      say "The recipes name an older PHP. **Needs building:** every package, on the new branch \`$branch\`."
+      ;;
+    *) fail "GitHub's answer about branch $branch can't be read." ;;
+  esac
   # shellcheck disable=SC2016 # Markdown backticks, not a command
   say '' 'When both builds succeed, on that branch:' \
     '1. Run `cargo xtask php-security-floor --update` to raise the versions in ci.yml and release.yml.' \
     '2. Write the run ids to .github/prefix-run-id and .github/windows-prefix-run-id, and empty both staging-reviewed files.' \
-    '3. Fix the tests that compare the old release with the new one, then merge without squashing or rebasing: CI looks for the commit the runs built.'
+    '3. Raise the floor and the examples in docs/, which the command leaves alone, but no measurement or captured output.' \
+    '4. Fix the tests that compare the old release with the new one, then merge without squashing or rebasing: CI looks for the commit the runs built.'
 else
   set -f # git expands the globs in the paths
   # shellcheck disable=SC2086 # one path per word
