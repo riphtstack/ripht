@@ -213,7 +213,7 @@ mod platform {
     pub(super) fn classify(_file: &File) -> io::Result<FilesystemKind> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "filesystem classification requires Linux or macOS",
+            "Ripht recognizes network folders only on macOS, Linux and Windows",
         ))
     }
 }
