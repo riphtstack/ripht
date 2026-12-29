@@ -287,6 +287,29 @@ pub(super) fn host_pool_config(workers: NonZeroU32) -> Result<PoolConfig, Box<dy
     Ok(builder.build()?)
 }
 
+/// What `error` says about a PHP worker that did not start.
+fn worker_problem(error: &RuntimeError) -> Option<String> {
+    match error {
+        RuntimeError::WorkerStartupFailed(_) => Some(format!("{error}.")),
+        RuntimeError::WorkerNotStarted {
+            program,
+            missing_dir,
+            source,
+        } => {
+            let place = missing_dir
+                .as_ref()
+                .map(|directory| format!(" in {}", directory.display()))
+                .unwrap_or_default();
+
+            Some(format!(
+                "Ripht couldn't start PHP worker {}{place}: {source}.",
+                program.display()
+            ))
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn serve_problem(error: &ServeError, selected: &str) -> Problem {
     if error.kind() == ServeErrorKind::PhpVersionMismatch {
         return Problem::reported(
@@ -299,28 +322,10 @@ pub(super) fn serve_problem(error: &ServeError, selected: &str) -> Problem {
         .next_build(["ripht", "use"])
         .debug(error);
     }
-    let worker_problem = std::iter::successors(error.source(), |error| (*error).source())
+    let message = std::iter::successors(error.source(), |error| (*error).source())
         .filter_map(|error| error.downcast_ref::<RuntimeError>())
-        .find_map(|error| match error {
-            RuntimeError::WorkerStartupFailed(_) => Some(format!("{error}.")),
-            RuntimeError::WorkerNotStarted {
-                program,
-                missing_dir,
-                source,
-            } => {
-                let place = missing_dir
-                    .as_ref()
-                    .map(|directory| format!(" in {}", directory.display()))
-                    .unwrap_or_default();
-
-                Some(format!(
-                    "Ripht couldn't start PHP worker {}{place}: {source}.",
-                    program.display()
-                ))
-            }
-            _ => None,
-        });
-    if let Some(message) = worker_problem {
+        .find_map(worker_problem);
+    if let Some(message) = message {
         return Problem::reported(CliProblemCode::ServeWorkerFailed, message).debug(error);
     }
     if let Some(source) = std::iter::successors(error.source(), |error| (*error).source())
@@ -465,4 +470,23 @@ pub(super) fn composer_problem(
         problem = problem.debug(error);
     }
     problem
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_worker_that_did_not_start_names_its_missing_directory() {
+        let error = RuntimeError::WorkerNotStarted {
+            program: "/build/worker".into(),
+            missing_dir: Some("/app".into()),
+            source: io::ErrorKind::NotFound.into(),
+        };
+
+        assert_eq!(
+            worker_problem(&error).as_deref(),
+            Some("Ripht couldn't start PHP worker /build/worker in /app: entity not found.")
+        );
+    }
 }

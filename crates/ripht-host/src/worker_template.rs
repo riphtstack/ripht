@@ -659,9 +659,8 @@ pub(crate) fn fork_from_templates(commands: Vec<WorkerCommand>) -> Vec<WorkerCom
 mod tests {
     use super::*;
 
-    #[tokio::test(start_paused = true)]
-    async fn a_template_that_answers_as_a_pause_of_the_machine_ends_is_kept() {
-        let template = TemplateProcess {
+    fn template() -> TemplateProcess {
+        TemplateProcess {
             commands: mpsc::unbounded_channel().0,
             state: Arc::new(Mutex::new(TemplateState {
                 pending: HashMap::new(),
@@ -670,7 +669,21 @@ mod tests {
             })),
             hung: Arc::new(Notify::new()),
             epoch: 0,
-        };
+        }
+    }
+
+    async fn assert_kept(template: &TemplateProcess) {
+        assert!(
+            tokio::time::timeout(Duration::ZERO, template.hung.notified())
+                .await
+                .is_err(),
+            "the template was reported as hung"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_template_that_answers_as_a_pause_of_the_machine_ends_is_kept() {
+        let template = template();
         let (reply, answer) = oneshot::channel();
 
         let (answer, ()) = tokio::join!(template.answer(answer), async {
@@ -680,11 +693,23 @@ mod tests {
         });
 
         assert_eq!(answer, Ok(()));
-        assert!(
-            tokio::time::timeout(Duration::ZERO, template.hung.notified())
-                .await
-                .is_err(),
-            "the template was reported as hung"
-        );
+        assert_kept(&template).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_template_that_answers_other_requests_is_kept() {
+        let template = template();
+        let (reply, answer) = oneshot::channel();
+
+        let (answer, ()) = tokio::join!(template.answer(answer), async {
+            for _ in 0..3 {
+                tokio::time::sleep(ANSWER_WAIT).await;
+                lock(&template.state).last_event = Instant::now();
+            }
+            reply.send(()).expect("a waiting caller");
+        });
+
+        assert_eq!(answer, Ok(()));
+        assert_kept(&template).await;
     }
 }
