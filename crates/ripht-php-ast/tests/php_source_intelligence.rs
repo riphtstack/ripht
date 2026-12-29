@@ -1,5 +1,7 @@
 //! Focused facade, ownership, and cache identity contracts.
 
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::num::NonZeroUsize;

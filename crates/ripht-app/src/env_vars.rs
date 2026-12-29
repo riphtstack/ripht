@@ -993,7 +993,7 @@ pub enum DotenvProblem {
     NulByte,
     /// The value is not valid UTF-8, which environment variables on Windows
     /// must be.
-    #[error("the value isn't UTF-8")]
+    #[error("the value is not UTF-8")]
     NotUtf8,
 }
 

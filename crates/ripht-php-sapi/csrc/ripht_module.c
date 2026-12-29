@@ -11,7 +11,7 @@
  * `zend_observer_post_startup()`.
  *
  * The entry is defined in C because `STANDARD_MODULE_HEADER` expands to
- * constants from php-src's headers, and PHP doesn't check the entry's layout:
+ * constants from php-src's headers, and PHP does not check the entry's layout:
  * `zend_register_module_ex` (Zend/zend_API.c) compares only dependencies and
  * names. PHP keeps the pointer and writes `module_started`, `module_number` and
  * `type` through it, so the entry is static and not const.
@@ -309,7 +309,7 @@ int ripht_bind_raw_function(
 int ripht_bind_owned_natives(void);
 
 /* Rust (`src/sapi/mod.rs`): 0 when startup must refuse an INI entry PHP
- * couldn't read. */
+ * could not read. */
 int ripht_startup_ini_accepted(void);
 
 /* The `zend_post_startup_cb` this module replaced. */
@@ -321,7 +321,7 @@ static zend_result (*ripht_previous_post_startup)(void) = NULL;
  * `accel_post_startup`, which calls the saved one before
  * `accel_finish_startup` preloads (ext/opcache/ZendAccelerator.c). So:
  *
- * - An INI entry PHP couldn't read fails startup here, since the entries PHP
+ * - An INI entry PHP could not read fails startup here, since the entries PHP
  *   lost with it, such as `disable_functions`, would not bind the script.
  * - The owned natives are bound here, after `additional_functions` registered
  *   and `disable_functions` ran (`main/main.c`), so a first-class callable a

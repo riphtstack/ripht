@@ -561,7 +561,7 @@ fn a_define_php_cannot_read_stops_the_server() {
 
     assert_eq!(ripht.status.code(), Some(1), "{stderr}");
     assert!(
-        stderr.contains(r#"PHP can't read the value of the INI directive "user_agent""#),
+        stderr.contains(r#"PHP cannot read the value of the INI directive "user_agent""#),
         "{stderr}"
     );
 }

@@ -475,7 +475,7 @@ pub enum ClientError {
     DurationOverflow,
     /// The endpoint rejected the request with a structured error response.
     Remote {
-        /// Wire error code name (such as `"NotAttached"` or `"Backpressure"`).
+        /// Why the endpoint refused, such as [`ErrorCode::NotAttached`].
         code: ErrorCode,
         /// Human-readable error explanation from the endpoint.
         message: String,

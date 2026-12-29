@@ -429,7 +429,7 @@ impl TerminalInput {
     /// [`TerminalInputWait::Woken`] without a wake.
     ///
     /// Pass `None` to wait indefinitely until an event or external wake arrives.
-    /// When `deadline` has already passed, the call doesn't block and still
+    /// When `deadline` has already passed, the call does not block and still
     /// returns an event or a wake that is waiting.
     /// On Windows, non-ASCII characters typed with numpad Alt codes arrive as a
     /// [`TerminalKeyEventKind::Press`](crate::TerminalKeyEventKind::Press) with

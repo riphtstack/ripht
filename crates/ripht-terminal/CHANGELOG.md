@@ -11,6 +11,20 @@
 - **Breaking:** Renamed `ReceiveError::Timeout` to `ReceiveError::TimedOut`.
 - `TerminalInputError::InvalidState` formats its state in plain words instead
   of `Debug` output.
+- On macOS, `TerminalInput::open` reads the controlling terminal even when
+  standard input is redirected or closed, matching Linux.
+
+### Fixed
+
+- `TerminalInput::wait` returns waiting input or a pending wake even when its
+  deadline has already passed.
+- Concurrent keys, wakes, and terminal resizes are delivered without loss, and
+  long pastes arrive whole on Linux.
+- `TerminalInputWaker::wake` coalesces repeated calls while a wake is already
+  pending instead of failing once the internal pipe fills.
+- `resolve_color` recognizes `TERM` containing `direct` (such as
+  `xterm-direct`) as `TrueColor`, matches `TERM` case-insensitively (any `256`
+  yields `Ansi256`), and returns `Ansi16` on Windows when `TERM` is unset.
 
 ### Removed
 

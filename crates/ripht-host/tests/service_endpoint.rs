@@ -1,11 +1,13 @@
 #![cfg(unix)]
 
+use std::fs::File;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ripht_host::managed_service::{Config, Outcome, Service};
 use ripht_host::process::{ProcessIdentity, ProcessLaunchSpec};
@@ -14,6 +16,9 @@ use ripht_host::service_endpoint::{
     Health, Observer, Phase,
 };
 use serde_json::{Value, json};
+use tracing_subscriber::Layer;
+use tracing_subscriber::layer::{Context, SubscriberExt};
+use tracing_subscriber::util::SubscriberInitExt;
 
 const MAGIC: &[u8; 8] = b"RIPHTMS1";
 const FRAME_LIMIT: usize = 16 * 1024;
@@ -409,6 +414,212 @@ async fn observer_capacity_leaves_lifecycle_control_available() {
 
     stop(service).await;
     endpoint.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_observer_that_disconnects_gives_its_place_back() {
+    let config =
+        EndpointConfig::default().observer_limit(NonZeroUsize::new(1).expect("observer limit"));
+    let (service, endpoint, credentials) = fixture(config).await;
+
+    tokio::task::spawn_blocking(move || {
+        let waiting = send_request(&credentials, &wait_request(0));
+
+        // Time for the endpoint to admit the observer.
+        std::thread::sleep(Duration::from_millis(50));
+        drop(waiting);
+
+        wait_until("another observer is admitted", || can_observe(&credentials));
+    })
+    .await
+    .expect("replace the observer");
+
+    stop(service).await;
+    endpoint.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_has_finished_sending_gets_its_answer() {
+    let (service, endpoint, credentials) = fixture(EndpointConfig::default()).await;
+
+    tokio::task::spawn_blocking(move || {
+        for _ in 0..50 {
+            let mut stream = send_request(&credentials, &wait_request(99));
+
+            stream
+                .shutdown(std::net::Shutdown::Write)
+                .expect("finish sending");
+
+            assert_eq!(read_response(&mut stream)["sequence"], 1);
+        }
+    })
+    .await
+    .expect("every request is answered");
+
+    stop(service).await;
+    endpoint.shutdown().await;
+}
+
+/// Lowers this process's descriptor limit, so it runs in a process of its own.
+#[test]
+fn the_endpoint_accepts_again_after_running_out_of_descriptors() {
+    let output = Command::new(std::env::current_exe().expect("test program"))
+        .args([
+            "--exact",
+            "exhausted_descriptors",
+            "--ignored",
+            "--nocapture",
+        ])
+        .output()
+        .expect("run the fixture");
+
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "run by the_endpoint_accepts_again_after_running_out_of_descriptors"]
+async fn exhausted_descriptors() {
+    let failures = AcceptFailures::default();
+
+    tracing_subscriber::registry().with(failures.clone()).init();
+
+    let (service, endpoint, credentials) = fixture(EndpointConfig::default()).await;
+
+    tokio::task::spawn_blocking(move || {
+        lower_descriptor_limit();
+
+        for outage in 1..=2 {
+            let mut held = Vec::new();
+
+            while let Ok(file) = File::open("/dev/null") {
+                held.push(file);
+            }
+
+            // The client takes the last descriptor, which leaves none for
+            // `accept`.
+            held.pop();
+
+            let refused =
+                TcpStream::connect(credentials.address()).expect("connect without descriptors");
+
+            wait_until("the endpoint fails to accept", || {
+                failures.count() == outage
+            });
+
+            let before = processor_time();
+
+            // Long enough for several more attempts.
+            std::thread::sleep(Duration::from_millis(500));
+
+            let spent = processor_time() - before;
+
+            drop((held, refused));
+
+            assert!(can_observe(&credentials));
+
+            assert_eq!(failures.count(), outage, "one entry per outage");
+
+            assert!(
+                spent < Duration::from_millis(250),
+                "the endpoint used {spent:?} of processor time to retry"
+            );
+        }
+    })
+    .await
+    .expect("exhaust and release descriptors");
+
+    stop(service).await;
+    endpoint.shutdown().await;
+}
+
+fn lower_descriptor_limit() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+
+    // SAFETY: `limit` is a live, writable `rlimit`.
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) },
+        0
+    );
+
+    limit.rlim_cur = 64;
+
+    // SAFETY: `limit` is a live `rlimit`.
+    assert_eq!(
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) },
+        0
+    );
+}
+
+/// The processor time this program has used.
+fn processor_time() -> Duration {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+
+    // SAFETY: `usage` is a live, writable `rusage`.
+    assert_eq!(
+        unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) },
+        0
+    );
+
+    // SAFETY: the call filled it.
+    let usage = unsafe { usage.assume_init() };
+
+    [usage.ru_utime, usage.ru_stime]
+        .into_iter()
+        .map(|time| {
+            Duration::from_secs(time.tv_sec as u64) + Duration::from_micros(time.tv_usec as u64)
+        })
+        .sum()
+}
+
+#[derive(Clone, Default)]
+struct AcceptFailures(Arc<AtomicUsize>);
+
+impl AcceptFailures {
+    fn count(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+impl<S: tracing::Subscriber> Layer<S> for AcceptFailures {
+    fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+        if event.metadata().target() == "ripht::service" {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Whether the endpoint has room for one more observer. Revision 99 is never
+/// current, so an admitted observer is answered at once.
+fn can_observe(credentials: &Credentials) -> bool {
+    let mut stream = send_request(credentials, &wait_request(99));
+
+    read_response(&mut stream)["result"]["code"] != "backpressure"
+}
+
+fn wait_request(revision: u64) -> Value {
+    json!({
+        "version": 3, "run_id": generation().get(),
+        "client": {"pid": std::process::id(), "start_token": 188},
+        "sequence": 1, "command": {"kind": "wait", "revision": revision}
+    })
+}
+
+fn wait_until(expected: &str, mut reached: impl FnMut() -> bool) {
+    let hang = Instant::now() + Duration::from_secs(10);
+
+    while !reached() {
+        assert!(Instant::now() < hang, "{expected}: never happened");
+
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -853,13 +1064,18 @@ fn exact_client(identity: ProcessIdentity) -> Value {
 }
 
 fn raw_exchange(credentials: &Credentials, request: Value) -> Value {
-    let bytes = serde_json::to_vec(&request).expect("encode raw request");
+    read_response(&mut send_request(credentials, &request))
+}
+
+fn send_request(credentials: &Credentials, request: &Value) -> TcpStream {
+    let bytes = serde_json::to_vec(request).expect("encode raw request");
     let mut stream = authenticated_stream(credentials);
     stream
         .write_all(&(bytes.len() as u32).to_be_bytes())
         .and_then(|()| stream.write_all(&bytes))
         .expect("write raw request");
-    read_response(&mut stream)
+
+    stream
 }
 
 fn raw_length(credentials: &Credentials, length: usize) -> Value {

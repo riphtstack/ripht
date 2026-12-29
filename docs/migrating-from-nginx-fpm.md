@@ -14,6 +14,9 @@ A typical PHP deployment is two programs, their configs and a socket: nginx for 
 | `pm.max_requests = 500` | `.max_requests(500)`, the default |
 | `request_terminate_timeout = 30s` | `.request_timeout(Duration::from_secs(30))`, the default ([what the client gets](serving.md#what-each-setting-does)) |
 | `listen.backlog` | `.queue(n)`, default 64; a full queue answers `503` |
+| `client_max_body_size` | 128 MiB request-body cap and 4× shared upload budget (`HostRouterConfig::request_body_limit` / `request_body_budget` in `ripht-host`; see [Limits](limits.md) for worker framing) |
+| `client_body_timeout` | 60 s idle request-body timeout (`HostRouterConfig::request_body_timeout` in `ripht-host`) |
+| `set_real_ip_from` / `real_ip_recursive on` | `HostRouterConfig::trusted_proxies` in `ripht-host` (`App::serve` and `ripht serve` do not expose `trusted_proxies` yet) |
 | `php.ini` | a `php.ini` that `PHPRC` points at, set through the app's environment variables ([Your php.ini](serving.md#your-phpini)) |
 | `php_admin_value` | `[php.ini]` in `ripht.toml`, or `App::php_ini`; both win over the `php.ini` file ([Configuration](configuration.md)) |
 | `env[APP_ENV] = production` | `App::env_vars` with layered `EnvVars` ([Configuration](configuration.md)) |
@@ -22,7 +25,7 @@ A typical PHP deployment is two programs, their configs and a socket: nginx for 
 
 ## What stays the same
 
-Each request starts with fresh PHP state, as under FPM: statics, globals and constants don't carry over, and OPcache keeps compiled scripts cached in one cache the workers share (one per worker under `ProcessModel::Exec` on macOS and Linux). Session cookies, multipart uploads in `$_FILES`, `header()` and `fastcgi_finish_request()` work through PHP's own handling. Your `php.ini` decides whether errors show in responses and where they're logged ([Your php.ini](serving.md#your-phpini)).
+Each request starts with fresh PHP state, as under FPM: statics, globals and constants don't carry over, and OPcache keeps compiled scripts cached in one cache the workers share (one per worker under `ProcessModel::Exec` on macOS and Linux). Session cookies, multipart uploads in `$_FILES`, `header()` and `fastcgi_finish_request()` work through PHP's own handling. Each request runs in the script directory and restores the process working directory afterwards, preserves raw request and response header bytes (joining repeated `Cookie` headers with `"; "` and other repeated headers with `", "`), and populates `PHP_AUTH_USER`, `PHP_AUTH_PW`, and `PHP_AUTH_DIGEST` from `Authorization`. Your `php.ini` decides whether errors show in responses and where they're logged ([Your php.ini](serving.md#your-phpini)).
 
 When the client of a streamed response (`Content-Type: text/event-stream`) disconnects, the script stops at its next output that leaves PHP's output buffer or its next `flush()`, as under FPM: `connection_aborted()` reports 1, shutdown functions and destructors run, and with `ignore_user_abort(true)` the script runs to its end with its output discarded. Any other response is sent whole when the script ends or calls `fastcgi_finish_request()`, so the script runs to its end. Three cases differ from FPM:
 

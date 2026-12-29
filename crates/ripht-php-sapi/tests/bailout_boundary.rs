@@ -201,7 +201,7 @@ fn plainly(request: ExecutionContext) -> String {
     text(&Engine::execute(request).expect("the fatal request returns"))
 }
 
-/// Sets a time zone PHP doesn't know, whose warning runs the script's error
+/// Sets a time zone PHP does not know, whose warning runs the script's error
 /// handler.
 fn change_setting() {
     let changed = Engine::set_ini("date.timezone", "Nowhere/Land");

@@ -35,7 +35,7 @@ fn configure_engine() {
         .expect("configuration must precede engine initialization");
 }
 
-/// Startup fails when the observer isn't registered, and with no pattern the
+/// Startup fails when the observer is not registered, and with no pattern the
 /// script's output is unchanged.
 fn engine_boots_with_function_tracing_requested() {
     let _engine = engine();

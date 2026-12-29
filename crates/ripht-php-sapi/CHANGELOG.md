@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- `ResponseHeader::value_bytes` returns the raw bytes PHP sent for a header
+  value.
+- `getlastmod()`, `getmyinode()`, and `get_current_user()` read the running
+  script file.
+- Web requests populate `PHP_AUTH_USER`, `PHP_AUTH_PW`, and `PHP_AUTH_DIGEST`
+  from the `Authorization` header.
+
 ### Changed
 
 - Cargo feature `serde` -> `serde-json`.
@@ -22,6 +31,59 @@
   configure_owned_classes}` with `native::Registrations`.
 - Removed `Default` for `WebRequest` and `WebRequestError::MissingMethod`.
 - `examples/tracing_demo.rs` -> `examples/sapi_tracing_logs.rs`.
+- **Breaking:** `PhpKey::Index(i64)` and `From<i64>` replace unsigned integer
+  array keys.
+- **Breaking:** `ResponseHeader::new`, `WebRequest::header`, and
+  `WebRequest::headers` accept raw byte slices (`impl AsRef<[u8]>`).
+- `WebRequest` keeps PHP startup INI settings instead of overriding
+  `display_errors`, `log_errors`, `html_errors`, `implicit_flush`, and
+  `output_buffering` per request; `CliRequest` omits per-request
+  `implicit_flush` and `output_buffering` overrides (keeping `html_errors=0`,
+  `max_execution_time=0`, and `max_input_time=-1`).
+- A response sink, execution hook, or native callback on the script thread can
+  call `Engine::set_ini` and `Engine::set_trace_patterns` while the script runs.
+- An unreadable startup INI entry fails startup before `opcache.preload` runs.
+- Web requests run each script in the script directory and restore the process
+  working directory afterwards, even when the original directory is renamed
+  during the request.
+- The function tracer records each generator resume as one call entry and omits
+  type profiles for generators.
+- Cargo stops when `RIPHT_PHP_SAPI_PREFIX`, `RIPHT_PHP_BUILD`, or `ripht use`
+  selects a PHP branch different from `RIPHT_PHP_VERSION`, refuses an unknown
+  `RIPHT_PHP_VERSION`, and refuses a `RIPHT_BUILD_STORE` that does not name an
+  existing directory.
+
+### Fixed
+
+- A router script whose return value throws in its destructor returns status 500
+  instead of terminating the process.
+- Decimal integer strings such as `"42"` returned from Rust map to integer array
+  keys in PHP.
+- One invalid response header is skipped by `ExecutionResult::into_http_response`
+  instead of dropping the response.
+- Repeated request headers join into one `$_SERVER` value (`Cookie` with `; `,
+  others with `, `); when both hyphen and underscore spellings are present, the
+  hyphen spelling wins.
+- PHP log messages are captured when stderr is closed.
+- A closed stdout or stderr reader during CLI request startup leaves the engine
+  usable (exiting 255 when the script writes).
+- `Engine::configure` inside a startup hook returns an error instead of silently
+  succeeding.
+- Static native classes are carried on `SapiConfig` and cannot be dropped during
+  startup.
+- Output written inside a response sink or hook callback is delivered in order;
+  a second panic while draining pending output loses only that write and still
+  calls `finish`.
+- Messages logged after a fatal error in a `tracing` subscriber are preserved.
+- A refused startup INI entry leaves no file descriptor open.
+- Child programs spawned by a script read from stdin do not inherit the
+  temporary stdin descriptor.
+- Closures declared on separate lines are traced under their distinct names, and
+  fiber switches scale in constant time with live fiber count.
+- Execution deadlines remain active after another thread panicked while holding
+  the deadline lock.
+- On Windows, scripts on UNC network shares resolve to a PHP-readable working
+  directory (`\\host\share\...`).
 
 ### Removed
 

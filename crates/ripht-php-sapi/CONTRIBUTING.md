@@ -6,11 +6,12 @@ Thank you for your interest in contributing! This document covers development se
 
 ### PHP Requirements
 
-The build statically links a PHP prefix containing `lib/libphp.a`, the required
-static archives, and `include/php/`. macOS additionally requires
-`bin/php-config` or a staged schema-6 `lib/ripht-link-plan.json`; Linux requires
-the staged current-name plan because derivation is unavailable there. A staged
-macOS plan is used and cross-checked when derivation succeeds.
+The build statically links a PHP prefix containing `lib/libphp.a` on
+macOS/Linux (or `lib/php8embed.lib` on Windows), the required companion static
+archives, and `include/php/`. macOS additionally requires `bin/php-config` or a
+staged schema-6 `lib/ripht-link-plan.json`; Linux and Windows require a staged
+schema-6 `lib/ripht-link-plan.json` because derivation is unavailable there. A
+staged macOS plan is used and cross-checked when derivation succeeds.
 
 Practical setup: install a prefix at `~/.ripht/php` so
 multiple Rust/PHP tools can share one static PHP build — the build checks it
