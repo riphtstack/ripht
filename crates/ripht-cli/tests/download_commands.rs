@@ -132,6 +132,70 @@ fn a_server_that_stays_busy_is_reported_once() {
 }
 
 #[test]
+fn a_refused_release_setting_is_named_with_its_file_and_line() {
+    let project = Project::new();
+    let config = project.home().join("config.toml");
+    let base_url = |line, reason| {
+        format!(
+            "[release] base_url in '{}' (line {line}) {reason}.",
+            config.display()
+        )
+    };
+
+    for (text, message) in [
+        (
+            "[release]\nbase_url = 'http://192.0.2.1'\n",
+            base_url(2, "must use HTTPS, or HTTP on 127.0.0.1 or [::1]"),
+        ),
+        (
+            "[release]\r\n\r\nbase_url = 'https://127.0.0.1/?a=1'\r\n",
+            base_url(3, "must have no query string"),
+        ),
+        (
+            "release.base_url = 'https://ana@127.0.0.1'\n",
+            base_url(1, "must name a server, without a user name or password"),
+        ),
+        (
+            "[release]\nbase_url = '127.0.0.1 '\n",
+            base_url(2, "must be a URL"),
+        ),
+        ("[release]\nbase_url = 4\n", base_url(2, "must be a URL")),
+        (
+            "release = 4\n",
+            format!(
+                "[release] in '{}' (line 1) must be a table.",
+                config.display()
+            ),
+        ),
+        (
+            "[release]\nbase_url = \n",
+            format!(
+                "Check '{}'. TOML parse error at line 2, column 12: string values must be quoted, expected literal string.",
+                config.display()
+            ),
+        ),
+    ] {
+        fs::write(&config, text).unwrap();
+
+        let failed = project.command(&["use", DOWNLOAD, "--global"], false);
+
+        assert_eq!(
+            failed["error"]["message"],
+            format!("Ripht could not download PHP {DOWNLOAD}. {message}"),
+            "{text}"
+        );
+    }
+
+    fs::remove_file(&config).unwrap();
+    fs::create_dir(&config).unwrap();
+    let failed = project.command(&["use", DOWNLOAD, "--global"], false);
+    assert_eq!(
+        failed["error"]["detail"],
+        format!("'{}': Is a directory (os error 21)", config.display())
+    );
+}
+
+#[test]
 fn a_wait_longer_than_the_download_allows_fails_it() {
     let project = Project::new();
     let server = Server::start(BTreeMap::new(), usize::MAX);

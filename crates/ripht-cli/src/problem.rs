@@ -879,6 +879,18 @@ impl Problem {
     }
 }
 
+/// A TOML parser's error in one line, without the text it quotes from the file.
+pub(crate) fn toml_reason(error: &impl fmt::Display) -> String {
+    let error = error.to_string();
+    let mut lines = error.lines().filter(|line| !line.is_empty());
+    let place = lines.next().unwrap_or_default();
+
+    match lines.next_back() {
+        Some(reason) => format!("{place}: {reason}"),
+        None => place.to_owned(),
+    }
+}
+
 /// `command` as a shell reads it.
 pub(crate) fn shell_text(command: &[String]) -> String {
     command

@@ -74,8 +74,7 @@ fn an_unreadable_application_names_the_os_error() {
 fn an_error_that_leaves_out_its_cause_says_how_to_see_it() {
     let temp = tempdir().unwrap();
     let home = temp.path().join("home");
-    fs::create_dir(&home).unwrap();
-    fs::write(home.join("config.toml"), "[spc").unwrap();
+    fs::create_dir_all(home.join("builds/names.toml")).unwrap();
     let command = |arguments: &[&str], debug: &str| {
         let output = ripht_command(temp.path())
             .env("RIPHT_HOME", &home)
@@ -88,17 +87,37 @@ fn an_error_that_leaves_out_its_cause_says_how_to_see_it() {
     };
     let hint = "Set RIPHT_DEBUG=1 and run the command again to see the cause.";
 
-    let hidden = command(&["spc", "--version"], "0");
+    let hidden = command(&["builds"], "0");
     assert!(hidden.contains(hint), "{hidden}");
-    assert!(!hidden.contains("TOML parse error"), "{hidden}");
-    let shown = command(&["spc", "--version"], "1");
-    assert!(shown.contains("TOML parse error"), "{shown}");
+    assert!(!hidden.contains("names.toml"), "{hidden}");
+    let shown = command(&["builds"], "1");
+    assert!(shown.contains("names.toml"), "{shown}");
     assert!(!shown.contains(hint), "{shown}");
 
     let explained = command(&["--config", "missing.toml", "builds"], "0");
     assert!(!explained.contains(hint), "{explained}");
     let usage = command(&["serve", "--bogus"], "0");
     assert!(!usage.contains(hint), "{usage}");
+}
+
+#[test]
+fn invalid_settings_are_named_with_their_file_and_line() {
+    let temp = tempdir().unwrap();
+    let config = temp.path().join("config.toml");
+    fs::write(&config, "[spc]\npath =\n").unwrap();
+    let output = ripht_command(temp.path())
+        .env("RIPHT_HOME", temp.path())
+        .args(["spc", "--version"])
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        format!(
+            "error: Your Ripht settings contain invalid TOML. Check '{}'.\n  TOML parse error at line 2, column 7: string values must be quoted, expected literal string\n",
+            config.display()
+        )
+    );
 }
 
 #[test]
