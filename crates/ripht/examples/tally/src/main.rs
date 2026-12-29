@@ -12,7 +12,8 @@
 //!   `/month-end`, which takes a second.
 //! - `cargo run -p tally -- run SCRIPT` runs a PHP script from any directory. It
 //!   uses the app's classes without a `require`:
-//!   `<?php echo Tally\Invoice::numbered(1001)->total();`
+//!   `<?php echo Tally\Invoice::numbered(1001)->total();`. Only the server starts
+//!   PHP children, so `Tally\ReceiptPrinter` does not work in a script.
 
 use std::env;
 use std::error::Error;
