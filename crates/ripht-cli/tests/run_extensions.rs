@@ -1,48 +1,16 @@
-//! Shared extensions under `ripht run`: `dl()` and `zend_extension` load
-//! against the engine linked into the binary, from an `extension_dir` beside
-//! it unless the ini names another.
+//! Shared extensions under `ripht run`: `dl()`, `extension` and `zend_extension`
+//! load against the engine linked into the binary, from an `extension_dir`
+//! beside it unless the ini names another.
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod support;
 
-use std::env;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Output, Stdio};
 use std::time::Duration;
-
-/// Compiles the probe extension against the prefix's headers into `directory`.
-fn build_probe(directory: &Path) {
-    let include = support::build_prefix().join("include/php");
-    let source =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dl_probe/ripht_dl_probe.c");
-    let mut command = Command::new(env::var_os("CC").unwrap_or_else(|| "cc".into()));
-    command
-        .arg("-O1")
-        .arg("-fPIC")
-        .arg("-DCOMPILE_DL_RIPHT_DL_PROBE=1");
-    for subdirectory in ["", "main", "Zend", "TSRM", "ext"] {
-        command.arg(format!("-I{}", include.join(subdirectory).display()));
-    }
-    if cfg!(target_os = "macos") {
-        command.args(["-bundle", "-undefined", "dynamic_lookup"]);
-    } else {
-        command.arg("-shared");
-    }
-    let output = command
-        .arg(&source)
-        .arg("-o")
-        .arg(directory.join("ripht_dl_probe.so"))
-        .output()
-        .expect("run the C compiler");
-    assert!(
-        output.status.success(),
-        "probe extension build failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
 
 fn ripht_run(args: &[&str]) -> Output {
     let home = tempfile::tempdir().expect("temporary home");
@@ -66,7 +34,7 @@ fn stdout(output: &Output) -> String {
 #[test]
 fn a_dl_extension_reaches_the_whole_engine_api() {
     let directory = tempfile::tempdir().expect("extension directory");
-    build_probe(directory.path());
+    support::compile_extension("ripht_dl_probe", directory.path());
     let extension_dir = format!("extension_dir={}", directory.path().display());
     let output = ripht_run(&[
         "-n",
@@ -194,22 +162,21 @@ fn php_ini_and_d_name_another_extension_dir() {
     );
 }
 
-/// `RIPHT_XDEBUG` names an `xdebug.so` built for the linked PHP version.
 #[test]
-fn xdebug_loads_as_a_zend_extension() {
-    let Some(xdebug) = support::external_file("RIPHT_XDEBUG", "xdebug") else {
-        return;
-    };
-    let zend_extension = format!("zend_extension={}", Path::new(&xdebug).display());
+fn a_setting_loads_a_shared_and_a_zend_extension() {
+    let directory = tempfile::tempdir().expect("extension directory");
+    let shared = support::compile_extension("ripht_dl_probe", directory.path());
+    let zend = support::compile_extension("ripht_zend_probe", directory.path());
     let output = ripht_run(&[
         "-n",
         "-d",
-        &zend_extension,
+        &format!("extension={}", shared.display()),
         "-d",
-        "xdebug.mode=develop",
+        &format!("zend_extension={}", zend.display()),
         "-r",
-        r#"echo json_encode([extension_loaded("xdebug"), function_exists("xdebug_info")]);"#,
+        r#"echo json_encode([ripht_dl_probe(), in_array("Ripht Zend Probe", get_loaded_extensions(true), true)]);"#,
     ]);
+
     assert_eq!(stdout(&output), "[true,true]");
     assert!(
         output.stderr.is_empty(),
