@@ -60,6 +60,13 @@ enum SmokePayload {
 }
 
 impl FrameBytes for SmokePayload {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Path(_) => &[],
+            Self::Php(payload) => payload.bytes(),
+        }
+    }
+
     fn bytes_mut(&mut self) -> Option<&mut Vec<u8>> {
         match self {
             Self::Path(_) => None,
