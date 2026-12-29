@@ -45,7 +45,7 @@ A worker that crashes, from a segfault in PHP or a C extension, is replaced whil
 
 Ctrl-C or `SIGTERM` starts a graceful drain: the server takes no new connections and finishes the requests that began, uploads included. PHP gets 5 seconds; a script still running then is stopped and its client gets `503`. Downloads get 10 seconds in all. WebSockets and event streams are not waited for: they close within a second, or with the last response under way on the same HTTP/2 connection, and their clients connect again. A PHP script that writes an event stream learns of it as if its client had left. An HTTP/2 client that leaves its connection open after its last response can make the stop take 5 seconds longer, or more while it keeps sending, but never past those 10 seconds.
 
-On macOS and Linux, closing the server's terminal drains it the same way, and closing it during a drain changes nothing. Start the server with `nohup` or from a service manager to keep it running. On Windows, Ctrl-C and Ctrl-Break drain, and closing the console window gives requests 3 seconds, since Windows ends the process after 5. A second Ctrl-C, Ctrl-Break or `SIGTERM` stops the server at once.
+On macOS and Linux, closing the server's terminal drains it the same way, and closing it during a drain changes nothing. Start the server with `nohup` or from a service manager to keep it running. On Windows, Ctrl-C and Ctrl-Break drain, and closing the console window gives requests 3 seconds, since Windows ends the process after 5. A second Ctrl-C, Ctrl-Break or `SIGTERM` stops the server at once, and so does the first while its workers are still starting.
 
 A served response is buffered and sent when PHP finishes, except for the streams below. `fastcgi_finish_request()` sends it early while PHP keeps running in that worker, as under FPM.
 
@@ -283,6 +283,8 @@ A roll picks up what PHP reads when it starts:
 | a fresh OPcache, preloading included | Rust code: the server keeps running the executable it started with |
 | the realpath cache | `ripht.toml`, `.env` and `composer.json` |
 | the release that a link in the app's path names. Give the server the link's path (`ripht serve /srv/app/current`): started from inside the directory with `.`, it can't see the link | |
+
+On macOS, restart an `App::serve` program after you replace its executable: until then a roll fails, and PHP children are refused.
 
 With PHP's default `opcache.validate_timestamps=1`, an edited `.php` file shows up within about 2 seconds without a roll; set it to `0` in production and roll on deploy. Under `ProcessModel::Fork`, the roll first starts a new process to fork from and waits until it's ready; if that fails, no worker stops and the roll returns the error. A roll also ends with an error when a new worker exits before its first request. After a failed roll the server keeps serving the current release until the next one, unless a new worker was already ready. A roll also starts missing workers without waiting for the next try.
 
