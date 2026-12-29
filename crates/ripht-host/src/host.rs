@@ -1337,8 +1337,9 @@ impl HostControl {
     /// - [`RollError::NotRunning`](crate::RollError::NotRunning) — the host
     ///   is draining or stopped, or begins to during the roll.
     /// - [`RollError::ReplacementFailed`](crate::RollError::ReplacementFailed)
-    ///   — a new template or replacement failed to start, or templates were
-    ///   lost during the roll. No further worker stops.
+    ///   — a new template or replacement failed to start, a replacement ended
+    ///   before its first request, or templates were lost during the roll. No
+    ///   further worker stops.
     /// - [`RollError::Runtime`](crate::RollError::Runtime) — the supervisor is
     ///   gone.
     pub async fn roll_workers(

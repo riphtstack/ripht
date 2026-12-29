@@ -865,6 +865,19 @@ impl ChildWorker {
         }
     }
 
+    /// Whether the template this worker was forked from is gone; `false` for an
+    /// executed worker.
+    pub(crate) fn has_lost_template(&self) -> bool {
+        match &self.child {
+            #[cfg(unix)]
+            WorkerProcess::Exec(_) => false,
+            #[cfg(unix)]
+            WorkerProcess::Forked(worker) => worker.has_lost_template(),
+            #[cfg(windows)]
+            WorkerProcess::Job(_) => false,
+        }
+    }
+
     pub(crate) fn trace_configurator(&self) -> WorkerTraceConfigurator {
         WorkerTraceConfigurator {
             identity: self.identity,

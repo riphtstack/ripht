@@ -115,7 +115,8 @@ pub enum RollError {
     ///
     /// No worker is stopped, and requests still go to the earlier root.
     PublicRoot(Arc<ResolverBuildError>),
-    /// A replacement worker or fresh fork template failed to start.
+    /// A replacement worker or fresh fork template failed to start, or a
+    /// replacement ended before its first request.
     ///
     /// No further workers are stopped; remaining healthy workers keep serving.
     /// Requests keep going to the earlier public root unless a new worker was

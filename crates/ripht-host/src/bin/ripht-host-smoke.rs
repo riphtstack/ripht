@@ -354,6 +354,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(42);
     }
 
+    if mode == "exit-replacement" && spawn_count > 1 {
+        std::process::exit(3);
+    }
+
     if mode == "finish-once" && spawn_count == 1 {
         return Ok(());
     }
