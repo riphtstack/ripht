@@ -1041,6 +1041,14 @@ async fn open_files_for_connections() {
     assert_eq!(clients.iter().filter(|client| is_closed(client)).count(), 1);
     drop(clients);
     stop(tight).await;
+
+    // Room for 10,000 held streams besides the 1,024 connections.
+    stop(server(&temp).start().await.expect("server")).await;
+    assert_eq!(
+        events.logged("connection.limit_lowered")[1],
+        "WARN ripht::server configured=11024 limit=75 open_files=300 \
+          open-file limit allows only 75 connections (configured 11024)"
+    );
 }
 
 #[cfg(unix)]
@@ -1401,6 +1409,8 @@ async fn a_stop_ends_once_every_request_is_recorded() {
 /// The server closed them, so the records do not say that the clients left.
 #[tokio::test]
 async fn clients_that_take_no_bytes_are_recorded_as_canceled() {
+    let events = Events::default();
+    let _logging = events.capture();
     let temp = TempDir::new().expect("tempdir");
     let server = server(&temp)
         .write_timeout(WRITE_TIMEOUT)
@@ -1429,6 +1439,7 @@ async fn clients_that_take_no_bytes_are_recorded_as_canceled() {
     }
 
     stop(server).await;
+    assert_eq!(events.logged("connection.write_timeout").len(), 2);
 }
 
 #[tokio::test]
@@ -1673,6 +1684,23 @@ async fn a_handshake_takes_a_place() {
             .ends_with("static")
     );
     assert_eq!(handshakes.most.load(Ordering::SeqCst), 2);
+
+    stop(server).await;
+}
+
+#[tokio::test]
+async fn a_handshake_takes_no_longer_than_the_idle_limit() {
+    let temp = TempDir::new().expect("tempdir");
+    let server = server(&temp)
+        .connection_idle_timeout(IDLE)
+        .acceptor(FirstByte::default())
+        .start()
+        .await
+        .expect("server");
+    let started = Instant::now();
+
+    until_closed(&mut connect(&server).await).await;
+    assert!((IDLE..IDLE + LATE).contains(&started.elapsed()));
 
     stop(server).await;
 }

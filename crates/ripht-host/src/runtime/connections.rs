@@ -102,18 +102,11 @@ pub(crate) async fn serve_connections(
     limits: ConnectionLimits,
     stop: impl Future<Output = ()>,
 ) {
-    let mut connections = Connections {
-        service: Arc::new(ConnectionService {
-            router: router.with_state(()),
-            acceptor,
-            limits,
-        }),
-        places: Arc::new(Semaphore::new(limits.max_connections)),
-        tasks: JoinSet::new(),
-        open: HashMap::new(),
-        full: Episode::default(),
-        failing: Episode::default(),
-    };
+    let mut connections = Connections::new(ConnectionService {
+        router: router.with_state(()),
+        acceptor,
+        limits,
+    });
     let mut stop = pin!(stop);
 
     loop {
@@ -153,6 +146,17 @@ struct Connections {
 }
 
 impl Connections {
+    fn new(service: ConnectionService) -> Self {
+        Self {
+            places: Arc::new(Semaphore::new(service.limits.max_connections)),
+            service: Arc::new(service),
+            tasks: JoinSet::new(),
+            open: HashMap::new(),
+            full: Episode::default(),
+            failing: Episode::default(),
+        }
+    }
+
     async fn accept(&mut self, listener: &TcpListener) {
         tokio::select! {
             biased;
@@ -413,4 +417,55 @@ fn is_out_of_files(error: &io::Error) -> bool {
     error
         .raw_os_error()
         .is_some_and(|code| codes.contains(&code))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn connections() -> Connections {
+        Connections::new(ConnectionService {
+            router: Router::new(),
+            acceptor: None,
+            limits: ConnectionLimits {
+                max_connections: 1,
+                ..ConnectionLimits::default()
+            },
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_long_shortage_is_logged_once() {
+        let mut connections = connections();
+        let _taken = connections.place().await;
+        let waited = tokio::time::timeout(EPISODE * 3, connections.place());
+
+        assert!(waited.await.is_err());
+        assert!(!connections.full.begins(), "it still lasts");
+
+        tokio::time::sleep(EPISODE * 2).await;
+        assert!(connections.full.begins(), "another one");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_connection_makes_room_only_for_a_missing_file() {
+        for (code, makes_room) in [
+            (libc::ENOBUFS, false),
+            (libc::EMFILE, true),
+            (libc::ENFILE, true),
+        ] {
+            let mut connections = connections();
+            let idle = Arc::new(Activity::new());
+            let task = connections.tasks.spawn(std::future::pending());
+
+            connections.open.insert(task.id(), Arc::clone(&idle));
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            connections
+                .accept_failed(io::Error::from_raw_os_error(code))
+                .await;
+
+            assert_eq!(idle.idle_since().is_none(), makes_room, "{code}");
+        }
+    }
 }
