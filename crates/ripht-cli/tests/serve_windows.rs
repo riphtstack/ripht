@@ -217,6 +217,34 @@ impl Release {
         .unwrap();
     }
 
+    /// Starts `ripht composer` in a console of its own, and waits until the project's script
+    /// `script` creates `held`.
+    #[cfg(feature = "composer")]
+    fn start_composer_script(&self, script: &str) -> Child {
+        let app = self.app();
+        fs::write(
+            app.join("composer.json"),
+            r#"{"scripts": {"wait": "@php wait.php"}}"#,
+        )
+        .unwrap();
+        fs::write(app.join("wait.php"), script).unwrap();
+        let ripht = self
+            .command(Path::new(env!("CARGO_BIN_EXE_ripht")))
+            .env("COMPOSER_HOME", self.home())
+            .env("COMPOSER_CACHE_DIR", self.home())
+            .env("COMPOSER_ALLOW_SUPERUSER", "1")
+            .env("COMPOSER_DISABLE_NETWORK", "1")
+            .args(["composer", "run-script", "wait"])
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(wait_until_held(&app), "the script does not run");
+        ripht
+    }
+
     /// `program` with this release's home, in the application.
     fn command(&self, program: &Path) -> Command {
         let mut command = isolated_command(program, &self.home());
@@ -556,36 +584,16 @@ fn composer_and_its_scripts_end_with_an_interrupted_or_killed_ripht() {
     let release = Release::new();
     release.write_child(CHILD_WITH_PROGRAM);
     let app = release.app();
-    fs::write(
-        app.join("composer.json"),
-        r#"{"scripts": {"wait": "@php wait.php"}}"#,
-    )
-    .unwrap();
-    fs::write(
-        app.join("wait.php"),
-        r"<?php require 'vendor/autoload.php'; TestChild\Entry::main();",
-    )
-    .unwrap();
 
     for killed in [false, true] {
-        let mut ripht = release
-            .command(Path::new(env!("CARGO_BIN_EXE_ripht")))
-            .env("COMPOSER_HOME", release.home())
-            .env("COMPOSER_CACHE_DIR", release.home())
-            .env("COMPOSER_ALLOW_SUPERUSER", "1")
-            .env("COMPOSER_DISABLE_NETWORK", "1")
-            .args(["composer", "run-script", "wait"])
-            .creation_flags(CREATE_NEW_CONSOLE)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        assert!(wait_until_held(&app), "the script does not run");
+        let mut ripht = release.start_composer_script(
+            r"<?php require 'vendor/autoload.php'; TestChild\Entry::main();",
+        );
         let started = child_and_program(&app);
 
         if killed {
             ripht.kill().unwrap();
+            ripht.wait().unwrap();
         } else {
             send_console_event(ripht.id(), "ctrl-c");
             let status = support::exit_within(&mut ripht, DEADLINE);
@@ -595,9 +603,23 @@ fn composer_and_its_scripts_end_with_an_interrupted_or_killed_ripht() {
         for process in started {
             assert!(process.ends_within(DEADLINE), "killed: {killed}");
         }
-        ripht.wait().unwrap();
         fs::remove_file(app.join("held")).unwrap();
     }
+}
+
+#[cfg(feature = "composer")]
+#[test]
+fn ripht_composer_succeeds_when_a_script_handles_ctrl_c() {
+    let release = Release::new();
+    let mut ripht = release.start_composer_script(
+        "<?php sapi_windows_set_ctrl_handler(fn () => exit(0)); touch('held'); \
+         while (true) { usleep(10_000); }",
+    );
+
+    send_console_event(ripht.id(), "ctrl-c");
+
+    let status = support::exit_within(&mut ripht, DEADLINE);
+    assert_eq!(status.code(), Some(0), "{status}");
 }
 
 #[test]

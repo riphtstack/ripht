@@ -82,13 +82,26 @@ pub(crate) fn execute(arguments: &[OsString]) -> Result<ExitCode, Box<Problem>> 
 #[cfg(windows)]
 fn wait_for(command: std::process::Command) -> io::Result<i32> {
     super::check_runtime()?.block_on(async {
-        // The console sends Ctrl-C to Composer too, which cleans up before it ends.
-        let _signals = super::ServerSignals::listen()?;
+        let mut signals = super::EndSignals::listen()?;
         let mut composer = tokio::process::Command::from(command)
             .group()
             .kill_on_drop(true)
             .spawn()?;
-        let status = composer.inner().wait().await?;
+        let mut stopped = None;
+        let status = loop {
+            tokio::select! {
+                biased;
+                // The console sends Ctrl-C to Composer too, which cleans up before it ends.
+                stop = signals.next() => stopped = Some(stop),
+                status = composer.inner().wait() => break status?,
+            }
+        };
+        // Composer's own code holds only the last byte of the status Windows gives after Ctrl-C.
+        if let Some(stop) = stopped
+            && !status.success()
+        {
+            super::end_by(stop);
+        }
         Ok(status
             .code()
             .expect("Windows ends every program with a code"))
