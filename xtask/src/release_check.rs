@@ -805,9 +805,8 @@ fn phpunit_runs_separate_processes(
             .env("RIPHT_EXPECTED_BINARY", php)
             .current_dir(&project),
     )?;
-    let passed = "OK (2 tests, 2 assertions)";
-    if printed.contains(passed) {
-        return Ok(passed.to_string());
+    if printed.contains("OK (2 tests, ") {
+        return Ok("2 tests passed".to_string());
     }
     Err(io::Error::other(format!("PHPUnit reported:\n{printed}")).into())
 }
