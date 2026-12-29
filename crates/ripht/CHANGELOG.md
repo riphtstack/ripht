@@ -4,65 +4,120 @@
 
 ### Added
 
-- Re-exported `ripht::advanced::extension::HostCallNameError` and
-  `ripht::env_vars::DotenvProblem`.
-- Re-exported `ripht::app::PsrRoot` (replacing `Psr0Root` and `Psr4Root`).
+- `ChildBoot::unlimited` lets a program run any number of PHP children at once.
+- `EngineProcess::before_forced_exit` runs a function before a signal ends the
+  process (macOS and Linux).
+- `DevelopmentServer::child_entry`, `DevelopmentServer::child_autoload` and
+  `PhpBuildServer::child_entry` set the method PHP children run, and
+  `ripht::advanced::serve::take_worker_child_entry` and
+  `take_worker_child_autoload` read it in a worker.
+- `PhpClass::new`, `PhpClass::namespace`, `PhpNamespace::name`,
+  `ExtensionSet::new` and `ChildBoot::is_valid_entry`.
+- `ripht::host::WorkerStopReason`, the reason the server stopped a worker. The
+  `worker.exited` and `worker.start_failed` log events have it.
+- `WorkerStatus::prespawned_children` and `WorkerState::Retrying`.
+- Cargo feature `embed` (`app`, `run`, `dep:ripht-build`) for `EmbeddedApp`
+  without `php-build`. `serve` and `full` enable it.
+- Re-exported `ripht::advanced::extension::HostCallNameError`,
+  `ripht::env_vars::DotenvProblem`, `ripht::build::BuildVerification` and
+  `ripht::advanced::serve::ServerListener`.
 
 ### Changed
 
-- Ripht facade, extension, child-boot, server, command, and PHP-surface renames:
-  - Cargo features: `native-functions` -> `native`; added standalone `embed`
-    feature (`app`, `run`, `dep:ripht-build`) decoupling `EmbeddedApp` from
-    `php-build` (enabled by `serve` and `full`).
+- **Breaking:** `ripht_process_run` answers `child_boot_unavailable` until the
+  program sets a method for PHP children with `App::children` or
+  `EngineProcess::child_boot`. The refusal has a `message` that says so.
+- **Breaking:** One process runs at most 8 PHP children at once unless
+  `ChildBoot::max_active` or `ChildBoot::unlimited` says otherwise. Past the
+  limit `ripht_process_run` answers `child_capacity`. A child that ended does
+  not count, and children still running when their request or script ends are
+  ended with it.
+- **Breaking:** The `ripht_*` functions, `Ripht\Host\Native\call` and
+  `Ripht\Stream\Native\publish` check their arguments as PHP's own functions do
+  and throw `TypeError` or `ArgumentCountError`. A name that is not UTF-8 throws
+  `ValueError` in the `ripht_*` functions. The refusal reason `internal_error`
+  is gone.
+- **Breaking:** `PhpRegistry::register_function(name, arg_info, num_args,
+  handler)` replaces `PhpRegistry::function` and `function_throwing`. It takes
+  no fallback value: an `Err` from the handler is thrown, and a panic becomes
+  PHP's `Error`.
+- **Breaking:** `DuplexSocket::into_std` returns a `DuplexStdStream` on every
+  system. `into()` turns it into a `UnixStream` or, on Windows, a `TcpStream`.
+- **Breaking:** The write timeout of `AppServer` and `PhpBuildServer` is 60
+  seconds unless set. A connection without an open request closes after 75
+  seconds, and up to 1,024 connections, plus one for each held stream allowed,
+  are open at once.
+- **Breaking:** Every worker that ends is replaced. `RestartPolicy`,
+  `PoolConfig::restart`, `RollOutcome::retired` and
+  `RollOutcome::stopped_by_policy` are gone, and so are the fields `retired` and
+  `stopped_by_policy` of the `server.workers_rolled` log event.
+- **Breaking:** `HostFact::WorkerExited::exit` ->
+  `reason: Option<WorkerStopReason>`.
+- **Breaking:** `Command::parse_with_trace` -> `Command::parse_ripht_run`, which
+  also reads `--child-entry`.
+- A PHP child starts in the application's root, or in the directory a command
+  was started from. It passes its limit and the files it unpacked on to children
+  of its own.
+- A child that a served request started leaves `SIGINT` and `SIGTERM` to the
+  server. `ripht_process_kill` ends it.
+- A prespawned child that fails to start is tried again after 100 ms, doubling
+  up to 10 seconds, and the worker writes each reason once.
+- `ripht_fd_poll` and `ripht_reactor_wait` end when `max_execution_time` or the
+  request timeout is over, so PHP reports its own error or the client gets a
+  `504`. `ripht_process_run` waits for a child no longer than `timeout_ms`,
+  those two limits or 5 seconds.
+- A roll, `SIGHUP` and `reload_on_change` start missing workers and serve the
+  release that a link in the application's path names at that moment.
+- **Breaking:** Ripht facade, extension, child-boot, server, command, and
+  PHP-surface renames:
+  - Cargo feature `native-functions` -> `native`.
   - `EmbedApp` -> `AppEmbedder`; `EmbedAppError` -> `EmbedError`;
     `AppRequestError` -> `RequestError`.
   - `PhpFunctionError` -> `PhpNativeError` (variants: `InvalidFunction`,
     `InvalidNamespace`, `InvalidParameter`, `ParameterCountMismatch`,
     `DuplicateFunction`, `InvalidClass`, `InvalidMethod`);
-    `php_function::Handler` -> `Callable`; added `PhpClass::new`,
-    `PhpClass::namespace`, and `PhpNamespace::name`.
-  - `EngineExtension` -> `Extension`; added `ExtensionSet::new()`;
-    `ExtensionSet::extension` -> `add`; `ExtensionRegistry::declared` ->
-    `capabilities`; `HostCallRegistry::handler`, `DuplexRegistry::endpoint`,
-    and `OffloadRegistry::job` -> `register`; `PhpRegistry::functions` ->
-    `register_functions` and `PhpRegistry::function` -> `register_function`;
-    `SignalEndpoint` -> `SignalEndpointExtension`; `"held-streams"` ->
-    `"ripht-held-streams"`.
-  - `Error::code()` and `ExtensionError::code()` use `snake_case`.
-  - `ForkBoot` -> `ChildBoot` with `ChildBoot::new(autoload, entry)` (required
-    `entry`) and `ChildBoot::is_valid_entry`; removed the
-    `\Ripht\Runtime\ForkChild` fallback; `EngineProcess::fork_boot` ->
-    `child_boot`; `EngineProcessError::{AutoloadPath -> InvalidChildBoot,
-    ForkBootAlreadySet -> ChildBootAlreadySet, ForkIniBound ->
-    ChildIniTooLarge, ForkCompileTransforms -> ChildCompileTransforms}`.
+    `php_function::Handler` -> `Callable`.
+  - `EngineExtension` -> `Extension`; `ExtensionSet::extension` -> `add`;
+    `ExtensionRegistry::declared` -> `capabilities`;
+    `HostCallRegistry::handler`, `DuplexRegistry::endpoint`, and
+    `OffloadRegistry::job` -> `register`; `PhpRegistry::functions` ->
+    `register_functions`; `SignalEndpoint` -> `SignalEndpointExtension`;
+    `"held-streams"` -> `"ripht-held-streams"`.
+  - `Error::code()` and `ExtensionError::code()` have underscores instead of
+    dots, such as `app.invalid_plan` -> `app_invalid_plan` and `serve.failed` ->
+    `serve_failed`.
+  - `ForkBoot` -> `ChildBoot`; `ForkBoot::autoload(path)` and `ForkBoot::entry`
+    -> `ChildBoot::new(autoload, entry)`, without the `\Ripht\Runtime\ForkChild`
+    default; `EngineProcess::fork_boot` -> `child_boot`;
+    `EngineProcessError::{AutoloadPath -> InvalidChildBoot, ForkBootAlreadySet
+    -> ChildBootAlreadySet, ForkIniBound -> ChildIniTooLarge,
+    ForkCompileTransforms -> ChildCompileTransforms}`.
   - Child environment variables and refusal codes: `RIPHT_FORK_CHILD_HANDLE` ->
     `RIPHT_CHILD_HANDLE`, `RIPHT_FORK_CHILD` -> `RIPHT_CHILD_PROCESS`,
     `RIPHT_FORK_CHILD_FD` -> `RIPHT_CHILD_FD`, `RIPHT_FORK_EMBEDDED_CACHE` ->
     `RIPHT_CHILD_EMBEDDED_CACHE`, `RIPHT_FORK_OWNER` -> `RIPHT_CHILD_OWNER`,
-    `RIPHT_FORK_SPARE` -> `RIPHT_CHILD_SPARE`; `"fork_entry_unwired"` ->
-    `"child_entry_unwired"`, `"fork_boot_unavailable"` ->
-    `"child_boot_unavailable"`, `"fork_ini_unavailable"` ->
-    `"child_ini_unavailable"`, `"fork_ini_bound"` -> `"child_ini_too_large"`,
-    `"fork_preamble_bound"` -> `"child_preamble_too_large"`.
+    `RIPHT_FORK_SPARE` -> `RIPHT_CHILD_SPARE`; `"fork_entry_unwired"` and
+    `"fork_boot_unavailable"` -> `"child_boot_unavailable"`,
+    `"fork_ini_unavailable"` -> `"child_ini_unavailable"`, `"fork_ini_bound"` ->
+    `"child_ini_too_large"`, `"fork_preamble_bound"` ->
+    `"child_preamble_too_large"`.
   - `ServerControl` -> `HostControl` (`set_trace_selection` ->
     `set_trace_patterns`); `ServeBuilder` -> `PhpBuildServer` (added `new` and
     `directory`, `router` -> `router_config`, `trace_selection` ->
-    `trace_patterns`, `fork_ini_fits` -> `fits_child_ini`, added
-    `child_entry`); `ConfiguredServeBuilder` -> `ConfiguredPhpBuildServer`;
-    `AppServer::router` -> `router_transform`; `DevelopmentServer::router` ->
-    `router_script` (added `child_entry`); `ServeErrorKind::RuntimePathNotUtf8`
-    -> `PhpBuildPathNotUtf8`; `is_worker_process` is exported once at
-    `ripht::advanced::serve::worker::is_worker_process`; added
-    `ripht::advanced::serve::take_worker_child_entry`.
+    `trace_patterns`, `fork_ini_fits` -> `fits_child_ini`);
+    `ConfiguredServeBuilder` -> `ConfiguredPhpBuildServer`; `AppServer::router`
+    -> `router_transform`; `DevelopmentServer::router` -> `router_script`;
+    `ServeErrorKind::RuntimePathNotUtf8` -> `PhpBuildPathNotUtf8`.
   - `CommandAction::Serve::router` -> `router_script`;
     `CommandTraceSelection` -> `CommandTracePatterns`;
     `CommandParseError::NonUnicodeTracePattern` -> `NonUtf8TracePattern`;
     `OptionError::char` -> `column`.
   - Structured server log field `elapsed_ms` -> `duration_ms`.
-- App, AST, console, and terminal renames:
+- **Breaking:** App, AST, console, and terminal renames:
   - `ripht_app::App` and `ProjectDescriptor` merged into `ripht_app::Project`;
-    `RiphtConfig` -> `Config`; `ConfigOverrides::runtime_store` ->
-    `build_store` (removed `entry_script` and `ConfigError::ConflictingScripts`);
+    `App::descriptor` -> `project`; `Psr0Root` and `Psr4Root` -> `PsrRoot`;
+    `RiphtConfig` -> `Config`; `ConfigOverrides::runtime_store` -> `build_store`
+    (removed `entry_script` and `ConfigError::ConflictingScripts`);
     `Config::runtime_store_path` -> `build_store(&self) -> Option<&Path>`;
     `PhpSelection::Builtin { explicit }` -> `ExplicitBuiltin` /
     `FallbackBuiltin`; `ApplicationPlan::{require_console, require_web}` ->
@@ -73,8 +128,8 @@
     declarations_of_kind, generation -> revision}`;
     `SourceError::GenerationOverflow` -> `RevisionOverflow`;
     `SourceEngine::index_project` -> `project_summary`; closed `VendorScope`
-    replaces `include_vendor: bool`; closed enums (`DeclarationKind`, `TypeKind`,
-    `CodeNodeKind`, `ReferenceKind`, `SourceFactKind`, `TargetKind`,
+    replaces `include_vendor: bool`; closed enums (`DeclarationKind`,
+    `TypeKind`, `CodeNodeKind`, `ReferenceKind`, `SourceFactKind`, `TargetKind`,
     `TypeQueryFilter`, `Visibility`, `WriteVisibility`, `PropertyShape`) replace
     closed string fields.
   - `ripht_console`: `mod facts` -> `mod profile` (`Facts` ->
@@ -88,9 +143,7 @@
     `RawMode::{restore -> suspend, reenter -> resume}`; `DRAIN_BOUND` ->
     `TerminalOutput::DRAIN_TIMEOUT` (Unix); `ReceiveError::Timeout` ->
     `TimedOut`; plain-word `TerminalInputError::InvalidState` Display.
-- `App::discover` takes a path of only spaces as a directory with that name, not
-  as the current directory. An empty path is still the current directory.
-- Host, control, resolver, service, endpoint, and watch renames:
+- **Breaking:** Host, control, resolver, service, endpoint, and watch renames:
   - Cargo feature `runtime-bundle` -> `php-build`.
   - `TraceSelection` -> `TracePatterns` (`new()` builder plus `from_lists()`);
     `set_trace_selection` -> `set_trace_patterns`; `trace_selection` ->
@@ -102,7 +155,6 @@
   - `RequestOutcome::Cancelled` -> `Canceled` (`"canceled"`);
     `HostFact::RequestTrace` -> `RequestTraced` (`request_trace` ->
     `request_traced`); `PhpExecutionReport::php_success` -> `succeeded`;
-    `WorkerExit::Recycle` -> `Recycled` (`recycle` -> `recycled`);
     `PoolConfigError::InvalidIdleTimeout` -> `IdleTimeoutRequired`; log field
     `slot` -> `slot_id`; new field `trace_revision`.
   - `ResolverConfig::{entry -> front_controller, router -> router_script,
@@ -112,10 +164,13 @@
     `front_controller`, `router` -> `router_script`;
     `HostRouterConfig::status_route` -> `with_status_path`; `Connection::tls` ->
     `is_tls`; `HostCalls::handler` -> `register`.
-  - Dropped `ManagedService*` prefix in `ripht::host` and
-    `ripht::advanced::serve::managed_service`; `service_endpoint` v3 renames
-    (`ENDPOINT_RUN_ID_ENV`, public `ErrorCode`, `Client::request_stop(Stop)`);
-    `child_output::{CancelSignal, OutputWait}`.
+  - `ripht::host::{ManagedServiceExit -> Exit, ManagedServiceOutcome -> Outcome,
+    ManagedServiceReadiness -> Readiness, ManagedServiceRefusal -> Refusal}`,
+    and the other names of `ripht::advanced::serve::managed_service` also lose
+    the prefix `ManagedService`; `service_endpoint` v3 renames
+    (`ENDPOINT_GENERATION_ENV` -> `ENDPOINT_RUN_ID_ENV`, public `ErrorCode`,
+    `Client::request_stop(Stop)`); `child_output::{Cancel -> CancelSignal, Woken
+    -> OutputWait}`.
   - `watch` renames: `FilesystemKind` -> `FilesystemEventKind`,
     `FilesystemEvent::rescan` -> `needs_rescan`, `WatchError` -> `Error`,
     `WatchMode` -> `Mode`, `FilesystemWatcher::recommended` -> `native`,
@@ -136,7 +191,7 @@
     `runtime_host_unsupported` -> `build_host_unsupported`,
     `runtime_php_unsupported` -> `build_php_unsupported`,
     `runtime_worker_failed` -> `build_worker_failed`.
-- Runtime manifest and build store renames:
+- **Breaking:** Runtime manifest and build store renames:
   - `RIPHT_RUNTIME_STORE` / `[runtime] store` -> `RIPHT_BUILD_STORE` /
     `[build] store`.
   - `RuntimeProfileMetadata` -> `RuntimeProfile`;
@@ -162,28 +217,49 @@
     `RuntimeRecipe::validate` -> `ensure_valid`; `ApplicationCache::verify` ->
     `ensure_valid`.
   - `BuildStore::gc` -> `clean(BuildCleanMode::{Apply, DryRun})`;
-    `RuntimeGcReport` -> `BuildCleanReport` (`retired` -> `removed`, `dry_run`
-    -> `mode`); `RuntimeGc*` -> `BuildClean*` / `BuildKeepReason` /
-    `KeptBuild` / `CleanLeftover` / `CleanLeftoverOutcome`.
+    `RuntimeGcOptions` -> `BuildCleanMode`; `RuntimeGcReport` ->
+    `BuildCleanReport` (`retired` -> `removed`, `dry_run` -> `mode`);
+    `RuntimeGcKeepReason` -> `BuildKeepReason`; `RuntimeGcKept` -> `KeptBuild`;
+    `RuntimeGcLeftover` -> `CleanLeftover`; `RuntimeGcLeftoverOutcome` ->
+    `CleanLeftoverOutcome`.
   - `BuildStore::install(source, Option<mode>)` -> `install(source)` plus
     `#[cfg(unix)] install_and_activate(source, mode)`.
   - `BuildStore::{acquire_lease, acquire_named, acquire_build, acquire_default,
     lease_worker, generation_path}` -> `{lease_current, lease_named,
     lease_build, lease_default, lease_build_worker, build_path}`.
-  - `Runtime*` publication/selection/verification types -> `Build*`
-    (`BuildActivationMode`, `BuildPublicationOutcome`,
-    `BuildPublicationDisposition`, `BuildPublicationInputsError`,
-    `BuildPublicationStoreError`, `BuildVerificationMode`,
-    `BuildSelectDisposition`, `BuildSelectOutcome`, `BuildTreeError`,
-    `ensure_build_publication_inputs`), and error codes `runtime_*` ->
-    `build_*` (`build_not_found`, `build_identity_mismatch`, `build_invalid`,
-    `build_not_ready`, `build_tree_invalid`, `build_failed`).
-  - Surviving `static-php-cli` APIs re-exported under
-    `ripht::advanced::build::static_php_cli` (with the repeated `StaticPhpCli`
-    prefix dropped), including `ProviderPlanError` -> `CraftRenderError`,
-    `ProviderExecutableError` -> `HostTargetError`, and `ProviderOutputError`
-    -> `OutputError`.
-- Engine and worker renames:
+  - `RuntimeActivationMode` -> `BuildActivationMode`;
+    `RuntimePublicationOutcome` -> `BuildPublicationOutcome`;
+    `RuntimePublicationDisposition` -> `BuildPublicationDisposition`;
+    `RuntimePublicationInputsError` -> `BuildPublicationInputsError`;
+    `RuntimePublicationStoreError` -> `BuildPublicationStoreError`;
+    `RuntimeVerification` -> `BuildVerificationMode`;
+    `RuntimeSelectDisposition` -> `BuildSelectDisposition`;
+    `RuntimeSelectOutcome` -> `BuildSelectOutcome`; `RuntimeAssemblyError` ->
+    `BuildTreeError`; `validate_runtime_publication_inputs` ->
+    `ensure_build_publication_inputs`.
+  - Error codes: `runtime_not_found` -> `build_not_found`,
+    `runtime_identity_mismatch` -> `build_identity_mismatch`, `runtime_invalid`
+    -> `build_invalid`, `runtime_not_ready` -> `build_not_ready`,
+    `runtime_tree_invalid` -> `build_tree_invalid`, `runtime_build_failed` ->
+    `build_failed`.
+  - The `static-php-cli` APIs are in `ripht::advanced::build::static_php_cli`,
+    without `StaticPhpCli` or `static_php_cli` in their own names:
+    `StaticPhpCliLicenseError` -> `LicenseError`, `StaticPhpCliOutput` ->
+    `Output`, `StaticPhpCliOutputReadError` -> `OutputReadError`,
+    `StaticPhpCliPlatform{CommandFailure, Error, Execution, Inputs, Tools}` ->
+    `Platform{CommandFailure, Error, Execution, Inputs, Tools}`,
+    `StaticPhpCliPrefix` -> `Prefix`, `StaticPhpCliPrefixError` ->
+    `PrefixError`, `StaticPhpCliPrefixIdentity` -> `PrefixIdentity`,
+    `collect_static_php_cli_platform_inputs` -> `collect_platform_inputs`,
+    `ingest_static_php_cli_licenses` -> `ingest_licenses`,
+    `materialize_static_php_cli_prefix` -> `materialize_prefix`,
+    `read_static_php_cli_output` -> `read_output`,
+    `render_static_php_cli_craft` -> `render_craft`,
+    `static_php_cli_execution_target` -> `execution_target`,
+    `source_build_lock`, `ProviderPlanError` -> `CraftRenderError`,
+    `ProviderExecutableError` -> `HostTargetError`, and `ProviderOutputError` ->
+    `OutputError`.
+- **Breaking:** Engine and worker renames:
   - `ripht-php-sapi` feature `serde` -> `serde-json`.
   - `ExecutionControl::{is_cancelled, deadline_exceeded}` -> `{is_canceled,
     expire_if_past}`; `ExecutionReport::php_success` -> `succeeded`;
@@ -196,12 +272,12 @@
     `num_args`; `Call::expect_argc` -> `ensure_arg_count`;
     `class_declared` -> `is_class_declared`;
     `PhpException::{raised, fell_back}` -> `{is_raised, is_fallback}`.
-  - Replaced `native::{configure, configure_owned, configure_classes,
-    configure_owned_classes}` with `native::Registrations`. A static
-    `native::Class` table can no longer be combined with `ripht::App` because
-    `Registrations::configure` configures the engine and `App` does that
-    itself; register classes with `App`'s `PhpClass` instead.
-  - Removed `Default` for `WebRequest` and `WebRequestError::MissingMethod`.
+  - `native::{configure, configure_owned, configure_classes,
+    configure_owned_classes}` -> `native::Registrations`, which configures the
+    engine. `ripht::App` configures it itself, so give `App` its classes as
+    `PhpClass`.
+  - `native::invoke` takes no fallback value and throws an `Err` from its
+    closure; `native::invoke_throwing` -> `native::invoke`.
   - `ConnectionMetadata::tls` -> `is_tls`; `WorkerError::AfterRequest` ->
     `AfterRequestPanic`; `WorkerProtocolError::TraceSelectionGeneration` ->
     `TraceSelectionRevision`; PHP receives shutdown phase `"canceling"`;
@@ -210,27 +286,22 @@
   byte slices (`impl AsRef<[u8]>`).
 - **Breaking:** Re-exported `ripht-app`, `ripht-php-ast`, `ripht-php-sapi`,
   `ripht-host`, `ripht-build`, and `ripht-runtime-manifest` signature changes
-  (`Config::address() -> SocketAddr`, `SourceEngineBuilder::build() ->
-  SourceEngine`, `ProjectIndex::query_tokens() -> Result`,
-  `HostCalls::register() -> Result`, `PhpKey::Index(i64)`, `ResponseHeader::new`
-  bytes, `ProcessRegistryError` fields).
+  (`WorkerProtocolError` and frames of protocol 12, `Config::address() ->
+  SocketAddr`, `SourceEngineBuilder::build() -> SourceEngine`,
+  `ProjectIndex::query_tokens() -> Result`, `HostCalls::register() -> Result`,
+  `PhpKey::Index(i64)`, `ResponseHeader::new` bytes, `ProcessRegistryError`
+  fields).
 - `App::php_ini` and `[php.ini]` error settings apply to in-process
   `App::get`/`post`/`request` executions, and in-process web requests run in the
   script directory and restore the process working directory afterwards.
 - `CommandStartup::sapi_config` sets `implicit_flush = 1` at startup while
   leaving `output_buffering` to `php.ini` / `-d`.
-
-### Fixed
-
-- Extensions registering an invalid host call name return
-  `ExtensionError::InvalidRegistration`.
-- Raw header bytes, repeated headers, `PHP_AUTH_*`, and all HTTP, host, process,
-  AST, config, build, and terminal fixes from the underlying crates apply
-  through `ripht`.
+- `App::discover` takes a path of only spaces as a directory with that name. An
+  empty path is the current directory.
 
 ### Removed
 
-- Downloading static-php-cli. From `ripht::build`:
+- **Breaking:** Downloading static-php-cli. From `ripht::build`:
   `acquire_reviewed_static_php_cli_provider`,
   `reviewed_static_php_cli_provider`, `ReviewedStaticPhpCliProvider`,
   `ReviewedProviderAcquisitionTools`, `ReviewedProviderCache`,
@@ -242,109 +313,147 @@
   `StaticPhpCliBootstrapInputs`, `StaticPhpCliBootstrapTools` and
   `StaticPhpCliCommandFailure`. `ripht build craft.yml --spc <checkout>` builds
   PHP from a static-php-cli checkout.
-- Running a static-php-cli executable, from `ripht::advanced::build`:
-  `StaticPhpCliProvider`, `StaticPhpCliBuildPlan`, `ProviderCommandPlan`,
-  `ProviderCommandCancellation`, `ProviderCommandExecution`,
-  `ProviderCommandExecutionError`, `ProviderCommandOutcome`,
-  `ProviderCommandOutput`, `CapturedBuildTool` and
+- **Breaking:** Running a static-php-cli executable, from
+  `ripht::advanced::build`: `StaticPhpCliProvider`, `StaticPhpCliBuildPlan`,
+  `ProviderCommandPlan`, `ProviderCommandCancellation`,
+  `ProviderCommandExecution`, `ProviderCommandExecutionError`,
+  `ProviderCommandOutcome`, `ProviderCommandOutput`, `CapturedBuildTool` and
   `resolve_macos_developer_tool`. Use `ripht build`.
-- Assembling a build from static-php-cli's output, from
+- **Breaking:** Assembling a build from static-php-cli's output, from
   `ripht::advanced::build`: `BuildAssembly`, `BuildStore::build` and
   `RuntimeBuildError`. Use `ripht::build::BuildTree::from_prefix_artifact`, then
   `BuildStore::install`.
-- Publishing into a store without `BuildStore`, from `ripht::advanced::build`:
-  `BuildPublicationStore`, `BuildPublisher`, `BuildStage` and
-  `RuntimePublicationError`. Use `BuildStore::install`.
-- Activating a prefix, from `ripht::advanced::build`:
+- **Breaking:** Publishing into a store without `BuildStore`, from
+  `ripht::advanced::build`: `BuildPublicationStore`, `BuildPublisher`,
+  `BuildStage` and `RuntimePublicationError`. Use `BuildStore::install`.
+- **Breaking:** Activating a prefix, from `ripht::advanced::build`:
   `activate_static_php_cli_prefix`, `StaticPhpCliPrefixActivation`,
   `StaticPhpCliPrefixActivationError` and `StaticPhpCliPrefixBackup`.
   `BuildStore::select` sets the default build.
-- Custom limits for running a prefix's PHP, from `ripht::advanced::build`:
-  `StaticPhpCliProbeExecution`, `StaticPhpCliPrefix::open_with_execution` and
+- **Breaking:** Custom limits for running a prefix's PHP, from
+  `ripht::advanced::build`: `StaticPhpCliProbeExecution`,
+  `StaticPhpCliPrefix::open_with_execution` and
   `materialize_static_php_cli_prefix_with_execution`. Use
   `static_php_cli::Prefix::open` and `static_php_cli::materialize_prefix`.
-- Extension presets, from `ripht::runtime`: `ExtensionPreset` and
+- **Breaking:** Extension presets, from `ripht::runtime`: `ExtensionPreset` and
   `ExtensionInputs::from_preset`. List the extensions in
   `ExtensionInputs::baseline`.
-- `ripht::build::ResolvedArtifactRepresentation`,
+- **Breaking:** `ripht::build::ResolvedArtifactRepresentation`,
   `ResolvedArtifact::representation`, `ResolvedArtifact::replay_sha256` and
   `ripht::runtime::ProviderPin::execution_target`. A build lock's JSON holds all
   three fields.
-- `ripht::advanced::build::propagating_directive`. Use
+- **Breaking:** `ripht::advanced::build::propagating_directive`. Use
   `ripht_runtime_manifest::propagating_directive_for_target`.
-- `BuildStoreError::Selector`, and variants of `ProviderExecutableError`,
-  `ProviderOutputError`, `ProviderPlanError`, `RuntimeAssemblyError` and
-  `StaticPhpCliPrefixError` that `ripht-build`'s changelog lists.
-- Error codes: `provider_output_invalid` from `RuntimeAssemblyError`, and
-  `selector_invalid` from `BuildStoreError`.
-- From `ripht::ast`: `DiagnosticRecord` and the eight other `Diagnostic` types.
-  From `ripht::advanced::ast`: `dispatch_query_json` and `error_json`. Use
-  `JsonSourceAdapter::dispatch`.
-- Methods of `ApplicationPlan`, `ProjectRoot`, `ComposerProject`, `DotenvFile`
-  and `EntrypointPolicy` that `ripht-app`'s changelog lists, and methods of
-  `ProjectIndex`, `SourceEngine`, `SourceMetadata` and the source records that
-  `ripht-php-ast`'s changelog lists.
-- From `ripht::execution`: `TraceContext`. From `ripht::advanced::execution`:
-  `AdapterError`, `Executor`, `PhpSapiAdapter`, `StreamingCallback`,
-  `native::zend_string` and `native::ZendType`. `ripht-php-sapi`'s changelog
-  names what to use instead, and lists the methods that are gone.
-- From `ripht::extension`: `Capability::Commands` and `Capability::Build`, which
-  every build refused, with `ExtensionError::UnsupportedCapability`; and
-  `REGISTRY_API`, `ExtensionDescriptor::registry_api`,
+- **Breaking:** `BuildStoreError::Selector`, and variants of
+  `ProviderExecutableError`, `ProviderOutputError`, `ProviderPlanError`,
+  `RuntimeAssemblyError` and `StaticPhpCliPrefixError` that `ripht-build`'s
+  changelog lists.
+- **Breaking:** Error codes: `provider_output_invalid` from
+  `RuntimeAssemblyError`, and `selector_invalid` from `BuildStoreError`.
+- **Breaking:** From `ripht::ast`: `DiagnosticRecord` and the eight other
+  `Diagnostic` types. From `ripht::advanced::ast`: `dispatch_query_json` and
+  `error_json`. Use `JsonSourceAdapter::dispatch`.
+- **Breaking:** Methods of `ApplicationPlan`, `ProjectRoot`, `ComposerProject`,
+  `DotenvFile` and `EntrypointPolicy` that `ripht-app`'s changelog lists, and
+  methods of `ProjectIndex`, `SourceEngine`, `SourceMetadata` and the source
+  records that `ripht-php-ast`'s changelog lists.
+- **Breaking:** From `ripht::execution`: `TraceContext`. From
+  `ripht::advanced::execution`: `AdapterError`, `Executor`, `PhpSapiAdapter`,
+  `StreamingCallback`, `native::zend_string` and `native::ZendType`.
+  `ripht-php-sapi`'s changelog names what to use instead, and lists the methods
+  that are gone.
+- **Breaking:** From `ripht::extension`: `Capability::Commands` and
+  `Capability::Build`, which every build refused, with
+  `ExtensionError::UnsupportedCapability`; and `REGISTRY_API`,
+  `ExtensionDescriptor::registry_api`,
   `ExtensionDescriptor::targeting_registry_api` and
   `ExtensionError::IncompatibleRegistryApi`. Error codes:
   `extension.unsupported_capability` and `extension.incompatible_registry_api`.
-- `ripht::host::PhpShutdownState` and
+- **Breaking:** `ripht::host::WorkerExit`. `HostFact::WorkerExited` has a
+  `WorkerStopReason`.
+- **Breaking:** `ripht::host::PhpShutdownState` and
   `ripht::advanced::serve::worker::ShutdownRelay`, with
   `PhpWorker::shutdown_relay_source` and the `shutdown` fields of
   `PhpResponseEvent`. `HostControl::snapshot` reports a shutdown's phase.
-- From `ripht::advanced::execution`: `TraceError` and `TracePatterns`. Use
-  `ripht::execution`.
-- From `ripht::advanced::extension`: `MountPrefix`, `MountPrefixError` and
-  `RouteMount`. Use `ripht::advanced::serve`.
-- From `ripht::advanced::extension`: `ForkBoot::autoload_path` and
+- **Breaking:** From `ripht::advanced::execution`: `TraceError` and
+  `TracePatterns`. Use `ripht::execution`.
+- **Breaking:** From `ripht::advanced::extension`: `MountPrefix`,
+  `MountPrefixError` and `RouteMount`. Use `ripht::advanced::serve`.
+- **Breaking:** From `ripht::advanced::extension`: `ForkBoot::autoload_path` and
   `CapabilityEvent`.
-- From `ripht::advanced::serve`: `WorkerPool`, `Job`, `Lease`,
+- **Breaking:** From `ripht::advanced::serve`: `WorkerPool`, `Job`, `Lease`,
   `CompletionAction`, `ExitAction`, the former `HostControl` (a pool state
-  machine), `PhaseDeadline`,
-  `DeadlineError`, `TimeoutPhase::Queue` and `TimeoutPhase::Shutdown`.
-  `ripht-host`'s changelog names what to use instead, and lists the methods that
-  are gone.
-- `subscribe_facts`, `snapshot_after`, `request_shutdown` and `wait_stopped` of
-  `ripht::advanced::serve::HostRuntime`. Call them on `HostRuntime::control`.
-- The PHP function `ripht_offload_thread`, which ran a busy loop. Register a
-  Rust job and call it with `ripht_offload_call`.
-- `ripht::advanced::extension::signal_subscriber`. The `SignalEndpointExtension`
-  extension registers the `"signals"` endpoint.
-- `ripht::advanced::serve::is_worker_process`. Use
+  machine), `PhaseDeadline`, `DeadlineError`, `TimeoutPhase::Queue` and
+  `TimeoutPhase::Shutdown`. `ripht-host`'s changelog names what to use instead,
+  and lists the methods that are gone.
+- **Breaking:** `subscribe_facts`, `snapshot_after`, `request_shutdown` and
+  `wait_stopped` of `ripht::advanced::serve::HostRuntime`. Call them on
+  `HostRuntime::control`.
+- **Breaking:** The PHP function `ripht_offload_thread`, which ran a busy loop.
+  Register a Rust job and call it with `ripht_offload_call`.
+- **Breaking:** `ripht::advanced::extension::signal_subscriber`. The
+  `SignalEndpointExtension` extension registers the `"signals"` endpoint.
+- **Breaking:** `ripht::advanced::serve::is_worker_process`. Use
   `ripht::advanced::serve::worker::is_worker_process`.
-- `ripht::app::{ProjectDiscovery, ProjectSelection, ProjectCandidate}` and
-  `ripht::advanced::app::{discover_from, ComposerManifestMatch}`. Use
-  `App::discover`, or `ripht::advanced::app::locate_composer_from`, which takes
-  only the directory.
-- `ripht::app::SourceIdentity`, with the `PlanError` variants that used it.
-- `EnvVars::history`, `histories`, `issues` and `select`, with
+- **Breaking:** `ripht::app::{ProjectDiscovery, ProjectSelection,
+  ProjectCandidate}` and `ripht::advanced::app::{discover_from,
+  ComposerManifestMatch}`. Use `App::discover`, or
+  `ripht::advanced::app::locate_composer_from`, which takes only the directory.
+- **Breaking:** `ripht::app::SourceIdentity`, with the `PlanError` variants that
+  used it.
+- **Breaking:** `EnvVars::history`, `histories`, `issues` and `select`, with
   `ripht::env_vars::{EnvVarIssue, EnvVarIssueKind, EnvVarIssueSeverity}` and
   `ripht::advanced::env_vars::{DuplicateKeyPolicy, EnvVarPattern,
   EnvVarSelection, EnvVarsView}`. `EnvVars::entries` lists every variable with
   its source.
-- `RiphtConfig::to_toml_string` and `ConfigError::NotPortable`.
-- `FilesystemWatcher::watch_verified` and
+- **Breaking:** `RiphtConfig::to_toml_string` and `ConfigError::NotPortable`.
+- **Breaking:** `FilesystemWatcher::watch_verified` and
   `ripht::advanced::watch::{ContentFingerprint, DirectoryIdentity,
   relative_watch_path}`. Use `FilesystemWatcher::watch`.
-- `WebRequestError::InvalidMethod`, `RuntimeError::{InvalidRuntimeProfile,
-  MissingChild, NoIdleWorker, NoQueuedRequest, StartupCleanup}`,
-  `ExecutionHooks::is_connection_alive` and `ResponseSink::is_finished`, which
-  Ripht never returned or called.
-- `TerminalInput::restore`. Use `TerminalInput::suspend`.
-- The `SAPI_INIT_BUF` and `SAPI_BUF_GROWTH` environment variables. A buffered
-  response starts at 64 KiB and grows fourfold.
+- **Breaking:** `WebRequestError::InvalidMethod`,
+  `RuntimeError::{InvalidRuntimeProfile, MissingChild, NoIdleWorker,
+  NoQueuedRequest, StartupCleanup}`, `ExecutionHooks::is_connection_alive` and
+  `ResponseSink::is_finished`, which Ripht never returned or called.
+- **Breaking:** `TerminalInput::restore`. Use `TerminalInput::suspend`.
+- **Breaking:** The `SAPI_INIT_BUF` and `SAPI_BUF_GROWTH` environment variables.
+  A buffered response starts at 64 KiB and grows fourfold.
 - **Breaking:** From `ripht::app`: `Psr0Root` and `Psr4Root` (use `PsrRoot`).
 - **Breaking:** From `ripht::advanced::build`: `LinkPlanArchive`,
   `LinkPlanPlatformInputs`, `LinkPlanTarget`, `PHP_MIN_VERSION_ID`,
   `PHP_VERSION_ID_CEILING`, `cargo_plan`, `invalid_prefix_message`,
   `missing_prefix_message`, `selected_prefix_message`, `staged_link_plan`, and
   the removed `ValidatedLinkPlan` / `LinkPlanSourceInputs` methods.
+
+### Fixed
+
+- Request bodies up to 128 MiB reach PHP whatever bytes they hold.
+- A server whose workers could not start answers again once they can.
+- An error for a worker that never got ready names the Ripht version its PHP
+  build needs.
+- A PHP child that cannot load its autoload file, class or method says which,
+  and its entry can have any name PHP allows. An entry that returns nothing ends
+  with status 0.
+- All output of a PHP child arrives, and programs a child starts do not inherit
+  its socket.
+- The application's environment cannot set the variables Ripht starts workers
+  and children with.
+- On Windows, Ctrl-C, Ctrl-Break and a closing console leave the children of a
+  request running that the server lets finish.
+- The first `ripht_fd_poll` waits as long as it is asked to, and `ripht_fd_read`
+  answers at once when asked for 0 bytes.
+- `ripht_net_connect` tries every address of a name, and
+  `ripht_net_connect_result` names each one and why it failed. Before the
+  connection is open it answers `connect_pending`.
+- On macOS, a duplex handler and `ripht_fd_read` see every
+  `ripht_fd_shutdown_write`, and a signal does not end a waiting
+  `ripht_fd_read`.
+- PHP's Reflection shows the default values of the `ripht_*` functions'
+  parameters.
+- Extensions registering an invalid host call name return
+  `ExtensionError::InvalidRegistration`.
+- Raw header bytes, repeated headers, `PHP_AUTH_*`, and all HTTP, host, process,
+  AST, config, build, and terminal fixes from the underlying crates apply
+  through `ripht`.
 
 ## [0.4.0-beta.13] - 2026-12-28
 

@@ -37,8 +37,8 @@
 - **Breaking:** `file` fields on AST records are `Option<Arc<str>>` (omitted in
   JSON when `None`).
 - **Breaking:** JSON requests (`SourceRequest` and query structs) reject unknown
-  fields (`deny_unknown_fields`); `SourceRequest::ParseFile` no longer accepts
-  `vendor_scope`.
+  fields (`deny_unknown_fields`), `vendor_scope` in `SourceRequest::ParseFile`
+  included.
 - Source facts carry fully qualified attribute names and match rules by full or
   short name.
 - `TypeQuery` class, interface, trait, and attribute filters match
@@ -55,8 +55,8 @@
 
 ### Fixed
 
-- Property declarations no longer appear as symbol references, visibility no
-  longer depends on modifier order, and a property with only asymmetric write
+- Property declarations are not listed as symbol references, visibility does not
+  depend on modifier order, and a property with only asymmetric write
   visibility (`private(set)`) reports `visibility: null`.
 - `namespace\...` class names resolve according to PHP rules.
 - Parsing from memory and from disk strips UTF-8 BOMs identically.
@@ -65,18 +65,20 @@
 
 ### Removed
 
-- `DiagnosticRecord`, `DiagnosticSeverity`, `DiagnosticSpan`,
+- **Breaking:** `DiagnosticRecord`, `DiagnosticSeverity`, `DiagnosticSpan`,
   `DiagnosticLocation`, `DiagnosticSource`, `DiagnosticProvenance`,
   `DiagnosticLocationError`, `DiagnosticRecordError` and
   `DiagnosticRecordField`, which the parser and the index never returned or
   took. Syntax errors are `ParseErrorRecord`.
-- `dispatch_query_json` and `JsonSourceAdapter::dispatch_named`. Use
-  `JsonSourceAdapter::dispatch`.
-- `error_json` and `ErrorPayload`. `JsonSourceAdapter::dispatch` still returns a
-  JSON object with `"ok": false` and a `"message"` for a failed request.
-- `ProjectIndex::types_matching`. Use `ProjectIndex::query_types`.
-- `SourceEngine::process_id`. Use `SourceEngine::is_current_process`.
-- `SourceMetadata::source`, `SourceMetadata::project`,
+- **Breaking:** `dispatch_query_json` and `JsonSourceAdapter::dispatch_named`.
+  Use `JsonSourceAdapter::dispatch`.
+- **Breaking:** `error_json` and `ErrorPayload`. `JsonSourceAdapter::dispatch`
+  still returns a JSON object with `"ok": false` and a `"message"` for a failed
+  request.
+- **Breaking:** `ProjectIndex::types_matching`. Use `ProjectIndex::query_types`.
+- **Breaking:** `SourceEngine::process_id`. Use
+  `SourceEngine::is_current_process`.
+- **Breaking:** `SourceMetadata::source`, `SourceMetadata::project`,
   `TypeRecord::with_relative_file`, and `with_file` on the other records. The
   fields are public.
 - **Breaking:** `ProjectSourcePolicy::excluding_extension`,
