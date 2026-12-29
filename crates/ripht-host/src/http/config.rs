@@ -140,10 +140,10 @@ impl HostRouterConfig {
     }
 
     pub(super) fn response_budget(&self) -> Arc<ByteBudget> {
-        let budget = self.response_buffer_budget.map_or(
-            self.response_buffer_limit.get().saturating_mul(4),
-            NonZeroUsize::get,
-        );
+        let limit = self.response_buffer_limit.get();
+        let budget = self
+            .response_buffer_budget
+            .map_or(limit.saturating_mul(4), |budget| budget.get().max(limit));
 
         Arc::new(ByteBudget::new(budget))
     }
@@ -163,7 +163,8 @@ impl HostRouterConfig {
     ///
     /// Defaults to four times [`Self::response_buffer_limit`]. Does not
     /// count SSE streams or memory inside PHP worker processes. Requests that
-    /// exceed the budget receive `503 Service Unavailable`.
+    /// exceed the budget receive `503 Service Unavailable`. A budget under the
+    /// size limit counts as the size limit.
     pub fn response_buffer_budget(mut self, budget: NonZeroUsize) -> Self {
         self.response_buffer_budget = Some(budget);
         self

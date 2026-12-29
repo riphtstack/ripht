@@ -1076,6 +1076,7 @@ async fn ordinary_response_lease_releases_at_exact_body_boundary_after_drain() {
     );
     let router_config =
         HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("request body limit"))
+            .response_buffer_limit(NonZeroUsize::new(8).expect("response buffer limit"))
             .response_buffer_budget(NonZeroUsize::new(8).expect("exact response budget"));
     let (address, shutdown, task) = server_with_config(Arc::clone(&runtime), router_config).await;
 
@@ -1115,6 +1116,7 @@ async fn aggregate_response_buffer_rejects_held_body_and_recovers_after_close() 
     );
     let router_config =
         HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("request body limit"))
+            .response_buffer_limit(NonZeroUsize::new(HELD_BODY).expect("response buffer limit"))
             .response_buffer_budget(
                 NonZeroUsize::new(HELD_BODY).expect("aggregate response budget"),
             );
@@ -2591,6 +2593,7 @@ async fn slow_sse_reader_backpressures_the_worker_pipe() {
     );
     let router_config =
         HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("request body limit"))
+            .response_buffer_limit(NonZeroUsize::new(1024).expect("response buffer limit"))
             .response_buffer_budget(NonZeroUsize::new(1024).expect("aggregate response budget"));
     let (address, shutdown, task) = server_with_config(Arc::clone(&runtime), router_config).await;
     let mut stream = tokio::net::TcpStream::connect(address)
@@ -4161,11 +4164,13 @@ async fn a_client_that_leaves_frees_its_bytes_while_its_script_runs_on() {
         .expect("runtime"),
     );
     let upload = NonZeroUsize::new(1024).expect("body limit");
+    let answer = NonZeroUsize::new(b"ordinary".len()).expect("response limit");
     let (address, shutdown, task) = server_with_config(
         Arc::clone(&runtime),
         HostRouterConfig::new(upload)
             .request_body_budget(upload)
-            .response_buffer_budget(NonZeroUsize::new(b"ordinary".len()).expect("budget")),
+            .response_buffer_limit(answer)
+            .response_buffer_budget(answer),
     )
     .await;
     let answered = async |status: u16| {
