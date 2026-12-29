@@ -28,10 +28,11 @@ static ONE_STRING: [ArgInfo; 2] = [
     ArgInfo::required(c"suffix".as_ptr(), NativeType::String),
 ];
 
-static OBJECT_AND_ARRAY: [ArgInfo; 3] = [
+static OBJECTS_AND_ARRAY: [ArgInfo; 4] = [
     ArgInfo::return_type(NativeType::String, 2),
     ArgInfo::required(c"subject".as_ptr(), NativeType::Object),
     ArgInfo::nullable(c"items".as_ptr(), NativeType::Array, true),
+    ArgInfo::nullable(c"parent".as_ptr(), NativeType::Object, true),
 ];
 
 static CLASSIC_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -110,7 +111,7 @@ fn owned_functions(beta_calls: Arc<AtomicUsize>) -> Vec<OwnedFunction> {
                 Ok(PhpValue::from(format!("{prefix}{suffix}")))
             })
             .expect("owned_typed builds"),
-            OwnedFunction::new(c"owned_shapes", &OBJECT_AND_ARRAY, 2, |_| {
+            OwnedFunction::new(c"owned_shapes", &OBJECTS_AND_ARRAY, 3, |_| {
                 Ok(PhpValue::from("ran"))
             })
             .expect("owned_shapes builds"),
@@ -259,6 +260,7 @@ fn objects_and_arrays_are_checked() {
         $answers = [];
         foreach ([
             [new stdClass, null], [new stdClass, []], [null, null], [5, null], [new stdClass, 5],
+            [new stdClass, null, null], [new stdClass, null, new stdClass], [new stdClass, null, 5],
         ] as $arguments) {
             try {
                 $answers[] = owned_shapes(...$arguments);
@@ -277,6 +279,9 @@ fn objects_and_arrays_are_checked() {
             "owned_shapes(): Argument #1 ($subject) must be of type object, null given",
             "owned_shapes(): Argument #1 ($subject) must be of type object, int given",
             "owned_shapes(): Argument #2 ($items) must be of type ?array, int given",
+            "ran",
+            "ran",
+            "owned_shapes(): Argument #3 ($parent) must be of type ?object, int given",
         ])
     );
 }
