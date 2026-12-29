@@ -1,6 +1,6 @@
 # Ripht as your `php`
 
-The `ripht` CLI carries PHP, so it can be your `php` command too: scripts, `php -r`, the development server and your app's console. On macOS and Linux, inside a project, it runs the PHP build `ripht use` selected for it; on Windows, `php` and `ripht run` run the PHP built into `ripht.exe` ([Limits](limits.md)).
+The `ripht` CLI carries PHP, so it can be your `php` command too: scripts, `php -r`, the development server and your app's console. It carries [Composer](#run-composer) as well. On macOS and Linux, inside a project, it runs the PHP build `ripht use` selected for it; on Windows, `php` and `ripht run` run the PHP built into `ripht.exe` ([Limits](limits.md)).
 
 ## Put it on your PATH
 
@@ -32,9 +32,37 @@ HELLO, RUST
 
 `php -S` resolves files and runs a router script the way PHP's built-in server does, and logs each request in the same format, without `php`'s `Accepted`, `Closing` and reason text; on macOS and Linux, Ripht's tests compare it against stock PHP. For a script in a linked directory, `SCRIPT_FILENAME` is the resolved path, where `php` gives the link's path. A raw `<` in a URL is refused. Unlike PHP's server, it doesn't start with a `-d` value PHP can't read. `PHP_SAPI` reports `cli` under it, not `cli-server`. Closing its terminal stops it, as it stops `php`; under `nohup` it keeps running.
 
-`ripht run` takes the same arguments as `php`, so `ripht run -r …` works when `php` isn't linked. On macOS and Linux, `php` and `ripht run` pick their PHP build from `RIPHT_PHP_BUILD`, then the project's `ripht use` selection, then your global default; a server executable you built keeps the PHP it was built with.
+`ripht run` takes the same arguments as `php`, so `ripht run -r …` works when `php` isn't linked. On macOS and Linux, `php` and `ripht run` pick their PHP build from `RIPHT_PHP_BUILD`, then the project's `ripht use` selection, then your global default; a server executable you built keeps the PHP it was built with. In a Composer script, `php` stays on the PHP that runs Composer.
 
 `-d` takes names made of ASCII letters, digits, `_`, `.` and `-`: `-d ' foo=1'`, `-d 'memory_limit = 32M'`, `-d 'foo[]=1'` and `-d ''` end with status 1. `PHP_BINARY` is the `php` beside `ripht`, or `ripht` itself when there is none.
+
+## Run Composer
+
+Ripht carries [Composer](https://getcomposer.org), so there is nothing else to install. `ripht composer` hands its arguments to Composer and ends with Composer's exit code:
+
+```sh
+ripht composer --working-dir=hello install
+```
+
+On macOS and Linux, Composer runs on the PHP build that `ripht run` uses in the directory you are in, whatever `--working-dir` says. To name another `ripht.toml`, put `--config` before `composer`: `ripht --config hello/ripht.toml composer install`. On Windows, Composer runs on the PHP inside `ripht.exe`. The project's scripts and the commands in `vendor/bin` stay on the PHP that runs Composer, and so do the `php` and `composer` they call.
+
+Composer uses its own settings, cache and `auth.json`, so what you set up for another Composer applies here too. It needs `HOME` (`APPDATA` on Windows) or `COMPOSER_HOME`.
+
+`ripht composer self-update` ends with an error, because a newer Composer comes with a newer Ripht.
+
+On macOS and Linux, Composer runs `sudo -K` when it starts, which ends a cached `sudo` login. `COMPOSER_ALLOW_SUPERUSER=1` avoids it, and for root it also lets a project's plugins run.
+
+## How Ripht checks an app
+
+`ripht serve`, `ripht doctor` and `ripht ext check` compare the PHP version and the extensions that the app's `composer.lock` requires with the selected PHP build. Composer does the comparing, and Ripht takes the first of these:
+
+1. the Composer that `--composer PATH` names
+2. `composer.phar` in the app's directory
+3. the Composer that Ripht carries
+
+A `composer` on your `PATH` is not used.
+
+The check trusts two of the app's files: `composer.phar`, which runs when the app has one, and `ripht.toml`, which can name a directory of PHP builds with `[build] store`. Read both before you check an app you don't trust. Nothing else of the app runs during the check, neither Composer plugins nor scripts. `ripht doctor` then sends the app a test request, and `ripht serve` serves it.
 
 ## Trace a script
 
@@ -94,12 +122,55 @@ A child that a served request starts leaves `SIGINT` and `SIGTERM` to the server
 
 A Rust tool can accept `php`'s arguments and act on them. `ripht::command::Command::parse` reads arguments the way `php`'s CLI does, for the modes Ripht's tests cover: `-r`, `-d`, `-n`, `-c`, `-S`, `-B`/`-R`/`-F`/`-E` and the reflection flags. To run a script or `-r` code from your own Rust tool, parse, then `prepare()` the command and execute it. `-S` parses but doesn't prepare; the development server is `ripht::advanced::serve::DevelopmentServer`.
 
+## Composer in your own program
+
+With the `composer` feature, your program runs Composer on the PHP it carries. The machine needs neither PHP nor Composer:
+
+```sh
+cargo add ripht --features composer
+```
+
+```rust,no_run
+use std::io;
+use std::process::ExitCode;
+
+use ripht::command::run_if_named_php;
+use ripht::composer::Composer;
+
+fn main() -> io::Result<ExitCode> {
+    if let Some(code) = run_if_named_php() {
+        return Ok(code);
+    }
+
+    let composer = Composer::in_dir("/var/lib/hello/composer")?;
+    let status = composer
+        .command()
+        .args(["install", "--no-dev"])
+        .current_dir("hello")
+        .status()?;
+    println!("Composer ended with {status}");
+    Ok(ExitCode::SUCCESS)
+}
+```
+
+- **Call `run_if_named_php` first in `main`.** Composer and a project's scripts start PHP again, and the `php` they find is your program under that name. Without the call, `in_dir` returns an error there. Scripts run on plain PHP, without the Rust functions and classes your program registers.
+- **Name a directory that only its owner can write.** `in_dir` puts `composer.phar` (4 MB) and a `php` that starts your program there, and anyone who can change them changes what your program starts. It can be read-only after the first `in_dir` of each version of your program. On Windows, each new version leaves the one before it there as `php.exe`; delete the directory when nothing runs from it.
+- **Add to the command that `command()` returns, and take nothing away.** It is a `std::process::Command`, so you can set its directory, its output and more variables. If its own arguments, `arg0` or environment are missing, your program can start itself instead of PHP, again and again. `composer.php()` returns such a command for a PHP script of yours.
+- **Set `COMPOSER_HOME` on the command in a system service**, which often has no `HOME`.
+- **In a program that also serves, run Composer after `dispatch_with`.** The code before it [runs again](serving.md#code-before-run-runs-again) in the workers' process.
+- **Keep your program out of the project's Composer scripts.** If a script starts your program and your program runs Composer again, `in_dir` returns an error once ten runs are open inside each other.
+- **In a test, start your program as a process.** An ordinary `#[test]` runs in a test program, which has no `php` to give Composer.
+- **Ship [`LICENSES.txt`](https://github.com/riphtstack/ripht/blob/main/crates/ripht-composer/LICENSES.txt)** of `ripht-composer` with your program. It has the licenses of everything in `composer.phar`.
+
+The [`composer_program` example](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/composer_program.rs) is a program that hands its arguments to Composer.
+
 ## Common commands
 
 | To | Run |
 |---|---|
 | Run a PHP script | `ripht run hello/public/index.php` |
-| Serve a Composer app | `ripht serve hello`, after `composer --working-dir=hello update` writes its lock file |
+| Install an app's packages | `ripht composer install` |
+| Serve a Composer app | `ripht serve hello`, after `ripht composer --working-dir=hello update` writes its lock file |
 | Choose PHP for this project | `ripht use 8.5` |
 | List, add or remove PHP builds | `ripht builds` · `ripht add PATH` · `ripht remove NAME` · `ripht clean` |
 | Build PHP with your extensions | `ripht build craft.yml --spc DIR --use` |
