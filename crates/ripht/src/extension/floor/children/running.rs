@@ -19,10 +19,7 @@ use std::io;
 use std::os::fd::OwnedFd;
 #[cfg(windows)]
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
-#[cfg(any(windows, target_os = "linux"))]
-use std::sync::Arc;
-use std::sync::Weak;
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use super::super::reactor::Reactor;
@@ -62,8 +59,11 @@ struct Task {
     timed_out: bool,
 }
 
+#[derive(Default)]
 struct Table {
     tasks: BTreeMap<u32, Task>,
+    /// Wakes the watchdog when a task changes.
+    changed: Arc<Condvar>,
     watching: bool,
     records: BTreeMap<u32, Record>,
     reaped: VecDeque<u32>,
@@ -77,27 +77,16 @@ struct Table {
 }
 
 impl Table {
-    const fn new() -> Self {
-        Self {
-            tasks: BTreeMap::new(),
-            watching: false,
-            records: BTreeMap::new(),
-            reaped: VecDeque::new(),
-            #[cfg(any(windows, target_os = "linux"))]
-            processes: BTreeMap::new(),
-        }
-    }
-
     fn record(&mut self, pid: u32) {
         if self.tasks.remove(&pid).is_some() {
-            CHANGED.notify_one();
+            self.changed.notify_one();
         }
         self.records.insert(pid, Record::Live);
     }
 
     fn mark_reaped(&mut self, pid: u32) {
         if self.tasks.remove(&pid).is_some() {
-            CHANGED.notify_one();
+            self.changed.notify_one();
         }
         self.records.insert(pid, Record::Reaped);
         #[cfg(any(windows, target_os = "linux"))]
@@ -119,17 +108,24 @@ impl Table {
     }
 }
 
-/// The children this process spawned: it mirrors the operating system's one child
-/// table per process.
-static TABLE: Mutex<Table> = Mutex::new(Table::new());
+/// The children a process spawned, with its id: it mirrors the operating system's one
+/// child table per process.
+static TABLE: Mutex<Option<(u32, &'static Mutex<Table>)>> = Mutex::new(None);
 
+/// The children this process spawned. A copy of it that `pcntl_fork` made starts with
+/// a new table: the one it inherited names its parent's children, and can be locked by
+/// a thread the copy does not have.
 fn table() -> MutexGuard<'static, Table> {
-    TABLE.lock().unwrap_or_else(PoisonError::into_inner)
-}
+    let process = std::process::id();
+    let mut current = TABLE.lock().unwrap_or_else(PoisonError::into_inner);
+    let table = match *current {
+        Some((owner, table)) if owner == process => table,
+        _ => current.insert((process, Box::leak(Box::default()))).1,
+    };
+    drop(current);
 
-/// Wakes the waiters on [`TABLE`] when a child changes state: it mirrors the
-/// operating system's one child table per process, as `TABLE` does.
-static CHANGED: Condvar = Condvar::new();
+    table.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 impl Task {
     fn remaining(&self, now: Instant) -> Option<Duration> {
@@ -205,7 +201,7 @@ pub(super) fn track(
             timed_out: false,
         },
     );
-    CHANGED.notify_one();
+    table.changed.notify_one();
     Ok(())
 }
 
@@ -213,6 +209,7 @@ pub(super) fn track(
 // all use the same lock, so an expired lease can never target a reused pid.
 fn expire() {
     let mut table = table();
+    let changed = Arc::clone(&table.changed);
     loop {
         let now = Instant::now();
         let Some((remaining, pid)) = table
@@ -225,7 +222,7 @@ fn expire() {
             return;
         };
         if !remaining.is_zero() {
-            table = CHANGED
+            table = changed
                 .wait_timeout(table, remaining)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
@@ -319,7 +316,7 @@ pub(crate) fn kill(pid: i64) -> Result<Kill, String> {
     {
         task.deadline = None;
         task.control = None;
-        CHANGED.notify_one();
+        table.changed.notify_one();
     }
     Ok(result)
 }
@@ -885,7 +882,7 @@ mod tests {
     /// reused by a newer spawn stays live.
     #[test]
     fn the_reaped_history_is_bounded() {
-        let mut table = Table::new();
+        let mut table = Table::default();
         let last = u32::try_from(REAPED_HISTORY).expect("small") + 1;
 
         table.records.insert(1, Record::Live);

@@ -535,6 +535,24 @@ fn a_whole_file_parses_the_same_from_memory_and_from_disk() {
 }
 
 #[test]
+fn a_snippet_can_start_with_a_byte_order_mark() {
+    let source = "\u{feff}$total = 21;\n$total * 2;";
+    let parsed = engine().parse(source.as_bytes(), None);
+
+    assert!(parsed.file.wrapped);
+    assert!(!parsed.has_errors, "{:?}", parsed.errors);
+    let references: Vec<_> = parsed
+        .references
+        .iter()
+        .map(|reference| (reference.name.as_str(), reference.span.start_offset))
+        .collect();
+    assert_eq!(references, [("$total", 3), ("$total", 16)]);
+
+    let range = final_expression_range(source).expect("locate final expression");
+    assert_eq!(&source[range], "$total * 2");
+}
+
+#[test]
 fn projection_records_calls_accesses_and_receivers() {
     let payload = engine().parse(
         br#"namespace App;

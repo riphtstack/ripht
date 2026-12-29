@@ -513,11 +513,14 @@ pub enum ConfigError {
     /// The selected front controller does not live inside the selected public
     /// directory.
     #[error(
-        "{} from {} must be inside the public directory, {} from {}",
+        "{} from {} must be inside the public directory{}",
         ConfigKey::FrontController,
         front_controller.described(),
-        ConfigKey::PublicRoot,
-        public_root.described()
+        if public_root.source == ConfigSource::Default {
+            format!("; set {} to the directory that holds it", ConfigKey::PublicRoot)
+        } else {
+            format!(", {} from {}", ConfigKey::PublicRoot, public_root.described())
+        }
     )]
     FrontControllerOutsidePublic {
         /// Where the front controller setting came from, without exposing its value.
@@ -1220,17 +1223,19 @@ impl ConfigBuilder {
         settings.apply_overrides(self.builder, ConfigSource::Builder)?;
         // `-d` wins over Rust entries, as php-cli puts it over php.ini.
         settings.apply_php_ini(cli_php_ini, ConfigSource::Cli);
-        settings.ensure_valid_paths()?;
-        settings.ensure_complete_proxies()?;
 
         if !php_selection_only
             && settings.is_default(ConfigKey::PublicRoot)
-            && settings.is_default(ConfigKey::FrontController)
             && let Some(web) = discover_from_root(&app_root, &EntrypointPolicy::default()).web()
         {
             settings.public = web.public_root().declared().to_path_buf();
-            settings.front_controller = normalized_relative_path(web.front_controller().declared());
+            if settings.is_default(ConfigKey::FrontController) {
+                settings.front_controller =
+                    normalized_relative_path(web.front_controller().declared());
+            }
         }
+        settings.ensure_valid_paths()?;
+        settings.ensure_complete_proxies()?;
 
         let build_store_path = settings.build_store.as_ref().map(|value| {
             if value.is_absolute() {

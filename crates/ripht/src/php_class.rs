@@ -54,6 +54,8 @@ use crate::php_function::{
 ///   PHP frees the object, at the end of the request at the latest.
 /// - **Final, closed objects**: PHP refuses to extend the class, clone or
 ///   serialize its instances, or assign dynamic properties.
+/// - **Comparison**: An object equals only itself: `==` is false for two objects,
+///   even when their Rust values are equal.
 /// - **Static-only classes**: A class with only static methods needs no
 ///   constructor, and PHP refuses `new` for it. A class with instance methods
 ///   must declare a constructor before registration.
@@ -196,8 +198,9 @@ impl<T: 'static> PhpClass<T> {
     /// The closure's first parameter borrows the object's Rust state as `&T`
     /// (read-only) or `&mut T` (mutable), followed by up to 4 PHP parameters
     /// named by `names`. Parameter and return types work the same way as
-    /// [`PhpFunction::new`]. `name` must be a valid PHP method identifier and
-    /// may not start with `__` (reserved for PHP magic methods).
+    /// [`PhpFunction::new`]. `name` must be a valid PHP method name, which may be
+    /// a keyword such as `list`, and may not start with `__` (reserved for PHP
+    /// magic methods).
     ///
     /// # Errors
     ///
@@ -336,10 +339,7 @@ impl<T: 'static> PhpClass<T> {
 }
 
 fn method_name(name: &str) -> Result<String, PhpNativeError> {
-    if name.contains('\\')
-        || name.starts_with("__")
-        || native::php_name_problem(name.as_bytes()).is_some()
-    {
+    if name.starts_with("__") || !native::is_php_identifier(name.as_bytes()) {
         return Err(PhpNativeError::InvalidMethod(name.to_owned()));
     }
     Ok(name.to_owned())

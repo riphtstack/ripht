@@ -3,7 +3,7 @@
 //! ```text
 //! parent  ripht_process_run
 //!         -> create socket pair; write binary preamble to parent end
-//!         -> spawn current_exe with stdin=null, RIPHT_CHILD_PROCESS=1, RIPHT_CHILD_FD=<fd>
+//!         -> spawn its own program with stdin=null, RIPHT_CHILD_PROCESS=1, RIPHT_CHILD_FD=<fd>
 //!         -> return (handle, pid) to PHP
 //! child   EngineProcess::enter / worker dispatch sees RIPHT_CHILD_PROCESS=1
 //!         -> remove these variables from the environment
@@ -168,12 +168,29 @@ pub(crate) struct ChildProcessState {
     environment: OnceLock<std::sync::Arc<Environment>>,
     embedded_cache: OnceLock<PathBuf>,
     boot: OnceLock<Program>,
-    /// Where every child starts, whatever directory a script has moved this
-    /// process to.
-    directory: OnceLock<PathBuf>,
+    origin: OnceLock<Origin>,
     ini: OnceLock<InheritedIni>,
     #[cfg(feature = "serve")]
     ready: OnceLock<ready::Pool>,
+}
+
+/// What this process was started as, which every child starts as too.
+#[derive(Clone)]
+struct Origin {
+    /// Where every child starts, whatever directory a script has moved this
+    /// process to. A process whose directory was deleted has none, and a child
+    /// then starts where its parent is.
+    directory: Option<PathBuf>,
+    program: platform::OwnProgram,
+}
+
+impl Origin {
+    fn of_this_process() -> Self {
+        Self {
+            directory: env::current_dir().ok(),
+            program: platform::OwnProgram::of_this_process(),
+        }
+    }
 }
 
 impl fmt::Debug for ChildProcessState {
@@ -203,18 +220,10 @@ pub(crate) fn recorded_compile_transforms(state: &ChildProcessState) -> bool {
 }
 
 /// Records what children inherit from the PHP that starts now: the INI in
-/// `config`, and the directory this process is in. The first call wins.
+/// `config`, and the [`Origin`]. The first call wins.
 pub(super) fn set_start(state: &ChildProcessState, config: &SapiConfig) {
     let _ = state.ini.set(InheritedIni::of(config));
-    set_directory(state);
-}
-
-/// Records the directory children start in. A process whose directory was deleted
-/// has none, and a child then starts where its parent is.
-fn set_directory(state: &ChildProcessState) {
-    if let Ok(directory) = env::current_dir() {
-        let _ = state.directory.set(directory);
-    }
+    let _ = state.origin.set(Origin::of_this_process());
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Clone)]
@@ -315,12 +324,14 @@ pub(crate) fn is_php_child() -> bool {
 /// and pid, or a refusal reason.
 ///
 /// Refuses `child_boot_unavailable` until a child boot is set, and `child_capacity`
-/// while the limit of children runs. The child is this same executable, so it links the
-/// same static PHP and extensions. It holds exactly stdin on `/dev/null`, the
-/// inherited stdout and stderr, and its socket: no other descriptor reaches it, even
-/// one another thread opened without `CLOEXEC` during the spawn. The pid is recorded
-/// in the table of running children before it is returned, so `ripht_process_kill` and
-/// `ripht_process_reap` accept it; PHP reaps it through that table.
+/// while the limit of children runs. The child runs this process's own program, even
+/// after an update of its file, so it links the same static PHP and extensions; macOS
+/// cannot start a program whose file was replaced, and refuses the child. It holds
+/// exactly stdin on `/dev/null`, the inherited stdout and stderr, and its socket: no
+/// other descriptor reaches it, even one another thread opened without `CLOEXEC` during
+/// the spawn. The pid is recorded in the table of running children before it is
+/// returned, so `ripht_process_kill` and `ripht_process_reap` accept it; PHP reaps it
+/// through that table.
 ///
 /// A child that boots ahead of its task is waited for, at most until `deadline` and
 /// for `run_left`, the time PHP and the host leave the caller. A new child starts
@@ -352,7 +363,7 @@ pub(crate) fn spawn_child(
                 .get()
                 .cloned()
                 .unwrap_or_else(|| std::sync::Arc::new(environment(state))),
-            state.directory.get().map(PathBuf::as_path),
+            state.origin.get_or_init(Origin::of_this_process),
         )?,
     };
     let pid = child.pid;
@@ -410,9 +421,9 @@ pub(super) fn refill(facts: &ProcessFacts) {
         && let Ok(bytes) = preamble(state, &facts.fingerprints, program)
     {
         let env = std::sync::Arc::clone(env);
-        let directory = state.directory.get().cloned();
+        let origin = state.origin.get_or_init(Origin::of_this_process).clone();
 
-        pool.refill(move || launch(&bytes, true, &env, directory.as_deref()));
+        pool.refill(move || launch(&bytes, true, &env, &origin));
     }
 }
 
@@ -476,16 +487,16 @@ fn launch(
     preamble: &[u8],
     prespawned: bool,
     inherited: &Environment,
-    directory: Option<&Path>,
+    origin: &Origin,
 ) -> Result<Child, String> {
-    let exe = env::current_exe().map_err(|error| format!("current_exe: {error}"))?;
+    let program = origin.program.path()?;
     let (socket, child_end) = Reactor::child_sockets(preamble)?;
     let owner = std::process::id().to_string();
     let host = shutdown_host().map_or_else(String::new, |host| host.to_string());
     let spawned = platform::spawn(
-        &exe,
+        &program,
         &[],
-        directory,
+        origin.directory.as_deref(),
         inherited,
         &[
             (CHILD_PROCESS_ENV, "1"),
@@ -515,11 +526,14 @@ fn launch(
             pid
         }
         Err(error) => {
-            let directory = directory.unwrap_or(Path::new("."));
+            // `/proc/self/exe` names no program to a reader.
+            #[cfg(target_os = "linux")]
+            let program = env::current_exe().unwrap_or(program);
+            let directory = origin.directory.as_deref().unwrap_or(Path::new("."));
 
             return Err(format!(
                 "spawn {} in {}: {error}",
-                exe.display(),
+                program.display(),
                 directory.display()
             ));
         }
@@ -1107,7 +1121,7 @@ fn boot_child(
     // `auto_prepend_file` names a virtual file the host's compile hook (installed
     // at MINIT by the host's `main`, which a child re-runs) resolves.
     let _ = facts.children.ini.set(preamble.ini.clone());
-    set_directory(&facts.children);
+    let _ = facts.children.origin.set(Origin::of_this_process());
     let config = preamble.ini.clone().child_config(config);
 
     process::configure_engine_with(config, registered, functions, classes)

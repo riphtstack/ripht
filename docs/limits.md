@@ -20,6 +20,7 @@ Ripht is new. These are the things it doesn't do yet, and what to use meanwhile.
 | Shared extensions (`extension=`, `zend_extension=`, `dl()`) in a server you compile yourself: the linker drops the PHP functions they call | `ripht run` and `ripht serve` load them on macOS and Linux when they're built for the same non-thread-safe PHP version. In your own server, export PHP's functions from its `build.rs` with `println!("cargo:rustc-link-arg-bins=-Wl,-export_dynamic");` (`--export-dynamic` on Linux), or compile the extension [into PHP](shipping.md#php-with-your-own-extensions) |
 | Shared extensions on Windows: their DLLs need `php8.dll`, which a static PHP doesn't have | the extensions already in the Windows PHP builds |
 | Request bodies and buffered responses over 128 MiB (`413` and `502`) | upload large files directly to object storage, and send large downloads as static files |
+| Request bodies in a transfer coding other than `chunked`, such as `Transfer-Encoding: gzip, chunked` (`501`) | `Content-Encoding: gzip`; PHP gets the body as sent, and `gzdecode()` unpacks it |
 | Request headers over the server's limits: 100 headers and about 408 KiB over HTTP/1.1, 16 KiB over HTTP/2 (`431`); a URL over 65,534 bytes (`414`) | keep large values in the request body |
 | Type checking or lint output from the source index | run PHPStan or Mago; the index reports parse errors only |
 

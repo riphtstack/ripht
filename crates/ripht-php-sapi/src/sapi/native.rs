@@ -655,10 +655,12 @@ impl ArgInfo {
     /// Builds row 0 (the return-type header) of an arginfo table for a
     /// non-nullable return type.
     ///
-    /// `required_num_args` is the minimum number of arguments PHP requires at
-    /// call time (fewer raises `ArgumentCountError` before your Rust handler
-    /// runs). Total parameter count is passed separately as `num_args` on
-    /// [`Function::new_unchecked`] or [`OwnedFunction::new`].
+    /// `required_num_args` is the minimum number of arguments a call must pass.
+    /// An [`OwnedFunction`] called with fewer throws `ArgumentCountError` before
+    /// its handler runs. PHP does not check the count for a [`Function`], so its
+    /// handler does, as with [`Call::ensure_arg_count`]. Total parameter count is
+    /// passed separately as `num_args` on [`Function::new_unchecked`] or
+    /// [`OwnedFunction::new`].
     pub const fn return_type(
         native_type: NativeType,
         required_num_args: u32,

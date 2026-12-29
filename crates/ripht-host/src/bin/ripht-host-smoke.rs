@@ -354,6 +354,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(42);
     }
 
+    if mode == "exit-replacement" && spawn_count > 1 {
+        std::process::exit(3);
+    }
+
     if mode == "finish-once" && spawn_count == 1 {
         return Ok(());
     }
@@ -894,17 +898,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
 
-        if matches!(
-            path,
-            "/sse-barrier" | "/sse-disconnect" | "/sse-backpressure"
-        ) {
+        // `/held-disconnect/<channel>` grants a hold, and streams like
+        // `/sse-disconnect` until its client leaves.
+        let disconnect_channel = path.strip_prefix("/held-disconnect/");
+        let until_disconnect = path == "/sse-disconnect" || disconnect_channel.is_some();
+
+        if until_disconnect || matches!(path, "/sse-barrier" | "/sse-backpressure") {
+            let mut headers = vec![("content-type".to_string(), b"text/event-stream".to_vec())];
+
+            if let Some(channel) = disconnect_channel {
+                headers.push(("ripht-stream".to_string(), channel.into()));
+            }
             write_frame(
                 &mut output,
                 &WorkerResponseFrame::Head {
                     request_id,
                     identity,
                     status: 200,
-                    headers: vec![("content-type".to_string(), b"text/event-stream".to_vec())],
+                    headers,
                 },
             )?;
             write_frame(
@@ -924,7 +935,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?;
             marker_event(marker.as_ref(), "sse_first")?;
 
-            if path == "/sse-disconnect" {
+            if until_disconnect {
                 let control = read_frame::<WorkerInputFrame<SmokePayload>>(&mut input)?
                     .ok_or("missing client-close control")?;
                 let WorkerInputFrame::Control {
@@ -972,7 +983,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
             )?;
             let mut report = WorkerExecutionReport::success(200);
-            if path == "/sse-disconnect" {
+            if until_disconnect {
                 report.aborted = true;
                 report.client_closed = true;
                 report.abort_reason = Some(WorkerAbortReason::ClientClosed);

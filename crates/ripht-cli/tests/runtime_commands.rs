@@ -267,6 +267,43 @@ fn a_killed_project_switch_keeps_the_previous_cargo_pin() {
 }
 
 #[test]
+fn a_switch_that_cannot_connect_cargo_says_why() {
+    let fixture = Fixture::new();
+    fixture.json(&["add", fixture.bundle().to_str().unwrap()], true);
+    let app = fixture.project().canonicalize().unwrap();
+    fs::write(app.join("Cargo.toml"), "[workspace]\n").unwrap();
+    fs::create_dir(app.join(".cargo")).unwrap();
+    let settings = app.join(".cargo/config.toml");
+
+    for (text, reason) in [
+        (
+            "[env]\nRIPHT_PHP_PROJECT = 'other/ripht.toml'\n",
+            "RIPHT_PHP_PROJECT is already set. This Cargo workspace can use one Ripht project file.",
+        ),
+        ("env = 3\n", "[env] must be a table"),
+    ] {
+        fs::write(&settings, text).unwrap();
+
+        let output = fixture
+            .command(&app)
+            .args(["use", PHP_VERSION])
+            .output()
+            .unwrap();
+
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            format!(
+                "error: Ripht could not connect Cargo to '{}'.\n  [cargo] '{}': {reason}\n",
+                app.join("ripht.toml").display(),
+                settings.display()
+            )
+        );
+        assert_eq!(fs::read_to_string(&settings).unwrap(), text);
+        assert!(!app.join("ripht.toml").exists());
+    }
+}
+
+#[test]
 fn a_failed_worker_probe_leaves_the_default_and_project_pin_unchanged() {
     let fixture = Fixture::new();
     let project = fixture.project();

@@ -5,7 +5,7 @@
 //! the child often needs to say "I finished booting", "startup failed because
 //! port 8080 is in use", or "I saw your drain request and I am shutting down".
 //! This module sets up a private, token-authenticated localhost TCP endpoint
-//! for a single service generation:
+//! for one service run:
 //!
 //! - **Supervisor side**: call [`Endpoint::reserve`] before spawning the child,
 //!   pass the resulting [`Credentials`] into the child's environment with
@@ -32,13 +32,13 @@
 //! use ripht_host::service_endpoint::{Endpoint, EndpointConfig};
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! let generation = NonZeroU64::new(1).unwrap();
-//! let reservation = Endpoint::reserve(generation, EndpointConfig::default()).await?;
+//! let run_id = NonZeroU64::MIN;
+//! let reservation = Endpoint::reserve(run_id, EndpointConfig::default()).await?;
 //!
 //! let launch = reservation
 //!     .credentials()
 //!     .apply_to_launch(ProcessLaunchSpec::new("/path/to/service"));
-//! let service = Service::launch(Config::new(launch, generation)).await?;
+//! let service = Service::launch(Config::new(launch, run_id)).await?;
 //! let endpoint = reservation.start(service.control.clone())?;
 //!
 //! // ... supervise the service ...

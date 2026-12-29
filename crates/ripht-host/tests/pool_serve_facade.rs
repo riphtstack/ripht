@@ -995,6 +995,71 @@ async fn mounted_routes_are_served_and_visible_to_the_router_transform() {
     assert_all_reaped(&marker);
 }
 
+/// The body is taken off the connection, which is ready for the next request.
+#[tokio::test]
+async fn the_status_path_of_a_transformed_router_refuses_an_upload() {
+    let temp = TempDir::new().expect("tempdir");
+    let server = ServerBuilder::new(
+        "127.0.0.1:0".parse().expect("listener address"),
+        config(),
+        vec![command(&temp.path().join("pids"))],
+        init(),
+        resolver(&temp),
+        || TestAdapter,
+        router().with_status_path("/status").expect("status path"),
+    )
+    .router_transform(|router| router)
+    .start()
+    .await
+    .expect("running server");
+    let mut facts = server.control().subscribe_facts();
+    let mut client = tokio::net::TcpStream::connect(server.local_address())
+        .await
+        .expect("client connection");
+    let body = vec![b'x'; 4 * 1024 * 1024];
+    let head = format!(
+        "POST /status HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+
+    client.write_all(head.as_bytes()).await.expect("request");
+    client.write_all(&body).await.expect("the whole upload");
+    client
+        .write_all(b"GET /next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("the next request");
+    let mut responses = String::new();
+    tokio::time::timeout(LIMIT, client.read_to_string(&mut responses))
+        .await
+        .expect("response deadline")
+        .expect("responses");
+
+    assert!(
+        responses.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+        "{responses}"
+    );
+    assert!(
+        responses.contains("\r\nallow: GET, HEAD\r\n"),
+        "{responses}"
+    );
+    assert!(responses.ends_with(":/next"), "{responses}");
+
+    server
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("shutdown");
+    let refusals = std::iter::from_fn(|| facts.try_receive().ok())
+        .filter(|fact| {
+            matches!(
+                fact,
+                HostFact::RequestCompleted(request)
+                    if request.path == "/status" && request.status_code == 405
+            )
+        })
+        .count();
+    assert_eq!(refusals, 1);
+}
+
 /// A mounted router that carries its own `.fallback` is nested beside the
 /// host's PHP fallback, and each responds only to its own paths.
 ///

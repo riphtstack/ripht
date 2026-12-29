@@ -12,6 +12,7 @@ use ripht_host::{
 };
 use ripht_php_worker::{PhpWorker, WorkerEngine, WorkerRuntimeIdentity};
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
 use crate::app::RuntimeIdentity;
 use crate::app::php_ini::{self, PhpIniEntry};
@@ -27,7 +28,7 @@ use super::{
     project_resolver_config, take_worker_markers,
 };
 
-use super::server_signals::{ServerSignal, ServerSignals};
+use super::server_signals::{ServerSignal, ServerSignals, StopSignal};
 
 /// Where an HTTP server listens: a numeric IP/port string, a [`SocketAddr`],
 /// or an already-bound standard or Tokio TCP listener.
@@ -718,6 +719,8 @@ impl AppServer {
     ///   remaining workers to stop, and exits within 10 seconds. A closed console
     ///   window on Windows drains for up to 3 seconds, since Windows ends the
     ///   process after 5.
+    /// - **Stopping a start:** The same signals stop a server whose workers are still
+    ///   starting, at once.
     /// - **Immediate shutdown:** A second `SIGINT`/`SIGTERM` or
     ///   `Ctrl-C`/`Ctrl-Break` stops at once. Closing the terminal during a
     ///   shutdown changes nothing.
@@ -727,7 +730,8 @@ impl AppServer {
     ///   reloads `PHPRC` / `php.ini`, OPcache (including preloading), and the
     ///   realpath cache without dropping connections. Rust code and
     ///   `App::php_ini` / `[php.ini]` entries still require a server restart.
-    ///   `SIGINT` or `SIGTERM` during a roll still drains normally.
+    ///   `SIGINT` or `SIGTERM` during a roll still drains normally. A `SIGHUP`
+    ///   that arrives while the workers start rolls them once they are ready.
     /// - **Outliving the terminal:** A closing terminal sends `SIGHUP` too. Start
     ///   the server with `nohup` or from a service manager to keep it running;
     ///   `SIGHUP` then always reloads. What the program writes to a closed
@@ -757,9 +761,14 @@ impl AppServer {
             .map_err(ServeError::io)?;
         runtime.block_on(async move {
             let mut signals = ServerSignals::listen().map_err(ServeError::io)?;
-            let server = self.start().await?;
-            let control = server.control();
-            let finished = server.wait();
+            let Some(started) = self.start_unless_stopped(&mut signals).await? else {
+                return Ok(());
+            };
+            let control = started.server.control();
+            if started.reload {
+                roll_in_background(&control);
+            }
+            let finished = started.server.wait();
             tokio::pin!(finished);
 
             let first = loop {
@@ -771,12 +780,7 @@ impl AppServer {
                     },
                 }
             };
-            tracing::info!(
-                target: "ripht::server",
-                event = "server.stopping",
-                signal = ?first,
-                "stopping on {first:?}"
-            );
+            log_stopping(first);
             control.request_shutdown(first.shutdown_request()).await?;
             tokio::select! {
                 outcome = &mut finished => return ensure_clean_shutdown(outcome?),
@@ -786,6 +790,40 @@ impl AppServer {
             control.request_shutdown(forced).await?;
             ensure_clean_shutdown(finished.await?)
         })
+    }
+
+    /// Starts the server, or stops the start at the first signal that stops a server and
+    /// returns `None` once its processes have ended.
+    async fn start_unless_stopped(self, signals: &mut ServerSignals) -> Result<Option<Started>> {
+        let (cancel, canceled) = watch::channel(false);
+        let start = self.start_with_cancellation(canceled);
+        tokio::pin!(start);
+        let mut reload = false;
+        let stop = loop {
+            tokio::select! {
+                biased;
+                signal = signals.next() => match signal {
+                    ServerSignal::Stop(signal) => break signal,
+                    ServerSignal::Reload => reload = true,
+                },
+                server = &mut start => return Ok(Some(Started { server: server?, reload })),
+            }
+        };
+        log_stopping(stop);
+        cancel.send_replace(true);
+
+        match start.await {
+            Ok(server) => {
+                let forced = ShutdownRequest::forced(Some("server signal".to_owned()));
+                server.shutdown(forced).await?;
+            }
+            Err(crate::Error::Serve(error)) if error.kind() == ServeErrorKind::WorkerCleanup => {
+                return Err(error.into());
+            }
+            Err(_) => {}
+        }
+
+        Ok(None)
     }
 
     /// Starts the HTTP listener and PHP worker pool inside an existing Tokio
@@ -822,7 +860,17 @@ impl AppServer {
     /// Returns an error if the listen address, pool settings, extensions, or
     /// worker startup fail, or if called from a worker process that was not
     /// dispatched first.
-    pub async fn start(mut self) -> Result<RunningServer> {
+    pub async fn start(self) -> Result<RunningServer> {
+        let (_, never_canceled) = watch::channel(false);
+        self.start_with_cancellation(never_canceled).await
+    }
+
+    /// [`start`](Self::start) that ends its workers and fails once `canceled` holds `true`.
+    /// A server that is ready by then can still be returned.
+    async fn start_with_cancellation(
+        mut self,
+        canceled: watch::Receiver<bool>,
+    ) -> Result<RunningServer> {
         ensure_linked_parent()?;
         let pool = self.settings.pool(&self.app)?;
         #[cfg(feature = "watch")]
@@ -848,7 +896,11 @@ impl AppServer {
                 if let Some(acceptor) = self.acceptor {
                     server = server.acceptor(acceptor);
                 }
-                let server = RunningServer::new(server.start().await.map_err(linked_start_error)?);
+                let server = server
+                    .start_with_cancellation(canceled)
+                    .await
+                    .map_err(linked_start_error)?;
+                let server = RunningServer::new(server);
                 #[cfg(feature = "watch")]
                 reload.roll_on_change(server.control());
                 Ok(server)
@@ -887,7 +939,10 @@ impl AppServer {
                 if let Some(proxies) = self.settings.trusted_proxies {
                     server = server.trusted_proxies(proxies);
                 }
-                let server = server.set_limits(&self.settings.limits).start().await?;
+                let server = server
+                    .set_limits(&self.settings.limits)
+                    .start_with_cancellation(canceled)
+                    .await?;
                 #[cfg(feature = "watch")]
                 reload.roll_on_change(server.control());
                 Ok(server)
@@ -983,6 +1038,22 @@ impl AppPool {
                 .map_err(linked_start_error)?,
         )
     }
+}
+
+/// A server whose workers are ready.
+struct Started {
+    server: RunningServer,
+    /// Whether a signal asked for new workers meanwhile.
+    reload: bool,
+}
+
+fn log_stopping(signal: StopSignal) {
+    tracing::info!(
+        target: "ripht::server",
+        event = "server.stopping",
+        signal = ?signal,
+        "stopping on {signal:?}"
+    );
 }
 
 /// Replaces every worker one at a time in a task of its own, so the caller

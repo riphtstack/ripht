@@ -954,23 +954,47 @@ void ripht_sapi_register_cli_file_handles(void) {
 
 static bool ripht_web_request;
 static void (*ripht_previous_error_cb)(int, zend_string *, uint32_t, zend_string *);
+static zend_result (*ripht_previous_stream_open)(zend_file_handle *);
+
+/* Whether a web response is still to be sent with status 200. */
+static bool ripht_response_status_is_200(void) {
+    return ripht_web_request && SG(server_context) != NULL && !SG(headers_sent)
+        && SG(sapi_headers).http_response_code == 200;
+}
 
 static void ripht_fatal_response_status(
     int type, zend_string *filename, uint32_t line, zend_string *message
 ) {
     /* PHP can send the displayed fatal before updating the status itself. */
-    if ((type & E_FATAL_ERRORS) != 0 && ripht_web_request
-        && SG(server_context) != NULL && !SG(headers_sent)
-        && SG(sapi_headers).http_response_code == 200) {
+    if ((type & E_FATAL_ERRORS) != 0 && ripht_response_status_is_200()) {
         sapi_header_op(SAPI_HEADER_SET_STATUS, (void *)(intptr_t)500);
     }
 
     ripht_previous_error_cb(type, filename, line, message);
 }
 
+/* A script PHP cannot open is a fatal error, but PHP warns first, and showing or
+ * handling that warning can send the headers. The status is therefore 500 until
+ * the script is open. A file that PHP code includes has a caller. */
+static zend_result ripht_open_script(zend_file_handle *file) {
+    bool is_script = EG(current_execute_data) == NULL && ripht_response_status_is_200();
+
+    if (is_script) {
+        SG(sapi_headers).http_response_code = 500;
+    }
+    zend_result opened = ripht_previous_stream_open(file);
+    if (is_script && opened == SUCCESS && SG(sapi_headers).http_response_code == 500) {
+        SG(sapi_headers).http_response_code = 200;
+    }
+    return opened;
+}
+
+/* OPcache keeps the opener it finds when startup ends, and opens through it. */
 void ripht_install_fatal_response_status(void) {
     ripht_previous_error_cb = zend_error_cb;
     zend_error_cb = ripht_fatal_response_status;
+    ripht_previous_stream_open = zend_stream_open_function;
+    zend_stream_open_function = ripht_open_script;
 }
 
 void ripht_restore_fatal_response_status(void) {

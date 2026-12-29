@@ -77,6 +77,9 @@ impl Default for ResponseState {
 }
 
 struct Shared<W> {
+    /// The worker that runs the request. A copy of it that `pcntl_fork` made has the
+    /// same response pipe, and writes nothing to it.
+    process: u32,
     request_id: u64,
     identity: WorkerIdentity,
     buffer_limit: usize,
@@ -126,6 +129,7 @@ where
     ) -> Self {
         Self {
             shared: Arc::new(Shared {
+                process: std::process::id(),
                 request_id,
                 identity,
                 buffer_limit,
@@ -464,6 +468,10 @@ where
         }
         drop(state);
 
+        if self.shared.is_inherited() {
+            return SinkResult::Continue;
+        }
+
         match lock(&self.shared.writer)
             .and_then(|mut writer| writer.flush().map_err(WorkerResponseError::Io))
         {
@@ -576,6 +584,14 @@ where
     }
 }
 
+impl<W> Shared<W> {
+    /// Whether this process is a copy of the worker. Asked before the writer's lock,
+    /// which a thread the copy does not have can hold.
+    fn is_inherited(&self) -> bool {
+        self.process != std::process::id()
+    }
+}
+
 fn head_frame<W>(shared: &Shared<W>, head: ResponseHead) -> WorkerResponseFrame {
     WorkerResponseFrame::Head {
         request_id: shared.request_id,
@@ -589,6 +605,10 @@ fn emit<W>(shared: &Shared<W>, frame: &WorkerResponseFrame) -> Result<(), Worker
 where
     W: Write,
 {
+    if shared.is_inherited() {
+        return Ok(());
+    }
+
     let mut writer = lock(&shared.writer)?;
     write_frame(&mut *writer, frame).map_err(WorkerResponseError::Protocol)
 }
@@ -598,6 +618,10 @@ fn emit_chunk<W>(shared: &Shared<W>, chunk: &[u8]) -> Result<(), WorkerResponseE
 where
     W: Write,
 {
+    if shared.is_inherited() {
+        return Ok(());
+    }
+
     let start = encode_frame_start(
         &WorkerResponseFrame::Body {
             request_id: shared.request_id,

@@ -175,6 +175,7 @@ pub use request::{
 };
 
 const INLINE_PREFIX: &str = "<?php\n";
+const BYTE_ORDER_MARK: &[u8] = b"\xef\xbb\xbf";
 const DEFAULT_INLINE_NAME: &str = "ripht://source.php";
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const MAGO_VERSION: &str = "1.43.0";
@@ -346,10 +347,7 @@ impl AnalysisSource {
             return Self::new(name, source.to_vec(), 0);
         }
 
-        let mut wrapped = INLINE_PREFIX.as_bytes().to_vec();
-        wrapped.extend_from_slice(source);
-
-        Self::new(name, wrapped, INLINE_PREFIX.len() as u32)
+        Self::new(name, wrap_snippet(source), INLINE_PREFIX.len() as u32)
     }
 
     fn new(name: &str, contents: Vec<u8>, prefix_len: u32) -> Self {
@@ -431,10 +429,21 @@ impl AnalysisSource {
     }
 }
 
+/// `snippet` after an opening tag. PHP code cannot start with a byte order mark, so spaces take its
+/// place and every offset stays the same.
+fn wrap_snippet(snippet: &[u8]) -> Vec<u8> {
+    let tag = INLINE_PREFIX.as_bytes();
+
+    match snippet.strip_prefix(BYTE_ORDER_MARK) {
+        Some(code) => [tag, b"   ", code].concat(),
+        None => [tag, snippet].concat(),
+    }
+}
+
 /// Whether `source` starts outside PHP code, as a file does. The only PHP code that starts with
 /// `<` is a heredoc.
 fn is_whole_file(source: &[u8]) -> bool {
-    let source = source.strip_prefix(b"\xef\xbb\xbf").unwrap_or(source);
+    let source = source.strip_prefix(BYTE_ORDER_MARK).unwrap_or(source);
     let after_shebang = match source.strip_prefix(b"#!") {
         Some(line) => line.splitn(2, |byte| *byte == b'\n').nth(1).unwrap_or(b""),
         None => source,

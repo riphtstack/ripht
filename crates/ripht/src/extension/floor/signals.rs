@@ -396,8 +396,19 @@ fn observed(signo: c_int) -> Option<ObservedSignal> {
     }
 }
 
-/// The first signal the handler received, if any.
+/// Whether this process installed the handler. A `pcntl_fork` child has the handler,
+/// and not the thread that reads what it writes.
+fn installed_the_handler() -> bool {
+    // SAFETY: `getpid` has no preconditions and is async-signal-safe.
+    OWNER_PID.load(Ordering::Relaxed) == unsafe { libc::getpid() }
+}
+
+/// The first signal the handler received in this process, if any.
 fn first_signal() -> Option<ObservedSignal> {
+    if !installed_the_handler() {
+        return None;
+    }
+
     observed(FIRST.load(Ordering::Acquire))
 }
 
@@ -454,8 +465,7 @@ extern "C" fn on_signal(signo: c_int) {
     // SAFETY: `errno` is this thread's errno slot, valid for the thread's life.
     let saved = unsafe { *errno };
 
-    // SAFETY: `getpid` has no preconditions and is async-signal-safe.
-    if unsafe { libc::getpid() } != OWNER_PID.load(Ordering::Relaxed) {
+    if !installed_the_handler() {
         // SAFETY: `default_action` and `raise` are async-signal-safe system calls
         // on this process's own disposition; the signal stays blocked until this
         // handler returns, when the default action ends the child.
@@ -978,9 +988,7 @@ pub fn exit_by_signal(signal: ObservedSignal) -> ! {
 /// by `ripht_process_run` never observed signals, and a `pcntl_fork` child
 /// inherits the flag but not the watcher thread, so both return `false`.
 fn watcher_is_live() -> bool {
-    // SAFETY: `getpid` has no preconditions.
-    WATCHING.load(Ordering::Acquire)
-        && unsafe { libc::getpid() } == OWNER_PID.load(Ordering::Relaxed)
+    WATCHING.load(Ordering::Acquire) && installed_the_handler()
 }
 
 /// Guard representing active Unix `SIGINT`/`SIGTERM` observation returned by
@@ -1291,7 +1299,7 @@ mod tests {
     };
     use crate::extension::floor::duplex::DuplexEndpoints;
     use crate::extension::floor::reactor::Reactor;
-    use crate::extension::floor::test_globals;
+    use crate::extension::floor::{holds_in_a_forked_copy, test_globals};
 
     /// Only a hang takes this long.
     const LIMIT: Duration = Duration::from_secs(20);
@@ -1358,6 +1366,8 @@ mod tests {
     }
 
     fn watch_with_deadline(deadline: Option<Instant>) -> SignalWatch {
+        // SAFETY: `getpid` takes no arguments and always succeeds.
+        OWNER_PID.store(unsafe { libc::getpid() }, Ordering::Relaxed);
         let timing = Arc::new(WatchTiming::default());
 
         if let Some(deadline) = deadline {
@@ -1639,6 +1649,21 @@ mod tests {
             State::from_u8(STATE.load(Ordering::Acquire)),
             State::Settled
         );
+    }
+
+    /// The signal ended its parent, and the copy ends with its own status.
+    #[test]
+    fn a_forked_copy_settles_without_the_signal_of_its_parent() {
+        let _globals = test_globals();
+        let _reset = SignalStateReset;
+        FIRST.store(libc::SIGTERM, Ordering::Release);
+        STATE.store(State::Signaled as u8, Ordering::Release);
+        let watch = watch_with_deadline(None);
+        let shutdown = SignalShutdownWatch::new(watch_with_deadline(None), Duration::from_secs(1));
+
+        assert!(holds_in_a_forked_copy(|| {
+            watch.settle().is_none() && shutdown.settle().is_none()
+        }));
     }
 
     #[test]

@@ -58,7 +58,8 @@ pub enum HostOutcome<R = HostDecision> {
     WriteFailed,
     /// Another call on this request is still waiting.
     Busy,
-    /// The request has ended, so nothing can be asked on its behalf.
+    /// The request has ended, so nothing can be asked on its behalf, or the caller is
+    /// a copy of the worker that `pcntl_fork` made, and the request is its parent's.
     Unavailable,
 }
 
@@ -133,6 +134,8 @@ impl fmt::Debug for HostWriter {
 }
 
 struct PortInner {
+    /// The worker whose request this is.
+    process: u32,
     request_id: u64,
     identity: WorkerIdentity,
     mailbox: Arc<Mailbox>,
@@ -194,6 +197,7 @@ impl HostPort {
     ) -> Self {
         Self {
             inner: Arc::new(PortInner {
+                process: std::process::id(),
                 request_id,
                 identity,
                 mailbox,
@@ -289,6 +293,11 @@ impl HostPort {
         frame: impl FnOnce(u64) -> WorkerResponseFrame,
     ) -> HostOutcome<T> {
         let inner = &*self.inner;
+        // Before the mailbox, whose lock the reader thread of the worker can hold.
+        if inner.process != std::process::id() {
+            return HostOutcome::Unavailable;
+        }
+
         let limit = call_limit(Instant::now(), timeout);
         let call = match inner.mailbox.begin_call::<T>() {
             Ok(call) => call,
@@ -827,6 +836,31 @@ mod tests {
             HostOutcome::Reply(HostDecision::Accepted)
         );
 
+        wire.assert_nothing_written();
+        wire.finish(active);
+    }
+
+    #[test]
+    fn a_call_from_a_forked_copy_is_unavailable_and_writes_nothing() {
+        let wire = Wire::new();
+        let active = wire.start(11, None);
+
+        // SAFETY: the copy runs only this thread's code and leaves by `_exit`, never
+        // unwinding into the harness. `alarm` ends a copy that waits for a reply.
+        let copy = unsafe { libc::fork() };
+        assert!(copy >= 0, "fork failed");
+        if copy == 0 {
+            // SAFETY: as above.
+            unsafe { libc::alarm(10) };
+            let outcome = active.port.request(HostRequestKind::Status, NEVER);
+            // SAFETY: as above.
+            unsafe { libc::_exit(i32::from(outcome != HostOutcome::Unavailable)) };
+        }
+        let mut status = 0;
+        // SAFETY: `copy` is this thread's own child, reaped once.
+        assert_eq!(unsafe { libc::waitpid(copy, &raw mut status, 0) }, copy);
+
+        assert_eq!(status, 0, "the copy got another outcome");
         wire.assert_nothing_written();
         wire.finish(active);
     }

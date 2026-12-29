@@ -46,17 +46,24 @@ pub(super) const REPLY_PANICKED: u8 = 2;
 /// The named jobs an extension set registered, by name.
 pub(crate) type JobTable = BTreeMap<String, OffloadJob>;
 
-/// The floor's offload pool: its job table and the sending side of its queue.
+/// The floor's offload pool: its job table and its queue.
 ///
 /// The pool threads start with the first call and end once the pool drops, when the
-/// queue they read closes.
+/// queue they read closes. In a copy of the process that `pcntl_fork` made, the first
+/// call starts them again.
 pub(crate) struct OffloadPool {
     /// Filled once by the engine entry, not at construction: the floor's natives
     /// capture this pool while their own extension registers, before the extensions
     /// after it have registered their jobs, and a process that never entered keeps
     /// refusing `unknown_job`.
     jobs: OnceLock<JobTable>,
-    queue: Mutex<Option<Sender<Task>>>,
+    queue: Mutex<Option<Queue>>,
+}
+
+/// The sending side of the queue that the pool threads of `process` read.
+struct Queue {
+    tasks: Sender<Task>,
+    process: u32,
 }
 
 /// One queued call: the job, its copied input, and the end its reply is written to.
@@ -114,12 +121,21 @@ impl OffloadPool {
     /// Queues `task`, starting the pool first when this is the first task.
     fn submit(&self, task: Task) -> Result<(), String> {
         let mut queue = lock(&self.queue);
-        let sender = match &mut *queue {
-            Some(sender) => sender,
-            empty @ None => empty.insert(start()?),
+        let process = std::process::id();
+        if let Some(inherited) = queue.take_if(|queue| queue.process != process) {
+            // A thread of the parent can hold its lock.
+            std::mem::forget(inherited);
+        }
+        let queue = match &mut *queue {
+            Some(queue) => queue,
+            empty @ None => empty.insert(Queue {
+                tasks: start()?,
+                process,
+            }),
         };
 
-        sender
+        queue
+            .tasks
             .send(task)
             .map_err(|_| "offload_queue: closed".to_string())
     }
@@ -228,6 +244,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{JobTable, OffloadPool, REPLY_FAILED, REPLY_OK, REPLY_PANICKED, Task, workers};
+    #[cfg(unix)]
+    use crate::extension::floor::holds_in_a_forked_copy;
     use crate::extension::floor::reactor::Reactor;
     use crate::extension::floor::{sys, test_globals};
     use crate::extension::offload::OffloadJob;
@@ -371,6 +389,19 @@ mod tests {
         for caller in callers {
             assert_eq!(reply_of(caller), b"\x00all");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_forked_copy_gets_the_reply_to_its_own_call() {
+        let _globals = test_globals();
+        let pool = OffloadPool::new();
+        let reply = || reply_of(submitted(&pool, reverse, b"ab"));
+        assert_eq!(reply(), b"\x00ba");
+
+        assert!(holds_in_a_forked_copy(|| reply() == b"\x00ba"));
+
+        assert_eq!(reply(), b"\x00ba");
     }
 
     #[test]

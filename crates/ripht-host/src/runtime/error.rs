@@ -74,7 +74,7 @@ pub enum RuntimeError {
         actual: String,
     },
     /// The worker refused to start and sent its startup error in place of its
-    /// handshake.
+    /// handshake, or a worker that a roll started ended before its first request.
     WorkerStartupFailed(String),
     /// Request exchange exceeded its deadline.
     RequestTimeout,

@@ -99,6 +99,15 @@ static void ripht_native_object_free(zend_object *std) {
     ripht_bailout_resume();
 }
 
+/* PHP calls this for two different objects, and for an object and another value,
+ * which compares as with any object. The standard handler finds two objects of a
+ * class equal when their properties are, and these have none. */
+static int ripht_native_object_compare(zval *left, zval *right) {
+    ZEND_COMPARE_OBJECTS_FALLBACK(left, right);
+
+    return ZEND_UNCOMPARABLE;
+}
+
 /* The state slot of `$this` in the active call when it is a native object, or
  * NULL. */
 void **ripht_native_this_state(zend_execute_data *execute_data) {
@@ -145,6 +154,7 @@ static void ripht_register_pending_classes(void) {
     ripht_native_object_handlers.offset = offsetof(ripht_native_object, std);
     ripht_native_object_handlers.free_obj = ripht_native_object_free;
     ripht_native_object_handlers.clone_obj = NULL;
+    ripht_native_object_handlers.compare = ripht_native_object_compare;
 
     for (size_t i = 0; i < count; i++) {
         if (zend_hash_str_find_ptr_lc(CG(class_table), defs[i].name, defs[i].name_len) != NULL) {

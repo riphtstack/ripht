@@ -78,6 +78,13 @@ fn read_slowly(source: &mut dyn Read) -> Vec<u8> {
     }
 }
 
+/// Reads nothing for longer than a program that uses the library waits.
+fn read_after_a_pause(source: &mut dyn Read) -> Vec<u8> {
+    thread::sleep(Duration::from_secs(31));
+
+    read_all(source)
+}
+
 fn assert_stdout(output: &Output, expected: &[u8]) {
     assert!(
         output.status.success(),
@@ -166,4 +173,16 @@ fn nonblocking_stdout_survives_backpressure() {
     );
     assert_eq!(output.stdout.len(), expected.len(), "every byte arrives");
     assert!(output.stdout == expected, "byte-exact, no gaps, no repeats");
+}
+
+/// php waits for a reader without a limit.
+#[test]
+fn nonblocking_stdout_waits_for_a_reader_that_pauses() {
+    let application = application(&format!(
+        "<?php ripht_std_stream(1); echo str_repeat('x', {LARGE_PAYLOAD});"
+    ));
+    let output = run(application.path(), read_after_a_pause);
+
+    assert_eq!(output.status.code(), Some(0), "{:?}", output.status);
+    assert_eq!(output.stdout.len(), LARGE_PAYLOAD, "every byte arrives");
 }

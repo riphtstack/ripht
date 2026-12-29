@@ -1,6 +1,7 @@
 #![cfg(all(feature = "native", feature = "app"))]
 
 use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -79,6 +80,10 @@ fn objects_keep_their_rust_value_until_php_frees_them() -> Result<(), Box<dyn st
             echo 'unreachable';
             return;
         }
+        if (isset($_GET['compare'])) {
+            require 'compare.php';
+            return;
+        }
         $fail = function (callable $call): string {
             try { $call(); return 'no error'; }
             catch (Throwable $e) { return $e::class . ': ' . $e->getMessage(); }
@@ -103,7 +108,7 @@ fn objects_keep_their_rust_value_until_php_frees_them() -> Result<(), Box<dyn st
         echo json_encode([
             'totals' => [$cedar->total(), $maple->total()],
             'counts' => [$cedar->count('sump-pro'), $cedar->count('gasket'), $cedar->count('gasket', 7)],
-            'static' => [Quote::currency(), Units::label(3)],
+            'static' => [Quote::currency(), Units::label(3), Units::list(), Units::class()],
             'drops' => array_map(fn($count) => $count - $drops[0], $drops),
             'failures' => [
                 $fail(fn() => new Quote('')),
@@ -125,7 +130,9 @@ fn objects_keep_their_rust_value_until_php_frees_them() -> Result<(), Box<dyn st
     let drops = Arc::new(AtomicUsize::new(0));
     let units = PhpNamespace::new("Pine\\Pumps\\Native")?
         .class::<()>("Units")?
-        .static_method("label", ["count"], |count: i64| format!("{count} units"))?;
+        .static_method("label", ["count"], |count: i64| format!("{count} units"))?
+        .static_method("list", [], || "listed")?
+        .static_method("class", [], || "classed")?;
     let app = App::discover(project.path())?
         .class(quote(&drops)?)?
         .class(units)?;
@@ -139,7 +146,7 @@ fn objects_keep_their_rust_value_until_php_frees_them() -> Result<(), Box<dyn st
         serde_json::json!({
             "totals": ["Cedar Cable: 3 parts", "Maple Metal: 5 parts"],
             "counts": [2, 0, 7],
-            "static": ["USD", "3 units"],
+            "static": ["USD", "3 units", "listed", "classed"],
             "drops": [0, 1, 2, 3],
             "failures": [
                 format!("ValueError: {quote}::__construct(): Argument #1 ($customer) must not be empty"),
@@ -180,6 +187,57 @@ fn objects_keep_their_rust_value_until_php_frees_them() -> Result<(), Box<dyn st
         "{:?}",
         extended.errors().collect::<Vec<_>>()
     );
+
+    an_object_equals_only_itself(&app, &project.path().join("public"))
+}
+
+fn an_object_equals_only_itself(
+    app: &App,
+    public: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    fs::write(
+        public.join("compare.php"),
+        r#"<?php
+        use Pine\Pumps\Native\Quote;
+
+        $cedar = new Quote('Cedar Cable');
+        $maple = new Quote('Cedar Cable');
+        $kept = $cedar;
+        $switched = 'no case';
+        switch ($cedar) {
+            case $maple: $switched = 'maple'; break;
+            case $kept: $switched = 'cedar'; break;
+        }
+        $sorted = [$cedar, $maple];
+        sort($sorted);
+
+        echo json_encode([
+            'itself' => [$cedar == $kept, $cedar <=> $kept, [$cedar] == [$kept]],
+            'another' => [$cedar == $maple, $cedar <=> $maple, $maple <=> $cedar, [$cedar] == [$maple]],
+            'another class' => [$cedar == new stdClass, new stdClass == $cedar],
+            'array' => [in_array($maple, [$cedar]), array_search($maple, [$cedar, $maple]), count(array_unique([$cedar, $maple], SORT_REGULAR))],
+            'switch' => $switched,
+            'sort' => count($sorted),
+            'no object' => [$cedar == true, $cedar == null, $cedar == 'Cedar Cable', 'Cedar Cable' == $cedar, @($cedar == 1), $cedar == []],
+        ]);"#,
+    )?;
+
+    let response = app.get("/?compare=1").send()?;
+
+    let facts: serde_json::Value = serde_json::from_slice(response.body())
+        .unwrap_or_else(|error| panic!("no JSON ({error}): {}", response.text()));
+    assert_eq!(
+        facts,
+        serde_json::json!({
+            "itself": [true, 0, true],
+            "another": [false, 1, 1, false],
+            "another class": [false, false],
+            "array": [false, 1, 2],
+            "switch": "cedar",
+            "sort": 2,
+            "no object": [true, false, false, false, true, false],
+        })
+    );
     Ok(())
 }
 
@@ -196,7 +254,7 @@ fn classes_are_refused_when_built() -> Result<(), Box<dyn std::error::Error>> {
         php.class::<()>("Pumps\\Quote"),
         Err(PhpNativeError::InvalidClass(_))
     ));
-    for name in ["__get", "list", "Native\\total"] {
+    for name in ["__get", "9lives", "Native\\total"] {
         assert!(
             matches!(
                 php.class::<()>("Quote")?.static_method(name, [], || ()),

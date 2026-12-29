@@ -100,6 +100,8 @@ pub(super) enum SlotEvent<P> {
     Exited {
         identity: WorkerIdentity,
         status: ExitStatus,
+        /// Whether its template is gone, which ends it too.
+        template_lost: bool,
     },
     /// Every PHP child the worker starts ahead of requests has booted.
     ChildrenReady {
@@ -658,9 +660,15 @@ where
                     .await
             }
             Ok(IdleEvent::Exited(status)) => {
+                let template_lost = current.has_lost_template();
                 *child = None;
                 self.clear_child_retry_state();
-                self.send(SlotEvent::Exited { identity, status }).await
+                self.send(SlotEvent::Exited {
+                    identity,
+                    status,
+                    template_lost,
+                })
+                .await
             }
             Err(operation) => {
                 let cleanup = current.stop(Duration::ZERO).await.map(|_| ());

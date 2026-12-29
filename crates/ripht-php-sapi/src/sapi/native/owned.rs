@@ -64,7 +64,8 @@ impl fmt::Debug for OwnedFunction {
 }
 
 impl OwnedFunction {
-    /// Creates the native PHP function `name`, implemented by `handler`.
+    /// Creates the native PHP function or class method `name`, implemented by
+    /// `handler`.
     ///
     /// `arg_info` holds row 0 (return type + required argument count) followed
     /// by `num_args` parameter rows.
@@ -93,9 +94,11 @@ impl OwnedFunction {
     ///
     /// # Errors
     ///
-    /// Returns [`SapiError::InvalidNativeFunction`] if `name` fails
-    /// [`php_name_problem`](super::php_name_problem), `arg_info` is empty, or
-    /// `num_args` exceeds the parameter rows in `arg_info`.
+    /// Returns [`SapiError::InvalidNativeFunction`] if `name` is neither a PHP
+    /// identifier nor a name [`php_name_problem`](super::php_name_problem)
+    /// accepts, `arg_info` is empty, or `num_args` exceeds the parameter rows in
+    /// `arg_info`. A keyword such as `list` is a name for methods only, and
+    /// [`Engine::start`](crate::Engine::start) refuses a function that has it.
     pub unsafe fn new(
         name: &'static CStr,
         arg_info: &'static [ArgInfo],
@@ -112,7 +115,9 @@ impl OwnedFunction {
             reason,
         };
 
-        if let Some(reason) = super::php_name_problem(name.to_bytes()) {
+        if !super::is_php_identifier(name.to_bytes())
+            && let Some(reason) = super::php_name_problem(name.to_bytes())
+        {
             return Err(invalid(reason));
         }
 

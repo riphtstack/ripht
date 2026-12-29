@@ -396,6 +396,11 @@ impl ForkedWorker {
         self.template.epoch
     }
 
+    /// Whether the template is gone, which ends every worker it forked.
+    pub(crate) fn has_lost_template(&self) -> bool {
+        self.template.is_lost()
+    }
+
     pub(crate) fn try_wait(&self) -> Option<ExitStatus> {
         *self.exit.borrow()
     }

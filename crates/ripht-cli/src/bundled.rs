@@ -19,7 +19,7 @@ use ripht::{Config, PhpBuild, PhpBuildError};
 use ripht_runtime_manifest::{BuildId, BuildName};
 use sha2::{Digest, Sha256};
 
-use crate::locations::served_store_path_if_available;
+use crate::locations::{home_problem, served_store_path_if_available};
 use crate::made_by::MadeBy;
 use crate::problem::{CliProblemCode, Problem};
 use crate::render_problem;
@@ -52,7 +52,8 @@ pub(crate) fn install(
     let Some(runtime) = locate(executable)? else {
         return Ok(None);
     };
-    let Some(path) = served_store_path_if_available(config).map_err(|error| failure(&error))?
+    let Some(path) =
+        served_store_path_if_available(config).map_err(|error| Box::new(home_problem(&error)))?
     else {
         return Ok(None);
     };
@@ -61,16 +62,16 @@ pub(crate) fn install(
     }
 
     let validator: Validator = ensure_php_build;
-    let store = BuildStore::open(&path, validator).map_err(|error| failure(&error))?;
+    let store = BuildStore::open(&path, validator).map_err(|error| unusable_store(&error))?;
     if let Some(lease) = store
         .lease_default_worker()
-        .map_err(|error| failure(&error))?
+        .map_err(|error| unusable_store(&error))?
     {
         return Ok(Some(lease));
     }
     verify(executable, &runtime)?;
     let version = ripht::execution::PHP_VERSION;
-    let name = BuildName::parse(version).map_err(|error| failure(&error))?;
+    let name = BuildName::parse(version).expect("a PHP version is a build name");
     if announce {
         let _ = writeln!(
             io::stderr().lock(),
@@ -80,16 +81,16 @@ pub(crate) fn install(
     if announce {
         announce_store_wait(&path);
     }
-    let outcome = install_named(&store, &runtime, &name).map_err(|error| failure(&error))?;
+    let outcome = install_named(&store, &runtime, &name).map_err(|error| unusable_store(&error))?;
     let lease = store
         .lease_build_worker(&outcome.build_id)
-        .map_err(|error| failure(&error))?;
+        .map_err(|error| unusable_store(&error))?;
     if announce {
         announce_store_wait(&path);
     }
     if store
         .select_named_if_unset(&name, lease.build_id())
-        .map_err(|error| failure(&error))?
+        .map_err(|error| unusable_store(&error))?
     {
         if announce {
             let _ = writeln!(
@@ -101,7 +102,7 @@ pub(crate) fn install(
     }
     store
         .lease_default_worker()
-        .map_err(|error| failure(&error))
+        .map_err(|error| unusable_store(&error))
 }
 
 /// Installs the build at `source` as `name`. Another build that holds the name
@@ -265,10 +266,14 @@ fn path_exists(path: &Path) -> Result<bool, Box<Problem>> {
     }
 }
 
-fn failure(error: &dyn std::error::Error) -> Box<Problem> {
-    Problem::with_debug(
+fn failure(error: &io::Error) -> Box<Problem> {
+    Box::new(Problem::io(
         CliProblemCode::BundledPhpFailed,
         "Ripht could not set up the PHP build that came with it.",
         error,
-    )
+    ))
+}
+
+fn unusable_store(error: &StoreError) -> Box<Problem> {
+    Box::new(Problem::store(error).with_code(CliProblemCode::BundledPhpFailed))
 }
