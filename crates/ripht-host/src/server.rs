@@ -957,7 +957,7 @@ mod tests {
                 operation: Box::new(bind()),
                 cleanup: RuntimeError::UnexpectedEof,
             },
-            ServeError::ListenerTask(task.await.map(|()| ()).expect_err("the task panicked")),
+            ServeError::ListenerTask(task.await.expect_err("the task panicked")),
         ] {
             assert!(error.to_string().contains("the disk is full"), "{error}");
             assert!(error.source().is_none(), "{error}");
