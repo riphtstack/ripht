@@ -627,20 +627,20 @@ async fn an_upgraded_connection_keeps_its_place() {
     stop(server).await;
 }
 
-/// Lowers this process's limit of open files, so it runs in a process of its
-/// own.
 #[cfg(unix)]
 #[test]
 fn a_server_without_open_files_keeps_answering() {
+    run_alone("exhausted_open_files");
+}
+
+/// Runs an ignored test of this file in a process of its own, whose limit of
+/// open files it changes.
+#[cfg(unix)]
+fn run_alone(test: &str) {
     let output = std::process::Command::new(std::env::current_exe().expect("test program"))
-        .args([
-            "--exact",
-            "exhausted_open_files",
-            "--ignored",
-            "--nocapture",
-        ])
+        .args(["--exact", test, "--ignored", "--nocapture"])
         .output()
-        .expect("run the fixture");
+        .expect("run the test");
 
     assert!(
         output.status.success(),
@@ -654,7 +654,7 @@ fn a_server_without_open_files_keeps_answering() {
 #[tokio::test]
 #[ignore = "run by a_server_without_open_files_keeps_answering"]
 async fn exhausted_open_files() {
-    set_open_file_limit(256);
+    set_open_file_limit(256, 256);
 
     let events = Events::default();
     let _logging = events.capture();
@@ -726,10 +726,81 @@ async fn ask_until_answered(server: &RunningServer) -> String {
 }
 
 #[cfg(unix)]
-fn set_open_file_limit(files: libc::rlim_t) {
+#[test]
+fn a_server_gets_the_open_files_its_connections_need() {
+    run_alone("open_files_for_connections");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "run by a_server_gets_the_open_files_its_connections_need"]
+async fn open_files_for_connections() {
+    let events = Events::default();
+    let _logging = events.capture();
+    let temp = TempDir::new().expect("tempdir");
+
+    set_open_file_limit(200, 1000);
+
+    let roomy = server(&temp)
+        .max_connections(places(100))
+        .start()
+        .await
+        .expect("server");
+
+    assert_eq!(open_file_limit(), 2 * 100 + 256);
+    assert!(events.logged("connection.limit_lowered").is_empty());
+    stop(roomy).await;
+
+    set_open_file_limit(200, 300);
+
+    let tight = server(&temp)
+        .max_connections(places(100))
+        .start()
+        .await
+        .expect("server");
+
+    assert_eq!(open_file_limit(), 300);
+    assert_eq!(
+        events.logged("connection.limit_lowered"),
+        ["WARN ripht::server configured=100 limit=75 open_files=300 \
+          open-file limit allows only 75 connections (configured 100)"]
+    );
+
+    let mut clients = Vec::new();
+
+    for _ in 0..76 {
+        let mut client = connect(&tight).await;
+
+        exchange(&mut client, "/asset.txt").await;
+        clients.push(client);
+    }
+
+    assert_eq!(clients.iter().filter(|client| is_closed(client)).count(), 1);
+    drop(clients);
+    stop(tight).await;
+}
+
+#[cfg(unix)]
+fn open_file_limit() -> libc::rlim_t {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+
+    // SAFETY: `limit` is a live, writable `rlimit`.
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) },
+        0
+    );
+
+    limit.rlim_cur
+}
+
+#[cfg(unix)]
+fn set_open_file_limit(soft: libc::rlim_t, hard: libc::rlim_t) {
     let limit = libc::rlimit {
-        rlim_cur: files,
-        rlim_max: files,
+        rlim_cur: soft,
+        rlim_max: hard,
     };
 
     // SAFETY: `limit` is a live `rlimit`.

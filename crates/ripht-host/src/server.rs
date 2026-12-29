@@ -285,6 +285,11 @@ where
     ///
     /// Logs once at `warn` with `event = "connection.limit_reached"` when the
     /// places run out.
+    ///
+    /// On Unix, [`Self::start`] raises the process's soft limit of open files to
+    /// two for each connection plus 256, within its hard limit. If that is too
+    /// low, fewer connections are open at once, and one `warn` with
+    /// `event = "connection.limit_lowered"` says how many.
     pub fn max_connections(mut self, connections: NonZeroUsize) -> Self {
         self.max_connections = Some(connections);
         self
@@ -406,6 +411,8 @@ where
             )
             .min(Semaphore::MAX_PERMITS);
 
+        // Workers keep the limit they start with, so it is raised before them.
+        let connections = connections.fit_open_files();
         let (listener, local_address) = listener_source.open().await?;
         let acceptor = self.acceptor.take();
         let StartedRouter {

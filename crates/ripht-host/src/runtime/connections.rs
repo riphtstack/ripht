@@ -27,6 +27,8 @@ use tower::Service;
 use crate::{Connection, ServeError, TransportAcceptor};
 
 mod activity;
+#[cfg(unix)]
+mod open_files;
 mod write_deadline;
 
 use activity::{Activity, AnswerBody, Next, OpenRequest};
@@ -73,6 +75,20 @@ impl ConnectionLimits {
         }
 
         Ok(())
+    }
+
+    /// Lets this process open the files its connections need, and lowers their
+    /// number to what fits where it may not.
+    pub(crate) fn fit_open_files(self) -> Self {
+        #[cfg(unix)]
+        let max_connections = open_files::make_room_for(self.max_connections);
+        #[cfg(not(unix))]
+        let max_connections = self.max_connections;
+
+        Self {
+            max_connections,
+            ..self
+        }
     }
 }
 
