@@ -1747,6 +1747,8 @@ mod tests {
             let sdk = tempfile::tempdir().unwrap();
             sdk_fixture(sdk.path());
             symlink("System", sdk.path().join("Current")).unwrap();
+            // Change times advance in steps of up to 10 ms on Linux.
+            std::thread::sleep(Duration::from_millis(20));
 
             let error = sdk_identity_with_hook(sdk.path(), || mutate(sdk.path())).unwrap_err();
 
