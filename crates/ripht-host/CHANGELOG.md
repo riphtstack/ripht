@@ -351,6 +351,9 @@
 - On macOS, a child can be reaped as soon as `ProcessEvent::ProcessExited`
   arrives. A few times in ten thousand, `OwnedProcessRegistry::poll` still
   returned `ProcessWait::Running` then, and no second event followed.
+- On macOS, a child stopped with `SIGSTOP` stays alive and can continue.
+  `OwnedProcessRegistry::poll` and managed services took it for ended and killed
+  it.
 
 ## [0.4.0-beta.13] - 2026-12-28
 

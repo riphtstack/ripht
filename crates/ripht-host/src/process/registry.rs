@@ -1765,6 +1765,29 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_child_runs_until_it_exits() {
+        let registry = OwnedProcessRegistry::default();
+        let child = registry
+            .launch(ProcessLaunchSpec::new("/bin/sh").arguments(["-c", "kill -STOP $$; exit 7"]))
+            .expect("launch stopping child")
+            .identity();
+        let pid = child.pid().get();
+        retirement_tests::wait_until_stopped(pid);
+
+        assert_eq!(
+            registry.poll(child).expect("poll stopped child"),
+            ProcessWait::Running
+        );
+
+        // SAFETY: `pid` is this fixture's unreaped child.
+        assert_eq!(unsafe { libc::kill(pid.cast_signed(), libc::SIGCONT) }, 0);
+        assert!(matches!(
+            wait_for_exit(&registry, child),
+            ProcessWait::Exited { code: Some(7), .. }
+        ));
+    }
+
+    #[test]
     fn child_outside_the_registry_has_no_authority() {
         let registry = OwnedProcessRegistry::default();
         let child = retirement_tests::sleeping();

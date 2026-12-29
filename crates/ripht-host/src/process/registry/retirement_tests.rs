@@ -698,6 +698,23 @@ fn ending_signal(pid: u32) -> i32 {
     unsafe { information.assume_init().si_status() }
 }
 
+/// Waits until the child is stopped and leaves that for its owner to see.
+pub(super) fn wait_until_stopped(pid: u32) {
+    let mut information = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+
+    // SAFETY: `information` is writable and `pid` is this fixture's child.
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid,
+            information.as_mut_ptr(),
+            libc::WSTOPPED | libc::WNOWAIT,
+        )
+    };
+
+    assert_eq!(result, 0);
+}
+
 pub(super) fn assert_collected(pid: u32) {
     let mut status = 0;
 
