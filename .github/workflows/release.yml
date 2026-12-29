@@ -79,6 +79,9 @@ jobs:
       - name: Refuse stale PHP pins
         run: cargo xtask php-security-floor --check
 
+      - name: Refuse an outdated Composer
+        run: cargo xtask composer --check
+
       - name: Build ripht
         run: cargo build --locked --release -p ripht-cli --bin ripht
 
@@ -201,6 +204,10 @@ jobs:
       - name: Refuse stale PHP pins
         shell: bash
         run: cargo xtask php-security-floor --check
+
+      - name: Refuse an outdated Composer
+        shell: bash
+        run: cargo xtask composer --check
 
       - name: Fetch the PHP prefix
         shell: pwsh

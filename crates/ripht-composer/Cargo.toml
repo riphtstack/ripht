@@ -10,6 +10,7 @@ homepage.workspace = true
 documentation = "https://docs.rs/ripht-composer"
 keywords = ["php", "composer", "phar", "ripht"]
 categories = ["development-tools"]
+publish = false
 
 [dependencies]
 tempfile.workspace = true

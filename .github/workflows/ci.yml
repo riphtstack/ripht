@@ -303,7 +303,7 @@ jobs:
 
       - name: Lint the server
         shell: pwsh
-        run: cargo clippy --locked -p ripht-app -p ripht --features ripht/serve --all-targets -- -D warnings; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo clippy --locked -p ripht --features serve,transform,native --all-targets -- -D warnings
+        run: cargo clippy --locked -p ripht-app -p ripht --features ripht/serve --all-targets -- -D warnings; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo clippy --locked -p ripht --features serve,transform,native,composer --all-targets -- -D warnings
 
       - name: Test app discovery
         shell: pwsh
@@ -311,7 +311,7 @@ jobs:
 
       - name: Test the server
         shell: pwsh
-        run: .github/scripts/windows-test.ps1 '-p ripht --features serve,transform,native --no-fail-fast'
+        run: .github/scripts/windows-test.ps1 '-p ripht --features serve,transform,native,composer --no-fail-fast'
 
       - name: Test the worker roll
         shell: pwsh

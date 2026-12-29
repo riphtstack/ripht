@@ -225,6 +225,10 @@ pub(crate) fn run(args: CheckRelease) -> DynResult<()> {
         &required,
         |composer| composer_runs_php(&php, composer, scratch.path()),
     );
+    report.record(
+        "ripht composer",
+        ripht_composer_runs_php(&ripht, scratch.path(), pin),
+    );
     report.record_tool(
         "PHPUnit separate processes",
         "phpunit",
@@ -778,9 +782,26 @@ fn composer_runs_php(php: &Path, composer: &Path, scratch: &Path) -> DynResult<S
             .args(["run-script", "probe", "--no-interaction"])
             .env("COMPOSER_HOME", scratch.join("composer-home"))
             .env("COMPOSER_NO_AUDIT", "1")
+            .env("COMPOSER_ALLOW_SUPERUSER", "1")
             .current_dir(&project),
     )?;
     ensure_output(printed, &format!("{}|cli", php.display()))
+}
+
+/// `ripht composer` runs the Composer in the tarball, and its scripts on the tarball's PHP.
+fn ripht_composer_runs_php(ripht: &Path, scratch: &Path, pin: &str) -> DynResult<String> {
+    let home = scratch.join("ripht-composer");
+    fs::create_dir(&home)?;
+    fs::write(
+        home.join("composer.json"),
+        r#"{"scripts": {"probe": "@php -r \"echo PHP_VERSION, '|', PHP_SAPI;\""}}"#,
+    )?;
+    let printed = stdout(
+        clean_cli(ripht, &home)
+            .args(["composer", "run-script", "probe", "--no-interaction"])
+            .env("COMPOSER_ALLOW_SUPERUSER", "1"),
+    )?;
+    ensure_output(printed, &format!("{pin}|cli"))
 }
 
 /// PHPUnit runs `#[RunInSeparateProcess]` tests through `PHP_BINARY`.
@@ -1412,6 +1433,20 @@ Load command 10
                 composer_runs_php(&php, Path::new("composer.phar"), scratch.path()).is_err(),
                 "{printed}"
             );
+        }
+    }
+
+    #[test]
+    fn ripht_composer_must_run_a_script_on_the_pinned_php() {
+        for (script, passes) in [
+            (r#"[ "$1" = composer ] && printf '8.5.14|cli'"#, true),
+            ("printf '8.4.29|cli'", false),
+            ("exit 2", false),
+        ] {
+            let scratch = tempfile::tempdir().unwrap();
+            let ripht = fake_php(scratch.path(), script);
+            let printed = ripht_composer_runs_php(&ripht, scratch.path(), "8.5.14");
+            assert_eq!(printed.is_ok(), passes, "{script}: {printed:?}");
         }
     }
 

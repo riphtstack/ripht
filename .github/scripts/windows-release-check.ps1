@@ -17,6 +17,7 @@ branches are unzipped the same way install.ps1 lays them out. Then:
     ripht setup --from       installs the release's PHP build; run again, it reports
                              already_installed, and worker.exe is bin\ripht.exe with its
                              sha256 in ripht-runtime.json; store paths stay under 248
+    ripht composer           runs an @php script on the release's PHP and ends with its code
     ripht serve              a sample app answers 200
     NOTICE                   names ripht.exe, runtime/prefix/ and the prefix zip
     the prefix zip           holds php8embed.lib, the headers and the link plan
@@ -149,6 +150,13 @@ if ($build.Count -eq 1) {
 }
 $longest = (Get-ChildItem -LiteralPath $store -Recurse -Force | ForEach-Object { $_.FullName.Length } | Measure-Object -Maximum).Maximum
 Assert-That ($longest -lt 248) "every build store path is shorter than 248 characters (longest $longest)"
+
+$project = Join-Path $env:RUNNER_TEMP "composer-$Php"
+New-Item -ItemType Directory -Force -Path $project | Out-Null
+Set-Content -LiteralPath (Join-Path $project 'composer.json') -Value "{`"scripts`": {`"probe`": `"@php probe.php $Php`"}}" -Encoding utf8NoBOM
+Set-Content -LiteralPath (Join-Path $project 'probe.php') -Value '<?php exit(PHP_VERSION === $argv[1] ? 7 : 1);' -Encoding utf8NoBOM
+$composer = Invoke-Program $riphtExe @('composer', "--working-dir=$project", 'run-script', 'probe')
+Assert-That ($composer.Code -eq 7) "ripht composer runs a script on PHP $Php and ends with its code (exit $($composer.Code), '$($composer.Text)')"
 
 $app = Join-Path $env:RUNNER_TEMP "serve-app-$Php"
 New-Item -ItemType Directory -Force -Path (Join-Path $app 'public') | Out-Null

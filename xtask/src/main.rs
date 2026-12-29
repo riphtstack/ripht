@@ -504,6 +504,9 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
         if !matches!(name, "build" | "embed" | "full" | "php-build" | "serve") {
             forbidden_packages.push("ripht-build");
         }
+        if name != "full" {
+            forbidden_packages.push("ripht-composer");
+        }
         if !matches!(name, "terminal" | "full" | "consumer-contract") {
             forbidden_packages.push("ripht-terminal");
         }
