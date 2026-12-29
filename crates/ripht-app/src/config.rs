@@ -456,8 +456,8 @@ pub enum ConfigError {
         name: String,
     },
     /// A top-level section (`[app]`, `[php]`, `[build]`, `[serve]`) or
-    /// nested table (`[serve.trace]`, `[serve.trusted_proxies]`, `[php.ini]`) was not written as a TOML
-    /// table.
+    /// nested table (`[serve.trace]`, `[serve.trusted_proxies]`, `[php.ini]`)
+    /// was not written as a TOML table.
     #[error("{name} in {} must be a table of settings", place(file, *location))]
     InvalidSection {
         /// Path to the configuration file.

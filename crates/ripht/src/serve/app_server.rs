@@ -480,7 +480,9 @@ impl AppServer {
     /// - Call [`crate::worker::dispatch_with`] before the app's first `send()`:
     ///   PHP that has served a request takes no more functions, and the workers
     ///   run the same `main`.
-    /// - See [`HostRouterConfig::held_streams`](crate::advanced::serve::HostRouterConfig::held_streams) for the complete grant rules.
+    /// - See [`HostRouterConfig::held_streams`] for the complete grant rules.
+    ///
+    /// [`HostRouterConfig::held_streams`]: crate::advanced::serve::HostRouterConfig::held_streams
     pub fn held_streams(mut self, limits: HeldStreams) -> Self {
         self.settings.held_streams = Some(limits);
         self
@@ -584,7 +586,9 @@ impl AppServer {
 
     /// Sets the bytes all request bodies share while they arrive (default: four
     /// times the limit, or `[serve] request_body_budget`). See
-    /// [`HostRouterConfig::request_body_budget`](crate::advanced::serve::HostRouterConfig::request_body_budget).
+    /// [`HostRouterConfig::request_body_budget`].
+    ///
+    /// [`HostRouterConfig::request_body_budget`]: crate::advanced::serve::HostRouterConfig::request_body_budget
     pub fn request_body_budget(mut self, budget: NonZeroUsize) -> Self {
         self.settings.limits.request_body_budget = Some(budget);
         self
@@ -592,7 +596,9 @@ impl AppServer {
 
     /// Sets how long the server waits for the next bytes of a request body
     /// before it answers `408` (default: 60 seconds, or `[serve]
-    /// request_body_timeout`). See [`HostRouterConfig::request_body_timeout`](crate::advanced::serve::HostRouterConfig::request_body_timeout).
+    /// request_body_timeout`). See [`HostRouterConfig::request_body_timeout`].
+    ///
+    /// [`HostRouterConfig::request_body_timeout`]: crate::advanced::serve::HostRouterConfig::request_body_timeout
     pub fn request_body_timeout(mut self, timeout: Duration) -> Self {
         self.settings.limits.request_body_timeout = Some(timeout);
         self
@@ -600,7 +606,9 @@ impl AppServer {
 
     /// Sets the largest buffered response in bytes (default: 128 MiB, or
     /// `[serve] response_buffer_limit`). Event streams are not buffered. See
-    /// [`HostRouterConfig::response_buffer_limit`](crate::advanced::serve::HostRouterConfig::response_buffer_limit).
+    /// [`HostRouterConfig::response_buffer_limit`].
+    ///
+    /// [`HostRouterConfig::response_buffer_limit`]: crate::advanced::serve::HostRouterConfig::response_buffer_limit
     pub fn response_buffer_limit(mut self, limit: NonZeroUsize) -> Self {
         self.settings.limits.response_buffer_limit = Some(limit);
         self
@@ -608,7 +616,9 @@ impl AppServer {
 
     /// Sets the bytes all buffered responses share (default: four times the
     /// limit, or `[serve] response_buffer_budget`). See
-    /// [`HostRouterConfig::response_buffer_budget`](crate::advanced::serve::HostRouterConfig::response_buffer_budget).
+    /// [`HostRouterConfig::response_buffer_budget`].
+    ///
+    /// [`HostRouterConfig::response_buffer_budget`]: crate::advanced::serve::HostRouterConfig::response_buffer_budget
     pub fn response_buffer_budget(mut self, budget: NonZeroUsize) -> Self {
         self.settings.limits.response_buffer_budget = Some(budget);
         self
