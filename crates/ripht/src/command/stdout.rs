@@ -9,33 +9,49 @@
 //! Because fd 1's open file description is shared, another holder (including a
 //! PHP standard-stream handle) may switch it to non-blocking mode. On Linux and
 //! macOS, `WouldBlock` waits for writability and resumes from the byte reached,
-//! failing with `TimedOut` only after [`STALL_BOUND`] passes with zero progress.
+//! failing with `TimedOut` once [`STALL_BOUND`] passes with zero progress, unless
+//! the writer is [`ChunkStdout::without_limit`].
 
 use std::io::{self, Write};
+use std::time::Duration;
 
 /// How long one chunk may wait without a single byte going out before its write
 /// fails with `TimedOut`.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-const STALL_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+const STALL_BOUND: Duration = Duration::from_secs(30);
 
 /// How long one chunk waits for the stdout relay before it is written anyway.
 #[cfg(all(windows, feature = "native"))]
-const RELAY_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
+const RELAY_BOUND: Duration = Duration::from_secs(2);
 
 /// fd 1, written one whole chunk at a time.
 ///
 /// While a script executes, host code must not write to `std`'s stdout: those
 /// bytes sit in its buffer and reach fd 1 out of order with PHP output.
 /// Diagnostics go to stderr.
-pub(crate) struct ChunkStdout(());
+pub(crate) struct ChunkStdout {
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos")),
+        expect(dead_code, reason = "a write there blocks without a limit")
+    )]
+    stall_bound: Option<Duration>,
+}
 
 impl ChunkStdout {
+    pub(crate) fn new() -> io::Result<Self> {
+        Self::after_std(Some(STALL_BOUND))
+    }
+
+    /// [`new`](Self::new), but waits for a reader as long as php-cli does.
+    pub(crate) fn without_limit() -> io::Result<Self> {
+        Self::after_std(None)
+    }
+
     /// Flushes whatever `std`'s `Stdout` buffer already holds, so nothing
     /// written before this writer can land after it.
-    pub(crate) fn new() -> io::Result<Self> {
+    fn after_std(stall_bound: Option<Duration>) -> io::Result<Self> {
         io::stdout().flush()?;
 
-        Ok(Self(()))
+        Ok(Self { stall_bound })
     }
 }
 
@@ -48,7 +64,7 @@ impl Write for ChunkStdout {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        fd1::write_fully(bytes, STALL_BOUND)
+        fd1::write_fully(bytes, self.stall_bound)
     }
 
     /// On Windows a PHP stdout handle writes through a relay thread, so the
@@ -78,22 +94,23 @@ mod fd1 {
 
     /// Writes all of `bytes` to fd 1 with one `write(2)` per attempt, resuming
     /// from the byte a short or refused write reached. `EINTR` retries at once;
-    /// `EAGAIN` waits for writability. The bound restarts whenever bytes go out.
-    pub(super) fn write_fully(bytes: &[u8], bound: Duration) -> io::Result<()> {
+    /// `EAGAIN` waits for writability, without a limit when there is no `bound`.
+    /// The bound restarts whenever bytes go out.
+    pub(super) fn write_fully(bytes: &[u8], bound: Option<Duration>) -> io::Result<()> {
         let mut offset = 0;
-        let mut deadline = Instant::now() + bound;
+        let mut progress = Instant::now();
 
         while offset < bytes.len() {
             match write(&bytes[offset..]) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(written) => {
                     offset += written;
-                    deadline = Instant::now() + bound;
+                    progress = Instant::now();
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
+                    let remaining = bound.map(|bound| bound.saturating_sub(progress.elapsed()));
+                    if remaining == Some(Duration::ZERO) {
                         return Err(io::Error::new(
                             io::ErrorKind::TimedOut,
                             "standard output did not drain within the bound",
@@ -119,13 +136,15 @@ mod fd1 {
 
     /// Waits until fd 1 is writable, errored, or `timeout` passes. A readiness
     /// report of error or hang-up returns so the next `write(2)` reports it.
-    fn wait_writable(timeout: Duration) -> io::Result<()> {
+    fn wait_writable(timeout: Option<Duration>) -> io::Result<()> {
         let mut poll_fd = libc::pollfd {
             fd: STDOUT,
             events: libc::POLLOUT,
             revents: 0,
         };
-        let millis = libc::c_int::try_from(timeout.as_millis().max(1)).unwrap_or(libc::c_int::MAX);
+        let millis = timeout.map_or(-1, |timeout| {
+            libc::c_int::try_from(timeout.as_millis().max(1)).unwrap_or(libc::c_int::MAX)
+        });
 
         // SAFETY: `poll_fd` is one initialized `pollfd` that outlives the call,
         // and the count passed is 1.

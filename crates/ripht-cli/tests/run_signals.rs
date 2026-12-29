@@ -15,7 +15,7 @@ mod support;
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, pipe};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
@@ -23,6 +23,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::pty::openpty;
 use support::{exit_within, isolated_command};
 use tempfile::TempDir;
@@ -269,6 +270,44 @@ fn a_plain_script_exits_on_the_first_signal_with_flags_restored() {
         flags & libc::O_NONBLOCK,
         0,
         "stdout's open-file description is still non-blocking after the signal"
+    );
+}
+
+#[test]
+fn a_script_waiting_for_a_reader_exits_on_ctrl_c() {
+    let application = application(
+        r#"<?php
+            ripht_std_stream(1);
+            fwrite(STDERR, "READY\n");
+            echo str_repeat('x', 1 << 20);
+        "#,
+    );
+    let (_reader, writer) = pipe().expect("stdout pipe");
+    let held = writer.try_clone().expect("hold the pipe's write end");
+    let mut child = ripht_run(application.path())
+        .stdin(Stdio::null())
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("ripht run starts");
+    let stderr = child.stderr.take().expect("stderr pipe");
+    let stderr = await_ready(&mut child, stderr);
+    let mut full = [PollFd::new(held.as_fd(), PollFlags::POLLOUT)];
+    while poll(&mut full, PollTimeout::ZERO).expect("poll the pipe") == 1 {
+        thread::sleep(Duration::from_millis(1));
+    }
+    let exited = signal_and_wait(&mut child, libc::SIGINT, stderr);
+
+    assert_eq!(
+        exited.status.signal(),
+        Some(libc::SIGINT),
+        "{:?}",
+        exited.status
+    );
+    assert!(
+        exited.after_signal < UNFORCED_EXIT_BOUND,
+        "exit took {:?}",
+        exited.after_signal
     );
 }
 
