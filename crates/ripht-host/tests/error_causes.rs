@@ -131,20 +131,31 @@ fn a_resolver_error_prints_its_cause_once() {
 }
 
 #[test]
-fn a_public_root_error_names_the_path_once() {
+fn a_public_root_error_says_what_is_wrong_with_the_path() {
     let root = tempfile::tempdir().expect("temporary directory");
     let public = root.path().join("public");
-    std::fs::write(&public, "a file").expect("public");
-
-    let error = ServeResolver::new(root.path(), &ResolverConfig::default())
-        .err()
-        .expect("a refused public root")
-        .to_string();
+    let refused = || {
+        ServeResolver::new(root.path(), &ResolverConfig::default())
+            .err()
+            .expect("a refused public root")
+            .to_string()
+    };
 
     assert_eq!(
-        error.matches(&*public.to_string_lossy()).count(),
-        1,
-        "{error}"
+        refused(),
+        format!(
+            "public root `{}` is invalid: it does not exist",
+            public.display()
+        )
+    );
+
+    std::fs::write(&public, "a file").expect("public");
+    assert_eq!(
+        refused(),
+        format!(
+            "public root `{}` is invalid: it is not a directory",
+            public.display()
+        )
     );
 }
 

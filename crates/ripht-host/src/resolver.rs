@@ -495,9 +495,22 @@ impl std::error::Error for ResolverBuildError {
 }
 
 /// Why a path is refused. The whole `StrictPathError` repeats the path in its
-/// canonical form and gives programming advice.
+/// canonical form and gives programming advice, and its cause for a root that is
+/// missing or a file names a type of that library.
 fn boundary_cause(error: &StrictPathError) -> &dyn std::fmt::Display {
+    use std::io::ErrorKind;
+
     match error {
+        StrictPathError::InvalidRestriction { source, .. }
+            if source.kind() == ErrorKind::NotFound =>
+        {
+            &"it does not exist"
+        }
+        StrictPathError::InvalidRestriction { source, .. }
+            if source.kind() == ErrorKind::InvalidInput =>
+        {
+            &"it is not a directory"
+        }
         StrictPathError::InvalidRestriction { source, .. }
         | StrictPathError::PathResolutionError { source, .. } => source,
         StrictPathError::PathEscapesBoundary { .. } => &"it leads outside",
