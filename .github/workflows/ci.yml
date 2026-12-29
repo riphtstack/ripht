@@ -119,6 +119,10 @@ jobs:
         if: matrix.battery != 'branch'
         run: cargo test --locked -p ripht -p ripht-cli -p ripht-php-sapi --features ripht/full,ripht/private-process-events,ripht-cli/test-support,ripht-php-sapi/tracer-test-hooks,ripht-php-sapi/engine-test-hooks --no-fail-fast -- --test-threads=1
 
+      - name: Test the ripht command without the console
+        if: matrix.battery == 'full'
+        run: cargo test --locked -p ripht-cli --no-default-features --test console_absent -- --test-threads=1
+
       - name: Run the examples
         if: matrix.battery != 'branch'
         run: cargo xtask run-examples
