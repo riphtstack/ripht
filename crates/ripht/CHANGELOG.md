@@ -4,6 +4,19 @@
 
 ### Added
 
+- `AppServer` and `PhpBuildServer` have `connection_idle_timeout`,
+  `max_connections`, `request_body_limit`, `request_body_budget`,
+  `request_body_timeout`, `response_buffer_limit`, `response_buffer_budget` and
+  `trusted_proxies`. `[serve]` and `[serve.trusted_proxies]` in `ripht.toml` set
+  the same after `App::load_config`, and a method overrides them.
+- `PhpBuildServer::http_settings` applies the limits and trusted proxies of a
+  `Config`, and `ripht::config` has `ServeLimits`, `parse_size` and
+  `parse_network`.
+- `ServeError::get_ref` returns the error a `ServeError` was made from. For one
+  of the HTTP server, match `ripht::advanced::serve::HostServeError`.
+- `ExtensionError::InvalidRegistration::key`, the refused name, which the text
+  shows too.
+- `ripht::terminal::{TerminalInputWait, TerminalInputWaker}`.
 - `ChildBoot::unlimited` lets a program run any number of PHP children at once.
 - `EngineProcess::before_forced_exit` runs a function before a signal ends the
   process (macOS and Linux).
@@ -55,6 +68,27 @@
   `reason: Option<WorkerStopReason>`.
 - **Breaking:** `Command::parse_with_trace` -> `Command::parse_ripht_run`, which
   also reads `--child-entry`.
+- **Breaking:** `ForwardedHeader`, `ProxyNetwork`, `ProxyNetworkError` and
+  `TrustedProxies` moved from `ripht::advanced::serve` to `ripht`.
+- **Breaking:** The text of an error holds its cause, and `source()` returns
+  only a cause the text leaves out. A program that prints the whole chain prints
+  each cause once.
+- **Breaking:** `EmbedError::Io::source` -> `error`;
+  `EmbeddedAppError::Damaged::source` -> `reason`; `EmbedError::Exclude::reason`
+  is a `String`.
+- **Breaking:** `CommandAction`, `PreparedCommand`, `ReflectionTarget`,
+  `CommandStartup` and `IniSelection` are `#[non_exhaustive]`.
+- **Breaking:** Host calls need the Cargo feature `native` as well as `serve`.
+  Without it, an extension that declares them fails with
+  `ExtensionError::CapabilityNotCompiled`.
+- **Breaking:** `DevelopmentServer::start` refuses an extension with routes or
+  host calls, which the development server does not run.
+- On macOS and Linux, closing the terminal of a server that `AppServer::run`
+  started stops it as Ctrl-C does. Under `nohup` or a service manager it keeps
+  running, and `SIGHUP` always reloads it.
+- A write timeout of zero is `ServeErrorKind::Pool` instead of `Host`.
+- `ServeErrorKind::RuntimeIdentityMismatch` says "does not match the PHP
+  build's" and names both values.
 - A PHP child starts in the application's root, or in the directory a command
   was started from. It passes its limit and the files it unpacked on to children
   of its own.
@@ -427,6 +461,27 @@
 
 ### Fixed
 
+- **On Windows, stopping a server or replacing a worker could end programs that
+  Ripht did not start,** because Windows gives the process ID of a program that
+  has ended to a new one. If you run Ripht on Windows, upgrade.
+- On Windows, closing the console after Ctrl-C lets the open requests finish.
+- On Windows, a PHP child ends when the process that started it ends, even when
+  that process is killed. Programs the child started end with the worker of a
+  server and keep running under `ripht run`.
+- `reload_on_change` stops reloading for a file that PHP writes at each start,
+  and logs a warning that names it (`reload.file_ignored`).
+- An app can `send()` a request before it serves, and its workers still use the
+  serving settings. With `held_streams`, the server refuses to start and names
+  `ripht::worker::dispatch_with`, which has to come first.
+- The workers of a separate PHP build inherit the server's environment, and
+  start without the tracer unless the app configures a trace.
+- `serve(plan, build)` follows all of `[serve]` in the plan's `ripht.toml` but
+  the address.
+- Under `nohup`, workers and the programs PHP starts keep running when the
+  terminal closes.
+- An engine failure has the same `code()` from a command and from a request, and
+  a refused function registration repeats its reason each time.
+- The error for a `ChildBoot` path that cannot be made absolute names the path.
 - Request bodies up to 128 MiB reach PHP whatever bytes they hold.
 - A server whose workers could not start answers again once they can.
 - An error for a worker that never got ready names the Ripht version its PHP

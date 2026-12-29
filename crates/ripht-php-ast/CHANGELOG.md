@@ -39,6 +39,8 @@
 - **Breaking:** JSON requests (`SourceRequest` and query structs) reject unknown
   fields (`deny_unknown_fields`), `vendor_scope` in `SourceRequest::ParseFile`
   included.
+- **Breaking:** The text of `SourceError` holds the cause, also the system's
+  error for an invalid project root, and `source()` does not repeat it.
 - Source facts carry fully qualified attribute names and match rules by full or
   short name.
 - `TypeQuery` class, interface, trait, and attribute filters match

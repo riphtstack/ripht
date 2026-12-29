@@ -13,15 +13,15 @@ A typical PHP deployment is two programs, their configs and a socket: nginx for 
 | `pm = static`, `pm.max_children = 4` | `.workers(4)`: a fixed pool of worker processes |
 | `pm.max_requests = 500` | `.max_requests(500)`, the default |
 | `request_terminate_timeout = 30s` | `.request_timeout(Duration::from_secs(30))`, the default ([what the client gets](serving.md#what-each-setting-does)) |
-| `listen.backlog` | `.queue(n)`, default 64; a full queue answers `503` |
-| `client_max_body_size` | 128 MiB request-body cap and 4× shared upload budget (`HostRouterConfig::request_body_limit` / `request_body_budget` in `ripht-host`) |
-| `client_body_timeout` | 60 s idle request-body timeout (`HostRouterConfig::request_body_timeout` in `ripht-host`) |
-| `keepalive_timeout 75s`, `client_header_timeout` | a connection without an open request closes after 75 s |
+| `listen.backlog` | `.queue(n)`, default 64; a request that finds it full gets `503` |
+| `client_max_body_size` | `.request_body_limit(n)`, 128 MiB by default; `.request_body_budget(n)` limits what all uploads take together |
+| `client_body_timeout` | `.request_body_timeout(d)`, 60 s by default |
+| `keepalive_timeout 75s`, `client_header_timeout` | `.connection_idle_timeout(d)`, 75 s by default |
 | `send_timeout 60s` | `.write_timeout(d)`, 60 s by default |
-| `worker_connections` | 1,024, plus one for each held stream the server allows |
+| `worker_connections` | `.max_connections(n)`, by default 1,024 plus one for each held stream the server allows |
 | `worker_rlimit_nofile` | raised for you up to the hard limit; PHP workers keep the original |
 | `worker_shutdown_timeout` | 10 s after `SIGTERM` |
-| `set_real_ip_from` / `real_ip_recursive on` | `HostRouterConfig::trusted_proxies` in `ripht-host` (`App::serve` and `ripht serve` do not expose `trusted_proxies` yet) |
+| `set_real_ip_from` / `real_ip_recursive on` | `.trusted_proxies(p)`, or `[serve.trusted_proxies]` in `ripht.toml` ([Configuration](configuration.md#riphttoml)) |
 | `php.ini` | a `php.ini` that `PHPRC` points at, set through the app's environment variables ([Your php.ini](serving.md#your-phpini)) |
 | `php_admin_value` | `[php.ini]` in `ripht.toml`, or `App::php_ini`; both win over the `php.ini` file ([Configuration](configuration.md)) |
 | `env[APP_ENV] = production` | `App::env_vars` with layered `EnvVars` ([Configuration](configuration.md)) |
@@ -43,11 +43,12 @@ When the client of a streamed response (`Content-Type: text/event-stream`) disco
 
 - **The workers are copies of your binary.** The server runs your executable again and forks the workers from it, so code before `run()` runs there too, and stdout belongs to the server. Log to stderr.
 - **Your Rust is in the request path when you want it.** Rust functions PHP calls and Rust routes beside PHP live in the same binary ([Rust functions in PHP](rust-functions.md), [Extending the server](extending.md)).
+- **The server belongs to its terminal.** Closing the terminal drains and stops it, so run it from a service manager.
 - **PHP comes with the executable.** The server machine doesn't need PHP installed; the build you selected with `ripht use` is linked in ([Shipping](shipping.md)).
 
 ## On a public server
 
-Ripht's listener speaks HTTP/1.1, and HTTP/2 to a client that opens with it, without TLS. In production, keep a TLS-terminating proxy in front of it, such as Caddy, nginx or your load balancer, or give the server an `Acceptor` that terminates TLS itself ([Your own listener](serving.md#your-own-listener)). Behind a proxy, PHP sees the proxy as the client: `REMOTE_ADDR` is the proxy's address and `HTTPS` is off, so take the original client and scheme from `X-Forwarded-For` and `X-Forwarded-Proto` through your framework's trusted-proxy setting. Have the proxy set those headers itself, replacing any the client sent, and let only the proxy reach Ripht's port:
+Ripht's listener speaks HTTP/1.1, and HTTP/2 to a client that opens with it, without TLS. In production, keep a TLS-terminating proxy in front of it, such as Caddy, nginx or your load balancer, or give the server an `Acceptor` that terminates TLS itself ([Your own listener](serving.md#your-own-listener)). Behind a proxy, PHP sees the proxy as the client until you name it in `[serve.trusted_proxies]` or `.trusted_proxies(p)`; then `REMOTE_ADDR`, `HTTPS`, `HTTP_HOST` and `SERVER_PORT` describe the original client. Name only the proxy's own addresses and only headers it sets itself, and let only the proxy reach Ripht's port:
 
 ```text
 browser -> HTTPS -> proxy (TLS, HTTP/2) -> HTTP -> hello-host :8747 -> 4 PHP workers

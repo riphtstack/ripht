@@ -383,8 +383,8 @@ PHP host runtime failed: worker extension mismatch: expected "ripht-runtime-floo
 
 Outside the server, the function runs before Tokio, before the app's `env_vars` apply and before PHP starts, so it must start no threads, write nothing to stdout, and not depend on the app's environment variables.
 
-Extensions apply to the served app: `send()` and `output()` on an app with extensions return `RequestError::ExtensionsNeedServe`.
+Extensions and PHP children run only in served workers: `send()` and `output()` on an app with either return `RequestError::ExtensionsNeedServe`.
 
 ## Your own worker binary
 
-Some hosts ship PHP separately from the server. `ripht::advanced::serve::PhpBuildServer` serves a PHP build whose worker is a separate executable, with its own extension set. Most apps want `App::serve`. `HostControlExtension`, which lets PHP read the server's status, drain it or recycle its worker, is tested on this path; register it only where you trust all the PHP the server runs. The [`serve_application` example](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/serve_application.rs) shows the standalone PHP build path, and the [`engine_host_control` test](https://github.com/riphtstack/ripht/blob/main/crates/ripht/tests/engine_host_control.rs) registers `HostControlExtension`.
+Some hosts ship PHP separately from the server. `ripht::advanced::serve::PhpBuildServer` serves a PHP build whose worker is a separate executable, with its own extension set. `ripht::serve(plan, build)` creates one; it follows `[php.ini]` and `[serve]` of the plan's `ripht.toml`, all but the address, and its own methods win. Most apps want `App::serve`. `HostControlExtension`, which lets PHP read the server's status, drain it or recycle its worker, is tested on this path; register it only where you trust all the PHP the server runs. The [`serve_application` example](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/serve_application.rs) shows the standalone PHP build path, and the [`engine_host_control` test](https://github.com/riphtstack/ripht/blob/main/crates/ripht/tests/engine_host_control.rs) registers `HostControlExtension`.

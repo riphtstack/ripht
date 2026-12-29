@@ -30,7 +30,7 @@ HELLO, RUST
 [Sun Dec 13 04:27:34 2026] PHP 8.5.14 Development Server (http://127.0.0.1:8000) started
 ```
 
-`php -S` resolves files and runs a router script the way PHP's built-in server does, and logs each request in the same format, without `php`'s `Accepted`, `Closing` and reason text; on macOS and Linux, Ripht's tests compare it against stock PHP. For a script in a linked directory, `SCRIPT_FILENAME` is the resolved path, where `php` gives the link's path. A raw `<` in a URL is refused. Unlike PHP's server, it doesn't start with a `-d` value PHP can't read. `PHP_SAPI` reports `cli` under it, not `cli-server`.
+`php -S` resolves files and runs a router script the way PHP's built-in server does, and logs each request in the same format, without `php`'s `Accepted`, `Closing` and reason text; on macOS and Linux, Ripht's tests compare it against stock PHP. For a script in a linked directory, `SCRIPT_FILENAME` is the resolved path, where `php` gives the link's path. A raw `<` in a URL is refused. Unlike PHP's server, it doesn't start with a `-d` value PHP can't read. `PHP_SAPI` reports `cli` under it, not `cli-server`. Closing its terminal stops it, as it stops `php`; under `nohup` it keeps running.
 
 `ripht run` takes the same arguments as `php`, so `ripht run -r …` works when `php` isn't linked. On macOS and Linux, `php` and `ripht run` pick their PHP build from `RIPHT_PHP_BUILD`, then the project's `ripht use` selection, then your global default; a server executable you built keeps the PHP it was built with.
 
@@ -56,7 +56,7 @@ Pattern matching is case-sensitive prefix matching ending in `*`: `PDO*` capture
 
 ## Run PHP child processes
 
-`ripht_process_run` starts a PHP child process only when `--child-entry <CLASS::METHOD>` is passed to `ripht run`, `ripht serve`, or `ripht doctor`. Without the flag, `ripht_process_run` answers `child_boot_unavailable`. Put `--child-entry` before the script; after it, the option belongs to the script.
+`ripht_process_run` starts a PHP child process only when `--child-entry <CLASS::METHOD>` is passed to `ripht run`, `ripht serve`, or `ripht doctor`. Without the flag, `ripht_process_run` returns `child_boot_unavailable`. Put `--child-entry` before the script; after it, the option belongs to the script.
 
 Define a static entry method reachable through the project's `vendor/autoload.php`:
 
@@ -86,7 +86,7 @@ ripht run --child-entry 'App\ChildTask::run' parent.php
 
 Inside the child, `RIPHT_CHILD_HANDLE` holds the handle for talking back to the parent. In the parent, `ripht_process_run` returns the `handle` to write the task to and read the answer from, and the `pid` that `ripht_process_reap` waits for.
 
-PHP children start in the app's root; under `ripht run`, in the directory you ran the command from. `ripht run` sets no limit on PHP children. `ripht serve` and `ripht run -S` allow 8 per worker, and past that `ripht_process_run` answers `child_capacity`.
+PHP children start in the app's root; under `ripht run`, in the directory you ran the command from. `ripht run` sets no limit on PHP children. `ripht serve` and `ripht run -S` allow 8 per worker, and past that `ripht_process_run` returns `child_capacity`. On Windows, a PHP child ends when the process that started it ends. Programs the child started keep running under `ripht run` and end with the worker under `ripht serve`.
 
 A child that a served request starts leaves `SIGINT` and `SIGTERM` to the server, so `posix_kill($pid, SIGTERM)` does not end it; use `ripht_process_kill($pid)`. Such a signal still cuts a wait in the child short: `usleep()` returns early and `stream_select()` returns `false`.
 

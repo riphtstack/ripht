@@ -56,6 +56,8 @@
 - **Breaking:** `PhpDevelopmentServer::links_leave_root`,
   `PhpDevelopmentServer::server_name` and `PhpRequestFrame::development_server`
   are required JSON fields on the wire.
+- **Breaking:** `ProtocolError::source` does not repeat the I/O or JSON error
+  that the text already holds.
 
 ### Removed
 

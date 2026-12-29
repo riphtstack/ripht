@@ -416,8 +416,8 @@ impl fmt::Debug for ConfigOverrides {
     }
 }
 
-/// An error returned while locating, parsing, validating, or serializing
-/// `ripht.toml` configuration.
+/// An error returned while locating, parsing, or validating `ripht.toml`
+/// configuration.
 ///
 /// Every variant maps to a stable machine-readable code via
 /// [`ConfigError::code`]. The message holds a refused value only where no one
