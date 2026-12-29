@@ -30,6 +30,7 @@ use crate::{DoctorArgs, ServeArgs};
 pub(crate) mod doctor;
 mod doctor_builds;
 pub(crate) mod ext;
+mod redirected_stdout;
 mod request_log;
 pub(crate) mod serve;
 mod stderr_log;

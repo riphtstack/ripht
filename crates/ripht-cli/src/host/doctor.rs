@@ -19,6 +19,7 @@ use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::doctor_builds::{self, DoctorBuilds};
+use super::redirected_stdout::RedirectedStdout;
 use super::{
     application_problem, application_resolver_config, application_server, composer_problem,
     elapsed_millis, ensure_child_autoload, ensure_child_ini_fits, host_pool_config,
@@ -390,6 +391,12 @@ fn probe_application(request: ProbeRequest<'_>) -> Result<ProbeOutcome, ProbeFai
                 format!("Ripht couldn't start the application check. [os] {error}"),
             )
         })?;
+    let _stdout = RedirectedStdout::new().map_err(|error| {
+        ProbeFailure::new(
+            ProbePhase::WorkerCommand,
+            format!("Ripht could not start the application check. [os] {error}"),
+        )
+    })?;
     runtime.block_on(async move {
         let server = server
             .start()

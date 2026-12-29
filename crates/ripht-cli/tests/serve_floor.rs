@@ -1571,6 +1571,53 @@ fn doctor_probes_a_ripht_worker() {
     assert_eq!(report["data"]["application_probe"]["status"], 200);
 }
 
+/// What the application and the processes it starts write to standard output is no
+/// part of the report.
+#[test]
+fn doctor_json_prints_only_the_report_on_stdout() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.app.join("vendor/autoload.php"),
+        "<?php class Report { static function send(): int { echo \"from a PHP child\\n\"; return 0; } }",
+    )
+    .expect("write autoload");
+    fs::write(
+        fixture.app.join("public/index.php"),
+        r#"<?php
+file_put_contents('php://stdout', "from the application\n");
+proc_close(proc_open('echo from a program', [], $pipes));
+pcntl_waitpid(ripht_process_run()['pid'], $status);
+if (($child = pcntl_fork()) === 0) {
+    file_put_contents('php://stdout', "from a forked child\n");
+    posix_kill(getmypid(), SIGKILL);
+}
+pcntl_waitpid($child, $status);
+echo 'ok';
+"#,
+    )
+    .expect("write index.php");
+
+    let output = output_within(
+        &mut fixture.ripht("doctor", &["--json", "--child-entry", "Report::send"]),
+        EXIT_BOUND,
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        serde_json::from_slice::<Value>(&output.stdout).is_ok(),
+        "{stdout}"
+    );
+    for writer in [
+        "the application",
+        "a program",
+        "a PHP child",
+        "a forked child",
+    ] {
+        assert!(stderr.contains(&format!("from {writer}\n")), "{stderr}");
+    }
+}
+
 #[test]
 fn serve_and_doctor_name_the_variables_ripht_does_not_read() {
     let fixture = Fixture::new();

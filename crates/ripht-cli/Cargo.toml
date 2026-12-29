@@ -46,12 +46,13 @@ libc.workspace = true
 nix = { workspace = true, features = ["poll"] }
 processkit.workspace = true
 ripht-build = { workspace = true, features = ["custom-build"] }
-rustix = { workspace = true, features = ["fs"] }
+rustix = { workspace = true, features = ["fs", "stdio"] }
 tar.workspace = true
 ripht = { workspace = true, features = ["app", "build", "native", "php-build", "serve"] }
 
 [target.'cfg(windows)'.dependencies]
 ripht = { workspace = true, features = ["serve"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console"] }
 zip.workspace = true
 
 [dev-dependencies]
