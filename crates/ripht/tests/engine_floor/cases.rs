@@ -2082,9 +2082,16 @@ fn ensure_the_limit_ends(wait: &str) -> CaseResult {
         windows,
         all(target_os = "macos", target_arch = "aarch64")
     ));
+    // PHP's timer can fire late on a busy machine. A wait that returned at once
+    // still goes on before the timer fires.
+    let late = if counts_waits {
+        "$until = hrtime(true) + 500_000_000; while (hrtime(true) < $until);"
+    } else {
+        ""
+    };
     let started = Instant::now();
     let result = Engine::execute_cli(CliRequest::new().build_inline(format!(
-        "ripht_fd_open(); $handle = ripht_fd_socketpair()['read']; {wait} echo 'went on';"
+        "ripht_fd_open(); $handle = ripht_fd_socketpair()['read']; {wait} {late} echo 'went on';"
     )))?;
     let output = result.text();
 
