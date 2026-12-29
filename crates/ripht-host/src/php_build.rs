@@ -1339,17 +1339,12 @@ impl fmt::Display for PhpBuildError {
 impl Error for PhpBuildError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Io { source, .. } => Some(source),
-            Self::InvalidUtf8 { error, .. } => Some(error),
-            Self::Metadata(error) => Some(error),
-            Self::Recipe(error) => Some(error),
-            Self::BuildLock(error) => Some(error),
-            Self::Licenses(error) => Some(error),
-            Self::BuildIdentity(error) => Some(error),
-            Self::PublicationIdentity(error) => Some(error),
-            Self::LicenseNotices(error) => Some(error),
-            Self::Lease(error) => Some(error),
-            Self::Runtime(error) => Some(error),
+            Self::Io { source, .. } => source.source(),
+            Self::Runtime(error) => error.source(),
+            // Of the wrapped errors, only this one leaves its cause out of its text.
+            Self::LicenseNotices(LicenseNoticesError::UnsafeRoot { source, .. }) => {
+                source.as_ref().map(|error| error as &(dyn Error + 'static))
+            }
             _ => None,
         }
     }

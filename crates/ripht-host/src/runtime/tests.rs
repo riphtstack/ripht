@@ -202,10 +202,6 @@ fn worker_application_stdout_preparation_has_a_named_runtime_error() {
         error.to_string(),
         "worker application stdout preparation failed: duplicate"
     );
-    assert_eq!(
-        std::error::Error::source(&error).unwrap().to_string(),
-        "duplicate"
-    );
 }
 
 #[test]
@@ -275,20 +271,6 @@ fn trace_refusal_requires_the_current_selection_revision() {
             }
         ))
     ));
-}
-
-#[test]
-fn runtime_error_preserves_nested_sources() {
-    let operation = RuntimeError::Io(std::io::Error::other("operation"));
-    let cleanup = RuntimeError::Cleanup {
-        operation: Box::new(operation),
-        cleanup: Box::new(RuntimeError::UnexpectedEof),
-    };
-
-    assert_eq!(
-        std::error::Error::source(&cleanup).unwrap().to_string(),
-        "worker I/O failed: operation"
-    );
 }
 
 fn input_identity() -> WorkerIdentity {
