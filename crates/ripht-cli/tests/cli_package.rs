@@ -1,10 +1,9 @@
 use std::fs;
 #[cfg(unix)]
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 #[cfg(unix)]
 use std::process::{Command, Stdio};
 #[cfg(unix)]
-use std::sync::mpsc;
 #[cfg(unix)]
 use std::time::Duration;
 
@@ -15,7 +14,7 @@ mod support;
 
 #[cfg(unix)]
 use support::{
-    install_current_build, write_bundle, write_bundle_with_baseline,
+    external_tool, install_current_build, write_bundle, write_bundle_with_baseline,
     write_bundle_with_trace_markers, write_bundle_with_worker_marker,
 };
 use support::{json_report, tempdir};
@@ -148,16 +147,26 @@ fn json_command_load_failures_use_the_versioned_error_envelope() {
             .branch();
         (
             "No PHP build is ready to use.",
-            serde_json::json!(["ripht", "use", branch]),
-            format!("  next: ripht use {branch}\n"),
+            serde_json::json!([
+                "env",
+                format!("RIPHT_BUILD_STORE={}", missing_store.display()),
+                "ripht",
+                "use",
+                branch,
+                "--global"
+            ]),
+            format!(
+                "  next: env RIPHT_BUILD_STORE={} ripht use {branch} --global\n",
+                missing_store.display()
+            ),
         )
     };
     // Windows serves from its own store, which `ripht use` never fills.
     #[cfg(windows)]
     let (message, next, next_line) = (
-        "No PHP build is ready to use. Run `ripht setup --from <release-dir>` with the folder this Ripht was installed from.",
+        "No PHP build is ready to use. Run `ripht setup --from <release-dir>` with the directory this Ripht was installed from.",
         serde_json::Value::Null,
-        String::new(),
+        "  Set RIPHT_DEBUG=1 and run the command again to see the cause.\n",
     );
 
     let ext_list = || {
@@ -346,6 +355,10 @@ fn doctor_reports_cargo_config_and_checks_exact_php_builds() {
     let refused = json_report(&doctor(), "doctor", false);
     assert_eq!(refused["data"]["builds"]["agreement"], "different");
     assert_eq!(
+        refused["error"]["message"],
+        "`ripht run`, `ripht serve` and Cargo do not use the same PHP build."
+    );
+    assert_eq!(
         refused["data"]["builds"]["cargo"]["php_version"],
         PHP_VERSION
     );
@@ -451,7 +464,7 @@ fn unknown_config_key_fails_before_runtime_loading_without_echoing_its_value() {
 
 #[cfg(unix)]
 #[test]
-fn doctor_json_reports_preflight_failures_as_json() {
+fn doctor_json_names_why_no_php_build_is_ready() {
     let temp = tempdir().unwrap();
     let app = temp.path().join("app");
     fs::create_dir_all(&app).unwrap();
@@ -470,7 +483,7 @@ fn doctor_json_reports_preflight_failures_as_json() {
     assert!(!output.status.success());
     let report = json_report(&output, "doctor", false);
     assert!(report["data"].is_null());
-    assert_eq!(report["error"]["code"], "preflight_failed");
+    assert_eq!(report["error"]["code"], "build_load_failed");
     assert_eq!(report["error"]["phase"], "build");
     assert!(!report["error"]["message"].as_str().unwrap().is_empty());
 }
@@ -551,7 +564,7 @@ fn doctor_rejects_a_php_status_projection_mismatch() {
 
 #[cfg(unix)]
 #[test]
-fn ext_check_runs_composer_through_the_runtime_php_artifact() {
+fn ext_check_runs_composer_with_the_php_of_the_build() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
     install_current_build(&store, write_bundle);
@@ -600,29 +613,34 @@ fn ext_check_runs_composer_through_the_runtime_php_artifact() {
     let args = fs::read_to_string(&php_args).unwrap();
     assert!(args.contains(composer.to_str().unwrap()));
     assert!(args.contains("check-platform-reqs"));
+    assert!(args.contains("--no-plugins"));
     assert!(args.contains("--lock"));
     assert!(args.contains("--format=json"));
     assert!(args.contains("--no-dev"));
 
-    let dev_output = support::ripht_command(temp.path())
-        .args([
-            "ext",
-            "check",
-            "--dev",
-            "--build-store",
-            store.to_str().unwrap(),
-            app.to_str().unwrap(),
-            "--composer",
-            composer.to_str().unwrap(),
-        ])
-        .env("RIPHT_TEST_PHP_ARGS", &php_args)
-        .env("RIPHT_TEST_COMPOSER_OUTPUT", &composer_output)
-        .output()
-        .unwrap();
+    fs::write(&composer_output, "not a report").unwrap();
+    for command in [&["ext", "check"][..], &["doctor"], &["serve"]] {
+        for dev in [&[][..], &["--dev"]] {
+            let output = support::ripht_command(temp.path())
+                .args(command)
+                .args(dev)
+                .args(["--build-store", store.to_str().unwrap()])
+                .args(["--composer", composer.to_str().unwrap()])
+                .arg(&app)
+                .env("RIPHT_TEST_PHP_ARGS", &php_args)
+                .env("RIPHT_TEST_COMPOSER_OUTPUT", &composer_output)
+                .output()
+                .unwrap();
 
-    assert!(dev_output.status.success());
-    let dev_args = fs::read_to_string(&php_args).unwrap();
-    assert!(!dev_args.contains("--no-dev"));
+            assert_eq!(output.status.code(), Some(1), "{command:?} {dev:?}");
+            let args = fs::read_to_string(&php_args).unwrap();
+            assert_eq!(
+                args.contains("--no-dev"),
+                dev.is_empty(),
+                "{command:?} {dev:?}: {args}"
+            );
+        }
+    }
 }
 
 /// Composer's own `composer` is an executable PHAR that names the `php` on
@@ -669,6 +687,61 @@ fn ext_check_runs_composer_from_path_on_the_selected_build() {
         "the selected build"
     );
     assert_eq!(php_that_ran_composer("without-phar", &[]), "php on PATH");
+}
+
+/// Composer refuses to start when neither `HOME` nor `COMPOSER_HOME` is set, and
+/// loads the plugins it finds there.
+#[cfg(unix)]
+#[test]
+fn ext_check_runs_composer_without_a_home_or_its_plugins() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(phar) = external_tool("RIPHT_COMPOSER", "composer") else {
+        return;
+    };
+    let temp = tempdir().unwrap();
+    let store = temp.path().join("builds");
+    install_current_build(&store, write_bundle);
+    let composer = temp.path().join("composer");
+    fs::write(
+        &composer,
+        format!(
+            "#!/bin/sh\nexec '{}' '{}' \"$@\"\n",
+            support::stock_php().display(),
+            phar.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&composer, fs::Permissions::from_mode(0o755)).unwrap();
+    let app = temp.path().join("app");
+    fs::create_dir(&app).unwrap();
+    fs::write(app.join("composer.json"), r#"{"require":{"php":">=8.4"}}"#).unwrap();
+    fs::write(
+        app.join("composer.lock"),
+        r#"{"packages":[],"packages-dev":[],"platform":{"php":">=8.4"},"platform-dev":{}}"#,
+    )
+    .unwrap();
+    let composer_home = temp.path().join("composer-home");
+    fs::create_dir(&composer_home).unwrap();
+    fs::write(composer_home.join("composer.json"), "not JSON").unwrap();
+    for home in [None, Some(&composer_home)] {
+        let mut command = support::ripht_command(temp.path());
+        command
+            .args(["ext", "check", "--json", "--build-store"])
+            .arg(&store)
+            .arg(&app)
+            .arg("--composer")
+            .arg(&composer)
+            .env("RIPHT_HOME", temp.path().join("ripht-home"))
+            .env_remove("HOME")
+            .env_remove("COMPOSER_HOME");
+        if let Some(home) = home {
+            command.env("COMPOSER_HOME", home);
+        }
+        let report = json_report(&command.output().unwrap(), "ext.check", true);
+
+        assert_eq!(report["data"]["composer"]["status"], "passed");
+    }
 }
 
 #[cfg(unix)]
@@ -784,6 +857,10 @@ fn serve_json_redacts_external_composer_diagnostics() {
             .unwrap()
             .contains("did not pass the Composer requirements check")
     );
+    assert!(event["error"].as_str().unwrap().ends_with(&format!(
+        "Run `ripht ext check {}` to see what Composer reports.",
+        app.canonicalize().unwrap().display()
+    )));
     let checked = support::ripht_command(temp.path())
         .args([
             "ext",
@@ -803,10 +880,196 @@ fn serve_json_redacts_external_composer_diagnostics() {
         report["error"]["detail"],
         "  password=secret-composer-value\nmissing ext-curl  \n"
     );
-    assert_eq!(
-        report["error"]["next"],
-        serde_json::json!(["ripht", "ext", "check", app.canonicalize().unwrap()])
-    );
+    assert!(report["error"]["next"].is_null());
+}
+
+/// Composer writes both entries for one application: a missing extension and
+/// a PHP too old for a package.
+#[cfg(unix)]
+#[test]
+fn a_failed_requirements_check_names_what_the_build_lacks() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempdir().unwrap();
+    let store = temp.path().join("runtime/default");
+    install_current_build(&store, write_bundle);
+    let app = temp.path().join("app");
+    fs::create_dir_all(app.join("public")).unwrap();
+    fs::write(app.join("public/index.php"), "<?php echo 'ok';").unwrap();
+    fs::write(app.join("composer.json"), "{}").unwrap();
+    fs::write(app.join("composer.lock"), "{}").unwrap();
+    let composer = temp.path().join("composer");
+    let entry = |name, version, status, source, constraint| {
+        serde_json::json!({
+            "name": name,
+            "version": version,
+            "status": status,
+            "failed_requirement": {
+                "source": source,
+                "type": "requires",
+                "target": name,
+                "constraint": constraint
+            },
+            "provider": null
+        })
+    };
+    let printed = serde_json::json!([
+        entry("ext-maple", "n/a", "missing", "__root__", "*"),
+        entry("php", PHP_VERSION, "failed", "cedar/cable", "^9.0"),
+        {"name": "ext-json", "version": PHP_VERSION, "status": "success", "failed_requirement": null, "provider": null}
+    ]);
+    fs::write(
+        &composer,
+        format!("#!/bin/sh\ncat <<'JSON'\n{printed}\nJSON\nexit 2\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&composer, fs::Permissions::from_mode(0o755)).unwrap();
+
+    for command in [&["ext", "check"][..], &["doctor"], &["serve"]] {
+        let output = support::ripht_command(temp.path())
+            .args(command)
+            .arg("--build-store")
+            .arg(&store)
+            .arg("--composer")
+            .arg(&composer)
+            .arg(&app)
+            .output()
+            .unwrap();
+
+        assert!(!output.status.success(), "{command:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains(&format!(
+                "This PHP build did not pass the Composer requirements check. In composer.lock, \
+                 the application needs ext-maple, which is missing; \
+                 cedar/cable needs php ^9.0, and this build has {PHP_VERSION}."
+            )),
+            "{command:?}: {stderr}"
+        );
+        assert!(!stderr.contains("next:"), "{command:?}: {stderr}");
+    }
+}
+
+/// Neither the setting nor a path is part of what the file system reports.
+#[cfg(unix)]
+#[test]
+fn an_application_path_that_cannot_be_served_is_named_with_its_setting() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let store = root.join("runtime/default");
+    install_current_build(&store, write_bundle);
+    let app = root.join("app");
+    fs::create_dir_all(app.join("public")).unwrap();
+    fs::write(app.join("public/index.php"), "<?php echo 'ok';").unwrap();
+    fs::write(app.join("public/notes.txt"), "ok").unwrap();
+    fs::write(app.join("other.php"), "<?php echo 'ok';").unwrap();
+    std::os::unix::fs::symlink("../other.php", app.join("public/link.php")).unwrap();
+    let settings = app.join("ripht.toml");
+
+    for (file, arguments, setting, path, reason) in [
+        (
+            "",
+            &["--public", "none", "--front-controller", "none/index.php"][..],
+            "[app] public from the command line",
+            "none",
+            "does not exist",
+        ),
+        (
+            "[app]\npublic = \"public\"\nfront_controller = \"public/main.php\"\n",
+            &[],
+            "[app] front_controller from FILE (line 3, column 20)",
+            "public/main.php",
+            "does not exist",
+        ),
+        (
+            "",
+            &["--front-controller", "public/notes.txt"],
+            "[app] front_controller from the command line",
+            "public/notes.txt",
+            "is not a PHP file",
+        ),
+        (
+            "",
+            &["--front-controller", "public/link.php"],
+            "[app] front_controller from the command line",
+            "public/link.php",
+            "leads outside the public directory",
+        ),
+    ] {
+        fs::write(&settings, file).unwrap();
+        for command in ["serve", "doctor"] {
+            let output = support::ripht_command(&root)
+                .arg(command)
+                .args(arguments)
+                .arg("--build-store")
+                .arg(&store)
+                .arg(&app)
+                .output()
+                .unwrap();
+
+            assert!(!output.status.success(), "{command} {arguments:?}");
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            let expected = format!(
+                "{} is '{}', which {reason}.",
+                setting.replace("FILE", settings.to_str().unwrap()),
+                app.join(path).display()
+            );
+            assert!(stderr.contains(&expected), "{command}: {stderr}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_address_that_serve_cannot_listen_on_is_named() {
+    let temp = tempdir().unwrap();
+    let store = temp.path().join("runtime/default");
+    install_current_build(&store, write_bundle);
+    let app = temp.path().join("app");
+    fs::create_dir_all(app.join("public")).unwrap();
+    fs::write(app.join("public/index.php"), "<?php echo 'ok';").unwrap();
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = taken.local_addr().unwrap().to_string();
+
+    for (address, reason) in [
+        (taken.as_str(), "is already in use"),
+        // An address reserved for documentation, which no computer has.
+        ("192.0.2.1:8747", "does not belong to this computer"),
+    ] {
+        let output = support::ripht_command(temp.path())
+            .args(["serve", "--address", address, "--build-store"])
+            .arg(&store)
+            .arg(&app)
+            .output()
+            .unwrap();
+
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let expected = format!("The address {address} {reason}. Choose another with --address.");
+        assert!(stderr.contains(&expected), "{stderr}");
+    }
+}
+
+/// The request line holds the path as it was written.
+#[cfg(unix)]
+#[test]
+fn doctor_names_the_option_of_a_path_it_cannot_request() {
+    let temp = tempdir().unwrap();
+    let store = temp.path().join("runtime/default");
+    install_current_build(&store, write_bundle);
+
+    for path in ["/a b", "/a\r\nHost: b", "/a?b", "/a#b", "/\u{e4}", "a"] {
+        let output = support::ripht_command(temp.path())
+            .args(["doctor", "--json", "--probe-path", path, "--build-store"])
+            .arg(&store)
+            .output()
+            .unwrap();
+
+        let report = json_report(&output, "doctor", false);
+        assert_eq!(report["error"]["code"], "probe_path_invalid", "{path}");
+        let message = report["error"]["message"].as_str().unwrap();
+        assert!(message.contains("--probe-path"), "{path}: {message}");
+    }
 }
 
 #[cfg(unix)]
@@ -938,25 +1201,8 @@ fn serve_trace_flags_override_config_and_reach_an_armed_worker_in_order() {
         .spawn()
         .unwrap();
     let mut child = ChildGuard::new(child);
-    let stderr = child.child_mut().stderr.take().unwrap();
-    let (ready_tx, ready_rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else {
-                continue;
-            };
-            if event["event"] == "server.ready"
-                && let Some(address) = event["address"].as_str()
-            {
-                let _ = ready_tx.send(address.to_string());
-                return;
-            }
-        }
-    });
-
-    let address = ready_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("serve did not become ready");
+    let log = support::lines(child.child_mut().stderr.take().unwrap());
+    let address = support::listening_address(&log);
     let mut request = std::net::TcpStream::connect(address).unwrap();
     request
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -1020,22 +1266,8 @@ fn serve_uses_project_config_and_handles_sigterm_with_graceful_worker_shutdown()
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let (ready_tx, ready_rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if line.contains("ripht listening on") {
-                let _ = ready_tx.send(());
-                return;
-            }
-        }
-    });
-
-    if ready_rx.recv_timeout(Duration::from_secs(5)).is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-        panic!("serve did not become ready");
-    }
+    let log = support::lines(child.stderr.take().unwrap());
+    support::listening_address(&log);
 
     let pid = child.id().to_string();
     let signal = Command::new("kill").args(["-TERM", &pid]).status().unwrap();
@@ -1072,25 +1304,8 @@ fn serve_starts_shutdown_before_an_active_request_finishes() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let (ready_tx, ready_rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else {
-                continue;
-            };
-            if event["event"] == "server.ready"
-                && let Some(address) = event["address"].as_str()
-            {
-                let _ = ready_tx.send(address.to_string());
-                return;
-            }
-        }
-    });
-
-    let address = ready_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("serve did not become ready");
+    let log = support::lines(child.stderr.take().unwrap());
+    let address = support::listening_address(&log);
     let mut request = std::net::TcpStream::connect(address).unwrap();
     request
         .write_all(b"GET /hang HTTP/1.1\r\nHost: localhost\r\n\r\n")
@@ -1104,16 +1319,6 @@ fn serve_starts_shutdown_before_an_active_request_finishes() {
             .unwrap()
             .success()
     );
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "serve did not drain active request"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    };
+    let status = support::exit_within(&mut child, Duration::from_secs(20));
     assert!(status.success(), "serve exited with {status}");
 }

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 const MIRRORS: &str = "mirrors";
 
 /// `(file, static or type, a phrase its comment must carry)`.
-const KEPT: [(&str, &str, &str); 45] = [
+const KEPT: [(&str, &str, &str); 54] = [
     // The engine: PHP keeps one engine per process.
     ("ripht-php-sapi/src/sapi/mod.rs", "PHP_INIT_RESULT", MIRRORS),
     ("ripht-php-sapi/src/sapi/mod.rs", "SAPI_CONFIG", MIRRORS),
@@ -73,6 +73,11 @@ const KEPT: [(&str, &str, &str); 45] = [
     ),
     (
         "ripht/src/extension/floor/signals.rs",
+        "BEFORE_FORCED_EXIT",
+        MIRRORS,
+    ),
+    (
+        "ripht/src/extension/floor/signals.rs",
         "PIPE_WRITE",
         MIRRORS,
     ),
@@ -94,7 +99,13 @@ const KEPT: [(&str, &str, &str); 45] = [
         MIRRORS,
     ),
     ("ripht-php-worker/src/template.rs", "CHILD_EXITED", MIRRORS),
+    ("ripht-php-worker/src/worker.rs", "SHUTDOWN_HOST", MIRRORS),
     ("ripht-php-worker/src/worker.rs", "CONSOLE_CLOSING", MIRRORS),
+    (
+        "ripht-php-worker/src/worker.rs",
+        "DEFERRING_PROCESS",
+        MIRRORS,
+    ),
     (
         "ripht/src/extension/floor/sys/unix.rs",
         "STD_FLAGS",
@@ -127,6 +138,11 @@ const KEPT: [(&str, &str, &str); 45] = [
         MIRRORS,
     ),
     (
+        "ripht-host/src/process/inheritance.rs",
+        "HANGUP_WAS_IGNORED",
+        MIRRORS,
+    ),
+    (
         "ripht-host/src/process/registry/leader.rs",
         "GROUPS",
         MIRRORS,
@@ -150,6 +166,15 @@ const KEPT: [(&str, &str, &str); 45] = [
         "ALLOCATOR",
         "`#[global_allocator]`",
     ),
+    ("ripht-cli/src/terminal_signals.rs", "CONSOLES", MIRRORS),
+    (
+        "ripht-cli/src/terminal_signals.rs",
+        "CONSOLE_CLOSED",
+        MIRRORS,
+    ),
+    ("ripht-cli/src/terminal_signals.rs", "OPENER", MIRRORS),
+    ("ripht-cli/src/terminal_signals.rs", "WATCHER", MIRRORS),
+    ("ripht-cli/src/waiting.rs", "ANNOUNCED", MIRRORS),
     ("ripht-terminal/src/raw_mode.rs", "TERMINAL_LEASE", MIRRORS),
     (
         "ripht-terminal/src/alt_screen.rs",

@@ -417,7 +417,7 @@ fn ensure_capability_available(
         Capability::PhpNative => cfg!(feature = "native"),
         Capability::Duplex => cfg!(feature = "native"),
         Capability::Offload => cfg!(feature = "native"),
-        Capability::HostCall => cfg!(feature = "serve"),
+        Capability::HostCall => cfg!(all(feature = "serve", feature = "native")),
     };
 
     if compiled {
@@ -646,8 +646,7 @@ impl RegisteredExtensions {
                 .iter()
                 .any(|registered| registered.capabilities().contains(Capability::HostCall))
         {
-            registry
-                .ripht_natives(&super::host_call::NATIVES)
+            super::host_call::register_native(&mut registry.ripht_natives())
                 .map_err(|error| error.attributed_to(entry.descriptor.name()))?;
         }
 

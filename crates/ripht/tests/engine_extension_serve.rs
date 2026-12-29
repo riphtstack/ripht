@@ -1,6 +1,6 @@
 //! Real `serve` scenarios for the extension registry.
 //!
-//! This binary is its own PHP worker: the runtime bundle copies the test
+//! This binary is its own PHP worker: the PHP build copies the test
 //! executable, and a worker start re-enters `main`. It runs without the libtest
 //! harness, so the process exit code is the result.
 
@@ -22,9 +22,10 @@ use ripht::advanced::execution::native::{self, ArgInfo, Function, NativeType, Re
 use ripht::advanced::extension::{Router, routing};
 use ripht::advanced::serve::PhpBuildServer;
 use ripht::advanced::serve::{
-    HostRouterConfig, MountPrefix, PoolConfig, RouteMountError, WorkerCount,
+    DevelopmentServer, HostRouterConfig, MountPrefix, PoolConfig, RouteMountError, WorkerCount,
 };
 use ripht::app::RuntimeIdentity;
+use ripht::command::CommandStartup;
 use ripht::extension::{
     Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName, ExtensionRegistry,
     ExtensionSet, ExtensionVersion, RegisteredExtensions,
@@ -33,7 +34,7 @@ use ripht::{App, PhpBuild, ServeError, ServeErrorKind};
 use ripht_host::ServeError as HostServeError;
 use tempfile::TempDir;
 
-use support::serve_fixture::{PHP_VERSION, request, stop, write_runtime_bundle};
+use support::serve_fixture::{PHP_VERSION, request, stop, write_php_build};
 
 const ONE: ExtensionVersion = ExtensionVersion::new(1, 0, 0);
 
@@ -44,7 +45,7 @@ unsafe extern "C" fn zif_ripht_ext_greeting(
     // SAFETY: PHP supplies both pointers for this active native invocation;
     // `invoke` validates them and contains Rust panics.
     let _ = unsafe {
-        native::invoke(execute_data, return_value, PhpValue::Null, |_call| {
+        native::invoke(execute_data, return_value, |_call| {
             Ok(PhpValue::string(b"native-ok".to_vec()))
         })
     };
@@ -58,11 +59,6 @@ const WORKER_MODE_ENV: &str = "RIPHT_TEST_WORKER_MODE";
 
 /// The worker mode whose only extension registers a native named `strlen`.
 const COLLIDING_WORKER: &str = "collide";
-
-/// The worker environment key naming the file that receives the error the
-/// worker returns. A worker's stderr is inherited from the host, so the file is
-/// how this test observes what the worker said.
-const WORKER_FAILURE_LOG_ENV: &str = "RIPHT_TEST_WORKER_FAILURE_LOG";
 
 /// How long the host may take to start workers that bootstrap normally.
 ///
@@ -176,6 +172,21 @@ impl Extension for Mounting {
     }
 }
 
+/// Answers one host call.
+struct Answering;
+
+impl Extension for Answering {
+    fn descriptor(&self) -> ExtensionDescriptor {
+        ExtensionDescriptor::new(extension_name("answering"), ONE).declares(Capability::HostCall)
+    }
+
+    fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
+        registry
+            .host_calls()?
+            .register("answer", |call| async move { Ok(call.payload().clone()) })
+    }
+}
+
 fn extension_name(text: &str) -> ExtensionName {
     ExtensionName::new(text).expect("the extension name is valid")
 }
@@ -222,15 +233,9 @@ fn run_worker() -> Result<(), Box<dyn Error>> {
     } else {
         hello_extensions()?
     };
-    let outcome = ripht::advanced::serve::run_application_worker_with(&extensions);
+    ripht::advanced::serve::run_application_worker_with(&extensions)?;
 
-    if let Err(error) = &outcome
-        && let Some(log) = std::env::var_os(WORKER_FAILURE_LOG_ENV)
-    {
-        fs::write(log, format!("{:?}\n{error}", error.kind()))?;
-    }
-
-    Ok(outcome?)
+    Ok(())
 }
 
 async fn run() -> Result<(), Box<dyn Error>> {
@@ -251,10 +256,43 @@ async fn run() -> Result<(), Box<dyn Error>> {
     fails_startup_when_a_worker_native_collides_with_a_php_function(&fixture).await?;
     println!("engine_extension_serve: worker native collision fails startup ok");
 
+    refuses_routes_and_host_calls_on_the_development_server(&fixture).await?;
+    println!("engine_extension_serve: development server refusals ok");
+
     Ok(())
 }
 
-/// One application and one runtime bundle that every scenario serves.
+async fn refuses_routes_and_host_calls_on_the_development_server(
+    fixture: &Fixture,
+) -> Result<(), Box<dyn Error>> {
+    let answering = ExtensionSet::new().add(Answering).build()?;
+    for (registered, refused) in [(hello_extensions()?, "hello"), (answering, "answering")] {
+        let server = DevelopmentServer::new(
+            loopback(),
+            &fixture.application_root,
+            CommandStartup::default(),
+            "php",
+        )
+        .extensions(&registered)
+        .extensions(&colliding_extensions()?);
+
+        let started = within(REFUSAL_BOUND, "the refusal", server.start()).await?;
+
+        let Err(error) = started else {
+            return Err(format!("the development server accepted {refused}").into());
+        };
+        assert_eq!(error.kind(), ServeErrorKind::Extensions, "{error}");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "extension {refused} registers routes or host calls, which the development server does not run: serve the app with App::serve"
+            )
+        );
+    }
+    Ok(())
+}
+
+/// One application and one PHP build that every scenario serves.
 struct Fixture {
     _temp: TempDir,
     application_root: PathBuf,
@@ -270,7 +308,7 @@ impl Fixture {
 
         write_application(&application_root)?;
 
-        let fingerprint = write_runtime_bundle(&runtime_root, &std::env::current_exe()?)?;
+        let fingerprint = write_php_build(&runtime_root, &std::env::current_exe()?)?;
 
         Ok(Self {
             _temp: temp,
@@ -482,26 +520,14 @@ async fn reports_an_occupied_port_as_a_host_failure(
 /// readiness. The pool's startup timeout is longer than
 /// `COLLIDING_START_BOUND`, so a `start` that returns inside the bound noticed
 /// the exit and did not wait out the handshake.
-///
-/// The worker's stderr is inherited from this process. The worker writes the
-/// error it returns to a file, and that file is what the last assertions read.
 async fn fails_startup_when_a_worker_native_collides_with_a_php_function(
     fixture: &Fixture,
 ) -> Result<(), Box<dyn Error>> {
-    let scratch = TempDir::new()?;
-    let failure_log = scratch.path().join("worker-failure.txt");
-    let failure_log_text = failure_log.to_string_lossy().into_owned();
     let pool = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
         .startup_timeout(COLLIDING_STARTUP_TIMEOUT)
         .build()?;
     let builder = fixture
-        .builder_with_env_vars(
-            loopback(),
-            [
-                (WORKER_MODE_ENV, COLLIDING_WORKER),
-                (WORKER_FAILURE_LOG_ENV, failure_log_text.as_str()),
-            ],
-        )?
+        .builder_with_env_vars(loopback(), [(WORKER_MODE_ENV, COLLIDING_WORKER)])?
         .pool(pool);
     let started = Instant::now();
     let outcome = within(
@@ -520,29 +546,12 @@ async fn fails_startup_when_a_worker_native_collides_with_a_php_function(
 
     assert_eq!(error.kind(), ServeErrorKind::WorkerNotReady, "{error}");
     assert!(
-        error.to_string().contains(r#"native function "strlen""#),
+        error
+            .to_string()
+            .contains(r#"starting the PHP engine: native function "strlen""#),
         "{error}"
     );
     assert!(source_of::<RouteMountError>(&error).is_none());
-
-    let worker_said = within(
-        REQUEST_BOUND,
-        "the colliding worker's failure log",
-        written(&failure_log),
-    )
-    .await?;
-
-    println!("engine_extension_serve: colliding worker reported: {worker_said}");
-
-    assert!(worker_said.starts_with("Worker\n"), "{worker_said}");
-    assert!(
-        worker_said.contains(r#"native function "strlen""#),
-        "{worker_said}"
-    );
-    assert!(
-        worker_said.contains("starting the PHP engine"),
-        "{worker_said}"
-    );
 
     Ok(())
 }
@@ -557,17 +566,6 @@ async fn within<T>(bound: Duration, what: &str, future: impl Future<Output = T>)
     })
 }
 
-/// Waits for `path` to hold text. The worker writes it after its stream has
-/// already ended, so `start` can return before the write lands.
-async fn written(path: &Path) -> String {
-    loop {
-        match fs::read_to_string(path) {
-            Ok(text) if !text.is_empty() => return text,
-            _ => tokio::time::sleep(Duration::from_millis(20)).await,
-        }
-    }
-}
-
 /// Starts `builder` and returns the error that `start` reports.
 async fn refused(builder: PhpBuildServer) -> Result<ServeError, Box<dyn Error>> {
     match within(REFUSAL_BOUND, "a refused start", builder.start()).await? {
@@ -576,19 +574,12 @@ async fn refused(builder: PhpBuildServer) -> Result<ServeError, Box<dyn Error>> 
     }
 }
 
-/// Finds the first error of type `T` in the source chain of `error`.
+/// Finds the first error of type `T` among those `error` was made from.
 fn source_of<T: Error + 'static>(error: &ServeError) -> Option<&T> {
-    let mut source = error.source();
+    let made_from: &(dyn Error + 'static) = error.get_ref()?;
 
-    while let Some(current) = source {
-        if let Some(found) = current.downcast_ref::<T>() {
-            return Some(found);
-        }
-
-        source = current.source();
-    }
-
-    None
+    std::iter::successors(Some(made_from), |&error| error.source())
+        .find_map(|error| error.downcast_ref::<T>())
 }
 
 fn expect_reply(what: &str, reply: &[u8], body: &str) -> Result<(), Box<dyn Error>> {

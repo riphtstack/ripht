@@ -27,4 +27,4 @@ echo json_encode([
     'second' => $second,
     'transformed' => $transformed,
     'final_level' => ob_get_level(),
-], JSON_PRETTY_PRINT);
+], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR);

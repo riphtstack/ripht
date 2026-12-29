@@ -30,9 +30,11 @@ HELLO, RUST
 [Sun Dec 13 04:27:34 2026] PHP 8.5.14 Development Server (http://127.0.0.1:8000) started
 ```
 
-`php -S` resolves files, runs a router script and logs the way PHP's built-in server does; on macOS and Linux, Ripht's tests compare it against stock PHP. Unlike PHP's server, it doesn't start with a `-d` value PHP can't read. `PHP_SAPI` reports `cli` under it, not `cli-server`.
+`php -S` resolves files and runs a router script the way PHP's built-in server does, and logs each request in the same format, without `php`'s `Accepted`, `Closing` and reason text; on macOS and Linux, Ripht's tests compare it against stock PHP. For a script in a linked directory, `SCRIPT_FILENAME` is the resolved path, where `php` gives the link's path. A raw `<` in a URL is refused. Unlike PHP's server, it doesn't start with a `-d` value PHP can't read. `PHP_SAPI` reports `cli` under it, not `cli-server`.
 
 `ripht run` takes the same arguments as `php`, so `ripht run -r …` works when `php` isn't linked. On macOS and Linux, `php` and `ripht run` pick their PHP build from `RIPHT_PHP_BUILD`, then the project's `ripht use` selection, then your global default; a server executable you built keeps the PHP it was built with.
+
+`-d` takes names made of ASCII letters, digits, `_`, `.` and `-`: `-d ' foo=1'`, `-d 'memory_limit = 32M'`, `-d 'foo[]=1'` and `-d ''` end with status 1. `PHP_BINARY` is the `php` beside `ripht`, or `ripht` itself when there is none.
 
 ## Trace a script
 
@@ -54,7 +56,7 @@ Pattern matching is case-sensitive prefix matching ending in `*`: `PDO*` capture
 
 ## Run PHP child processes
 
-On macOS and Linux, `ripht_process_run` starts a PHP child process only when `--child-entry <CLASS::METHOD>` is passed to `ripht run`, `ripht serve`, or `ripht doctor`. Without the flag, no child boot is attached and `ripht_process_run` answers `child_boot_unavailable`.
+`ripht_process_run` starts a PHP child process only when `--child-entry <CLASS::METHOD>` is passed to `ripht run`, `ripht serve`, or `ripht doctor`. Without the flag, `ripht_process_run` answers `child_boot_unavailable`. Put `--child-entry` before the script; after it, the option belongs to the script.
 
 Define a static entry method reachable through the project's `vendor/autoload.php`:
 
@@ -69,8 +71,9 @@ final class ChildTask
 {
     public static function run(): void
     {
-        $handle = getenv('RIPHT_CHILD_HANDLE');
-        // Open $handle to exchange framed messages with the parent script.
+        $handle = (int) getenv('RIPHT_CHILD_HANDLE');
+        $task = ripht_fd_read($handle, 65536)['data'];
+        ripht_fd_write($handle, strtoupper($task));
     }
 }
 ```
@@ -81,7 +84,11 @@ Run the parent script with the entry class and method:
 ripht run --child-entry 'App\ChildTask::run' parent.php
 ```
 
-Inside the child, `RIPHT_CHILD_HANDLE` names the IPC descriptor for talking back to the parent. In the parent, `ripht_process_run` returns the child's handle so both processes can exchange messages and wait for exit.
+Inside the child, `RIPHT_CHILD_HANDLE` holds the handle for talking back to the parent. In the parent, `ripht_process_run` returns the `handle` to write the task to and read the answer from, and the `pid` that `ripht_process_reap` waits for.
+
+PHP children start in the app's root; under `ripht run`, in the directory you ran the command from. `ripht run` sets no limit on PHP children. `ripht serve` and `ripht run -S` allow 8 per worker, and past that `ripht_process_run` answers `child_capacity`.
+
+A child that a served request starts leaves `SIGINT` and `SIGTERM` to the server, so `posix_kill($pid, SIGTERM)` does not end it; use `ripht_process_kill($pid)`. Such a signal still cuts a wait in the child short: `usleep()` returns early and `stream_select()` returns `false`.
 
 ## Parse `php`'s command line from Rust
 
@@ -102,4 +109,6 @@ A Rust tool can accept `php`'s arguments and act on them. `ripht::command::Comma
 | List the PHP extensions in the selected build | `ripht ext list` |
 | Run an installed static-php-cli 3.x | `ripht spc …` |
 
-Every command takes `--help`, and most take `--json` for scripts. On Windows, `ripht app`, `build`, `builds`, `add`, `remove`, `clean` and `spc` aren't available ([Limits](limits.md)).
+In a project, `ripht use 8.5 --build-store DIR` pins the version and leaves DIR out of `ripht.toml`. Repeat `--build-store DIR` in later commands, or set `RIPHT_BUILD_STORE`, which `ripht run` needs. `ripht clean` also deletes damaged builds that were replaced and the downloads of other Ripht versions.
+
+Every command takes `--help`, and most take `--json` for scripts. Set `RIPHT_DEBUG=1` to see the technical cause of an error. On Windows, `ripht app`, `build`, `builds`, `add`, `remove`, `clean` and `spc` aren't available ([Limits](limits.md)).

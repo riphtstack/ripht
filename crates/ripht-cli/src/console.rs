@@ -14,7 +14,7 @@ use ripht::extension::{
     ExtensionVersion,
 };
 
-/// Endpoint name opened from PHP via `Duplex::open($ctx, 'console', ...)`.
+/// The endpoint PHP opens with `ripht_duplex_open('console')`.
 const ENDPOINT: &str = "console";
 
 /// Engine extension that attaches [`ripht_console::session::serve`]
@@ -38,7 +38,10 @@ impl Extension for ConsoleEndpoint {
                 // A socket that cannot be made a blocking stream is dropped, so PHP reads
                 // end-of-file, as it does when the session's own socket setup fails.
                 if let Ok(stream) = socket.into_std() {
-                    ripht_console::session::serve(stream);
+                    #[cfg(unix)]
+                    crate::terminal_signals::serve_console(stream.into());
+                    #[cfg(windows)]
+                    ripht_console::session::serve(stream.into());
                 }
             })
     }

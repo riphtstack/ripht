@@ -170,7 +170,7 @@ namespace {
 
     $results['after'] = ripht_throw_kind('still running');
 
-    echo json_encode($results), "\n";
+    echo json_encode($results, JSON_THROW_ON_ERROR), "\n";
 
     // exit() is unwinding here; the native's exception must not replace it.
     ripht_throw_kind('exit');

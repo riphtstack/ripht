@@ -36,7 +36,7 @@ unsafe extern "C" fn zim_host_slot(
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |call| {
+        native::invoke(execute_data, return_value, |call| {
             call.ensure_arg_count(2)?;
             let key = call.typed_arg(1, ZvalRef::string)?;
             let limit = call.typed_arg(2, ZvalRef::int)?;
@@ -67,7 +67,7 @@ unsafe extern "C" fn zim_host_release(
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |call| {
+        native::invoke(execute_data, return_value, |call| {
             call.ensure_arg_count(1)?;
             let key = call.typed_arg(1, ZvalRef::string)?;
 

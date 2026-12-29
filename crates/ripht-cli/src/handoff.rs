@@ -19,7 +19,7 @@
 use std::convert::Infallible;
 #[cfg(unix)]
 use std::ffi::CString;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -28,16 +28,14 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
-use ripht::PhpBuild;
 use ripht::advanced::build::{BuildLease, BuildStore, BuildStoreError};
 use ripht::config::{ConfigOverrides, PhpSelection};
 use ripht_runtime_manifest::{BuildId, BuildName};
 
 use crate::host::resolve_config;
-use crate::locations::{
-    resolve_php_config, served_store_path_if_available, uses_global_build_store,
-};
+use crate::locations::{config_builder, served_store_path_if_available};
 use crate::problem::CliProblemCode;
+use crate::unusable_build::{self, UnusableBuild};
 use crate::{Cli, CommandKind, Problem, run};
 
 #[cfg(unix)]
@@ -88,9 +86,9 @@ impl LeasedBuild {
 /// `ripht serve` and `ripht doctor`, and `Ok(None)` for `ripht run`.
 pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<LeasedBuild>, Box<Problem>> {
     #[cfg(unix)]
-    let fork_child = std::env::var_os("RIPHT_CHILD_PROCESS").is_some_and(|value| value == "1");
+    let php_child = std::env::var_os("RIPHT_CHILD_PROCESS").is_some_and(|value| value == "1");
     #[cfg(unix)]
-    let child = fork_child || ripht::advanced::serve::worker::is_worker_process();
+    let child = php_child || ripht::advanced::serve::worker::is_worker_process();
     #[cfg(unix)]
     let passed = take_descriptor(child);
     let executable = running_executable()?;
@@ -99,13 +97,7 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<LeasedBuild>, Box<P
         let build = adopt_leased_build(store, id, passed)?;
         #[cfg(feature = "test-support")]
         if !child {
-            pause_handoff(&build).map_err(|error| {
-                Box::new(Problem::io(
-                    CliProblemCode::HandoffTestPauseFailed,
-                    "The PHP hand-off test couldn't resume.",
-                    &error,
-                ))
-            })?;
+            pause_handoff(&build).expect("the hand-off test lets the worker go on");
         }
         return Ok(Some(build));
     }
@@ -136,16 +128,14 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<LeasedBuild>, Box<P
             Err(_) => return Ok(None),
         }
     } else {
-        resolve_php_config(Path::new("."), config_file, overrides)
-            .map_err(|error| invalid_php_config(error.as_ref()))?
+        // php runs from a deleted directory too. No project chooses its build there.
+        let directory = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+        config_builder(Path::new("."), directory, config_file)
+            .cli(overrides)
+            .build_php_selection()
+            .map_err(|error| invalid_php_config(&error))?
     };
-    let selection = select_php(&config)?;
-    let replace_with: &[&str] = match &selection {
-        PhpSelection::GlobalDefault(_) if uses_global_build_store(&config) => &["--global"],
-        _ => &[],
-    };
-    let environment = matches!(selection, PhpSelection::Environment(_));
-    let lease = match selection {
+    let lease = match select_php(&config)? {
         PhpSelection::FallbackBuiltin if app.is_some() => {
             let Some(lease) = crate::bundled::install(&executable, &config, announce)? else {
                 return Ok(None);
@@ -158,15 +148,6 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<LeasedBuild>, Box<P
         | PhpSelection::GlobalDefault(lease) => lease,
     };
 
-    if let Err(error) = PhpBuild::ensure_link_plan_schema(lease.path()) {
-        let problem = match Problem::other_ripht_build(&error, replace_with) {
-            Some(problem) if environment => problem.next_build(["ripht", "builds"]),
-            Some(problem) => problem,
-            None => crate::host::php_build_problem(&error),
-        };
-        return Err(Box::new(problem));
-    }
-
     #[cfg(unix)]
     {
         let descriptor = lease.descriptor_for_exec().map_err(|error| {
@@ -177,11 +158,17 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<LeasedBuild>, Box<P
             ))
         })?;
         let error = exec_worker(&lease.worker(), arguments, &descriptor).unwrap_err();
-        Err(Box::new(Problem::io(
+        let problem = Problem::io(
             CliProblemCode::PhpExecFailed,
-            "Ripht couldn't start the selected PHP build.",
+            "Ripht could not start the selected PHP build.",
             &error,
-        )))
+        );
+        Err(Box::new(match error.raw_os_error() {
+            Some(libc::ENOEXEC | libc::ENOENT) => {
+                refusal(UnusableBuild::Damaged(Box::new(problem)), &config)
+            }
+            _ => problem,
+        }))
     }
     #[cfg(windows)]
     {
@@ -205,42 +192,86 @@ pub(crate) fn running_executable() -> Result<PathBuf, Box<Problem>> {
         })
 }
 
+/// Leases the PHP build `config` and `RIPHT_PHP_BUILD` select, and refuses one
+/// that cannot run, with the way to run another.
 pub(crate) fn select_php(config: &ripht::Config) -> Result<PhpSelection<BuildLease>, Box<Problem>> {
+    let (chosen, store) = chosen_php(config)?;
+    let lease = match (&chosen, store) {
+        (PhpSelection::ExplicitBuiltin, _) => return Ok(PhpSelection::ExplicitBuiltin),
+        (PhpSelection::FallbackBuiltin, _) => return Ok(PhpSelection::FallbackBuiltin),
+        (_, None) => {
+            return Err(Box::new(Problem::reported(
+                CliProblemCode::PhpHomeUnavailable,
+                "Ripht could not find your home directory. Set RIPHT_HOME.",
+            )));
+        }
+        (PhpSelection::GlobalDefault(_), Some(store)) => lease(&store, |store| {
+            store
+                .lease_default_worker()?
+                .ok_or(BuildStoreError::NoCurrentBuild)
+        }),
+        (
+            PhpSelection::Environment(name) | PhpSelection::Project { build: name, .. },
+            Some(store),
+        ) => match (BuildId::parse(name), BuildName::parse(name)) {
+            (Ok(id), _) => lease(&store, |store| store.lease_build_worker(&id)),
+            (_, Ok(name)) => lease(&store, |store| store.lease_named_worker(&name)),
+            (_, Err(_)) => return Err(Box::new(unusable_build::invalid_name(config, &chosen))),
+        },
+    }
+    .map_err(|unusable| Box::new(unusable.chosen_problem(config, &chosen)))?;
+
+    Ok(match chosen {
+        PhpSelection::Environment(_) => PhpSelection::Environment(lease),
+        PhpSelection::Project { file, .. } => PhpSelection::Project { file, build: lease },
+        _ => PhpSelection::GlobalDefault(lease),
+    })
+}
+
+/// The name of the PHP build that `config` and `RIPHT_PHP_BUILD` select, and
+/// the store that holds it.
+fn chosen_php(
+    config: &ripht::Config,
+) -> Result<(PhpSelection<String>, Option<Store>), Box<Problem>> {
     let choice = std::env::var_os("RIPHT_PHP_BUILD");
     if choice.as_deref().is_some_and(|value| value == "builtin") {
-        return Ok(PhpSelection::ExplicitBuiltin);
+        return Ok((PhpSelection::ExplicitBuiltin, None));
     }
     let store = served_store_path_if_available(config)
         .map_err(|error| Box::new(crate::locations::home_problem(&error)))?
         .map(open_store)
         .transpose()?;
-    PhpSelection::resolve(
+    let chosen = PhpSelection::resolve(
         config,
         choice.as_deref(),
-        |name| {
-            let store = store.as_ref().ok_or_else(|| {
-                Box::new(Problem::reported(
-                    CliProblemCode::PhpHomeUnavailable,
-                    "Ripht couldn't find your home directory. Set RIPHT_HOME.",
-                ))
-            })?;
-            if let Ok(id) = BuildId::parse(name) {
-                return store.lease_build_worker(&id).map_err(unavailable_build);
-            }
-            let name = BuildName::parse(name).map_err(|error| {
-                Problem::with_debug(
-                    CliProblemCode::PhpBuildInvalid,
-                    "Ripht couldn't use the requested PHP build name.",
-                    &error,
-                )
-            })?;
-            store.lease_named_worker(&name).map_err(unavailable_build)
+        |name| Ok::<_, Box<Problem>>(name.to_owned()),
+        || {
+            let default = store.as_ref().map(BuildStore::default_build).transpose();
+            Ok(default
+                .map_err(unavailable_build)?
+                .flatten()
+                .map(|default| default.name.to_string()))
         },
-        || match &store {
-            Some(store) => store.lease_default_worker().map_err(unavailable_build),
-            None => Ok(None),
-        },
-    )
+    )?;
+    Ok((chosen, store))
+}
+
+/// Reports that the PHP build `config` and `RIPHT_PHP_BUILD` select is
+/// `unusable`, with the way to run another.
+pub(crate) fn refusal(unusable: UnusableBuild, config: &ripht::Config) -> Problem {
+    match chosen_php(config) {
+        Ok((chosen, _)) => unusable.chosen_problem(config, &chosen),
+        Err(problem) => *problem,
+    }
+}
+
+fn lease(
+    store: &Store,
+    lease: impl FnOnce(&Store) -> Result<BuildLease, BuildStoreError<Infallible>>,
+) -> Result<BuildLease, UnusableBuild> {
+    let lease = lease(store).map_err(|error| UnusableBuild::from_store(store.root(), &error))?;
+    UnusableBuild::ensure_made_by_this_ripht(store.root(), lease.path())?;
+    Ok(lease)
 }
 
 #[cfg(unix)]
@@ -279,14 +310,20 @@ struct Startup {
 }
 
 fn application(arguments: &[OsString]) -> Option<Startup> {
-    let argv0 = arguments.first()?;
-    if run::is_php_name(argv0) || arguments.get(1).is_some_and(|arg| arg == "run") {
-        return Some(Startup {
-            app: None,
-            config_file: None,
-            overrides: ConfigOverrides::default(),
-            announce: false,
-        });
+    let (argv0, rest) = arguments.split_first()?;
+    let php = |config_file: Option<&OsStr>| Startup {
+        app: None,
+        config_file: config_file.map(PathBuf::from),
+        overrides: ConfigOverrides::default(),
+        announce: false,
+    };
+    if run::is_php_name(argv0) {
+        return Some(php(None));
+    }
+    if let Some((command, rest)) = rest.split_first()
+        && command == "run"
+    {
+        return Some(php(run::split_config(rest).and_then(|(file, _)| file)));
     }
     let cli = Cli::try_parse_from(arguments).ok()?;
     let (app, overrides, announce) = match cli.command {
@@ -303,7 +340,7 @@ fn application(arguments: &[OsString]) -> Option<Startup> {
             let overrides = args.config_overrides();
             (Some(args.app), overrides, !args.json)
         }
-        CommandKind::Run(_) => (None, ConfigOverrides::default(), false),
+        CommandKind::Run(_) => return Some(php(cli.config.as_deref().map(Path::as_os_str))),
         _ => return None,
     };
     Some(Startup {

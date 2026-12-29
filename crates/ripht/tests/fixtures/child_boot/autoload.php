@@ -34,7 +34,6 @@ final class Entry
             'init' => base64_encode($init),
             'marker_absent' => getenv('RIPHT_CHILD_PROCESS') === false,
             'fd_absent' => getenv('RIPHT_CHILD_FD') === false,
-            'secret_env_absent' => getenv('RIPHT_FP_SECRET') === false,
             'needle_in_environ' => self::environContains($wire['needle']),
             'stdin_is_dev_null' => self::stdinIsDevNull(),
             'verify' => ripht_fingerprint_verify($wire['body'], $wire['fp']),
@@ -105,7 +104,7 @@ final class Entry
 
         return [
             'exit' => $reaped['exit'] ?? $reaped,
-            'reply' => $reply === null ? null : json_decode($reply, true),
+            'reply' => $reply === null ? null : json_decode($reply, true, flags: JSON_THROW_ON_ERROR),
         ];
     }
 

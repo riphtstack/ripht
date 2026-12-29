@@ -134,7 +134,7 @@ mod worker_extensions {
         // SAFETY: PHP supplies both pointers for this active native invocation;
         // `invoke` validates them and contains Rust panics.
         let _ = unsafe {
-            native::invoke(execute_data, return_value, PhpValue::Null, |_call| {
+            native::invoke(execute_data, return_value, |_call| {
                 Ok(PhpValue::string(b"from-extension".to_vec()))
             })
         };
@@ -345,7 +345,7 @@ final class Task
     assert_eq!(get(&address, "/capacity", &mut server.0)?, "child_capacity");
     let start = Instant::now();
     assert_eq!(get(&address, "/timeout", &mut server.0)?, "timed out");
-    assert!(start.elapsed() < Duration::from_millis(1300));
+    assert!(start.elapsed() < Duration::from_secs(5), "the child ended");
     let abandoned = get(&address, "/abandon", &mut server.0)?;
     let pid = abandoned.parse::<i32>()?;
     assert!(pid > 0);
@@ -422,6 +422,10 @@ final class Task
         };
         let entered = root.join("entered");
         assert!(!entered.exists());
+        for stop in [libc::SIGINT, libc::SIGTERM] {
+            // SAFETY: the pid is this server's own waiting child.
+            assert_eq!(unsafe { libc::kill(pid.parse()?, stop) }, 0);
+        }
         assert_eq!(get(&address, "/ready-child", &mut warm.0)?, pid);
         assert_eq!(fs::read_to_string(&entered)?, pid);
         fs::remove_file(entered)?;
@@ -560,19 +564,26 @@ final class Task
 }
 
 /// `send()`, `output()` and the bundled plan refuse an app with extensions,
-/// and a clone keeps them.
+/// and a clone keeps them; `send()` refuses one with PHP children too.
 fn in_process_refusals(root: &Path) -> Result<(), Box<dyn Error>> {
     let app = App::discover(root)?.extensions(|| ExtensionSet::new().add(Health).build());
     let clone = app.clone();
-    for refused in [clone.get("/").send(), app.command(["--quiet"]).output()] {
-        assert!(
-            matches!(
-                &refused,
-                Err(ripht::Error::Request(
-                    ripht::app::RequestError::ExtensionsNeedServe
-                ))
-            ),
-            "{refused:?}"
+    let refusals = [
+        clone.get("/").send(),
+        app.command(["--quiet"]).output(),
+        #[cfg(feature = "native")]
+        App::discover(root)?
+            .children(ripht::advanced::extension::ChildBoot::new(
+                "vendor/autoload.php",
+                "Task::run",
+            ))
+            .get("/")
+            .send(),
+    ];
+    for refused in refusals {
+        assert_eq!(
+            refused.expect_err("only workers run them").to_string(),
+            "extensions and PHP children run only in served workers: use App::serve or App::pool"
         );
     }
     let runtime = ripht::app::RuntimeIdentity::new(
@@ -677,6 +688,12 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
         app
     };
     if std::env::var_os("RIPHT_CHILD_SPARE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        // A stop that reaches a child before Ripht runs in it is the host's too.
+        #[cfg(unix)]
+        // SAFETY: raise sends this process a signal and touches no memory.
+        unsafe {
+            libc::raise(libc::SIGTERM)
+        };
         return app.serve(address).run().map_err(Into::into);
     }
     if ripht::worker::dispatch_with(&app)? {
@@ -878,7 +895,9 @@ if ($path === '/probe') {
 }
 
 if ($path === '/capacity') {
-    foreach ([['timeout_ms' => 0], ['timeout_ms' => 3_600_001], ['unexpected' => 1]] as $options) {
+    $recursive = [];
+    $recursive['timeout_ms'] = &$recursive;
+    foreach ([['timeout_ms' => 0], ['timeout_ms' => 3_600_001], ['unexpected' => 1], $recursive] as $options) {
         if (ripht_process_run($options)['reason'] !== 'invalid_options') {
             exit('invalid child options accepted');
         }

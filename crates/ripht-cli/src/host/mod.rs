@@ -5,6 +5,7 @@
 //! - [`doctor`] verifies PHP build agreement, Composer requirements, and a
 //!   live probe request (or checks only the Cargo prefix with `--cargo`).
 
+use std::borrow::Cow;
 use std::error::Error;
 use std::io;
 use std::num::{NonZeroU32, NonZeroUsize};
@@ -13,22 +14,30 @@ use std::time::Duration;
 
 use ripht::advanced::build::BuildStoreError;
 use ripht::advanced::runtime::RuntimeError;
-use ripht::advanced::serve::PhpBuildServer;
-use ripht::advanced::serve::{HostRouterConfig, PoolConfig, ResolverConfig, WorkerCount};
-use ripht::config::ConfigOverrides;
+use ripht::advanced::serve::{
+    HostRouterConfig, HostServeError, PhpBuildServer, PoolConfig, ResolverBuildError,
+    ResolverConfig, WorkerCount, WorkerProtocolError,
+};
+use ripht::config::{ConfigKey, ConfigOverrides};
+use ripht::execution::PHP_VERSION;
 use ripht::extension::RegisteredExtensions;
 use ripht::runtime::RuntimeProfile;
 use ripht::{Config, PhpBuild, PhpBuildError, ServeError, ServeErrorKind};
+use ripht_runtime_manifest::{BuildId, LicenseNoticesError};
 
 use crate::composer;
-use crate::handoff::LeasedBuild;
-use crate::locations::{config_builder, home_problem, served_store_path, settings_problem};
-use crate::problem::{CliProblemCode, Problem, ProblemCode, Source};
+use crate::handoff::{LeasedBuild, refusal};
+use crate::locations::{config_builder, home_problem, served_store_path};
+use crate::made_by::php_branch;
+use crate::problem::{CliProblemCode, Problem, ProblemCode, Source, shell_text};
+use crate::run::{MissingAutoload, child_autoload};
+use crate::unusable_build::{UnusableBuild, use_by_default};
 use crate::{DoctorArgs, ServeArgs};
 
 pub(crate) mod doctor;
 mod doctor_builds;
 pub(crate) mod ext;
+mod redirected_stdout;
 mod request_log;
 pub(crate) mod serve;
 mod stderr_log;
@@ -74,9 +83,24 @@ pub(crate) fn resolve_config(
     config_file: Option<&Path>,
     overrides: ConfigOverrides,
 ) -> Result<Config, Box<dyn Error>> {
-    Ok(config_builder(app_root, config_file)?
-        .cli(overrides)
-        .build()?)
+    Ok(
+        config_builder(app_root, std::env::current_dir()?, config_file)
+            .cli(overrides)
+            .build()?,
+    )
+}
+
+/// The names of the variables that start like a setting and set none.
+pub(super) fn unknown_variables(config: &Config) -> Vec<Cow<'_, str>> {
+    config
+        .unknown_variables()
+        .iter()
+        .map(|name| name.to_string_lossy())
+        .collect()
+}
+
+pub(super) fn unknown_variable_warning(name: &str) -> String {
+    format!("Unknown Ripht environment variable {name}. Check for a typo.")
 }
 
 pub(super) fn application_problem(path: &Path, error: &io::Error) -> Problem {
@@ -91,15 +115,12 @@ pub(crate) fn php_build_problem(error: &PhpBuildError) -> Problem {
     Problem::from_library(error).expect("registered PHP build error")
 }
 
-pub(super) fn missing_build() -> Problem {
-    let branch = ripht_runtime_manifest::PhpRelease::parse(ripht::execution::PHP_VERSION)
-        .expect("the linked PHP release passed the build contract")
-        .branch();
+fn missing_build(config: &Config) -> Problem {
     Problem::reported(
         CliProblemCode::BuildLoadFailed,
         "No PHP build is ready to use.",
     )
-    .next_build(["ripht", "use", branch.as_str()])
+    .next_build(use_by_default(config, &php_branch(PHP_VERSION)))
 }
 
 pub(super) fn load_configured_build(
@@ -128,30 +149,34 @@ pub(super) fn load_configured_build(
         | PhpSelection::GlobalDefault(lease) => Some(lease),
     };
     match lease {
-        Some(lease) => PhpBuild::by_id(&store, lease.build_id())
-            .map_err(|error| Box::new(php_build_problem(&error))),
-        None => load_current_build(&store),
+        Some(lease) => load_build(&store, lease.build_id(), config),
+        None => load_current_build(&store, config),
     }
 }
 
-pub(super) fn load_leased_build(build: &LeasedBuild) -> Result<PhpBuild, Box<Problem>> {
-    PhpBuild::by_id(build.store(), build.build_id())
-        .map_err(|error| Box::new(php_build_problem(&error)))
+/// Opens the build `id` in `store`, which `config` and `RIPHT_PHP_BUILD` select.
+pub(super) fn load_build(
+    store: &Path,
+    id: &BuildId,
+    config: &Config,
+) -> Result<PhpBuild, Box<Problem>> {
+    PhpBuild::by_id(store, id)
+        .map_err(|error| Box::new(refusal(UnusableBuild::from_build(store, &error), config)))
 }
 
-pub(super) fn load_current_build(store: &Path) -> Result<PhpBuild, Box<Problem>> {
+pub(super) fn load_current_build(store: &Path, config: &Config) -> Result<PhpBuild, Box<Problem>> {
     PhpBuild::current(store).map_err(|error| {
         let problem = match &error {
             PhpBuildError::Io { path, source }
                 if path == store && source.kind() == io::ErrorKind::NotFound =>
             {
-                missing_build()
+                missing_build(config)
             }
             PhpBuildError::Lease(
                 BuildStoreError::NoCurrentBuild
                 | BuildStoreError::CurrentUnusable { .. }
                 | BuildStoreError::BuildMissing { .. },
-            ) => missing_build(),
+            ) => missing_build(config),
             _ => php_build_problem(&error),
         };
         Box::new(problem.debug(&error))
@@ -203,6 +228,8 @@ fn slash_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
+/// The server that `ripht serve` runs and that `ripht doctor` tests. Its workers
+/// must announce `extensions`, so a worker built from other code is refused.
 pub(super) fn application_server(
     app: &Path,
     bundle: &PhpBuild,
@@ -221,56 +248,34 @@ pub(super) fn application_server(
         ))
 }
 
+/// Checks that the PHP children of `app` have a Composer autoload file to load.
 pub(super) fn ensure_child_autoload(app: &Path, entry: &str) -> Result<(), Box<Problem>> {
-    if crate::run::directory_child_boot(app, entry).is_some() {
-        return Ok(());
-    }
-    Err(Box::new(
-        Problem::reported(
-            CliProblemCode::ChildAutoloadMissing,
-            format!(
-                "No vendor/autoload.php was found for --child-entry {entry}. Run composer install first."
-            ),
-        )
-        .next(["composer", "install"]),
-    ))
-}
-
-/// Verifies on Unix that `[php.ini]` entries fit within the 2,048-byte limit
-/// passed to forked PHP children when `--child-entry` is set.
-#[cfg(unix)]
-pub(super) fn ensure_child_ini_fits(
-    app: &Path,
-    server: &PhpBuildServer,
-    build: Option<&LeasedBuild>,
-    selected: &str,
-    child_entry: Option<&str>,
-) -> Result<(), Box<Problem>> {
-    let Some(entry) = child_entry else {
+    let Err(missing) = child_autoload(app) else {
         return Ok(());
     };
-    if crate::run::directory_child_boot(app, entry).is_none() {
-        return Ok(());
-    }
+    let problem = Problem::reported(CliProblemCode::ChildAutoloadMissing, missing.message(entry));
+    Err(Box::new(match missing {
+        MissingAutoload::ComposerJson => problem,
+        MissingAutoload::File => problem.next(["composer", "install"]),
+    }))
+}
+
+/// Checks that the `[php.ini]` entries fit in what a worker hands a PHP child:
+/// 2,048 bytes.
+pub(super) fn ensure_child_ini_fits(
+    server: &PhpBuildServer,
+    build: Option<&LeasedBuild>,
+    config: &Config,
+    bundle: &PhpBuild,
+) -> Result<(), Box<Problem>> {
     match server.fits_child_ini(build.and_then(LeasedBuild::php_binary)) {
         Ok(true) => Ok(()),
         Ok(false) => Err(Box::new(Problem::reported(
             CliProblemCode::ServePhpIniTooLong,
-            "The [php.ini] entries are too long: a PHP worker hands them to the processes it forks, and with its own settings they must fit in 2,048 bytes.",
+            "The [php.ini] entries are too long for PHP children: they must fit in 2,048 bytes with Ripht's own settings.",
         ))),
-        Err(error) => Err(Box::new(serve_problem(&error, selected))),
+        Err(error) => Err(Box::new(serve_problem(&error, config, bundle))),
     }
-}
-
-#[cfg(windows)]
-pub(super) fn ensure_child_ini_fits(
-    _app: &Path,
-    _server: &PhpBuildServer,
-    _worker: Option<&LeasedBuild>,
-    _selected: &str,
-    _child_entry: Option<&str>,
-) -> Result<(), Box<Problem>> {
-    Ok(())
 }
 
 pub(super) fn host_pool_config(workers: NonZeroU32) -> Result<PoolConfig, Box<dyn Error>> {
@@ -287,7 +292,7 @@ pub(super) fn host_pool_config(workers: NonZeroU32) -> Result<PoolConfig, Box<dy
     Ok(builder.build()?)
 }
 
-/// What `error` says about a PHP worker that did not start.
+/// What `error` says about a PHP worker that did not start, its cause included.
 fn worker_problem(error: &RuntimeError) -> Option<String> {
     match error {
         RuntimeError::WorkerStartupFailed(_) => Some(format!("{error}.")),
@@ -310,35 +315,86 @@ fn worker_problem(error: &RuntimeError) -> Option<String> {
     }
 }
 
-pub(super) fn serve_problem(error: &ServeError, selected: &str) -> Problem {
+/// Names the setting behind an application path that cannot be served, where it
+/// comes from, and the path.
+pub(super) fn resolver_problem(error: &ResolverBuildError, config: &Config) -> Problem {
+    use ResolverBuildError as Refused;
+
+    let public = (ConfigKey::PublicRoot, config.public_root());
+    let front_controller = (ConfigKey::FrontController, config.front_controller());
+    let ((key, path), what) = match error {
+        Refused::PublicRootInvalid { .. }
+        | Refused::PublicRootUnresolvable { .. }
+        | Refused::PublicRootOpen { .. } => (public, "is not a directory Ripht can open"),
+        Refused::FrontControllerInvalid { .. } | Refused::FrontControllerNotAFile { .. } => {
+            (front_controller, "is not a file Ripht can open")
+        }
+        Refused::FrontControllerOutsidePublicRoot { .. }
+        | Refused::FrontControllerEscapesPublicRoot { .. } => {
+            (front_controller, "leads outside the public directory")
+        }
+        Refused::FrontControllerNotPhp { .. } => (front_controller, "is not a PHP file"),
+        _ => {
+            return Problem::reported(
+                CliProblemCode::ServeResolverInvalid,
+                "Ripht could not open the application.",
+            )
+            .debug(error);
+        }
+    };
+    let path = config.app_root().join(path);
+    let exists = path.exists();
+    let problem = Problem::reported(
+        CliProblemCode::ServeResolverInvalid,
+        format!(
+            "{key} from {} is '{}', which {}.",
+            config.origin(key).winner().described(),
+            path.display(),
+            if exists { what } else { "does not exist" }
+        ),
+    );
+    if exists {
+        problem.debug(error)
+    } else {
+        problem
+    }
+}
+
+pub(super) fn serve_problem(error: &ServeError, config: &Config, bundle: &PhpBuild) -> Problem {
     if error.kind() == ServeErrorKind::PhpVersionMismatch {
         return Problem::reported(
             CliProblemCode::PhpVersionMismatch,
             format!(
-                "The selected build uses PHP {selected}. This Ripht executable uses PHP {}.",
-                ripht::execution::PHP_VERSION
+                "The selected build uses PHP {}. This Ripht executable uses PHP {}.",
+                bundle.metadata().php_version(),
+                PHP_VERSION
             ),
         )
-        .next_build(["ripht", "use"])
+        .next_build(use_by_default(config, &php_branch(PHP_VERSION)))
         .debug(error);
     }
-    let message = std::iter::successors(error.source(), |error| (*error).source())
-        .filter_map(|error| error.downcast_ref::<RuntimeError>())
-        .find_map(worker_problem);
-    if let Some(message) = message {
-        return Problem::reported(CliProblemCode::ServeWorkerFailed, message).debug(error);
+    let cause = error.get_ref();
+    let worker = cause.and_then(worker_failure);
+    if let Some(message) = worker.and_then(worker_problem) {
+        return Problem::reported(CliProblemCode::ServeWorkerFailed, message);
     }
-    if let Some(source) = std::iter::successors(error.source(), |error| (*error).source())
-        .find_map(|error| error.downcast_ref::<io::Error>())
-    {
-        let message = if source.kind() == io::ErrorKind::AddrInUse {
-            "That address is already in use. Choose another port with --address."
-        } else {
-            "Ripht couldn't start or keep the web server running."
+    if let Some(refused) = cause.and_then(|cause| cause.downcast_ref::<ResolverBuildError>()) {
+        return resolver_problem(refused, config);
+    }
+    if let Some(source) = cause.and_then(system_error) {
+        let address = config.address();
+        let message = match source.kind() {
+            io::ErrorKind::AddrInUse => {
+                format!("The address {address} is already in use. Choose another with --address.")
+            }
+            io::ErrorKind::AddrNotAvailable => format!(
+                "The address {address} does not belong to this computer. Choose another with --address."
+            ),
+            _ => "Ripht could not start or keep the web server running.".to_owned(),
         };
         return Problem::io(CliProblemCode::ServeStartFailed, message, source).debug(error);
     }
-    if is_startup_timeout(error) {
+    if matches!(worker, Some(RuntimeError::StartupTimeout)) {
         return Problem::reported(
             CliProblemCode::ServeWorkerStartupTimeout,
             format!(
@@ -349,33 +405,24 @@ pub(super) fn serve_problem(error: &ServeError, selected: &str) -> Problem {
         .debug(error);
     }
     if error.kind() == ServeErrorKind::WorkerNotReady {
-        let branch = ripht_runtime_manifest::PhpRelease::parse(selected)
-            .map_or_else(|| selected.to_owned(), |release| release.branch());
-        let replacement = if cfg!(windows) {
-            "`ripht setup --from <release-dir> --replace-existing`".to_owned()
-        } else {
-            format!("`ripht use {branch}` or rebuild it with `ripht build`")
+        // A worker that another Ripht made does not understand this one.
+        return match UnusableBuild::ensure_made_by_this_ripht(bundle.root(), bundle.root()) {
+            Err(unusable) => refusal(unusable, config),
+            Ok(()) => Problem::reported(
+                CliProblemCode::ServeWorkerNotReady,
+                "A PHP worker ended before it was ready.",
+            )
+            .debug(error),
         };
-        return Problem::reported(
-            CliProblemCode::ServeWorkerNotReady,
-            format!(
-                "A PHP worker ended before it was ready. If its PHP build was made by an earlier Ripht, replace it with {replacement}."
-            ),
-        )
-        .debug(error);
     }
     let (code, message) = match error.kind() {
         ServeErrorKind::Application => (
             CliProblemCode::ServeApplicationInvalid,
-            "Ripht couldn't open the PHP application. Check its public directory and entry script.",
+            "Ripht could not open the PHP application. Check its public directory and front controller.",
         ),
         ServeErrorKind::RuntimeIdentityMismatch => (
             CliProblemCode::ServeBuildMismatch,
             "The application expects a different PHP build.",
-        ),
-        ServeErrorKind::Resolver => (
-            CliProblemCode::ServeResolverInvalid,
-            "Check the public directory and the PHP entry script.",
         ),
         ServeErrorKind::PhpBuild | ServeErrorKind::PhpBuildPathNotUtf8 => (
             CliProblemCode::ServeWorkerUnavailable,
@@ -390,21 +437,60 @@ pub(super) fn serve_problem(error: &ServeError, selected: &str) -> Problem {
             "Ripht couldn't start or keep the web server running.",
         ),
     };
-    let problem = Problem::reported(code, message).debug(error);
-    if code == CliProblemCode::ServeBuildMismatch {
-        problem.next_build(["ripht", "use"])
-    } else {
-        problem
-    }
+    Problem::reported(code, message).debug(error)
 }
 
-pub(super) fn is_startup_timeout(error: &(dyn Error + 'static)) -> bool {
-    std::iter::successors(Some(error), |error| (*error).source()).any(|error| {
-        matches!(
-            error.downcast_ref::<RuntimeError>(),
-            Some(RuntimeError::StartupTimeout)
-        )
-    })
+/// The host's failure; when cleaning up failed too, the one before it.
+fn host_failure<'a>(cause: &'a (dyn Error + Send + Sync + 'static)) -> Option<&'a HostServeError> {
+    let mut failure = cause.downcast_ref::<HostServeError>()?;
+    while let HostServeError::Cleanup { operation, .. } = failure {
+        failure = operation;
+    }
+
+    Some(failure)
+}
+
+/// The worker's failure; when cleaning up failed too, the one before it.
+fn worker_failure<'a>(cause: &'a (dyn Error + Send + Sync + 'static)) -> Option<&'a RuntimeError> {
+    let mut failure = match (host_failure(cause), cause.downcast_ref::<PhpBuildError>()) {
+        (Some(HostServeError::Runtime(error)), _) | (_, Some(PhpBuildError::Runtime(error))) => {
+            error
+        }
+        _ => cause.downcast_ref::<RuntimeError>()?,
+    };
+    while let RuntimeError::Cleanup { operation, .. } = failure {
+        failure = operation;
+    }
+
+    Some(failure)
+}
+
+/// The operating system's error, if one caused the failure.
+fn system_error<'a>(cause: &'a (dyn Error + Send + Sync + 'static)) -> Option<&'a io::Error> {
+    if let Some(HostServeError::Bind { source, .. } | HostServeError::ProvidedListener(source)) =
+        host_failure(cause)
+    {
+        return Some(source);
+    }
+    if let Some(
+        RuntimeError::Io(source)
+        | RuntimeError::WorkerApplicationStdout(source)
+        | RuntimeError::Protocol(WorkerProtocolError::Io(source)),
+    ) = worker_failure(cause)
+    {
+        return Some(source);
+    }
+    match cause.downcast_ref::<PhpBuildError>() {
+        Some(PhpBuildError::Io { source, .. }) => Some(source),
+        Some(PhpBuildError::LicenseNotices(
+            LicenseNoticesError::ReadDirectory { source, .. }
+            | LicenseNoticesError::ReadNotice { source, .. },
+        )) => Some(source),
+        Some(PhpBuildError::LicenseNotices(LicenseNoticesError::UnsafeRoot { source, .. })) => {
+            source.as_ref()
+        }
+        _ => cause.downcast_ref::<io::Error>(),
+    }
 }
 
 pub(super) fn elapsed_millis(elapsed: Duration) -> u64 {
@@ -456,15 +542,18 @@ pub(super) fn composer_problem(
         InvalidJson => "Composer returned an unreadable requirements report.",
     };
     let mut problem = Problem::reported(ProblemCode::Library(code.as_str()), message);
-    if code == ExitNonzero {
-        if let Some(app) = app.to_str() {
-            problem = problem.next(["ripht", "ext", "check", app]);
-        }
-        if include_output
-            && let Some(text) = &report.error
-            && !text.is_empty()
-        {
+    let unmet = report.unmet_requirements();
+    if code == ExitNonzero && !unmet.is_empty() {
+        problem = problem.advice(format!("In composer.lock, {}.", unmet.join("; ")));
+    } else if code == ExitNonzero {
+        if include_output && let Some(text) = &report.error {
             problem = problem.external(Source::Composer, text);
+        } else {
+            let check = ["ripht", "ext", "check", &app.to_string_lossy()].map(str::to_owned);
+            problem = problem.advice(format!(
+                "Run `{}` to see what Composer reports.",
+                shell_text(&check)
+            ));
         }
     } else if include_output && let Some(error) = &report.error {
         problem = problem.debug(error);
@@ -475,6 +564,92 @@ pub(super) fn composer_problem(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn refused() -> io::Error {
+        io::ErrorKind::PermissionDenied.into()
+    }
+
+    #[test]
+    fn a_worker_failure_is_found_behind_a_failed_cleanup() {
+        let cleanup = |operation| RuntimeError::Cleanup {
+            operation: Box::new(operation),
+            cleanup: Box::new(RuntimeError::UnexpectedEof),
+        };
+        let causes: [Box<dyn Error + Send + Sync>; 5] = [
+            RuntimeError::StartupTimeout.into(),
+            PhpBuildError::Runtime(RuntimeError::StartupTimeout).into(),
+            HostServeError::Runtime(RuntimeError::StartupTimeout).into(),
+            HostServeError::Runtime(cleanup(RuntimeError::StartupTimeout)).into(),
+            HostServeError::Cleanup {
+                operation: Box::new(HostServeError::Runtime(RuntimeError::StartupTimeout)),
+                cleanup: RuntimeError::UnexpectedEof,
+            }
+            .into(),
+        ];
+
+        for cause in causes {
+            assert!(
+                matches!(
+                    worker_failure(cause.as_ref()),
+                    Some(RuntimeError::StartupTimeout)
+                ),
+                "{cause}"
+            );
+        }
+        assert!(worker_failure(&HostServeError::ListenerStopped).is_none());
+    }
+
+    #[test]
+    fn the_error_of_the_operating_system_is_found() {
+        let bind = || HostServeError::Bind {
+            address: ([127, 0, 0, 1], 80).into(),
+            source: refused(),
+        };
+        let path = || Path::new("build").to_path_buf();
+        let causes: [Box<dyn Error + Send + Sync>; 12] = [
+            refused().into(),
+            bind().into(),
+            HostServeError::ProvidedListener(refused()).into(),
+            HostServeError::Cleanup {
+                operation: Box::new(bind()),
+                cleanup: RuntimeError::UnexpectedEof,
+            }
+            .into(),
+            HostServeError::Runtime(RuntimeError::Io(refused())).into(),
+            RuntimeError::WorkerApplicationStdout(refused()).into(),
+            RuntimeError::Protocol(WorkerProtocolError::Io(refused())).into(),
+            PhpBuildError::Runtime(RuntimeError::Io(refused())).into(),
+            PhpBuildError::Io {
+                path: path(),
+                source: refused(),
+            }
+            .into(),
+            PhpBuildError::LicenseNotices(LicenseNoticesError::UnsafeRoot {
+                path: path(),
+                source: Some(refused()),
+            })
+            .into(),
+            PhpBuildError::LicenseNotices(LicenseNoticesError::ReadDirectory {
+                path: path(),
+                source: refused(),
+            })
+            .into(),
+            PhpBuildError::LicenseNotices(LicenseNoticesError::ReadNotice {
+                path: path(),
+                source: refused(),
+            })
+            .into(),
+        ];
+
+        for cause in causes {
+            assert_eq!(
+                system_error(cause.as_ref()).map(io::Error::kind),
+                Some(io::ErrorKind::PermissionDenied),
+                "{cause}"
+            );
+        }
+        assert!(system_error(&RuntimeError::StartupTimeout).is_none());
+    }
 
     #[test]
     fn a_worker_that_did_not_start_names_its_missing_directory() {

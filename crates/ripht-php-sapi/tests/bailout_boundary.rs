@@ -50,9 +50,9 @@ unsafe extern "C" fn zif_ripht_throw(
     return_value: *mut ReturnValue,
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation;
-    // `invoke_throwing` contains every panic.
+    // `invoke` contains every panic.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |call| {
+        native::invoke(execute_data, return_value, |call| {
             let class = call.typed_arg(1, ZvalRef::string)?;
             Err(PhpException::of_class(class, "thrown by a native"))
         })
@@ -66,7 +66,7 @@ unsafe extern "C" fn zif_ripht_finish(
     // SAFETY: PHP supplies both pointers for this active native invocation;
     // `invoke` contains every panic.
     let _ = unsafe {
-        native::invoke(execute_data, return_value, PhpValue::Null, |call| {
+        native::invoke(execute_data, return_value, |call| {
             Ok(PhpValue::Bool(call.finish_current_request()))
         })
     };
@@ -77,9 +77,9 @@ unsafe extern "C" fn zif_ripht_finish_then_missing(
     execute_data: *mut c_void,
     return_value: *mut ReturnValue,
 ) {
-    // SAFETY: as above, under `invoke_throwing`.
+    // SAFETY: as above.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |call| {
+        native::invoke(execute_data, return_value, |call| {
             call.finish_current_request();
             Err(PhpException::missing_argument(1))
         })
@@ -91,26 +91,18 @@ fn owned_functions() -> Vec<OwnedFunction> {
     // `ArgInfo::return_type`.
     unsafe {
         vec![
-            OwnedFunction::throwing(
-                c"owned_throw_boom",
-                &RETURNS_MIXED,
-                0,
-                |_| Err(PhpException::of_class("Boom", "thrown by a closure")),
-            )
+            OwnedFunction::new(c"owned_throw_boom", &RETURNS_MIXED, 0, |_| {
+                Err(PhpException::of_class("Boom", "thrown by a closure"))
+            })
             .expect("owned_throw_boom builds"),
-            OwnedFunction::new(
-                c"owned_finish",
-                &RETURNS_MIXED,
-                0,
-                PhpValue::Null,
-                |call| Ok(PhpValue::Bool(call.finish_current_request())),
-            )
+            OwnedFunction::new(c"owned_finish", &RETURNS_MIXED, 0, |call| {
+                Ok(PhpValue::Bool(call.finish_current_request()))
+            })
             .expect("owned_finish builds"),
             OwnedFunction::new(
                 c"owned_change_settings",
                 &RETURNS_MIXED,
                 0,
-                PhpValue::Null,
                 |_| {
                     change_setting();
                     change_setting();
@@ -136,7 +128,7 @@ fn changes_on_drop() -> OwnedClass {
     // SAFETY: the table is a static whose only row comes from
     // `ArgInfo::constructor`.
     let constructor = unsafe {
-        OwnedFunction::throwing(c"__construct", &CONSTRUCTS, 0, |call| {
+        OwnedFunction::new(c"__construct", &CONSTRUCTS, 0, |call| {
             call.construct_this(|| Ok(Value))?;
             Ok(PhpValue::Null)
         })

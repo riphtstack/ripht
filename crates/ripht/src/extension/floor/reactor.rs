@@ -512,12 +512,25 @@ impl Reactor {
     /// Reads up to `min(max, READ_CAP)` bytes from a handle (nonblocking-safe after a
     /// readable event). A caller-supplied `max` never sizes the buffer directly: a
     /// larger `max` yields a short read, which every caller already loops over.
-    pub fn read(&self, id: u64, max: usize) -> Result<Vec<u8>, String> {
+    ///
+    /// On macOS a blocking socket waits for its data in `poll`, for at most `limit`;
+    /// elsewhere it waits in the read itself, without a limit.
+    pub fn read(&self, id: u64, max: usize, limit: Option<Duration>) -> Result<Vec<u8>, String> {
+        #[cfg(not(target_os = "macos"))]
+        let _ = limit;
+
         self.with_handles(|reactor| {
             let fd = reactor
                 .fds
                 .get(&id)
                 .ok_or_else(|| "unknown_handle".to_string())?;
+            if max == 0 {
+                return Ok(Vec::new());
+            }
+            #[cfg(target_os = "macos")]
+            if !reactor.non_socket.contains(&id) {
+                sys::unix::wait_for_data(fd, limit).map_err(|error| format!("read: {error}"))?;
+            }
             let len = max.min(READ_CAP);
             let mut buffer = vec![0_u8; len];
             let read = sys::recv(fd, &mut buffer, reactor.non_socket.contains(&id))
@@ -924,7 +937,7 @@ mod tests {
 
         assert_eq!(reactor.write(write_id, b"capped").expect("write"), 6);
 
-        let bytes = reactor.read(read_id, usize::MAX).expect("read");
+        let bytes = reactor.read(read_id, usize::MAX, None).expect("read");
 
         assert_eq!(bytes, b"capped");
         assert!(bytes.capacity() <= READ_CAP);
@@ -954,7 +967,7 @@ mod tests {
             );
         }
 
-        assert_eq!(reactor.read(read_id, 16).expect("read"), b"x");
+        assert_eq!(reactor.read(read_id, 16, None).expect("read"), b"x");
 
         reactor.close(read_id).expect("close read end");
         reactor.close(write_id).expect("close write end");
@@ -1127,9 +1140,13 @@ mod tests {
 
         reactor.shutdown_write(a).expect("shutdown_write");
 
-        assert_eq!(reactor.read(b, 16).expect("read on b"), b"", "b reads EOF");
+        assert_eq!(
+            reactor.read(b, 16, None).expect("read on b"),
+            b"",
+            "b reads EOF"
+        );
         assert_eq!(reactor.write(b, b"back").expect("write on b"), 4);
-        assert_eq!(reactor.read(a, 16).expect("read on a"), b"back");
+        assert_eq!(reactor.read(a, 16, None).expect("read on a"), b"back");
 
         reactor.close(a).expect("close a");
         reactor.close(b).expect("close b");
@@ -1269,7 +1286,7 @@ mod tests {
         peer.write_all(b"ab").unwrap();
         for byte in b"ab" {
             assert!(wait().iter().any(|event| event.id == id && event.readable));
-            assert_eq!(reactor.read(id, 1).unwrap(), [*byte]);
+            assert_eq!(reactor.read(id, 1, None).unwrap(), [*byte]);
         }
         reactor.close(id).unwrap();
     }

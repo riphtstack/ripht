@@ -479,12 +479,13 @@ impl std::fmt::Display for ResolverBuildError {
 impl std::error::Error for ResolverBuildError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::PublicRootInvalid { source, .. }
-            | Self::FrontControllerEscapesPublicRoot { source, .. } => Some(source),
             Self::PublicRootUnresolvable { source, .. }
             | Self::PublicRootOpen { source, .. }
-            | Self::FrontControllerInvalid { source, .. } => Some(source),
-            Self::FrontControllerOutsidePublicRoot { .. }
+            | Self::FrontControllerInvalid { source, .. } => source.source(),
+            // A `StrictPathError` returns the cause its text holds.
+            Self::PublicRootInvalid { .. }
+            | Self::FrontControllerEscapesPublicRoot { .. }
+            | Self::FrontControllerOutsidePublicRoot { .. }
             | Self::FrontControllerNotAFile { .. }
             | Self::FrontControllerNotPhp { .. }
             | Self::RouterScriptNotAFile { .. } => None,
@@ -2051,12 +2052,20 @@ mod tests {
             "[serve] router script `absent.php` must be an existing file"
         );
         assert!(std::error::Error::source(&error).is_none());
+    }
 
-        // A missing public root keeps the I/O error as its source.
-        let error = ServeResolver::new(&temp.path().join("absent"), &config)
+    #[test]
+    fn a_missing_public_root_is_refused() {
+        let temp = TempDir::new().expect("tempdir");
+
+        let error = ServeResolver::new(temp.path(), &ResolverConfig::default())
             .err()
             .expect("no public root");
-        assert!(std::error::Error::source(&error).is_some(), "{error}");
+
+        assert!(
+            matches!(error, ResolverBuildError::PublicRootInvalid { .. }),
+            "{error}"
+        );
     }
 
     #[test]

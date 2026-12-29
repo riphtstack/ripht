@@ -41,16 +41,19 @@
 
 use std::any::Any;
 use std::error::Error as StdError;
+use std::fmt;
 use std::io::{self, Write};
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use ripht_php_sapi::{Engine, ResponseHeader, ResponseSink, SinkResult, TraceError};
 use serde::de::DeserializeOwned;
-use thiserror::Error;
 
-use crate::worker_response::DEFAULT_RESPONSE_BUFFER_LIMIT;
+use crate::worker_input::WorkerInputError;
+use crate::worker_response::{DEFAULT_RESPONSE_BUFFER_LIMIT, WorkerResponseError};
 use crate::{
     RequestMapErrorClass, TraceUpdate, WorkerInput, WorkerResponseSession, WorkerResponseSink,
     execution_context,
@@ -129,23 +132,22 @@ impl WorkerEngine {
 ///
 /// Malformed HTTP requests do not produce a `WorkerError`: the worker answers
 /// them with an HTTP `400` or `500` response and keeps serving.
+///
+/// Its text holds the underlying error, so
+/// [`source`](std::error::Error::source) returns only what the text of an
+/// application's own error leaves out.
 #[non_exhaustive]
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum WorkerError {
     /// Installing shutdown signal or console handlers failed.
-    #[error("installing worker shutdown signal handlers: {0}")]
-    ShutdownSignals(#[source] io::Error),
+    ShutdownSignals(io::Error),
     /// Reading the init frame failed, or it carried something unreadable.
-    #[error("reading the worker init frame: {0}")]
-    Init(#[source] ProtocolError),
+    Init(ProtocolError),
     /// Announcing readiness failed.
-    #[error("announcing worker readiness: {0}")]
-    Ready(#[source] ProtocolError),
+    Ready(ProtocolError),
     /// The stream ended before the init frame.
-    #[error("worker input ended before the init frame")]
     MissingInit,
     /// The parent speaks a different protocol version.
-    #[error("worker speaks protocol {expected}, parent sent {actual}")]
     ProtocolVersion {
         /// What this worker was built against.
         expected: u32,
@@ -153,41 +155,28 @@ pub enum WorkerError {
         actual: u32,
     },
     /// The process reported an unusable id.
-    #[error("process id must be nonzero")]
     ProcessIdentity,
     /// The frame channel could not be separated from diagnostic output.
-    #[error("reserving stdout for protocol frames: {0}")]
-    ProtocolStream(#[source] io::Error),
+    ProtocolStream(io::Error),
     /// The request channel could not be taken off descriptor 0.
-    #[error("reserving stdin for request frames: {0}")]
-    RequestStream(#[source] io::Error),
+    RequestStream(io::Error),
     /// The worker template could not read its host's commands or report to it.
     #[cfg(unix)]
-    #[error("running the worker template: {0}")]
-    Template(#[source] ProtocolError),
+    Template(ProtocolError),
     /// The consumer's bootstrap failed.
-    #[error("worker bootstrap failed: {0}")]
-    Bootstrap(#[source] Box<dyn std::error::Error + Send + Sync>),
+    Bootstrap(Box<dyn StdError + Send + Sync>),
     /// Reading a request, or releasing it after execution, failed.
-    #[error("reading or completing a request: {0}")]
-    Input(#[source] crate::worker_input::WorkerInputError),
+    Input(WorkerInputError),
     /// The input reader did not shut down cleanly.
-    #[error("shutting down the request reader: {0}")]
-    ReaderShutdown(#[source] crate::worker_input::WorkerInputError),
+    ReaderShutdown(WorkerInputError),
     /// Emitting or completing a response failed.
-    #[error("emitting or completing a response: {0}")]
-    Response(#[from] crate::worker_response::WorkerResponseError),
+    Response(WorkerResponseError),
     /// PHP execution failed outright, as distinct from returning an error page.
-    #[error("PHP execution failed: {0}")]
-    Execution(#[source] ripht_php_sapi::ExecutionError),
+    Execution(ripht_php_sapi::ExecutionError),
     /// The response to an unmappable request could not be sent.
     ///
     /// Names the limit because that is almost always the cause: a response
     /// buffer smaller than a short plain-text body.
-    #[error(
-        "could not send the {status} response for an unmappable request; the \
-         response buffer limit is {limit} bytes"
-    )]
     MappingResponse {
         /// The status the response would have carried.
         status: u16,
@@ -200,14 +189,95 @@ pub enum WorkerError {
     /// not finish leaves that state unknown. The worker stops rather than run
     /// another request on it; the host answers the request that was in flight
     /// as a worker failure and starts a replacement.
-    #[error("the after-request hook panicked: {0}")]
     AfterRequestPanic(String),
     /// Opening the consumer's execution scope failed before PHP entered.
-    #[error("opening the request execution scope: {0}")]
-    RequestScope(#[source] Box<dyn StdError + Send + Sync>),
+    RequestScope(Box<dyn StdError + Send + Sync>),
     /// The consumer's execution-scope factory panicked before PHP entered.
-    #[error("the request execution-scope factory panicked: {0}")]
     RequestScopePanic(String),
+}
+
+impl fmt::Display for WorkerError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ShutdownSignals(error) => {
+                write!(
+                    formatter,
+                    "installing worker shutdown signal handlers: {error}"
+                )
+            }
+            Self::Init(error) => write!(formatter, "reading the worker init frame: {error}"),
+            Self::Ready(error) => write!(formatter, "announcing worker readiness: {error}"),
+            Self::MissingInit => formatter.write_str("worker input ended before the init frame"),
+            Self::ProtocolVersion { expected, actual } => write!(
+                formatter,
+                "worker speaks protocol {expected}, parent sent {actual}"
+            ),
+            Self::ProcessIdentity => formatter.write_str("process id must be nonzero"),
+            Self::ProtocolStream(error) => {
+                write!(formatter, "reserving stdout for protocol frames: {error}")
+            }
+            Self::RequestStream(error) => {
+                write!(formatter, "reserving stdin for request frames: {error}")
+            }
+            #[cfg(unix)]
+            Self::Template(error) => write!(formatter, "running the worker template: {error}"),
+            Self::Bootstrap(error) => write!(formatter, "worker bootstrap failed: {error}"),
+            Self::Input(error) => {
+                write!(formatter, "reading or completing a request: {error}")
+            }
+            Self::ReaderShutdown(error) => {
+                write!(formatter, "shutting down the request reader: {error}")
+            }
+            Self::Response(error) => {
+                write!(formatter, "emitting or completing a response: {error}")
+            }
+            Self::Execution(error) => write!(formatter, "PHP execution failed: {error}"),
+            Self::MappingResponse { status, limit } => write!(
+                formatter,
+                "could not send the {status} response for an unmappable request; the response \
+                 buffer limit is {limit} bytes"
+            ),
+            Self::AfterRequestPanic(message) => {
+                write!(formatter, "the after-request hook panicked: {message}")
+            }
+            Self::RequestScope(error) => {
+                write!(formatter, "opening the request execution scope: {error}")
+            }
+            Self::RequestScopePanic(message) => write!(
+                formatter,
+                "the request execution-scope factory panicked: {message}"
+            ),
+        }
+    }
+}
+
+impl StdError for WorkerError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        match self {
+            Self::ShutdownSignals(error)
+            | Self::ProtocolStream(error)
+            | Self::RequestStream(error) => error.source(),
+            Self::Init(error) | Self::Ready(error) => error.source(),
+            #[cfg(unix)]
+            Self::Template(error) => error.source(),
+            Self::Bootstrap(error) | Self::RequestScope(error) => error.source(),
+            Self::Input(error) | Self::ReaderShutdown(error) => error.source(),
+            Self::Response(error) => error.source(),
+            Self::Execution(error) => error.source(),
+            Self::MissingInit
+            | Self::ProtocolVersion { .. }
+            | Self::ProcessIdentity
+            | Self::MappingResponse { .. }
+            | Self::AfterRequestPanic(_)
+            | Self::RequestScopePanic(_) => None,
+        }
+    }
+}
+
+impl From<WorkerResponseError> for WorkerError {
+    fn from(error: WorkerResponseError) -> Self {
+        Self::Response(error)
+    }
 }
 
 /// Runs a single PHP worker process from startup handshake to clean EOF.
@@ -263,10 +333,10 @@ where
     /// Ignores shutdown signals in the worker so the host can drain in-flight
     /// requests first.
     ///
-    /// On Unix, installs no-op handlers for `SIGINT` and `SIGTERM`; on Windows,
-    /// intercepts `Ctrl-C` and `Ctrl-Break`, and holds a closing console for a
-    /// host that listens for it. Without such a host, the close ends the worker
-    /// at once.
+    /// On Unix, installs no-op handlers for `SIGINT`, `SIGTERM` and, unless the
+    /// worker starts with it ignored, `SIGHUP`; on Windows, intercepts `Ctrl-C`
+    /// and `Ctrl-Break`, and holds a closing console for a host that listens for
+    /// it. Without such a host, the close ends the worker at once.
     #[must_use]
     pub fn drain_on_signal(mut self, enabled: bool) -> Self {
         self.drain_on_signal = enabled;
@@ -354,18 +424,25 @@ where
     /// malformed HTTP requests are answered with a `400` or `500` response
     /// instead of returning an error.
     pub fn serve(self) -> Result<(), WorkerError> {
+        #[cfg(unix)]
         if self.drain_on_signal {
-            defer_shutdown_to_host().map_err(WorkerError::ShutdownSignals)?;
+            defer_shutdown_to(std::os::unix::process::parent_id())
+                .map_err(WorkerError::ShutdownSignals)?;
         }
         #[cfg(unix)]
         if crate::template::requested()? {
             return match crate::template::serve(self.bootstrap)? {
-                Some(forked) => self.requests.run(
-                    forked.requests,
-                    Arc::new(Mutex::new(forked.responses)),
-                    forked.identity,
-                    forked.runtime,
-                ),
+                Some(forked) => {
+                    // This worker inherited the handler, which still names the
+                    // template.
+                    DEFERRING_PROCESS.store(std::process::id(), Ordering::Relaxed);
+                    self.requests.run(
+                        forked.requests,
+                        Arc::new(Mutex::new(forked.responses)),
+                        forked.identity,
+                        forked.runtime,
+                    )
+                }
                 None => Ok(()),
             };
         }
@@ -373,7 +450,9 @@ where
         let (mut requests, responses) = take_frame_pipes().map_err(WorkerError::RequestStream)?;
         #[cfg(windows)]
         if self.drain_on_signal {
-            report_console_closing(&requests);
+            pipe_server(&requests)
+                .and_then(defer_shutdown_to)
+                .map_err(WorkerError::ShutdownSignals)?;
         }
         #[cfg(unix)]
         let mut requests = request_stream().map_err(WorkerError::RequestStream)?;
@@ -909,18 +988,74 @@ impl WorkerReporter {
     }
 }
 
+/// The host this process leaves its shutdown to. It mirrors the process's one set
+/// of signal or console handlers.
+static SHUTDOWN_HOST: OnceLock<u32> = OnceLock::new();
+
+/// The process id [`defer_shutdown_to`] got, or `None` when a shutdown signal ends
+/// this process.
+#[must_use]
+pub fn shutdown_host() -> Option<u32> {
+    SHUTDOWN_HOST.get().copied()
+}
+
+/// Leaves Ctrl-C, `SIGTERM`, Ctrl-Break and a closing console to `host`, the
+/// process that ends this one once its work is done.
+///
+/// [`PhpWorker::drain_on_signal`] calls this in a worker. The same signals reach
+/// the processes a worker starts, so one that works for a request calls it too,
+/// with the worker's [`shutdown_host`]. Call it before PHP starts.
+///
+/// # Errors
+///
+/// The error the system reported for the signal or console handler.
+pub fn defer_shutdown_to(host: u32) -> io::Result<()> {
+    #[cfg(windows)]
+    report_console_closing(host);
+    handle_shutdown_signals()?;
+    let _ = SHUTDOWN_HOST.set(host);
+
+    Ok(())
+}
+
+/// The process that leaves shutdown signals to the host. It mirrors the process's
+/// one set of signal handlers, which take no argument; a fork inherits both.
 #[cfg(unix)]
-fn defer_shutdown_to_host() -> io::Result<()> {
-    extern "C" fn defer(_signal: libc::c_int) {}
+static DEFERRING_PROCESS: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(unix)]
+fn handle_shutdown_signals() -> io::Result<()> {
+    /// Leaves the signal to the host, in [`DEFERRING_PROCESS`] and in a process it
+    /// forked, for as long as it runs. The host does not know any other fork, such
+    /// as a fork of a fork, so the signal ends that one.
+    extern "C" fn defer(signal: libc::c_int) {
+        let deferring = DEFERRING_PROCESS.load(Ordering::Relaxed);
+
+        if std::process::id() != deferring && std::os::unix::process::parent_id() != deferring {
+            // SAFETY: both calls are async-signal-safe. The signal is blocked while
+            // this handler runs, so the raised one arrives when it returns.
+            unsafe {
+                libc::signal(signal, libc::SIG_DFL);
+                libc::raise(signal);
+            }
+        }
+    }
+
+    DEFERRING_PROCESS.store(std::process::id(), Ordering::Relaxed);
+
+    // Under `nohup` every program ignores SIGHUP, those PHP starts too.
+    let inherited = ripht_php_sapi::signal_action(libc::SIGHUP)?;
+    let hangup = (inherited.sa_sigaction != libc::SIG_IGN).then_some(libc::SIGHUP);
 
     // Caught dispositions let exec'd application programs use their own handlers.
-    // SAFETY: sigaction reads an initialized action and writes no previous action.
+    // SAFETY: zeroes are a valid action, and every sigaction call reads an
+    // initialized one.
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
         libc::sigemptyset(&mut action.sa_mask);
         action.sa_flags = libc::SA_RESTART;
         action.sa_sigaction = defer as *const () as usize;
-        for signal in [libc::SIGINT, libc::SIGTERM] {
+        for signal in [libc::SIGINT, libc::SIGTERM].into_iter().chain(hangup) {
             if libc::sigaction(signal, &action, std::ptr::null_mut()) != 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -930,30 +1065,37 @@ fn defer_shutdown_to_host() -> io::Result<()> {
 }
 
 /// The host's [`console_closing_event`](ripht_php_protocol::console_closing_event),
-/// once this worker has opened it. It mirrors the process's one console, whose
+/// once this process has opened it. It mirrors the process's one console, whose
 /// handler takes no argument.
 #[cfg(windows)]
-static CONSOLE_CLOSING: std::sync::OnceLock<std::os::windows::io::OwnedHandle> =
-    std::sync::OnceLock::new();
+static CONSOLE_CLOSING: OnceLock<std::os::windows::io::OwnedHandle> = OnceLock::new();
 
-/// Has the console handler tell the host at the other end of `requests` that
-/// the console is closing. A host that doesn't listen has no such event, and
-/// then the close ends this worker at once.
+/// The process at the other end of `requests`.
 #[cfg(windows)]
-fn report_console_closing(requests: &std::fs::File) {
-    use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+fn pipe_server(requests: &std::fs::File) -> io::Result<u32> {
+    use std::os::windows::io::AsRawHandle;
 
     use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
-    use windows_sys::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW};
 
-    let mut host = 0_u32;
+    let mut server = 0_u32;
 
-    // SAFETY: `requests` is an open pipe client end and `host` a valid out
+    // SAFETY: `requests` is an open pipe client end and `server` a valid out
     // pointer.
-    if unsafe { GetNamedPipeServerProcessId(requests.as_raw_handle(), &raw mut host) } == 0 {
-        return;
+    if unsafe { GetNamedPipeServerProcessId(requests.as_raw_handle(), &raw mut server) } == 0 {
+        return Err(io::Error::last_os_error());
     }
+
+    Ok(server)
+}
+
+/// Has the console handler tell `host` that the console is closing. A host that
+/// does not listen has no such event, and then the close ends this process at once.
+#[cfg(windows)]
+fn report_console_closing(host: u32) {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+
+    use windows_sys::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW};
 
     let name: Vec<u16> = std::ffi::OsStr::new(&ripht_php_protocol::console_closing_event(host))
         .encode_wide()
@@ -969,14 +1111,14 @@ fn report_console_closing(requests: &std::fs::File) {
     }
 }
 
-/// Leaves Ctrl-C, Ctrl-Break and console close to the host: the worker shares
+/// Leaves Ctrl-C, Ctrl-Break and console close to the host: this process shares
 /// the host's console, so all three reach it as well.
 ///
 /// Returning from a console close ends the process, so the handler tells the
-/// host and sleeps; the host ends the worker once its request is done, and
+/// host and sleeps; the host ends this process once its request is done, and
 /// Windows does after 5 s. Without a host to tell, the close ends it at once.
 #[cfg(windows)]
-fn defer_shutdown_to_host() -> io::Result<()> {
+fn handle_shutdown_signals() -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
 
     use windows_sys::Win32::System::Console::{
@@ -1237,32 +1379,67 @@ mod tests {
     /// A worker that ends logs its error alone, so the error has to name what
     /// caused it.
     #[test]
-    fn a_worker_error_names_its_cause() {
+    fn a_worker_error_prints_its_cause_once() {
         let too_large = || ProtocolError::FrameTooLarge {
             length: 9,
             limit: 8,
         };
         let refused = || io::Error::other("refused");
-
-        for error in [
+        let refusals = [
             WorkerError::ShutdownSignals(refused()),
-            WorkerError::Init(too_large()),
-            WorkerError::Ready(too_large()),
+            WorkerError::Init(refused().into()),
+            WorkerError::Ready(refused().into()),
             WorkerError::ProtocolStream(refused()),
             WorkerError::RequestStream(refused()),
+            #[cfg(unix)]
+            WorkerError::Template(refused().into()),
             WorkerError::Bootstrap(refused().into()),
-            WorkerError::Input(too_large().into()),
-            WorkerError::ReaderShutdown(too_large().into()),
-            WorkerError::Response(too_large().into()),
-            WorkerError::Execution(ripht_php_sapi::ExecutionError::StartupFailed),
+            WorkerError::Input(WorkerInputError::ReaderStart(refused())),
+            WorkerError::ReaderShutdown(ProtocolError::Io(refused()).into()),
+            WorkerError::Response(WorkerResponseError::Io(refused())),
             WorkerError::RequestScope(refused().into()),
-        ] {
-            let cause = error.source().expect("a cause").to_string();
+        ];
+        let failed = ripht_php_sapi::ExecutionError::StartupFailed;
+        let others = [
+            (failed.to_string(), WorkerError::Execution(failed)),
+            (too_large().to_string(), WorkerError::Init(too_large())),
+            (
+                too_large().to_string(),
+                WorkerError::Response(too_large().into()),
+            ),
+        ];
 
+        for (cause, error) in refusals
+            .into_iter()
+            .map(|error| ("refused".to_owned(), error))
+            .chain(others)
+        {
             assert!(
                 error.to_string().ends_with(&format!(": {cause}")),
                 "{error}"
             );
+            assert!(error.source().is_none(), "{error}");
+        }
+    }
+
+    /// The application's error need not hold its cause in its text.
+    #[test]
+    fn the_cause_an_application_error_leaves_out_is_the_source() {
+        #[derive(Debug, thiserror::Error)]
+        #[error("the settings are unreadable")]
+        struct Unreadable(#[source] io::Error);
+
+        let unreadable = || Box::new(Unreadable(io::Error::other("refused")));
+
+        for error in [
+            WorkerError::Bootstrap(unreadable()),
+            WorkerError::RequestScope(unreadable()),
+        ] {
+            assert!(
+                error.to_string().ends_with(": the settings are unreadable"),
+                "{error}"
+            );
+            assert_eq!(error.source().expect("the cause").to_string(), "refused");
         }
     }
 

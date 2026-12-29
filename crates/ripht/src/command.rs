@@ -1,7 +1,7 @@
 //! Parse and execute standard `php` CLI command lines from Rust.
 //!
-//! Use [`Command::parse`] (or [`Command::parse_with_trace`] to also accept
-//! Ripht's `--trace` and `--trace-exclude` flags) to interpret OS arguments the
+//! Use [`Command::parse`] (or [`Command::parse_ripht_run`] to also accept
+//! Ripht's `--trace`, `--trace-exclude` and `--child-entry`) to interpret OS arguments the
 //! same way the `php` binary does — preserving raw OS bytes in script paths,
 //! inline code, and `$argv` entries.
 //!
@@ -63,8 +63,8 @@ use crate::execution::{
 pub struct Command {
     /// The PHP action to perform and the arguments passed to the PHP program.
     pub action: CommandAction,
-    /// Engine startup settings (`-c`, `-n`, `-d`, `-e`, `-a`, and `--trace`)
-    /// evaluated before PHP initializes.
+    /// Engine startup settings (`-c`, `-n`, `-d`, `-e`, `-a`, `--trace`, and
+    /// `--child-entry`) evaluated before PHP initializes.
     pub startup: CommandStartup,
     /// A script path that `php` checks for existence before running an action
     /// that does not execute it (such as `-f FILE -r CODE`, `--ini FILE`, or
@@ -89,18 +89,20 @@ impl Command {
         Self::parse_options(args, false)
     }
 
-    /// Parses a `php` command line while also accepting Ripht's launch-time
-    /// function-tracing flags (`--trace PATTERN` and `--trace-exclude PATTERN`).
+    /// Parses a `php` command line while also accepting Ripht's own options:
+    /// `--trace PATTERN`, `--trace-exclude PATTERN`, and
+    /// `--child-entry CLASS::METHOD`.
     ///
-    /// Trace options must appear before the PHP script or `-r` code; once the
-    /// PHP program starts, any later `--trace` arguments remain part of `$argv`.
+    /// They must appear before the PHP script or `-r` code; once the PHP
+    /// program starts, any later ones remain part of `$argv`.
     ///
     /// # Errors
     ///
     /// Returns [`CommandParseError`] on invalid PHP options, missing or non-UTF-8
-    /// trace patterns, `--trace-exclude` without any `--trace`, or trace flags
-    /// attached to a non-executing action such as `-v` or `-i`.
-    pub fn parse_with_trace(args: &[OsString]) -> Result<Self, CommandParseError> {
+    /// trace patterns, `--trace-exclude` without any `--trace`, trace flags
+    /// attached to a non-executing action such as `-v` or `-i`, or
+    /// `--child-entry` without a value.
+    pub fn parse_ripht_run(args: &[OsString]) -> Result<Self, CommandParseError> {
         Self::parse_options(args, true)
     }
 
@@ -108,9 +110,9 @@ impl Command {
     /// `do_cli`): the first `-h`, `-?`, `-i`, `-v`, `-m`, or invalid option ends
     /// the scan; modes and their conflicts follow `do_cli`; options end at the
     /// first non-option, a lone `-`, or `--`.
-    fn parse_options(args: &[OsString], trace_options: bool) -> Result<Self, CommandParseError> {
-        if has_server_flag(args) {
-            return Self::parse_server(args);
+    fn parse_options(args: &[OsString], ripht_options: bool) -> Result<Self, CommandParseError> {
+        if has_server_flag(args, ripht_options) {
+            return Self::parse_server(args, ripht_options);
         }
         let mut startup = CommandStartup::default();
         let mut scan = getopt::Getopt::new(args);
@@ -126,16 +128,20 @@ impl Command {
         let mut unsupported = None;
 
         loop {
-            if trace_options
+            if ripht_options
                 && let Some(token) = scan.peek()
-                && is_trace_option(token)
+                && (is_trace_option(token) || is_child_entry_option(token))
             {
-                match mode {
-                    // After the PHP program, trace options are its arguments.
-                    Mode::CliDirect => break,
-                    Mode::Standard if script_file.is_some() => break,
-                    Mode::Standard => {}
-                    _ => return Err(CommandParseError::UnsupportedTraceAction),
+                // After the PHP program, Ripht's options are its arguments.
+                if mode == Mode::CliDirect || (mode == Mode::Standard && script_file.is_some()) {
+                    break;
+                }
+                if let Some(entry) = take_child_entry(&mut scan)? {
+                    startup.child_entry = Some(entry);
+                    continue;
+                }
+                if mode != Mode::Standard {
+                    return Err(CommandParseError::UnsupportedTraceAction);
                 }
                 let mut index = scan.optind() - 1;
                 let start = index;
@@ -161,7 +167,8 @@ impl Command {
                 b'i' => return finish(CommandAction::Info, startup),
                 b'v' => return finish(CommandAction::Version, startup),
                 b'm' => return finish(CommandAction::Modules, startup),
-                b'C' | b'q' => {}
+                // php reads -t only with -S.
+                b'C' | b'q' | b't' => {}
                 b'e' => startup.extended_info = true,
                 b'a' => {
                     if !interactive {
@@ -266,6 +273,8 @@ impl Command {
                     Some(value) if value == "diff" => mode = Mode::Ini { diff: true },
                     Some(_) => param_error = Some("Unknown argument for --ini"),
                 },
+                // Without a trace option before it, -S has gone to `parse_server`.
+                b'S' => return Err(CommandParseError::UnsupportedTraceAction),
                 // php's main() still acts on a later -h, -v, -i, -m, or invalid
                 // option, so the refusal waits for the scan to end.
                 code => {
@@ -392,15 +401,24 @@ impl Command {
     /// php's development server (`do_cli_server`): `-S` names the address,
     /// `-t` the document root, `-q` quiets it, and the first operand is the
     /// router; `-c`, `-n` and `-d` configure the engine, and php-cli's other
-    /// options are ignored. `-h` and an invalid option still win in order, as
-    /// php's `main` reads them first.
-    fn parse_server(args: &[OsString]) -> Result<Self, CommandParseError> {
+    /// options are ignored. The first of `-h`, `-i`, `-m`, `-v` and an invalid
+    /// option wins, as php's `main` reads them before it starts the server.
+    fn parse_server(args: &[OsString], ripht_options: bool) -> Result<Self, CommandParseError> {
         let mut startup = CommandStartup::default();
         let mut scan = getopt::Getopt::new(args);
         let mut address = OsString::new();
         let mut document_root = None;
         let mut quiet = false;
         loop {
+            if ripht_options {
+                if scan.peek().is_some_and(|token| is_trace_option(token)) {
+                    return Err(CommandParseError::UnsupportedTraceAction);
+                }
+                if let Some(entry) = take_child_entry(&mut scan)? {
+                    startup.child_entry = Some(entry);
+                    continue;
+                }
+            }
             let (code, operand) = match scan.next() {
                 getopt::Scanned::End => break,
                 getopt::Scanned::Invalid(error) => return Err(CommandParseError::Option(error)),
@@ -419,6 +437,9 @@ impl Command {
                 b'd' => startup.directives.push(operand.unwrap_or_default()),
                 b'e' => startup.extended_info = true,
                 b'h' | b'?' => return finish(CommandAction::Help, startup),
+                b'i' => return finish(CommandAction::Info, startup),
+                b'v' => return finish(CommandAction::Version, startup),
+                b'm' => return finish(CommandAction::Modules, startup),
                 _ => {}
             }
         }
@@ -437,12 +458,18 @@ impl Command {
 
 /// Whether php's `main` would start the development server: an `-S` among
 /// the options.
-fn has_server_flag(args: &[OsString]) -> bool {
+fn has_server_flag(args: &[OsString], ripht_options: bool) -> bool {
     let mut scan = getopt::Getopt::new(args);
+    let mut names_program = false;
     loop {
+        if ripht_options && !names_program && matches!(take_child_entry(&mut scan), Ok(Some(_))) {
+            continue;
+        }
         match scan.next() {
             getopt::Scanned::Option { code: b'S', .. } => return true,
-            getopt::Scanned::Option { .. } => {}
+            getopt::Scanned::Option { code, .. } => {
+                names_program |= matches!(code, b'f' | b'r');
+            }
             getopt::Scanned::End | getopt::Scanned::Invalid(_) => return false,
         }
     }
@@ -482,6 +509,31 @@ fn is_trace_option(token: &OsStr) -> bool {
         || bytes.starts_with(b"--trace=")
         || bytes == b"--trace-exclude"
         || bytes.starts_with(b"--trace-exclude=")
+}
+
+const CHILD_ENTRY: &str = "--child-entry";
+
+fn is_child_entry_option(token: &OsStr) -> bool {
+    token
+        .as_encoded_bytes()
+        .strip_prefix(CHILD_ENTRY.as_bytes())
+        .is_some_and(|rest| rest.is_empty() || rest[0] == b'=')
+}
+
+/// The value of `--child-entry` when `scan` reads that option next.
+fn take_child_entry(scan: &mut getopt::Getopt<'_>) -> Result<Option<OsString>, CommandParseError> {
+    let Some(token) = scan.peek().filter(|token| is_child_entry_option(token)) else {
+        return Ok(None);
+    };
+    scan.skip(1);
+    if token != CHILD_ENTRY {
+        return Ok(Some(getopt::attached(token, CHILD_ENTRY.len() + 1)));
+    }
+    let entry = scan.peek().ok_or(CommandParseError::MissingOperand {
+        option: CHILD_ENTRY,
+    })?;
+    scan.skip(1);
+    Ok(Some(entry.clone()))
 }
 
 /// The option as php's usage writes it, for an option Ripht does not run.
@@ -526,6 +578,7 @@ fn finish(action: CommandAction, startup: CommandStartup) -> Result<Command, Com
 /// [`CommandAction::prepare`]. [`CommandAction::Help`] and
 /// [`CommandAction::Serve`] are handled by the caller instead.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum CommandAction {
     /// Execute a PHP script passed as a positional path or with `-f`.
     Script {
@@ -628,6 +681,7 @@ pub enum LineAction {
 /// [`execute_to_writer`](Self::execute_to_writer), or
 /// [`execute_to_stdout`](Self::execute_to_stdout).
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum PreparedCommand {
     /// A script file prepared as an [`ExecutionContext`].
     Script(ExecutionContext),
@@ -660,6 +714,7 @@ impl LintScripts {
         let mut messages = Vec::new();
         for path in self.paths {
             let command = CliRequest::new()
+                .without_ini_overrides()
                 .build_lint(PathBuf::from(&path))
                 .map_err(|_| ExecutionError::ScriptNotFound(PathBuf::from(path)))?;
             let result = lint(command)?;
@@ -725,9 +780,9 @@ impl fmt::Display for CommandExecutionError {
 impl Error for CommandExecutionError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Request(error) => Some(error),
-            Self::Execution(error) => Some(error),
-            Self::Output(error) | Self::Delivery { error, .. } => Some(error),
+            Self::Request(error) => error.source(),
+            Self::Execution(error) => error.source(),
+            Self::Output(error) | Self::Delivery { error, .. } => error.source(),
             Self::InvalidOperand | Self::UnsupportedAction => None,
         }
     }
@@ -747,7 +802,8 @@ impl CommandAction {
     /// valid UTF-8, or [`CommandExecutionError::UnsupportedAction`] for
     /// [`CommandAction::Help`] and [`CommandAction::Serve`].
     pub fn prepare(self) -> Result<PreparedCommand, CommandExecutionError> {
-        let request = CliRequest::new();
+        // `CommandStartup::sapi_config` holds php-cli's settings, below `-d`.
+        let request = CliRequest::new().without_ini_overrides();
         match self {
             Self::Script { path, arguments } => {
                 let request = request.args(program_bytes(arguments)?);
@@ -956,7 +1012,7 @@ impl PreparedCommand {
 
 /// Formats `php-cli`'s help text (`sapi/cli/php_cli.c` `php_cli_usage`,
 /// PHP License 3.01) for the linked PHP version, using `program` as the
-/// command name.
+/// command name. Leaves out `--repeat`, which Ripht refuses.
 #[must_use]
 pub fn usage(program: &str) -> String {
     let options = if ripht_php_sapi::PHP_VERSION_ID < 80500 {
@@ -1012,12 +1068,9 @@ const USAGE_OPTIONS: &str =
   --rz <name>      Show information about Zend extension <name>.
   --ri <name>      Show configuration for extension <name>.
 
-  --repeat <count> Repeat script execution <count> times.
-                   For internal purposes only.
-
 ";
 
-/// php-cli 8.4's options: `-z`, and no `--ini=diff` or `--repeat`.
+/// php-cli 8.4's options: `-z`, and no `--ini=diff`.
 const USAGE_OPTIONS_8_4: &str =
     "  -a               Run as interactive shell (requires readline extension)
   -c <path>|<file> Look for php.ini file in this directory
@@ -1119,6 +1172,7 @@ fn command_bytes(value: OsString) -> Result<Vec<u8>, CommandExecutionError> {
 
 /// The target of a PHP CLI reflection option.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ReflectionTarget {
     /// A PHP function (`--rf`).
     Function,
@@ -1135,14 +1189,19 @@ pub enum ReflectionTarget {
 /// PHP startup options parsed from a CLI command before initializing [`Engine`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 #[cfg_attr(feature = "serve", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct CommandStartup {
     /// How PHP should locate `php.ini` (`-c`, `-n`, or default search).
     pub ini: IniSelection,
     /// Ordered `-d` INI directives (preserving duplicates and original OS bytes).
     pub directives: Vec<OsString>,
     /// Launch-time `--trace` / `--trace-exclude` patterns parsed by
-    /// [`Command::parse_with_trace`].
+    /// [`Command::parse_ripht_run`].
     pub trace: Option<CommandTracePatterns>,
+    /// The `--child-entry` value parsed by [`Command::parse_ripht_run`], the
+    /// method that `ripht_process_run` children call. The host checks it and
+    /// passes it to `EngineProcess::child_boot` (feature `native`).
+    pub child_entry: Option<OsString>,
     /// Whether `-e` was passed to emit extended debugger/profiler information.
     pub extended_info: bool,
     /// Whether `-a` was passed to run PHP's interactive shell.
@@ -1160,8 +1219,9 @@ impl CommandStartup {
     /// default of `lib/php/extensions` relative to the directory above the
     /// executable's directory (for example, `<prefix>/lib/php/extensions` for
     /// `<prefix>/bin/ripht`), and applies `-c` / `-n` and each `-d` entry in
-    /// order. As `php-cli` does, PHP starts even if it can't read a `-d` entry,
-    /// and ignores every one after it.
+    /// order. As `php-cli` does, PHP starts even if it cannot read the value of a
+    /// `-d` entry, and ignores every one after it. It does not start if a name
+    /// holds anything but ASCII letters, digits, `_`, `.` and `-`.
     ///
     /// # Errors
     ///
@@ -1172,15 +1232,25 @@ impl CommandStartup {
         &self,
         php_binary: &Path,
     ) -> Result<ripht_php_sapi::SapiConfig, CommandConfigError> {
-        // php-cli flushes after every write.
-        let base = ripht_php_sapi::SapiConfig::new().ini_entry("implicit_flush", "1");
+        // php-cli's own settings (`HARDCODED_INI`), above php.ini and below `-d`.
+        let mut base = ripht_php_sapi::SapiConfig::new()
+            .ini_entry("implicit_flush", "1")
+            .ini_entry("max_execution_time", "0")
+            .ini_entry("max_input_time", "-1");
+        if ripht_php_sapi::PHP_VERSION_ID < 80500 {
+            base = base.ini_entry("register_argc_argv", "1");
+        }
 
         self.sapi_config_from(base, php_binary)
     }
 
     /// Builds a CLI [`SapiConfig`](ripht_php_sapi::SapiConfig) like
-    /// [`sapi_config`](Self::sapi_config), starting from `base`'s existing
-    /// settings while applying `-c` / `-n` and `-d` entries on top.
+    /// [`sapi_config`](Self::sapi_config), with `base`'s other settings kept and
+    /// `-c` / `-n` and `-d` entries applied on top.
+    ///
+    /// `php-cli`'s defaults replace those in `base`: its
+    /// [`ini_defaults`](ripht_php_sapi::SapiConfig::ini_defaults) and its
+    /// `display_errors` and `log_errors` entries are dropped.
     ///
     /// # Errors
     ///
@@ -1245,7 +1315,7 @@ impl CommandStartup {
 }
 
 /// `value` as `php -d` writes it into its INI text: in quotes unless it starts
-/// with a letter, a digit or a quote, so that `/logs/a~1` isn't an expression.
+/// with a letter, a digit or a quote, so that `/logs/a~1` is not an expression.
 pub(crate) fn define_value(value: &str) -> Cow<'_, str> {
     match value.bytes().next() {
         Some(first) if !first.is_ascii_alphanumeric() && !matches!(first, b'"' | b'\'') => {
@@ -1268,7 +1338,7 @@ fn executable_root() -> Option<PathBuf> {
     None
 }
 
-/// The `extension_dir` default for a release tarball or runtime bundle rooted
+/// The `extension_dir` default for a release tarball or PHP build rooted
 /// at `root`: its `lib/php/extensions`. The compiled-in one names the build
 /// machine's prefix. A canonical Windows root loses its `\\?\` prefix, which
 /// PHP cannot open.
@@ -1314,7 +1384,7 @@ impl fmt::Display for CommandConfigError {
 impl Error for CommandConfigError {}
 
 /// Function-tracing include and exclude patterns parsed by
-/// [`Command::parse_with_trace`].
+/// [`Command::parse_ripht_run`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serve", derive(serde::Serialize, serde::Deserialize))]
 pub struct CommandTracePatterns {
@@ -1341,6 +1411,7 @@ impl CommandTracePatterns {
 /// How PHP locates `php.ini` files at startup (`-c`, `-n`, or default search).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 #[cfg_attr(feature = "serve", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub enum IniSelection {
     /// Use PHP's standard `php.ini` search rules.
     #[default]
@@ -1352,7 +1423,7 @@ pub enum IniSelection {
     Path(OsString),
 }
 
-/// Error returned when [`Command::parse`] or [`Command::parse_with_trace`]
+/// Error returned when [`Command::parse`] or [`Command::parse_ripht_run`]
 /// rejects a CLI argument list.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -1363,9 +1434,9 @@ pub enum CommandParseError {
     /// Conflicting or repeated PHP CLI modes (for example,
     /// `"You can use -f only once."`), matching `php`'s diagnostic text.
     Parameter(&'static str),
-    /// A `--trace` or `--trace-exclude` flag was not followed by a pattern.
+    /// One of Ripht's options was not followed by its value.
     MissingOperand {
-        /// The trace flag name (`"--trace"` or `"--trace-exclude"`).
+        /// `"--trace"`, `"--trace-exclude"` or `"--child-entry"`.
         option: &'static str,
     },
     /// An option that stock `php` recognizes (such as `--repeat`), which this

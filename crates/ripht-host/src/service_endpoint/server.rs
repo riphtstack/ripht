@@ -348,7 +348,7 @@ impl fmt::Display for EndpointError {
 impl std::error::Error for EndpointError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Bind(error) | Self::Address(error) => Some(error),
+            Self::Bind(error) | Self::Address(error) => error.source(),
             Self::Random(_) | Self::ObserverLimit { .. } | Self::RunIdMismatch { .. } => None,
         }
     }

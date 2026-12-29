@@ -49,5 +49,5 @@ if ($_FILES !== []) {
     }
 }
 
-echo json_encode($response, JSON_PRETTY_PRINT);
+echo json_encode($response, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR);
 

@@ -50,5 +50,5 @@ if ($code !== 204 && $code !== 304) {
         'requested_code' => $code,
         'method' => $method,
         'actual_code' => http_response_code(),
-    ], JSON_PRETTY_PRINT);
+    ], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR);
 }

@@ -1,0 +1,11 @@
+Package a PHP application directory
+
+Usage: ripht app pack [OPTIONS] --output <FILE> <APP>
+
+Arguments:
+  <APP>  Application directory to package
+
+Options:
+      --output <FILE>      Destination archive. It must not already exist
+      --entrypoint <PATH>  PHP entrypoint relative to APP [default: public/index.php]
+  -h, --help               Print help

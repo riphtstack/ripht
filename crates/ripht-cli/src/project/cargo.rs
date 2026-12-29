@@ -253,10 +253,10 @@ fn target_features(flags: &[String]) -> Vec<&str> {
 
 /// Why adding crt-static to the Windows target's rustflags in `workspace` would
 /// change what Cargo builds with, when it would. Cargo reads `.cargo/config.toml`
-/// from `directory` and each folder above it, then from `cargo_home`, and takes
+/// from `directory` and each one above it, then from `cargo_home`, and takes
 /// rustflags from the first source set: target rustflags, joined across files,
 /// before `build.rustflags`. So the first target rustflags would silently drop a
-/// `build.rustflags`, and a string written in another file can't join the list
+/// `build.rustflags`, and a string written in another file cannot join the list
 /// written here.
 #[cfg(any(windows, test))]
 pub(crate) fn crt_static_conflict(
@@ -273,14 +273,14 @@ pub(crate) fn crt_static_conflict(
         std::env::var_os("CARGO_BUILD_RUSTFLAGS").map(|_| "CARGO_BUILD_RUSTFLAGS".to_owned());
     let mut targeted = has_target_rustflags(&original);
     let mut seen = std::collections::BTreeSet::from([own.clone()]);
-    let folders = directory
+    let directories = directory
         .ancestors()
         .chain(workspace.ancestors())
-        .map(|folder| folder.join(".cargo"))
+        .map(|directory| directory.join(".cargo"))
         .chain(cargo_home.map(Path::to_path_buf));
-    for folder in folders {
+    for directory in directories {
         for name in ["config", "config.toml"] {
-            let path = folder.join(name);
+            let path = directory.join(name);
             if !seen.insert(path.clone()) {
                 continue;
             }
@@ -292,7 +292,7 @@ pub(crate) fn crt_static_conflict(
             let config = text.parse::<DocumentMut>().map_err(io::Error::other)?;
             if windows_rustflags(&config).is_some_and(Item::is_str) {
                 return Ok(Some(format!(
-                    "{} sets [target.{WINDOWS_TARGET}] rustflags as a string, which Cargo can't join with the list ripht use writes. Write them as a list there.",
+                    "{} sets [target.{WINDOWS_TARGET}] rustflags as a string, which Cargo cannot merge with `ripht use`. Write them as an array instead.",
                     path.display()
                 )));
             }

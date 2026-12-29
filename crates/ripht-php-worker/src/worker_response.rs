@@ -779,7 +779,7 @@ fn worker_message(message: ExecutionMessage) -> WorkerExecutionMessage {
 pub enum WorkerResponseError {
     /// The response writer failed outside protocol serialization.
     #[error("worker response writer failed: {0}")]
-    Io(#[source] std::io::Error),
+    Io(std::io::Error),
     /// An earlier write on this session failed, so nothing more is written.
     #[error("an earlier write on this worker response session failed")]
     SessionFailed,

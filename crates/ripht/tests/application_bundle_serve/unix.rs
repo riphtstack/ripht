@@ -14,7 +14,7 @@ use ripht_build::{
 };
 use tempfile::TempDir;
 
-use super::support::serve_fixture::{PHP_VERSION, request, stop, write_runtime_bundle};
+use super::support::serve_fixture::{PHP_VERSION, request, stop, write_php_build};
 
 const ENTRYPOINT: &str = "public/index.php";
 const LIMITS: ApplicationBundleLimits = ApplicationBundleLimits {
@@ -65,7 +65,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
 
     cache.ensure_valid(extracted.id(), bundle.manifest())?;
 
-    let fingerprint = write_runtime_bundle(&runtime_root, &std::env::current_exe()?)?;
+    let fingerprint = write_php_build(&runtime_root, &std::env::current_exe()?)?;
     let runtime = RuntimeIdentity::new(PHP_VERSION, fingerprint)?;
     let application = ripht::advanced::app::plan(
         App::discover(extracted.root())?,
@@ -93,7 +93,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     serve_expecting(application, &runtime_root, ini_extensions).await
 }
 
-/// Serves `application` from the runtime bundle at `runtime_root` and expects
+/// Serves `application` from the PHP build at `runtime_root` and expects
 /// the entrypoint to report `extension_dir` as `extension_dir`.
 async fn serve_expecting(
     application: ApplicationPlan,

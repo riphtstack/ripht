@@ -30,5 +30,5 @@ if ($type === '301') {
     echo 'External redirect';
 } else {
     header('Content-Type: application/json');
-    echo json_encode(['status' => 'no redirect']);
+    echo json_encode(['status' => 'no redirect'], JSON_THROW_ON_ERROR);
 }

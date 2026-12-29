@@ -313,6 +313,15 @@ impl EngineProcess {
         signals::ANNOUNCE_FORCED_EXIT.store(announce, std::sync::atomic::Ordering::Release);
     }
 
+    /// Sets the function a forced signal exit calls first, on Ripht's signal
+    /// thread, for example to give the terminal back. The first one set stays.
+    ///
+    /// PHP may still run on its own thread. The process ends once `run` returns.
+    #[cfg(unix)]
+    pub fn before_forced_exit(&self, run: fn()) {
+        let _ = signals::BEFORE_FORCED_EXIT.set(run);
+    }
+
     /// Installs Unix `SIGINT` and `SIGTERM` observation with a custom
     /// cooperative `stop_bound` before forced exit.
     ///
@@ -558,8 +567,9 @@ impl ChildBoot {
             if file.as_os_str().is_empty() || file.as_os_str().as_encoded_bytes().contains(&0) {
                 return Err(invalid("empty path or embedded NUL"));
             }
-            let absolute =
-                std::path::absolute(root.join(&*file)).map_err(|e| invalid(&e.to_string()))?;
+            let absolute = std::path::absolute(root.join(&*file)).map_err(|error| {
+                invalid(&format!("no absolute path for {}: {error}", file.display()))
+            })?;
             *file = ripht_php_sapi::php_path(&absolute).into_owned();
             if linked && !file.is_file() {
                 return Err(invalid(&format!("{} is not a file", file.display())));
@@ -682,9 +692,9 @@ impl fmt::Display for EngineProcessError {
 impl Error for EngineProcessError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Secret(error) => Some(error),
-            Self::Engine(error) => Some(error),
-            Self::Signals(error) => Some(error),
+            Self::Secret(error) => error.source(),
+            Self::Engine(error) => error.source(),
+            Self::Signals(error) => error.source(),
             _ => None,
         }
     }

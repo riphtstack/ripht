@@ -171,7 +171,7 @@
 //! session token, while sibling root Fibers start unbound:
 //!
 //! ```rust,no_run
-//! use ripht_php_sapi::native::{self, PhpValue};
+//! use ripht_php_sapi::native::{self, PhpException, PhpValue};
 //! use ripht_php_sapi::{Engine, SapiConfig};
 //!
 //! Engine::configure(
@@ -187,14 +187,14 @@
 //! ) {
 //!     // SAFETY: PHP supplies valid pointers for the duration of this native call.
 //!     unsafe {
-//!         let _ = native::invoke(execute_data, return_value, PhpValue::Null, |call| {
+//!         let _ = native::invoke(execute_data, return_value, |call| {
 //!             let session = call
 //!                 .begin_trace_session()
-//!                 .map_err(|_| native::NativeError::Panic)?;
+//!                 .map_err(|error| PhpException::error(error.to_string()))?;
 //!             // ... execute the request's PHP work ...
 //!             let trace = call
 //!                 .finish_trace_session(session)
-//!                 .map_err(|_| native::NativeError::Panic)?;
+//!                 .map_err(|error| PhpException::error(error.to_string()))?;
 //!             Ok(PhpValue::Int(trace.calls() as i64))
 //!         });
 //!     }
@@ -253,6 +253,9 @@ pub use sapi::{
 
 #[doc(hidden)]
 pub use sapi::php_path;
+#[cfg(unix)]
+#[doc(hidden)]
+pub use sapi::signal_action;
 
 pub use execution::{
     AbortReason, ExecutionContext, ExecutionControl, ExecutionHooks,

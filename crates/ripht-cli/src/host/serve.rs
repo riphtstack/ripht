@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use ripht::advanced::extension::SignalStop;
-use ripht::advanced::serve::{RollSignal, StopSignal, StopSignals};
+use ripht::advanced::serve::{ServerSignal, ServerSignals, StopSignal};
 use ripht::extension::RegisteredExtensions;
 use ripht::process::ObservedSignal;
 use ripht::{HostControl, RollRequest, ServeError, ServeErrorKind, ShutdownRequest, TracePatterns};
@@ -17,8 +17,8 @@ use super::request_log;
 use super::stderr_log::StderrLog;
 use super::{
     application_problem, application_resolver_config, application_server, composer_problem,
-    elapsed_millis, ensure_child_autoload, ensure_child_ini_fits, host_pool_config,
-    load_current_build, load_leased_build, resolve_config, serve_problem,
+    elapsed_millis, ensure_child_autoload, ensure_child_ini_fits, host_pool_config, load_build,
+    load_current_build, resolve_config, serve_problem, unknown_variable_warning, unknown_variables,
 };
 use crate::handoff::LeasedBuild;
 use crate::locations::{home_problem, served_store_path, settings_problem};
@@ -36,20 +36,27 @@ impl std::fmt::Display for ServeErrorRendered {
 
 impl Error for ServeErrorRendered {}
 
-fn init_logging(
-    log_format: LogFormat,
-    log_level: Option<&str>,
-) -> Result<StderrLog, Box<dyn Error>> {
+/// What to log: `--log-level`, else `RUST_LOG`, else `info`.
+fn log_filter(log_level: Option<&str>) -> Result<EnvFilter, Box<Problem>> {
+    let filter = match (log_level, std::env::var("RUST_LOG")) {
+        (Some(level), _) => EnvFilter::try_new(level).map_err(|error| error.to_string()),
+        (None, Ok(level)) => EnvFilter::try_new(level).map_err(|error| error.to_string()),
+        (None, Err(std::env::VarError::NotPresent)) => Ok(EnvFilter::new("info")),
+        (None, Err(error)) => Err(error.to_string()),
+    };
+    filter.map_err(|error| Box::new(logging_problem().debug(error)))
+}
+
+fn logging_problem() -> Problem {
+    Problem::reported(
+        CliProblemCode::LoggingInvalid,
+        "Check --log-level or RUST_LOG.",
+    )
+}
+
+fn init_logging(log_format: LogFormat, filter: EnvFilter) -> Result<StderrLog, Box<dyn Error>> {
     let stderr_is_terminal = std::io::stderr().is_terminal();
     let format = resolve_log_format(log_format, stderr_is_terminal);
-    let filter = match log_level {
-        Some(level) => parse_log_filter(level)?,
-        None => match std::env::var("RUST_LOG") {
-            Ok(level) => parse_log_filter(&level)?,
-            Err(std::env::VarError::NotPresent) => EnvFilter::new("info"),
-            Err(error) => return Err(std::io::Error::other(error.to_string()).into()),
-        },
-    };
 
     let log = StderrLog::start()?;
     // The subscriber reports its own errors with `eprintln!`, which waits for
@@ -79,11 +86,6 @@ fn init_logging(
     Ok(log)
 }
 
-fn parse_log_filter(value: &str) -> Result<EnvFilter, std::io::Error> {
-    EnvFilter::try_new(value)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string()))
-}
-
 fn resolve_log_format(format: LogFormat, stderr_is_terminal: bool) -> LogFormat {
     match format {
         LogFormat::Auto if stderr_is_terminal => LogFormat::Compact,
@@ -98,13 +100,12 @@ pub(crate) fn run(
     extensions: &RegisteredExtensions,
     build: Option<&LeasedBuild>,
 ) -> Result<ExitCode, Box<dyn Error>> {
-    let _log = init_logging(args.log_format, args.log_level.as_deref()).map_err(|error| {
-        Problem::reported(
-            CliProblemCode::LoggingInvalid,
-            "Check --log-level or RUST_LOG.",
-        )
-        .debug(error)
-    })?;
+    let filter = match log_filter(args.log_level.as_deref()) {
+        Ok(filter) => filter,
+        Err(problem) => return Err(log_failed_start(&args, *problem)),
+    };
+    let _log =
+        init_logging(args.log_format, filter).map_err(|error| logging_problem().debug(error))?;
 
     match run_serve(args, config_file, extensions, build) {
         Ok(None) => Ok(ExitCode::SUCCESS),
@@ -113,18 +114,34 @@ pub(crate) fn run(
         // Interrupted while its workers started: Windows has no signal to end by.
         #[cfg(windows)]
         Ok(Some(_)) => Ok(ExitCode::SUCCESS),
-        Err(error) => {
-            tracing::error!(
-                target: "ripht::server",
-                event = "server.error",
-                error_code = "serve_failed",
-                reason_code = error.code(),
-                error = %error.log_message(),
-                "ripht serve failed"
-            );
-            Err(Box::new(ServeErrorRendered))
-        }
+        Err(error) => Err(log_failure(error)),
     }
+}
+
+/// Logs `problem`, which came up before the log of `ripht serve` started, in the
+/// format `args` asks for. Returns what is left for `main` to report.
+pub(crate) fn log_failed_start(args: &ServeArgs, problem: Problem) -> Box<dyn Error> {
+    let filter = log_filter(args.log_level.as_deref()).unwrap_or_else(|_| EnvFilter::new("info"));
+    let Ok(_log) = init_logging(args.log_format, filter) else {
+        return Box::new(problem);
+    };
+    log_failure(Box::new(problem))
+}
+
+fn log_failure(error: Box<Problem>) -> Box<dyn Error> {
+    // The log level leaves this error out, so `main` prints it.
+    if !tracing::enabled!(target: "ripht::server", tracing::Level::ERROR) {
+        return error;
+    }
+    tracing::error!(
+        target: "ripht::server",
+        event = "server.error",
+        error_code = CliProblemCode::ServeFailed.as_str(),
+        reason_code = error.code(),
+        error = %error.log_message(),
+        "ripht serve failed"
+    );
+    Box::new(ServeErrorRendered)
 }
 
 fn run_serve(
@@ -140,12 +157,22 @@ fn run_serve(
         .map_err(|error| Box::new(application_problem(&args.app, &error)))?;
     let config = resolve_config(&app, config_file, args.config_overrides())
         .map_err(|error| Box::new(settings_problem(error.as_ref())))?;
+    for variable in unknown_variables(&config) {
+        tracing::warn!(
+            target: "ripht::server",
+            event = "server.variable_unknown",
+            variable = %variable,
+            "{}",
+            unknown_variable_warning(&variable)
+        );
+    }
     // The bundle holds the generation's lease, so it must stay in scope until
     // the server has stopped.
     let bundle = match build {
-        Some(build) => load_leased_build(build),
+        Some(build) => load_build(build.store(), build.build_id(), &config),
         None => load_current_build(
             &served_store_path(&config).map_err(|error| Box::new(home_problem(&error)))?,
+            &config,
         ),
     }?;
     tracing::info!(
@@ -197,14 +224,8 @@ fn run_serve(
     if let Some(entry) = args.child_entry.as_deref() {
         ensure_child_autoload(&app, entry)?;
         server = server.child_entry(entry);
+        ensure_child_ini_fits(&server, build, &config, &bundle)?;
     }
-    ensure_child_ini_fits(
-        &app,
-        &server,
-        build,
-        bundle.metadata().php_version(),
-        args.child_entry.as_deref(),
-    )?;
     let traced = !config.trace_includes().is_empty() || !config.trace_excludes().is_empty();
     server = server.function_tracing(traced);
     if traced {
@@ -232,8 +253,7 @@ fn run_serve(
                 &error,
             ))
         };
-        let mut signals = StopSignals::new().map_err(signal_error)?;
-        let mut roll = RollSignal::new().map_err(signal_error)?;
+        let mut signals = ServerSignals::listen().map_err(signal_error)?;
 
         // Marks the start of worker startup: on macOS a worker binary new to the
         // machine is assessed on its first run, so the gap to `server.ready` can
@@ -246,22 +266,28 @@ fn run_serve(
             "ripht starting {} worker(s)",
             workers.get()
         );
-        let (cancel_start, cancelled) = tokio::sync::watch::channel(false);
-        let startup = server.start_with_cancellation(cancelled);
+        let (cancel_start, canceled) = tokio::sync::watch::channel(false);
+        let startup = server.start_with_cancellation(canceled);
         tokio::pin!(startup);
-        let startup_error =
-            |error: ServeError| Box::new(serve_problem(&error, bundle.metadata().php_version()));
+        let startup_error = |error: ServeError| Box::new(serve_problem(&error, &config, &bundle));
+        let mut reload_once_started = false;
         let mut server = 'startup: {
-            let signal = tokio::select! {
-                biased;
-                signal = signals.recv() => match signal {
-                    StopSignal::Interrupt => ObservedSignal::Interrupt,
-                    #[cfg(unix)]
-                    StopSignal::Terminate => ObservedSignal::Terminate,
-                    #[cfg(windows)]
-                    StopSignal::Close => ObservedSignal::Interrupt,
-                },
-                result = &mut startup => break 'startup result.map_err(startup_error)?,
+            let stop = loop {
+                tokio::select! {
+                    biased;
+                    signal = signals.next() => match signal {
+                        ServerSignal::Stop(stop) => break stop,
+                        ServerSignal::Reload => reload_once_started = true,
+                    },
+                    result = &mut startup => break 'startup result.map_err(startup_error)?,
+                }
+            };
+            let signal = match stop {
+                #[cfg(unix)]
+                StopSignal::Terminate | StopSignal::TerminalClosed => ObservedSignal::Terminate,
+                #[cfg(windows)]
+                StopSignal::TerminalClosed => ObservedSignal::Interrupt,
+                StopSignal::Interrupt => ObservedSignal::Interrupt,
             };
             let stop = SignalStop {
                 signal,
@@ -295,6 +321,9 @@ fn run_serve(
             duration_ms = elapsed_millis(started.elapsed()),
             "ripht listening on {local_address}"
         );
+        if reload_once_started {
+            roll_workers_in_background(&control);
+        }
         let completion = server.wait();
         tokio::pin!(completion);
         let outcome = 'serve: {
@@ -302,8 +331,10 @@ fn run_serve(
                 tokio::select! {
                     biased;
                     result = &mut completion => break 'serve result,
-                    signal = signals.recv() => break signal,
-                    () = roll.recv() => roll_workers_in_background(&control),
+                    signal = signals.next() => match signal {
+                        ServerSignal::Stop(signal) => break signal,
+                        ServerSignal::Reload => roll_workers_in_background(&control),
+                    },
                 }
             };
 
@@ -322,7 +353,7 @@ fn run_serve(
             tokio::select! {
                 biased;
                 result = &mut completion => break 'serve result,
-                _ = signals.recv() => {}
+                () = signals.second_stop(signal) => {}
             }
             let forced = ShutdownRequest::forced(Some("second server signal".to_owned()));
             let snapshot = control.request_shutdown(forced).await.map_err(stop_error)?;
@@ -336,8 +367,7 @@ fn run_serve(
         };
         let _ = stop_log.send(());
         let _ = request_log.await;
-        let outcome = outcome
-            .map_err(|error| Box::new(serve_problem(&error, bundle.metadata().php_version())))?;
+        let outcome = outcome.map_err(|error| Box::new(serve_problem(&error, &config, &bundle)))?;
 
         let abandoned = outcome.abandoned_request_ids.len();
         if abandoned != 0 {
@@ -397,11 +427,5 @@ mod tests {
             resolve_log_format(LogFormat::Json, true),
             LogFormat::Json
         ));
-    }
-
-    #[test]
-    fn log_level_rejects_invalid_filter_directives() {
-        assert!(parse_log_filter("ripht::access=info").is_ok());
-        assert!(parse_log_filter("ripht::access=not-a-level").is_err());
     }
 }

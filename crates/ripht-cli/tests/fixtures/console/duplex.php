@@ -7,6 +7,7 @@ declare(strict_types=1);
  * length-prefixed frame, and collect every frame the handler sends until it closes its end. Only the
  * `ripht_*` natives are used, so the fixtures need neither Composer nor the PHP runtime library.
  */
+require_once __DIR__ . '/frames.php';
 
 const CONSOLE_DEADLINE_S = 10.0;
 
@@ -23,13 +24,8 @@ function consoleExchange(string $config): array
     }
 
     $handle = $open['handle'];
-    $frame = pack('N', strlen($config)) . $config;
-    while ($frame !== '') {
-        $written = ripht_fd_write($handle, $frame);
-        if (($written['ok'] ?? false) !== true) {
-            return ['open' => $open, 'frames' => [], 'eof' => false];
-        }
-        $frame = substr($frame, $written['written']);
+    if (!writeFrame($handle, $config)) {
+        return ['open' => $open, 'frames' => [], 'eof' => false];
     }
 
     ripht_fd_arm($handle, true, false);

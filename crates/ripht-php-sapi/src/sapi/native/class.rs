@@ -595,10 +595,8 @@ mod tests {
         arg_info: &'static [ArgInfo],
     ) -> OwnedFunction {
         // SAFETY: both tables are statics built by `ArgInfo` constructors.
-        unsafe {
-            OwnedFunction::throwing(name, arg_info, 0, |_| Ok(PhpValue::Null))
-        }
-        .expect("a valid owned function")
+        unsafe { OwnedFunction::new(name, arg_info, 0, |_| Ok(PhpValue::Null)) }
+            .expect("a valid owned function")
     }
 
     fn owned_reason(class: Result<OwnedClass, SapiError>) -> &'static str {

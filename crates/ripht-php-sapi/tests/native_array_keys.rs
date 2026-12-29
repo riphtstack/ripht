@@ -33,7 +33,7 @@ fn array_keys_are_the_ones_php_uses() {
     // SAFETY: the table is a static whose only row comes from
     // `ArgInfo::return_type`.
     let make_array = unsafe {
-        OwnedFunction::new(c"make_array", &NO_ARGS, 0, PhpValue::Null, |_| {
+        OwnedFunction::new(c"make_array", &NO_ARGS, 0, |_| {
             Ok(PhpValue::assoc([
                 ("42", PhpValue::from("a")),
                 ("-7", PhpValue::from("b")),
@@ -48,18 +48,12 @@ fn array_keys_are_the_ones_php_uses() {
     .expect("make_array builds");
     // SAFETY: as above.
     let make_signed_array = unsafe {
-        OwnedFunction::new(
-            c"make_signed_array",
-            &NO_ARGS,
-            0,
-            PhpValue::Null,
-            |_| {
-                Ok(PhpValue::assoc([
-                    (-1, PhpValue::from("c")),
-                    (i64::MIN, PhpValue::from("d")),
-                ]))
-            },
-        )
+        OwnedFunction::new(c"make_signed_array", &NO_ARGS, 0, |_| {
+            Ok(PhpValue::assoc([
+                (-1, PhpValue::from("c")),
+                (i64::MIN, PhpValue::from("d")),
+            ]))
+        })
     }
     .expect("make_signed_array builds");
     let keys = Arc::new(Mutex::new(Vec::new()));
@@ -68,25 +62,19 @@ fn array_keys_are_the_ones_php_uses() {
     // `ArgInfo::return_type` and whose second comes from `ArgInfo::required`
     // with a static C-string literal name.
     let read_array = unsafe {
-        OwnedFunction::new(
-            c"read_array",
-            &ONE_ARRAY,
-            1,
-            PhpValue::Null,
-            move |call| {
-                if let PhpValue::Array(entries) = call
-                    .arg_value(1)?
-                    .owned_value()?
-                {
-                    *read_keys.lock().unwrap() = entries
-                        .into_iter()
-                        .map(|(key, _)| key)
-                        .collect();
-                }
+        OwnedFunction::new(c"read_array", &ONE_ARRAY, 1, move |call| {
+            if let PhpValue::Array(entries) = call
+                .arg_value(1)?
+                .owned_value()?
+            {
+                *read_keys.lock().unwrap() = entries
+                    .into_iter()
+                    .map(|(key, _)| key)
+                    .collect();
+            }
 
-                Ok(PhpValue::Null)
-            },
-        )
+            Ok(PhpValue::Null)
+        })
     }
     .expect("read_array builds");
     Registrations::new()

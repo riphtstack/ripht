@@ -179,7 +179,7 @@ GET /hello 200 532 µs
 
 A served trace stores each function name once, in `trace.names`, and its nodes point at them by index; an in-process trace's nodes carry the name directly. The stream starts at the moment you subscribe and holds a bounded number of facts: a subscriber that falls behind gets `Lagged` with how many it missed, and the loop keeps going.
 
-`control().snapshot()` returns the workers and the queue at one moment, for a status page.
+`control().snapshot()` returns the workers and the queue at one moment, for a status page. A worker in the state `retrying` failed to start and is started again after a pause; `prespawned_children` is the number of PHP children a worker had ready when its pool first filled.
 
 ## Trace from the terminal (`ripht run`)
 
@@ -226,9 +226,9 @@ For `ripht serve`, `--trace` replaces any resolved `[serve.trace] include` list,
 
 ## Access logs
 
-`ripht serve` logs one `ripht::access` event (`event="request.completed"`) per finished request on stderr at `INFO`, with the query string removed from `path`. Requests that finish while the server stops are logged too. A client that disconnects before receiving a response is logged with status 499 and outcome `client_closed`. With `--trace` or `[serve.trace]`, it emits one `ripht::trace` event (`event="request.traced"`) immediately before with the same `request_id`, indenting nested calls two spaces per level and showing up to 200 calls.
+`ripht serve` logs one `ripht::access` event (`event="request.completed"`) per finished request on stderr at `INFO`, with the query string removed from `path`. Requests that finish while the server stops are logged too. A client that disconnects before receiving a response is logged with status 499 and outcome `client_closed`. A request ended by the server (when shutdown grace time expires or because the client stopped reading) has outcome `canceled` and the status that was sent, or `503` if headers were not sent yet. When a PHP response can't be sent, the warning `response.refused` names the request with `request_id`. With `--trace` or `[serve.trace]`, it emits one `ripht::trace` event (`event="request.traced"`) immediately before with the same `request_id`, indenting nested calls two spaces per level and showing up to 200 calls.
 
-`--log-format auto` (the default) uses compact output on a terminal and JSON otherwise. Pass `--log-level info,ripht::access=off` to hide per-request lines.
+`--log-format auto` (the default) uses compact output on a terminal and JSON otherwise. Pass `--log-level info,ripht::access=off` to hide per-request lines. When whatever reads stderr falls behind, up to 4 MiB of lines wait. Lines beyond that are dropped, and a `server.log_lines_lost` warning says how many.
 
 Compact output from `crates/ripht/examples/php/trace` with `--trace 'PDO*'`:
 

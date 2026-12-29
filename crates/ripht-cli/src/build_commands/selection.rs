@@ -11,6 +11,8 @@
 //! - **`ripht remove <NAME>`** refuses to remove a build pinned by the current
 //!   project or set as the global default.
 
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs::File;
 use std::io::{self, Read};
@@ -23,16 +25,19 @@ use ripht::PhpBuild;
 use ripht::advanced::build::{BuildLease, PhpRelease};
 use ripht::build::{BuildId, BuildName, BuildSelection};
 use ripht::config::PhpSelection;
+use ripht::execution::PHP_VERSION;
 use ripht::runtime::RuntimeProfile;
+use ripht_runtime_manifest::{PHP_SECURITY_FLOOR, resolve_build_name};
 use toml_edit::Item;
 
 use super::{RemovedBuildReport, Session, StoreError};
-use crate::host::php_build_problem;
-use crate::locations::uses_global_build_store;
-use crate::problem::{CliProblemCode, Problem, ProblemCode, Source};
+use crate::locations::store_without_option;
+use crate::made_by::php_branch;
+use crate::problem::{CliProblemCode, Problem, ProblemCode, Source, shell_text};
 use crate::project::{
     cargo, lock_project, project_document, project_file, project_target, set_project_build,
 };
+use crate::unusable_build::{UnusableBuild, store_from_option, use_by_default, use_here};
 
 impl Session {
     pub(super) fn ensure_project_selection(&self) -> Result<(), Box<dyn Error>> {
@@ -60,27 +65,34 @@ impl Session {
             return self.show_build();
         };
         let name = self.parse_name(requested)?;
-        let lease = match self.store.lease_named(&name) {
-            Ok(lease) if let Some(older) = crate::bundled::made_by_older_ripht(lease.path()) => {
-                drop(lease);
-                if !self.install_requested_php(requested)? {
-                    let extra: &[&str] = if global { &["--global"] } else { &[] };
-                    let problem = Problem::other_ripht_build(&older, extra)
-                        .expect("an older build's schema error");
-                    return Err(self.problem(None, problem));
-                }
-                self.store
-                    .lease_named(&name)
-                    .map_err(|error| self.fail(&error))?
-            }
-            Ok(lease) => lease,
-            Err(StoreError::BuildNotFound { .. }) if self.install_requested_php(requested)? => self
-                .store
-                .lease_named(&name)
-                .map_err(|error| self.fail(&error))?,
-            Err(error) => return Err(self.fail(&error)),
+        let build = match self.lease_usable(&name) {
+            Ok(build) => build,
+            Err(
+                UnusableBuild::NotInstalled { .. }
+                | UnusableBuild::MadeByOlderRipht { .. }
+                | UnusableBuild::Damaged(_),
+            ) if self.install_requested_php(requested)? => self
+                .lease_usable(&name)
+                .map_err(|unusable| self.unusable(&name, unusable))?,
+            Err(unusable) => return Err(self.unusable(&name, unusable)),
         };
-        self.select_build(&name, &lease, global)
+        self.select_build(&name, &build, global)
+    }
+
+    /// Leases the build `name` once its files are checked.
+    pub(super) fn lease_usable(
+        &self,
+        name: &BuildName,
+    ) -> Result<(BuildLease, PhpBuild), UnusableBuild> {
+        let store = self.store.root();
+        let lease = self
+            .store
+            .lease_named(name)
+            .map_err(|error| UnusableBuild::from_store(store, &error))?;
+        UnusableBuild::ensure_made_by_this_ripht(store, lease.path())?;
+        let build = PhpBuild::open(lease.path())
+            .map_err(|error| UnusableBuild::from_build(store, &error))?;
+        Ok((lease, build))
     }
 
     pub(super) fn select_installed_build(
@@ -88,29 +100,22 @@ impl Session {
         name: &BuildName,
         expected: &BuildId,
     ) -> Result<(), Box<dyn Error>> {
-        let lease = self
-            .store
-            .lease_named(name)
-            .map_err(|error| self.fail(&error))?;
-        if lease.build_id() != expected {
+        let build = self
+            .lease_usable(name)
+            .map_err(|unusable| self.unusable(name, unusable))?;
+        if build.0.build_id() != expected {
             return Err(self.fail(&StoreError::BuildChanged { name: name.clone() }));
         }
-        self.select_build(name, &lease, false)
+        self.select_build(name, &build, false)
     }
 
     fn select_build(
         &self,
         name: &BuildName,
-        lease: &BuildLease,
+        (lease, build): &(BuildLease, PhpBuild),
         global: bool,
     ) -> Result<(), Box<dyn Error>> {
-        let bundle = PhpBuild::open(lease.path()).map_err(|error| {
-            self.problem(
-                None,
-                php_build_problem(&error).with_code(CliProblemCode::BuildLoadFailed),
-            )
-        })?;
-        let version = bundle.metadata().php_version();
+        let version = build.metadata().php_version();
         probe_worker(lease, version)
             .map_err(|error| self.problem(Some(crate::problem::ProblemPhase::Probe), *error))?;
         let project = if global {
@@ -148,7 +153,7 @@ impl Session {
             default
         } else {
             Some(
-                self.store
+                self.store_to_change()
                     .select_named(name, lease.build_id())
                     .map_err(|error| self.fail(&error))?,
             )
@@ -164,6 +169,7 @@ impl Session {
                 SelectionSource::Global
             },
             default.as_ref(),
+            true,
         )
     }
 
@@ -175,27 +181,32 @@ impl Session {
             let (document, _) = project_document(&target).map_err(|error| self.project_error(&file, error))?;
             if let Some(pin) = document.get("php").and_then(Item::as_table_like)
                 .and_then(|php| php.get("build")).and_then(Item::as_str)
-                && self.is_pinned_by_project(pin, &name)? {
-                return Err(self.error(CliProblemCode::BuildInUse, None, format!("PHP build {name} is pinned in {}. Select another build here with `ripht use <name>`.", file.display())));
+                && is_pinned(&self.store.named_builds().map_err(|error| self.fail(&error))?, pin, &name) {
+                let config = self.config.as_ref().expect("project session");
+                let problem = Problem::reported(
+                    CliProblemCode::BuildInUse,
+                    format!("PHP build {name} is pinned in {}. Select another build there before removing it.", file.display()),
+                );
+                return Err(self.problem(None, match self.php_instead_of(&name) {
+                    Some(php) => problem.next(use_here(config, &php)),
+                    None => problem,
+                }));
             }
             Ok(directory)
         }).transpose()?;
-        let id = self.store.remove_name(&name).map_err(|error| match error {
+        let id = self.store_to_change().remove_name(&name).map_err(|error| match error {
             StoreError::BuildIsDefault { .. } => {
-                let mut command = Vec::new();
-                if self.config.as_ref().is_some_and(|config| !uses_global_build_store(config)) {
-                    command.extend([
-                        "env".to_owned(),
-                        format!("RIPHT_BUILD_STORE={}", self.store.root().display()),
-                    ]);
-                }
-                command.extend(["ripht", "use", "<name>", "--global"].map(str::to_owned));
+                let problem = Problem::reported(
+                    ProblemCode::Library(error.code()),
+                    format!("PHP build {name} is the default in this store. Select another build before removing it."),
+                );
+                let config = self.config.as_ref().expect("project session");
                 self.problem(
                     None,
-                    Problem::reported(
-                        ProblemCode::Library(error.code()),
-                        format!("PHP build {name} is the default in this store. Select another build before removing it."),
-                    ).next(command),
+                    match self.php_instead_of(&name) {
+                        Some(php) => problem.next(use_by_default(config, &php)),
+                        None => problem,
+                    },
                 )
             }
             _ => self.fail(&error),
@@ -211,40 +222,37 @@ impl Session {
         )
     }
 
+    /// What `ripht use` can take in place of the build `name`: the newest PHP
+    /// among the other builds, or a branch that Ripht downloads.
+    fn php_instead_of(&self, name: &BuildName) -> Option<String> {
+        let mut others = self.store.named_builds().ok()?;
+        others.remove(name);
+        let mut others = others.into_keys().collect::<Vec<_>>();
+        others.sort_by_key(|other| Reverse(PhpRelease::parse(other.as_str())));
+        let installed = others
+            .into_iter()
+            .find(|other| self.lease_usable(other).is_ok());
+        let branch = php_branch(name.as_str());
+
+        installed.map(|other| other.to_string()).or_else(|| {
+            [php_branch(PHP_VERSION)]
+                .into_iter()
+                .chain(
+                    PHP_SECURITY_FLOOR
+                        .iter()
+                        .rev()
+                        .map(|(branch, _)| (*branch).to_owned()),
+                )
+                .find(|other| *other != branch)
+        })
+    }
+
     fn project_error(&self, file: &Path, error: io::Error) -> Box<dyn Error> {
         self.error(
             CliProblemCode::ConfigInvalid,
             Some(crate::problem::ProblemPhase::Config),
             format!("Cannot read {}: {error}", file.display()),
         )
-    }
-
-    fn is_pinned_by_project(&self, pin: &str, name: &BuildName) -> Result<bool, Box<dyn Error>> {
-        if pin == name.as_str() {
-            return Ok(true);
-        }
-        let names = self
-            .store
-            .named_builds()
-            .map_err(|error| self.fail(&error))?;
-        let Some(id) = names.get(name) else {
-            return Ok(false);
-        };
-        if pin == id.as_str() {
-            return Ok(true);
-        }
-        let Some(release) = PhpRelease::parse(name.as_str()) else {
-            return Ok(false);
-        };
-        if release.branch() != pin {
-            return Ok(false);
-        }
-        let branch = self.parse_name(pin)?;
-        let selected = self
-            .store
-            .lease_named_worker(&branch)
-            .map_err(|error| self.fail(&error))?;
-        Ok(selected.build_id() == id)
     }
 
     fn show_build(&self) -> Result<(), Box<dyn Error>> {
@@ -264,7 +272,7 @@ impl Session {
         let version = profile
             .as_ref()
             .map_or(ripht::execution::PHP_VERSION, RuntimeProfile::php_version);
-        self.render_selection(version, lease, file, source, default.as_ref())
+        self.render_selection(version, lease, file, source, default.as_ref(), false)
     }
 
     fn read_default(&self) -> Result<Option<BuildSelection>, Box<dyn Error>> {
@@ -314,6 +322,7 @@ impl Session {
         file: Option<&Path>,
         source: SelectionSource,
         default: Option<&BuildSelection>,
+        selected_now: bool,
     ) -> Result<(), Box<dyn Error>> {
         let default = default.map(|selection| selection.name.as_str());
         let from = match source {
@@ -323,12 +332,26 @@ impl Session {
                 .display()
                 .to_string(),
             SelectionSource::Global => "your default".to_owned(),
-            _ => "this Ripht executable".to_owned(),
+            SelectionSource::Builtin => "this Ripht executable".to_owned(),
         };
-        let text = format!(
+        let mut text = format!(
             "PHP {version} (from {from})\nDefault: {}",
             default.unwrap_or("not set")
         );
+        let missed = self
+            .config
+            .as_ref()
+            .filter(|_| selected_now)
+            .and_then(|config| Some((store_from_option(config)?, store_without_option(config)?)));
+        if let Some((store, elsewhere)) = &missed {
+            let store = store.display().to_string();
+            text.push_str(&format!(
+                "\nCommands without --build-store look in '{}'. Repeat `{}`, or set `{}`, which `ripht run` needs.",
+                elsewhere.display(),
+                shell_text(&["--build-store".to_owned(), store.clone()]),
+                shell_text(&[format!("RIPHT_BUILD_STORE={store}")]),
+            ));
+        }
         self.render(
             &UseReport {
                 version,
@@ -336,11 +359,23 @@ impl Session {
                 build_id: lease.map(|lease| lease.build_id().as_str()),
                 file,
                 default,
+                build_store: missed.as_ref().map(|(store, _)| *store),
             },
             &text,
             None,
         )
     }
+}
+
+/// Whether the project's `pin` selects the build `name`.
+pub(super) fn is_pinned(names: &BTreeMap<BuildName, BuildId>, pin: &str, name: &BuildName) -> bool {
+    if let Ok(id) = BuildId::parse(pin) {
+        return names.get(name) == Some(&id);
+    }
+    BuildName::parse(pin)
+        .ok()
+        .and_then(|pin| resolve_build_name(names, &pin))
+        .map_or(pin == name.as_str(), |(selected, _)| selected == name)
 }
 
 fn probe_worker(lease: &BuildLease, version: &str) -> Result<(), Box<Problem>> {

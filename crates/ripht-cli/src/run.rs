@@ -17,8 +17,7 @@
 
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use std::fmt;
+use std::fmt::Display;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -34,6 +33,8 @@ use ripht::command::{
     self, Command, CommandAction, CommandExecutionError, CommandParseError, CommandStartup,
 };
 use ripht::execution::{CliRequestError, ExecutionError, FunctionTrace};
+
+use crate::locations::settings_problem;
 
 const MAX_DISPLAY_NODES: usize = 200;
 const MAX_DISPLAY_DEPTH: u32 = 32;
@@ -53,18 +54,9 @@ pub(super) struct RunArgs {
 
 pub(super) fn execute(
     args: RunArgs,
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))] config_file: Option<&Path>,
     process: &EngineProcess,
     php_binary: Option<&Path>,
 ) -> Result<ExitCode, Box<dyn Error>> {
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    if config_file.is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "ripht run accepts PHP -c for php.ini; Ripht --config applies to application commands",
-        )
-        .into());
-    }
     let argv0 = std::env::args_os().next().unwrap_or_default();
     execute_arguments(
         &args.arguments,
@@ -73,6 +65,15 @@ pub(super) fn execute(
         php_binary,
     )
 }
+
+/// `ripht run`'s own options, below php's usage text.
+const RIPHT_OPTIONS: &str = "\
+Ripht options (before the script or -r code):
+  --config <file>                Use this ripht.toml; comes right after run
+  --child-entry <class::method>  Static method that PHP children call, for ripht_process_run()
+  --trace <pattern>              Print the calls of matching functions; repeat for more
+  --trace-exclude <pattern>      Leave matching functions out of --trace; repeat for more
+";
 
 /// How PHP CLI arguments reached `ripht`: via `ripht run` or via a `php` symlink.
 #[derive(Clone, Copy, Debug)]
@@ -98,9 +99,17 @@ impl Invocation<'_> {
         }
     }
 
+    fn usage(self) -> String {
+        let usage = command::usage(&self.program());
+        match self {
+            Self::Run(_) => usage + RIPHT_OPTIONS,
+            Self::Php(_) => usage,
+        }
+    }
+
     /// The path `PHP_BINARY` names. Under a php name it is the path as
     /// invoked, which runs this binary as php again; under `ripht run`, a
-    /// `php` beside the binary that resolves to it, else the binary itself.
+    /// `php` beside the binary that is the same file, else the binary itself.
     fn php_binary(self, managed: Option<&Path>) -> io::Result<PathBuf> {
         if let Some(path) = managed {
             return Ok(path.to_path_buf());
@@ -147,9 +156,9 @@ fn invoked_path(argv0: &OsStr) -> Option<PathBuf> {
         .and_then(|candidate| std::path::absolute(candidate).ok())
 }
 
-/// A `php` that resolves to the binary, beside it as invoked, as the OS
-/// reports it, or as resolved. Linux reports the resolved path, so the
-/// invoked directory is searched first.
+/// A `php` that is the binary itself, as a link or a hard link, beside it as
+/// invoked, as the OS reports it, or as resolved. Linux reports the resolved
+/// path, so the invoked directory is searched first.
 fn sibling_php(argv0: &OsStr, executable: &Path) -> Option<PathBuf> {
     let resolved = std::fs::canonicalize(executable).ok()?;
     let name = format!("php{}", std::env::consts::EXE_SUFFIX);
@@ -162,7 +171,7 @@ fn sibling_php(argv0: &OsStr, executable: &Path) -> Option<PathBuf> {
     .into_iter()
     .flatten()
     .map(|directory| directory.join(&name))
-    .find(|candidate| std::fs::canonicalize(candidate).is_ok_and(|target| target == resolved))
+    .find(|candidate| same_file::is_same_file(candidate, &resolved).unwrap_or(false))
 }
 
 /// Runs `php -l` across multiple files, executing each file in its own request,
@@ -201,6 +210,36 @@ fn lint_each(
     ))
 }
 
+/// php's exit status when nobody reads a text it prints before it runs a script.
+/// macOS keeps that text, so php's last flush fails too and php aborts; Linux drops
+/// it, and php keeps the status it had.
+const UNREAD: Option<u8> = if cfg!(target_os = "macos") {
+    Some(255)
+} else {
+    None
+};
+
+/// Writes `text` to stdout.
+fn show(text: impl Display) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    write!(stdout, "{text}")?;
+    stdout.flush()
+}
+
+/// Prints why php refuses its options.
+fn refuse_options(message: impl Display) -> ExitCode {
+    let status = match show(format_args!("{message}\n")) {
+        Ok(()) => 1,
+        Err(_) => UNREAD.unwrap_or(1),
+    };
+    ExitCode::from(status)
+}
+
+/// Writes `line` to stderr. php goes on when nobody reads it.
+fn report(line: impl Display) {
+    let _ = writeln!(io::stderr().lock(), "{line}");
+}
+
 /// Prints PHP CLI's standard `"Could not open input file: <name>"` message to
 /// `stderr` and returns exit code `1`.
 fn could_not_open(name: &[u8]) -> ExitCode {
@@ -219,48 +258,16 @@ pub(super) fn execute_arguments(
     process: &EngineProcess,
     php_binary: Option<&Path>,
 ) -> Result<ExitCode, Box<dyn Error>> {
-    let program = invocation.program();
-    if matches!(invocation, Invocation::Run(_))
-        && arguments.first().is_some_and(|first| {
-            first == "--config" || first.as_encoded_bytes().starts_with(b"--config=")
-        })
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "ripht run accepts PHP -c for php.ini; Ripht --config applies to application commands",
-        )
-        .into());
-    }
-    // Ripht's trace and child-entry options belong to `ripht run`; php does not know them.
-    let (child_entry, remaining);
+    // Ripht's own options belong to `ripht run`; php does not know them.
     let parsed = match invocation {
         Invocation::Run(_) => {
-            match extract_child_entry(arguments) {
-                Ok((entry, rest)) => {
-                    child_entry = entry;
-                    remaining = rest;
-                }
-                Err(message) => {
-                    let _ = writeln!(io::stderr(), "{message}");
-                    return Ok(ExitCode::from(1));
-                }
-            }
-            if let Some(entry) = child_entry.as_deref()
-                && !ChildBoot::is_valid_entry(entry)
-            {
-                let _ = writeln!(
-                    io::stderr(),
-                    "Invalid --child-entry `{entry}`: expected Class::method or Namespace\\Class::method."
-                );
+            let Some((_, arguments)) = split_config(arguments) else {
+                report("Missing value for --config: expected a path to ripht.toml.");
                 return Ok(ExitCode::from(1));
-            }
-            Command::parse_with_trace(&remaining)
+            };
+            Command::parse_ripht_run(arguments)
         }
-        Invocation::Php(_) => {
-            child_entry = None;
-            remaining = arguments.to_vec();
-            Command::parse(&remaining)
-        }
+        Invocation::Php(_) => Command::parse(arguments),
     };
     let command = match parsed {
         Ok(command) => command,
@@ -268,17 +275,22 @@ pub(super) fn execute_arguments(
             let mut stderr = io::stderr().lock();
             let _ = stderr.write_all(&error.message());
             let _ = stderr.write_all(b"\n");
-            print!("{}", command::usage(&program));
+            let _ = show(invocation.usage());
             return Ok(ExitCode::from(1));
         }
-        Err(CommandParseError::Parameter(message)) => {
-            println!("{message}");
+        Err(CommandParseError::Parameter(message)) => return Ok(refuse_options(message)),
+        Err(CommandParseError::MissingOperand {
+            option: "--child-entry",
+        }) => {
+            report(
+                "Missing value for --child-entry: expected Class::method or Namespace\\Class::method.",
+            );
             return Ok(ExitCode::from(1));
         }
         Err(error) => return Err(error.into()),
     };
     if command.action == CommandAction::Help {
-        print!("{}", command::usage(&program));
+        let _ = show(invocation.usage());
         return Ok(ExitCode::SUCCESS);
     }
     let Command {
@@ -286,6 +298,17 @@ pub(super) fn execute_arguments(
         mut startup,
         checked_script,
     } = command;
+    let child_entry = startup.child_entry.take();
+    if let Some(entry) = &child_entry
+        && !entry.to_str().is_some_and(ChildBoot::is_valid_entry)
+    {
+        report(format_args!(
+            "Invalid --child-entry `{}`: expected Class::method or Namespace\\Class::method.",
+            entry.display()
+        ));
+        return Ok(ExitCode::from(1));
+    }
+    let child_entry = child_entry.as_deref().and_then(OsStr::to_str);
     if let CommandAction::Serve {
         address,
         document_root,
@@ -300,7 +323,7 @@ pub(super) fn execute_arguments(
             startup,
             invocation.php_binary(php_binary)?,
             process,
-            child_entry.as_deref(),
+            child_entry,
         );
     }
     let trace = startup.trace.take();
@@ -312,32 +335,6 @@ pub(super) fn execute_arguments(
     // `cli_set_process_title()` warns, as on a platform without a title.
     // SAFETY: `ripht` read its arguments in `dispatch` and reads none after.
     let _ = unsafe { process.capture_process_title() };
-
-    let working_dir = std::env::current_dir()?;
-    let script = match &action {
-        CommandAction::Script { path, .. } => Some(working_dir.join(path)),
-        _ => None,
-    };
-
-    // Validate --child-entry autoload before starting PHP.
-    let pending_child_boot = if let Some(entry) = child_entry.as_deref() {
-        let base = match &script {
-            Some(path) => path.parent().unwrap_or(working_dir.as_path()),
-            None => working_dir.as_path(),
-        };
-        match directory_child_boot(base, entry) {
-            Some(boot) => Some(boot),
-            None => {
-                let _ = writeln!(
-                    io::stderr(),
-                    "No vendor/autoload.php was found for --child-entry {entry}. Run `composer install` first."
-                );
-                return Ok(ExitCode::from(1));
-            }
-        }
-    } else {
-        None
-    };
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let signals = {
@@ -362,14 +359,18 @@ pub(super) fn execute_arguments(
     // announces the shell before it opens any script.
     if interactive {
         if !Engine::has_interactive_shell() {
-            println!("Interactive shell (-a) requires the readline extension.");
-            return Ok(ExitCode::from(1));
+            return Ok(refuse_options(
+                "Interactive shell (-a) requires the readline extension.",
+            ));
         }
-        print!("Interactive shell\n\n");
-        io::stdout().flush()?;
+        if show("Interactive shell\n\n").is_err()
+            && let Some(status) = UNREAD
+        {
+            return Ok(ExitCode::from(status));
+        }
     }
     if let Some(path) = &checked_script
-        && std::fs::File::open(working_dir.join(path)).is_err()
+        && !opens(path)
     {
         return Ok(could_not_open(path.as_encoded_bytes()));
     }
@@ -390,9 +391,28 @@ pub(super) fn execute_arguments(
                 Err(error) => return Err(error.into()),
             };
 
-            // `prepare` has confirmed the script exists, so its directory does too.
-            if let Some(boot) = pending_child_boot {
-                process.child_boot(boot)?;
+            if let Some(entry) = child_entry {
+                let mut directory = working_directory()?;
+                let mut own_directory = None;
+                if !named.is_empty() {
+                    directory.push(named);
+                    own_directory = std::fs::canonicalize(&directory).ok();
+                    directory.pop();
+                }
+                // A script reached through a link can belong to an application
+                // that only its own path is in.
+                let autoload = child_autoload(&directory).or_else(|missing| {
+                    own_directory
+                        .as_deref()
+                        .and_then(Path::parent)
+                        .and_then(|directory| child_autoload(directory).ok())
+                        .ok_or(missing)
+                });
+                let autoload = match autoload {
+                    Ok(autoload) => autoload,
+                    Err(missing) => return Ok(no_child_autoload(missing, entry)),
+                };
+                process.child_boot(ChildBoot::new(autoload, entry).unlimited())?;
             }
 
             prepared.execute_to_stdout()
@@ -430,14 +450,11 @@ pub(super) fn execute_arguments(
 
 /// Runs the `php -S` built-in development server on
 /// [`DevelopmentServer`](ripht::advanced::serve::DevelopmentServer) until
-/// `SIGINT`, `SIGTERM`, or Windows `Ctrl-C`/`Ctrl-Break`/console close.
+/// `SIGINT`, `SIGTERM`, `SIGHUP`, or Windows `Ctrl-C`/`Ctrl-Break`/console close.
+/// Under `nohup` it runs on through `SIGHUP`, as php does.
 ///
 /// Validates the document root, bind address, and optional router script in
 /// the same order and with the same error messages as stock `php -S`.
-#[allow(
-    clippy::disallowed_macros,
-    reason = "The development server writes PHP-compatible diagnostics"
-)]
 fn serve_development(
     address: &OsStr,
     document_root: Option<&OsStr>,
@@ -454,21 +471,21 @@ fn serve_development(
             let named = root.to_string_lossy();
             match std::fs::metadata(root) {
                 Err(_) => {
-                    eprintln!("Directory {named} does not exist.");
+                    report(format_args!("Directory {named} does not exist."));
                     return Ok(ExitCode::from(1));
                 }
                 Ok(metadata) if !metadata.is_dir() => {
-                    eprintln!("{named} is not a directory.");
+                    report(format_args!("{named} is not a directory."));
                     return Ok(ExitCode::from(1));
                 }
                 Ok(_) => std::fs::canonicalize(root)?,
             }
         }
-        None => std::env::current_dir()?,
+        None => working_directory()?,
     };
     let given = address.to_string_lossy();
     let Some((host, port)) = server_address(&given) else {
-        eprintln!("Invalid address: {given}");
+        report(format_args!("Invalid address: {given}"));
         return Ok(ExitCode::from(1));
     };
     let shown = if host.contains(':') {
@@ -481,10 +498,10 @@ fn serve_development(
         .ok()
         .and_then(|mut addresses| addresses.next())
     else {
-        eprintln!(
+        report(format_args!(
             "[{}] Failed to listen on {shown}:{port} (reason: no such host)",
             ripht::advanced::serve::DevelopmentServer::log_time()
-        );
+        ));
         return Ok(ExitCode::from(1));
     };
     // php reads `PHP_CLI_SERVER_WORKERS` with `atol` and forks only above one.
@@ -506,15 +523,6 @@ fn serve_development(
             .server_name(host)
             .workers(workers)
             .extensions(process.registered());
-    if let Some(entry) = child_entry {
-        if directory_child_boot(&document_root, entry).is_none() {
-            eprintln!(
-                "No vendor/autoload.php was found for --child-entry {entry}. Run `composer install` first."
-            );
-            return Ok(ExitCode::from(1));
-        }
-        server = server.child_entry(entry);
-    }
     if let Some(router) = router {
         let path = std::path::absolute(router)?;
         if !path.is_file() {
@@ -522,53 +530,77 @@ fn serve_development(
         }
         server = server.router_script(path);
     }
+    if let Some(entry) = child_entry {
+        let autoload = match child_autoload(&document_root) {
+            Ok(autoload) => autoload,
+            Err(missing) => return Ok(no_child_autoload(missing, entry)),
+        };
+        server = server.child_entry(entry).child_autoload(autoload);
+    }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async move {
         #[cfg(unix)]
-        use ripht::advanced::serve::StopSignal;
-        use ripht::advanced::serve::StopSignals;
-        let mut signals = StopSignals::new()?;
+        use ripht::advanced::execution::signal_action;
+        use ripht::advanced::serve::{ServerSignal, ServerSignals, StopSignal};
+        // Asked first: the listener takes the place of an ignored signal.
+        #[cfg(unix)]
+        let hangup_ignored = signal_action(libc::SIGHUP)?.sa_sigaction == libc::SIG_IGN;
+        #[cfg(windows)]
+        let hangup_ignored = false;
+        let mut signals = ServerSignals::listen()?;
         let running = match server.start().await {
             Ok(running) => running,
             Err(error) => {
-                eprintln!(
+                report(format_args!(
                     "[{}] Failed to listen on {shown}:{port} (reason: {error})",
                     ripht::advanced::serve::DevelopmentServer::log_time()
-                );
+                ));
                 return Ok(ExitCode::from(1));
             }
         };
-        eprintln!(
+        report(format_args!(
             "[{}] PHP {} Development Server (http://{shown}:{}) started",
             ripht::advanced::serve::DevelopmentServer::log_time(),
             ripht::execution::PHP_VERSION,
             running.local_address().port()
-        );
+        ));
         let control = running.control();
         let completion = running.wait();
         tokio::pin!(completion);
-        // php ends the server on SIGINT and is ended by SIGTERM; both drain first.
-        tokio::select! {
-            result = &mut completion => {
-                result?;
-            }
-            signal = signals.recv() => {
-                control.request_shutdown(signal.shutdown_request()).await?;
-                completion.await?;
-                #[cfg(unix)]
-                if signal == StopSignal::Terminate {
-                    return Err(SignalExit(SignalStop {
-                        signal: ripht::process::ObservedSignal::Terminate,
-                        deadline: std::time::Instant::now(),
-                    })
-                    .into());
+        let stop = loop {
+            tokio::select! {
+                result = &mut completion => {
+                    result?;
+                    return Ok(ExitCode::SUCCESS);
                 }
+                signal = signals.next() => match signal {
+                    ServerSignal::Stop(stop) => break stop,
+                    ServerSignal::Reload if hangup_ignored => {}
+                    ServerSignal::Reload => break StopSignal::TerminalClosed,
+                },
             }
+        };
+        control.request_shutdown(stop.shutdown_request()).await?;
+        completion.await?;
+        // php ends the server on SIGINT and is ended by SIGTERM and SIGHUP; each
+        // drains first.
+        match stop {
+            #[cfg(unix)]
+            StopSignal::Terminate => Err(SignalExit(SignalStop {
+                signal: ripht::process::ObservedSignal::Terminate,
+                deadline: std::time::Instant::now(),
+            })
+            .into()),
+            // The status a shell reports for a program SIGHUP ended.
+            #[cfg(unix)]
+            StopSignal::TerminalClosed => Ok(ExitCode::from(129)),
+            #[cfg(windows)]
+            StopSignal::TerminalClosed => Ok(ExitCode::SUCCESS),
+            StopSignal::Interrupt => Ok::<_, Box<dyn Error>>(ExitCode::SUCCESS),
         }
-        Ok::<_, Box<dyn Error>>(ExitCode::SUCCESS)
     })
 }
 
@@ -613,8 +645,8 @@ fn server_port(port: &str) -> Option<u16> {
 pub(super) struct SignalExit(pub(super) SignalStop);
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-impl fmt::Display for SignalExit {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for SignalExit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "ended by {:?}", self.0.signal)
     }
 }
@@ -622,53 +654,78 @@ impl fmt::Display for SignalExit {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Error for SignalExit {}
 
-/// Extracts `--child-entry <CLASS::METHOD>` / `--child-entry=<CLASS::METHOD>`
-/// before PHP argument parsing, stopping at `--`.
-fn extract_child_entry(arguments: &[OsString]) -> Result<(Option<String>, Vec<OsString>), String> {
-    let mut entry = None;
-    let mut rest = Vec::with_capacity(arguments.len());
-    let mut iter = arguments.iter().cloned();
-    while let Some(arg) = iter.next() {
-        let bytes = arg.as_encoded_bytes();
-        if bytes == b"--" {
-            rest.push(arg);
-            rest.extend(iter);
-            break;
-        }
-        if bytes == b"--child-entry" {
-            let value = iter.next().ok_or_else(|| {
-                "Missing value for --child-entry: expected Class::method or Namespace\\Class::method."
-                    .to_owned()
-            })?;
-            let text = value.into_string().map_err(|_| {
-                "Invalid --child-entry: expected UTF-8 Class::method or Namespace\\Class::method."
-                    .to_owned()
-            })?;
-            entry = Some(text);
-        } else if let Some(value) = bytes.strip_prefix(b"--child-entry=") {
-            let text = std::str::from_utf8(value).map_err(|_| {
-                "Invalid --child-entry: expected UTF-8 Class::method or Namespace\\Class::method."
-                    .to_owned()
-            })?;
-            entry = Some(text.to_owned());
-        } else {
-            rest.push(arg);
-        }
+/// Splits `--config PATH` from the start of `ripht run`'s arguments. `None`
+/// when its path is missing.
+pub(super) fn split_config(arguments: &[OsString]) -> Option<(Option<&OsStr>, &[OsString])> {
+    let Some((first, rest)) = arguments.split_first() else {
+        return Some((None, arguments));
+    };
+    if first == "--config" {
+        let (path, rest) = rest.split_first()?;
+        return Some((Some(path), rest));
     }
-    Ok((entry, rest))
+    let Some(path) = first.as_encoded_bytes().strip_prefix(b"--config=") else {
+        return Some((None, arguments));
+    };
+    // SAFETY: the bytes follow an ASCII prefix of a valid `OsStr`.
+    Some((
+        Some(unsafe { OsStr::from_encoded_bytes_unchecked(path) }),
+        rest,
+    ))
 }
 
-/// Discovers the Composer `vendor/autoload.php` governing `directory` for
-/// forked PHP children invoked with `entry`.
-///
-/// Returns `None` when outside a Composer project or before `composer install`
-/// has generated `vendor/autoload.php`.
-pub(super) fn directory_child_boot(directory: &Path, entry: &str) -> Option<ChildBoot> {
-    let location = locate_composer_from(directory).ok()??;
-    let project = parse_composer(&location).ok()?;
-    let autoload = project.vendor_directory().join("autoload.php");
+/// Whether PHP can open the script `path`. A pipe is not tried: its writer
+/// would lose its reader.
+fn opens(path: &OsStr) -> bool {
+    std::fs::metadata(path)
+        .is_ok_and(|file| !(file.is_file() || file.is_dir()) || std::fs::File::open(path).is_ok())
+}
 
-    autoload.is_file().then(|| ChildBoot::new(autoload, entry))
+fn working_directory() -> Result<PathBuf, Box<dyn Error>> {
+    std::env::current_dir().map_err(|error| settings_problem(&error).into())
+}
+
+/// The Composer autoload file that the PHP children of a program in `directory`
+/// load.
+pub(super) fn child_autoload(directory: &Path) -> Result<PathBuf, MissingAutoload> {
+    let location = locate_composer_from(directory).ok().flatten();
+    let project = parse_composer(&location.ok_or(MissingAutoload::ComposerJson)?);
+    project
+        .map(|project| project.vendor_directory().join("autoload.php"))
+        .ok()
+        .filter(|autoload| autoload.is_file())
+        .ok_or(MissingAutoload::File)
+}
+
+/// Why a program has no Composer autoload file for its PHP children.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum MissingAutoload {
+    /// No `composer.json` says where the file is.
+    ComposerJson,
+    /// `composer install` has not written the file.
+    File,
+}
+
+impl MissingAutoload {
+    pub(super) fn message(self, entry: &str) -> String {
+        match self {
+            Self::ComposerJson => format!(
+                "No composer.json was found for --child-entry {entry}. PHP children load the autoload file of a Composer project."
+            ),
+            Self::File => format!("No vendor/autoload.php was found for --child-entry {entry}."),
+        }
+    }
+}
+
+fn no_child_autoload(missing: MissingAutoload, entry: &str) -> ExitCode {
+    let message = missing.message(entry);
+    match missing {
+        MissingAutoload::ComposerJson => report(format_args!("{message}")),
+        MissingAutoload::File => {
+            report(format_args!("{message} Run `composer install` first."));
+        }
+    }
+    ExitCode::from(1)
 }
 
 fn configure(

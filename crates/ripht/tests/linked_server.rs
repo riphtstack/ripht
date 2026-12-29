@@ -11,15 +11,17 @@ use std::time::{Duration, Instant};
 /// Variables that tell a worker or a PHP child how to start. Windows ignores case
 /// in their names.
 #[cfg(unix)]
-const RESERVED: [&str; 3] = [
+const RESERVED: &[&str] = &[
     "RIPHT_WORKER_ROLL",
     "RIPHT_WORKER_CHILD_ENTRY",
+    #[cfg(feature = "native")]
     "RIPHT_CHILD_PROCESS",
 ];
 #[cfg(windows)]
-const RESERVED: [&str; 3] = [
+const RESERVED: &[&str] = &[
     "ripht_worker",
     "RIPHT_SERVER_INSTANCE",
+    #[cfg(feature = "native")]
     "Ripht_Child_Process",
 ];
 
@@ -138,7 +140,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             .err()
             .expect("a hostname is not a numeric listener");
         assert!(matches!(error, ripht::Error::Serve(error)
-            if error.kind() == ripht::ServeErrorKind::Address && error.source().is_some()));
+            if error.kind() == ripht::ServeErrorKind::Address && error.source().is_some()
+                && error.to_string().contains("\"localhost:8000\"")));
         let error = ripht::App::discover(&root)?
             .serve("127.0.0.1:0")
             .workers(0)
@@ -214,7 +217,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let address = unused_address()?;
     let mut child = spawn(project.path(), address, "send first")?;
-    assert!(response(address, &mut child.0)?.ends_with(directory));
+    assert!(response(address, &mut child.0)?.ends_with(expected));
     stop(&mut child.0)?;
 
     let output = command(project.path(), unused_address()?, "worker")
@@ -289,7 +292,7 @@ fn child_main(args: &[String]) -> Result<(), Box<dyn Error>> {
     let env_vars = ripht::EnvVars::builder()
         .values("application", [("APP_ENV", "production")])
         .values("ini", [("PHPRC", ini)])
-        .values("reserved", RESERVED.map(|name| (name, "1")))
+        .values("reserved", RESERVED.iter().map(|name| (*name, "1")))
         .build()?;
     let app = ripht::App::discover("app")?.env_vars(env_vars);
     let app = if args[4] == "trace" {

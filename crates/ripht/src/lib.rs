@@ -615,7 +615,8 @@ pub mod process {
 /// Inspect attached terminal dimensions and color support with
 /// `inspect_terminal`, switch into raw mode with a `RawMode` guard that
 /// restores the terminal on drop, and read normalized keyboard and mouse
-/// events with `TerminalInput`.
+/// events with `TerminalInput`. Another thread ends a wait for input with a
+/// `TerminalInputWaker`.
 #[cfg(feature = "terminal")]
 pub mod terminal {
     pub use ripht_terminal::{
@@ -629,7 +630,10 @@ pub mod terminal {
     };
 
     #[cfg(any(unix, windows))]
-    pub use ripht_terminal::{RawMode, TerminalControlError, TerminalInput, inspect_terminal};
+    pub use ripht_terminal::{
+        RawMode, TerminalControlError, TerminalInput, TerminalInputWait, TerminalInputWaker,
+        inspect_terminal,
+    };
 }
 
 #[cfg(feature = "serve")]
@@ -721,6 +725,9 @@ pub mod advanced {
 
         #[doc(hidden)]
         pub use ripht_php_sapi::php_path;
+        #[cfg(unix)]
+        #[doc(hidden)]
+        pub use ripht_php_sapi::signal_action;
 
         /// Native PHP function registration through the host's SAPI config.
         #[cfg(feature = "native")]
@@ -729,7 +736,7 @@ pub mod advanced {
                 ArgInfo, Call, Callback, Class, Function, NativeError, NativeResult, NativeType,
                 OwnedClass, OwnedFunction, PhpKey, PhpResult, Registrations, ReturnValue, ZvalRef,
                 builtin_function_names, class_name_problem, configure_startup, invoke,
-                invoke_throwing, is_class_declared,
+                is_class_declared,
             };
         }
     }
@@ -815,7 +822,7 @@ pub mod advanced {
         pub use crate::extension::php::{PhpRegistry, native_functions, owned_native_functions};
     }
 
-    /// Validated runtime bundles and worker-launch values.
+    /// Validated PHP builds and worker-launch values.
     #[cfg(any(feature = "serve", feature = "php-build"))]
     pub mod runtime {
         pub use ripht_host::{
@@ -832,11 +839,11 @@ pub mod advanced {
         #[cfg(any(feature = "build", feature = "php-build"))]
         pub use ripht_build::{
             BuildLease, BuildPublicationOutcome, BuildPublicationStoreError, BuildStore,
-            BuildStoreError,
+            BuildStoreError, BuildVerification, BuildVerificationMode,
         };
 
         #[cfg(feature = "build")]
-        pub use ripht_build::{BuildCleanMode, BuildVerificationMode};
+        pub use ripht_build::BuildCleanMode;
 
         #[cfg(all(feature = "build", unix))]
         pub use ripht_build::BuildTreeError;
@@ -893,16 +900,18 @@ pub mod advanced {
         pub use crate::serve::{
             ApplicationWorkerInit, ConfiguredPhpBuildServer, DevelopmentServer,
             DevelopmentWorkerInit, PhpBuildServer, is_development_worker, run_application_worker,
-            run_application_worker_with, serve, serve_directory, take_worker_child_entry,
+            run_application_worker_with, serve, serve_directory, take_worker_child_autoload,
+            take_worker_child_entry,
         };
         #[doc(hidden)]
-        pub use crate::serve::{RollSignal, StopSignal, StopSignals};
+        pub use crate::serve::{ServerSignal, ServerSignals, StopSignal};
         #[cfg(feature = "native")]
         pub use crate::serve::{
             run_application_worker_in, run_application_worker_in_with_php_binary,
             run_development_worker_in,
         };
         pub use ripht_host::ListenerSource;
+        pub use ripht_host::ServeError as HostServeError;
         pub use ripht_host::{
             AdmissionError, ConnectionMetadata, DynamicRequest, FactChannelError,
             FactPublishOutcome, FactPublisher, ForwardedHeader, FrameBytes, HOST_FACT_CAPACITY,

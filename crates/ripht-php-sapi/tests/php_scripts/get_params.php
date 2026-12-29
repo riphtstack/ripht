@@ -11,5 +11,5 @@ $response = [
     'param_count' => count($_GET),
 ];
 
-echo json_encode($response, JSON_PRETTY_PRINT);
+echo json_encode($response, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR);
 

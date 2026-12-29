@@ -1,8 +1,8 @@
 //! `ripht setup --from` and `ripht serve` on Windows: setup publishes an unpacked
 //! release's PHP build into the store and links nothing, `ripht serve` and
 //! `ripht doctor` run the selected build's workers, Ctrl-Break drains a request
-//! in flight, a second Ctrl-C stops at once, and closing the console drains
-//! too.
+//! in flight, its PHP children included, a second Ctrl-C stops at once, and
+//! closing the console drains too, or lets the drain go on.
 //!
 //! The release's runtime is a fixture generation whose worker is this build's
 //! `ripht.exe`. Console events go only to a process group or console this test
@@ -39,6 +39,8 @@ use support::{
 const DEADLINE: Duration = Duration::from_secs(30);
 /// Windows ends a process 5 s after its console closes.
 const CLOSE_BOUND: Duration = Duration::from_secs(4);
+/// By then a server has heard that its console closed.
+const CLOSE_ARRIVES: Duration = Duration::from_millis(500);
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -79,7 +81,48 @@ if (isset($_GET['hold'])) {
     echo 'held';
     return;
 }
+if (isset($_GET['child'])) {
+    $run = ripht_process_run();
+    $answer = '';
+    while (($read = ripht_fd_read($run['handle'], 1024))['ok'] && $read['data'] !== '') {
+        $answer .= $read['data'];
+    }
+    echo $answer, '|', json_encode(ripht_process_reap($run['pid']));
+    return;
+}
 echo file_exists('index.php') ? 'ready' : 'no index.php in ' . getcwd();
+"#;
+
+/// A PHP child that passes on what a child of its own writes once released.
+const CHILD_WITH_CHILD: &str = r#"<?php
+namespace TestChild;
+
+final class Entry
+{
+    public static function main(): int
+    {
+        $root = dirname(__DIR__);
+        $page = (int) getenv('RIPHT_CHILD_HANDLE');
+        if (@mkdir($root . '/outer')) {
+            $run = ripht_process_run();
+            while (($read = ripht_fd_read($run['handle'], 1024))['ok'] && $read['data'] !== '') {
+                ripht_fd_write($page, $read['data']);
+            }
+            ripht_fd_write($page, ' and outer');
+
+            return 0;
+        }
+        touch($root . '/held');
+        $until = microtime(true) + 20;
+        while (!is_file($root . '/release') && microtime(true) < $until) {
+            usleep(5000);
+            clearstatcache();
+        }
+        ripht_fd_write($page, 'inner');
+
+        return 0;
+    }
+}
 "#;
 
 /// An unpacked release: `bin\ripht.exe` and the `runtime\` built for it, a
@@ -274,6 +317,57 @@ fn ripht_use_opens_its_store_after_setup() {
     assert!(!cargo_builds.join(generation.as_str().unwrap()).exists());
 }
 
+/// The installer makes `php.exe` a hard link of `ripht.exe`. Composer runs an
+/// `@php` script with `PHP_BINARY`.
+#[test]
+fn php_binary_is_the_php_beside_ripht() {
+    let release = Release::new();
+    let bin = release.release().join("bin");
+    let php = bin.join("php.exe");
+    fs::hard_link(bin.join("ripht.exe"), &php).unwrap();
+    let rerun = r#"passthru(escapeshellarg(PHP_BINARY) . " -r " . escapeshellarg("echo 6 * 7;"));"#;
+
+    for (code, expected) in [("echo PHP_BINARY;", php.to_str().unwrap()), (rerun, "42")] {
+        let output = release
+            .command(&bin.join("ripht.exe"))
+            .args(["run", "-r", code])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            expected,
+            "{output:?}"
+        );
+    }
+}
+
+#[test]
+fn doctor_checks_the_php_that_cargo_links() {
+    let release = Release::new();
+    let app = release.app();
+    let target = format!("{}-pc-windows-msvc", std::env::consts::ARCH);
+    fs::write(
+        app.join("Cargo.toml"),
+        "[package]\nname = \"cedar-web\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::create_dir(app.join(".cargo")).unwrap();
+
+    for settings in [String::new(), format!("[build]\ntarget = \"{target}\"\n")] {
+        fs::write(app.join(".cargo").join("config.toml"), &settings).unwrap();
+        let output = release
+            .command(Path::new(env!("CARGO_BIN_EXE_ripht")))
+            .env("RIPHT_PHP_SAPI_PREFIX", support::build_prefix())
+            .args(["doctor", "--cargo", "--json"])
+            .output()
+            .unwrap();
+
+        let report = json_report(&output, "doctor", true);
+        assert_eq!(report["data"]["target"], target);
+        assert_eq!(report["data"]["cargo"]["php_version"], PHP_VERSION);
+    }
+}
+
 #[test]
 fn doctor_runs_the_build_ripht_php_build_names() {
     let release = Release::new();
@@ -428,6 +522,57 @@ fn the_app_s_paths_take_backslashes() {
 }
 
 #[test]
+fn a_request_starts_a_child_with_the_entry_serve_names() {
+    let release = Release::new();
+    release.setup();
+    let app = release.app();
+    fs::create_dir(app.join("vendor")).unwrap();
+    fs::write(app.join("composer.json"), "{}").unwrap();
+    fs::write(
+        app.join("composer.lock"),
+        r#"{"packages":[],"packages-dev":[],"platform":[]}"#,
+    )
+    .unwrap();
+    fs::write(
+        app.join("vendor").join("autoload.php"),
+        r#"<?php
+final class Task
+{
+    public static function run(): int
+    {
+        ripht_fd_write((int) getenv('RIPHT_CHILD_HANDLE'), 'from the child');
+
+        return 0;
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        app.join("public").join("child.php"),
+        r#"<?php
+$child = ripht_process_run();
+echo isset($child['handle']) ? ripht_fd_read($child['handle'], 64)['data'] : json_encode($child);
+"#,
+    )
+    .unwrap();
+
+    let server = Server::start_in(
+        &release,
+        &app,
+        &["--child-entry", "Task::run"],
+        CREATE_NEW_PROCESS_GROUP,
+    );
+
+    assert_eq!(
+        get(server.address, "/child.php").as_deref(),
+        Ok("from the child"),
+        "{}",
+        server.log()
+    );
+}
+
+#[test]
 fn ctrl_break_drains_the_request_in_flight() {
     if !has_console() {
         return;
@@ -435,7 +580,7 @@ fn ctrl_break_drains_the_request_in_flight() {
     let release = Release::new();
     release.setup();
     let mut server = Server::start(&release, CREATE_NEW_PROCESS_GROUP);
-    let held = server.hold();
+    let held = server.hold("/?hold");
 
     server.ctrl_break();
     server.wait_until_draining();
@@ -461,7 +606,7 @@ fn a_second_ctrl_c_stops_at_once() {
     let release = Release::new();
     release.setup();
     let mut server = Server::start(&release, CREATE_NEW_CONSOLE);
-    let held = server.hold();
+    let held = server.hold("/?hold");
 
     server.send("ctrl-c");
     server.wait_until_draining();
@@ -477,22 +622,13 @@ fn a_second_ctrl_c_stops_at_once() {
 }
 
 #[test]
-#[allow(
-    clippy::disallowed_macros,
-    reason = "Test reports a scenario this console cannot run"
-)]
 fn closing_the_console_answers_the_request_in_flight() {
     let release = Release::new();
     release.setup();
     let mut server = Server::start(&release, CREATE_NEW_CONSOLE);
-    let held = server.hold();
+    let held = server.hold("/?hold");
 
     if !server.send("close") {
-        assert!(
-            std::env::var_os("CI").is_none(),
-            "CI opens closable consoles"
-        );
-        eprintln!("serve_windows: skipped closing: the server's console has no window to close");
         return;
     }
     server.wait_until_draining();
@@ -505,6 +641,88 @@ fn closing_the_console_answers_the_request_in_flight() {
         server.log()
     );
     let status = server.exit_within(CLOSE_BOUND);
+    assert_eq!(status.code(), Some(0), "{}", server.log());
+}
+
+/// People press Ctrl-C and close the window right away.
+#[test]
+fn closing_the_console_after_ctrl_c_lets_the_drain_go_on() {
+    let release = Release::new();
+    release.setup();
+    let mut server = Server::start(&release, CREATE_NEW_CONSOLE);
+    let held = server.hold("/?hold");
+
+    server.send("ctrl-c");
+    server.wait_until_draining();
+    if !server.send("close") {
+        return;
+    }
+    thread::sleep(CLOSE_ARRIVES);
+    server.release();
+
+    assert_eq!(
+        held.join().unwrap().as_deref(),
+        Ok("held"),
+        "{}",
+        server.log()
+    );
+    let status = server.exit_within(CLOSE_BOUND);
+    assert_eq!(status.code(), Some(0), "{}", server.log());
+}
+
+#[test]
+fn ctrl_break_lets_the_children_of_a_request_finish() {
+    if has_console() {
+        assert_children_finish(CREATE_NEW_PROCESS_GROUP, |server| {
+            server.ctrl_break();
+            true
+        });
+    }
+}
+
+#[test]
+fn ctrl_c_lets_the_children_of_a_request_finish() {
+    assert_children_finish(CREATE_NEW_CONSOLE, |server| server.send("ctrl-c"));
+}
+
+#[test]
+fn closing_the_console_lets_the_children_of_a_request_finish() {
+    assert_children_finish(CREATE_NEW_CONSOLE, |server| server.send("close"));
+}
+
+/// Stops a server while a page waits for its PHP child, which waits for a child of
+/// its own. Both are on the server's console, and the page gets their whole answer.
+/// `stop` returns `false` when this console cannot run the scenario.
+fn assert_children_finish(flags: u32, stop: impl FnOnce(&Server) -> bool) {
+    let release = Release::new();
+    let app = release.app();
+    fs::create_dir(app.join("vendor")).unwrap();
+    for (file, contents) in [
+        ("composer.json", "{}"),
+        ("composer.lock", "{}"),
+        ("composer.phar", "[]"),
+        ("vendor/autoload.php", CHILD_WITH_CHILD),
+    ] {
+        fs::write(app.join(file), contents).unwrap();
+    }
+    release.setup();
+    let options = ["--child-entry", r"TestChild\Entry::main"];
+    let mut server = Server::start_in(&release, &app, &options, flags);
+    let held = server.hold("/?child");
+
+    if !stop(&server) {
+        return;
+    }
+    server.wait_until_draining();
+    server.release();
+
+    assert_eq!(
+        held.join().unwrap().as_deref(),
+        Ok(r#"inner and outer|{"ok":true,"exit":0}"#),
+        "{}",
+        server.log()
+    );
+    let status = server.exit_within(DEADLINE);
     assert_eq!(status.code(), Some(0), "{}", server.log());
 }
 
@@ -619,25 +837,26 @@ impl Server {
 
     fn wait_until_ready(&mut self) {
         let deadline = Instant::now() + DEADLINE;
-        loop {
-            let answer = get(self.address, "/");
-            if answer.as_deref() == Ok("ready") {
-                return;
+        let mut answer = Err("no request sent".to_owned());
+        while answer.as_deref() != Ok("ready") {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                panic!("the server ended with {status}\n{}", self.log());
             }
             assert!(
-                matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline,
+                Instant::now() < deadline,
                 "the server never served: {answer:?}\n{}",
                 self.log()
             );
             thread::sleep(Duration::from_millis(50));
+            answer = get_within(self.address, "/", Duration::from_secs(2));
         }
     }
 
-    /// Starts a request that holds its worker until [`Self::release`], and
-    /// returns once PHP is running it.
-    fn hold(&self) -> JoinHandle<Result<String, String>> {
+    /// Starts a request for `target`, which holds its worker until
+    /// [`Self::release`], and returns once PHP is running it.
+    fn hold(&self, target: &'static str) -> JoinHandle<Result<String, String>> {
         let address = self.address;
-        let held = thread::spawn(move || get(address, "/?hold"));
+        let held = thread::spawn(move || get(address, target));
         let deadline = Instant::now() + DEADLINE;
         while !self.app.join("held").is_file() {
             assert!(
@@ -674,9 +893,12 @@ impl Server {
         assert_ne!(sent, 0, "Ctrl-Break: {}", std::io::Error::last_os_error());
     }
 
-    /// Runs [`close_console_helper`] against this server.
-    /// Sends `event` to the server's console; `false` when the console has no
-    /// window to close.
+    /// Sends `event` to the server's console through [`close_console_helper`];
+    /// `false` when the console has no window to close.
+    #[allow(
+        clippy::disallowed_macros,
+        reason = "Test reports a scenario this console cannot run"
+    )]
     fn send(&self, event: &str) -> bool {
         let output = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "close_console_helper", "--nocapture"])
@@ -686,6 +908,11 @@ impl Server {
             .output()
             .unwrap();
         if output.status.code() == Some(NO_WINDOW_TO_CLOSE) {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "CI opens closable consoles"
+            );
+            eprintln!("serve_windows: skipped closing: the console has no window to close");
             return false;
         }
         assert!(
@@ -728,9 +955,14 @@ impl Drop for Server {
 
 /// The body of a `200` response to `target`; anything else is an error.
 fn get(address: SocketAddr, target: &str) -> Result<String, String> {
+    get_within(address, target, DEADLINE)
+}
+
+/// As [`get`], giving up when the server is silent for `silence`.
+fn get_within(address: SocketAddr, target: &str, silence: Duration) -> Result<String, String> {
     let request = || -> std::io::Result<String> {
         let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(1))?;
-        stream.set_read_timeout(Some(DEADLINE))?;
+        stream.set_read_timeout(Some(silence))?;
         write!(
             stream,
             "GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"

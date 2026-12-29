@@ -2942,6 +2942,7 @@ fn test_env_vars_visible_via_getenv() {
 
     assert_eq!(json["TEST_ENV_KEY"], "hello-env");
     assert!(json["MISSING_ENV_KEY"].is_null());
+    assert_eq!(json["listed"], false);
 }
 
 fn test_request_scoped_ini_overrides_apply_and_do_not_leak() {
@@ -3232,13 +3233,13 @@ fn fiber_reports_warnings_and_fatals_at_the_outer_level() {
     assert_ne!(outside, "0", "{body}");
     assert_eq!(inside, outside, "{body}");
     assert!(
-        body.contains(&format!("fiber warning in {script} on line 14")),
+        body.contains(&format!("fiber warning in {script} on line 17")),
         "{body}"
     );
     assert!(
         body.contains(&format!(
             "Class RiphtFiberChild cannot extend final class RiphtFiberFinal \
-             in {script}(15) : eval()'d code on line 1"
+             in {script}(18) : eval()'d code on line 1"
         )),
         "{body}"
     );

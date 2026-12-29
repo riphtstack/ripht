@@ -13,6 +13,6 @@ $finished = fastcgi_finish_request();
 file_put_contents(getenv('RIPHT_FASTCGI_FINAL_HANDLER_PATH'), json_encode([
     'finished' => $finished,
     'marker' => 'final-handler-complete',
-]));
+], JSON_THROW_ON_ERROR));
 
 echo '|after';

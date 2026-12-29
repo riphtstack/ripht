@@ -2,4 +2,8 @@
 
 declare(strict_types=1);
 
-echo ripht_recursive_panic(), ':', ripht_after_recursive_panic();
+try {
+    ripht_recursive_panic();
+} catch (Error $error) {
+    echo $error->getMessage(), ':', ripht_after_recursive_panic();
+}

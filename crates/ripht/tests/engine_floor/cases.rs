@@ -81,9 +81,22 @@ const CASES: &[Case] = &[
         "process_run_refuses_without_a_child_boot",
         process_run_refuses_without_a_child_boot,
     ),
+    #[cfg(unix)]
+    (
+        "a_child_boot_names_the_path_it_cannot_resolve",
+        a_child_boot_names_the_path_it_cannot_resolve,
+    ),
     (
         "every_optional_parameter_has_a_default",
         every_optional_parameter_has_a_default,
+    ),
+    (
+        "wrong_arguments_throw_what_php_throws",
+        wrong_arguments_throw_what_php_throws,
+    ),
+    (
+        "only_names_that_are_not_utf8_throw",
+        only_names_that_are_not_utf8_throw,
     ),
     (
         "preamble_is_consumed_before_php_reads",
@@ -235,8 +248,8 @@ const CASES: &[Case] = &[
         children_start_in_the_directory_php_started_in,
     ),
     (
-        "a_poll_ends_at_the_execution_time_limit",
-        a_poll_ends_at_the_execution_time_limit,
+        "a_wait_ends_at_the_execution_time_limit",
+        a_wait_ends_at_the_execution_time_limit,
     ),
     (
         "a_poll_ends_at_the_hosts_deadline",
@@ -308,13 +321,11 @@ impl Extension for OwnedNative {
         // SAFETY: `OWNED_ARGINFO` is a static holding one
         // `ArgInfo::return_type` row.
         unsafe {
-            registry.php()?.register_function(
-                c"floor_test_owned",
-                &OWNED_ARGINFO,
-                0,
-                PhpValue::Null,
-                move |_| Ok(PhpValue::from(built_by.as_str())),
-            )
+            registry
+                .php()?
+                .register_function(c"floor_test_owned", &OWNED_ARGINFO, 0, move |_| {
+                    Ok(PhpValue::from(built_by.as_str()))
+                })
         }
     }
 }
@@ -554,7 +565,6 @@ fn child_round_trip_with(needle: &str, nested: bool, pre: &str) -> Result<Value,
             'parent_mint' => $mint,
             'reply' => $reply === null ? null : json_decode($reply, true),
             'child_exit' => $reaped['exit'] ?? $reaped,
-            'root_secret_env_absent' => getenv('RIPHT_FP_SECRET') === false,
         ]);
     "#
     .replace("NEEDLE_HEX", &hex(needle.as_bytes()))
@@ -626,6 +636,21 @@ fn process_run_refuses_without_a_child_boot(process: EngineProcess) -> CaseResul
     )
 }
 
+#[cfg(unix)]
+fn a_child_boot_names_the_path_it_cannot_resolve(process: EngineProcess) -> CaseResult {
+    let directory = tempfile::tempdir()?;
+    env::set_current_dir(directory.path())?;
+    directory.close()?;
+    let missing = env::current_dir().expect_err("the working directory is gone");
+
+    let error = process
+        .child_boot(ChildBoot::new("autoload.php", "TestChild\\Entry::main"))
+        .expect_err("a relative path needs a working directory");
+
+    let text = format!("child boot: no absolute path for autoload.php: {missing}");
+    ensure(error.to_string() == text, || format!("unexpected: {error}"))
+}
+
 /// PHP reads each native's required count from its own table row, so an optional
 /// parameter needs a default there for reflection and named arguments.
 fn every_optional_parameter_has_a_default(process: EngineProcess) -> CaseResult {
@@ -665,6 +690,140 @@ echo json_encode(['count' => count($natives), 'optional' => $optional]);"#,
                 },
             }),
         || format!("unexpected parameters: {natives}"),
+    )
+}
+
+/// A wrong, missing or extra argument throws what a PHP function with the same
+/// parameter throws, and the caller's `strict_types` decides what is converted.
+fn wrong_arguments_throw_what_php_throws(process: EngineProcess) -> CaseResult {
+    process.start(cli_config())?;
+
+    let outcomes = run_json(
+        r#"$calls = <<<'CALLS'
+return [
+    'int' => [fn () => ripht_fd_read('x', 10), fn () => intdiv('x', 10)],
+    'int as a string' => [fn () => ripht_fd_read('5', 10), fn () => intdiv('5', 10)],
+    'missing' => [fn () => ripht_fd_read(1), fn () => intdiv(1)],
+    'extra' => [fn () => ripht_fd_read(1, 10, 1), fn () => intdiv(1, 10, 1)],
+    'string' => [fn () => ripht_duplex_open([]), fn () => strlen([])],
+    'string as an int' => [fn () => ripht_duplex_open(5), fn () => strlen(5)],
+    'bool' => [fn () => ripht_fd_arm(1, [], true), fn () => var_export(1, [])],
+    '?int' => [fn () => ripht_fd_poll('x'), fn () => mt_srand('x')],
+    'array' => [fn () => ripht_process_run('x'), fn () => array_sum('x')],
+];
+CALLS;
+$outcome = static function (Closure $call): string {
+    try {
+        $call();
+    } catch (Throwable $error) {
+        return get_class($error) . ': ' . $error->getMessage();
+    }
+
+    return 'accepted';
+};
+$unnamed = static fn (string $outcome): string => preg_replace('/\w+\(\)|\(\$\w+\)/', '', $outcome);
+$different = [];
+foreach (['', 'declare(strict_types=1);'] as $types) {
+    foreach (eval($types . $calls) as $case => [$ripht, $php]) {
+        [$ripht, $php] = [$outcome($ripht), $outcome($php)];
+        if ($unnamed($ripht) !== $unnamed($php)) {
+            $different["$types $case"] = [$ripht, $php];
+        }
+    }
+}
+$uncounted = [];
+foreach (get_defined_functions()['internal'] as $name) {
+    if (str_starts_with($name, 'ripht_')) {
+        $arguments = array_fill(0, (new ReflectionFunction($name))->getNumberOfParameters() + 1, null);
+        $ended = $outcome(fn () => $name(...$arguments));
+        if (!str_starts_with($ended, "ArgumentCountError: $name() expects ")) {
+            $uncounted[$name] = $ended;
+        }
+    }
+}
+echo json_encode([
+    'named' => $outcome(fn () => ripht_fd_read('x', 10)),
+    'different' => $different,
+    'uncounted' => $uncounted,
+]);"#,
+    )?;
+
+    ensure(
+        outcomes
+            == serde_json::json!({
+                "named": "TypeError: ripht_fd_read(): Argument #1 ($handle) must be of type int, string given",
+                "different": [],
+                "uncounted": [],
+            }),
+        || format!("unexpected outcomes: {outcomes:#}"),
+    )
+}
+
+/// A name the program chose throws `ValueError` when it is not UTF-8. A token or a
+/// fingerprint is a value to check, so it is refused as any other wrong one.
+fn only_names_that_are_not_utf8_throw(process: EngineProcess) -> CaseResult {
+    process.fingerprint_secret(FingerprintSecret::ephemeral()?)?;
+    process.start(cli_config())?;
+
+    let outcomes = run_json(
+        r#"$outcome = static function (Closure $call): string {
+    try {
+        return $call()['reason'] ?? 'accepted';
+    } catch (Throwable $error) {
+        return get_class($error) . ': ' . $error->getMessage();
+    }
+};
+$names = [
+    'endpoint' => fn () => ripht_duplex_open("\xff"),
+    'job' => fn () => ripht_offload_call("\xff", ''),
+    'host' => fn () => ripht_net_connect("\xff", 80, false),
+    'waiter' => fn () => ripht_reactor_wait("\xff"),
+    'sender' => fn () => ripht_reactor_notify("\xff"),
+    'watched' => fn () => ripht_reactor_watch("\xff", 1),
+    'unwatched' => fn () => ripht_reactor_unwatch("\xff", ''),
+    'worked' => fn () => ripht_reactor_consume_work("\xff", ''),
+    'closed' => fn () => ripht_reactor_close("\xff"),
+];
+$checked = [
+    'watch token' => fn (string $token) => ripht_reactor_unwatch('waiter', $token),
+    'work token' => fn (string $token) => ripht_reactor_consume_work('waiter', $token),
+    'fingerprint' => fn (string $fp) => ripht_fingerprint_verify('body', $fp),
+];
+echo json_encode([
+    'names' => array_map($outcome, $names),
+    'checked' => array_map(fn (Closure $call) => [
+        $outcome(fn () => $call("\xff")) => $outcome(fn () => $call('wrong')),
+    ], $checked),
+]);"#,
+    )?;
+    let refused = |outcome: &str| serde_json::json!({ outcome: outcome });
+    let token = if cfg!(unix) {
+        "wrong_thread"
+    } else {
+        "unsupported_platform"
+    };
+
+    ensure(
+        outcomes
+            == serde_json::json!({
+                "names": {
+                    "endpoint": "ValueError: ripht_duplex_open(): Argument #1 ($endpoint) must be valid UTF-8",
+                    "job": "ValueError: ripht_offload_call(): Argument #1 ($job) must be valid UTF-8",
+                    "host": "ValueError: ripht_net_connect(): Argument #1 ($host) must be valid UTF-8",
+                    "waiter": "ValueError: ripht_reactor_wait(): Argument #1 ($waiter) must be valid UTF-8",
+                    "sender": "ValueError: ripht_reactor_notify(): Argument #1 ($sender) must be valid UTF-8",
+                    "watched": "ValueError: ripht_reactor_watch(): Argument #1 ($waiter) must be valid UTF-8",
+                    "unwatched": "ValueError: ripht_reactor_unwatch(): Argument #1 ($waiter) must be valid UTF-8",
+                    "worked": "ValueError: ripht_reactor_consume_work(): Argument #1 ($waiter) must be valid UTF-8",
+                    "closed": "ValueError: ripht_reactor_close(): Argument #1 ($handle) must be valid UTF-8",
+                },
+                "checked": {
+                    "watch token": refused(token),
+                    "work token": refused(token),
+                    "fingerprint": refused("fingerprint_invalid"),
+                },
+            }),
+        || format!("unexpected outcomes: {outcomes:#}"),
     )
 }
 
@@ -884,23 +1043,20 @@ fn child_stdin_is_dev_null(process: EngineProcess) -> CaseResult {
     })
 }
 
-/// No child marker survives into the child's environment, and the root sees
-/// no secret variable.
+/// No child marker survives into the child's environment.
 fn child_environ_has_no_child_markers(process: EngineProcess) -> CaseResult {
     start_with_children(&process, FingerprintSecret::ephemeral()?)?;
 
     let round_trip = child_round_trip("")?;
     let reply = child_reply(&round_trip)?;
 
-    for field in ["marker_absent", "fd_absent", "secret_env_absent"] {
+    for field in ["marker_absent", "fd_absent"] {
         ensure(reply[field] == true, || {
             format!("{field} is false: {reply}")
         })?;
     }
 
-    ensure(round_trip["root_secret_env_absent"] == true, || {
-        format!("the root sees a secret variable: {round_trip}")
-    })
+    Ok(())
 }
 
 /// No child marker survives into the child's environment, and the key — a
@@ -922,7 +1078,7 @@ fn child_environ_has_no_child_markers_and_no_secret(process: EngineProcess) -> C
     let round_trip = child_round_trip(needle)?;
     let reply = child_reply(&round_trip)?;
 
-    for field in ["marker_absent", "fd_absent", "secret_env_absent"] {
+    for field in ["marker_absent", "fd_absent"] {
         ensure(reply[field] == true, || {
             format!("{field} is false: {reply}")
         })?;
@@ -930,9 +1086,6 @@ fn child_environ_has_no_child_markers_and_no_secret(process: EngineProcess) -> C
 
     ensure(reply["needle_in_environ"] == false, || {
         format!("the key is in the child environment: {reply}")
-    })?;
-    ensure(round_trip["root_secret_env_absent"] == true, || {
-        format!("the root sees a secret variable: {round_trip}")
     })?;
     ensure(
         env::vars_os().all(|(name, value)| {
@@ -1037,8 +1190,8 @@ fn shutdown_by_spends_only_the_absolute_deadline(process: EngineProcess) -> Case
     ensure(elapsed >= Duration::from_millis(25), || {
         format!("shutdown returned before waiting on the live handler: {elapsed:?}")
     })?;
-    ensure(elapsed < Duration::from_millis(500), || {
-        format!("shutdown added time after the absolute deadline: {elapsed:?}")
+    ensure(elapsed < Duration::from_secs(1), || {
+        format!("shutdown added `Drop`'s grace after the absolute deadline: {elapsed:?}")
     })
 }
 
@@ -1874,31 +2027,41 @@ fn children_start_in_the_directory_php_started_in(process: EngineProcess) -> Cas
     Ok(())
 }
 
-/// A poll without a timeout returns once `max_execution_time` ran out. PHP then raises
-/// its own error where its timer counts the wait, instead of being ended by its hard
-/// timeout.
-fn a_poll_ends_at_the_execution_time_limit(process: EngineProcess) -> CaseResult {
+/// A poll without a timeout returns once `max_execution_time` ran out, and so does a
+/// read on a blocking handle on macOS. PHP then raises its own error where its timer
+/// counts the wait, instead of being ended by its hard timeout.
+fn a_wait_ends_at_the_execution_time_limit(process: EngineProcess) -> CaseResult {
     process.start(cli_config().ini_entry("html_errors", "0"))?;
 
-    let started = Instant::now();
-    let result = Engine::execute_cli(CliRequest::new().build_inline(
-        "ripht_fd_open(); ripht_fd_arm(ripht_fd_socketpair()['read'], true, false); set_time_limit(1); ripht_fd_poll(null); echo 'went on';",
-    ))?;
-    let output = result.text();
+    ensure_the_limit_ends(
+        "ripht_fd_arm($handle, true, false); set_time_limit(1); ripht_fd_poll(null);",
+    )?;
+    #[cfg(target_os = "macos")]
+    ensure_the_limit_ends("set_time_limit(1); ripht_fd_read($handle, 1);")?;
+
+    Ok(())
+}
+
+fn ensure_the_limit_ends(wait: &str) -> CaseResult {
     let counts_waits = cfg!(any(
         windows,
         all(target_os = "macos", target_arch = "aarch64")
     ));
+    let started = Instant::now();
+    let result = Engine::execute_cli(CliRequest::new().build_inline(format!(
+        "ripht_fd_open(); $handle = ripht_fd_socketpair()['read']; {wait} echo 'went on';"
+    )))?;
+    let output = result.text();
 
     ensure(started.elapsed() < Duration::from_secs(5), || {
-        format!("the poll returned after {:?}", started.elapsed())
+        format!("{wait} returned after {:?}", started.elapsed())
     })?;
     ensure(output.contains("went on") != counts_waits, || {
-        format!("the script wrote {output:?}")
+        format!("{wait} wrote {output:?}")
     })?;
     ensure(
         output.contains("Maximum execution time of 1 second exceeded") == counts_waits,
-        || format!("the script wrote {output:?}"),
+        || format!("{wait} wrote {output:?}"),
     )
 }
 

@@ -23,6 +23,7 @@ use crate::host::{
     MaintenanceWake, ShutdownCompletion, ShutdownOutcome, Work,
 };
 use crate::host_call::HostCalls;
+use crate::logged_events::LoggedEvents;
 use crate::pool::{CompletionAction, ExitAction, Job, Lease, WorkerPool, WorkerStopReason};
 use crate::runtime::RuntimeError;
 use crate::status::HostSnapshotPublication;
@@ -2376,51 +2377,6 @@ async fn every_exit_and_failed_start_is_logged_with_its_exit_code() {
             ),
         ]
     );
-}
-
-/// The worker events logged while it is the subscriber, one line each.
-#[derive(Clone, Default)]
-struct LoggedEvents(Arc<std::sync::Mutex<Vec<String>>>);
-
-impl LoggedEvents {
-    fn lines(&self) -> Vec<String> {
-        self.0.lock().expect("logged events").clone()
-    }
-}
-
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LoggedEvents {
-    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-        let mut line = LoggedLine::default();
-        event.record(&mut line);
-        let metadata = event.metadata();
-        self.0.lock().expect("logged events").push(format!(
-            "{} {} {}{}",
-            metadata.level(),
-            metadata.target(),
-            line.message,
-            line.fields
-        ));
-    }
-}
-
-#[derive(Default)]
-struct LoggedLine {
-    message: String,
-    fields: String,
-}
-
-impl tracing::field::Visit for LoggedLine {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "message" {
-            self.message = format!("{value:?}");
-        } else {
-            self.fields += &format!(" {}={value:?}", field.name());
-        }
-    }
-
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-        self.fields += &format!(" {}={value}", field.name());
-    }
 }
 
 #[tokio::test]

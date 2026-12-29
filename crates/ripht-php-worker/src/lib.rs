@@ -92,7 +92,8 @@ pub use host_port::{
 pub use ripht_php_protocol::*;
 pub use worker::{
     PhpWorker, WORKER_APPLICATION_STDOUT_FD, WORKER_ENV, WORKER_TOKEN, WorkerEngine, WorkerError,
-    WorkerReporter, is_trace_observer_requested, is_worker_process,
+    WorkerReporter, defer_shutdown_to, is_trace_observer_requested, is_worker_process,
+    shutdown_host,
 };
 pub use worker_input::{
     CompletedRequest, TraceUpdate, WorkerExecution, WorkerInput, WorkerInputError,
@@ -725,7 +726,7 @@ pub enum RequestMapError {
     EmptyAuthority,
     /// The effective request authority is invalid.
     #[error("invalid request authority: {0}")]
-    Authority(#[source] http::uri::InvalidUri),
+    Authority(http::uri::InvalidUri),
     /// A request requiring target scheme metadata omitted it.
     #[error("request is missing required target scheme metadata")]
     MissingTargetScheme,
@@ -806,13 +807,13 @@ pub enum RequestMapError {
     MissingConnectionMetadata,
     /// The document root cannot be resolved.
     #[error("document root cannot be resolved: {0}")]
-    DocumentRoot(#[source] std::io::Error),
+    DocumentRoot(std::io::Error),
     /// The resolved document root is not a directory.
     #[error("document root is not a directory: {0}")]
     DocumentRootNotDirectory(PathBuf),
     /// The script cannot be resolved.
     #[error("script cannot be resolved: {0}")]
-    Script(#[source] std::io::Error),
+    Script(std::io::Error),
     /// The resolved script is not a PHP file.
     #[error("resolved script is not a PHP file: {0}")]
     InvalidScript(PathBuf),
@@ -976,6 +977,27 @@ mod tests {
             .server_vars()
             .find_map(|(key, value)| (key == name).then_some(value))
             .and_then(|value| std::str::from_utf8(value).ok())
+    }
+
+    #[test]
+    fn an_unmappable_request_prints_its_cause_once() {
+        let missing = || std::io::Error::other("missing");
+        let invalid = || "http://[".parse::<http::Uri>().expect_err("no authority");
+
+        for (cause, error) in [
+            (
+                "missing".to_owned(),
+                RequestMapError::DocumentRoot(missing()),
+            ),
+            ("missing".to_owned(), RequestMapError::Script(missing())),
+            (invalid().to_string(), RequestMapError::Authority(invalid())),
+        ] {
+            assert!(
+                error.to_string().ends_with(&format!(": {cause}")),
+                "{error}"
+            );
+            assert!(std::error::Error::source(&error).is_none(), "{error}");
+        }
     }
 
     #[test]

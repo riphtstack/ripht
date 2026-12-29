@@ -14,8 +14,7 @@
 //!   one Rust value per PHP object.
 //! - **Static C-ABI tables** ([`Function`](crate::native::Function),
 //!   [`Registrations::functions`](crate::native::Registrations::functions)): zero-overhead entries backed by
-//!   `unsafe extern "C"` handlers wrapped in [`invoke`](crate::native::invoke)
-//!   or [`invoke_throwing`](crate::native::invoke_throwing).
+//!   `unsafe extern "C"` handlers wrapped in [`invoke`](crate::native::invoke).
 //! - **Startup hooks** ([`configure_startup`](crate::native::configure_startup)):
 //!   run a one-time callback during PHP module startup (MINIT).
 //!
@@ -28,17 +27,15 @@
 //!   ([`PhpValue::List`](crate::native::PhpValue::List)), ordered associative
 //!   arrays ([`PhpValue::assoc`](crate::native::PhpValue::assoc)), or exact
 //!   `stdClass` data maps ([`PhpValue::map`](crate::native::PhpValue::map)).
-//! - Use [`invoke_throwing`](crate::native::invoke_throwing) or
-//!   [`OwnedFunction::throwing`](crate::native::OwnedFunction::throwing) to
-//!   return [`PhpResult`](crate::native::PhpResult)`<`[`PhpValue`](crate::native::PhpValue)`>`
-//!   and throw PHP `TypeError`, `ValueError`, `ArgumentCountError`, `Error`,
+//! - From an [`OwnedFunction`](crate::native::OwnedFunction) or under
+//!   [`invoke`](crate::native::invoke), return [`PhpResult`](crate::native::PhpResult)`<`[`PhpValue`](crate::native::PhpValue)`>`
+//!   to throw PHP `TypeError`, `ValueError`, `ArgumentCountError`, `Error`,
 //!   or any declared `Throwable` class via
 //!   [`PhpException`](crate::native::PhpException).
-//! - Panics inside Rust handlers never unwind across C frames: under
-//!   [`invoke_throwing`](crate::native::invoke_throwing) PHP receives an
-//!   `Error` with message `"native function panicked"`, and under
-//!   [`invoke`](crate::native::invoke) PHP receives your fallback value;
-//!   subsequent requests continue normally.
+//! - Panics inside Rust handlers never unwind across C frames: from an
+//!   [`OwnedFunction`](crate::native::OwnedFunction) or under
+//!   [`invoke`](crate::native::invoke) PHP receives an `Error` with message
+//!   `"native function panicked"`, and subsequent requests continue normally.
 
 use std::any::Any;
 use std::ffi::CStr;
@@ -170,15 +167,14 @@ impl Registrations {
 
 /// Raw C-ABI function signature PHP invokes for a native function or method.
 ///
-/// Always implement handlers using [`invoke`] or [`invoke_throwing`] instead
-/// of dereferencing `execute_data` or `return_value` manually.
+/// Always implement handlers using [`invoke`] instead of dereferencing
+/// `execute_data` or `return_value` manually.
 pub type Callback = unsafe extern "C" fn(
     execute_data: *mut c_void,
     return_value: *mut ReturnValue,
 );
 
-/// PHP's return-value slot (`zval`), populated safely by [`invoke`] or
-/// [`invoke_throwing`].
+/// PHP's return-value slot (`zval`), populated safely by [`invoke`].
 pub type ReturnValue = ffi::zval;
 
 const ARRAY_KEY_INDEX: u8 = 0;
@@ -194,11 +190,11 @@ pub type NativeResult<T> = Result<T, NativeError>;
 #[non_exhaustive]
 /// Error returned by native-bridge argument and value helpers.
 ///
-/// Under [`invoke_throwing`] (or [`OwnedFunction::throwing`]), `NativeError`
-/// converts automatically into [`PhpException`] with `?`: type mismatches
-/// become `TypeError`, missing or mismatched argument counts become
+/// Under [`invoke`] or in an [`OwnedFunction`], `NativeError` converts
+/// automatically into [`PhpException`] with `?`: type mismatches become
+/// `TypeError`, missing or mismatched argument counts become
 /// `ArgumentCountError`, invalid UTF-8 becomes `ValueError`, and other errors
-/// become `Error`. Under [`invoke`], errors write the fallback [`PhpValue`].
+/// become `Error`.
 pub enum NativeError {
     /// PHP invoked the handler with a null `execute_data` frame pointer.
     #[error("PHP did not provide an execute_data call frame")]
@@ -781,7 +777,7 @@ const fn type_mask(native_type: NativeType) -> u32 {
 }
 
 /// Handle to the active PHP-to-Rust call frame, provided to handlers by
-/// [`invoke`], [`invoke_throwing`], [`OwnedFunction`], and [`OwnedClass`].
+/// [`invoke`], [`OwnedFunction`], and [`OwnedClass`].
 ///
 /// Arguments are **1-based** (`call.arg_value(1)` is the first argument). Any
 /// borrowed [`ZvalRef`] or `&[u8]` tied to `'frame` stays scoped to the
@@ -878,7 +874,7 @@ impl<'frame> Call<'frame> {
     /// Reads argument `n` (1-based) with `read`, reporting a wrong type as
     /// [`NativeError::TypeMismatch`] carrying `n`.
     ///
-    /// Under [`invoke_throwing`] that error becomes PHP's own argument
+    /// Under [`invoke`] that error becomes PHP's own argument
     /// `TypeError` (`…(): Argument #n ($name) must be of type int, string
     /// given`), so a handler reads typed arguments with one `?` each:
     ///
@@ -892,7 +888,7 @@ impl<'frame> Call<'frame> {
     /// ) {
     ///     // SAFETY: PHP supplies both pointers for this active invocation.
     ///     let _ = unsafe {
-    ///         native::invoke_throwing(execute_data, return_value, |call| {
+    ///         native::invoke(execute_data, return_value, |call| {
     ///             call.ensure_arg_count(2)?;
     ///             let key = call.typed_arg(1, ZvalRef::string)?;
     ///             let limit = call.typed_arg(2, ZvalRef::int)?;
@@ -960,7 +956,6 @@ impl<'frame> Call<'frame> {
     ///     let _ = native::invoke(
     ///         execute_data,
     ///         return_value,
-    ///         PhpValue::Null,
     ///         |call: &Call<'_>| {
     ///             escaped = call.request_state::<Marker>();
     ///             Ok(PhpValue::Null)
@@ -1017,46 +1012,6 @@ impl<'frame> Call<'frame> {
         }
     }
 
-    fn write_response(
-        &self,
-        return_value: *mut ReturnValue,
-        fallback: &PhpValue,
-        response: NativeResult<PhpValue>,
-    ) -> NativeResult<()> {
-        debug_assert!(super::current_thread_holds_engine());
-
-        // A fatal error ended the script, and the C trampoline re-raises it
-        // once the handler returns; there is nothing to write.
-        // SAFETY: reads the latch the guarded C calls set.
-        if unsafe { ffi::ripht_bailout_latched() } {
-            return Err(NativeError::ScriptEnded);
-        }
-
-        let response = match response {
-            Ok(response) => response,
-            Err(error) => {
-                write_fallback(return_value, fallback);
-                return Err(error);
-            }
-        };
-
-        let primary = forget_panic_or_else(
-            // SAFETY: `return_value` is null or the slot PHP passed for this
-            // call, and `Call` holds the engine entry.
-            catch_unwind(AssertUnwindSafe(|| unsafe {
-                set_value(return_value, &response)
-            })),
-            || Err(NativeError::Panic),
-        );
-
-        if let Err(error) = primary {
-            write_fallback(return_value, fallback);
-            return Err(error);
-        }
-
-        Ok(())
-    }
-
     fn write_or_raise(
         &self,
         return_value: *mut ReturnValue,
@@ -1064,27 +1019,30 @@ impl<'frame> Call<'frame> {
     ) -> PhpResult<()> {
         debug_assert!(super::current_thread_holds_engine());
 
-        // As in `write_response`: nothing reaches PHP after a fatal error.
+        // A fatal error ended the script, and the C trampoline re-raises it
+        // once the handler returns; there is nothing to write.
         // SAFETY: reads the latch the guarded C calls set.
         if unsafe { ffi::ripht_bailout_latched() } {
             return response.map(drop);
         }
 
-        let mut exception = match response {
-            Ok(response) => match self.write_response(
-                return_value,
-                &PhpValue::Null,
-                Ok(response),
-            ) {
-                Ok(()) => return Ok(()),
-                Err(error) => PhpException::from(error),
-            },
-            Err(exception) => {
-                write_fallback(return_value, &PhpValue::Null);
-                exception
-            }
+        let written = response.and_then(|response| {
+            forget_panic_or_else(
+                // SAFETY: `return_value` is null or the slot PHP passed for
+                // this call, and `Call` holds the engine entry.
+                catch_unwind(AssertUnwindSafe(|| unsafe {
+                    set_value(return_value, &response)
+                })),
+                || Err(NativeError::Panic),
+            )
+            .map_err(PhpException::from)
+        });
+        let Err(mut exception) = written else {
+            return Ok(());
         };
 
+        // SAFETY: as above.
+        unsafe { set_null(return_value) };
         forget_panic_or_else(
             catch_unwind(AssertUnwindSafe(|| exception.raise(self))),
             || (),
@@ -1472,130 +1430,17 @@ unsafe fn set_value(
     unsafe { write_value(return_value, value) }
 }
 
-/// Runs one PHP native callback under a callback-scoped engine capability.
-///
-/// Errors become `fallback`, never an exception. A handler that should throw
-/// — a wrong argument type as `TypeError`, a bad value as `ValueError` — uses
-/// [`invoke_throwing`] instead.
+/// Runs one PHP native callback, whose errors are thrown as PHP exceptions.
 ///
 /// The wrapper validates the PHP pointers, claims serialized inner engine
 /// access, contains handler and return-write panics, and holds [`Call`] until
-/// the final PHP return value is written. Handler errors and malformed call
-/// frames write `fallback` under the same engine authority and are returned to
-/// the raw handler for optional diagnostics. If engine authority itself cannot
-/// be acquired, no PHP value is mutated and [`NativeError::EngineUnavailable`]
-/// is returned.
+/// the return value is written or the exception is thrown. If engine authority
+/// cannot be acquired, no PHP value is mutated and the returned exception holds
+/// [`NativeError::EngineUnavailable`].
 ///
-/// A fatal error PHP raises under the call, from the output handlers
-/// [`Call::finish_current_request`] runs, ends the script, as does a write
-/// those output buffers make after a web client has gone. `invoke` returns
-/// with it latched, and the C trampoline the function is registered behind
-/// re-raises it once the handler returns, so no `longjmp` crosses a Rust frame.
-/// Once a fatal error is latched, `invoke` runs nothing and returns
-/// [`NativeError::ScriptEnded`].
-///
-/// # Safety
-///
-/// `execute_data` and `return_value` must be the pointers PHP supplied to the
-/// active invocation. Neither pointer may be retained by `respond`.
-///
-/// ```compile_fail
-/// use std::ffi::c_void;
-/// use ripht_php_sapi::native::{self, Call, PhpValue, ReturnValue};
-///
-/// let mut escaped: Option<&Call<'_>> = None;
-/// let execute_data = std::ptr::null_mut::<c_void>();
-/// let return_value = std::ptr::null_mut::<ReturnValue>();
-///
-/// unsafe {
-///     let _ = native::invoke(
-///         execute_data,
-///         return_value,
-///         PhpValue::Null,
-///         |call| {
-///             escaped = Some(call);
-///             Ok(PhpValue::Null)
-///         },
-///     );
-/// }
-/// ```
-pub unsafe fn invoke<F>(
-    execute_data: *mut c_void,
-    return_value: *mut ReturnValue,
-    fallback: PhpValue,
-    respond: F,
-) -> NativeResult<()>
-where
-    F: for<'frame> FnOnce(&'frame Call<'frame>) -> NativeResult<PhpValue>,
-{
-    // SAFETY: forwarded from this function's caller.
-    unsafe {
-        invoke_with_fallback(execute_data, return_value, &fallback, respond)
-    }
-}
-
-/// [`invoke`] with the fallback borrowed, so an owned native keeps one value
-/// for every call instead of cloning it per call. A fatal error stays latched
-/// for the C trampoline to re-raise.
-///
-/// # Safety
-///
-/// As [`invoke`].
-unsafe fn invoke_with_fallback<F>(
-    execute_data: *mut c_void,
-    return_value: *mut ReturnValue,
-    fallback: &PhpValue,
-    respond: F,
-) -> NativeResult<()>
-where
-    F: for<'frame> FnOnce(&'frame Call<'frame>) -> NativeResult<PhpValue>,
-{
-    // SAFETY: reads the latch the guarded C calls set.
-    if unsafe { ffi::ripht_bailout_latched() } {
-        return Err(NativeError::ScriptEnded);
-    }
-
-    forget_panic_or_else(
-        catch_unwind(AssertUnwindSafe(|| {
-            if return_value.is_null() {
-                return Err(NativeError::MissingReturnValue);
-            }
-
-            let entry = super::enter_native_callback()
-                .map_err(|_| NativeError::EngineUnavailable)?;
-
-            if execute_data.is_null() {
-                debug_assert!(super::current_thread_holds_engine());
-                write_fallback(return_value, fallback);
-                drop(entry);
-                return Err(NativeError::MissingCallFrame);
-            }
-
-            // SAFETY: guaranteed by this function's caller and checked for null
-            // above. The entry moves into `Call` before PHP's frame is read.
-            let call = unsafe { Call::open(execute_data, entry) };
-
-            let response = forget_panic_or_else(
-                catch_unwind(AssertUnwindSafe(|| respond(&call))),
-                || Err(NativeError::Panic),
-            );
-            let outcome = call.write_response(return_value, fallback, response);
-
-            drop(call);
-
-            outcome
-        })),
-        || Err(NativeError::Panic),
-    )
-}
-
-/// Runs one PHP native callback whose errors are thrown as PHP exceptions.
-///
-/// The throwing counterpart of [`invoke`], under the same engine, frame, and
-/// panic containment. Where [`invoke`] answers an error with a fallback value,
-/// this throws: an `Err` from `respond` becomes the [`PhpException`] it
-/// describes, and the return slot holds `null` as PHP expects beside a thrown
-/// exception. A [`NativeError`] converts with `?`, so an argument read through
+/// An `Err` from `respond` becomes the [`PhpException`] it describes, and the
+/// return slot holds `null` as PHP expects beside a thrown exception. A
+/// [`NativeError`] converts with `?`, so an argument read through
 /// [`Call::typed_arg`] that meets the wrong type throws PHP's standard
 /// `TypeError`:
 ///
@@ -1609,9 +1454,14 @@ where
 /// An exception already pending becomes the new one's `previous`, except the
 /// exit `exit()` throws while it unwinds the request, which nothing replaces.
 ///
-/// A fatal error the named class's constructor raises ends the script: it is
-/// latched, and the C trampoline re-raises it once the handler returns, as for
-/// [`invoke`].
+/// A fatal error PHP raises under the call, from the output handlers
+/// [`Call::finish_current_request`] runs or from the constructor of a named
+/// exception class, ends the script, as does a write those output buffers make
+/// after a web client has gone. `invoke` returns with it latched, and the C
+/// trampoline the function is registered behind re-raises it once the handler
+/// returns, so no `longjmp` crosses a Rust frame. Once a fatal error is latched,
+/// `invoke` runs nothing and the returned exception holds
+/// [`NativeError::ScriptEnded`].
 ///
 /// Returns the exception for diagnostics. [`PhpException::is_raised`] is `false`
 /// when nothing was thrown: the engine refused the callback, PHP supplied no
@@ -1633,13 +1483,13 @@ where
 /// let return_value = std::ptr::null_mut::<ReturnValue>();
 ///
 /// unsafe {
-///     let _ = native::invoke_throwing(execute_data, return_value, |call| {
+///     let _ = native::invoke(execute_data, return_value, |call| {
 ///         escaped = Some(call);
 ///         Ok(PhpValue::Null)
 ///     });
 /// }
 /// ```
-pub unsafe fn invoke_throwing<F>(
+pub unsafe fn invoke<F>(
     execute_data: *mut c_void,
     return_value: *mut ReturnValue,
     respond: F,
@@ -1662,8 +1512,9 @@ where
                 .map_err(|_| NativeError::EngineUnavailable)?;
 
             if execute_data.is_null() {
-                debug_assert!(super::current_thread_holds_engine());
-                write_fallback(return_value, &PhpValue::Null);
+                // SAFETY: not null, so the slot PHP passed for this call, and
+                // `entry` holds the engine.
+                unsafe { set_null(return_value) };
                 drop(entry);
                 return Err(NativeError::MissingCallFrame.into());
             }
@@ -1684,29 +1535,6 @@ where
         })),
         || Err(NativeError::Panic.into()),
     )
-}
-
-fn write_fallback(return_value: *mut ReturnValue, fallback: &PhpValue) {
-    debug_assert!(super::current_thread_holds_engine());
-
-    let written = forget_panic_or_else(
-        catch_unwind(AssertUnwindSafe(|| {
-            // SAFETY: `return_value` is null or the slot PHP passed for this
-            // call, and the callback holds the engine entry.
-            unsafe { set_value(return_value, fallback) }
-        })),
-        || Err(NativeError::Panic),
-    );
-
-    if written.is_err() {
-        forget_panic_or_else(
-            catch_unwind(AssertUnwindSafe(|| {
-                // SAFETY: as above.
-                unsafe { set_null(return_value) };
-            })),
-            || (),
-        );
-    }
 }
 
 /// Writes `value` into `target`, building arrays and maps child by child.

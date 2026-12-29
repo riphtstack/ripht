@@ -16,15 +16,20 @@ $results['two_total'] = $two->getNumberOfParameters();
 
 $results['none_returns'] = ripht_arity_none();
 $results['two_returns'] = ripht_arity_two('a', 'b');
-$results['none_extra_returns'] = ripht_arity_none('extra');
-$results['two_extra_returns'] = ripht_arity_two('a', 'b', 'extra');
 
-// An extra argument throws, as php-fpm's does. If it finished the response all
-// the same, the JSON below would not arrive.
-try {
-    $results['finish_extra_throws'] = fastcgi_finish_request('extra');
-} catch (ArgumentCountError $error) {
-    $results['finish_extra_throws'] = $error::class;
+// An extra argument throws, as in PHP's own functions. If `fastcgi_finish_request()`
+// finished the response all the same, the JSON below would not arrive.
+$extra = [
+    'none_extra' => static fn () => ripht_arity_none('extra'),
+    'two_extra' => static fn () => ripht_arity_two('a', 'b', 'extra'),
+    'finish_extra' => static fn () => fastcgi_finish_request('extra'),
+];
+foreach ($extra as $name => $call) {
+    try {
+        $results[$name] = $call();
+    } catch (ArgumentCountError $error) {
+        $results[$name] = $error::class;
+    }
 }
 
-echo json_encode($results), "\n";
+echo json_encode($results, JSON_THROW_ON_ERROR), "\n";

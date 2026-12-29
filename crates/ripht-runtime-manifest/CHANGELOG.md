@@ -8,49 +8,46 @@
 - `CargoPrefixOrigin::Environment`.
 - `PrefixReleaseError::ConfigHeaderUnreadable { header, reason }`
   (`RIPHT_PHP_CONFIG_HEADER_UNREADABLE`).
-- `LinkPlanGenerateError::{NoLibs { prefix, command }, UnknownToken { token,
-  command }}`.
-- `PrefixCandidates::Fallbacks { version, prefixes }`.
+- `std::error::Error` for `LinkPlanGenerateError`, `PrefixValidationError` and
+  `PrefixSelectionError`.
 
 ### Changed
 
-- `RuntimeProfileMetadata` -> `RuntimeProfile`,
+- **Breaking:** `RuntimeProfileMetadata` -> `RuntimeProfile`,
   `RUNTIME_PROFILE_METADATA_SCHEMA_VERSION` -> `RUNTIME_PROFILE_SCHEMA_VERSION`,
   and `RuntimeProfile::new` takes `RuntimeProfileInput`.
-- `RuntimeProfile::validate` -> `ensure_valid`.
-- `RuntimeTargetTriple::triple` -> `as_str` (with `Display` and `AsRef<str>`).
-- `RuntimeLicenseManifest::validate` -> `ensure_valid`,
+- **Breaking:** `RuntimeProfile::validate` -> `ensure_valid`.
+- **Breaking:** `RuntimeTargetTriple::triple` -> `as_str` (with `Display` and
+  `AsRef<str>`).
+- **Breaking:** `RuntimeLicenseManifest::validate` -> `ensure_valid`,
   `validate_runtime_profile` -> `ensure_runtime_profile`, `validate_bundle` ->
   `ensure_notices`, and `LicenseBundleError` -> `LicenseNoticesError`.
-- `check_php_release` -> `ensure_php_release`, `check_prefix_release` ->
-  `ensure_prefix_release`, `windows_crt_static_required` ->
-  `ensure_windows_crt_static`, `libphp_archives_cli_sapi` ->
-  `libphp_contains_cli_sapi`, `docs_rs_enabled` -> `is_docs_rs`, and
-  `validate_runtime_prefix` -> `ensure_php_prefix`.
-- `GenerateError` -> `LinkPlanGenerateError`, and implemented
-  `std::error::Error` for `LinkPlanGenerateError`, `PrefixValidationError`, and
-  `PrefixSelectionError`.
-- `cargo_selection::STORE_ENV` is `"RIPHT_BUILD_STORE"` and reads `[build] store`.
-- `BuildIdError` and selection record errors say `"PHP build ID"` / `"expected a build ID"`.
+- **Breaking:** `check_php_release` -> `ensure_php_release`,
+  `check_prefix_release` -> `ensure_prefix_release`,
+  `windows_crt_static_required` -> `ensure_windows_crt_static`,
+  `libphp_archives_cli_sapi` -> `libphp_contains_cli_sapi`, `docs_rs_enabled` ->
+  `is_docs_rs`, and `validate_runtime_prefix` -> `ensure_php_prefix`.
+- **Breaking:** `GenerateError` -> `LinkPlanGenerateError`. `NoLibs { prefix,
+  command }` and `UnknownToken { token, command }` name the `php-config`
+  command.
+- **Breaking:** `PrefixCandidates::Fallbacks` holds `version` and `prefixes`.
+- **Breaking:** `cargo_selection::STORE_ENV` is `"RIPHT_BUILD_STORE"`, and the
+  `ripht.toml` key is `[build] store`.
+- `BuildIdError` and selection record errors say `"PHP build ID"` / `"expected a
+  build ID"`.
 - Cargo stops when `RIPHT_PHP_SAPI_PREFIX`, `RIPHT_PHP_BUILD`, or `ripht use`
   selects a PHP branch different from `RIPHT_PHP_VERSION`, refuses an unknown
   `RIPHT_PHP_VERSION`, and refuses a `RIPHT_BUILD_STORE` that does not name an
-  existing directory; link-plan generation errors name the `php-config` command
-  and offending token or library.
-
-### Fixed
-
-- An unreadable PHP config header is reported as an error, and configured path
-  matching checks full paths rather than prefixes.
+  existing directory.
 
 ### Removed
 
-- Extension presets: `ExtensionPreset` and `ExtensionInputs::from_preset`. List
-  the extensions in `ExtensionInputs::baseline`.
-- `propagating_directive`. Use `propagating_directive_for_target`, which takes
-  the target's operating system.
-- `ProviderPin::execution_target`. The JSON of a license manifest or a build
-  lock holds the field.
+- **Breaking:** `ExtensionPreset` and `ExtensionInputs::from_preset`. List the
+  extensions in `ExtensionInputs::baseline`.
+- **Breaking:** `propagating_directive`. Use `propagating_directive_for_target`,
+  which takes the target's operating system.
+- **Breaking:** `ProviderPin::execution_target`. The JSON of a license manifest
+  or a build lock holds the field.
 - **Breaking:** `cargo_plan`, `staged_link_plan`, `missing_prefix_message`,
   `invalid_prefix_message`, `selected_prefix_message`, `PHP_MIN_VERSION_ID`,
   `PHP_VERSION_ID_CEILING`, `RuntimeLicenseManifest::runtime_profile_sha256`,
@@ -59,6 +56,11 @@
   resolved_php_version}`, `LinkPlanSourceInputs::{php_tarball,
   php_tarball_hash}`, and `len`, `is_empty`, and `as_slice` on
   `BuiltExtensions` and `ResolvedExtensions`.
+
+### Fixed
+
+- An unreadable PHP config header is reported as an error, and configured path
+  matching checks full paths rather than prefixes.
 
 ## [0.4.0-beta.13] - 2026-12-28
 

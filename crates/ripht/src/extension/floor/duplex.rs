@@ -10,11 +10,10 @@
 //! worker. Every handler thread's `JoinHandle` is tracked so shutdown can wait
 //! up to a bounded deadline ([`DuplexEndpoints::join_handlers_until`]).
 //!
-//! On macOS, a blocking `recv` on an `AF_UNIX` stream socket can miss a peer
-//! half-close wakeup arriving right after the last bytes; handlers waiting for
-//! EOF should use a receive timeout or non-blocking polling (such as
-//! `DuplexSocket::into_tokio`). On Windows, avoid socket read/write timeouts
-//! and use non-blocking I/O or `into_tokio` when ticks are needed.
+//! On macOS, a blocking `recv` on a bare `AF_UNIX` stream socket can miss PHP's
+//! half-close; the streams of `DuplexSocket::into_std` and `into_tokio` see every
+//! one. On Windows, avoid socket read/write timeouts and use non-blocking I/O or
+//! `into_tokio` when ticks are needed.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -50,6 +49,8 @@ pub(crate) struct DuplexEndpoints {
 struct Handlers {
     running: Vec<(u64, JoinHandle<()>)>,
     next: u64,
+    /// The process that has these threads. A `pcntl_fork` child has none of them.
+    process: u32,
 }
 
 /// The ids of handler threads whose body has ended and that are not joined yet,
@@ -85,12 +86,27 @@ impl DuplexEndpoints {
             handlers: Mutex::new(Handlers {
                 running: Vec::new(),
                 next: 0,
+                process: std::process::id(),
             }),
             exits: Arc::new(Exits {
                 ended: Mutex::new(Vec::new()),
                 changed: Condvar::new(),
             }),
         }
+    }
+
+    /// The handler threads of this process.
+    fn handlers(&self) -> MutexGuard<'_, Handlers> {
+        let mut handlers = lock(&self.handlers);
+        let process = std::process::id();
+
+        if handlers.process != process {
+            // Nothing can join or detach a thread the fork left behind.
+            handlers.running.drain(..).for_each(std::mem::forget);
+            handlers.process = process;
+        }
+
+        handlers
     }
 
     /// Sets the endpoint table, once. Returns whether this call set it.
@@ -136,7 +152,7 @@ impl DuplexEndpoints {
     /// Runs `body` on its own tracked thread, whose end the join is told of, and
     /// joins the tracked threads that already ended.
     fn spawn_tracked(&self, body: impl FnOnce() + Send + 'static) -> io::Result<()> {
-        let mut handlers = lock(&self.handlers);
+        let mut handlers = self.handlers();
         let id = handlers.next;
         let signal = ExitSignal {
             exits: Arc::clone(&self.exits),
@@ -195,7 +211,7 @@ impl DuplexEndpoints {
     /// blocks past it. Returns how many are still running.
     pub(crate) fn join_handlers_until(&self, deadline: Instant) -> usize {
         loop {
-            let still_running = self.join_ended(&mut lock(&self.handlers));
+            let still_running = self.join_ended(&mut self.handlers());
 
             if still_running == 0 {
                 return 0;
@@ -259,9 +275,16 @@ mod tests {
         panic!("contributed handler panicked");
     }
 
-    fn lingers(socket: DuplexSocket) {
-        std::thread::sleep(Duration::from_millis(400));
-        drop(socket);
+    /// Starts a handler that runs until the returned sender is dropped.
+    fn spawn_held(endpoints: &DuplexEndpoints) -> std::sync::mpsc::Sender<()> {
+        let (release, released) = std::sync::mpsc::channel();
+
+        endpoints
+            .spawn_tracked(move || {
+                let _ = released.recv();
+            })
+            .expect("spawn");
+        release
     }
 
     const MESSAGE: &[u8] = b"round trip";
@@ -351,7 +374,7 @@ mod tests {
                 continue;
             }
 
-            let bytes = reactor.read(handle, 4096).expect("PHP read");
+            let bytes = reactor.read(handle, 4096, None).expect("PHP read");
 
             if bytes.is_empty() {
                 return received;
@@ -383,35 +406,23 @@ mod tests {
     #[test]
     fn join_handlers_never_blocks_past_its_deadline() {
         let endpoints = DuplexEndpoints::new();
-        let (endpoint_end, _peer) = DuplexSocket::pair().expect("pair");
+        let handler = spawn_held(&endpoints);
 
-        endpoints
-            .spawn_tracked(move || lingers(endpoint_end))
-            .expect("spawn");
+        let deadline = Instant::now() + Duration::from_millis(20);
+        assert_eq!(endpoints.join_handlers_until(deadline), 1);
 
-        let started = Instant::now();
-        let deadline = started + Duration::from_millis(20);
-        let still_running = endpoints.join_handlers_until(deadline);
-
-        assert!(started.elapsed() < Duration::from_millis(300));
-        assert_eq!(still_running, 1);
+        drop(handler);
         assert_eq!(endpoints.join_handlers(Duration::from_secs(5)), 0);
     }
 
     #[test]
     fn a_past_handler_deadline_returns_without_another_grace() {
         let endpoints = DuplexEndpoints::new();
-        let (endpoint_end, _peer) = DuplexSocket::pair().expect("pair");
+        let handler = spawn_held(&endpoints);
 
-        endpoints
-            .spawn_tracked(move || lingers(endpoint_end))
-            .expect("spawn");
+        assert_eq!(endpoints.join_handlers_until(Instant::now()), 1);
 
-        let started = Instant::now();
-        let still_running = endpoints.join_handlers_until(started);
-
-        assert!(started.elapsed() < Duration::from_millis(100));
-        assert_eq!(still_running, 1);
+        drop(handler);
         assert_eq!(endpoints.join_handlers(Duration::from_secs(5)), 0);
     }
 

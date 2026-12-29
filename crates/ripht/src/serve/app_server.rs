@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::io;
-use std::net::{AddrParseError, SocketAddr};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::RuntimeIdentity;
 use crate::app::php_ini::{self, PhpIniEntry};
-use crate::{App, Result};
+use crate::{App, EnvVars, Result};
 use crate::{RollRequest, ShutdownRequest};
 
 use super::{
@@ -24,7 +24,7 @@ use super::{
     observed_protocol_failure, project_resolver_config, take_worker_markers,
 };
 
-use super::stop_signals::{RollSignal, StopSignals};
+use super::server_signals::{ServerSignal, ServerSignals};
 
 /// Where an HTTP server listens: a numeric IP/port string, a [`SocketAddr`],
 /// or an already-bound standard or Tokio TCP listener.
@@ -33,7 +33,7 @@ use super::stop_signals::{RollSignal, StopSignals};
 /// systemd hand in a pre-bound socket. Remember to bind the listener **after**
 /// [`crate::worker::dispatch_with`] so worker processes do not also try to bind
 /// the same port.
-pub struct ListenAddress(std::result::Result<ListenerSource, AddrParseError>);
+pub struct ListenAddress(std::result::Result<ListenerSource, ServeError>);
 
 impl From<SocketAddr> for ListenAddress {
     fn from(address: SocketAddr) -> Self {
@@ -43,7 +43,14 @@ impl From<SocketAddr> for ListenAddress {
 
 impl From<&str> for ListenAddress {
     fn from(address: &str) -> Self {
-        Self(address.parse::<SocketAddr>().map(ListenerSource::from))
+        let parsed = address.parse::<SocketAddr>().map_err(|error| {
+            ServeError::with_source(
+                ServeErrorKind::Address,
+                format!("cannot listen on {address:?}: use an IP address and port, such as 127.0.0.1:8747"),
+                error,
+            )
+        });
+        Self(parsed.map(ListenerSource::from))
     }
 }
 
@@ -76,7 +83,7 @@ pub enum WorkerSource {
     /// Re-execute the current binary and run its statically linked PHP engine.
     #[default]
     Linked,
-    /// Launch the verified worker executable from a standalone [`PhpBuild`] bundle.
+    /// Launch the verified worker executable of a standalone [`PhpBuild`].
     Build(Box<PhpBuild>),
 }
 
@@ -194,6 +201,7 @@ impl From<PhpBuild> for WorkerSource {
 /// 4. After `fastcgi_finish_request()` returns `true`, later output is
 ///    discarded without aborting the script even without
 ///    `ignore_user_abort(true)`.
+#[must_use = "`run` or `start` serves the application"]
 pub struct AppServer {
     app: App,
     address: ListenAddress,
@@ -445,6 +453,9 @@ impl AppServer {
     /// - A client that stops reading frees its slot after
     ///   [`write_timeout`](Self::write_timeout).
     /// - Draining the server closes every held stream.
+    /// - Call [`crate::worker::dispatch_with`] before the app's first `send()`:
+    ///   PHP that has served a request takes no more functions, and the workers
+    ///   run the same `main`.
     /// - See [`HostRouterConfig::held_streams`] for the complete grant rules.
     pub fn held_streams(mut self, limits: HeldStreams) -> Self {
         self.settings.held_streams = Some(limits);
@@ -533,6 +544,11 @@ impl AppServer {
     /// worker serving until a replacement is ready. With one worker, requests
     /// wait while it restarts. Roll errors are logged via `tracing` and
     /// watching continues until shutdown.
+    ///
+    /// Watch source directories only. A file PHP writes there each time it
+    /// starts, such as a cache, causes two more reloads, and then a warning that
+    /// names it instead of another reload. The second waits until the file has
+    /// not changed for a second, or for as long as PHP takes to start.
     #[cfg(feature = "watch")]
     pub fn reload_on_change<P: Into<PathBuf>>(
         mut self,
@@ -547,12 +563,15 @@ impl AppServer {
     ///
     /// Call this from a synchronous `main` (before starting any Tokio runtime):
     ///
-    /// - **Graceful shutdown:** `SIGINT`/`SIGTERM` (Unix) or `Ctrl-C`/`Ctrl-Break`
-    ///   (Windows) stops accepting new connections, drains in-flight requests
-    ///   for up to 5 seconds, forces remaining workers to stop, and exits
-    ///   within 10 seconds. A second signal stops immediately. Closing the
-    ///   console window on Windows drains for up to 3 seconds, since Windows
-    ///   ends the process after 5.
+    /// - **Graceful shutdown:** `SIGINT`/`SIGTERM` (Unix), `Ctrl-C`/`Ctrl-Break`
+    ///   (Windows) or closing the server's terminal stops accepting new
+    ///   connections, drains in-flight requests for up to 5 seconds, forces
+    ///   remaining workers to stop, and exits within 10 seconds. A closed console
+    ///   window on Windows drains for up to 3 seconds, since Windows ends the
+    ///   process after 5.
+    /// - **Immediate shutdown:** A second `SIGINT`/`SIGTERM` or
+    ///   `Ctrl-C`/`Ctrl-Break` stops at once. Closing the terminal during a
+    ///   shutdown changes nothing.
     /// - **Zero-downtime reload:** On Unix, `SIGHUP` (`kill -HUP <pid>`) rolls
     ///   workers one at a time via
     ///   [`HostControl::roll_workers`](crate::HostControl::roll_workers) so PHP
@@ -560,6 +579,10 @@ impl AppServer {
     ///   realpath cache without dropping connections. Rust code and
     ///   `App::php_ini` / `[php.ini]` entries still require a server restart.
     ///   `SIGINT` or `SIGTERM` during a roll still drains normally.
+    /// - **Outliving the terminal:** A closing terminal sends `SIGHUP` too. Start
+    ///   the server with `nohup` or from a service manager to keep it running;
+    ///   `SIGHUP` then always reloads. What the program writes to a closed
+    ///   terminal goes to `/dev/null`.
     ///
     /// # Errors
     ///
@@ -584,8 +607,7 @@ impl AppServer {
             .build()
             .map_err(ServeError::io)?;
         runtime.block_on(async move {
-            let mut signals = StopSignals::new().map_err(ServeError::io)?;
-            let mut roll = RollSignal::new().map_err(ServeError::io)?;
+            let mut signals = ServerSignals::listen().map_err(ServeError::io)?;
             let server = self.start().await?;
             let control = server.control();
             let finished = server.wait();
@@ -594,8 +616,10 @@ impl AppServer {
             let first = loop {
                 tokio::select! {
                     outcome = &mut finished => return ensure_clean_shutdown(outcome?),
-                    signal = signals.recv() => break signal,
-                    () = roll.recv() => roll_in_background(&control),
+                    signal = signals.next() => match signal {
+                        ServerSignal::Stop(signal) => break signal,
+                        ServerSignal::Reload => roll_in_background(&control),
+                    },
                 }
             };
             tracing::info!(
@@ -607,7 +631,7 @@ impl AppServer {
             control.request_shutdown(first.shutdown_request()).await?;
             tokio::select! {
                 outcome = &mut finished => return ensure_clean_shutdown(outcome?),
-                _ = signals.recv() => {}
+                () = signals.second_stop(first) => {}
             }
             let forced = ShutdownRequest::forced(Some("second server signal".to_owned()));
             control.request_shutdown(forced).await?;
@@ -658,13 +682,7 @@ impl AppServer {
             self.app.root(),
             pool.workers(),
         )?;
-        let listener = self.address.0.map_err(|error| {
-            ServeError::with_source(
-                ServeErrorKind::Address,
-                "Use an IP address and port for the Ripht listener.",
-                error,
-            )
-        })?;
+        let listener = self.address.0?;
         let trace_patterns = trace_patterns(&self.app)?;
         let write_timeout = self.write_timeout.or_else(|| {
             self.app
@@ -695,7 +713,7 @@ impl AppServer {
                 if self.settings.traced_workers.is_some() || self.settings.trace_sample.is_some() {
                     return Err(ServeError::without_source(
                         ServeErrorKind::Pool,
-                        "traced_workers and trace_sample apply to linked workers; a PHP build's workers all start traced.",
+                        "traced_workers and trace_sample apply to linked workers; the workers of a PHP build all start traced when the app has a trace selection.",
                     )
                     .into());
                 }
@@ -703,7 +721,10 @@ impl AppServer {
                     build.metadata().php_version(),
                     build.metadata().runtime_fingerprint(),
                 )?;
-                let env_vars = self.app.env_vars.take().unwrap_or_default();
+                let env_vars = match self.app.env_vars.take() {
+                    Some(env_vars) => env_vars,
+                    None => process_env_vars()?,
+                };
                 let php_ini = php_ini::entries(self.app.config.as_ref(), &self.app.php_ini);
                 self.app.php_ini.clear();
                 let plan = self.app.into_plan(env_vars, runtime)?;
@@ -712,8 +733,9 @@ impl AppServer {
                 server.router_transform = self.router_transform;
                 server.app_server = true;
                 server.php_ini = php_ini;
+                server = server.function_tracing(trace_patterns.is_some());
                 if let Some(selection) = trace_patterns {
-                    server = server.function_tracing(true).trace_patterns(selection);
+                    server = server.trace_patterns(selection);
                 }
                 if let Some(limits) = self.settings.held_streams {
                     server = server.held_streams(limits);
@@ -864,17 +886,19 @@ fn trace_patterns(app: &App) -> Result<Option<TracePatterns>> {
                 .capture_types(patterns.captures_types()),
             )
         }
-        None => app.config.as_ref().and_then(|config| {
-            if config.trace_includes().is_empty() && config.trace_excludes().is_empty() {
-                None
-            } else {
-                Some(TracePatterns::from_lists(
-                    config.trace_includes().to_vec(),
-                    config.trace_excludes().to_vec(),
-                ))
-            }
-        }),
+        None => app
+            .config
+            .as_ref()
+            .and_then(super::configured_trace_patterns),
     })
+}
+
+/// The server's own environment, for workers of an app without `App::env_vars`.
+fn process_env_vars() -> Result<EnvVars> {
+    // Windows keeps the directory of each drive in a variable named like `=C:`.
+    let vars = std::env::vars_os().filter(|(key, _)| !key.as_encoded_bytes().contains(&b'='));
+
+    Ok(EnvVars::builder().values("the server", vars).build()?)
 }
 
 type LinkedBuilder =
@@ -1069,6 +1093,19 @@ struct LinkedWorkerInit {
     php_ini: Vec<PhpIniEntry>,
 }
 
+/// The engine configuration of `app` when this process is a linked worker that
+/// has not dispatched yet.
+pub(crate) fn undispatched_worker_config(
+    app: &App,
+    php_ini: &[PhpIniEntry],
+) -> Result<Option<ripht_php_sapi::SapiConfig>> {
+    if !is_linked_worker() {
+        return Ok(None);
+    }
+    let settings = super::WorkerSettings::from_env()?;
+    Ok(Some(linked_worker_config(Some(app), &settings, php_ini)))
+}
+
 /// The engine configuration a linked worker of `app` starts with.
 fn linked_worker_config(
     app: Option<&App>,
@@ -1230,6 +1267,11 @@ pub fn dispatch() -> Result<bool> {
 /// one launched from another thread keeps a thread running until it exits, and
 /// the worker then refuses to start.
 ///
+/// A request sent before this call runs in every worker too and starts its PHP,
+/// with the settings the worker serves with. That PHP has read its `php.ini`
+/// before [`App::env_vars`] can set `PHPRC`. A worker cannot start when the
+/// program used PHP without the app before this call, as `ripht::run` does.
+///
 /// # Errors
 ///
 /// Returns an error if extension building, PHP engine startup, or worker
@@ -1293,23 +1335,18 @@ fn dispatch_linked(app: Option<&App>) -> Result<bool> {
     };
 
     let registration = linked_registration(app, registered.as_ref())?;
+    #[cfg(feature = "native")]
     if let Some(registered) = registered
         && !registered.linked_natives().is_empty()
     {
-        #[cfg(feature = "native")]
-        return extension_worker(app, registered, settings, registration).map(|()| true);
-        #[cfg(not(feature = "native"))]
-        return Err(ApplicationWorkerError::configure(io::Error::other(
-            "extensions that run in the worker need the native feature",
-        ))
-        .into());
+        return extension_worker(app, registered, settings, registration, held_streams)
+            .map(|()| true);
     }
     let worker = PhpWorker::new(move |mut init: LinkedWorkerInit| {
         let php_ini = std::mem::take(&mut init.php_ini);
         init.apply()?;
         let config = linked_worker_config(app, &settings, &php_ini);
-        crate::app::configure_linked_worker(app, &php_ini, config)
-            .map_err(ApplicationWorkerBootstrapError::App)?;
+        crate::app::configure_linked_worker(app, &php_ini, config)?;
         let started = ripht_php_sapi::Engine::start();
         php_ini::check(&php_ini, &started)?;
         started?;
@@ -1330,6 +1367,7 @@ fn extension_worker(
     registered: crate::extension::RegisteredExtensions,
     settings: super::WorkerSettings,
     registration: LinkedRegistration,
+    held_streams: bool,
 ) -> Result<()> {
     let process = crate::extension::floor::EngineProcess::enter_parent(registered)
         .map_err(ApplicationWorkerError::configure)?;
@@ -1345,6 +1383,10 @@ fn extension_worker(
     }
     let engine = &process;
     let worker = PhpWorker::new(move |mut init: LinkedWorkerInit| {
+        // `publish` is a PHP function, and PHP takes none after it started.
+        if held_streams && crate::app::has_configured_php() {
+            return Err(ApplicationWorkerBootstrapError::HeldStreamsAfterRequest);
+        }
         let php_ini = std::mem::take(&mut init.php_ini);
         init.apply()?;
         let started = engine.start_with(
@@ -1353,7 +1395,13 @@ fn extension_worker(
             classes,
         );
         php_ini::check(&php_ini, &started)?;
-        started?;
+        match started {
+            Err(crate::extension::floor::EngineProcessError::Engine(
+                ripht_php_sapi::SapiError::AlreadyConfigured
+                | ripht_php_sapi::SapiError::AlreadyInitialized,
+            )) => return Err(ApplicationWorkerBootstrapError::PhpStartedBeforeServing),
+            started => started?,
+        }
         Ok::<_, ApplicationWorkerBootstrapError>(WorkerEngine::new(linked_runtime()?))
     })
     .drain_on_signal(true)
@@ -1408,7 +1456,9 @@ fn linked_start_error(error: ripht_host::ServeError) -> ServeError {
     if !cleanup_failed && observed_protocol_failure(&error) {
         return ServeError::with_source(
             ServeErrorKind::WorkerNotReady,
-            "PHP worker was not ready: it exited, timed out or wrote to stdout before its handshake. Check the worker's stderr for details.",
+            format!(
+                "PHP worker was not ready: {error}. It exited, timed out, or wrote to stdout before its handshake: check its stderr for details."
+            ),
             error,
         );
     }
@@ -1442,7 +1492,7 @@ fn linked_registration(
                 .into());
             }
             let mut boot = boot.clone().resolve(app.root(), true).map_err(|error| {
-                ServeError::without_source(ServeErrorKind::Application, error.to_string())
+                ServeError::with_source(ServeErrorKind::Application, error.to_string(), error)
             })?;
             if app.embedded {
                 boot.embedded_cache = app.root().parent().map(Into::into);
@@ -1478,7 +1528,7 @@ fn linked_registration(
 mod start_error_tests {
     use ripht_host::RuntimeError;
 
-    use super::{ServeErrorKind, linked_start_error};
+    use super::*;
 
     fn mismatch() -> RuntimeError {
         RuntimeError::ExtensionMismatch {
@@ -1517,6 +1567,7 @@ mod start_error_tests {
             std::io::Error::from(std::io::ErrorKind::BrokenPipe),
         )));
         assert_eq!(error.kind(), ServeErrorKind::WorkerNotReady);
+        assert!(error.to_string().contains("broken pipe"), "{error}");
     }
 
     #[test]
@@ -1528,11 +1579,38 @@ mod start_error_tests {
         assert_eq!(error.kind(), ServeErrorKind::WorkerCleanup);
         assert!(error.to_string().contains("cleanup"), "{error}");
     }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn children_that_cannot_start_fail_with_the_reason_s_error() {
+        use crate::extension::floor::{ChildBoot, EngineProcessError, RuntimeFloorExtension};
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("composer.json"), "{}").unwrap();
+        let app = App::discover(root.path())
+            .unwrap()
+            .children(ChildBoot::new("vendor/autoload.php", "Mail::send"));
+        let registered = crate::extension::ExtensionSet::new()
+            .add(RuntimeFloorExtension)
+            .build()
+            .unwrap();
+
+        let error = linked_registration(Some(&app), Some(&registered))
+            .err()
+            .expect("the autoload file is missing");
+
+        let crate::Error::Serve(error) = error else {
+            panic!("{error}");
+        };
+        let source = error.get_ref().expect("the child boot's error");
+        assert!(source.is::<EngineProcessError>(), "{source:?}");
+    }
 }
 
 /// Rolling workers when watched files change.
 #[cfg(feature = "watch")]
 mod reload {
+    use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
     use std::sync::mpsc as std_mpsc;
     use std::time::{Duration, Instant};
@@ -1556,6 +1634,8 @@ mod reload {
     }
 
     struct Running {
+        /// What the watcher watches.
+        paths: Vec<PathBuf>,
         events: mpsc::UnboundedReceiver<Event>,
         /// Dropping it ends the thread that owns the watcher.
         watcher: std_mpsc::Sender<()>,
@@ -1573,18 +1653,30 @@ mod reload {
             if paths.is_empty() {
                 return Ok(Self { running: None });
             }
-            let paths = paths.into_iter().map(|path| root.join(path)).collect();
+            // The watcher's events and errors name these paths to the user.
+            let paths: Vec<PathBuf> = paths
+                .into_iter()
+                .map(|path| ripht_php_sapi::php_path(&root.join(path)).into_owned())
+                .collect();
+            let watched = paths.clone();
             let (events_tx, events) = mpsc::unbounded_channel();
             let (watcher, stop) = std_mpsc::channel();
             let (registered_tx, registered) = std_mpsc::channel();
             std::thread::Builder::new()
                 .name("ripht-reload-watch".to_owned())
-                .spawn(move || own_watcher(paths, events_tx, &registered_tx, &stop))
+                .spawn(move || own_watcher(watched, events_tx, &registered_tx, &stop))
                 .map_err(ServeError::io)?;
             registered
                 .recv()
-                .map_err(|_| watch_error("the file watcher stopped before it started"))?
-                .map_err(|error| watch_error(error.to_string()))?;
+                .map_err(|_| {
+                    ServeError::without_source(
+                        ServeErrorKind::Watch,
+                        "the file watcher stopped before it started",
+                    )
+                })?
+                .map_err(|error| {
+                    ServeError::with_source(ServeErrorKind::Watch, error.to_string(), error)
+                })?;
             let request = match workers {
                 WorkerCount::Fixed(workers) => RollRequest::default().max_unavailable(workers),
                 _ => RollRequest::default(),
@@ -1592,6 +1684,7 @@ mod reload {
 
             Ok(Self {
                 running: Some(Running {
+                    paths,
                     events,
                     watcher,
                     request,
@@ -1610,16 +1703,17 @@ mod reload {
 
     impl Running {
         async fn roll_on_change(mut self, control: HostControl) {
-            let mut batcher = Batcher::with_windows(QUIET_WINDOW, LONGEST_BATCH);
+            let mut changes = Changes::new();
+            let mut starts = Starts::new();
             let stopped = control.wait_stopped();
             tokio::pin!(stopped);
 
             loop {
-                let due = batcher.next_deadline();
+                let due = changes.batcher.next_deadline().or(starts.quiet_at);
                 tokio::select! {
                     _ = &mut stopped => break,
                     event = self.events.recv() => match event {
-                        Some(Ok(event)) => record(&mut batcher, event),
+                        Some(Ok(event)) => changes.record(event, &self.paths),
                         Some(Err(error)) => tracing::warn!(
                             target: "ripht::server",
                             event = "server.reload_watch_failed",
@@ -1629,7 +1723,11 @@ mod reload {
                         None => break,
                     },
                     () = sleep_until(due), if due.is_some() => {
-                        batcher.finish();
+                        let changed = !changes.batcher.is_empty();
+                        if changed && !starts.need_reload(changes.began, changes.finish()) {
+                            continue;
+                        }
+                        let began = Instant::now();
                         if let Err(error) = control.roll_workers(self.request).await {
                             tracing::warn!(
                                 target: "ripht::server",
@@ -1638,6 +1736,7 @@ mod reload {
                                 "PHP workers were not replaced: {error}"
                             );
                         }
+                        starts.end(began);
                     }
                 }
             }
@@ -1645,18 +1744,144 @@ mod reload {
         }
     }
 
-    fn record(batcher: &mut Batcher, event: FilesystemEvent) {
-        let now = Instant::now();
-        if event.needs_rescan {
-            batcher.request_rescan(now);
+    /// One batch of changed files.
+    struct Changes {
+        batcher: Batcher,
+        began: Instant,
+        created: BTreeSet<PathBuf>,
+    }
+
+    impl Changes {
+        fn new() -> Self {
+            Self {
+                batcher: Batcher::with_windows(QUIET_WINDOW, LONGEST_BATCH),
+                began: Instant::now(),
+                created: BTreeSet::new(),
+            }
         }
-        // Linux reports every open, including a request reading a watched file.
-        if event.kind == FilesystemEventKind::Accessed {
-            return;
+
+        fn record(&mut self, event: FilesystemEvent, watched: &[PathBuf]) {
+            // Linux reports every open, including a request reading a watched file.
+            if event.kind == FilesystemEventKind::Accessed && !event.needs_rescan {
+                return;
+            }
+            let now = Instant::now();
+            if self.batcher.is_empty() {
+                self.began = now;
+            }
+            // A watcher that lost events can no longer name the file.
+            let paths = match event.needs_rescan && event.paths.is_empty() {
+                true => watched.to_vec(),
+                false => event.paths,
+            };
+            if event.kind == FilesystemEventKind::Created {
+                self.created.extend(paths.iter().cloned());
+            }
+            for path in paths {
+                self.batcher.record(path, ChangeKind::Changed, now);
+            }
         }
-        for path in event.paths {
-            batcher.record(path, ChangeKind::Changed, now);
+
+        /// The changed files, without the temporary ones that came and went.
+        fn finish(&mut self) -> BTreeSet<PathBuf> {
+            let created = std::mem::take(&mut self.created);
+            let changes = self.batcher.finish().changes.into_iter();
+            changes
+                .map(|change| change.path)
+                .filter(|path| path.exists() || !created.contains(path))
+                .collect()
         }
+    }
+
+    /// What changed while the workers started: a file someone saved, which they
+    /// may have read too early, or one that every start writes. Reloading for the
+    /// second kind would never end.
+    struct Starts {
+        ended: Instant,
+        took: Duration,
+        /// The files that changed during the last start.
+        changed: BTreeSet<PathBuf>,
+        /// The files that changed during the start before it.
+        changed_before: BTreeSet<PathBuf>,
+        /// The files that changed during two starts in a row. The start after
+        /// `quiet_at` tells the kinds apart: it changes what every start writes.
+        recurring: BTreeSet<PathBuf>,
+        quiet_at: Option<Instant>,
+    }
+
+    impl Starts {
+        fn new() -> Self {
+            Self {
+                ended: Instant::now(),
+                took: Duration::ZERO,
+                changed: BTreeSet::new(),
+                changed_before: BTreeSet::new(),
+                recurring: BTreeSet::new(),
+                quiet_at: None,
+            }
+        }
+
+        fn end(&mut self, began: Instant) {
+            self.ended = Instant::now();
+            self.took = self.ended - began;
+            self.recurring.retain(|file| self.changed.contains(file));
+            if self
+                .quiet_at
+                .take()
+                .is_some_and(|quiet_at| began < quiet_at)
+            {
+                self.recurring.clear();
+            }
+            self.changed_before = std::mem::take(&mut self.changed);
+        }
+
+        /// Whether the workers need another start now for `files`, whose first
+        /// change was seen at `began`.
+        fn need_reload(&mut self, began: Instant, files: BTreeSet<PathBuf>) -> bool {
+            // The watcher reports a change a moment after it happened.
+            let during_start = began <= self.ended + QUIET_WINDOW;
+            let repeated = during_start && files.is_subset(&self.changed_before);
+            let recurring = files.is_subset(&self.recurring);
+            let waiting = self.quiet_at.is_some();
+            if during_start {
+                self.changed.extend(files.iter().cloned());
+            }
+
+            if during_start && recurring && !waiting {
+                if !files.is_empty() {
+                    let files = named(&files);
+                    tracing::warn!(
+                        target: "ripht::server",
+                        event = "reload.file_ignored",
+                        files,
+                        "{files} changed again during reload; skipping further reloads for these paths. Watch source directories only."
+                    );
+                }
+                return false;
+            }
+            if repeated || (recurring && waiting) {
+                self.recurring.extend(files);
+                // Saves that hit two starts in a row are less than a start apart.
+                self.quiet_at = Some(Instant::now() + self.took.max(LONGEST_BATCH));
+                return false;
+            }
+            true
+        }
+    }
+
+    /// The first of `files`, and how many more there are.
+    fn named(files: &BTreeSet<PathBuf>) -> String {
+        const NAMED: usize = 5;
+
+        let mut names: Vec<_> = files
+            .iter()
+            .take(NAMED)
+            .map(|file| file.display().to_string())
+            .collect();
+        if files.len() > NAMED {
+            names.push(format!("{} more", files.len() - NAMED));
+        }
+        names.join(", ")
     }
 
     async fn sleep_until(deadline: Option<Instant>) {
@@ -1693,35 +1918,112 @@ mod reload {
         }
     }
 
-    fn watch_error(message: impl Into<String>) -> crate::Error {
-        ServeError::without_source(ServeErrorKind::Watch, message).into()
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
 
+        fn files(names: &[&str]) -> BTreeSet<PathBuf> {
+            names.iter().map(PathBuf::from).collect()
+        }
+
+        fn changed(kind: FilesystemEventKind, path: impl Into<PathBuf>) -> FilesystemEvent {
+            FilesystemEvent::new(kind, vec![path.into()])
+        }
+
+        #[test]
+        fn a_missing_directory_fails_with_the_watcher_s_error() {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().canonicalize().unwrap();
+
+            let error = Watch::start(vec!["routes".into()], &root, WorkerCount::Auto)
+                .err()
+                .expect("nothing to watch");
+
+            let crate::Error::Serve(error) = error else {
+                panic!("{error}");
+            };
+            let source = error.get_ref().expect("the watcher's error");
+            assert!(source.is::<ripht_host::watch::Error>(), "{source:?}");
+            let named = format!("[{:?}]", ripht_php_sapi::php_path(&root).join("routes"));
+            assert!(error.to_string().ends_with(&named), "{error}");
+        }
+
         #[test]
         fn a_read_is_not_a_change_and_a_write_is() {
-            let mut batcher = Batcher::with_windows(QUIET_WINDOW, LONGEST_BATCH);
+            let mut changes = Changes::new();
 
-            record(
-                &mut batcher,
-                FilesystemEvent::new(
-                    FilesystemEventKind::Accessed,
-                    vec![PathBuf::from("routes/web.php")],
-                ),
-            );
-            assert!(batcher.is_empty());
+            changes.record(changed(FilesystemEventKind::Accessed, "web.php"), &[]);
+            assert!(changes.batcher.is_empty());
 
-            record(
-                &mut batcher,
-                FilesystemEvent::new(
-                    FilesystemEventKind::WriteClosed,
-                    vec![PathBuf::from("routes/web.php")],
-                ),
-            );
-            assert!(!batcher.is_empty());
+            changes.record(changed(FilesystemEventKind::WriteClosed, "web.php"), &[]);
+            assert_eq!(changes.finish(), files(&["web.php"]));
+        }
+
+        #[test]
+        fn a_file_that_came_and_went_is_not_a_change_and_a_deleted_one_is() {
+            let mut changes = Changes::new();
+
+            changes.record(changed(FilesystemEventKind::Created, "cache.tmp"), &[]);
+            changes.record(changed(FilesystemEventKind::Renamed, "cache.tmp"), &[]);
+            changes.record(changed(FilesystemEventKind::Deleted, "web.php"), &[]);
+
+            assert_eq!(changes.finish(), files(&["web.php"]));
+        }
+
+        #[test]
+        fn lost_events_change_every_watched_directory() {
+            let mut changes = Changes::new();
+            let mut lost = FilesystemEvent::new(FilesystemEventKind::Other, Vec::new());
+            lost.needs_rescan = true;
+
+            changes.record(lost, &[PathBuf::from("routes"), PathBuf::from("config")]);
+
+            assert_eq!(changes.finish(), files(&["config", "routes"]));
+        }
+
+        #[test]
+        fn a_file_that_a_start_after_a_quiet_time_changes_needs_no_reload() {
+            let mut starts = Starts::new();
+            let during = starts.ended;
+
+            assert!(starts.need_reload(during, files(&["cache.php"])));
+            starts.end(during);
+            assert!(!starts.need_reload(during, files(&["cache.php"])));
+            starts.end(starts.quiet_at.expect("a quiet time"));
+            assert!(!starts.need_reload(during, files(&["cache.php"])));
+            assert_eq!(starts.quiet_at, None);
+
+            assert!(starts.need_reload(during, files(&["cache.php", "web.php"])));
+            starts.end(during);
+            assert!(!starts.need_reload(during, files(&["cache.php"])));
+            assert_eq!(starts.quiet_at, None);
+            let later = starts.ended + QUIET_WINDOW * 2;
+            assert!(starts.need_reload(later, files(&["cache.php"])));
+
+            starts.end(during);
+            starts.end(during);
+            assert!(starts.need_reload(during, files(&["cache.php"])));
+        }
+
+        #[test]
+        fn a_file_saved_until_the_next_reload_is_not_ignored() {
+            let mut starts = Starts::new();
+            let during = starts.ended;
+            let later = during + QUIET_WINDOW * 2;
+            starts.need_reload(during, files(&["web.php"]));
+            starts.end(during);
+            starts.took = Duration::from_secs(5);
+            starts.need_reload(during, files(&["web.php"]));
+            let quiet_at = starts.quiet_at;
+
+            assert!(quiet_at > Some(during + starts.took));
+            assert!(!starts.need_reload(later, files(&["web.php"])));
+            assert!(starts.quiet_at > quiet_at);
+
+            assert!(starts.need_reload(later, files(&["routes.php"])));
+            starts.end(during);
+            assert!(!starts.need_reload(during, files(&["web.php"])));
+            assert!(starts.quiet_at.is_some());
         }
     }
 }

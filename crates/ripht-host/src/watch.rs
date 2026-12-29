@@ -336,11 +336,14 @@ impl FilesystemWatcher {
     /// Returns a [`Error`] if the watcher is already closed, the path
     /// does not exist, or the OS backend refuses the registration.
     pub fn watch(&mut self, path: &Path, mode: Mode) -> Result<(), Error> {
-        self.backend
-            .as_mut()
-            .ok_or_else(Error::closed)?
-            .watch(path, mode)
-            .map_err(Error::from)
+        let backend = self.backend.as_mut().ok_or_else(Error::closed)?;
+        // On Windows notify leaves the path out of this error.
+        if matches!(path.try_exists(), Ok(false)) {
+            return Err(notify::Error::path_not_found()
+                .add_path(path.to_owned())
+                .into());
+        }
+        backend.watch(path, mode).map_err(Error::from)
     }
 
     /// Stops watching a previously registered `path`.
@@ -614,6 +617,18 @@ mod tests {
             notify::event::AccessKind::Close(notify::event::AccessMode::Write),
         )));
         assert_eq!(write_close.kind, FilesystemEventKind::WriteClosed);
+    }
+
+    #[test]
+    fn a_missing_path_is_named() {
+        let directory = tempfile::tempdir().unwrap();
+        let absent = directory.path().join("absent");
+        let mut watcher = FilesystemWatcher::native(|_| {}).unwrap();
+
+        let error = watcher.watch(&absent, Mode::Recursive).unwrap_err();
+
+        assert!(error.is_missing_path(), "{error}");
+        assert_eq!(error.paths, [absent]);
     }
 
     #[test]

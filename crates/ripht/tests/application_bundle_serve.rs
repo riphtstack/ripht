@@ -3,7 +3,7 @@
 //! The application is written to a directory, packed with `ripht-build`,
 //! extracted by an `ApplicationCache`, and served from the extracted root
 //! after the source directory is deleted, so the response can only come from
-//! the bundle. The worker's `extension_dir` is the runtime bundle's
+//! the bundle. The worker's `extension_dir` is the PHP build's
 //! `lib/php/extensions` unless a `php.ini` sets one.
 //!
 //! The application cache extracts bundles on Unix only.

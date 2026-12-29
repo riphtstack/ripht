@@ -29,7 +29,7 @@ unsafe extern "C" fn zif_owned_preload_classic(
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
-        native::invoke(execute_data, return_value, PhpValue::Null, |_| {
+        native::invoke(execute_data, return_value, |_| {
             Ok(PhpValue::from("classic"))
         })
     };
@@ -72,13 +72,9 @@ fn preload_runs_before_natives_answer_and_both_kinds_answer_after() {
     let captured = String::from("preload-captured");
     // SAFETY: `NO_ARGS` is a static holding one `ArgInfo::return_type` row.
     let owned = unsafe {
-        OwnedFunction::new(
-            c"owned_preload",
-            &NO_ARGS,
-            0,
-            PhpValue::Null,
-            move |_| Ok(PhpValue::from(captured.as_str())),
-        )
+        OwnedFunction::new(c"owned_preload", &NO_ARGS, 0, move |_| {
+            Ok(PhpValue::from(captured.as_str()))
+        })
     }
     .expect("owned_preload builds");
     let config = SapiConfig::new()
