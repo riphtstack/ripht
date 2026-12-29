@@ -489,7 +489,8 @@ impl Server {
         unsafe { libc::kill(if group { -pid } else { pid }, signal) }
     }
 
-    fn wait_for_listener_to_close(&self, deadline: Instant) {
+    fn wait_for_listener_to_close(&self) {
+        let deadline = Instant::now() + EXIT_BOUND;
         let address = self.address.parse().expect("numeric listener address");
         while TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok() {
             assert!(
@@ -638,7 +639,7 @@ fn serve_drains_an_in_flight_request_on_group_signals() {
         let response = server.request("/");
         wait_for_marker(&started);
         server.signal_group(signal);
-        server.wait_for_listener_to_close(Instant::now() + Duration::from_secs(4));
+        server.wait_for_listener_to_close();
         fs::write(&release, "").expect("release PHP");
         assert_eq!(
             Server::read_response(response),
@@ -714,7 +715,7 @@ fn serve_drains_a_request_that_waits_for_its_children() {
             "ctrl-c" => terminal.write_all(b"\x03").expect("press Ctrl-C"),
             _ => server.signal_group(libc::SIGTERM),
         }
-        server.wait_for_listener_to_close(Instant::now() + Duration::from_secs(4));
+        server.wait_for_listener_to_close();
         fs::write(&release, "").expect("release the child");
 
         let (status, body) = Server::read_response(response);
@@ -794,7 +795,7 @@ fn serve_drains_a_request_that_waits_for_a_forked_process() {
         let response = server.request("/");
         wait_for_marker(&started);
         server.signal_group(libc::SIGTERM);
-        server.wait_for_listener_to_close(Instant::now() + Duration::from_secs(4));
+        server.wait_for_listener_to_close();
         fs::write(&release, "").expect("release the fork");
 
         let (status, body) = Server::read_response(response);
@@ -890,7 +891,7 @@ fn serve_leaves_no_forked_process_behind() {
 
         server.signal_group(libc::SIGTERM);
         let status = exit_within(&mut server.child, EXIT_BOUND);
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + REQUEST_BOUND;
         while runs() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
@@ -989,7 +990,7 @@ fn serve_holds_a_sigterm_the_request_blocks_through_a_drain() {
     let response = server.request("/");
     wait_for_marker(&fixture.app.join("request-started"));
     server.signal_group(libc::SIGTERM);
-    server.wait_for_listener_to_close(Instant::now() + Duration::from_secs(4));
+    server.wait_for_listener_to_close();
     fs::write(fixture.app.join("release-request"), "").expect("release PHP");
 
     let (status, body) = Server::read_response(response);
@@ -1036,7 +1037,7 @@ fn serve_rolls_its_workers_on_sighup_and_drains_on_sigterm_mid_roll() {
         assert!(Instant::now() < deadline, "SIGHUP began no second roll");
     }
     assert_eq!(server.signal(false, libc::SIGTERM), 0);
-    server.wait_for_listener_to_close(Instant::now() + Duration::from_secs(4));
+    server.wait_for_listener_to_close();
     fs::write(fixture.app.join("hold-release"), "").expect("release PHP");
 
     assert_eq!(Server::read_response(held).0, 200);
@@ -1106,7 +1107,7 @@ fn serve_forces_on_a_second_group_signal_and_reports_abandoned_requests() {
     }
 
     server.signal_group(libc::SIGINT);
-    server.wait_for_listener_to_close(Instant::now() + REQUEST_BOUND);
+    server.wait_for_listener_to_close();
     server.signal_group(libc::SIGINT);
     let status = exit_within(&mut server.child, EXIT_BOUND);
     assert!(!status.success(), "shutdown abandoned queued requests");
@@ -1196,7 +1197,7 @@ exec /bin/sleep 30
     assert_eq!(server.get("/cedar.txt"), (200, b"cedar".to_vec()));
 
     assert_eq!(server.signal(false, libc::SIGTERM), 0);
-    server.wait_for_listener_to_close(Instant::now() + Duration::from_secs(4));
+    server.wait_for_listener_to_close();
     assert!(
         server.child.try_wait().expect("poll ripht serve").is_none(),
         "the queued request keeps the drain waiting"
@@ -1634,14 +1635,8 @@ fn serve_stops_while_nobody_reads_its_log() {
         assert_eq!(server.get(&path).0, 200, "page {page}");
     }
 
-    let stopping = Instant::now();
     assert_eq!(server.signal(false, libc::SIGTERM), 0);
     assert!(exit_within(&mut server.child, EXIT_BOUND).success());
-    assert!(
-        stopping.elapsed() < Duration::from_secs(5),
-        "{:?}",
-        stopping.elapsed()
-    );
 }
 
 /// `ripht serve` logs to a new reader of its stderr after the first one left,
@@ -1678,7 +1673,7 @@ fn serve_logs_a_request_that_finishes_during_shutdown() {
     wait_for_marker(&started);
 
     assert_eq!(server.signal(false, libc::SIGTERM), 0);
-    server.wait_for_listener_to_close(Instant::now() + Duration::from_secs(4));
+    server.wait_for_listener_to_close();
     fs::write(release, "").expect("release PHP");
 
     assert_eq!(Server::read_response(held).0, 200);

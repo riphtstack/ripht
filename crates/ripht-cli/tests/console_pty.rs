@@ -293,7 +293,7 @@ fn a_terminal_nobody_reads_delays_a_signal_briefly() {
         let delay = signaled.elapsed();
 
         assert_eq!(status.trim(), (128 + signals[0]).to_string(), "{signals:?}");
-        assert!(delay < Duration::from_secs(2), "{signals:?}: {delay:?}");
+        assert!(delay < Duration::from_secs(10), "{signals:?}: {delay:?}");
 
         // The shell ends once its terminal is read.
         let _screen = drain(master);

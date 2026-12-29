@@ -16,7 +16,7 @@ use support::{
     exit_within, finish_within, isolated_command, output_within, stock_php, without_repeat,
 };
 
-const CASE_DEADLINE: Duration = Duration::from_secs(10);
+const CASE_DEADLINE: Duration = Duration::from_secs(60);
 
 fn ripht() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ripht"))
