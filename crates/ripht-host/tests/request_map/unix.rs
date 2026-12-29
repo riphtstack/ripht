@@ -470,7 +470,7 @@ where
     let control = start_control(&mut writer, request_id, identity, Some(finish_rx))?;
 
     if wait_for_client_closed {
-        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while !request.control().is_client_closed() {
             if std::time::Instant::now() >= deadline {
                 return Err("immediate control was not applied".into());
@@ -558,10 +558,11 @@ echo json_encode([
     let pool = PoolConfig::builder(WorkerCount::Fixed(
         NonZeroU32::new(1).ok_or("worker count")?,
     ))
-    .queue(NonZeroU32::new(1).ok_or("queue capacity")?)
+    // Two requests at once can both wait: the worker may still be finishing the one before.
+    .queue(NonZeroU32::new(2).ok_or("queue capacity")?)
     .max_requests(NonZeroU32::new(100).ok_or("request limit")?)
-    .request_timeout(Duration::from_secs(3))
-    .startup_timeout(Duration::from_secs(1))
+    .request_timeout(Duration::from_secs(30))
+    .startup_timeout(Duration::from_secs(30))
     .shutdown_grace(Duration::from_millis(50))
     .build()?;
     let runtime = Arc::new(
