@@ -266,6 +266,10 @@ async fn drive() -> Result<bool, Box<dyn Error>> {
             stdin_in_a_serve_worker_reads_eof(address).await,
         ),
         (
+            "a_forked_copy_of_a_page_leaves_the_response_to_the_page",
+            a_forked_copy_of_a_page_leaves_the_response_to_the_page(address).await,
+        ),
+        (
             "extension_dir_is_the_php_builds",
             extension_dir_is_the_php_builds(address, &fixture.runtime_root).await,
         ),
@@ -481,6 +485,34 @@ async fn stdin_in_a_serve_worker_reads_eof(address: SocketAddr) -> CaseResult {
     })
 }
 
+/// A page forks with `pcntl_fork` and waits for the copy, which prints and
+/// ends by `exit(7)`. The response has only what the page prints, the page's own
+/// handles still work, and the worker takes the next request.
+async fn a_forked_copy_of_a_page_leaves_the_response_to_the_page(
+    address: SocketAddr,
+) -> CaseResult {
+    for page in ["/?case=fork", "/?case=fork&stream=1"] {
+        let (status, body) = get(address, page).await?;
+        let text = String::from_utf8_lossy(&body);
+
+        ensure(
+            status == 200 && text == "before after: exit 7, ready 1",
+            || format!("{page} returned {status}: {text}"),
+        )?;
+
+        let (status, body) = get(address, "/?case=ping").await?;
+
+        ensure(status == 200 && body == b"pong", || {
+            format!(
+                "the request after {page} returned {status}: {}",
+                String::from_utf8_lossy(&body)
+            )
+        })?;
+    }
+
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Fixture
 // ---------------------------------------------------------------------------
@@ -653,6 +685,28 @@ switch ($_GET['case'] ?? '') {
             'read_hex' => $read === false ? null : bin2hex($read),
             'eof' => feof(STDIN),
         ]);
+        break;
+    case 'fork':
+        if (isset($_GET['stream'])) {
+            header('Content-Type: text/event-stream');
+        }
+        $pair = ripht_fd_socketpair();
+        ripht_fd_arm($pair['read'], true, false);
+        echo 'before ';
+        flush();
+        $copy = pcntl_fork();
+        if ($copy === 0) {
+            register_shutdown_function(static function (): void {
+                echo 'shutdown ';
+            });
+            echo 'copy ';
+            flush();
+            exit(7);
+        }
+        pcntl_waitpid($copy, $status);
+        ripht_fd_write($pair['write'], 'x');
+        $ready = count(ripht_fd_poll(2_000_000_000)['events']);
+        echo 'after: exit ', pcntl_wexitstatus($status), ", ready {$ready}";
         break;
     default:
         http_response_code(404);

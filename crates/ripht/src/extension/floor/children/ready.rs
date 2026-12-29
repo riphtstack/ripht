@@ -88,12 +88,7 @@ impl Pool {
     /// launched now. `None` asks the caller to launch its own, also while ready
     /// children fail to start, and in a copy of the process that `pcntl_fork` made.
     pub(super) fn take(&self, time_left: Option<Duration>) -> Option<Child> {
-        // Before the lock, which a thread the copy does not have can hold.
-        if self
-            .process
-            .get()
-            .is_some_and(|process| *process != std::process::id())
-        {
+        if self.is_inherited() {
             return None;
         }
 
@@ -126,9 +121,22 @@ impl Pool {
         None
     }
 
-    /// Starts children with `launch` on a thread of its own until enough are ready.
+    /// Whether this process is a copy of the one that starts the children. Asked before
+    /// the lock, which a thread the copy does not have can hold.
+    fn is_inherited(&self) -> bool {
+        self.process
+            .get()
+            .is_some_and(|process| *process != std::process::id())
+    }
+
+    /// Starts children with `launch` on a thread of its own until enough are ready. Does
+    /// nothing in a copy of the process that `pcntl_fork` made.
     pub(super) fn refill(&self, launch: impl Fn() -> Result<Child, String> + Send + 'static) {
+        if self.is_inherited() {
+            return;
+        }
         let _ = self.process.set(std::process::id());
+
         let mut state = self.shared.lock();
         if state.refilling || state.stopped || state.ready.len() >= self.target {
             return;

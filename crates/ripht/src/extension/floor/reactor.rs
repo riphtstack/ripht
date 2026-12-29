@@ -227,15 +227,20 @@ pub const READ_CAP: usize = 1 << 20;
 /// Wakes any parked [`Reactor::poll`] and closes every handle; see
 /// [`Reactor::reset`].
 fn wake_and_close(slot: &mut Option<Handles>) {
-    if let Some(inherited) = slot.take_if(|reactor| reactor.process != std::process::id()) {
-        // Closes this process's descriptors and leaves the parent's poller as it is.
-        std::mem::forget(inherited.poller);
-    }
+    close_inherited(slot);
     if let Some(reactor) = slot.as_ref() {
         let _ = reactor.poller.notify();
     }
 
     close_all(slot);
+}
+
+/// In a copy of the process that `pcntl_fork` made, closes the copy's descriptors and
+/// leaves the parent's poller as it is.
+fn close_inherited(slot: &mut Option<Handles>) {
+    if let Some(inherited) = slot.take_if(|reactor| reactor.process != std::process::id()) {
+        std::mem::forget(inherited.poller);
+    }
 }
 
 fn close_all(slot: &mut Option<Handles>) {
@@ -305,7 +310,10 @@ impl Reactor {
     /// before the reactor was ever opened.
     #[cfg(feature = "serve")]
     pub(crate) fn end_request(&self) {
-        close_all(&mut self.handles());
+        let mut slot = self.handles();
+        close_inherited(&mut slot);
+        close_all(&mut slot);
+        drop(slot);
         sys::std_reset();
     }
 
