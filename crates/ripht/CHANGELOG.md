@@ -41,6 +41,8 @@
   and throw `TypeError` or `ArgumentCountError`. A name that is not UTF-8 throws
   `ValueError` in the `ripht_*` functions. The refusal reason `internal_error`
   is gone.
+- A PHP page that is not an event stream runs to its end when its client leaves,
+  and keeps its worker busy until it ends or reaches the request timeout.
 - A server closes a connection whose client reads no response bytes for 60
   seconds, and one without an open request after 75. It has up to 1,024
   connections open at once, plus one for each held stream allowed.

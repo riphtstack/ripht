@@ -45,7 +45,7 @@
 | `SourceMetadata::generation` | `SourceMetadata::revision` |
 | `TypeRecord::relative_file` | `TypeRecord::file` |
 | `TypeQuery::relative_file` | `TypeQuery::file` |
-| `DiagnosticRecord` | `ParseErrorRecord` |
+| `DiagnosticRecord` | `ParseErrorRecord`, with the public fields `message`, `span` and `file` instead of methods |
 | `dispatch_query_json`, `error_json`, `JsonSourceAdapter::dispatch_named` | `JsonSourceAdapter::dispatch` |
 
 #### Removed

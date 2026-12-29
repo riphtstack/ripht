@@ -70,6 +70,7 @@
 | --- | --- |
 | `ServerControl` | `HostControl` |
 | `ServerControl::set_trace_selection` | `HostControl::set_trace_patterns` |
+| `HostRuntime::set_trace_selection` | `HostRuntime::set_trace_patterns` |
 | `ServerBuilder::trace_selection` | `ServerBuilder::trace_patterns` |
 | `TraceSelection` | `TracePatterns`, built with `new`, `include`, `exclude` and `capture_types`, or `from_lists` |
 | `HostRuntime::subscribe_facts` | `HostControl::subscribe_facts` |
@@ -81,12 +82,15 @@
 | `ControlError` | `ShutdownError` |
 | `ControlError::GenerationExhausted` | `ShutdownError::RevisionExhausted` |
 | `HostSnapshotState` | `ShutdownPhase` |
+| `HostSnapshotState::Terminal` | `ShutdownPhase::Stopped` |
 | `HostSnapshot::state` | `HostSnapshot::phase` |
 | `ShutdownPhase::Cancelling` | `ShutdownPhase::Canceling` |
 | `RequestOutcome::Cancelled` | `RequestOutcome::Canceled` |
 | `HostFact::RequestTrace` | `HostFact::RequestTraced` |
 | `HostFact::WorkerExited::exit` | `HostFact::WorkerExited::reason` |
 | `WorkerExit` | `WorkerStopReason` |
+| `WorkerExit::Clean`, `WorkerExit::Crash` | `reason: None` in `HostFact::WorkerExited` |
+| `WorkerExit::Recycle`, `WorkerExit::Retired` | the exact reason, such as `WorkerStopReason::MaxRequests` or `WorkerStopReason::Shutdown` |
 | `PhpExecutionReport::php_success` | `PhpExecutionReport::succeeded` |
 | `RuntimeError::RequestCancelled` | `RuntimeError::RequestCanceled` |
 | `RuntimeError::Control` | `RuntimeError::Shutdown` |
@@ -102,7 +106,9 @@
 | `ResolverBuildError::EntryNotAFile` | `ResolverBuildError::FrontControllerNotAFile` |
 | `ResolverBuildError::EntryNotPhp` | `ResolverBuildError::FrontControllerNotPhp` |
 | `ResolverBuildError::EntryOutsidePublicRoot` | `ResolverBuildError::FrontControllerOutsidePublicRoot` |
+| field `entry` of these five errors | `front_controller` |
 | `ResolverBuildError::RouterNotAFile` | `ResolverBuildError::RouterScriptNotAFile` |
+| `ResolverBuildError::RouterNotAFile::router` | `ResolverBuildError::RouterScriptNotAFile::router_script` |
 | `RouterPlan::then_script` | `RouterPlan::runs_script_on_decline` |
 | `HostRouterConfig::status_route` | `HostRouterConfig::with_status_path` |
 | `Connection::tls` | `Connection::is_tls` |
@@ -134,6 +140,7 @@
 | `service_endpoint::Credentials::generation` | `service_endpoint::Credentials::run_id` |
 | `service_endpoint::Snapshot::generation` | `service_endpoint::Snapshot::run_id` |
 | `service_endpoint::EndpointError::GenerationMismatch` | `service_endpoint::EndpointError::RunIdMismatch` |
+| `EndpointError::GenerationMismatch::controller` | `EndpointError::RunIdMismatch::control` |
 | `service_endpoint::Endpoint::bind` | `Endpoint::reserve`, then `EndpointReservation::start` |
 | `watch::FilesystemKind` | `watch::FilesystemEventKind` |
 | `watch::FilesystemEvent::rescan` | `watch::FilesystemEvent::needs_rescan` |

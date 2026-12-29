@@ -28,6 +28,8 @@
   Ripht to use it." `ripht builds` marks both.
 - `ripht serve` queues up to 64 requests that wait for a worker instead of 128,
   and replaces a worker after 500 requests instead of 1,000,000.
+- A PHP page that is not an event stream runs to its end when its client leaves,
+  and keeps its worker busy until it ends or reaches the request timeout.
 - `ripht serve` closes a connection whose client reads no response bytes for 60
   seconds, and one without an open request after 75. It has up to 1,024
   connections open at once, plus one for each held stream allowed.
