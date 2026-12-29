@@ -310,7 +310,7 @@ fn cargo_doctor_names_the_settings_that_ask_for_different_php_versions() {
     let id = "a".repeat(64);
     let build = store.join("generations").join(&id);
     fs::create_dir_all(&build).unwrap();
-    std::os::unix::fs::symlink(&prefix, build.join("prefix")).unwrap();
+    std::os::unix::fs::symlink(prefix, build.join("prefix")).unwrap();
     let requested = if PHP_VERSION.starts_with("8.4.") {
         "8.5"
     } else {

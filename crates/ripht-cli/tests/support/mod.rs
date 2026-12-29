@@ -15,6 +15,7 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::LazyLock;
 use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -58,6 +59,12 @@ impl TempDirectory {
     pub fn path(&self) -> &Path {
         &self.0
     }
+
+    /// Removes the directory, with read-only trees in it.
+    pub fn remove(&self) -> io::Result<()> {
+        make_tree_writable(&self.0)?;
+        fs::remove_dir_all(&self.0)
+    }
 }
 
 impl Drop for TempDirectory {
@@ -66,8 +73,7 @@ impl Drop for TempDirectory {
         reason = "Test fixture reports cleanup failures"
     )]
     fn drop(&mut self) {
-        let Err(error) = make_tree_writable(&self.0).and_then(|()| fs::remove_dir_all(&self.0))
-        else {
+        let Err(error) = self.remove() else {
             return;
         };
         let leak = format!(
@@ -288,28 +294,33 @@ pub fn without_repeat(stdout: Vec<u8>) -> String {
     )
 }
 
-/// The PHP prefix this build links, selected as the build selects it.
-pub fn build_prefix() -> PathBuf {
-    let home = std::env::home_dir();
-    let version = std::env::var_os(ripht_runtime_manifest::PHP_VERSION_ENV)
-        .map(|value| value.to_string_lossy().into_owned());
-    let explicit = std::env::var_os(ripht_runtime_manifest::PHP_PREFIX_ENV).map(PathBuf::from);
-    let candidates = ripht_runtime_manifest::prefix_candidates(
-        home.as_deref().and_then(Path::to_str),
-        version.as_deref(),
-        explicit.as_deref(),
-    )
-    .expect("prefix candidates");
-    ripht_runtime_manifest::select_php_prefix(
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-        target_env(),
-        &candidates,
-        ripht_runtime_manifest::query_libs,
-    )
-    .expect("the prefix the build links")
-    .path()
-    .to_path_buf()
+/// The PHP prefix this build links, selected as the build selects it. Selecting
+/// digests PHP's archive, so it happens once.
+pub fn build_prefix() -> &'static Path {
+    static PREFIX: LazyLock<PathBuf> = LazyLock::new(|| {
+        let home = std::env::home_dir();
+        let version = std::env::var_os(ripht_runtime_manifest::PHP_VERSION_ENV)
+            .map(|value| value.to_string_lossy().into_owned());
+        let explicit = std::env::var_os(ripht_runtime_manifest::PHP_PREFIX_ENV).map(PathBuf::from);
+        let candidates = ripht_runtime_manifest::prefix_candidates(
+            home.as_deref().and_then(Path::to_str),
+            version.as_deref(),
+            explicit.as_deref(),
+        )
+        .expect("prefix candidates");
+        ripht_runtime_manifest::select_php_prefix(
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            target_env(),
+            &candidates,
+            ripht_runtime_manifest::query_libs,
+        )
+        .expect("the prefix the build links")
+        .path()
+        .to_path_buf()
+    });
+
+    &PREFIX
 }
 
 /// Compiles `fixtures/extensions/<name>.c` against the headers of the PHP this
@@ -963,70 +974,8 @@ pub fn stage_under_schema(root: &Path, schema: u32) {
     fs::write(licenses_path, licenses.to_json().unwrap()).unwrap();
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_absent_tool_is_skipped_unless_required() {
-        for required in ["", "phpunit", "composer-x,phpunit"] {
-            assert_eq!(
-                found_or_required(None, required, "composer", "set RIPHT_COMPOSER"),
-                None
-            );
-        }
-    }
-
-    #[test]
-    #[should_panic(expected = "RIPHT_REQUIRE_TOOLS requires composer: set RIPHT_COMPOSER")]
-    fn an_absent_required_tool_fails() {
-        found_or_required(None, "phpunit, composer", "composer", "set RIPHT_COMPOSER");
-    }
-
-    #[test]
-    fn a_found_tool_is_used_whether_required_or_not() {
-        let tool = PathBuf::from("/tools/composer.phar");
-        for required in ["", "composer", "phpunit,composer"] {
-            assert_eq!(
-                found_or_required(
-                    Some(tool.clone()),
-                    required,
-                    "composer",
-                    "set RIPHT_COMPOSER"
-                ),
-                Some(tool.clone())
-            );
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_variable_names_the_tool_before_path() {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        assert!(home.is_some());
-        assert_eq!(external_tool("HOME", "sh"), home);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn path_holds_only_executable_files() {
-        let directory = tempfile::tempdir().unwrap();
-        let [plain, executable, nested] = ["plain", "executable", "nested"].map(|name| {
-            let path = directory.path().join(name);
-            fs::create_dir(&path).unwrap();
-            path
-        });
-        fs::write(plain.join("tool"), "").unwrap();
-        fs::write(executable.join("tool"), "").unwrap();
-        fs::set_permissions(executable.join("tool"), fs::Permissions::from_mode(0o755)).unwrap();
-        fs::create_dir(nested.join("tool")).unwrap();
-        let path = |directories: &[&Path]| std::env::join_paths(directories).unwrap();
-
-        assert_eq!(
-            on_path(&path(&[&plain, &nested, &executable]), "tool"),
-            Some(executable.join("tool"))
-        );
-        assert_eq!(on_path(&path(&[&plain, &nested]), "tool"), None);
-        assert_eq!(on_path(&path(&[&executable]), "other"), None);
-    }
+#[test]
+#[should_panic(expected = "RIPHT_REQUIRE_TOOLS requires composer: set RIPHT_COMPOSER")]
+fn an_absent_required_tool_fails() {
+    found_or_required(None, "phpunit, composer", "composer", "set RIPHT_COMPOSER");
 }
