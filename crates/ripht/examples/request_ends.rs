@@ -10,7 +10,7 @@
 //! runs to its end.
 //!
 //! Run from the workspace root with `RIPHT_PHP_SAPI_PREFIX` set:
-//! `cargo run -p ripht --features full --example request_ends`
+//! `cargo run -p ripht --example request_ends`
 
 use std::error::Error;
 use std::io::{ErrorKind, Read};

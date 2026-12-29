@@ -7,7 +7,7 @@
 //! `App` in both and hands a worker process to `dispatch_with` before Tokio.
 //!
 //! Run from the workspace root with `RIPHT_PHP_SAPI_PREFIX` set:
-//! `cargo run -p ripht --features full --example serve_functions`
+//! `cargo run -p ripht --features serve,native --example serve_functions`
 
 use std::error::Error;
 use std::path::Path;

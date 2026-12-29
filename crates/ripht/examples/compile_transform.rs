@@ -3,7 +3,7 @@
 //! fails.
 //!
 //! Run from the workspace root with `RIPHT_PHP_SAPI_PREFIX` set:
-//! `cargo run -p ripht --features full --example compile_transform`
+//! `cargo run -p ripht --features transform --example compile_transform`
 
 use std::error::Error;
 use std::ffi::OsStr;

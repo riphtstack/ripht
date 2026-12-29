@@ -3,7 +3,7 @@
 //! query. Exits non-zero when a claim fails.
 //!
 //! Run from the workspace root with `RIPHT_PHP_SAPI_PREFIX` set:
-//! `cargo run -p ripht --features full --example php_functions`
+//! `cargo run -p ripht --features native --example php_functions`
 
 use std::error::Error;
 use std::path::Path;
