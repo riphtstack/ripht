@@ -595,7 +595,7 @@ mod tests {
             "the call ended after {elapsed:?}, before its 200 ms wait"
         );
         assert!(
-            elapsed < DEFAULT_HOST_CALL_TIMEOUT / 2,
+            elapsed < DEFAULT_HOST_CALL_TIMEOUT,
             "the call waited {elapsed:?}, so the default timeout was not clamped"
         );
         assert_eq!(

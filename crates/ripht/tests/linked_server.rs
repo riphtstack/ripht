@@ -8,6 +8,9 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// Only a hang takes this long.
+const LIMIT: Duration = Duration::from_secs(30);
+
 /// Variables that tell a worker or a PHP child how to start. Windows ignores case
 /// in their names.
 #[cfg(unix)]
@@ -66,7 +69,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         if (isset($_GET['drain'])) {
             $root = dirname(__DIR__);
             touch($root . '/request-started');
-            $until = microtime(true) + 5;
+            $until = microtime(true) + 60;
             while (!file_exists($root . '/request-release') && microtime(true) < $until) {
                 usleep(10000);
                 clearstatcache();
@@ -80,7 +83,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             $visits->add();
             $reported = $visits->label();
         }
-        echo implode(':', [getmypid(), $reported, $_ENV['APP_ENV'] ?? '',
+        echo implode(':', [getmypid(), PHP_SAPI, $reported, $_ENV['APP_ENV'] ?? '',
             $_SERVER['APP_ENV'] ?? '', getenv('CALLER_ONLY') === false ? 'missing' : 'present',
             file_exists('index.php') ? getcwd() : 'index.php not found in ' . getcwd()]);"#,
     )?;
@@ -92,7 +95,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let directory = root.join("public").canonicalize()?;
     let directory = directory.to_str().unwrap().trim_start_matches(r"\\?\");
-    let expected = format!(":{reported}:production:production:missing:{directory}");
+    let expected = format!(":embed:{reported}:production:production:missing:{directory}");
     let expected = expected.as_str();
     // A Windows server drains on a console event instead, which
     // `app_server_windows` covers.
@@ -106,7 +109,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         assert!(second.ends_with(expected));
         assert_ne!(first, second, "max_requests recycles the worker");
         let draining = request(address, &mut child.0, "/?drain=1")?;
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + LIMIT;
         while !root.join("request-started").is_file() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -198,7 +201,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let address = unused_address()?;
         let mut child = spawn(project.path(), address, "trace")?;
         let traced = root.join("traced-names");
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + LIMIT;
         // The child subscribes just after it starts listening, so an early
         // request can finish before the subscription exists.
         while fs::read_to_string(&traced).unwrap_or_default().is_empty()
@@ -441,7 +444,7 @@ fn stop(child: &mut Child) -> io::Result<()> {
 
 #[cfg(unix)]
 fn wait_for_exit(child: &mut Child) -> io::Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(12);
+    let deadline = Instant::now() + LIMIT;
     while child.try_wait()?.is_none() {
         if Instant::now() >= deadline {
             return Err(io::Error::new(
@@ -462,7 +465,7 @@ fn response(address: SocketAddr, child: &mut Child) -> io::Result<String> {
 }
 
 fn request(address: SocketAddr, child: &mut Child, uri: &str) -> io::Result<TcpStream> {
-    let deadline = Instant::now() + Duration::from_secs(12);
+    let deadline = Instant::now() + LIMIT;
     let mut stream = loop {
         match TcpStream::connect_timeout(&address, Duration::from_millis(200)) {
             Ok(stream) => break stream,

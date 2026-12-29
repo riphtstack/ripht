@@ -25,7 +25,8 @@ use tokio_rustls::{
     },
 };
 
-const LIMIT: Duration = Duration::from_secs(15);
+/// Only a hang takes this long.
+const LIMIT: Duration = Duration::from_secs(30);
 
 struct Tls {
     acceptor: TlsAcceptor,
@@ -74,7 +75,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             echo "data: started\n\n";
             flush();
             $release = dirname(__DIR__) . '/release';
-            $until = hrtime(true) + 5_000_000_000;
+            $until = hrtime(true) + 60_000_000_000;
             while (hrtime(true) < $until) {
                 clearstatcache(true, $release);
                 if (is_file($release)) {
@@ -89,6 +90,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         if (isset($_GET['flood'])) {
             header('Content-Type: text/event-stream');
             ignore_user_abort(false);
+            register_shutdown_function(touch(...), dirname(__DIR__) . '/flooded');
             while (ob_get_level() > 0) {
                 ob_end_flush();
             }
@@ -180,7 +182,7 @@ async fn verify(root: &Path) -> Result<(), Box<dyn Error>> {
         .await?;
     let mut silent = TcpStream::connect(address).await?;
     let stream = tokio::time::timeout(
-        Duration::from_secs(3),
+        LIMIT,
         connector.connect(
             ServerName::try_from("localhost")?,
             TcpStream::connect(address).await?,
@@ -200,7 +202,7 @@ async fn verify(root: &Path) -> Result<(), Box<dyn Error>> {
     let shutdown = ShutdownRequest::graceful()
         .drain(Duration::from_secs(2))
         .build()?;
-    tokio::time::timeout(Duration::from_secs(4), server.shutdown(shutdown)).await??;
+    tokio::time::timeout(LIMIT, server.shutdown(shutdown)).await??;
     handshakes.forget();
     let count = pending.read(&mut [0]).await?;
     assert_eq!(
@@ -257,8 +259,15 @@ async fn a_tls_stalled_reader_is_closed(root: &Path) -> Result<(), Box<dyn Error
     stalled
         .write_all(b"GET /?flood HTTP/1.1\r\nHost: localhost\r\n\r\n")
         .await?;
-    tokio::time::sleep(Duration::from_secs(4)).await;
-    let drained = tokio::time::timeout(Duration::from_secs(10), async {
+    // A client that reads before PHP has ended is not stalled.
+    let ended = tokio::time::timeout(LIMIT, async {
+        while !root.join("flooded").is_file() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "PHP still writes to the stalled client");
+    let drained = tokio::time::timeout(LIMIT, async {
         let mut chunk = vec![0_u8; 64 * 1024];
         while let Ok(read) = stalled.read(&mut chunk).await
             && read > 0
@@ -301,7 +310,7 @@ async fn reset_one_stream(
     stream.send_reset(h2::Reason::CANCEL);
     fs::write(release, "")?;
     // PHP creates the file before it writes to it.
-    let recorded = tokio::time::timeout(Duration::from_secs(4), async {
+    let recorded = tokio::time::timeout(LIMIT, async {
         loop {
             match fs::read_to_string(&aborted) {
                 Ok(recorded) if !recorded.is_empty() => return recorded,

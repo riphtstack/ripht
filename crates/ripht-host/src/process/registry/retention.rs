@@ -183,24 +183,21 @@ impl Owner {
         }
     }
 
+    /// An owner whose worker starts when the sender is dropped, and the delay
+    /// before each round that worker tries again.
     #[cfg(test)]
-    pub(super) fn paused() -> io::Result<(Self, mpsc::Sender<()>)> {
+    pub(super) fn paused() -> io::Result<(Self, mpsc::Sender<()>, mpsc::Receiver<Duration>)> {
         let (release, gate) = mpsc::channel();
+        let (observed, retries) = mpsc::channel();
+        let worker = Worker::start(Some(gate), Some(observed))?;
 
-        Ok((Self::with(Worker::start(Some(gate), None)?), release))
+        Ok((Self::with(worker), release, retries))
     }
 
     /// Starts the worker if it has not started, and returns its thread.
     #[cfg(test)]
     pub(super) fn completion(&self) -> Arc<thread::JoinHandle<()>> {
         self.worker().unwrap()._thread.clone()
-    }
-
-    #[cfg(test)]
-    fn observing_retries() -> io::Result<(Self, mpsc::Receiver<Duration>)> {
-        let (observed, retries) = mpsc::channel();
-
-        Ok((Self::with(Worker::start(None, Some(observed))?), retries))
     }
 
     #[cfg(test)]
@@ -458,6 +455,7 @@ pub(super) fn finish_owned(leader: &mut Leader, capture: Option<&mut Capture>) -
 
 #[cfg(test)]
 mod tests {
+    use super::retirement_tests::LIMIT;
     use super::*;
 
     fn block_capture(owner: &Owner) -> (u32, mpsc::Sender<()>) {
@@ -509,7 +507,7 @@ mod tests {
 
     #[test]
     fn a_registry_acknowledgment_waits_for_earlier_partial_capture_retention() {
-        let owner = Owner::default();
+        let (owner, start, retries) = Owner::paused().unwrap();
         let completed = owner.completion();
         let child = retirement_tests::sleeping();
         let mut owned = OwnedChild::new(child, owner.clone());
@@ -546,14 +544,15 @@ mod tests {
             result,
         );
 
-        assert!(matches!(
-            acknowledgment.recv_timeout(Duration::from_millis(750)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ));
+        drop(start);
+
+        retries.recv_timeout(LIMIT).unwrap();
+
+        assert_eq!(acknowledgment.try_recv(), Err(mpsc::TryRecvError::Empty));
 
         drop(release);
 
-        acknowledgment.recv_timeout(Duration::from_secs(2)).unwrap();
+        acknowledgment.recv_timeout(LIMIT).unwrap();
 
         drop(owner);
 
@@ -573,7 +572,7 @@ mod tests {
 
         owner.probe(observed);
 
-        observation.recv_timeout(Duration::from_secs(4)).unwrap();
+        observation.recv_timeout(LIMIT).unwrap();
 
         retirement_tests::assert_collected(later_pid);
 
@@ -590,14 +589,17 @@ mod tests {
 
     #[test]
     fn new_work_interrupts_maximum_backoff_and_resets_the_delay() {
-        let (owner, retries) = Owner::observing_retries().unwrap();
+        let (owner, release, retries) = Owner::paused().unwrap();
+
+        drop(release);
+
         let completed = owner.completion();
         let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         owner.pending_until(released.clone());
 
         loop {
-            let delay = retries.recv_timeout(Duration::from_secs(4)).unwrap();
+            let delay = retries.recv_timeout(LIMIT).unwrap();
 
             if delay == MAX_RETRY_DELAY {
                 break;
@@ -610,10 +612,7 @@ mod tests {
 
         observation.recv_timeout(MAX_RETRY_DELAY / 2).unwrap();
 
-        assert_eq!(
-            retries.recv_timeout(Duration::from_secs(4)).unwrap(),
-            INITIAL_RETRY_DELAY
-        );
+        assert_eq!(retries.recv_timeout(LIMIT).unwrap(), INITIAL_RETRY_DELAY);
 
         released.store(true, std::sync::atomic::Ordering::Release);
 
@@ -636,9 +635,9 @@ mod tests {
         owner.panic_once(recovered);
         owner.probe(continued);
 
-        continuation.recv_timeout(Duration::from_secs(2)).unwrap();
+        continuation.recv_timeout(LIMIT).unwrap();
 
-        recovery.recv_timeout(Duration::from_secs(2)).unwrap();
+        recovery.recv_timeout(LIMIT).unwrap();
 
         drop(owner);
 
@@ -664,9 +663,9 @@ mod tests {
         );
         owner.probe(continued);
 
-        callback.recv_timeout(Duration::from_secs(2)).unwrap();
+        callback.recv_timeout(LIMIT).unwrap();
 
-        continuation.recv_timeout(Duration::from_secs(2)).unwrap();
+        continuation.recv_timeout(LIMIT).unwrap();
 
         drop(owner);
 

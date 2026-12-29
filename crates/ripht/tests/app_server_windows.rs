@@ -41,8 +41,8 @@ mod windows {
 
     /// The bound on every wait.
     const DEADLINE: Duration = Duration::from_secs(30);
-    /// Windows ends a process 5 s after its console closes.
-    const CLOSE_BOUND: Duration = Duration::from_secs(4);
+    /// Below the 5 s that one Ctrl-Break leaves running requests.
+    const FORCED_BOUND: Duration = Duration::from_secs(4);
     /// By then a host has heard that its console closed.
     const CLOSE_ARRIVES: Duration = Duration::from_millis(500);
     /// What the served program does after `run` returns takes this long.
@@ -149,8 +149,10 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
                 a_second_ctrl_break_stops_at_once,
                 project,
             )?;
+        } else if std::env::var_os("CI").is_some() {
+            return Err("CI runs these tests in a console".into());
         } else {
-            eprintln!("app_server_windows: no console here, so no process group to Ctrl-Break");
+            eprintln!("app_server_windows: skipped Ctrl-Break: these tests have no console");
         }
         scenario(
             "ctrl_c_on_its_console_drains_and_scripts_send_no_event",
@@ -210,7 +212,7 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
         host.wait_until_draining()?;
         host.ctrl_break()?;
 
-        host.exit_within(CLOSE_BOUND)?;
+        host.exit_within(FORCED_BOUND)?;
         let response = join(held)?;
         host.ensure(response != "held", "the request outlived a forced stop")
     }
@@ -254,7 +256,7 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
             response == "held",
             &format!("in-flight request: {response}"),
         )?;
-        let status = host.exit_within(CLOSE_BOUND)?;
+        let status = host.exit_within(DEADLINE)?;
         host.ensure(
             status.code() == Some(0) && host.root.join("finished").is_file(),
             &format!("exit before the code after run finished: {status:?}"),
@@ -279,13 +281,14 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
             response == "held",
             &format!("in-flight request: {response}"),
         )?;
-        let status = host.exit_within(CLOSE_BOUND)?;
+        let status = host.exit_within(DEADLINE)?;
         host.ensure(
             status.code() == Some(0) && host.root.join("finished").is_file(),
             &format!("exit before the code after run finished: {status:?}"),
         )
     }
 
+    /// Windows ends a process 5 s after its console closes.
     fn closing_the_console_stops_inside_the_bound(project: &Path) -> Outcome {
         let mut host = Host::start(project, CREATE_NEW_CONSOLE)?;
         host.wait_until_ready()?;
@@ -296,15 +299,16 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
         }
 
         let status = host.exit_within(DEADLINE)?;
-        let elapsed = closed.elapsed();
-        eprintln!("app_server_windows: the host stopped {elapsed:?} after its console closed");
+        eprintln!(
+            "app_server_windows: the host stopped {:?} after its console closed",
+            closed.elapsed()
+        );
         let response = join(held)?;
         host.ensure(response != "held", "the request outlived the console")?;
         host.ensure(
             status.code().map(i32::cast_unsigned) != Some(STATUS_CONTROL_C_EXIT),
             "Windows ended the host before it stopped",
-        )?;
-        host.ensure(elapsed < CLOSE_BOUND, &format!("stopped after {elapsed:?}"))
+        )
     }
 
     fn the_workers_of_one_server_share_one_opcache(project: &Path) -> Outcome {

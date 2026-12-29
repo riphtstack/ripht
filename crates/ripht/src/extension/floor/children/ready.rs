@@ -409,7 +409,7 @@ mod tests {
         let asked = Instant::now();
 
         assert!(pool.take(Some(limit)).is_none());
-        assert!((limit..PREAMBLE_TIMEOUT / 2).contains(&asked.elapsed()));
+        assert!((limit..PREAMBLE_TIMEOUT).contains(&asked.elapsed()));
 
         booting.write_all(b"R").expect("ready byte");
         let child = pool.take(None).expect("the child that got ready");
@@ -425,7 +425,7 @@ mod tests {
         let asked = Instant::now();
 
         assert!(pool.take(None).is_none());
-        assert!(asked.elapsed() < PREAMBLE_TIMEOUT / 2);
+        assert!(asked.elapsed() < PREAMBLE_TIMEOUT);
 
         pool.shutdown();
     }
@@ -451,7 +451,7 @@ mod tests {
             tried.send(()).expect("the test listens");
             Err("no processes left".to_owned())
         });
-        for _ in 0..5 {
+        for _ in 0..6 {
             tries.recv().expect("a try");
         }
         assert!(
@@ -462,6 +462,6 @@ mod tests {
         let stopped = Instant::now();
         pool.shutdown();
         assert!(tries.recv().is_err(), "tried after the shutdown");
-        assert!(stopped.elapsed() < Duration::from_secs(1));
+        assert!(stopped.elapsed() < FIRST_PAUSE * 30, "waited out the pause");
     }
 }

@@ -2,11 +2,12 @@ use std::error::Error;
 use std::fs;
 use std::io::{self, Cursor};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use ripht::EnvVars;
 use ripht::advanced::app::ApplicationPlan;
+use ripht::advanced::serve::{PoolConfig, WorkerCount};
 use ripht::app::RuntimeIdentity;
 use ripht::{App, PhpBuild};
 use ripht_build::{
@@ -14,7 +15,7 @@ use ripht_build::{
 };
 use tempfile::TempDir;
 
-use super::support::serve_fixture::{PHP_VERSION, request, stop, write_php_build};
+use super::support::serve_fixture::{LIMIT, PHP_VERSION, request, stop, within, write_php_build};
 
 const ENTRYPOINT: &str = "public/index.php";
 const LIMITS: ApplicationBundleLimits = ApplicationBundleLimits {
@@ -102,13 +103,18 @@ async fn serve_expecting(
 ) -> Result<(), Box<dyn Error>> {
     let server = ripht::advanced::serve::serve(application, PhpBuild::open(runtime_root)?)
         .bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+        .pool(
+            PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+                .startup_timeout(LIMIT)
+                .build()?,
+        )
         .start()
         .await?;
     let address = server.local_address();
     let control = server.control();
     let expected = format!("bundle-serve-ok|{}", extension_dir.display());
 
-    let operation = tokio::time::timeout(Duration::from_secs(5), async {
+    let operation = within(LIMIT, "the served request", async {
         let response = request(address, "/").await?;
 
         if !response.ends_with(expected.as_bytes()) {
@@ -121,17 +127,11 @@ async fn serve_expecting(
 
         Ok::<_, Box<dyn Error>>(())
     })
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "bundle serve operation timed out"));
+    .await;
 
     stop(server, control).await?;
 
-    match operation {
-        Ok(operation) => operation?,
-        Err(timeout) => return Err(timeout.into()),
-    }
-
-    Ok(())
+    operation?
 }
 
 fn write_application(root: &Path) -> io::Result<()> {

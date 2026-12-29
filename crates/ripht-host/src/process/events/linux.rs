@@ -713,7 +713,7 @@ mod tests {
             .spawn()
             .expect("launch isolated signal-claim probe");
         let deadline = Instant::now()
-            .checked_add(std::time::Duration::from_secs(5))
+            .checked_add(std::time::Duration::from_secs(20))
             .expect("represent signal-claim probe deadline");
         let status = loop {
             if let Some(status) = child.try_wait().expect("poll signal-claim probe") {
@@ -779,7 +779,7 @@ mod tests {
         nix::sys::signal::raise(Signal::SIGINT)
             .expect("queue selected interrupt for signal descriptor");
         let deadline = Instant::now()
-            .checked_add(std::time::Duration::from_secs(1))
+            .checked_add(std::time::Duration::from_secs(20))
             .expect("represent ignored-disposition observation deadline");
         loop {
             match signals.read_signal() {

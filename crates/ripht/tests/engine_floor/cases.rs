@@ -1634,7 +1634,7 @@ fn a_process_a_preload_script_starts_holds_no_socket(_process: EngineProcess) ->
     )?;
     let (child, mut parent) = start_crafted_child(&preamble, Stdio::piped())?;
     // macOS refuses the option once the child has closed its end.
-    parent.set_read_timeout(Some(Duration::from_secs(2)))?;
+    parent.set_read_timeout(Some(CASE_BOUND / 3))?;
     let (status, _, stderr) = wait_bounded(child, CASE_BOUND)?;
     let left_running: libc::pid_t = fs::read_to_string(&pid_file)
         .map_err(|error| {
@@ -1677,9 +1677,10 @@ fn a_child_loses_no_output_to_a_slow_reader(_process: EngineProcess) -> CaseResu
     if unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
         return Err(std::io::Error::last_os_error().into());
     }
+    let filled = writer.try_clone()?;
     let (child, parent) = start_crafted_child(&crafted_preamble(&autoload, &[])?, writer.into())?;
-    // The pipe is full by now.
-    std::thread::sleep(Duration::from_millis(500));
+    wait_until_full(&filled)?;
+    drop(filled);
     let mut output = Vec::new();
     reader.read_to_end(&mut output)?;
     drop(parent);
@@ -1692,6 +1693,26 @@ fn a_child_loses_no_output_to_a_slow_reader(_process: EngineProcess) -> CaseResu
             String::from_utf8_lossy(&stderr)
         )
     })
+}
+
+/// Waits until a write to `pipe` would block.
+#[cfg(unix)]
+fn wait_until_full(pipe: &std::io::PipeWriter) -> CaseResult {
+    let end = Instant::now() + CASE_BOUND;
+    let mut writable = libc::pollfd {
+        fd: pipe.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: `writable` is one valid entry for the whole call.
+    while unsafe { libc::poll(&raw mut writable, 1, 0) } != 0 {
+        ensure(Instant::now() < end, || {
+            "the child never filled its stdout".to_owned()
+        })?;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    Ok(())
 }
 
 /// The autoload's return value is not part of the boot contract: one that declares
@@ -2053,7 +2074,7 @@ fn ensure_the_limit_ends(wait: &str) -> CaseResult {
     )))?;
     let output = result.text();
 
-    ensure(started.elapsed() < Duration::from_secs(5), || {
+    ensure(started.elapsed() < CASE_BOUND / 2, || {
         format!("{wait} returned after {:?}", started.elapsed())
     })?;
     ensure(output.contains("went on") != counts_waits, || {
@@ -2085,7 +2106,7 @@ fn a_poll_ends_at_the_hosts_deadline(process: EngineProcess) -> CaseResult {
             .control(control),
     )?;
 
-    ensure(started.elapsed() < Duration::from_secs(5), || {
+    ensure(started.elapsed() < CASE_BOUND / 2, || {
         format!("the poll returned after {:?}", started.elapsed())
     })
 }

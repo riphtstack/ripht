@@ -9,6 +9,9 @@ use crate::process::{
 
 use super::*;
 
+/// Only a hang takes this long, and less than the `sleep 30` a test starts.
+const LIMIT: Duration = Duration::from_secs(20);
+
 fn guarded() -> (Config, FailureGuard, Weak<FailureReceiver>) {
     guarded_with(ProcessLaunchSpec::new("/bin/sh").arguments(["-c", "exec sleep 30"]))
 }
@@ -37,7 +40,7 @@ fn guarded_with(launch: ProcessLaunchSpec) -> (Config, FailureGuard, Weak<Failur
 }
 
 async fn captured_descendant(controller: &Control) -> ProcessIdentity {
-    tokio::time::timeout(Duration::from_secs(4), async {
+    tokio::time::timeout(LIMIT, async {
         loop {
             let output = controller.read_output(16).await.unwrap();
 
@@ -62,7 +65,7 @@ async fn captured_descendant(controller: &Control) -> ProcessIdentity {
 
 // A killed orphan stays in the process table as a zombie until its new parent reaps it.
 fn left_process_table(process: ProcessIdentity) -> bool {
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + LIMIT;
     while process.is_current().unwrap() {
         if std::time::Instant::now() >= deadline {
             return false;
@@ -176,7 +179,7 @@ async fn independent_guard_bypasses_a_saturated_command_mailbox() {
 
     guard.report(tokio::time::Instant::now() - Duration::from_secs(1));
 
-    let completion = tokio::time::timeout(Duration::from_secs(4), service.completion)
+    let completion = tokio::time::timeout(LIMIT, service.completion)
         .await
         .unwrap()
         .unwrap();
@@ -214,7 +217,7 @@ async fn actor_panic_cleans_a_captured_term_resistant_tree_before_releasing_its_
     );
 
     assert!(
-        tokio::time::timeout(Duration::from_secs(4), service.completion)
+        tokio::time::timeout(LIMIT, service.completion)
             .await
             .unwrap()
             .is_err()
@@ -281,7 +284,7 @@ async fn unverified_cleanup_fails_completion_and_every_cleanup_subscriber() {
         .try_send(ServiceCommand::FailCleanup)
         .unwrap();
 
-    let completion = tokio::time::timeout(Duration::from_secs(4), service.completion)
+    let completion = tokio::time::timeout(LIMIT, service.completion)
         .await
         .unwrap()
         .unwrap();
@@ -312,7 +315,7 @@ async fn unverified_cleanup_fails_completion_and_every_cleanup_subscriber() {
             .contains("injected owned cleanup failure")
     );
 
-    tokio::time::timeout(Duration::from_secs(4), async {
+    tokio::time::timeout(LIMIT, async {
         while endpoint.upgrade().is_some() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -383,7 +386,7 @@ async fn failed_cleanup_keeps_the_endpoint_and_unreaped_leader_until_worker_comp
 
     drop(release);
 
-    let retained_error = tokio::time::timeout(Duration::from_secs(2), retained_cleanup.as_mut())
+    let retained_error = tokio::time::timeout(LIMIT, retained_cleanup.as_mut())
         .await
         .expect("first retained recovery round is bounded")
         .unwrap_err();
@@ -403,7 +406,7 @@ async fn failed_cleanup_keeps_the_endpoint_and_unreaped_leader_until_worker_comp
     assert_eq!(
         crate::child_output::wait_for_threads(
             std::slice::from_ref(worker.as_ref()),
-            std::time::Instant::now() + Duration::from_secs(4),
+            std::time::Instant::now() + LIMIT,
         ),
         crate::child_output::ThreadWait::Finished,
     );

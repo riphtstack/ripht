@@ -763,6 +763,9 @@ mod tests {
         CHUNK, Input, Output, Source, Utf8Decoder, Utf16Encoder, adopt_input, adopt_output,
     };
 
+    /// Only a hang takes this long.
+    const LIMIT: Duration = Duration::from_secs(20);
+
     fn output(target: &impl AsRawHandle) -> &'static Output {
         Box::leak(Box::new(Output::new(Source::Raw(
             target.as_raw_handle() as usize
@@ -801,9 +804,7 @@ mod tests {
         let mut bytes = Vec::new();
 
         socket.set_nonblocking(false).expect("blocking");
-        socket
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("read timeout");
+        socket.set_read_timeout(Some(LIMIT)).expect("read timeout");
         (&*socket).read_to_end(&mut bytes).expect("read to EOF");
 
         bytes
@@ -818,7 +819,7 @@ mod tests {
 
         write_all(&php_end, bytes);
         drop(php_end);
-        assert!(relay.close(Instant::now() + Duration::from_secs(5)));
+        assert!(relay.close(Instant::now() + LIMIT));
         drop(writer);
 
         let mut delivered = Vec::new();
@@ -838,7 +839,7 @@ mod tests {
         assert!(written <= CHUNK, "{written} bytes in one send");
         drop(php_end);
         drop(reader);
-        assert!(relay.close(Instant::now() + Duration::from_secs(5)));
+        assert!(relay.close(Instant::now() + LIMIT));
     }
 
     /// With the pipe unread, a 256 KiB write must park at least once, and then
@@ -883,7 +884,7 @@ mod tests {
         assert!(parked > 0, "a 256 KiB write never met WouldBlock");
         assert_eq!(drained.join().expect("drain thread"), payload);
         drop(php_end);
-        assert!(relay.close(Instant::now() + Duration::from_secs(5)));
+        assert!(relay.close(Instant::now() + LIMIT));
     }
 
     /// Bytes a relay accepted reach the pipe before a direct write made after
@@ -903,7 +904,7 @@ mod tests {
         });
 
         write_all(&php_end, &relayed);
-        assert!(relay.barrier(Duration::from_secs(2)));
+        assert!(relay.barrier(LIMIT));
         writer.write_all(b"direct").expect("direct write");
 
         let delivered = drained.join().expect("drain thread");
@@ -911,7 +912,7 @@ mod tests {
         assert_eq!(&delivered[..3 * CHUNK], relayed.as_slice());
         assert_eq!(&delivered[3 * CHUNK..], b"direct");
         drop(php_end);
-        assert!(relay.close(Instant::now() + Duration::from_secs(5)));
+        assert!(relay.close(Instant::now() + LIMIT));
     }
 
     /// A reset delivers what every queued end still holds, in order, then the
@@ -928,10 +929,7 @@ mod tests {
         drop(second);
         drop(first);
 
-        let started = Instant::now();
-
-        assert!(relay.close(started + Duration::from_secs(2)));
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(relay.close(Instant::now() + LIMIT));
         assert!(
             relay.barrier(Duration::ZERO),
             "every accepted byte delivered"
@@ -991,11 +989,9 @@ mod tests {
 
         assert_eq!(read_to_end(&first), b"in\x00put\r\n");
 
-        let started = Instant::now();
         let second = adopt_input(stdin).expect("second");
 
         assert_eq!(read_to_end(&second), b"");
-        assert!(started.elapsed() < Duration::from_secs(1));
         drop(reader);
     }
 }

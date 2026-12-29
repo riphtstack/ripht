@@ -108,9 +108,11 @@ pub(crate) fn unreadable(
     })
 }
 
+/// PHP reads `extension` and `zend_extension` as it starts and registers neither.
 fn ensure_known(entries: &[PhpIniEntry]) -> Result<(), RequestError> {
     match entries
         .iter()
+        .filter(|entry| !matches!(entry.name.as_str(), "extension" | "zend_extension"))
         .find(|entry| Engine::get_ini(&entry.name).is_none())
     {
         Some(entry) => Err(RequestError::UnknownIniDirective {

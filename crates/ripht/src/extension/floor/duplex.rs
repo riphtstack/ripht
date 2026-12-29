@@ -257,6 +257,9 @@ mod tests {
     use super::{DuplexEndpoints, serve_contained};
     use crate::extension::duplex::DuplexEndpoint;
 
+    /// Only a hang takes this long.
+    const LIMIT: Duration = Duration::from_secs(20);
+
     /// Runs `handler` on a plain thread, contained as an opened endpoint's is.
     fn spawn_handler(
         handler: DuplexEndpoint,
@@ -356,12 +359,12 @@ mod tests {
 
         assert_eq!(read_to_end(&reactor, handle), b"first");
         reactor.close(handle).expect("close the PHP end");
-        assert_eq!(endpoints.join_handlers(Duration::from_secs(5)), 0);
+        assert_eq!(endpoints.join_handlers(LIMIT), 0);
     }
 
     /// Reads `handle` through the reactor, as the fd natives do, until end of stream.
     fn read_to_end(reactor: &Reactor, handle: u64) -> Vec<u8> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + LIMIT;
         let mut received = Vec::new();
 
         reactor.arm(handle, true, false).expect("arm");
@@ -400,7 +403,7 @@ mod tests {
         );
         assert_eq!(read_to_end(&reactor, handle), MESSAGE);
         reactor.close(handle).expect("close the PHP end");
-        assert_eq!(endpoints.join_handlers(Duration::from_secs(5)), 0);
+        assert_eq!(endpoints.join_handlers(LIMIT), 0);
     }
 
     #[test]
@@ -412,7 +415,7 @@ mod tests {
         assert_eq!(endpoints.join_handlers_until(deadline), 1);
 
         drop(handler);
-        assert_eq!(endpoints.join_handlers(Duration::from_secs(5)), 0);
+        assert_eq!(endpoints.join_handlers(LIMIT), 0);
     }
 
     #[test]
@@ -423,11 +426,11 @@ mod tests {
         assert_eq!(endpoints.join_handlers_until(Instant::now()), 1);
 
         drop(handler);
-        assert_eq!(endpoints.join_handlers(Duration::from_secs(5)), 0);
+        assert_eq!(endpoints.join_handlers(LIMIT), 0);
     }
 
     /// The join parks on the handler's end, not on a timer: a handler that ends
-    /// partway through a 2 s grace lets the join return right after it.
+    /// partway through its grace lets the join return right after it.
     #[test]
     fn join_handlers_returns_as_soon_as_a_handler_ends() {
         let endpoints = DuplexEndpoints::new();
@@ -440,13 +443,13 @@ mod tests {
             })
             .expect("spawn");
 
-        let still_running = endpoints.join_handlers_until(Instant::now() + Duration::from_secs(2));
+        let still_running = endpoints.join_handlers_until(Instant::now() + LIMIT * 3);
         let returned = Instant::now();
         let ended = ended_rx.recv().expect("the handler ended");
 
         assert_eq!(still_running, 0);
         assert!(
-            returned.duration_since(ended) < Duration::from_secs(1),
+            returned.duration_since(ended) < LIMIT,
             "the join returned {:?} after the handler ended",
             returned.duration_since(ended)
         );
@@ -468,14 +471,12 @@ mod tests {
             .expect("spawn");
 
         let started = Instant::now();
-        let still_running = endpoints.join_handlers(Duration::from_secs(2));
+        let still_running = endpoints.join_handlers(LIMIT * 3);
 
         std::panic::set_hook(hook);
         assert_eq!(still_running, 0);
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(started.elapsed() < LIMIT);
     }
-
-    const READ_LIMIT: Duration = Duration::from_secs(5);
 
     /// Serves `alpha` and `beta`, each writing the label it captured.
     struct Labels {
@@ -528,8 +529,7 @@ mod tests {
             .expect("the endpoint is registered");
         let (endpoint_end, peer) = DuplexSocket::pair().expect("pair");
         let mut peer = peer.into_std().expect("peer into_std");
-        peer.set_read_timeout(Some(READ_LIMIT))
-            .expect("read timeout");
+        peer.set_read_timeout(Some(LIMIT)).expect("read timeout");
         let joiner = spawn_handler(handler, endpoint_end).expect("spawn");
         let mut text = String::new();
 
