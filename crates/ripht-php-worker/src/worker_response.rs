@@ -804,7 +804,7 @@ pub enum WorkerResponseError {
 mod tests {
     use std::io::{self, Cursor};
     use std::num::{NonZeroU32, NonZeroU64};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
 
     use ripht_php_protocol::{
@@ -1497,49 +1497,61 @@ mod tests {
         }
     }
 
-    /// Whether a frame is written in part. Every frame ends with a flush.
-    struct FrameInProgress(bool);
+    /// Counts the frames, each of which ends with a flush.
+    #[derive(Default)]
+    struct FrameWriter {
+        is_in_frame: bool,
+        frames: u32,
+    }
 
-    impl Write for FrameInProgress {
+    impl Write for FrameWriter {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0 = true;
+            self.is_in_frame = true;
 
             Ok(bytes.len())
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            self.0 = false;
+            self.is_in_frame = false;
+            self.frames += 1;
 
             Ok(())
         }
     }
 
+    /// The watcher has had the writer after every pair of frames, so it is
+    /// there for the next one.
     #[test]
     fn the_writer_stays_locked_until_the_frame_is_whole() {
-        let session = WorkerResponseSession::new(FrameInProgress(false), 7, identity());
+        const PAIRS: u32 = 1_000;
+
+        let session = WorkerResponseSession::new(FrameWriter::default(), 7, identity());
         let shared = &session.shared;
-        let is_done = AtomicBool::new(false);
+        let seen_frames = AtomicU32::new(0);
 
         let split_frames = std::thread::scope(|scope| {
             let watcher = scope.spawn(|| {
                 let mut split_frames = 0;
-                while !is_done.load(Ordering::Relaxed) {
+                while seen_frames.load(Ordering::Relaxed) < 2 * PAIRS {
                     if let Ok(writer) = shared.writer.try_lock() {
-                        split_frames += u32::from(writer.0);
+                        split_frames += u32::from(writer.is_in_frame);
+                        seen_frames.store(writer.frames, Ordering::Relaxed);
                     }
                 }
 
                 split_frames
             });
 
-            for call_id in 0..20_000 {
-                let request = host_request(7, identity(), call_id, HostRequestKind::Status);
+            for pair in 1..=PAIRS {
+                let request = host_request(7, identity(), pair.into(), HostRequestKind::Status);
                 emit_chunk(shared, b"payload").expect("response frame");
                 shared
                     .write_host_frame(&request, HOST_REQUEST_FRAME_LIMIT, &active)
                     .expect("host request");
+                while seen_frames.load(Ordering::Relaxed) < 2 * pair {
+                    std::thread::yield_now();
+                }
             }
-            is_done.store(true, Ordering::Relaxed);
 
             watcher.join().expect("watcher")
         });
