@@ -14,7 +14,8 @@ use super::*;
 ///
 /// Pool and routing errors map to clean HTTP status codes: full queue or
 /// draining -> `503`, request timeout -> `504`, oversized request body -> `413`,
-/// stalled request body -> `408`, worker crash -> `502`. Serve the router with
+/// stalled request body -> `408`, request body in a transfer coding other than
+/// `chunked` -> `501`, worker crash -> `502`. Serve the router with
 /// [`serve_router`](crate::serve_router) or any axum server using
 /// `into_make_service_with_connect_info::<Connection>()`.
 ///
@@ -164,14 +165,8 @@ where
     A::Response: Send + 'static,
 {
     let (mut parts, body) = request.into_parts();
-    // Hyper already applied request `Transfer-Encoding` while framing the body
-    // stream, so the header describes listener transport state, not the fully
-    // decoded body delivered to workers. Forwarding it would hand PHP an
-    // HTTP_TRANSFER_ENCODING fact that contradicts the buffered body.
-    //
-    // Stripping is safe only because hyper rejects requests whose transfer
-    // codings it cannot fully decode — a removed header can never mask an
-    // un-decoded body. Re-verify that invariant on any hyper major upgrade.
+    let unsupported_body = RequestBodyError::declared(&parts.headers);
+    // Hyper has decoded the body, which PHP gets without a transfer coding.
     parts.headers.remove(TRANSFER_ENCODING);
     let method = parts.method.clone();
     let version = parts.version;
@@ -205,8 +200,7 @@ where
     };
     let is_head = method == Method::HEAD;
 
-    if parts.headers.contains_key(TRAILER) {
-        let error = RequestBodyError::Trailers;
+    if let Some(error) = unsupported_body {
         discard_unread_body(body, &parts.headers).await;
         observer.set_route(RequestRoute::RequestError);
         observer.record_failure(error.outcome());

@@ -2696,6 +2696,89 @@ async fn chunked_transfer_coding_is_consumed_before_worker_projection() {
         .expect("runtime shutdown");
 }
 
+/// The body would reach PHP still encoded. The connection stays usable.
+#[tokio::test]
+async fn transfer_codings_other_than_chunked_are_refused_before_worker_use() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        start_runtime(
+            config(1, 1),
+            vec![command(&marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+    let mut stream = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("connect");
+    let refused = [
+        ("/coded-gzip", "Transfer-Encoding: gzip, chunked"),
+        ("/coded-case", "transfer-encoding: GZIP,Chunked"),
+        ("/coded-twice", "Transfer-Encoding: chunked, chunked"),
+        (
+            "/coded-lines",
+            "Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked",
+        ),
+    ];
+
+    for (path, fields, status) in refused
+        .map(|(path, fields)| (path, fields, 501))
+        .into_iter()
+        .chain([("/chunked", "Transfer-Encoding: Chunked", 200)])
+    {
+        stream
+            .write_all(
+                format!("POST {path} HTTP/1.1\r\nHost: localhost\r\n{fields}\r\n\r\n2\r\n{{}}\r\n0\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .expect("request");
+        let (head, mut body) = read_head(&mut stream).await;
+
+        assert!(
+            head.starts_with(&format!("http/1.1 {status} ")),
+            "{path}: {head}"
+        );
+        let received = body.len();
+        body.resize(content_length(&head).expect("content length"), 0);
+        stream
+            .read_exact(&mut body[received..])
+            .await
+            .expect("response body");
+    }
+
+    for (path, _) in refused {
+        let completion = wait_for_completion(path, |_| true).await;
+        assert_eq!(
+            (completion.status_code, completion.route, completion.outcome),
+            (
+                501,
+                ripht_host::RequestRoute::RequestError,
+                ripht_host::RequestOutcome::Rejected
+            ),
+            "{completion:?}"
+        );
+    }
+    wait_for_worker_idle(runtime.as_ref()).await;
+    assert_eq!(
+        runtime.snapshot().expect("host snapshot").workers()[0].request_count,
+        1
+    );
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
 #[tokio::test]
 async fn dynamic_request_trailers_are_rejected_before_worker_use() {
     let temp = TempDir::new().expect("tempdir");
