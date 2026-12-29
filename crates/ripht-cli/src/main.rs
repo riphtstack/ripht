@@ -748,7 +748,11 @@ impl std::fmt::Display for PhpDiagnostic {
     }
 }
 
-impl Error for PhpDiagnostic {}
+impl Error for PhpDiagnostic {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.0.source()
+    }
+}
 
 fn php_diagnostic(error: Box<dyn Error>) -> Box<dyn Error> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1004,6 +1008,32 @@ mod tests {
     use clap::CommandFactory;
 
     use super::*;
+
+    #[test]
+    fn a_php_error_keeps_only_the_cause_its_text_leaves_out() {
+        #[derive(Debug)]
+        struct Unreadable(io::Error);
+
+        impl std::fmt::Display for Unreadable {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("php.ini cannot be read")
+            }
+        }
+
+        impl Error for Unreadable {
+            fn source(&self) -> Option<&(dyn Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+
+        let error = php_diagnostic(Box::new(Unreadable(io::Error::other("the disk is full"))));
+
+        assert_eq!(error.to_string(), "php.ini cannot be read");
+        assert_eq!(
+            error.source().map(ToString::to_string).as_deref(),
+            Some("the disk is full")
+        );
+    }
 
     #[test]
     fn json_flags_are_local_to_their_leaf_commands() {
