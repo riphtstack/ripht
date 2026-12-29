@@ -419,18 +419,18 @@ impl std::fmt::Display for ResolverBuildError {
         match self {
             Self::PublicRootInvalid { path, source } => write!(
                 formatter,
-                "[serve] public-root `{}` is invalid: {}",
+                "public root `{}` is invalid: {}",
                 dunce::simplified(path).display(),
                 boundary_cause(source)
             ),
             Self::PublicRootUnresolvable { path, source } => write!(
                 formatter,
-                "[serve] public-root `{}` is invalid: {source}",
+                "public root `{}` is invalid: {source}",
                 dunce::simplified(path).display()
             ),
             Self::PublicRootOpen { path, source } => write!(
                 formatter,
-                "[serve] public-root `{}` could not be opened: {source}",
+                "public root `{}` could not be opened: {source}",
                 dunce::simplified(path).display()
             ),
             Self::FrontControllerInvalid {
@@ -438,7 +438,7 @@ impl std::fmt::Display for ResolverBuildError {
                 source,
             } => write!(
                 formatter,
-                "[serve] front controller `{}` is invalid: {source}",
+                "front controller `{}` is invalid: {source}",
                 front_controller.display()
             ),
             Self::FrontControllerOutsidePublicRoot {
@@ -446,7 +446,7 @@ impl std::fmt::Display for ResolverBuildError {
                 public_root,
             } => write!(
                 formatter,
-                "[serve] front controller `{}` must resolve inside public-root `{}`",
+                "front controller `{}` must resolve inside the public root `{}`",
                 front_controller.display(),
                 dunce::simplified(public_root).display()
             ),
@@ -455,23 +455,23 @@ impl std::fmt::Display for ResolverBuildError {
                 source,
             } => write!(
                 formatter,
-                "[serve] front controller `{}` must resolve inside public-root: {}",
+                "front controller `{}` must resolve inside the public root: {}",
                 front_controller.display(),
                 boundary_cause(source)
             ),
             Self::FrontControllerNotAFile { front_controller } => write!(
                 formatter,
-                "[serve] front controller `{}` must resolve to a PHP file inside public-root",
+                "front controller `{}` must resolve to a PHP file inside the public root",
                 front_controller.display()
             ),
             Self::RouterScriptNotAFile { router_script } => write!(
                 formatter,
-                "[serve] router script `{}` must be an existing file",
+                "router script `{}` must be an existing file",
                 router_script.display()
             ),
             Self::FrontControllerNotPhp { front_controller } => write!(
                 formatter,
-                "[serve] front controller `{}` must be a PHP file",
+                "front controller `{}` must be a PHP file",
                 front_controller.display()
             ),
         }
@@ -2060,7 +2060,7 @@ mod tests {
         ));
         assert_eq!(
             error.to_string(),
-            "[serve] router script `absent.php` must be an existing file"
+            "router script `absent.php` must be an existing file"
         );
         assert!(std::error::Error::source(&error).is_none());
     }
