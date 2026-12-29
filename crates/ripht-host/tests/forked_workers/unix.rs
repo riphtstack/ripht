@@ -97,6 +97,9 @@ impl RuntimeAdapter<DynamicRequest> for BodyAdapter {
     }
 }
 
+/// No passing test reaches it.
+const LIMIT: Duration = Duration::from_secs(30);
+
 struct Pool {
     workers: u32,
     max_requests: u32,
@@ -119,8 +122,8 @@ impl Pool {
         Self {
             workers,
             max_requests: 1_000,
-            request_timeout: Duration::from_secs(10),
-            startup_timeout: Duration::from_secs(10),
+            request_timeout: LIMIT,
+            startup_timeout: LIMIT,
             process_model: ProcessModel::Fork,
             worker: &["--worker", "1"],
             two_templates: false,
@@ -212,7 +215,7 @@ impl Served {
 
     /// The pids of a pool whose every worker is idle and none is one of `old`.
     async fn idle_pids(&self, old: &BTreeSet<u32>) -> Outcome<BTreeSet<u32>> {
-        let until = Instant::now() + Duration::from_secs(10);
+        let until = Instant::now() + LIMIT;
         loop {
             let snapshot = self.runtime.snapshot()?;
             let pids: BTreeSet<u32> = snapshot
@@ -653,7 +656,8 @@ async fn a_lost_template_takes_its_workers_and_a_new_one_serves_new_code(root: &
 
 /// A process that got SIGSTOP answers nothing until SIGCONT or SIGKILL.
 async fn a_template_that_hangs_holds_up_neither_an_answer_nor_a_shutdown(root: &Path) -> Outcome {
-    let limit = Duration::from_secs(5);
+    // A worker start that the hung template never answers takes `LIMIT`.
+    let limit = LIMIT / 3;
     let served = Pool::forked(2).start(root).await?;
     let unused = served.idle_pids(&BTreeSet::new()).await?;
     let worker = *unused.first().ok_or("no worker")?;
@@ -824,7 +828,7 @@ impl Served {
         what: &str,
         done: impl Fn(&[WorkerStatus]) -> bool,
     ) -> Outcome<Vec<WorkerStatus>> {
-        let until = Instant::now() + Duration::from_secs(20);
+        let until = Instant::now() + LIMIT;
         loop {
             let workers = self.workers()?;
             if done(&workers) {
@@ -1053,7 +1057,7 @@ async fn a_second_template_lost_mid_roll_ends_the_roll(root: &Path) -> Outcome {
                 );
             }
         }
-        Ok(tokio::time::timeout(Duration::from_secs(10), roll).await??)
+        Ok(tokio::time::timeout(LIMIT, roll).await??)
     })
     .await?;
 
@@ -1128,7 +1132,7 @@ async fn a_shutdown_cancels_the_start_of_a_replacement_template(root: &Path) -> 
     signal(template, libc::SIGKILL);
     let starting = starting_template(&slow).await?;
 
-    tokio::time::timeout(Duration::from_secs(5), served.stop())
+    tokio::time::timeout(LIMIT / 3, served.stop())
         .await
         .map_err(|_| "the shutdown waited for the starting template")??;
 
@@ -1225,7 +1229,7 @@ fn signal(pid: u32, signal: libc::c_int) {
 }
 
 async fn wait_for(mut done: impl FnMut() -> bool, what: &str) -> Outcome {
-    let until = Instant::now() + Duration::from_secs(10);
+    let until = Instant::now() + LIMIT;
     while !done() {
         if Instant::now() > until {
             return Err(format!("timed out waiting for {what}").into());

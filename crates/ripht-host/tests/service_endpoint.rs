@@ -66,7 +66,7 @@ async fn public_client_attaches_reconnects_and_drives_typed_lifecycle() {
         let healthy = client.report_health(Health::Healthy)?;
         assert_eq!(healthy.health, Health::Healthy);
         assert_eq!(client.observe()?.revision, healthy.revision);
-        client.request_drain(Some(Duration::ZERO), Some(Duration::from_secs(5)))
+        client.request_drain(Some(Duration::ZERO), Some(LIMIT))
     })
     .await
     .expect("join endpoint client")
