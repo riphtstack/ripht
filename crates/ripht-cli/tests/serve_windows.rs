@@ -486,6 +486,11 @@ fn a_request_starts_a_child_with_the_entry_serve_names() {
     fs::create_dir(app.join("vendor")).unwrap();
     fs::write(app.join("composer.json"), "{}").unwrap();
     fs::write(
+        app.join("composer.lock"),
+        r#"{"packages":[],"packages-dev":[],"platform":[]}"#,
+    )
+    .unwrap();
+    fs::write(
         app.join("vendor").join("autoload.php"),
         r#"<?php
 final class Task
@@ -716,17 +721,18 @@ impl Server {
 
     fn wait_until_ready(&mut self) {
         let deadline = Instant::now() + DEADLINE;
-        loop {
-            let answer = get(self.address, "/");
-            if answer.as_deref() == Ok("ready") {
-                return;
+        let mut answer = Err("no request sent".to_owned());
+        while answer.as_deref() != Ok("ready") {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                panic!("the server ended with {status}\n{}", self.log());
             }
             assert!(
-                matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline,
+                Instant::now() < deadline,
                 "the server never served: {answer:?}\n{}",
                 self.log()
             );
             thread::sleep(Duration::from_millis(50));
+            answer = get_within(self.address, "/", Duration::from_secs(2));
         }
     }
 
@@ -824,9 +830,14 @@ impl Drop for Server {
 
 /// The body of a `200` response to `target`; anything else is an error.
 fn get(address: SocketAddr, target: &str) -> Result<String, String> {
+    get_within(address, target, DEADLINE)
+}
+
+/// As [`get`], giving up when the server is silent for `silence`.
+fn get_within(address: SocketAddr, target: &str, silence: Duration) -> Result<String, String> {
     let request = || -> std::io::Result<String> {
         let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(1))?;
-        stream.set_read_timeout(Some(DEADLINE))?;
+        stream.set_read_timeout(Some(silence))?;
         write!(
             stream,
             "GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
