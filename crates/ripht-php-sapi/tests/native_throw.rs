@@ -1,5 +1,4 @@
-//! A handler under `native::invoke` throws PHP exceptions instead of
-//! returning a fallback value.
+//! A handler under `native::invoke` throws its errors as PHP exceptions.
 //!
 //! Its own test binary: registering host natives requires `SapiConfig` before
 //! the first `start()`, and PHP boots once per process.
