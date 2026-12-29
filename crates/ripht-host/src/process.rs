@@ -46,6 +46,8 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU32;
 
+#[cfg(unix)]
+use sysinfo::ProcessStatus;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -424,12 +426,23 @@ fn descendant_pids(parents: &Parents, root: ProcessIdentity) -> BTreeSet<u32> {
 
 /// `root` and every process below it that can be read. The processes below one
 /// that cannot be read, or that has ended, still belong to `root`.
+///
+/// A process with another parent than the listed one took the PID of a member
+/// that ended. If the listed parent ended, it is the member itself, which got a
+/// new parent.
 #[cfg(unix)]
 fn descendants(parents: &Parents, root: ProcessIdentity) -> BTreeMap<u32, ProcessIdentity> {
     let mut members = BTreeMap::new();
 
     for pid in descendant_pids(parents, root) {
-        if let Ok(Some(process)) = ProcessIdentity::read(pid) {
+        let Ok(Some(process)) = ProcessIdentity::read(pid) else {
+            continue;
+        };
+        let listed_parent = parents.get(&pid).copied().flatten();
+
+        if process.parent.map(NonZeroU32::get) == listed_parent
+            || listed_parent.is_some_and(has_ended)
+        {
             members.insert(pid, process);
         }
     }
@@ -437,6 +450,22 @@ fn descendants(parents: &Parents, root: ProcessIdentity) -> BTreeMap<u32, Proces
     // Another process can have the root's PID by now.
     members.insert(root.pid.get(), root);
     members
+}
+
+/// Whether no process has `pid`, or only one that ended and is not reaped yet.
+#[cfg(unix)]
+fn has_ended(pid: u32) -> bool {
+    let pid = Pid::from_u32(pid);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing().without_tasks(),
+    );
+
+    system
+        .process(pid)
+        .is_none_or(|process| process.status() == ProcessStatus::Zombie)
 }
 
 /// Windows never changes the parent PID of a process, and gives the PID of an

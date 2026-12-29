@@ -143,6 +143,10 @@ impl From<ProcessIdentityError> for ProcessTopologyError {
 /// A process that cannot be read is not in the tree: Windows protects some, and
 /// macOS lets only root read a setuid program.
 ///
+/// While the tree is read on Linux or macOS, a new process can get the PID of a
+/// member that just ended. It is left out, unless the parent of that member
+/// ended in the same moment.
+///
 /// Windows gives the PID of an ended process to a new one, while the children
 /// of the ended process still name that PID as their parent's. A process that
 /// started before its parent is therefore not in the tree. Start times follow
@@ -761,6 +765,45 @@ mod tests {
 
         assert!(members.contains_key(&other.id()));
         assert!(!members.contains_key(&unreadable));
+    }
+
+    /// `child` is listed below `parent`, but this process is the parent of both.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_with_another_parent_is_a_member_only_once_its_listed_parent_ended() {
+        let mut parent = idle_child();
+        let mut child = idle_child();
+        let root = ProcessIdentity::current().expect("current identity");
+        let parents = Parents::from([
+            (root.pid().get(), None),
+            (parent.id(), Some(root.pid().get())),
+            (child.id(), Some(parent.id())),
+        ]);
+        let is_member = || descendants(&parents, root).contains_key(&child.id());
+
+        let while_the_parent_runs = is_member();
+        parent.kill().expect("stop the parent");
+        // SAFETY: `siginfo_t` is plain data, for which all zeros is a value.
+        let mut ended: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `ended` is writable, and `WNOWAIT` leaves the child unreaped.
+        let waited = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                parent.id(),
+                &mut ended,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        let before_it_is_reaped = is_member();
+        parent.wait().expect("reap the parent");
+        let after_it_is_reaped = is_member();
+        child.kill().expect("stop the child");
+        child.wait().expect("reap the child");
+
+        assert_eq!(waited, 0);
+        assert!(!while_the_parent_runs);
+        assert!(before_it_is_reaped);
+        assert!(after_it_is_reaped);
     }
 
     /// An ended process keeps its PID and its identity while a handle to it is
