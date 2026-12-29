@@ -114,6 +114,7 @@
 //! | `env` | — | Source-tracked `EnvVars` and `.env` loading. Links no PHP. |
 //! | `run` | — | Static PHP engine (`Engine`), in-process web/CLI requests, PHP CLI parsing (`Command`), and function tracing. |
 //! | `runtime` | — | PHP runtime identity, extension records, and license manifests. |
+//! | `composer` | `run` | Composer inside your executable, running on its PHP (`Composer`). |
 //! | `serve` | `app`, `run`, `runtime`, `process`, `php-build`, `embed`, `extension` | Multi-process HTTP server (`App::serve`, `AppServer`), worker pools, static files, Tower service, and held SSE streams. |
 //! | `native` | `run`, `extension`, `process` | Typed `PhpFunction` / `PhpClass` / `PhpNamespace` closures (with `app`), `PhpValue`, `PhpException`, and the `ripht_*` runtime floor. |
 //! | `embed` | `app`, `run` | An app packed inside your executable, unpacked and opened (`EmbeddedApp`). macOS and Linux only. |
@@ -248,6 +249,14 @@
 #![cfg_attr(
     not(feature = "run"),
     doc = "| `command` | `run` | Parse and run standard `php` CLI flags (`-r`, `-f`, `-d`, `-l`, `-S`, reflection, `--trace`). |"
+)]
+#![cfg_attr(
+    feature = "composer",
+    doc = "| [`composer`] | `composer` | Run the Composer inside your executable on its own PHP. |"
+)]
+#![cfg_attr(
+    not(feature = "composer"),
+    doc = "| `composer` | `composer` | Run the Composer inside your executable on its own PHP. |"
 )]
 //! | [`alloc`] | always | Optional `#[global_allocator]` wrapper that tracks live Rust heap bytes and allocations. |
 #![cfg_attr(
@@ -425,6 +434,9 @@ pub mod alloc;
 
 #[cfg(feature = "run")]
 pub mod command;
+
+#[cfg(feature = "composer")]
+pub mod composer;
 
 mod error;
 

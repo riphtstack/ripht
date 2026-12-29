@@ -1528,6 +1528,7 @@ dependencies = [
  "polling",
  "ripht-app",
  "ripht-build",
+ "ripht-composer",
  "ripht-host",
  "ripht-php-ast",
  "ripht-php-sapi",
@@ -1538,6 +1539,7 @@ dependencies = [
  "serde",
  "sha2",
  "socket2",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -1580,6 +1582,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ripht-composer"
+version = "0.4.0-beta.13"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "ripht-console"
 version = "0.4.0-beta.13"
 dependencies = [
@@ -1608,6 +1617,8 @@ dependencies = [
  "http-body-util",
  "http-range",
  "httpdate",
+ "hyper",
+ "hyper-util",
  "libc",
  "mime_guess",
  "nix",

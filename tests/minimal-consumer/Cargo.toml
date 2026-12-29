@@ -12,6 +12,7 @@ resolver = "3"
 default = ["app", "ast", "env", "run", "runtime"]
 app = ["ripht/app"]
 ast = ["ripht/ast"]
+composer = ["run", "ripht/composer"]
 env = ["ripht/env"]
 run = ["ripht/run"]
 runtime = ["ripht/runtime"]
@@ -28,7 +29,7 @@ build-contract = ["runtime", "ripht/build-contract"]
 native = ["run", "extension", "dep:serde_json", "ripht/native"]
 private-process-events = ["process", "ripht/private-process-events"]
 consumer-contract = ["app", "extension", "native", "process", "dep:ripht-console"]
-full = ["app", "ast", "embed", "env", "extension", "serve", "php-build", "build", "build-contract", "native", "terminal", "transform", "watch", "ripht/full"]
+full = ["app", "ast", "composer", "embed", "env", "extension", "serve", "php-build", "build", "build-contract", "native", "terminal", "transform", "watch", "ripht/full"]
 
 [[bin]]
 name = "ripht-minimal-consumer-run"

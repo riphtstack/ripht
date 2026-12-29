@@ -17,6 +17,7 @@ categories = ["web-programming"]
 default = ["app", "ast", "env", "run", "runtime"]
 app = ["env"]
 ast = ["dep:ripht-php-ast"]
+composer = ["run", "dep:ripht-composer", "dep:tempfile"]
 env = ["dep:ripht-app"]
 run = ["dep:ripht-php-sapi", "dep:libc"]
 runtime = ["dep:ripht-runtime-manifest"]
@@ -32,12 +33,13 @@ build-contract = ["runtime"]
 native = ["run", "extension", "process", "ripht-php-sapi/serde-json", "dep:getrandom", "dep:hex", "dep:hmac", "dep:libc", "dep:nix", "dep:polling", "dep:rustix", "dep:sha2", "dep:socket2", "dep:tokio", "dep:windows-sys"]
 transform = ["app", "run", "dep:mago-text-edit"]
 private-process-events = ["process"]
-full = ["app", "ast", "embed", "env", "extension", "serve", "php-build", "build", "build-contract", "native", "terminal", "transform", "watch"]
+full = ["app", "ast", "composer", "embed", "env", "extension", "serve", "php-build", "build", "build-contract", "native", "terminal", "transform", "watch"]
 
 [dependencies]
 thiserror.workspace = true
 axum = { workspace = true, optional = true }
 ripht-app = { workspace = true, optional = true }
+ripht-composer = { workspace = true, optional = true }
 ripht-host = { workspace = true, optional = true }
 ripht-terminal = { workspace = true, optional = true }
 ripht-php-ast = { workspace = true, optional = true }
@@ -52,6 +54,7 @@ hmac = { workspace = true, optional = true }
 mago-text-edit = { workspace = true, optional = true }
 polling = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
 # A duplex endpoint's socket converts into a tokio stream.
 tokio = { workspace = true, optional = true, features = ["net"] }
 
@@ -133,6 +136,12 @@ harness = false
 required-features = ["serve"]
 
 [[test]]
+name = "composer_program"
+path = "tests/composer_program.rs"
+harness = false
+required-features = ["composer"]
+
+[[test]]
 name = "embedded_app"
 path = "tests/embedded_app.rs"
 required-features = ["embed"]
@@ -196,6 +205,10 @@ required-features = ["app", "ast"]
 [[example]]
 name = "execute_php"
 required-features = ["run"]
+
+[[example]]
+name = "composer_program"
+required-features = ["composer"]
 
 [[example]]
 name = "cli_request"

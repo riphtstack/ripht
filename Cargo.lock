@@ -1894,6 +1894,7 @@ dependencies = [
  "rcgen",
  "ripht-app",
  "ripht-build",
+ "ripht-composer",
  "ripht-host",
  "ripht-php-ast",
  "ripht-php-sapi",

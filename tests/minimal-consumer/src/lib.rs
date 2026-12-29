@@ -161,6 +161,15 @@ pub fn execution_error_source(
     std::error::Error::source(error)
 }
 
+#[cfg(feature = "composer")]
+/// Runs Composer through the facade without naming the crate that holds it.
+pub fn installs_packages(dir: &std::path::Path) -> std::io::Result<std::process::ExitStatus> {
+    ripht::composer::Composer::in_dir(dir)?
+        .command()
+        .arg("install")
+        .status()
+}
+
 #[cfg(feature = "transform")]
 /// Refuses every PHP file through facade-owned paths only.
 pub fn refuse_every_file(

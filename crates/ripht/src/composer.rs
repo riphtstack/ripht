@@ -1,0 +1,239 @@
+//! Composer on the PHP in your program.
+//!
+//! [`Composer::in_dir`] prepares a directory that you name, and [`Composer::command`] starts
+//! Composer as a process of its own. Your program must call
+//! [`run_if_named_php`](crate::command::run_if_named_php) first in `main`, because Composer and the
+//! scripts of a project start PHP again under the name `php`.
+//!
+//! ```no_run
+//! use std::io;
+//! use std::process::ExitCode;
+//!
+//! use ripht::command::run_if_named_php;
+//! use ripht::composer::Composer;
+//!
+//! fn main() -> io::Result<ExitCode> {
+//!     if let Some(code) = run_if_named_php() {
+//!         return Ok(code);
+//!     }
+//!
+//!     let composer = Composer::in_dir("/var/lib/cedar/composer")?;
+//!     let status = composer
+//!         .command()
+//!         .args(["install", "--no-dev"])
+//!         .current_dir("/srv/reports")
+//!         .status()?;
+//!     println!("Composer ended with {status}");
+//!     Ok(ExitCode::SUCCESS)
+//! }
+//! ```
+//!
+//! - **Settings**: Composer reads its usual settings, cache and `auth.json`. It needs `HOME`
+//!   (`APPDATA` on Windows) or `COMPOSER_HOME`, which a system service often lacks; set
+//!   `COMPOSER_HOME` on the command there.
+//! - **Updates**: Composer is part of your program, so `composer self-update` ends with exit code
+//!   1, and a newer Composer comes with a newer Ripht.
+//! - **Ctrl-C**: Composer and your program both receive it. A program that only waits for the
+//!   command ends first.
+//! - **`sudo`**: On macOS and Linux, Composer runs `sudo -K` when it starts, which ends a cached
+//!   `sudo` login. `COMPOSER_ALLOW_SUPERUSER=1` on the command avoids it, and also lets a
+//!   project's plugins run when your program runs as root.
+//! - **Licenses**: The feature adds the
+//!   [`ripht-composer`](https://docs.rs/ripht-composer) crate to your program. Ship its
+//!   `LICENSES.txt` with your program.
+
+use std::env;
+use std::ffi::OsString;
+use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io;
+use std::iter;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use tempfile::TempDir;
+
+use crate::command::php::{is_executable, is_php_name};
+
+const PHP: &str = if cfg!(windows) { "php.exe" } else { "php" };
+const ENTRY: &str = "composer";
+#[cfg(windows)]
+const BATCH: (&str, &str) = ("composer.bat", "@\"%~dp0php.exe\" \"%~dp0composer\" %*\r\n");
+
+/// Composer, and a `php` that starts this program, ready in one directory.
+#[derive(Clone, Debug)]
+pub struct Composer {
+    php: PathBuf,
+    entry: PathBuf,
+    /// `PATH` with the directory of both first.
+    path: OsString,
+}
+
+impl Composer {
+    /// Prepares Composer in `dir`, which is created when it is missing.
+    ///
+    /// Files that are missing or changed are written, so a read-only `dir` works once it holds
+    /// them. Several programs, processes and threads can share `dir`. It takes about 4 MB; on
+    /// Windows, a `dir` on another drive than your program also holds a copy of your program.
+    ///
+    /// Name a directory that only its owner can write: anyone else who can write there can change
+    /// what your program starts.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a file has to be written and `dir` does not allow it, when `PATH` cannot hold
+    /// `dir` because of a `:` in its name (`"` on Windows), and in a program that was started as
+    /// `php` and did not call [`run_if_named_php`](crate::command::run_if_named_php).
+    pub fn in_dir(dir: impl Into<PathBuf>) -> io::Result<Self> {
+        if env::args_os().next().is_some_and(|name| is_php_name(&name)) {
+            return Err(io::Error::other(
+                "this program was started as php and did not run PHP; call ripht::command::run_if_named_php first in main",
+            ));
+        }
+        let dir = std::path::absolute(dir.into())?;
+        Self::prepare(&dir).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("cannot prepare Composer in {}: {error}", dir.display()),
+            )
+        })
+    }
+
+    fn prepare(dir: &Path) -> io::Result<Self> {
+        let dir = ripht_php_sapi::php_path(dir);
+        let program = env::current_exe()?;
+        let program = program.canonicalize().map_err(|error| {
+            io::Error::new(error.kind(), format!("{}: {error}", program.display()))
+        })?;
+        let program_dir = dir.join(program_id(&program)?);
+        let path = env::var_os("PATH");
+        let path = path.iter().flat_map(env::split_paths);
+        let path = env::join_paths(iter::once(program_dir.clone()).chain(path))
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+
+        let phar = ripht_composer::ensure_phar(&dir)?;
+        let scripts = [
+            (ENTRY, &*entry_script(&phar, &dir)),
+            #[cfg(windows)]
+            BATCH,
+        ];
+        ensure_program_dir(&program_dir, &program, &scripts)?;
+        Ok(Self {
+            php: program_dir.join(PHP),
+            entry: program_dir.join(ENTRY),
+            path,
+        })
+    }
+
+    /// Starts Composer on this program's PHP; add Composer's arguments.
+    ///
+    /// Composer and the scripts it runs find this `php` and this `composer` first on `PATH`.
+    pub fn command(&self) -> Command {
+        let mut command = self.php();
+        command.arg(&self.entry);
+        command
+    }
+
+    /// Starts this program's PHP; add a script and its arguments.
+    ///
+    /// The script runs on plain PHP, as
+    /// [`run_if_named_php`](crate::command::run_if_named_php) describes.
+    pub fn php(&self) -> Command {
+        let mut command = Command::new(&self.php);
+        command.env("PHP_BINARY", &self.php).env("PATH", &self.path);
+        command
+    }
+}
+
+/// Names the directory of `program`. A hard link stays on the old file when an update replaces
+/// `program`, so on Windows the name changes with the file.
+fn program_id(program: &Path) -> io::Result<String> {
+    let mut hasher = DefaultHasher::new();
+    program.hash(&mut hasher);
+    if cfg!(windows) {
+        let file = fs::metadata(program)?;
+        (file.len(), file.modified()?).hash(&mut hasher);
+    }
+    Ok(format!("{:016x}", hasher.finish()))
+}
+
+fn entry_script(phar: &Path, dir: &Path) -> String {
+    let phar = phar.strip_prefix(dir).expect("the PHAR is in `dir`");
+    include_str!("composer/entry.php")
+        .replace("{version}", ripht_composer::VERSION)
+        .replace("{phar}", &phar.to_string_lossy())
+}
+
+/// Puts `scripts`, by name and text, and a link to `program` in `dir`.
+fn ensure_program_dir(dir: &Path, program: &Path, scripts: &[(&str, &str)]) -> io::Result<()> {
+    if is_ready(dir, program, scripts) {
+        return Ok(());
+    }
+
+    fs::create_dir_all(dir)?;
+    let staging = TempDir::new_in(dir)?;
+    for (name, text) in scripts {
+        write_script(&staging.path().join(name), text)?;
+    }
+    link(program, &staging.path().join(PHP))?;
+    for name in scripts.iter().map(|(name, _)| *name).chain([PHP]) {
+        // Windows does not replace a file while it is open, as when another process just wrote it.
+        if let Err(error) = fs::rename(staging.path().join(name), dir.join(name))
+            && !is_ready(dir, program, scripts)
+        {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+fn is_ready(dir: &Path, program: &Path, scripts: &[(&str, &str)]) -> bool {
+    links_to(&dir.join(PHP), program)
+        && scripts.iter().all(|(name, text)| {
+            let script = dir.join(name);
+            is_executable(&script) && fs::read(script).is_ok_and(|bytes| bytes == text.as_bytes())
+        })
+}
+
+#[cfg(unix)]
+fn links_to(php: &Path, program: &Path) -> bool {
+    fs::read_link(php).is_ok_and(|target| target == program)
+}
+
+/// A hard link and a copy have the size of `program`, and [`program_id`] tells its versions apart.
+#[cfg(windows)]
+fn links_to(php: &Path, program: &Path) -> bool {
+    match (fs::metadata(php), fs::metadata(program)) {
+        (Ok(php), Ok(program)) => php.len() == program.len(),
+        _ => false,
+    }
+}
+
+#[cfg(unix)]
+fn link(program: &Path, php: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(program, php)
+}
+
+/// A hard link needs no special rights, but stays on one drive.
+#[cfg(windows)]
+fn link(program: &Path, php: &Path) -> io::Result<()> {
+    fs::hard_link(program, php).or_else(|_| fs::copy(program, php).map(drop))
+}
+
+#[cfg(unix)]
+fn write_script(path: &Path, text: &str) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o777)
+        .open(path)?
+        .write_all(text.as_bytes())
+}
+
+#[cfg(windows)]
+fn write_script(path: &Path, text: &str) -> io::Result<()> {
+    fs::write(path, text)
+}
