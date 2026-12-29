@@ -17,7 +17,7 @@ use ripht_host::{
     Acceptor, DynamicRequest, FactSubscriber, FrameBytes, HeldStreams, HostFact, HostRouterConfig,
     PhpResponseEvent, PoolConfig, ProcessModel, RequestOutcome, ResolverConfig, RunningServer,
     RuntimeAdapter, RuntimeError, ServeError, ServeResolver, ServerBuilder, ServerListener,
-    ShutdownRequest, StreamMessage, WorkerCount,
+    ShutdownPhase, ShutdownRequest, StreamMessage, WorkerCount,
 };
 use serde::Serialize;
 use tempfile::TempDir;
@@ -1516,6 +1516,23 @@ async fn an_event_stream_that_ends_during_a_stop_is_whole() {
         assert!(received.ends_with("0\r\n\r\n"), "{path}: {received:?}");
         server.wait().await.expect("shutdown");
     }
+}
+
+/// A second Ctrl-C can arrive just as the server has stopped.
+#[tokio::test]
+async fn a_stopped_server_accepts_another_stop() {
+    let temp = TempDir::new().expect("tempdir");
+    let server = server(&temp).start().await.expect("server");
+    let control = server.control();
+    let stopped = server.shutdown(drain()).await.expect("shutdown");
+
+    let again = control
+        .request_shutdown(ShutdownRequest::forced(None))
+        .await
+        .expect("no error");
+
+    assert_eq!(stopped.snapshot.phase, ShutdownPhase::Stopped);
+    assert_eq!(again.phase, ShutdownPhase::Stopped);
 }
 
 #[tokio::test]
