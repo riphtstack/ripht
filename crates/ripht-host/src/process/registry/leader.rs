@@ -418,7 +418,7 @@ fn wait_for_exit(pid: u32) {
 
 /// Fails with `ECHILD` when `pid` is no child of this process: other code reaped
 /// it, or this is a forked copy of its parent.
-fn pid_has_exited(pid: u32) -> io::Result<bool> {
+pub(in crate::process) fn pid_has_exited(pid: u32) -> io::Result<bool> {
     let mut information = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
     // SAFETY: `information` is writable, and `WNOWAIT` leaves the child to be
     // reaped later.
