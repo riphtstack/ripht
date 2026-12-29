@@ -293,6 +293,12 @@ harness = false
 required-features = ["serve", "native"]
 
 [[test]]
+name = "app_server_signals"
+path = "tests/app_server_signals.rs"
+harness = false
+required-features = ["serve"]
+
+[[test]]
 name = "app_worker_roll"
 path = "tests/app_worker_roll.rs"
 harness = false

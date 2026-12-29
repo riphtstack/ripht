@@ -2,17 +2,14 @@
 //! the listener keeps accepting, a busy worker finishes its request first, and
 //! the new generation reads PHP's startup files and cache afresh.
 //!
-//! The binary is its own linked worker. `--run-server <root> <address>` serves
-//! through `AppServer::run`, so signals can be sent to it. A worker refuses to
-//! start while the file `FAIL_WHILE_ENV` names exists.
+//! The binary is its own linked worker, which refuses to start while the file
+//! `FAIL_WHILE_ENV` names exists.
 
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
-#[cfg(unix)]
-use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -26,7 +23,6 @@ use tokio::net::{TcpListener, TcpStream};
 type Outcome<T = ()> = Result<T, Box<dyn Error>>;
 
 const LIMIT: Duration = Duration::from_secs(60);
-const RUN_SERVER: &str = "--run-server";
 const FAIL_WHILE_ENV: &str = "APP_WORKER_ROLL_FAIL_WHILE";
 
 const INDEX: &str = r#"<?php
@@ -56,14 +52,6 @@ fn main() -> Outcome {
         && std::env::var_os(FAIL_WHILE_ENV).is_some_and(|path| Path::new(&path).exists())
     {
         std::process::exit(3);
-    }
-    let args = std::env::args().collect::<Vec<_>>();
-    if args.get(1).is_some_and(|arg| arg == RUN_SERVER) {
-        App::discover(&args[2])?
-            .serve(args[3].as_str())
-            .workers(2)
-            .run()?;
-        return Ok(());
     }
     if ripht::worker::dispatch()? {
         return Ok(());
@@ -98,8 +86,6 @@ async fn verify(root: &Path) -> Outcome {
     a_change_under_a_watched_path_rolls_every_worker(root).await?;
     a_pool_behind_a_caller_owned_server_rolls(root).await?;
     php_startup_files_are_read_again_and_app_ini_is_kept(root).await?;
-    #[cfg(unix)]
-    sighup_rolls_a_running_server_and_sigterm_still_drains(root).await?;
     eprintln!("app_worker_roll: passed");
 
     Ok(())
@@ -635,85 +621,4 @@ async fn php_startup_files_are_read_again_and_app_ini_is_kept(root: &Path) -> Ou
 
     server.shutdown(ShutdownRequest::forced(None)).await?;
     write_ini(root, "11", "64M")
-}
-
-/// `AppServer::run` in a child process, killed if the test ends first.
-#[cfg(unix)]
-struct RunServer(Child);
-
-#[cfg(unix)]
-impl Drop for RunServer {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-#[cfg(unix)]
-impl RunServer {
-    fn signal(&self, signal: libc::c_int) {
-        let pid = libc::pid_t::try_from(self.0.id()).expect("pid fits");
-        // SAFETY: `pid` names the child this test started and has not reaped.
-        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
-    }
-}
-
-#[cfg(unix)]
-async fn sighup_rolls_a_running_server_and_sigterm_still_drains(root: &Path) -> Outcome {
-    let (held, release) = (root.join("held"), root.join("release"));
-    let address = TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
-    let mut server = RunServer(
-        Command::new(std::env::current_exe()?)
-            .args([
-                RUN_SERVER.as_ref(),
-                root.as_os_str(),
-                address.to_string().as_ref(),
-            ])
-            .stdout(Stdio::null())
-            .spawn()?,
-    );
-    let until = Instant::now() + LIMIT;
-    while get(address, "/").await.is_err() {
-        if Instant::now() > until {
-            return Err("AppServer::run never answered".into());
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let mut old = BTreeSet::new();
-    for _ in 0..10 {
-        old.insert(get(address, "/").await?.pid);
-    }
-
-    server.signal(libc::SIGHUP);
-    let mut fresh = 0;
-    while fresh < 10 {
-        if Instant::now() > until {
-            return Err(format!("SIGHUP replaced no worker; old {old:?}").into());
-        }
-        let reply = get(address, "/").await?;
-        fresh = if old.contains(&reply.pid) {
-            0
-        } else {
-            fresh + 1
-        };
-    }
-
-    let hold =
-        tokio::spawn(async move { get(address, "/?hold=1").await.map_err(|e| e.to_string()) });
-    wait_for_file(&held).await?;
-    server.signal(libc::SIGHUP);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    server.signal(libc::SIGTERM);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    fs::write(&release, "")?;
-    hold.await??;
-    let status = tokio::task::spawn_blocking(move || server.0.wait()).await??;
-
-    assert!(
-        status.success(),
-        "AppServer::run drained and exited: {status}"
-    );
-    fs::remove_file(&held)?;
-    fs::remove_file(&release)?;
-    Ok(())
 }

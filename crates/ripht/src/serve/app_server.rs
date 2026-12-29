@@ -24,7 +24,7 @@ use super::{
     observed_protocol_failure, project_resolver_config, take_worker_markers,
 };
 
-use super::stop_signals::{RollSignal, StopSignals};
+use super::server_signals::{ServerSignal, ServerSignals};
 
 /// Where an HTTP server listens: a numeric IP/port string, a [`SocketAddr`],
 /// or an already-bound standard or Tokio TCP listener.
@@ -546,12 +546,12 @@ impl AppServer {
     ///
     /// Call this from a synchronous `main` (before starting any Tokio runtime):
     ///
-    /// - **Graceful shutdown:** `SIGINT`/`SIGTERM` (Unix) or `Ctrl-C`/`Ctrl-Break`
-    ///   (Windows) stops accepting new connections, drains in-flight requests
-    ///   for up to 5 seconds, forces remaining workers to stop, and exits
-    ///   within 10 seconds. A second signal stops immediately. Closing the
-    ///   console window on Windows drains for up to 3 seconds, since Windows
-    ///   ends the process after 5.
+    /// - **Graceful shutdown:** `SIGINT`/`SIGTERM` (Unix), `Ctrl-C`/`Ctrl-Break`
+    ///   (Windows) or closing the server's terminal stops accepting new
+    ///   connections, drains in-flight requests for up to 5 seconds, forces
+    ///   remaining workers to stop, and exits within 10 seconds. A second signal
+    ///   stops immediately. A closed console window on Windows drains for up to 3
+    ///   seconds, since Windows ends the process after 5.
     /// - **Zero-downtime reload:** On Unix, `SIGHUP` (`kill -HUP <pid>`) rolls
     ///   workers one at a time via
     ///   [`HostControl::roll_workers`](crate::HostControl::roll_workers) so PHP
@@ -559,6 +559,9 @@ impl AppServer {
     ///   realpath cache without dropping connections. Rust code and
     ///   `App::php_ini` / `[php.ini]` entries still require a server restart.
     ///   `SIGINT` or `SIGTERM` during a roll still drains normally.
+    /// - **Outliving the terminal:** A closing terminal sends `SIGHUP` too. Start
+    ///   the server with `nohup` or from a service manager to keep it running;
+    ///   `SIGHUP` then always reloads.
     ///
     /// # Errors
     ///
@@ -583,8 +586,7 @@ impl AppServer {
             .build()
             .map_err(ServeError::io)?;
         runtime.block_on(async move {
-            let mut signals = StopSignals::new().map_err(ServeError::io)?;
-            let mut roll = RollSignal::new().map_err(ServeError::io)?;
+            let mut signals = ServerSignals::listen().map_err(ServeError::io)?;
             let server = self.start().await?;
             let control = server.control();
             let finished = server.wait();
@@ -593,8 +595,10 @@ impl AppServer {
             let first = loop {
                 tokio::select! {
                     outcome = &mut finished => return ensure_clean_shutdown(outcome?),
-                    signal = signals.recv() => break signal,
-                    () = roll.recv() => roll_in_background(&control),
+                    signal = signals.next() => match signal {
+                        ServerSignal::Stop(signal) => break signal,
+                        ServerSignal::Reload => roll_in_background(&control),
+                    },
                 }
             };
             tracing::info!(
@@ -604,9 +608,10 @@ impl AppServer {
                 "stopping on {first:?}"
             );
             control.request_shutdown(first.shutdown_request()).await?;
+            let second = async { while signals.next().await == ServerSignal::Reload {} };
             tokio::select! {
                 outcome = &mut finished => return ensure_clean_shutdown(outcome?),
-                _ = signals.recv() => {}
+                () = second => {}
             }
             let forced = ShutdownRequest::forced(Some("second server signal".to_owned()));
             control.request_shutdown(forced).await?;

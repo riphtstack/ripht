@@ -29,10 +29,10 @@ use crate::extension::RegisteredExtensions;
 use crate::extension::fingerprint::{self, LinkedNatives};
 
 mod app_server;
-mod stop_signals;
+mod server_signals;
 
 #[doc(hidden)]
-pub use stop_signals::{RollSignal, StopSignal, StopSignals};
+pub use server_signals::{ServerSignal, ServerSignals, StopSignal};
 
 pub use app_server::dispatch_with;
 pub use app_server::{AppPool, AppServer, ListenAddress, WorkerSource, dispatch};
@@ -201,8 +201,8 @@ impl PhpBuildServer {
         Ok(crate::extension::floor::child_ini_fits(&config))
     }
 
-    /// Configures workers to finish their in-flight request when `SIGINT` or
-    /// `SIGTERM` arrives instead of exiting immediately.
+    /// Configures workers to finish their in-flight request when `SIGINT`,
+    /// `SIGTERM` or `SIGHUP` arrives instead of exiting immediately.
     ///
     /// The host process must handle those signals itself and trigger shutdown
     /// through [`RunningServer::shutdown`] or [`HostControl::request_shutdown`].

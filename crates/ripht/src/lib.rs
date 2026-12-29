@@ -896,7 +896,7 @@ pub mod advanced {
             run_application_worker_with, serve, serve_directory, take_worker_child_entry,
         };
         #[doc(hidden)]
-        pub use crate::serve::{RollSignal, StopSignal, StopSignals};
+        pub use crate::serve::{ServerSignal, ServerSignals, StopSignal};
         #[cfg(feature = "native")]
         pub use crate::serve::{
             run_application_worker_in, run_application_worker_in_with_php_binary,
