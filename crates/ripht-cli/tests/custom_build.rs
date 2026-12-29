@@ -212,6 +212,8 @@ fn a_checkout_git_refuses_to_read_shows_what_git_says() {
     git(&["init", "--quiet", "static-php-cli"]);
     let output = ripht(root)
         .args(["build", "craft.yml", "--spc", "static-php-cli", "--json"])
+        // GitHub's Linux machines trust every directory in their system settings.
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
         .output()
         .unwrap();
