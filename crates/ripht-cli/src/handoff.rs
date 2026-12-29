@@ -97,13 +97,7 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<LeasedBuild>, Box<P
         let build = adopt_leased_build(store, id, passed)?;
         #[cfg(feature = "test-support")]
         if !child {
-            pause_handoff(&build).map_err(|error| {
-                Box::new(Problem::io(
-                    CliProblemCode::HandoffTestPauseFailed,
-                    "The PHP hand-off test couldn't resume.",
-                    &error,
-                ))
-            })?;
+            pause_handoff(&build).expect("the hand-off test lets the worker go on");
         }
         return Ok(Some(build));
     }

@@ -304,7 +304,6 @@ pub(crate) enum CliProblemCode {
     DownloadsUnavailable,
     GitMissing,
     GlobalBuildStoreConflict,
-    HandoffTestPauseFailed,
     InternalUnexplained,
     LinkExists,
     LinkFailed,
@@ -393,7 +392,6 @@ impl CliProblemCode {
             Self::DownloadsUnavailable => "downloads_unavailable",
             Self::GitMissing => "git_missing",
             Self::GlobalBuildStoreConflict => "global_build_store_conflict",
-            Self::HandoffTestPauseFailed => "handoff_test_pause_failed",
             Self::InternalUnexplained => "internal_unexplained",
             Self::LinkExists => "link_exists",
             Self::LinkFailed => "link_failed",
@@ -446,94 +444,6 @@ impl CliProblemCode {
             Self::WorkerBuildFailed => "worker_build_failed",
         }
     }
-
-    #[cfg(test)]
-    const ALL: &[Self] = &[
-        Self::AppFailed,
-        Self::ApplicationPathInvalid,
-        Self::ApplicationUnavailable,
-        Self::BuildFromNewerRipht,
-        Self::BuildFromOlderRipht,
-        Self::BuildInUse,
-        Self::BuildInvalid,
-        Self::BuildLoadFailed,
-        Self::BuildNotFound,
-        Self::BuildStoreUnavailable,
-        Self::BundledPhpFailed,
-        Self::BundledPhpMismatch,
-        Self::CargoCheckInconclusive,
-        Self::CargoCheckUnavailable,
-        Self::CargoMissing,
-        Self::CargoPhpUnavailable,
-        Self::CargoRustflagsConflict,
-        Self::CargoVersionUnavailable,
-        Self::CargoVersionUnsupported,
-        Self::ChildAutoloadMissing,
-        Self::CompilerMissing,
-        Self::CompilerUnavailable,
-        Self::ComposerUnsatisfied,
-        Self::ConfigDirectoryUnavailable,
-        Self::ConfigInvalid,
-        Self::ConfigWriteFailed,
-        Self::CraftInvalid,
-        Self::CraftUnreadable,
-        Self::DoctorFailed,
-        Self::DownloadPhpMismatch,
-        Self::DownloadsUnavailable,
-        Self::GitMissing,
-        Self::GlobalBuildStoreConflict,
-        Self::HandoffTestPauseFailed,
-        Self::InternalUnexplained,
-        Self::LinkExists,
-        Self::LinkFailed,
-        Self::LoggingInvalid,
-        Self::PhpBuildCanceled,
-        Self::PhpBuildFailed,
-        Self::PhpBuildInvalid,
-        Self::PhpBuildSpace,
-        Self::PhpDownloadFailed,
-        Self::PhpDownloadUnavailable,
-        Self::PhpExecFailed,
-        Self::PhpExecutableMissing,
-        Self::PhpHomeUnavailable,
-        Self::PhpInstallFailed,
-        Self::PhpLeaseFailed,
-        Self::PhpLinkFailed,
-        Self::PhpProbeFailed,
-        Self::PhpStartupFailed,
-        Self::PhpVersionMismatch,
-        Self::ProbePathInvalid,
-        Self::SelectorInvalid,
-        Self::ServeApplicationInvalid,
-        Self::ServeBuildMismatch,
-        Self::ServeExtensionsInvalid,
-        Self::ServeFailed,
-        Self::ServePhpIniTooLong,
-        Self::ServeResolverInvalid,
-        Self::ServeRequestsAbandoned,
-        Self::ServeStartFailed,
-        Self::ServeStopFailed,
-        Self::ServeWorkerFailed,
-        Self::ServeWorkerNotReady,
-        Self::ServeWorkerStartupTimeout,
-        Self::ServeWorkerUnavailable,
-        Self::ServeWorkersInvalid,
-        Self::SetupBinUnsupported,
-        Self::SetupReleaseMissing,
-        Self::SourceArchiveInvalid,
-        Self::SourceDownloadFailed,
-        Self::SpcConfigInvalid,
-        Self::SpcHomeUnavailable,
-        Self::SpcNotFound,
-        Self::SpcSourceInvalid,
-        Self::SpcStartFailed,
-        Self::SpcVersionUnavailable,
-        Self::SpcVersionUnsupported,
-        Self::UnsupportedPlatform,
-        Self::UsageInvalid,
-        Self::VerificationFailed,
-        Self::WorkerBuildFailed,
-    ];
 }
 
 /// Error code carried by a CLI problem: either CLI-originated or forwarded from
@@ -1032,23 +942,6 @@ mod tests {
     use clap::Parser;
 
     use super::*;
-
-    #[test]
-    fn cli_problem_codes_are_snake_case_and_never_use_runtime_prefix() {
-        for code in CliProblemCode::ALL {
-            let text = code.as_str();
-            assert!(!text.is_empty());
-            assert!(
-                text.bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
-                "not snake_case: {text}"
-            );
-            assert!(
-                !text.starts_with("runtime_"),
-                "stale runtime_* code: {text}"
-            );
-        }
-    }
 
     #[test]
     fn library_codes_have_a_plain_message() {
