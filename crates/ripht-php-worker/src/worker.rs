@@ -44,7 +44,7 @@ use std::error::Error as StdError;
 use std::io::{self, Write};
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use ripht_php_sapi::{Engine, ResponseHeader, ResponseSink, SinkResult, TraceError};
 use serde::de::DeserializeOwned;
@@ -57,8 +57,9 @@ use crate::{
 };
 use ripht_php_protocol::PhpRequestFrame;
 use ripht_php_protocol::{
-    PROTOCOL_VERSION, WorkerExecutionReport, WorkerIdentity, WorkerInit, WorkerReady,
-    WorkerRuntimeIdentity, WorkerStartupFailed, read_versioned_frame, write_frame,
+    PROTOCOL_VERSION, ProtocolError, WorkerExecutionReport, WorkerIdentity, WorkerInit,
+    WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity, WorkerStartupFailed,
+    read_versioned_frame, write_frame,
 };
 
 /// Environment variable that marks a process as a Ripht worker.
@@ -135,10 +136,10 @@ pub enum WorkerError {
     ShutdownSignals(#[source] io::Error),
     /// Reading the init frame failed, or it carried something unreadable.
     #[error("reading the worker init frame")]
-    Init(#[source] ripht_php_protocol::ProtocolError),
+    Init(#[source] ProtocolError),
     /// Announcing readiness failed.
     #[error("announcing worker readiness")]
-    Ready(#[source] ripht_php_protocol::ProtocolError),
+    Ready(#[source] ProtocolError),
     /// The stream ended before the init frame.
     #[error("worker input ended before the init frame")]
     MissingInit,
@@ -162,7 +163,7 @@ pub enum WorkerError {
     /// The worker template could not read its host's commands or report to it.
     #[cfg(unix)]
     #[error("running the worker template: {0}")]
-    Template(#[source] ripht_php_protocol::ProtocolError),
+    Template(#[source] ProtocolError),
     /// The consumer's bootstrap failed.
     #[error("worker bootstrap failed: {0}")]
     Bootstrap(#[source] Box<dyn std::error::Error + Send + Sync>),
@@ -224,7 +225,7 @@ struct RequestLoop {
     buffer_limit: usize,
     extension_fingerprint: String,
     request_scope: Option<RequestScopeFactory>,
-    on_ready: Option<Box<dyn FnOnce() + Send + Sync>>,
+    on_ready: Option<Box<dyn FnOnce(WorkerReporter) + Send + Sync>>,
     after_request: Option<AfterRequest>,
 }
 
@@ -293,11 +294,12 @@ where
     }
 
     /// Registers a callback that runs once after the worker sends its
-    /// [`WorkerReady`] frame and before it handles its first request.
+    /// [`WorkerReady`] frame and before it handles its first request. The
+    /// [`WorkerReporter`] it gets may be kept and used from any thread.
     ///
     /// Never runs in the parent template process—only in each serving worker.
     #[must_use]
-    pub fn on_ready(mut self, hook: impl FnOnce() + Send + Sync + 'static) -> Self {
+    pub fn on_ready(mut self, hook: impl FnOnce(WorkerReporter) + Send + Sync + 'static) -> Self {
         self.requests.on_ready = Some(Box::new(hook));
         self
     }
@@ -431,7 +433,10 @@ impl RequestLoop {
         )
         .map_err(WorkerError::Ready)?;
         if let Some(ready) = self.on_ready {
-            ready();
+            ready(WorkerReporter {
+                output: output.clone(),
+                identity,
+            });
         }
 
         while let Some(request) = input.next_request().map_err(WorkerError::Input)? {
@@ -458,7 +463,7 @@ impl RequestLoop {
                 if let Err(error) = apply_trace_update(&update) {
                     write_frame(
                         &mut output,
-                        &ripht_php_protocol::WorkerResponseFrame::TraceSelectionRefused {
+                        &WorkerResponseFrame::TraceSelectionRefused {
                             request_id: request.request_id(),
                             identity: request.identity(),
                             revision,
@@ -861,27 +866,65 @@ fn separate_output_streams(
     Ok(response_stream.into())
 }
 
-/// Cloneable handle to the worker's response pipe, shared across the startup
-/// handshake and each [`WorkerResponseSession`].
-///
-/// Serialization is handled by each session's writer mutex, and [`ResponseSink`]
-/// is not `Send`, so this wrapper needs no lock of its own.
-#[derive(Clone)]
-struct SharedOutput(Arc<std::fs::File>);
+/// Cloneable handle to the worker's response pipe, shared by the startup
+/// handshake, each [`WorkerResponseSession`] and the [`WorkerReporter`].
+#[derive(Clone, Debug)]
+struct SharedOutput(Arc<Mutex<std::fs::File>>);
 
 impl SharedOutput {
     fn new(output: std::fs::File) -> Self {
-        Self(Arc::new(output))
+        Self(Arc::new(Mutex::new(output)))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, std::fs::File> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl Write for SharedOutput {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        (&*self.0).write(bytes)
+        self.lock().write(bytes)
+    }
+
+    /// Holds the lock until all `bytes` are written, so a frame passed whole
+    /// is never split by another writer's.
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.lock().write_all(bytes)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        (&*self.0).flush()
+        self.lock().flush()
+    }
+}
+
+/// Reports to the host what this worker has ready, outside any request.
+///
+/// Passed to the [`PhpWorker::on_ready`] hook.
+#[derive(Debug)]
+pub struct WorkerReporter {
+    output: SharedOutput,
+    identity: WorkerIdentity,
+}
+
+impl WorkerReporter {
+    /// Reports that every PHP child this worker starts ahead of requests has
+    /// booted, `count` of them. The host shows the number in the worker's
+    /// status.
+    ///
+    /// Waits while another thread writes a frame, so the caller holds no lock
+    /// that PHP's thread takes.
+    ///
+    /// # Errors
+    ///
+    /// [`ProtocolError::Io`] when the host has closed the response pipe.
+    pub fn children_ready(&self, count: u32) -> Result<(), ProtocolError> {
+        write_frame(
+            &mut self.output.clone(),
+            &WorkerResponseFrame::ChildrenReady {
+                identity: self.identity,
+                count,
+            },
+        )
     }
 }
 
@@ -991,7 +1034,7 @@ pub(crate) fn read_init_frame<T: DeserializeOwned>(
 ) -> Result<T, WorkerError> {
     read_versioned_frame(reader)
         .map_err(|error| match error {
-            ripht_php_protocol::ProtocolError::Version { expected, actual } => {
+            ProtocolError::Version { expected, actual } => {
                 WorkerError::ProtocolVersion { expected, actual }
             }
             other => WorkerError::Init(other),
@@ -1295,6 +1338,36 @@ mod tests {
 
         assert_eq!(response, b"response-frame");
         assert_eq!(application, b"application-stdout");
+    }
+
+    /// Frames that two threads write at once arrive whole.
+    #[cfg(unix)]
+    #[test]
+    fn frames_of_two_threads_arrive_whole() {
+        let (mut reader, transport) = io::pipe().expect("create a pipe");
+        let output = SharedOutput::new(std::os::fd::OwnedFd::from(transport).into());
+        let writers = ["a", "b"].map(|name| {
+            let mut output = output.clone();
+            std::thread::spawn(move || {
+                for _ in 0..2_000 {
+                    write_frame(&mut output, &name.repeat(20_000)).expect("write frame");
+                }
+            })
+        });
+        drop(output);
+
+        let mut frames = 0;
+        while let Some(frame) =
+            ripht_php_protocol::read_frame::<String>(&mut reader).expect("a whole frame")
+        {
+            assert_eq!(frame.len(), 20_000);
+            frames += 1;
+        }
+
+        assert_eq!(frames, 4_000);
+        for writer in writers {
+            writer.join().expect("writer");
+        }
     }
 
     /// The request frames move to a private close-on-exec stream, and the

@@ -6,19 +6,44 @@ use crate::{DiscoveryError, Project};
 
 pub(crate) const COMPOSER_FILE: &str = "composer.json";
 
-/// A canonicalized directory that serves as a PHP project's root.
+/// The directory that serves as a PHP project's root.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct ProjectRoot(PathBuf);
+pub struct ProjectRoot {
+    canonical: PathBuf,
+    declared: PathBuf,
+}
 
 impl ProjectRoot {
     /// Canonicalizes `path` and verifies that it points to an existing directory.
     pub(crate) fn try_from_path(path: &Path) -> Result<Self, DiscoveryError> {
-        resolve_directory(path).map(Self)
+        Ok(Self::reached_by(path, resolve_directory(path)?))
+    }
+
+    /// The directory `canonical`, which is `path` or above it.
+    fn reached_by(path: &Path, canonical: PathBuf) -> Self {
+        let declared = std::path::absolute(path).ok().and_then(|path| {
+            path.ancestors()
+                .find(|path| path.canonicalize().is_ok_and(|path| path == canonical))
+                .map(Path::to_path_buf)
+        });
+
+        Self {
+            declared: declared.unwrap_or_else(|| canonical.clone()),
+            canonical,
+        }
     }
 
     /// Returns the canonical directory path.
     pub fn path(&self) -> &Path {
-        &self.0
+        &self.canonical
+    }
+
+    /// Returns the absolute directory path as it was given, with its links.
+    ///
+    /// A deployment that points a link such as `current` at a new release
+    /// moves what this path names, and not [`path`](Self::path).
+    pub fn declared(&self) -> &Path {
+        &self.declared
     }
 }
 
@@ -47,9 +72,9 @@ impl ComposerLocation {
 
 /// Reads the Composer project at or above `directory`.
 pub(crate) fn read_project_from(directory: &Path) -> Result<Project, DiscoveryError> {
-    let directory = resolve_directory(directory)?;
-    let location = locate_from_canonical(&directory)
-        .ok_or(DiscoveryError::ProjectNotFound { path: directory })?;
+    let canonical = resolve_directory(directory)?;
+    let location = locate_from_canonical(directory, &canonical)
+        .ok_or(DiscoveryError::ProjectNotFound { path: canonical })?;
 
     Project::read(location.root, location.path)
 }
@@ -67,17 +92,18 @@ pub(crate) fn read_project_from(directory: &Path) -> Result<Project, DiscoveryEr
 /// [`DiscoveryError::ProjectPathNotDirectory`] if `directory` is not an
 /// existing directory.
 pub fn locate_composer_from(directory: &Path) -> Result<Option<ComposerLocation>, DiscoveryError> {
-    let directory = resolve_directory(directory)?;
+    let canonical = resolve_directory(directory)?;
 
-    Ok(locate_from_canonical(&directory))
+    Ok(locate_from_canonical(directory, &canonical))
 }
 
-fn locate_from_canonical(directory: &Path) -> Option<ComposerLocation> {
-    directory.ancestors().find_map(|root| {
+/// Walks up from `canonical`, which `directory` names.
+fn locate_from_canonical(directory: &Path, canonical: &Path) -> Option<ComposerLocation> {
+    canonical.ancestors().find_map(|root| {
         let path = root.join(COMPOSER_FILE);
 
         path.is_file().then(|| ComposerLocation {
-            root: ProjectRoot(root.to_path_buf()),
+            root: ProjectRoot::reached_by(directory, root.to_path_buf()),
             path,
         })
     })

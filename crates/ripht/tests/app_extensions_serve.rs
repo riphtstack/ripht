@@ -19,6 +19,7 @@ use ripht::extension::{
     Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName, ExtensionRegistry,
     ExtensionSet, ExtensionVersion, RegisteredExtensions,
 };
+use ripht::host::{HostFact, WorkerStatus};
 use ripht::{App, ServeErrorKind};
 
 const ONE: ExtensionVersion = ExtensionVersion::new(1, 0, 0);
@@ -377,9 +378,16 @@ final class Task
     fs::write(
         root.join("boot.php"),
         // The pause after writing `booted` keeps each spare booting when its request arrives.
-        "<?php const CHILD_LABEL = 'Child Process'; const RECORD_PID = true; file_put_contents(__DIR__.'/booted', getmypid()); usleep(300000);",
+        "<?php const CHILD_LABEL = 'Child Process'; const RECORD_PID = true; file_put_contents(__DIR__.'/booted', getmypid()); usleep(300000); touch(__DIR__.'/boot-ended');",
     )?;
     let mut warm = spawn(project, "spares", &address)?;
+    let end = Instant::now() + Duration::from_secs(10);
+    while !root.join("prespawned").exists() {
+        assert!(Instant::now() < end, "the status shows no prespawned child");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(root.join("boot-ended").exists(), "a child still boots");
+    assert_eq!(fs::read_to_string(root.join("prespawned"))?, "1");
     assert_eq!(get(&address, "/healthz", &mut warm.0)?, "ok from rust");
     let booted = root.join("booted");
     let mut previous = String::new();
@@ -403,6 +411,7 @@ final class Task
         previous = pid;
     }
     warm.stop()?;
+    fs::remove_file(root.join("prespawned"))?;
 
     fs::write(
         root.join("boot.php"),
@@ -426,6 +435,7 @@ final class Task
     );
     assert_eq!(fs::read_to_string(root.join("failures"))?, "xxx");
     broken.stop()?;
+    assert!(!root.join("prespawned").exists(), "no child booted");
 
     fs::write(
         root.join("boot.php"),
@@ -658,12 +668,17 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
             println!("retry served: {served}");
         }
         let mut facts = server.control().subscribe_facts();
+        for worker in server.control().snapshot()?.workers() {
+            record_prespawned(worker);
+        }
         tokio::spawn(async move {
             while let Ok(fact) = facts.receive().await {
-                if let ripht::host::HostFact::RequestTraced(request) = fact
-                    && !request.trace.names.is_empty()
-                {
-                    let _ = fs::write("app/traced-names", request.trace.names.join(","));
+                match fact {
+                    HostFact::RequestTraced(request) if !request.trace.names.is_empty() => {
+                        let _ = fs::write("app/traced-names", request.trace.names.join(","));
+                    }
+                    HostFact::WorkerChanged(worker) => record_prespawned(&worker),
+                    _ => {}
                 }
             }
         });
@@ -684,6 +699,14 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
             .await?;
         Ok::<(), Box<dyn Error>>(())
     })
+}
+
+/// Writes how many prespawned children the worker's status shows, once it
+/// shows any.
+fn record_prespawned(worker: &WorkerStatus) {
+    if worker.prespawned_children > 0 {
+        let _ = fs::write("app/prespawned", worker.prespawned_children.to_string());
+    }
 }
 
 /// The error's kind and text on stderr, where the parent test reads them.

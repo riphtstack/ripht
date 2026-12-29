@@ -78,9 +78,10 @@ enum ServeApplication {
 }
 
 impl ServeApplication {
+    /// The configured root, whose links each reload follows anew.
     fn root(&self) -> &Path {
         match self {
-            Self::Plan(plan) => plan.root(),
+            Self::Plan(plan) => plan.project().root().declared(),
             Self::Directory(root) => root,
         }
     }
@@ -90,7 +91,7 @@ impl ServeApplication {
 /// bundle.
 ///
 /// Created by [`serve`] or [`serve_directory`]. Provides full access to
-/// [`PoolConfig`] (including memory ceilings and restart policies),
+/// [`PoolConfig`] (including memory ceilings),
 /// [`ResolverConfig`], [`HostRouterConfig`], custom worker initialization via
 /// [`worker`](Self::worker), and extension mounts via
 /// [`extensions`](Self::extensions).
@@ -315,7 +316,7 @@ impl PhpBuildServer {
     }
 
     /// Replaces the worker pool configuration (worker count, queue size,
-    /// timeouts, memory ceilings, restart policy, and process model).
+    /// timeouts, memory ceilings, and process model).
     #[must_use]
     pub fn pool(mut self, pool: PoolConfig) -> Self {
         self.pool = pool;
@@ -1408,10 +1409,11 @@ impl HostControl {
     /// process boots PHP first; if that fails, no existing worker is stopped.
     ///
     /// A roll picks up fresh `PHPRC` / `php.ini` files, a fresh OPcache
-    /// (including preloading on macOS/Linux), and a fresh realpath cache (for
-    /// swapped deploy symlinks). It does **not** reload `App::php_ini`,
-    /// `[php.ini]` from `ripht.toml`, or a newly compiled Rust executable—those
-    /// require restarting the server.
+    /// (including preloading on macOS/Linux), a fresh realpath cache, and the
+    /// release that a link in the application's path names now. It also starts,
+    /// without a pause, workers whose earlier starts failed. It does **not**
+    /// reload `App::php_ini`, `[php.ini]` from `ripht.toml`, or a newly compiled
+    /// Rust executable—those require restarting the server.
     ///
     /// # Errors
     ///
@@ -1678,9 +1680,10 @@ fn observed_protocol_failure(error: &ripht_host::ServeError) -> bool {
 
 fn runtime_startup_failure(error: &RuntimeError) -> bool {
     match error {
-        RuntimeError::Protocol(_) | RuntimeError::StartupTimeout | RuntimeError::UnexpectedEof => {
-            true
-        }
+        RuntimeError::Protocol(_)
+        | RuntimeError::StartupTimeout
+        | RuntimeError::WorkerExitedBeforeReady(_)
+        | RuntimeError::UnexpectedEof => true,
         // A worker that exits before its init frame breaks the pipe instead of
         // closing it, depending on which side moves first.
         RuntimeError::Io(error) => matches!(

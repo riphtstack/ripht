@@ -7,9 +7,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ripht_host::{
-    DynamicRequest, HostRouterConfig, HostRuntime, PhpRequestPayload, PhpResponseEvent, PoolConfig,
-    ProcessModel, ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver,
-    ShutdownRequest, WorkerCommand, WorkerCount, host_router, project_request, serve_router,
+    DynamicRequest, HostFact, HostRouterConfig, HostRuntime, PhpRequestPayload, PhpResponseEvent,
+    PoolConfig, ProcessModel, RequestOutcome, ResolverConfig, RuntimeAdapter, RuntimeError,
+    ServeResolver, ShutdownRequest, WorkerCommand, WorkerCount, WorkerStopReason, host_router,
+    project_request, serve_router,
 };
 use ripht_php_protocol::{WorkerControlAction, WorkerInputFrame};
 use ripht_php_sapi::Engine;
@@ -111,6 +112,27 @@ if (($_GET['mode'] ?? '') === 'probe') {
 
 ignore_user_abort(($_GET['keep'] ?? '') === '1');
 register_shutdown_function(static fn () => file_put_contents(DATA . '/shutdown', (string) connection_aborted()));
+
+if (in_array($_GET['mode'] ?? '', ['page', 'stream'], true)) {
+    touch(DATA . '/running');
+    for ($wait = 0; !file_exists(DATA . '/release') && $wait < 20_000; $wait++) {
+        usleep(1_000);
+    }
+    $lines = 200;
+    if ($_GET['mode'] === 'stream') {
+        header('Content-Type: text/event-stream');
+        $lines = 20_000;
+    }
+    for ($line = 0; $line < $lines; $line++) {
+        echo 'data: ', str_repeat('x', 200), "\n\n";
+        flush();
+        usleep(1_000);
+    }
+    touch(DATA . '/ended');
+
+    return;
+}
+
 $marker = new DestructMarker();
 
 $main = sqlite('main.sqlite');
@@ -162,7 +184,9 @@ pub(super) fn main() -> TestResult {
         .enable_all()
         .build()?
         .block_on(prove_disconnect_stops_the_stream())?;
-    eprintln!("php_client_disconnect: a disconnected stream stopped and the worker served on");
+    eprintln!(
+        "php_client_disconnect: streams stopped, pages ran to their end, and the worker served on"
+    );
     Ok(())
 }
 
@@ -289,13 +313,71 @@ async fn prove_disconnect_stops_the_stream() -> TestResult {
         descriptors[descriptors.len() - 1]
     );
 
+    let mut facts = runtime.control().subscribe_facts();
+    let told = count(&marker, "client_closed");
+    for (method, mode) in [("GET", "page"), ("HEAD", "page"), ("GET", "stream")] {
+        let ended = leave_before_the_answer(address, &data, method, mode).await?;
+        assert_eq!(ended, mode == "page", "{method} {mode} reached its end");
+        let probe = probe(address).await?;
+        assert_eq!(probe["pid"], fresh["pid"], "{method} {mode}: {probe}");
+    }
+    assert_eq!(count(&marker, "client_closed"), told + 1);
+
     let _ = shutdown.send(());
     server.await??;
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await?;
 
+    let mut left = Vec::new();
+    let mut exits = Vec::new();
+    while let Ok(fact) = facts.try_receive() {
+        match fact {
+            HostFact::RequestCompleted(request) if request.status_code == 499 => {
+                assert_eq!(request.outcome, RequestOutcome::ClientClosed);
+                assert!(request.client_closed);
+                left.push(request.method);
+            }
+            HostFact::WorkerExited { reason, .. } => exits.push(reason),
+            _ => {}
+        }
+    }
+    assert_eq!(left, ["GET", "HEAD", "GET"]);
+    assert_eq!(exits, [Some(WorkerStopReason::Shutdown)]);
+
     Ok(())
+}
+
+/// Leaves while the script runs and has sent nothing. Returns whether the
+/// script then reached its end.
+async fn leave_before_the_answer(
+    address: std::net::SocketAddr,
+    data: &Path,
+    method: &str,
+    mode: &str,
+) -> TestResult<bool> {
+    for name in ["running", "release", "ended", "shutdown"] {
+        let _ = std::fs::remove_file(data.join(name));
+    }
+    let mut client = tokio::net::TcpStream::connect(address).await?;
+    client
+        .write_all(
+            format!("{method} /index.php?mode={mode} HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .as_bytes(),
+        )
+        .await?;
+    wait_for(|| data.join("running").exists(), "the script to run").await?;
+    drop(client);
+    // The host sees the close before the script goes on.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    std::fs::write(data.join("release"), "")?;
+    wait_for(
+        || data.join("shutdown").exists(),
+        "the script's shutdown function",
+    )
+    .await?;
+
+    Ok(data.join("ended").exists())
 }
 
 /// One stream whose client disconnects while the script holds its resources,
@@ -416,7 +498,6 @@ async fn runtime(
         .request_timeout(Duration::from_secs(30))
         .startup_timeout(Duration::from_secs(5))
         .shutdown_grace(Duration::from_millis(50))
-        .restart(RestartPolicy::OnCrash)
         .process_model(ProcessModel::Exec)
         .build()?;
     let resolver = ServeResolver::new(root, &ResolverConfig::default())?;

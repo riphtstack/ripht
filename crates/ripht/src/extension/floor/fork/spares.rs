@@ -12,6 +12,8 @@ use std::os::unix::net::UnixStream as Stream;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 
+use ripht_php_worker::WorkerReporter;
+
 use super::super::sys;
 use super::{Child, Environment, PREAMBLE_TIMEOUT, discard, launch};
 
@@ -29,6 +31,8 @@ struct State {
     starting: Option<u32>,
     failures: usize,
     stopped: bool,
+    /// Told once, when the pool is first full.
+    reporter: Option<WorkerReporter>,
 }
 
 const MAX_FAILURES: usize = 3;
@@ -40,6 +44,12 @@ impl Pool {
             state: Arc::default(),
             booted: Arc::default(),
         }
+    }
+
+    /// Has the pool tell the host when it is first full.
+    pub(super) fn report_to(&self, reporter: WorkerReporter) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.reporter = Some(reporter);
     }
 
     /// Takes a ready spare. With none ready but one booting, waits for that one:
@@ -145,8 +155,15 @@ fn refill(
         } else {
             state.failures += 1;
         }
-        if state.failures >= MAX_FAILURES || state.ready.len() >= target {
+        let ready = state.ready.len();
+        if state.failures >= MAX_FAILURES || ready >= target {
             state.refilling = false;
+            let reporter = state.reporter.take_if(|_| ready >= target);
+            drop(state);
+            if let Some(reporter) = reporter {
+                // A closed pipe means the host is stopping this worker.
+                let _ = reporter.children_ready(u32::try_from(ready).unwrap_or(u32::MAX));
+            }
             return;
         }
     }

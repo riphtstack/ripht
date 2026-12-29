@@ -58,7 +58,9 @@ use crate::{
     RuntimeAdapter, RuntimeError, ServePlan, ServeRequest, SharedHostRuntime, StaticPlan,
     TrustedProxies,
 };
-use ripht_php_protocol::{DEFAULT_RESPONSE_BUFFER_LIMIT, WorkerControlAction, WorkerResponseFrame};
+use ripht_php_protocol::{
+    DEFAULT_RESPONSE_BUFFER_LIMIT, WorkerControlAction, WorkerResponseFrame, is_event_stream,
+};
 
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
 /// The response header that grants a held stream.

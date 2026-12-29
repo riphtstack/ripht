@@ -13,6 +13,15 @@ pub enum RuntimeError {
     ProgramMustBeAbsolute,
     /// The executable path no longer refers to the pinned worker.
     WorkerExecutableChanged(PathBuf),
+    /// The worker's program could not be run.
+    WorkerNotStarted {
+        /// Worker executable path.
+        program: PathBuf,
+        /// The directory the worker runs in, if it is missing.
+        missing_dir: Option<PathBuf>,
+        /// Why the system refused the start.
+        source: std::io::Error,
+    },
     /// Process or transport I/O failed.
     Io(std::io::Error),
     /// The host could not duplicate stdout for worker application output.
@@ -40,6 +49,9 @@ pub enum RuntimeError {
     MissingStdout,
     /// Worker handshake exceeded its deadline.
     StartupTimeout,
+    /// The worker, or the template workers fork from, exited before its
+    /// handshake.
+    WorkerExitedBeforeReady(ExitStatus),
     /// Worker startup was canceled before the server began accepting traffic.
     StartupInterrupted,
     /// Worker reported a different static PHP runtime than requested.
@@ -65,14 +77,11 @@ pub enum RuntimeError {
     WorkerStartupFailed(String),
     /// Request exchange exceeded its deadline.
     RequestTimeout,
-    /// Request execution was canceled by its caller or host shutdown.
+    /// The host canceled the request: it is stopping, or it cannot use the
+    /// response.
     RequestCanceled,
     /// A lifecycle deadline cannot be represented by Tokio's monotonic clock.
     DeadlineOverflow(TimeoutPhase),
-    /// The request response receiver was dropped before completion.
-    ResponseReceiverClosed,
-    /// The request control receiver was dropped before handoff.
-    ControlReceiverClosed,
     /// The dedicated worker input owner is no longer available.
     InputWriterClosed,
     /// A new request was submitted before the prior input epoch completed.
@@ -85,8 +94,7 @@ pub enum RuntimeError {
     WorkerUnavailable,
     /// Worker stream ended before the required frame.
     UnexpectedEof,
-    /// A worker template ended while its workers served, and they ended with
-    /// it.
+    /// A worker template ended, and the workers it forked ended with it.
     WorkerTemplateLost,
     /// Axum server failed.
     Serve(std::io::Error),
@@ -141,6 +149,17 @@ pub enum RuntimeError {
 impl std::fmt::Display for RuntimeError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::WorkerNotStarted {
+                program,
+                missing_dir,
+                source,
+            } => {
+                write!(formatter, "cannot run {}", program.display())?;
+                if let Some(missing_dir) = missing_dir {
+                    write!(formatter, " in {}", missing_dir.display())?;
+                }
+                write!(formatter, ": {source}")
+            }
             Self::Io(error) => write!(formatter, "worker I/O failed: {error}"),
             Self::WorkerApplicationStdout(error) => {
                 write!(
@@ -173,6 +192,12 @@ impl std::fmt::Display for RuntimeError {
             Self::MissingStdin => formatter.write_str("spawned worker has no stdin pipe"),
             Self::MissingStdout => formatter.write_str("spawned worker has no stdout pipe"),
             Self::StartupTimeout => formatter.write_str("worker startup timed out"),
+            Self::WorkerExitedBeforeReady(status) => {
+                write!(
+                    formatter,
+                    "the worker exited before it was ready ({status})"
+                )
+            }
             Self::StartupInterrupted => formatter.write_str("worker startup interrupted"),
             Self::WorkerRuntimeMismatch { expected, actual } => write!(
                 formatter,
@@ -197,12 +222,6 @@ impl std::fmt::Display for RuntimeError {
                     formatter,
                     "{phase:?} deadline exceeds the monotonic clock range"
                 )
-            }
-            Self::ResponseReceiverClosed => {
-                formatter.write_str("worker response receiver closed before completion")
-            }
-            Self::ControlReceiverClosed => {
-                formatter.write_str("worker control receiver closed before handoff")
             }
             Self::InputWriterClosed => formatter.write_str("worker input writer is closed"),
             Self::RequestControlActive => {
@@ -329,14 +348,14 @@ pub(super) fn describe_runtime_mismatch(
 pub(super) fn validate_trace_refusal(
     request_id: u64,
     identity: WorkerIdentity,
-    expected_generation: Option<u64>,
+    expected_revision: Option<u64>,
     trace_revision: u64,
     refusal: &TraceSelectionRefusal,
 ) -> Result<(), RuntimeError> {
-    if expected_generation != Some(trace_revision) {
+    if expected_revision != Some(trace_revision) {
         return Err(RuntimeError::from_wire_protocol(
             ProtocolError::TraceSelectionRevision {
-                expected: expected_generation.unwrap_or_default(),
+                expected: expected_revision.unwrap_or_default(),
                 actual: trace_revision,
             },
         ));
@@ -359,9 +378,10 @@ pub(super) fn validate_trace_refusal(
 impl std::error::Error for RuntimeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io(error) | Self::WorkerApplicationStdout(error) | Self::Serve(error) => {
-                Some(error)
-            }
+            Self::Io(error)
+            | Self::WorkerNotStarted { source: error, .. }
+            | Self::WorkerApplicationStdout(error)
+            | Self::Serve(error) => Some(error),
             Self::Protocol(error) => Some(error),
             Self::RequestFrame(error) => Some(error),
             Self::PoolBuild(error) => Some(error),

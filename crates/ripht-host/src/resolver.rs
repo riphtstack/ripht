@@ -60,6 +60,7 @@ use crate::config::{
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub struct ServeResolver {
+    configured: Arc<(PathBuf, ResolverConfig)>,
     public_root: PathBoundary<PublicRoot>,
     public_dir: Arc<Dir>,
     resolution: Resolution,
@@ -551,6 +552,7 @@ impl ServeResolver {
         };
 
         Ok(Self {
+            configured: Arc::new((project_root.to_path_buf(), config.clone())),
             public_root,
             public_dir: Arc::new(public_dir),
             resolution,
@@ -566,6 +568,13 @@ impl ServeResolver {
             range: config.range,
             conditional: config.conditional,
         })
+    }
+
+    /// Reads the configured project root again, following its links anew.
+    pub(crate) fn reopen(&self) -> Result<Self, ResolverBuildError> {
+        let (project_root, config) = &*self.configured;
+
+        Self::new(project_root, config)
     }
 
     /// Selects a serving plan without opening or executing the target.

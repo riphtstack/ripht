@@ -14,6 +14,7 @@ use ripht::{HostControl, RollRequest, ServeError, ServeErrorKind, ShutdownReques
 use tracing_subscriber::EnvFilter;
 
 use super::request_log;
+use super::stderr_log::StderrLog;
 use super::{
     application_problem, application_resolver_config, application_server, composer_problem,
     elapsed_millis, ensure_child_autoload, ensure_fork_ini_fits, host_pool_config,
@@ -35,7 +36,10 @@ impl std::fmt::Display for ServeErrorRendered {
 
 impl Error for ServeErrorRendered {}
 
-fn init_logging(log_format: LogFormat, log_level: Option<&str>) -> Result<(), Box<dyn Error>> {
+fn init_logging(
+    log_format: LogFormat,
+    log_level: Option<&str>,
+) -> Result<StderrLog, Box<dyn Error>> {
     let stderr_is_terminal = std::io::stderr().is_terminal();
     let format = resolve_log_format(log_format, stderr_is_terminal);
     let filter = match log_level {
@@ -47,18 +51,22 @@ fn init_logging(log_format: LogFormat, log_level: Option<&str>) -> Result<(), Bo
         },
     };
 
+    let log = StderrLog::start()?;
+    // The subscriber reports its own errors with `eprintln!`, which waits for
+    // whatever reads stderr.
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(log.lines())
+        .log_internal_errors(false);
+
     match format {
         LogFormat::Auto => unreachable!("auto log format is resolved before subscriber setup"),
-        LogFormat::Compact => tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_writer(std::io::stderr)
+        LogFormat::Compact => subscriber
             .with_ansi(stderr_is_terminal)
             .compact()
             .try_init()
             .map_err(|error| std::io::Error::other(error.to_string()))?,
-        LogFormat::Json => tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_writer(std::io::stderr)
+        LogFormat::Json => subscriber
             .with_ansi(false)
             .json()
             .flatten_event(true)
@@ -68,7 +76,7 @@ fn init_logging(log_format: LogFormat, log_level: Option<&str>) -> Result<(), Bo
             .map_err(|error| std::io::Error::other(error.to_string()))?,
     }
 
-    Ok(())
+    Ok(log)
 }
 
 fn parse_log_filter(value: &str) -> Result<EnvFilter, std::io::Error> {
@@ -90,7 +98,7 @@ pub(crate) fn run(
     extensions: &RegisteredExtensions,
     build: Option<&LeasedBuild>,
 ) -> Result<ExitCode, Box<dyn Error>> {
-    init_logging(args.log_format, args.log_level.as_deref()).map_err(|error| {
+    let _log = init_logging(args.log_format, args.log_level.as_deref()).map_err(|error| {
         Problem::reported(
             CliProblemCode::LoggingInvalid,
             "Check --log-level or RUST_LOG.",
@@ -164,8 +172,11 @@ fn run_serve(
     let resolver_config =
         application_resolver_config(config.public_root(), config.front_controller())?;
     let workers = config.workers();
+    // The path as given: a reload follows its links again.
+    let root = std::path::absolute(&args.app)
+        .map_err(|error| Box::new(application_problem(&args.app, &error)))?;
     let mut server = application_server(
-        &app,
+        &root,
         &bundle,
         &config,
         resolver_config,
@@ -354,8 +365,6 @@ fn roll_workers_in_background(control: &HostControl) {
                 target: "ripht::server",
                 event = "server.workers_rolled",
                 replaced = outcome.replaced(),
-                retired = outcome.retired(),
-                stopped_by_policy = outcome.stopped_by_policy(),
                 duration_ms = u64::try_from(outcome.elapsed().as_millis()).unwrap_or(u64::MAX),
                 "ripht replaced {} worker(s)",
                 outcome.replaced()

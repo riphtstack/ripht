@@ -50,6 +50,24 @@ fn discovery_walks_up_to_the_project_root() {
     assert_eq!(app.composer().package(), Some("acme/app"));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_root_keeps_the_link_that_leads_to_it() {
+    let parent = tempfile::tempdir().expect("parent");
+    let release = parent.path().join("release");
+    file(&release, "composer.json", "{}");
+    directory(&release.join("public"));
+    let current = parent.path().join("current");
+    std::os::unix::fs::symlink(&release, &current).expect("link");
+
+    for named in [current.clone(), current.join("public")] {
+        let app = Project::discover(named).expect("app");
+
+        assert_eq!(app.root().declared(), current);
+        assert_eq!(app.root().path(), release.canonicalize().expect("release"));
+    }
+}
+
 #[test]
 fn a_project_read_at_its_root_is_never_the_one_above() {
     let outer = project(r#"{"name":"acme/outer"}"#);

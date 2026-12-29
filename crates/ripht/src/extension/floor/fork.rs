@@ -301,8 +301,11 @@ pub(crate) fn spawn_child(
 }
 
 #[cfg(feature = "serve")]
-pub(super) fn ready(facts: &ProcessFacts) {
+pub(super) fn ready(facts: &ProcessFacts, reporter: ripht_php_worker::WorkerReporter) {
     if boot_is_set(&facts.fork) {
+        if let Some(pool) = facts.fork.spares.get() {
+            pool.report_to(reporter);
+        }
         // A linked child inherits the worker environment before PHP handles any request.
         let _ = facts
             .fork

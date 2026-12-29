@@ -406,9 +406,9 @@ impl WorkerCommand {
         Ok(self)
     }
 
-    /// Creates a hermetic worker command from a validated runtime bundle.
+    /// Creates a hermetic worker command from a validated PHP build.
     ///
-    /// The bundle owns path and digest validation; callers cannot substitute
+    /// The PHP build owns path and digest validation; callers cannot substitute
     /// an arbitrary worker path while retaining the profile identity. A Windows
     /// worker keeps the host's `SystemRoot`, without which PHP's curl extension
     /// fails to start.
@@ -594,6 +594,15 @@ impl WorkerCommand {
         }
 
         Ok(())
+    }
+
+    /// Why the process of this command did not start.
+    pub(crate) fn not_started(&self, source: std::io::Error) -> RuntimeError {
+        RuntimeError::WorkerNotStarted {
+            program: self.program.clone(),
+            missing_dir: self.current_dir.clone().filter(|dir| !dir.is_dir()),
+            source,
+        }
     }
 
     /// The template this command's workers fork from, if any.

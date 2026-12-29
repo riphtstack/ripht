@@ -39,7 +39,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinError, JoinHandle};
 use tower::Service;
 
-use crate::host::{ListenerStopReason, startup_cancelled};
+use crate::host::{ListenerStopReason, startup_canceled};
 use crate::mount::{ensure_valid_mounts, panic_message};
 use crate::php_service::{PhpPool, drop_shutdown};
 use crate::runtime::{serve_tcp, serve_with_acceptor};
@@ -507,7 +507,7 @@ where
 
         let configured = tokio::select! {
             biased;
-            () = startup_cancelled(cancellation.as_mut()) => Err(RuntimeError::StartupInterrupted),
+            () = startup_canceled(cancellation.as_mut()) => Err(RuntimeError::StartupInterrupted),
             result = async {
                 if let Some(selection) = self.trace_selection {
                     control.set_trace_patterns(selection).await?;

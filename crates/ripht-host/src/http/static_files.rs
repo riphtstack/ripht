@@ -139,7 +139,6 @@ pub(super) fn runtime_error_response(error: RuntimeError) -> Response {
     let status = match &error {
         RuntimeError::WorkerUnavailable
         | RuntimeError::RequestCanceled
-        | RuntimeError::ResponseReceiverClosed
         | RuntimeError::SupervisorClosed
         | RuntimeError::ResponseBufferExhausted
         | RuntimeError::Admission(AdmissionError::Draining | AdmissionError::QueueFull) => {
