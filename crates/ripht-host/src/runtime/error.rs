@@ -50,7 +50,8 @@ pub enum RuntimeError {
     /// Worker handshake exceeded its deadline.
     StartupTimeout,
     /// The worker, or the template workers fork from, exited before its
-    /// handshake.
+    /// handshake. A worker made with a Ripht version whose protocol differs from
+    /// this one's ends this way too.
     WorkerExitedBeforeReady(ExitStatus),
     /// Worker startup was canceled before the server began accepting traffic.
     StartupInterrupted,
@@ -195,7 +196,9 @@ impl std::fmt::Display for RuntimeError {
             Self::WorkerExitedBeforeReady(status) => {
                 write!(
                     formatter,
-                    "the worker exited before it was ready ({status})"
+                    "the worker exited before it was ready ({status}); one made with a Ripht version \
+                     other than {} ends this way too",
+                    env!("CARGO_PKG_VERSION")
                 )
             }
             Self::StartupInterrupted => formatter.write_str("worker startup interrupted"),
