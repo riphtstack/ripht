@@ -20,7 +20,7 @@
 | Full host control over status, headers, and body | `Engine::execute_with_sink` | `ExecutionReport` |
 | Sink control plus a deadline or cancellation | `Engine::execute_with_sink_and_options` | `ExecutionReport` |
 
-`Engine::execute` starts PHP on demand—no manual boot required. For large or unbounded output, switch to streaming or a sink so the body isn't buffered in memory.
+`Engine::execute` starts PHP on demand—no manual boot required. For large or unbounded output, switch to streaming or a sink so the body is not buffered in memory.
 
 ---
 

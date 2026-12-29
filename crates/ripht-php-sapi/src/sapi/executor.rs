@@ -750,7 +750,7 @@ impl Executor {
                 .query_string = ctx.query_string_ptr();
 
             // PHP only reads the path: `php_fopen_primary_script`, the one
-            // function that frees it, isn't called here.
+            // function that frees it, is not called here.
             ffi::sapi_globals
                 .request_info
                 .path_translated = ctx
@@ -1237,7 +1237,7 @@ impl RequestGuard {
             if let Err(error) = left_script_directory {
                 error!(
                     %error,
-                    "the process can't go back to the directory it was in before the request"
+                    "the process cannot go back to the directory it was in before the request"
                 );
             }
             #[cfg(not(feature = "tracing"))]

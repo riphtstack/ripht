@@ -21,7 +21,7 @@ flowchart LR
     decide -->|"piped / NO_COLOR"| plain["Plain text, no color"]
 ```
 
-The glyphs follow the locale either way: ASCII when `LC_ALL`, `LC_CTYPE` or `LANG` names one that isn't UTF-8, Unicode otherwise.
+The glyphs follow the locale either way: ASCII when `LC_ALL`, `LC_CTYPE` or `LANG` names one that is not UTF-8, Unicode otherwise.
 
 ---
 

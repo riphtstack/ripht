@@ -287,7 +287,7 @@ pub struct ripht_trace_name {
 }
 
 /// PHP's module entry, which `csrc/ripht_module.c` builds and Rust only passes
-/// on: PHP doesn't check the layout of an entry it is handed.
+/// on: PHP does not check the layout of an entry it is handed.
 #[repr(C)]
 pub struct zend_module_entry {
     _private: [u8; 0],

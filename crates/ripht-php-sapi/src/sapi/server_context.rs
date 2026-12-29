@@ -435,7 +435,7 @@ impl ServerContext {
             .working_directory
             .is_some()
         {
-            // PHP, too, runs a script whose directory it can't enter.
+            // PHP, too, runs a script whose directory it cannot enter.
             let _ = std::env::set_current_dir(directory);
         }
     }

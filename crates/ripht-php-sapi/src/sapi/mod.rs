@@ -544,7 +544,7 @@ unsafe fn foreign_native_function(
     None
 }
 
-/// The first startup INI directive whose value PHP can't read. `None` when PHP
+/// The first startup INI directive whose value PHP cannot read. `None` when PHP
 /// read every entry, or when the host asked to ignore the errors.
 ///
 /// # Safety
@@ -658,11 +658,11 @@ pub enum SapiError {
     #[error(transparent)]
     InvalidIniDirective(#[from] IniDirectiveError),
 
-    /// PHP can't read the value of the named startup INI directive
+    /// PHP cannot read the value of the named startup INI directive
     /// ([`SapiConfig::ini_entries`]) as `php.ini` text, and would start without
     /// the entries after it.
     #[error(
-        "PHP can't read the value of the INI directive {0:?}: put a value with \
+        "PHP cannot read the value of the INI directive {0:?}: put a value with \
          characters such as ~, ( or & in quotes, as in php.ini"
     )]
     UnreadableIniDirective(String),
@@ -821,7 +821,7 @@ impl Engine {
     /// Applies startup [`SapiConfig`] before PHP initializes.
     ///
     /// Call once from a single thread during process startup before any
-    /// [`start`](Self::start) or `execute*` call. `configure` isn't
+    /// [`start`](Self::start) or `execute*` call. `configure` is not
     /// synchronized against them: configuration racing an initialization path
     /// may be ignored without an error.
     ///
@@ -921,7 +921,7 @@ impl Engine {
 
             // SAFETY: One-time PHP engine initialization via OnceLock.
             // All pointers/callbacks are static or 'static and remain valid.
-            // ResolvedConfig fields are Box::leak'd to 'static.
+            // ResolvedConfig fields are leaked via Box::leak to 'static.
             unsafe {
                 ffi::sapi_module.name = resolved.sapi_name.as_ptr() as *mut _;
                 ffi::sapi_module.pretty_name =
@@ -1193,7 +1193,7 @@ impl Engine {
     ///
     /// Host code PHP calls while a script runs, such as a native, a sink or a
     /// hook, changes the setting for that script. PHP can warn about the value,
-    /// and the script's error handler for that warning can't switch fibers:
+    /// and the script's error handler for that warning cannot switch fibers:
     /// `Fiber::start()`, `suspend()`, `resume()` and `throw()` there throw
     /// `FiberError`. A sink or hook whose change PHP warns about on every call
     /// can keep the request running until its deadline, since the handler's

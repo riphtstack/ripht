@@ -27,7 +27,7 @@ const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 ///
 /// On Unix the open directory is the way back, whatever happens to its path. On
 /// Windows it goes by path, and the open directory keeps the path valid: opened
-/// without `FILE_SHARE_DELETE`, it can't be renamed or deleted. Windows itself
+/// without `FILE_SHARE_DELETE`, it cannot be renamed or deleted. Windows itself
 /// holds only the current directory that way, which a script's directory replaces.
 pub(crate) struct WorkingDirectory {
     #[cfg_attr(windows, expect(dead_code, reason = "held open"))]

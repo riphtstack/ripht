@@ -252,7 +252,7 @@ static int ripht_sapi_run_source(FILE *input, const char *name, ripht_source_act
 }
 
 /* The source reader gets a duplicate of fd 0, which a process the script starts
- * doesn't inherit. Zend owns and closes that duplicate; the host's stdin remains
+ * does not inherit. Zend owns and closes that duplicate; the host's stdin remains
  * open after execution or a parse error. */
 static int ripht_sapi_run_stdin(ripht_source_action action) {
     int input_fd = ripht_dup(STDIN_FILENO);
@@ -586,7 +586,7 @@ static void ripht_ignore_error(int type, zend_string *file, const uint32_t line,
 /* Whether PHP reads `line`, one `name=value` startup entry, and then the entry
  * after it; call once `php_module_startup` has read the configuration.
  *
- * Looking the entry up by name can't tell. A syntax error keeps what PHP read
+ * Looking the entry up by name cannot tell. A syntax error keeps what PHP read
  * before it, so `error_log=/a~1` stores "/a"; an open double quote can take in
  * the lines after it, and a lone single quote can end the text, both without
  * an error; and after a section heading in a value, as in `a=''\t[PATH=/x]`,
@@ -1275,7 +1275,7 @@ int ripht_data_map_add_zval(
 }
 
 #ifdef PHP_WIN32
-/* PHP arms a timer-queue timer on Windows, and those can't be read back. This
+/* PHP arms a timer-queue timer on Windows, and those cannot be read back. This
  * is taken just before PHP arms it. */
 static ULONGLONG ripht_timeout_armed_at;
 

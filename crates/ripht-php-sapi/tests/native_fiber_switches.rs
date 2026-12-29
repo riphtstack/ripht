@@ -1,4 +1,4 @@
-//! PHP code a native runs can't switch fibers.
+//! PHP code a native runs cannot switch fibers.
 //!
 //! Converting a native's arguments, finishing the response and changing a
 //! setting from one all run PHP code while the native's call is open. The
@@ -30,7 +30,7 @@ static TAKES_NAME: [ArgInfo; 2] = [
 /// `take_text(string $text): int` returns the length of `$text`,
 /// `finish(): bool` finishes the response, and
 /// `change_time_zone(string $name): bool` sets `date.timezone`, which warns
-/// about a name PHP doesn't know.
+/// about a name PHP does not know.
 fn start() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
