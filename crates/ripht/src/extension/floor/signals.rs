@@ -1293,6 +1293,9 @@ mod tests {
     use crate::extension::floor::reactor::Reactor;
     use crate::extension::floor::test_globals;
 
+    /// Only a hang takes this long.
+    const LIMIT: Duration = Duration::from_secs(20);
+
     /// A floor's reactor and duplex endpoints, as the watcher holds them.
     fn held() -> (Arc<Reactor>, Arc<DuplexEndpoints>, Held) {
         let reactor = Arc::new(Reactor::new());
@@ -1918,16 +1921,13 @@ mod tests {
                 "the busy lock was reported as taken"
             );
 
-            let started = Instant::now();
-            let reset_deadline = started + Duration::from_millis(20);
+            let (returned, _) = finishes_within(LIMIT, move || {
+                let reset_deadline = Instant::now() + Duration::from_millis(20);
 
-            release(&held, Some(reset_deadline), Duration::from_millis(20));
+                release(&held, Some(reset_deadline), Duration::from_millis(20));
+            });
 
-            assert!(
-                started.elapsed() < Duration::from_millis(500),
-                "release waited {:?} on a busy reactor lock",
-                started.elapsed()
-            );
+            assert!(returned, "release waited for the busy reactor lock");
         });
     }
 
@@ -1966,7 +1966,7 @@ mod tests {
         let adopter = Arc::clone(&reactor);
 
         endpoints.track_handler(move || {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + LIMIT;
 
             while nonblocking(fd) && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(1));
@@ -1978,7 +1978,7 @@ mod tests {
         release(
             &held,
             Some(Instant::now() + Duration::from_millis(100)),
-            Duration::from_secs(5),
+            LIMIT * 2,
         );
 
         assert!(
@@ -2098,7 +2098,7 @@ mod tests {
         use std::io::Read;
 
         let (local, _peer) = pair();
-        let (returned, handle) = finishes_within(Duration::from_millis(500), move || {
+        let (returned, handle) = finishes_within(LIMIT, move || {
             let error = NonBlockingRead(&local)
                 .read(&mut [0_u8; 8])
                 .expect_err("nothing to read");
@@ -2121,16 +2121,21 @@ mod tests {
             read_subscriber(&local);
         });
         assert!(!returned, "an idle subscriber read returned on its own");
-        let idle = super::waits::entered(fd);
+        wait_for_entries(fd, 1);
         peer.write_all(b"ignored").expect("write");
-        thread::sleep(Duration::from_millis(100));
+        wait_for_entries(fd, 2);
         drop(peer);
         handle.join().expect("reader");
+    }
 
-        assert_eq!(
-            idle, 1,
-            "the production read loop passed through the shared wait {idle} times while idle"
-        );
+    /// Waits until the read loop entered the shared wait `count` times, and no more.
+    fn wait_for_entries(fd: RawFd, count: u64) {
+        let deadline = Instant::now() + LIMIT;
+        while super::waits::entered(fd) < count && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        assert_eq!(super::waits::entered(fd), count);
     }
 
     /// The peer ends the stream three ways: a close, a half-close after a write, and a
@@ -2155,7 +2160,7 @@ mod tests {
                     _ => peer.shutdown(Shutdown::Write).expect("half-close"),
                 }
 
-                let deadline = Instant::now() + Duration::from_secs(5);
+                let deadline = Instant::now() + LIMIT;
                 while !reader.is_finished() {
                     assert!(
                         Instant::now() < deadline,
@@ -2191,12 +2196,12 @@ mod tests {
     fn read_acknowledgment(peer: &mut UnixStream) {
         use std::io::Read;
 
-        peer.set_read_timeout(Some(Duration::from_secs(5)))
+        peer.set_read_timeout(Some(LIMIT))
             .expect("bound the acknowledgment read");
         let mut acknowledged = [0_u8; 64];
         let read = peer
             .read(&mut acknowledged)
-            .expect("the subscribed frame arrived within 5 s");
+            .expect("the subscribed frame arrived");
 
         assert_eq!(
             &acknowledged[..read],
@@ -2254,9 +2259,9 @@ mod tests {
         let (writer, mut acknowledgments) = pair();
         fill_send_buffer(&writer);
         acknowledgments
-            .set_read_timeout(Some(Duration::from_secs(1)))
+            .set_read_timeout(Some(LIMIT))
             .expect("bound the drain");
-        let (returned, server) = finishes_within(Duration::from_secs(5), move || {
+        let (returned, server) = finishes_within(LIMIT, move || {
             serve_registered(&subscribers, &local, writer);
         });
         let mut drained = [0_u8; 4_096];

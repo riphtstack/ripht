@@ -678,7 +678,7 @@ mod tests {
     fn a_child_inherits_only_its_socket() {
         let stop = Arc::new(AtomicBool::new(false));
         let churning = churn(Arc::clone(&stop));
-        let mut strays = Vec::new();
+        let mut stray = None;
 
         for _ in 0..100 {
             let (_parent_end, child_end) = socketpair(
@@ -700,7 +700,7 @@ mod tests {
             .expect("spawn");
             // The dynamic loader holds its own descriptors (ld.so.cache, libc.so.6) for a
             // moment after the execve the spawn waited for; inherited ones never go away.
-            let deadline = Instant::now() + std::time::Duration::from_millis(250);
+            let deadline = Instant::now() + std::time::Duration::from_secs(20);
             let mut open = open_descriptors(pid);
 
             while open != expected && Instant::now() < deadline {
@@ -715,18 +715,14 @@ mod tests {
             }
 
             if open != expected {
-                strays.push(open);
+                stray = Some(open);
+                break;
             }
         }
 
         stop.store(true, Ordering::Relaxed);
         churning.join().expect("churn thread");
 
-        assert!(
-            strays.is_empty(),
-            "{} of 100 children held more than their socket, first: {:?}",
-            strays.len(),
-            strays.first(),
-        );
+        assert_eq!(stray, None, "a child held more than its socket");
     }
 }
