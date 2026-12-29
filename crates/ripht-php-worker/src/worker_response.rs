@@ -1453,6 +1453,50 @@ mod tests {
         }
     }
 
+    /// A writer that takes every frame but a body.
+    struct NoBodies;
+
+    impl Write for NoBodies {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let kind = br#""kind":"body""#;
+            if bytes.windows(kind.len()).any(|part| part == kind) {
+                return Err(io::Error::other("injected body failure"));
+            }
+
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_body_that_cannot_be_written_stops_the_response() {
+        for content_type in ["text/plain", "text/event-stream"] {
+            let mut session = WorkerResponseSession::new(NoBodies, 7, identity());
+            let mut sink = session.take_sink().expect("response sink");
+
+            assert_eq!(
+                sink.send_headers(200, &[ResponseHeader::new("content-type", content_type)]),
+                SinkResult::Continue
+            );
+            let mut result = sink.write(b"body");
+            if result == SinkResult::Continue {
+                result = sink.finish();
+            }
+
+            assert_eq!(result, SinkResult::Abort, "{content_type}");
+            assert!(
+                matches!(
+                    lock(&session.shared.state).expect("response state").failure,
+                    Some(WorkerResponseError::Protocol(ProtocolError::Io(_)))
+                ),
+                "{content_type}: the failure is recorded"
+            );
+        }
+    }
+
     /// Whether a frame is written in part. Every frame ends with a flush.
     struct FrameInProgress(bool);
 
