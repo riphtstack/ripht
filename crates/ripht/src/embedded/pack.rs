@@ -65,7 +65,7 @@ pub fn embed_app(dir: impl Into<PathBuf>) -> Result<(), EmbedError> {
 /// until [`exclude`](Self::exclude) or [`include`](Self::include) names the file.
 ///
 /// Cargo runs the build script again when a file's modification time changes.
-/// `chmod +x` doesn't change it, and neither does replacing the directory with
+/// `chmod +x` does not change it, and neither does replacing the directory with
 /// one whose files are older: touch a file in the directory after either.
 #[derive(Clone, Debug)]
 #[must_use = "`write` embeds the application"]
@@ -110,7 +110,7 @@ impl AppEmbedder {
     ///
     /// Returns [`EmbedError`] when the directory has no valid `composer.json`
     /// or nothing to run, when it holds a file that usually has secrets, and when
-    /// `exclude` or `include` names a path it can't apply to. A symlink, a file
+    /// `exclude` or `include` names a path it cannot apply to. A symlink, a file
     /// with several hard links, a non-ASCII name and a path over 255 bytes are
     /// refused, and so are more than 100,000 entries, 256 MiB in one file or
     /// 2 GiB in all.
@@ -186,12 +186,17 @@ impl AppEmbedder {
         }
 
         for path in &self.excluded {
-            let reason = match path.as_str() {
-                "composer.json" => "App::embedded reads it",
-                path if !left_out.iter().any(|found| found == path) => {
-                    "the application has no such path; paths look like \"vendor/bin\""
+            let around = left_out.iter().find(|found| {
+                path.strip_prefix(found.as_str())
+                    .is_some_and(|below| below.starts_with('/'))
+            });
+            let reason = match around {
+                _ if path == "composer.json" => "App::embedded reads it".to_owned(),
+                _ if left_out.contains(path) => continue,
+                Some(directory) => format!("already excluded under {directory:?}"),
+                None => {
+                    "the application has no such path; paths look like \"vendor/bin\"".to_owned()
                 }
-                _ => continue,
             };
 
             return Err(EmbedError::Exclude {
@@ -293,33 +298,39 @@ pub enum EmbedError {
         /// The file, relative to that directory.
         path: String,
     },
-    /// [`AppEmbedder::exclude`] can't leave the path out.
+    /// [`AppEmbedder::exclude`] cannot leave the path out.
     #[error("AppEmbedder::exclude({path:?}): {reason}")]
     Exclude {
         /// The path as it was given.
         path: String,
-        /// Why it can't be left out.
-        reason: &'static str,
+        /// Why it cannot be left out.
+        reason: String,
     },
-    /// [`AppEmbedder::include`] names something the build doesn't refuse.
+    /// [`AppEmbedder::include`] names something the build does not refuse.
     #[error(
-        "AppEmbedder::include({path:?}): the build doesn't stop at this path; include takes only a .env, .env.* or auth.json file it would stop at"
+        "AppEmbedder::include({path:?}): the build does not stop at this path; include takes only a .env, .env.* or auth.json file it would stop at"
     )]
     Include {
         /// The path as it was given.
         path: String,
     },
-    /// The application can't be packed.
+    /// The application cannot be packed.
     #[error("{0}{hint}", hint = exclusion_hint(.0))]
-    Bundle(#[from] ApplicationBundleError),
+    Bundle(ApplicationBundleError),
     /// Reading the application or writing the packed files failed.
-    #[error("{path}: {source}")]
+    #[error("{path}: {error}")]
     Io {
         /// The path of the failed operation.
         path: PathBuf,
         /// The underlying error.
-        source: io::Error,
+        error: io::Error,
     },
+}
+
+impl From<ApplicationBundleError> for EmbedError {
+    fn from(error: ApplicationBundleError) -> Self {
+        Self::Bundle(error)
+    }
 }
 
 impl fmt::Debug for EmbedError {
@@ -335,10 +346,10 @@ fn exclusion_hint(error: &ApplicationBundleError) -> &'static str {
     }
 }
 
-fn io_error(path: &Path, source: io::Error) -> EmbedError {
+fn io_error(path: &Path, error: io::Error) -> EmbedError {
     EmbedError::Io {
         path: path.to_owned(),
-        source,
+        error,
     }
 }
 
@@ -476,11 +487,19 @@ mod tests {
         let dir = application(&["vendor/bin/tool", ".git/config"]);
         let app = AppEmbedder::new(dir.path());
 
-        for path in ["vendor/bin/", "./public", "missing", "", "composer.json"] {
-            let message = embedded(&app.clone().exclude(path)).unwrap_err();
-            assert!(
-                message.starts_with(&format!("AppEmbedder::exclude({path:?}): ")),
-                "{message}"
+        let unknown = "the application has no such path; paths look like \"vendor/bin\"";
+        for (path, reason) in [
+            ("./public", unknown),
+            ("missing", unknown),
+            ("", unknown),
+            ("composer.json", "App::embedded reads it"),
+            ("vendor/bin/", "already excluded under \"vendor/bin\""),
+            ("vendor/bin/tool", "already excluded under \"vendor/bin\""),
+            ("public/index.php", "already excluded under \"public\""),
+        ] {
+            assert_eq!(
+                embedded(&app.clone().exclude("public").exclude(path)).unwrap_err(),
+                format!("AppEmbedder::exclude({path:?}): {reason}")
             );
         }
         for path in [".env", ".git", "public/index.php"] {

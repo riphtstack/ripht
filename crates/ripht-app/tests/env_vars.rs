@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::time::{Duration, Instant};
 
@@ -276,6 +277,22 @@ fn optional_and_required_files_have_distinct_outcomes() {
         error.input_error(),
         EnvVarInputError::RequiredFileMissing { path } if *path == missing
     ));
+    assert!(error.source().is_none(), "the text holds the cause");
+}
+
+#[test]
+fn a_directory_is_not_a_readable_environment_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let error = EnvVars::builder()
+        .dotenv_required(directory.path())
+        .build()
+        .expect_err("a directory");
+
+    assert!(matches!(
+        error.input_error(),
+        EnvVarInputError::ReadFile { .. }
+    ));
+    assert!(error.source().is_none(), "the text holds the cause");
 }
 
 #[test]

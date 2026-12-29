@@ -42,7 +42,9 @@ use crate::TimeoutPhase;
 use crate::host::HostRequestPort;
 use crate::pool::WorkerStopReason;
 #[cfg(unix)]
-use crate::process::inheritance::{ChildDescriptors, restore_open_file_limit};
+use crate::process::inheritance::{
+    ChildDescriptors, restore_ignored_hangup, restore_open_file_limit,
+};
 use crate::process::{ProcessIdentity, ProcessSignal, ProcessTopology};
 #[cfg(windows)]
 use crate::windows_worker::{FramePipes, JobProcess, WorkerLaunch};

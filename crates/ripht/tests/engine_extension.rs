@@ -597,14 +597,12 @@ fn a_rejected_registration_names_the_extension() {
 }
 
 #[test]
-fn a_rejected_registration_keeps_its_reason_as_the_source() {
+fn a_rejected_registration_keeps_its_reason() {
     let error = rejected_by_alpha();
 
     assert_eq!(inner_code(&error), Some("extension_rejected"));
-    assert_eq!(
-        error.source().map(ToString::to_string).as_deref(),
-        Some("extension refused to register: not today")
-    );
+    assert!(error.to_string().ends_with("not today"), "{error}");
+    assert!(error.source().is_none(), "the text holds the reason");
 }
 
 #[test]

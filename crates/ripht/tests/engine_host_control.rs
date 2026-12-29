@@ -1,6 +1,6 @@
 //! Real `serve` scenarios for the host-control extension.
 //!
-//! This binary is its own PHP worker: the runtime bundle copies the test
+//! This binary is its own PHP worker: the PHP build copies the test
 //! executable, and a worker start re-enters `main`. It runs without the libtest
 //! harness, so the process exit code is the result. The environment the host
 //! passes to its workers picks the extension set the worker registers and names
@@ -32,7 +32,7 @@ use ripht::{App, PhpBuild, ServeError, ServeErrorKind, ShutdownPhase};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use support::serve_fixture::{PHP_VERSION, request, response_body, stop, write_runtime_bundle};
+use support::serve_fixture::{PHP_VERSION, request, response_body, stop, write_php_build};
 
 /// The worker environment key that selects the extension set the worker
 /// registers.
@@ -145,7 +145,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// One application and one runtime bundle that every scenario serves.
+/// One application and one PHP build that every scenario serves.
 struct Fixture {
     _temp: TempDir,
     application_root: PathBuf,
@@ -161,7 +161,7 @@ impl Fixture {
 
         write_application(&application_root)?;
 
-        let fingerprint = write_runtime_bundle(&runtime_root, &std::env::current_exe()?)?;
+        let fingerprint = write_php_build(&runtime_root, &std::env::current_exe()?)?;
 
         Ok(Self {
             _temp: temp,
@@ -818,19 +818,12 @@ async fn within<T>(bound: Duration, what: &str, future: impl Future<Output = T>)
     })
 }
 
-/// Finds the first error of type `T` in the source chain of `error`.
+/// Finds the first error of type `T` among those `error` was made from.
 fn source_of<T: Error + 'static>(error: &ServeError) -> Option<&T> {
-    let mut source = error.source();
+    let made_from: &(dyn Error + 'static) = error.get_ref()?;
 
-    while let Some(current) = source {
-        if let Some(found) = current.downcast_ref::<T>() {
-            return Some(found);
-        }
-
-        source = current.source();
-    }
-
-    None
+    std::iter::successors(Some(made_from), |&error| error.source())
+        .find_map(|error| error.downcast_ref::<T>())
 }
 
 fn write_application(root: &Path) -> io::Result<()> {

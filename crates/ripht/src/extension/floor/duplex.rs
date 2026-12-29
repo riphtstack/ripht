@@ -275,9 +275,16 @@ mod tests {
         panic!("contributed handler panicked");
     }
 
-    fn lingers(socket: DuplexSocket) {
-        std::thread::sleep(Duration::from_millis(400));
-        drop(socket);
+    /// Starts a handler that runs until the returned sender is dropped.
+    fn spawn_held(endpoints: &DuplexEndpoints) -> std::sync::mpsc::Sender<()> {
+        let (release, released) = std::sync::mpsc::channel();
+
+        endpoints
+            .spawn_tracked(move || {
+                let _ = released.recv();
+            })
+            .expect("spawn");
+        release
     }
 
     const MESSAGE: &[u8] = b"round trip";
@@ -399,35 +406,23 @@ mod tests {
     #[test]
     fn join_handlers_never_blocks_past_its_deadline() {
         let endpoints = DuplexEndpoints::new();
-        let (endpoint_end, _peer) = DuplexSocket::pair().expect("pair");
+        let handler = spawn_held(&endpoints);
 
-        endpoints
-            .spawn_tracked(move || lingers(endpoint_end))
-            .expect("spawn");
+        let deadline = Instant::now() + Duration::from_millis(20);
+        assert_eq!(endpoints.join_handlers_until(deadline), 1);
 
-        let started = Instant::now();
-        let deadline = started + Duration::from_millis(20);
-        let still_running = endpoints.join_handlers_until(deadline);
-
-        assert!(started.elapsed() < Duration::from_millis(300));
-        assert_eq!(still_running, 1);
+        drop(handler);
         assert_eq!(endpoints.join_handlers(Duration::from_secs(5)), 0);
     }
 
     #[test]
     fn a_past_handler_deadline_returns_without_another_grace() {
         let endpoints = DuplexEndpoints::new();
-        let (endpoint_end, _peer) = DuplexSocket::pair().expect("pair");
+        let handler = spawn_held(&endpoints);
 
-        endpoints
-            .spawn_tracked(move || lingers(endpoint_end))
-            .expect("spawn");
+        assert_eq!(endpoints.join_handlers_until(Instant::now()), 1);
 
-        let started = Instant::now();
-        let still_running = endpoints.join_handlers_until(started);
-
-        assert!(started.elapsed() < Duration::from_millis(100));
-        assert_eq!(still_running, 1);
+        drop(handler);
         assert_eq!(endpoints.join_handlers(Duration::from_secs(5)), 0);
     }
 

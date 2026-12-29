@@ -28,7 +28,9 @@ use tokio::process::Child;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
-use crate::process::inheritance::{ChildDescriptors, restore_open_file_limit};
+use crate::process::inheritance::{
+    ChildDescriptors, restore_ignored_hangup, restore_open_file_limit,
+};
 use crate::runtime::{
     EXIT_STATUS_WAIT, FrameParts, PartialFrame, RuntimeError, WorkerCommand, exit_fields,
     exited_before_ready, read_versioned_json, write_versioned_frame,
@@ -222,6 +224,7 @@ impl TemplateProcess {
         unsafe {
             process.pre_exec(move || {
                 descriptors.close_on_exec_above(2);
+                restore_ignored_hangup();
                 restore_open_file_limit();
                 Ok(())
             });

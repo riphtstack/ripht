@@ -73,7 +73,8 @@ impl WorkerDescendants {
             })
     }
 
-    /// Kills every remembered member that still carries its recorded identity.
+    /// Kills every remembered member that still carries its recorded identity,
+    /// and logs the ones that could not be killed.
     ///
     /// A descendant is not this process's child, so there is no status to wait
     /// for and no way to observe a polite request being ignored. The worker
@@ -87,7 +88,15 @@ impl WorkerDescendants {
             return;
         };
 
-        let _ = topology.signal_all(ProcessSignal::Kill);
+        for error in topology.signal_all(ProcessSignal::Kill) {
+            tracing::warn!(
+                target: "ripht::worker",
+                event = "worker.process_left",
+                pid = topology.root().pid().get(),
+                process_pid = error.identity().pid().get(),
+                "a process the worker started is still running: {error}",
+            );
+        }
     }
 }
 
@@ -1336,5 +1345,38 @@ mod windows_tests {
 
         assert!(descendants.topology.is_none());
         assert!(!descendants.is_read_due(tokio::time::Instant::now()));
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use tracing_subscriber::prelude::*;
+
+    use super::*;
+    use crate::logged_events::LoggedEvents;
+
+    /// macOS lets only root read process 1, so its identity cannot be checked. It
+    /// started at another time than 0, so it is never signaled.
+    #[test]
+    fn a_process_that_cannot_be_ended_is_logged() {
+        let unreadable = ProcessIdentity::from_start_token(1, 0).expect("process identity");
+        let descendants = WorkerDescendants {
+            topology: Some(ProcessTopology::rooted_at(unreadable)),
+            read_at: None,
+        };
+        let logged = LoggedEvents::default();
+        let _guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(logged.clone()));
+
+        descendants.reap();
+
+        assert_eq!(
+            logged.lines(),
+            [
+                "WARN ripht::worker a process the worker started is still running: could not send Kill \
+                 to process 1@0: could not inspect process: Operation not permitted (os error 1) \
+                 event=worker.process_left pid=1 process_pid=1"
+            ]
+        );
     }
 }

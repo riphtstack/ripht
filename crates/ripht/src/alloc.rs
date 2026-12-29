@@ -133,6 +133,7 @@ pub struct AllocCounters {
 /// not installed (or has not yet served an allocation).
 ///
 /// Lock-free and allocation-free.
+#[must_use]
 pub fn counters() -> Option<AllocCounters> {
     PROCESS.read()
 }

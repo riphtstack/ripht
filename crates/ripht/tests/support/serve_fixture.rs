@@ -19,19 +19,19 @@ use ripht_runtime_manifest::php_static_library;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// The PHP release a fixture bundle records: the one the worker links.
+/// The PHP release a fixture build records: the one the worker links.
 pub use ripht::execution::PHP_VERSION;
 
-/// The bundle's worker executable.
+/// The PHP build's worker executable.
 #[cfg(unix)]
 const WORKER: &str = "worker";
-/// The bundle's PHP executable.
+/// The PHP build's PHP executable.
 #[cfg(unix)]
 const PHP: &str = "php";
-/// The bundle's worker executable.
+/// The PHP build's worker executable.
 #[cfg(windows)]
 const WORKER: &str = "worker.exe";
-/// A Windows bundle's PHP binary is its worker.
+/// A Windows PHP build's PHP binary is its worker.
 #[cfg(windows)]
 const PHP: &str = WORKER;
 
@@ -135,7 +135,7 @@ fn malformed(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.to_string())
 }
 
-pub fn write_runtime_bundle(root: &Path, worker_source: &Path) -> Result<String, Box<dyn Error>> {
+pub fn write_php_build(root: &Path, worker_source: &Path) -> Result<String, Box<dyn Error>> {
     fs::create_dir_all(root.join("prefix/include/php/main"))?;
     fs::create_dir_all(root.join("prefix/include/php/Zend"))?;
     fs::create_dir_all(root.join("prefix/lib"))?;
@@ -261,7 +261,7 @@ pub fn write_runtime_bundle(root: &Path, worker_source: &Path) -> Result<String,
     Ok(fingerprint)
 }
 
-/// The headers a bundle's prefix carries on this host.
+/// The headers a PHP build's prefix carries on this host.
 fn prefix_headers() -> Vec<&'static str> {
     let mut headers = ripht::advanced::build::REQUIRED_PHP_HEADERS.to_vec();
     if cfg!(windows) {

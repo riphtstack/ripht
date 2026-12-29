@@ -6,6 +6,9 @@
 
 - `ResponseHeader::value_bytes` returns the raw bytes PHP sent for a header
   value.
+- `CliRequest::without_ini_overrides` drops PHP's command defaults
+  (`html_errors`, `max_execution_time` and `max_input_time`), so the engine's
+  own settings apply.
 - `getlastmod()`, `getmyinode()`, and `get_current_user()` read the running
   script file.
 - Web requests populate `PHP_AUTH_USER`, `PHP_AUTH_PW`, and `PHP_AUTH_DIGEST`
@@ -13,33 +16,39 @@
 
 ### Changed
 
-- Cargo feature `serde` -> `serde-json`.
-- `ExecutionControl::is_cancelled` -> `is_canceled`; `deadline_exceeded` ->
-  `expire_if_past`.
-- `ExecutionReport::php_success` -> `succeeded`;
+- **Breaking:** `native::OwnedFunction::new(name, arg_info, num_args, handler)`
+  is the one constructor. PHP checks the arguments first, as for its own
+  functions, and throws `ArgumentCountError` or `TypeError`. An `Err` from the
+  handler is thrown, and a panic becomes PHP's `Error`.
+- **Breaking:** `native::invoke` takes no fallback value and throws an `Err`
+  from its closure.
+- **Breaking:** Cargo feature `serde` -> `serde-json`.
+- **Breaking:** `ExecutionControl::is_cancelled` -> `is_canceled`;
+  `deadline_exceeded` -> `expire_if_past`.
+- **Breaking:** `ExecutionReport::php_success` -> `succeeded`;
   `ExecutionResult::router_declined` -> `is_router_declined`;
   `ScriptRouter::then_script` -> `runs_script_on_decline`.
-- `TracePatterns::validate` -> `ensure_valid`; `TypeSet::overflowed` ->
-  `is_overflowed`; `Engine::trace_capability` -> `can_trace_functions`.
-- `validate_ini_directive` -> `ensure_valid_ini_directive`; `Compiled::Reject`
-  -> `Compiled::Rejected`.
-- `native::Handler` -> `native::Callback`; `Function::required_num_args` ->
-  `num_args`; `Call::expect_argc` -> `ensure_arg_count`;
-  `native::class_declared` / `Call::class_declared` -> `is_class_declared`;
-  `PhpException::{raised, fell_back}` -> `{is_raised, is_fallback}`.
-- Replaced `native::{configure, configure_owned, configure_classes,
-  configure_owned_classes}` with `native::Registrations`.
-- Removed `Default` for `WebRequest` and `WebRequestError::MissingMethod`.
-- `examples/tracing_demo.rs` -> `examples/sapi_tracing_logs.rs`.
+- **Breaking:** `TracePatterns::validate` -> `ensure_valid`;
+  `TypeSet::overflowed` -> `is_overflowed`; `Engine::trace_capability` ->
+  `can_trace_functions`.
+- **Breaking:** `validate_ini_directive` -> `ensure_valid_ini_directive`;
+  `Compiled::Reject` -> `Compiled::Rejected`.
+- **Breaking:** `native::Handler` -> `native::Callback`;
+  `Function::required_num_args` -> `num_args`; `Call::expect_argc` ->
+  `ensure_arg_count`; `native::class_declared` / `Call::class_declared` ->
+  `is_class_declared`; `PhpException::{raised, fell_back}` -> `{is_raised,
+  is_fallback}`.
+- **Breaking:** `native::Registrations` replaces `native::{configure,
+  configure_owned, configure_classes, configure_owned_classes}`.
 - **Breaking:** `PhpKey::Index(i64)` and `From<i64>` replace unsigned integer
   array keys.
 - **Breaking:** `ResponseHeader::new`, `WebRequest::header`, and
   `WebRequest::headers` accept raw byte slices (`impl AsRef<[u8]>`).
-- `WebRequest` keeps PHP startup INI settings instead of overriding
-  `display_errors`, `log_errors`, `html_errors`, `implicit_flush`, and
-  `output_buffering` per request; `CliRequest` omits per-request
-  `implicit_flush` and `output_buffering` overrides (keeping `html_errors=0`,
-  `max_execution_time=0`, and `max_input_time=-1`).
+- **Breaking:** `WebRequest::build` returns `WebRequestError`, and
+  `CliRequest::build` returns `CliRequestError`.
+- `WebRequest` keeps `display_errors`, `log_errors`, `html_errors`,
+  `implicit_flush`, and `output_buffering` from PHP's startup settings, and
+  `CliRequest` keeps the last two.
 - A response sink, execution hook, or native callback on the script thread can
   call `Engine::set_ini` and `Engine::set_trace_patterns` while the script runs.
 - An unreadable startup INI entry fails startup before `opcache.preload` runs.
@@ -52,15 +61,64 @@
   selects a PHP branch different from `RIPHT_PHP_VERSION`, refuses an unknown
   `RIPHT_PHP_VERSION`, and refuses a `RIPHT_BUILD_STORE` that does not name an
   existing directory.
+- `examples/tracing_demo.rs` -> `examples/sapi_tracing_logs.rs`.
+
+### Removed
+
+- **Breaking:** `native::OwnedFunction::throwing` and `throwing_parsed`. Use
+  `OwnedFunction::new`.
+- **Breaking:** `native::invoke_throwing`. Use `native::invoke`.
+- **Breaking:** `PhpSapiAdapter` and `AdapterError`. Call `WebRequest::build` or
+  `CliRequest::build`.
+- **Breaking:** `Executor` and `Engine::executor`. `Engine` has the same
+  `execute*` methods and starts PHP on the first call.
+- **Breaking:** `StreamingCallback`. Use `Engine::execute_streaming` for chunks,
+  or read `ExecutionResult::body`.
+- **Breaking:** `CliRequest::build_interpreter_probe`. Run `php -v` and the like
+  through `Engine::execute_cli`.
+- **Breaking:** `Default` for `WebRequest`, and
+  `WebRequestError::MissingMethod`.
+- **Breaking:** `WebRequest::raw_cookie_header`. Use `header("Cookie", value)`.
+- **Breaking:** `ExecutionResult::is_redirect`, `is_client_error` and
+  `is_server_error`. Compare `status()`.
+- **Breaking:** `ExecutionResult::has_message_level` and
+  `ExecutionMessage::is_warning`. Compare the `level` of each of
+  `ExecutionResult::messages`.
+- **Breaking:** `ExecutionMessage::from_syslog` and `SyslogLevel::from_raw`. Use
+  `SyslogLevel::from`.
+- **Breaking:** `ExecutionContext::path_as_cstring`. Read `script_path`.
+- **Breaking:** `Call::current_trace_context` and `TraceContext`.
+  `begin_trace_session` returns the session, and each `TraceNode` has its
+  `fiber`.
+- **Breaking:** `native::zend_string`, `native::ZendType`, and the methods of
+  `native::ReturnValue` (`set_long`, `set_bool`, `set_string`, `set_null`,
+  `ztype`, `as_long` and `as_str`). Return a `PhpValue` from `native::invoke`.
+- **Breaking:** `SapiError::LibraryNotFound` and
+  `WebRequestError::InvalidMethod`. `Method::try_from` returns the
+  `InvalidMethod` struct for an unknown method.
+- **Breaking:** `ExecutionHooks::is_connection_alive` and
+  `ResponseSink::is_finished`. To tell PHP that the client is gone, call
+  `ExecutionControl::mark_client_closed` or return `SinkResult::Closed` from a
+  sink.
+- **Breaking:** The `SAPI_INIT_BUF` and `SAPI_BUF_GROWTH` environment variables.
+  A buffered response starts at 64 KiB and grows fourfold.
+- **Breaking:** `LINK_PLAN`, `REQUIRED_PHP_HEADERS`, `LinkPlanOutput`,
+  `GenerateError`, `PhpConfigQueryError`, `generate_link_plan`,
+  `staged_link_plan`, `cargo_plan`, `cargo_plan_from_bytes`, `query_libs` and
+  `validate_runtime_prefix` from the crate root. `ripht-runtime-manifest`
+  exports all but `staged_link_plan` and `cargo_plan`, with `GenerateError`
+  named `LinkPlanGenerateError` and `validate_runtime_prefix` named
+  `ensure_php_prefix`.
 
 ### Fixed
 
+- On macOS and Linux, a script can be a pipe, a FIFO or `/dev/stdin`.
 - A router script whose return value throws in its destructor returns status 500
   instead of terminating the process.
 - Decimal integer strings such as `"42"` returned from Rust map to integer array
   keys in PHP.
-- One invalid response header is skipped by `ExecutionResult::into_http_response`
-  instead of dropping the response.
+- One invalid response header is skipped by
+  `ExecutionResult::into_http_response` instead of dropping the response.
 - Repeated request headers join into one `$_SERVER` value (`Cookie` with `; `,
   others with `, `); when both hyphen and underscore spellings are present, the
   hyphen spelling wins.
@@ -84,43 +142,6 @@
   the deadline lock.
 - On Windows, scripts on UNC network shares resolve to a PHP-readable working
   directory (`\\host\share\...`).
-
-### Removed
-
-- `PhpSapiAdapter` and `AdapterError`. Call `WebRequest::build` or
-  `CliRequest::build`, which return `WebRequestError` and `CliRequestError`.
-- `Executor` and `Engine::executor`. `Engine` has the same `execute*` methods
-  and starts PHP on the first call.
-- `StreamingCallback`, which got the whole body at the end of the request. Use
-  `Engine::execute_streaming` for chunks, or read `ExecutionResult::body`.
-- `CliRequest::build_interpreter_probe`. Run `php -v` and the like through
-  `Engine::execute_cli`.
-- `WebRequest::raw_cookie_header`. Use `header("Cookie", value)`.
-- `ExecutionResult::is_redirect`, `is_client_error` and `is_server_error`.
-  Compare `status()`.
-- `ExecutionResult::has_message_level` and `ExecutionMessage::is_warning`.
-  Compare the `level` of each of `ExecutionResult::messages`.
-- `ExecutionMessage::from_syslog` and `SyslogLevel::from_raw`. Use
-  `SyslogLevel::from`.
-- `ExecutionContext::path_as_cstring`. Read `script_path`.
-- `Call::current_trace_context` and `TraceContext`. `begin_trace_session`
-  returns the session, and each `TraceNode` has its `fiber`.
-- `native::zend_string`, `native::ZendType`, and the methods of
-  `native::ReturnValue` (`set_long`, `set_bool`, `set_string`, `set_null`,
-  `ztype`, `as_long` and `as_str`). Return a `PhpValue` from `native::invoke`.
-- `SapiError::LibraryNotFound`, which nothing returned.
-- `WebRequestError::InvalidMethod`, which nothing returned. `Method::try_from`
-  returns the `InvalidMethod` struct for an unknown method.
-- `ExecutionHooks::is_connection_alive` and `ResponseSink::is_finished`, which
-  the engine never called. To tell PHP that the client is gone, call
-  `ExecutionControl::mark_client_closed` or return `SinkResult::Closed` from a
-  sink.
-- The `SAPI_INIT_BUF` and `SAPI_BUF_GROWTH` environment variables. A buffered
-  response starts at 64 KiB and grows fourfold.
-- `LINK_PLAN`, `REQUIRED_PHP_HEADERS`, `LinkPlanOutput`, `GenerateError`,
-  `PhpConfigQueryError`, `generate_link_plan`, `staged_link_plan`, `cargo_plan`,
-  `cargo_plan_from_bytes`, `query_libs` and `validate_runtime_prefix` from the
-  crate root. `ripht-runtime-manifest` and `ripht::advanced::build` export them.
 
 ## [0.4.0-beta.13] - 2026-12-28
 

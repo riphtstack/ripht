@@ -51,7 +51,7 @@ Prefixes can't overlap each other, and the server checks them before it binds; a
 
 ## Rust in front of PHP
 
-An extension suits routes you package and reuse. For your own app, `router` on the server hands you the router Ripht built, with PHP as its fallback and any extension routes already mounted, before it binds or starts PHP. Add routes or layers and give it back:
+An extension suits routes you package and reuse. For your own app, `router_transform` on the server hands you the router Ripht built, with PHP as its fallback and any extension routes already mounted, before it binds or starts PHP. Add routes or layers and give it back:
 
 ```rust,no_run
 use ripht::App;
@@ -67,6 +67,8 @@ fn main() -> ripht::Result<()> {
 ```
 
 A layer added here wraps PHP's responses too. If the function panics, `run()` returns the panic's message as an error before anything binds or starts, unless the build sets `panic = "abort"`.
+
+A Rust route decides itself how long it waits for a request body; put a limit around reading it, such as `tokio::time::timeout`, where a slow client must not hold it. `CONNECT` to PHP or a file answers `405`; only a Rust route can accept it, such as a WebSocket over HTTP/2.
 
 ## PHP inside another server
 
@@ -187,7 +189,9 @@ function readAll(int $handle): string
     $data = '';
     ripht_fd_arm($handle, true, false);
     while (true) {
-        ripht_fd_poll(null);
+        if (ripht_fd_poll(null)['events'] === []) {
+            continue;
+        }
         $read = ripht_fd_read($handle, 65536);
         if (($read['ok'] ?? false) !== true) {
             throw new RuntimeException("read refused: {$read['reason']}");
@@ -221,7 +225,7 @@ job: HELLO FROM PHP
 duplex: echo: ping
 ```
 
-These are the runtime floor's own functions, the layer a PHP library builds friendlier calls on. The I/O calls above return an array: `['ok' => true, …]`, or `['kind' => 'refused', 'reason' => …]` when they can't do what you asked. `ripht_offload_call` queues the job on a thread pool and hands back a handle PHP reads the reply from; the reply starts with one status byte, `0` when the job returned `Ok`, `1` with a message when it returned `Err`, and `2` when it panicked. A handle PHP leaves open is closed at the end of its request.
+These are the runtime floor's own functions, the layer a PHP library builds friendlier calls on. The I/O calls above return an array: `['ok' => true, …]`, or `['kind' => 'refused', 'reason' => …]` when they can't do what you asked. A wrong argument throws a `TypeError` or `ArgumentCountError`, as PHP's own functions do. `ripht_offload_call` queues the job on a thread pool and hands back a handle PHP reads the reply from; the reply starts with one status byte, `0` when the job returned `Ok`, `1` with a message when it returned `Err`, and `2` when it panicked. A handle PHP leaves open is closed at the end of its request.
 
 On Linux and macOS, jobs and duplex handlers run on threads that block every signal except the synchronous faults. A process one of them starts with `std::process::Command` inherits that, so `SIGTERM` and Ctrl-C don't end it and a shell's `wait` can hang. Clear the mask before starting it (`cargo add libc`, and import `std::os::unix::process::CommandExt`):
 

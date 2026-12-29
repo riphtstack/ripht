@@ -7,21 +7,60 @@
 - `HostRouterConfig::request_body_budget`,
   `HostRouterConfig::request_body_timeout`, and
   `HostRouterConfig::trusted_proxies`.
+- `ServerBuilder::connection_idle_timeout` closes a connection that has no open
+  request, after 75 seconds unless set. A connection that has not finished its
+  TLS handshake closes after 10 seconds.
+  `ServeError::ConnectionIdleTimeout` refuses a duration the server cannot use.
+- `ServerBuilder::max_connections` limits open connections, 1,024 plus one for
+  each held stream the server allows unless set. When all are taken, the one
+  idle longest closes to make room; if none is idle, new ones wait in the
+  system's queue.
+- Log events on `ripht::server`: `connection.limit_reached`,
+  `connection.limit_lowered`, `connection.accept_failed`, `response.refused`
+  (with `request_id`) for a PHP response that cannot be sent, and
+  `response.header_dropped` (debug, field `header`).
+- `WorkerStopReason`, the reason the host stopped a worker. The `worker.exited`
+  log event has it as `reason` for every worker that ends, and
+  `worker.start_failed` reports a worker that did not start. Both have
+  `retry_in_ms` when the next start waits.
+- `WorkerState::Retrying` (`"retrying"`) for a worker whose start is tried
+  again, and `WorkerStatus::prespawned_children`, the PHP children it had ready
+  when it first filled its pool.
+- `RuntimeError::WorkerNotStarted` names the worker program and a missing
+  directory, and `RuntimeError::WorkerExitedBeforeReady` the exit status.
+- `RollError::PublicRoot`.
 - `RequestOutcome::RequestBodyBudgetExhausted`
   (`"request_body_budget_exhausted"`).
 - `HostCallNameError` (with `reason()`).
 - `LaunchError::RuntimeStopped` when launching a managed service on a stopped
   Tokio runtime.
+- Log event `service.accept_failed` (fields `run_id`, `error`) on
+  `ripht::service`.
 - Static serving allows files under top-level `/.well-known/` while still
   blocking hidden entries inside it.
-- Structured debug log event `response.header_dropped` (field `header`) on
-  `ripht::server` and `service.accept_failed` (fields `run_id`, `error`) on
-  `ripht::service`.
 
 ### Changed
 
-- **Breaking:** Worker protocol 12: the host refuses a worker or template from
-  protocol 11.
+- **Breaking:** Worker protocol 12: host and worker need the same protocol
+  version, and the worker refuses a host with another one.
+- **Breaking:** The host replaces every worker that ends. One that crashes
+  during a request is replaced at once. One that cannot start, or ends before it
+  takes a request, is started again at once, then after 100 ms, doubling up to
+  10 seconds until a worker takes a request.
+- **Breaking:** `HostFact::WorkerExited::exit` ->
+  `reason: Option<WorkerStopReason>`; `None` is a worker that ended by itself.
+- **Breaking:** `ServerBuilder::write_timeout` is 60 seconds unless set. It also
+  closes an HTTP/2 connection once every open stream waits for a client that
+  takes no more bytes.
+- **Breaking:** `ServerBuilder` has a fourth type parameter, `ServerListener`
+  once it has an address or a listener. `start`, `acceptor`, `write_timeout`,
+  `connection_idle_timeout` and `max_connections` need one, and `start_pool` is
+  for a builder without.
+- **Breaking:** `serve_router` returns nothing: it serves until its shutdown
+  future completes.
+- **Breaking:** `RuntimeAdapter::Payload` needs `FrameBytes`.
+- **Breaking:** `ProcessTopology::signal_all` returns the
+  `Vec<ProcessSignalError>` of the processes it could not signal.
 - **Breaking:** Cargo feature `runtime-bundle` -> `php-build`.
 - **Breaking:** `ripht_host::ServerControl` -> `HostControl`.
 - **Breaking:** `ControlSnapshot` -> `ShutdownSnapshot` (`generation` ->
@@ -31,20 +70,18 @@
   `HostSnapshot::phase()` and `ShutdownPhase::{admits_work, is_terminal}`).
 - **Breaking:** `RequestOutcome::Cancelled` -> `Canceled` (`"canceled"`);
   `HostFact::RequestTrace` -> `RequestTraced` (`request_trace` ->
-  `request_traced`); `PhpExecutionReport::php_success` -> `succeeded`; log
-  field `slot` -> `slot_id`; new field `trace_revision`; `"cancelling"` /
-  `"cancelled"` -> `"canceling"` / `"canceled"`.
+  `request_traced`); `PhpExecutionReport::php_success` -> `succeeded`; log field
+  `slot` -> `slot_id`, `selection_generation` -> `trace_revision`;
+  `"cancelling"` / `"cancelled"` -> `"canceling"` / `"canceled"`.
 - **Breaking:** `TraceSelection` -> `TracePatterns` (`new()` empty builder,
   `include()`, `exclude()`, `capture_types()`, plus `from_lists()`);
-  `set_trace_selection` -> `set_trace_patterns`; `ServerBuilder::trace_selection`
-  -> `trace_patterns`.
+  `set_trace_selection` -> `set_trace_patterns`;
+  `ServerBuilder::trace_selection` -> `trace_patterns`.
 - **Breaking:** `RuntimeError::{RequestCancelled -> RequestCanceled,
   Control -> Shutdown, TraceSelectionGenerationExhausted ->
   TraceRevisionExhausted, TraceSelectionDelivery { generation, .. } ->
   TraceDelivery { revision, .. }}`.
-- **Breaking:** `WorkerExit::Recycle` -> `Recycled` (`recycle` ->
-  `recycled`); `PoolConfigError::InvalidIdleTimeout` -> `IdleTimeoutRequired`.
-  Worker `generation` stays exclusively for worker processes.
+- **Breaking:** `PoolConfigError::InvalidIdleTimeout` -> `IdleTimeoutRequired`.
 - **Breaking:** `ResolverConfig::{entry -> front_controller, router ->
   router_script, try_files: Vec<String> -> Vec<TryFile>}` (`TryFile::{Path,
   Directory, FrontController}`); dropped `"/index.php"` and
@@ -55,29 +92,34 @@
   `router` -> `router_script`.
 - **Breaking:** `HostRouterConfig::status_route` -> `with_status_path`;
   `Connection::tls` -> `is_tls`; `HostCalls::handler` -> `register`;
-  `HeldStreamsError::Queue` -> `QueueTooLarge`; `ServeError::AddressRequired`
-  -> `ListenerRequired`; `ProxyNetworkError::addr` -> `address`.
-- **Breaking:** `MountPrefixError::code()` and `RouteMountError::code()` now
-  return `snake_case` instead of dot-separated names.
+  `HeldStreamsError::Queue` -> `QueueTooLarge`; `ProxyNetworkError::addr` ->
+  `address`.
+- **Breaking:** `MountPrefixError::code()` and `RouteMountError::code()` return
+  `snake_case` instead of dot-separated names.
 - **Breaking:** `PhpBuild::check_link_plan_schema` -> `ensure_link_plan_schema`;
   `PhpBuildError::LicenseBundle` -> `LicenseNotices`; `PhpBuildError::code()`
-  and `ALL_CODES` renamed from `runtime_*` to `build_*` (in lockstep with CLI
-  error codes).
+  and `ALL_CODES` renamed from `runtime_*` to `build_*` (including
+  `runtime_built_by_older_ripht` -> `build_from_older_ripht` and
+  `runtime_built_by_newer_ripht` -> `build_from_newer_ripht`).
+- **Breaking:** Re-exported `ripht-build` and `ripht-runtime-manifest` items
+  have the new names of those crates.
 - **Breaking:** `child_output::{Cancel -> CancelSignal, Woken -> OutputWait,
   Woken::Cancelled -> OutputWait::Canceled}`.
 - **Breaking:** `ProcessLaunch::captured` -> `captures_output`;
   `ProcessOutputBatch::{known -> is_known, captured -> is_captured, more ->
   has_more}`; `FailureCredentials::generation` -> `run_id`;
   `CapabilityError::receiver_consumed` -> `is_receiver_consumed`.
-- **Breaking:** Dropped `ManagedService*` prefix across all 21 exports in
-  `managed_service`; `Service::controller` -> `control`; `Control::generation`
-  -> `run_id`; `Status::generation` -> `run_id` (`forced` unchanged).
+- **Breaking:** `managed_service::{ManagedService -> Service,
+  ManagedServiceController -> Control}`, and the other 19 names of the module
+  lose the prefix `ManagedService`; `Service::controller` -> `control`;
+  `Control::generation` -> `run_id`; `Status::generation` -> `run_id` (`forced`
+  unchanged).
 - **Breaking:** Managed-service endpoint protocol v2 -> v3 with version-first
   decoding in both directions: `"generation"` -> `"run_id"`,
   `ErrorCode::WrongGeneration` -> `WrongRunId` (`"wrong_run_id"`),
   `Command::Stop`, `Client::request_stop(managed_service::Stop)`,
   public `service_endpoint::ErrorCode` on `ClientError::Remote`,
-  `EndpointError::RunIdMismatch { reserved, control }`,
+  `EndpointError::GenerationMismatch` -> `RunIdMismatch { reserved, control }`,
   `RIPHT_MANAGED_SERVICE_ADDR` -> `RIPHT_MANAGED_SERVICE_ADDRESS`, and
   `ENDPOINT_GENERATION_ENV` (`RIPHT_MANAGED_SERVICE_GENERATION`) ->
   `ENDPOINT_RUN_ID_ENV` (`RIPHT_MANAGED_SERVICE_RUN_ID`).
@@ -87,11 +129,6 @@
   `WatchChangeKind` -> `ChangeKind`, `WatchChange` -> `Change`, `WatchBatch` ->
   `Batch` (`events` -> `changes`, `rescan` -> `needs_rescan`), and
   `WatchBatcher` -> `Batcher`.
-- **Breaking:** Re-exported `ripht-build` and `ripht-runtime-manifest` build
-  store, profile, and error names; `PhpBuildError` codes renamed from
-  `runtime_*` to `build_*` (including `runtime_built_by_older_ripht` ->
-  `build_from_older_ripht` and `runtime_built_by_newer_ripht` ->
-  `build_from_newer_ripht`).
 - **Breaking:** `HostCalls::register` returns `Result<(), HostCallNameError>`
   and refuses names PHP cannot call.
 - **Breaking:** `PhpResponseEvent::Head` carries header values as raw bytes
@@ -99,6 +136,18 @@
 - **Breaking:** `ProcessRegistryError::{Capture, Wait, GroupSignal, Cleanup}`
   carry structured `program`, `pid`/`identity`, and `source` fields and name
   the program and process ID in their messages.
+- A worker memory limit also covers forked workers. A worker over it finishes
+  its request and is replaced every time.
+- A roll starts missing workers and reads the links of the public directory
+  again, so new workers serve the release a link names. A roll that fails keeps
+  the current release until the next one, unless a new worker was already ready.
+- Soft limits on open files are raised to 2 per connection and 256 more, up to
+  the hard limit. Workers keep the original limit.
+- `CONNECT` to PHP or a file answers `405`.
+- A graceful stop does not wait for WebSockets and event streams.
+- `ShutdownOutcome` reports the reason and deadlines of the stop itself.
+- On Windows, `WorkerCommand::new` keeps `SystemRoot` in the worker's
+  environment, which PHP's curl extension needs.
 - Request bodies are read before acquiring a worker or queue slot, bounded by a
   shared `request_body_budget` (default 4× `request_body_limit`); exhausting the
   budget answers `503` with `Retry-After: 5`.
@@ -109,9 +158,8 @@
   `request_body_timeout` ends with `408`.
 - `HostRouterConfig::response_buffer_budget` defaults to 4×
   `response_buffer_limit`.
-- `HEAD` on a PHP response answers as soon as PHP sends its headers; for
-  `text/event-stream`, the server signals `ClientClosed` so the script stops and
-  frees its worker.
+- `HEAD` on an event stream answers as soon as PHP has sent its headers, and the
+  script stops as if its client had left.
 - `X-Forwarded-Port` from a trusted proxy sets `SERVER_PORT` in addition to
   `HTTP_HOST`.
 - Owned child processes and their process groups terminate when the program
@@ -121,14 +169,79 @@
 - `ProcessSignalOutcome::Gone` covers a child that is no longer a child of this
   process, and group signals continue to work after the group leader exits until
   it is reaped.
-- `tracing` is now an unconditional dependency of `ripht-host`.
+- `tracing` is an unconditional dependency of `ripht-host`.
+
+### Removed
+
+- **Breaking:** `RestartPolicy`, `PoolConfig::restart`,
+  `PoolConfigBuilder::restart`, `RollOutcome::stopped_by_policy` and
+  `RollOutcome::retired`.
+- **Breaking:** `WorkerExit`, and the `worker.memory_recycle` log event. Read
+  `WorkerStopReason`, which has `MemoryLimit`.
+- **Breaking:** `ServeError::AddressRequired` and `ServeError::Listener`, and
+  `RuntimeError::{Serve, ResponseReceiverClosed, ControlReceiverClosed}`.
+- **Breaking:** `ProcessTopology::capture_descendants`. Use
+  `ProcessTopology::capture` with an empty set.
+- **Breaking:** `HostControl::{running, advance, mark_stopped}`. A `HostControl`
+  comes from `HostRuntime::control`, and the runtime moves its phases.
+- **Breaking:** `PhpShutdownState`, and the `shutdown` field of
+  `PhpResponseEvent::Head`, `ResponseEnd` and `RequestDone`, which leaves
+  `ResponseEnd` with no fields. `HostControl::snapshot` reports a shutdown's
+  phase.
+- **Breaking:** `ExtensionPreset`. List the extensions in
+  `ExtensionInputs::baseline`.
+- **Breaking:** `RuntimeError::{InvalidRuntimeProfile, MissingChild,
+  NoIdleWorker, NoQueuedRequest, StartupCleanup}`. `RuntimeError::Cleanup`
+  reports a worker that could not be stopped after a failure.
+- **Breaking:** `WorkerPool`, `Job`, `Lease`, `CompletionAction`, and
+  `ExitAction`. `HostRuntime` runs the pool, `HostRuntime::dispatch` sends it a
+  request, and `HostControl::shutdown` stops it.
+- **Breaking:** `HostRuntime::subscribe_facts`, `snapshot_after`,
+  `request_shutdown` and `wait_stopped`. Call them on `HostRuntime::control`.
+- **Breaking:** `PhaseDeadline`, `DeadlineError`, `TimeoutPhase::Queue` and
+  `TimeoutPhase::Shutdown`. Use `Instant::checked_add` for a deadline.
+- **Breaking:** `PoolConfig::recycle_idle_after`. Use
+  `PoolConfigBuilder::idle_timeout`.
+- **Breaking:** `ManagedServiceController::refresh_child`.
+  `managed_service::Control::subscribe` reports the child's state.
+- **Breaking:** `service_endpoint::Endpoint::bind`. Use `Endpoint::reserve`,
+  then `EndpointReservation::start`.
+- **Breaking:** `ProcessTopology::merge` and
+  `ProcessTopologyError::RootMismatch`. `ProcessTopology::refresh_descendants`
+  adds new descendants.
+- **Breaking:** `OwnedProcessRegistry::identity`. Use `ProcessLaunch::identity`.
+- **Breaking:** `process::capabilities::DeliveryGuard`, and
+  `CapabilityScope::clone_sender`, `after_fork`, `watch`, `unwatch`, `wait` and
+  `consume_work`. Use the `CapabilityRuntime` methods with the same names.
+- **Breaking:** `process::events::TokenKind::Waiter`.
+- **Breaking:** `FilesystemEvent::with_rescan`, `WatchError::missing_path`,
+  `WatchError::other`, `WatchBatcher::extend_pending` and `WatchBatcher::clear`.
+  Set the event's `needs_rescan` field, and empty a batch with
+  `watch::Batcher::finish`.
+- **Breaking:** `FilesystemWatcher::watch_verified`, `watch::DirectoryIdentity`,
+  `watch::ContentFingerprint` and `watch::relative_watch_path`.
+  `FilesystemWatcher::watch` watches a path, and a watcher from
+  `FilesystemWatcher::polling` compares file contents.
+- **Breaking:** `TrustedProxies::project` and the width field of
+  `ProxyNetworkError`.
 
 ### Fixed
 
+- A PHP page that is not an event stream runs to its end when its client leaves,
+  also after `fastcgi_finish_request()`, and its worker stays.
+- A graceful stop answers the requests that began: queued ones even with one
+  worker, uploads, downloads and a first request that was half sent.
+- A forced stop ends a worker that is still starting.
+- PHP's own time limit answers `504`.
+- Uploads up to `request_body_limit` reach PHP whatever bytes they hold.
+- A fork template that gives no answer for 2 seconds is killed and replaced.
+- A PHP response with more distinct header names than the server can send
+  answers `502`.
+- Requests the server ended are logged as `canceled`.
 - `HEAD` responses preserve declared `Content-Length` instead of sending
   `Content-Length: 0` or `502`.
-- `204`, `205`, and `304` responses omit bodies (`205` sends `Content-Length: 0`)
-  instead of returning `502`.
+- `204`, `205`, and `304` responses omit bodies (`205` sends `Content-Length:
+  0`) instead of returning `502`.
 - Hop-by-hop headers from PHP (`Connection`, `Keep-Alive`, `Upgrade`, and
   similar) are dropped instead of failing the response with `502`.
 - Non-ASCII / UTF-8 response header values work with `http` 1.6.
@@ -155,54 +268,16 @@
 - Managed services stop without blocking other async tasks even when Tokio's
   blocking pool is saturated, and `Service::launch` returns immediately on a
   busy or idle runtime.
-- Owned process PIDs are never signaled or reaped after the process has been
-  collected or replaced by a newer process with the same PID.
+- Processes are identified by PID and start time, so a program that got the PID
+  of an ended child or parent is never signaled, reaped or counted as a child.
+- On macOS, a process that cannot be read does not keep the rest of its tree
+  from being stopped.
 - On Linux, inspecting a process that exits mid-lookup reports it as gone
   instead of failing group cleanup.
 - The managed-service endpoint keeps accepting connections after descriptor
   exhaustion and frees waiting slots when clients disconnect.
 - The examples' run instructions name `RIPHT_PHP_SAPI_PREFIX`: every example
   links a PHP build, `echo_host` included.
-
-### Removed
-
-- `PhpShutdownState`, and the `shutdown` field of `PhpResponseEvent::Head`,
-  `ResponseEnd` and `RequestDone`, which leaves `ResponseEnd` with no fields.
-  `HostControl::snapshot` reports a shutdown's phase.
-- `ExtensionPreset`. List the extensions in `ExtensionInputs::baseline`.
-- `RuntimeError::{InvalidRuntimeProfile, MissingChild, NoIdleWorker,
-  NoQueuedRequest, StartupCleanup}`, which nothing returned.
-  `RuntimeError::Cleanup` reports a worker that could not be stopped after a
-  failure.
-- `WorkerPool`, `Job`, `Lease`, `CompletionAction`, and `ExitAction`.
-  `HostRuntime` runs the pool, `HostRuntime::dispatch` sends it a request, and
-  `HostControl::shutdown` stops it.
-- `HostRuntime::subscribe_facts`, `snapshot_after`, `request_shutdown` and
-  `wait_stopped`. Call them on `HostRuntime::control`.
-- `PhaseDeadline`, `DeadlineError`, `TimeoutPhase::Queue` and
-  `TimeoutPhase::Shutdown`. Use `Instant::checked_add` for a deadline.
-- `PoolConfig::recycle_idle_after`. Use `PoolConfigBuilder::idle_timeout`.
-- `ManagedServiceController::refresh_child`.
-  `managed_service::Control::subscribe` reports the child's state.
-- `service_endpoint::Endpoint::bind`. Use `Endpoint::reserve`, then
-  `EndpointReservation::start`.
-- `ProcessTopology::merge` and `ProcessTopologyError::RootMismatch`.
-  `ProcessTopology::refresh_descendants` adds new descendants.
-- `OwnedProcessRegistry::identity`. Use `ProcessLaunch::identity`.
-- `process::capabilities::DeliveryGuard`, and `CapabilityScope::clone_sender`,
-  `after_fork`, `watch`, `unwatch`, `wait` and `consume_work`. Use the
-  `CapabilityRuntime` methods with the same names.
-- `process::events::TokenKind::Waiter`, which no token had.
-- `FilesystemEvent::with_rescan`, `WatchError::missing_path`,
-  `WatchError::other`, `WatchBatcher::extend_pending` and `WatchBatcher::clear`.
-  Set the event's `needs_rescan` field, and empty a batch with
-  `watch::Batcher::finish`.
-- `FilesystemWatcher::watch_verified`, `watch::DirectoryIdentity`,
-  `watch::ContentFingerprint` and `watch::relative_watch_path`.
-  `FilesystemWatcher::watch` watches a path, and a watcher from
-  `FilesystemWatcher::polling` compares file contents.
-- **Breaking:** `TrustedProxies::project` (now internal) and the internal width
-  field from `ProxyNetworkError`.
 
 ## [0.4.0-beta.13] - 2026-12-28
 
