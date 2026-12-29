@@ -643,21 +643,16 @@ mod tests {
     fn reader_registers_control_before_request_handoff() {
         let worker = identity(7);
         let (reader, mut writer) = UnixStream::pair().expect("worker stream");
-        let input = WorkerInput::<String>::spawn(reader, worker).expect("input reader");
+        let input = WorkerInput::<()>::spawn(reader, worker).expect("input reader");
 
         write_frame(
             &mut writer,
-            &WorkerInputFrame::request(
-                11,
-                worker,
-                Some(Duration::from_secs(1)),
-                "payload".to_string(),
-            ),
+            &WorkerInputFrame::request(11, worker, Some(Duration::from_secs(1)), ()),
         )
         .expect("request");
         write_frame(
             &mut writer,
-            &WorkerInputFrame::<String>::control(11, worker, WorkerControlAction::ClientClosed),
+            &WorkerInputFrame::<()>::control(11, worker, WorkerControlAction::ClientClosed),
         )
         .expect("control");
 
@@ -680,11 +675,11 @@ mod tests {
     fn stale_control_cannot_target_the_active_request() {
         let worker = identity(7);
         let (reader, mut writer) = UnixStream::pair().expect("worker stream");
-        let input = WorkerInput::<String>::spawn(reader, worker).expect("input reader");
+        let input = WorkerInput::<()>::spawn(reader, worker).expect("input reader");
 
         write_frame(
             &mut writer,
-            &WorkerInputFrame::request(11, worker, None, "active".to_string()),
+            &WorkerInputFrame::request(11, worker, None, ()),
         )
         .expect("request");
         let request = input
@@ -694,7 +689,7 @@ mod tests {
 
         write_frame(
             &mut writer,
-            &WorkerInputFrame::<String>::control(10, worker, WorkerControlAction::ClientClosed),
+            &WorkerInputFrame::<()>::control(10, worker, WorkerControlAction::ClientClosed),
         )
         .expect("stale control");
 
@@ -723,11 +718,11 @@ mod tests {
     fn a_host_reply_with_no_call_pending_is_dropped_and_the_reader_survives() {
         let worker = identity(7);
         let (reader, mut writer) = UnixStream::pair().expect("worker stream");
-        let input = WorkerInput::<String>::spawn(reader, worker).expect("input reader");
+        let input = WorkerInput::<()>::spawn(reader, worker).expect("input reader");
 
         write_frame(
             &mut writer,
-            &WorkerInputFrame::request(11, worker, None, "active".to_string()),
+            &WorkerInputFrame::request(11, worker, None, ()),
         )
         .expect("request");
         let request = input
@@ -737,22 +732,22 @@ mod tests {
 
         write_frame(
             &mut writer,
-            &WorkerInputFrame::<String>::host_reply(11, worker, 1, HostDecision::Accepted),
+            &WorkerInputFrame::<()>::host_reply(11, worker, 1, HostDecision::Accepted),
         )
         .expect("unsolicited reply");
         write_frame(
             &mut writer,
-            &WorkerInputFrame::<String>::host_reply(10, worker, 1, HostDecision::Accepted),
+            &WorkerInputFrame::<()>::host_reply(10, worker, 1, HostDecision::Accepted),
         )
         .expect("reply for another request");
         write_frame(
             &mut writer,
-            &WorkerInputFrame::<String>::host_reply(11, identity(8), 1, HostDecision::Accepted),
+            &WorkerInputFrame::<()>::host_reply(11, identity(8), 1, HostDecision::Accepted),
         )
         .expect("reply for another generation");
         write_frame(
             &mut writer,
-            &WorkerInputFrame::<String>::control(11, worker, WorkerControlAction::ClientClosed),
+            &WorkerInputFrame::<()>::control(11, worker, WorkerControlAction::ClientClosed),
         )
         .expect("control after the replies");
         wait_until(|| request.control().is_client_closed());
@@ -770,11 +765,11 @@ mod tests {
     fn wrong_generation_and_active_eof_fail_closed() {
         let worker = identity(7);
         let (reader, mut writer) = UnixStream::pair().expect("worker stream");
-        let input = WorkerInput::<String>::spawn(reader, worker).expect("input reader");
+        let input = WorkerInput::<()>::spawn(reader, worker).expect("input reader");
 
         write_frame(
             &mut writer,
-            &WorkerInputFrame::request(11, worker, None, "active".to_string()),
+            &WorkerInputFrame::request(11, worker, None, ()),
         )
         .expect("request");
         let request = input
@@ -783,7 +778,7 @@ mod tests {
             .expect("request");
         write_frame(
             &mut writer,
-            &WorkerInputFrame::<String>::control(11, identity(8), WorkerControlAction::HostAbort),
+            &WorkerInputFrame::<()>::control(11, identity(8), WorkerControlAction::HostAbort),
         )
         .expect("wrong generation");
 
@@ -798,10 +793,10 @@ mod tests {
         input.join().expect("join reader");
 
         let (reader, mut writer) = UnixStream::pair().expect("worker stream");
-        let input = WorkerInput::<String>::spawn(reader, worker).expect("input reader");
+        let input = WorkerInput::<()>::spawn(reader, worker).expect("input reader");
         write_frame(
             &mut writer,
-            &WorkerInputFrame::request(12, worker, None, "active".to_string()),
+            &WorkerInputFrame::request(12, worker, None, ()),
         )
         .expect("request");
         let request = input
@@ -822,11 +817,11 @@ mod tests {
     fn malformed_input_cancels_the_active_request() {
         let worker = identity(7);
         let (reader, mut writer) = UnixStream::pair().expect("worker stream");
-        let input = WorkerInput::<String>::spawn(reader, worker).expect("input reader");
+        let input = WorkerInput::<()>::spawn(reader, worker).expect("input reader");
 
         write_frame(
             &mut writer,
-            &WorkerInputFrame::request(11, worker, None, "active".to_string()),
+            &WorkerInputFrame::request(11, worker, None, ()),
         )
         .expect("request");
         let request = input
@@ -850,11 +845,11 @@ mod tests {
     fn completion_is_required_before_the_next_request() {
         let worker = identity(7);
         let (reader, mut writer) = UnixStream::pair().expect("worker stream");
-        let input = WorkerInput::<String>::spawn(reader, worker).expect("input reader");
+        let input = WorkerInput::<()>::spawn(reader, worker).expect("input reader");
 
         write_frame(
             &mut writer,
-            &WorkerInputFrame::request(11, worker, None, "first".to_string()),
+            &WorkerInputFrame::request(11, worker, None, ()),
         )
         .expect("first request");
         let first = input
@@ -867,7 +862,7 @@ mod tests {
 
         write_frame(
             &mut writer,
-            &WorkerInputFrame::request(12, worker, None, "second".to_string()),
+            &WorkerInputFrame::request(12, worker, None, ()),
         )
         .expect("second request");
         let second = input
@@ -888,11 +883,11 @@ mod tests {
     fn matching_control_after_completion_is_absorbed_before_next_request() {
         let worker = identity(7);
         let (reader, mut writer) = UnixStream::pair().expect("worker stream");
-        let input = WorkerInput::<String>::spawn(reader, worker).expect("input reader");
+        let input = WorkerInput::<()>::spawn(reader, worker).expect("input reader");
 
         write_frame(
             &mut writer,
-            &WorkerInputFrame::request(11, worker, None, "first".to_string()),
+            &WorkerInputFrame::request(11, worker, None, ()),
         )
         .expect("first request");
         let first = input
@@ -904,12 +899,12 @@ mod tests {
             .expect("complete first");
         write_frame(
             &mut writer,
-            &WorkerInputFrame::<String>::control(11, worker, WorkerControlAction::ClientClosed),
+            &WorkerInputFrame::<()>::control(11, worker, WorkerControlAction::ClientClosed),
         )
         .expect("late matching control");
         write_frame(
             &mut writer,
-            &WorkerInputFrame::request(12, worker, None, "second".to_string()),
+            &WorkerInputFrame::request(12, worker, None, ()),
         )
         .expect("second request");
 
@@ -934,9 +929,9 @@ mod tests {
     fn an_older_trace_revision_is_ignored_after_a_newer_one_is_taken() {
         let worker = identity(7);
         let (reader, mut writer) = UnixStream::pair().expect("worker stream");
-        let input = WorkerInput::<String>::spawn(reader, worker).expect("input reader");
+        let input = WorkerInput::<()>::spawn(reader, worker).expect("input reader");
 
-        let configure = |revision: u64, include: &str| WorkerInputFrame::<String>::ConfigureTrace {
+        let configure = |revision: u64, include: &str| WorkerInputFrame::<()>::ConfigureTrace {
             revision,
             identity: worker,
             include: vec![include.to_string()],
@@ -946,7 +941,7 @@ mod tests {
         let barrier = |writer: &mut UnixStream, request_id: u64| {
             write_frame(
                 writer,
-                &WorkerInputFrame::request(request_id, worker, None, "sync".to_string()),
+                &WorkerInputFrame::request(request_id, worker, None, ()),
             )
             .expect("barrier request");
             let request = input.next_request().expect("read").expect("request");
@@ -994,12 +989,12 @@ mod tests {
         let worker = identity(7);
         let (reader, mut writer) = UnixStream::pair().expect("worker stream");
         let mut control_writer = writer.try_clone().expect("control writer");
-        let input = WorkerInput::<String>::spawn(reader, worker).expect("input reader");
+        let input = WorkerInput::<()>::spawn(reader, worker).expect("input reader");
         let barrier = Arc::new(std::sync::Barrier::new(2));
 
         write_frame(
             &mut writer,
-            &WorkerInputFrame::request(11, worker, None, "first".to_string()),
+            &WorkerInputFrame::request(11, worker, None, ()),
         )
         .expect("first request");
         let first = input
@@ -1011,7 +1006,7 @@ mod tests {
             control_barrier.wait();
             write_frame(
                 &mut control_writer,
-                &WorkerInputFrame::<String>::control(11, worker, WorkerControlAction::HostAbort),
+                &WorkerInputFrame::<()>::control(11, worker, WorkerControlAction::HostAbort),
             )
             .expect("racing control");
         });
@@ -1023,7 +1018,7 @@ mod tests {
         control.join().expect("control writer");
         write_frame(
             &mut writer,
-            &WorkerInputFrame::request(12, worker, None, "second".to_string()),
+            &WorkerInputFrame::request(12, worker, None, ()),
         )
         .expect("second request");
 
@@ -1045,11 +1040,11 @@ mod tests {
     fn prior_control_after_next_request_fails_closed_without_applying_action() {
         let worker = identity(7);
         let (reader, mut writer) = UnixStream::pair().expect("worker stream");
-        let input = WorkerInput::<String>::spawn(reader, worker).expect("input reader");
+        let input = WorkerInput::<()>::spawn(reader, worker).expect("input reader");
 
         write_frame(
             &mut writer,
-            &WorkerInputFrame::request(11, worker, None, "first".to_string()),
+            &WorkerInputFrame::request(11, worker, None, ()),
         )
         .expect("first request");
         let first = input
@@ -1061,7 +1056,7 @@ mod tests {
             .expect("complete first");
         write_frame(
             &mut writer,
-            &WorkerInputFrame::request(12, worker, None, "second".to_string()),
+            &WorkerInputFrame::request(12, worker, None, ()),
         )
         .expect("second request");
         let second = input
@@ -1070,7 +1065,7 @@ mod tests {
             .expect("second request");
         write_frame(
             &mut writer,
-            &WorkerInputFrame::<String>::control(11, worker, WorkerControlAction::ClientClosed),
+            &WorkerInputFrame::<()>::control(11, worker, WorkerControlAction::ClientClosed),
         )
         .expect("stale prior control");
 

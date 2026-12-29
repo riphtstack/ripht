@@ -709,9 +709,8 @@ async fn a_host_request_without_a_port_is_refused_as_not_supported() {
     let mut host_frames = &written[script.len()..];
     let mut replies = Vec::new();
 
-    while let Some(frame) =
-        ripht_php_protocol::read_frame::<WorkerInputFrame<serde_json::Value>>(&mut host_frames)
-            .expect("a frame the host wrote")
+    while let Some(frame) = ripht_php_protocol::read_frame::<WorkerInputFrame<()>>(&mut host_frames)
+        .expect("a frame the host wrote")
     {
         if let WorkerInputFrame::HostReply {
             call_id, decision, ..

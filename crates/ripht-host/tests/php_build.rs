@@ -578,7 +578,7 @@ fn a_published_build_starts_its_own_worker_and_stays_leased() {
     runtime.block_on(async {
         let host = within_deadline(
             "the worker handshake",
-            HostRuntime::<serde_json::Value, serde_json::Value>::start(
+            HostRuntime::<serde_json::Value, ()>::start(
                 PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
                     .process_model(ProcessModel::Exec)
                     .startup_timeout(Duration::from_secs(20))

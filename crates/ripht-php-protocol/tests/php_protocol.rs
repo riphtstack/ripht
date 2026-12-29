@@ -17,7 +17,7 @@ fn identity() -> WorkerIdentity {
 
 #[test]
 fn request_and_report_frames_round_trip_through_one_contract() {
-    let request = WorkerInputFrame::request(11, identity(), None, "payload".to_string());
+    let request = WorkerInputFrame::request(11, identity(), None, ());
     let report = WorkerResponseFrame::RequestDone {
         request_id: 11,
         identity: identity(),
@@ -29,7 +29,7 @@ fn request_and_report_frames_round_trip_through_one_contract() {
     write_frame(&mut bytes, &report).expect("write report");
 
     let mut input = bytes.as_slice();
-    let decoded_request = read_frame::<WorkerInputFrame<String>>(&mut input)
+    let decoded_request = read_frame::<WorkerInputFrame<()>>(&mut input)
         .expect("read request")
         .expect("request frame");
     let decoded_report = read_frame::<WorkerResponseFrame>(&mut input)

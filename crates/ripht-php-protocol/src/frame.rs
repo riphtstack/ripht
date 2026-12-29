@@ -273,8 +273,6 @@ pub trait FrameBytes {
 }
 
 impl FrameBytes for () {}
-impl FrameBytes for String {}
-impl FrameBytes for serde_json::Value {}
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 /// Exact identity of one process generation in a fixed worker slot.
@@ -2044,7 +2042,7 @@ mod trace_frame_tests {
     /// `ConfigureTrace` is worker-scoped, so it has no request to name.
     #[test]
     fn configure_carries_no_request_id() {
-        let configure = WorkerInputFrame::<String>::ConfigureTrace {
+        let configure = WorkerInputFrame::<()>::ConfigureTrace {
             revision: 3,
             identity: identity(),
             include: vec!["App\\*".to_string()],
@@ -2056,7 +2054,7 @@ mod trace_frame_tests {
         assert_eq!(configure.identity(), identity());
 
         let encoded = serde_json::to_vec(&configure).expect("encode");
-        let decoded: WorkerInputFrame<String> = serde_json::from_slice(&encoded).expect("decode");
+        let decoded: WorkerInputFrame<()> = serde_json::from_slice(&encoded).expect("decode");
         assert_eq!(decoded.request_id(), None);
     }
 
@@ -2482,7 +2480,7 @@ mod tests {
     #[test]
     fn a_host_reply_frame_has_a_fixed_wire_shape() {
         let identity = identity();
-        let frame = WorkerInputFrame::<String>::host_reply(
+        let frame = WorkerInputFrame::<()>::host_reply(
             9,
             identity,
             41,
@@ -2510,7 +2508,7 @@ mod tests {
     fn input_frame_kinds_are_the_wire_tags() {
         let identity = identity();
         let frames = [
-            WorkerInputFrame::request(9, identity, None, String::new()),
+            WorkerInputFrame::request(9, identity, None, ()),
             WorkerInputFrame::ConfigureTrace {
                 revision: 1,
                 identity,
@@ -2571,24 +2569,18 @@ mod tests {
     #[test]
     fn input_frames_distinguish_requests_from_controls() {
         let identity = identity();
-        let request = WorkerInputFrame::request(
-            9,
-            identity,
-            Some(Duration::from_millis(25)),
-            "payload".to_string(),
-        );
-        let control =
-            WorkerInputFrame::<String>::control(9, identity, WorkerControlAction::HostAbort);
+        let request = WorkerInputFrame::request(9, identity, Some(Duration::from_millis(25)), ());
+        let control = WorkerInputFrame::<()>::control(9, identity, WorkerControlAction::HostAbort);
         let mut bytes = Vec::new();
 
         write_frame(&mut bytes, &request).expect("write request");
         write_frame(&mut bytes, &control).expect("write control");
 
         let mut bytes = bytes.as_slice();
-        let request = read_frame::<WorkerInputFrame<String>>(&mut bytes)
+        let request = read_frame::<WorkerInputFrame<()>>(&mut bytes)
             .expect("read request")
             .expect("request");
-        let control = read_frame::<WorkerInputFrame<String>>(&mut bytes)
+        let control = read_frame::<WorkerInputFrame<()>>(&mut bytes)
             .expect("read control")
             .expect("control");
 
@@ -2597,9 +2589,8 @@ mod tests {
             WorkerInputFrame::Request {
                 request_id: 9,
                 deadline_remaining_ns: Some(25_000_000),
-                payload,
                 ..
-            } if payload == "payload"
+            }
         ));
         assert!(matches!(
             control,

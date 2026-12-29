@@ -517,17 +517,26 @@ impl PhpExecutionReport {
 /// # Examples
 ///
 /// ```
-/// use ripht_host::{DynamicRequest, PhpResponseEvent, RuntimeAdapter, RuntimeError};
+/// use ripht_host::{
+///     DynamicRequest, FrameBytes, PhpResponseEvent, RuntimeAdapter, RuntimeError,
+/// };
+///
+/// #[derive(serde::Serialize)]
+/// struct Page {
+///     path: String,
+/// }
+///
+/// impl FrameBytes for Page {}
 ///
 /// #[derive(Default)]
 /// struct Collect(Vec<u8>);
 ///
 /// impl RuntimeAdapter<DynamicRequest> for Collect {
-///     type Payload = serde_json::Value;
+///     type Payload = Page;
 ///     type Response = Vec<u8>;
 ///
 ///     fn project(&mut self, req: DynamicRequest) -> Result<Self::Payload, RuntimeError> {
-///         Ok(serde_json::json!({ "path": req.path }))
+///         Ok(Page { path: req.path })
 ///     }
 ///     fn emit(&mut self, event: &PhpResponseEvent) -> Result<(), RuntimeError> {
 ///         if let PhpResponseEvent::Body { bytes } = event {
