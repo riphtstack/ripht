@@ -26,6 +26,12 @@ mod smoke_worker;
 
 use smoke_worker::smoke_worker;
 
+/// How long a pool waits for a worker that hangs. No passing test waits for it.
+const HANG: Duration = Duration::from_secs(30);
+
+/// No passing test reaches it, and what it rules out takes [`HANG`] or more.
+const LIMIT: Duration = Duration::from_secs(10);
+
 #[derive(Clone, Serialize)]
 struct TestInit {
     application: String,
@@ -83,45 +89,14 @@ fn host_call_command(marker: &Path) -> WorkerCommand {
     smoke_worker("host-call", marker)
 }
 
-/// A grace long enough that the request which asks to drain finishes inside it;
-/// a drain from PHP uses the pool's grace as its soft deadline.
-fn drain_config() -> PoolConfig {
-    PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
-        .queue(NonZeroU32::MIN)
-        .max_requests(NonZeroU32::new(10).expect("request limit"))
-        .request_timeout(Duration::from_secs(5))
-        .startup_timeout(Duration::from_secs(5))
-        .shutdown_grace(Duration::from_secs(5))
-        .process_model(ProcessModel::Exec)
-        .build()
-        .expect("pool config")
-}
-
-/// A pool with no shutdown grace: a drain from PHP is an immediate cancel.
-fn zero_grace_config() -> PoolConfig {
-    PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
-        .queue(NonZeroU32::MIN)
-        .max_requests(NonZeroU32::new(10).expect("request limit"))
-        .request_timeout(Duration::from_secs(30))
-        .startup_timeout(Duration::from_secs(5))
-        .shutdown_grace(Duration::ZERO)
-        .process_model(ProcessModel::Exec)
-        .build()
-        .expect("pool config")
-}
-
-/// The flood's request timeout is 1 second. A flood that outlives ten times that
-/// is not bounded by its deadline; the bound leaves room for a loaded machine.
-const FLOOD_CEILING: Duration = Duration::from_secs(10);
-
-/// Two workers, so one request can flood while another is served, and a
-/// request timeout short enough to end the flood inside a test.
+/// Two workers, so one request can flood while another is served, and a request
+/// timeout short enough to end the flood inside a test.
 fn flood_config() -> PoolConfig {
     PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::new(2).expect("two workers")))
         .queue(NonZeroU32::new(2).expect("queue"))
         .max_requests(NonZeroU32::new(10).expect("request limit"))
-        .request_timeout(Duration::from_secs(1))
-        .startup_timeout(Duration::from_secs(5))
+        .request_timeout(Duration::from_secs(3))
+        .startup_timeout(HANG)
         .shutdown_grace(Duration::from_millis(50))
         .process_model(ProcessModel::Exec)
         .build()
@@ -129,12 +104,16 @@ fn flood_config() -> PoolConfig {
 }
 
 fn config() -> PoolConfig {
+    config_with_grace(Duration::from_millis(50))
+}
+
+fn config_with_grace(grace: Duration) -> PoolConfig {
     PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
         .queue(NonZeroU32::MIN)
         .max_requests(NonZeroU32::new(10).expect("request limit"))
-        .request_timeout(Duration::from_secs(1))
-        .startup_timeout(Duration::from_secs(5))
-        .shutdown_grace(Duration::from_millis(50))
+        .request_timeout(HANG)
+        .startup_timeout(HANG)
+        .shutdown_grace(grace)
         .process_model(ProcessModel::Exec)
         .build()
         .expect("pool config")
@@ -256,7 +235,7 @@ async fn canceled_startup_reaps_ready_and_booting_workers_before_returning() {
     )
     .start_with_cancellation(canceled);
     let interrupt = async {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(LIMIT, async {
             while marker_pids(&marker).len() < 2 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -304,7 +283,7 @@ async fn control_stops_listener_and_reaps_workers() {
     assert!(transformed.load(std::sync::atomic::Ordering::SeqCst));
     assert!(matches!(
         tokio::time::timeout(
-            Duration::from_secs(1),
+            LIMIT,
             server
                 .take_startup_facts()
                 .expect("startup facts")
@@ -318,7 +297,7 @@ async fn control_stops_listener_and_reaps_workers() {
         .request_shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
         .expect("shutdown request");
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(LIMIT, async {
         loop {
             if !accepts_connections(address).await {
                 break;
@@ -345,7 +324,8 @@ async fn a_php_drain_request_stops_the_listener_and_reaps_the_workers() {
     let marker = temp.path().join("pids");
     let server = ServerBuilder::new(
         "127.0.0.1:0".parse().expect("listener address"),
-        drain_config(),
+        // A drain from PHP waits this long for the request that asked for it.
+        config_with_grace(HANG),
         vec![host_request_command(&marker)],
         init(),
         resolver(&temp),
@@ -357,7 +337,6 @@ async fn a_php_drain_request_stops_the_listener_and_reaps_the_workers() {
     .expect("running server");
     let address = server.local_address();
     let control = server.control();
-    let started = std::time::Instant::now();
 
     let (status, body) = http_get(address, "/host-request/drain-twice").await;
 
@@ -367,12 +346,8 @@ async fn a_php_drain_request_stops_the_listener_and_reaps_the_workers() {
         [HostDecision::Accepted, HostDecision::Accepted],
         "the repeat returns the first outcome"
     );
-    assert!(
-        started.elapsed() < Duration::from_secs(4),
-        "the drain did not wait out its grace"
-    );
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(LIMIT, async {
         loop {
             if !accepts_connections(address).await {
                 break;
@@ -383,7 +358,7 @@ async fn a_php_drain_request_stops_the_listener_and_reaps_the_workers() {
     .await
     .expect("listener stop deadline");
 
-    let outcome = tokio::time::timeout(Duration::from_secs(5), server.wait())
+    let outcome = tokio::time::timeout(LIMIT, server.wait())
         .await
         .expect("server shutdown deadline")
         .expect("server shutdown");
@@ -405,7 +380,7 @@ async fn a_php_drain_with_zero_grace_cancels_at_once_and_reaps_the_workers() {
     let marker = temp.path().join("pids");
     let server = ServerBuilder::new(
         "127.0.0.1:0".parse().expect("listener address"),
-        zero_grace_config(),
+        config_with_grace(Duration::ZERO),
         vec![host_request_command(&marker)],
         init(),
         resolver(&temp),
@@ -416,19 +391,14 @@ async fn a_php_drain_with_zero_grace_cancels_at_once_and_reaps_the_workers() {
     .await
     .expect("running server");
     let address = server.local_address();
-    let started = std::time::Instant::now();
     let asking = tokio::spawn(http_get_raw(address, "/host-request/drain"));
 
-    let outcome = tokio::time::timeout(Duration::from_secs(5), server.wait())
+    let outcome = tokio::time::timeout(LIMIT, server.wait())
         .await
         .expect("server shutdown deadline")
         .expect("server shutdown");
 
     assert_eq!(outcome.snapshot.phase, ShutdownPhase::Stopped);
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "a zero grace did not wait out the 30 second request timeout"
-    );
 
     let response = asking.await.expect("client task");
 
@@ -460,10 +430,9 @@ async fn a_worker_flooding_host_requests_is_bounded_by_the_request_deadline() {
     .expect("running server");
     let address = server.local_address();
     let control = server.control();
-    let started = std::time::Instant::now();
     let flooded = tokio::spawn(http_get_raw(address, "/host-request/flood"));
 
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(LIMIT, async {
         loop {
             let snapshot = control.snapshot().expect("snapshot while flooding");
 
@@ -500,18 +469,11 @@ async fn a_worker_flooding_host_requests_is_bounded_by_the_request_deadline() {
         ShutdownPhase::Running
     );
 
-    let response = tokio::time::timeout(FLOOD_CEILING, flooded)
-        .await
-        .expect("the flood ends near the request deadline")
-        .expect("client task");
+    let response = flooded.await.expect("client task");
 
     assert!(
         response.starts_with("HTTP/1.1 504 "),
         "the flood ended at the request deadline: {response}"
-    );
-    assert!(
-        started.elapsed() < FLOOD_CEILING,
-        "the flood outlived its 1 second request timeout"
     );
 
     let (status, _) = http_get(address, "/host-request/status").await;
@@ -582,7 +544,7 @@ async fn a_host_call_survives_a_split_read_and_a_client_close_on_one_worker() {
 
     let server = ServerBuilder::new(
         "127.0.0.1:0".parse().expect("listener address"),
-        drain_config(),
+        config(),
         vec![host_call_command(&marker)],
         init(),
         resolver(&temp),
@@ -615,7 +577,7 @@ async fn a_host_call_survives_a_split_read_and_a_client_close_on_one_worker() {
 
     let mut opened = Vec::new();
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(LIMIT, async {
         let mut chunk = [0_u8; 512];
 
         while !opened.windows(10).any(|window| window == b"data: open") {
@@ -629,7 +591,7 @@ async fn a_host_call_survives_a_split_read_and_a_client_close_on_one_worker() {
     .expect("first event deadline");
     drop(stream);
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(LIMIT, async {
         while !dropped.load(std::sync::atomic::Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -677,7 +639,7 @@ async fn a_third_trace_during_a_host_call_ends_the_request() {
 
     let server = ServerBuilder::new(
         "127.0.0.1:0".parse().expect("listener address"),
-        drain_config(),
+        config(),
         vec![host_call_command(&marker)],
         init(),
         resolver(&temp),
@@ -689,16 +651,11 @@ async fn a_third_trace_during_a_host_call_ends_the_request() {
     .await
     .expect("running server");
     let control = server.control();
-    let started = std::time::Instant::now();
     let response = http_get_raw(server.local_address(), "/host-call/traces").await;
 
     assert!(
         response.starts_with("HTTP/1.1 502 "),
         "the request ended as a protocol failure: {response}"
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(4),
-        "the request did not wait out its deadline"
     );
 
     control
@@ -748,7 +705,7 @@ async fn stopped_host_aborts_a_stalled_http_connection() {
         .write_all(b"GET /stall HTTP/1.1\r\nHost: localhost\r\n\r\n")
         .await
         .expect("request write");
-    tokio::time::timeout(Duration::from_secs(1), request_started.notified())
+    tokio::time::timeout(LIMIT, request_started.notified())
         .await
         .expect("request start deadline");
 
@@ -756,7 +713,7 @@ async fn stopped_host_aborts_a_stalled_http_connection() {
         .request_shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
         .expect("shutdown request");
-    let outcome = tokio::time::timeout(Duration::from_secs(1), server.wait())
+    let outcome = tokio::time::timeout(LIMIT, server.wait())
         .await
         .expect("server shutdown deadline")
         .expect("server shutdown");
@@ -1136,7 +1093,7 @@ async fn http_get(address: std::net::SocketAddr, path: &str) -> (StatusCode, Str
 
     let mut response = Vec::new();
 
-    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+    tokio::time::timeout(LIMIT, stream.read_to_end(&mut response))
         .await
         .expect("response deadline")
         .expect("response read");
@@ -1168,7 +1125,7 @@ async fn http_get_raw(address: std::net::SocketAddr, path: &str) -> String {
         .expect("request write");
 
     let mut response = Vec::new();
-    let read = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+    let read = tokio::time::timeout(LIMIT, stream.read_to_end(&mut response))
         .await
         .expect("response deadline");
 
@@ -1194,7 +1151,7 @@ fn assert_all_reaped(marker: &Path) {
 }
 
 async fn wait_until_all_reaped(marker: &Path) {
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(LIMIT, async {
         loop {
             let pids = marker_pids(marker);
             if pids.into_iter().all(|pid| !process_exists(pid)) {
