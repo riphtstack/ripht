@@ -44,4 +44,4 @@ echo json_encode([
     'test' => $test,
     'headers_list' => headers_list(),
     'http_response_code' => http_response_code(),
-], JSON_PRETTY_PRINT);
+], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR);

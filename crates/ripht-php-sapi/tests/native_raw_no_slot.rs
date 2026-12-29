@@ -35,9 +35,7 @@ unsafe extern "C" fn zif_raw_unbound(
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
-        native::invoke(execute_data, return_value, PhpValue::Null, |_| {
-            Ok(PhpValue::Null)
-        })
+        native::invoke(execute_data, return_value, |_| Ok(PhpValue::Null))
     };
 }
 

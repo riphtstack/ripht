@@ -28,6 +28,13 @@ static ONE_STRING: [ArgInfo; 2] = [
     ArgInfo::required(c"suffix".as_ptr(), NativeType::String),
 ];
 
+static OBJECTS_AND_ARRAY: [ArgInfo; 4] = [
+    ArgInfo::return_type(NativeType::String, 2),
+    ArgInfo::required(c"subject".as_ptr(), NativeType::Object),
+    ArgInfo::nullable(c"items".as_ptr(), NativeType::Array, true),
+    ArgInfo::nullable(c"parent".as_ptr(), NativeType::Object, true),
+];
+
 static CLASSIC_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 /// How often the closure of `owned_typed` ran.
@@ -43,9 +50,7 @@ unsafe extern "C" fn zif_owned_classic(
 
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
-        native::invoke(execute_data, return_value, PhpValue::Null, |_| {
-            Ok(PhpValue::Int(7))
-        })
+        native::invoke(execute_data, return_value, |_| Ok(PhpValue::Int(7)))
     };
 }
 
@@ -70,7 +75,8 @@ fn owned_functions(beta_calls: Arc<AtomicUsize>) -> Vec<OwnedFunction> {
 
     // SAFETY: every table is a static whose row 0 comes from
     // `ArgInfo::return_type` and whose later rows come from
-    // `ArgInfo::required` with static C-string literal names.
+    // `ArgInfo::required` or `ArgInfo::nullable` with static C-string
+    // literal names.
     unsafe {
         vec![
             OwnedFunction::new(c"owned_alpha", &NO_ARGS, 0, move |_| {
@@ -105,6 +111,10 @@ fn owned_functions(beta_calls: Arc<AtomicUsize>) -> Vec<OwnedFunction> {
                 Ok(PhpValue::from(format!("{prefix}{suffix}")))
             })
             .expect("owned_typed builds"),
+            OwnedFunction::new(c"owned_shapes", &OBJECTS_AND_ARRAY, 3, |_| {
+                Ok(PhpValue::from("ran"))
+            })
+            .expect("owned_shapes builds"),
         ]
     }
 }
@@ -245,6 +255,55 @@ fn a_wrong_argument_never_reaches_the_closure() {
     assert_eq!(TYPED_CALLS.load(Ordering::Relaxed), before);
 }
 
+fn objects_and_arrays_are_checked() {
+    let value = run(r#"
+        $answers = [];
+        foreach ([
+            [new stdClass, null], [new stdClass, []], [null, null], [5, null], [new stdClass, 5],
+            [new stdClass, null, null], [new stdClass, null, new stdClass], [new stdClass, null, 5],
+        ] as $arguments) {
+            try {
+                $answers[] = owned_shapes(...$arguments);
+            } catch (TypeError $error) {
+                $answers[] = $error->getMessage();
+            }
+        }
+        echo json_encode($answers);
+    "#);
+
+    assert_eq!(
+        value,
+        serde_json::json!([
+            "ran",
+            "ran",
+            "owned_shapes(): Argument #1 ($subject) must be of type object, null given",
+            "owned_shapes(): Argument #1 ($subject) must be of type object, int given",
+            "owned_shapes(): Argument #2 ($items) must be of type ?array, int given",
+            "ran",
+            "ran",
+            "owned_shapes(): Argument #3 ($parent) must be of type ?object, int given",
+        ])
+    );
+}
+
+/// Converting an object releases it, so its destructor runs during the check.
+fn a_destructor_that_throws_ends_the_call() {
+    let before = TYPED_CALLS.load(Ordering::Relaxed);
+    let value = run(r#"
+        try {
+            owned_typed(new class {
+                public function __toString(): string { return 'x'; }
+                public function __destruct() { throw new LogicException('released'); }
+            });
+        } catch (LogicException $error) {
+            echo json_encode($error->getMessage());
+        }
+    "#);
+
+    assert_eq!(value, "released");
+    assert_eq!(TYPED_CALLS.load(Ordering::Relaxed), before);
+}
+
 fn the_calling_file_decides_which_scalars_are_converted() {
     let value = run(r#"
         $strict = tempnam(sys_get_temp_dir(), 'strict');
@@ -315,6 +374,8 @@ fn owned_natives_run_their_own_closures() {
     a_panic_is_contained_and_the_closure_stays_registered();
     an_error_from_a_closure_reads_as_a_php_exception();
     a_wrong_argument_never_reaches_the_closure();
+    objects_and_arrays_are_checked();
+    a_destructor_that_throws_ends_the_call();
     the_calling_file_decides_which_scalars_are_converted();
     first_class_callables_and_named_arguments_reach_the_closure();
     a_classic_native_keeps_its_own_handler();

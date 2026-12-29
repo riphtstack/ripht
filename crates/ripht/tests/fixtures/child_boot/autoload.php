@@ -104,7 +104,7 @@ final class Entry
 
         return [
             'exit' => $reaped['exit'] ?? $reaped,
-            'reply' => $reply === null ? null : json_decode($reply, true),
+            'reply' => $reply === null ? null : json_decode($reply, true, flags: JSON_THROW_ON_ERROR),
         ];
     }
 

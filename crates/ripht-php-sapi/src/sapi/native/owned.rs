@@ -2,8 +2,7 @@
 //!
 //! Each [`OwnedFunction`] registers behind a shared C trampoline that reads
 //! the closure pointer from PHP's per-function reserved slot and dispatches
-//! through [`invoke_throwing`](super::invoke_throwing) with full panic and
-//! bailout containment.
+//! through [`invoke`](super::invoke) with full panic and bailout containment.
 
 use std::ffi::CStr;
 use std::fmt;
@@ -13,7 +12,7 @@ use std::sync::Arc;
 
 use super::{
     ArgInfo, Call, Function, PhpException, PhpResult, PhpValue, ReturnValue,
-    ffi, invoke_throwing,
+    ffi, invoke,
 };
 use crate::SapiError;
 use crate::sapi::forget_panic_or_else;
@@ -71,8 +70,8 @@ impl OwnedFunction {
     /// by `num_args` parameter rows.
     ///
     /// PHP checks the arguments before `handler` runs, as it does for its own
-    /// functions: a wrong number throws `ArgumentCountError`, a wrong scalar or
-    /// array throws `TypeError`, and the calling file's `strict_types` decides
+    /// functions: a wrong number throws `ArgumentCountError`, a wrong type
+    /// throws `TypeError`, and the calling file's `strict_types` decides
     /// which scalars are converted. A call that fails the check never reaches
     /// `handler`. PHP code a conversion runs, such as an object's
     /// `__toString()`, cannot switch fibers: `Fiber::start()`, `suspend()`,
@@ -339,7 +338,7 @@ unsafe extern "C" fn ripht_owned_dispatch(
     // SAFETY: PHP supplies both pointers for the active invocation, and neither
     // the closure nor the refusal retains them.
     let _ = unsafe {
-        invoke_throwing(execute_data, return_value, |call| match closure {
+        invoke(execute_data, return_value, |call| match closure {
             Some(closure) => closure(call),
             None => {
                 Err(PhpException::error("native function has no bound handler"))

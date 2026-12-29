@@ -168,6 +168,8 @@ fn typed_functions_reflect_and_execute_their_rust_signatures()
     );
     let fatal = app.get("/?fatal=1").send()?;
     assert_ne!(fatal.exit_status(), 0);
+    let fatal = String::from_utf8(fatal.into_body())?;
+    assert!(!fatal.contains("unreachable"), "{fatal}");
     assert_eq!(app.clone().get("/").send()?.body(), body);
     let runtime = ripht::app::RuntimeIdentity::new(
         ripht_php_sapi::PHP_VERSION,

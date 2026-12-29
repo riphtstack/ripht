@@ -19,4 +19,4 @@ echo json_encode([
     'global_argv' => $globalArgv,
     'global_argc' => $globalArgc,
     'cwd' => getcwd(),
-], JSON_PRETTY_PRINT);
+], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR);

@@ -29,7 +29,7 @@ unsafe extern "C" fn zif_owned_preload_classic(
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
-        native::invoke(execute_data, return_value, PhpValue::Null, |_| {
+        native::invoke(execute_data, return_value, |_| {
             Ok(PhpValue::from("classic"))
         })
     };

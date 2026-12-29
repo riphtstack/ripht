@@ -120,7 +120,7 @@ function actions(string $class): array
 {
     $actions = [];
 
-    foreach ((new ReflectionClass($class))->getMethods(ReflectionMethod::IS_PUBLIC) as $method) {
+    foreach (new ReflectionClass($class)->getMethods(ReflectionMethod::IS_PUBLIC) as $method) {
         if ($method->isStatic() || $method->isConstructor()) {
             continue;
         }
@@ -140,7 +140,7 @@ function actions(string $class): array
  */
 function send(array $body): void
 {
-    echo json_encode($body, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES), "\n";
+    echo json_encode($body, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR), "\n";
 }
 
 /**
@@ -173,7 +173,7 @@ if (! in_array($action, actions($class), true)) {
     ]);
 }
 
-$required = (new ReflectionMethod($class, $action))->getNumberOfRequiredParameters();
+$required = new ReflectionMethod($class, $action)->getNumberOfRequiredParameters();
 
 if (count($arguments) < $required) {
     fail(400, 'that action needs more path segments than the URL supplied', [

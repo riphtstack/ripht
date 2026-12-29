@@ -105,7 +105,7 @@ unsafe extern "C" fn zif_ripht_state_label(
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
-        native::invoke(execute_data, return_value, PhpValue::Null, |call| {
+        native::invoke(execute_data, return_value, |call| {
             call.ensure_arg_count(0)?;
 
             Ok(PhpValue::string(
@@ -122,7 +122,7 @@ unsafe extern "C" fn zif_ripht_state_unrelated(
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
-        native::invoke(execute_data, return_value, PhpValue::Null, |call| {
+        native::invoke(execute_data, return_value, |call| {
             call.ensure_arg_count(0)?;
 
             Ok(PhpValue::string(
@@ -145,7 +145,7 @@ unsafe extern "C" fn zif_ripht_state_drops(
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
-        native::invoke(execute_data, return_value, PhpValue::Null, |call| {
+        native::invoke(execute_data, return_value, |call| {
             call.ensure_arg_count(0)?;
 
             Ok(PhpValue::from(
@@ -162,19 +162,14 @@ unsafe extern "C" fn zif_ripht_state_panic(
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
-        native::invoke(
-            execute_data,
-            return_value,
-            PhpValue::string("panicked"),
-            |call| {
-                call.ensure_arg_count(0)?;
-                let label = call
-                    .request_state::<Marker>()
-                    .map(|marker| marker.label);
+        native::invoke(execute_data, return_value, |call| {
+            call.ensure_arg_count(0)?;
+            let label = call
+                .request_state::<Marker>()
+                .map(|marker| marker.label);
 
-                panic!("native panic while holding state {label:?}");
-            },
-        )
+            panic!("native panic while holding state {label:?}");
+        })
     };
 }
 
@@ -184,7 +179,7 @@ unsafe extern "C" fn zif_ripht_time_remaining_us(
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
-        native::invoke(execute_data, return_value, PhpValue::Null, |call| {
+        native::invoke(execute_data, return_value, |call| {
             call.ensure_arg_count(0)?;
 
             let microseconds = call
@@ -204,7 +199,7 @@ unsafe extern "C" fn zif_ripht_time_park(
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
-        native::invoke(execute_data, return_value, PhpValue::Null, |call| {
+        native::invoke(execute_data, return_value, |call| {
             call.ensure_arg_count(1)?;
 
             let requested = Duration::from_millis(
@@ -360,7 +355,7 @@ fn state_visible_and_dropped_with_the_request() {
         body["label_after_panic"], "alpha",
         "a contained native panic leaves the state readable"
     );
-    assert_eq!(body["panic"], "panicked");
+    assert_eq!(body["panic"], "native function panicked");
     assert_eq!(MARKER_DROPS.load(Ordering::SeqCst), 1);
 
     let (body, report) = run(

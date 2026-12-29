@@ -738,7 +738,7 @@ pub mod advanced {
                 ArgInfo, Call, Callback, Class, Function, NativeError, NativeResult, NativeType,
                 OwnedClass, OwnedFunction, PhpKey, PhpResult, Registrations, ReturnValue, ZvalRef,
                 builtin_function_names, class_name_problem, configure_startup, invoke,
-                invoke_throwing, is_class_declared,
+                is_class_declared,
             };
         }
     }

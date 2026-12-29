@@ -12,7 +12,7 @@ require __DIR__ . '/frames.php';
 $run = ripht_process_run();
 
 if (($run['ok'] ?? false) !== true) {
-    echo json_encode(['run' => $run]);
+    echo json_encode(['run' => $run], JSON_THROW_ON_ERROR);
 
     return;
 }
@@ -24,7 +24,7 @@ $reply = readFrame($run['handle']);
 
 pcntl_waitpid($run['pid'], $status);
 
-$reply = $reply === null ? null : json_decode($reply, true);
+$reply = $reply === null ? null : json_decode($reply, true, flags: JSON_THROW_ON_ERROR);
 
 echo json_encode([
     'run' => ['ok' => true],
@@ -32,4 +32,4 @@ echo json_encode([
     'reply' => $reply,
     'child_exit' => pcntl_wexitstatus($status),
     'variables_of_the_child_only' => array_values(array_diff($reply['variables'] ?? [], array_keys(getenv()))),
-]);
+], JSON_THROW_ON_ERROR);

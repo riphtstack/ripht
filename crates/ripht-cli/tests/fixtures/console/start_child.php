@@ -21,5 +21,5 @@ pcntl_waitpid($run['pid'], $status);
 
 echo json_encode([
     'child_exit' => pcntl_wexitstatus($status),
-    'reply' => $reply === null ? null : json_decode($reply, true),
+    'reply' => $reply === null ? null : json_decode($reply, true, flags: JSON_THROW_ON_ERROR),
 ], JSON_THROW_ON_ERROR);

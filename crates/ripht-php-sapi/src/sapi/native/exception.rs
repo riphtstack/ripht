@@ -1,7 +1,7 @@
 //! PHP exceptions thrown from native Rust handlers.
 //!
-//! Handlers wrapped with [`invoke_throwing`](super::invoke_throwing) and the
-//! closures of an [`OwnedFunction`](super::OwnedFunction) return
+//! Handlers wrapped with [`invoke`](super::invoke) and the closures of an
+//! [`OwnedFunction`](super::OwnedFunction) return
 //! [`PhpResult<PhpValue>`](PhpResult). Returning `Err(PhpException::...)`
 //! throws the matching PHP exception so PHP callers see standard error
 //! messages:
@@ -17,7 +17,7 @@
 //!
 //! If an exception is already pending when the handler returns, PHP chains it
 //! as `$e->getPrevious()`. Nothing replaces an in-flight `exit()` unwind; when
-//! that happens, [`PhpException::raised`] returns `false`.
+//! that happens, [`PhpException::is_raised`] returns `false`.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -26,8 +26,7 @@ use std::os::raw::{c_char, c_int};
 use super::{Call, NativeError, ffi};
 
 /// Result alias for native Rust handlers that throw PHP exceptions, from an
-/// [`OwnedFunction`](super::OwnedFunction) or via
-/// [`invoke_throwing`](super::invoke_throwing).
+/// [`OwnedFunction`](super::OwnedFunction) or via [`invoke`](super::invoke).
 pub type PhpResult<T> = Result<T, PhpException>;
 
 /// A PHP exception to throw from a native Rust function or method.
@@ -244,10 +243,9 @@ impl PhpException {
     /// Throws this exception into the active native call and records what
     /// reached PHP.
     ///
-    /// `Call` exists only while [`invoke_throwing`](super::invoke_throwing)
-    /// holds the callback's engine entry, so the native's own frame is
-    /// `EG(current_execute_data)`, which is what the `ripht_throw_*` shims
-    /// require.
+    /// `Call` exists only while [`invoke`](super::invoke) holds the callback's
+    /// engine entry, so the native's own frame is `EG(current_execute_data)`,
+    /// which is what the `ripht_throw_*` shims require.
     pub(super) fn raise(&mut self, call: &Call<'_>) {
         let (message, len, code) = (
             self.message

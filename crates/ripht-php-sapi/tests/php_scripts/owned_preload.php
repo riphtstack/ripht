@@ -12,4 +12,4 @@ file_put_contents(getenv('RIPHT_TEST_PRELOAD_OUT'), json_encode([
     'direct' => owned_preload(),
     'first_class' => $callable(),
     'classic' => owned_preload_classic(),
-]));
+], JSON_THROW_ON_ERROR));

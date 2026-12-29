@@ -196,6 +196,10 @@ impl DuplexStdStream {
 
 impl Read for DuplexStdStream {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        // On Linux and Windows a socket waits for data even when asked for none.
+        if buffer.is_empty() {
+            return Ok(0);
+        }
         #[cfg(target_os = "macos")]
         sys::unix::wait_for_data(&self.0, self.0.read_timeout()?)?;
 
@@ -337,6 +341,16 @@ mod tests {
         (0..len).map(|index| (index % 251) as u8).collect()
     }
 
+    /// What `call` returns, or a failed test when it still runs after five seconds.
+    fn in_time<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> T {
+        let (done, returned) = mpsc::channel();
+
+        thread::spawn(move || done.send(call()));
+        returned
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the call returns within five seconds")
+    }
+
     /// A read on an empty blocking stream waits out its timeout; a non-blocking
     /// one would return `WouldBlock` at once.
     #[test]
@@ -348,9 +362,7 @@ mod tests {
             .set_read_timeout(Some(READ_TIMEOUT))
             .expect("read timeout");
         let started = Instant::now();
-        let error = stream
-            .read(&mut [0_u8; 1])
-            .expect_err("nothing was written");
+        let error = in_time(move || stream.read(&mut [0_u8; 1])).expect_err("nothing was written");
 
         assert!(
             matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
@@ -382,12 +394,13 @@ mod tests {
         );
         // SAFETY: the handler does nothing, so it is safe at any point of the process.
         let before = unsafe { sigaction(Signal::SIGUSR1, &ignoring) }.expect("handle SIGUSR1");
-        let (near, _far) = DuplexSocket::pair().expect("pair");
+        let (near, far) = DuplexSocket::pair().expect("pair");
         let mut stream = near.into_std().expect("into_std");
 
         stream
             .set_read_timeout(Some(READ_TIMEOUT))
             .expect("read timeout");
+        let started = Instant::now();
         let reader = thread::spawn(move || {
             let started = Instant::now();
             let error = stream
@@ -397,11 +410,13 @@ mod tests {
             (error.kind(), started.elapsed())
         });
 
-        while !reader.is_finished() {
+        while !reader.is_finished() && started.elapsed() < READ_TIMEOUT * 20 {
             // SAFETY: the thread is not joined yet, so its id is valid.
             unsafe { libc::pthread_kill(reader.as_pthread_t(), libc::SIGUSR1) };
             thread::sleep(READ_TIMEOUT / 10);
         }
+        // Ends a read that its timeout did not.
+        drop(far);
         let (kind, waited) = reader.join().expect("reader");
         // SAFETY: puts back the action that was in place before.
         unsafe { sigaction(Signal::SIGUSR1, &before) }.expect("restore SIGUSR1");
@@ -431,6 +446,29 @@ mod tests {
             started.elapsed() < Duration::from_secs(1),
             "the read waited"
         );
+    }
+
+    /// A read of no bytes returns at once, however quiet the other end is.
+    #[test]
+    fn an_empty_read_does_not_wait_for_data() {
+        let (near, _far) = DuplexSocket::pair().expect("pair");
+        let mut stream = near.into_std().expect("into_std");
+
+        assert_eq!(
+            in_time(move || stream.read(&mut [])).expect("read from the stream"),
+            0
+        );
+
+        let (near, _far) = DuplexSocket::pair().expect("pair");
+        let read = in_time(move || {
+            let reactor = Reactor::new();
+
+            reactor.open()?;
+            let handle = reactor.adopt(near.0)?;
+
+            reactor.read(handle, 0, None)
+        });
+        assert_eq!(read, Ok(Vec::new()));
     }
 
     /// Half-closes the other end just as `read` begins to wait, 500 times. macOS

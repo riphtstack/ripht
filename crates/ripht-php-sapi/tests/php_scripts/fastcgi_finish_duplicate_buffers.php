@@ -16,4 +16,4 @@ file_put_contents(getenv('RIPHT_FASTCGI_FINISH_RESULT'), json_encode([
     'first' => $first,
     'second' => $second,
     'post_finish_buffer' => $post_finish_buffer,
-]));
+], JSON_THROW_ON_ERROR));

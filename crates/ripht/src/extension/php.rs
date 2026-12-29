@@ -87,7 +87,7 @@ impl PhpRegistry<'_> {
     /// behaves like one of PHP's own functions.
     ///
     /// PHP checks the arguments against `arg_info` before the closure runs: a
-    /// wrong number throws `ArgumentCountError`, a wrong scalar or array throws
+    /// wrong number throws `ArgumentCountError`, a wrong type throws
     /// `TypeError`, and the calling file's `strict_types` decides which scalars are
     /// converted. A call that fails the check never reaches the closure. PHP code a
     /// conversion runs, such as an object's `__toString()`, cannot switch fibers.

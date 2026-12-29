@@ -36,4 +36,4 @@ echo json_encode([
     'extension' => $class->getExtensionName(),
     'type_error' => thrown(static fn () => Registry::slot('imports', 'two')),
     'value_error' => thrown(static fn () => Registry::slot('imports', 0)),
-]), "\n";
+], JSON_THROW_ON_ERROR), "\n";

@@ -26,7 +26,7 @@ function terminalModes(bool $wholeLines): string
     return $modes;
 }
 
-$config = json_decode((string) file_get_contents(__DIR__ . '/session-config.json'), true);
+$config = json_decode((string) file_get_contents(__DIR__ . '/session-config.json'), true, flags: JSON_THROW_ON_ERROR);
 $config['mode'] = 'alt';
 
 $open = ripht_duplex_open('console');
@@ -51,7 +51,7 @@ if (($run['ok'] ?? false) === true) {
     writeFrame($run['handle'], 'go');
     $reply = readFrame($run['handle']);
     pcntl_waitpid($run['pid'], $status);
-    $child = $reply === null ? null : json_decode($reply, true);
+    $child = $reply === null ? null : json_decode($reply, true, flags: JSON_THROW_ON_ERROR);
 }
 
 // Terminal modes as the shell sees them once the session finishes.

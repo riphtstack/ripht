@@ -72,7 +72,7 @@ unsafe extern "C" fn zim_noop(
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |call| {
+        native::invoke(execute_data, return_value, |call| {
             Ok(PhpValue::Bool(
                 call.is_class_declared("Ripht\\Hooked")
                     && call.is_class_declared("\\DeclaredByScript")

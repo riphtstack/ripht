@@ -44,7 +44,9 @@ use std::error::Error as StdError;
 use std::io::{self, Write};
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use ripht_php_sapi::{Engine, ResponseHeader, ResponseSink, SinkResult, TraceError};
 use serde::de::DeserializeOwned;
@@ -354,18 +356,25 @@ where
     /// malformed HTTP requests are answered with a `400` or `500` response
     /// instead of returning an error.
     pub fn serve(self) -> Result<(), WorkerError> {
+        #[cfg(unix)]
         if self.drain_on_signal {
-            defer_shutdown_to_host().map_err(WorkerError::ShutdownSignals)?;
+            defer_shutdown_to(std::os::unix::process::parent_id())
+                .map_err(WorkerError::ShutdownSignals)?;
         }
         #[cfg(unix)]
         if crate::template::requested()? {
             return match crate::template::serve(self.bootstrap)? {
-                Some(forked) => self.requests.run(
-                    forked.requests,
-                    Arc::new(Mutex::new(forked.responses)),
-                    forked.identity,
-                    forked.runtime,
-                ),
+                Some(forked) => {
+                    // This worker inherited the handler, which still names the
+                    // template.
+                    DEFERRING_PROCESS.store(std::process::id(), Ordering::Relaxed);
+                    self.requests.run(
+                        forked.requests,
+                        Arc::new(Mutex::new(forked.responses)),
+                        forked.identity,
+                        forked.runtime,
+                    )
+                }
                 None => Ok(()),
             };
         }
@@ -373,7 +382,9 @@ where
         let (mut requests, responses) = take_frame_pipes().map_err(WorkerError::RequestStream)?;
         #[cfg(windows)]
         if self.drain_on_signal {
-            report_console_closing(&requests);
+            pipe_server(&requests)
+                .and_then(defer_shutdown_to)
+                .map_err(WorkerError::ShutdownSignals)?;
         }
         #[cfg(unix)]
         let mut requests = request_stream().map_err(WorkerError::RequestStream)?;
@@ -909,9 +920,60 @@ impl WorkerReporter {
     }
 }
 
+/// The host this process leaves its shutdown to. It mirrors the process's one set
+/// of signal or console handlers.
+static SHUTDOWN_HOST: OnceLock<u32> = OnceLock::new();
+
+/// The process id [`defer_shutdown_to`] got, or `None` when a shutdown signal ends
+/// this process.
+#[must_use]
+pub fn shutdown_host() -> Option<u32> {
+    SHUTDOWN_HOST.get().copied()
+}
+
+/// Leaves Ctrl-C, `SIGTERM`, Ctrl-Break and a closing console to `host`, the
+/// process that ends this one once its work is done.
+///
+/// [`PhpWorker::drain_on_signal`] calls this in a worker. The same signals reach
+/// the processes a worker starts, so one that works for a request calls it too,
+/// with the worker's [`shutdown_host`]. Call it before PHP starts.
+///
+/// # Errors
+///
+/// The error the system reported for the signal or console handler.
+pub fn defer_shutdown_to(host: u32) -> io::Result<()> {
+    #[cfg(windows)]
+    report_console_closing(host);
+    handle_shutdown_signals()?;
+    let _ = SHUTDOWN_HOST.set(host);
+
+    Ok(())
+}
+
+/// The process that leaves shutdown signals to the host. It mirrors the process's
+/// one set of signal handlers, which take no argument; a fork inherits both.
 #[cfg(unix)]
-fn defer_shutdown_to_host() -> io::Result<()> {
-    extern "C" fn defer(_signal: libc::c_int) {}
+static DEFERRING_PROCESS: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(unix)]
+fn handle_shutdown_signals() -> io::Result<()> {
+    /// Leaves the signal to the host, in [`DEFERRING_PROCESS`] and in a process it
+    /// forked, for as long as it runs. The host does not know any other fork, such
+    /// as a fork of a fork, so the signal ends that one.
+    extern "C" fn defer(signal: libc::c_int) {
+        let deferring = DEFERRING_PROCESS.load(Ordering::Relaxed);
+
+        if std::process::id() != deferring && std::os::unix::process::parent_id() != deferring {
+            // SAFETY: both calls are async-signal-safe. The signal is blocked while
+            // this handler runs, so the raised one arrives when it returns.
+            unsafe {
+                libc::signal(signal, libc::SIG_DFL);
+                libc::raise(signal);
+            }
+        }
+    }
+
+    DEFERRING_PROCESS.store(std::process::id(), Ordering::Relaxed);
 
     // Under `nohup` every program ignores SIGHUP, those PHP starts too.
     let inherited = ripht_php_sapi::signal_action(libc::SIGHUP)?;
@@ -935,30 +997,37 @@ fn defer_shutdown_to_host() -> io::Result<()> {
 }
 
 /// The host's [`console_closing_event`](ripht_php_protocol::console_closing_event),
-/// once this worker has opened it. It mirrors the process's one console, whose
+/// once this process has opened it. It mirrors the process's one console, whose
 /// handler takes no argument.
 #[cfg(windows)]
-static CONSOLE_CLOSING: std::sync::OnceLock<std::os::windows::io::OwnedHandle> =
-    std::sync::OnceLock::new();
+static CONSOLE_CLOSING: OnceLock<std::os::windows::io::OwnedHandle> = OnceLock::new();
 
-/// Has the console handler tell the host at the other end of `requests` that
-/// the console is closing. A host that doesn't listen has no such event, and
-/// then the close ends this worker at once.
+/// The process at the other end of `requests`.
 #[cfg(windows)]
-fn report_console_closing(requests: &std::fs::File) {
-    use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+fn pipe_server(requests: &std::fs::File) -> io::Result<u32> {
+    use std::os::windows::io::AsRawHandle;
 
     use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
-    use windows_sys::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW};
 
-    let mut host = 0_u32;
+    let mut server = 0_u32;
 
-    // SAFETY: `requests` is an open pipe client end and `host` a valid out
+    // SAFETY: `requests` is an open pipe client end and `server` a valid out
     // pointer.
-    if unsafe { GetNamedPipeServerProcessId(requests.as_raw_handle(), &raw mut host) } == 0 {
-        return;
+    if unsafe { GetNamedPipeServerProcessId(requests.as_raw_handle(), &raw mut server) } == 0 {
+        return Err(io::Error::last_os_error());
     }
+
+    Ok(server)
+}
+
+/// Has the console handler tell `host` that the console is closing. A host that
+/// does not listen has no such event, and then the close ends this process at once.
+#[cfg(windows)]
+fn report_console_closing(host: u32) {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+
+    use windows_sys::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW};
 
     let name: Vec<u16> = std::ffi::OsStr::new(&ripht_php_protocol::console_closing_event(host))
         .encode_wide()
@@ -974,14 +1043,14 @@ fn report_console_closing(requests: &std::fs::File) {
     }
 }
 
-/// Leaves Ctrl-C, Ctrl-Break and console close to the host: the worker shares
+/// Leaves Ctrl-C, Ctrl-Break and console close to the host: this process shares
 /// the host's console, so all three reach it as well.
 ///
 /// Returning from a console close ends the process, so the handler tells the
-/// host and sleeps; the host ends the worker once its request is done, and
+/// host and sleeps; the host ends this process once its request is done, and
 /// Windows does after 5 s. Without a host to tell, the close ends it at once.
 #[cfg(windows)]
-fn defer_shutdown_to_host() -> io::Result<()> {
+fn handle_shutdown_signals() -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
 
     use windows_sys::Win32::System::Console::{

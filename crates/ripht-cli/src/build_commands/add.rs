@@ -109,7 +109,7 @@ impl Session {
         let outcome = install_named(self.store_to_change(), source, &name).map_err(|error| {
             match self.lease_usable(&name) {
                 Err(unusable @ UnusableBuild::Damaged(_))
-                    if matches!(error, StoreError::BuildNameTaken { .. }) =>
+                    if matches!(*error, StoreError::BuildNameTaken { .. }) =>
                 {
                     self.unusable(&name, unusable)
                 }
