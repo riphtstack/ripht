@@ -419,8 +419,9 @@ impl std::fmt::Display for ResolverBuildError {
         match self {
             Self::PublicRootInvalid { path, source } => write!(
                 formatter,
-                "[serve] public-root `{}` is invalid: {source}",
-                dunce::simplified(path).display()
+                "[serve] public-root `{}` is invalid: {}",
+                dunce::simplified(path).display(),
+                boundary_cause(source)
             ),
             Self::PublicRootUnresolvable { path, source } => write!(
                 formatter,
@@ -454,8 +455,9 @@ impl std::fmt::Display for ResolverBuildError {
                 source,
             } => write!(
                 formatter,
-                "[serve] front controller `{}` must resolve inside public-root: {source}",
-                front_controller.display()
+                "[serve] front controller `{}` must resolve inside public-root: {}",
+                front_controller.display(),
+                boundary_cause(source)
             ),
             Self::FrontControllerNotAFile { front_controller } => write!(
                 formatter,
@@ -482,14 +484,23 @@ impl std::error::Error for ResolverBuildError {
             Self::PublicRootUnresolvable { source, .. }
             | Self::PublicRootOpen { source, .. }
             | Self::FrontControllerInvalid { source, .. } => source.source(),
-            // A `StrictPathError` returns the cause its text holds.
-            Self::PublicRootInvalid { .. }
-            | Self::FrontControllerEscapesPublicRoot { .. }
-            | Self::FrontControllerOutsidePublicRoot { .. }
+            Self::PublicRootInvalid { source, .. }
+            | Self::FrontControllerEscapesPublicRoot { source, .. } => source.source()?.source(),
+            Self::FrontControllerOutsidePublicRoot { .. }
             | Self::FrontControllerNotAFile { .. }
             | Self::FrontControllerNotPhp { .. }
             | Self::RouterScriptNotAFile { .. } => None,
         }
+    }
+}
+
+/// Why a path is refused. The whole `StrictPathError` repeats the path in its
+/// canonical form and gives programming advice.
+fn boundary_cause(error: &StrictPathError) -> &dyn std::fmt::Display {
+    match error {
+        StrictPathError::InvalidRestriction { source, .. }
+        | StrictPathError::PathResolutionError { source, .. } => source,
+        StrictPathError::PathEscapesBoundary { .. } => &"it leads outside",
     }
 }
 

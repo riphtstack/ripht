@@ -9,7 +9,8 @@ use std::sync::Arc;
 use ripht_host::process::{ProcessIdentityError, ProcessTopologyError};
 use ripht_host::{
     AdmissionError, PoolBuildError, PoolError, RequestProjectionError, ResolverBuildError,
-    RollError, RuntimeError, ShutdownError, StaticFileError, WorkerProtocolError,
+    ResolverConfig, RollError, RuntimeError, ServeResolver, ShutdownError, StaticFileError,
+    WorkerProtocolError,
 };
 use strict_path::StrictPathError;
 
@@ -127,6 +128,24 @@ fn a_resolver_error_prints_its_cause_once() {
     ] {
         assert_only_the_text_holds(error, "the disk is full");
     }
+}
+
+#[test]
+fn a_public_root_error_names_the_path_once() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let public = root.path().join("public");
+    std::fs::write(&public, "a file").expect("public");
+
+    let error = ServeResolver::new(root.path(), &ResolverConfig::default())
+        .err()
+        .expect("a refused public root")
+        .to_string();
+
+    assert_eq!(
+        error.matches(&*public.to_string_lossy()).count(),
+        1,
+        "{error}"
+    );
 }
 
 #[test]
