@@ -438,7 +438,6 @@ async fn an_observer_that_disconnects_gives_its_place_back() {
     endpoint.shutdown().await;
 }
 
-/// Lowers this process's descriptor limit, so it runs in a process of its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_that_has_finished_sending_gets_its_answer() {
     let (service, endpoint, credentials) = fixture(EndpointConfig::default()).await;
@@ -461,6 +460,7 @@ async fn a_client_that_has_finished_sending_gets_its_answer() {
     endpoint.shutdown().await;
 }
 
+/// Lowers this process's descriptor limit, so it runs in a process of its own.
 #[test]
 fn the_endpoint_accepts_again_after_running_out_of_descriptors() {
     let output = Command::new(std::env::current_exe().expect("test program"))
