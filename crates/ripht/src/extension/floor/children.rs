@@ -962,7 +962,7 @@ impl fmt::Display for ChildBootError {
                 parent.replace('\0', ", ")
             ),
             #[cfg(feature = "serve")]
-            Self::Shutdown(reason) => write!(formatter, "leave shutdown to the host: {reason}"),
+            Self::Shutdown(reason) => write!(formatter, "shutdown signals: {reason}"),
             Self::Engine(reason) => write!(formatter, "engine: {reason}"),
             Self::Reactor(reason) => write!(formatter, "reactor: {reason}"),
             #[cfg(unix)]
