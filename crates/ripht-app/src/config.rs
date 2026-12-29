@@ -1,13 +1,13 @@
 //! Typed `ripht.toml` configuration, `RIPHT_*` environment overrides, and
 //! per-setting source history.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -25,7 +25,7 @@ pub use selection::PhpSelection;
 ///
 /// Pass a `ConfigKey` to [`Config::origin`] to inspect which layer
 /// supplied a setting's effective value and which layers it replaced.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[non_exhaustive]
 pub enum ConfigKey {
     /// `[app] public` — public web directory relative to the app root
@@ -223,29 +223,11 @@ impl ConfigOrigin {
     }
 }
 
-/// A setting that carries provenance without exposing values in `Debug`.
+/// A `[php.ini]` entry's value and where it came from.
 #[derive(Clone)]
-struct Setting<T> {
-    value: T,
+struct IniValue {
+    value: String,
     origin: ConfigOrigin,
-}
-
-impl<T> Setting<T> {
-    fn new(value: T) -> Self {
-        Self {
-            value,
-            origin: ConfigOrigin::default(),
-        }
-    }
-
-    fn is_default(&self) -> bool {
-        self.origin.winner.source == ConfigSource::Default
-    }
-
-    fn replace(&mut self, value: T, site: ConfigSourceSite) {
-        self.value = value;
-        self.origin.replace(site);
-    }
 }
 
 /// Explicit configuration overrides passed via [`ConfigBuilder::cli`] or
@@ -282,18 +264,55 @@ pub struct ConfigOverrides {
     pub php_ini: Vec<(String, String)>,
 }
 
+impl ConfigOverrides {
+    /// Every setting but `php_ini`, with its value where one is set.
+    fn written(&self) -> impl Iterator<Item = (ConfigKey, Written<'_>)> {
+        [
+            (
+                ConfigKey::PublicRoot,
+                self.public_root.as_deref().map(Written::Path),
+            ),
+            (
+                ConfigKey::FrontController,
+                self.front_controller.as_deref().map(Written::Path),
+            ),
+            (
+                ConfigKey::BuildStore,
+                self.build_store.as_deref().map(Written::Path),
+            ),
+            (
+                ConfigKey::Address,
+                self.address.as_deref().map(Written::Text),
+            ),
+            (
+                ConfigKey::Workers,
+                self.workers.map(|workers| Written::Number(workers.into())),
+            ),
+            (
+                ConfigKey::TraceInclude,
+                self.trace_include.as_deref().map(Written::List),
+            ),
+            (
+                ConfigKey::TraceExclude,
+                self.trace_exclude.as_deref().map(Written::List),
+            ),
+            (
+                ConfigKey::WriteTimeout,
+                self.write_timeout.map(Written::Duration),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(key, written)| Some((key, written?)))
+    }
+}
+
 impl fmt::Debug for ConfigOverrides {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let set: Vec<_> = self.written().map(|(key, _)| key).collect();
+
         formatter
             .debug_struct("ConfigOverrides")
-            .field("public_root", &self.public_root.is_some())
-            .field("front_controller", &self.front_controller.is_some())
-            .field("build_store", &self.build_store.is_some())
-            .field("address", &self.address.is_some())
-            .field("workers", &self.workers.is_some())
-            .field("trace_include", &self.trace_include.is_some())
-            .field("trace_exclude", &self.trace_exclude.is_some())
-            .field("write_timeout", &self.write_timeout.is_some())
+            .field("set", &set)
             .field("php_ini", &!self.php_ini.is_empty())
             .finish()
     }
@@ -303,8 +322,9 @@ impl fmt::Debug for ConfigOverrides {
 /// `ripht.toml` configuration.
 ///
 /// Every variant maps to a stable machine-readable code via
-/// [`ConfigError::code`] and avoids embedding potentially sensitive setting
-/// values in its error message.
+/// [`ConfigError::code`]. The message holds a refused value only where no one
+/// keeps a secret, as in `[serve] workers`, and never a path, a PHP build's name
+/// or a trace pattern.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ConfigError {
@@ -363,12 +383,15 @@ pub enum ConfigError {
     /// A recognized setting had the wrong type or failed validation (for
     /// example, `workers = 0`, an invalid `write_timeout` duration, or a
     /// `public` path containing `..`).
-    #[error("{key} from {} must be {}", site.described(), key.accepts())]
+    #[error("{key} from {} must be {}{}", site.described(), key.accepts(), but_is(value.as_deref()))]
     InvalidValue {
         /// Which setting failed validation.
         key: ConfigKey,
-        /// Where the invalid value came from, without exposing the value.
+        /// Where the invalid value came from.
         site: ConfigSourceSite,
+        /// The refused value, or the refused entry of a list, on one line and
+        /// cut where it is long. `None` for a setting whose value may be private.
+        value: Option<String>,
     },
     /// The same `RIPHT_*` environment variable appeared more than once in the
     /// iterator passed to [`ConfigBuilder::environment`].
@@ -445,23 +468,68 @@ impl ConfigError {
     }
 }
 
+/// The end of the message about a refused value.
+fn but_is(value: Option<&str>) -> String {
+    value.map_or_else(String::new, |value| format!(", not {value}"))
+}
+
 impl fmt::Display for ConfigKey {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::PublicRoot => "[app] public",
-            Self::FrontController => "[app] front_controller",
-            Self::BuildStore => "[build] store",
-            Self::PhpBuild => "[php] build",
-            Self::Address => "[serve] address",
-            Self::Workers => "[serve] workers",
-            Self::TraceInclude => "[serve.trace] include",
-            Self::TraceExclude => "[serve.trace] exclude",
-            Self::WriteTimeout => "[serve] write_timeout",
-        })
+        let (section, name) = self.place();
+
+        write!(formatter, "[{section}] {name}")
     }
 }
 
 impl ConfigKey {
+    /// Every setting.
+    const ALL: [Self; 9] = [
+        Self::PublicRoot,
+        Self::FrontController,
+        Self::BuildStore,
+        Self::PhpBuild,
+        Self::Address,
+        Self::Workers,
+        Self::TraceInclude,
+        Self::TraceExclude,
+        Self::WriteTimeout,
+    ];
+
+    /// The setting's section and name in `ripht.toml`, which also name its
+    /// variable: `RIPHT_SERVE_WORKERS` is `[serve] workers`.
+    fn place(self) -> (&'static str, &'static str) {
+        match self {
+            Self::PublicRoot => ("app", "public"),
+            Self::FrontController => ("app", "front_controller"),
+            Self::BuildStore => ("build", "store"),
+            Self::PhpBuild => ("php", "build"),
+            Self::Address => ("serve", "address"),
+            Self::Workers => ("serve", "workers"),
+            Self::TraceInclude => ("serve.trace", "include"),
+            Self::TraceExclude => ("serve.trace", "exclude"),
+            Self::WriteTimeout => ("serve", "write_timeout"),
+        }
+    }
+
+    fn in_file(section: &str, name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|key| key.place() == (section, name))
+    }
+
+    fn of_variable(variable: &OsStr) -> Option<Self> {
+        let variable = variable.to_str()?;
+
+        Self::ALL.into_iter().find(|key| {
+            let (section, name) = key.place();
+
+            format!("RIPHT_{section}_{name}")
+                .replace('.', "_")
+                .to_ascii_uppercase()
+                == variable
+        })
+    }
+
     /// What the setting takes, for the message about a value it refuses.
     fn accepts(self) -> &'static str {
         match self {
@@ -481,6 +549,20 @@ impl ConfigKey {
                 r#"a list of names in quotes, such as ["strlen"]"#
             }
             Self::WriteTimeout => r#"a positive whole number with ms, s, m, or h, such as "30s""#,
+        }
+    }
+
+    /// Whether the message about a refused value may hold it. Names of files,
+    /// PHP builds and functions may be private.
+    fn shows_value(self) -> bool {
+        match self {
+            Self::PublicRoot
+            | Self::FrontController
+            | Self::BuildStore
+            | Self::PhpBuild
+            | Self::TraceInclude
+            | Self::TraceExclude => false,
+            Self::Address | Self::Workers | Self::WriteTimeout => true,
         }
     }
 }
@@ -604,17 +686,8 @@ pub enum ConfigDirectory {
 pub struct Config {
     app_root: PathBuf,
     config_file: Option<PathBuf>,
-    public: Setting<PathBuf>,
-    front_controller: Setting<PathBuf>,
-    build_store: Setting<Option<PathBuf>>,
-    php_build: Setting<Option<String>>,
+    settings: Settings,
     build_store_path: Option<PathBuf>,
-    address: Setting<SocketAddr>,
-    workers: Setting<NonZeroU32>,
-    trace_include: Setting<Vec<String>>,
-    trace_exclude: Setting<Vec<String>>,
-    write_timeout: Setting<Option<Duration>>,
-    php_ini: Vec<(String, Setting<String>)>,
     unknown_variables: Vec<OsString>,
 }
 
@@ -622,21 +695,14 @@ impl fmt::Debug for Config {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Config")
-            .field("public", &self.public.origin)
-            .field("front_controller", &self.front_controller.origin)
-            .field("build_store", &self.build_store.origin)
-            .field("php_build", &self.php_build.origin)
-            .field("address", &self.address.origin)
-            .field("workers", &self.workers.origin)
-            .field("trace_include", &self.trace_include.origin)
-            .field("trace_exclude", &self.trace_exclude.origin)
-            .field("write_timeout", &self.write_timeout.origin)
+            .field("origins", &self.settings.origins)
             .field(
                 "php_ini",
                 &self
+                    .settings
                     .php_ini
                     .iter()
-                    .map(|(name, setting)| (name, &setting.origin))
+                    .map(|(name, entry)| (name, &entry.origin))
                     .collect::<Vec<_>>(),
             )
             .finish()
@@ -683,13 +749,13 @@ impl Config {
     /// Returns the public web directory relative to [`app_root`](Self::app_root)
     /// (for example, `public`).
     pub fn public_root(&self) -> &Path {
-        &self.public.value
+        &self.settings.public
     }
 
     /// Returns the PHP front controller path relative to
     /// [`app_root`](Self::app_root) (for example, `public/index.php`).
     pub fn front_controller(&self) -> &Path {
-        &self.front_controller.value
+        &self.settings.front_controller
     }
 
     /// Returns the resolved path to the build store.
@@ -704,28 +770,28 @@ impl Config {
     /// Returns the address and port the HTTP server listens on (default:
     /// `127.0.0.1:8747`).
     pub fn address(&self) -> SocketAddr {
-        self.address.value
+        self.settings.address
     }
 
     /// Returns the validated, nonzero PHP worker count (default: `1`).
     pub fn workers(&self) -> NonZeroU32 {
-        self.workers.value
+        self.settings.workers
     }
 
     /// Returns the ordered function-name patterns included in request traces.
     pub fn trace_includes(&self) -> &[String] {
-        &self.trace_include.value
+        &self.settings.trace_include
     }
 
     /// Returns the ordered function-name patterns excluded from request traces.
     pub fn trace_excludes(&self) -> &[String] {
-        &self.trace_exclude.value
+        &self.settings.trace_exclude
     }
 
     /// Returns how long a connection's pending write may stay stalled before
     /// the server closes it, or `None` when no timeout is configured.
     pub fn write_timeout(&self) -> Option<Duration> {
-        self.write_timeout.value
+        self.settings.write_timeout
     }
 
     /// Iterates over startup PHP INI entries as `(directive, value, origin)`,
@@ -740,9 +806,10 @@ impl Config {
     /// or [`with_php_ini`](Self::with_php_ini)) < CLI `-d NAME=VALUE`
     /// ([`ConfigBuilder::cli`]).
     pub fn php_ini(&self) -> impl Iterator<Item = (&str, &str, &ConfigOrigin)> {
-        self.php_ini
+        self.settings
+            .php_ini
             .iter()
-            .map(|(name, setting)| (name.as_str(), setting.value.as_str(), &setting.origin))
+            .map(|(name, entry)| (name.as_str(), entry.value.as_str(), &entry.origin))
     }
 
     /// Sets a startup PHP INI directive as a Rust override
@@ -755,11 +822,12 @@ impl Config {
     pub fn with_php_ini(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         let name = name.into();
         let site = ConfigSourceSite::new(ConfigSource::Builder);
-        match self.php_ini.iter_mut().find(|(known, _)| *known == name) {
-            Some((_, setting)) if setting.origin.winner.source == ConfigSource::Cli => {
-                setting.origin.overridden.push(site);
+        let entries = &mut self.settings.php_ini;
+        match entries.iter_mut().find(|(known, _)| *known == name) {
+            Some((_, entry)) if entry.origin.winner.source == ConfigSource::Cli => {
+                entry.origin.overridden.push(site);
             }
-            _ => set_php_ini(&mut self.php_ini, name, value.into(), site),
+            _ => set_php_ini(entries, name, value.into(), site),
         }
         self
     }
@@ -776,17 +844,7 @@ impl Config {
 
     /// Returns the winning source and overridden-layer history for `key`.
     pub fn origin(&self, key: ConfigKey) -> &ConfigOrigin {
-        match key {
-            ConfigKey::PublicRoot => &self.public.origin,
-            ConfigKey::FrontController => &self.front_controller.origin,
-            ConfigKey::BuildStore => &self.build_store.origin,
-            ConfigKey::PhpBuild => &self.php_build.origin,
-            ConfigKey::Address => &self.address.origin,
-            ConfigKey::Workers => &self.workers.origin,
-            ConfigKey::TraceInclude => &self.trace_include.origin,
-            ConfigKey::TraceExclude => &self.trace_exclude.origin,
-            ConfigKey::WriteTimeout => &self.write_timeout.origin,
-        }
+        &self.settings.origins[&key]
     }
 }
 
@@ -927,7 +985,7 @@ impl ConfigBuilder {
     /// `[php]` / `[build]` sections are invalid.
     pub fn build_php_selection(mut self) -> Result<Config, ConfigError> {
         self.environment
-            .retain(|(key, _)| environment_key(key) == Some(ConfigKey::BuildStore));
+            .retain(|(name, _)| ConfigKey::of_variable(name) == Some(ConfigKey::BuildStore));
         self.cli = ConfigOverrides {
             build_store: self.cli.build_store,
             ..ConfigOverrides::default()
@@ -958,10 +1016,11 @@ impl ConfigBuilder {
                 file: path.clone(),
                 reason: error.kind(),
             })?;
-            let file = parse_file(&contents, path, php_selection_only)?;
-            settings.apply_file(file, path)?;
+            settings.apply_file(&contents, path, php_selection_only)?;
             // A path the file leaves out can still come from a variable, a flag or code.
-            if !settings.public.is_default() && !settings.front_controller.is_default() {
+            if !settings.is_default(ConfigKey::PublicRoot)
+                && !settings.is_default(ConfigKey::FrontController)
+            {
                 settings.ensure_valid_paths()?;
             }
         }
@@ -982,22 +1041,19 @@ impl ConfigBuilder {
         settings.ensure_valid_paths()?;
 
         if !php_selection_only
-            && settings.public.is_default()
-            && settings.front_controller.is_default()
+            && settings.is_default(ConfigKey::PublicRoot)
+            && settings.is_default(ConfigKey::FrontController)
             && let Some(web) = discover_from_root(&app_root, &EntrypointPolicy::default()).web()
         {
-            settings.public.value = web.public_root().declared().to_path_buf();
-            settings.front_controller.value =
-                normalized_relative_path(web.front_controller().declared());
+            settings.public = web.public_root().declared().to_path_buf();
+            settings.front_controller = normalized_relative_path(web.front_controller().declared());
         }
 
-        let build_store_path = settings.build_store.value.as_ref().map(|value| {
+        let build_store_path = settings.build_store.as_ref().map(|value| {
             if value.is_absolute() {
                 value.clone()
             } else {
-                let base = settings
-                    .build_store
-                    .origin
+                let base = settings.origins[&ConfigKey::BuildStore]
                     .winner
                     .file
                     .as_ref()
@@ -1010,70 +1066,254 @@ impl ConfigBuilder {
         Ok(Config {
             app_root,
             config_file: path,
-            public: settings.public,
-            front_controller: settings.front_controller,
-            build_store: settings.build_store,
-            php_build: settings.php_build,
+            settings,
             build_store_path,
-            address: settings.address,
-            workers: settings.workers,
-            trace_include: settings.trace_include,
-            trace_exclude: settings.trace_exclude,
-            write_timeout: settings.write_timeout,
-            php_ini: settings.php_ini,
             unknown_variables,
         })
     }
 }
 
+/// The value of every setting and where each came from.
+#[derive(Clone)]
 struct Settings {
-    public: Setting<PathBuf>,
-    front_controller: Setting<PathBuf>,
-    build_store: Setting<Option<PathBuf>>,
-    php_build: Setting<Option<String>>,
-    address: Setting<SocketAddr>,
-    workers: Setting<NonZeroU32>,
-    trace_include: Setting<Vec<String>>,
-    trace_exclude: Setting<Vec<String>>,
-    write_timeout: Setting<Option<Duration>>,
-    php_ini: Vec<(String, Setting<String>)>,
+    public: PathBuf,
+    front_controller: PathBuf,
+    build_store: Option<PathBuf>,
+    php_build: Option<String>,
+    address: SocketAddr,
+    workers: NonZeroU32,
+    trace_include: Vec<String>,
+    trace_exclude: Vec<String>,
+    write_timeout: Option<Duration>,
+    origins: BTreeMap<ConfigKey, ConfigOrigin>,
+    php_ini: Vec<(String, IniValue)>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            public: Setting::new(PathBuf::from("public")),
-            front_controller: Setting::new(PathBuf::from("public/index.php")),
-            build_store: Setting::new(None),
-            php_build: Setting::new(None),
-            address: Setting::new(SocketAddr::from((Ipv4Addr::LOCALHOST, 8747))),
-            workers: Setting::new(NonZeroU32::MIN),
-            trace_include: Setting::new(Vec::new()),
-            trace_exclude: Setting::new(Vec::new()),
-            write_timeout: Setting::new(None),
+            public: PathBuf::from("public"),
+            front_controller: PathBuf::from("public/index.php"),
+            build_store: None,
+            php_build: None,
+            address: SocketAddr::from((Ipv4Addr::LOCALHOST, 8747)),
+            workers: NonZeroU32::MIN,
+            trace_include: Vec::new(),
+            trace_exclude: Vec::new(),
+            write_timeout: None,
+            origins: ConfigKey::ALL
+                .map(|key| (key, ConfigOrigin::default()))
+                .into(),
             php_ini: Vec::new(),
         }
     }
 }
 
 impl Settings {
-    fn apply_file(&mut self, file: Vec<FileSetting>, path: &Path) -> Result<(), ConfigError> {
-        for setting in file {
-            let site = ConfigSourceSite::file(path, setting.location);
-            match setting.value {
-                FileValue::Public(value) => self.set_public(value, site)?,
-                FileValue::FrontController(value) => self.set_front_controller(value, site)?,
-                FileValue::BuildStore(value) => self.set_build_store(value, site)?,
-                FileValue::PhpBuild(value) => self.php_build.replace(Some(value), site),
-                FileValue::Address(value) => self.set_address(&value, site)?,
-                FileValue::Workers(value) => self.set_workers(value, site)?,
-                FileValue::TraceInclude(value) => self.set_trace_include(value, site)?,
-                FileValue::TraceExclude(value) => self.set_trace_exclude(value, site)?,
-                FileValue::WriteTimeout(value) => self.set_write_timeout(value, site)?,
-                FileValue::PhpIni { name, value } => {
-                    set_php_ini(&mut self.php_ini, name, value, site)
+    fn is_default(&self, key: ConfigKey) -> bool {
+        self.origins[&key].winner.source == ConfigSource::Default
+    }
+
+    /// Gives `key` the value that `site` holds.
+    fn set(
+        &mut self,
+        key: ConfigKey,
+        written: Written<'_>,
+        site: ConfigSourceSite,
+    ) -> Result<(), ConfigError> {
+        self.read(key, written)
+            .map_err(|refused| invalid(key, refused, &site))?;
+        self.origins
+            .get_mut(&key)
+            .expect("every setting has an origin")
+            .replace(site);
+
+        Ok(())
+    }
+
+    /// Reads a value of `key`, or returns the part of it that `key` refuses.
+    fn read<'a>(&mut self, key: ConfigKey, written: Written<'a>) -> Result<(), Written<'a>> {
+        match key {
+            ConfigKey::PublicRoot => {
+                let public = written
+                    .path()
+                    .filter(|path| is_valid_relative_path(path))
+                    .ok_or(written)?;
+                if self.is_default(ConfigKey::FrontController) {
+                    self.front_controller = normalized_relative_path(&public.join("index.php"));
                 }
+                self.public = normalized_relative_path(public);
             }
+            ConfigKey::FrontController => {
+                self.front_controller = written
+                    .path()
+                    .filter(|path| is_valid_script_path(path))
+                    .map(normalized_relative_path)
+                    .ok_or(written)?;
+            }
+            ConfigKey::BuildStore => {
+                let store = written
+                    .path()
+                    .filter(|path| is_valid_store_path(path))
+                    .ok_or(written)?;
+                self.build_store = Some(store.to_owned());
+            }
+            ConfigKey::PhpBuild => {
+                let build = written
+                    .text()
+                    .filter(|build| !build.trim().is_empty() && *build != "builtin")
+                    .ok_or(written)?;
+                self.php_build = Some(build.to_owned());
+            }
+            ConfigKey::Address => {
+                self.address = written.text().and_then(parse_address).ok_or(written)?;
+            }
+            ConfigKey::Workers => {
+                self.workers = written
+                    .number()
+                    .and_then(|workers| workers.try_into().ok())
+                    .ok_or(written)?;
+            }
+            ConfigKey::TraceInclude => {
+                self.trace_include = written
+                    .list()
+                    .filter(|patterns| is_valid_trace_patterns(patterns))
+                    .ok_or(written)?;
+            }
+            ConfigKey::TraceExclude => {
+                self.trace_exclude = written
+                    .list()
+                    .filter(|patterns| is_valid_trace_patterns(patterns))
+                    .ok_or(written)?;
+            }
+            ConfigKey::WriteTimeout => {
+                self.write_timeout = Some(written.duration().ok_or(written)?);
+            }
+        }
+
+        Ok(())
+    }
+
+    fn apply_file(
+        &mut self,
+        contents: &str,
+        path: &Path,
+        php_selection_only: bool,
+    ) -> Result<(), ConfigError> {
+        let document =
+            Document::parse(contents.to_owned()).map_err(|error| ConfigError::MalformedFile {
+                file: path.to_path_buf(),
+                location: error.span().map(|span| locate(contents, span.start)),
+            })?;
+        for (section, item) in document.iter() {
+            if php_selection_only && !matches!(section, "php" | "build") {
+                continue;
+            }
+            // `["serve.trace"]` is one name in TOML, not a table in `[serve]`.
+            if section.contains('.') || !is_section(section) {
+                return Err(ConfigError::UnknownKey {
+                    file: path.to_path_buf(),
+                    location: key_location(document.as_table(), section, contents),
+                    name: format!("[{section}]"),
+                });
+            }
+            let location = item.span().map(|span| locate(contents, span.start));
+            let table = section_table(section, item, path, location)?;
+            self.apply_section(section, table, contents, path, php_selection_only)?;
+        }
+
+        Ok(())
+    }
+
+    fn apply_section(
+        &mut self,
+        section: &str,
+        table: &dyn TableLike,
+        contents: &str,
+        path: &Path,
+        php_selection_only: bool,
+    ) -> Result<(), ConfigError> {
+        for (name, item) in table.iter() {
+            let location = item
+                .span()
+                .or_else(|| table.get_key_value(name).and_then(|(key, _)| key.span()))
+                .map(|span| locate(contents, span.start));
+            let nested = format!("{section}.{name}");
+            if nested == "php.ini" {
+                let ini = section_table(&nested, item, path, location)?;
+                if !php_selection_only {
+                    self.apply_php_ini_table(ini, &[], contents, path)?;
+                }
+                continue;
+            }
+            if is_section(&nested) {
+                let table = section_table(&nested, item, path, location)?;
+                self.apply_section(&nested, table, contents, path, php_selection_only)?;
+                continue;
+            }
+            let key = ConfigKey::in_file(section, name).ok_or_else(|| ConfigError::UnknownKey {
+                file: path.to_path_buf(),
+                location: key_location(table, name, contents),
+                name: format!("[{section}] {name}"),
+            })?;
+            self.set(
+                key,
+                Written::Item(item),
+                ConfigSourceSite::file(path, location),
+            )?;
+        }
+
+        Ok(())
+    }
+
+    /// Reads `[php.ini]`, naming a nested table's entries by their dotted path, as
+    /// `opcache.enable = "1"` nests `enable` under `opcache` in TOML.
+    fn apply_php_ini_table(
+        &mut self,
+        table: &dyn TableLike,
+        parents: &[&str],
+        contents: &str,
+        path: &Path,
+    ) -> Result<(), ConfigError> {
+        for (name, item) in table.iter() {
+            let segments = [parents, &[name]].concat();
+            if let Some(nested) = item.as_table_like() {
+                self.apply_php_ini_table(nested, &segments, contents, path)?;
+                continue;
+            }
+            let location = item
+                .span()
+                .or_else(|| table.get_key_value(name).and_then(|(key, _)| key.span()))
+                .map(|span| locate(contents, span.start));
+            let directive = segments.join(".");
+            let Some(value) = item.as_str() else {
+                let written = match item.as_value() {
+                    Some(value)
+                        if !value.is_array()
+                            && !Redactor::default().is_sensitive_key(&directive) =>
+                    {
+                        value.clone().decorated("", "").to_string()
+                    }
+                    _ => "...".to_string(),
+                };
+                let key = segments
+                    .iter()
+                    .map(|segment| Key::new(*segment).to_string())
+                    .collect::<Vec<_>>()
+                    .join(".");
+                return Err(ConfigError::PhpIniNotString {
+                    file: path.to_path_buf(),
+                    location,
+                    directive,
+                    quoted: format!("{key} = {}", Value::from(written.trim())),
+                });
+            };
+            set_php_ini(
+                &mut self.php_ini,
+                directive,
+                value.to_owned(),
+                ConfigSourceSite::file(path, location),
+            );
         }
 
         Ok(())
@@ -1085,7 +1325,7 @@ impl Settings {
     ) -> Result<(), ConfigError> {
         let mut seen = HashSet::new();
         for (name, value) in environment {
-            let Some(key) = environment_key(&name) else {
+            let Some(key) = ConfigKey::of_variable(&name) else {
                 continue;
             };
             if !seen.insert(key) {
@@ -1094,39 +1334,15 @@ impl Settings {
                     variable: name,
                 });
             }
-
-            let site = ConfigSourceSite::environment(name);
-            match key {
-                ConfigKey::PublicRoot => self.set_public(PathBuf::from(value), site)?,
-                ConfigKey::FrontController => {
-                    self.set_front_controller(PathBuf::from(value), site)?
-                }
-                ConfigKey::BuildStore => self.set_build_store(PathBuf::from(value), site)?,
-                // `PhpSelection::resolve` reads this variable.
-                ConfigKey::PhpBuild => {}
-                ConfigKey::Address => {
-                    self.set_address(&os_string(value, ConfigKey::Address, &site)?, site)?
-                }
-                ConfigKey::Workers => {
-                    let workers = os_string(value, ConfigKey::Workers, &site)?
-                        .parse()
-                        .map_err(|_| invalid(ConfigKey::Workers, &site))?;
-                    self.set_workers(workers, site)?;
-                }
-                ConfigKey::TraceInclude => {
-                    let patterns = environment_patterns(value, key, &site)?;
-                    self.set_trace_include(patterns, site)?;
-                }
-                ConfigKey::TraceExclude => {
-                    let patterns = environment_patterns(value, key, &site)?;
-                    self.set_trace_exclude(patterns, site)?;
-                }
-                ConfigKey::WriteTimeout => {
-                    let timeout = parse_duration(&os_string(value, key, &site)?)
-                        .ok_or_else(|| invalid(key, &site))?;
-                    self.set_write_timeout(timeout, site)?;
-                }
+            // `PhpSelection::resolve` reads this variable.
+            if key == ConfigKey::PhpBuild {
+                continue;
             }
+            self.set(
+                key,
+                Written::Variable(&value),
+                ConfigSourceSite::environment(name),
+            )?;
         }
 
         Ok(())
@@ -1137,30 +1353,8 @@ impl Settings {
         overrides: ConfigOverrides,
         source: ConfigSource,
     ) -> Result<(), ConfigError> {
-        let site = ConfigSourceSite::new(source);
-        if let Some(value) = overrides.public_root {
-            self.set_public(value, site.clone())?;
-        }
-        if let Some(value) = overrides.front_controller {
-            self.set_front_controller(value, site.clone())?;
-        }
-        if let Some(value) = overrides.build_store {
-            self.set_build_store(value, site.clone())?;
-        }
-        if let Some(value) = overrides.address {
-            self.set_address(&value, site.clone())?;
-        }
-        if let Some(value) = overrides.workers {
-            self.set_workers(value, site.clone())?;
-        }
-        if let Some(value) = overrides.trace_include {
-            self.set_trace_include(value, site.clone())?;
-        }
-        if let Some(value) = overrides.trace_exclude {
-            self.set_trace_exclude(value, site.clone())?;
-        }
-        if let Some(value) = overrides.write_timeout {
-            self.set_write_timeout(value, site)?;
+        for (key, written) in overrides.written() {
+            self.set(key, written, ConfigSourceSite::new(source))?;
         }
         self.apply_php_ini(overrides.php_ini, source);
 
@@ -1178,109 +1372,18 @@ impl Settings {
         }
     }
 
-    fn set_public(&mut self, value: PathBuf, site: ConfigSourceSite) -> Result<(), ConfigError> {
-        if !is_valid_relative_path(&value) {
-            return Err(invalid(ConfigKey::PublicRoot, &site));
-        }
-        let value = normalized_relative_path(&value);
-        if self.front_controller.is_default() {
-            self.front_controller.value = normalized_relative_path(&value.join("index.php"));
-        }
-        self.public.replace(value, site);
-        Ok(())
-    }
-
-    fn set_front_controller(
-        &mut self,
-        value: PathBuf,
-        site: ConfigSourceSite,
-    ) -> Result<(), ConfigError> {
-        if !is_valid_script_path(&value) {
-            return Err(invalid(ConfigKey::FrontController, &site));
-        }
-        self.front_controller
-            .replace(normalized_relative_path(&value), site);
-        Ok(())
-    }
-
-    fn set_build_store(
-        &mut self,
-        value: PathBuf,
-        site: ConfigSourceSite,
-    ) -> Result<(), ConfigError> {
-        if value.as_os_str().is_empty() || value.as_os_str().as_encoded_bytes().contains(&0) {
-            return Err(invalid(ConfigKey::BuildStore, &site));
-        }
-        self.build_store.replace(Some(value), site);
-        Ok(())
-    }
-
-    fn set_address(&mut self, value: &str, site: ConfigSourceSite) -> Result<(), ConfigError> {
-        let address = parse_address(value).ok_or_else(|| invalid(ConfigKey::Address, &site))?;
-        self.address.replace(address, site);
-        Ok(())
-    }
-
-    fn set_workers(&mut self, value: u32, site: ConfigSourceSite) -> Result<(), ConfigError> {
-        let Some(value) = NonZeroU32::new(value) else {
-            return Err(invalid(ConfigKey::Workers, &site));
-        };
-        self.workers.replace(value, site);
-        Ok(())
-    }
-
-    fn set_trace_include(
-        &mut self,
-        value: Vec<String>,
-        site: ConfigSourceSite,
-    ) -> Result<(), ConfigError> {
-        if !is_valid_trace_patterns(&value) {
-            return Err(invalid(ConfigKey::TraceInclude, &site));
-        }
-        self.trace_include.replace(value, site);
-        Ok(())
-    }
-
-    fn set_trace_exclude(
-        &mut self,
-        value: Vec<String>,
-        site: ConfigSourceSite,
-    ) -> Result<(), ConfigError> {
-        if !is_valid_trace_patterns(&value) {
-            return Err(invalid(ConfigKey::TraceExclude, &site));
-        }
-        self.trace_exclude.replace(value, site);
-        Ok(())
-    }
-
-    fn set_write_timeout(
-        &mut self,
-        value: Duration,
-        site: ConfigSourceSite,
-    ) -> Result<(), ConfigError> {
-        if value.is_zero()
-            || !value.subsec_nanos().is_multiple_of(1_000_000)
-            || std::time::Instant::now().checked_add(value).is_none()
-        {
-            return Err(invalid(ConfigKey::WriteTimeout, &site));
-        }
-        self.write_timeout.replace(Some(value), site);
-        Ok(())
-    }
-
     fn ensure_valid_paths(&self) -> Result<(), ConfigError> {
-        let script = if self.public.value == Path::new(".") {
-            Some(self.front_controller.value.as_path())
+        let script = if self.public == Path::new(".") {
+            Some(self.front_controller.as_path())
         } else {
-            self.front_controller
-                .value
-                .strip_prefix(&self.public.value)
-                .ok()
+            self.front_controller.strip_prefix(&self.public).ok()
         };
         if !script.is_some_and(is_valid_script_path) {
+            let winner = |key| self.origins[&key].winner.clone();
+
             return Err(ConfigError::FrontControllerOutsidePublic {
-                front_controller: self.front_controller.origin.winner.clone(),
-                public_root: Box::new(self.public.origin.winner.clone()),
+                front_controller: winner(ConfigKey::FrontController),
+                public_root: Box::new(winner(ConfigKey::PublicRoot)),
             });
         }
 
@@ -1288,35 +1391,135 @@ impl Settings {
     }
 }
 
-struct FileSetting {
-    value: FileValue,
-    location: Option<SourceLocation>,
+/// A setting's value as one layer holds it.
+#[derive(Clone, Copy)]
+enum Written<'a> {
+    /// In `ripht.toml`.
+    Item(&'a Item),
+    /// In an environment variable.
+    Variable(&'a OsStr),
+    Text(&'a str),
+    Path(&'a Path),
+    Number(u64),
+    Duration(Duration),
+    List(&'a [String]),
 }
 
-enum FileValue {
-    Public(PathBuf),
-    FrontController(PathBuf),
-    BuildStore(PathBuf),
-    PhpBuild(String),
-    Address(String),
-    Workers(u32),
-    TraceInclude(Vec<String>),
-    TraceExclude(Vec<String>),
-    WriteTimeout(Duration),
-    PhpIni { name: String, value: String },
+impl<'a> Written<'a> {
+    fn text(self) -> Option<&'a str> {
+        match self {
+            Self::Item(item) => item.as_str(),
+            Self::Variable(value) => value.to_str(),
+            Self::Text(text) => Some(text),
+            Self::Path(_) | Self::Number(_) | Self::Duration(_) | Self::List(_) => None,
+        }
+    }
+
+    fn path(self) -> Option<&'a Path> {
+        match self {
+            Self::Path(path) => Some(path),
+            Self::Variable(value) => Some(Path::new(value)),
+            _ => self.text().map(Path::new),
+        }
+    }
+
+    fn number(self) -> Option<NonZeroU64> {
+        match self {
+            Self::Item(item) => u64::try_from(item.as_integer()?).ok()?.try_into().ok(),
+            Self::Number(number) => number.try_into().ok(),
+            _ => self.text()?.parse().ok(),
+        }
+    }
+
+    /// A time above zero in whole milliseconds that the timer can wait.
+    fn duration(self) -> Option<Duration> {
+        let duration = match self {
+            Self::Duration(duration) => duration,
+            _ => parse_duration(self.text()?)?,
+        };
+        let usable = !duration.is_zero()
+            && duration.subsec_nanos().is_multiple_of(1_000_000)
+            && std::time::Instant::now().checked_add(duration).is_some();
+
+        usable.then_some(duration)
+    }
+
+    fn list(self) -> Option<Vec<String>> {
+        match self {
+            Self::Item(item) => item
+                .as_array()?
+                .iter()
+                .map(|entry| entry.as_str().map(ToOwned::to_owned))
+                .collect(),
+            Self::Variable(value) => serde_json::from_str(value.to_str()?).ok(),
+            Self::List(list) => Some(list.to_vec()),
+            Self::Text(_) | Self::Path(_) | Self::Number(_) | Self::Duration(_) => None,
+        }
+    }
+}
+
+/// The value for an error message, on one line.
+impl fmt::Display for Written<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const LONGEST: usize = 80;
+
+        match self {
+            Self::Item(item) => match (item.as_str(), item.as_value()) {
+                (Some(text), _) => Written::Text(text).fmt(formatter),
+                (None, Some(Value::Array(_))) => formatter.write_str("a list"),
+                (None, Some(value)) if !value.is_inline_table() => {
+                    value.clone().decorated("", "").fmt(formatter)
+                }
+                _ => formatter.write_str("a table"),
+            },
+            Self::Variable(value) => Written::Text(&value.to_string_lossy()).fmt(formatter),
+            Self::Text(text) => match text.char_indices().nth(LONGEST) {
+                Some((end, _)) => write!(formatter, "{:?}…", &text[..end]),
+                None => write!(formatter, "{text:?}"),
+            },
+            Self::Path(path) => Written::Text(&path.to_string_lossy()).fmt(formatter),
+            Self::Number(number) => number.fmt(formatter),
+            Self::Duration(duration) => write!(formatter, "{duration:?}"),
+            Self::List(_) => formatter.write_str("a list"),
+        }
+    }
+}
+
+/// Whether `ripht.toml` can hold `[section]`.
+fn is_section(section: &str) -> bool {
+    ConfigKey::ALL
+        .into_iter()
+        .any(|key| key.place().0 == section)
+}
+
+fn section_table<'a>(
+    section: &str,
+    item: &'a Item,
+    path: &Path,
+    location: Option<SourceLocation>,
+) -> Result<&'a dyn TableLike, ConfigError> {
+    item.as_table_like()
+        .ok_or_else(|| ConfigError::InvalidSection {
+            file: path.to_path_buf(),
+            location,
+            name: format!("[{section}]"),
+        })
 }
 
 fn set_php_ini(
-    entries: &mut Vec<(String, Setting<String>)>,
+    entries: &mut Vec<(String, IniValue)>,
     name: String,
     value: String,
     site: ConfigSourceSite,
 ) {
     match entries.iter_mut().find(|(known, _)| *known == name) {
-        Some((_, setting)) => setting.replace(value, site),
+        Some((_, entry)) => {
+            entry.value = value;
+            entry.origin.replace(site);
+        }
         None => entries.push((
             name,
-            Setting {
+            IniValue {
                 value,
                 origin: ConfigOrigin {
                     winner: site,
@@ -1325,221 +1528,6 @@ fn set_php_ini(
             },
         )),
     }
-}
-
-fn parse_file(
-    contents: &str,
-    path: &Path,
-    php_selection_only: bool,
-) -> Result<Vec<FileSetting>, ConfigError> {
-    let document =
-        Document::parse(contents.to_owned()).map_err(|error| ConfigError::MalformedFile {
-            file: path.to_path_buf(),
-            location: error.span().map(|span| locate(contents, span.start)),
-        })?;
-    let mut settings = Vec::new();
-    for (section, item) in document.iter() {
-        if php_selection_only && !matches!(section, "php" | "build") {
-            continue;
-        }
-        if !matches!(section, "app" | "php" | "build" | "serve") {
-            return Err(ConfigError::UnknownKey {
-                file: path.to_path_buf(),
-                location: key_location(document.as_table(), section, contents),
-                name: format!("[{section}]"),
-            });
-        }
-        let table = item
-            .as_table_like()
-            .ok_or_else(|| ConfigError::InvalidSection {
-                file: path.to_path_buf(),
-                location: item.span().map(|span| locate(contents, span.start)),
-                name: format!("[{section}]"),
-            })?;
-        parse_section(
-            section,
-            table,
-            contents,
-            path,
-            php_selection_only,
-            &mut settings,
-        )?;
-    }
-
-    Ok(settings)
-}
-
-fn parse_section(
-    section: &str,
-    table: &dyn TableLike,
-    contents: &str,
-    path: &Path,
-    php_selection_only: bool,
-    settings: &mut Vec<FileSetting>,
-) -> Result<(), ConfigError> {
-    for (name, item) in table.iter() {
-        let location = item
-            .span()
-            .or_else(|| table.get_key_value(name).and_then(|(key, _)| key.span()))
-            .map(|span| locate(contents, span.start));
-        if section == "serve" && name == "trace" {
-            let trace = item
-                .as_table_like()
-                .ok_or_else(|| ConfigError::InvalidSection {
-                    file: path.to_path_buf(),
-                    location,
-                    name: "[serve.trace]".to_string(),
-                })?;
-            parse_section(
-                "serve.trace",
-                trace,
-                contents,
-                path,
-                php_selection_only,
-                settings,
-            )?;
-            continue;
-        }
-        if section == "php" && name == "ini" {
-            let ini = item
-                .as_table_like()
-                .ok_or_else(|| ConfigError::InvalidSection {
-                    file: path.to_path_buf(),
-                    location,
-                    name: "[php.ini]".to_string(),
-                })?;
-            if !php_selection_only {
-                parse_php_ini_table(ini, &[], contents, path, settings)?;
-            }
-            continue;
-        }
-
-        let source = ConfigSourceSite::file(path, location);
-        let value = match (section, name) {
-            ("app", "public") => {
-                FileValue::Public(string_item(item, ConfigKey::PublicRoot, &source)?.into())
-            }
-            ("app", "front_controller") => FileValue::FrontController(
-                string_item(item, ConfigKey::FrontController, &source)?.into(),
-            ),
-            ("build", "store") => {
-                FileValue::BuildStore(string_item(item, ConfigKey::BuildStore, &source)?.into())
-            }
-            ("php", "build") => {
-                let build = string_item(item, ConfigKey::PhpBuild, &source)?;
-                if build.trim().is_empty() || build == "builtin" {
-                    return Err(invalid(ConfigKey::PhpBuild, &source));
-                }
-                FileValue::PhpBuild(build.to_owned())
-            }
-            ("serve", "address") => {
-                FileValue::Address(string_item(item, ConfigKey::Address, &source)?.to_owned())
-            }
-            ("serve", "workers") => FileValue::Workers(
-                item.as_integer()
-                    .and_then(|number| u32::try_from(number).ok())
-                    .ok_or_else(|| invalid(ConfigKey::Workers, &source))?,
-            ),
-            ("serve", "write_timeout") => FileValue::WriteTimeout(
-                parse_duration(string_item(item, ConfigKey::WriteTimeout, &source)?)
-                    .ok_or_else(|| invalid(ConfigKey::WriteTimeout, &source))?,
-            ),
-            ("serve.trace", "include") => {
-                FileValue::TraceInclude(string_array_item(item, ConfigKey::TraceInclude, &source)?)
-            }
-            ("serve.trace", "exclude") => {
-                FileValue::TraceExclude(string_array_item(item, ConfigKey::TraceExclude, &source)?)
-            }
-            _ => {
-                return Err(ConfigError::UnknownKey {
-                    file: path.to_path_buf(),
-                    location: key_location(table, name, contents),
-                    name: format!("[{section}] {name}"),
-                });
-            }
-        };
-        settings.push(FileSetting { value, location });
-    }
-
-    Ok(())
-}
-
-/// Reads `[php.ini]`, naming a nested table's entries by their dotted path, as
-/// `opcache.enable = "1"` nests `enable` under `opcache` in TOML.
-fn parse_php_ini_table(
-    table: &dyn TableLike,
-    parents: &[&str],
-    contents: &str,
-    path: &Path,
-    settings: &mut Vec<FileSetting>,
-) -> Result<(), ConfigError> {
-    for (name, item) in table.iter() {
-        let segments = [parents, &[name]].concat();
-        if let Some(nested) = item.as_table_like() {
-            parse_php_ini_table(nested, &segments, contents, path, settings)?;
-            continue;
-        }
-        let location = item
-            .span()
-            .or_else(|| table.get_key_value(name).and_then(|(key, _)| key.span()))
-            .map(|span| locate(contents, span.start));
-        let directive = segments.join(".");
-        let Some(value) = item.as_str() else {
-            let written = match item.as_value() {
-                Some(value)
-                    if !value.is_array() && !Redactor::default().is_sensitive_key(&directive) =>
-                {
-                    value.clone().decorated("", "").to_string()
-                }
-                _ => "...".to_string(),
-            };
-            let key = segments
-                .iter()
-                .map(|segment| Key::new(*segment).to_string())
-                .collect::<Vec<_>>()
-                .join(".");
-            return Err(ConfigError::PhpIniNotString {
-                file: path.to_path_buf(),
-                location,
-                directive,
-                quoted: format!("{key} = {}", Value::from(written.trim())),
-            });
-        };
-        settings.push(FileSetting {
-            value: FileValue::PhpIni {
-                name: directive,
-                value: value.to_owned(),
-            },
-            location,
-        });
-    }
-
-    Ok(())
-}
-
-fn string_array_item(
-    item: &Item,
-    key: ConfigKey,
-    source: &ConfigSourceSite,
-) -> Result<Vec<String>, ConfigError> {
-    item.as_array()
-        .ok_or_else(|| invalid(key, source))?
-        .iter()
-        .map(|value| {
-            value
-                .as_str()
-                .map(ToOwned::to_owned)
-                .ok_or_else(|| invalid(key, source))
-        })
-        .collect()
-}
-
-fn string_item<'a>(
-    item: &'a Item,
-    key: ConfigKey,
-    source: &ConfigSourceSite,
-) -> Result<&'a str, ConfigError> {
-    item.as_str().ok_or_else(|| invalid(key, source))
 }
 
 fn key_location(table: &dyn TableLike, key: &str, contents: &str) -> Option<SourceLocation> {
@@ -1563,29 +1551,6 @@ fn locate(contents: &str, offset: usize) -> SourceLocation {
     }
 }
 
-fn os_string(
-    value: OsString,
-    key: ConfigKey,
-    source: &ConfigSourceSite,
-) -> Result<String, ConfigError> {
-    value.into_string().map_err(|_| invalid(key, source))
-}
-
-fn environment_key(name: &OsStr) -> Option<ConfigKey> {
-    match name.to_str()? {
-        "RIPHT_APP_PUBLIC" => Some(ConfigKey::PublicRoot),
-        "RIPHT_APP_FRONT_CONTROLLER" => Some(ConfigKey::FrontController),
-        "RIPHT_BUILD_STORE" => Some(ConfigKey::BuildStore),
-        "RIPHT_PHP_BUILD" => Some(ConfigKey::PhpBuild),
-        "RIPHT_SERVE_ADDRESS" => Some(ConfigKey::Address),
-        "RIPHT_SERVE_WORKERS" => Some(ConfigKey::Workers),
-        "RIPHT_SERVE_TRACE_INCLUDE" => Some(ConfigKey::TraceInclude),
-        "RIPHT_SERVE_TRACE_EXCLUDE" => Some(ConfigKey::TraceExclude),
-        "RIPHT_SERVE_WRITE_TIMEOUT" => Some(ConfigKey::WriteTimeout),
-        _ => None,
-    }
-}
-
 /// Variables with a setting's prefix that Ripht reads and that set no
 /// [`ConfigKey`].
 const OTHER_VARIABLES: [&str; 5] = [
@@ -1602,17 +1567,8 @@ fn is_unknown_variable(name: &OsStr) -> bool {
     ["RIPHT_APP_", "RIPHT_PHP_", "RIPHT_SERVE_"]
         .iter()
         .any(|prefix| text.starts_with(prefix))
-        && environment_key(name).is_none()
+        && ConfigKey::of_variable(name).is_none()
         && !OTHER_VARIABLES.contains(&text.as_ref())
-}
-
-fn environment_patterns(
-    value: OsString,
-    key: ConfigKey,
-    source: &ConfigSourceSite,
-) -> Result<Vec<String>, ConfigError> {
-    let value = os_string(value, key, source)?;
-    serde_json::from_str(&value).map_err(|_| invalid(key, source))
 }
 
 /// Parses a `ripht.toml` duration string into a [`Duration`].
@@ -1661,6 +1617,12 @@ fn is_valid_relative_path(path: &Path) -> bool {
         && path
             .components()
             .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
+}
+
+fn is_valid_store_path(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+
+    !bytes.is_empty() && !bytes.contains(&0)
 }
 
 fn is_valid_script_path(path: &Path) -> bool {
@@ -1755,9 +1717,10 @@ fn resolve_from(base: &Path, path: &Path) -> PathBuf {
     }
 }
 
-fn invalid(key: ConfigKey, source: &ConfigSourceSite) -> ConfigError {
+fn invalid(key: ConfigKey, refused: Written<'_>, site: &ConfigSourceSite) -> ConfigError {
     ConfigError::InvalidValue {
         key,
-        site: source.clone(),
+        site: site.clone(),
+        value: key.shows_value().then(|| refused.to_string()),
     }
 }

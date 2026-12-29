@@ -378,7 +378,8 @@ fn malformed_file_rejects_before_later_overrides() {
         error,
         ConfigError::InvalidValue {
             key: ConfigKey::Workers,
-            site
+            site,
+            ..
         } if site.location == Some(SourceLocation { line: 2, column: 11 })
     ));
 
@@ -391,10 +392,10 @@ fn malformed_file_rejects_before_later_overrides() {
         })
     ));
 
-    fs::write(&path, "[serve]\nworkers = 'secret'\n").expect("type");
+    fs::write(&path, "[app]\npublic = '../secret'\n").expect("private value");
     let error = ConfigBuilder::new(root.path(), root.path())
         .build()
-        .expect_err("type must fail");
+        .expect_err("a path outside the application must fail");
     assert!(!format!("{error:?} {error}").contains("secret"));
 
     fs::write(&path, "[serve\nworkers = 2\n").expect("malformed TOML");
@@ -440,7 +441,7 @@ fn an_error_names_the_setting_and_where_its_value_came_from() {
         (
             "[serve]\nworkers = 0\n",
             format!(
-                "[serve] workers from {named} (line 2, column 11) must be a whole number, 1 or higher"
+                "[serve] workers from {named} (line 2, column 11) must be a whole number, 1 or higher, not 0"
             ),
         ),
         (
@@ -509,17 +510,22 @@ fn an_error_names_the_setting_and_where_its_value_came_from() {
         (
             "RIPHT_SERVE_ADDRESS",
             "app.example.com:80",
-            "[serve] address from the environment variable RIPHT_SERVE_ADDRESS must be an IP address or \"localhost\" with a port, such as \"127.0.0.1:8747\"",
+            "[serve] address from the environment variable RIPHT_SERVE_ADDRESS must be an IP address or \"localhost\" with a port, such as \"127.0.0.1:8747\", not \"app.example.com:80\"",
         ),
         (
             "RIPHT_SERVE_WORKERS",
             "abc",
-            "[serve] workers from the environment variable RIPHT_SERVE_WORKERS must be a whole number, 1 or higher",
+            "[serve] workers from the environment variable RIPHT_SERVE_WORKERS must be a whole number, 1 or higher, not \"abc\"",
+        ),
+        (
+            "RIPHT_SERVE_WORKERS",
+            "4\n2026-12-29 INFO forged: a second line of the log that is longer than any setting",
+            "[serve] workers from the environment variable RIPHT_SERVE_WORKERS must be a whole number, 1 or higher, not \"4\\n2026-12-29 INFO forged: a second line of the log that is longer than any setti\"…",
         ),
         (
             "RIPHT_SERVE_WRITE_TIMEOUT",
             "30",
-            "[serve] write_timeout from the environment variable RIPHT_SERVE_WRITE_TIMEOUT must be a positive whole number with ms, s, m, or h, such as \"30s\"",
+            "[serve] write_timeout from the environment variable RIPHT_SERVE_WRITE_TIMEOUT must be a positive whole number with ms, s, m, or h, such as \"30s\", not \"30\"",
         ),
         (
             "RIPHT_SERVE_TRACE_INCLUDE",
@@ -545,11 +551,11 @@ fn an_error_names_the_setting_and_where_its_value_came_from() {
     let others = [
         (
             builder().cli(overrides(|set| set.workers = Some(0))),
-            "[serve] workers from the command line must be a whole number, 1 or higher".to_string(),
+            "[serve] workers from the command line must be a whole number, 1 or higher, not 0".to_string(),
         ),
         (
             builder().overrides(overrides(|set| set.workers = Some(0))),
-            "[serve] workers from code must be a whole number, 1 or higher".to_string(),
+            "[serve] workers from code must be a whole number, 1 or higher, not 0".to_string(),
         ),
         (
             builder().overrides(overrides(|set| set.front_controller = Some("app.php".into()))),
