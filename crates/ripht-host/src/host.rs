@@ -298,13 +298,6 @@ impl PhpTrace {
         }
     }
 
-    /// The trace with its functions' argument and return types.
-    #[must_use]
-    pub fn with_types(mut self, types: Vec<TraceFunctionTypes>) -> Self {
-        self.types = types;
-        self
-    }
-
     /// The name of a node, or `"<unknown>"` if its index is out of range.
     #[must_use]
     pub fn name_of(&self, node: &PhpTraceNode) -> &str {
@@ -1336,9 +1329,12 @@ impl HostControl {
     ///
     /// - [`RollError::NotRunning`](crate::RollError::NotRunning) — the host
     ///   is draining or stopped, or begins to during the roll.
+    /// - [`RollError::PublicRoot`](crate::RollError::PublicRoot) — the
+    ///   configured public root cannot be served. No worker stops.
     /// - [`RollError::ReplacementFailed`](crate::RollError::ReplacementFailed)
-    ///   — a new template or replacement failed to start, or templates were
-    ///   lost during the roll. No further worker stops.
+    ///   — a new template or replacement failed to start, a replacement ended
+    ///   before its first request, or templates were lost during the roll. No
+    ///   further worker stops.
     /// - [`RollError::Runtime`](crate::RollError::Runtime) — the supervisor is
     ///   gone.
     pub async fn roll_workers(

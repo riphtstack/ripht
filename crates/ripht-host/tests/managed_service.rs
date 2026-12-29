@@ -16,7 +16,7 @@ fn configuration(script: &str) -> Config {
         ProcessLaunchSpec::new("/bin/sh")
             .arguments(["-c", script])
             .capture_output(true),
-        NonZeroU64::new(1).expect("generation"),
+        NonZeroU64::MIN,
     )
 }
 

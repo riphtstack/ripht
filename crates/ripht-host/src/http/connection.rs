@@ -72,15 +72,18 @@ pub(super) fn finalize_response(
     observer: AccessObserver,
 ) -> Response {
     insert_date_header(&mut response);
-    if is_head || !sends_body(response.status()) {
+    let length = if is_head || !sends_body(response.status()) {
         *response.body_mut() = Body::new(HeadersOnly);
-    }
+
+        None
+    } else {
+        response
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|length| length.to_str().ok()?.parse().ok())
+    };
     observer.set_status(response.status().as_u16());
     observer.mark_response_finalized();
-    let length = response
-        .headers()
-        .get(CONTENT_LENGTH)
-        .and_then(|length| length.to_str().ok()?.parse().ok());
 
     response.map(|body| Body::new(ObservedBody::new(body, length, observer)))
 }

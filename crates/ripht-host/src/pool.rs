@@ -1034,6 +1034,13 @@ impl<T> WorkerPool<T> {
         })
     }
 
+    /// Whether the slot's latest ready worker started in the latest roll's epoch.
+    pub(crate) fn is_rolled(&self, slot_id: u32) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| slot.status.slot_id == slot_id && slot.epoch == self.roll.epoch)
+    }
+
     /// Whether a roll runs and may replace workers.
     pub(crate) fn is_replacing(&self) -> bool {
         self.roll.max_unavailable.is_some() && self.roll.start_epoch == self.roll.epoch

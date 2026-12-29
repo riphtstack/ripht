@@ -131,18 +131,12 @@ impl fmt::Debug for ProcessLaunchSpec {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProcessLaunch {
     identity: ProcessIdentity,
-    captured: bool,
 }
 
 impl ProcessLaunch {
     /// Returns the launched child's reuse-safe [`ProcessIdentity`].
     pub fn identity(self) -> ProcessIdentity {
         self.identity
-    }
-
-    /// Returns `true` if stdout and stderr capture was enabled for this child.
-    pub fn captures_output(self) -> bool {
-        self.captured
     }
 }
 
@@ -631,7 +625,6 @@ impl OwnedProcessRegistry {
         } else {
             None
         };
-        let captured = capture.is_some();
         let launched = Launched {
             child: pending.take(),
             identity,
@@ -643,7 +636,7 @@ impl OwnedProcessRegistry {
 
         self.insert(launched)?;
 
-        Ok(ProcessLaunch { identity, captured })
+        Ok(ProcessLaunch { identity })
     }
 
     fn insert(&self, launched: Launched) -> Result<(), ProcessRegistryError> {

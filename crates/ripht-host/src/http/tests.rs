@@ -661,6 +661,49 @@ async fn matching_modified_since_returns_not_modified() {
 }
 
 #[tokio::test]
+async fn a_file_dated_before_1970_is_sent_whole_whatever_the_condition() {
+    const EPOCH: &str = "Thu, 01 Jan 1970 00:00:00 GMT";
+
+    let fixture = Fixture::new();
+    let plan = fixture.plan("");
+    fs::File::options()
+        .write(true)
+        .open(fixture._temp.path().join("public/assets/app.css"))
+        .and_then(|file| file.set_modified(UNIX_EPOCH - Duration::from_secs(1)))
+        .expect("modification time");
+
+    for condition in [
+        headers(&[]),
+        headers(&[(IF_MODIFIED_SINCE, EPOCH)]),
+        headers(&[(IF_UNMODIFIED_SINCE, EPOCH)]),
+        headers(&[(IF_NONE_MATCH, "W/\"6-0-0\"")]),
+        headers(&[(RANGE, "bytes=0-1"), (IF_RANGE, EPOCH)]),
+    ] {
+        let response = static_response(plan.clone(), &Method::GET, &condition)
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::OK, "{condition:?}");
+        assert!(!response.headers().contains_key(LAST_MODIFIED));
+        assert!(!response.headers().contains_key(ETAG));
+        assert_eq!(body(response).await.as_ref(), b"body{}");
+    }
+}
+
+/// macOS and most Linux file systems store no year after 9999.
+#[test]
+fn an_http_date_ends_with_the_year_9999() {
+    let last = Duration::from_secs(253_402_300_799);
+
+    assert_eq!(
+        httpdate::fmt_http_date(UNIX_EPOCH + last),
+        "Fri, 31 Dec 9999 23:59:59 GMT"
+    );
+    assert_eq!(since_1970(UNIX_EPOCH + last), Some(last));
+    assert_eq!(since_1970(UNIX_EPOCH + last + Duration::from_secs(1)), None);
+}
+
+#[tokio::test]
 async fn malformed_conditional_dates_are_ignored() {
     let fixture = Fixture::new();
     let response = static_response(

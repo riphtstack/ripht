@@ -34,7 +34,7 @@ use axum::{
     extract::Request,
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::get_service,
+    routing::any_service,
 };
 use serde::Serialize;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
@@ -589,7 +589,7 @@ where
         let late = LatePhp::default();
         let mut router = Router::new().fallback_service(late.clone());
         if let Some(path) = self.router.status_path() {
-            router = router.route(path, get_service(late.clone()));
+            router = router.route(path, any_service(late.clone()));
         }
         let router = nest_mounts(router, std::mem::take(&mut self.mounts));
         let transformed =

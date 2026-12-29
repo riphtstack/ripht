@@ -559,6 +559,70 @@ mod tests {
         }
     }
 
+    /// The client goes on sending, so nothing else ends the lingering before its limit.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_lingers_only_while_there_is_room_for_it() {
+        const SETTINGS: [u8; 9] = [0, 0, 0, 0x4, 0, 0, 0, 0, 0];
+        const GET_ROOT: [u8; 12] = [0, 0, 3, 0x1, 0x5, 0, 0, 0, 1, 0x82, 0x84, 0x86];
+        const PING: [u8; 17] = [0, 0, 8, 0x6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+        for (others, lasts) in [(0, LAST_BYTES + LINGER), (1, LAST_BYTES)] {
+            let mut connections = connections();
+            let service = Arc::clone(&connections.service);
+            let _others = service.lingering.try_acquire_many(others).expect("room");
+            let place = connections.place().await;
+            let activity = Arc::new(Activity::new());
+            let connection = Connection::from_socket(([127, 0, 0, 1], 80).into(), None, false);
+            let (stream, mut client) = tokio::io::duplex(64 * 1024);
+            let started = Instant::now();
+
+            client
+                .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+                .await
+                .expect("preface");
+            client
+                .write_all(&[&SETTINGS[..], &GET_ROOT].concat())
+                .await
+                .expect("request");
+            activity.close();
+
+            let sends = async {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let _ = client.write_all(&PING).await;
+                }
+            };
+
+            tokio::select! {
+                () = service.serve_http(stream, connection, place, activity) => {}
+                () = sends => {}
+            }
+
+            let lasted = started.elapsed();
+
+            assert!(
+                (lasts..lasts + Duration::from_secs(1)).contains(&lasted),
+                "beside {others}: {lasted:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_asks_every_open_connection_to_end() {
+        let mut connections = connections();
+        let idle = Arc::new(Activity::new());
+        let task = connections.tasks.spawn({
+            let idle = Arc::clone(&idle);
+
+            async move { idle.closing().await }
+        });
+
+        connections.open.insert(task.id(), idle);
+        tokio::time::timeout(Duration::from_secs(1), connections.finish())
+            .await
+            .expect("the connection was not asked to end");
+    }
+
     /// As TLS does, the stream sends what it still holds before it shuts down.
     #[tokio::test(start_paused = true)]
     async fn a_lingering_connection_sends_its_end_only_to_a_client_that_is_heard() {

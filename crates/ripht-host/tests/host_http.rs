@@ -2086,6 +2086,13 @@ async fn a_head_request_returns_its_response_from_the_headers() {
     let stream = head("/sse-disconnect").await;
     assert!(stream.starts_with("HTTP/1.1 200"), "{stream}");
     wait_for_marker(&marker, "client_closed").await;
+    let completion =
+        wait_for_completion("/sse-disconnect", |completion| completion.method == "HEAD").await;
+    assert_eq!(
+        (completion.outcome, completion.client_closed),
+        (ripht_host::RequestOutcome::Completed, false),
+        "{completion:?}"
+    );
     wait_for_worker_idle(runtime.as_ref()).await;
 
     let ordinary = head("/ordinary-barrier").await;
@@ -2679,6 +2686,89 @@ async fn chunked_transfer_coding_is_consumed_before_worker_projection() {
             .iter()
             .all(|(name, _)| name != "transfer-encoding" && name != "content-length"),
         "conflicting transport framing facts must not reach workers"
+    );
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+/// The body would reach PHP still encoded. The connection stays usable.
+#[tokio::test]
+async fn transfer_codings_other_than_chunked_are_refused_before_worker_use() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        start_runtime(
+            config(1, 1),
+            vec![command(&marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+    let mut stream = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("connect");
+    let refused = [
+        ("/coded-gzip", "Transfer-Encoding: gzip, chunked"),
+        ("/coded-case", "transfer-encoding: GZIP,Chunked"),
+        ("/coded-twice", "Transfer-Encoding: chunked, chunked"),
+        (
+            "/coded-lines",
+            "Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked",
+        ),
+    ];
+
+    for (path, fields, status) in refused
+        .map(|(path, fields)| (path, fields, 501))
+        .into_iter()
+        .chain([("/chunked", "Transfer-Encoding: Chunked", 200)])
+    {
+        stream
+            .write_all(
+                format!("POST {path} HTTP/1.1\r\nHost: localhost\r\n{fields}\r\n\r\n2\r\n{{}}\r\n0\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .expect("request");
+        let (head, mut body) = read_head(&mut stream).await;
+
+        assert!(
+            head.starts_with(&format!("http/1.1 {status} ")),
+            "{path}: {head}"
+        );
+        let received = body.len();
+        body.resize(content_length(&head).expect("content length"), 0);
+        stream
+            .read_exact(&mut body[received..])
+            .await
+            .expect("response body");
+    }
+
+    for (path, _) in refused {
+        let completion = wait_for_completion(path, |_| true).await;
+        assert_eq!(
+            (completion.status_code, completion.route, completion.outcome),
+            (
+                501,
+                ripht_host::RequestRoute::RequestError,
+                ripht_host::RequestOutcome::Rejected
+            ),
+            "{completion:?}"
+        );
+    }
+    wait_for_worker_idle(runtime.as_ref()).await;
+    assert_eq!(
+        runtime.snapshot().expect("host snapshot").workers()[0].request_count,
+        1
     );
 
     shutdown.send(()).expect("server shutdown");
@@ -3344,6 +3434,44 @@ async fn a_held_stream_frees_its_worker_and_carries_published_events() {
     runtime.streams().close("orders-7");
     read_until(&mut stream, b"0\r\n\r\n").await;
     wait_for_held(runtime.as_ref(), 0).await;
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+/// The client of a grant past `max_streams` gets `503`, and the script ends as
+/// if its client had left, because it may never end by itself.
+#[tokio::test]
+async fn a_refused_held_stream_ends_its_script() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = held_runtime(&marker, &temp).await;
+    let (address, shutdown, task) =
+        server_with_config(Arc::clone(&runtime), one_patient_stream()).await;
+    let mut held = open_held(address, "/held/first").await;
+
+    read_until(&mut held, b"retry: 3000\n\n").await;
+    wait_for_held(runtime.as_ref(), 1).await;
+
+    let refused = request(address, "/held-disconnect/second").await;
+
+    assert!(refused.starts_with("HTTP/1.1 503"), "{refused}");
+    wait_for_marker(&marker, "client_closed").await;
+    let completion = wait_for_completion("/held-disconnect/second", |_| true).await;
+    assert_eq!(
+        (
+            completion.status_code,
+            completion.outcome,
+            completion.client_closed
+        ),
+        (503, ripht_host::RequestOutcome::Rejected, false),
+        "{completion:?}"
+    );
+    wait_for_worker_idle(runtime.as_ref()).await;
 
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task");
@@ -4134,7 +4262,7 @@ async fn requests_their_clients_abandon_are_logged_as_client_closed() {
     next.await.expect("next response");
     upload.send_reset(h2::Reason::CANCEL);
 
-    for path in [
+    let uploads = [
         "/abandoned-declared-closed",
         "/abandoned-declared-reset",
         "/abandoned-chunked-closed",
@@ -4142,11 +4270,17 @@ async fn requests_their_clients_abandon_are_logged_as_client_closed() {
         "/abandoned-mid-chunk-closed",
         "/abandoned-mid-chunk-reset",
         "/abandoned-h2-reset",
-    ] {
+    ];
+    for path in uploads {
         let abandoned = wait_for_completion(path, |_| true).await;
         assert_eq!(
-            (abandoned.outcome, abandoned.client_closed),
-            (ripht_host::RequestOutcome::ClientClosed, true),
+            (
+                abandoned.status_code,
+                abandoned.response_bytes,
+                abandoned.outcome,
+                abandoned.client_closed
+            ),
+            (499, 0, ripht_host::RequestOutcome::ClientClosed, true),
             "{abandoned:?}"
         );
     }
@@ -4178,6 +4312,7 @@ async fn requests_their_clients_abandon_are_logged_as_client_closed() {
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
         .expect("runtime shutdown");
+    assert_eq!(completion_events_for("/abandoned-").len(), uploads.len());
 }
 
 /// Each script gets the whole request timeout, however long its body took.

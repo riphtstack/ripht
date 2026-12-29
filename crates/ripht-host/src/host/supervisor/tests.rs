@@ -1789,6 +1789,7 @@ async fn matching_spawn_rejection_reconciles_different_live_generation() {
         .handle_slot_event(SlotEvent::Exited {
             identity: actual,
             status: exit_status(1),
+            template_lost: false,
         })
         .await;
     runtime.maintain_runtime().await;
@@ -1833,6 +1834,7 @@ async fn confirmed_exact_exit_resolves_prior_stop_failure() {
         SlotEvent::Exited {
             identity,
             status: exit_status(1),
+            template_lost: false,
         },
         SlotEventContext {
             pool: &mut pool,
@@ -1873,6 +1875,7 @@ async fn exact_worker_exit_fact_precedes_the_resulting_status_fact() {
         .handle_slot_event(SlotEvent::Exited {
             identity,
             status: exit_status(1),
+            template_lost: false,
         })
         .await;
     publish_status_if_changed(
@@ -2192,6 +2195,7 @@ async fn crashed_runtime() -> (
         .handle_slot_event(SlotEvent::Exited {
             identity,
             status: exit_status(42),
+            template_lost: false,
         })
         .await;
     runtime.maintain_runtime().await;
@@ -2312,6 +2316,54 @@ async fn a_roll_starts_a_retrying_slot_at_once_and_ends_when_that_start_fails() 
         runtime.next_deadline(),
         Some(tokio::time::Instant::now() + Duration::from_millis(100)),
         "the pauses begin again after a roll"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_worker_over_its_memory_limit_before_a_request_fails_the_roll() {
+    let (mut runtime, _senders, mut commands) = crashed_runtime().await;
+    let earlier = sent_spawn(&mut commands).expect("first replacement");
+    fail_spawn(&mut runtime, earlier).await;
+    let mut response = begin_roll(&mut runtime).await;
+    let rolled = sent_spawn(&mut commands).expect("a start for the roll");
+    let identity = WorkerIdentity::new(0, rolled.generation, NonZeroU32::MIN);
+    runtime.pending_spawns.clear();
+    runtime
+        .pool
+        .mark_ready_from(identity, rolled.epoch)
+        .expect("ready worker");
+    let reason = WorkerStopReason::MemoryLimit {
+        rss_bytes: 2,
+        limit_bytes: 1,
+    };
+    runtime
+        .pool
+        .worker_memory_exceeded(identity, reason)
+        .expect("idle worker");
+    let stop = StopIntent {
+        operation: OperationId(99),
+        expected: identity,
+        grace: Duration::ZERO,
+        reason: Some(reason),
+    };
+    runtime.stopping.insert(identity.into(), stop_record(stop));
+
+    runtime
+        .handle_slot_event(SlotEvent::Stopped {
+            operation: Some(stop.operation),
+            identity,
+            result: Ok(()),
+            status: Some(exit_status(0)),
+        })
+        .await;
+
+    let Ok(Err(error)) = response.try_recv() else {
+        panic!("the roll goes on");
+    };
+    assert_eq!(
+        error.to_string(),
+        "the replacement for worker slot 0 failed: PHP worker failed to start: \
+         stopped before its first request (memory_limit)"
     );
 }
 

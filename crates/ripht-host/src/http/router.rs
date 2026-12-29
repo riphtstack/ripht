@@ -14,7 +14,8 @@ use super::*;
 ///
 /// Pool and routing errors map to clean HTTP status codes: full queue or
 /// draining -> `503`, request timeout -> `504`, oversized request body -> `413`,
-/// stalled request body -> `408`, worker crash -> `502`. Serve the router with
+/// stalled request body -> `408`, request body in a transfer coding other than
+/// `chunked` -> `501`, worker crash -> `502`. Serve the router with
 /// [`serve_router`](crate::serve_router) or any axum server using
 /// `into_make_service_with_connect_info::<Connection>()`.
 ///
@@ -164,14 +165,8 @@ where
     A::Response: Send + 'static,
 {
     let (mut parts, body) = request.into_parts();
-    // Hyper already applied request `Transfer-Encoding` while framing the body
-    // stream, so the header describes listener transport state, not the fully
-    // decoded body delivered to workers. Forwarding it would hand PHP an
-    // HTTP_TRANSFER_ENCODING fact that contradicts the buffered body.
-    //
-    // Stripping is safe only because hyper rejects requests whose transfer
-    // codings it cannot fully decode — a removed header can never mask an
-    // un-decoded body. Re-verify that invariant on any hyper major upgrade.
+    let unsupported_body = RequestBodyError::declared(&parts.headers);
+    // Hyper has decoded the body, which PHP gets without a transfer coding.
     parts.headers.remove(TRANSFER_ENCODING);
     let method = parts.method.clone();
     let version = parts.version;
@@ -205,8 +200,7 @@ where
     };
     let is_head = method == Method::HEAD;
 
-    if parts.headers.contains_key(TRAILER) {
-        let error = RequestBodyError::Trailers;
+    if let Some(error) = unsupported_body {
         discard_unread_body(body, &parts.headers).await;
         observer.set_route(RequestRoute::RequestError);
         observer.record_failure(error.outcome());
@@ -303,6 +297,8 @@ where
             };
             let RequestBody { bytes, lease } = match read {
                 Ok(body) => body,
+                // Nobody receives a response, so the observer ends without one.
+                Err(error @ RequestBodyError::ClientLeft) => return error.response(),
                 Err(error) => {
                     observer.record_failure(error.outcome());
                     observer.mark_not_running();
@@ -367,6 +363,7 @@ where
                 Ok(dispatch) => {
                     prepare_dynamic_response(
                         dispatch,
+                        &observer,
                         is_head,
                         state.response_buffer_limit.get(),
                         state.response_buffer_budget.clone(),
@@ -509,6 +506,7 @@ enum BufferedResponseError {
 
 async fn prepare_dynamic_response<A>(
     mut dispatch: OwnedDispatch<DynamicRequest, A>,
+    observer: &AccessObserver,
     is_head: bool,
     response_buffer_limit: usize,
     response_buffer_budget: Arc<ByteBudget>,
@@ -554,19 +552,19 @@ where
     };
 
     if is_head {
-        // A stream may never end by itself.
         if head.streaming {
-            send_control(dispatch.control(), WorkerControlAction::ClientClosed).await;
+            end_script(dispatch, observer).await;
+        } else {
+            tokio::spawn(complete_background_dispatch(dispatch));
         }
-        tokio::spawn(complete_background_dispatch(dispatch));
         return response_from_head(head, Body::empty());
     }
     if head.streaming && sends_body(head.status) {
         let hold = match granted_channel(&head).and_then(|channel| streams.hold(&channel)) {
             Some(HoldAttempt::Held(hold, permit)) => Some((hold, permit)),
             Some(HoldAttempt::Refused) => {
-                send_control(dispatch.control(), WorkerControlAction::ClientClosed).await;
-                tokio::spawn(complete_background_dispatch(dispatch));
+                observer.mark_rejected();
+                end_script(dispatch, observer).await;
                 return held_stream_refused_response();
             }
             Some(HoldAttempt::Closed) | None => None,
@@ -580,6 +578,18 @@ where
         response_buffer_budget,
     )
     .await
+}
+
+/// Stops a script whose stream nobody receives, as if its client had left. It may
+/// never end by itself.
+async fn end_script<A>(dispatch: OwnedDispatch<DynamicRequest, A>, observer: &AccessObserver)
+where
+    A: RuntimeAdapter<DynamicRequest> + Send + 'static,
+    A::Response: Send + 'static,
+{
+    observer.mark_script_ended();
+    send_control(dispatch.control(), WorkerControlAction::ClientClosed).await;
+    tokio::spawn(complete_background_dispatch(dispatch));
 }
 
 async fn prepare_buffered_response<A>(
