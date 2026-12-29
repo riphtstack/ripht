@@ -63,17 +63,38 @@
   to clean"`.
 - CLI help and diagnostics say `static-php-cli` instead of `StaticPHP`, and the
   invalid log-filter hint cites `--log-level or RUST_LOG`.
+- `ripht use` and build installs wait for a running install to finish;
+  `ripht clean` fails immediately with `store_busy` (`"Another Ripht command is
+  changing your PHP builds. Try again when it finishes."`).
+- `ripht clean` reports PHP links it cannot remove (`not_removed` with `detail`
+  in JSON, `leftover <name>: not removed: <reason>` in text) and continues
+  cleaning remaining entries.
+- `ripht serve` and `ripht run` inherit the HTTP, PHP engine, app configuration,
+  and process fixes from `ripht-host`, `ripht-php-sapi`, and `ripht-app`
+  (including `output_buffering` in `ripht run`, per-request script working
+  directories, `PHP_AUTH_*`, raw header bytes, `/.well-known/` static serving,
+  request-body budgets and timeouts, and status `499` access logging for early
+  disconnects).
 
 ### Fixed
 
 - `ripht use` waits up to 30 seconds for a new PHP build's first start, since
   macOS checks a new program before it runs.
+- Pressing Ctrl-C ends `ripht build` while it waits for another install or
+  selects with `--use`.
+- An interrupted build-store transaction names its directory and the `rm -r`
+  command that removes it.
+- `ripht build` shows Git's error message on an unreadable `static-php-cli`
+  checkout and preserves build flags in its suggested recovery command.
+- License ingestion errors name the library that failed.
 
 ### Removed
 
 - The `provider_output_invalid`, `config_scripts_conflict`, and
   `config_path_not_portable` error codes. `ripht build` reports a failed PHP
   build as `php_build_failed`.
+- **Breaking:** `serve_address_invalid` error code; invalid `--address` /
+  `[serve] address` values now report `config_value_invalid`.
 
 ## [0.4.0-beta.13] - 2026-12-28
 

@@ -10,11 +10,14 @@ use std::{
 use cargo_metadata::MetadataCommand;
 use clap::{Parser, Subcommand};
 
+#[cfg(unix)]
+mod examples;
 mod php_security_floor;
 mod prefix_check;
 #[cfg(unix)]
 mod release_check;
 mod release_package;
+mod test_suite;
 
 const MINIMAL_CONSUMER_MANIFEST: &str = "tests/minimal-consumer/Cargo.toml";
 const DOCS_CHECK_TARGET_DIR: &str = "target/xtask-docs-check";
@@ -61,6 +64,11 @@ enum Task {
     PackageRelease(release_package::PackageRelease),
     /// Package a built Windows `ripht.exe` and its PHP prefix as release zips.
     PackageWindowsRelease(release_package::PackageWindowsRelease),
+    /// Run the examples of the crates that link PHP, and stop at the first that fails.
+    #[cfg(unix)]
+    RunExamples,
+    /// Run `cargo test` on one test thread, and report whether Windows started what failed.
+    TestSuite(test_suite::TestSuite),
 }
 
 fn main() {
@@ -80,6 +88,9 @@ fn run(cli: Cli) -> DynResult<()> {
         #[cfg(unix)]
         Task::PackageRelease(args) => release_package::run(args),
         Task::PackageWindowsRelease(args) => release_package::run_windows(args),
+        #[cfg(unix)]
+        Task::RunExamples => examples::run(),
+        Task::TestSuite(args) => test_suite::run(args),
     }
 }
 
@@ -112,7 +123,8 @@ fn run_check_workspace() -> DynResult<()> {
     run_minimal_consumer_matrix(&workspace)?;
     run_pure_extension_gates(&workspace)?;
     eprintln!(
-        "workspace ok: facade, app, AST, build, CLI, protocol, manifest, SAPI, worker, host, and terminal"
+        "workspace ok: {}",
+        PRODUCTION_PACKAGES.map(|(name, _)| name).join(", ")
     );
     Ok(())
 }

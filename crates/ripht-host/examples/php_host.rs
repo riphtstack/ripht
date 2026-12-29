@@ -11,9 +11,10 @@
 //! Static files never reach PHP; the host answers them in-process, before
 //! reserving a worker.
 //!
-//! Run: `cargo run --example php_host`
-//!      `cargo run --example php_host -- --mode script-file`
-//!      `cargo run --example php_host -- --address 127.0.0.1:9088 --root crates/ripht-host/examples/fixtures --mode front-controller`
+//! Run from the workspace root with `RIPHT_PHP_SAPI_PREFIX` set:
+//! `cargo run -p ripht-host --example php_host`
+//! `cargo run -p ripht-host --example php_host -- --mode script-file`
+//! `cargo run -p ripht-host --example php_host -- --address 127.0.0.1:9088 --root crates/ripht-host/examples/fixtures --mode front-controller`
 //!
 //! ```text
 //! request                     front-controller            script-file
@@ -30,7 +31,7 @@
 //!
 //! The two modes ask different questions. Front-controller mode sends anything
 //! it cannot find on disk to one script and leaves `PATH_INFO` empty, so the
-//! application owns routing — which is how the auto-routing column works at
+//! application owns routing — which is how the front-controller column works at
 //! all. Script-file mode resolves a `.php` file from the path itself and hands
 //! the remainder over as `PATH_INFO`, which suits one-file-per-endpoint code
 //! and cannot reach a controller that is not a file under the public root.

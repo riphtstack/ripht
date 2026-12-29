@@ -21,7 +21,7 @@ use ripht_console::theme::{Brand, Depth, Glyphs, Ground, Theme};
 fn main() {
     let ascii = std::env::args().any(|arg| arg == "ascii");
     let viewport = if ascii {
-        // What a terminal with no color and a locale that isn't UTF-8 gets.
+        // What a terminal with no color and a locale that is not UTF-8 gets.
         Viewport {
             theme: Theme::new(Depth::Basic, Glyphs::Ascii, Ground::Dark, Brand::default()),
             color: false,

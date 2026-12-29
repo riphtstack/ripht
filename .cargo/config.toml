@@ -2,7 +2,7 @@
 # Ripht owns its static PHP prefix. With no explicit RIPHT_PHP_SAPI_PREFIX set
 # here, the build falls back to `~/.ripht/php` (see `fallback_prefixes` in
 # ripht-runtime-manifest). Set RIPHT_PHP_SAPI_PREFIX to point at another prefix,
-# e.g. one produced by `ripht runtime build`.
+# e.g. the `prefix` directory of a build that `ripht build` installed.
 MACOSX_DEPLOYMENT_TARGET = { value = "12.0", force = false }
 
 # The Windows PHP prefix is built with the static CRT (/MT). A dynamic-CRT Rust
