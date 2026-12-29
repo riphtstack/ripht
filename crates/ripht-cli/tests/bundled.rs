@@ -772,6 +772,27 @@ fn a_read_only_home_is_enough_once_setup_has_run() {
     }
 }
 
+#[test]
+fn a_build_that_a_read_only_home_cannot_set_up_names_the_directory_and_the_reason() {
+    let release = Release::new(true);
+    release.install_default("own", &release.root.path().join("runtime"));
+    let home = release.home.join(".ripht");
+
+    set_writable(&home, false);
+    let refused = release.run(&["run", "-r", "echo 'ready';"]);
+    set_writable(&home, true);
+
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&refused.stderr),
+        format!(
+            "error: Ripht could not set up the php command of this build at '{}'.\n  [os] \
+             Permission denied (os error 13)\n",
+            home.join("builds/php").display()
+        )
+    );
+}
+
 /// The running `ripht` could not use the build it installed, and the release's
 /// own `ripht` can.
 #[test]

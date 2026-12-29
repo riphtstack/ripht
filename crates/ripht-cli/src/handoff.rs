@@ -32,6 +32,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
+#[cfg(unix)]
+use ripht::advanced::build::BuildPublicationStoreError;
 use ripht::advanced::build::{BuildLease, BuildStore, BuildStoreError};
 use ripht::command::php;
 use ripht::config::{ConfigOverrides, PhpSelection};
@@ -42,6 +44,8 @@ use crate::locations::{
     config_builder, home_problem, missing_home, served_store_path_if_available,
 };
 use crate::problem::CliProblemCode;
+#[cfg(unix)]
+use crate::problem::Source;
 use crate::unusable_build::{self, UnusableBuild};
 use crate::{Cli, CommandKind, Problem, run};
 
@@ -412,11 +416,20 @@ fn adopt_leased_build(
 #[cfg(unix)]
 pub(crate) fn php_entry(lease: &BuildLease) -> Result<PathBuf, Box<Problem>> {
     lease.php_entry().map_err(|error| {
-        Problem::with_debug(
-            CliProblemCode::PhpLinkFailed,
-            "Ripht could not open the PHP command for this build.",
-            &error,
-        )
+        let (path, source, reason) = match error {
+            BuildPublicationStoreError::Io { path, source, .. } => {
+                (path, Source::Os, source.to_string())
+            }
+            BuildPublicationStoreError::UnsafePath { path, reason } => {
+                (path, Source::Ripht, reason)
+            }
+            error => (lease.path().to_owned(), Source::Ripht, error.to_string()),
+        };
+        let message = format!(
+            "Ripht could not set up the php command of this build at '{}'.",
+            path.display()
+        );
+        Box::new(Problem::reported(CliProblemCode::PhpLinkFailed, message).external(source, reason))
     })
 }
 
