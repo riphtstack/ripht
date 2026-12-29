@@ -722,11 +722,9 @@ pub mod advanced {
             BufferedResponseSink, CompileTransform, Compiled, ExecutionControl, ExecutionHooks,
             ExecutionOptions, IniDirectiveError, MAX_TRACE_NODES, MAX_TRACE_PATTERNS, NoOpHooks,
             OutputAction, PHP_VERSION_ID, ResponseSink, SapiConfig, SapiError, SinkResult,
-            StreamingResponseSink, ensure_valid_ini_directive,
+            StreamingResponseSink, ensure_valid_ini_directive, php_path,
         };
 
-        #[doc(hidden)]
-        pub use ripht_php_sapi::php_path;
         #[cfg(unix)]
         #[doc(hidden)]
         pub use ripht_php_sapi::signal_action;
