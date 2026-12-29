@@ -9,7 +9,7 @@ Options:
       --config <PATH>                Configuration file; otherwise discover ripht.toml for this command
       --public <DIR>                 Public directory relative to the application root
       --front-controller <FILE>      Front-controller script relative to the application root (for example, public/index.php)
-      --address <ADDRESS>            Listener address
+      --address <ADDRESS>            IP address or localhost, with a port
       --workers <WORKERS>            Number of PHP worker processes
       --write-timeout <DURATION>     Close a connection whose writes stay stuck this long, such as 30s
       --child-entry <CLASS::METHOD>  Static method called in PHP child processes (for example, App\Task::run)

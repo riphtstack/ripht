@@ -221,7 +221,7 @@ struct ServeArgs {
     /// Directory containing installed PHP builds.
     #[arg(long, hide_short_help = true)]
     build_store: Option<PathBuf>,
-    /// Listener address.
+    /// IP address or localhost, with a port.
     #[arg(long)]
     address: Option<String>,
     /// Number of PHP worker processes.
