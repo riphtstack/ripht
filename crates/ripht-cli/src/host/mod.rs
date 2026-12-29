@@ -239,7 +239,7 @@ pub(super) fn ensure_child_autoload(app: &Path, entry: &str) -> Result<(), Box<P
 /// Verifies on Unix that `[php.ini]` entries fit within the 2,048-byte limit
 /// passed to forked PHP children when `--child-entry` is set.
 #[cfg(unix)]
-pub(super) fn ensure_fork_ini_fits(
+pub(super) fn ensure_child_ini_fits(
     app: &Path,
     server: &PhpBuildServer,
     build: Option<&LeasedBuild>,
@@ -263,7 +263,7 @@ pub(super) fn ensure_fork_ini_fits(
 }
 
 #[cfg(windows)]
-pub(super) fn ensure_fork_ini_fits(
+pub(super) fn ensure_child_ini_fits(
     _app: &Path,
     _server: &PhpBuildServer,
     _worker: Option<&LeasedBuild>,

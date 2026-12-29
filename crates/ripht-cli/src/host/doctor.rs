@@ -20,7 +20,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use super::doctor_builds::{self, DoctorBuilds};
 use super::{
     application_problem, application_resolver_config, application_server, composer_problem,
-    elapsed_millis, ensure_child_autoload, ensure_fork_ini_fits, host_pool_config,
+    elapsed_millis, ensure_child_autoload, ensure_child_ini_fits, host_pool_config,
     load_current_build, load_leased_build, profile_message, resolve_config, serve_problem,
 };
 use crate::handoff::LeasedBuild;
@@ -366,7 +366,7 @@ fn probe_application(request: ProbeRequest<'_>) -> Result<ProbeOutcome, ProbeFai
             .map_err(|problem| ProbeFailure::new(ProbePhase::WorkerCommand, problem.to_string()))?;
         server = server.child_entry(entry);
     }
-    ensure_fork_ini_fits(
+    ensure_child_ini_fits(
         app,
         &server,
         build,

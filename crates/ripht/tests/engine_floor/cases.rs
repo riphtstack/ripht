@@ -3,9 +3,8 @@
 //! This binary runs without the libtest harness. With no case selected it is the
 //! driver: it runs every case in a fresh subprocess of itself, because the engine
 //! starts once per process, and exits nonzero when any case fails. A case process
-//! calls `EngineProcess::enter` first — except the one case that proves what an
-//! unwired process does — so a fork child it spawns (this same binary) boots from
-//! inside `enter` and never reaches the case code.
+//! calls `EngineProcess::enter` first, so a PHP child it spawns (this same binary)
+//! boots from inside `enter` and never reaches the case code.
 
 use std::env;
 use std::error::Error;
@@ -19,18 +18,21 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ripht::Engine;
 use ripht::PhpValue;
-use ripht::advanced::execution::native;
 use ripht::advanced::execution::native::{ArgInfo, NativeType};
-use ripht::advanced::execution::{CompileTransform, Compiled, SapiConfig};
+use ripht::advanced::execution::{
+    BufferedResponseSink, CompileTransform, Compiled, ExecutionControl, ExecutionOptions,
+    SapiConfig,
+};
 use ripht::advanced::extension::{
     ChildBoot, DuplexSocket, EngineProcess, EngineProcessError, FingerprintSecret,
-    RuntimeFloorExtension, native_functions, owned_native_functions,
+    RuntimeFloorExtension,
 };
-use ripht::execution::CliRequest;
+use ripht::execution::{CliRequest, WebRequest};
 use ripht::extension::{
     Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName, ExtensionRegistry,
     ExtensionSet, ExtensionVersion, RegisteredExtensions,
@@ -40,8 +42,8 @@ use serde_json::Value;
 /// Selects the case a subprocess runs.
 const CASE_ENV: &str = "RIPHT_TEST_FLOOR_CASE";
 
-/// The preamble layout version this build speaks (`floor/fork.rs` `VERSION`).
-const PREAMBLE_VERSION: u8 = 6;
+/// The preamble layout version this build speaks (`floor/children.rs` `VERSION`).
+const PREAMBLE_VERSION: u8 = 7;
 
 /// Names the file the duplex handler writes when its peer closes.
 const MARKER_ENV: &str = "RIPHT_TEST_FLOOR_MARKER";
@@ -58,7 +60,7 @@ const CASE_BOUND: Duration = Duration::from_secs(60);
 /// How long `shutdown` waits for duplex handlers.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
-/// A key file secret longer than HMAC's block size, so the fork transfers it as
+/// A key file secret longer than HMAC's block size, so a child receives it as
 /// its digest.
 #[cfg(unix)]
 const LONG_KEY: &[u8] =
@@ -76,8 +78,12 @@ type Finished = (Option<i32>, Vec<u8>, Vec<u8>);
 
 const CASES: &[Case] = &[
     (
-        "process_run_refuses_without_a_fork_boot",
-        process_run_refuses_without_a_fork_boot,
+        "process_run_refuses_without_a_child_boot",
+        process_run_refuses_without_a_child_boot,
+    ),
+    (
+        "every_optional_parameter_has_a_default",
+        every_optional_parameter_has_a_default,
     ),
     (
         "preamble_is_consumed_before_php_reads",
@@ -90,13 +96,13 @@ const CASES: &[Case] = &[
     #[cfg(unix)]
     ("child_stdin_is_dev_null", child_stdin_is_dev_null),
     (
-        "child_environ_has_no_fork_markers",
-        child_environ_has_no_fork_markers,
+        "child_environ_has_no_child_markers",
+        child_environ_has_no_child_markers,
     ),
     #[cfg(unix)]
     (
-        "child_environ_has_no_fork_markers_and_no_secret",
-        child_environ_has_no_fork_markers_and_no_secret,
+        "child_environ_has_no_child_markers_and_no_secret",
+        child_environ_has_no_child_markers_and_no_secret,
     ),
     (
         "the_secret_crosses_out_of_band",
@@ -143,16 +149,16 @@ const CASES: &[Case] = &[
         oversized_ini_refuses_at_start,
     ),
     (
-        "oversized_ini_refuses_a_later_fork_boot",
-        oversized_ini_refuses_a_later_fork_boot,
+        "oversized_ini_refuses_a_later_child_boot",
+        oversized_ini_refuses_a_later_child_boot,
     ),
     (
         "compile_transforms_refuse_at_start",
         compile_transforms_refuse_at_start,
     ),
     (
-        "compile_transforms_refuse_a_later_fork_boot",
-        compile_transforms_refuse_a_later_fork_boot,
+        "compile_transforms_refuse_a_later_child_boot",
+        compile_transforms_refuse_a_later_child_boot,
     ),
     (
         "grandchild_inherits_the_same_ini",
@@ -179,12 +185,8 @@ const CASES: &[Case] = &[
         child_with_a_missing_prepend_exits_fatal,
     ),
     (
-        "a_child_whose_autoload_lacks_fork_child_reports_it",
-        a_child_whose_autoload_lacks_fork_child_reports_it,
-    ),
-    (
-        "a_child_with_a_missing_autoload_reports_it",
-        a_child_with_a_missing_autoload_reports_it,
+        "a_child_without_its_entry_says_what_is_missing",
+        a_child_without_its_entry_says_what_is_missing,
     ),
     (
         "an_autoload_returning_false_still_boots",
@@ -194,18 +196,53 @@ const CASES: &[Case] = &[
         "an_autoload_the_prepend_included_still_boots",
         an_autoload_the_prepend_included_still_boots,
     ),
+    #[cfg(unix)]
+    (
+        "a_child_loses_no_output_to_a_slow_reader",
+        a_child_loses_no_output_to_a_slow_reader,
+    ),
+    #[cfg(unix)]
+    (
+        "a_process_a_preload_script_starts_holds_no_socket",
+        a_process_a_preload_script_starts_holds_no_socket,
+    ),
     (
         "a_broken_autoload_stays_fatal",
         a_broken_autoload_stays_fatal,
     ),
     (
-        "a_child_without_fork_child_sends_no_reply",
-        a_child_without_fork_child_sends_no_reply,
+        "a_child_without_its_entry_sends_no_reply",
+        a_child_without_its_entry_sends_no_reply,
+    ),
+    (
+        "a_child_exits_with_what_its_entry_returns",
+        a_child_exits_with_what_its_entry_returns,
+    ),
+    (
+        "a_child_that_ended_frees_its_place_before_it_is_reaped",
+        a_child_that_ended_frees_its_place_before_it_is_reaped,
+    ),
+    (
+        "a_nested_child_has_its_parents_limit",
+        a_nested_child_has_its_parents_limit,
+    ),
+    (
+        "any_number_of_children_run_without_a_limit",
+        any_number_of_children_run_without_a_limit,
+    ),
+    (
+        "children_start_in_the_directory_php_started_in",
+        children_start_in_the_directory_php_started_in,
+    ),
+    (
+        "a_poll_ends_at_the_execution_time_limit",
+        a_poll_ends_at_the_execution_time_limit,
+    ),
+    (
+        "a_poll_ends_at_the_hosts_deadline",
+        a_poll_ends_at_the_hosts_deadline,
     ),
 ];
-
-/// The one case that must run without `EngineProcess::enter`.
-const UNWIRED_CASE: &str = "process_run_refuses_when_the_entry_is_not_wired";
 
 /// Writes the marker file once its peer closes the channel.
 fn mark_on_eof(endpoint: DuplexSocket) {
@@ -314,10 +351,6 @@ fn extensions() -> RegisteredExtensions {
 pub(super) fn main() -> ExitCode {
     let case = env::var(CASE_ENV).ok();
 
-    if case.as_deref() == Some(UNWIRED_CASE) {
-        return report(process_run_refuses_when_the_entry_is_not_wired());
-    }
-
     let process = match EngineProcess::enter(extensions()) {
         Ok(process) => process,
         Err(error) => {
@@ -355,10 +388,9 @@ fn report(result: CaseResult) -> ExitCode {
 
 /// Runs every case in its own subprocess and reports each by name.
 fn drive() -> ExitCode {
-    let names = std::iter::once(UNWIRED_CASE).chain(CASES.iter().map(|(name, _)| *name));
     let mut failed = 0;
 
-    for name in names {
+    for (name, _) in CASES {
         match run_case_process(name) {
             Ok(()) => println!("test {name} ... ok"),
             Err(error) => {
@@ -381,7 +413,7 @@ fn drive() -> ExitCode {
 
 fn run_case_process(name: &str) -> Result<(), String> {
     let exe = env::current_exe().map_err(|error| error.to_string())?;
-    // A piped stdin, held open until the case ends, so a fork child that inherited
+    // A piped stdin, held open until the case ends, so a PHP child that inherited
     // it instead of `/dev/null` is caught.
     let child = Command::new(exe)
         .env(CASE_ENV, name)
@@ -435,12 +467,12 @@ fn wait_bounded(mut child: Child, bound: Duration) -> Result<Finished, String> {
 }
 
 fn fixture_autoload() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fork_boot/autoload.php")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/child_boot/autoload.php")
 }
 
 fn boot_error_fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/fork_boot_errors")
+        .join("tests/fixtures/child_boot_errors")
         .join(name)
 }
 
@@ -458,15 +490,15 @@ fn run_json(code: &str) -> Result<Value, Box<dyn Error>> {
     serde_json::from_str(&body).map_err(|error| format!("{error}: {body}").into())
 }
 
-/// The parent side of one fork: run, send one init frame, read one reply, reap.
+/// The parent side of one PHP child: run, send one init frame, read one reply, reap.
 /// `needle` is sent in the init frame for the child's environment scan.
-fn fork_round_trip(needle: &str) -> Result<Value, Box<dyn Error>> {
-    fork_round_trip_with(needle, false, "")
+fn child_round_trip(needle: &str) -> Result<Value, Box<dyn Error>> {
+    child_round_trip_with(needle, false, "")
 }
 
-/// [`fork_round_trip`] with the child asked to fork one grandchild when `nested`,
+/// [`child_round_trip`] with the child asked to start one of its own when `nested`,
 /// and `pre` run as PHP in the parent first.
-fn fork_round_trip_with(needle: &str, nested: bool, pre: &str) -> Result<Value, Box<dyn Error>> {
+fn child_round_trip_with(needle: &str, nested: bool, pre: &str) -> Result<Value, Box<dyn Error>> {
     let code = r#"
         PRE_CODE
         function floor_read_exact(int $h, int $n): ?string {
@@ -536,13 +568,13 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Starts a forking engine: fork boot, `secret`, and a `cli` engine.
-fn start_forking(process: &EngineProcess, secret: FingerprintSecret) -> CaseResult {
-    start_forking_with(process, secret, cli_config())
+/// Starts an engine that can start PHP children: child boot, `secret`, and a `cli` engine.
+fn start_with_children(process: &EngineProcess, secret: FingerprintSecret) -> CaseResult {
+    start_with_children_and(process, secret, cli_config())
 }
 
-/// Starts a forking engine whose host configuration is `config`.
-fn start_forking_with(
+/// Starts an engine that can start PHP children, and whose host configuration is `config`.
+fn start_with_children_and(
     process: &EngineProcess,
     secret: FingerprintSecret,
     config: SapiConfig,
@@ -581,40 +613,67 @@ fn ensure(condition: bool, message: impl FnOnce() -> String) -> CaseResult {
 // Cases
 // ---------------------------------------------------------------------------
 
-/// A process that starts the engine with the floor's natives but never entered
-/// `EngineProcess` must refuse to fork.
-fn process_run_refuses_when_the_entry_is_not_wired() -> CaseResult {
-    let set = extensions();
-
-    native::Registrations::new()
-        .functions(native_functions(&set))
-        .owned_functions(owned_native_functions(&set))
-        .configure(cli_config())?;
-    Engine::start()?;
-
-    let value = run_json("echo json_encode(ripht_process_run());")?;
-
-    ensure(value["reason"] == "child_entry_unwired", || {
-        format!("expected child_entry_unwired, got {value}")
-    })
-}
-
-fn process_run_refuses_without_a_fork_boot(process: EngineProcess) -> CaseResult {
+/// Without a child boot, the refusal says how to name the method a child runs.
+fn process_run_refuses_without_a_child_boot(process: EngineProcess) -> CaseResult {
     process.start(cli_config())?;
 
-    let value = run_json("echo json_encode(ripht_process_run());")?;
+    let refusal = run_json("echo json_encode(ripht_process_run());")?;
+    let message = "no method is set for PHP children to run: pass --child-entry 'Namespace\\Class::method' to ripht, or pass ChildBoot::new(autoload, \"Namespace\\\\Class::method\") to App::children() or EngineProcess::child_boot()";
 
-    ensure(value["reason"] == "child_boot_unavailable", || {
-        format!("expected child_boot_unavailable, got {value}")
-    })
+    ensure(
+        refusal["reason"] == "child_boot_unavailable" && refusal["message"] == message,
+        || format!("unexpected refusal: {refusal}"),
+    )
+}
+
+/// PHP reads each native's required count from its own table row, so an optional
+/// parameter needs a default there for reflection and named arguments.
+fn every_optional_parameter_has_a_default(process: EngineProcess) -> CaseResult {
+    process.start(cli_config())?;
+
+    let natives = run_json(
+        r#"$natives = array_filter(
+    get_defined_functions()['internal'],
+    static fn (string $name): bool => str_starts_with($name, 'ripht_'),
+);
+$optional = [];
+foreach ($natives as $name) {
+    $function = new ReflectionFunction($name);
+    if ($function->getNumberOfRequiredParameters() > $function->getNumberOfParameters()) {
+        $optional["$name()"] = 'more required than declared';
+    }
+    foreach ($function->getParameters() as $parameter) {
+        if (!$parameter->isOptional()) {
+            continue;
+        }
+        $optional["$name(\${$parameter->getName()})"] = $parameter->isDefaultValueAvailable()
+            ? $parameter->getDefaultValue()
+            : 'no default';
+    }
+}
+echo json_encode(['count' => count($natives), 'optional' => $optional]);"#,
+    )?;
+
+    ensure(
+        natives
+            == serde_json::json!({
+                "count": 27,
+                "optional": {
+                    "ripht_reactor_wait($timeout_ns)": null,
+                    "ripht_fd_poll($timeout_ns)": null,
+                    "ripht_process_run($options)": [],
+                },
+            }),
+        || format!("unexpected parameters: {natives}"),
+    )
 }
 
 /// The child's first frame is byte-for-byte the parent's init frame: the preamble
 /// ahead of it on the same stream was consumed by the child's Rust, exactly.
 fn preamble_is_consumed_before_php_reads(process: EngineProcess) -> CaseResult {
-    start_forking(&process, FingerprintSecret::ephemeral()?)?;
+    start_with_children(&process, FingerprintSecret::ephemeral()?)?;
 
-    let round_trip = fork_round_trip("")?;
+    let round_trip = child_round_trip("")?;
     let reply = child_reply(&round_trip)?;
 
     ensure(reply["init"] == round_trip["init"], || {
@@ -640,7 +699,8 @@ fn preamble_rejects_bad_version_before_engine_start(_process: EngineProcess) -> 
     let entry = b"TestChild\\Entry::main";
     body.extend_from_slice(&u32::try_from(entry.len())?.to_be_bytes());
     body.extend_from_slice(entry);
-    body.extend_from_slice(&[0; 4]);
+    // No limit, and no secret.
+    body.extend_from_slice(&[0; 8]);
 
     let mut frame = u32::try_from(body.len())?.to_be_bytes().to_vec();
 
@@ -686,7 +746,8 @@ fn crafted_preamble(autoload: &Path, entries: &[(&str, &str)]) -> Result<Vec<u8>
     let entry = b"TestChild\\Entry::main";
     body.extend_from_slice(&u32::try_from(entry.len())?.to_be_bytes());
     body.extend_from_slice(entry);
-    body.extend_from_slice(&[0; 4]);
+    // No limit, and no secret.
+    body.extend_from_slice(&[0; 8]);
     // Flags, then five empty strings (ini_path, executable_location, pretty_name,
     // server_software, the compile transforms), then the entries.
     body.push(0);
@@ -713,10 +774,23 @@ fn crafted_preamble(autoload: &Path, entries: &[(&str, &str)]) -> Result<Vec<u8>
     Ok(frame)
 }
 
-/// Spawns this binary as a fork child over a socketpair carrying `preamble`, then
+/// Spawns this binary as a PHP child over a socketpair carrying `preamble`, then
 /// closes the parent end so the child sees EOF after it.
 #[cfg(unix)]
 fn spawn_crafted_child(preamble: &[u8]) -> Result<Finished, Box<dyn Error>> {
+    let (child, parent) = start_crafted_child(preamble, Stdio::piped())?;
+
+    drop(parent);
+
+    Ok(wait_bounded(child, CASE_BOUND)?)
+}
+
+/// Starts the child of [`spawn_crafted_child`] and returns the parent's end open.
+#[cfg(unix)]
+fn start_crafted_child(
+    preamble: &[u8],
+    stdout: Stdio,
+) -> Result<(Child, UnixStream), Box<dyn Error>> {
     use std::io::Write;
 
     let (mut parent, child_end) = UnixStream::pair()?;
@@ -728,17 +802,16 @@ fn spawn_crafted_child(preamble: &[u8]) -> Result<Finished, Box<dyn Error>> {
         .env("RIPHT_CHILD_PROCESS", "1")
         .env("RIPHT_CHILD_FD", child_end.as_raw_fd().to_string())
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(stdout)
         .stderr(Stdio::piped())
         .spawn()?;
 
     drop(child_end);
-    drop(parent);
 
-    Ok(wait_bounded(child, CASE_BOUND)?)
+    Ok((child, parent))
 }
 
-/// Spawns this binary as a fork child over a loopback pair carrying `preamble`,
+/// Spawns this binary as a PHP child over a loopback pair carrying `preamble`,
 /// then closes the parent end so the child sees EOF after it. The child end is
 /// made inheritable for `Command`, which inherits every inheritable handle.
 #[cfg(windows)]
@@ -801,9 +874,9 @@ fn clear_cloexec(stream: &UnixStream) -> CaseResult {
 
 #[cfg(unix)]
 fn child_stdin_is_dev_null(process: EngineProcess) -> CaseResult {
-    start_forking(&process, FingerprintSecret::ephemeral()?)?;
+    start_with_children(&process, FingerprintSecret::ephemeral()?)?;
 
-    let round_trip = fork_round_trip("")?;
+    let round_trip = child_round_trip("")?;
     let reply = child_reply(&round_trip)?;
 
     ensure(reply["stdin_is_dev_null"] == true, || {
@@ -811,12 +884,12 @@ fn child_stdin_is_dev_null(process: EngineProcess) -> CaseResult {
     })
 }
 
-/// Neither fork marker survives into the child's environment, and the root sees
+/// No child marker survives into the child's environment, and the root sees
 /// no secret variable.
-fn child_environ_has_no_fork_markers(process: EngineProcess) -> CaseResult {
-    start_forking(&process, FingerprintSecret::ephemeral()?)?;
+fn child_environ_has_no_child_markers(process: EngineProcess) -> CaseResult {
+    start_with_children(&process, FingerprintSecret::ephemeral()?)?;
 
-    let round_trip = fork_round_trip("")?;
+    let round_trip = child_round_trip("")?;
     let reply = child_reply(&round_trip)?;
 
     for field in ["marker_absent", "fd_absent", "secret_env_absent"] {
@@ -830,11 +903,11 @@ fn child_environ_has_no_fork_markers(process: EngineProcess) -> CaseResult {
     })
 }
 
-/// Neither fork marker survives into the child's environment, and the key — a
+/// No child marker survives into the child's environment, and the key — a
 /// known key-file secret here — appears in no name or value of it, nor in the
 /// root's.
 #[cfg(unix)]
-fn child_environ_has_no_fork_markers_and_no_secret(process: EngineProcess) -> CaseResult {
+fn child_environ_has_no_child_markers_and_no_secret(process: EngineProcess) -> CaseResult {
     let directory = tempfile::tempdir()?;
     let key_path = directory.path().join("fingerprint.key");
 
@@ -843,10 +916,10 @@ fn child_environ_has_no_fork_markers_and_no_secret(process: EngineProcess) -> Ca
 
     let secret = FingerprintSecret::from_key_file(&key_path)?.ok_or("key file missing")?;
 
-    start_forking(&process, secret)?;
+    start_with_children(&process, secret)?;
 
     let needle = std::str::from_utf8(LONG_KEY)?;
-    let round_trip = fork_round_trip(needle)?;
+    let round_trip = child_round_trip(needle)?;
     let reply = child_reply(&round_trip)?;
 
     for field in ["marker_absent", "fd_absent", "secret_env_absent"] {
@@ -882,9 +955,9 @@ fn child_environ_has_no_fork_markers_and_no_secret(process: EngineProcess) -> Ca
 /// A wire minted in the parent under an ephemeral secret verifies in the child,
 /// and the child mints the identical fingerprint.
 fn the_secret_crosses_out_of_band(process: EngineProcess) -> CaseResult {
-    start_forking(&process, FingerprintSecret::ephemeral()?)?;
+    start_with_children(&process, FingerprintSecret::ephemeral()?)?;
 
-    let round_trip = fork_round_trip("")?;
+    let round_trip = child_round_trip("")?;
     let reply = child_reply(&round_trip)?;
 
     ensure(reply["verify"]["ok"] == true, || {
@@ -896,13 +969,13 @@ fn the_secret_crosses_out_of_band(process: EngineProcess) -> CaseResult {
     )
 }
 
-/// A fork child builds its own extension set, so its closure native is bound to the
+/// A PHP child builds its own extension set, so its closure native is bound to the
 /// closure the child built, not to the parent's.
 fn a_child_binds_its_own_closure_native(process: EngineProcess) -> CaseResult {
-    start_forking(&process, FingerprintSecret::ephemeral()?)?;
+    start_with_children(&process, FingerprintSecret::ephemeral()?)?;
 
     let parent = run_json("echo json_encode(floor_test_owned());")?;
-    let round_trip = fork_round_trip("")?;
+    let round_trip = child_round_trip("")?;
     let reply = child_reply(&round_trip)?;
     let child_pid = &reply["pid"];
 
@@ -1123,9 +1196,9 @@ fn host_config() -> SapiConfig {
 /// the parent, and the same `PHP_BINARY`, Server API name and `SERVER_SOFTWARE`. It
 /// stays the `cli` SAPI.
 fn child_inherits_the_host_ini(process: EngineProcess) -> CaseResult {
-    start_forking_with(&process, FingerprintSecret::ephemeral()?, host_config())?;
+    start_with_children_and(&process, FingerprintSecret::ephemeral()?, host_config())?;
 
-    let round_trip = fork_round_trip("")?;
+    let round_trip = child_round_trip("")?;
     let reply = child_reply(&round_trip)?;
     let child = child_ini(reply);
 
@@ -1162,12 +1235,12 @@ fn child_inherits_the_host_ini(process: EngineProcess) -> CaseResult {
     })
 }
 
-/// A child that forks again passes the same INI on: its own record comes from its
+/// A child that starts a child passes the same INI on: its own record comes from its
 /// preamble, so a grandchild is not left with the defaults.
 fn grandchild_inherits_the_same_ini(process: EngineProcess) -> CaseResult {
-    start_forking_with(&process, FingerprintSecret::ephemeral()?, host_config())?;
+    start_with_children_and(&process, FingerprintSecret::ephemeral()?, host_config())?;
 
-    let round_trip = fork_round_trip_with("", true, "")?;
+    let round_trip = child_round_trip_with("", true, "")?;
     let reply = child_reply(&round_trip)?;
     let grandchild = &reply["grandchild"];
 
@@ -1200,7 +1273,7 @@ fn child_runs_a_prepend_that_php_ini_set(process: EngineProcess) -> CaseResult {
         format!("allow_url_include=1\nauto_prepend_file=\"{VIRTUAL_PREPEND}\"\n"),
     )?;
 
-    start_forking_with(
+    start_with_children_and(
         &process,
         FingerprintSecret::ephemeral()?,
         cli_config()
@@ -1208,7 +1281,7 @@ fn child_runs_a_prepend_that_php_ini_set(process: EngineProcess) -> CaseResult {
             .ini_path(directory.path().to_string_lossy().into_owned()),
     )?;
 
-    let round_trip = fork_round_trip("")?;
+    let round_trip = child_round_trip("")?;
     let reply = child_reply(&round_trip)?;
 
     ensure(
@@ -1230,13 +1303,13 @@ fn child_loads_the_working_directory_php_ini_when_the_host_does(
     fs::write(directory.path().join("php.ini"), "memory_limit=77M\n")?;
     env::set_current_dir(directory.path())?;
 
-    start_forking_with(
+    start_with_children_and(
         &process,
         FingerprintSecret::ephemeral()?,
         cli_config().ignore_php_ini(false).ignore_cwd_ini(false),
     )?;
 
-    let round_trip = fork_round_trip("")?;
+    let round_trip = child_round_trip("")?;
     let reply = child_reply(&round_trip)?;
 
     ensure(round_trip["parent_ini"]["memory_limit"] == "77M", || {
@@ -1250,7 +1323,7 @@ fn child_loads_the_working_directory_php_ini_when_the_host_does(
 /// The boot snippet leaves no variable in the global scope: a prepend sees no `$p`
 /// before it runs and keeps the `$p` it defines.
 fn prepend_keeps_its_own_global_p(process: EngineProcess) -> CaseResult {
-    start_forking_with(
+    start_with_children_and(
         &process,
         FingerprintSecret::ephemeral()?,
         cli_config()
@@ -1258,7 +1331,7 @@ fn prepend_keeps_its_own_global_p(process: EngineProcess) -> CaseResult {
             .ini_entry("auto_prepend_file", GLOBAL_P_PREPEND),
     )?;
 
-    let round_trip = fork_round_trip("")?;
+    let round_trip = child_round_trip("")?;
     let reply = child_reply(&round_trip)?;
 
     ensure(reply["prepend_saw_p"] == "clean", || {
@@ -1272,13 +1345,13 @@ fn prepend_keeps_its_own_global_p(process: EngineProcess) -> CaseResult {
 /// A value a script changed with `ini_set` is request state: the child starts with
 /// the host's startup value.
 fn child_does_not_inherit_ini_set(process: EngineProcess) -> CaseResult {
-    start_forking_with(
+    start_with_children_and(
         &process,
         FingerprintSecret::ephemeral()?,
         cli_config().ini_entry("memory_limit", "192M"),
     )?;
 
-    let round_trip = fork_round_trip_with("", false, "ini_set('memory_limit', '77M');")?;
+    let round_trip = child_round_trip_with("", false, "ini_set('memory_limit', '77M');")?;
     let reply = child_reply(&round_trip)?;
 
     ensure(round_trip["parent_ini"]["memory_limit"] == "77M", || {
@@ -1292,13 +1365,13 @@ fn child_does_not_inherit_ini_set(process: EngineProcess) -> CaseResult {
 /// A prepend PHP cannot open is fatal in the child, as it is for a primary script:
 /// the child exits 255 before the child entry runs, so no reply frame is sent.
 fn child_with_a_missing_prepend_exits_fatal(process: EngineProcess) -> CaseResult {
-    start_forking_with(
+    start_with_children_and(
         &process,
         FingerprintSecret::ephemeral()?,
         cli_config().ini_entry("auto_prepend_file", "/nonexistent/ripht-prepend.php"),
     )?;
 
-    let round_trip = fork_round_trip("")?;
+    let round_trip = child_round_trip("")?;
 
     ensure(round_trip["child_exit"] == 255, || {
         format!("expected the child to exit 255: {round_trip}")
@@ -1308,38 +1381,163 @@ fn child_with_a_missing_prepend_exits_fatal(process: EngineProcess) -> CaseResul
     })
 }
 
-/// An autoload that loads without defining a callable child entry ends the child
-/// with the boot-refused status and a stderr diagnostic naming the refusal.
-fn a_child_whose_autoload_lacks_fork_child_reports_it(_process: EngineProcess) -> CaseResult {
-    let autoload = boot_error_fixture("no_fork_child.php");
-    let (status, stdout, stderr) = spawn_crafted_child(&crafted_preamble(&autoload, &[])?)?;
-    let stderr = String::from_utf8_lossy(&stderr);
+/// A child that cannot call its entry ends with the boot-refused status before the
+/// bootstrap or the entry runs, and its stderr names the entry, the autoload file
+/// and what is missing.
+fn a_child_without_its_entry_says_what_is_missing(_process: EngineProcess) -> CaseResult {
+    const NO_METHOD: &str =
+        "class TestChild\\Entry has no public static method main (autoload file: FILE)";
 
-    ensure(status == Some(98), || {
-        format!("expected exit 98, got {status:?}; stderr {stderr}")
-    })?;
-    ensure(stdout.is_empty(), || {
-        format!("stdout was {:?}", String::from_utf8_lossy(&stdout))
-    })?;
-    ensure(stderr.contains("child entry is not callable"), || {
-        format!("stderr names no non-callable entry diagnostic: {stderr}")
-    })?;
+    for (autoload, missing) in [
+        ("missing.php", "autoload file FILE does not exist"),
+        (
+            "no_class.php",
+            "class TestChild\\Entry not found (autoload file: FILE)",
+        ),
+        ("no_method.php", NO_METHOD),
+        ("interface.php", NO_METHOD),
+        ("trait.php", NO_METHOD),
+    ] {
+        let autoload = boot_error_fixture(autoload);
+        let (status, stdout, stderr) = spawn_crafted_child(&crafted_preamble(&autoload, &[])?)?;
+        let stderr = String::from_utf8_lossy(&stderr);
+        let line = format!(
+            "ripht: cannot run the PHP child entry TestChild\\Entry::main: {}",
+            missing.replace("FILE", &autoload.display().to_string())
+        );
+
+        ensure(status == Some(98), || {
+            format!("expected exit 98, got {status:?}; stderr {stderr}")
+        })?;
+        ensure(stdout.is_empty(), || {
+            format!("stdout was {:?}", String::from_utf8_lossy(&stdout))
+        })?;
+        ensure(stderr.trim_end() == line, || {
+            format!("expected {line:?}, got {stderr:?}")
+        })?;
+    }
 
     Ok(())
 }
 
-/// A missing autoload file ends the child with the boot-refused status and a stderr
-/// diagnostic naming the refusal, not a fatal error.
-fn a_child_with_a_missing_autoload_reports_it(_process: EngineProcess) -> CaseResult {
-    let autoload = boot_error_fixture("missing.php");
-    let (status, _stdout, stderr) = spawn_crafted_child(&crafted_preamble(&autoload, &[])?)?;
-    let stderr = String::from_utf8_lossy(&stderr);
+/// What the entry returns goes to PHP's `exit()`, and an entry that returns nothing
+/// ends with 0.
+fn a_child_exits_with_what_its_entry_returns(_process: EngineProcess) -> CaseResult {
+    let directory = tempfile::tempdir()?;
+    let autoload = directory.path().join("autoload.php");
+    let expected = [
+        ("", 0, ""),
+        ("return null;", 0, ""),
+        ("return 7;", 7, ""),
+        ("return true;", 1, ""),
+        ("return false;", 0, ""),
+        ("return 2.0;", 2, ""),
+        ("return 2.5;", 2, "loses precision"),
+        ("return 'done';", 0, "done"),
+        ("return [];", 255, "Uncaught TypeError"),
+    ];
 
-    ensure(status == Some(98), || {
-        format!("expected exit 98, got {status:?}; stderr {stderr}")
+    for (returned, status, output) in expected {
+        fs::write(
+            &autoload,
+            format!(
+                "<?php namespace TestChild; final class Entry {{ public static function main() {{ {returned} }} }}"
+            ),
+        )?;
+        let (ended, stdout, stderr) = spawn_crafted_child(&crafted_preamble(&autoload, &[])?)?;
+        let written = String::from_utf8([stdout, stderr].concat())?;
+
+        ensure(
+            ended == Some(status)
+                && written.contains(output)
+                && written.is_empty() == output.is_empty(),
+            || format!("an entry with `{returned}` exited {ended:?} and wrote {written:?}"),
+        )?;
+    }
+
+    Ok(())
+}
+
+/// A process that an `opcache.preload` script leaves running does not hold the child's
+/// socket, so the parent reads end-of-file once the child has ended.
+#[cfg(unix)]
+fn a_process_a_preload_script_starts_holds_no_socket(_process: EngineProcess) -> CaseResult {
+    let directory = tempfile::tempdir()?;
+    let script = directory.path().join("preload.php");
+    let pid_file = directory.path().join("pid");
+    fs::write(
+        &script,
+        "<?php file_put_contents(__DIR__ . '/pid', exec('sleep 60 > /dev/null 2>&1 & echo $!'));",
+    )?;
+    let preamble = crafted_preamble(
+        &boot_error_fixture("stand_in.php"),
+        &[
+            ("opcache.enable", "1"),
+            ("opcache.enable_cli", "1"),
+            ("opcache.preload", &script.to_string_lossy()),
+            // Opcache refuses to preload as root without it.
+            ("opcache.preload_user", "root"),
+        ],
+    )?;
+    let (child, mut parent) = start_crafted_child(&preamble, Stdio::piped())?;
+    // macOS refuses the option once the child has closed its end.
+    parent.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let (status, _, stderr) = wait_bounded(child, CASE_BOUND)?;
+    let left_running: libc::pid_t = fs::read_to_string(&pid_file)
+        .map_err(|error| {
+            format!(
+                "the preload script did not run ({error}); stderr {}",
+                String::from_utf8_lossy(&stderr)
+            )
+        })?
+        .parse()?;
+
+    let read = parent.read(&mut [0]);
+    // SAFETY: `left_running` is the `sleep` this case's own preload script started.
+    unsafe { libc::kill(left_running, libc::SIGKILL) };
+
+    ensure(status == Some(93), || {
+        format!("expected child entry's 93, got {status:?}")
     })?;
-    ensure(stderr.contains("child entry is not callable"), || {
-        format!("stderr names no non-callable entry diagnostic: {stderr}")
+    ensure(matches!(read, Ok(0)), || {
+        format!("the parent read no end-of-file: {read:?}")
+    })
+}
+
+/// A child shares its parent's stdout, which a stream handle can have made
+/// non-blocking. The child then waits for a slow reader and loses no output.
+#[cfg(unix)]
+fn a_child_loses_no_output_to_a_slow_reader(_process: EngineProcess) -> CaseResult {
+    const LENGTH: usize = 1_000_000;
+
+    let directory = tempfile::tempdir()?;
+    let autoload = directory.path().join("autoload.php");
+    fs::write(
+        &autoload,
+        format!(
+            "<?php namespace TestChild; final class Entry {{ public static function main(): int {{ echo str_repeat(\"line\\n\", {}); return 0; }} }}",
+            LENGTH / 5
+        ),
+    )?;
+    let (mut reader, writer) = std::io::pipe()?;
+    // SAFETY: F_SETFL only sets the status flags of a pipe this case owns.
+    if unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let (child, parent) = start_crafted_child(&crafted_preamble(&autoload, &[])?, writer.into())?;
+    // The pipe is full by now.
+    std::thread::sleep(Duration::from_millis(500));
+    let mut output = Vec::new();
+    reader.read_to_end(&mut output)?;
+    drop(parent);
+    let (status, _, stderr) = wait_bounded(child, CASE_BOUND)?;
+
+    ensure(output.len() == LENGTH && status == Some(0), || {
+        format!(
+            "{} of {LENGTH} bytes arrived; exit {status:?}; stderr {}",
+            output.len(),
+            String::from_utf8_lossy(&stderr)
+        )
     })
 }
 
@@ -1388,22 +1586,22 @@ fn a_broken_autoload_stays_fatal(_process: EngineProcess) -> CaseResult {
     ensure(output.contains("syntax error"), || {
         format!("no parse error reported: {output}")
     })?;
-    ensure(!output.contains("did not provide"), || {
+    ensure(!output.contains("PHP child entry"), || {
         format!("a parse error was reported as a missing entry: {output}")
     })
 }
 
 /// Through `ripht_process_run`, a child whose autoload lacks the entry exits with the
 /// boot-refused status and sends no reply.
-fn a_child_without_fork_child_sends_no_reply(process: EngineProcess) -> CaseResult {
+fn a_child_without_its_entry_sends_no_reply(process: EngineProcess) -> CaseResult {
     process.child_boot(ChildBoot::new(
-        boot_error_fixture("no_fork_child.php"),
+        boot_error_fixture("no_class.php"),
         "TestChild\\Entry::main",
     ))?;
     process.fingerprint_secret(FingerprintSecret::ephemeral()?)?;
     process.start(cli_config())?;
 
-    let round_trip = fork_round_trip("")?;
+    let round_trip = child_round_trip("")?;
 
     ensure(round_trip["child_exit"] == 98, || {
         format!("expected the child to exit 98: {round_trip}")
@@ -1416,13 +1614,13 @@ fn a_child_without_fork_child_sends_no_reply(process: EngineProcess) -> CaseResu
 /// A host that set no INI of its own: the child gets the Ripht defaults, and no time
 /// limit.
 fn child_of_a_host_with_no_ini_gets_the_defaults(process: EngineProcess) -> CaseResult {
-    start_forking_with(
+    start_with_children_and(
         &process,
         FingerprintSecret::ephemeral()?,
         SapiConfig::new().sapi_name("cli"),
     )?;
 
-    let round_trip = fork_round_trip("")?;
+    let round_trip = child_round_trip("")?;
     let reply = child_reply(&round_trip)?;
     let child = child_ini(reply);
 
@@ -1447,7 +1645,7 @@ fn child_of_a_host_with_no_ini_gets_the_defaults(process: EngineProcess) -> Case
 
 /// An explicit host `max_execution_time` stands in the child.
 fn child_keeps_a_host_time_limit(process: EngineProcess) -> CaseResult {
-    start_forking_with(
+    start_with_children_and(
         &process,
         FingerprintSecret::ephemeral()?,
         SapiConfig::new()
@@ -1455,7 +1653,7 @@ fn child_keeps_a_host_time_limit(process: EngineProcess) -> CaseResult {
             .ini_entry("max_execution_time", "7"),
     )?;
 
-    let round_trip = fork_round_trip("")?;
+    let round_trip = child_round_trip("")?;
     let reply = child_reply(&round_trip)?;
 
     ensure(
@@ -1490,13 +1688,13 @@ fn child_refuses_ini_php_cannot_hold(_process: EngineProcess) -> CaseResult {
 }
 
 /// INI too large for the preamble is an error at `start`, not a refusal at the first
-/// crossing, when a fork boot is set.
+/// crossing, when a child boot is set.
 fn oversized_ini_refuses_at_start(process: EngineProcess) -> CaseResult {
     process.child_boot(ChildBoot::new(fixture_autoload(), "TestChild\\Entry::main"))?;
 
     let error = process
         .start(cli_config().ini_entry("auto_prepend_file", "x".repeat(4096)))
-        .expect_err("an oversized INI must not start a forking engine");
+        .expect_err("an oversized INI must not start an engine with a child boot");
 
     ensure(error.to_string().contains("child_ini_too_large"), || {
         format!("expected child_ini_too_large, got {error}")
@@ -1526,7 +1724,7 @@ fn compile_transforms_refuse_at_start(process: EngineProcess) -> CaseResult {
 
     let error = process
         .start(cli_config().compile_transform(Untouched))
-        .expect_err("a forking engine must not start with transforms its children lack");
+        .expect_err("an engine must not start with transforms its children lack");
 
     ensure(
         matches!(error, EngineProcessError::ChildCompileTransforms),
@@ -1535,7 +1733,7 @@ fn compile_transforms_refuse_at_start(process: EngineProcess) -> CaseResult {
 }
 
 /// The same check when the child boot is set after the engine has started.
-fn compile_transforms_refuse_a_later_fork_boot(process: EngineProcess) -> CaseResult {
+fn compile_transforms_refuse_a_later_child_boot(process: EngineProcess) -> CaseResult {
     process.start(cli_config().compile_transform(Untouched))?;
 
     let error = process
@@ -1549,7 +1747,7 @@ fn compile_transforms_refuse_a_later_fork_boot(process: EngineProcess) -> CaseRe
 }
 
 /// The same check when the child boot is set after the engine has started.
-fn oversized_ini_refuses_a_later_fork_boot(process: EngineProcess) -> CaseResult {
+fn oversized_ini_refuses_a_later_child_boot(process: EngineProcess) -> CaseResult {
     process.start(cli_config().ini_entry("auto_prepend_file", "x".repeat(4096)))?;
 
     let error = process
@@ -1558,5 +1756,173 @@ fn oversized_ini_refuses_a_later_fork_boot(process: EngineProcess) -> CaseResult
 
     ensure(error.to_string().contains("child_ini_too_large"), || {
         format!("expected child_ini_too_large, got {error}")
+    })
+}
+
+/// Declares `start()`, which starts a child on one of the tasks of
+/// `TestChild\Tasks`, and `reply()`, which reads a child's answer to its end.
+const TASKS_PHP: &str = r#"
+    function start(string $task): array {
+        $run = ripht_process_run();
+        if (isset($run['handle'])) {
+            ripht_fd_write($run['handle'], $task);
+        }
+        return $run;
+    }
+    function reply(array $run): string {
+        $reply = '';
+        while (($data = ripht_fd_read($run['handle'], 65536)['data'] ?? '') !== '') {
+            $reply .= $data;
+        }
+        return $reply;
+    }
+"#;
+
+/// The boot for children that run `TestChild\Tasks::main`.
+fn tasks_boot() -> ChildBoot {
+    let autoload =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/child_tasks/autoload.php");
+
+    ChildBoot::new(autoload, "TestChild\\Tasks::main")
+}
+
+/// At the limit, a running child refuses the next one, and a child that ended
+/// makes room even though PHP never reaps it.
+fn a_child_that_ended_frees_its_place_before_it_is_reaped(process: EngineProcess) -> CaseResult {
+    process.child_boot(tasks_boot().max_active(1))?;
+    process.start(cli_config())?;
+
+    let value = run_json(&format!(
+        r#"{TASKS_PHP}
+        $first = start('wait');
+        $refused = start('wait');
+        ripht_fd_close($first['handle']);
+        $giveUp = microtime(true) + 10;
+        do {{
+            usleep(10_000);
+            $second = start('wait');
+        }} while (!isset($second['handle']) && microtime(true) < $giveUp);
+        echo json_encode(['refused' => $refused['reason'] ?? null, 'second' => $second['ok'] ?? $second]);
+        "#
+    ))?;
+
+    ensure(
+        value == serde_json::json!({"refused": "child_capacity", "second": true}),
+        || format!("unexpected answers: {value}"),
+    )
+}
+
+fn a_nested_child_has_its_parents_limit(process: EngineProcess) -> CaseResult {
+    process.child_boot(tasks_boot().max_active(2))?;
+    process.start(cli_config())?;
+
+    let started = run_json(&format!("{TASKS_PHP} echo reply(start('nested count'));"))?;
+
+    ensure(started == 2, || {
+        format!("a child limited to 2 started {started} children")
+    })
+}
+
+/// A process without a limit runs more children than the default of 8, and so do
+/// its children.
+fn any_number_of_children_run_without_a_limit(process: EngineProcess) -> CaseResult {
+    process.child_boot(tasks_boot().unlimited())?;
+    process.start(cli_config())?;
+
+    let started = run_json(&format!(
+        r#"{TASKS_PHP}
+        $running = [];
+        while (count($running) < 9 && isset(($run = start('wait'))['handle'])) {{
+            $running[] = $run;
+        }}
+        echo json_encode([count($running), (int) reply(start('nested count'))]);
+        "#
+    ))?;
+
+    ensure(started == serde_json::json!([9, 9]), || {
+        format!("started {started} children")
+    })
+}
+
+/// A script's `chdir()` moves neither its own children nor the children of those.
+fn children_start_in_the_directory_php_started_in(process: EngineProcess) -> CaseResult {
+    process.child_boot(tasks_boot())?;
+    process.start(cli_config())?;
+
+    let started_in = env::current_dir()?.canonicalize()?;
+    let value = run_json(&format!(
+        r#"{TASKS_PHP}
+        chdir(sys_get_temp_dir());
+        echo json_encode([
+            'child' => realpath(reply(start('directory'))),
+            'nested' => realpath(reply(start('nested directory'))),
+        ]);
+        "#
+    ))?;
+
+    for child in ["child", "nested"] {
+        let directory = value[child].as_str().unwrap_or_default();
+
+        ensure(Path::new(directory).canonicalize()? == started_in, || {
+            format!(
+                "{child} started in {directory}, not {}",
+                started_in.display()
+            )
+        })?;
+    }
+
+    Ok(())
+}
+
+/// A poll without a timeout returns once `max_execution_time` ran out. PHP then raises
+/// its own error where its timer counts the wait, instead of being ended by its hard
+/// timeout.
+fn a_poll_ends_at_the_execution_time_limit(process: EngineProcess) -> CaseResult {
+    process.start(cli_config().ini_entry("html_errors", "0"))?;
+
+    let started = Instant::now();
+    let result = Engine::execute_cli(CliRequest::new().build_inline(
+        "ripht_fd_open(); ripht_fd_arm(ripht_fd_socketpair()['read'], true, false); set_time_limit(1); ripht_fd_poll(null); echo 'went on';",
+    ))?;
+    let output = result.text();
+    let counts_waits = cfg!(any(
+        windows,
+        all(target_os = "macos", target_arch = "aarch64")
+    ));
+
+    ensure(started.elapsed() < Duration::from_secs(5), || {
+        format!("the poll returned after {:?}", started.elapsed())
+    })?;
+    ensure(output.contains("went on") != counts_waits, || {
+        format!("the script wrote {output:?}")
+    })?;
+    ensure(
+        output.contains("Maximum execution time of 1 second exceeded") == counts_waits,
+        || format!("the script wrote {output:?}"),
+    )
+}
+
+/// A poll without a timeout returns at the deadline the host set for the request.
+fn a_poll_ends_at_the_hosts_deadline(process: EngineProcess) -> CaseResult {
+    process.start(cli_config())?;
+
+    let directory = tempfile::tempdir()?;
+    let script = directory.path().join("poll.php");
+    fs::write(&script, "<?php ripht_fd_open(); ripht_fd_poll(null);")?;
+    let started = Instant::now();
+    let control = Arc::new(ExecutionControl::with_deadline(
+        started + Duration::from_millis(300),
+    ));
+
+    Engine::execute_with_sink_and_options(
+        WebRequest::get().build(&script)?,
+        BufferedResponseSink::with_capacity(64),
+        ExecutionOptions::default()
+            .request_state(Arc::new(Arc::downgrade(&control)))
+            .control(control),
+    )?;
+
+    ensure(started.elapsed() < Duration::from_secs(5), || {
+        format!("the poll returned after {:?}", started.elapsed())
     })
 }

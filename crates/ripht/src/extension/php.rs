@@ -97,8 +97,9 @@ impl PhpRegistry<'_> {
     ///
     /// `arg_info` must satisfy [`OwnedFunction::new`]'s layout contract: row `0`
     /// built with [`ArgInfo::return_type`] or [`ArgInfo::return_type_nullable`],
-    /// and every subsequent row built with [`ArgInfo::required`] or
-    /// [`ArgInfo::nullable`] pointing to `'static` NUL-terminated names.
+    /// and every subsequent row built with [`ArgInfo::required`],
+    /// [`ArgInfo::nullable`], [`ArgInfo::default_null`] or [`ArgInfo::optional`]
+    /// pointing to `'static` NUL-terminated names.
     ///
     /// # Errors
     ///
@@ -217,8 +218,7 @@ pub(super) struct PhpRegistrations {
 
 impl PhpRegistrations {
     fn process_lifetime(&self) -> &'static [Function] {
-        // Leaked: `native::Registrations::functions` takes `&'static [Function]`
-        // (ripht-php-sapi `sapi/native/owned.rs:247`), since PHP keeps the entries.
+        // Leaked: PHP keeps the entries `native::Registrations::functions` takes.
         self.process_lifetime
             .get_or_init(|| Box::leak(self.functions.clone().into_boxed_slice()))
     }

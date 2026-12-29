@@ -7,6 +7,7 @@
 //! environment access internally, so mutations are always permitted there.
 
 use std::error::Error;
+use std::ffi::OsStr;
 use std::fmt;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::time::{Duration, Instant};
@@ -43,6 +44,17 @@ impl fmt::Display for OtherThreads {
 }
 
 impl Error for OtherThreads {}
+
+/// Whether `name` is one of `names`. Windows ignores case in variable names.
+pub(crate) fn is_one_of(name: &OsStr, names: &[&str]) -> bool {
+    names.iter().any(|known| {
+        if cfg!(windows) {
+            name.eq_ignore_ascii_case(known)
+        } else {
+            name == *known
+        }
+    })
+}
 
 /// Removes every name in `names` from the process environment, when this
 /// process runs only the calling thread.

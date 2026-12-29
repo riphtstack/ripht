@@ -8,6 +8,21 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// Variables that tell a worker or a PHP child how to start. Windows ignores case
+/// in their names.
+#[cfg(unix)]
+const RESERVED: [&str; 3] = [
+    "RIPHT_WORKER_ROLL",
+    "RIPHT_WORKER_CHILD_ENTRY",
+    "RIPHT_CHILD_PROCESS",
+];
+#[cfg(windows)]
+const RESERVED: [&str; 3] = [
+    "ripht_worker",
+    "RIPHT_SERVER_INSTANCE",
+    "Ripht_Child_Process",
+];
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args = std::env::args().collect::<Vec<_>>();
     if args.get(1).is_some_and(|arg| arg == "--linked-server") {
@@ -42,6 +57,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 flush();
             }
             undefined_function_here();
+        }
+        if (isset($_GET['reserved'])) {
+            exit('reserved:' . implode(' ', preg_grep('/^RIPHT_/i', array_keys(getenv()))));
         }
         if (isset($_GET['drain'])) {
             $root = dirname(__DIR__);
@@ -137,6 +155,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut child = spawn(project.path(), address, "async")?;
     let healthy = response(address, &mut child.0)?;
     assert!(healthy.ends_with(expected), "{healthy}");
+    let mut reserved = String::new();
+    request(address, &mut child.0, "/?reserved=1")?.read_to_string(&mut reserved)?;
+    assert!(
+        reserved.ends_with("reserved:"),
+        "an app set a variable Ripht starts processes with: {reserved}"
+    );
     for (case, status, displayed) in [
         ("1", 500, false),
         ("display", 500, true),
@@ -241,6 +265,7 @@ fn child_main(args: &[String]) -> Result<(), Box<dyn Error>> {
     let env_vars = ripht::EnvVars::builder()
         .values("application", [("APP_ENV", "production")])
         .values("ini", [("PHPRC", ini)])
+        .values("reserved", RESERVED.map(|name| (name, "1")))
         .build()?;
     let app = ripht::App::discover("app")?.env_vars(env_vars);
     let app = if args[4] == "trace" {

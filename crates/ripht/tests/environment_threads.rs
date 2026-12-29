@@ -1,8 +1,8 @@
-//! The worker and the fork child remove their markers from the process
+//! The worker and the PHP child remove their markers from the process
 //! environment only while the process runs one thread.
 //!
 //! `remove_var` races any other thread reading the environment, so with a
-//! second thread running the worker refuses to start and the fork child refuses
+//! second thread running the worker refuses to start and the PHP child refuses
 //! to boot, and the process title is not captured. Without the harness, `main`
 //! is the only thread until a case spawns one; each case runs in its own
 //! process.
@@ -57,13 +57,13 @@ fn worker_got_past_the_environment(error: ripht::ApplicationWorkerError) {
     }
 }
 
-/// The fork child exits with its refusal status; `parked` adds a second thread.
-fn fork_child(parked: bool) -> ! {
+/// The PHP child exits with its refusal status; `parked` adds a second thread.
+fn php_child(parked: bool) -> ! {
     if parked {
         park_a_thread();
     }
     let _ = EngineProcess::enter(RegisteredExtensions::default());
-    unreachable!("a fork child never returns from enter");
+    unreachable!("a PHP child never returns from enter");
 }
 
 fn run(case: &str, environment: &[(&str, &str)]) -> std::process::Output {
@@ -147,8 +147,8 @@ fn main() -> ExitCode {
             assert_eq!(std::env::var(CASE).as_deref(), Ok("title-alone"));
             return ExitCode::SUCCESS;
         }
-        Ok("fork-parked") => fork_child(true),
-        Ok("fork-alone") => fork_child(false),
+        Ok("child-parked") => php_child(true),
+        Ok("child-alone") => php_child(false),
         _ => {}
     }
 
@@ -169,14 +169,14 @@ fn main() -> ExitCode {
     }
 
     let child = [("RIPHT_CHILD_PROCESS", "1"), ("RIPHT_CHILD_FD", "999")];
-    let parked = run("fork-parked", &child);
+    let parked = run("child-parked", &child);
     let stderr = String::from_utf8_lossy(&parked.stderr);
     assert_eq!(parked.status.code(), Some(98), "{stderr}");
     assert_eq!(stderr.contains("threads run"), !cfg!(windows), "{stderr}");
 
     // Alone, the child gets past the environment to its own boot, which fails
     // on the descriptor this case never passed.
-    let alone = run("fork-alone", &child);
+    let alone = run("child-alone", &child);
     let stderr = String::from_utf8_lossy(&alone.stderr);
     assert_eq!(alone.status.code(), Some(98), "{stderr}");
     assert!(!stderr.contains("threads run"), "{stderr}");

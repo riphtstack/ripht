@@ -13,7 +13,7 @@
 //!   [`FingerprintSecret`] via
 //!   [`EngineProcess::fingerprint_secret`](super::EngineProcess::fingerprint_secret),
 //!   both minting and verification refuse with `secret_unavailable`. Keys live
-//!   only in process memory (and cross to forked PHP children over their
+//!   only in process memory (and cross to PHP children over their
 //!   private socket preamble, never via environment variables).
 
 use std::fmt;
@@ -43,7 +43,7 @@ const MAX_KEY_FILE_LENGTH: usize = 1024;
 /// The number of random bytes an ephemeral secret holds.
 const EPHEMERAL_LENGTH: usize = 32;
 
-/// The longest key a fork child receives: SHA-256's block size. HMAC hashes any
+/// The longest key a PHP child receives: SHA-256's block size. HMAC hashes any
 /// longer key down to its 32-byte digest before use (RFC 2104 §2), so a longer
 /// installed secret crosses as that digest and MACs identically.
 pub(crate) const MAX_TRANSFER_LENGTH: usize = 64;
@@ -55,7 +55,7 @@ pub(crate) struct FingerprintState {
 
 /// Secret key used by `ripht_fingerprint_mint` and `ripht_fingerprint_verify`.
 ///
-/// Key bytes stay in process memory (and are transferred to forked PHP children
+/// Key bytes stay in process memory (and are transferred to PHP children
 /// only over their private socket preamble). Its [`Debug`](fmt::Debug) output
 /// prints only the key length, never the bytes.
 pub struct FingerprintSecret {
@@ -131,12 +131,12 @@ impl FingerprintSecret {
         Ok(Some(Self { bytes }))
     }
 
-    /// Wraps the key bytes a fork child received from its parent's preamble.
+    /// Wraps the key bytes a PHP child received from its parent's preamble.
     pub(crate) fn from_transferred(bytes: Vec<u8>) -> Self {
         Self { bytes }
     }
 
-    /// The key a fork child is sent: the bytes themselves when they fit in
+    /// The key a PHP child is sent: the bytes themselves when they fit in
     /// [`MAX_TRANSFER_LENGTH`], otherwise their SHA-256 digest, which HMAC-SHA256
     /// treats as the same key.
     fn transfer_key(&self) -> Vec<u8> {
@@ -202,13 +202,13 @@ impl std::error::Error for SecretError {
     }
 }
 
-/// Installs the process's secret. The first install wins.
-///
-/// # Errors
-///
-/// Returns [`SecretError::AlreadyInstalled`] when a secret is already installed;
-/// the installed secret is unchanged.
 impl FingerprintState {
+    /// Installs the process's secret. The first install wins.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretError::AlreadyInstalled`] when a secret is already installed;
+    /// the installed secret is unchanged.
     pub(crate) fn install(&self, secret: FingerprintSecret) -> Result<(), SecretError> {
         install_into(&self.installed, secret)
     }
@@ -342,8 +342,6 @@ mod tests {
 
     #[test]
     fn distinct_bodies_produce_distinct_tags() {
-        // The MAC does not collide two distinct inputs (injectivity is PHP's canon,
-        // but the MAC must not erase the distinction it is handed).
         let a = mint_with(Some(KEY), b"body-a").expect("secret present");
         let b = mint_with(Some(KEY), b"body-b").expect("secret present");
         assert_ne!(a, b);

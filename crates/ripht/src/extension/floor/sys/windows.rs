@@ -118,12 +118,12 @@ pub(crate) fn connect_tcp(addr: SocketAddr) -> Result<OwnedSocket, String> {
 }
 
 /// How a connect started by [`connect_tcp`] ended, read from the socket's pending
-/// `SO_ERROR`. Call it after a WRITABLE readiness event. `peer_addr` is never a
+/// `SO_ERROR`, which the read clears. Call it after a readiness event. `peer_addr` is never a
 /// substitute: it names the target while the connect is still pending.
 pub(crate) fn connect_outcome(socket: &OwnedSocket) -> Result<(), String> {
     match SockRef::from(socket).take_error() {
         Ok(None) => Ok(()),
-        Ok(Some(error)) => Err(format!("connect_failed: {error}")),
+        Ok(Some(error)) => Err(error.to_string()),
         Err(error) => Err(format!("getsockopt: {error}")),
     }
 }
@@ -207,6 +207,7 @@ mod tests {
     use polling::{Event, Events, PollMode, Poller};
     use socket2::{Domain, SockRef, Socket};
     use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
+    use windows_sys::Win32::Networking::WinSock::WSAECONNREFUSED;
 
     use super::{
         accept_peer, connect_outcome, connect_tcp, pair, peer_closed, recv, send, tcp_socket,
@@ -352,7 +353,7 @@ mod tests {
 
     /// A refused loopback connect reports writable with its error after about 2 s.
     #[test]
-    fn connect_to_a_closed_port_is_connect_failed() {
+    fn connect_to_a_closed_port_is_refused() {
         let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .expect("listener")
             .local_addr()
@@ -363,9 +364,9 @@ mod tests {
         assert!(writable_within(&socket, Duration::from_secs(5)));
         assert!(started.elapsed() < Duration::from_secs(5));
 
-        let outcome = connect_outcome(&socket).expect_err("the connect is refused");
+        let refused = std::io::Error::from_raw_os_error(WSAECONNREFUSED).to_string();
 
-        assert!(outcome.starts_with("connect_failed: "), "{outcome}");
+        assert_eq!(connect_outcome(&socket), Err(refused));
     }
 
     #[test]

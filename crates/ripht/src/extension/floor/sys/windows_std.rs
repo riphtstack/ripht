@@ -775,7 +775,7 @@ mod tests {
         ))))
     }
 
-    /// Writes all of `bytes` through the PHP end the way `Io::writeAll` does:
+    /// Writes all of `bytes` through the PHP end the way a PHP write loop does:
     /// one capped `send` at a time, retrying on `WouldBlock`. Returns how many
     /// sends met `WouldBlock`.
     fn write_all(php_end: &OwnedSocket, bytes: &[u8]) -> usize {

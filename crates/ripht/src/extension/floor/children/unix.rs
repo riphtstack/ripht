@@ -12,8 +12,9 @@ use std::path::Path;
 use std::time::Instant;
 
 use super::{
-    ChildBootError, Environment, FORK_CHILD_FD, PREAMBLE_TIMEOUT, Preamble, read_preamble,
+    CHILD_SOCKET_ENV, ChildBootError, Environment, PREAMBLE_TIMEOUT, Preamble, read_preamble,
 };
+use crate::extension::floor::sys::unix::set_cloexec;
 
 /// Where the macOS child finds its socket: the first descriptor after stderr.
 #[cfg(target_os = "macos")]
@@ -35,8 +36,9 @@ pub(super) fn child_descriptor(child_end: &OwnedFd) -> RawFd {
     child_end.as_raw_fd()
 }
 
-/// Spawns `program` with `args`, the parent's environment plus `env` and
-/// [`FORK_CHILD_FD`], and returns its pid.
+/// Spawns `program` with `args` in `directory` (the parent's own when `None`), with
+/// the environment `inherited` plus `env` and [`CHILD_SOCKET_ENV`], and returns its
+/// pid.
 ///
 /// The child holds exactly four descriptors: stdin on `/dev/null`, the parent's
 /// stdout and stderr, and `child_end` at [`child_descriptor`]. Every other
@@ -53,6 +55,7 @@ pub(super) fn child_descriptor(child_end: &OwnedFd) -> RawFd {
 pub(super) fn spawn(
     program: &Path,
     args: &[&OsStr],
+    directory: Option<&Path>,
     inherited: &Environment,
     env: &[(&str, &str)],
     child_end: &OwnedFd,
@@ -79,7 +82,10 @@ pub(super) fn spawn(
         .chain(std::iter::once(std::ptr::null_mut()))
         .collect();
 
-    let actions = FileActions::for_child(child_end.as_raw_fd())?;
+    let directory = directory
+        .map(|directory| CString::new(directory.as_os_str().as_bytes()))
+        .transpose()?;
+    let actions = FileActions::for_child(child_end.as_raw_fd(), directory.as_deref())?;
     let attributes = Attributes::closing_by_default()?;
     let mut pid: libc::pid_t = 0;
 
@@ -104,7 +110,7 @@ pub(super) fn spawn(
     Ok(pid.unsigned_abs())
 }
 
-/// The parent's environment with `overrides` and `FORK_CHILD_FD=<descriptor>`
+/// The parent's environment with `overrides` and `CHILD_SOCKET_ENV=<descriptor>`
 /// set, each a `KEY=VALUE` string. An entry that holds a NUL byte cannot cross an
 /// `execve` and is left out.
 #[cfg(target_os = "macos")]
@@ -118,7 +124,7 @@ fn environment(
     let overrides: Vec<(&str, &str)> = overrides
         .iter()
         .copied()
-        .chain(std::iter::once((FORK_CHILD_FD, descriptor)))
+        .chain(std::iter::once((CHILD_SOCKET_ENV, descriptor)))
         .collect();
     let entry = |key: &[u8], value: &[u8]| {
         let mut entry = Vec::with_capacity(key.len() + 1 + value.len());
@@ -145,13 +151,21 @@ fn environment(
         .collect()
 }
 
-// Not in `libc`: marks `fd` to stay open in a `POSIX_SPAWN_CLOEXEC_DEFAULT`
-// child, as it is in the parent. macOS 10.7 and later.
+// Not in `libc`.
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
+    /// Marks `fd` to stay open in a `POSIX_SPAWN_CLOEXEC_DEFAULT` child, as it is in
+    /// the parent. macOS 10.7 and later.
     fn posix_spawn_file_actions_addinherit_np(
         actions: *mut libc::posix_spawn_file_actions_t,
         fd: libc::c_int,
+    ) -> libc::c_int;
+
+    /// Starts the child in `path`, which the call copies. macOS 10.15 and later; its
+    /// replacement without `_np` needs macOS 26.
+    fn posix_spawn_file_actions_addchdir_np(
+        actions: *mut libc::posix_spawn_file_actions_t,
+        path: *const libc::c_char,
     ) -> libc::c_int;
 }
 
@@ -164,7 +178,8 @@ impl FileActions {
     /// stdin from `/dev/null`, stdout and stderr kept when open, and `socket` at
     /// [`CHILD_DESCRIPTOR`]. The `dup2` runs first, so the socket is in place
     /// before stdin is opened even when it occupies a standard descriptor number.
-    fn for_child(socket: RawFd) -> io::Result<Self> {
+    /// The child starts in `directory`.
+    fn for_child(socket: RawFd, directory: Option<&std::ffi::CStr>) -> io::Result<Self> {
         let mut actions = Self(std::ptr::null_mut());
 
         // SAFETY: `actions.0` is a valid out pointer; on success the value is
@@ -204,6 +219,14 @@ impl FileActions {
             // SAFETY: `actions` is initialized; the call only records an action.
             ensure_zero(unsafe {
                 posix_spawn_file_actions_addinherit_np(&raw mut actions.0, stream)
+            })?;
+        }
+
+        if let Some(directory) = directory {
+            // SAFETY: `actions` is initialized and `directory` is NUL-terminated; the
+            // call copies it.
+            ensure_zero(unsafe {
+                posix_spawn_file_actions_addchdir_np(&raw mut actions.0, directory.as_ptr())
             })?;
         }
 
@@ -302,8 +325,9 @@ fn is_open(fd: RawFd) -> bool {
     unsafe { libc::fcntl(fd, libc::F_GETFD) >= 0 }
 }
 
-/// Spawns `program` with `args`, the parent's environment plus `env` and
-/// [`FORK_CHILD_FD`], and returns its pid.
+/// Spawns `program` with `args` in `directory` (the parent's own when `None`), with
+/// the environment `inherited` plus `env` and [`CHILD_SOCKET_ENV`], and returns its
+/// pid.
 ///
 /// The child holds exactly four descriptors: stdin on `/dev/null`, the parent's
 /// stdout and stderr, and `child_end` at its own number. Every other descriptor
@@ -319,6 +343,7 @@ fn is_open(fd: RawFd) -> bool {
 pub(super) fn spawn(
     program: &Path,
     args: &[&OsStr],
+    directory: Option<&Path>,
     inherited: &Environment,
     env: &[(&str, &str)],
     child_end: &OwnedFd,
@@ -335,7 +360,10 @@ pub(super) fn spawn(
         .env_clear()
         .envs(inherited.iter().map(|(key, value)| (key, value)))
         .envs(env.iter().copied())
-        .env(FORK_CHILD_FD, child_descriptor(child_end).to_string());
+        .env(CHILD_SOCKET_ENV, child_descriptor(child_end).to_string());
+    if let Some(directory) = directory {
+        command.current_dir(directory);
+    }
 
     // SAFETY: the closure runs in the forked child before `execve`, and makes only
     // async-signal-safe system calls: it allocates nothing and takes no lock.
@@ -420,14 +448,15 @@ fn mark_each_cloexec() {
 }
 
 /// Takes ownership of the descriptor the parent named, after checking it is an open
-/// socket.
+/// socket, and closes it in every program this process starts. An `opcache.preload`
+/// script can start one before the child's own PHP runs.
 pub(super) fn inherited_socket(named: Option<&OsStr>) -> Result<OwnedFd, ChildBootError> {
     let raw = named
         .and_then(|value| value.to_str())
         .and_then(|value| value.parse::<RawFd>().ok())
         .filter(|fd| *fd > 2)
         .ok_or_else(|| {
-            ChildBootError::Descriptor(format!("{FORK_CHILD_FD} is not a descriptor"))
+            ChildBootError::Descriptor(format!("{CHILD_SOCKET_ENV} is not a descriptor"))
         })?;
 
     // SAFETY: an all-zero `stat` is a valid value for `fstat` to fill.
@@ -445,9 +474,12 @@ pub(super) fn inherited_socket(named: Option<&OsStr>) -> Result<OwnedFd, ChildBo
     }
 
     // SAFETY: `raw` is an open socket (checked above) and is the one descriptor the
-    // parent passed this process; nothing else in this freshly exec'd process has
+    // parent passed this process; nothing else in this new process has
     // claimed it, so this is its only owner.
-    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    let socket = unsafe { OwnedFd::from_raw_fd(raw) };
+    set_cloexec(&socket).map_err(ChildBootError::Descriptor)?;
+
+    Ok(socket)
 }
 
 /// Reads the preamble off `fd` within [`PREAMBLE_TIMEOUT`].
@@ -630,6 +662,7 @@ mod tests {
             let pid = spawn(
                 Path::new("/bin/sleep"),
                 &[OsStr::new("30")],
+                None,
                 &std::env::vars_os().collect(),
                 &[],
                 &child_end,
