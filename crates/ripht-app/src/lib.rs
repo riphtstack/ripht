@@ -24,9 +24,10 @@
 //! - **`ripht.toml` ([`Config`])** configures Ripht itself: the public
 //!   directory (`[app] public`), front controller (`[app] front_controller`),
 //!   worker count (`[serve] workers`), listener address (`[serve] address`),
-//!   write timeout (`[serve] write_timeout`), trace filters (`[serve.trace]`),
-//!   build store (`[build] store`), pinned PHP build (`[php] build`), and
-//!   startup INI directives (`[php.ini]`).
+//!   connection, body and buffer limits (`[serve]`), trusted reverse proxies
+//!   (`[serve.trusted_proxies]`), trace filters (`[serve.trace]`), build store
+//!   (`[build] store`), pinned PHP build (`[php] build`), and startup INI
+//!   directives (`[php.ini]`).
 //! - **Environment variables ([`EnvVars`])** hold what your PHP code reads
 //!   with `getenv()` or `$_ENV`, assembled from `.env` files and named layers
 //!   without calling `std::env::set_var`.
@@ -102,7 +103,8 @@ use std::path::{Path, PathBuf};
 pub use composer::{ComposerAutoload, ComposerProject, PsrRoot, parse_composer};
 pub use config::{
     Config, ConfigBuilder, ConfigDirectory, ConfigError, ConfigKey, ConfigOrigin, ConfigOverrides,
-    ConfigSource, ConfigSourceSite, PhpSelection, SourceLocation, parse_duration,
+    ConfigSource, ConfigSourceSite, PhpSelection, ServeLimits, SourceLocation, parse_duration,
+    parse_network, parse_size,
 };
 pub use entrypoint::{
     ConsoleEntrypoint, EntrypointPolicy, Entrypoints, WebEntrypoint, discover_entrypoints,

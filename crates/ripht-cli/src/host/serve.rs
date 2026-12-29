@@ -218,9 +218,6 @@ fn run_serve(
     )
     .bind(config.address())
     .drain_workers_on_signal();
-    if let Some(timeout) = config.write_timeout() {
-        server = server.write_timeout(timeout);
-    }
     if let Some(entry) = args.child_entry.as_deref() {
         ensure_child_autoload(&app, entry)?;
         server = server.child_entry(entry);

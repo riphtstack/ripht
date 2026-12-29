@@ -4,7 +4,7 @@
 use std::ffi::OsStr;
 use std::path::PathBuf;
 
-use super::{Config, ConfigError, ConfigKey, ConfigSourceSite, invalid};
+use super::{Config, ConfigError, ConfigKey, ConfigSourceSite, Written, invalid};
 
 /// Which PHP build will run an application and which layer selected it.
 ///
@@ -93,14 +93,14 @@ impl<T> PhpSelection<T> {
             let requested = value
                 .to_str()
                 .filter(|build| !build.trim().is_empty())
-                .ok_or_else(|| invalid(ConfigKey::PhpBuild, &site))?;
+                .ok_or_else(|| invalid(ConfigKey::PhpBuild, Written::Variable(value), &site))?;
             if requested == "builtin" {
                 return Ok(Self::ExplicitBuiltin);
             }
             return resolve_build(requested).map(Self::Environment);
         }
-        let pin = &config.php_build;
-        if let (Some(requested), Some(file)) = (&pin.value, &pin.origin.winner.file) {
+        let origin = config.origin(ConfigKey::PhpBuild);
+        if let (Some(requested), Some(file)) = (&config.settings.php_build, &origin.winner.file) {
             return Ok(Self::Project {
                 file: file.clone(),
                 build: resolve_build(requested)?,

@@ -109,6 +109,12 @@ if (($_GET['case'] ?? '') === 'ini-strings') {
     return;
 }
 
+if (($_GET['case'] ?? '') === 'client') {
+    echo $_SERVER['REMOTE_ADDR'], '|', strlen((string) file_get_contents('php://input'));
+
+    return;
+}
+
 if (($_GET['case'] ?? '') === 'ini') {
     echo ini_get('memory_limit'), '|', ini_get('max_input_vars');
 
@@ -2132,6 +2138,70 @@ echo 'ok';
     ] {
         assert!(stderr.contains(&format!("from {writer}\n")), "{stderr}");
     }
+}
+
+/// A flag wins over a variable, and a variable over `ripht.toml`.
+#[test]
+fn serve_applies_its_limits_and_trusted_proxies() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.app.join("ripht.toml"),
+        "[serve]\nconnection_idle_timeout = '1s'\nmax_connections = 5\nrequest_body_limit = '1'\n",
+    )
+    .expect("write ripht.toml");
+    let mut command = Server::command(
+        &fixture,
+        &[
+            "--request-body-limit",
+            "1K",
+            "--trusted-proxy",
+            "127.0.0.1",
+            "--trusted-proxy-header",
+            "X-Forwarded-For",
+        ],
+    );
+    command
+        .env("RIPHT_SERVE_MAX_CONNECTIONS", "1")
+        .env("RIPHT_SERVE_REQUEST_BODY_LIMIT", "2");
+    let server = Server::listening(command);
+    let post = |length: usize| {
+        let mut stream = server.connect();
+        write!(
+            stream,
+            "POST /?case=client HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+             X-Forwarded-For: 203.0.113.9\r\nContent-Length: {length}\r\n\r\n{}",
+            "x".repeat(length)
+        )
+        .expect("send the request");
+        stream
+    };
+
+    assert_eq!(
+        Server::read_response(post(1024)),
+        (200, b"203.0.113.9|1024".to_vec())
+    );
+    assert_eq!(Server::read_response(post(1025)).0, 413);
+
+    // No other client needs its place, so only the idle limit closes it.
+    let mut silent = server.connect();
+    assert_eq!(silent.read(&mut [0]).expect("the end of the connection"), 0);
+
+    // An upload that does not go on takes the only connection.
+    let mut upload = server.connect();
+    upload
+        .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\nhalf")
+        .expect("send half a request");
+    let next = post(1);
+    next.set_read_timeout(Some(Duration::from_millis(500)))
+        .expect("set the read timeout");
+    next.peek(&mut [0])
+        .expect_err("a second connection was served");
+    drop(upload);
+    next.set_read_timeout(Some(REQUEST_BOUND))
+        .expect("set the read timeout");
+    assert_eq!(Server::read_response(next).0, 200);
+
+    server.stop();
 }
 
 #[test]

@@ -8,15 +8,15 @@
 use std::borrow::Cow;
 use std::error::Error;
 use std::io;
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::time::Duration;
 
 use ripht::advanced::build::BuildStoreError;
 use ripht::advanced::runtime::RuntimeError;
 use ripht::advanced::serve::{
-    HostRouterConfig, HostServeError, PhpBuildServer, PoolConfig, ResolverBuildError,
-    ResolverConfig, WorkerCount, WorkerProtocolError,
+    HostServeError, PhpBuildServer, PoolConfig, ResolverBuildError, ResolverConfig, WorkerCount,
+    WorkerProtocolError,
 };
 use ripht::config::{ConfigKey, ConfigOverrides};
 use ripht::execution::PHP_VERSION;
@@ -42,11 +42,6 @@ mod request_log;
 pub(crate) mod serve;
 mod stderr_log;
 
-/// Maximum HTTP request body accepted by `ripht serve` (128 MiB).
-///
-/// Kept separate from the response buffer ceiling so upload and response
-/// limits can evolve independently.
-pub(super) const REQUEST_BODY_LIMIT: usize = 128 * 1024 * 1024;
 /// Startup timeout for each worker process (the first launch after installing
 /// a build can be slow on macOS while the OS verifies the binary).
 pub(super) const WORKER_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -59,7 +54,18 @@ impl ServeArgs {
         overrides.build_store = self.build_store.clone();
         overrides.address = self.address.clone();
         overrides.workers = self.workers;
-        overrides.write_timeout = self.write_timeout;
+        overrides.limits.connection_idle_timeout = self.connection_idle_timeout;
+        overrides.limits.write_timeout = self.write_timeout;
+        overrides.limits.max_connections = self.max_connections;
+        overrides.limits.request_body_limit = self.request_body_limit;
+        overrides.limits.request_body_budget = self.request_body_budget;
+        overrides.limits.request_body_timeout = self.request_body_timeout;
+        overrides.limits.response_buffer_limit = self.response_buffer_limit;
+        overrides.limits.response_buffer_budget = self.response_buffer_budget;
+        overrides.trusted_proxy_networks =
+            (!self.trusted_proxy.is_empty()).then(|| self.trusted_proxy.clone());
+        overrides.trusted_proxy_headers =
+            (!self.trusted_proxy_header.is_empty()).then(|| self.trusted_proxy_header.clone());
         overrides.trace_include = (!self.trace.is_empty()).then(|| self.trace.clone());
         overrides.trace_exclude =
             (!self.trace_exclude.is_empty()).then(|| self.trace_exclude.clone());
@@ -240,12 +246,10 @@ pub(super) fn application_server(
 ) -> PhpBuildServer {
     PhpBuildServer::directory(app, bundle.clone())
         .php_ini(config)
+        .http_settings(config)
         .pool(pool)
         .extensions(extensions)
         .resolver(resolver)
-        .router_config(HostRouterConfig::new(
-            NonZeroUsize::new(REQUEST_BODY_LIMIT).expect("nonzero body limit"),
-        ))
 }
 
 /// Checks that the PHP children of `app` have a Composer autoload file to load.

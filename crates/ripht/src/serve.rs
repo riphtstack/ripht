@@ -15,11 +15,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ripht_app::{ApplicationPlan, Config, PlanError, WebEntrypoint};
+use ripht_app::{ApplicationPlan, Config, PlanError, ServeLimits, WebEntrypoint};
 use ripht_host::{
-    DynamicRequest, HeldStreams, HostCalls, HostRouterConfig, PhpBuild, PhpBuildError,
-    PhpRequestPayload, PhpResponseEvent, PoolConfig, ResolverConfig, RouteMount, RuntimeAdapter,
-    RuntimeError, ServeResolver, TracePatterns, WorkerCount, project_request,
+    DynamicRequest, ForwardedHeader, HeldStreams, HostCalls, HostRouterConfig, PhpBuild,
+    PhpBuildError, PhpRequestPayload, PhpResponseEvent, PoolConfig, ProxyNetwork, ResolverConfig,
+    RouteMount, RuntimeAdapter, RuntimeError, ServeResolver, ServerListener, TracePatterns,
+    TrustedProxies, WorkerCount, project_request,
 };
 use serde::{Deserialize, Serialize};
 
@@ -51,9 +52,9 @@ const DEFAULT_BODY_LIMIT: usize = 128 * 1024 * 1024;
 /// workers from the same binary. Use `serve` when your server binary ships PHP
 /// workers as a separate build.
 ///
-/// The server follows `[php.ini]`, `[serve] workers`, `[serve] write_timeout`
-/// and `[serve.trace]` of the plan's `ripht.toml`, unless a [`PhpBuildServer`]
-/// method overrides one. It performs no I/O until [`PhpBuildServer::start`]
+/// The server follows `[php.ini]` and `[serve]` of the plan's `ripht.toml`, all
+/// but `[serve] address`, unless a [`PhpBuildServer`] method overrides a setting.
+/// It performs no I/O until [`PhpBuildServer::start`]
 /// is called. Set a bind address or listener via [`PhpBuildServer::bind`] or
 /// [`PhpBuildServer::listener`] first.
 #[must_use]
@@ -67,6 +68,81 @@ fn configured_trace_patterns(config: &Config) -> Option<TracePatterns> {
 
     (!includes.is_empty() || !excludes.is_empty())
         .then(|| TracePatterns::from_lists(includes.to_vec(), excludes.to_vec()))
+}
+
+/// The reverse proxies `[serve.trusted_proxies]` in `config` names.
+fn configured_trusted_proxies(config: &Config) -> TrustedProxies {
+    let networks = config
+        .trusted_proxy_networks()
+        .iter()
+        .map(|&(address, prefix)| {
+            ProxyNetwork::new(address, prefix).expect("the configuration checked the prefix")
+        });
+    let headers = [
+        ForwardedHeader::For,
+        ForwardedHeader::Host,
+        ForwardedHeader::Proto,
+        ForwardedHeader::Port,
+    ]
+    .into_iter()
+    .filter(|header| config.trusted_proxy_headers().contains(&header.name()));
+
+    TrustedProxies::new(networks, headers)
+}
+
+/// The router settings of a server that follows `config`.
+fn configured_router(config: Option<&Config>) -> HostRouterConfig {
+    let router = HostRouterConfig::new(
+        NonZeroUsize::new(DEFAULT_BODY_LIMIT).expect("default body limit is nonzero"),
+    );
+
+    match config {
+        Some(config) => limit_bodies(router, config.limits())
+            .trusted_proxies(configured_trusted_proxies(config)),
+        None => router,
+    }
+}
+
+/// Sets each limit on request bodies and buffered responses that `limits` holds.
+fn limit_bodies(mut router: HostRouterConfig, limits: &ServeLimits) -> HostRouterConfig {
+    if let Some(limit) = limits.request_body_limit {
+        router = router.request_body_limit(limit);
+    }
+    if let Some(budget) = limits.request_body_budget {
+        router = router.request_body_budget(budget);
+    }
+    if let Some(timeout) = limits.request_body_timeout {
+        router = router.request_body_timeout(timeout);
+    }
+    if let Some(limit) = limits.response_buffer_limit {
+        router = router.response_buffer_limit(limit);
+    }
+    if let Some(budget) = limits.response_buffer_budget {
+        router = router.response_buffer_budget(budget);
+    }
+
+    router
+}
+
+type BoundServer<I> =
+    ripht_host::ServerBuilder<I, fn() -> StandardPhpAdapter, StandardPhpAdapter, ServerListener>;
+
+/// Sets each limit on client connections that `limits` holds.
+fn limit_connections<I>(mut server: BoundServer<I>, limits: &ServeLimits) -> BoundServer<I>
+where
+    I: Clone + Serialize + Send + Sync + 'static,
+{
+    if let Some(timeout) = limits.connection_idle_timeout {
+        server = server.connection_idle_timeout(timeout);
+    }
+    if let Some(timeout) = limits.write_timeout {
+        server = server.write_timeout(timeout);
+    }
+    if let Some(connections) = limits.max_connections {
+        server = server.max_connections(connections);
+    }
+
+    server
 }
 
 /// Starts configuring an HTTP server for a PHP application directory using a
@@ -125,7 +201,8 @@ pub struct PhpBuildServer {
     php_ini: Vec<PhpIniEntry>,
     app_server: bool,
     drain_workers_on_signal: bool,
-    write_timeout: Option<Duration>,
+    /// The limits on client connections. `router` has the other ones.
+    connections: ServeLimits,
     child_entry: Option<String>,
 }
 
@@ -156,15 +233,13 @@ impl PhpBuildServer {
                 .expect("the documented default pool policy is valid"),
             trace_patterns: config.and_then(configured_trace_patterns),
             php_ini: php_ini::entries(config, &[]),
-            write_timeout: config.and_then(Config::write_timeout),
+            connections: config.map(Config::limits).cloned().unwrap_or_default(),
+            router: configured_router(config),
             application,
             runtime,
             listener: None,
             acceptor: None,
             resolver: None,
-            router: HostRouterConfig::new(
-                NonZeroUsize::new(DEFAULT_BODY_LIMIT).expect("default body limit is nonzero"),
-            ),
             router_transform: None,
             function_tracing: true,
             mounts: Vec::new(),
@@ -184,6 +259,30 @@ impl PhpBuildServer {
     #[must_use]
     pub fn php_ini(mut self, config: &Config) -> Self {
         self.php_ini = php_ini::entries(Some(config), &[]);
+        self
+    }
+
+    /// Applies the limits ([`Config::limits`]) and the trusted reverse proxies of
+    /// `[serve]` in `config`, but not its workers or address.
+    ///
+    /// [`new`](Self::new) does this with the configuration of its application plan.
+    #[must_use]
+    pub fn http_settings(mut self, config: &Config) -> Self {
+        self.router = self
+            .router
+            .trusted_proxies(configured_trusted_proxies(config));
+        self.set_limits(config.limits())
+    }
+
+    /// Sets each limit that `limits` holds.
+    fn set_limits(mut self, limits: &ServeLimits) -> Self {
+        let connections = &mut self.connections;
+        connections.connection_idle_timeout = limits
+            .connection_idle_timeout
+            .or(connections.connection_idle_timeout);
+        connections.write_timeout = limits.write_timeout.or(connections.write_timeout);
+        connections.max_connections = limits.max_connections.or(connections.max_connections);
+        self.router = limit_bodies(self.router, limits);
         self
     }
 
@@ -230,8 +329,8 @@ impl PhpBuildServer {
         self
     }
 
-    /// Replaces the HTTP router configuration (body size limit, trusted
-    /// proxies, held streams).
+    /// Replaces the HTTP router configuration (body and buffer limits, trusted
+    /// proxies, held streams), whatever set it before.
     #[must_use]
     pub fn router_config(mut self, router: HostRouterConfig) -> Self {
         self.router = router;
@@ -303,15 +402,80 @@ impl PhpBuildServer {
         self
     }
 
-    /// Closes a client connection that takes no bytes of its answers for
-    /// `timeout`, overriding `[serve] write_timeout` from the application plan
-    /// (default: 60 seconds).
+    /// Closes a client connection that reads no response bytes for `timeout`,
+    /// overriding `[serve] write_timeout` from the application plan (default: 60
+    /// seconds).
     ///
     /// See [`AppServer::write_timeout`] for completion semantics and HTTP/2
     /// behavior.
     #[must_use]
     pub fn write_timeout(mut self, timeout: Duration) -> Self {
-        self.write_timeout = Some(timeout);
+        self.connections.write_timeout = Some(timeout);
+        self
+    }
+
+    /// Closes a client connection that has no active request for `timeout`
+    /// (default: 75 seconds). See [`AppServer::connection_idle_timeout`].
+    #[must_use]
+    pub fn connection_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.connections.connection_idle_timeout = Some(timeout);
+        self
+    }
+
+    /// Sets the maximum number of client connections open at once (default:
+    /// 1,024, plus one for each held stream the server allows). See
+    /// [`AppServer::max_connections`].
+    #[must_use]
+    pub fn max_connections(mut self, connections: NonZeroUsize) -> Self {
+        self.connections.max_connections = Some(connections);
+        self
+    }
+
+    /// Sets the largest request body in bytes (default: 128 MiB). See
+    /// [`AppServer::request_body_limit`].
+    #[must_use]
+    pub fn request_body_limit(mut self, limit: NonZeroUsize) -> Self {
+        self.router = self.router.request_body_limit(limit);
+        self
+    }
+
+    /// Sets the bytes all request bodies share (default: four times the limit).
+    /// See [`HostRouterConfig::request_body_budget`].
+    #[must_use]
+    pub fn request_body_budget(mut self, budget: NonZeroUsize) -> Self {
+        self.router = self.router.request_body_budget(budget);
+        self
+    }
+
+    /// Sets how long the server waits for the next bytes of a request body
+    /// (default: 60 seconds). See [`HostRouterConfig::request_body_timeout`].
+    #[must_use]
+    pub fn request_body_timeout(mut self, timeout: Duration) -> Self {
+        self.router = self.router.request_body_timeout(timeout);
+        self
+    }
+
+    /// Sets the largest buffered response in bytes (default: 128 MiB). See
+    /// [`HostRouterConfig::response_buffer_limit`].
+    #[must_use]
+    pub fn response_buffer_limit(mut self, limit: NonZeroUsize) -> Self {
+        self.router = self.router.response_buffer_limit(limit);
+        self
+    }
+
+    /// Sets the bytes all buffered responses share (default: four times the
+    /// limit). See [`HostRouterConfig::response_buffer_budget`].
+    #[must_use]
+    pub fn response_buffer_budget(mut self, budget: NonZeroUsize) -> Self {
+        self.router = self.router.response_buffer_budget(budget);
+        self
+    }
+
+    /// Sets the reverse proxies whose `X-Forwarded-*` headers are trusted
+    /// (default: none). See [`AppServer::trusted_proxies`].
+    #[must_use]
+    pub fn trusted_proxies(mut self, proxies: TrustedProxies) -> Self {
+        self.router = self.router.trusted_proxies(proxies);
         self
     }
 
@@ -869,9 +1033,7 @@ impl DevelopmentServer {
             self.init,
             resolver,
             DevelopmentPhpAdapter::default,
-            HostRouterConfig::new(
-                NonZeroUsize::new(DEFAULT_BODY_LIMIT).expect("default body limit is nonzero"),
-            ),
+            configured_router(None),
         )
         .start()
         .await
@@ -1261,7 +1423,7 @@ where
             php_ini: _,
             app_server,
             drain_workers_on_signal,
-            write_timeout,
+            connections,
             child_entry,
         } = self.builder;
 
@@ -1311,15 +1473,16 @@ where
         }
         #[cfg(windows)]
         let commands = one_server(commands);
-        let mut server = ripht_host::ServerBuilder::unbound(
+        let server: BoundServer<I> = ripht_host::ServerBuilder::unbound(
             pool,
             commands,
             self.init,
             resolver,
-            StandardPhpAdapter::default,
+            StandardPhpAdapter::default as fn() -> StandardPhpAdapter,
             router,
         )
         .listener(listener);
+        let mut server = limit_connections(server, &connections);
         if let Some(selection) = trace_patterns {
             server = server.trace_patterns(selection);
         }
@@ -1334,9 +1497,6 @@ where
 
         if let Some(acceptor) = acceptor {
             server = server.acceptor(acceptor);
-        }
-        if let Some(timeout) = write_timeout {
-            server = server.write_timeout(timeout);
         }
 
         match cancellation {
@@ -1941,6 +2101,9 @@ impl ServeError {
             | ripht_host::ServeError::Runtime(RuntimeError::Cleanup { .. }) => {
                 ServeErrorKind::WorkerCleanup
             }
+            ripht_host::ServeError::ConnectionIdleTimeout(_)
+            | ripht_host::ServeError::WriteTimeout(_)
+            | ripht_host::ServeError::RequestBodyTimeout => ServeErrorKind::Pool,
             _ => ServeErrorKind::Host,
         };
 
@@ -2023,8 +2186,8 @@ pub enum ServeErrorKind {
     /// [`AppServer::run`] was called from inside an active Tokio runtime (use
     /// [`AppServer::start`] instead).
     NestedRuntime,
-    /// Worker pool settings (such as zero workers, invalid `traced_workers`, or
-    /// `trace_sample` without trace patterns) are invalid.
+    /// A setting of the server or its worker pool is invalid, such as zero
+    /// workers, `trace_sample` without trace patterns, or a timeout of zero.
     Pool,
     /// The application plan is missing a required serving input (such as a web entrypoint).
     Application,
@@ -2356,6 +2519,41 @@ mod tests {
         assert!(
             ["Aaa Aaa 00 00:00:00 0000", "Aaa Aaa  0 00:00:00 0000"].contains(&shape.as_str()),
             "{time:?}"
+        );
+    }
+
+    #[test]
+    fn each_proxy_and_header_a_configuration_accepts_is_trusted() {
+        let config = Config::builder(env!("CARGO_MANIFEST_DIR"))
+            .environment([
+                (
+                    "RIPHT_SERVE_TRUSTED_PROXIES_NETWORKS",
+                    r#"["0.0.0.0/0", "::/0", "::ffff:10.0.0.0/104", "192.0.2.7"]"#,
+                ),
+                (
+                    "RIPHT_SERVE_TRUSTED_PROXIES_HEADERS",
+                    r#"["X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Forwarded-Port"]"#,
+                ),
+            ].map(|(name, value)| (name.into(), value.into())))
+            .build()
+            .expect("configuration");
+        let networks = [
+            ([0, 0, 0, 0].into(), 0),
+            (std::net::Ipv6Addr::UNSPECIFIED.into(), 0),
+            ([10, 0, 0, 0].into(), 8),
+            ([192, 0, 2, 7].into(), 32),
+        ]
+        .map(|(address, prefix)| ProxyNetwork::new(address, prefix).expect("network"));
+        let headers = [
+            ForwardedHeader::For,
+            ForwardedHeader::Host,
+            ForwardedHeader::Proto,
+            ForwardedHeader::Port,
+        ];
+
+        assert_eq!(
+            format!("{:?}", configured_trusted_proxies(&config)),
+            format!("{:?}", TrustedProxies::new(networks, headers))
         );
     }
 
