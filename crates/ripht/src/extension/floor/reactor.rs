@@ -14,35 +14,32 @@
 //!
 //! # Per-request reset
 //!
-//! [`Reactor::reset`] wakes any parked poll, deregisters and closes every open
-//! handle, and restores original open-file flags on standard streams
-//! ([`sys::std_reset`]). Handle IDs increase monotonically and are never reused
-//! across resets, so stale IDs always fail with `unknown_handle`.
+//! [`Reactor::end_request`] deregisters and closes every open handle, and restores
+//! original open-file flags on standard streams ([`sys::std_reset`]).
+//! [`Reactor::reset`] wakes any parked poll before that. Handle IDs increase
+//! monotonically and are never reused, so stale IDs always fail with
+//! `unknown_handle`.
 
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 #[cfg(unix)]
 use std::sync::TryLockError;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
-#[cfg(unix)]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use polling::{Event, Events, PollMode, Poller};
 
 use super::endpoint::DuplexSocket;
 #[cfg(unix)]
-use super::sys::unix::{set_cloexec, suppress_sigpipe};
+use super::sys::unix::suppress_sigpipe;
 use super::sys::{self, Owned};
 
 /// The floor's fd reactor: one per [`Floor`](super::Floor), shared by the natives
 /// that reach it and by the reset paths.
 ///
-/// Cross-fork invariant: a forked child MUST NOT touch this reactor and must
-/// `_exit`/be SIGKILLed rather than unwind. Never run the `OwnedFd` destructors on
-/// fds inherited by the child — closing them would corrupt the parent's
-/// connections. The parent's fd table and this memory stay consistent across the
-/// fork because of copy-on-write and the child's separate fd table; the child
-/// simply abandons both.
+/// A process PHP code forks itself (`pcntl_fork`) shares every connection here with
+/// its parent, so it must not use this reactor, and must end without unwinding.
+/// `ripht_process_run` starts a new program, which inherits none of these handles.
 pub(crate) struct Reactor {
     handles: Mutex<Option<Handles>>,
 }
@@ -52,7 +49,10 @@ struct Handles {
     /// Shared so [`Reactor::poll`] can wait on it without holding the reactor lock.
     poller: Arc<Poller>,
     fds: HashMap<u64, Owned>,
-    armed: HashSet<u64>,
+    /// What each armed handle is watched for.
+    armed: HashMap<u64, Event>,
+    /// The handles [`Reactor::connect`] returned whose connection is not open.
+    connecting: HashMap<u64, Connect>,
     /// Handles whose descriptor is NOT a socket (a std-stream pipe/tty adopted by
     /// [`Reactor::adopt_std`]). [`Reactor::read`] and [`Reactor::write`] pass this to
     /// [`sys::recv`] and [`sys::send`], which choose the call a standard stream needs.
@@ -62,6 +62,117 @@ struct Handles {
     /// next [`Reactor::adopt_std`] duplicates the stream again.
     std_handles: [Option<u64>; 3],
     next: u64,
+}
+
+/// A TCP connection that is not open.
+enum Connect {
+    /// The handle's socket is connecting to `address`.
+    Trying {
+        address: SocketAddr,
+        untried: std::vec::IntoIter<SocketAddr>,
+        /// Each address that failed, with its reason.
+        failures: Vec<String>,
+    },
+    /// No address is left; the reason names every one.
+    Failed(String),
+}
+
+/// Starts connecting to the first of `untried` that a connection can be started to,
+/// and adds each address before it to `failures`.
+fn start_connect(
+    untried: &mut std::vec::IntoIter<SocketAddr>,
+    failures: &mut Vec<String>,
+) -> Option<(SocketAddr, Owned)> {
+    for address in untried {
+        match sys::connect_tcp(address) {
+            Ok(socket) => return Some((address, socket)),
+            Err(reason) => failures.push(format!("{address}: {reason}")),
+        }
+    }
+
+    None
+}
+
+fn connect_failed(failures: &[String]) -> String {
+    format!("connect_failed: {}", failures.join("; "))
+}
+
+impl Handles {
+    /// Watches a handle for `interest`, in place of what it was watched for.
+    fn watch(&mut self, id: u64, interest: Event) -> Result<(), String> {
+        let fd = self
+            .fds
+            .get(&id)
+            .ok_or_else(|| "unknown_handle".to_string())?;
+
+        if self.armed.contains_key(&id) {
+            self.poller
+                .modify_with_mode(fd, interest, PollMode::Level)
+                .map_err(|error| format!("modify: {error}"))?;
+        } else {
+            // Level mode is supported on every backend the floor builds for: epoll,
+            // kqueue, and Windows IOCP (`polling` 3.11 `iocp/mod.rs`
+            // `supports_level` is `true`; an undrained socket re-reports readable
+            // there, measured).
+            //
+            // SAFETY: the fd is owned and kept alive in `fds`; it is deleted before
+            // being dropped (see `replace`, `Reactor::disarm` and `Reactor::close`).
+            unsafe {
+                self.poller
+                    .add_with_mode(fd, interest, PollMode::Level)
+                    .map_err(|error| format!("add: {error}"))?;
+            }
+        }
+        self.armed.insert(id, interest);
+
+        Ok(())
+    }
+
+    /// Moves a connecting handle on after its socket reported readiness: to an open
+    /// connection, to the next address, or to a failure once every address was
+    /// tried. Returns whether PHP should see the event, which is always so for a
+    /// handle that is not connecting.
+    fn settle(&mut self, id: u64) -> Result<bool, String> {
+        let Some(Connect::Trying {
+            address,
+            untried,
+            failures,
+        }) = self.connecting.get_mut(&id)
+        else {
+            return Ok(true);
+        };
+        let Some(socket) = self.fds.get(&id) else {
+            return Ok(true);
+        };
+        let Err(reason) = sys::connect_outcome(socket) else {
+            self.connecting.remove(&id);
+            return Ok(true);
+        };
+
+        failures.push(format!("{address}: {reason}"));
+        let Some((next, socket)) = start_connect(untried, failures) else {
+            let failed = Connect::Failed(connect_failed(failures));
+            self.connecting.insert(id, failed);
+            return Ok(true);
+        };
+        *address = next;
+        self.replace(id, socket)?;
+
+        Ok(false)
+    }
+
+    /// Puts `socket` in the place of the handle's own, watched for the same.
+    fn replace(&mut self, id: u64, socket: Owned) -> Result<(), String> {
+        let interest = self.armed.remove(&id);
+        if interest.is_some()
+            && let Some(replaced) = self.fds.get(&id)
+        {
+            let _ = self.poller.delete(replaced);
+        }
+        self.fds.insert(id, socket);
+
+        interest.map_or(Ok(()), |interest| self.watch(id, interest))
+    }
 }
 
 /// One readiness event returned by [`Reactor::poll`].
@@ -88,17 +199,24 @@ pub const READ_CAP: usize = 1 << 20;
 
 /// Wakes any parked [`Reactor::poll`] and closes every handle; see
 /// [`Reactor::reset`].
+fn wake_and_close(slot: &mut Option<Handles>) {
+    if let Some(reactor) = slot.as_ref() {
+        let _ = reactor.poller.notify();
+    }
+
+    close_all(slot);
+}
+
 fn close_all(slot: &mut Option<Handles>) {
     if let Some(reactor) = slot.as_mut() {
-        let _ = reactor.poller.notify();
-
-        for id in reactor.armed.drain() {
+        for (id, _) in reactor.armed.drain() {
             if let Some(fd) = reactor.fds.get(&id) {
                 let _ = reactor.poller.delete(fd);
             }
         }
 
         reactor.fds.clear();
+        reactor.connecting.clear();
         reactor.non_socket.clear();
         reactor.std_handles = [None; 3];
     }
@@ -125,7 +243,8 @@ impl Reactor {
             *slot = Some(Handles {
                 poller: Arc::new(poller),
                 fds: HashMap::new(),
-                armed: HashSet::new(),
+                armed: HashMap::new(),
+                connecting: HashMap::new(),
                 non_socket: HashSet::new(),
                 std_handles: [None; 3],
                 next: 1,
@@ -147,16 +266,25 @@ impl Reactor {
         body(reactor)
     }
 
-    /// Wakes any thread parked in [`poll`](Self::poll), then closes every handle — deregistering
-    /// each armed one from the poller, then dropping every `OwnedFd` — and restores
-    /// the standard descriptors' original flags. The poller and the id counter
-    /// survive, so handle ids are never reused. The wake comes first so no wait is
-    /// left parked on descriptors the reset is about to close; a notify that lands
-    /// before any wait begins stays pending and ends the next wait at once with
-    /// nothing ready, an empty return every caller already loops over. Idempotent,
-    /// and safe before the reactor was ever opened.
-    pub(crate) fn reset(&self) {
+    /// Closes every handle — deregistering each armed one from the poller, then
+    /// dropping every `OwnedFd` — and restores the standard descriptors' original
+    /// flags. The poller and the id counter survive, so handle ids are never reused.
+    /// Runs on the thread that ran PHP, so no wait is parked. Idempotent, and safe
+    /// before the reactor was ever opened.
+    #[cfg(feature = "serve")]
+    pub(crate) fn end_request(&self) {
         close_all(&mut self.handles());
+        sys::std_reset();
+    }
+
+    /// Wakes any thread parked in [`poll`](Self::poll), then closes every handle and
+    /// restores the standard descriptors' original flags. The wake comes first so no
+    /// wait is left parked on descriptors the reset is about to close. A wake that
+    /// lands before any wait begins ends the next wait at once with nothing ready, so
+    /// the reset is for a process that is about to end. Idempotent, and safe before
+    /// the reactor was ever opened.
+    pub(crate) fn reset(&self) {
+        wake_and_close(&mut self.handles());
         sys::std_reset();
     }
 
@@ -169,12 +297,12 @@ impl Reactor {
         let closed = loop {
             match self.handles.try_lock() {
                 Ok(mut slot) => {
-                    close_all(&mut slot);
+                    wake_and_close(&mut slot);
 
                     break true;
                 }
                 Err(TryLockError::Poisoned(poisoned)) => {
-                    close_all(&mut poisoned.into_inner());
+                    wake_and_close(&mut poisoned.into_inner());
 
                     break true;
                 }
@@ -215,7 +343,7 @@ impl Reactor {
 
     /// Mints a connected stream pair ([`sys::pair`]); returns opaque
     /// `(read_id, write_id)` handles. Both ends are `CLOEXEC` (non-inheritable on
-    /// Windows) so a concurrent `ripht_process_run` fork+exec never inherits a live
+    /// Windows) so a concurrent `ripht_process_run` child never inherits a live
     /// reactor handle.
     pub fn socketpair(&self) -> Result<(u64, u64), String> {
         let (a, b) = sys::pair("socketpair", false)?;
@@ -233,13 +361,13 @@ impl Reactor {
 
     /// Mints an offload socketpair: the READ side is registered in the reactor and
     /// returned as an opaque handle for PHP to arm with [`arm`](Self::arm); the WRITE side is
-    /// handed back as an owned handle for a worker thread or forked child to signal
+    /// handed back as an owned handle for a worker thread to signal
     /// completion on. Only the read side is reactor state — the write
     /// fd travels to the worker, which touches nothing in the reactor.
     ///
     /// Both ends are `CLOEXEC` (see [`sys::pair`]): the worker is an in-process
     /// thread that never `execve`s, so the flag is invisible to it and simply prevents
-    /// either end leaking into a concurrent `ripht_process_run` fork+exec.
+    /// either end leaking into a concurrent `ripht_process_run` child.
     pub fn offload_pair(&self) -> Result<(u64, Owned), String> {
         let (read_fd, write_fd) = sys::pair("offload_socketpair", false)?;
 
@@ -256,84 +384,75 @@ impl Reactor {
     ///
     /// Returns immediately while the handshake may still be in flight: arm the
     /// handle for writable readiness and call [`connect_result`](Self::connect_result)
-    /// once ready. Closing the handle cancels an in-flight connect. DNS
-    /// resolution is synchronous; TLS is not supported.
+    /// once ready. The addresses of `host` are tried one after another, in the
+    /// order the system returned them: when one fails, [`poll`](Self::poll) goes on to
+    /// the next, and reports the handle once it is connected or every address
+    /// failed. Closing the handle cancels an in-flight connect. DNS resolution is
+    /// synchronous; TLS is not supported.
     pub fn connect(&self, host: &str, port: u16) -> Result<u64, String> {
         use std::net::ToSocketAddrs;
 
-        let addr = (host, port)
+        let addresses = (host, port)
             .to_socket_addrs()
-            .map_err(|error| format!("resolve: {error}"))?
-            .next()
-            .ok_or_else(|| "resolve: no address".to_string())?;
-        let fd = sys::connect_tcp(addr)?;
+            .map_err(|error| format!("resolve: {error}"))?;
+
+        self.connect_to(addresses)
+    }
+
+    fn connect_to(&self, mut untried: std::vec::IntoIter<SocketAddr>) -> Result<u64, String> {
+        if untried.as_slice().is_empty() {
+            return Err("resolve: no address".to_string());
+        }
+        let mut failures = Vec::new();
+        let (address, socket) =
+            start_connect(&mut untried, &mut failures).ok_or_else(|| connect_failed(&failures))?;
 
         self.with_handles(|reactor| {
             let id = reactor.next;
             reactor.next += 1;
-            reactor.fds.insert(id, fd);
+            reactor.fds.insert(id, socket);
+            reactor.connecting.insert(
+                id,
+                Connect::Trying {
+                    address,
+                    untried,
+                    failures,
+                },
+            );
             Ok(id)
         })
     }
 
     /// Reports the outcome of a connect initiated by [`connect`](Self::connect): `Ok(())` once
-    /// connected, `Err(reason)` on failure ([`sys::connect_outcome`]). Call it after
-    /// a WRITABLE readiness event.
+    /// connected, and `Err(reason)` with every address and why it failed. Call it
+    /// after [`poll`](Self::poll) reported the handle writable; before that the answer is
+    /// `connect_pending`.
     pub fn connect_result(&self, id: u64) -> Result<(), String> {
-        self.with_handles(|reactor| {
-            let fd = reactor
-                .fds
-                .get(&id)
-                .ok_or_else(|| "unknown_handle".to_string())?;
-
-            sys::connect_outcome(fd)
+        self.with_handles(|reactor| match reactor.connecting.get(&id) {
+            Some(Connect::Trying { .. }) => Err("connect_pending".to_string()),
+            Some(Connect::Failed(reason)) => Err(reason.clone()),
+            None if reactor.fds.contains_key(&id) => Ok(()),
+            None => Err("unknown_handle".to_string()),
         })
     }
 
     /// Arms level-triggered readable/writable interest on a handle.
     pub fn arm(&self, id: u64, readable: bool, writable: bool) -> Result<(), String> {
-        self.with_handles(|reactor| {
-            let fd = reactor
-                .fds
-                .get(&id)
-                .ok_or_else(|| "unknown_handle".to_string())?;
-            let key = id as usize;
-            let event = match (readable, writable) {
-                (true, true) => Event::all(key),
-                (true, false) => Event::readable(key),
-                (false, true) => Event::writable(key),
-                (false, false) => Event::none(key),
-            };
+        let key = id as usize;
+        let interest = match (readable, writable) {
+            (true, true) => Event::all(key),
+            (true, false) => Event::readable(key),
+            (false, true) => Event::writable(key),
+            (false, false) => Event::none(key),
+        };
 
-            if reactor.armed.contains(&id) {
-                reactor
-                    .poller
-                    .modify_with_mode(fd, event, PollMode::Level)
-                    .map_err(|error| format!("modify: {error}"))?;
-            } else {
-                // Level mode is supported on every backend the floor builds for: epoll,
-                // kqueue, and Windows IOCP (`polling` 3.11 `iocp/mod.rs`
-                // `supports_level` is `true`; an undrained socket re-reports readable
-                // there, measured).
-                //
-                // SAFETY: the fd is owned and kept alive in `fds`; it is deleted
-                // before being dropped (see `disarm`/`close`).
-                unsafe {
-                    reactor
-                        .poller
-                        .add_with_mode(fd, event, PollMode::Level)
-                        .map_err(|error| format!("add: {error}"))?;
-                }
-                reactor.armed.insert(id);
-            }
-            Ok(())
-        })
+        self.with_handles(|reactor| reactor.watch(id, interest))
     }
 
     /// Removes a handle's interest from the poller (keeps the fd open).
     pub fn disarm(&self, id: u64) -> Result<(), String> {
         self.with_handles(|reactor| {
-            if reactor.armed.remove(&id)
+            if reactor.armed.remove(&id).is_some()
                 && let Some(fd) = reactor.fds.get(&id)
             {
                 reactor
@@ -347,22 +466,47 @@ impl Reactor {
 
     /// Blocks until a handle is ready or the timeout elapses; `None` blocks forever.
     /// The reactor lock is released before the wait blocks (see the module docs).
+    /// A connection that goes on to its next address is not ready, so the wait
+    /// continues for the time left.
     pub fn poll(&self, timeout: Option<Duration>) -> Result<Vec<Readiness>, String> {
         let poller = self.with_handles(|reactor| Ok(Arc::clone(&reactor.poller)))?;
+        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         let mut events = Events::new();
 
-        poller
-            .wait(&mut events, timeout)
-            .map_err(|error| format!("wait: {error}"))?;
+        loop {
+            events.clear();
+            let left = deadline.map(|at| at.saturating_duration_since(Instant::now()));
+            poller
+                .wait(&mut events, left)
+                .map_err(|error| format!("wait: {error}"))?;
 
-        Ok(events
-            .iter()
-            .map(|event| Readiness {
-                id: event.key as u64,
-                readable: event.readable,
-                writable: event.writable,
-            })
-            .collect())
+            let mut ready = Vec::new();
+            // kqueue reports reading and writing apart, so a handle that went on to its
+            // next address can have a second event here, from the socket it left.
+            let mut moved_on = HashSet::new();
+            self.with_handles(|reactor| {
+                for event in events.iter() {
+                    let id = event.key as u64;
+                    if moved_on.contains(&id) {
+                        continue;
+                    }
+                    if reactor.settle(id)? {
+                        ready.push(Readiness {
+                            id,
+                            readable: event.readable,
+                            writable: event.writable,
+                        });
+                    } else {
+                        moved_on.insert(id);
+                    }
+                }
+                Ok(())
+            })?;
+
+            if !ready.is_empty() || events.is_empty() {
+                return Ok(ready);
+            }
+        }
     }
 
     /// Reads up to `min(max, READ_CAP)` bytes from a handle (nonblocking-safe after a
@@ -396,11 +540,11 @@ impl Reactor {
         })
     }
 
-    /// Mints the pair for a Rust-owned fork ([`sys::pair`]) and writes `preamble` into
+    /// Mints the pair for a PHP child ([`sys::pair`]) and writes `preamble` into
     /// it.
     ///
     /// Neither end is inheritable, so neither leaks into a process anything else in
-    /// this host spawns; the fork's spawn hands the CHILD end to its child alone. The
+    /// this host spawns; [`spawn_child`](super::fork::spawn_child) hands the CHILD end to its child alone. The
     /// parent end receives `preamble` before the caller can register it in the
     /// reactor as a handle for PHP, so anything PHP later writes follows the
     /// preamble in the stream. The caller drops its copy of the child end right after
@@ -421,10 +565,10 @@ impl Reactor {
 
         while !unwritten.is_empty() {
             match sys::send(&parent_end, unwritten, false) {
-                Ok(0) => return Err("fork_preamble: write returned zero".to_string()),
+                Ok(0) => return Err("child_preamble: write returned zero".to_string()),
                 Ok(written) => unwritten = &unwritten[written..],
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(format!("fork_preamble: {error}")),
+                Err(error) => return Err(format!("child_preamble: {error}")),
             }
         }
 
@@ -437,7 +581,7 @@ impl Reactor {
     /// endpoint's handler thread owns. Both ends stay in-process (the php_end in the
     /// reactor, the endpoint end on a Rust handler thread) and neither crosses an
     /// `execve` of its own — but neither is inheritable, so an unrelated concurrent
-    /// `ripht_process_run` fork+exec cannot inherit them.
+    /// `ripht_process_run` child cannot inherit them.
     pub fn duplex_pair(&self) -> Result<(u64, DuplexSocket), String> {
         // The php_end is non-blocking so the single-owner loop's one-step write
         // parks-and-resumes on a full socket instead of blocking the PHP thread
@@ -453,22 +597,19 @@ impl Reactor {
         })
     }
 
-    /// Adopts the socket a fork child inherited and returns its opaque handle, so the
+    /// Adopts the socket a PHP child inherited and returns its opaque handle, so the
     /// child's PHP reads the init frame and writes its reply through the same
     /// `ripht_fd_*` surface every other handle uses. No process this child spawns in
-    /// turn inherits it: on Unix the end is made `CLOEXEC` here, and on Windows the
-    /// child's socket check already made it non-inheritable. Called once, on the
-    /// PHP thread, after the child consumed its preamble.
+    /// turn inherits it, since the child's socket check made it `CLOEXEC`
+    /// (non-inheritable on Windows). Called once, on the PHP thread, after the child
+    /// consumed its preamble.
     ///
     /// # Errors
     ///
-    /// Returns a reason when the reactor is not open or the `CLOEXEC` change fails.
+    /// Returns a reason when the reactor is not open.
     pub fn adopt(&self, socket: Owned) -> Result<u64, String> {
         #[cfg(unix)]
-        {
-            set_cloexec(&socket)?;
-            suppress_sigpipe(&socket);
-        }
+        suppress_sigpipe(&socket);
 
         self.with_handles(|reactor| {
             let id = reactor.next;
@@ -494,8 +635,8 @@ impl Reactor {
     /// NOTE: a `dup` shares the open-file description, so the `O_NONBLOCK` set here also
     /// applies to the original 0/1/2 — and, under a terminal, to the shell's own
     /// description. The original flags are therefore recorded BEFORE the change, and
-    /// [`sys::std_reset`] (run by [`reset`](Self::reset), and so at every request end and at
-    /// shutdown) puts them back. Closing the handle alone does not restore them.
+    /// [`sys::std_reset`] puts them back when the request ends and at shutdown. Closing the
+    /// handle alone does not restore them.
     ///
     /// On Windows the handle is instead one end of a loopback pair whose other end a
     /// relay thread bridges to the stream, so no descriptor flag changes; a `write`
@@ -558,12 +699,13 @@ impl Reactor {
     /// Closes a handle (disarms then drops the fd).
     pub fn close(&self, id: u64) -> Result<(), String> {
         self.with_handles(|reactor| {
-            if reactor.armed.remove(&id)
+            if reactor.armed.remove(&id).is_some()
                 && let Some(fd) = reactor.fds.get(&id)
             {
                 let _ = reactor.poller.delete(fd);
             }
             reactor.fds.remove(&id);
+            reactor.connecting.remove(&id);
             reactor.non_socket.remove(&id);
             for slot in &mut reactor.std_handles {
                 if *slot == Some(id) {
@@ -601,6 +743,68 @@ mod tests {
     #[cfg(unix)]
     use crate::extension::floor::sys::unix::restore_std_flags;
     use crate::extension::floor::test_globals;
+
+    /// An address nothing listens on.
+    fn closed_address() -> SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+
+        listener.local_addr().expect("address")
+    }
+
+    /// Connects through `addresses` as PHP does: arm for writing, and for reading too
+    /// when `readable`, poll until the handle is reported, ask for the result.
+    fn connect_through(
+        reactor: &Reactor,
+        addresses: &[SocketAddr],
+        readable: bool,
+    ) -> (u64, Result<(), String>) {
+        reactor.open().expect("open");
+        let id = reactor
+            .connect_to(Vec::from(addresses).into_iter())
+            .expect("an attempt");
+        assert_eq!(reactor.connect_result(id), Err("connect_pending".into()));
+        reactor.arm(id, readable, true).expect("arm");
+        let ready = reactor.poll(Some(Duration::from_secs(20))).expect("poll");
+
+        assert!(!ready.is_empty() && ready.iter().all(|one| one.id == id));
+        (id, reactor.connect_result(id))
+    }
+
+    #[test]
+    fn a_connect_goes_on_to_the_next_address_under_the_same_handle() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let open = listener.local_addr().expect("address");
+
+        for readable in [false, true] {
+            let reactor = Reactor::new();
+            let addresses = [closed_address(), closed_address(), open];
+            let (id, result) = connect_through(&reactor, &addresses, readable);
+
+            assert_eq!(result, Ok(()));
+            assert_eq!(
+                reactor.write(id, b"ping"),
+                Ok(4),
+                "watched for reading: {readable}"
+            );
+            let (mut accepted, _) = listener.accept().expect("accept");
+            let mut received = [0; 4];
+            std::io::Read::read_exact(&mut accepted, &mut received).expect("read");
+            assert_eq!(&received, b"ping");
+        }
+    }
+
+    #[test]
+    fn a_failed_connect_names_every_address_with_its_reason() {
+        let reactor = Reactor::new();
+        let closed = [closed_address(), closed_address()];
+        let (_, result) = connect_through(&reactor, &closed, true);
+        let reason = result.expect_err("nothing listens");
+
+        assert!(reason.starts_with("connect_failed: "), "{reason}");
+        for address in closed {
+            assert!(reason.contains(&format!("{address}: ")), "{reason}");
+        }
+    }
 
     /// Puts a reactor handle's socket into non-blocking mode.
     fn set_nonblocking(reactor: &Reactor, id: u64) {
@@ -674,7 +878,7 @@ mod tests {
         assert!(php_fd_flags >= 0, "F_GETFD on the php_end failed");
         assert!(
             php_fd_flags & libc::FD_CLOEXEC != 0,
-            "I-1: the duplex php_end must carry FD_CLOEXEC",
+            "the duplex php_end must carry FD_CLOEXEC",
         );
 
         let php_fl = reactor
@@ -689,14 +893,14 @@ mod tests {
         assert!(php_fl >= 0, "F_GETFL on the php_end failed");
         assert!(
             php_fl & libc::O_NONBLOCK != 0,
-            "I-2: the duplex php_end must be non-blocking",
+            "the duplex php_end must be non-blocking",
         );
 
         let endpoint_fd_flags = descriptor_flags_of(&endpoint_end.0);
         assert!(endpoint_fd_flags >= 0, "F_GETFD on the endpoint_end failed");
         assert!(
             endpoint_fd_flags & libc::FD_CLOEXEC != 0,
-            "I-1: the duplex endpoint_end must carry FD_CLOEXEC",
+            "the duplex endpoint_end must carry FD_CLOEXEC",
         );
 
         reactor.close(php_id).expect("close php_end");

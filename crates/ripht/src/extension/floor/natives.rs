@@ -10,7 +10,7 @@
 //!   non-blocking TCP connect resolved through the reactor.
 //! - **process-events reactor** (`ripht_reactor_*`): Unix process-event waits
 //!   using opaque string tokens bound to the creating OS thread.
-//! - **forked PHP children** (`ripht_process_run`): re-executes the current
+//! - **PHP children** (`ripht_process_run`): re-executes the current
 //!   binary as a child PHP process over an inherited socket (`{ok, handle, pid}`).
 //! - **child control** (`ripht_process_kill`, `ripht_process_reap`,
 //!   `ripht_process_hard_exit`): kill/reap tracked children and immediate
@@ -33,13 +33,13 @@
 //! without throwing exceptions across FFI. All names and Zend arginfo tables
 //! are `'static` for the process lifetime.
 //!
-//! The 25 functions that access floor state are registered as closure-backed
+//! The 24 functions that access floor state are registered as closure-backed
 //! owned natives in [`register`]; the remaining 3 stateless functions are
 //! static entries in [`FUNCTIONS`].
 
 use std::ffi::{CStr, c_void};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use ripht_host::process::ProcessIdentity;
@@ -47,6 +47,7 @@ use ripht_host::process::ProcessIdentity;
 use ripht_host::process::capabilities::CapabilityRuntime;
 #[cfg(unix)]
 use ripht_host::process::events::WakeStatus;
+use ripht_php_sapi::ExecutionControl;
 use ripht_php_sapi::native::{
     self, ArgInfo, Call, Callback, Function, NativeResult, NativeType, PhpValue, ReturnValue,
 };
@@ -99,9 +100,8 @@ const fn native(name: &'static CStr, handler: Callback, arginfo: &'static [ArgIn
     // assert above guarantees the return-type row PHP reads first. `handler` has
     // the `Callback` type, which is PHP's `zif_handler` signature. `num_args` is
     // the parameter-row count of that same table. The required count in row 0 is
-    // the caller's to keep at or below that parameter-row count — `ArgInfo` exposes
-    // no fields to check it here; the ripht-php native-registration test reflects
-    // every native and proves it.
+    // the caller's to keep at or below that parameter-row count, since `ArgInfo` has
+    // no public fields to check it here.
     unsafe {
         Function::new_unchecked(
             name.as_ptr(),
@@ -117,7 +117,7 @@ const fn native(name: &'static CStr, handler: Callback, arginfo: &'static [ArgIn
 static WAIT_ARGINFO: [ArgInfo; 3] = [
     ArgInfo::return_type(NativeType::Array, 1),
     ArgInfo::required(c"waiter".as_ptr(), NativeType::String),
-    ArgInfo::nullable(c"timeout_ns".as_ptr(), NativeType::Int, true),
+    ArgInfo::default_null(c"timeout_ns".as_ptr(), NativeType::Int),
 ];
 
 static WATCH_ARGINFO: [ArgInfo; 3] = [
@@ -155,11 +155,10 @@ static NET_CONNECT_RESULT_ARGINFO: [ArgInfo; 2] = [
     ArgInfo::required(c"handle".as_ptr(), NativeType::Int),
 ];
 
-// --- Rust-owned forking arginfo (no args: PHP builds the init frame and writes
-//     it over the returned handle) ---
+// --- PHP child arginfo (PHP writes the task over the returned handle) ---
 static PROCESS_RUN_ARGINFO: [ArgInfo; 2] = [
     ArgInfo::return_type(NativeType::Array, 0),
-    ArgInfo::required(c"options".as_ptr(), NativeType::Array),
+    ArgInfo::optional(c"options".as_ptr(), NativeType::Array, c"[]"),
 ];
 
 // --- spawned-children arginfo (one required child pid; hard exit takes none and
@@ -217,7 +216,7 @@ static FD_ARM_ARGINFO: [ArgInfo; 4] = [
 
 static FD_POLL_ARGINFO: [ArgInfo; 2] = [
     ArgInfo::return_type(NativeType::Array, 0),
-    ArgInfo::nullable(c"timeout_ns".as_ptr(), NativeType::Int, true),
+    ArgInfo::default_null(c"timeout_ns".as_ptr(), NativeType::Int),
 ];
 
 static FD_READ_ARGINFO: [ArgInfo; 3] = [
@@ -238,10 +237,31 @@ static STD_STREAM_ARGINFO: [ArgInfo; 2] = [
     ArgInfo::required(c"which".as_ptr(), NativeType::Int),
 ];
 
+/// How long a wait outlasts the run's time: long enough that PHP's timer has fired, so
+/// PHP raises its error when the native returns, and that the host answered the client
+/// itself, and far shorter than the hard timeout that ends the process.
+const TIMER_MARGIN: Duration = Duration::from_millis(50);
+
+/// How long a wait in this run may take: until `max_execution_time` ran out or until
+/// the deadline the host set, whichever comes first. PHP cannot interrupt a native
+/// function, so each native with a timeout stays within it.
+fn time_remaining(call: &Call<'_>) -> Option<Duration> {
+    let deadline = call
+        .request_state::<Weak<ExecutionControl>>()
+        .and_then(Weak::upgrade)
+        .and_then(|control| control.deadline_remaining(Instant::now()));
+
+    [call.execution_time_remaining(), deadline]
+        .into_iter()
+        .flatten()
+        .min()
+        .map(|left| left + TIMER_MARGIN)
+}
+
 fn capability_wait(facts: &ProcessFacts, call: &Call<'_>) -> NativeResult<PhpValue> {
     let waiter = call.arg_value(1)?.string()?;
     let requested = optional_int(call, 2)?;
-    let timeout = protocol::clamp_timeout(requested, call.execution_time_remaining());
+    let timeout = protocol::clamp_timeout(requested, time_remaining(call));
 
     #[cfg(unix)]
     return Ok(reactor_wait(
@@ -435,10 +455,10 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
     // --- fd-readiness reactor (ripht_fd_*): int handles, distinct from the
     //     capability ripht_reactor_* family ---
     // SAFETY: `FD_NOARG` is a static of this module built only from
-    // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.
+    // `ArgInfo` constructors.
     unsafe { owned(php, c"ripht_fd_open", &FD_NOARG, with(&reactor, fd_open)) }?;
     // SAFETY: `FD_NOARG` is a static of this module built only from
-    // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -448,7 +468,7 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
         )
     }?;
     // SAFETY: `FD_ARM_ARGINFO` is a static of this module built only from
-    // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -458,7 +478,7 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
         )
     }?;
     // SAFETY: `FD_ONE_INT_ARGINFO` is a static of this module built only from
-    // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -468,7 +488,7 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
         )
     }?;
     // SAFETY: `FD_POLL_ARGINFO` is a static of this module built only from
-    // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -478,7 +498,7 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
         )
     }?;
     // SAFETY: `FD_READ_ARGINFO` is a static of this module built only from
-    // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -488,7 +508,7 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
         )
     }?;
     // SAFETY: `FD_WRITE_ARGINFO` is a static of this module built only from
-    // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -498,7 +518,7 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
         )
     }?;
     // SAFETY: `FD_ONE_INT_ARGINFO` is a static of this module built only from
-    // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -508,7 +528,7 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
         )
     }?;
     // SAFETY: `FD_ONE_INT_ARGINFO` is a static of this module built only from
-    // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -519,7 +539,7 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
     }?;
     // --- std-streaming: a DUP of a process std fd (0/1/2) as a reactor handle ---
     // SAFETY: `STD_STREAM_ARGINFO` is a static of this module built only from
-    // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -586,7 +606,7 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
     }?;
     // --- outbound network: connect in Rust, hand PHP an opaque reactor handle ---
     // SAFETY: `NET_CONNECT_ARGINFO` is a static of this module built only from
-    // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -596,7 +616,7 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
         )
     }?;
     // SAFETY: `NET_CONNECT_RESULT_ARGINFO` is a static of this module built only from
-    // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -605,12 +625,12 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
             with(&reactor, net_connect_result),
         )
     }?;
-    // --- Rust-owned forking, and the self-kill that closes the reactor first on
+    // --- PHP children, and the self-kill that closes the reactor first on
     //     Windows ---
-    // SAFETY: `PROCESS_RUN_ARGINFO` is a static of this module built only from
-    // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.
     let process_facts = Arc::clone(&facts);
     let process_reactor = Arc::clone(&reactor);
+    // SAFETY: `PROCESS_RUN_ARGINFO` is a static of this module built only from
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -620,7 +640,7 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
         )
     }?;
     // SAFETY: `PROCESS_HARD_EXIT_ARGINFO` is a static of this module built only from
-    // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -634,7 +654,7 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
     let endpoints = floor.duplex();
     let opener = Arc::clone(&reactor);
     // SAFETY: `DUPLEX_OPEN_ARGINFO` is a static of this module built only from
-    // `ArgInfo::return_type` and `ArgInfo::required` rows.
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -648,7 +668,7 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
     //     facts and captured by both natives ---
     let mint_state = Arc::clone(&facts);
     // SAFETY: `FP_MINT_ARGINFO` is a static of this module built only from
-    // `ArgInfo::return_type` and `ArgInfo::required` rows.
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -658,7 +678,7 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
         )
     }?;
     // SAFETY: `FP_VERIFY_ARGINFO` is a static of this module built only from
-    // `ArgInfo::return_type` and `ArgInfo::required` rows.
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -671,7 +691,7 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
     // --- offload jobs: a NAMED Rust job on the floor's pool ---
     let pool = floor.offload();
     // SAFETY: `OFFLOAD_CALL_ARGINFO` is a static of this module built only from
-    // `ArgInfo::return_type` and `ArgInfo::required` rows.
+    // `ArgInfo` constructors.
     unsafe {
         owned(
             php,
@@ -712,9 +732,9 @@ where
 ///
 /// # Safety
 ///
-/// `arginfo` must meet [`PhpRegistry::function`]'s arginfo contract: row 0 built by
-/// [`ArgInfo::return_type`] or [`ArgInfo::return_type_nullable`], every later row by
-/// [`ArgInfo::required`] or [`ArgInfo::nullable`] with a process-lifetime name.
+/// `arginfo` must meet the contract of [`PhpRegistry::register_function`]: the
+/// return-type row first, then parameter rows with process-lifetime names, every row
+/// built by an `ArgInfo` constructor.
 unsafe fn owned(
     php: &mut PhpRegistry<'_>,
     name: &'static CStr,
@@ -795,10 +815,12 @@ fn fd_disarm(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
     })
 }
 
-/// `ripht_fd_poll(?int $timeout_ns): array` → `{ok, events:[{handle,readable,writable}]}`
+/// `ripht_fd_poll(?int $timeout_ns = null): array` → `{ok, events:[{handle,readable,writable}]}`,
+/// with no events once the timeout or the time this run may take is over.
 fn fd_poll(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
     let requested = optional_int(call, 1)?;
-    let timeout = requested.map(|ns| Duration::from_nanos(ns.max(0) as u64));
+    let timeout = protocol::clamp_timeout(requested, time_remaining(call))
+        .map(|ns| Duration::from_nanos(ns.max(0) as u64));
 
     Ok(match reactor.poll(timeout) {
         Ok(events) => {
@@ -820,6 +842,9 @@ fn fd_poll(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
 }
 
 /// `ripht_fd_read(int $handle, int $max): array` → `{ok, data}`
+///
+/// A child's handle blocks until its data arrives, and no time limit ends that wait,
+/// so PHP reads after `ripht_fd_poll` reported the handle readable.
 fn fd_read(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
     let handle = handle_arg(call, 1)?;
     let max = call.arg_value(2)?.int()?;
@@ -874,7 +899,7 @@ fn fd_shutdown_write(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValu
 /// `ripht_std_stream(int $which): array` → `{ok, handle}`
 ///
 /// The request's reactor handle over a standard descriptor — `0`=stdin, `1`=stdout,
-/// `2`=stderr — so `Io` reads and writes it non-blocking and backpressured like any
+/// `2`=stderr — so PHP reads and writes it non-blocking and backpressured like any
 /// socketpair handle. The first ask DUPs the std fd (never touching 0/1/2 themselves),
 /// sets the duplicate non-blocking + CLOEXEC, and registers it; repeated asks return
 /// that handle until it is closed or the request ends ([`Reactor::adopt_std`]). An
@@ -892,8 +917,10 @@ fn std_stream(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
 /// `ripht_net_connect(string $host, int $port, bool $tls): array` → `{ok, handle}`
 ///
 /// Opens a non-blocking outbound TCP connection in Rust and returns an opaque
-/// reactor handle. TLS is not supported and is refused with `tls_unsupported`;
-/// an out-of-range port is refused with `bad_port`.
+/// reactor handle. The addresses of `$host` are tried one after another while PHP
+/// polls ([`Reactor::connect`]). An address that does not answer is given up only
+/// after the system's own connect timeout. TLS is not supported and is refused with
+/// `tls_unsupported`; an out-of-range port is refused with `bad_port`.
 fn net_connect(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
     let host = call.arg_value(1)?.string()?;
     let raw_port = call.arg_value(2)?.int()?;
@@ -910,12 +937,12 @@ fn net_connect(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
     Ok(handle_value(reactor.connect(host, port)))
 }
 
-/// `ripht_net_connect_result(int $handle): array` → `{ok: true}` once the connect
-/// initiated by `ripht_net_connect` has completed, or a refusal on failure.
+/// `ripht_net_connect_result(int $handle): array` → `{ok: true}` once the connection
+/// `ripht_net_connect` started is open.
 ///
-/// The PHP side calls this after parking the handle on WRITABLE: `ripht_net_connect`
-/// → arm/park writable → `ripht_net_connect_result`. A bad handle is refused
-/// (`bad_handle`).
+/// PHP calls it after `ripht_fd_poll` reported the handle writable, and is refused
+/// with `connect_pending` before that. `connect_failed: ` is followed by each
+/// address and why it failed. A bad handle is refused with `bad_handle`.
 fn net_connect_result(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpValue> {
     Ok(match handle_arg(call, 1)? {
         Ok(id) => answered(reactor.connect_result(id)),
@@ -925,10 +952,13 @@ fn net_connect_result(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpVal
 
 /// `ripht_process_run(array $options = []): array` → `{ok: true, handle: int, pid: int}` or a refusal.
 ///
-/// Leases a booted child or starts one on demand. PHP exchanges one task and
+/// Leases a booted child or starts one on demand. A child that still boots is waited
+/// for, at most 5 seconds and never past `timeout_ms`, `max_execution_time` or the
+/// host's deadline; then a new one starts. PHP exchanges one task and
 /// reply over the handle and calls `ripht_process_reap` with the pid. A supplied
 /// `timeout_ms` (1 through 3,600,000) counts from this call. When the deadline
-/// kills the child, reaping it returns `timed_out: true`.
+/// kills the child, reaping it returns `timed_out: true`. `ripht_process_reap` waits
+/// until the child ended, and only `timeout_ms` bounds that wait.
 fn process_run(
     facts: &super::ProcessFacts,
     reactor: &Reactor,
@@ -942,10 +972,7 @@ fn process_run(
                 [(native::PhpKey::String(key), PhpValue::Int(ms))]
                     if key == b"timeout_ms" && (1..=3_600_000).contains(ms) =>
                 {
-                    Some(
-                        std::time::Instant::now()
-                            + std::time::Duration::from_millis(ms.unsigned_abs()),
-                    )
+                    Some(Instant::now() + Duration::from_millis(ms.unsigned_abs()))
                 }
                 _ => return Ok(protocol::refused_value("invalid_options")),
             },
@@ -953,16 +980,21 @@ fn process_run(
         },
         _ => return Ok(protocol::refused_value("invalid_options")),
     };
-    let control = call
-        .request_state::<std::sync::Weak<ripht_php_sapi::ExecutionControl>>()
-        .cloned();
+    let control = call.request_state::<Weak<ExecutionControl>>().cloned();
     Ok(
-        match fork::spawn_child(&facts.fork, &facts.fingerprints, reactor, deadline, control) {
+        match fork::spawn_child(
+            &facts.fork,
+            &facts.fingerprints,
+            reactor,
+            deadline,
+            time_remaining(call),
+            control,
+        ) {
             Ok((handle, pid)) => protocol::ok_value([
                 ("handle", PhpValue::from(handle as i64)),
                 ("pid", PhpValue::from(pid)),
             ]),
-            Err(reason) => protocol::refused_value(&reason),
+            Err(refusal) => protocol::refused_with(refusal.reason(), refusal.message()),
         },
     )
 }
@@ -981,7 +1013,7 @@ fn process_hard_exit(reactor: &Reactor, _call: &Call<'_>) -> NativeResult<PhpVal
 /// Mints a socketpair, registers the PHP end as an opaque reactor handle, and hands the
 /// other end to the NAMED endpoint's handler on a detached OS thread. The endpoint
 /// registry is generic (name → handler carrying OPAQUE frame bytes); ripht never
-/// interprets a frame's schema — the endpoint set and wire shape are consumer policy.
+/// interprets a frame's schema: the program that registers an endpoint defines it.
 fn duplex_open(
     endpoints: &DuplexEndpoints,
     reactor: &Reactor,
@@ -1127,15 +1159,19 @@ mod tests {
     #[cfg(unix)]
     use ripht_host::process::events::ProcessEventOptions;
     #[cfg(unix)]
-    use ripht_php_sapi::native::PhpValue;
+    use ripht_php_sapi::native::{PhpValue, Registrations};
+    #[cfg(unix)]
+    use ripht_php_sapi::{CliRequest, Engine, SapiConfig};
 
     use super::FUNCTIONS;
     #[cfg(unix)]
     use super::{
-        reactor_close, reactor_consume_work, reactor_notify, reactor_unwatch, reactor_wait,
-        reactor_watch,
+        Duration, Instant, reactor_close, reactor_consume_work, reactor_notify, reactor_unwatch,
+        reactor_wait, reactor_watch,
     };
     use crate::extension::ExtensionSet;
+    #[cfg(unix)]
+    use crate::extension::RegisteredExtensions;
     use crate::extension::floor::RuntimeFloorExtension;
     #[cfg(unix)]
     use crate::extension::floor::protocol;
@@ -1310,6 +1346,74 @@ mod tests {
         ];
 
         assert_eq!(report.lines().collect::<Vec<_>>(), expected, "{report}");
+    }
+
+    /// How long PHP with one second waits on the waiter it got from `receiver`, asking
+    /// for no timeout.
+    #[cfg(unix)]
+    fn wait_with_one_second(
+        registered: &RegisteredExtensions,
+        runtime: &CapabilityRuntime,
+        receiver: &str,
+    ) -> Result<Duration, Box<dyn std::error::Error>> {
+        let waiter = runtime
+            .after_fork(receiver, ProcessEventOptions::default())
+            .map_err(|error| error.reason())?;
+        Registrations::new()
+            .functions(registered.native_functions())
+            .owned_functions(registered.owned_native_functions().to_vec())
+            .configure(SapiConfig::new())?;
+        Engine::start()?;
+        let started = Instant::now();
+        let _ = Engine::execute_cli(CliRequest::new().build_inline(format!(
+            "set_time_limit(1); ripht_reactor_wait('{waiter}', null);"
+        )))?;
+
+        Ok(started.elapsed())
+    }
+
+    /// PHP runs in a forked process, the only one a waiter exists in.
+    #[cfg(unix)]
+    #[test]
+    fn a_reactor_wait_ends_at_the_execution_time_limit() {
+        let _globals = test_globals();
+        let mut registered = ExtensionSet::new()
+            .add(RuntimeFloorExtension)
+            .build()
+            .expect("the floor builds");
+        let floor = registered.take_floor().expect("the floor");
+        let runtime = floor.facts().capabilities.clone();
+        let _scope = runtime.enter().expect("capability scope");
+        let (_sender, receiver) = runtime.create_channel().expect("wake channel");
+
+        // SAFETY: the child runs only this thread's code and leaves by `_exit`, never
+        // unwinding into the harness or running the parent's destructors.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            // SAFETY: `alarm` takes no pointer. It ends a child whose wait never does.
+            unsafe { libc::alarm(10) };
+            let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                wait_with_one_second(&registered, &runtime, &receiver)
+                    .map_err(|error| error.to_string())
+            }));
+            let ended = matches!(
+                waited,
+                Ok(Ok(waited)) if (Duration::from_secs(1)..Duration::from_secs(3)).contains(&waited)
+            );
+            if !ended {
+                eprintln!("the wait: {waited:?}");
+            }
+            // SAFETY: `_exit` ends the child without running atexit handlers or
+            // destructors that belong to the parent's process.
+            unsafe { libc::_exit(i32::from(!ended)) };
+        }
+
+        let mut status = 0;
+        // SAFETY: `pid` is this thread's own direct child, reaped exactly once.
+        let reaped = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+        assert_eq!(reaped, pid, "reap the child");
+        assert_eq!(status, 0, "the wait went past the limit");
     }
 
     /// Expected registration order for all 27 runtime-floor native functions.

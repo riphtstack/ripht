@@ -5,8 +5,7 @@ declare(strict_types=1);
 namespace TestChild;
 
 /**
- * A stand-in for the runtime library's fork-child entry, spawned from a serve
- * worker. It reads one length-prefixed init frame, writes a line to its own
+ * A PHP child entry for a serve worker. It reads one length-prefixed init frame, writes a line to its own
  * stdout (the worker's application stdout, never the response transport), and
  * replies with one JSON frame naming every inherited descriptor above 2 that is a
  * pipe: the worker's response transport is a pipe, so it appears here only when
