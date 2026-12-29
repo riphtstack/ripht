@@ -35,6 +35,7 @@ mod server_signals;
 pub use server_signals::{ServerSignal, ServerSignals, StopSignal};
 
 pub use app_server::dispatch_with;
+pub(crate) use app_server::undispatched_worker_config;
 pub use app_server::{AppPool, AppServer, ListenAddress, WorkerSource, dispatch};
 
 use ripht_host::{Acceptor, ListenerSource, TransportAcceptor};
@@ -1071,22 +1072,29 @@ pub(super) struct WorkerSettings {
     opcache_cache_id: String,
 }
 
+impl WorkerSettings {
+    /// What this worker's server set in its environment.
+    fn from_env() -> Result<Self, ApplicationWorkerError> {
+        Ok(Self {
+            function_tracing: ripht_php_worker::is_trace_observer_requested(),
+            app_server: std::env::var_os(APP_SERVER_WORKER_ENV).is_some_and(|value| value == "1"),
+            drain_on_signal: std::env::var_os(DRAIN_WORKER_ON_SIGNAL_ENV)
+                .is_some_and(|value| value == "1"),
+            #[cfg(windows)]
+            opcache_cache_id: opcache_cache_id(
+                &std::env::var(SERVER_INSTANCE_ENV).unwrap_or_default(),
+                std::env::var(ripht_php_worker::WORKER_ROLL_ENV)
+                    .ok()
+                    .and_then(|roll| roll.parse().ok())
+                    .unwrap_or_default(),
+            )
+            .map_err(ApplicationWorkerError::configure)?,
+        })
+    }
+}
+
 fn take_worker_markers() -> Result<WorkerSettings, ApplicationWorkerError> {
-    let settings = WorkerSettings {
-        function_tracing: ripht_php_worker::is_trace_observer_requested(),
-        app_server: std::env::var_os(APP_SERVER_WORKER_ENV).is_some_and(|value| value == "1"),
-        drain_on_signal: std::env::var_os(DRAIN_WORKER_ON_SIGNAL_ENV)
-            .is_some_and(|value| value == "1"),
-        #[cfg(windows)]
-        opcache_cache_id: opcache_cache_id(
-            &std::env::var(SERVER_INSTANCE_ENV).unwrap_or_default(),
-            std::env::var(ripht_php_worker::WORKER_ROLL_ENV)
-                .ok()
-                .and_then(|roll| roll.parse().ok())
-                .unwrap_or_default(),
-        )
-        .map_err(ApplicationWorkerError::configure)?,
-    };
+    let settings = WorkerSettings::from_env()?;
     crate::process_env::remove_while_single_threaded(&[
         ripht_php_worker::WORKER_ENV,
         ripht_php_worker::WORKER_TRACE_ENV,
@@ -2107,6 +2115,8 @@ enum ApplicationWorkerBootstrapError {
     EngineConfig(crate::command::CommandConfigError),
     PhpIni(crate::app::RequestError),
     #[cfg(feature = "native")]
+    HeldStreamsAfterRequest,
+    #[cfg(feature = "native")]
     EngineProcess(crate::extension::floor::EngineProcessError),
     ExecutableMismatch {
         expected: std::path::PathBuf,
@@ -2131,6 +2141,10 @@ impl fmt::Display for ApplicationWorkerBootstrapError {
             Self::EngineStartup(error) => write!(formatter, "starting the PHP engine: {error}"),
             Self::EngineConfig(error) => write!(formatter, "configuring the PHP engine: {error}"),
             Self::PhpIni(error) => error.fmt(formatter),
+            #[cfg(feature = "native")]
+            Self::HeldStreamsAfterRequest => formatter.write_str(
+                "this app sent a request before serving, so PHP cannot hold streams: call ripht::worker::dispatch_with(&app) before the first send()",
+            ),
             #[cfg(feature = "native")]
             Self::EngineProcess(error) => write!(formatter, "starting the engine process: {error}"),
             Self::ExecutableMismatch { expected, actual } => write!(
@@ -2158,6 +2172,8 @@ impl Error for ApplicationWorkerBootstrapError {
             Self::PhpIni(error) => Some(error),
             #[cfg(feature = "native")]
             Self::EngineProcess(error) => Some(error),
+            #[cfg(feature = "native")]
+            Self::HeldStreamsAfterRequest => None,
             Self::ExecutableMismatch { .. } => None,
         }
     }

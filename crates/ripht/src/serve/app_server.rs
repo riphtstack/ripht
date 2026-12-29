@@ -445,6 +445,9 @@ impl AppServer {
     /// - Pair with [`write_timeout`](Self::write_timeout) so stalled clients
     ///   that stop reading eventually free their slot.
     /// - Draining the server closes every held stream.
+    /// - Call [`crate::worker::dispatch_with`] before the app's first `send()`:
+    ///   PHP that has served a request takes no more functions, and the workers
+    ///   run the same `main`.
     /// - See [`HostRouterConfig::held_streams`] for the complete grant rules.
     pub fn held_streams(mut self, limits: HeldStreams) -> Self {
         self.settings.held_streams = Some(limits);
@@ -1077,6 +1080,19 @@ struct LinkedWorkerInit {
     php_ini: Vec<PhpIniEntry>,
 }
 
+/// The engine configuration of `app` when this process is a linked worker that
+/// has not dispatched yet.
+pub(crate) fn undispatched_worker_config(
+    app: &App,
+    php_ini: &[PhpIniEntry],
+) -> Result<Option<ripht_php_sapi::SapiConfig>> {
+    if !is_linked_worker() {
+        return Ok(None);
+    }
+    let settings = super::WorkerSettings::from_env()?;
+    Ok(Some(linked_worker_config(Some(app), &settings, php_ini)))
+}
+
 /// The engine configuration a linked worker of `app` starts with.
 fn linked_worker_config(
     app: Option<&App>,
@@ -1238,6 +1254,10 @@ pub fn dispatch() -> Result<bool> {
 /// one launched from another thread keeps a thread running until it exits, and
 /// the worker then refuses to start.
 ///
+/// A request sent before this call runs in every worker too and starts its PHP,
+/// with the settings the worker serves with. That PHP has read its `php.ini`
+/// before [`App::env_vars`] can set `PHPRC`.
+///
 /// # Errors
 ///
 /// Returns an error if extension building, PHP engine startup, or worker
@@ -1305,7 +1325,8 @@ fn dispatch_linked(app: Option<&App>) -> Result<bool> {
         && !registered.linked_natives().is_empty()
     {
         #[cfg(feature = "native")]
-        return extension_worker(app, registered, settings, registration).map(|()| true);
+        return extension_worker(app, registered, settings, registration, held_streams)
+            .map(|()| true);
         #[cfg(not(feature = "native"))]
         return Err(ApplicationWorkerError::configure(io::Error::other(
             "extensions that run in the worker need the native feature",
@@ -1338,6 +1359,7 @@ fn extension_worker(
     registered: crate::extension::RegisteredExtensions,
     settings: super::WorkerSettings,
     registration: LinkedRegistration,
+    held_streams: bool,
 ) -> Result<()> {
     let process = crate::extension::floor::EngineProcess::enter_parent(registered)
         .map_err(ApplicationWorkerError::configure)?;
@@ -1353,6 +1375,10 @@ fn extension_worker(
     }
     let engine = &process;
     let worker = PhpWorker::new(move |mut init: LinkedWorkerInit| {
+        // `publish` is a PHP function, and PHP takes none after it started.
+        if held_streams && crate::app::has_configured_php() {
+            return Err(ApplicationWorkerBootstrapError::HeldStreamsAfterRequest);
+        }
         let php_ini = std::mem::take(&mut init.php_ini);
         init.apply()?;
         let started = engine.start_with(

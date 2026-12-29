@@ -48,6 +48,8 @@ mod request;
 
 #[cfg(feature = "serve")]
 pub(crate) use request::configure_linked_worker;
+#[cfg(all(feature = "serve", feature = "native"))]
+pub(crate) use request::has_configured_php;
 #[cfg(feature = "run")]
 pub use request::{AppCommand, AppWebRequest, RequestError};
 

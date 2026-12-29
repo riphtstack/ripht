@@ -15,7 +15,7 @@ use ripht::extension::{
     Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName, ExtensionRegistry,
     ExtensionSet, ExtensionVersion,
 };
-use ripht::{App, PhpBuild};
+use ripht::{App, HeldStreams, PhpBuild};
 
 mod support;
 
@@ -50,15 +50,18 @@ fn main() -> Result<(), Box<dyn Error>> {
     write_app(project.path())?;
 
     let in_process = [
-        ("in-process", "64M|1000"),
-        ("rust-override", "96M|1000"),
+        ("in-process", "64M|1000|1"),
+        ("rust-override", "96M|1000|1"),
         ("errors-hidden", "0"),
-        ("phprc", "64M|1234"),
-        ("conflict", "64M|1000;refused;64M|1000"),
-        ("linked", "64M|1000"),
-        ("extension", "64M|1000"),
-        ("bundled", "64M|1000"),
-        ("linked-after-send", "64M|1000"),
+        ("phprc", "64M|1234|1"),
+        ("conflict", "64M|1000|1;refused;64M|1000|1"),
+        ("linked", "64M|1000|1"),
+        ("linked-phprc", "64M|1234|0"),
+        ("extension", "64M|1000|1"),
+        ("bundled", "64M|1000|1"),
+        ("linked-after-send", "64M|1000|1"),
+        ("linked-after-send-phprc", "64M|1234|0"),
+        ("linked-after-start", "32M|1234|1"),
     ];
     for (name, expected) in in_process {
         assert_eq!(run(project.path(), name)?, expected, "scenario {name}");
@@ -96,6 +99,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             "linked-with-other-ini-after-send",
             &["other INI entries", "\"memory_limit\""],
         ),
+        (
+            "held-streams-after-send",
+            &[
+                "this app sent a request before serving, so PHP cannot hold streams: call ripht::worker::dispatch_with(&app) before the first send()",
+            ],
+        ),
         ("plan-without-config", &["configuration"]),
         (
             "earlier-bundle",
@@ -120,7 +129,7 @@ fn run(project: &Path, name: &str) -> Result<String, Box<dyn Error>> {
         .env_remove("PHPRC")
         .env_remove("PHP_INI_SCAN_DIR")
         .env_remove(EARLIER_WORKER_ENV);
-    if name == "phprc" {
+    if name.ends_with("phprc") || name == "linked-after-start" {
         command.env("PHPRC", project.join("php.ini"));
     }
     let output = command.output()?;
@@ -179,13 +188,26 @@ fn scenario(name: &str) -> Result<String, Box<dyn Error>> {
             };
             Ok(format!("{served};{refused};{}", body(&first)?))
         }
-        "linked" => serve(app.load_config()?),
+        "linked" | "linked-phprc" => serve(app.load_config()?),
         "linked-unknown" => serve(app.php_ini("memory_limt", "1G")),
         // The request runs in the worker too, which executes the same `main`.
-        "linked-after-send" => {
+        "linked-after-send" | "linked-after-send-phprc" => {
             let app = app.load_config()?;
             body(&app)?;
             serve(app)
+        }
+        "linked-after-start" => {
+            ripht::Engine::start()?;
+            body(&app)?;
+            serve(app)
+        }
+        "held-streams-after-send" => {
+            body(&app)?;
+            let server = app
+                .serve("127.0.0.1:0")
+                .held_streams(HeldStreams::default());
+            server.run()?;
+            Ok("stopped".to_owned())
         }
         "linked-with-other-ini-after-send" => {
             let app = app.load_config()?;
@@ -308,12 +330,12 @@ fn write_app(project: &Path) -> std::io::Result<()> {
         fs::write(root.join("composer.json"), "{}")?;
         fs::write(
             root.join("public/index.php"),
-            "<?php echo ini_get('memory_limit'), '|', ini_get('max_input_vars');",
+            "<?php echo ini_get('memory_limit'), '|', ini_get('max_input_vars'), '|', ini_get('display_errors');",
         )?;
         fs::write(root.join("ripht.toml"), format!("[php.ini]\n{entries}"))?;
     }
     fs::write(
         project.join("php.ini"),
-        "memory_limit=32M\nmax_input_vars=1234\n",
+        "memory_limit=32M\nmax_input_vars=1234\ndisplay_errors=0\n",
     )
 }

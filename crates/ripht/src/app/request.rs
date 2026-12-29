@@ -6,9 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use crate::Engine;
-use crate::advanced::execution::SapiConfig;
-#[cfg(feature = "transform")]
-use crate::advanced::execution::SapiError;
+use crate::advanced::execution::{SapiConfig, SapiError};
 use crate::app::App;
 use crate::app::php_ini::{self, PhpIniEntry};
 use crate::execution::{
@@ -70,7 +68,6 @@ impl EngineSetup {
     }
 }
 
-#[cfg(feature = "transform")]
 fn already_configured(error: &crate::Error) -> bool {
     let error = match error {
         crate::Error::Initialization(error) => error,
@@ -109,6 +106,13 @@ fn configure_php(
         Engine::configure(config)?;
     }
     Ok(())
+}
+
+/// Whether an app's request already configured the PHP of this process.
+#[cfg(all(feature = "serve", feature = "native"))]
+pub(crate) fn has_configured_php() -> bool {
+    let setup = ENGINE_SETUP.lock().unwrap_or_else(PoisonError::into_inner);
+    setup.is_some()
 }
 
 /// Configures the PHP of a linked worker that serves `app`. When a request in
@@ -243,7 +247,7 @@ impl App {
     /// Configures PHP with this application's INI entries, transforms, Rust
     /// functions and classes, and tracer at its first request in the process; at
     /// a later one, requires the INI entries and transforms PHP was configured
-    /// with.
+    /// with. In a linked worker PHP also gets the settings it serves with.
     fn configure_engine(&self) -> crate::Result<()> {
         let setup = EngineSetup::of(
             Some(self),
@@ -251,15 +255,22 @@ impl App {
         );
         let mut applied = ENGINE_SETUP.lock().unwrap_or_else(PoisonError::into_inner);
         let config = match applied.as_ref() {
-            None => self.engine_config(&setup.ini),
+            None => self.engine_config(&setup.ini)?,
             Some(applied) => {
                 setup.ensure_same(applied)?;
                 None
             }
         };
-        match &self.trace {
+        let configure = |config| match &self.trace {
             Some(_) => self.start_tracing(applied.is_none(), config),
             None => configure_php(Some(self), config),
+        };
+        match configure(config) {
+            // PHP this program configured itself keeps that configuration.
+            Err(error) if !self.needs_config(&setup.ini) && already_configured(&error) => {
+                configure(None)
+            }
+            configured => configured,
         }
         .map_err(|error| setup.unapplied(error))?;
         let ini = &applied.insert(setup).ini;
@@ -271,13 +282,25 @@ impl App {
         Ok(())
     }
 
-    /// PHP's configuration with `ini` and this application's transforms, or
-    /// `None` when it has neither.
-    fn engine_config(&self, ini: &[PhpIniEntry]) -> Option<SapiConfig> {
-        let configures = !ini.is_empty();
+    /// The configuration a linked worker serves with, or PHP's with `ini` and
+    /// this application's transforms when it has either.
+    fn engine_config(&self, ini: &[PhpIniEntry]) -> crate::Result<Option<SapiConfig>> {
+        #[cfg(feature = "serve")]
+        if let Some(config) = crate::serve::undispatched_worker_config(self, ini)? {
+            return Ok(Some(config));
+        }
+        Ok(self
+            .needs_config(ini)
+            .then(|| self.with_transforms(php_ini::apply(SapiConfig::new(), ini))))
+    }
+
+    /// Whether this application cannot run on PHP that something else configured.
+    fn needs_config(&self, ini: &[PhpIniEntry]) -> bool {
         #[cfg(feature = "transform")]
-        let configures = configures || !self.transforms.is_empty();
-        configures.then(|| self.with_transforms(php_ini::apply(SapiConfig::new(), ini)))
+        if !self.transforms.is_empty() {
+            return true;
+        }
+        !ini.is_empty()
     }
 
     /// `config` with this application's transforms.
