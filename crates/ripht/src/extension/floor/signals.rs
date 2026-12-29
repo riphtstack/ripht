@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 
 use libc::c_int;
 use ripht_host::process::events::ObservedSignal;
+use ripht_php_sapi::signal_action;
 
 use super::duplex::DuplexEndpoints;
 use super::endpoint::DuplexSocket;
@@ -509,13 +510,7 @@ unsafe fn default_action(signo: c_int) {
 /// signal the process inherited as ignored stays ignored, as `php` leaves it: a
 /// shell starts a background job with SIGINT ignored.
 fn install_handler(signo: c_int) -> io::Result<libc::sigaction> {
-    // SAFETY: an all-zero `sigaction` is a valid value for the kernel to fill.
-    let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
-
-    // SAFETY: a null action only reads `signo`'s disposition into `current`.
-    if unsafe { libc::sigaction(signo, std::ptr::null(), &raw mut current) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let current = signal_action(signo)?;
     if current.sa_sigaction == libc::SIG_IGN {
         return Ok(current);
     }
@@ -554,17 +549,9 @@ fn restore_handler(signo: c_int, prior: &libc::sigaction) {
 
 /// Whether `signo`'s current handler is Ripht's.
 fn handler_is_ours(signo: c_int) -> bool {
-    // SAFETY: an all-zero `sigaction` is a valid value for the kernel to fill.
-    let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
-
-    // SAFETY: a null new action only queries; `current` is a valid out pointer.
-    if unsafe { libc::sigaction(signo, std::ptr::null(), &raw mut current) } != 0 {
-        return false;
-    }
-
     let handler: extern "C" fn(c_int) = on_signal;
 
-    current.sa_sigaction == handler as libc::sighandler_t
+    signal_action(signo).is_ok_and(|current| current.sa_sigaction == handler as libc::sighandler_t)
 }
 
 /// A close-on-exec pipe; the write end is non-blocking.
@@ -1360,19 +1347,7 @@ mod tests {
     }
 
     fn disposition(signo: libc::c_int) -> libc::sigaction {
-        // SAFETY: an all-zero action is valid for the kernel to fill; a null new
-        // action queries without changing the disposition.
-        unsafe {
-            let mut action = std::mem::zeroed();
-
-            assert_eq!(
-                libc::sigaction(signo, std::ptr::null(), &raw mut action),
-                0,
-                "query signal {signo}"
-            );
-
-            action
-        }
+        super::signal_action(signo).expect("the signal exists")
     }
 
     /// An action's flags without `SA_RESTORER`, which glibc adds to every

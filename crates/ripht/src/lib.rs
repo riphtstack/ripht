@@ -725,6 +725,9 @@ pub mod advanced {
 
         #[doc(hidden)]
         pub use ripht_php_sapi::php_path;
+        #[cfg(unix)]
+        #[doc(hidden)]
+        pub use ripht_php_sapi::signal_action;
 
         /// Native PHP function registration through the host's SAPI config.
         #[cfg(feature = "native")]

@@ -528,10 +528,12 @@ fn serve_development(
         .enable_all()
         .build()?;
     runtime.block_on(async move {
+        #[cfg(unix)]
+        use ripht::advanced::execution::signal_action;
         use ripht::advanced::serve::{ServerSignal, ServerSignals, StopSignal};
         // Asked first: the listener takes the place of an ignored signal.
         #[cfg(unix)]
-        let hangup_ignored = hangup_is_ignored()?;
+        let hangup_ignored = signal_action(libc::SIGHUP)?.sa_sigaction == libc::SIG_IGN;
         #[cfg(windows)]
         let hangup_ignored = false;
         let mut signals = ServerSignals::listen()?;
@@ -586,20 +588,6 @@ fn serve_development(
             StopSignal::Interrupt => Ok::<_, Box<dyn Error>>(ExitCode::SUCCESS),
         }
     })
-}
-
-/// Whether this process started with `SIGHUP` ignored, as `nohup` starts one.
-#[cfg(unix)]
-fn hangup_is_ignored() -> io::Result<bool> {
-    // SAFETY: zeroes are a valid action, and without a new one `sigaction` only
-    // writes the current one there.
-    unsafe {
-        let mut current: libc::sigaction = std::mem::zeroed();
-        if libc::sigaction(libc::SIGHUP, std::ptr::null(), &raw mut current) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(current.sa_sigaction == libc::SIG_IGN)
-    }
 }
 
 /// php's `php_cli_server_parse_addr`: `host:port` or `[host]:port`, with a

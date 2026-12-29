@@ -932,17 +932,14 @@ impl WorkerReporter {
 fn defer_shutdown_to_host() -> io::Result<()> {
     extern "C" fn defer(_signal: libc::c_int) {}
 
-    // Caught dispositions let exec'd application programs use their own handlers.
-    // SAFETY: zeroes are a valid action to write into, and every sigaction call
-    // reads an initialized one.
-    unsafe {
-        let mut hangup: libc::sigaction = std::mem::zeroed();
-        if libc::sigaction(libc::SIGHUP, std::ptr::null(), &raw mut hangup) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // Under `nohup` every program ignores SIGHUP, those PHP starts too.
-        let hangup = (hangup.sa_sigaction != libc::SIG_IGN).then_some(libc::SIGHUP);
+    // Under `nohup` every program ignores SIGHUP, those PHP starts too.
+    let inherited = ripht_php_sapi::signal_action(libc::SIGHUP)?;
+    let hangup = (inherited.sa_sigaction != libc::SIG_IGN).then_some(libc::SIGHUP);
 
+    // Caught dispositions let exec'd application programs use their own handlers.
+    // SAFETY: zeroes are a valid action, and every sigaction call reads an
+    // initialized one.
+    unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
         libc::sigemptyset(&mut action.sa_mask);
         action.sa_flags = libc::SA_RESTART;

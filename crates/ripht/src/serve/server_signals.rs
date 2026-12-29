@@ -107,7 +107,8 @@ impl ServerSignals {
         use tokio::signal::unix::{SignalKind, signal};
 
         // Asked first: tokio's handler takes the place of an ignored signal.
-        let hangup_may_stop = !hangup_is_ignored()? && !terminal_is_closed();
+        let hangup = ripht_php_sapi::signal_action(libc::SIGHUP)?;
+        let hangup_may_stop = hangup.sa_sigaction != libc::SIG_IGN && !terminal_is_closed();
 
         Ok(Self {
             interrupt: signal(SignalKind::interrupt())?,
@@ -209,19 +210,6 @@ impl ServerSignals {
 async fn sleep_until(deadline: Option<Instant>) {
     if let Some(deadline) = deadline {
         tokio::time::sleep_until(deadline).await;
-    }
-}
-
-#[cfg(unix)]
-fn hangup_is_ignored() -> io::Result<bool> {
-    // SAFETY: zeroes are a valid action, and without a new one `sigaction` only
-    // writes the current one there.
-    unsafe {
-        let mut current: libc::sigaction = std::mem::zeroed();
-        if libc::sigaction(libc::SIGHUP, std::ptr::null(), &raw mut current) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(current.sa_sigaction == libc::SIG_IGN)
     }
 }
 

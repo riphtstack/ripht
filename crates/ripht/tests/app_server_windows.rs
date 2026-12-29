@@ -1,10 +1,9 @@
 //! `AppServer::run` on Windows. Ctrl-Break to its process group and Ctrl-C on
 //! its own console drain the request in flight, a second one stops at once, and
 //! a script cannot send console events. Closing the console drains the request
-//! in flight and leaves the program time for the code after `run`, also while
-//! a Ctrl-C already drains it. The workers
-//! of one server share one OPcache, and a server whose executable is a copy at
-//! another path starts beside it.
+//! in flight too, or lets the drain go on, and leaves the program time for the
+//! code after `run`. The workers of one server share one OPcache, and a server
+//! whose executable is a copy at another path starts beside it.
 //!
 //! The binary is its own host and linked worker: `--serve <root> <address>`
 //! serves through `AppServer::run`, and `--send <pid> ctrl-c|close` attaches
