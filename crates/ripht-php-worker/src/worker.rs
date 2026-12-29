@@ -263,10 +263,10 @@ where
     /// Ignores shutdown signals in the worker so the host can drain in-flight
     /// requests first.
     ///
-    /// On Unix, installs no-op handlers for `SIGINT` and `SIGTERM`; on Windows,
-    /// intercepts `Ctrl-C` and `Ctrl-Break`, and holds a closing console for a
-    /// host that listens for it. Without such a host, the close ends the worker
-    /// at once.
+    /// On Unix, installs no-op handlers for `SIGINT`, `SIGTERM` and, unless the
+    /// worker starts with it ignored, `SIGHUP`; on Windows, intercepts `Ctrl-C`
+    /// and `Ctrl-Break`, and holds a closing console for a host that listens for
+    /// it. Without such a host, the close ends the worker at once.
     #[must_use]
     pub fn drain_on_signal(mut self, enabled: bool) -> Self {
         self.drain_on_signal = enabled;
@@ -913,14 +913,19 @@ impl WorkerReporter {
 fn defer_shutdown_to_host() -> io::Result<()> {
     extern "C" fn defer(_signal: libc::c_int) {}
 
+    // Under `nohup` every program ignores SIGHUP, those PHP starts too.
+    let inherited = ripht_php_sapi::signal_action(libc::SIGHUP)?;
+    let hangup = (inherited.sa_sigaction != libc::SIG_IGN).then_some(libc::SIGHUP);
+
     // Caught dispositions let exec'd application programs use their own handlers.
-    // SAFETY: sigaction reads an initialized action and writes no previous action.
+    // SAFETY: zeroes are a valid action, and every sigaction call reads an
+    // initialized one.
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();
         libc::sigemptyset(&mut action.sa_mask);
         action.sa_flags = libc::SA_RESTART;
         action.sa_sigaction = defer as *const () as usize;
-        for signal in [libc::SIGINT, libc::SIGTERM] {
+        for signal in [libc::SIGINT, libc::SIGTERM].into_iter().chain(hangup) {
             if libc::sigaction(signal, &action, std::ptr::null_mut()) != 0 {
                 return Err(io::Error::last_os_error());
             }

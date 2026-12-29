@@ -48,6 +48,8 @@ mod request;
 
 #[cfg(feature = "serve")]
 pub(crate) use request::configure_linked_worker;
+#[cfg(all(feature = "serve", feature = "native"))]
+pub(crate) use request::has_configured_php;
 #[cfg(feature = "run")]
 pub use request::{AppCommand, AppWebRequest, RequestError};
 
@@ -255,7 +257,7 @@ impl App {
     /// PHP reads `value` as it reads a line of `php.ini`, so put a path that
     /// holds `~`, `(` or `&` in single quotes: `"'C:/Logs~1/php.log'"`.
     ///
-    /// If PHP does not recognize a directive name or can't read its value, the
+    /// If PHP does not recognize a directive name or cannot read its value, the
     /// first request or server startup fails with an error naming both the
     /// directive and `App::php_ini`.
     /// When converting an `App` into an `ApplicationPlan`, call
@@ -285,8 +287,10 @@ impl App {
     ///
     /// Per-request `.env(name, value)` calls on [`AppWebRequest`] or
     /// [`AppCommand`] override matching variables from this set for that
-    /// request only.
+    /// request only. Without this call, served workers get the server's own
+    /// environment.
     #[cfg(feature = "run")]
+    #[must_use]
     pub fn env_vars(mut self, env_vars: EnvVars) -> Self {
         self.env_vars = Some(env_vars);
         self
@@ -312,6 +316,7 @@ impl App {
     /// `send()` and `output()` return
     /// `Error::Trace(TraceError::NotRegistered)`.
     #[cfg(feature = "run")]
+    #[must_use]
     pub fn trace(mut self, patterns: crate::execution::TracePatterns) -> Self {
         self.trace = Some(patterns);
         self
@@ -336,15 +341,17 @@ impl App {
     /// that does not match. Calling `extensions` a second time replaces the
     /// earlier factory.
     ///
-    /// Extensions work only with [`App::serve`] using linked workers:
+    /// Extensions work only with [`App::serve`] and [`App::pool`], using linked
+    /// workers:
     /// - Calling `send()` or `output()` returns
     ///   [`RequestError::ExtensionsNeedServe`].
-    /// - Using a separate bundled worker source fails with
+    /// - Serving with the workers of a separate PHP build fails with
     ///   [`ServeErrorKind::Extensions`](crate::ServeErrorKind::Extensions).
     /// - In an async binary with Tokio, build the same `App` in synchronous
     ///   `main` and return early if [`crate::worker::dispatch_with`] returns
     ///   `Ok(true)`, before creating the Tokio runtime.
     #[cfg(feature = "serve")]
+    #[must_use]
     pub fn extensions<F>(mut self, build: F) -> Self
     where
         F: Fn() -> Result<crate::extension::RegisteredExtensions, crate::extension::ExtensionError>

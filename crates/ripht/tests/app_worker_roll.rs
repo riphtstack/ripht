@@ -2,21 +2,20 @@
 //! the listener keeps accepting, a busy worker finishes its request first, and
 //! the new generation reads PHP's startup files and cache afresh.
 //!
-//! The binary is its own linked worker. `--run-server <root> <address>` serves
-//! through `AppServer::run`, so signals can be sent to it. A worker refuses to
-//! start while the file `FAIL_WHILE_ENV` names exists.
+//! The binary is its own linked worker. In the directory `ROOT_ENV` names, the
+//! file `refuse` keeps it from starting, and `write` has it write a watched file
+//! each time it starts.
 
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fs;
 use std::net::SocketAddr;
-use std::path::Path;
-#[cfg(unix)]
-use std::process::{Child, Command, Stdio};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use ripht::advanced::execution::php_path;
 use ripht::host::{WorkerState, WorkerStatus};
 use ripht::tower::Connection;
 use ripht::{App, HostControl, ProcessModel, RollError, RollRequest, ShutdownRequest};
@@ -26,8 +25,7 @@ use tokio::net::{TcpListener, TcpStream};
 type Outcome<T = ()> = Result<T, Box<dyn Error>>;
 
 const LIMIT: Duration = Duration::from_secs(60);
-const RUN_SERVER: &str = "--run-server";
-const FAIL_WHILE_ENV: &str = "APP_WORKER_ROLL_FAIL_WHILE";
+const ROOT_ENV: &str = "APP_WORKER_ROLL_ROOT";
 
 const INDEX: &str = r#"<?php
 $root = dirname(__DIR__);
@@ -53,30 +51,34 @@ echo implode('|', [
 
 fn main() -> Outcome {
     if ripht::advanced::serve::worker::is_worker_process()
-        && std::env::var_os(FAIL_WHILE_ENV).is_some_and(|path| Path::new(&path).exists())
+        && let Some(root) = std::env::var_os(ROOT_ENV).map(PathBuf::from)
     {
-        std::process::exit(3);
-    }
-    let args = std::env::args().collect::<Vec<_>>();
-    if args.get(1).is_some_and(|arg| arg == RUN_SERVER) {
-        App::discover(&args[2])?
-            .serve(args[3].as_str())
-            .workers(2)
-            .run()?;
-        return Ok(());
+        if root.join("refuse").exists() {
+            std::process::exit(3);
+        }
+        if root.join("write").exists() {
+            let unfinished = root.join(format!("watched/cache.{}", std::process::id()));
+            fs::write(&unfinished, "<?php // cache")?;
+            fs::rename(&unfinished, root.join("watched/cache.php"))?;
+        }
     }
     if ripht::worker::dispatch()? {
         return Ok(());
     }
 
     let project = tempfile::tempdir()?;
-    let root = project.path().to_owned();
+    let root = php_path(&project.path().canonicalize()?).into_owned();
     write_app(&root)?;
     // SAFETY: no other thread runs yet. Workers inherit this environment.
     unsafe {
         std::env::set_var("PHPRC", root.join("ini"));
-        std::env::set_var(FAIL_WHILE_ENV, root.join("refuse"));
+        std::env::set_var(ROOT_ENV, &root);
     }
+
+    tracing_subscriber::fmt()
+        .with_writer(Arc::new(fs::File::create(root.join("log"))?))
+        .with_ansi(false)
+        .init();
 
     tokio::runtime::Runtime::new()?
         .block_on(async { tokio::time::timeout(LIMIT * 10, verify(&root)).await? })
@@ -96,10 +98,9 @@ async fn verify(root: &Path) -> Outcome {
         a_roll_serves_the_release_its_link_names(model).await?;
     }
     a_change_under_a_watched_path_rolls_every_worker(root).await?;
+    a_file_that_every_start_writes_rolls_once_more(root).await?;
     a_pool_behind_a_caller_owned_server_rolls(root).await?;
     php_startup_files_are_read_again_and_app_ini_is_kept(root).await?;
-    #[cfg(unix)]
-    sighup_rolls_a_running_server_and_sigterm_still_drains(root).await?;
     eprintln!("app_worker_roll: passed");
 
     Ok(())
@@ -452,15 +453,10 @@ async fn cached_code_changes_only_with_a_roll(root: &Path, model: ProcessModel) 
         .roll_workers(RollRequest::default())
         .await?;
     let after_roll = get(address, "/").await?;
-    eprintln!(
-        "app_worker_roll: {model:?} OPcache cached: {}",
-        first.cached
-    );
 
     assert_eq!(first.version, "v1");
-    if first.cached {
-        assert_eq!(before_roll.version, "v1", "{model:?}: OPcache keeps v1");
-    }
+    assert!(first.cached, "{model:?}: OPcache holds the script");
+    assert_eq!(before_roll.version, "v1", "{model:?}: OPcache keeps v1");
     assert_ne!(after_roll.pid, first.pid);
     assert_eq!(after_roll.version, "v2", "{model:?}: the roll reads v2");
 
@@ -563,6 +559,46 @@ async fn a_change_under_a_watched_path_rolls_every_worker(root: &Path) -> Outcom
     Ok(())
 }
 
+async fn a_file_that_every_start_writes_rolls_once_more(root: &Path) -> Outcome {
+    fs::write(root.join("write"), "")?;
+    let server = App::discover(root)?
+        .serve("127.0.0.1:0")
+        .reload_on_change(["watched"])
+        .start()
+        .await?;
+    let control = server.control();
+    let ignored = format!(
+        "ripht::server: {} changed again during reload; skipping further reloads for these paths. Watch source directories only.",
+        root.join("watched").join("cache.php").display()
+    );
+
+    // The start and the roll after it each wrote the file.
+    wait_for_warnings(root, &ignored, 1).await?;
+    assert_eq!(workers(&control)?[0].generation.get(), 2);
+
+    fs::write(root.join("watched/routes.php"), "<?php // edited")?;
+    wait_for_warnings(root, &ignored, 2).await?;
+    assert_eq!(workers(&control)?[0].generation.get(), 3);
+
+    server.shutdown(ShutdownRequest::forced(None)).await?;
+    fs::remove_file(root.join("write"))?;
+    Ok(())
+}
+
+async fn wait_for_warnings(root: &Path, warning: &str, count: usize) -> Outcome {
+    let until = Instant::now() + LIMIT;
+    loop {
+        let log = fs::read_to_string(root.join("log"))?;
+        if log.matches(warning).count() == count {
+            return Ok(());
+        }
+        if Instant::now() > until {
+            return Err(format!("timed out waiting for warning {count}: {log}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 async fn a_pool_behind_a_caller_owned_server_rolls(root: &Path) -> Outcome {
     let pool = App::discover(root)?.pool().workers(2).start().await?;
     let control = pool.control();
@@ -635,85 +671,4 @@ async fn php_startup_files_are_read_again_and_app_ini_is_kept(root: &Path) -> Ou
 
     server.shutdown(ShutdownRequest::forced(None)).await?;
     write_ini(root, "11", "64M")
-}
-
-/// `AppServer::run` in a child process, killed if the test ends first.
-#[cfg(unix)]
-struct RunServer(Child);
-
-#[cfg(unix)]
-impl Drop for RunServer {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-#[cfg(unix)]
-impl RunServer {
-    fn signal(&self, signal: libc::c_int) {
-        let pid = libc::pid_t::try_from(self.0.id()).expect("pid fits");
-        // SAFETY: `pid` names the child this test started and has not reaped.
-        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
-    }
-}
-
-#[cfg(unix)]
-async fn sighup_rolls_a_running_server_and_sigterm_still_drains(root: &Path) -> Outcome {
-    let (held, release) = (root.join("held"), root.join("release"));
-    let address = TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
-    let mut server = RunServer(
-        Command::new(std::env::current_exe()?)
-            .args([
-                RUN_SERVER.as_ref(),
-                root.as_os_str(),
-                address.to_string().as_ref(),
-            ])
-            .stdout(Stdio::null())
-            .spawn()?,
-    );
-    let until = Instant::now() + LIMIT;
-    while get(address, "/").await.is_err() {
-        if Instant::now() > until {
-            return Err("AppServer::run never answered".into());
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let mut old = BTreeSet::new();
-    for _ in 0..10 {
-        old.insert(get(address, "/").await?.pid);
-    }
-
-    server.signal(libc::SIGHUP);
-    let mut fresh = 0;
-    while fresh < 10 {
-        if Instant::now() > until {
-            return Err(format!("SIGHUP replaced no worker; old {old:?}").into());
-        }
-        let reply = get(address, "/").await?;
-        fresh = if old.contains(&reply.pid) {
-            0
-        } else {
-            fresh + 1
-        };
-    }
-
-    let hold =
-        tokio::spawn(async move { get(address, "/?hold=1").await.map_err(|e| e.to_string()) });
-    wait_for_file(&held).await?;
-    server.signal(libc::SIGHUP);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    server.signal(libc::SIGTERM);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    fs::write(&release, "")?;
-    hold.await??;
-    let status = tokio::task::spawn_blocking(move || server.0.wait()).await??;
-
-    assert!(
-        status.success(),
-        "AppServer::run drained and exited: {status}"
-    );
-    fs::remove_file(&held)?;
-    fs::remove_file(&release)?;
-    Ok(())
 }

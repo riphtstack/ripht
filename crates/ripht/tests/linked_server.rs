@@ -214,7 +214,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let address = unused_address()?;
     let mut child = spawn(project.path(), address, "send first")?;
-    assert!(response(address, &mut child.0)?.ends_with(directory));
+    assert!(response(address, &mut child.0)?.ends_with(expected));
     stop(&mut child.0)?;
 
     let output = command(project.path(), unused_address()?, "worker")

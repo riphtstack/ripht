@@ -19,6 +19,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::num::NonZeroU64;
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -28,6 +29,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use nix::pty::{OpenptyResult, openpty};
 use ripht::advanced::build::PHP_SECURITY_FLOOR;
 use ripht::execution::PHP_VERSION;
 use ripht_php_protocol::{
@@ -300,21 +302,64 @@ impl Server {
             .open(log)
             .expect("open the FIFO");
         let stderr = File::options().write(true).open(log).expect("its writer");
-        let mut reader = BufReader::new(File::open(log).expect("its reader"));
+        let reader = File::open(log).expect("its reader");
         drop(both);
 
         let flags = [&["--log-format", "json", "--address", "127.0.0.1:0"], flags].concat();
+        let child = fixture
+            .ripht("serve", &flags)
+            .process_group(0)
+            .stdout(Stdio::null())
+            .stderr(stderr)
+            .spawn()
+            .expect("ripht serve starts");
+
+        Self::listening(child, reader)
+    }
+
+    /// Starts `ripht serve` in a session of its own on a new pseudo-terminal,
+    /// where it also logs. Dropping the returned file closes the terminal.
+    fn spawn_on_terminal(fixture: &Fixture, flags: &[&str]) -> (Child, File) {
+        let OpenptyResult { master, slave } = openpty(None, None).expect("open a pty");
+        // SAFETY: fcntl changes only this descriptor's flags. A copy in the
+        // server would keep the terminal open.
+        let kept = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        assert_eq!(kept, 0);
+
+        let flags = [&["--log-format", "json", "--address", "127.0.0.1:0"], flags].concat();
+        let mut serve = fixture.ripht("serve", &flags);
+        serve
+            .stdin(slave.try_clone().expect("duplicate the terminal"))
+            .stdout(Stdio::null())
+            .stderr(slave);
+        // SAFETY: the closure makes only async-signal-safe system calls, and
+        // descriptor 0 is the terminal by then.
+        unsafe {
+            serve.pre_exec(|| {
+                if libc::setsid() == -1
+                    || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1
+                    || libc::signal(libc::SIGHUP, libc::SIG_DFL) == libc::SIG_ERR
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        (
+            serve.spawn().expect("ripht serve starts"),
+            File::from(master),
+        )
+    }
+
+    /// Reads `log` until `child` listens.
+    fn listening(child: Child, log: File) -> (Self, BufReader<File>) {
         let mut server = Self {
-            child: fixture
-                .ripht("serve", &flags)
-                .process_group(0)
-                .stdout(Stdio::null())
-                .stderr(stderr)
-                .spawn()
-                .expect("ripht serve starts"),
+            child,
             address: String::new(),
             stderr: mpsc::channel().1,
         };
+        let mut reader = BufReader::new(log);
         let (listening, started) = mpsc::channel();
 
         thread::spawn(move || {
@@ -615,6 +660,80 @@ exec /bin/sleep 30
     }
 }
 
+/// A worker that waits for `start-worker` in the application's directory before
+/// it starts, and says so with `worker-started`.
+fn held_worker(directory: &Path) -> PathBuf {
+    let worker = directory.join("held-worker");
+    fs::write(
+        &worker,
+        format!(
+            r#"#!/bin/sh
+if [ "$1" = --version ]; then '{worker}' --version; exit 0; fi
+# HUP is left to the host, as a worker does.
+trap '' HUP
+echo started > worker-started
+until [ -e start-worker ]; do /bin/sleep 0.05; done
+export RIPHT_SMOKE_RUNTIME_FINGERPRINT=sha256:runtime RIPHT_SMOKE_RUNTIME_PHP_VERSION={PHP_VERSION}
+exec '{worker}' --worker
+"#,
+            worker = env!("CARGO_BIN_EXE_ripht-cli-test-worker")
+        ),
+    )
+    .expect("write worker");
+    worker
+}
+
+#[test]
+fn serve_ends_a_start_when_its_terminal_closes() {
+    let scratch = tempdir().expect("worker fixture directory");
+    let fixture = Fixture::with_worker(&held_worker(scratch.path()), PHP_VERSION);
+    let (child, terminal) = Server::spawn_on_terminal(&fixture, &["--workers", "1"]);
+    let mut server = Server {
+        child,
+        address: String::new(),
+        stderr: mpsc::channel().1,
+    };
+    wait_for_marker(&fixture.app.join("worker-started"));
+
+    drop(terminal);
+
+    let status = wait_bounded(&mut server.child).expect("ripht serve exits");
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "{status}");
+    // The worker script's `sleep` may outlive it for a moment.
+    let deadline = Instant::now() + REQUEST_BOUND;
+    while server.signal(true, 0) == 0 {
+        assert!(Instant::now() < deadline, "a process outlived ripht serve");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A reload asked for while the workers start replaces them once they have:
+/// they may have read the old code already.
+#[test]
+fn serve_reloads_after_a_start_that_sighup_interrupted() {
+    let scratch = tempdir().expect("worker fixture directory");
+    let fixture = Fixture::with_worker(&held_worker(scratch.path()), PHP_VERSION);
+    let flags = [
+        "--log-format",
+        "json",
+        "--address",
+        "127.0.0.1:0",
+        "--workers",
+        "1",
+    ];
+    let mut serve = fixture.ripht("serve", &flags);
+    serve.env("RIPHT_TEST_EXEC_WORKERS", "1");
+    let server = Server::run(serve);
+    wait_for_marker(&fixture.app.join("worker-started"));
+
+    assert_eq!(server.signal(false, libc::SIGHUP), 0);
+    thread::sleep(Duration::from_millis(300));
+    fs::write(fixture.app.join("start-worker"), "").expect("release the worker");
+    let server = server.ready();
+
+    assert_eq!(server.logged("server.workers_rolled")["replaced"], 1);
+}
+
 #[test]
 fn serve_drains_an_in_flight_request_on_group_signals() {
     let fixture = Fixture::new();
@@ -639,6 +758,64 @@ fn serve_drains_an_in_flight_request_on_group_signals() {
         fs::remove_file(&started).expect("reset started marker");
         fs::remove_file(&release).expect("reset release marker");
     }
+}
+
+/// The system and the shell each send a SIGHUP, and nothing `ripht serve` logs
+/// after its terminal closed arrives anywhere.
+#[test]
+fn serve_drains_once_when_its_terminal_closes() {
+    let fixture = Fixture::new();
+    let (started, release) = blocking_front_controller(&fixture);
+    let (serve, terminal) = Server::spawn_on_terminal(&fixture, &["--workers", "1"]);
+    let (mut server, terminal) = Server::listening(serve, terminal);
+    let response = server.request("/");
+    wait_for_marker(&started);
+
+    drop(terminal);
+    server.signal_group(libc::SIGHUP);
+    server.wait_for_listener_to_close(Instant::now() + Duration::from_secs(4));
+    server.signal_group(libc::SIGHUP);
+    thread::sleep(Duration::from_millis(300));
+    fs::write(&release, "").expect("release PHP");
+
+    assert_eq!(
+        Server::read_response(response),
+        (200, b"request finished".to_vec())
+    );
+    assert!(
+        wait_bounded(&mut server.child)
+            .expect("ripht serve exits")
+            .success()
+    );
+    assert_eq!(server.signal(true, 0), -1, "a process outlived ripht serve");
+}
+
+/// People press Ctrl-C and close the window right away.
+#[test]
+fn serve_drains_on_when_its_terminal_closes_after_ctrl_c() {
+    let fixture = Fixture::new();
+    let (started, release) = blocking_front_controller(&fixture);
+    let (serve, terminal) = Server::spawn_on_terminal(&fixture, &["--workers", "1"]);
+    let (mut server, terminal) = Server::listening(serve, terminal);
+    let response = server.request("/");
+    wait_for_marker(&started);
+
+    server.signal_group(libc::SIGINT);
+    server.wait_for_listener_to_close(Instant::now() + Duration::from_secs(4));
+    drop(terminal);
+    server.signal_group(libc::SIGHUP);
+    thread::sleep(Duration::from_millis(300));
+    fs::write(&release, "").expect("release PHP");
+
+    assert_eq!(
+        Server::read_response(response),
+        (200, b"request finished".to_vec())
+    );
+    assert!(
+        wait_bounded(&mut server.child)
+            .expect("ripht serve exits")
+            .success()
+    );
 }
 
 /// The kernel gives a signal sent to the worker process to any thread that does
@@ -740,7 +917,7 @@ fn serve_holds_a_sigterm_the_request_blocks_through_a_drain() {
 }
 
 /// SIGHUP replaces every worker while `ripht serve` keeps serving, and a
-/// SIGTERM during a roll still drains.
+/// SIGTERM during a roll still drains, whatever SIGHUP follows it.
 #[test]
 fn serve_rolls_its_workers_on_sighup_and_drains_on_sigterm_mid_roll() {
     let fixture = Fixture::new();
@@ -771,6 +948,8 @@ fn serve_rolls_its_workers_on_sighup_and_drains_on_sigterm_mid_roll() {
     thread::sleep(Duration::from_millis(300));
     assert_eq!(server.signal(false, libc::SIGTERM), 0);
     server.wait_for_listener_to_close(Instant::now() + Duration::from_secs(4));
+    assert_eq!(server.signal(false, libc::SIGHUP), 0);
+    thread::sleep(Duration::from_millis(300));
     fs::write(fixture.app.join("hold-release"), "").expect("release PHP");
 
     assert_eq!(Server::read_response(held).0, 200);
@@ -1529,7 +1708,7 @@ fn serve_refuses_an_ini_entry_php_does_not_know_or_cannot_read() {
     ] {
         refused(
             &["-d", define, "-d", "memory_limit=96M"],
-            r#"PHP can't read the value of the INI directive \"user_agent\" from command line"#,
+            r#"PHP cannot read the value of the INI directive \"user_agent\" from command line"#,
         );
     }
 
@@ -1540,7 +1719,7 @@ fn serve_refuses_an_ini_entry_php_does_not_know_or_cannot_read() {
     .expect("write ripht.toml");
     refused(
         &[],
-        r#"PHP can't read the value of the INI directive \"user_agent\" from ripht.toml line 2"#,
+        r#"PHP cannot read the value of the INI directive \"user_agent\" from ripht.toml line 2"#,
     );
 
     let server = Server::start_with(&fixture, &["-d", "user_agent='/logs/a~1'"]);

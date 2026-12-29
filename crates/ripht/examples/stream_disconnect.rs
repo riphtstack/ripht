@@ -8,7 +8,7 @@
 //! `App` in both and hands a worker process to `dispatch_with` before Tokio.
 //!
 //! Run from the workspace root with `RIPHT_PHP_SAPI_PREFIX` set:
-//! `cargo run -p ripht --features full --example stream_disconnect`
+//! `cargo run -p ripht --features serve --example stream_disconnect`
 
 use std::error::Error;
 use std::net::SocketAddr;

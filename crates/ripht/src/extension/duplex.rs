@@ -143,6 +143,7 @@ impl DuplexRegistry<'_> {
             return Err(ExtensionError::InvalidRegistration {
                 extension: self.extension.clone(),
                 capability: Capability::Duplex,
+                key: name.to_string(),
                 reason,
             });
         }

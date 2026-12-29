@@ -68,7 +68,7 @@ fn main() -> TestResult {
                 run_scenarios(&root).map_err(|error| error.to_string())
             })?
             .join()
-            .expect("the scenarios don't panic")
+            .expect("no scenario panics")
             .map_err(Box::<dyn Error>::from)
     })?;
 
@@ -108,9 +108,8 @@ async fn serve_scenarios(root: &Path) -> TestResult {
     a_worker_given_no_app_holds_and_publishes(root).await
 }
 
-/// (a) the worker is idle and serves again while the client stays connected,
-/// and (b) events from `streams().publish` and from PHP in another request
-/// arrive.
+/// The worker is idle and serves again while the client stays connected, and
+/// events from `streams().publish` and from PHP in another request arrive.
 async fn a_grant_frees_the_worker_and_both_sides_publish(server: &RunningServer) -> TestResult {
     let address = server.local_address();
     let mut client = Client::open(address, "/?case=grant&channel=orders.4821").await?;
@@ -154,7 +153,7 @@ async fn a_grant_frees_the_worker_and_both_sides_publish(server: &RunningServer)
     client.ended().await
 }
 
-/// (c) the host subscribes at the head, so an event published while the
+/// The host subscribes at the head, so an event published while the
 /// granting script still runs arrives after PHP's body.
 async fn an_event_published_while_php_runs_follows_its_body(server: &RunningServer) -> TestResult {
     let root = root();
@@ -186,7 +185,7 @@ async fn an_event_published_while_php_runs_follows_its_body(server: &RunningServ
     client.ended().await
 }
 
-/// (d) the stream lives past `request_timeout`, and the worker is not replaced.
+/// The stream lives past `request_timeout`, and the worker is not replaced.
 async fn a_stream_outlives_the_request_timeout(server: &RunningServer) -> TestResult {
     let address = server.local_address();
     let mut client = Client::open(address, "/?case=grant&channel=late-event").await?;
@@ -207,7 +206,7 @@ async fn a_stream_outlives_the_request_timeout(server: &RunningServer) -> TestRe
     client.ended().await
 }
 
-/// (e) a client that stops reading is cut off; the other stream on the
+/// A client that stops reading is cut off; the other stream on the
 /// channel keeps receiving.
 async fn a_client_that_stops_reading_ends_only_its_stream(server: &RunningServer) -> TestResult {
     let address = server.local_address();
@@ -251,7 +250,7 @@ async fn a_client_that_stops_reading_ends_only_its_stream(server: &RunningServer
     reading.ended().await
 }
 
-/// (l) CRLF, CR and LF each start a `data:` line, and CR or LF in `event` or
+/// CRLF, CR and LF each start a `data:` line, and CR or LF in `event` or
 /// `id`, or NUL in `id`, is refused with nothing written, from Rust and PHP.
 async fn line_endings_split_and_bad_fields_write_nothing(server: &RunningServer) -> TestResult {
     let address = server.local_address();
@@ -296,8 +295,8 @@ async fn line_endings_split_and_bad_fields_write_nothing(server: &RunningServer)
     client.ended().await
 }
 
-/// (g) a grant on a 404 or `text/html`, and (m) two grants, `HEAD`, and a
-/// 500: the header is stripped, the response ends, and nothing is held.
+/// A grant on a 404, a 500, `text/html` or `HEAD`, and two grants at once: the
+/// header is stripped, the response ends, and nothing is held.
 async fn responses_that_cannot_hold_are_stripped(server: &RunningServer) -> TestResult {
     let address = server.local_address();
 
@@ -336,7 +335,7 @@ async fn responses_that_cannot_hold_are_stripped(server: &RunningServer) -> Test
     Ok(())
 }
 
-/// (n) over HTTP/2, resetting one held stream releases its permit while
+/// Over HTTP/2, resetting one held stream releases its permit while
 /// another stream on the same connection keeps receiving.
 async fn an_http2_reset_releases_its_permit(server: &RunningServer) -> TestResult {
     let address = server.local_address();
@@ -386,8 +385,8 @@ async fn an_http2_reset_releases_its_permit(server: &RunningServer) -> TestResul
     wait_for("no stream is held", || held(server) == 0).await
 }
 
-/// (h, k) a grant past `max_streams` is answered 503 with `Retry-After` and
-/// counted, and (j) a publish past `max_buffered_bytes` is `Full` and delivers
+/// A grant past `max_streams` is answered 503 with `Retry-After` and counted,
+/// and a publish past `max_buffered_bytes` is `Full` and delivers
 /// nothing, from Rust and from PHP.
 async fn limits_refuse_visibly(root: &Path) -> TestResult {
     let limits = HeldStreams::default()
@@ -456,7 +455,7 @@ async fn limits_refuse_visibly(root: &Path) -> TestResult {
     Ok(())
 }
 
-/// (f) a graceful shutdown with three held streams ends all three and
+/// A graceful shutdown with three held streams ends all three and
 /// completes inside the drain.
 async fn a_graceful_shutdown_ends_every_held_stream(root: &Path) -> TestResult {
     let server = App::discover(root)?
@@ -498,9 +497,9 @@ async fn a_graceful_shutdown_ends_every_held_stream(root: &Path) -> TestResult {
     Ok(())
 }
 
-/// (o) a head that arrives once the drain is under way, and (r) one that
-/// arrives as soon as the shutdown request is acknowledged, hold nothing and
-/// end after PHP's body.
+/// A head that arrives once the drain is under way, and one that arrives as
+/// soon as the shutdown request is acknowledged, hold nothing and end after
+/// PHP's body.
 async fn a_head_after_shutdown_holds_nothing(root: &Path) -> TestResult {
     let server = App::discover(root)?
         .serve("127.0.0.1:0")
@@ -554,7 +553,7 @@ async fn a_head_after_shutdown_holds_nothing(root: &Path) -> TestResult {
     Ok(())
 }
 
-/// (i) the grant through `App::pool` behind `axum::serve` holds, and the
+/// The grant through `App::pool` behind `axum::serve` holds, and the
 /// caller's `request_shutdown` in axum's shutdown future ends it, so axum's
 /// wait for connections finishes.
 async fn a_pool_behind_axum_holds_and_its_shutdown_ends_the_hold(root: &Path) -> TestResult {
@@ -614,8 +613,8 @@ async fn a_pool_behind_axum_holds_and_its_shutdown_ends_the_hold(root: &Path) ->
     Ok(())
 }
 
-/// (s) without `held_streams` the header is stripped, nothing is held, and
-/// the native isn't registered.
+/// Without `held_streams` the header is stripped, nothing is held, and the
+/// native is not registered.
 async fn without_the_setting_nothing_is_held(root: &Path) -> TestResult {
     let server = App::discover(root)?
         .serve("127.0.0.1:0")
@@ -686,7 +685,7 @@ async fn a_worker_given_no_app_holds_and_publishes(root: &Path) -> TestResult {
     Ok(())
 }
 
-/// (p) PHP run in this process has no host port, so publishing throws
+/// PHP run in this process has no host port, so publishing throws
 /// `no_port`.
 fn a_cli_run_has_no_port(root: &Path) -> TestResult {
     let registered = ExtensionSet::default().add(HeldStreamsExtension).build()?;

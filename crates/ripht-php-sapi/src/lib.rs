@@ -253,6 +253,9 @@ pub use sapi::{
 
 #[doc(hidden)]
 pub use sapi::php_path;
+#[cfg(unix)]
+#[doc(hidden)]
+pub use sapi::signal_action;
 
 pub use execution::{
     AbortReason, ExecutionContext, ExecutionControl, ExecutionHooks,

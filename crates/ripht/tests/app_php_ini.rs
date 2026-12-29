@@ -15,11 +15,11 @@ use ripht::extension::{
     Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName, ExtensionRegistry,
     ExtensionSet, ExtensionVersion,
 };
-use ripht::{App, PhpBuild};
+use ripht::{App, HeldStreams, PhpBuild, PhpFunction};
 
 mod support;
 
-use support::serve_fixture::{request, response_body, stop, write_runtime_bundle};
+use support::serve_fixture::{request, response_body, stop, write_php_build};
 
 const SCENARIO: &str = "--php-ini-scenario";
 
@@ -34,6 +34,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             eprintln!("Usage: ripht [OPTIONS] <COMMAND>");
             std::process::exit(2);
         }
+        assert!(
+            !ripht_php_worker::is_trace_observer_requested(),
+            "no app here selects calls to trace"
+        );
         ripht::advanced::serve::run_application_worker()?;
         return Ok(());
     }
@@ -50,15 +54,19 @@ fn main() -> Result<(), Box<dyn Error>> {
     write_app(project.path())?;
 
     let in_process = [
-        ("in-process", "64M|1000"),
-        ("rust-override", "96M|1000"),
+        ("in-process", "64M|1000|1"),
+        ("rust-override", "96M|1000|1"),
         ("errors-hidden", "0"),
-        ("phprc", "64M|1234"),
-        ("conflict", "64M|1000;refused;64M|1000"),
-        ("linked", "64M|1000"),
-        ("extension", "64M|1000"),
-        ("bundled", "64M|1000"),
-        ("linked-after-send", "64M|1000"),
+        ("phprc", "64M|1234|1"),
+        ("conflict", "64M|1000|1;refused;64M|1000|1"),
+        ("linked", "64M|1000|1"),
+        ("linked-phprc", "64M|1234|0"),
+        ("extension", "64M|1000|1"),
+        ("bundled", "64M|1000|1"),
+        ("bundled-phprc", "64M|1234|0"),
+        ("linked-after-send", "64M|1000|1"),
+        ("linked-after-send-phprc", "64M|1234|0"),
+        ("linked-after-start", "32M|1234|1"),
     ];
     for (name, expected) in in_process {
         assert_eq!(run(project.path(), name)?, expected, "scenario {name}");
@@ -66,35 +74,46 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     for (name, needles) in [
         ("unknown", &["memory_limt", "App::php_ini"][..]),
+        ("traced-unknown", &["memory_limt", "App::php_ini"]),
         ("php-already-started", &["error: PHP initialization"]),
+        (
+            "php-already-started-function",
+            &["error: PHP could not register the application functions: PHP initialization"],
+        ),
         ("linked-unknown", &["memory_limt", "App::php_ini"]),
         (
             "unreadable",
-            &["can't read", "\"error_log\" from App::php_ini"],
+            &["cannot read", "\"error_log\" from App::php_ini"],
         ),
         (
             "unreadable-config",
-            &["can't read", "\"error_log\" from ripht.toml line 2"],
+            &["cannot read", "\"error_log\" from ripht.toml line 2"],
         ),
         (
             "traced-unreadable",
-            &["can't read", "\"error_log\" from ripht.toml line 2"],
+            &["cannot read", "\"error_log\" from ripht.toml line 2"],
         ),
         (
             "linked-unreadable",
-            &["can't read", "\"error_log\" from ripht.toml line 2"],
+            &["cannot read", "\"error_log\" from ripht.toml line 2"],
         ),
         (
             "extension-unreadable",
-            &["can't read", "\"error_log\" from ripht.toml line 2"],
+            &["cannot read", "\"error_log\" from ripht.toml line 2"],
         ),
         (
             "bundled-unreadable",
-            &["can't read", "\"error_log\" from ripht.toml line 2"],
+            &["cannot read", "\"error_log\" from ripht.toml line 2"],
         ),
         (
             "linked-with-other-ini-after-send",
             &["other INI entries", "\"memory_limit\""],
+        ),
+        (
+            "held-streams-after-send",
+            &[
+                "this app sent a request before serving, so PHP cannot hold streams: call ripht::worker::dispatch_with(&app) before the first send()",
+            ],
         ),
         ("plan-without-config", &["configuration"]),
         (
@@ -127,7 +146,7 @@ fn run(project: &Path, name: &str) -> Result<String, Box<dyn Error>> {
         .env_remove("PHPRC")
         .env_remove("PHP_INI_SCAN_DIR")
         .env_remove(EARLIER_WORKER_ENV);
-    if name == "phprc" {
+    if name.ends_with("phprc") || name == "linked-after-start" {
         command.env("PHPRC", project.join("php.ini"));
     }
     let output = command.output()?;
@@ -155,23 +174,27 @@ fn scenario(name: &str) -> Result<String, Box<dyn Error>> {
             )?;
             body(&App::discover("errors-hidden")?.php_ini("display_errors", "0"))
         }
-        "unknown" => body(&app.php_ini("memory_limt", "1G")),
-        "unreadable" => body(&app.php_ini("error_log", "/logs/a(1)")),
-        "unreadable-config" => body(&unreadable.load_config()?),
-        "traced-unreadable" => body(
+        "unknown" => refused(&app.php_ini("memory_limt", "1G")),
+        "traced-unknown" => refused(
+            &app.php_ini("memory_limt", "1G")
+                .trace(ripht::execution::TracePatterns::new().include("strlen")),
+        ),
+        "unreadable" => refused(&app.php_ini("error_log", "/logs/a(1)")),
+        "unreadable-config" => refused(&unreadable.load_config()?),
+        "traced-unreadable" => refused(
             &unreadable
                 .load_config()?
                 .trace(ripht::execution::TracePatterns::new().include("strlen")),
         ),
         "linked-unreadable" => serve(unreadable.load_config()?),
         "extension-unreadable" => serve(unreadable.load_config()?.extensions(jobs)),
-        "php-already-started" => {
+        "php-already-started" | "php-already-started-function" => {
             ripht::Engine::start()?;
-            let app = app.load_config()?;
-            let first = body(&app).unwrap_err().to_string();
-            let second = body(&app).unwrap_err().to_string();
-            assert_eq!(first, second);
-            Err(first.into())
+            let mut app = app.load_config()?;
+            if name == "php-already-started-function" {
+                app = app.function(PhpFunction::new("answer", [], || 42_i64)?)?;
+            }
+            refused(&app)
         }
         "conflict" => {
             let first = app.load_config()?;
@@ -186,13 +209,26 @@ fn scenario(name: &str) -> Result<String, Box<dyn Error>> {
             };
             Ok(format!("{served};{refused};{}", body(&first)?))
         }
-        "linked" => serve(app.load_config()?),
+        "linked" | "linked-phprc" => serve(app.load_config()?),
         "linked-unknown" => serve(app.php_ini("memory_limt", "1G")),
         // The request runs in the worker too, which executes the same `main`.
-        "linked-after-send" => {
+        "linked-after-send" | "linked-after-send-phprc" => {
             let app = app.load_config()?;
             body(&app)?;
             serve(app)
+        }
+        "linked-after-start" => {
+            ripht::Engine::start()?;
+            body(&app)?;
+            serve(app)
+        }
+        "held-streams-after-send" => {
+            body(&app)?;
+            let server = app
+                .serve("127.0.0.1:0")
+                .held_streams(HeldStreams::default());
+            server.run()?;
+            Ok("stopped".to_owned())
         }
         "linked-with-other-ini-after-send" => {
             let app = app.load_config()?;
@@ -212,10 +248,10 @@ fn scenario(name: &str) -> Result<String, Box<dyn Error>> {
             )?;
             Ok("planned".to_owned())
         }
-        "bundled" | "bundled-unreadable" | "earlier-bundle" => {
+        "bundled" | "bundled-phprc" | "bundled-unreadable" | "earlier-bundle" => {
             let runtime = Path::new("runtime");
             if !runtime.is_dir() {
-                write_runtime_bundle(runtime, &std::env::current_exe()?)?;
+                write_php_build(runtime, &std::env::current_exe()?)?;
             }
             let mut app = match name {
                 "bundled-unreadable" => unreadable.load_config()?,
@@ -236,6 +272,14 @@ fn scenario(name: &str) -> Result<String, Box<dyn Error>> {
 
 fn body(app: &App) -> Result<String, Box<dyn Error>> {
     Ok(String::from_utf8(app.get("/").send()?.body().to_vec())?)
+}
+
+/// The error of a request, which every later one gets too.
+fn refused(app: &App) -> Result<String, Box<dyn Error>> {
+    let first = body(app).expect_err("the first request is refused");
+    let second = body(app).expect_err("so is the second");
+    assert_eq!(second.to_string(), first.to_string());
+    Err(first)
 }
 
 fn serve(app: App) -> Result<String, Box<dyn Error>> {
@@ -315,12 +359,12 @@ fn write_app(project: &Path) -> std::io::Result<()> {
         fs::write(root.join("composer.json"), "{}")?;
         fs::write(
             root.join("public/index.php"),
-            "<?php echo ini_get('memory_limit'), '|', ini_get('max_input_vars');",
+            "<?php echo ini_get('memory_limit'), '|', ini_get('max_input_vars'), '|', ini_get('display_errors');",
         )?;
         fs::write(root.join("ripht.toml"), format!("[php.ini]\n{entries}"))?;
     }
     fs::write(
         project.join("php.ini"),
-        "memory_limit=32M\nmax_input_vars=1234\n",
+        "memory_limit=32M\nmax_input_vars=1234\ndisplay_errors=0\n",
     )
 }

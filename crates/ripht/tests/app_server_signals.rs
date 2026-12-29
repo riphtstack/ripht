@@ -1,0 +1,442 @@
+//! The signals `AppServer::run` answers on macOS and Linux: `SIGHUP` replaces
+//! its workers, and stops it when its terminal closed.
+//!
+//! The binary is its own linked worker. `--run-server <root> <address>` serves
+//! in a session of its own, on a pseudo-terminal the test closes.
+
+#[cfg(unix)]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    unix::main()
+}
+
+#[cfg(not(unix))]
+fn main() {}
+
+#[cfg(unix)]
+mod unix {
+    use std::collections::BTreeSet;
+    use std::error::Error;
+    use std::ffi::OsStr;
+    use std::fs;
+    use std::io::{self, Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    use std::path::Path;
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::ptr::null_mut;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use ripht::{App, ShutdownRequest};
+
+    type Outcome<T = ()> = Result<T, Box<dyn Error>>;
+
+    const LIMIT: Duration = Duration::from_secs(30);
+    const RUN_SERVER: &str = "--run-server";
+
+    const INDEX: &str = r#"<?php
+$root = dirname(__DIR__);
+if (isset($_GET['hold'])) {
+    touch($root . '/held');
+    while (!is_file($root . '/release')) {
+        usleep(5000);
+        clearstatcache();
+    }
+}
+echo getmypid();
+"#;
+
+    /// A page of its own: malware scanners refuse to open a script that calls
+    /// `shell_exec` after reading `$_GET`.
+    const PROGRAM: &str = "<?php echo shell_exec('kill -HUP $$; echo survived');";
+
+    pub fn main() -> Outcome {
+        let args = std::env::args().collect::<Vec<_>>();
+        if args.get(1).is_some_and(|arg| arg == RUN_SERVER) {
+            App::discover(&args[2])?
+                .serve(args[3].as_str())
+                .workers(2)
+                .run()?;
+            return Ok(());
+        }
+        if ripht::worker::dispatch()? {
+            return Ok(());
+        }
+
+        let project = tempfile::tempdir()?;
+        let root = project.path();
+        fs::create_dir_all(root.join("public"))?;
+        fs::write(root.join("composer.json"), "{}")?;
+        fs::write(root.join("public/index.php"), INDEX)?;
+        fs::write(root.join("public/program.php"), PROGRAM)?;
+
+        sighup_replaces_the_workers_and_never_hastens_a_sigterm(root)?;
+        a_closed_terminal_drains_the_server_once(root)?;
+        a_terminal_that_closes_during_a_drain_changes_nothing(root)?;
+        a_second_sigterm_ends_the_drain_of_a_closed_terminal(root)?;
+        a_terminal_that_closes_after_sighup_stops_the_server(root)?;
+        a_server_started_with_hangups_ignored_outlives_its_terminal(root)?;
+        sighup_replaces_the_workers_of_a_background_server(root)?;
+        a_program_php_starts_treats_sighup_as_the_server_was_started(root)?;
+        eprintln!("app_server_signals: passed");
+
+        Ok(())
+    }
+
+    fn sighup_replaces_the_workers_and_never_hastens_a_sigterm(root: &Path) -> Outcome {
+        let (_window, terminal) = open_terminal()?;
+        let mut server = Server::start(root, terminal, libc::SIG_DFL)?;
+        let old = server.workers()?;
+
+        server.signal(libc::SIGHUP)?;
+        server.wait_until_replaced(&old)?;
+
+        let held = server.hold(root)?;
+        server.signal(libc::SIGHUP)?;
+        thread::sleep(Duration::from_millis(300));
+        server.signal(libc::SIGTERM)?;
+        server.signal(libc::SIGHUP)?;
+        thread::sleep(Duration::from_millis(300));
+        release(root, held)?;
+        server.assert_stopped_cleanly()
+    }
+
+    /// The system and the shell each send a `SIGHUP`, and the shell's reaches
+    /// the workers as well.
+    fn a_closed_terminal_drains_the_server_once(root: &Path) -> Outcome {
+        let (window, terminal) = open_terminal()?;
+        let mut server = Server::start(root, terminal, libc::SIG_DFL)?;
+        let held = server.hold(root)?;
+
+        drop(window);
+        server.signal_group(libc::SIGHUP)?;
+        server.wait_until_draining()?;
+        server.signal_group(libc::SIGHUP)?;
+        thread::sleep(Duration::from_millis(300));
+        release(root, held)?;
+        server.assert_stopped_cleanly()?;
+
+        assert!(server.is_gone(), "a process outlived the server");
+        Ok(())
+    }
+
+    /// People press Ctrl-C and close the window right away.
+    fn a_terminal_that_closes_during_a_drain_changes_nothing(root: &Path) -> Outcome {
+        for stop in [libc::SIGINT, libc::SIGTERM] {
+            let (window, terminal) = open_terminal()?;
+            let mut server = Server::start(root, terminal, libc::SIG_DFL)?;
+            let held = server.hold(root)?;
+
+            server.signal_group(stop)?;
+            server.wait_until_draining()?;
+            drop(window);
+            server.signal_group(libc::SIGHUP)?;
+            thread::sleep(Duration::from_millis(300));
+            release(root, held)?;
+            server.assert_stopped_cleanly()?;
+        }
+        Ok(())
+    }
+
+    fn a_second_sigterm_ends_the_drain_of_a_closed_terminal(root: &Path) -> Outcome {
+        let (window, terminal) = open_terminal()?;
+        let mut server = Server::start(root, terminal, libc::SIG_DFL)?;
+        let held = server.hold(root)?;
+
+        drop(window);
+        server.wait_until_draining()?;
+        server.signal(libc::SIGTERM)?;
+        thread::sleep(Duration::from_millis(300));
+        assert!(server.leader.try_wait()?.is_none(), "one SIGTERM drains");
+        let second = Instant::now();
+        server.signal(libc::SIGTERM)?;
+        wait_until("the server exits", || {
+            Ok(server.leader.try_wait()?.is_some())
+        })?;
+
+        assert!(
+            second.elapsed() < Duration::from_secs(2),
+            "the drain went on"
+        );
+        assert!(held.join().expect("the client thread").is_err());
+        fs::remove_file(root.join("held"))?;
+        Ok(())
+    }
+
+    /// A shell passes `SIGHUP` on to its jobs before it ends and its terminal
+    /// closes, and nothing signals a background job again.
+    fn a_terminal_that_closes_after_sighup_stops_the_server(root: &Path) -> Outcome {
+        let (window, terminal) = open_terminal()?;
+        let server = Server::start_in_background(root, terminal)?;
+
+        server.signal_group(libc::SIGHUP)?;
+        thread::sleep(Duration::from_millis(5));
+        drop(window);
+
+        wait_until("the server exits", || Ok(server.is_gone()))
+    }
+
+    /// `nohup` starts a program this way.
+    fn a_server_started_with_hangups_ignored_outlives_its_terminal(root: &Path) -> Outcome {
+        let (window, terminal) = open_terminal()?;
+        let mut server = Server::start(root, terminal, libc::SIG_IGN)?;
+        let old = server.workers()?;
+
+        drop(window);
+        server.signal_group(libc::SIGHUP)?;
+        server.wait_until_replaced(&old)?;
+
+        server.signal(libc::SIGTERM)?;
+        server.assert_stopped_cleanly()
+    }
+
+    /// The terminal's `tostop` mode stops a background program that writes to it.
+    fn sighup_replaces_the_workers_of_a_background_server(root: &Path) -> Outcome {
+        let (_window, terminal) = open_terminal()?;
+        let mut server = Server::start_in_background(root, terminal)?;
+        let old = server.workers()?;
+
+        server.signal_group(libc::SIGHUP)?;
+        server.wait_until_replaced(&old)?;
+
+        server.signal_group(libc::SIGTERM)?;
+        server.assert_stopped_cleanly()
+    }
+
+    fn a_program_php_starts_treats_sighup_as_the_server_was_started(root: &Path) -> Outcome {
+        for (hangup, answer) in [(libc::SIG_DFL, ""), (libc::SIG_IGN, "survived\n")] {
+            // SAFETY: neither value is a handler, and no other thread runs yet.
+            let previous = unsafe { libc::signal(libc::SIGHUP, hangup) };
+            tokio::runtime::Runtime::new()?.block_on(async {
+                let server = App::discover(root)?.serve("127.0.0.1:0").start().await?;
+                let address = server.local_address();
+                let reply = tokio::task::spawn_blocking(move || {
+                    get(address, "/program.php").map_err(|error| error.to_string())
+                })
+                .await??;
+                server.shutdown(ShutdownRequest::forced(None)).await?;
+                assert_eq!(reply, answer);
+                Ok::<_, Box<dyn Error>>(())
+            })?;
+            // SAFETY: as above.
+            unsafe { libc::signal(libc::SIGHUP, previous) };
+        }
+        Ok(())
+    }
+
+    /// `AppServer::run` in a child process that leads its own session. What is
+    /// left of its process group is killed when the test ends.
+    struct Server {
+        leader: Child,
+        group: libc::pid_t,
+        address: SocketAddr,
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.signal_group(libc::SIGKILL);
+            let _ = self.leader.kill();
+            let _ = self.leader.wait();
+        }
+    }
+
+    impl Server {
+        fn start(root: &Path, terminal: OwnedFd, hangup: libc::sighandler_t) -> Outcome<Self> {
+            let server = Self::spawn(
+                Command::new(std::env::current_exe()?),
+                root,
+                terminal,
+                hangup,
+            )?;
+            server.wait_until_answering()?;
+            Ok(server)
+        }
+
+        /// Starts the server as a background job, which has a process group of
+        /// its own.
+        fn start_in_background(root: &Path, terminal: OwnedFd) -> Outcome<Self> {
+            let job = root.join("job");
+            let mut shell = Command::new("/bin/sh");
+            shell
+                .args([
+                    "-c",
+                    r#"stty tostop; set -m; "$@" & echo $! > "$0"; wait $!"#,
+                ])
+                .arg(&job)
+                .arg(std::env::current_exe()?);
+            let mut server = Self::spawn(shell, root, terminal, libc::SIG_DFL)?;
+            wait_until("the shell starts the server", || {
+                let Ok(group) = fs::read_to_string(&job).unwrap_or_default().trim().parse() else {
+                    return Ok(false);
+                };
+                server.group = group;
+                Ok(true)
+            })?;
+            fs::remove_file(&job)?;
+            server.wait_until_answering()?;
+            Ok(server)
+        }
+
+        fn spawn(
+            mut command: Command,
+            root: &Path,
+            terminal: OwnedFd,
+            hangup: libc::sighandler_t,
+        ) -> Outcome<Self> {
+            let address = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+            command
+                .args([OsStr::new(RUN_SERVER), root.as_os_str()])
+                .arg(address.to_string())
+                .stdin(terminal)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            // SAFETY: the closure makes only async-signal-safe system calls.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::setsid() == -1
+                        || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1
+                        || libc::signal(libc::SIGHUP, hangup) == libc::SIG_ERR
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let leader = command.spawn()?;
+            Ok(Self {
+                group: libc::pid_t::try_from(leader.id())?,
+                leader,
+                address,
+            })
+        }
+
+        fn wait_until_answering(&self) -> Outcome {
+            wait_until("the server answers", || Ok(get(self.address, "/").is_ok()))
+        }
+
+        fn signal(&self, signal: libc::c_int) -> io::Result<()> {
+            send(self.group, signal)
+        }
+
+        fn signal_group(&self, signal: libc::c_int) -> io::Result<()> {
+            send(-self.group, signal)
+        }
+
+        fn is_gone(&self) -> bool {
+            self.signal_group(0)
+                .is_err_and(|error| error.raw_os_error() == Some(libc::ESRCH))
+        }
+
+        fn workers(&self) -> Outcome<BTreeSet<u32>> {
+            (0..10)
+                .map(|_| Ok(get(self.address, "/")?.parse()?))
+                .collect()
+        }
+
+        fn wait_until_replaced(&self, old: &BTreeSet<u32>) -> Outcome {
+            wait_until("every worker is replaced", || {
+                Ok(self.workers()?.is_disjoint(old))
+            })
+        }
+
+        fn wait_until_draining(&self) -> Outcome {
+            wait_until("the server closes its port", || {
+                Ok(TcpStream::connect(self.address).is_err())
+            })
+        }
+
+        /// Starts a request that a worker answers after [`release`].
+        fn hold(&self, root: &Path) -> Outcome<thread::JoinHandle<Result<String, String>>> {
+            let address = self.address;
+            let held =
+                thread::spawn(move || get(address, "/?hold=1").map_err(|error| error.to_string()));
+            wait_until("a worker holds the request", || {
+                Ok(root.join("held").is_file())
+            })?;
+            Ok(held)
+        }
+
+        /// The server's exit reports requests it abandoned.
+        fn assert_stopped_cleanly(&mut self) -> Outcome {
+            let mut stopped: Option<ExitStatus> = None;
+            wait_until("the server exits", || {
+                stopped = self.leader.try_wait()?;
+                Ok(stopped.is_some())
+            })?;
+            let status = stopped.expect("the server exited");
+            assert!(status.success(), "{status}");
+            Ok(())
+        }
+    }
+
+    fn send(target: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
+        // SAFETY: `target` is a process this test started and still owns, or
+        // the group of one.
+        match unsafe { libc::kill(target, signal) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
+    fn release(root: &Path, held: thread::JoinHandle<Result<String, String>>) -> Outcome {
+        fs::write(root.join("release"), "")?;
+        held.join().expect("the client thread")?;
+        fs::remove_file(root.join("held"))?;
+        fs::remove_file(root.join("release"))?;
+        Ok(())
+    }
+
+    /// The end of a new pseudo-terminal that a terminal program holds, and the
+    /// end its programs run on. Dropping the first closes the terminal.
+    fn open_terminal() -> io::Result<(OwnedFd, OwnedFd)> {
+        let (mut window, mut terminal) = (0, 0);
+        // SAFETY: openpty writes the two descriptors and takes null for its
+        // defaults.
+        let opened = unsafe {
+            libc::openpty(
+                &raw mut window,
+                &raw mut terminal,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        if opened != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fcntl changes only this descriptor's flags. A copy in the
+        // server would keep the terminal open.
+        if unsafe { libc::fcntl(window, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: openpty has just opened both, and nothing else owns them.
+        Ok(unsafe { (OwnedFd::from_raw_fd(window), OwnedFd::from_raw_fd(terminal)) })
+    }
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> Outcome<bool>) -> Outcome {
+        let until = Instant::now() + LIMIT;
+        while !done()? {
+            if Instant::now() > until {
+                return Err(format!("timed out waiting until {what}").into());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    fn get(address: SocketAddr, target: &str) -> Outcome<String> {
+        let mut stream = TcpStream::connect(address)?;
+        stream.set_read_timeout(Some(LIMIT))?;
+        stream.write_all(format!("GET {target} HTTP/1.0\r\nHost: localhost\r\n\r\n").as_bytes())?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response)?;
+        let (head, body) = response
+            .split_once("\r\n\r\n")
+            .ok_or_else(|| format!("{target}: no end of headers: {response}"))?;
+        if !head.contains(" 200 ") {
+            return Err(format!("{target}: {response}").into());
+        }
+        Ok(body.to_owned())
+    }
+}

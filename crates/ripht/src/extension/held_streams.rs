@@ -4,12 +4,8 @@
 //! automatically adds [`HeldStreamsExtension`] to its worker extension set so
 //! PHP scripts can publish messages to any open channel held by the server.
 
-use std::ffi::c_void;
-
 use ripht_host::STREAM_PUBLISH_CALL;
-use ripht_php_sapi::native::{
-    self, ArgInfo, Call, Function, NativeType, PhpResult, PhpValue, ReturnValue, ZvalRef,
-};
+use ripht_php_sapi::native::{ArgInfo, Call, NativeType, PhpResult, PhpValue, ZvalRef};
 use ripht_php_worker::{DEFAULT_HOST_CALL_TIMEOUT, HostCallFailure, HostCallResult, HostPort};
 
 use super::descriptor::{Capability, ExtensionDescriptor, ExtensionName, ExtensionVersion};
@@ -56,7 +52,16 @@ impl Extension for HeldStreamsExtension {
     }
 
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
-        registry.ripht_natives(&NATIVES)
+        // SAFETY: `ARGINFO` is a static built only from `ArgInfo` constructors, with
+        // one return row and four parameter rows.
+        unsafe {
+            registry.ripht_natives().register_function(
+                c"Ripht\\Stream\\Native\\publish",
+                &ARGINFO,
+                4,
+                publish,
+            )
+        }
     }
 }
 
@@ -68,27 +73,6 @@ static ARGINFO: [ArgInfo; 5] = [
     ArgInfo::default_null(c"event".as_ptr(), NativeType::String),
     ArgInfo::default_null(c"id".as_ptr(), NativeType::String),
 ];
-
-static NATIVES: [Function; 1] = [
-    // SAFETY: the name and arginfo point to immutable static data, the arginfo
-    // has one return row and four parameter rows, and the handler uses PHP's
-    // native function calling convention.
-    unsafe {
-        Function::new_unchecked(
-            c"Ripht\\Stream\\Native\\publish".as_ptr(),
-            zif_publish,
-            ARGINFO.as_ptr().cast(),
-            4,
-        )
-    },
-];
-
-unsafe extern "C" fn zif_publish(execute_data: *mut c_void, return_value: *mut ReturnValue) {
-    // SAFETY: PHP supplies both pointers for this active native invocation;
-    // `invoke_throwing` validates them, contains Rust panics, and throws the
-    // handler's error.
-    let _ = unsafe { native::invoke_throwing(execute_data, return_value, publish) };
-}
 
 /// Publishes through the host and returns how many streams the message
 /// reached, or throws why it reached none.
@@ -134,19 +118,4 @@ fn optional_text<'call>(call: &'call Call<'_>, n: usize) -> PhpResult<Option<&'c
     }
 
     Ok(Some(call.typed_arg(n, ZvalRef::bytes)?))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// PHP keeps this entry: four parameter rows under the namespaced name.
-    #[test]
-    fn the_native_declares_four_parameters_under_its_namespace() {
-        assert_eq!(NATIVES[0].num_args(), 4);
-        assert_eq!(
-            NATIVES[0].name().map(|name| name.to_bytes()),
-            Some(&b"Ripht\\Stream\\Native\\publish"[..])
-        );
-    }
 }

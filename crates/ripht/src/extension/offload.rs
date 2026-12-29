@@ -124,6 +124,7 @@ impl OffloadRegistry<'_> {
             return Err(ExtensionError::InvalidRegistration {
                 extension: self.extension.clone(),
                 capability: Capability::Offload,
+                key: name.to_string(),
                 reason,
             });
         }

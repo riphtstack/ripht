@@ -185,8 +185,9 @@ async fn serve_scenarios(root: &Path) -> TestResult {
     a_worker_without_the_extension_is_refused(root).await
 }
 
-/// (a) bytes and 1 MiB intact, (b) errors and panics then the same pid, (c) an
-/// unknown name, (h) the native's names, and every reason PHP can reach here.
+/// A few bytes and 1 MiB arrive intact, the same worker serves on after an
+/// error or a panic, and an unknown name, the native's names and every reason
+/// PHP can reach here.
 async fn calls_return_bytes_and_name_their_failures(address: SocketAddr) -> TestResult {
     let bytes = get(address, "/?case=bytes").await?;
     let all: Vec<u8> = (0..=u8::MAX).collect();
@@ -228,11 +229,15 @@ async fn calls_return_bytes_and_name_their_failures(address: SocketAddr) -> Test
 
     assert_eq!(names["exists"], true, "{names}");
     assert_eq!(names["reply"], "case-blind", "{names}");
+    assert_eq!(
+        names["extra"], r"Ripht\Host\Native\call() expects at most 3 arguments, 4 given",
+        "{names}"
+    );
 
     Ok(())
 }
 
-/// (d) the call's own wait aborts the handler, and (e) `max_execution_time`
+/// The call's own wait aborts the handler, and `max_execution_time`
 /// clamps the wait so the script ends before the limit.
 async fn the_wait_aborts_the_handler(address: SocketAddr) -> TestResult {
     let dropped = SLEEPS_DROPPED.load(Ordering::SeqCst);
@@ -262,7 +267,7 @@ async fn the_wait_aborts_the_handler(address: SocketAddr) -> TestResult {
     Ok(())
 }
 
-/// (f) a streaming request whose client leaves mid-call: PHP sees
+/// A streaming request whose client leaves mid-call: PHP sees
 /// `client_closed`, the handler is dropped, and the worker serves on.
 async fn a_client_close_aborts_the_handler_and_keeps_the_worker(address: SocketAddr) -> TestResult {
     let started = SLEEPS_STARTED.load(Ordering::SeqCst);
@@ -346,7 +351,7 @@ async fn a_finished_page_calls_the_host_after_its_client_left(
     Ok(())
 }
 
-/// (i) the same calls through `App::pool` behind a plain `axum::serve`.
+/// The same calls through `App::pool` behind a plain `axum::serve`.
 async fn pooled_calls_behind_a_caller_owned_server(root: &Path) -> TestResult {
     let pool = app(root)?.pool().workers(1).start().await?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -372,8 +377,8 @@ async fn pooled_calls_behind_a_caller_owned_server(root: &Path) -> TestResult {
     Ok(())
 }
 
-/// (j) one handler run per PHP call across four forked workers, and (p) host
-/// control calls beside host calls on each of them.
+/// One handler run per PHP call across four forked workers, and host control
+/// calls beside host calls on each of them.
 async fn four_workers_count_once_and_share_host_control(root: &Path) -> TestResult {
     const REQUESTS: usize = 24;
 
@@ -434,7 +439,7 @@ async fn four_workers_count_once_and_share_host_control(root: &Path) -> TestResu
     Ok(())
 }
 
-/// (o) under fork, a worker killed mid-call is replaced, and the replacement,
+/// Under fork, a worker killed mid-call is replaced, and the replacement,
 /// another process, calls again.
 async fn a_replaced_worker_calls_again(root: &Path) -> TestResult {
     let server = app(root)?.serve("127.0.0.1:0").workers(1).start().await?;
@@ -465,7 +470,7 @@ async fn a_replaced_worker_calls_again(root: &Path) -> TestResult {
     Ok(())
 }
 
-/// (g) a worker built without the extension announces another fingerprint.
+/// A worker built without the extension announces another fingerprint.
 async fn a_worker_without_the_extension_is_refused(root: &Path) -> TestResult {
     fs::write(root.join(BARE_MARKER), "")?;
 
@@ -484,7 +489,7 @@ async fn a_worker_without_the_extension_is_refused(root: &Path) -> TestResult {
     Ok(())
 }
 
-/// (l) PHP run in this process has no host port, so the call throws `no_port`.
+/// PHP run in this process has no host port, so the call throws `no_port`.
 fn in_process_has_no_port(root: &Path) -> TestResult {
     let registered = ExtensionSet::new().add(Calls).build()?;
     let process = ripht::advanced::extension::EngineProcess::enter(registered)?;
@@ -663,6 +668,13 @@ $result = match ($case) {
     'names' => [
         'exists' => function_exists('Ripht\Host\Native\call'),
         'reply' => \ripht\host\native\CALL('echo', 'case-blind'),
+        'extra' => (function (): string {
+            try {
+                return call('echo', 'x', 1.0, 'extra');
+            } catch (\ArgumentCountError $error) {
+                return $error->getMessage();
+            }
+        })(),
     ],
     'timeout' => (function (): array {
         $started = hrtime(true);

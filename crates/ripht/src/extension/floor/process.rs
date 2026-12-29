@@ -558,8 +558,9 @@ impl ChildBoot {
             if file.as_os_str().is_empty() || file.as_os_str().as_encoded_bytes().contains(&0) {
                 return Err(invalid("empty path or embedded NUL"));
             }
-            let absolute =
-                std::path::absolute(root.join(&*file)).map_err(|e| invalid(&e.to_string()))?;
+            let absolute = std::path::absolute(root.join(&*file)).map_err(|error| {
+                invalid(&format!("no absolute path for {}: {error}", file.display()))
+            })?;
             *file = ripht_php_sapi::php_path(&absolute).into_owned();
             if linked && !file.is_file() {
                 return Err(invalid(&format!("{} is not a file", file.display())));
@@ -682,9 +683,9 @@ impl fmt::Display for EngineProcessError {
 impl Error for EngineProcessError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Secret(error) => Some(error),
-            Self::Engine(error) => Some(error),
-            Self::Signals(error) => Some(error),
+            Self::Secret(error) => error.source(),
+            Self::Engine(error) => error.source(),
+            Self::Signals(error) => error.source(),
             _ => None,
         }
     }

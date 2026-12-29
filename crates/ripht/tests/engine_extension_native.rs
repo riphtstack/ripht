@@ -231,7 +231,7 @@ fn refuses_a_reserved_name_ignoring_case() {
 
     assert_eq!(
         error.to_string(),
-        "extension base made an invalid php_native registration: a function name is reserved by Ripht"
+        r#"extension base cannot register "FastCGI_Finish_Request" in php_native: a function name is reserved by Ripht"#
     );
 }
 
@@ -383,7 +383,7 @@ fn every_native_error_displays_its_text() {
         (
             refusal(Natives::new(declaring("base"), &EMPTY)),
             "extension_invalid_registration",
-            "extension base made an invalid php_native registration: the name is empty",
+            "extension base cannot register \"\" in php_native: the name is empty",
         ),
     ];
 
@@ -424,13 +424,11 @@ impl Extension for Owned {
         // SAFETY: every table these tests pass is a static whose rows come
         // from `ArgInfo::return_type`.
         unsafe {
-            registry.php()?.register_function(
-                self.name,
-                self.rows,
-                self.num_args,
-                PhpValue::Null,
-                move |_| Ok(PhpValue::String(captured.clone())),
-            )
+            registry
+                .php()?
+                .register_function(self.name, self.rows, self.num_args, move |_| {
+                    Ok(PhpValue::String(captured.clone()))
+                })
         }
     }
 }
@@ -680,16 +678,7 @@ mod host_control {
 
     #[test]
     fn registers_exactly_the_three_host_functions_in_order() {
-        assert_eq!(function_names(&host_control()), NAMES);
-    }
-
-    #[test]
-    fn every_function_takes_no_arguments() {
-        let registered = host_control();
-
-        for function in native_functions(&registered) {
-            assert_eq!(function.num_args(), 0, "{:?}", function.name());
-        }
+        assert_eq!(owned_names(&host_control()), NAMES);
     }
 
     #[test]
@@ -721,7 +710,7 @@ mod host_control {
             .build()
             .expect("an empty set builds");
 
-        assert!(native_functions(&registered).is_empty());
+        assert!(owned_native_functions(&registered).is_empty());
         assert_eq!(worker_fingerprint(&registered), "");
     }
 

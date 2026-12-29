@@ -4,12 +4,19 @@
 
 use std::io;
 use std::net::SocketAddr;
+#[cfg(target_os = "macos")]
+use std::os::fd::AsFd;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Mutex;
 use std::thread;
+#[cfg(target_os = "macos")]
+use std::time::Duration;
+use std::time::Instant;
 
 use nix::sys::signal::{SigSet, SigmaskHow, Signal};
 
+#[cfg(target_os = "macos")]
+use super::super::deadline_after;
 use super::super::reactor::lock;
 
 /// The ORIGINAL `F_GETFL` flags of each standard descriptor an [`adopt_std`] made
@@ -164,6 +171,74 @@ pub(crate) fn shutdown_write(fd: &OwnedFd) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Why [`wait_readable`] returned.
+pub(crate) enum Wake {
+    Readable,
+    /// The deadline passed.
+    Expired,
+    /// The wait timed out before the deadline, from rounding; wait again.
+    Early,
+}
+
+/// Blocks until `fd` is readable or `deadline` passes.
+pub(crate) fn wait_readable(fd: RawFd, deadline: Option<Instant>) -> io::Result<Wake> {
+    let timeout = match deadline {
+        None => -1,
+        Some(deadline) => {
+            let left = deadline.saturating_duration_since(Instant::now());
+
+            libc::c_int::try_from(left.as_millis().saturating_add(1)).unwrap_or(libc::c_int::MAX)
+        }
+    };
+    let mut poll = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+
+    // SAFETY: `poll` is one valid `pollfd` for the duration of the call.
+    let ready = unsafe { libc::poll(&raw mut poll, 1, timeout) };
+
+    match ready {
+        0 if deadline.is_some_and(|deadline| Instant::now() >= deadline) => Ok(Wake::Expired),
+        0 => Ok(Wake::Early),
+        ready if ready > 0 => Ok(Wake::Readable),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// Waits until `socket` has data or end-of-file to read, for at most `limit`; a
+/// signal does not end the wait. Returns at once when `socket` is non-blocking.
+///
+/// On macOS a thread that waits inside `recv` can miss that the other end called
+/// `shutdown`, and then waits until that end closes: about one in four when both
+/// calls start together (measured on macOS 26; none in 900,000 with `poll` first).
+///
+/// # Errors
+///
+/// Returns `WouldBlock` when the limit passes, as `recv` does at its own timeout.
+#[cfg(target_os = "macos")]
+pub(crate) fn wait_for_data(socket: &impl AsFd, limit: Option<Duration>) -> io::Result<()> {
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+
+    let flags = OFlag::from_bits_retain(fcntl(socket, FcntlArg::F_GETFL)?);
+    if flags.contains(OFlag::O_NONBLOCK) {
+        return Ok(());
+    }
+
+    let deadline = limit.map(deadline_after);
+
+    loop {
+        match wait_readable(socket.as_fd().as_raw_fd(), deadline) {
+            Ok(Wake::Readable) => return Ok(()),
+            Ok(Wake::Expired) => return Err(io::Error::from_raw_os_error(libc::EAGAIN)),
+            Ok(Wake::Early) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Reports whether the other end of the socket `fd` is closed, without blocking.

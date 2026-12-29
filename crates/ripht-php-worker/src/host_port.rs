@@ -378,7 +378,6 @@ fn call_limit(started: Instant, timeout: Duration) -> Instant {
 #[cfg(all(test, unix))]
 mod tests {
     use std::io::{self, Read, Write};
-    use std::net::Shutdown;
     use std::num::{NonZeroU32, NonZeroU64};
     use std::os::unix::net::UnixStream;
     use std::thread::{self, JoinHandle};
@@ -795,9 +794,7 @@ mod tests {
         let call = call_in_background(&active.port, HostRequestKind::Status, NEVER);
 
         wire.next_host_request();
-        wire.to_worker
-            .shutdown(Shutdown::Write)
-            .expect("close host stream");
+        drop(wire.to_worker);
 
         let outcome = call.join().expect("call");
 
