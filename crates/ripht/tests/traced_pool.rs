@@ -10,9 +10,13 @@ use std::time::Duration;
 
 use ripht::execution::TracePatterns;
 use ripht::host::{FactSubscriber, HostFact, WorkerState};
-use ripht::{App, ServeErrorKind, ShutdownRequest, TraceSample};
+use ripht::{App, PhpBuild, ServeErrorKind, ShutdownRequest, TraceSample};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+
+mod support;
+
+use support::serve_fixture::write_php_build;
 
 const LIMIT: Duration = Duration::from_secs(10);
 
@@ -159,6 +163,26 @@ fn refusals(root: &Path) -> Result<(), Box<dyn Error>> {
             ),
             Some(ServeErrorKind::Pool),
             "traced_workers({count}) of 2"
+        );
+    }
+
+    let runtime_root = root.join("build");
+    write_php_build(&runtime_root, &std::env::current_exe()?)?;
+    let served_by_a_build = || -> Result<ripht::AppServer, Box<dyn Error>> {
+        let server = traced()?.serve("127.0.0.1:0").workers(2);
+        Ok(server.worker_source(PhpBuild::open(&runtime_root)?))
+    };
+    for server in [
+        served_by_a_build()?.traced_workers(1),
+        served_by_a_build()?.trace_sample(TraceSample::from_request(header_sampled)),
+    ] {
+        let error = runtime
+            .block_on(server.start())
+            .err()
+            .expect("every worker of a PHP build starts traced");
+        assert_eq!(
+            error.to_string(),
+            "traced_workers and trace_sample apply to linked workers; the workers of a PHP build all start traced when the app has a trace selection."
         );
     }
     Ok(())
