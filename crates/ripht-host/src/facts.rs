@@ -144,7 +144,8 @@ pub enum RequestOutcome {
     /// Refused by the server: queue full (`503`), body too large, policy denial, or PHP's
     /// response replaced because the server holds no more streams (`503`).
     Rejected,
-    /// Internal host error before a more specific cause was recorded.
+    /// Internal host error before a more specific cause was recorded, or a file that could
+    /// not be sent to its end.
     ServerError,
     /// The HTTP client disconnected before the full response was delivered.
     ClientClosed,

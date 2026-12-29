@@ -103,17 +103,18 @@ impl AccessState {
     }
 
     fn completion(&self) -> RequestCompletion {
-        let unexplained = if self.body_failed.load(Ordering::Acquire) {
-            RequestOutcome::WorkerError
-        } else {
-            RequestOutcome::Completed
+        let route = *lock(&self.route);
+        let unexplained = match self.body_failed.load(Ordering::Acquire) {
+            false => RequestOutcome::Completed,
+            true if route.needs_php() => RequestOutcome::WorkerError,
+            true => RequestOutcome::ServerError,
         };
 
         RequestCompletion {
             request_id: self.request_id,
             method: self.method.clone(),
             path: self.path.clone(),
-            route: *lock(&self.route),
+            route,
             status_code: self.status.load(Ordering::Acquire),
             duration_ns: u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX),
             response_bytes: self.response_bytes.load(Ordering::Relaxed),
@@ -477,7 +478,12 @@ impl HttpBody for ObservedBody {
             }
             std::task::Poll::Ready(None) => {
                 self.terminal = true;
-                self.observer.mark_body_complete();
+                // A file that got shorter ends before its declared length.
+                if self.unsent.is_some_and(|unsent| unsent > 0) {
+                    self.observer.mark_body_error();
+                } else {
+                    self.observer.mark_body_complete();
+                }
                 std::task::Poll::Ready(None)
             }
             std::task::Poll::Pending => std::task::Poll::Pending,
@@ -787,8 +793,12 @@ mod tests {
     fn a_broken_body_counts_when_nothing_says_why() {
         let (unexplained, _facts) = observer(request_id(18), "GET", "/stream");
         let (canceled, _facts) = observer(request_id(19), "GET", "/stream");
+        let (file, _facts) = observer(request_id(21), "GET", "/asset");
 
+        unexplained.set_route(RequestRoute::FrontController);
         unexplained.mark_body_error();
+        file.set_route(RequestRoute::Static);
+        file.mark_body_error();
         canceled.mark_body_error();
         canceled.mark_dispatch_terminal(Some(&RuntimeError::RequestCanceled));
 
@@ -796,6 +806,7 @@ mod tests {
             unexplained.0.completion().outcome,
             RequestOutcome::WorkerError
         );
+        assert_eq!(file.0.completion().outcome, RequestOutcome::ServerError);
         assert_eq!(canceled.0.completion().outcome, RequestOutcome::Canceled);
     }
 

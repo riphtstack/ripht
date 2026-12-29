@@ -1582,6 +1582,37 @@ async fn clients_that_take_no_bytes_are_recorded_as_canceled() {
 }
 
 #[tokio::test]
+async fn a_file_that_gets_shorter_during_its_download_is_a_server_error() {
+    let temp = TempDir::new().expect("tempdir");
+    let server = server(&temp).start().await.expect("server");
+    let facts = server.control().subscribe_facts();
+    let mut http1 = connect(&server).await;
+
+    http1
+        .write_all(b"GET /large.bin HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .expect("request");
+    read_until(&mut http1, "\r\n\r\n").await;
+
+    let (_client, mut http2, _connection) = http2_body(&server, "/large.bin").await;
+
+    std::fs::File::options()
+        .write(true)
+        .open(temp.path().join("public/large.bin"))
+        .and_then(|file| file.set_len(1))
+        .expect("a shorter file");
+    let received = until_closed(&mut http1).await.len() as u64;
+    assert!(received < LARGE, "{received} bytes");
+
+    while let Some(Ok(data)) = http2.data().await {
+        let _ = http2.flow_control().release_capacity(data.len());
+    }
+
+    stop(server).await;
+    assert_eq!(records(facts), ["/large.bin 200 server_error"; 2]);
+}
+
+#[tokio::test]
 async fn an_answer_php_gives_up_says_why() {
     let temp = TempDir::new().expect("tempdir");
     let server = server(&temp).start().await.expect("server");
