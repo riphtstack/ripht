@@ -52,7 +52,7 @@ echo implode('|', [
 "#;
 
 fn main() -> Outcome {
-    if ripht::advanced::serve::worker::is_worker_process()
+    if ripht::advanced::serve::php_worker::is_worker_process()
         && let Some(root) = std::env::var_os(ROOT_ENV).map(PathBuf::from)
     {
         if root.join("refuse").exists() {

@@ -39,7 +39,7 @@ mod terminal {
 
 #[cfg(feature = "serve")]
 mod serve {
-    use ripht::advanced::serve::worker::{
+    use ripht::advanced::serve::php_worker::{
         WorkerEngine as _, WorkerError as _, WorkerInputError as _, WorkerResponseError as _,
         is_trace_observer_requested as _,
     };

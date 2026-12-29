@@ -90,7 +90,7 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<LeasedBuild>, Box<P
     #[cfg(unix)]
     let php_child = crate::problem::is_env_enabled("RIPHT_CHILD_PROCESS");
     #[cfg(unix)]
-    let child = php_child || ripht::advanced::serve::worker::is_worker_process();
+    let child = php_child || ripht::advanced::serve::php_worker::is_worker_process();
     #[cfg(unix)]
     let passed = take_descriptor(child);
     let executable = running_executable()?;

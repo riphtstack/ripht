@@ -481,7 +481,7 @@ impl Error for JsonAlreadyRendered {}
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().collect();
-    if !ripht::advanced::serve::worker::is_worker_process()
+    if !ripht::advanced::serve::php_worker::is_worker_process()
         && !problem::is_env_enabled("RIPHT_CHILD_PROCESS")
         && arguments
             .first()
@@ -499,7 +499,7 @@ fn main() -> ExitCode {
         Ok(build) => build,
         Err(problem) => return preflight_failed(&arguments, *problem),
     };
-    if !ripht::advanced::serve::worker::is_worker_process()
+    if !ripht::advanced::serve::php_worker::is_worker_process()
         && !problem::is_env_enabled("RIPHT_CHILD_PROCESS")
     {
         if let Some(arguments) = spc::arguments(&arguments) {
@@ -537,7 +537,7 @@ fn main() -> ExitCode {
     #[cfg(feature = "console")]
     process.before_forced_exit(terminal_signals::close_consoles);
 
-    if ripht::advanced::serve::worker::is_worker_process() {
+    if ripht::advanced::serve::php_worker::is_worker_process() {
         let code = exit_code(
             serve_as_worker(
                 &process,
@@ -597,7 +597,7 @@ fn main() -> ExitCode {
         }
     };
 
-    if ripht::advanced::serve::worker::is_worker_process() {
+    if ripht::advanced::serve::php_worker::is_worker_process() {
         let code = exit_code(
             serve_as_worker(&process, None)
                 .map(|()| ExitCode::SUCCESS)

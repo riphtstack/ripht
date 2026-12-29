@@ -958,7 +958,7 @@ pub mod advanced {
         }
 
         /// Ordinary PHP worker bootstrap.
-        pub mod worker {
+        pub mod php_worker {
             pub use ripht_php_worker::{
                 DEFAULT_RESPONSE_BUFFER_LIMIT, PhpWorker, WORKER_ENV, WORKER_TOKEN, WorkerEngine,
                 WorkerError, WorkerInputError, WorkerResponseError, is_trace_observer_requested,

@@ -31,7 +31,7 @@ const REFUSES_TOKEN_ENV: &str = "ACME_WORKER_REFUSES_TOKEN";
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args = std::env::args().collect::<Vec<_>>();
-    if args.len() == 1 && ripht::advanced::serve::worker::is_worker_process() {
+    if args.len() == 1 && ripht::advanced::serve::php_worker::is_worker_process() {
         if std::env::var_os(REFUSES_TOKEN_ENV).is_some() {
             eprintln!("Usage: ripht [OPTIONS] <COMMAND>");
             std::process::exit(2);

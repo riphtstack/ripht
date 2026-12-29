@@ -50,7 +50,7 @@ fn main() -> TestResult {
     if ripht::worker::dispatch()? {
         return Ok(());
     }
-    if ripht::advanced::serve::worker::is_worker_process() {
+    if ripht::advanced::serve::php_worker::is_worker_process() {
         return Ok(ripht::advanced::serve::run_application_worker()?);
     }
 

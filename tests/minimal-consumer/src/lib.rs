@@ -472,14 +472,14 @@ pub fn accepts_private_process_events(
 
 #[cfg(feature = "serve")]
 /// Accepts an ordinary PHP worker bootstrap value.
-pub fn accepts_worker(_: ripht::advanced::serve::worker::WorkerEngine) {}
+pub fn accepts_worker(_: ripht::advanced::serve::php_worker::WorkerEngine) {}
 
 #[cfg(feature = "serve")]
 /// Accepts worker bootstrap errors without naming the worker leaf.
 pub fn accepts_worker_errors(
-    _: ripht::advanced::serve::worker::WorkerError,
-    _: ripht::advanced::serve::worker::WorkerInputError,
-    _: ripht::advanced::serve::worker::WorkerResponseError,
+    _: ripht::advanced::serve::php_worker::WorkerError,
+    _: ripht::advanced::serve::php_worker::WorkerInputError,
+    _: ripht::advanced::serve::php_worker::WorkerResponseError,
 ) {
 }
 
@@ -674,16 +674,16 @@ const _: fn(&ripht::advanced::runtime::WorkerCommand) -> &str =
 type WorkerBootstrap = fn(
     (),
 ) -> Result<
-    ripht::advanced::serve::worker::WorkerEngine,
-    ripht::advanced::serve::worker::WorkerError,
+    ripht::advanced::serve::php_worker::WorkerEngine,
+    ripht::advanced::serve::php_worker::WorkerError,
 >;
 
 #[cfg(feature = "serve")]
 /// Announces the native extensions of a registration from a custom worker.
 pub fn announces_extensions(
-    worker: ripht::advanced::serve::worker::PhpWorker<(), WorkerBootstrap>,
+    worker: ripht::advanced::serve::php_worker::PhpWorker<(), WorkerBootstrap>,
     registered: &ripht::extension::RegisteredExtensions,
-) -> ripht::advanced::serve::worker::PhpWorker<(), WorkerBootstrap> {
+) -> ripht::advanced::serve::php_worker::PhpWorker<(), WorkerBootstrap> {
     worker.extension_fingerprint(ripht::advanced::extension::worker_fingerprint(registered))
 }
 

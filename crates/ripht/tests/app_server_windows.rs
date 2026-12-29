@@ -103,7 +103,7 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
                     .with_ansi(false)
                     .with_env_filter("debug,hyper=info,h2=info,mio=info,tokio=info")
                     .init();
-                let worker = ripht::advanced::serve::worker::is_worker_process();
+                let worker = ripht::advanced::serve::php_worker::is_worker_process();
                 if worker {
                     wait_while_slow_start(Path::new(&args[2]))?;
                 }
