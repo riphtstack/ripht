@@ -242,6 +242,10 @@ pub struct ServerContext {
     /// PHP errors, warnings, notices, and `error_log()` messages captured
     /// during this request.
     pub messages: RefCell<Vec<ExecutionMessage>>,
+    messages_left_out: Cell<u64>,
+    /// Whether the host receives the response while PHP runs. Such a request
+    /// holds a limited number of messages.
+    streamed: bool,
     /// The request's call tree, drained at teardown when the tracer is
     /// registered. Held here so all three result-construction sites read one
     /// field rather than each reaching for the engine.
@@ -315,6 +319,8 @@ impl ServerContext {
         request_state: RequestState,
     ) -> Self {
         Self {
+            messages_left_out: Cell::new(0),
+            streamed: matches!(sink, ResponseTarget::Host(_)),
             path_translated: CString::default(),
             working_directory: None,
             post_data: Vec::new(),
@@ -652,10 +658,21 @@ impl ServerContext {
     }
 
     /// Appends a PHP diagnostic or `error_log()` entry to [`Self::messages`].
-    pub fn add_message(&self, message: ExecutionMessage) {
-        self.messages
-            .borrow_mut()
-            .push(message);
+    /// A streamed request that logs without end keeps its first and its last
+    /// ones.
+    pub fn add_message(&self, mut message: ExecutionMessage) {
+        let mut messages = self.messages.borrow_mut();
+
+        if self.streamed {
+            message.shorten();
+
+            if messages.len() == ExecutionMessage::STREAMED_LIMIT {
+                messages.remove(ExecutionMessage::STREAMED_LIMIT / 2);
+                self.messages_left_out
+                    .set(self.messages_left_out.get() + 1);
+            }
+        }
+        messages.push(message);
     }
 
     /// Records a SAPI callback whose body panicked. Sites are the static
@@ -911,6 +928,7 @@ impl ServerContext {
             post_finish_duration: self.post_finish_duration(),
             abort_reason: self.report_abort_reason(),
             messages: self.messages.into_inner(),
+            messages_left_out: self.messages_left_out.get(),
             callback_panics: self
                 .callback_panics
                 .into_inner(),

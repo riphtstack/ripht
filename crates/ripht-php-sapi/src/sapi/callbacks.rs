@@ -517,11 +517,9 @@ pub unsafe extern "C" fn ripht_sapi_log_message(
 
             let msg = CStr::from_ptr(message).to_string_lossy();
 
-            let should_log_to_stderr = get_context()
-                .map(|ctx| ctx.log_to_stderr)
-                .unwrap_or(false);
-
-            if should_log_to_stderr {
+            // A message PHP logs outside a request, such as a startup warning,
+            // has no other reader.
+            if get_context().is_none_or(|ctx| ctx.log_to_stderr) {
                 // `eprintln!` panics where stderr has no reader.
                 let _ = writeln!(std::io::stderr(), "{msg}");
             }

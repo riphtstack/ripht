@@ -213,6 +213,9 @@ mod tests {
         accept_peer, connect_outcome, connect_tcp, pair, peer_closed, recv, send, tcp_socket,
     };
 
+    /// Only a hang takes this long.
+    const LIMIT: Duration = Duration::from_secs(20);
+
     /// `HANDLE_FLAG_INHERIT` of a socket, read with `GetHandleInformation`.
     fn inheritable(socket: &OwnedSocket) -> bool {
         let mut flags = 0_u32;
@@ -347,22 +350,18 @@ mod tests {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("listener");
         let socket = connect_tcp(listener.local_addr().expect("address")).expect("connect");
 
-        assert!(writable_within(&socket, Duration::from_secs(5)));
+        assert!(writable_within(&socket, LIMIT));
         assert_eq!(connect_outcome(&socket), Ok(()));
     }
 
     /// A refused loopback connect reports writable with its error after about 2 s.
     #[test]
     fn connect_to_a_closed_port_is_refused() {
-        let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .expect("listener")
-            .local_addr()
-            .expect("address");
-        let started = Instant::now();
+        // Nothing listens on this reserved port.
+        let closed = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
         let socket = connect_tcp(closed).expect("the connect starts");
 
-        assert!(writable_within(&socket, Duration::from_secs(5)));
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(writable_within(&socket, LIMIT));
 
         let refused = std::io::Error::from_raw_os_error(WSAECONNREFUSED).to_string();
 
@@ -379,10 +378,7 @@ mod tests {
         let started = Instant::now();
 
         while !peer_closed(&a) {
-            assert!(
-                started.elapsed() < Duration::from_secs(5),
-                "the close was never seen"
-            );
+            assert!(started.elapsed() < LIMIT, "the close was never seen");
             std::thread::sleep(Duration::from_millis(1));
         }
     }

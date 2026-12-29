@@ -336,8 +336,11 @@ pub struct PhpExecutionReport {
     pub post_finish_duration_ns: Option<u64>,
     /// Why execution or response delivery aborted, if it did.
     pub abort_reason: Option<PhpAbortReason>,
-    /// PHP errors, warnings, and notices emitted during the request, in order.
+    /// PHP errors, warnings, and notices emitted during the request, in order:
+    /// the first 500 and the last 500, and up to 16 KiB of each.
     pub messages: Vec<PhpExecutionMessage>,
+    /// How many messages between those are missing.
+    pub messages_left_out: u64,
 }
 
 /// Validated event received from a PHP worker during one request.
@@ -492,6 +495,7 @@ impl PhpExecutionReport {
                     message: message.message.clone(),
                 })
                 .collect(),
+            messages_left_out: value.messages_left_out,
         }
     }
 }
@@ -574,6 +578,12 @@ pub trait RuntimeAdapter<Request>: Sized {
     /// [`Self::accepts_control`] returns `true`.
     fn control(&mut self, _control: WorkerRequestControl) -> Result<(), RuntimeError> {
         Ok(())
+    }
+
+    /// Returns `true` if this adapter reports
+    /// [`PhpExecutionReport::messages`] itself, so the host does not log them.
+    fn reports_messages(&self) -> bool {
+        false
     }
 
     /// Handles one validated [`PhpResponseEvent`] from the worker.
@@ -1116,6 +1126,11 @@ where
             DispatchOrigin::Direct => (false, None, true),
             DispatchOrigin::Http { observer, sampled } => (true, Some(observer), sampled),
         };
+        if adapter.reports_messages()
+            && let Some(observer) = &observer
+        {
+            observer.leave_messages_to_adapter();
+        }
         let payload = adapter.project(request)?;
         validate_payload_size(&payload, self.frame_limit)?;
         let (frames_tx, frames_rx) = mpsc::channel(1);

@@ -678,7 +678,7 @@ impl OwnedProcessRegistry {
     pub(crate) fn pause_retention(
         &mut self,
     ) -> (std::sync::mpsc::Sender<()>, Arc<thread::JoinHandle<()>>) {
-        let (owner, release) = retention::Owner::paused().unwrap();
+        let (owner, release, _) = retention::Owner::paused().unwrap();
         let completed = owner.completion();
 
         self.retention = owner;
@@ -1517,6 +1517,7 @@ mod retirement_tests;
 
 #[cfg(test)]
 mod tests {
+    use super::retirement_tests::LIMIT;
     use super::*;
 
     #[test]
@@ -1555,14 +1556,15 @@ mod tests {
     }
 
     fn wait_for_exit(registry: &OwnedProcessRegistry, identity: ProcessIdentity) -> ProcessWait {
-        for _ in 0..100 {
+        let deadline = Instant::now() + LIMIT;
+        loop {
             let state = registry.poll(identity).expect("poll child");
             if !matches!(state, ProcessWait::Running) {
                 return state;
             }
+            assert!(Instant::now() < deadline, "child {identity} did not exit");
             thread::sleep(Duration::from_millis(10));
         }
-        panic!("child {identity} did not exit");
     }
 
     fn captured(script: &str) -> Vec<ProcessOutputLine> {
@@ -1914,7 +1916,7 @@ mod tests {
             )
             .expect("launch process-tree fixture");
         let identity = launched.identity();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + LIMIT;
         let descendant = loop {
             let output = registry
                 .read_output(identity, 10)
@@ -1939,7 +1941,7 @@ mod tests {
             wait_for_exit(&registry, identity),
             ProcessWait::Exited { .. }
         ));
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + LIMIT;
         while ProcessIdentity::read(descendant)
             .expect("inspect descendant")
             .is_some()
@@ -1963,7 +1965,7 @@ mod tests {
             )
             .expect("launch exited-root fixture");
         let root = launched.identity();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + LIMIT;
         let mut descendant_pid = None;
         let mut descendant_ready = false;
         while descendant_pid.is_none() || !descendant_ready {

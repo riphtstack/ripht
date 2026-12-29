@@ -302,9 +302,12 @@ fn ripht_serves_as_php_s_development_server() {
     );
 
     let log = ripht.stop();
+    let logged: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("hello-from-error-log"))
+        .collect();
     assert!(
-        log.lines()
-            .any(|line| line.ends_with("] hello-from-error-log")),
+        matches!(logged[..], [line] if line.ends_with("] hello-from-error-log")),
         "{log}"
     );
     let request_line = log
@@ -320,6 +323,31 @@ fn ripht_serves_as_php_s_development_server() {
             .contains(" Development Server (http://127.0.0.1:")
             && line.ends_with(") started")),
         "{log}"
+    );
+}
+
+#[test]
+fn a_page_that_logs_without_end_says_how_many_messages_are_missing() {
+    let directory = tempfile::tempdir().expect("document root");
+    std::fs::write(
+        directory.path().join("index.php"),
+        "<?php for ($i = 1; $i <= 1_500; $i++) { error_log(\"line {$i}\"); }",
+    )
+    .expect("index.php");
+    let server = Server::start(ripht(), &["run"], None, directory.path());
+    server.request("GET", "/");
+
+    let log = server.stop();
+    let messages: Vec<_> = log
+        .lines()
+        .filter_map(|line| Some(line.split_once("] ")?.1))
+        .filter(|line| line.contains("line ") || line.contains("messages"))
+        .collect();
+    assert_eq!(messages.len(), 1_001, "{log}");
+    assert_eq!(messages[499..501], ["line 500", "line 1001"]);
+    assert_eq!(
+        messages[1_000],
+        "500 messages between the first and the last ones are left out"
     );
 }
 

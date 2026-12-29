@@ -48,7 +48,8 @@ fn completed_request_is_owned_and_round_trips_without_authority() {
             "timed_out": false,
             "post_finish_duration_ns": null,
             "abort_reason": null,
-            "messages": [{"level": "Info", "message": "accepted"}]
+            "messages": [{"level": "Info", "message": "accepted"}],
+            "messages_left_out": 0
         }
     });
 
@@ -154,6 +155,7 @@ fn php_host_report_remains_an_owned_cross_process_projection() {
             level: PhpMessageLevel::Error,
             message: "write failed".to_string(),
         }],
+        messages_left_out: 3,
     };
 
     let encoded = serde_json::to_vec(&report).expect("serialize report");

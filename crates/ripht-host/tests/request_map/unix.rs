@@ -218,6 +218,7 @@ fn error_report(status: u16) -> WorkerExecutionReport {
         post_finish_duration_ns: None,
         abort_reason: None,
         messages: Vec::new(),
+        messages_left_out: 0,
     }
 }
 

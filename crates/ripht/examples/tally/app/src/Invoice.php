@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Tally;
 
+use OutOfRangeException;
+
 use function sprintf;
 
 /**
@@ -11,6 +13,7 @@ use function sprintf;
  */
 final readonly class Invoice
 {
+    private const int FIRST = 1_001;
     private const array CUSTOMERS = ['Cedar Cable', 'Pine Pumps', 'Maple Metal'];
 
     private function __construct(
@@ -22,6 +25,10 @@ final readonly class Invoice
 
     public static function numbered(int $number): self
     {
+        if ($number < self::FIRST) {
+            throw new OutOfRangeException("There is no invoice {$number}.");
+        }
+
         return new self($number, self::CUSTOMERS[$number % 3], 2_000 + $number * 25);
     }
 

@@ -248,11 +248,9 @@ pub use adapters::{
 pub use sapi::{
     BufferedResponseSink, CompileTransform, Compiled, Engine, ExecutionError,
     IniDirectiveError, SapiConfig, SapiError, StreamingResponseSink,
-    capture_process_title, ensure_valid_ini_directive, native,
+    capture_process_title, ensure_valid_ini_directive, native, php_path,
 };
 
-#[doc(hidden)]
-pub use sapi::php_path;
 #[cfg(unix)]
 #[doc(hidden)]
 pub use sapi::signal_action;

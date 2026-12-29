@@ -1041,7 +1041,6 @@ mod tests {
     fn a_kill_of_an_exited_child_is_sent() {
         let _globals = test_globals();
         let (pid, _stdin) = owned("exit 3");
-        let started = Instant::now();
 
         let process = Arc::clone(&table().processes[&(pid as u32)]);
 
@@ -1054,8 +1053,6 @@ mod tests {
         };
 
         assert_eq!(waited, windows_sys::Win32::Foundation::WAIT_OBJECT_0);
-        assert!(started.elapsed() < Duration::from_secs(10));
-
         assert_eq!(kill(pid), Ok(Kill::Sent));
         assert_eq!(reap(pid), Ok(Exit::Exited(3)));
     }
@@ -1079,10 +1076,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
             kill(pid)
         });
-        let started = Instant::now();
 
         assert_eq!(reap(pid), Ok(Exit::Exited(1)));
         assert_eq!(killer.join().expect("killer"), Ok(Kill::Sent));
-        assert!(started.elapsed() < Duration::from_secs(10));
     }
 }

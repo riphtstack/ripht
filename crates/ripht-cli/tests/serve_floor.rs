@@ -154,6 +154,29 @@ const COMPOSER: &str =
 /// which is also its process group.
 const WAITING_COMPOSER: &str = "#!/bin/sh\n/bin/sleep 60 &\nprintf '%s' $$ > composer-pid\n/bin/mv composer-pid composer-started\nwait\n";
 
+/// A Composer that passes and leaves a program of its group running, which holds its
+/// output. `composer-started` holds the group.
+const LEAVING_COMPOSER: &str = "#!/bin/sh\n/bin/sleep 600 &\nprintf '%s' $$ > composer-pid\n/bin/mv composer-pid composer-started\nprintf '[]'\n";
+
+/// Passes, and leaves a process in a session of its own that holds the output until
+/// `left` is gone.
+const LEAVE_A_SESSION: &str = r#"<?php
+if (pcntl_fork() === 0) {
+    posix_setsid();
+    touch('left');
+    while (is_file('left')) {
+        usleep(10000);
+        clearstatcache();
+    }
+    posix_kill(getmypid(), SIGKILL);
+}
+while (!is_file('left')) {
+    usleep(1000);
+    clearstatcache();
+}
+echo '[]';
+"#;
+
 /// A Composer that passes once `finish-composer` exists.
 const HELD_COMPOSER: &str = "#!/bin/sh\n: > composer-started\nwhile [ ! -e finish-composer ]; do /bin/sleep 0.01; done\nprintf '[]'\n";
 
@@ -241,6 +264,19 @@ impl Fixture {
             app,
             composer,
         }
+    }
+
+    /// Writes `fail.php`, which logs a line and then throws, and shows neither.
+    fn write_failing_page(&self) {
+        fs::write(
+            self.app.join("public/fail.php"),
+            r#"<?php
+ini_set('display_errors', '0');
+error_log('looking for paper');
+throw new RuntimeException('no paper');
+"#,
+        )
+        .expect("write fail.php");
     }
 
     /// `ripht <command>` against this fixture's store, Composer, and application.
@@ -520,7 +556,8 @@ impl Server {
             .unwrap_or_else(|error| panic!("GET {path} is not JSON ({error}): {text}"))
     }
 
-    /// The request log events written up to and including the first finished request.
+    /// The events about requests and PHP's messages written up to and including
+    /// the first finished request.
     fn logged_request(&self) -> Vec<Value> {
         let deadline = Instant::now() + REQUEST_BOUND;
         let mut events = Vec::new();
@@ -533,7 +570,7 @@ impl Server {
             let event = serde_json::from_str::<Value>(&line).unwrap_or(Value::Null);
             let name = event["event"].as_str().unwrap_or_default().to_owned();
 
-            if name.starts_with("request.") {
+            if name.starts_with("request.") || name.starts_with("php.") {
                 events.push(event);
             }
             if name == "request.completed" {
@@ -728,30 +765,108 @@ fn a_signal_that_ends_ripht_ends_its_composer_check() {
     }
 }
 
-/// `nohup` starts a program with SIGHUP ignored.
 #[test]
-fn a_doctor_started_with_sighup_ignored_ends_by_other_signals_only() {
+fn a_program_that_composer_leaves_running_ends_with_the_check() {
+    let fixture = Fixture::new();
+    fs::write(&fixture.composer, LEAVING_COMPOSER).expect("write composer");
+    let started = fixture.app.join("composer-started");
+
+    for (command, flags) in [
+        (
+            "serve",
+            ["--log-format", "json", "--address", "127.0.0.1:0"].as_slice(),
+        ),
+        ("doctor", &[]),
+        ("ext", &["check"]),
+    ] {
+        let mut ripht = Server::spawn(fixture.ripht(command, flags));
+        wait_for_marker(&started);
+
+        assert!(
+            group_ends(composer_group(&started)),
+            "ripht {command} left the program running"
+        );
+
+        if command == "serve" {
+            listening_address(&ripht.stderr);
+            ripht.stop();
+        } else {
+            let status = exit_within(&mut ripht.child, EXIT_BOUND);
+            assert!(status.success(), "ripht {command}: {status}");
+        }
+        fs::remove_file(&started).expect("reset Composer's marker");
+    }
+}
+
+#[test]
+fn a_program_outside_composer_s_group_does_not_hold_up_the_check() {
+    let fixture = Fixture::new();
+    fs::write(fixture.app.join("composer.php"), LEAVE_A_SESSION).expect("write composer.php");
+    fs::write(
+        &fixture.composer,
+        format!(
+            "#!/bin/sh\nexec '{}' run composer.php\n",
+            env!("CARGO_BIN_EXE_ripht")
+        ),
+    )
+    .expect("write composer");
+
+    let check = output_within(&mut fixture.ripht("ext", &["check"]), EXIT_BOUND);
+
+    assert!(check.status.success(), "{check:?}");
+}
+
+/// `nohup` starts a program with SIGHUP ignored, and a shell script starts its
+/// background programs with SIGINT ignored.
+#[test]
+fn a_command_finishes_after_a_signal_it_was_started_to_ignore() {
+    let fixture = Fixture::new();
+    fs::write(&fixture.composer, HELD_COMPOSER).expect("write composer");
+    let [started, finish] =
+        ["composer-started", "finish-composer"].map(|name| fixture.app.join(name));
+
+    for (command, flags) in [("doctor", [].as_slice()), ("ext", &["check"])] {
+        for ignored in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
+            let mut ripht = Server::spawn(ignoring(ignored, fixture.ripht(command, flags)));
+            wait_for_marker(&started);
+
+            assert_eq!(ripht.signal(false, ignored), 0);
+            fs::write(&finish, "").expect("release Composer");
+
+            let status = exit_within(&mut ripht.child, EXIT_BOUND);
+            assert!(status.success(), "ripht {command}, {ignored}: {status}");
+            for file in [&started, &finish] {
+                fs::remove_file(file).expect("reset Composer's files");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_doctor_started_with_sighup_ignored_ends_by_sigterm() {
     let fixture = Fixture::new();
     fs::write(&fixture.composer, WAITING_COMPOSER).expect("write composer");
     let started = fixture.app.join("composer-started");
-    let mut doctor = fixture.ripht("doctor", &[]);
-    // SAFETY: the closure makes one async-signal-safe system call.
-    unsafe {
-        doctor.pre_exec(|| {
-            libc::signal(libc::SIGHUP, libc::SIG_IGN);
-            Ok(())
-        });
-    }
-    let mut doctor = Server::spawn(doctor);
+    let mut doctor = Server::spawn(ignoring(libc::SIGHUP, fixture.ripht("doctor", &[])));
     wait_for_marker(&started);
 
-    assert_eq!(doctor.signal(false, libc::SIGHUP), 0);
-    thread::sleep(Duration::from_millis(300));
     assert_eq!(doctor.signal(false, libc::SIGTERM), 0);
 
     let status = exit_within(&mut doctor.child, EXIT_BOUND);
     assert!(group_ends(composer_group(&started)));
     assert_eq!(status.signal(), Some(libc::SIGTERM), "{status}");
+}
+
+/// `command`, started with `signal` ignored.
+fn ignoring(signal: libc::c_int, mut command: Command) -> Command {
+    // SAFETY: the closure makes one async-signal-safe system call.
+    unsafe {
+        command.pre_exec(move || {
+            libc::signal(signal, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    command
 }
 
 fn composer_group(started: &Path) -> libc::pid_t {
@@ -868,6 +983,21 @@ fn serve_reloads_after_a_start_that_sighup_interrupted() {
     assert_eq!(server.signal(false, libc::SIGHUP), 0);
     thread::sleep(Duration::from_millis(300));
     fs::write(fixture.app.join("start-worker"), "").expect("release the worker");
+    server.address = listening_address(&server.stderr);
+
+    assert_eq!(server.logged("server.workers_rolled")["replaced"], 1);
+}
+
+/// The warning about the unknown variable comes before the check of the PHP build.
+#[test]
+fn serve_reloads_after_a_sighup_during_its_build_check() {
+    let fixture = Fixture::new();
+    let mut serve = Server::command(&fixture, &["--workers", "1"]);
+    serve.env("RIPHT_SERVE_WORKER", "4");
+    let mut server = Server::spawn(serve);
+    server.logged("server.variable_unknown");
+
+    assert_eq!(server.signal(false, libc::SIGHUP), 0);
     server.address = listening_address(&server.stderr);
 
     assert_eq!(server.logged("server.workers_rolled")["replaced"], 1);
@@ -1240,14 +1370,7 @@ fn programs_php_starts_ignore_sighup_when_ripht_serve_was_started_so() {
         if exec_workers {
             serve.env("RIPHT_TEST_EXEC_WORKERS", "1");
         }
-        // SAFETY: the closure makes one async-signal-safe system call.
-        unsafe {
-            serve.pre_exec(|| {
-                libc::signal(libc::SIGHUP, libc::SIG_IGN);
-                Ok(())
-            });
-        }
-        let server = Server::listening(serve);
+        let server = Server::listening(ignoring(libc::SIGHUP, serve));
 
         assert_eq!(server.get("/"), (200, b"survived\n".to_vec()));
         server.stop();
@@ -1934,6 +2057,82 @@ fn serve_logs_a_request_after_its_call_tree() {
     server.stop();
 }
 
+/// A page that fails without a word to its visitor names the reason in the log.
+#[test]
+fn serve_logs_what_php_reports() {
+    let fixture = Fixture::new();
+    fixture.write_failing_page();
+    let server = Server::start(&fixture);
+    assert_eq!(server.get("/fail.php?token=secret"), (500, Vec::new()));
+
+    let events = server.logged_request();
+    let [noted, failed, completed] = &events[..] else {
+        panic!("expected two messages and a request: {events:?}");
+    };
+
+    for (event, level) in [(noted, "INFO"), (failed, "ERROR")] {
+        assert_eq!(event["target"], "ripht::php");
+        assert_eq!(event["event"], "php.message");
+        assert_eq!(event["level"], level, "{event}");
+        assert_eq!(event["request_id"], completed["request_id"]);
+        assert_eq!(event["path"], "/fail.php");
+    }
+    assert_eq!(noted["message"], "looking for paper");
+    let reason = failed["message"].as_str().expect("message");
+    assert!(
+        reason.contains("Uncaught RuntimeException: no paper in ")
+            && reason.contains("/public/fail.php:")
+            && reason.contains("\nStack trace:\n#0 {main}\n"),
+        "{reason}"
+    );
+
+    server.stop();
+}
+
+#[test]
+fn serve_hides_php_messages_when_asked() {
+    let fixture = Fixture::new();
+    fixture.write_failing_page();
+    let server = Server::start_with(&fixture, &["--log-level", "info,ripht::php=off"]);
+    assert_eq!(server.get("/fail.php").0, 500);
+
+    let events = server.logged_request();
+    assert_eq!(events.len(), 1, "{events:?}");
+
+    server.stop();
+}
+
+/// The log holds the first and the last messages of a page that never stops
+/// logging, and says how many are missing.
+#[test]
+fn serve_limits_the_messages_of_one_request() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.app.join("public/loop.php"),
+        "<?php for ($i = 1; $i <= 5_000; $i++) { error_log(\"{$i} \" . str_repeat('x', 1_000)); }
+error_log(str_repeat('é', 100_000)); echo 'done';",
+    )
+    .expect("write loop.php");
+    let server = Server::start(&fixture);
+    assert_eq!(server.get("/loop.php"), (200, b"done".to_vec()));
+
+    let events = server.logged_request();
+    let [messages @ .., left_out, _completed] = &events[..] else {
+        panic!("{events:?}");
+    };
+    let text = |index: usize| messages[index]["message"].as_str().expect("message");
+
+    assert_eq!(messages.len(), 1_000);
+    assert!(text(499).starts_with("500 x"));
+    assert!(text(500).starts_with("4502 x"));
+    assert!(text(999).len() <= 16 * 1024 && text(999).ends_with("é…"));
+    assert_eq!(left_out["event"], "php.messages_left_out");
+    assert_eq!(left_out["level"], "WARN");
+    assert_eq!(left_out["left_out"], 4_001);
+
+    server.stop();
+}
+
 /// With a stderr nobody reads, every page answers and a crashed worker is
 /// replaced. Once the log is read again it says how many lines are missing.
 #[test]
@@ -2104,6 +2303,85 @@ fn serve_refuses_an_ini_entry_php_does_not_know_or_cannot_read() {
     let server = Server::start_with(&fixture, &["-d", "user_agent='/logs/a~1'"]);
     assert_eq!(server.get("/?case=ini"), (200, b"64M|3000".to_vec()));
     server.stop();
+}
+
+/// php-src gives `cli` other standard streams and another OPcache switch.
+#[test]
+fn serve_runs_php_as_the_embed_sapi() {
+    let fixture = Fixture::new();
+    fs::write(fixture.app.join("public/index.php"), "<?php echo PHP_SAPI;")
+        .expect("write index.php");
+
+    let server = Server::start(&fixture);
+    assert_eq!(server.get("/"), (200, b"embed".to_vec()));
+    server.stop();
+}
+
+/// PHP reads `extension` and `zend_extension` as it starts and registers neither
+/// as a setting.
+#[test]
+fn serve_loads_the_extensions_its_settings_name() {
+    let fixture = Fixture::new();
+    let shared = support::compile_extension("ripht_dl_probe", fixture.temp.path());
+    let zend = support::compile_extension("ripht_zend_probe", fixture.temp.path());
+    fs::write(
+        fixture.app.join("ripht.toml"),
+        format!("[php.ini]\nextension = \"{}\"\n", shared.display()),
+    )
+    .expect("write ripht.toml");
+    fs::write(
+        fixture.app.join("public/index.php"),
+        "<?php echo json_encode([ripht_dl_probe(), in_array('Ripht Zend Probe', get_loaded_extensions(true), true)]);",
+    )
+    .expect("write index.php");
+
+    let server = Server::start_with(
+        &fixture,
+        &["-d", &format!("zend_extension={}", zend.display())],
+    );
+    assert_eq!(server.get("/"), (200, b"[true,true]".to_vec()));
+    server.stop();
+}
+
+/// An extension PHP cannot load leaves the server running, and PHP's reason is in
+/// the log.
+#[test]
+fn serve_logs_why_php_does_not_load_an_extension() {
+    let fixture = Fixture::new();
+    let missing = fixture.temp.path().join("missing.so");
+    let missing = missing.display();
+    let other = support::compile_extension("ripht_other_php_probe", fixture.temp.path());
+
+    for (define, reason) in [
+        (
+            format!("extension={missing}"),
+            format!("PHP Warning:  PHP Startup: Unable to load dynamic library '{missing}'"),
+        ),
+        (
+            format!("zend_extension={missing}"),
+            format!("Failed loading {missing}:"),
+        ),
+        (
+            format!("extension={}", other.display()),
+            "PHP Warning:  PHP Startup: ripht_other_php_probe: Unable to initialize module\nModule compiled with module API=20230831\n".to_owned(),
+        ),
+    ] {
+        let server = Server::spawn(Server::command(&fixture, &["-d", &define]));
+        let deadline = Instant::now() + READY_BOUND;
+        let mut log = String::new();
+        while !log.contains("\"server.ready\"") {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = server
+                .stderr
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("ripht serve does not listen: {log}"));
+            log += &line;
+            log.push('\n');
+        }
+
+        assert!(log.contains(&reason), "{define}: {log}");
+        server.stop();
+    }
 }
 
 /// `php -d` puts a value in quotes unless it starts with a letter, a digit or a

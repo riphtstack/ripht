@@ -800,9 +800,7 @@ fn php_build_worker_config(
     php_binary: Option<&Path>,
     php_ini: &[PhpIniEntry],
 ) -> Result<ripht_php_sapi::SapiConfig, ApplicationWorkerBootstrapError> {
-    // Explicit: served requests rely on embed's stdio duplicates and `opcache.enable`; a changed default must not reach serving.
     let mut config = serving_sapi_config()
-        .sapi_name("embed")
         .function_tracing(settings.function_tracing)
         .server_environment(settings.app_server)
         .ini_default("extension_dir", extension_dir(root)?);
@@ -1056,6 +1054,10 @@ impl RuntimeAdapter<DynamicRequest> for DevelopmentPhpAdapter {
         project_request(request).map_err(Into::into)
     }
 
+    fn reports_messages(&self) -> bool {
+        true
+    }
+
     fn emit(&mut self, event: &PhpResponseEvent) -> Result<(), RuntimeError> {
         if let PhpResponseEvent::RequestDone { report, .. } = event {
             let time = ripht_host::php_log_time();
@@ -1064,6 +1066,15 @@ impl RuntimeAdapter<DynamicRequest> for DevelopmentPhpAdapter {
                 let _ = std::io::Write::write_fmt(
                     &mut stderr,
                     format_args!("[{time}] {}\n", message.message),
+                );
+            }
+            if report.messages_left_out > 0 {
+                let _ = std::io::Write::write_fmt(
+                    &mut stderr,
+                    format_args!(
+                        "[{time}] {} messages between the first and the last ones are left out\n",
+                        report.messages_left_out
+                    ),
                 );
             }
         }

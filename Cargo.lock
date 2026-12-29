@@ -2609,6 +2609,7 @@ dependencies = [
  "ripht",
  "serde_json",
  "tempfile",
+ "tracing-subscriber",
 ]
 
 [[package]]

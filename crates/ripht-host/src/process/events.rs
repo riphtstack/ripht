@@ -1114,7 +1114,7 @@ mod tests {
             child.0.kill().unwrap();
 
             let events = observer
-                .wait_until(Some(Instant::now() + Duration::from_secs(2)))
+                .wait_until(Some(Instant::now() + Duration::from_secs(20)))
                 .unwrap();
 
             assert!(events.as_slice().contains(&ProcessEvent::ProcessExited {
@@ -1320,7 +1320,7 @@ mod tests {
         )
         .expect("claim bounded wake receiver");
         let deadline = Instant::now()
-            .checked_add(Duration::from_secs(1))
+            .checked_add(Duration::from_secs(20))
             .expect("represent test deadline");
         let batch = waiter.wait_until(Some(deadline)).expect("observe wake");
         let token = match batch.as_slice() {

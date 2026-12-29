@@ -196,13 +196,21 @@ fn a_signal_gives_the_terminal_back() {
 }
 
 /// A signal ends the call PHP waits in, so PHP ends while the signal does its own part.
+/// The status is the signal's, never the script's.
 #[test]
 fn a_signal_during_a_wait_gives_the_terminal_back() {
-    for wait in ["sleep", "stream_select", "usleep"].repeat(8) {
-        let screen = signal_while_drawing(libc::SIGTERM, END_WITH_CONSOLE, &[wait]);
+    for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+        for wait in ["sleep", "stream_select", "usleep"].repeat(8) {
+            let screen = signal_while_drawing(signal, END_WITH_CONSOLE, &[wait]);
 
-        assert_eq!(screen.status, 143, "{wait}: {:?}", screen.output);
-        assert_restored(&screen);
+            assert_eq!(
+                screen.status,
+                128 + signal,
+                "{signal} in {wait}: {:?}",
+                screen.output
+            );
+            assert_restored(&screen);
+        }
     }
 }
 

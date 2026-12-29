@@ -16,10 +16,25 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::ExecutionError;
 
-/// `path` as PHP can open it. PHP on Windows refuses a path with a `?`, so
-/// `\\?\C:\app` becomes `C:\app` and `\\?\UNC\server\share` becomes
-/// `\\server\share`; every other path stays as it is.
-#[doc(hidden)]
+/// `path` as PHP can open it.
+///
+/// PHP on Windows refuses a path with a `?`, which
+/// [`canonicalize`](std::fs::canonicalize) returns there: `\\?\C:\app` becomes
+/// `C:\app` and `\\?\UNC\server\share` becomes `\\server\share`. Every other
+/// path stays as it is.
+///
+/// Use it for each path that a program for Windows gives to PHP, such as in an
+/// ini entry or an argument.
+///
+/// ```
+/// use ripht_php_sapi::php_path;
+///
+/// let app = std::env::current_dir()?.canonicalize()?;
+/// let entry = format!("include_path=\"{}\"", php_path(&app).display());
+///
+/// assert!(!entry.contains('?'));
+/// # Ok::<(), std::io::Error>(())
+/// ```
 pub fn php_path(path: &Path) -> Cow<'_, Path> {
     #[cfg(windows)]
     {

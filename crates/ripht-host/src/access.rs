@@ -12,8 +12,9 @@ use std::time::Instant;
 
 use crate::host::PendingRecord;
 use crate::{
-    FactPublisher, HostFact, PhpAbortReason, PhpExecutionReport, PhpResponseEvent, PhpTrace,
-    RequestCompletion, RequestId, RequestOutcome, RequestRoute, RequestTrace, RuntimeError,
+    FactPublisher, HostFact, PhpAbortReason, PhpExecutionReport, PhpMessageLevel, PhpResponseEvent,
+    PhpTrace, RequestCompletion, RequestId, RequestOutcome, RequestRoute, RequestTrace,
+    RuntimeError,
 };
 use axum::body::Body;
 use axum::http::StatusCode;
@@ -69,6 +70,7 @@ struct AccessState {
     dispatch_terminal: AtomicBool,
     response_finalized: AtomicBool,
     php: Mutex<Option<PhpExecutionReport>>,
+    adapter_reports_messages: AtomicBool,
     /// The request's call tree, when the worker recorded one. Held beside the
     /// PHP fields so it is emitted with the same correlation id as the access
     /// event rather than through a channel of its own.
@@ -131,6 +133,12 @@ impl AccessState {
 
         let completion = self.completion();
 
+        if let Some(report) = &completion.php
+            && !self.adapter_reports_messages.load(Ordering::Acquire)
+        {
+            self.log_messages(report);
+        }
+
         // Published before completion so one subscriber can correlate and
         // render the tree without a second request-observation path.
         if let Some(trace) = lock(&self.trace).take() {
@@ -143,6 +151,47 @@ impl AccessState {
         }
 
         let _outcome = self.facts.publish(HostFact::RequestCompleted(completion));
+    }
+
+    /// Logs what PHP reported while it ran the request, one event a message.
+    fn log_messages(&self, report: &PhpExecutionReport) {
+        for message in &report.messages {
+            macro_rules! log {
+                ($level:ident) => {
+                    tracing::event!(
+                        target: "ripht::php",
+                        tracing::Level::$level,
+                        event = "php.message",
+                        request_id = self.request_id.get(),
+                        path = self.path,
+                        "{}",
+                        safe_message(&message.message)
+                    )
+                };
+            }
+
+            match message.level {
+                PhpMessageLevel::Emergency
+                | PhpMessageLevel::Alert
+                | PhpMessageLevel::Critical
+                | PhpMessageLevel::Error => log!(ERROR),
+                PhpMessageLevel::Warning => log!(WARN),
+                PhpMessageLevel::Notice | PhpMessageLevel::Info => log!(INFO),
+                PhpMessageLevel::Debug => log!(DEBUG),
+            }
+        }
+
+        if report.messages_left_out > 0 {
+            tracing::warn!(
+                target: "ripht::php",
+                event = "php.messages_left_out",
+                request_id = self.request_id.get(),
+                path = self.path,
+                left_out = report.messages_left_out,
+                "{} messages between the first and the last ones are left out",
+                report.messages_left_out
+            );
+        }
     }
 }
 
@@ -194,6 +243,7 @@ impl AccessObserver {
             dispatch_terminal: AtomicBool::new(false),
             response_finalized: AtomicBool::new(false),
             php: Mutex::new(None),
+            adapter_reports_messages: AtomicBool::new(false),
             trace: Mutex::new(None),
             failure: Mutex::new(None),
             facts,
@@ -204,6 +254,13 @@ impl AccessObserver {
 
     pub(crate) fn request_id(&self) -> RequestId {
         self.0.request_id
+    }
+
+    /// The request's adapter reports PHP's messages, so the log does not.
+    pub(crate) fn leave_messages_to_adapter(&self) {
+        self.0
+            .adapter_reports_messages
+            .store(true, Ordering::Release);
     }
 
     pub(crate) fn set_route(&self, route: RequestRoute) {
@@ -446,6 +503,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// `message` without the control characters a terminal acts on. Its lines and
+/// tabs stay.
+fn safe_message(message: &str) -> String {
+    message.replace("\r\n", "\n").replace(
+        |c: char| c.is_control() && c != '\n' && c != '\t',
+        "\u{fffd}",
+    )
+}
+
 fn safe_path(path: &str) -> String {
     let path = path.split_once('?').map_or(path, |(path, _)| path);
     let path = path.split_once('#').map_or(path, |(path, _)| path);
@@ -472,11 +538,13 @@ mod tests {
 
     use axum::http::Request;
     use http_body_util::BodyExt;
+    use ripht_php_protocol::WorkerExecutionReport;
+    use tracing_subscriber::layer::SubscriberExt;
 
     use crate::host::{Drain, MaintenanceWake};
+    use crate::logged_events::LoggedEvents;
     use crate::{
-        FactReceiveError, FactSubscriber, PhpExecutionMessage, PhpMessageLevel, PhpTraceNode,
-        fact_channel,
+        FactReceiveError, FactSubscriber, PhpExecutionMessage, PhpTraceNode, fact_channel,
     };
 
     use super::*;
@@ -667,6 +735,7 @@ mod tests {
                     post_finish_duration_ns: None,
                     abort_reason: Some(PhpAbortReason::ClientClosed),
                     messages: Vec::new(),
+                    messages_left_out: 0,
                 },
             });
             drop(observer);
@@ -738,6 +807,7 @@ mod tests {
                 post_finish_duration_ns: None,
                 abort_reason: Some(PhpAbortReason::SinkFailure),
                 messages: Vec::new(),
+                messages_left_out: 0,
             },
         });
         observer.mark_php_terminal();
@@ -763,6 +833,7 @@ mod tests {
                 post_finish_duration_ns: None,
                 abort_reason: Some(PhpAbortReason::ClientClosed),
                 messages: Vec::new(),
+                messages_left_out: 0,
             },
         });
 
@@ -815,6 +886,7 @@ mod tests {
                     level: PhpMessageLevel::Warning,
                     message: "Undefined variable $name".to_string(),
                 }],
+                messages_left_out: 0,
             },
         });
         observer.mark_php_terminal();
@@ -825,6 +897,97 @@ mod tests {
         assert!(php.succeeded);
         assert_eq!(php.post_finish_duration_ns, Some(2_500));
         assert_eq!(php.messages[0].message, "Undefined variable $name");
+    }
+
+    #[test]
+    fn a_finished_request_logs_each_message_of_php() {
+        let levels = [
+            (PhpMessageLevel::Emergency, "ERROR"),
+            (PhpMessageLevel::Alert, "ERROR"),
+            (PhpMessageLevel::Critical, "ERROR"),
+            (PhpMessageLevel::Error, "ERROR"),
+            (PhpMessageLevel::Warning, "WARN"),
+            (PhpMessageLevel::Notice, "INFO"),
+            (PhpMessageLevel::Info, "INFO"),
+            (PhpMessageLevel::Debug, "DEBUG"),
+        ];
+
+        let logged = logged_messages(levels.map(|(level, _)| (level, "no paper")), 7, |_| {});
+
+        let mut expected = levels
+            .map(|(_, level)| {
+                format!("{level} ripht::php no paper event=php.message request_id=21 path=/print")
+            })
+            .to_vec();
+        expected.push(
+            "WARN ripht::php 7 messages between the first and the last ones are left out \
+             event=php.messages_left_out request_id=21 path=/print left_out=7"
+                .to_string(),
+        );
+        assert_eq!(logged, expected);
+    }
+
+    #[test]
+    fn a_logged_message_keeps_its_lines_but_controls_no_terminal() {
+        let logged = logged_messages(
+            [(
+                PhpMessageLevel::Notice,
+                "\u{1b}[2J\u{9b}1mone\r\n\ttwo\rthree\u{7}\u{0}",
+            )],
+            0,
+            |_| {},
+        );
+
+        assert_eq!(
+            logged,
+            [
+                "INFO ripht::php \u{fffd}[2J\u{fffd}1mone\n\ttwo\u{fffd}three\u{fffd}\u{fffd} \
+                 event=php.message request_id=21 path=/print"
+            ]
+        );
+    }
+
+    #[test]
+    fn messages_an_adapter_reports_are_not_logged() {
+        let logged = logged_messages(
+            [(PhpMessageLevel::Error, "no paper")],
+            7,
+            AccessObserver::leave_messages_to_adapter,
+        );
+
+        assert!(logged.is_empty(), "{logged:?}");
+    }
+
+    /// What `GET /print?token=secret` logs once PHP sent `messages`.
+    fn logged_messages(
+        messages: impl IntoIterator<Item = (PhpMessageLevel, &'static str)>,
+        messages_left_out: u64,
+        prepare: impl FnOnce(&AccessObserver),
+    ) -> Vec<String> {
+        let logged = LoggedEvents::default();
+        let _subscriber =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(logged.clone()));
+        let (observer, mut facts) = observer(request_id(21), "GET", "/print?token=secret");
+        observer.set_route(RequestRoute::FrontController);
+        observer.set_status(200);
+        prepare(&observer);
+        observer.observe_php_event(&PhpResponseEvent::RequestDone {
+            report: PhpExecutionReport {
+                messages: messages
+                    .into_iter()
+                    .map(|(level, message)| PhpExecutionMessage {
+                        level,
+                        message: message.to_string(),
+                    })
+                    .collect(),
+                messages_left_out,
+                ..PhpExecutionReport::from_wire(&WorkerExecutionReport::success(200))
+            },
+        });
+        observer.mark_php_terminal();
+        capture_completion(&observer, &mut facts);
+
+        logged.lines()
     }
 
     #[test]
@@ -852,6 +1015,7 @@ mod tests {
                 post_finish_duration_ns: None,
                 abort_reason: None,
                 messages: Vec::new(),
+                messages_left_out: 0,
             },
         });
         observer.mark_php_terminal();

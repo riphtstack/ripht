@@ -8,6 +8,8 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
+#[cfg(unix)]
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -86,6 +88,32 @@ fn a_php_child_prints_the_receipt() -> Outcome {
 }
 
 #[test]
+fn a_page_that_fails_is_logged_and_hides_the_reason() -> Outcome {
+    let tally = Tally::install()?;
+    let log = tally.cache.path().join("log");
+    let server = tally.serve_logging_to(fs::File::create(&log)?.into())?;
+
+    let mut response = String::new();
+    server
+        .request("/invoices/1000")?
+        .read_to_string(&mut response)?;
+
+    assert!(response.starts_with("HTTP/1.0 500 "), "{response}");
+    assert!(
+        response.ends_with("\r\n\r\nThis page failed. Please try again later.\n"),
+        "{response}"
+    );
+    wait_until("the error is logged", || {
+        Ok(fs::read_to_string(&log)?.contains("There is no invoice 1000."))
+    })?;
+    drop(server);
+    let log = fs::read_to_string(log)?;
+    assert_eq!(log.matches("There is no invoice 1000.").count(), 1, "{log}");
+    assert!(log.contains("Invoice.php"), "{log}");
+    Ok(())
+}
+
+#[test]
 fn a_killed_worker_is_replaced() -> Outcome {
     let tally = Tally::install()?;
     let server = tally.serve()?;
@@ -157,25 +185,10 @@ fn sigterm_lets_a_page_finish() -> Outcome {
 #[cfg(unix)]
 #[test]
 fn a_closed_terminal_ends_every_process() -> Outcome {
-    use std::os::unix::process::CommandExt;
-
     let tally = Tally::install()?;
     let (window, terminal) = open_terminal()?;
-    let mut command = tally.command();
-    command
-        .stdin(terminal.try_clone()?)
-        .stdout(terminal.try_clone()?)
-        .stderr(terminal);
-    // SAFETY: the closure makes only async-signal-safe system calls.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let mut server = Server::start(command)?;
+    let window = show(window);
+    let mut server = tally.serve_on(terminal)?;
     let workers = server.workers()?;
 
     drop(window);
@@ -186,6 +199,18 @@ fn a_closed_terminal_ends_every_process() -> Outcome {
     }
     TcpListener::bind(server.address)?;
     Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_terminal_can_close_with_unread_lines() -> Outcome {
+    let tally = Tally::install()?;
+    let (window, terminal) = open_terminal()?;
+    let mut server = tally.serve_on(terminal)?;
+
+    drop(window);
+
+    server.assert_ended()
 }
 
 /// The executable in a directory of its own, with an empty cache.
@@ -232,6 +257,25 @@ impl Tally {
         command.stderr(log);
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        Server::start(command)
+    }
+
+    #[cfg(unix)]
+    fn serve_on(&self, terminal: fs::File) -> Outcome<Server> {
+        let mut command = self.command();
+        command
+            .stdin(terminal.try_clone()?)
+            .stdout(terminal.try_clone()?)
+            .stderr(terminal);
+        // SAFETY: the closure makes only async-signal-safe system calls.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut command, || {
+                if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         Server::start(command)
     }
 }
@@ -349,9 +393,11 @@ fn open_terminal() -> Outcome<(fs::File, fs::File)> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
 
-    let mut terminal = fs::File::options();
-    terminal.read(true).write(true).custom_flags(libc::O_NOCTTY);
-    let window = terminal.open("/dev/ptmx")?;
+    let window = fs::File::options()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
+        .open("/dev/ptmx")?;
     let descriptor = window.as_raw_fd();
     // SAFETY: the descriptor is open, and the name `ptsname` returns is copied
     // before anything else asks for one.
@@ -365,8 +411,26 @@ fn open_terminal() -> Outcome<(fs::File, fs::File)> {
         }
         CStr::from_ptr(name).to_owned()
     };
-    let programs = terminal.open(OsStr::from_bytes(name.to_bytes()))?;
+    let programs = fs::File::options()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open(OsStr::from_bytes(name.to_bytes()))?;
     Ok((window, programs))
+}
+
+/// Reads what is written to `window` until the returned value is dropped, which
+/// closes it.
+#[cfg(unix)]
+fn show(mut window: fs::File) -> mpsc::Sender<()> {
+    let (close, closed) = mpsc::channel();
+    thread::spawn(move || {
+        let mut shown = Vec::new();
+        while closed.recv_timeout(Duration::from_millis(10)) == Err(RecvTimeoutError::Timeout) {
+            let _ = window.read_to_end(&mut shown);
+        }
+    });
+    close
 }
 
 #[cfg(windows)]
