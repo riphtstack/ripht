@@ -93,6 +93,7 @@ impl WorkerApplicationStdout {
                 install_worker_application_stdout(source)?;
                 descriptors.close_on_exec_above(WORKER_APPLICATION_STDOUT_FD);
                 restore_ignored_hangup();
+                restore_open_file_limit();
                 Ok(())
             });
         }

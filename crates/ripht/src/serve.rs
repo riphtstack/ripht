@@ -300,9 +300,9 @@ impl PhpBuildServer {
         self
     }
 
-    /// Closes a client connection when a write, flush, or shutdown stays stuck
-    /// for `timeout` without completing, overriding `[serve] write_timeout`
-    /// from the application plan (off by default).
+    /// Closes a client connection that takes no bytes of its answers for
+    /// `timeout`, overriding `[serve] write_timeout` from the application plan
+    /// (default: 60 seconds).
     ///
     /// See [`AppServer::write_timeout`] for completion semantics and HTTP/2
     /// behavior.

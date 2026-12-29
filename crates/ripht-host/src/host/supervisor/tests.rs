@@ -19,8 +19,8 @@ use super::{
 use crate::access::ObserverLease;
 use crate::host::slot::{SlotCommand, SlotEvent};
 use crate::host::{
-    AdmissionCapacity, AdmissionCommand, BackgroundFailures, HostRequestPort, MaintenanceWake,
-    ShutdownCompletion, ShutdownOutcome, Work,
+    AdmissionCapacity, AdmissionCommand, BackgroundFailures, Drain, HostRequestPort,
+    MaintenanceWake, ShutdownCompletion, ShutdownOutcome, Work,
 };
 use crate::host_call::HostCalls;
 use crate::pool::{CompletionAction, ExitAction, Job, Lease, WorkerPool, WorkerStopReason};
@@ -383,6 +383,7 @@ fn deadline_runtime(
         background_failures,
         snapshot_origin: test_snapshot_origin(),
         streams: test_streams(),
+        drain: Drain::new(MaintenanceWake::channel().0),
         capacity: AdmissionCapacity::new(1),
         slots: BTreeMap::new(),
         trace_configurators: BTreeMap::new(),
@@ -659,6 +660,7 @@ async fn startup_error_is_prompt_while_supervisor_retains_cleanup_ownership() {
         background_failures: test_background_failures(),
         snapshot_origin: test_snapshot_origin(),
         streams: test_streams(),
+        drain: Drain::new(MaintenanceWake::channel().0),
     };
     let task = tokio::spawn(supervisor.launch(None));
 
@@ -728,6 +730,7 @@ async fn dropped_ready_receiver_uses_runtime_transition_and_reaps_with_channels_
         background_failures: test_background_failures(),
         snapshot_origin: test_snapshot_origin(),
         streams: test_streams(),
+        drain: Drain::new(MaintenanceWake::channel().0),
     };
     let task = tokio::spawn(supervisor.launch_slot_runtime(BTreeMap::from([(0, child)])));
 

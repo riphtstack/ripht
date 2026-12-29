@@ -9,8 +9,9 @@
 //!   ([`HostRouterConfig`]),
 //! - optional Rust routes mounted beside PHP ([`RouteMount`]), custom axum
 //!   layers ([`ServerBuilder::router_transform`]), shared-state [`HostCalls`],
-//!   function tracing ([`TracePatterns`], [`TraceSample`]), and stalled-write
-//!   timeouts ([`ServerBuilder::write_timeout`]).
+//!   function tracing ([`TracePatterns`], [`TraceSample`]), and the limits of
+//!   client connections ([`ServerBuilder::connection_idle_timeout`],
+//!   [`ServerBuilder::write_timeout`]).
 //!
 //! Calling [`ServerBuilder::start`] returns a [`RunningServer`] that exposes
 //! the bound address, [`HostControl`], [`StreamHub`](crate::StreamHub), and
@@ -22,6 +23,7 @@ use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
@@ -35,7 +37,7 @@ use axum::{
     routing::get_service,
 };
 use serde::Serialize;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinError, JoinHandle};
 use tower::Service;
 
@@ -43,14 +45,17 @@ use crate::FrameBytes;
 use crate::host::{ListenerStopReason, startup_canceled};
 use crate::mount::{ensure_valid_mounts, panic_message};
 use crate::php_service::{PhpPool, drop_shutdown};
-use crate::runtime::{serve_tcp, serve_with_acceptor};
-use crate::write_deadline::ensure_valid_write_timeout;
+use crate::runtime::{ConnectionLimits, serve_connections};
 use crate::{
     DynamicRequest, FactSubscriber, HostCalls, HostControl, HostRouterConfig, HostRuntime,
     RouteMount, RouteMountError, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownOutcome,
     ShutdownRequest, TracePatterns, TraceSample, WorkerCommand, host_router,
 };
 use crate::{ListenerSource, TransportAcceptor};
+
+/// How long a stopped server waits for the access records of the requests it
+/// ended.
+const LAST_RECORDS: Duration = Duration::from_secs(1);
 
 type RouterTransform = Box<dyn FnOnce(Router) -> Router + Send + 'static>;
 
@@ -118,9 +123,9 @@ impl Drop for ListenerCompletion {
     }
 }
 
-fn spawn_listener<F>(future: F) -> (JoinHandle<Result<(), RuntimeError>>, ListenerAuthority)
+fn spawn_listener<F>(future: F) -> (JoinHandle<()>, ListenerAuthority)
 where
-    F: Future<Output = Result<(), RuntimeError>> + Send + 'static,
+    F: Future<Output = ()> + Send + 'static,
 {
     let (finished, finished_receiver) = watch::channel(false);
     let task = tokio::spawn(async move {
@@ -138,12 +143,16 @@ where
 /// Builder for a complete HTTP + PHP server ([`Self::start`]) or a standalone
 /// PHP worker pool for your own axum server ([`Self::start_pool`]).
 ///
-/// Validates route mounts, router transforms, and write timeouts *before*
+/// Validates route mounts, router transforms, and connection limits *before*
 /// binding any socket or spawning any PHP worker process.
 #[must_use]
-pub struct ServerBuilder<I, F, A> {
-    listener: Option<ListenerSource>,
-    acceptor: Option<TransportAcceptor>,
+pub struct ServerBuilder<I, F, A, L = ()> {
+    listener: L,
+    php: PhpSetup<I, F, A>,
+}
+
+/// What a server and a pool have in common.
+struct PhpSetup<I, F, A> {
     pool: crate::PoolConfig,
     commands: Vec<WorkerCommand>,
     init: I,
@@ -155,8 +164,17 @@ pub struct ServerBuilder<I, F, A> {
     mounts: Vec<RouteMount>,
     host_calls: HostCalls,
     router_transform: Option<RouterTransform>,
-    write_timeout: Option<Duration>,
     _adapter: PhantomData<fn() -> A>,
+}
+
+/// The listener of a [`ServerBuilder`] and what its client connections may do.
+///
+/// A builder without one starts a pool, which has no connections of its own.
+pub struct ServerListener {
+    source: ListenerSource,
+    acceptor: Option<TransportAcceptor>,
+    limits: ConnectionLimits,
+    max_connections: Option<NonZeroUsize>,
 }
 
 impl<I, F, A> ServerBuilder<I, F, A>
@@ -178,7 +196,7 @@ where
         resolver: ServeResolver,
         adapter_factory: F,
         router: HostRouterConfig,
-    ) -> Self {
+    ) -> ServerBuilder<I, F, A, ServerListener> {
         Self::unbound(pool, commands, init, resolver, adapter_factory, router).bind(address)
     }
 
@@ -186,7 +204,7 @@ where
     ///
     /// Finish with [`Self::start_pool`] to embed [`PhpService`](crate::PhpService)
     /// inside an existing axum or Tower server, or attach a listener with
-    /// [`Self::bind`] / [`Self::listener`] and call [`Self::start`].
+    /// [`Self::bind`] / [`Self::listener`] and call [`ServerBuilder::start`].
     pub fn unbound(
         pool: crate::PoolConfig,
         commands: Vec<WorkerCommand>,
@@ -196,127 +214,151 @@ where
         router: HostRouterConfig,
     ) -> Self {
         Self {
-            listener: None,
-            acceptor: None,
-            pool,
-            commands,
-            init,
-            resolver,
-            adapter_factory,
-            router,
-            trace_selection: None,
-            trace_sample: TraceSample::default(),
-            mounts: Vec::new(),
-            host_calls: HostCalls::default(),
-            router_transform: None,
-            write_timeout: None,
-            _adapter: PhantomData,
+            listener: (),
+            php: PhpSetup {
+                pool,
+                commands,
+                init,
+                resolver,
+                adapter_factory,
+                router,
+                trace_selection: None,
+                trace_sample: TraceSample::default(),
+                mounts: Vec::new(),
+                host_calls: HostCalls::default(),
+                router_transform: None,
+                _adapter: PhantomData,
+            },
         }
     }
 
-    /// Sets the TCP address to bind when [`Self::start`] runs.
-    pub fn bind(self, address: SocketAddr) -> Self {
+    /// Sets the TCP address to bind when [`ServerBuilder::start`] runs.
+    pub fn bind(self, address: SocketAddr) -> ServerBuilder<I, F, A, ServerListener> {
         self.listener(address)
     }
 
     /// Supplies either a TCP address to bind or a listener socket you already
     /// bound (such as port `0` or a systemd-inherited socket).
-    pub fn listener(mut self, listener: impl Into<ListenerSource>) -> Self {
-        self.listener = Some(listener.into());
-        self
+    pub fn listener(
+        self,
+        listener: impl Into<ListenerSource>,
+    ) -> ServerBuilder<I, F, A, ServerListener> {
+        ServerBuilder {
+            listener: ServerListener {
+                source: listener.into(),
+                acceptor: None,
+                limits: ConnectionLimits::default(),
+                max_connections: None,
+            },
+            php: self.php,
+        }
     }
 
+    /// Starts a PHP worker pool without binding an HTTP listener.
+    ///
+    /// The caller owns HTTP acceptance and requests pool shutdown when it
+    /// stops accepting requests. A pool has no connections of its own, so their
+    /// settings do not compile here:
+    ///
+    /// ```compile_fail
+    /// # use std::num::NonZeroUsize;
+    /// # use ripht_host::{DynamicRequest, RuntimeAdapter, ServerBuilder};
+    /// # async fn start<A>(pool: ServerBuilder<(), fn() -> A, A>)
+    /// # where A: RuntimeAdapter<DynamicRequest, Payload = ()> + Send + 'static, A::Response: Send + 'static {
+    /// pool.max_connections(NonZeroUsize::MIN).start_pool().await;
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed route, worker startup, or trace-delivery failure.
+    pub async fn start_pool(mut self) -> Result<PhpPool, ServeError> {
+        let prepared = self.php.prepare_router()?;
+        let StartedRouter {
+            runtime,
+            router,
+            startup_facts,
+        } = self.php.start_router(prepared, None).await?;
+        Ok(PhpPool::new(runtime.control(), router, startup_facts))
+    }
+}
+
+impl<I, F, A> ServerBuilder<I, F, A, ServerListener>
+where
+    I: Clone + Serialize + Send + Sync + 'static,
+    F: Fn() -> A + Clone + Send + Sync + 'static,
+    A: RuntimeAdapter<DynamicRequest> + Send + 'static,
+    A::Payload: Serialize + Send + Sync + 'static,
+    A::Response: Send + 'static,
+{
     /// Wraps every accepted TCP connection with an [`Acceptor`](crate::Acceptor)
     /// (for example TLS termination with `tokio-rustls`) before serving HTTP.
     pub fn acceptor(mut self, acceptor: impl Into<TransportAcceptor>) -> Self {
-        self.acceptor = Some(acceptor.into());
+        self.listener.acceptor = Some(acceptor.into());
         self
     }
 
-    /// Closes a client connection when a write, flush, or socket shutdown
-    /// remains stuck for `timeout` without completing (disabled by default).
+    /// Closes a client connection that takes no bytes of its answers for
+    /// `timeout` (default: 60 seconds).
     ///
-    /// Useful for reclaiming sockets and [`HeldStreams`](crate::HeldStreams)
-    /// slots from clients that stop reading without closing TCP. Any completed
-    /// write resets the timer, and idle connections with nothing to write are
-    /// never closed.
+    /// Frees the sockets and [`HeldStreams`](crate::HeldStreams) slots of
+    /// clients that stop reading without closing TCP. Every completed write
+    /// starts the time anew, and a request that waits for PHP, such as a quiet
+    /// event stream, is never closed.
     ///
-    /// - Writes only stall after the client's and kernel's socket buffers fill;
-    ///   clients reading slower than roughly one socket buffer per `timeout`
-    ///   are also closed.
+    /// - A write only waits once the client's and the kernel's socket buffers
+    ///   are full; a client that reads less than roughly one socket buffer per
+    ///   `timeout` is closed too.
     /// - With a TLS [`Self::acceptor`], a write counts as done when the TLS
     ///   stream accepts the bytes, and a TLS flush still sending after
     ///   `timeout` is closed too.
-    /// - An HTTP/2 connection closes along with all of its streams; streams
-    ///   paused by HTTP/2 flow control have no write pending on the socket and
-    ///   are not closed by this timer.
-    /// - Each timeout logs once at `info` with `event = "connection.write_timeout"`.
+    /// - An HTTP/2 connection closes with all of its streams, once every open
+    ///   one waits for the client to make room. A client that reads one stream
+    ///   keeps the others, and so does an open WebSocket.
+    /// - Each close logs once at `info` with `event = "connection.write_timeout"`.
     ///
     /// [`Self::start`] rejects a zero duration or clock overflow with
     /// [`ServeError::WriteTimeout`] before binding the listener.
     pub fn write_timeout(mut self, timeout: Duration) -> Self {
-        self.write_timeout = Some(timeout);
+        self.listener.limits.write_timeout = timeout;
         self
     }
 
-    /// Sets initial PHP function trace patterns before the server accepts its
-    /// first request.
+    /// Closes a client connection that has had no open request for `timeout`
+    /// (default: 75 seconds).
     ///
-    /// Patterns can later be changed live via
-    /// [`HostControl::set_trace_patterns`].
-    pub fn trace_patterns(mut self, patterns: TracePatterns) -> Self {
-        self.trace_selection = Some(patterns);
-
+    /// Covers a client that sends nothing, one that never completes a request's
+    /// headers, and a kept-alive connection between requests. An open request
+    /// or event stream is never idle, however long it takes. An HTTP/2
+    /// connection whose only open streams are WebSockets takes no more requests
+    /// and closes with the last of them.
+    ///
+    /// [`Self::start`] rejects a zero duration or clock overflow with
+    /// [`ServeError::ConnectionIdleTimeout`] before binding the listener.
+    pub fn connection_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.listener.limits.idle_timeout = timeout;
         self
     }
 
-    /// Chooses which requests traced workers record (every request by default).
+    /// Sets the maximum number of concurrent client connections, including held
+    /// streams. Defaults to `1024`, plus one slot for each held stream the
+    /// server allows ([`HeldStreams::max_streams`](crate::HeldStreams::max_streams)).
     ///
-    /// Unsampled requests run untraced on any available worker without waiting.
-    pub fn trace_sample(mut self, sample: TraceSample) -> Self {
-        self.trace_sample = sample;
-
-        self
-    }
-
-    /// Mounts a Rust axum [`RouteMount`] under its URL prefix beside PHP.
+    /// Counts connections still in their TLS handshake and ones upgraded to
+    /// another protocol. When all places are taken, the connection idle longest
+    /// is closed for the next client; while none is idle, new clients wait in
+    /// the operating system's queue.
     ///
-    /// May be called multiple times. [`Self::start`] and [`Self::start_pool`]
-    /// validate every mount before binding or starting workers, returning
-    /// [`ServeError::RouteMount`] if two prefixes overlap, if a prefix overlaps
-    /// [`HostRouterConfig::status_path`], or if axum rejects nesting. Mounts
-    /// are attached before [`Self::router_transform`] runs.
-    pub fn mount(mut self, mount: RouteMount) -> Self {
-        self.mounts.push(mount);
-
-        self
-    }
-
-    /// Registers async Rust [`HostCalls`] handlers callable from PHP scripts
-    /// running in any worker.
+    /// Logs once at `warn` with `event = "connection.limit_reached"` when the
+    /// places run out.
     ///
-    /// May be called multiple times; later handlers with the same name replace
-    /// earlier ones. Unregistered names fail in PHP with `unknown_call`.
-    pub fn host_calls(mut self, calls: HostCalls) -> Self {
-        self.host_calls.extend(calls);
-
-        self
-    }
-
-    /// Customizes the axum `Router` (adding routes or Tower middleware layers)
-    /// before the listener binds or PHP workers start.
-    ///
-    /// Only the last transformation is kept. The closure receives the router
-    /// with PHP as its fallback, the optional status route, and all
-    /// [`Self::mount`] routes already attached; middleware layers added here
-    /// wrap PHP responses too. If the closure panics (with unwinding enabled),
-    /// startup returns [`ServeError::RouterTransform`] before anything binds.
-    pub fn router_transform<R>(mut self, transform: R) -> Self
-    where
-        R: FnOnce(Router) -> Router + Send + 'static,
-    {
-        self.router_transform = Some(Box::new(transform));
-
+    /// On Unix, [`Self::start`] raises the process's soft limit of open files to
+    /// two for each connection plus 256, within its hard limit. If that is too
+    /// low, fewer connections are open at once, and one `warn` with
+    /// `event = "connection.limit_lowered"` says how many. PHP workers and other
+    /// programs the server starts get the limit from before.
+    pub fn max_connections(mut self, connections: NonZeroUsize) -> Self {
+        self.listener.max_connections = Some(connections);
         self
     }
 
@@ -349,7 +391,7 @@ where
     /// # Errors
     ///
     /// Returns the same failures as [`Self::start`] and
-    /// [`RuntimeError::StartupInterrupted`] when cancelled.
+    /// [`RuntimeError::StartupInterrupted`] when canceled.
     #[doc(hidden)]
     pub async fn start_with_cancellation(
         self,
@@ -359,22 +401,31 @@ where
     }
 
     async fn start_inner(
-        mut self,
+        self,
         cancellation: Option<watch::Receiver<bool>>,
     ) -> Result<RunningServer, ServeError> {
-        let prepared = self.prepare_router()?;
-        let listener_source = self.listener.take().ok_or(ServeError::ListenerRequired)?;
-        let write_timeout = self.write_timeout;
-        if let Some(timeout) = write_timeout {
-            ensure_valid_write_timeout(timeout)?;
-        }
-        let (listener, local_address) = listener_source.open().await?;
-        let acceptor = self.acceptor.take();
+        let Self { listener, mut php } = self;
+        let prepared = php.prepare_router()?;
+        let mut limits = listener.limits;
+
+        limits.ensure_valid()?;
+        limits.max_connections = listener
+            .max_connections
+            .map_or_else(
+                || limits.max_connections + php.router.stream_limit(),
+                NonZeroUsize::get,
+            )
+            .min(Semaphore::MAX_PERMITS);
+
+        let limits = limits.fit_open_files();
+        let grace = php.pool.shutdown_grace();
+        let acceptor = listener.acceptor;
+        let (listener, local_address) = listener.source.open().await?;
         let StartedRouter {
             runtime,
             router,
             startup_facts,
-        } = self.start_router(prepared, cancellation).await?;
+        } = php.start_router(prepared, cancellation).await?;
         let control = runtime.control();
         let (listener_stop, listener_stopped) = oneshot::channel();
         let (supervisor_stop, supervisor_stopped) = oneshot::channel();
@@ -384,18 +435,13 @@ where
             let shutdown = async move {
                 let _ = listener_stopped.await;
             };
-            match acceptor {
-                Some(acceptor) => {
-                    serve_with_acceptor(listener, router, acceptor, write_timeout, shutdown).await
-                }
-                None => serve_tcp(listener, router, write_timeout, shutdown).await,
-            }
+
+            serve_connections(listener, router, acceptor, limits, shutdown).await;
         });
         let drop_cleanup = drop_shutdown(
             &control,
             "running server dropped after lifecycle task failure",
         );
-        let task_listener_authority = listener_authority.clone();
         let task = tokio::spawn(async move {
             let mut listener_task = listener_task;
             let result = tokio::select! {
@@ -404,12 +450,9 @@ where
                     match reason {
                         Ok(ListenerStopReason::Control) => {
                             let stopped = task_control.wait_stopped().await;
-                            finish_stopped_host(
-                                stopped,
-                                listener_task,
-                                &task_listener_authority,
-                            )
-                            .await
+                            let deadline = task_control.drain().deadline(grace);
+
+                            finish_stopped_host(stopped, listener_task, deadline).await
                         }
                         Ok(ListenerStopReason::Drop) | Err(_) => {
                             let stopped = task_control
@@ -417,24 +460,27 @@ where
                                     "running server dropped".to_string(),
                                 )))
                                 .await;
-                            finish_stopped_host(
-                                stopped,
-                                listener_task,
-                                &task_listener_authority,
-                            )
-                            .await
+                            let deadline = task_control.drain().deadline(grace);
+
+                            finish_stopped_host(stopped, listener_task, deadline).await
                         }
                     }
                 }
                 stopped = task_control.wait_stopped() => {
                     task_control.stop_listener(ListenerStopReason::Control);
-                    finish_stopped_host(stopped, listener_task, &task_listener_authority).await
+                    let deadline = task_control.drain().deadline(grace);
+
+                    finish_stopped_host(stopped, listener_task, deadline).await
                 }
                 listener = &mut listener_task => {
                     finish_listener(listener, &task_control).await
                 }
             };
+            let recorded = task_control.drain().all_recorded();
+            let _ = tokio::time::timeout(LAST_RECORDS, recorded).await;
+
             drop(runtime);
+
             result
         });
 
@@ -447,24 +493,87 @@ where
             task: Some(task),
         })
     }
-    /// Starts a PHP worker pool without binding an HTTP listener.
+}
+
+impl<I, F, A, L> ServerBuilder<I, F, A, L>
+where
+    I: Clone + Serialize + Send + Sync + 'static,
+    F: Fn() -> A + Clone + Send + Sync + 'static,
+    A: RuntimeAdapter<DynamicRequest> + Send + 'static,
+    A::Payload: Serialize + Send + Sync + 'static,
+    A::Response: Send + 'static,
+{
+    /// Sets initial PHP function trace patterns before the server accepts its
+    /// first request.
     ///
-    /// The caller owns HTTP acceptance and requests pool shutdown when it
-    /// stops accepting requests.
-    ///
-    /// # Errors
-    ///
-    /// Returns a typed route, worker startup, or trace-delivery failure.
-    pub async fn start_pool(mut self) -> Result<PhpPool, ServeError> {
-        let prepared = self.prepare_router()?;
-        let StartedRouter {
-            runtime,
-            router,
-            startup_facts,
-        } = self.start_router(prepared, None).await?;
-        Ok(PhpPool::new(runtime.control(), router, startup_facts))
+    /// Patterns can later be changed live via
+    /// [`HostControl::set_trace_patterns`].
+    pub fn trace_patterns(mut self, patterns: TracePatterns) -> Self {
+        self.php.trace_selection = Some(patterns);
+
+        self
     }
 
+    /// Chooses which requests traced workers record (every request by default).
+    ///
+    /// Unsampled requests run untraced on any available worker without waiting.
+    pub fn trace_sample(mut self, sample: TraceSample) -> Self {
+        self.php.trace_sample = sample;
+
+        self
+    }
+
+    /// Mounts a Rust axum [`RouteMount`] under its URL prefix beside PHP.
+    ///
+    /// May be called multiple times. [`ServerBuilder::start`] and
+    /// [`ServerBuilder::start_pool`] validate every mount before binding or
+    /// starting workers, returning [`ServeError::RouteMount`] if two prefixes
+    /// overlap, if a prefix overlaps [`HostRouterConfig::status_path`], or if
+    /// axum rejects nesting. Mounts are attached before
+    /// [`Self::router_transform`] runs.
+    pub fn mount(mut self, mount: RouteMount) -> Self {
+        self.php.mounts.push(mount);
+
+        self
+    }
+
+    /// Registers async Rust [`HostCalls`] handlers callable from PHP scripts
+    /// running in any worker.
+    ///
+    /// May be called multiple times; later handlers with the same name replace
+    /// earlier ones. Unregistered names fail in PHP with `unknown_call`.
+    pub fn host_calls(mut self, calls: HostCalls) -> Self {
+        self.php.host_calls.extend(calls);
+
+        self
+    }
+
+    /// Customizes the axum `Router` (adding routes or Tower middleware layers)
+    /// before the listener binds or PHP workers start.
+    ///
+    /// Only the last transformation is kept. The closure receives the router
+    /// with PHP as its fallback, the optional status route, and all
+    /// [`Self::mount`] routes already attached; middleware layers added here
+    /// wrap PHP responses too. If the closure panics (with unwinding enabled),
+    /// startup returns [`ServeError::RouterTransform`] before anything binds.
+    pub fn router_transform<R>(mut self, transform: R) -> Self
+    where
+        R: FnOnce(Router) -> Router + Send + 'static,
+    {
+        self.php.router_transform = Some(Box::new(transform));
+
+        self
+    }
+}
+
+impl<I, F, A> PhpSetup<I, F, A>
+where
+    I: Clone + Serialize + Send + Sync + 'static,
+    F: Fn() -> A + Clone + Send + Sync + 'static,
+    A: RuntimeAdapter<DynamicRequest> + Send + 'static,
+    A::Payload: Serialize + Send + Sync + 'static,
+    A::Response: Send + 'static,
+{
     fn prepare_router(&mut self) -> Result<Option<(Router, LatePhp)>, ServeError> {
         ensure_valid_mounts(&self.mounts, self.router.status_path())
             .map_err(ServeError::RouteMount)?;
@@ -670,12 +779,11 @@ impl Drop for RunningServer {
 }
 
 async fn finish_listener(
-    listener: Result<Result<(), RuntimeError>, JoinError>,
+    listener: Result<(), JoinError>,
     control: &HostControl,
 ) -> Result<ShutdownOutcome, ServeError> {
     let operation = match listener {
-        Ok(Ok(())) => ServeError::ListenerStopped,
-        Ok(Err(error)) => ServeError::Listener(error),
+        Ok(()) => ServeError::ListenerStopped,
         Err(error) => ServeError::ListenerTask(error),
     };
     let cleanup = control
@@ -693,15 +801,23 @@ async fn finish_listener(
     }
 }
 
+/// Lets the listener send the answers still under way until `deadline`
+/// completes.
 async fn finish_stopped_host(
     stopped: Result<ShutdownOutcome, RuntimeError>,
-    listener: JoinHandle<Result<(), RuntimeError>>,
-    listener_authority: &ListenerAuthority,
+    mut listener: JoinHandle<()>,
+    deadline: impl Future<Output = ()>,
 ) -> Result<ShutdownOutcome, ServeError> {
-    listener_authority.abort();
-    let listener = match listener.await {
-        Ok(Ok(())) => None,
-        Ok(Err(error)) => Some(ServeError::Listener(error)),
+    let finished = tokio::select! {
+        biased;
+        finished = &mut listener => finished,
+        () = deadline => {
+            listener.abort();
+            listener.await
+        }
+    };
+    let listener = match finished {
+        Ok(()) => None,
         Err(error) if error.is_cancelled() => None,
         Err(error) => Some(ServeError::ListenerTask(error)),
     };
@@ -728,8 +844,6 @@ pub enum ServeError {
         /// Panic text.
         message: String,
     },
-    /// The unbound builder was started as a server instead of a pool.
-    ListenerRequired,
     /// The listener address could not be bound or inspected.
     Bind {
         /// Requested listener address.
@@ -741,8 +855,6 @@ pub enum ServeError {
     ProvidedListener(std::io::Error),
     /// Worker startup, control, or shutdown failed.
     Runtime(RuntimeError),
-    /// The HTTP listener failed.
-    Listener(RuntimeError),
     /// The operation and its required cleanup both failed.
     Cleanup {
         /// Original operation failure.
@@ -754,8 +866,10 @@ pub enum ServeError {
     ListenerTask(JoinError),
     /// The listener ended before host shutdown was requested.
     ListenerStopped,
-    /// The write timeout is zero or past the monotonic clock range.
+    /// The write timeout is zero or too long for the timer.
     WriteTimeout(Duration),
+    /// The connection idle timeout is zero or too long for the timer.
+    ConnectionIdleTimeout(Duration),
 }
 
 impl fmt::Display for ServeError {
@@ -765,15 +879,11 @@ impl fmt::Display for ServeError {
             Self::RouterTransform { message } => {
                 write!(formatter, "router transform failed: {message}")
             }
-            Self::ListenerRequired => formatter.write_str(
-                "a server needs a listener address; use start_pool for a caller-owned listener",
-            ),
             Self::Bind { address, source } => {
                 write!(formatter, "binding listener {address}: {source}")
             }
             Self::ProvidedListener(error) => write!(formatter, "adopting caller listener: {error}"),
             Self::Runtime(error) => write!(formatter, "PHP host runtime failed: {error}"),
-            Self::Listener(error) => write!(formatter, "HTTP listener failed: {error}"),
             Self::Cleanup { operation, cleanup } => {
                 write!(formatter, "{operation}; host cleanup failed: {cleanup}")
             }
@@ -781,7 +891,11 @@ impl fmt::Display for ServeError {
             Self::ListenerStopped => formatter.write_str("HTTP listener stopped unexpectedly"),
             Self::WriteTimeout(timeout) => write!(
                 formatter,
-                "write timeout {timeout:?} must be above zero and within the monotonic clock range"
+                "write timeout {timeout:?} must be greater than zero and short enough for the timer"
+            ),
+            Self::ConnectionIdleTimeout(timeout) => write!(
+                formatter,
+                "connection idle timeout {timeout:?} must be greater than zero and short enough for the timer"
             ),
         }
     }
@@ -792,13 +906,13 @@ impl Error for ServeError {
         match self {
             Self::RouteMount(error) => Some(error),
             Self::Bind { source, .. } | Self::ProvidedListener(source) => Some(source),
-            Self::Runtime(error) | Self::Listener(error) => Some(error),
+            Self::Runtime(error) => Some(error),
             Self::Cleanup { operation, .. } => Some(operation),
             Self::ListenerTask(error) => Some(error),
-            Self::ListenerRequired
-            | Self::RouterTransform { .. }
+            Self::RouterTransform { .. }
             | Self::ListenerStopped
-            | Self::WriteTimeout(_) => None,
+            | Self::WriteTimeout(_)
+            | Self::ConnectionIdleTimeout(_) => None,
         }
     }
 }
@@ -807,7 +921,10 @@ impl Error for ServeError {
 mod tests {
     use std::future::pending;
 
+    use tokio::time::Instant;
+
     use super::*;
+    use crate::host::{Drain, MaintenanceWake};
 
     #[tokio::test]
     async fn listener_authority_aborts_and_observes_completion() {
@@ -821,22 +938,71 @@ mod tests {
 
     #[tokio::test]
     async fn completed_listener_failure_is_paired_with_cleanup_failure() {
-        let (listener, authority) = spawn_listener(async { Err(RuntimeError::RequestTimeout) });
-        while !authority.abort.is_finished() {
-            tokio::task::yield_now().await;
-        }
+        let (listener, _) = spawn_listener(async { panic!("a connection's task") });
 
-        let failure =
-            finish_stopped_host(Err(RuntimeError::SupervisorClosed), listener, &authority)
-                .await
-                .expect_err("listener and cleanup failures must be reported");
+        let failure = finish_stopped_host(Err(RuntimeError::SupervisorClosed), listener, pending())
+            .await
+            .expect_err("listener and cleanup failures must be reported");
 
         assert!(matches!(
             failure,
             ServeError::Cleanup {
                 operation,
                 cleanup: RuntimeError::SupervisorClosed,
-            } if matches!(*operation, ServeError::Listener(RuntimeError::RequestTimeout))
+            } if matches!(*operation, ServeError::ListenerTask(_))
         ));
+    }
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    /// How long a stop waits for a listener that needs `answers` for its last
+    /// answers, and whether the listener ended by itself.
+    async fn stop_listener(drain: &Drain, answers: Duration) -> (Duration, bool) {
+        let (ended, ends_itself) = oneshot::channel();
+        let (listener, _) = spawn_listener(async move {
+            tokio::time::sleep(answers).await;
+            let _ = ended.send(());
+        });
+        let started = Instant::now();
+        let stopped = Err(RuntimeError::SupervisorClosed);
+
+        finish_stopped_host(stopped, listener, drain.deadline(SECOND * 30))
+            .await
+            .expect_err("the host's own failure");
+
+        (started.elapsed(), ends_itself.await.is_ok())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_waits_for_the_last_answers_until_its_deadline() {
+        let drain = Drain::new(MaintenanceWake::channel().0);
+
+        assert_eq!(
+            stop_listener(&drain, SECOND * 60).await,
+            (SECOND * 30, false),
+            "no deadline"
+        );
+
+        drain.end_by(Some(Instant::now() + SECOND * 10));
+
+        assert_eq!(stop_listener(&drain, SECOND * 2).await, (SECOND * 2, true));
+        assert_eq!(
+            stop_listener(&drain, SECOND * 60).await,
+            (SECOND * 8, false)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_stop_moves_the_deadline() {
+        let drain = Drain::new(MaintenanceWake::channel().0);
+
+        drain.end_by(Some(Instant::now() + SECOND * 10));
+
+        let (waited, ()) = tokio::join!(stop_listener(&drain, SECOND * 60), async {
+            tokio::time::sleep(SECOND).await;
+            drain.end_by(Some(Instant::now()));
+        });
+
+        assert_eq!(waited, (SECOND, false));
     }
 }
