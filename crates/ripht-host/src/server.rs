@@ -51,7 +51,7 @@ use crate::{
     RouteMount, RouteMountError, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownOutcome,
     ShutdownRequest, TracePatterns, TraceSample, WorkerCommand, host_router,
 };
-use crate::{ListenerSource, TransportAcceptor};
+use crate::{ListenerSource, MAX_BODY_BYTES, TransportAcceptor};
 
 /// How long a stopped server waits for the access records of the requests it
 /// ended.
@@ -353,7 +353,7 @@ where
     /// places run out.
     ///
     /// On Unix, [`Self::start`] raises the process's soft limit of open files to
-    /// two for each connection plus 256, within its hard limit. If that is too
+    /// three for each connection plus 256, within its hard limit. If that is too
     /// low, fewer connections are open at once, and one `warn` with
     /// `event = "connection.limit_lowered"` says how many. PHP workers and other
     /// programs the server starts get the limit from before.
@@ -569,6 +569,14 @@ where
     fn prepare_router(&mut self) -> Result<Option<(Router, LatePhp)>, ServeError> {
         if self.router.request_body_timeout.is_zero() {
             return Err(ServeError::RequestBodyTimeout);
+        }
+        if self.router.request_body_limit > MAX_BODY_BYTES {
+            return Err(ServeError::RequestBodyLimit(self.router.request_body_limit));
+        }
+        if self.router.response_buffer_limit > MAX_BODY_BYTES {
+            return Err(ServeError::ResponseBufferLimit(
+                self.router.response_buffer_limit,
+            ));
         }
         ensure_valid_mounts(&self.mounts, self.router.status_path())
             .map_err(ServeError::RouteMount)?;
@@ -889,6 +897,10 @@ pub enum ServeError {
     ConnectionIdleTimeout(Duration),
     /// The request body timeout is zero.
     RequestBodyTimeout,
+    /// The request body limit is over [`MAX_BODY_BYTES`].
+    RequestBodyLimit(NonZeroUsize),
+    /// The response buffer limit is over [`MAX_BODY_BYTES`].
+    ResponseBufferLimit(NonZeroUsize),
 }
 
 impl fmt::Display for ServeError {
@@ -919,6 +931,20 @@ impl fmt::Display for ServeError {
             Self::RequestBodyTimeout => {
                 formatter.write_str("request body timeout must be greater than zero")
             }
+            Self::RequestBodyLimit(limit) => {
+                write!(
+                    formatter,
+                    "request body limit must be {}M or less, not {limit}",
+                    MAX_BODY_BYTES.get() >> 20
+                )
+            }
+            Self::ResponseBufferLimit(limit) => {
+                write!(
+                    formatter,
+                    "response buffer limit must be {}M or less, not {limit}",
+                    MAX_BODY_BYTES.get() >> 20
+                )
+            }
         }
     }
 }
@@ -935,7 +961,9 @@ impl Error for ServeError {
             | Self::ListenerStopped
             | Self::WriteTimeout(_)
             | Self::ConnectionIdleTimeout(_)
-            | Self::RequestBodyTimeout => None,
+            | Self::RequestBodyTimeout
+            | Self::RequestBodyLimit(_)
+            | Self::ResponseBufferLimit(_) => None,
         }
     }
 }

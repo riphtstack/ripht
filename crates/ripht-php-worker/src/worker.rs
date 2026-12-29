@@ -346,8 +346,9 @@ where
     /// Sets the maximum byte size buffered for an ordinary (non-streaming)
     /// response body before it is sent to the host.
     ///
-    /// Match this to the host's HTTP response limit. If a worker buffers more
-    /// than the host accepts, the host rejects the response as a worker fault.
+    /// Match this to the host's HTTP response limit, which is at most
+    /// [`MAX_BODY_BYTES`](ripht_php_protocol::MAX_BODY_BYTES). If a worker buffers
+    /// more than the host accepts, the host rejects the response as a worker fault.
     #[must_use]
     pub fn response_buffer_limit(mut self, bytes: usize) -> Self {
         self.requests.buffer_limit = bytes;

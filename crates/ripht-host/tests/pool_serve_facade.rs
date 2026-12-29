@@ -9,10 +9,10 @@ use axum::body::Bytes;
 use axum::http::{Request, StatusCode};
 use axum::routing::get;
 use ripht_host::{
-    DynamicRequest, FrameBytes, HostCall, HostCalls, HostFact, HostRouterConfig, MountPrefix,
-    PhpResponseEvent, PoolConfig, ProcessModel, ResolverConfig, RouteMount, RouteMountError,
-    RuntimeAdapter, RuntimeError, ServeError, ServeResolver, ServerBuilder, ShutdownPhase,
-    ShutdownRequest, TracePatterns, WorkerCommand, WorkerCount, WorkerState,
+    DynamicRequest, FrameBytes, HostCall, HostCalls, HostFact, HostRouterConfig, MAX_BODY_BYTES,
+    MountPrefix, PhpResponseEvent, PoolConfig, ProcessModel, ResolverConfig, RouteMount,
+    RouteMountError, RuntimeAdapter, RuntimeError, ServeError, ServeResolver, ServerBuilder,
+    ShutdownPhase, ShutdownRequest, TracePatterns, WorkerCommand, WorkerCount, WorkerState,
 };
 use ripht_php_worker::HostDecision;
 use serde::Serialize;
@@ -193,29 +193,46 @@ async fn an_unusable_write_timeout_is_refused_before_binding_or_starting_workers
 }
 
 #[tokio::test]
-async fn a_zero_request_body_timeout_is_refused_before_binding_or_starting_workers() {
+async fn an_unusable_body_limit_is_refused_before_binding_or_starting_workers() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let occupied = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("occupied listener");
-    let builder = || {
-        ServerBuilder::unbound(
-            config(),
-            vec![command(&marker)],
-            init(),
-            resolver(&temp),
-            || TestAdapter,
-            router().request_body_timeout(Duration::ZERO),
-        )
-    };
+    let too_large = MAX_BODY_BYTES.checked_add(1).expect("a larger body");
     let address = occupied.local_addr().expect("occupied address");
 
-    let server = builder().bind(address).start().await;
-    assert!(matches!(server, Err(ServeError::RequestBodyTimeout)));
+    for (router, refusal) in [
+        (
+            router().request_body_timeout(Duration::ZERO),
+            "request body timeout must be greater than zero",
+        ),
+        (
+            router().request_body_limit(too_large),
+            "request body limit must be 128M or less, not 134217729",
+        ),
+        (
+            router().response_buffer_limit(too_large),
+            "response buffer limit must be 128M or less, not 134217729",
+        ),
+    ] {
+        let builder = || {
+            ServerBuilder::unbound(
+                config(),
+                vec![command(&marker)],
+                init(),
+                resolver(&temp),
+                || TestAdapter,
+                router.clone(),
+            )
+        };
 
-    let pool = builder().start_pool().await;
-    assert!(matches!(pool, Err(ServeError::RequestBodyTimeout)));
+        let server = builder().bind(address).start().await.err();
+        assert_eq!(server.expect(refusal).to_string(), refusal);
+
+        let pool = builder().start_pool().await.err();
+        assert_eq!(pool.expect(refusal).to_string(), refusal);
+    }
     assert!(marker_pids(&marker).is_empty());
 }
 
