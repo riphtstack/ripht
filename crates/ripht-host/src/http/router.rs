@@ -901,6 +901,7 @@ pub(super) fn project_response_head(
     }
 
     let streaming = is_event_stream(&fields);
+    let too_many = |_| projection_error("worker response has too many headers");
     let mut headers = HeaderMap::new();
     let mut content_length = None;
     let mut content_type_seen = false;
@@ -953,8 +954,10 @@ pub(super) fn project_response_head(
             }
             content_type_seen = true;
         }
-        headers.append(name, value);
+        headers.try_append(name, value).map_err(too_many)?;
     }
+    // Inserting into a full map panics, and the server adds headers of its own.
+    headers.try_reserve(8).map_err(too_many)?;
 
     if status == StatusCode::RESET_CONTENT {
         headers.insert(CONTENT_LENGTH, HeaderValue::from(0));
@@ -994,6 +997,9 @@ where
     A::Response: Send + 'static,
 {
     dispatch.mark_runtime_error(&error);
+    if let RuntimeError::ResponseProjection(_) = &error {
+        tracing::warn!(target: "ripht::server", event = "response.refused", "{error}");
+    }
     send_control(dispatch.control(), WorkerControlAction::HostAbort).await;
     tokio::spawn(complete_background_dispatch(dispatch));
 

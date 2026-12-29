@@ -233,6 +233,26 @@ fn response_head_preserves_repeated_end_to_end_headers() {
     assert!(!head.streaming);
 }
 
+/// `HeaderMap::insert` panics in a map that is full.
+#[test]
+fn an_accepted_response_head_has_room_for_the_servers_own_headers() {
+    let accepted = (24_560..=24_580)
+        .filter_map(|names| {
+            let fields = (0..names)
+                .map(|number| (format!("x-{number}"), b"1".to_vec()))
+                .collect();
+            project_response_head(200, fields).ok()
+        })
+        .map(|mut head| {
+            for name in [CONTENT_LENGTH, DATE, http::header::CONNECTION] {
+                head.headers.insert(name, HeaderValue::from_static("1"));
+            }
+        })
+        .count();
+
+    assert!(accepted > 0, "24,560 names are accepted");
+}
+
 #[test]
 fn response_head_rejects_unsafe_final_metadata() {
     assert!(project_response_head(103, Vec::new()).is_err());

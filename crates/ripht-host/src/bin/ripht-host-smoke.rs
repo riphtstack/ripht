@@ -1124,6 +1124,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|(name, value)| (name.to_string(), value.as_bytes().to_vec()))
                 .to_vec(),
             ),
+            "/many-headers" => (
+                200,
+                (0..40_000)
+                    .map(|number| (format!("x-{number}"), b"1".to_vec()))
+                    .collect(),
+            ),
             "/content-length-mismatch" => {
                 (200, vec![("content-length".to_string(), b"1".to_vec())])
             }

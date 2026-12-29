@@ -953,6 +953,57 @@ async fn dynamic_http_projects_buffered_headers_and_lengths() {
         .expect("runtime shutdown");
 }
 
+/// A header map holds 24,576 names, and the server needs some for itself.
+#[tokio::test]
+async fn a_response_with_too_many_headers_is_refused_and_logged() {
+    let events = access_events();
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        start_runtime(
+            config(1, 1, Duration::from_secs(5)),
+            vec![command(&marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+    let worker = || runtime.snapshot().expect("host snapshot").workers()[0].pid;
+    let pid = worker();
+
+    let refused = request(address, "/many-headers").await;
+
+    assert!(refused.starts_with("HTTP/1.1 502"), "{refused:?}");
+    assert!(
+        events
+            .lock()
+            .expect("access capture lock")
+            .iter()
+            .any(|event| {
+                event.get("event").map(String::as_str) == Some("response.refused")
+                    && event.get("message").map(String::as_str)
+                        == Some("PHP response mapping failed: worker response has too many headers")
+            })
+    );
+    assert!(
+        request(address, "/follow-up")
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    assert_eq!(worker(), pid);
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
 #[tokio::test]
 async fn ordinary_response_waits_for_response_end_and_enforces_host_buffer_limit() {
     let temp = TempDir::new().expect("tempdir");
