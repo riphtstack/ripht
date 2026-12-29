@@ -398,7 +398,7 @@ fn ensure_runtime_profile(
 }
 
 /// Kills the server when a check returns before stopping it.
-struct ServerProcess(Child);
+pub(crate) struct ServerProcess(pub(crate) Child);
 
 impl Drop for ServerProcess {
     fn drop(&mut self) {
@@ -421,7 +421,7 @@ fn ensure_http_serves(ripht: &Path, home: &Path, app: &Path, expected: &str) -> 
     );
 
     let response = read_http(&mut server.0, &log, expected);
-    let shutdown = stop_server(&mut server.0);
+    let shutdown = stop_server("ripht serve", &mut server.0, "TERM");
     response?;
     shutdown?;
 
@@ -478,26 +478,25 @@ fn ready_address(line: &str) -> Option<SocketAddr> {
     address.ip().is_loopback().then_some(address)
 }
 
-fn stop_server(server: &mut Child) -> DynResult<()> {
+/// Sends `signal` to the server `name`, which must then exit with success.
+pub(crate) fn stop_server(name: &str, server: &mut Child, signal: &str) -> DynResult<()> {
     if server.try_wait()?.is_some() {
         return Ok(());
     }
 
-    let signal = Command::new("kill")
-        .args(["-TERM", &server.id().to_string()])
+    let sent = Command::new("kill")
+        .args([&format!("-{signal}"), &server.id().to_string()])
         .status()?;
-    if !signal.success() {
-        return Err(
-            io::Error::other(format!("SIGTERM to ripht serve failed with {signal}")).into(),
-        );
+    if !sent.success() {
+        return Err(io::Error::other(format!("SIG{signal} to {name} failed with {sent}")).into());
     }
 
     match exit_before(server, Instant::now() + SERVER_DEADLINE)? {
         Some(status) if status.success() => Ok(()),
         Some(status) => {
-            Err(io::Error::other(format!("ripht serve exited with {status} after SIGTERM")).into())
+            Err(io::Error::other(format!("{name} exited with {status} after SIG{signal}")).into())
         }
-        None => Err(io::Error::other("ripht serve did not shut down after SIGTERM").into()),
+        None => Err(io::Error::other(format!("{name} did not shut down after SIG{signal}")).into()),
     }
 }
 
@@ -576,7 +575,7 @@ fn extract(dist: &Path, destination: &Path) -> DynResult<PathBuf> {
 }
 
 /// `command`'s stdout once it exits successfully with stdin closed.
-fn stdout(command: &mut Command) -> DynResult<String> {
+pub(crate) fn stdout(command: &mut Command) -> DynResult<String> {
     let output = command.stdin(Stdio::null()).output()?;
     if !output.status.success() {
         let mut detail = String::from_utf8_lossy(&output.stderr);
@@ -737,7 +736,7 @@ fn closed_reader(command: &mut Command, line: &str, deadline: Duration) -> DynRe
 
 /// `child`'s exit status once it exits before `deadline`; past it, `child` is
 /// killed and reaped, and there is none.
-fn exit_before(child: &mut Child, deadline: Instant) -> io::Result<Option<ExitStatus>> {
+pub(crate) fn exit_before(child: &mut Child, deadline: Instant) -> io::Result<Option<ExitStatus>> {
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(Some(status));

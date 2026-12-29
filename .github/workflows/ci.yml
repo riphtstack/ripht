@@ -120,13 +120,7 @@ jobs:
 
       - name: Run the examples
         if: matrix.battery != 'branch'
-        run: |
-          for example in php_functions php_classes engine_ini serve_functions compile_transform stream_disconnect request_ends worker_churn; do
-            cargo run --locked -p ripht --features full --example "$example"
-          done
-          for example in basic_execution cli_script config_and_ini early_finish function_tracing hooks http_interop native_function post_json sink_and_control streaming_output sapi_tracing_logs; do
-            cargo run --locked -p ripht-php-sapi --features tracing --example "$example"
-          done
+        run: cargo xtask run-examples
 
       - name: Check the workspace layout
         if: matrix.battery == 'full'
@@ -330,13 +324,7 @@ jobs:
 
       - name: Run the examples
         if: matrix.battery == 'full'
-        run: |
-          for example in php_functions php_classes engine_ini serve_functions compile_transform stream_disconnect request_ends worker_churn; do
-            cargo run --locked -p ripht --features full --example "$example"
-          done
-          for example in basic_execution cli_script config_and_ini early_finish function_tracing hooks http_interop native_function post_json sink_and_control streaming_output sapi_tracing_logs; do
-            cargo run --locked -p ripht-php-sapi --features tracing --example "$example"
-          done
+        run: cargo xtask run-examples
 
       - name: Check the per-request floor
         if: matrix.battery == 'full'
