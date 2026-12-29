@@ -123,6 +123,10 @@ fn usage_explains_typos_and_bad_values_without_debug() {
             &["'xml'", "expected one of: auto, compact, json"][..],
         ),
         (
+            &["serve", "--request-timeout", "0s"][..],
+            &["'0s'", "a whole number above zero with ms, s, m, or h"][..],
+        ),
+        (
             &["serve", "--write-timeout", "0s"][..],
             &["'0s'", "a whole number above zero with ms, s, m, or h"][..],
         ),

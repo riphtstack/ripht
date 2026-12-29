@@ -130,6 +130,16 @@ fn limit_bodies(mut router: HostRouterConfig, limits: &ServeLimits) -> HostRoute
     router
 }
 
+/// Sets the limit on requests that `limits` holds.
+fn limit_requests(pool: PoolConfig, limits: &ServeLimits) -> PoolConfig {
+    match limits.request_timeout {
+        Some(timeout) => pool
+            .with_request_timeout(timeout)
+            .expect("a timeout of zero was refused before"),
+        None => pool,
+    }
+}
+
 type BoundServer<I> =
     ripht_host::ServerBuilder<I, fn() -> StandardPhpAdapter, StandardPhpAdapter, ServerListener>;
 
@@ -207,7 +217,7 @@ pub struct PhpBuildServer {
     php_ini: Vec<PhpIniEntry>,
     app_server: bool,
     drain_workers_on_signal: bool,
-    /// The limits on client connections. `router` has the other ones.
+    /// The limits on client connections. `pool` and `router` have the other ones.
     connections: ServeLimits,
     child_entry: Option<String>,
 }
@@ -233,13 +243,15 @@ impl PhpBuildServer {
             ServeApplication::Directory(_) => None,
         };
         let workers = config.map_or(NonZeroU32::MIN, Config::workers);
+        let limits = config.map(Config::limits).cloned().unwrap_or_default();
+        let pool = PoolConfig::builder(WorkerCount::Fixed(workers))
+            .build()
+            .expect("the documented default pool policy is valid");
         Self {
-            pool: PoolConfig::builder(WorkerCount::Fixed(workers))
-                .build()
-                .expect("the documented default pool policy is valid"),
+            pool: limit_requests(pool, &limits),
             trace_patterns: config.and_then(configured_trace_patterns),
             php_ini: php_ini::entries(config, &[]),
-            connections: config.map(Config::limits).cloned().unwrap_or_default(),
+            connections: limits,
             router: configured_router(config),
             application,
             runtime,
@@ -270,7 +282,8 @@ impl PhpBuildServer {
 
     /// Applies the limits ([`Config::limits`]) and the trusted reverse proxies of
     /// `[serve]` in `config`, but not its workers or address. A setting that
-    /// `config` lacks keeps its value.
+    /// `config` lacks keeps its value. A later [`pool`](Self::pool) call replaces
+    /// the request timeout.
     ///
     /// [`new`](Self::new) does this with the configuration of its application plan.
     #[must_use]
@@ -287,6 +300,7 @@ impl PhpBuildServer {
             .or(connections.connection_idle_timeout);
         connections.write_timeout = limits.write_timeout.or(connections.write_timeout);
         connections.max_connections = limits.max_connections.or(connections.max_connections);
+        self.pool = limit_requests(self.pool, limits);
         self.router = limit_bodies(self.router, limits);
         self
     }
@@ -499,7 +513,7 @@ impl PhpBuildServer {
 
     /// Replaces the worker pool configuration (worker count, queue size,
     /// timeouts, memory ceilings, and process model), overriding `[serve]
-    /// workers` from the application plan.
+    /// workers` and `[serve] request_timeout` from the application plan.
     #[must_use]
     pub fn pool(mut self, pool: PoolConfig) -> Self {
         self.pool = pool;
@@ -1457,6 +1471,7 @@ where
         let resolver = ServeResolver::new(application.root(), &resolver_config)
             .map_err(ServeError::resolver)?;
         let fingerprint = fingerprint::render(&linked_natives);
+        let startup_timeout = pool.startup_timeout();
         let checking = std::time::Instant::now();
         let mut commands = worker_commands(
             &application,
@@ -1520,7 +1535,7 @@ where
             None => server.start().await,
         }
         .map(RunningServer::new)
-        .map_err(ServeError::php_build_host)
+        .map_err(|error| ServeError::php_build_host(error, startup_timeout))
     }
 }
 
@@ -1966,7 +1981,6 @@ fn observed_protocol_failure(error: &ripht_host::ServeError) -> bool {
 fn runtime_startup_failure(error: &RuntimeError) -> bool {
     match error {
         RuntimeError::Protocol(_)
-        | RuntimeError::StartupTimeout
         | RuntimeError::WorkerExitedBeforeReady(_)
         | RuntimeError::UnexpectedEof => true,
         // A worker that exits before its init frame breaks the pipe instead of
@@ -2119,10 +2133,14 @@ impl ServeError {
     }
 
     /// [`host`](Self::host) for a PHP build's workers: one that is never ready may
-    /// be a worker made by another Ripht version.
-    fn php_build_host(error: ripht_host::ServeError) -> Self {
+    /// be a worker made by another Ripht version. They had `startup_timeout` to be
+    /// ready.
+    fn php_build_host(error: ripht_host::ServeError, startup_timeout: Duration) -> Self {
         if let ripht_host::ServeError::Runtime(RuntimeError::WorkerStartupFailed(_)) = &error {
             return Self::with_source(ServeErrorKind::WorkerNotReady, error.to_string(), error);
+        }
+        if let ripht_host::ServeError::Runtime(RuntimeError::StartupTimeout) = &error {
+            return Self::worker_startup_timeout(error, startup_timeout);
         }
         let ended_early = observed_protocol_failure(&error);
         let serve = Self::host(error);
@@ -2137,6 +2155,16 @@ impl ServeError {
             ),
             source: serve.source,
         }
+    }
+
+    fn worker_startup_timeout(error: ripht_host::ServeError, limit: Duration) -> Self {
+        Self::with_source(
+            ServeErrorKind::WorkerNotReady,
+            format!(
+                "A PHP worker was not ready within {limit:?}. Start the server again: the first start of a new executable can be slow. If it fails again, check the worker's stderr."
+            ),
+            error,
+        )
     }
 
     fn host_runtime(error: RuntimeError) -> Self {

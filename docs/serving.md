@@ -23,7 +23,7 @@ fn main() -> ripht::Result<()> {
 | `.workers(n)` | 1 | `n` PHP worker processes, fixed for the server's life. Each runs one request at a time |
 | `.queue(n)` | 64 | Requests wait here when every worker is busy. When the queue is full, the next one gets `503` |
 | `.max_requests(n)` | 500 | A worker that has served `n` requests is replaced with a fresh one |
-| `.request_timeout(d)` | 30 s | A request still running after `d` is stopped and its worker replaced. The client gets `504` if PHP hasn't sent a response yet, and Ripht cuts a [stream](#server-sent-events) that's already open |
+| `.request_timeout(d)` | 30 s | A request that takes longer than `d`, its wait for a worker included, is stopped and its worker replaced. The client gets `504` if PHP hasn't sent a response yet, and Ripht cuts a [stream](#server-sent-events) that's already open |
 | `.process_model(m)` | `Fork`; `Exec` on Windows | `Fork`: workers fork from one process that started PHP once and share its OPcache; not available on Windows. `Exec`: each worker starts PHP itself ([How it works](how-it-works.md#how-the-server-starts-its-workers)) |
 | `.traced_workers(n)` | every worker, when the app traces | Only `n` workers start with the tracer ([Trace part of the pool](observing.md#trace-part-of-the-pool)) |
 | `.trace_sample(s)` | every request | Which requests traced workers record (same section) |
@@ -37,9 +37,9 @@ fn main() -> ripht::Result<()> {
 | `.response_buffer_budget(n)` | 4× the limit | The bytes all buffered responses share. One that needs more is replaced with `503`. A budget below the limit counts as the limit |
 | `.trusted_proxies(p)` | none | PHP sees the client that these reverse proxies name, in `REMOTE_ADDR`, `HTTPS`, `HTTP_HOST` and `SERVER_PORT` ([On a public server](migrating-from-nginx-fpm.md#on-a-public-server)) |
 
-`.workers()` and the settings from `.connection_idle_timeout()` down are also keys under `[serve]` in [`ripht.toml`](configuration.md#riphttoml), which a program reads with `App::load_config()`, and flags of `ripht serve`. A method wins over `ripht.toml`.
+`.workers()`, `.request_timeout()` and the settings from `.connection_idle_timeout()` down are also keys under `[serve]` in [`ripht.toml`](configuration.md#riphttoml), which a program reads with `App::load_config()`, and flags of `ripht serve`. A method wins over `ripht.toml`.
 
-`ripht serve` has the same limits for the queue, requests per worker and request time. It gives a worker 30 seconds to start, and `App::serve` gives it 10.
+`ripht serve` has the same limits for the queue and requests per worker. It gives a worker 30 seconds to start, and `App::serve` gives it 10.
 
 A worker that crashes, from a segfault in PHP or a C extension, is replaced while the others keep serving. If a worker can't start, or exits before it takes a request, Ripht tries again at once, then after 100 ms, doubling the pause up to 10 seconds until a worker takes a request. Meanwhile a request that no worker can take gets a `503`. The log line of each stopped worker gives the reason.
 

@@ -241,6 +241,9 @@ struct ServeArgs {
     /// Number of PHP worker processes.
     #[arg(long, value_parser = worker_count)]
     workers: Option<u32>,
+    /// End a PHP request that takes longer than this duration (default: 30s).
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+    request_timeout: Option<Duration>,
     /// Close a client connection without an active request after this duration (default: 75s).
     #[arg(long, value_name = "DURATION", value_parser = parse_duration, hide_short_help = true)]
     connection_idle_timeout: Option<Duration>,

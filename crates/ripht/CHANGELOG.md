@@ -162,6 +162,9 @@ What `ripht_process_run` returns and what a PHP child finds in its environment:
   `request_body_timeout`, `response_buffer_limit`, `response_buffer_budget` and
   `trusted_proxies`. `[serve]` and `[serve.trusted_proxies]` in `ripht.toml` set
   the same after `App::load_config`, and a method overrides them.
+- `[serve] request_timeout` in `ripht.toml` sets how long a PHP request may take.
+  `AppServer::request_timeout`, `AppPool::request_timeout` and
+  `PhpBuildServer::pool` override it.
 - `PhpBuildServer::http_settings` applies the limits and trusted proxies of a
   `Config`. A setting the `Config` lacks keeps its value.
 - A served app's PHP errors and `error_log()` lines arrive as `tracing` events
@@ -215,6 +218,8 @@ What `ripht_process_run` returns and what a PHP child finds in its environment:
   the error settings of `App::php_ini` and `[php.ini]`.
 - `CommandStartup::sapi_config` sets `implicit_flush = 1` at startup and leaves
   `output_buffering` to `php.ini` and `-d`.
+- When a PHP worker is not ready in time, the error of the server says so and
+  gives the limit.
 - A write timeout of zero is `ServeErrorKind::Pool` instead of `Host`.
 - `ServeErrorKind::RuntimeIdentityMismatch` names both values, the
   application's and the PHP build's.

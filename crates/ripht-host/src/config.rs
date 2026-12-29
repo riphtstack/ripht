@@ -262,6 +262,20 @@ impl PoolConfig {
         self.request_timeout
     }
 
+    /// Returns these settings with `timeout` as the request timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolConfigError::RequestTimeoutRequired`] if `timeout` is zero.
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Result<Self, PoolConfigError> {
+        if timeout.is_zero() {
+            return Err(PoolConfigError::RequestTimeoutRequired);
+        }
+        self.request_timeout = timeout;
+
+        Ok(self)
+    }
+
     /// Returns how long the host waits for a new worker process to complete
     /// its startup handshake.
     pub fn startup_timeout(&self) -> Duration {

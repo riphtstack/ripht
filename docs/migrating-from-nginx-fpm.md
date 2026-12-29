@@ -12,7 +12,7 @@ A typical PHP deployment is two programs, their configs and a socket: nginx for 
 | `gzip_static on;` and friends | `.br`, `.gz` and `.zst` siblings of static files are sent when the client accepts them |
 | `pm = static`, `pm.max_children = 4` | `.workers(4)`: a fixed pool of worker processes |
 | `pm.max_requests = 500` | `.max_requests(500)`, the default |
-| `request_terminate_timeout = 30s` | `.request_timeout(Duration::from_secs(30))`, the default ([what the client gets](serving.md#what-each-setting-does)) |
+| `request_terminate_timeout = 30s` | `.request_timeout(Duration::from_secs(30))`, the default, or `[serve] request_timeout` in `ripht.toml` ([what the client gets](serving.md#what-each-setting-does)) |
 | `listen.backlog` | `.queue(n)`, default 64; a request that finds it full gets `503` |
 | `client_max_body_size` | `.request_body_limit(n)`, 128 MiB by default and at most; `.request_body_budget(n)` limits what all uploads take together |
 | `client_body_timeout` | `.request_body_timeout(d)`, 60 s by default |

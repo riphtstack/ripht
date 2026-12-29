@@ -127,7 +127,7 @@ impl From<PhpBuild> for WorkerSource {
 /// | [`workers(n)`](Self::workers) | `1` | Fixed pool of `n` PHP worker processes; each runs one request at a time |
 /// | [`queue(n)`](Self::queue) | `64` | Requests wait here when all workers are busy; a full queue returns `503` |
 /// | [`max_requests(n)`](Self::max_requests) | `500` | Replaces each worker with a fresh process after `n` requests |
-/// | [`request_timeout(d)`](Self::request_timeout) | `30 s` | Stops a request after `d` and replaces its worker (`504` if headers were not sent; cuts an open stream) |
+/// | [`request_timeout(d)`](Self::request_timeout) | `30 s` | Stops a request that takes longer than `d`, its wait for a worker included, and replaces its worker (`504` if headers were not sent; cuts an open stream) |
 /// | [`process_model(m)`](Self::process_model) | `Fork` (`Exec` on Windows) | `Fork` forks workers from one template process with shared OPcache; `Exec` starts PHP separately per worker |
 /// | [`traced_workers(n)`](Self::traced_workers) | all workers when tracing | Enables the PHP call tracer on only `n` workers |
 /// | [`trace_sample(s)`](Self::trace_sample) | every request | Chooses which requests traced workers record |
@@ -147,7 +147,8 @@ impl From<PhpBuild> for WorkerSource {
 /// | [`trusted_proxies(p)`](Self::trusted_proxies) | none | Shows PHP the client that these reverse proxies name |
 ///
 /// After [`App::load_config`], `[serve]` in `ripht.toml` and its `RIPHT_SERVE_*`
-/// variables set each of these too; a method here overrides them.
+/// variables set each of these, `workers` and `request_timeout` too; a method
+/// here overrides them.
 ///
 /// Crashed workers (for example from a segfault in a C extension) are replaced
 /// automatically while the remaining workers keep serving.
@@ -322,7 +323,6 @@ struct PoolSettings {
     workers: Option<u32>,
     queue: Option<u32>,
     max_requests: Option<u32>,
-    request_timeout: Option<Duration>,
     process_model: ProcessModel,
     traced_workers: Option<u32>,
     trace_sample: Option<TraceSample>,
@@ -402,13 +402,14 @@ impl AppServer {
         self
     }
 
-    /// Sets the maximum time a single PHP request may run (default: 30 seconds).
+    /// Sets the maximum time a single PHP request may take, its wait for a worker
+    /// included (default: 30 seconds, or `[serve] request_timeout`).
     ///
     /// A request still running past this deadline is stopped and its worker is
     /// replaced. Clients receive `504 Gateway Timeout` if no response headers
     /// were sent yet, or an ended stream if streaming already began.
     pub fn request_timeout(mut self, timeout: Duration) -> Self {
-        self.settings.request_timeout = Some(timeout);
+        self.settings.limits.request_timeout = Some(timeout);
         self
     }
 
@@ -874,6 +875,7 @@ impl AppServer {
     ) -> Result<RunningServer> {
         ensure_linked_parent()?;
         let pool = self.settings.pool(&self.app)?;
+        let startup_timeout = pool.startup_timeout();
         #[cfg(feature = "watch")]
         let reload = reload::Watch::start(
             std::mem::take(&mut self.reload_paths),
@@ -900,7 +902,7 @@ impl AppServer {
                 let server = server
                     .start_with_cancellation(canceled)
                     .await
-                    .map_err(linked_start_error)?;
+                    .map_err(|error| linked_start_error(error, startup_timeout))?;
                 let server = RunningServer::new(server);
                 #[cfg(feature = "watch")]
                 reload.roll_on_change(server.control());
@@ -974,9 +976,10 @@ impl AppPool {
         self
     }
 
-    /// Sets the maximum time a single PHP request may run (default: 30 seconds).
+    /// Sets the maximum time a single PHP request may take, its wait for a worker
+    /// included (default: 30 seconds, or `[serve] request_timeout`).
     pub fn request_timeout(mut self, timeout: Duration) -> Self {
-        self.settings.request_timeout = Some(timeout);
+        self.settings.limits.request_timeout = Some(timeout);
         self
     }
 
@@ -1031,12 +1034,13 @@ impl AppPool {
     pub async fn start(self) -> Result<PhpPool> {
         ensure_linked_parent()?;
         let pool = self.settings.pool(&self.app)?;
+        let startup_timeout = pool.startup_timeout();
         let trace_patterns = trace_patterns(&self.app)?;
         Ok(
             linked_builder(&self.app, pool, trace_patterns, &self.settings)?
                 .start_pool()
                 .await
-                .map_err(linked_start_error)?,
+                .map_err(|error| linked_start_error(error, startup_timeout))?,
         )
     }
 }
@@ -1236,7 +1240,11 @@ impl PoolSettings {
         if let Some(max_requests) = self.max_requests {
             builder = builder.max_requests(nonzero("max_requests", max_requests)?);
         }
-        if let Some(timeout) = self.request_timeout {
+        let configured = app
+            .config
+            .as_ref()
+            .and_then(|config| config.limits().request_timeout);
+        if let Some(timeout) = self.limits.request_timeout.or(configured) {
             builder = builder.request_timeout(timeout);
         }
         builder.build().map_err(|error| {
@@ -1646,8 +1654,9 @@ fn with_held_streams(
         .with_builtin(crate::extension::held_streams::HeldStreamsExtension)
 }
 
-/// The caller-facing error for a linked server that failed to start.
-fn linked_start_error(error: ripht_host::ServeError) -> ServeError {
+/// The caller-facing error for a linked server that failed to start. Its workers
+/// had `startup_timeout` to be ready.
+fn linked_start_error(error: ripht_host::ServeError, startup_timeout: Duration) -> ServeError {
     if let ripht_host::ServeError::Runtime(ripht_host::RuntimeError::ExtensionMismatch { .. }) =
         &error
     {
@@ -1664,6 +1673,9 @@ fn linked_start_error(error: ripht_host::ServeError) -> ServeError {
     {
         return ServeError::with_source(ServeErrorKind::WorkerNotReady, error.to_string(), error);
     }
+    if let ripht_host::ServeError::Runtime(ripht_host::RuntimeError::StartupTimeout) = &error {
+        return ServeError::worker_startup_timeout(error, startup_timeout);
+    }
     let cleanup_failed = matches!(
         &error,
         ripht_host::ServeError::Cleanup { .. }
@@ -1673,7 +1685,7 @@ fn linked_start_error(error: ripht_host::ServeError) -> ServeError {
         return ServeError::with_source(
             ServeErrorKind::WorkerNotReady,
             format!(
-                "PHP worker was not ready: {error}. It exited, timed out, or wrote to stdout before its handshake: check its stderr for details."
+                "PHP worker was not ready: {error}. It exited or wrote to stdout before its handshake: check its stderr for details."
             ),
             error,
         );
@@ -1746,6 +1758,12 @@ mod start_error_tests {
 
     use super::*;
 
+    const LIMIT: Duration = Duration::from_millis(1500);
+
+    fn start_error(error: RuntimeError) -> ServeError {
+        linked_start_error(ripht_host::ServeError::Runtime(error), LIMIT)
+    }
+
     fn mismatch() -> RuntimeError {
         RuntimeError::ExtensionMismatch {
             expected: "echo@1.0.0;jobs@1.0.0".to_owned(),
@@ -1755,17 +1773,35 @@ mod start_error_tests {
 
     #[test]
     fn a_mismatch_with_failed_cleanup_stays_a_cleanup_error() {
-        let error = linked_start_error(ripht_host::ServeError::Runtime(RuntimeError::Cleanup {
+        let error = start_error(RuntimeError::Cleanup {
             operation: Box::new(mismatch()),
             cleanup: Box::new(RuntimeError::UnexpectedEof),
-        }));
+        });
         assert_eq!(error.kind(), ServeErrorKind::WorkerCleanup);
     }
 
     #[test]
+    fn a_worker_that_misses_the_startup_limit_is_told_apart() {
+        let build_error = ServeError::php_build_host(
+            ripht_host::ServeError::Runtime(RuntimeError::StartupTimeout),
+            LIMIT,
+        );
+
+        for error in [start_error(RuntimeError::StartupTimeout), build_error] {
+            assert_eq!(error.kind(), ServeErrorKind::WorkerNotReady);
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("A PHP worker was not ready within 1.5s. "),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn a_worker_gone_before_its_init_frame_is_not_ready() {
-        let error = linked_start_error(ripht_host::ServeError::Runtime(RuntimeError::Io(
-            std::io::Error::from(std::io::ErrorKind::BrokenPipe),
+        let error = start_error(RuntimeError::Io(std::io::Error::from(
+            std::io::ErrorKind::BrokenPipe,
         )));
         assert_eq!(error.kind(), ServeErrorKind::WorkerNotReady);
         assert!(error.to_string().contains("broken pipe"), "{error}");
@@ -1773,10 +1809,10 @@ mod start_error_tests {
 
     #[test]
     fn a_worker_exit_with_failed_cleanup_stays_a_cleanup_error() {
-        let error = linked_start_error(ripht_host::ServeError::Runtime(RuntimeError::Cleanup {
+        let error = start_error(RuntimeError::Cleanup {
             operation: Box::new(RuntimeError::UnexpectedEof),
             cleanup: Box::new(RuntimeError::UnexpectedEof),
-        }));
+        });
         assert_eq!(error.kind(), ServeErrorKind::WorkerCleanup);
         assert!(error.to_string().contains("cleanup"), "{error}");
     }
