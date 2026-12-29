@@ -1096,6 +1096,17 @@ async fn an_idle_worker_that_closed_its_output_is_waited_for() {
 }
 
 #[test]
+fn a_frame_is_written_from_where_its_bytes_are() {
+    let content = b"the body".to_vec();
+    let received_at = content.as_ptr();
+
+    let frame = EncodedFrame::new(upload(content), DEFAULT_FRAME_LIMIT).expect("frame");
+
+    assert_eq!(frame.bytes, b"the body");
+    assert_eq!(frame.bytes.as_ptr(), received_at, "the bytes were copied");
+}
+
+#[test]
 fn the_largest_host_reply_fits_its_frame_limit() {
     let mut workers = ripht_php_protocol::HostWorkerCounts::default();
     workers.starting = u32::MAX;
@@ -1657,6 +1668,26 @@ async fn a_startup_failure_from_another_process_is_a_protocol_error() {
             RuntimeError::Protocol(ProtocolError::WorkerIdentity { .. })
         ),
         "{error:?}"
+    );
+}
+
+/// Version 11 names a field `extensions` that version 12 does not have.
+#[tokio::test]
+async fn the_answer_of_a_worker_on_version_11_names_both_versions() {
+    let expected = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::new(42).expect("pid"));
+    let ready =
+        br#"{"protocol":11,"identity":{"slot_id":0,"generation":1,"pid":42},"extensions":""}"#;
+    let wire = [&(ready.len() as u32).to_be_bytes()[..], ready].concat();
+
+    let error = read_handshake(&mut wire.as_slice(), expected)
+        .await
+        .expect_err("another version");
+
+    assert!(
+        error
+            .to_string()
+            .contains("worker protocol version 11 does not match 12"),
+        "{error}"
     );
 }
 

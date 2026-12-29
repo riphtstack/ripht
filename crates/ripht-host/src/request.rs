@@ -319,11 +319,15 @@ mod tests {
             uri: "/missing?name=ripht".to_string(),
             path: "/missing".to_string(),
             headers: HeaderMap::new(),
-            body: Bytes::new(),
+            body: Bytes::from(b"the body".to_vec()),
         };
+        let received_at = request.body.as_ptr();
 
         let payload = project_request(request).unwrap();
-        let encoded = serde_json::to_value(payload).unwrap();
+        let encoded = serde_json::to_value(&payload).unwrap();
+
+        assert_eq!(payload.bytes(), b"the body");
+        assert_eq!(payload.bytes().as_ptr(), received_at, "the body was copied");
 
         assert_eq!(encoded["method"], "GET");
         assert_eq!(encoded["request_uri"], "/missing?name=ripht");

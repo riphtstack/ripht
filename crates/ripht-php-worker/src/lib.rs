@@ -1066,8 +1066,11 @@ mod tests {
         let script = root.join("index.php");
         fs::write(&script, "<?php echo 'ok';").expect("PHP script");
 
-        let context = execution_context(frame(&root, &script)).expect("execution context");
+        let frame = frame(&root, &script);
+        let received_at = frame.body().as_ptr();
+        let context = execution_context(frame).expect("execution context");
 
+        assert_eq!(context.input.as_ptr(), received_at, "the body was copied");
         for path in [
             context.script_path.to_str(),
             server_var(&context, "DOCUMENT_ROOT"),
