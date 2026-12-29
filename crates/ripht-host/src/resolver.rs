@@ -419,25 +419,26 @@ impl std::fmt::Display for ResolverBuildError {
         match self {
             Self::PublicRootInvalid { path, source } => write!(
                 formatter,
-                "[serve] public-root `{}` is invalid: {source}",
-                path.display()
+                "public root `{}` is invalid: {}",
+                dunce::simplified(path).display(),
+                boundary_cause(source)
             ),
             Self::PublicRootUnresolvable { path, source } => write!(
                 formatter,
-                "[serve] public-root `{}` is invalid: {source}",
-                path.display()
+                "public root `{}` is invalid: {source}",
+                dunce::simplified(path).display()
             ),
             Self::PublicRootOpen { path, source } => write!(
                 formatter,
-                "[serve] public-root `{}` could not be opened: {source}",
-                path.display()
+                "public root `{}` could not be opened: {source}",
+                dunce::simplified(path).display()
             ),
             Self::FrontControllerInvalid {
                 front_controller,
                 source,
             } => write!(
                 formatter,
-                "[serve] front controller `{}` is invalid: {source}",
+                "front controller `{}` is invalid: {source}",
                 front_controller.display()
             ),
             Self::FrontControllerOutsidePublicRoot {
@@ -445,31 +446,32 @@ impl std::fmt::Display for ResolverBuildError {
                 public_root,
             } => write!(
                 formatter,
-                "[serve] front controller `{}` must resolve inside public-root `{}`",
+                "front controller `{}` must resolve inside the public root `{}`",
                 front_controller.display(),
-                public_root.display()
+                dunce::simplified(public_root).display()
             ),
             Self::FrontControllerEscapesPublicRoot {
                 front_controller,
                 source,
             } => write!(
                 formatter,
-                "[serve] front controller `{}` must resolve inside public-root: {source}",
-                front_controller.display()
+                "front controller `{}` must resolve inside the public root: {}",
+                front_controller.display(),
+                boundary_cause(source)
             ),
             Self::FrontControllerNotAFile { front_controller } => write!(
                 formatter,
-                "[serve] front controller `{}` must resolve to a PHP file inside public-root",
+                "front controller `{}` must resolve to a PHP file inside the public root",
                 front_controller.display()
             ),
             Self::RouterScriptNotAFile { router_script } => write!(
                 formatter,
-                "[serve] router script `{}` must be an existing file",
+                "router script `{}` must be an existing file",
                 router_script.display()
             ),
             Self::FrontControllerNotPhp { front_controller } => write!(
                 formatter,
-                "[serve] front controller `{}` must be a PHP file",
+                "front controller `{}` must be a PHP file",
                 front_controller.display()
             ),
         }
@@ -482,14 +484,23 @@ impl std::error::Error for ResolverBuildError {
             Self::PublicRootUnresolvable { source, .. }
             | Self::PublicRootOpen { source, .. }
             | Self::FrontControllerInvalid { source, .. } => source.source(),
-            // A `StrictPathError` returns the cause its text holds.
-            Self::PublicRootInvalid { .. }
-            | Self::FrontControllerEscapesPublicRoot { .. }
-            | Self::FrontControllerOutsidePublicRoot { .. }
+            Self::PublicRootInvalid { source, .. }
+            | Self::FrontControllerEscapesPublicRoot { source, .. } => source.source()?.source(),
+            Self::FrontControllerOutsidePublicRoot { .. }
             | Self::FrontControllerNotAFile { .. }
             | Self::FrontControllerNotPhp { .. }
             | Self::RouterScriptNotAFile { .. } => None,
         }
+    }
+}
+
+/// Why a path is refused. The whole `StrictPathError` repeats the path in its
+/// canonical form and gives programming advice.
+fn boundary_cause(error: &StrictPathError) -> &dyn std::fmt::Display {
+    match error {
+        StrictPathError::InvalidRestriction { source, .. }
+        | StrictPathError::PathResolutionError { source, .. } => source,
+        StrictPathError::PathEscapesBoundary { .. } => &"it leads outside",
     }
 }
 
@@ -2049,7 +2060,7 @@ mod tests {
         ));
         assert_eq!(
             error.to_string(),
-            "[serve] router script `absent.php` must be an existing file"
+            "router script `absent.php` must be an existing file"
         );
         assert!(std::error::Error::source(&error).is_none());
     }

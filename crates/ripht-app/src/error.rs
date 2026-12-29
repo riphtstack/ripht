@@ -27,7 +27,7 @@ pub enum DiscoveryError {
 
     /// The requested project path exists, but it is a file rather than a
     /// directory.
-    #[error("project path is not a directory: {path}")]
+    #[error("project path is not a directory: {}", dunce::simplified(path).display())]
     ProjectPathNotDirectory {
         /// The resolved path that was not a directory.
         path: PathBuf,
@@ -41,7 +41,7 @@ pub enum DiscoveryError {
     },
 
     /// A located `composer.json` file could not be read from disk.
-    #[error("failed to read {path}: {source}")]
+    #[error("failed to read {}: {source}", dunce::simplified(path).display())]
     ReadComposer {
         /// Path to the `composer.json` file.
         path: PathBuf,
@@ -50,7 +50,7 @@ pub enum DiscoveryError {
     },
 
     /// A located `composer.json` file was not valid JSON.
-    #[error("invalid {path}: {source}")]
+    #[error("invalid {}: {source}", dunce::simplified(path).display())]
     InvalidComposer {
         /// Path to the malformed `composer.json` file.
         path: PathBuf,
@@ -60,7 +60,7 @@ pub enum DiscoveryError {
 
     /// Walking up from the starting directory reached the filesystem root
     /// without finding a `composer.json` file.
-    #[error("no composer.json found at or above {path}")]
+    #[error("no composer.json found at or above {}", dunce::simplified(path).display())]
     ProjectNotFound {
         /// The canonical directory where the search began.
         path: PathBuf,

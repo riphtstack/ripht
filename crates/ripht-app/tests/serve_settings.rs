@@ -361,7 +361,9 @@ fn a_proxy_list_names_the_entry_it_refuses() {
 #[test]
 fn one_proxy_list_without_the_other_is_refused() {
     let root = tempfile::tempdir().expect("root");
-    let file = root.path().canonicalize().expect("root").join("ripht.toml");
+    let file = dunce::canonicalize(root.path())
+        .expect("root")
+        .join("ripht.toml");
     let error = builder(
         root.path(),
         "[serve.trusted_proxies]\nnetworks = ['10.0.0.0/8']\n",

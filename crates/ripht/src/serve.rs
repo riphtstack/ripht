@@ -2016,7 +2016,7 @@ impl ServeError {
     fn runtime_identity_mismatch(field: &'static str, expected: &str, actual: &str) -> Self {
         Self::without_source(
             ServeErrorKind::RuntimeIdentityMismatch,
-            format!("application {field} {expected} does not match PHP build {actual}"),
+            format!("application {field} {expected} does not match the PHP build's {actual}"),
         )
     }
 
@@ -2776,12 +2776,18 @@ mod tests {
         let mismatch = ensure_runtime_identity_values("8.5.0", "sha256:one", "8.6.0", "sha256:two")
             .unwrap_err();
         assert_eq!(mismatch.kind(), ServeErrorKind::RuntimeIdentityMismatch);
-        assert!(mismatch.to_string().contains("PHP version"));
+        assert_eq!(
+            mismatch.to_string(),
+            "application PHP version 8.5.0 does not match the PHP build's 8.6.0"
+        );
 
         let mismatch = ensure_runtime_identity_values("8.5.0", "sha256:one", "8.5.0", "sha256:two")
             .unwrap_err();
         assert_eq!(mismatch.kind(), ServeErrorKind::RuntimeIdentityMismatch);
-        assert!(mismatch.to_string().contains("runtime fingerprint"));
+        assert_eq!(
+            mismatch.to_string(),
+            "application runtime fingerprint sha256:one does not match the PHP build's sha256:two"
+        );
     }
 
     #[test]

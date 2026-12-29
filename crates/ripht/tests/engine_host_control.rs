@@ -10,7 +10,6 @@ mod support;
 
 use std::error::Error;
 use std::fs;
-use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::num::NonZeroU32;
@@ -22,17 +21,17 @@ use std::time::{Duration, Instant};
 use ripht::EnvVars;
 use ripht::advanced::extension::HostControlExtension;
 use ripht::advanced::runtime::RuntimeError;
-use ripht::advanced::serve::{PhpBuildServer, PoolConfig, WorkerCount};
+use ripht::advanced::serve::{HostServeError, PhpBuildServer, PoolConfig, WorkerCount};
 use ripht::app::RuntimeIdentity;
 use ripht::extension::{
     Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName, ExtensionRegistry,
     ExtensionSet, ExtensionVersion, RegisteredExtensions,
 };
-use ripht::{App, PhpBuild, ServeError, ServeErrorKind, ShutdownPhase};
+use ripht::{App, PhpBuild, ServeErrorKind, ShutdownPhase};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use support::serve_fixture::{PHP_VERSION, request, response_body, stop, write_php_build};
+use support::serve_fixture::{PHP_VERSION, request, response_body, stop, within, write_php_build};
 
 /// The worker environment key that selects the extension set the worker
 /// registers.
@@ -631,11 +630,13 @@ async fn refuses_the_worker(
     )?;
     ensure(
         matches!(
-            source_of::<RuntimeError>(&error),
-            Some(RuntimeError::ExtensionMismatch { expected: wanted, actual: reported })
-                if wanted == expected && reported == actual
+            error.get_ref().and_then(|made_from| made_from.downcast_ref()),
+            Some(HostServeError::Runtime(RuntimeError::ExtensionMismatch {
+                expected: wanted,
+                actual: reported,
+            })) if wanted == expected && reported == actual
         ),
-        "the source chain holds the typed mismatch",
+        "the error is made from the typed mismatch",
     )?;
 
     let workers = pids.pids()?;
@@ -806,24 +807,6 @@ fn ensure(condition: bool, what: &str) -> Result<(), Box<dyn Error>> {
     } else {
         Err(what.to_string().into())
     }
-}
-
-/// Runs `future` and fails with a timeout error naming `what` after `bound`.
-async fn within<T>(bound: Duration, what: &str, future: impl Future<Output = T>) -> io::Result<T> {
-    tokio::time::timeout(bound, future).await.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!("{what} did not finish within {bound:?}"),
-        )
-    })
-}
-
-/// Finds the first error of type `T` among those `error` was made from.
-fn source_of<T: Error + 'static>(error: &ServeError) -> Option<&T> {
-    let made_from: &(dyn Error + 'static) = error.get_ref()?;
-
-    std::iter::successors(Some(made_from), |&error| error.source())
-        .find_map(|error| error.downcast_ref::<T>())
 }
 
 fn write_application(root: &Path) -> io::Result<()> {
