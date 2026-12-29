@@ -1038,7 +1038,12 @@ where
 {
     dispatch.mark_runtime_error(&error);
     if let RuntimeError::ResponseProjection(reason) = &error {
-        tracing::warn!(target: "ripht::server", event = "response.refused", "{reason}");
+        tracing::warn!(
+            target: "ripht::server",
+            event = "response.refused",
+            request_id = dispatch.request_id().map(|id| id.get()),
+            "{reason}"
+        );
     }
     send_control(dispatch.control(), WorkerControlAction::HostAbort).await;
     tokio::spawn(complete_background_dispatch(dispatch));

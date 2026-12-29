@@ -1595,6 +1595,11 @@ where
         self.control.clone()
     }
 
+    /// The id in the request's access record.
+    pub(crate) fn request_id(&self) -> Option<RequestId> {
+        self.observer.as_ref().map(AccessObserver::request_id)
+    }
+
     pub(crate) fn mark_runtime_error(&self, error: &RuntimeError) {
         if let Some(observer) = &self.observer {
             observer.mark_runtime_error(error);

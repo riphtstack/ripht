@@ -974,6 +974,7 @@ async fn a_response_with_too_many_headers_is_refused_and_logged() {
                 event.get("event").map(String::as_str) == Some("response.refused")
                     && event.get("message").map(String::as_str)
                         == Some("worker response has too many headers")
+                    && event.contains_key("request_id")
             })
     );
     assert!(
