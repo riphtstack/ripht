@@ -126,8 +126,11 @@ echo getmypid();
         thread::sleep(Duration::from_millis(300));
         release(root, held)?;
         server.assert_stopped_cleanly()?;
+        let stopped = Instant::now();
 
-        assert!(server.is_gone(), "a process outlived the server");
+        // The process that forked the workers ends right after the server.
+        wait_until("its processes end", || Ok(server.is_gone()))?;
+        assert!(stopped.elapsed() < Duration::from_secs(1));
         Ok(())
     }
 
