@@ -1880,7 +1880,7 @@ dependencies = [
 
 [[package]]
 name = "ripht"
-version = "0.4.0-beta.14"
+version = "0.4.0-beta.15"
 dependencies = [
  "axum",
  "getrandom 0.4.3",
@@ -1918,7 +1918,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-app"
-version = "0.4.0-beta.14"
+version = "0.4.0-beta.15"
 dependencies = [
  "dunce",
  "percent-encoding",
@@ -1933,7 +1933,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-build"
-version = "0.4.0-beta.14"
+version = "0.4.0-beta.15"
 dependencies = [
  "ar_archive_writer",
  "cap-fs-ext",
@@ -1958,7 +1958,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-cli"
-version = "0.4.0-beta.14"
+version = "0.4.0-beta.15"
 dependencies = [
  "clap",
  "command-group",
@@ -1992,7 +1992,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-composer"
-version = "0.4.0-beta.14"
+version = "0.4.0-beta.15"
 dependencies = [
  "sha2",
  "tempfile",
@@ -2000,7 +2000,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-console"
-version = "0.4.0-beta.14"
+version = "0.4.0-beta.15"
 dependencies = [
  "anstream",
  "anstyle",
@@ -2016,7 +2016,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-host"
-version = "0.4.0-beta.14"
+version = "0.4.0-beta.15"
 dependencies = [
  "axum",
  "cap-fs-ext",
@@ -2062,7 +2062,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-php-ast"
-version = "0.4.0-beta.14"
+version = "0.4.0-beta.15"
 dependencies = [
  "blake3",
  "cap-fs-ext",
@@ -2081,7 +2081,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-php-protocol"
-version = "0.4.0-beta.14"
+version = "0.4.0-beta.15"
 dependencies = [
  "http",
  "serde",
@@ -2090,7 +2090,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-php-sapi"
-version = "0.4.0-beta.14"
+version = "0.4.0-beta.15"
 dependencies = [
  "bindgen",
  "cc",
@@ -2108,7 +2108,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-php-worker"
-version = "0.4.0-beta.14"
+version = "0.4.0-beta.15"
 dependencies = [
  "dunce",
  "http",
@@ -2125,7 +2125,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-runtime-manifest"
-version = "0.4.0-beta.14"
+version = "0.4.0-beta.15"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
@@ -2140,7 +2140,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-terminal"
-version = "0.4.0-beta.14"
+version = "0.4.0-beta.15"
 dependencies = [
  "bitflags",
  "clack-crossterm",

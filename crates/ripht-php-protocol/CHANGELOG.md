@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.0-beta.15] - 2026-12-29
+
+### Changed
+
+- Released at the workspace version; the public API is unchanged.
+
 ## [0.4.0-beta.14] - 2026-12-29
 
 ### Breaking changes
