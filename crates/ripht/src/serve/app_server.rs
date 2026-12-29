@@ -125,7 +125,7 @@ impl From<PhpBuild> for WorkerSource {
 /// | [`process_model(m)`](Self::process_model) | `Fork` (`Exec` on Windows) | `Fork` forks workers from one template process with shared OPcache; `Exec` starts PHP separately per worker |
 /// | [`traced_workers(n)`](Self::traced_workers) | all workers when tracing | Enables the PHP call tracer on only `n` workers |
 /// | [`trace_sample(s)`](Self::trace_sample) | every request | Chooses which requests traced workers record |
-/// | [`write_timeout(d)`](Self::write_timeout) | off | Closes a client connection whose writes stay stuck for `d` |
+/// | [`write_timeout(d)`](Self::write_timeout) | `60 s` | Closes a client connection that takes no bytes of its answers for `d` |
 ///
 /// Crashed workers (for example from a segfault in a C extension) are replaced
 /// automatically while the remaining workers keep serving.
@@ -448,8 +448,8 @@ impl AppServer {
     ///   grants return `503` with `Retry-After: 5`), `queue` = `64` messages
     ///   per stream (slow clients past the queue are disconnected),
     ///   `max_message_bytes` = `64 KiB`, `max_buffered_bytes` = `256 MiB`.
-    /// - Pair with [`write_timeout`](Self::write_timeout) so stalled clients
-    ///   that stop reading eventually free their slot.
+    /// - A client that stops reading frees its slot after
+    ///   [`write_timeout`](Self::write_timeout).
     /// - Draining the server closes every held stream.
     /// - See [`HostRouterConfig::held_streams`] for the complete grant rules.
     pub fn held_streams(mut self, limits: HeldStreams) -> Self {
@@ -500,18 +500,17 @@ impl AppServer {
         self
     }
 
-    /// Closes a client connection when a write, flush, or shutdown stays stuck
-    /// for `timeout` without completing (off by default, unless `[serve]
-    /// write_timeout` is set in `ripht.toml` and loaded with
-    /// [`App::load_config`]; this method overrides the config file).
+    /// Closes a client connection that takes no bytes of its answers for
+    /// `timeout` (default: 60 seconds, or `[serve] write_timeout` in
+    /// `ripht.toml` when loaded with [`App::load_config`]; this method
+    /// overrides the config file).
     ///
-    /// Any completed write resets the timer, and idle connections (including
-    /// quiet held streams) are never closed. Behind an
+    /// Every completed write starts the time anew, and a request that waits for
+    /// PHP, such as a quiet held stream, is never closed. Behind an
     /// [`acceptor`](Self::acceptor), a write completes when the TLS wrapper
-    /// accepts the bytes. For HTTP/2, closing a stuck connection closes all of
-    /// its streams, and streams stalled purely by HTTP/2 flow control have no
-    /// pending socket write so they are not caught. Startup refuses a zero
-    /// timeout before binding.
+    /// accepts the bytes. An HTTP/2 connection closes with all of its streams,
+    /// once every open one waits for the client to make room. Startup refuses a
+    /// zero timeout before binding.
     pub fn write_timeout(mut self, timeout: Duration) -> Self {
         self.write_timeout = Some(timeout);
         self
