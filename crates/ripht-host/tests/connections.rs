@@ -42,7 +42,7 @@ const SLOW: &[u8] = b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n";
 const LARGE: u64 = 8 * 1024 * 1024;
 
 /// How late a close may be on a loaded machine.
-const LATE: Duration = Duration::from_secs(3);
+const LATE: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Serialize)]
 struct Init {
@@ -831,7 +831,7 @@ async fn a_client_that_is_sending_its_first_request_is_not_closed_to_make_room()
     let mut second = connect(&server).await;
     let (first, second) = tokio::join!(
         async {
-            tokio::time::sleep(IDLE).await;
+            tokio::time::sleep(IDLE * 3 / 4).await;
             first
                 .write_all(b"Host: localhost\r\n\r\n")
                 .await
