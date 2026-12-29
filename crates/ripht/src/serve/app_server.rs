@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::io;
-use std::net::{AddrParseError, SocketAddr};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -33,7 +33,7 @@ use super::server_signals::{ServerSignal, ServerSignals};
 /// systemd hand in a pre-bound socket. Remember to bind the listener **after**
 /// [`crate::worker::dispatch_with`] so worker processes do not also try to bind
 /// the same port.
-pub struct ListenAddress(std::result::Result<ListenerSource, AddrParseError>);
+pub struct ListenAddress(std::result::Result<ListenerSource, ServeError>);
 
 impl From<SocketAddr> for ListenAddress {
     fn from(address: SocketAddr) -> Self {
@@ -43,7 +43,14 @@ impl From<SocketAddr> for ListenAddress {
 
 impl From<&str> for ListenAddress {
     fn from(address: &str) -> Self {
-        Self(address.parse::<SocketAddr>().map(ListenerSource::from))
+        let parsed = address.parse::<SocketAddr>().map_err(|error| {
+            ServeError::with_source(
+                ServeErrorKind::Address,
+                format!("cannot listen on {address:?}: use an IP address and port, such as 127.0.0.1:8747"),
+                error,
+            )
+        });
+        Self(parsed.map(ListenerSource::from))
     }
 }
 
@@ -675,13 +682,7 @@ impl AppServer {
             self.app.root(),
             pool.workers(),
         )?;
-        let listener = self.address.0.map_err(|error| {
-            ServeError::with_source(
-                ServeErrorKind::Address,
-                "Use an IP address and port for the Ripht listener.",
-                error,
-            )
-        })?;
+        let listener = self.address.0?;
         let trace_patterns = trace_patterns(&self.app)?;
         let write_timeout = self.write_timeout.or_else(|| {
             self.app
