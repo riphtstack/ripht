@@ -13,7 +13,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use http::Uri;
-use ripht_runtime_manifest::{PHP_SECURITY_FLOOR, PhpRelease};
+use ripht_runtime_manifest::{PHP_SECURITY_FLOOR, PhpRelease, is_sha256};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use toml_edit::DocumentMut;
@@ -95,6 +95,26 @@ impl<'a> RequestedPhp<'a> {
             .then_some(Self::Branch(request))
     }
 
+    /// Whether this Ripht's release has the requested PHP: every branch, and of
+    /// each branch the version that Ripht is built with.
+    pub(crate) fn is_released(self) -> bool {
+        match self {
+            Self::Exact(version) => PHP_SECURITY_FLOOR
+                .iter()
+                .map(|(_, floor)| *floor)
+                .chain([ripht::execution::PHP_VERSION])
+                .any(|released| PhpRelease::parse(released) == Some(version)),
+            Self::Branch(_) => true,
+        }
+    }
+
+    pub(crate) fn branch(self) -> String {
+        match self {
+            Self::Exact(version) => version.branch(),
+            Self::Branch(branch) => branch.to_owned(),
+        }
+    }
+
     pub(crate) fn matches(self, release: PhpRelease) -> bool {
         match self {
             Self::Exact(version) => version == release,
@@ -157,10 +177,7 @@ impl Release {
         let (checksum, _) = found
             .next()
             .ok_or_else(|| invalid("The release does not list a checksum for this download."))?;
-        if found.next().is_some()
-            || checksum.len() != 64
-            || !checksum.bytes().all(|byte| byte.is_ascii_hexdigit())
-        {
+        if found.next().is_some() || !is_sha256(checksum) {
             return Err(invalid(
                 "The release lists an invalid or repeated checksum for this download.",
             ));
@@ -176,7 +193,7 @@ impl Release {
     ) -> io::Result<File> {
         let checksum = self.checksum(file)?;
         fs::create_dir_all(directory)?;
-        let lock = lock_directory(directory)?;
+        let lock = lock_directory(directory, announcement.is_some())?;
         let path = directory.join(file);
         let mut stage = tempfile::tempfile_in(directory)?;
         if let Ok(cached) = open_cached(&path)
@@ -220,23 +237,23 @@ impl Release {
 
 /// Holds `directory`'s exclusive lock while the returned file stays open.
 #[cfg(unix)]
-fn lock_directory(directory: &Path) -> io::Result<File> {
+fn lock_directory(directory: &Path, announces: bool) -> io::Result<File> {
     let lock = File::open(directory)?;
-    lock.lock()?;
+    crate::waiting::lock(&lock, announces)?;
     Ok(lock)
 }
 
 /// Holds `directory`'s exclusive lock while the returned file stays open. Windows
 /// can't lock a directory, so a lock file inside it stands in.
 #[cfg(windows)]
-fn lock_directory(directory: &Path) -> io::Result<File> {
+fn lock_directory(directory: &Path, announces: bool) -> io::Result<File> {
     let lock = File::options()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .open(directory.join(".lock"))?;
-    lock.lock()?;
+    crate::waiting::lock(&lock, announces)?;
     Ok(lock)
 }
 

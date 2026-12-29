@@ -1,8 +1,8 @@
 //! `ripht serve` and `ripht doctor` with `ripht` itself as the runtime's worker.
 //!
-//! The runtime bundle's worker artifact is a copy of the `ripht` binary, so a
+//! The PHP build's worker is a copy of the `ripht` binary, so a
 //! worker start re-enters `ripht`'s `main` with the worker token and no
-//! arguments, and a `ripht_process_run` inside a request re-executes it as a fork
+//! arguments, and a `ripht_process_run` inside a request re-executes it as a PHP
 //! child. The application is Composer-shaped without Composer: a `composer.json`,
 //! a `composer.lock`, a hand-written `vendor/autoload.php` whose fake
 //! `TestChild\Entry` answers one init frame, and an executable that
@@ -23,7 +23,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -36,12 +36,15 @@ use ripht_php_protocol::{
 };
 use serde_json::Value;
 
-use support::{TempDirectory, install_current_build, json_report, tempdir};
+use support::{
+    TempDirectory, exit_within, finish_within, install_current_build, json_report, lines,
+    listening_address, output_within, tempdir,
+};
 
 /// How long `ripht serve` may take to report its listener, worker start included.
 const READY_BOUND: Duration = Duration::from_secs(60);
 
-/// How long one HTTP exchange may take, a fork round trip included.
+/// How long one HTTP exchange may take, a child's round trip included.
 const REQUEST_BOUND: Duration = Duration::from_secs(20);
 
 /// How long `ripht serve` may take to exit after SIGTERM, or `ripht doctor` to finish.
@@ -50,11 +53,13 @@ const EXIT_BOUND: Duration = Duration::from_secs(60);
 /// The host's worker startup timeout. A refusal inside it waited out no worker start.
 const WORKER_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
-const FAKE_AUTOLOAD: &str = include_str!("fixtures/run_fork/autoload.php");
+const FRAMES: &str = include_str!("fixtures/frames.php");
 
-const FORK_ROUND_TRIP: &str = include_str!("fixtures/run_fork/fork_round_trip.php");
+const FAKE_AUTOLOAD: &str = include_str!("fixtures/children/autoload.php");
 
-/// The front controller: `?case=fork` runs one fork round trip; `?case=child`
+const ROUND_TRIP: &str = include_str!("fixtures/children/round_trip.php");
+
+/// The front controller: `?case=round_trip` runs one child's round trip; `?case=child`
 /// runs [`CHILD_REPORT`]; otherwise it reports a floor handle of its own and,
 /// given `?handle=N`, what writing to a handle id an earlier request held
 /// answered.
@@ -66,8 +71,8 @@ const FRONT_CONTROLLER: &str = r#"<?php
 
 declare(strict_types=1);
 
-if (($_GET['case'] ?? '') === 'fork') {
-    require __DIR__ . '/fork_round_trip.php';
+if (($_GET['case'] ?? '') === 'round_trip') {
+    require __DIR__ . '/round_trip.php';
 
     return;
 }
@@ -97,7 +102,7 @@ if (($_GET['case'] ?? '') === 'hold') {
 }
 
 if (($_GET['case'] ?? '') === 'ini-strings') {
-    echo implode('|', array_map('ini_get', ['user_agent', 'docref_root', 'docref_ext', 'error_prepend_string', 'error_append_string', 'from']));
+    echo implode('|', array_map('ini_get', ['user_agent', 'docref_root', 'docref_ext', 'error_prepend_string', 'error_append_string', 'from', 'arg_separator.input']));
 
     return;
 }
@@ -149,7 +154,7 @@ impl Fixture {
         Self::recording(PHP_VERSION)
     }
 
-    /// A fixture whose runtime bundle records `php_version`.
+    /// A fixture whose PHP build records `php_version`.
     fn recording(php_version: &str) -> Self {
         Self::with_worker(Path::new(env!("CARGO_BIN_EXE_ripht")), php_version)
     }
@@ -169,10 +174,12 @@ impl Fixture {
         fs::write(app.join("composer.json"), "{}").expect("write composer.json");
         fs::write(app.join("composer.lock"), "{}\n").expect("write composer.lock");
         fs::write(app.join("vendor/autoload.php"), FAKE_AUTOLOAD).expect("write autoload");
+        fs::write(app.join("frames.php"), FRAMES).expect("write frames.php");
         for (name, script) in [
             ("index.php", FRONT_CONTROLLER),
             ("child_report.php", CHILD_REPORT),
-            ("fork_round_trip.php", FORK_ROUND_TRIP),
+            ("round_trip.php", ROUND_TRIP),
+            ("frames.php", FRAMES),
         ] {
             let path = app.join("public").join(name);
 
@@ -253,38 +260,18 @@ impl Server {
 
     /// Starts `ripht serve` with `flags` after the log and address flags.
     fn start_with(fixture: &Fixture, flags: &[&str]) -> Self {
-        Self::spawn(fixture, flags).ready()
+        Self::listening(Self::command(fixture, flags))
     }
 
-    /// Waits until the server reports its listener.
-    fn ready(mut self) -> Self {
-        let deadline = Instant::now() + READY_BOUND;
-        let mut seen = Vec::new();
-
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let Ok(line) = self.stderr.recv_timeout(remaining) else {
-                panic!(
-                    "ripht serve reported no listener; stderr:\n{}",
-                    seen.join("\n")
-                );
-            };
-            let event = serde_json::from_str::<Value>(&line).unwrap_or(Value::Null);
-            seen.push(line);
-
-            if event["event"] == "server.ready"
-                && let Some(address) = event["address"].as_str()
-            {
-                self.address = address.to_owned();
-                return self;
-            }
-        }
-    }
-
-    fn spawn(fixture: &Fixture, flags: &[&str]) -> Self {
+    fn command(fixture: &Fixture, flags: &[&str]) -> Command {
         let flags = [&["--log-format", "json", "--address", "127.0.0.1:0"], flags].concat();
+        fixture.ripht("serve", &flags)
+    }
 
-        Self::run(fixture.ripht("serve", &flags))
+    fn listening(command: Command) -> Self {
+        let mut server = Self::spawn(command);
+        server.address = listening_address(&server.stderr);
+        server
     }
 
     /// Starts `ripht serve` with the new FIFO `log` as its stderr. The FIFO is
@@ -338,14 +325,15 @@ impl Server {
         (server, reader)
     }
 
-    fn run(mut serve: Command) -> Self {
-        let mut child = serve
+    /// Runs `command` in a process group of its own, which `drop` ends.
+    fn spawn(mut command: Command) -> Self {
+        let mut child = command
             .process_group(0)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
             .expect("ripht serve starts");
-        let stderr = follow(child.stderr.take().expect("stderr pipe"));
+        let stderr = lines(child.stderr.take().expect("stderr pipe"));
 
         Self {
             child,
@@ -477,7 +465,7 @@ impl Server {
     fn stop(mut self) {
         assert_eq!(self.signal(false, libc::SIGTERM), 0);
 
-        let status = wait_bounded(&mut self.child).expect("ripht serve exits");
+        let status = exit_within(&mut self.child, EXIT_BOUND);
 
         if status.success() {
             return;
@@ -507,21 +495,6 @@ impl Drop for Server {
             let _ = self.child.wait();
         }
     }
-}
-
-/// Reads `log` to its end on a thread and hands over its lines.
-fn follow(log: impl Read + Send + 'static) -> mpsc::Receiver<String> {
-    let (lines, received) = mpsc::channel();
-
-    thread::spawn(move || {
-        for line in BufReader::new(log).lines().map_while(Result::ok) {
-            if lines.send(line).is_err() {
-                return;
-            }
-        }
-    });
-
-    received
 }
 
 fn blocking_front_controller(fixture: &Fixture) -> (PathBuf, PathBuf) {
@@ -584,7 +557,7 @@ exec /bin/sleep 30
         (true, libc::SIGINT),
         (true, libc::SIGTERM),
     ] {
-        let mut server = Server::spawn(&fixture, &["--workers", "1"]);
+        let mut server = Server::spawn(Server::command(&fixture, &["--workers", "1"]));
         let started = fixture.app.join("worker-started");
         wait_for_marker(&started);
         let worker_pid = fs::read_to_string(&started)
@@ -593,7 +566,7 @@ exec /bin/sleep 30
             .parse::<libc::pid_t>()
             .expect("valid worker pid");
         assert_eq!(server.signal(group, signal), 0);
-        let status = wait_bounded(&mut server.child).expect("ripht serve exits");
+        let status = exit_within(&mut server.child, EXIT_BOUND);
         let mut stderr = Vec::new();
         let deadline = Instant::now() + REQUEST_BOUND;
         while let Ok(line) = server
@@ -631,11 +604,7 @@ fn serve_drains_an_in_flight_request_on_group_signals() {
             Server::read_response(response),
             (200, b"request finished".to_vec())
         );
-        assert!(
-            wait_bounded(&mut server.child)
-                .expect("ripht serve exits")
-                .success()
-        );
+        assert!(exit_within(&mut server.child, EXIT_BOUND).success());
         fs::remove_file(&started).expect("reset started marker");
         fs::remove_file(&release).expect("reset release marker");
     }
@@ -732,11 +701,7 @@ fn serve_holds_a_sigterm_the_request_blocks_through_a_drain() {
         (status, String::from_utf8_lossy(&body).as_ref()),
         (200, "early=0 after=1")
     );
-    assert!(
-        wait_bounded(&mut server.child)
-            .expect("ripht serve exits")
-            .success()
-    );
+    assert!(exit_within(&mut server.child, EXIT_BOUND).success());
 }
 
 /// SIGHUP replaces every worker while `ripht serve` keeps serving, and a
@@ -767,18 +732,19 @@ fn serve_rolls_its_workers_on_sighup_and_drains_on_sigterm_mid_roll() {
     let started = fixture.app.join("hold-started");
     let held = server.request("/?case=hold");
     wait_for_marker(&started);
+    // The held request keeps one worker busy, so the other one answers.
+    let idle = pid(&server);
     assert_eq!(server.signal(false, libc::SIGHUP), 0);
-    thread::sleep(Duration::from_millis(300));
+    let deadline = Instant::now() + READY_BOUND;
+    while pid(&server) == idle {
+        assert!(Instant::now() < deadline, "SIGHUP began no second roll");
+    }
     assert_eq!(server.signal(false, libc::SIGTERM), 0);
     server.wait_for_listener_to_close(Instant::now() + Duration::from_secs(4));
     fs::write(fixture.app.join("hold-release"), "").expect("release PHP");
 
     assert_eq!(Server::read_response(held).0, 200);
-    assert!(
-        wait_bounded(&mut server.child)
-            .expect("ripht serve exits")
-            .success()
-    );
+    assert!(exit_within(&mut server.child, EXIT_BOUND).success());
 }
 
 /// The application path is a link to a release. After the link is pointed at
@@ -846,7 +812,7 @@ fn serve_forces_on_a_second_group_signal_and_reports_abandoned_requests() {
     server.signal_group(libc::SIGINT);
     server.wait_for_listener_to_close(Instant::now() + REQUEST_BOUND);
     server.signal_group(libc::SIGINT);
-    let status = wait_bounded(&mut server.child).expect("ripht serve exits");
+    let status = exit_within(&mut server.child, EXIT_BOUND);
     assert!(!status.success(), "shutdown abandoned queued requests");
     let log_deadline = Instant::now() + REQUEST_BOUND;
     let mut forced_by_signal = false;
@@ -880,6 +846,7 @@ fn serve_forces_on_a_second_group_signal_and_reports_abandoned_requests() {
 
 /// The replacement worker never gets ready, and a queued request makes the
 /// drain wait for it.
+#[cfg(feature = "test-support")]
 #[test]
 fn serve_ends_a_start_in_progress_on_a_second_signal() {
     let scratch = tempdir().expect("worker fixture directory");
@@ -920,7 +887,7 @@ exec /bin/sleep 30
     ];
     let mut serve = fixture.ripht("serve", &flags);
     serve.env("RIPHT_TEST_EXEC_WORKERS", "1");
-    let mut server = Server::run(serve).ready();
+    let mut server = Server::listening(serve);
     // SAFETY: the server has not reaped this worker, which it started.
     assert_eq!(
         unsafe { libc::kill(worker_pid("first-worker"), libc::SIGKILL) },
@@ -928,7 +895,9 @@ exec /bin/sleep 30
     );
     wait_for_marker(&fixture.app.join("second-worker"));
     let _queued = server.request("/");
-    thread::sleep(Duration::from_millis(300));
+    // Served without PHP, and accepted after the queued request.
+    fs::write(fixture.app.join("public/cedar.txt"), "cedar").expect("write a file");
+    assert_eq!(server.get("/cedar.txt"), (200, b"cedar".to_vec()));
 
     assert_eq!(server.signal(false, libc::SIGTERM), 0);
     server.wait_for_listener_to_close(Instant::now() + Duration::from_secs(4));
@@ -938,7 +907,7 @@ exec /bin/sleep 30
     );
     let forced = Instant::now();
     assert_eq!(server.signal(false, libc::SIGTERM), 0);
-    wait_bounded(&mut server.child).expect("ripht serve exits");
+    exit_within(&mut server.child, EXIT_BOUND);
 
     assert!(
         forced.elapsed() < WORKER_STARTUP_TIMEOUT / 3,
@@ -964,33 +933,6 @@ fn serve_replaces_a_worker_after_500_requests() {
     server.stop();
 }
 
-/// Waits for `child` within [`EXIT_BOUND`], reading its piped stdout and stderr.
-fn finish_bounded(mut child: Child) -> Output {
-    let mut stdout = child.stdout.take().expect("stdout pipe");
-    let mut stderr = child.stderr.take().expect("stderr pipe");
-    let stdout = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stdout.read_to_end(&mut bytes);
-        bytes
-    });
-    let stderr = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stderr.read_to_end(&mut bytes);
-        bytes
-    });
-    let status = wait_bounded(&mut child).unwrap_or_else(|| {
-        let _ = child.kill();
-        let _ = child.wait();
-        panic!("ripht exceeded {EXIT_BOUND:?}");
-    });
-
-    Output {
-        status,
-        stdout: stdout.join().expect("stdout reader"),
-        stderr: stderr.join().expect("stderr reader"),
-    }
-}
-
 /// A supported PHP release other than the one `ripht` links.
 fn another_php() -> &'static str {
     PHP_SECURITY_FLOOR
@@ -998,22 +940,6 @@ fn another_php() -> &'static str {
         .map(|(_, release)| *release)
         .find(|release| *release != PHP_VERSION)
         .expect("the security floor names more than one release")
-}
-
-fn wait_bounded(child: &mut Child) -> Option<ExitStatus> {
-    let deadline = Instant::now() + EXIT_BOUND;
-
-    loop {
-        if let Some(status) = child.try_wait().expect("wait for ripht") {
-            return Some(status);
-        }
-
-        if Instant::now() >= deadline {
-            return None;
-        }
-
-        thread::sleep(Duration::from_millis(10));
-    }
 }
 
 fn dechunk(mut body: &[u8]) -> Vec<u8> {
@@ -1108,7 +1034,10 @@ fn serve_runs_an_unpacked_bundle_after_the_source_is_removed() {
 #[test]
 fn serve_logs_each_startup_step_in_order() {
     let fixture = Fixture::new();
-    let mut server = Server::spawn(&fixture, &["--workers", "2", "--log-level", "info"]);
+    let mut server = Server::spawn(Server::command(
+        &fixture,
+        &["--workers", "2", "--log-level", "info"],
+    ));
     let deadline = Instant::now() + READY_BOUND;
     let mut steps = Vec::new();
 
@@ -1224,9 +1153,9 @@ fn serve_runs_floor_natives_in_a_ripht_worker() {
         "the next request is handed a fresh handle, never the closed id: {second}"
     );
 
-    let round_trip = server.get_json("/?case=fork");
+    let round_trip = server.get_json("/?case=round_trip");
 
-    assert_eq!(round_trip["run"]["ok"], true, "fork refused: {round_trip}");
+    assert_eq!(round_trip["run"]["ok"], true, "child refused: {round_trip}");
     assert_eq!(round_trip["child_exit"], 0, "child failed: {round_trip}");
     assert_eq!(
         round_trip["reply"]["verify"]["ok"], true,
@@ -1384,7 +1313,7 @@ fn serve_answers_while_nobody_reads_its_log() {
         }
     }
 
-    server.stderr = follow(log);
+    server.stderr = lines(log);
     let lost = server.logged("server.log_lines_lost");
     assert_eq!(lost["level"], "WARN", "{lost}");
     assert!(
@@ -1411,11 +1340,7 @@ fn serve_stops_while_nobody_reads_its_log() {
 
     let stopping = Instant::now();
     assert_eq!(server.signal(false, libc::SIGTERM), 0);
-    assert!(
-        wait_bounded(&mut server.child)
-            .expect("ripht serve exits")
-            .success()
-    );
+    assert!(exit_within(&mut server.child, EXIT_BOUND).success());
     assert!(
         stopping.elapsed() < Duration::from_secs(5),
         "{:?}",
@@ -1437,7 +1362,7 @@ fn serve_logs_again_once_its_log_has_a_reader() {
     }
     // An access line follows its answer.
     thread::sleep(Duration::from_millis(100));
-    server.stderr = follow(File::open(&fifo).expect("a new reader"));
+    server.stderr = lines(File::open(&fifo).expect("a new reader"));
     assert_eq!(server.get("/read?case=pid").0, 200);
     let lost = server.logged("server.log_lines_lost");
     assert!(lost["lines"].as_u64().expect("count") >= 1, "{lost}");
@@ -1461,11 +1386,7 @@ fn serve_logs_a_request_that_finishes_during_shutdown() {
     fs::write(release, "").expect("release PHP");
 
     assert_eq!(Server::read_response(held).0, 200);
-    assert!(
-        wait_bounded(&mut server.child)
-            .expect("ripht serve exits")
-            .success()
-    );
+    assert!(exit_within(&mut server.child, EXIT_BOUND).success());
 
     let events = server.logged_request();
     assert_eq!(events.len(), 1, "{events:?}");
@@ -1499,17 +1420,14 @@ fn serve_starts_workers_with_php_ini_and_defines_win() {
 fn serve_refuses_an_ini_entry_php_does_not_know_or_cannot_read() {
     let fixture = Fixture::new();
     let refused = |flags: &[&str], error: &str| {
-        let output = finish_bounded(
+        let output = output_within(
             fixture
                 .ripht(
                     "serve",
                     &["--log-format", "json", "--address", "127.0.0.1:0"],
                 )
-                .args(flags)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("ripht serve starts"),
+                .args(flags),
+            EXIT_BOUND,
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -1572,24 +1490,26 @@ fn serve_reads_a_define_as_php_does() {
             "error_prepend_string=^/usr/x",
             "-d",
             "error_append_string='/logs/a~1'",
+            "--define",
+            "arg_separator.input",
         ],
     );
     assert_eq!(
         server.get("/?case=ini-strings"),
         (
             200,
-            b"/logs/a~1|/logs/a(1)|/logs/a;b|^/usr/x|/logs/a~1|/toml/a".to_vec()
+            b"/logs/a~1|/logs/a(1)|/logs/a;b|^/usr/x|/logs/a~1|/toml/a|1".to_vec()
         )
     );
     server.stop();
 }
 
-/// An application with a Composer autoload has workers whose PHP forks children
+/// An application with a Composer autoload has workers whose PHP starts children
 /// through `ripht_process_run`, and those are handed the INI entries: entries
 /// too long for that are refused before any worker starts, by `ripht serve`
 /// and by `ripht doctor`.
 #[test]
-fn serve_and_doctor_refuse_php_ini_too_long_for_a_forking_worker() {
+fn serve_and_doctor_refuse_php_ini_too_long_for_a_php_child() {
     let fixture = Fixture::new();
 
     fs::write(
@@ -1619,14 +1539,7 @@ fn serve_and_doctor_refuse_php_ini_too_long_for_a_forking_worker() {
         ),
     ] {
         let started = Instant::now();
-        let output = finish_bounded(
-            fixture
-                .ripht(command, &flags)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("ripht starts"),
-        );
+        let output = output_within(&mut fixture.ripht(command, &flags), EXIT_BOUND);
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
@@ -1635,7 +1548,14 @@ fn serve_and_doctor_refuse_php_ini_too_long_for_a_forking_worker() {
 
         assert!(!output.status.success(), "{command}: {text}");
         assert!(
-            text.contains("[php.ini]") && text.contains("2,048 bytes"),
+            text.contains(
+                "The [php.ini] entries are too long for PHP children: \
+                 they must fit in 2,048 bytes with Ripht's own settings."
+            ),
+            "{command}: {text}"
+        );
+        assert!(
+            text.contains("\"serve_php_ini_too_long\""),
             "{command}: {text}"
         );
         assert!(
@@ -1649,14 +1569,7 @@ fn serve_and_doctor_refuse_php_ini_too_long_for_a_forking_worker() {
 #[test]
 fn doctor_probes_a_ripht_worker() {
     let fixture = Fixture::new();
-    let output = finish_bounded(
-        fixture
-            .ripht("doctor", &["--json"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("ripht doctor starts"),
-    );
+    let output = output_within(&mut fixture.ripht("doctor", &["--json"]), EXIT_BOUND);
 
     assert!(
         output.status.success(),
@@ -1672,58 +1585,103 @@ fn doctor_probes_a_ripht_worker() {
     assert_eq!(report["data"]["application_probe"]["status"], 200);
 }
 
+/// What the application and the processes it starts write to standard output is no
+/// part of the report.
+#[test]
+fn doctor_json_prints_only_the_report_on_stdout() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.app.join("vendor/autoload.php"),
+        "<?php class Report { static function send(): int { echo \"from a PHP child\\n\"; return 0; } }",
+    )
+    .expect("write autoload");
+    fs::write(
+        fixture.app.join("public/index.php"),
+        r#"<?php
+file_put_contents('php://stdout', "from the application\n");
+proc_close(proc_open('echo from a program', [], $pipes));
+pcntl_waitpid(ripht_process_run()['pid'], $status);
+if (($child = pcntl_fork()) === 0) {
+    file_put_contents('php://stdout', "from a forked child\n");
+    posix_kill(getmypid(), SIGKILL);
+}
+pcntl_waitpid($child, $status);
+echo 'ok';
+"#,
+    )
+    .expect("write index.php");
+
+    let output = output_within(
+        &mut fixture.ripht("doctor", &["--json", "--child-entry", "Report::send"]),
+        EXIT_BOUND,
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        serde_json::from_slice::<Value>(&output.stdout).is_ok(),
+        "{stdout}"
+    );
+    for writer in [
+        "the application",
+        "a program",
+        "a PHP child",
+        "a forked child",
+    ] {
+        assert!(stderr.contains(&format!("from {writer}\n")), "{stderr}");
+    }
+}
+
+#[test]
+fn serve_and_doctor_name_the_variables_ripht_does_not_read() {
+    let fixture = Fixture::new();
+    let run = |command: &str, flags: &[&str]| {
+        let mut command = fixture.ripht(command, flags);
+        command.env("RIPHT_SERVE_WORKER", "4");
+        output_within(&mut command, EXIT_BOUND)
+    };
+    let warning = "Unknown Ripht environment variable RIPHT_SERVE_WORKER. Check for a typo.";
+
+    let doctor = run("doctor", &[]);
+    assert!(doctor.status.success(), "{doctor:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&doctor.stderr),
+        format!("Warning: {warning}\n")
+    );
+
+    let doctor = run("doctor", &["--json"]);
+    assert_eq!(
+        json_report(&doctor, "doctor", true)["data"]["unknown_variables"],
+        serde_json::json!(["RIPHT_SERVE_WORKER"])
+    );
+    assert!(doctor.stderr.is_empty(), "{doctor:?}");
+
+    let serve = run("serve", &["--log-format", "json", "--public", "missing"]);
+    let log = String::from_utf8_lossy(&serve.stderr);
+    let event: Value = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|error| panic!("{error}: {log}")))
+        .find(|event: &Value| event["event"] == "server.variable_unknown")
+        .unwrap_or_else(|| panic!("no warning in {log}"));
+    assert_eq!(event["level"], "WARN");
+    assert_eq!(event["variable"], "RIPHT_SERVE_WORKER");
+    assert_eq!(event["message"], warning);
+}
+
 /// Without `--child-entry`, `ripht serve` ignores any `RIPHT_WORKER_CHILD_ENTRY`
 /// in the parent environment, never leaks it into PHP, and `ripht_process_run`
 /// answers `child_boot_unavailable`.
 #[test]
 fn serve_without_child_entry_refuses_child_boot_unavailable_and_ignores_env() {
     let fixture = Fixture::new();
-    let mut command = fixture.ripht(
-        "serve",
-        &["--log-format", "json", "--address", "127.0.0.1:0"],
-    );
-    command
-        .env("RIPHT_WORKER_CHILD_ENTRY", "TestChild\\Entry::main")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().expect("ripht serve starts");
-    let stderr = child.stderr.take().expect("stderr pipe");
-    let (etx, erx) = mpsc::channel();
-    thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if etx.send(line).is_err() {
-                return;
-            }
-        }
-    });
-    let deadline = Instant::now() + READY_BOUND;
-    let mut seen = Vec::new();
-    let address = loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let Ok(line) = erx.recv_timeout(remaining) else {
-            panic!(
-                "ripht serve reported no listener; stderr:\n{}",
-                seen.join("\n")
-            );
-        };
-        let event = serde_json::from_str::<Value>(&line).unwrap_or(Value::Null);
-        seen.push(line);
-        if event["event"] == "server.ready"
-            && let Some(addr) = event["address"].as_str()
-        {
-            break addr.to_owned();
-        }
-    };
-    let server = Server {
-        child,
-        address,
-        stderr: erx,
-    };
+    let mut command = Server::command(&fixture, &[]);
+    command.env("RIPHT_WORKER_CHILD_ENTRY", "TestChild\\Entry::main");
+    let server = Server::listening(command);
 
     let report = server.get_json("/?case=child");
     assert_eq!(report["child_entry"], false, "{report}");
 
-    let run = server.get_json("/?case=fork");
+    let run = server.get_json("/?case=round_trip");
     assert_eq!(run["run"]["kind"], "refused", "{run}");
     assert_eq!(run["run"]["reason"], "child_boot_unavailable", "{run}");
 
@@ -1751,14 +1709,7 @@ fn serve_and_doctor_refuse_invalid_child_entry() {
         ("doctor", vec!["--json", "--child-entry", "not-a-method"]),
     ] {
         let started = Instant::now();
-        let output = finish_bounded(
-            fixture
-                .ripht(command, &flags)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("ripht starts"),
-        );
+        let output = output_within(&mut fixture.ripht(command, &flags), EXIT_BOUND);
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
@@ -1795,42 +1746,44 @@ fn serve_and_doctor_refuse_child_entry_without_autoload() {
         ),
     ] {
         let started = Instant::now();
-        let output = finish_bounded(
-            fixture
-                .ripht(command, &flags)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("ripht starts"),
-        );
+        let output = output_within(&mut fixture.ripht(command, &flags), EXIT_BOUND);
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(!output.status.success(), "{command}: {text}");
-        assert!(text.contains("composer install"), "{command}: {text}");
+        assert!(text.contains("child_autoload_missing"), "{command}: {text}");
         assert!(started.elapsed() < WORKER_STARTUP_TIMEOUT);
+
+        if command == "doctor" {
+            let error = &json_report(&output, "doctor", false)["error"];
+            assert_eq!(error["code"], "child_autoload_missing", "{error}");
+            assert_eq!(error["phase"], "application", "{error}");
+            assert_eq!(
+                error["next"],
+                serde_json::json!(["composer", "install"]),
+                "{error}"
+            );
+        } else {
+            assert_eq!(text.matches("composer install").count(), 1, "{text}");
+        }
     }
 }
 
-/// `ripht serve` refuses a runtime bundle that records another PHP release
+/// `ripht serve` refuses a PHP build that records another PHP release
 /// before any worker starts, naming both releases under a stable reason code.
 #[test]
-fn serve_refuses_a_bundle_recording_another_php() {
+fn serve_refuses_a_build_recording_another_php() {
     let recorded = another_php();
     let fixture = Fixture::recording(recorded);
     let started = Instant::now();
-    let output = finish_bounded(
-        fixture
-            .ripht(
-                "serve",
-                &["--log-format", "json", "--address", "127.0.0.1:0"],
-            )
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("ripht serve starts"),
+    let output = output_within(
+        &mut fixture.ripht(
+            "serve",
+            &["--log-format", "json", "--address", "127.0.0.1:0"],
+        ),
+        EXIT_BOUND,
     );
     let elapsed = started.elapsed();
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1866,17 +1819,7 @@ fn serve_names_the_worker_program_it_cannot_run() {
     install_current_build(&fixture.store, |build| {
         support::write_bundle_with_worker_binary(build, &script, PHP_VERSION);
     });
-    let output = finish_bounded(
-        fixture
-            .ripht(
-                "serve",
-                &["--log-format", "json", "--address", "127.0.0.1:0"],
-            )
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("ripht serve starts"),
-    );
+    let output = output_within(&mut Server::command(&fixture, &[]), EXIT_BOUND);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let failure = stderr
         .lines()
@@ -1896,20 +1839,13 @@ fn serve_names_the_worker_program_it_cannot_run() {
     );
 }
 
-/// `ripht doctor` reports a runtime bundle that records another PHP release as
+/// `ripht doctor` reports a PHP build that records another PHP release as
 /// a failed `php_version` check, and starts no worker.
 #[test]
-fn doctor_refuses_a_bundle_recording_another_php() {
+fn doctor_refuses_a_build_recording_another_php() {
     let recorded = another_php();
     let fixture = Fixture::recording(recorded);
-    let output = finish_bounded(
-        fixture
-            .ripht("doctor", &["--json"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("ripht doctor starts"),
-    );
+    let output = output_within(&mut fixture.ripht("doctor", &["--json"]), EXIT_BOUND);
     let report = json_report(&output, "doctor", false);
     let probe = &report["data"]["application_probe"];
     let message = probe["error"].as_str().unwrap_or_default();
@@ -1922,11 +1858,11 @@ fn doctor_refuses_a_bundle_recording_another_php() {
     );
 }
 
-/// A `ripht` worker started from a runtime bundle that records another PHP
+/// A `ripht` worker started from a PHP build that records another PHP
 /// release refuses it before announcing readiness, naming both releases on
 /// stderr and in the startup failure it sends the host.
 #[test]
-fn a_worker_refuses_a_bundle_recording_another_php() {
+fn a_worker_refuses_a_build_recording_another_php() {
     let recorded = another_php();
     let fixture = Fixture::recording(recorded);
     let generation = fixture
@@ -1971,7 +1907,7 @@ fn a_worker_refuses_a_bundle_recording_another_php() {
     .expect("send the init frame");
     drop(stdin);
 
-    let output = finish_bounded(worker);
+    let output = finish_within(worker, EXIT_BOUND);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
     assert!(

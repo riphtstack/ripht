@@ -1,44 +1,30 @@
 //! `ripht run -S` against stock `php -S`: the same document root and router,
 //! the same requests, and the same status, content type, `Allow` and body.
-//! `PHP_SAPI` is the one difference, `cli` here and `cli-server` in php.
+//!
+//! Three differences stay. `PHP_SAPI` is `cli` here and `cli-server` in php. For
+//! a script in a linked directory, `SCRIPT_FILENAME` is the resolved path here and
+//! the link's path in php. A raw `<` in the request target is refused here.
 
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
 mod support;
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::process::{Child, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use support::isolated_command;
+use support::{isolated_command, output_within, stock_php};
 
 /// The bound on every wait: a server's banner, a response, an exit.
 const DEADLINE: Duration = Duration::from_secs(30);
 
 fn ripht() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ripht"))
-}
-
-fn stock_php() -> PathBuf {
-    std::env::var_os("RIPHT_STOCK_PHP")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("RIPHT_PHP_SAPI_PREFIX")
-                .map(|prefix| PathBuf::from(prefix).join("bin/php"))
-        })
-        .expect("RIPHT_STOCK_PHP or RIPHT_PHP_SAPI_PREFIX names a stock php")
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .expect("a free port")
-        .port()
 }
 
 /// A server process, stopped by its exact PID when dropped, even when a test
@@ -54,13 +40,12 @@ struct Server {
 
 impl Server {
     /// Runs `program` with `prefix` (such as `run`), then `-S` on a free
-    /// port, then `router`, and waits for its banner.
+    /// port, then `router`, and waits for its banner, which names the port.
     fn start(program: PathBuf, prefix: &[&str], router: Option<&str>, cwd: &Path) -> Self {
-        let port = free_port();
         let mut child = isolated_command(program, &cwd.join(".ripht-test-home"))
             .args(prefix)
             .arg("-S")
-            .arg(format!("127.0.0.1:{port}"))
+            .arg("127.0.0.1:0")
             .args(router)
             .current_dir(cwd)
             .stdin(Stdio::null())
@@ -79,7 +64,7 @@ impl Server {
         });
         let mut server = Self {
             child,
-            port,
+            port: 0,
             log,
             banner: String::new(),
         };
@@ -87,7 +72,11 @@ impl Server {
             .log
             .recv_timeout(DEADLINE)
             .expect("the server writes its banner");
-        assert!(server.banner.ends_with(") started"), "{}", server.banner);
+        server.port = server
+            .banner
+            .strip_suffix(") started")
+            .and_then(|banner| banner.rsplit_once(':')?.1.parse().ok())
+            .unwrap_or_else(|| panic!("no port in the banner: {}", server.banner));
         server
     }
 
@@ -203,30 +192,6 @@ fn connect(port: u16) -> TcpStream {
     stream
 }
 
-/// `command`'s output once it exits; past [`DEADLINE`] it is killed and the
-/// test fails.
-fn output_within_deadline(command: &mut Command) -> Output {
-    let child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("the command starts");
-    let id = child.id();
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = sender.send(child.wait_with_output());
-    });
-    match receiver.recv_timeout(DEADLINE) {
-        Ok(output) => output.expect("the command's output"),
-        Err(_) => {
-            // SAFETY: the child is not reaped while `wait_with_output` waits.
-            unsafe { libc::kill(id as libc::pid_t, libc::SIGKILL) };
-            panic!("{command:?} ran past {DEADLINE:?}");
-        }
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 struct Response {
     status: String,
@@ -261,7 +226,10 @@ fn fixture() -> tempfile::TempDir {
     std::fs::write(root.join("Upper.PHP"), "<?php echo 'upper';").expect("upper");
     std::fs::write(
         root.join("slow.php"),
-        r#"<?php usleep(400000); echo "slow";"#,
+        r#"<?php
+touch(__DIR__ . "/held");
+while (!file_exists(__DIR__ . "/release")) { usleep(5000); clearstatcache(); }
+echo "slow";"#,
     )
     .expect("slow.php");
     std::fs::write(
@@ -492,6 +460,10 @@ fn a_signal_ends_the_server_as_it_ends_php() {
 
     // SIGINT lets the request in flight finish.
     let in_flight = |program: PathBuf, prefix: &[&str]| {
+        let [held, release] = ["held", "release"].map(|name| cwd.join("root").join(name));
+        for file in [&held, &release] {
+            let _ = std::fs::remove_file(file);
+        }
         let server = Server::start(program, prefix, None, cwd);
         let port = server.port;
         let request = thread::spawn(move || {
@@ -503,8 +475,18 @@ fn a_signal_ends_the_server_as_it_ends_php() {
             let _ = stream.read_to_string(&mut response);
             response
         });
-        thread::sleep(Duration::from_millis(150));
+        let deadline = Instant::now() + DEADLINE;
+        while !held.exists() {
+            assert!(Instant::now() < deadline, "the request reached no script");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let releasing = thread::spawn(move || {
+            // Long enough that a server the signal ends at once is gone by then.
+            thread::sleep(Duration::from_millis(100));
+            std::fs::write(release, "").expect("release the request");
+        });
         server.stop_by(libc::SIGINT);
+        releasing.join().expect("the releasing thread");
         let response = request.join().expect("request thread");
         let status = response.lines().next().unwrap_or_default().to_string();
         (status, response.ends_with("\r\n\r\nslow"))
@@ -538,16 +520,20 @@ fn a_bad_document_root_or_address_is_refused_as_php_refuses_it() {
         vec!["-S".to_string(), "127.0.0.1:-1".to_string()],
         vec!["-S".to_string(), "[::1]8080".to_string()],
     ] {
-        let stock = output_within_deadline(
+        let stock = output_within(
             isolated_command(stock_php(), &directory.path().join(".ripht-test-home"))
+                .stdin(Stdio::null())
                 .args(&args)
                 .current_dir(directory.path()),
+            DEADLINE,
         );
-        let ripht = output_within_deadline(
+        let ripht = output_within(
             isolated_command(ripht(), &directory.path().join(".ripht-test-home"))
+                .stdin(Stdio::null())
                 .arg("run")
                 .args(&args)
                 .current_dir(directory.path()),
+            DEADLINE,
         );
         assert_eq!(
             String::from_utf8_lossy(&ripht.stderr),
@@ -562,12 +548,14 @@ fn a_bad_document_root_or_address_is_refused_as_php_refuses_it() {
 #[test]
 fn a_define_php_cannot_read_stops_the_server() {
     let directory = fixture();
-    let ripht = output_within_deadline(
+    let ripht = output_within(
         isolated_command(ripht(), &directory.path().join(".ripht-test-home"))
+            .stdin(Stdio::null())
             .args(["run", "-d", "user_agent=Mozilla (x)", "-S"])
-            .arg(format!("127.0.0.1:{}", free_port()))
+            .arg("127.0.0.1:0")
             .args(["-t", "root"])
             .current_dir(directory.path()),
+        DEADLINE,
     );
     let stderr = String::from_utf8_lossy(&ripht.stderr);
 
@@ -588,8 +576,9 @@ fn the_server_never_starts_with_upload_progress_on() {
         "session.upload_progress.enabled=1\n",
     )
     .expect("write on.ini");
-    let ripht = output_within_deadline(
+    let ripht = output_within(
         isolated_command(ripht(), &directory.path().join(".ripht-test-home"))
+            .stdin(Stdio::null())
             .args([
                 "run",
                 "-c",
@@ -598,9 +587,10 @@ fn the_server_never_starts_with_upload_progress_on() {
                 "user_agent=''\t[PATH=/x]",
                 "-S",
             ])
-            .arg(format!("127.0.0.1:{}", free_port()))
+            .arg("127.0.0.1:0")
             .args(["-t", "root"])
             .current_dir(directory.path()),
+        DEADLINE,
     );
     let stderr = String::from_utf8_lossy(&ripht.stderr);
 

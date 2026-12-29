@@ -19,9 +19,12 @@ use ripht::build::BuildName;
 use ripht::build::BuildTree;
 use tempfile::TempDir;
 
-use super::{Session, StoreError};
+use super::Session;
+use crate::bundled::{StoreError, install_named};
 use crate::host::php_build_problem;
+use crate::made_by::MadeBy;
 use crate::problem::{CliProblemCode, Problem, ProblemCode, Source};
+use crate::unusable_build::UnusableBuild;
 
 impl Session {
     pub(crate) fn add(&self, source: &Path, worker: Option<&Path>) -> Result<(), Box<dyn Error>> {
@@ -76,6 +79,16 @@ impl Session {
         source: &Path,
         version: Option<&str>,
     ) -> Result<(BuildPublicationOutcome, BuildName), Box<dyn Error>> {
+        match MadeBy::read(source) {
+            Ok(MadeBy::Older { php_version }) => {
+                let problem = Problem::older_build(&php_version);
+                return Err(self.problem(None, problem.advice("Build it again with this Ripht.")));
+            }
+            Ok(MadeBy::Newer { php_version }) => {
+                return Err(self.problem(None, Problem::newer_build(&php_version)));
+            }
+            Ok(MadeBy::Same) | Err(_) => {}
+        }
         let bundle = PhpBuild::open(source).map_err(|error| {
             self.problem(
                 None,
@@ -93,18 +106,16 @@ impl Session {
             ));
         }
         let name = self.parse_name(actual)?;
-        let outcome = self
-            .store
-            .install(source)
-            .map_err(|error| self.fail(&error))?;
-        match self.store.name_build(&name, &outcome.build_id) {
-            Ok(()) => {}
-            Err(StoreError::BuildNameTaken { .. }) => {
-                crate::bundled::replace_older_build(&self.store, &name, &outcome.build_id)
-                    .map_err(|error| self.fail(&error))?;
+        let outcome = install_named(self.store_to_change(), source, &name).map_err(|error| {
+            match self.lease_usable(&name) {
+                Err(unusable @ UnusableBuild::Damaged(_))
+                    if matches!(*error, StoreError::BuildNameTaken { .. }) =>
+                {
+                    self.unusable(&name, unusable)
+                }
+                _ => self.fail(&error),
             }
-            Err(error) => return Err(self.fail(&error)),
-        }
+        })?;
         Ok((outcome, name))
     }
 }
@@ -366,6 +377,49 @@ mod tests {
             let mode = |path: &Path| fs::metadata(path).expect("metadata").permissions().mode();
             assert_eq!(mode(&file) & 0o7777, 0o644);
             assert_eq!(mode(file.parent().expect("parent")) & 0o111, 0o111);
+        }
+    }
+
+    /// One entry whose name is written as it is, where `tar::Builder` refuses `..`.
+    fn entry(kind: tar::EntryType, name: &str, contents: &[u8]) -> Vec<u8> {
+        let mut header = tar::Header::new_gnu();
+        header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+        header.set_entry_type(kind);
+        header.set_mode(0o644);
+        header.set_size(contents.len() as u64);
+        header.set_cksum();
+        let mut bytes = header.as_bytes().to_vec();
+        bytes.extend_from_slice(contents);
+        bytes.resize(bytes.len().next_multiple_of(512), 0);
+        bytes
+    }
+
+    #[test]
+    fn an_archive_only_writes_new_files_below_its_destination() {
+        let file = |name| entry(tar::EntryType::Regular, name, b"escaped");
+        let link = entry(tar::EntryType::Symlink, "build/link", b"");
+        for (entries, reason) in [
+            (file("../escaped"), "the archive contains an invalid path"),
+            (
+                file("build/../../escaped"),
+                "the archive contains an invalid path",
+            ),
+            (file("/escaped"), "the archive contains an invalid path"),
+            (
+                [file("build/file"), file("build/FILE")].concat(),
+                "the archive contains a duplicate path",
+            ),
+            (link, "the archive contains an unsupported entry"),
+        ] {
+            let root = TempDir::new().expect("directory");
+            let destination = root.path().join("destination");
+            fs::create_dir(&destination).expect("destination");
+
+            let error = unpack(entries.as_slice(), &destination, ArchiveKind::PhpBuild)
+                .expect_err("the entry is refused");
+
+            assert_eq!(error.to_string(), reason);
+            assert_eq!(fs::read_dir(root.path()).expect("directory").count(), 1);
         }
     }
 

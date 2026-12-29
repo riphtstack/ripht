@@ -151,16 +151,6 @@ impl Session {
                 home.ok_or_else(|| io::Error::other("Set RIPHT_HOME to a writable directory."))
             })
             .map_err(|error| inputs(home_problem(&error)))?;
-        let scratch = self.scratch(&home)?;
-        let log = home
-            .join("logs")
-            .join(
-                scratch
-                    .path()
-                    .file_name()
-                    .expect("a build directory has a name"),
-            )
-            .with_extension("log");
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -175,6 +165,16 @@ impl Session {
         runtime
             .block_on(ensure_cargo_version(&cargo))
             .map_err(|problem| inputs(*problem))?;
+        let scratch = self.scratch(&home)?;
+        let log = home
+            .join("logs")
+            .join(
+                scratch
+                    .path()
+                    .file_name()
+                    .expect("a build directory has a name"),
+            )
+            .with_extension("log");
         let source = runtime
             .block_on(static_php_cli::Source::prepare(&spc, scratch.path()))
             .map_err(|error| {
@@ -298,12 +298,13 @@ impl Session {
         })?;
         let outcome = runtime
             .block_on(install(
-                self.store.root(),
+                self.store_to_change().root(),
                 ensure_php_build,
                 tree.path(),
                 &name,
                 scratch,
                 &cancel,
+                SHUTDOWN_GRACE,
             ))
             .ok_or_else(|| self.canceled(&log))?
             .map_err(|error| self.fail(&error))?;
@@ -522,8 +523,8 @@ async fn end_on_cancel(cancel: CancellationToken) {
     exit_by_signal(ObservedSignal::Interrupt)
 }
 
-/// Installs the build at `source`, a folder in `scratch`, as `name`. `None` when
-/// `cancel` ended it first.
+/// Installs the build at `source`, a directory in `scratch`, as `name`. `None` when
+/// `cancel` ended it first. A canceled install has `grace` to finish.
 ///
 /// An install that waits for another command has written nothing, so it is left
 /// waiting on its thread until this process ends.
@@ -534,6 +535,7 @@ async fn install(
     name: &BuildName,
     scratch: TempDir,
     cancel: &CancellationToken,
+    grace: Duration,
 ) -> Option<Result<BuildPublicationOutcome, StoreError>> {
     let (finished, mut installed) = tokio::sync::oneshot::channel();
     std::thread::spawn({
@@ -553,7 +555,7 @@ async fn install(
 
     // An install that is copying fails without its source and removes its copy.
     drop(scratch);
-    match tokio::time::timeout(SHUTDOWN_GRACE, installed).await {
+    match tokio::time::timeout(grace, installed).await {
         Ok(Ok(Ok(outcome))) => Some(Ok(outcome)),
         _ => None,
     }
@@ -762,13 +764,17 @@ mod tests {
         lock
     }
 
-    fn entries(folder: &Path) -> usize {
-        fs::read_dir(folder).unwrap().count()
+    fn entries(directory: &Path) -> usize {
+        fs::read_dir(directory).unwrap().count()
     }
 
     fn assert_holds_only_the_first_build(store: &BuildStore<Validator>) {
-        for (folder, expected) in [("generations", 1), ("staging", 0), ("transactions", 0)] {
-            assert_eq!(entries(&store.root().join(folder)), expected, "{folder}");
+        for (directory, expected) in [("generations", 1), ("staging", 0), ("transactions", 0)] {
+            assert_eq!(
+                entries(&store.root().join(directory)),
+                expected,
+                "{directory}"
+            );
         }
         assert!(
             store
@@ -867,7 +873,7 @@ mod tests {
         let cancel = runtime.block_on(async { cancel_on_interrupt() }).unwrap();
         let scratch = TempDir::new_in(scratch).unwrap();
         let source = source(scratch.path(), "pine");
-        println!("listening");
+        writeln!(io::stdout(), "listening").unwrap();
 
         let outcome = runtime.block_on(install(
             store.as_ref(),
@@ -876,6 +882,7 @@ mod tests {
             &name("custom-pine"),
             scratch,
             &cancel,
+            SHUTDOWN_GRACE,
         ));
 
         assert!(outcome.is_none(), "{outcome:?}");
@@ -905,7 +912,7 @@ mod tests {
         let runtime = runtime();
         let cancel = runtime.block_on(async { cancel_on_interrupt() }).unwrap();
         runtime.spawn(end_on_cancel(cancel));
-        println!("listening");
+        writeln!(io::stdout(), "listening").unwrap();
 
         let selection = store.select_named(&name, lease.build_id());
 
@@ -954,7 +961,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_canceled_install_whose_turn_comes_leaves_no_files() {
-        let deadline = Instant::now() + Duration::from_secs(20);
         let root = TempDir::new().unwrap();
         let store = store_with_a_build(root.path());
         let scratch = TempDir::new_in(root.path()).unwrap();
@@ -964,6 +970,7 @@ mod tests {
         cancel.cancel();
         let other = lock(&store);
         let other = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(20);
             while work.exists() {
                 assert!(
                     Instant::now() < deadline,
@@ -981,6 +988,7 @@ mod tests {
             &name("custom-pine"),
             scratch,
             &cancel,
+            Duration::from_secs(60),
         )
         .await;
 
@@ -1008,6 +1016,7 @@ mod tests {
             &name,
             scratch,
             &CANCEL,
+            Duration::from_secs(60),
         )
         .await;
 

@@ -4,9 +4,11 @@ use std::fs::{self, File};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ripht::advanced::build::BuildCleanMode;
 use ripht::build::BuildName;
 use ripht::execution::PHP_VERSION;
 use serde_json::Value;
@@ -14,8 +16,8 @@ use serde_json::Value;
 mod support;
 
 use support::{
-    TempDirectory, install_unselected_build, json_report, open_store, tempdir,
-    write_bundle_with_worker_binary, write_variant_bundle,
+    TempDirectory, WAITING, change_builds, finish_after_waiting, install_unselected_build,
+    json_report, open_store, tempdir, write_bundle_with_worker_binary, write_variant_bundle,
 };
 
 struct Fixture {
@@ -132,6 +134,49 @@ fn add_and_switch_between_the_project_and_global_build() {
         fixture.json(&["remove", "cedar"], false)["error"]["code"],
         "build_is_default"
     );
+}
+
+#[test]
+fn every_build_command_works_in_the_store_that_build_store_names() {
+    let fixture = Fixture::new();
+    let bundle = fixture.bundle();
+    let craft = fixture.root.path().join("craft.yml");
+    fs::write(&craft, format!("php-version: {PHP_VERSION}\n")).unwrap();
+    let store = fixture.root.path().join("cedar");
+    let report = |args: &[&str], ok: bool| {
+        fixture.json(
+            &[args, &["--build-store", store.to_str().unwrap()]].concat(),
+            ok,
+        )
+    };
+
+    let added = report(&["add", bundle.to_str().unwrap()], true);
+    let id = added["data"]["build_id"].as_str().unwrap();
+    fs::write(fixture.root.path().join("composer.json"), "{}").unwrap();
+    assert_eq!(report(&["use", PHP_VERSION], true)["data"]["build_id"], id);
+    assert_eq!(report(&["use"], true)["data"]["build_id"], id);
+    let global = report(&["use", PHP_VERSION, "--global"], false);
+    assert_eq!(global["error"]["code"], "global_build_store_conflict");
+    let custom = format!("custom-{PHP_VERSION}");
+    open_store(&store)
+        .unwrap()
+        .name_build(
+            &BuildName::parse(&custom).unwrap(),
+            &ripht::build::BuildId::parse(id).unwrap(),
+        )
+        .unwrap();
+    let craft = craft.to_str().unwrap();
+    for (arguments, code) in [
+        (&["build", craft][..], "build_name_taken"),
+        (&["build", craft, "--name", PHP_VERSION], "build_name_taken"),
+        (&["build", craft, "--name", "8.5"], "build_name_reserved"),
+    ] {
+        assert_eq!(report(arguments, false)["error"]["code"], code);
+    }
+    report(&["remove", &custom], true);
+    report(&["clean"], true);
+
+    assert!(!fixture.store().exists());
 }
 
 #[test]
@@ -325,6 +370,33 @@ fn clean_keeps_named_builds_and_previews_collection() {
 }
 
 #[test]
+fn clean_removes_what_other_ripht_versions_downloaded() {
+    let fixture = Fixture::new();
+    let releases = fixture.root.path().join("home/cache/releases");
+    let current = concat!("v", env!("CARGO_PKG_VERSION"));
+    for release in ["v0.0.1", "v0.0.2", current] {
+        fs::create_dir_all(releases.join(release)).unwrap();
+        fs::write(releases.join(release).join("php.tar.gz"), [0; 1_500_000]).unwrap();
+    }
+    let downloading = File::open(releases.join("v0.0.2")).unwrap();
+    downloading.lock().unwrap();
+    let old = serde_json::json!([{ "release": "v0.0.1", "bytes": 1_500_000, "error": null }]);
+
+    let preview = fixture.json(&["clean", "--dry-run"], true);
+    assert_eq!(preview["data"]["downloads"], old);
+    assert!(releases.join("v0.0.1").exists());
+
+    let clean = fixture.run(&["clean"]);
+    assert_eq!(
+        String::from_utf8_lossy(&clean.stdout),
+        "removed the downloads of Ripht v0.0.1 (1.5 MB)\n"
+    );
+    assert!(!releases.join("v0.0.1").exists());
+    assert!(releases.join("v0.0.2/php.tar.gz").exists());
+    assert!(releases.join(current).join("php.tar.gz").exists());
+}
+
+#[test]
 fn clean_says_why_a_php_link_stays() {
     let fixture = Fixture::new();
     let store_path = fixture.store();
@@ -458,20 +530,31 @@ fn clean_keeps_the_build_serve_is_using_until_serve_exits() {
         unsafe { libc::kill(server.0.id().try_into().unwrap(), libc::SIGTERM) },
         0
     );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if let Some(status) = server.0.try_wait().unwrap() {
-            assert!(status.success());
-            break;
-        }
-        assert!(Instant::now() < deadline, "serve did not stop");
-        thread::sleep(Duration::from_millis(20));
-    }
+    assert!(support::exit_within(&mut server.0, Duration::from_secs(30)).success());
     let released = fixture.json(&["clean"], true);
     assert_eq!(
         released["data"]["removed"],
         serde_json::json!([id.as_str()])
     );
+}
+
+#[test]
+fn remove_says_that_a_program_uses_the_build() {
+    let fixture = Fixture::new();
+    let store = open_store(&fixture.store()).unwrap();
+    let name = BuildName::parse("cedar").unwrap();
+    store.install_named(&fixture.bundle(), &name).unwrap();
+    let lease = store.lease_named(&name).unwrap();
+
+    let refused = fixture.json(&["remove", "cedar"], false);
+    drop(lease);
+
+    assert_eq!(refused["error"]["code"], "build_in_use");
+    assert_eq!(
+        refused["error"]["message"],
+        "This PHP build is in use. Try again when the programs that use it have ended."
+    );
+    fixture.json(&["remove", "cedar"], true);
 }
 
 #[test]
@@ -542,18 +625,26 @@ fn builds_reports_an_unreadable_working_directory_as_json() {
     );
 }
 
+/// The directory a PHP build was staged in, which holds `php` and `stage.json`.
+///
+/// # Panics
+///
+/// When `CI` is set and there is none, so that a wrong layout never passes there.
 fn staged_prefix_artifact() -> Option<PathBuf> {
-    std::env::var_os("RIPHT_PHP_SAPI_PREFIX")
+    let artifact = std::env::var_os("RIPHT_PHP_SAPI_PREFIX")
         .and_then(|prefix| Path::new(&prefix).parent().map(Path::to_path_buf))
-        .filter(|artifact| artifact.join("stage.json").is_file())
+        .filter(|artifact| artifact.join("stage.json").is_file());
+    if artifact.is_none() {
+        let hint = "set RIPHT_PHP_SAPI_PREFIX to the php directory beside a stage.json";
+        assert!(std::env::var_os("CI").is_none(), "{hint}");
+        println!("skipped: {hint}");
+    }
+    artifact
 }
 
 #[test]
 fn add_reports_a_worker_version_mismatch_and_the_rebuild_command() {
     let Some(artifact) = staged_prefix_artifact() else {
-        println!(
-            "set RIPHT_PHP_SAPI_PREFIX to an artifact's php directory to run the staged worker probe test"
-        );
         return;
     };
     let fixture = Fixture::new();
@@ -612,9 +703,6 @@ printf '%s\n' '{"php_version":"0.0.0","sapi":"cli","zts":false,"extensions":[],"
 #[test]
 fn killing_add_during_its_worker_probe_leaves_installed_builds_unchanged() {
     let Some(artifact) = staged_prefix_artifact() else {
-        println!(
-            "set RIPHT_PHP_SAPI_PREFIX to an artifact's php directory to run the staged worker probe test"
-        );
         return;
     };
     let fixture = Fixture::new();
@@ -652,6 +740,104 @@ fn killing_add_during_its_worker_probe_leaves_installed_builds_unchanged() {
     child.0.wait().unwrap();
     fs::write(release, b"").unwrap();
     assert_eq!(fixture.json(&["builds"], true), before);
+}
+
+#[test]
+fn a_command_says_once_that_it_waits_for_another_one() {
+    let fixture = Fixture::new();
+    let store = open_store(&fixture.store()).unwrap();
+    let bundle = fixture.bundle();
+    let build = store.install(&bundle).unwrap().build_id;
+    for name in ["cedar", "maple"] {
+        store
+            .name_build(&BuildName::parse(name).unwrap(), &build)
+            .unwrap();
+    }
+    for args in [
+        &["use", "cedar", "--global"][..],
+        &["add", bundle.to_str().unwrap()],
+        &["remove", "maple"],
+    ] {
+        let mut command = fixture.command(fixture.root.path());
+        let (status, stderr) = finish_after_waiting(command.args(args), store.root());
+
+        assert_eq!(stderr, WAITING, "{args:?}");
+        assert!(status.success(), "{args:?}: {status}");
+    }
+}
+
+#[test]
+fn a_waiting_command_writes_only_its_json() {
+    let fixture = Fixture::new();
+    let store = open_store(&fixture.store()).unwrap();
+    store
+        .install_named(&fixture.bundle(), &BuildName::parse("cedar").unwrap())
+        .unwrap();
+    let lock = change_builds(store.root());
+    let child = fixture
+        .command(fixture.root.path())
+        .args(["use", "cedar", "--global", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !has_open(&child, &store.root().join(".publication.lock")) {
+        assert!(
+            Instant::now() < deadline,
+            "the command never opened the lock"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    lock.unlock().unwrap();
+    let output = support::finish_within(child, Duration::from_secs(60));
+
+    json_report(&output, "use", true);
+}
+
+#[test]
+fn clean_never_removes_a_build_that_is_being_added() {
+    let fixture = Fixture::new();
+    let bundle = fixture.bundle();
+    let store = open_store(&fixture.store()).unwrap();
+    let added = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            while !added.load(Ordering::Relaxed) {
+                let _ = store.clean(BuildCleanMode::Apply);
+            }
+        });
+        let outputs = (0..5)
+            .map(|_| {
+                let output = fixture.run(&["add", bundle.to_str().unwrap()]);
+                let _ = store.remove_name(&BuildName::parse(PHP_VERSION).unwrap());
+                output
+            })
+            .collect::<Vec<_>>();
+        added.store(true, Ordering::Relaxed);
+        for output in outputs {
+            assert!(output.status.success(), "{output:?}");
+        }
+    });
+}
+
+/// Whether `process` has `file` open.
+fn has_open(process: &Child, file: &Path) -> bool {
+    let file = file.canonicalize().unwrap();
+    if cfg!(target_os = "linux") {
+        return fs::read_dir(format!("/proc/{}/fd", process.id()))
+            .unwrap()
+            .filter_map(|open| fs::read_link(open.ok()?.path()).ok())
+            .any(|open| open == file);
+    }
+    let open = Command::new("/usr/sbin/lsof")
+        .args(["-Fn", "-p", &process.id().to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8(open.stdout)
+        .unwrap()
+        .lines()
+        .any(|line| line.strip_prefix('n') == file.to_str())
 }
 
 struct TestChild(Child);

@@ -24,7 +24,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use nix::pty::openpty;
-use support::isolated_command;
+use support::{exit_within, isolated_command};
 use tempfile::TempDir;
 
 const CASE_DEADLINE: Duration = Duration::from_secs(30);
@@ -35,6 +35,9 @@ const READY_DEADLINE: Duration = Duration::from_secs(20);
 /// How long `ripht run` may take to exit once it received a signal PHP does not
 /// handle: the forced exit's handler join plus scheduling slack.
 const FORCED_EXIT_BOUND: Duration = Duration::from_secs(3);
+
+/// The same without a duplex handler to wait for: less than a handler may take.
+const NO_HANDLER_BOUND: Duration = Duration::from_millis(500);
 
 /// The prefix of the one line a forced exit writes to stderr.
 const FORCED_EXIT_NOTICE: &str = "ripht: ";
@@ -54,12 +57,19 @@ fn application(script: &str) -> TempDir {
 }
 
 fn ripht_run(application: &Path) -> Command {
+    ripht_run_with(&[], application)
+}
+
+fn ripht_run_with(options: &[&str], application: &Path) -> Command {
     let mut command = isolated_command(
         env!("CARGO_BIN_EXE_ripht"),
         &application.join(".ripht-test-home"),
     );
 
-    command.arg("run").arg(application.join("main.php"));
+    command
+        .arg("run")
+        .args(options)
+        .arg(application.join("main.php"));
 
     command
 }
@@ -150,7 +160,7 @@ fn signal_and_wait(child: &mut Child, signal: libc::c_int, stderr: Stderr) -> Ex
     send(child, signal);
 
     let signaled = Instant::now();
-    let status = wait_bounded(child);
+    let status = exit_within(child, CASE_DEADLINE);
     let after_signal = signaled.elapsed();
 
     Exited {
@@ -166,24 +176,6 @@ fn send(child: &Child, signal: libc::c_int) {
     // SAFETY: `kill` only sends a signal to the child this test spawned and has
     // not yet reaped, so the pid cannot name another process.
     assert_eq!(unsafe { libc::kill(pid, signal) }, 0, "signal ripht run");
-}
-
-fn wait_bounded(child: &mut Child) -> ExitStatus {
-    let deadline = Instant::now() + CASE_DEADLINE;
-
-    loop {
-        if let Some(status) = child.try_wait().expect("wait for ripht run") {
-            return status;
-        }
-
-        if Instant::now() >= deadline {
-            child.kill().expect("stop the timed-out ripht run");
-            child.wait().expect("reap the timed-out ripht run");
-            panic!("ripht run exceeded {CASE_DEADLINE:?}");
-        }
-
-        thread::sleep(Duration::from_millis(10));
-    }
 }
 
 fn open_file_flags(fd: &impl AsRawFd) -> io::Result<i32> {
@@ -281,7 +273,7 @@ fn a_plain_script_exits_on_the_first_signal_with_flags_restored() {
 }
 
 #[test]
-fn a_busy_loop_under_sigterm_exits_within_the_bound() {
+fn a_busy_loop_under_sigterm_exits_at_once() {
     let application = application(
         r#"<?php
             fwrite(STDERR, "READY\n");
@@ -306,7 +298,7 @@ fn a_busy_loop_under_sigterm_exits_within_the_bound() {
         exited.status
     );
     assert!(
-        exited.after_signal < FORCED_EXIT_BOUND,
+        exited.after_signal < NO_HANDLER_BOUND,
         "exit took {:?}",
         exited.after_signal
     );
@@ -360,7 +352,7 @@ fn a_full_unread_stderr_cannot_extend_the_forced_exit_deadline() {
 
     send(&child, libc::SIGTERM);
     let signaled = Instant::now();
-    let status = wait_bounded(&mut child);
+    let status = exit_within(&mut child, CASE_DEADLINE);
     let after_signal = signaled.elapsed();
 
     drop(stderr_reader);
@@ -934,9 +926,8 @@ fn a_process_run_child_gets_no_live_signal_subscription() {
     )
     .expect("write vendor/autoload.php");
 
-    let output = ripht_run(application.path())
-        .arg("--child-entry")
-        .arg("TestChild\\Entry::main")
+    let options = ["--child-entry", "TestChild\\Entry::main"];
+    let output = ripht_run_with(&options, application.path())
         .stdin(Stdio::null())
         .output()
         .expect("ripht run runs");
@@ -949,7 +940,7 @@ fn a_process_run_child_gets_no_live_signal_subscription() {
     );
     assert!(
         text(&output.stdout).contains("PARENT:0"),
-        "the fork child failed: {}; stderr {}",
+        "the PHP child failed: {}; stderr {}",
         text(&output.stdout),
         text(&output.stderr)
     );
@@ -1261,7 +1252,7 @@ fn a_php_time_limit_ends_an_indefinite_wait_with_phps_error() {
     let stderr = child.stderr.take().expect("stderr pipe");
     let stderr = await_ready(&mut child, stderr);
 
-    let status = wait_bounded(&mut child);
+    let status = exit_within(&mut child, CASE_DEADLINE);
     let elapsed = started.elapsed();
     let stderr = text(&stderr.drain.join().expect("stderr reader"));
 
@@ -1282,7 +1273,9 @@ fn an_inherited_ignored_sigint_stays_ignored() {
     let home = tempfile::tempdir().expect("temporary home");
     let mut command = isolated_command(env!("CARGO_BIN_EXE_ripht"), home.path());
     command
-        .args(["run", "-n", "-r", "usleep(600000); echo 'survived';"])
+        .args(["run", "-n", "-r"])
+        .arg("fwrite(STDERR, \"READY\\n\"); fgets(STDIN); echo 'survived';")
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     // SAFETY: `signal` is async-signal-safe and touches only the child's own
@@ -1293,12 +1286,10 @@ fn an_inherited_ignored_sigint_stays_ignored() {
             Ok(())
         });
     }
-    let child = command.spawn().expect("ripht run starts");
-    std::thread::sleep(Duration::from_millis(200));
-    // SAFETY: signals the exact child spawned above.
-    unsafe {
-        libc::kill(child.id() as libc::pid_t, libc::SIGINT);
-    }
+    let mut child = command.spawn().expect("ripht run starts");
+    let stderr = child.stderr.take().expect("stderr pipe");
+    let _stderr = await_ready(&mut child, stderr);
+    send(&child, libc::SIGINT);
     let output = child.wait_with_output().expect("ripht run ends");
 
     assert_eq!(output.status.code(), Some(0), "{output:?}");

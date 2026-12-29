@@ -1965,6 +1965,7 @@ dependencies = [
  "http",
  "libc",
  "nix 0.31.3",
+ "object",
  "processkit",
  "ripht",
  "ripht-build",
@@ -1972,6 +1973,7 @@ dependencies = [
  "ripht-php-protocol",
  "ripht-runtime-manifest",
  "rustix",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",
@@ -1981,6 +1983,7 @@ dependencies = [
  "toml_edit",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

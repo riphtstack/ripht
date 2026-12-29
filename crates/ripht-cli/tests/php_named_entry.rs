@@ -7,10 +7,11 @@
 
 mod support;
 
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 
-use support::{external_tool, isolated_command};
+use support::{external_tool, isolated_command, stock_php, without_repeat};
 
 fn ripht() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ripht"))
@@ -68,6 +69,7 @@ fn a_php_named_symlink_takes_php_cli_arguments() {
     let php = directory.path().join("php");
     let usage = stdout(&run(&php, &["-h"], directory.path()));
     assert!(usage.starts_with("Usage: php [options]"), "{usage}");
+    assert!(!usage.contains("ripht"), "{usage}");
 
     // A tool merely named like php stays ripht.
     let phpunit = link(directory.path(), "phpunit");
@@ -101,27 +103,66 @@ fn php_binary_runs_ripht_as_php_again() {
 }
 
 #[test]
+fn a_hard_linked_php_beside_ripht_is_php_binary() {
+    let directory = tempfile::tempdir().expect("directory");
+    let copied = directory.path().join("ripht");
+    let php = directory.path().join("php");
+    std::fs::copy(ripht(), &copied).expect("copy ripht");
+    std::fs::hard_link(&copied, &php).expect("link php");
+
+    assert_eq!(
+        stdout(&run(
+            &copied,
+            &["run", "-r", "echo PHP_BINARY;"],
+            directory.path()
+        )),
+        php.to_str().expect("UTF-8 path")
+    );
+}
+
+#[test]
+fn another_php_beside_ripht_is_not_php_binary() {
+    let directory = tempfile::tempdir().expect("directory");
+    let ripht = link(directory.path(), "ripht");
+    std::fs::copy("/bin/sh", directory.path().join("php")).expect("another php");
+
+    let named = stdout(&run(
+        &ripht,
+        &["run", "-r", "echo PHP_BINARY;"],
+        directory.path(),
+    ));
+    assert_eq!(
+        std::fs::canonicalize(named).expect("PHP_BINARY exists"),
+        std::fs::canonicalize(self::ripht()).expect("ripht resolves")
+    );
+}
+
+#[test]
 fn setup_makes_the_symlink_once_and_keeps_other_files() {
     let directory = tempfile::tempdir().expect("directory");
     let target = directory.path().join("bin");
     std::fs::create_dir(&target).expect("bin");
     let target = target.to_str().expect("UTF-8 path");
 
-    for _ in 0..2 {
-        let output = run(&ripht(), &["setup", "--bin", target], directory.path());
-        stdout(&output);
-        let php = Path::new(target).join("php");
+    let php = Path::new(target).join("php");
+    let mut links = Vec::new();
+    for created in [true, false] {
+        let output = run(
+            &ripht(),
+            &["setup", "--json", "--bin", target],
+            directory.path(),
+        );
+        let setup: serde_json::Value = serde_json::from_str(&stdout(&output)).expect("JSON");
+        assert_eq!(setup["data"]["created"], created);
         assert_eq!(
             std::fs::canonicalize(&php).expect("the link resolves"),
             std::fs::canonicalize(ripht()).expect("ripht resolves")
         );
-        assert!(
-            std::fs::symlink_metadata(&php)
-                .expect("php")
-                .file_type()
-                .is_symlink()
-        );
+        let link = std::fs::symlink_metadata(&php).expect("php");
+        assert!(link.is_symlink());
+        links.push((link.ino(), link.ctime_nsec()));
     }
+    assert_eq!(links[0], links[1], "the second run left the link alone");
 
     let other = directory.path().join("other");
     std::fs::create_dir(&other).expect("other");
@@ -197,46 +238,20 @@ fn phpunit_runs_separate_process_tests_on_ripht() {
         .expect("phpunit runs");
 
     let report = stdout(&output);
-    assert!(report.contains("OK (2 tests, 2 assertions)"), "{report}");
+    assert!(report.contains("OK (2 tests, 3 assertions)"), "{report}");
 }
 
 #[test]
-fn ripht_config_precedes_the_run_command_and_php_options_follow_it() {
+fn php_takes_no_project_file() {
     let directory = tempfile::tempdir().expect("directory");
-    let explanation = "Ripht --config applies to application commands";
-    for args in [
-        &["run", "--config", "ripht.toml", "-r", "echo 1;"][..],
-        &["run", "--config=ripht.toml", "-r", "echo 1;"],
-    ] {
-        let output = run(&ripht(), args, directory.path());
-        assert!(!output.status.success(), "{args:?}");
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains(explanation),
-            "{args:?}: {output:?}"
-        );
-    }
-
-    std::fs::write(
-        directory.path().join("ripht.toml"),
-        "[serve]\nworkers = 2\n",
-    )
-    .unwrap();
-    let output = run(
-        &ripht(),
-        &["--config", "ripht.toml", "run", "-r", "echo 1;"],
-        directory.path(),
-    );
-    assert_eq!(stdout(&output), "1");
     let php = link(directory.path(), "php");
-    let output = run(
-        &php,
-        &["--config=ripht.toml", "-r", "echo 1;"],
-        directory.path(),
-    );
-    assert!(
-        !String::from_utf8_lossy(&output.stderr).contains(explanation),
-        "{output:?}"
-    );
+    let args = ["--config=ripht.toml", "-r", "echo 1;"];
+
+    let output = run(&php, &args, directory.path());
+    let mut stock = run(&stock_php(), &args, directory.path());
+    stock.stdout = without_repeat(stock.stdout).into_bytes();
+
+    assert_eq!(output, stock);
 }
 
 #[test]
@@ -271,16 +286,6 @@ fn setup_reports_json_and_refuses_an_unreadable_directory() {
         String::from_utf8_lossy(&output.stderr).contains("couldn't read"),
         "{output:?}"
     );
-}
-
-fn stock_php() -> PathBuf {
-    std::env::var_os("RIPHT_STOCK_PHP")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("RIPHT_PHP_SAPI_PREFIX")
-                .map(|prefix| PathBuf::from(prefix).join("bin/php"))
-        })
-        .expect("RIPHT_STOCK_PHP or RIPHT_PHP_SAPI_PREFIX names a stock php")
 }
 
 /// opcache's preload runs inside engine startup and compiles against the
@@ -367,7 +372,7 @@ fn ripht_trace_options_are_unknown_under_a_php_name() {
     let stock = run(&stock_php(), &args, directory.path());
     assert_eq!(
         String::from_utf8_lossy(&ripht.stdout),
-        String::from_utf8_lossy(&stock.stdout)
+        without_repeat(stock.stdout)
     );
     assert_eq!(
         String::from_utf8_lossy(&ripht.stderr),
@@ -377,7 +382,7 @@ fn ripht_trace_options_are_unknown_under_a_php_name() {
 }
 
 #[test]
-fn setup_preserves_an_unmanaged_dangling_link() {
+fn setup_keeps_a_php_link_whose_target_is_gone_and_says_so() {
     let directory = tempfile::tempdir().expect("directory");
     let php = directory.path().join("php");
     let existing = directory.path().join("unmanaged/php");
@@ -388,6 +393,14 @@ fn setup_preserves_an_unmanaged_dangling_link() {
         directory.path(),
     );
     assert!(!output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "error: '{}' links to '{}', which does not exist. Delete that link or choose a directory with --bin.\n",
+            php.display(),
+            existing.display()
+        )
+    );
     assert_eq!(std::fs::read_link(php).unwrap(), existing);
 }
 

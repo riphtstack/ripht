@@ -1,7 +1,7 @@
 //! PHP exceptions thrown from native Rust handlers.
 //!
-//! Handlers wrapped with [`invoke_throwing`](super::invoke_throwing) or
-//! [`OwnedFunction::throwing`](super::OwnedFunction::throwing) return
+//! Handlers wrapped with [`invoke_throwing`](super::invoke_throwing) and the
+//! closures of an [`OwnedFunction`](super::OwnedFunction) return
 //! [`PhpResult<PhpValue>`](PhpResult). Returning `Err(PhpException::...)`
 //! throws the matching PHP exception so PHP callers see standard error
 //! messages:
@@ -25,9 +25,9 @@ use std::os::raw::{c_char, c_int};
 
 use super::{Call, NativeError, ffi};
 
-/// Result alias for native Rust handlers that throw PHP exceptions via
-/// [`invoke_throwing`](super::invoke_throwing) or
-/// [`OwnedFunction::throwing`](super::OwnedFunction::throwing).
+/// Result alias for native Rust handlers that throw PHP exceptions, from an
+/// [`OwnedFunction`](super::OwnedFunction) or via
+/// [`invoke_throwing`](super::invoke_throwing).
 pub type PhpResult<T> = Result<T, PhpException>;
 
 /// A PHP exception to throw from a native Rust function or method.

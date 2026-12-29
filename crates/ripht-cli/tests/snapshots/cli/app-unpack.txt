@@ -1,0 +1,10 @@
+Extract a bundle into an application cache
+
+Usage: ripht app unpack --cache <DIR> <FILE>
+
+Arguments:
+  <FILE>  Bundle archive to extract
+
+Options:
+      --cache <DIR>  Directory that receives the extracted application
+  -h, --help         Print help

@@ -30,6 +30,9 @@ pub(crate) struct UseReport<'a> {
     pub(crate) build_id: Option<&'a str>,
     pub(crate) file: Option<&'a Path>,
     pub(crate) default: Option<&'a str>,
+    /// The build store to name again, where a command without `--build-store`
+    /// looks in another one.
+    pub(crate) build_store: Option<&'a Path>,
 }
 
 #[derive(Debug, Args)]

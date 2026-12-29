@@ -7,6 +7,8 @@
 
 #![cfg(windows)]
 
+mod support;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -16,6 +18,8 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use support::exit_within;
 
 /// The bound on every wait.
 const DEADLINE: Duration = Duration::from_secs(30);
@@ -148,7 +152,7 @@ while (!is_file(__DIR__ . '/done') && microtime(true) < $until) {
     let same = output(php(&ripht(), scripts, "checker.php"));
     let other = output(php(&copy, scripts, "checker.php"));
     fs::write(scripts.join("done"), "").expect("done");
-    let holder_status = wait_within(&mut holder.0, DEADLINE);
+    let holder_status = exit_within(&mut holder.0, DEADLINE);
 
     assert_eq!(same, (Some(0), "true".to_owned()), "the same ripht.exe");
     assert_eq!(other, (Some(0), "false".to_owned()), "a copy of ripht.exe");
@@ -172,7 +176,7 @@ fn php(program: &Path, directory: &Path, script: &str) -> Command {
 /// The exit code and the output of `command`, which writes little.
 fn output(mut command: Command) -> (Option<i32>, String) {
     let mut child = ChildGuard(command.spawn().expect("ripht run"));
-    let status = wait_within(&mut child.0, DEADLINE);
+    let status = exit_within(&mut child.0, DEADLINE);
     let mut text = String::new();
     if let Some(mut stdout) = child.0.stdout.take() {
         stdout.read_to_string(&mut text).expect("read stdout");
@@ -277,7 +281,7 @@ impl Server {
     }
 
     fn exit_within(&mut self, bound: Duration) -> ExitStatus {
-        wait_within(&mut self.child, bound)
+        exit_within(&mut self.child, bound)
     }
 
     fn log(&self) -> String {
@@ -296,22 +300,6 @@ impl Drop for Server {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
-    }
-}
-
-/// `child`'s exit status; past `bound` it is killed and the test fails.
-fn wait_within(child: &mut Child, bound: Duration) -> ExitStatus {
-    let deadline = Instant::now() + bound;
-    loop {
-        if let Some(status) = child.try_wait().expect("try_wait") {
-            return status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("still running after {bound:?}; killed");
-        }
-        thread::sleep(Duration::from_millis(10));
     }
 }
 

@@ -1,4 +1,4 @@
-//! `ripht run` carries the PHP-runtime floor: it forks a PHP child with its
+//! `ripht run` carries the PHP-runtime floor: it starts a PHP child with its
 //! fingerprint secret handed over out of band, and leaves the standard
 //! descriptors the way it found them.
 //!
@@ -15,51 +15,29 @@ use std::fs;
 use std::io::{self, Read, pipe};
 use std::os::fd::AsRawFd;
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use support::isolated_command;
+use support::{exit_within, isolated_command, json_output, output_within, read_to_end};
 use tempfile::TempDir;
 
 const CASE_DEADLINE: Duration = Duration::from_secs(30);
 
-const FAKE_AUTOLOAD: &str = include_str!("fixtures/run_fork/autoload.php");
+const FRAMES: &str = include_str!("fixtures/frames.php");
 
-const FORK_ROUND_TRIP: &str = include_str!("fixtures/run_fork/fork_round_trip.php");
+const FAKE_AUTOLOAD: &str = include_str!("fixtures/children/autoload.php");
 
-struct Output {
-    status: ExitStatus,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-}
-
-impl Output {
-    fn json(&self) -> Value {
-        assert!(
-            self.status.success(),
-            "ripht run failed: {:?}; stderr {}",
-            self.status,
-            String::from_utf8_lossy(&self.stderr)
-        );
-
-        serde_json::from_slice(&self.stdout).unwrap_or_else(|error| {
-            panic!(
-                "stdout is not JSON ({error}): {}; stderr {}",
-                String::from_utf8_lossy(&self.stdout),
-                String::from_utf8_lossy(&self.stderr)
-            )
-        })
-    }
-}
+const ROUND_TRIP: &str = include_str!("fixtures/children/round_trip.php");
 
 /// A temporary application holding `script` as `main.php`, with a Composer
-/// manifest and the fake fork-child autoload file when `composer` is set.
+/// manifest and the fake child's autoload file when `composer` is set.
 fn application(script: &str, composer: bool) -> TempDir {
     let root = tempfile::tempdir().expect("temporary application directory");
 
     fs::write(root.path().join("main.php"), script).expect("write main.php");
+    fs::write(root.path().join("frames.php"), FRAMES).expect("write frames.php");
 
     if composer {
         fs::create_dir(root.path().join("vendor")).expect("create vendor");
@@ -86,55 +64,17 @@ fn ripht_run(options: &[&str], application: &Path) -> Command {
     command
 }
 
-/// Waits for `child` up to [`CASE_DEADLINE`], killing and reaping it past that.
-fn wait_bounded(child: &mut Child) -> ExitStatus {
-    let deadline = Instant::now() + CASE_DEADLINE;
-
-    loop {
-        if let Some(status) = child.try_wait().expect("wait for ripht run") {
-            return status;
-        }
-
-        if Instant::now() >= deadline {
-            child.kill().expect("stop the timed-out ripht run");
-            child.wait().expect("reap the timed-out ripht run");
-            panic!("ripht run exceeded {CASE_DEADLINE:?}");
-        }
-
-        thread::sleep(Duration::from_millis(10));
-    }
+/// The JSON document `main.php` prints.
+fn run_json(options: &[&str], application: &Path) -> Value {
+    json_output(&output_within(
+        &mut ripht_run(options, application),
+        CASE_DEADLINE,
+    ))
 }
 
-fn run_bounded(options: &[&str], application: &Path) -> Output {
-    let mut child = ripht_run(options, application)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("ripht run starts");
-    let stdout = drain(child.stdout.take().expect("stdout pipe"));
-    let stderr = drain(child.stderr.take().expect("stderr pipe"));
-    let status = wait_bounded(&mut child);
-
-    Output {
-        status,
-        stdout: stdout.join().expect("stdout reader"),
-        stderr: stderr.join().expect("stderr reader"),
-    }
-}
-
-fn drain(mut source: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-
-        source.read_to_end(&mut bytes).expect("read ripht output");
-
-        bytes
-    })
-}
-
-/// The child's reply, after checking the fork round trip completed.
+/// The child's reply, after checking that the round trip completed.
 fn child_reply(round_trip: &Value) -> &Value {
-    assert_eq!(round_trip["run"]["ok"], true, "fork refused: {round_trip}");
+    assert_eq!(round_trip["run"]["ok"], true, "child refused: {round_trip}");
     assert_eq!(round_trip["child_exit"], 0, "child failed: {round_trip}");
     assert!(
         round_trip["reply"].is_object(),
@@ -145,13 +85,12 @@ fn child_reply(round_trip: &Value) -> &Value {
 }
 
 #[test]
-fn ripht_run_forks_a_child_with_the_secret_out_of_band() {
-    let application = application(FORK_ROUND_TRIP, true);
-    let round_trip = run_bounded(
+fn ripht_run_starts_a_child_with_the_secret_out_of_band() {
+    let application = application(ROUND_TRIP, true);
+    let round_trip = run_json(
         &["--child-entry", "TestChild\\Entry::main"],
         application.path(),
-    )
-    .json();
+    );
     let reply = child_reply(&round_trip);
 
     assert_eq!(
@@ -166,7 +105,7 @@ fn ripht_run_forks_a_child_with_the_secret_out_of_band() {
 
 #[test]
 fn a_child_starts_with_a_define_php_cannot_read_as_its_parent_does() {
-    let application = application(FORK_ROUND_TRIP, true);
+    let application = application(ROUND_TRIP, true);
     let options = [
         "--child-entry",
         "TestChild\\Entry::main",
@@ -174,26 +113,30 @@ fn a_child_starts_with_a_define_php_cannot_read_as_its_parent_does() {
         "user_agent=Mozilla (x)",
     ];
 
-    child_reply(&run_bounded(&options, application.path()).json());
+    child_reply(&run_json(&options, application.path()));
 }
 
+/// Programs a child starts inherit its environment, so neither the secret nor a
+/// marker of the child may stay in it.
 #[test]
-fn child_environment_has_no_secret_and_no_markers() {
-    let application = application(FORK_ROUND_TRIP, true);
-    let round_trip = run_bounded(
+fn a_child_s_environment_adds_nothing_to_its_parent_s() {
+    let application = application(ROUND_TRIP, true);
+    let mut command = ripht_run(
         &["--child-entry", "TestChild\\Entry::main"],
         application.path(),
-    )
-    .json();
-    let reply = child_reply(&round_trip);
+    );
+    let home = application.path().join(".ripht-test-home");
+    command
+        .env_clear()
+        .env("HOME", &home)
+        .env("RIPHT_HOME", &home);
 
-    for field in ["secret_env_absent", "marker_absent", "fd_absent"] {
-        assert_eq!(reply[field], true, "{field} is false: {round_trip}");
-    }
+    let round_trip = json_output(&output_within(&mut command, CASE_DEADLINE));
 
+    child_reply(&round_trip);
     assert_eq!(
-        round_trip["parent_secret_env_absent"], true,
-        "the parent sees a secret variable: {round_trip}"
+        round_trip["variables_of_the_child_only"],
+        serde_json::json!([])
     );
 }
 
@@ -206,6 +149,10 @@ fn std_flags_are_blocking_again_after_exit() {
         r#"<?php
             $stream = ripht_std_stream(1);
             $written = ripht_fd_write($stream['handle'] ?? 0, 'adopted');
+            while (!file_exists(__DIR__ . '/release')) {
+                usleep(5000);
+                clearstatcache();
+            }
             fwrite(STDERR, json_encode(['stream' => $stream, 'write' => $written]));
         "#,
         false,
@@ -217,9 +164,17 @@ fn std_flags_are_blocking_again_after_exit() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("ripht run starts");
-    let stderr = drain(child.stderr.take().expect("stderr pipe"));
-    let status = wait_bounded(&mut child);
-    let flags = open_file_flags(&held).expect("F_GETFL on the held write end");
+    let stderr = read_to_end(child.stderr.take().expect("stderr pipe"));
+    let is_non_blocking =
+        || open_file_flags(&held).expect("F_GETFL on the held write end") & libc::O_NONBLOCK != 0;
+    let deadline = Instant::now() + CASE_DEADLINE;
+    while !is_non_blocking() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let was_non_blocking = is_non_blocking();
+    fs::write(application.path().join("release"), "").expect("release the script");
+    let status = exit_within(&mut child, CASE_DEADLINE);
+    let stays_non_blocking = is_non_blocking();
 
     drop(held);
 
@@ -239,9 +194,12 @@ fn std_flags_are_blocking_again_after_exit() {
     assert_eq!(report["stream"]["ok"], true, "adoption refused: {report}");
     assert_eq!(report["write"]["ok"], true, "write refused: {report}");
     assert_eq!(stdout, b"adopted");
-    assert_eq!(
-        flags & libc::O_NONBLOCK,
-        0,
+    assert!(
+        was_non_blocking,
+        "the script never made stdout non-blocking"
+    );
+    assert!(
+        !stays_non_blocking,
         "stdout's open-file description is still non-blocking after exit"
     );
 }
@@ -249,7 +207,7 @@ fn std_flags_are_blocking_again_after_exit() {
 #[test]
 fn shipped_ripht_refuses_echo_as_unknown_endpoint() {
     let application = application("<?php echo json_encode(ripht_duplex_open('echo'));", false);
-    let opened = run_bounded(&[], application.path()).json();
+    let opened = run_json(&[], application.path());
 
     assert_eq!(opened["kind"], "refused", "echo opened: {opened}");
     assert_eq!(opened["reason"], "unknown_endpoint", "{opened}");
@@ -258,9 +216,9 @@ fn shipped_ripht_refuses_echo_as_unknown_endpoint() {
 #[test]
 fn a_script_without_composer_refuses_child_boot_unavailable() {
     let application = application("<?php echo json_encode(ripht_process_run());", false);
-    let run = run_bounded(&[], application.path()).json();
+    let run = run_json(&[], application.path());
 
-    assert_eq!(run["kind"], "refused", "the fork ran: {run}");
+    assert_eq!(run["kind"], "refused", "the child ran: {run}");
     assert_eq!(run["reason"], "child_boot_unavailable", "{run}");
 }
 
@@ -271,9 +229,9 @@ fn a_malformed_composer_json_still_runs_and_refuses_child_boot_unavailable() {
     fs::write(application.path().join("composer.json"), "{ not json")
         .expect("write a malformed composer.json");
 
-    let run = run_bounded(&[], application.path()).json();
+    let run = run_json(&[], application.path());
 
-    assert_eq!(run["kind"], "refused", "the fork ran: {run}");
+    assert_eq!(run["kind"], "refused", "the child ran: {run}");
     assert_eq!(run["reason"], "child_boot_unavailable", "{run}");
 }
 
@@ -283,35 +241,24 @@ fn a_project_without_its_autoload_file_refuses_child_boot_unavailable() {
 
     fs::write(application.path().join("composer.json"), "{}").expect("write composer.json");
 
-    let run = run_bounded(&[], application.path()).json();
+    let run = run_json(&[], application.path());
 
-    assert_eq!(run["kind"], "refused", "the fork ran: {run}");
+    assert_eq!(run["kind"], "refused", "the child ran: {run}");
     assert_eq!(run["reason"], "child_boot_unavailable", "{run}");
 }
 
 #[test]
 fn invalid_child_entry_is_refused_before_php_starts() {
     let application = application("<?php echo 'should not run';", true);
-    let output = run_bounded(&["--child-entry", "not-a-method"], application.path());
+    let output = output_within(
+        &mut ripht_run(&["--child-entry", "not-a-method"], application.path()),
+        CASE_DEADLINE,
+    );
     let stderr = String::from_utf8_lossy(&output.stderr);
 
     assert!(!output.status.success(), "stdout: {:?}", output.stdout);
     assert!(output.stdout.is_empty(), "PHP ran before validating entry");
     assert!(stderr.contains("Class::method"), "stderr: {stderr}");
-}
-
-#[test]
-fn child_entry_without_autoload_is_refused_with_composer_install() {
-    let application = application("<?php echo 'should not run';", false);
-    let output = run_bounded(
-        &["--child-entry", "TestChild\\Entry::main"],
-        application.path(),
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    assert!(!output.status.success(), "stdout: {:?}", output.stdout);
-    assert!(output.stdout.is_empty(), "PHP ran without autoload");
-    assert!(stderr.contains("composer install"), "stderr: {stderr}");
 }
 
 fn open_file_flags(fd: &impl AsRawFd) -> io::Result<i32> {

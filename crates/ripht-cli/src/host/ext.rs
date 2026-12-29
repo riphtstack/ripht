@@ -36,8 +36,8 @@ pub(crate) fn run(args: ExtArgs, config_file: Option<&Path>) -> Result<(), Box<d
                 resolve_config(Path::new("."), config_file, overrides).map_err(|error| {
                     report(Some(ProblemPhase::Config), settings_problem(error.as_ref()))
                 })?;
-            let bundle = load_configured_build(&config, !args.json)
-                .map_err(|error| report(None, error.with_code(CliProblemCode::BuildLoadFailed)))?;
+            let bundle =
+                load_configured_build(&config, !args.json).map_err(|error| report(None, *error))?;
             if args.json {
                 emit_json_response(
                     CommandName::ExtList,
@@ -83,8 +83,8 @@ pub(crate) fn run(args: ExtArgs, config_file: Option<&Path>) -> Result<(), Box<d
             let config = resolve_config(&app, config_file, overrides).map_err(|error| {
                 report(Some(ProblemPhase::Config), settings_problem(error.as_ref()))
             })?;
-            let bundle = load_configured_build(&config, !args.json)
-                .map_err(|error| report(None, error.with_code(CliProblemCode::BuildLoadFailed)))?;
+            let bundle =
+                load_configured_build(&config, !args.json).map_err(|error| report(None, *error))?;
             let report = composer::check(&app, &bundle, args.composer.as_deref(), args.dev);
             render_composer_check(&report, &app, args.json)
         }

@@ -25,28 +25,29 @@
 //! # Startup order
 //!
 //! The same binary plays three roles: the CLI frontend, a pool worker for
-//! `ripht serve` / `ripht doctor` / `php -S`, and a forked PHP child started by
-//! `ripht_process_run`. Before parsing normal CLI flags, `main` keeps forked
+//! `ripht serve` / `ripht doctor` / `php -S`, and a PHP child started by
+//! `ripht_process_run`. Before parsing normal CLI flags, `main` keeps PHP
 //! children and workers out of CLI parsing: on macOS and Linux it
 //! short-circuits `doctor --cargo`, resolves the selected PHP build via
 //! [`handoff::enter`], handles early `spc` and `build` commands, and enters
 //! [`EngineProcess`]; on Windows it enters [`EngineProcess`] and worker mode
 //! first, then leases the selected PHP build via [`handoff::enter`].
 
-#![deny(clippy::disallowed_macros)]
+#![deny(clippy::disallowed_macros, clippy::print_stdout)]
 
 use std::error::Error;
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::builder::{OsStringValueParser, TypedValueParser};
 use clap::error::ErrorKind;
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Arg, Args, Parser, Subcommand, ValueEnum};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use ripht::advanced::extension::exit_by_signal;
-use ripht::advanced::extension::{EngineProcess, FingerprintSecret};
+use ripht::advanced::extension::{ChildBoot, EngineProcess, FingerprintSecret};
 use serde::Serialize;
 
 mod app;
@@ -61,6 +62,7 @@ mod engine;
 mod handoff;
 mod host;
 mod locations;
+mod made_by;
 #[cfg(any(windows, test))]
 mod prefix_store;
 mod problem;
@@ -71,17 +73,23 @@ mod run;
 mod setup;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod spc;
+#[cfg(all(unix, feature = "console"))]
+mod terminal_signals;
+mod unusable_build;
+mod waiting;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod windows_use;
 
-use problem::{CliProblemCode, CommandName, JsonProblem, Problem, ProblemPhase};
+#[cfg(any(test, not(any(target_os = "macos", target_os = "linux"))))]
+use problem::CliProblemCode;
+use problem::{CommandName, JsonProblem, Problem, ProblemPhase};
 
 const DEFAULT_PROBE_PATH: &str = "/";
 /// Time limit for a program that may be starting for the first time, when macOS
 /// checks its file before it runs.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-const FIRST_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const FIRST_START_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Counts Rust heap allocations so `ripht_process_memory()` can report Rust
 /// memory alongside process RSS. Must be a `static` for `#[global_allocator]`.
@@ -94,6 +102,7 @@ static ALLOCATOR: ripht::alloc::CountingAllocator<std::alloc::System> =
     name = "ripht",
     version,
     about = "PHP-first application host",
+    after_help = "Set RIPHT_DEBUG=1 to see the technical cause of an error.",
     arg_required_else_help = true
 )]
 struct Cli {
@@ -102,6 +111,15 @@ struct Cli {
     config: Option<PathBuf>,
     #[command(subcommand)]
     command: CommandKind,
+}
+
+/// `--config` left out of the help of a command that reads no project.
+fn unused_config() -> Arg {
+    Arg::new("config")
+        .long("config")
+        .global(true)
+        .hide(true)
+        .value_parser(clap::value_parser!(PathBuf))
 }
 
 #[derive(Debug, Subcommand)]
@@ -139,6 +157,7 @@ enum CommandKind {
     )]
     Clean(build_args::CleanArgs),
     /// Set up the php command.
+    #[command(arg(unused_config()))]
     #[cfg_attr(
         not(any(target_os = "macos", target_os = "linux")),
         command(about = "Install the PHP build of an unpacked release")
@@ -155,7 +174,11 @@ enum CommandKind {
     ///   ripht spc --version
     ///
     /// Run ripht spc --help for static-php-cli's commands and options.
-    #[command(override_usage = "ripht spc [ARGS]...", verbatim_doc_comment)]
+    #[command(
+        override_usage = "ripht spc [ARGS]...",
+        verbatim_doc_comment,
+        arg(unused_config())
+    )]
     #[cfg_attr(
         not(any(target_os = "macos", target_os = "linux")),
         command(about = "Run an installed static-php-cli (not available on this platform)")
@@ -168,7 +191,7 @@ enum CommandKind {
     )]
     Build(build_args::BuildArgs),
     /// Pack or unpack a PHP application bundle.
-    #[command(subcommand, arg_required_else_help = true)]
+    #[command(subcommand, arg_required_else_help = true, arg(unused_config()))]
     #[cfg_attr(
         not(any(target_os = "macos", target_os = "linux")),
         allow(dead_code, reason = "application bundles require macOS or Linux"),
@@ -185,7 +208,7 @@ enum CommandKind {
 
 #[derive(Debug, Args)]
 #[command(
-    after_help = "Trace precedence: any --trace flags replace the resolved lower-precedence include list, and any --trace-exclude flags replace the resolved lower-precedence exclude list. Omitting either flag preserves that list. Use include = [] or exclude = [] in ripht.toml or [] in RIPHT_SERVE_TRACE_INCLUDE or RIPHT_SERVE_TRACE_EXCLUDE to clear one list."
+    after_help = "Trace precedence: any --trace flags replace the resolved lower-precedence include list, and any --trace-exclude flags replace the resolved lower-precedence exclude list. Omitting either flag preserves that list. Use include = [] or exclude = [] in ripht.toml or [] in RIPHT_SERVE_TRACE_INCLUDE or RIPHT_SERVE_TRACE_EXCLUDE to clear a list."
 )]
 struct ServeArgs {
     /// Application root containing the public directory and front controller.
@@ -200,15 +223,15 @@ struct ServeArgs {
     /// Directory containing installed PHP builds.
     #[arg(long, hide_short_help = true)]
     build_store: Option<PathBuf>,
-    /// Listener address.
+    /// IP address or localhost, with a port.
     #[arg(long)]
     address: Option<String>,
     /// Number of PHP worker processes.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     workers: Option<u32>,
-    /// Close a connection whose writes stay stuck this long, such as 30s.
+    /// Close connections stalled on writes for this duration (for example, 30s).
     #[arg(long, value_name = "DURATION", value_parser = write_timeout)]
-    write_timeout: Option<std::time::Duration>,
+    write_timeout: Option<Duration>,
     /// Static method called in PHP child processes (for example, App\Task::run).
     #[arg(long, value_name = "CLASS::METHOD", value_parser = child_entry)]
     child_entry: Option<String>,
@@ -218,7 +241,7 @@ struct ServeArgs {
     /// Function pattern to exclude from request traces; repeat for more patterns.
     #[arg(long = "trace-exclude", value_name = "PATTERN")]
     trace_exclude: Vec<String>,
-    /// PHP INI entry the workers start with, over [php.ini]; repeat for more.
+    /// PHP INI directive passed to workers, overriding [php.ini]; repeat for more.
     #[arg(short = 'd', long = "define", value_name = "NAME[=VALUE]", value_parser = php_ini_define)]
     define: Vec<(String, String)>,
     /// Include Composer require-dev platform requirements.
@@ -230,13 +253,13 @@ struct ServeArgs {
     /// Log output format; auto uses compact output on a TTY and JSON otherwise.
     #[arg(long, value_enum, default_value_t = LogFormat::Auto)]
     log_format: LogFormat,
-    /// Tracing filter directive, overriding `RUST_LOG` when provided.
+    /// Log filter directive, overriding `RUST_LOG`.
     #[arg(long, value_name = "DIRECTIVE")]
     log_level: Option<String>,
 }
 
 fn child_entry(value: &str) -> Result<String, String> {
-    if ripht::advanced::extension::ChildBoot::is_valid_entry(value) {
+    if ChildBoot::is_valid_entry(value) {
         Ok(value.to_owned())
     } else {
         Err(format!(
@@ -263,7 +286,7 @@ fn php_ini_define(define: &str) -> Result<(String, String), String> {
     Ok((name.to_owned(), value.to_owned()))
 }
 
-fn write_timeout(value: &str) -> Result<std::time::Duration, String> {
+fn write_timeout(value: &str) -> Result<Duration, String> {
     ripht::config::parse_duration(value)
         .filter(|duration| !duration.is_zero())
         .ok_or_else(|| "a whole number of ms, s, m or h above zero, such as 30s".to_owned())
@@ -349,7 +372,7 @@ struct DoctorArgs {
     /// Composer executable or PHAR used for the application platform check.
     #[arg(long = "composer", value_name = "PATH")]
     composer: Option<PathBuf>,
-    /// Static method called in PHP child processes (for example, App\Task::run).
+    /// Static method run in PHP child processes (for example, App\Task::run); not verified by doctor.
     #[arg(long, value_name = "CLASS::METHOD", value_parser = child_entry)]
     child_entry: Option<String>,
     /// Emit machine-readable output.
@@ -388,13 +411,12 @@ impl Error for JsonAlreadyRendered {}
 /// 2. Runs [`handoff::enter`] to `exec` into the selected PHP build's worker
 ///    binary while the process is still single-threaded.
 /// 3. Passes `ripht spc` and `ripht build` through before starting the engine.
-/// 4. Calls [`EngineProcess::enter`], which immediately boots forked children
+/// 4. Calls [`EngineProcess::enter`], which immediately boots PHP children
 ///    spawned by `ripht_process_run` without reaching CLI parsing.
 /// 5. Enters [`serve_as_worker`] when launched as a host worker process.
 ///
-/// Dropping `process` before returning closes any open runtime-floor handles
-/// and joins duplex endpoints. If a run stopped on `SIGINT` or `SIGTERM`, the
-/// process exits via that signal after cleanup.
+/// Every way out gives the terminal back and closes open runtime-floor handles.
+/// If a run stopped on `SIGINT` or `SIGTERM`, the process exits via that signal.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().collect();
@@ -451,6 +473,8 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    #[cfg(feature = "console")]
+    process.before_forced_exit(terminal_signals::close_consoles);
 
     if ripht::advanced::serve::worker::is_worker_process() {
         let code = exit_code(
@@ -475,18 +499,19 @@ fn main() -> ExitCode {
         },
     );
 
+    #[cfg(feature = "console")]
+    terminal_signals::close_consoles();
+
     if let Err(error) = &outcome
         && let Some(run::SignalExit(stop)) = error.downcast_ref::<run::SignalExit>()
     {
-        let stop = *stop;
-
-        process.shutdown_by(stop.deadline);
+        process.shutdown(Duration::ZERO);
         exit_by_signal(stop.signal);
     }
 
     let code = exit_code(outcome);
 
-    drop(process);
+    process.shutdown(Duration::ZERO);
 
     code
 }
@@ -542,41 +567,46 @@ fn main() -> ExitCode {
     code
 }
 
-/// Reports a PHP build-selection failure before dispatch, formatting it as a
-/// `ripht.cli` JSON payload when the user ran `ripht doctor --json`.
+/// Reports a PHP build-selection failure before dispatch in the form the command
+/// reports its own: the JSON of `ripht doctor --json` and the log of `ripht serve`.
 fn preflight_failed(arguments: &[std::ffi::OsString], problem: Problem) -> ExitCode {
-    if let Ok(Cli {
-        command: CommandKind::Doctor(args),
-        ..
-    }) = Cli::try_parse_from(arguments)
-        && args.json
-    {
-        return exit_code(Err(render_problem(
+    match Cli::try_parse_from(arguments).map(|cli| cli.command) {
+        Ok(CommandKind::Doctor(args)) if args.json => exit_code(Err(render_problem(
             true,
             CommandName::Doctor,
             Some(ProblemPhase::Build),
-            problem.with_code(CliProblemCode::PreflightFailed),
-        )));
+            problem,
+        ))),
+        Ok(CommandKind::Serve(args)) => {
+            exit_code(Err(host::serve::log_failed_start(&args, problem)))
+        }
+        _ => {
+            problem.print_stderr();
+            ExitCode::FAILURE
+        }
     }
-    problem.print_stderr();
-    ExitCode::FAILURE
 }
 
 /// Runs the worker half of `ripht serve`, `ripht doctor`, and `php -S`.
 ///
-/// Because the host starts the worker in the application root, any child
-/// process spawned via `ripht_process_run` boots with the app's Composer
-/// `vendor/autoload.php` and the `--child-entry` method supplied by the host.
-/// Mints a per-worker ephemeral [`FingerprintSecret`] inherited by forked
-/// children out of band.
+/// Children that `ripht_process_run` starts load the Composer autoload file that
+/// the development server names, or the one of the application root, where the
+/// host starts every other worker.
+/// Mints a per-worker ephemeral [`FingerprintSecret`] that its
+/// PHP children get out of band.
 fn serve_as_worker(
     process: &EngineProcess,
     php_binary: Option<&std::path::Path>,
 ) -> Result<(), Box<dyn Error>> {
-    if let Some(entry) = ripht::advanced::serve::take_worker_child_entry()?
-        && let Some(boot) = run::directory_child_boot(&std::env::current_dir()?, &entry)
-    {
-        process.child_boot(boot)?;
+    let autoload = ripht::advanced::serve::take_worker_child_autoload()?;
+    if let Some(entry) = ripht::advanced::serve::take_worker_child_entry()? {
+        let autoload = match autoload {
+            Some(file) => Some(file),
+            None => run::child_autoload(&std::env::current_dir()?).ok(),
+        };
+        if let Some(autoload) = autoload {
+            process.child_boot(ChildBoot::new(autoload, entry))?;
+        }
     }
 
     process.fingerprint_secret(FingerprintSecret::ephemeral()?)?;
@@ -671,6 +701,9 @@ fn php_diagnostic(error: Box<dyn Error>) -> Box<dyn Error> {
     if error.is::<run::SignalExit>() {
         return error;
     }
+    if error.is::<Problem>() {
+        return error;
+    }
     Box::new(PhpDiagnostic(error))
 }
 
@@ -694,7 +727,8 @@ fn exit_code(outcome: Result<ExitCode, Box<dyn Error>>) -> ExitCode {
             } else {
                 Problem::unexplained(
                     error.as_ref(),
-                    problem::is_env_enabled("RIPHT_STRICT_ERRORS"),
+                    cfg!(feature = "test-support")
+                        && problem::is_env_enabled("RIPHT_STRICT_ERRORS"),
                 )
                 .print_stderr();
             }
@@ -755,9 +789,7 @@ fn run(cli: Cli, context: CommandContext<'_>) -> Result<ExitCode, Box<dyn Error>
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn run(cli: Cli, context: CommandContext<'_>) -> Result<ExitCode, Box<dyn Error>> {
     match cli.command {
-        CommandKind::Run(args) => {
-            run::execute(args, cli.config.as_deref(), context.process, None).map_err(php_diagnostic)
-        }
+        CommandKind::Run(args) => run::execute(args, context.process, None).map_err(php_diagnostic),
         CommandKind::Serve(args) => host::serve::run(
             args,
             cli.config.as_deref(),
@@ -930,22 +962,7 @@ mod tests {
         ));
 
         assert!(Cli::try_parse_from(["ripht", "ext", "--json", "check"]).is_err());
-        assert!(
-            Cli::try_parse_from([
-                "ripht",
-                "runtime",
-                "build",
-                "--json",
-                "--source",
-                ".",
-                "--ripht-source",
-                "."
-            ])
-            .is_err()
-        );
-
         for args in [
-            vec!["ripht", "runtime", "list"],
             vec!["ripht", "add", "--json"],
             vec!["ripht", "add", "--build-store", "store"],
             vec!["ripht", "use", "--global"],
@@ -955,7 +972,7 @@ mod tests {
     }
 
     #[test]
-    fn a_command_without_a_runtime_generation_refuses_with_unsupported_platform() {
+    fn a_command_this_platform_lacks_says_what_to_use_instead() {
         let refusal = unsupported_platform(CommandName::ExtList);
 
         assert_eq!(refusal.code, CliProblemCode::UnsupportedPlatform.as_str());
@@ -994,20 +1011,41 @@ mod tests {
             EngineProcess::enter(engine::engine_extensions().expect("the engine extensions build"))
                 .expect("this test enters the engine process once");
 
-        for (argv, label) in [
-            (vec!["ripht", "builds"], CommandName::Builds),
-            (vec!["ripht", "clean"], CommandName::Clean),
-        ] {
-            let error = run(
+        let refusal = |argv: &[&str]| {
+            run(
                 Cli::try_parse_from(argv).unwrap(),
                 CommandContext {
                     process: &process,
                     build: None,
                 },
             )
-            .unwrap_err();
+            .unwrap_err()
+            .to_string()
+        };
 
-            assert_eq!(error.to_string(), unsupported_platform(label).message);
+        for (argv, label) in [
+            (&["ripht", "builds"][..], CommandName::Builds),
+            (&["ripht", "clean"], CommandName::Clean),
+            (&["ripht", "add", "build"], CommandName::Add),
+            (&["ripht", "remove", "cedar"], CommandName::Remove),
+            (&["ripht", "build", "craft.yml"], CommandName::Build),
+            (&["ripht", "spc"], CommandName::Spc),
+        ] {
+            assert_eq!(refusal(argv), unsupported_platform(label).message);
+        }
+        for (argv, message) in [
+            (
+                &["ripht", "app", "unpack", "a", "--cache", "b"][..],
+                "`ripht app` requires macOS or Linux",
+            ),
+            (&["ripht", "setup"], "pass --from <DIR>"),
+            (
+                &["ripht", "setup", "--from", "a", "--bin", "b"],
+                "remove --bin",
+            ),
+        ] {
+            let refusal = refusal(argv);
+            assert!(refusal.contains(message), "{refusal}");
         }
     }
 }

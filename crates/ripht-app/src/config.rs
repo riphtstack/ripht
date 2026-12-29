@@ -140,7 +140,7 @@ impl ConfigSourceSite {
     }
 
     /// Where the value came from, as an error message says it.
-    fn described(&self) -> String {
+    pub fn described(&self) -> String {
         match (self.source, &self.file, &self.variable) {
             (ConfigSource::File, Some(file), _) => place(file, self.location),
             (ConfigSource::Environment, _, Some(name)) => {

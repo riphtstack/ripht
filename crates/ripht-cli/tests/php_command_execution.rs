@@ -4,87 +4,19 @@
 
 mod support;
 
-use std::env;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use support::isolated_command;
+use support::{
+    exit_within, finish_within, isolated_command, output_within, stock_php, without_repeat,
+};
 
 const CASE_DEADLINE: Duration = Duration::from_secs(10);
-
-struct Output {
-    status: ExitStatus,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-}
-
-/// The CLI of the static prefix the build links when `RIPHT_PHP_SAPI_PREFIX` is
-/// unset: the first candidate holding `lib/libphp.a`, in the build's order,
-/// under the build's `RIPHT_PHP_VERSION` selector.
-fn build_prefix_php() -> Option<PathBuf> {
-    let home = env::var("HOME").ok();
-    let version = env::var_os(ripht_runtime_manifest::PHP_VERSION_ENV)
-        .map(|value| value.to_string_lossy().into_owned());
-    let candidates =
-        ripht_runtime_manifest::prefix_candidates(home.as_deref(), version.as_deref(), None)
-            .ok()?;
-
-    candidates
-        .paths()
-        .iter()
-        .find(|prefix| prefix.join("lib/libphp.a").is_file())
-        .map(|prefix| prefix.join("bin/php"))
-        .filter(|candidate| candidate.is_file())
-}
-
-fn stock_php() -> PathBuf {
-    let binary = env::var_os("RIPHT_STOCK_PHP")
-        .map(PathBuf::from)
-        .or_else(|| {
-            env::var_os("RIPHT_PHP_SAPI_PREFIX")
-                .map(PathBuf::from)
-                .map(|prefix| prefix.join("bin/php"))
-                .filter(|candidate| candidate.is_file())
-        })
-        .or_else(build_prefix_php)
-        .or_else(|| {
-            env::var_os("PATH").and_then(|path| {
-                env::split_paths(&path)
-                    .map(|directory| directory.join("php"))
-                    .find(|candidate| candidate.is_file())
-            })
-        })
-        .expect("set RIPHT_STOCK_PHP to an installed stock PHP CLI binary");
-    let canonical = fs::canonicalize(&binary).expect("stock PHP binary must be readable");
-    let name = canonical
-        .file_name()
-        .and_then(OsStr::to_str)
-        .expect("stock PHP binary name must be UTF-8");
-
-    assert!(
-        name == "php" || name.starts_with("php8"),
-        "stock control resolved to {canonical:?}, not a PHP CLI binary"
-    );
-    let probe = run_bounded(
-        &binary,
-        &[
-            "-n".into(),
-            "-r".into(),
-            "echo __FILE__, '|', PHP_SAPI;".into(),
-        ],
-        None,
-        None,
-    );
-    assert_eq!(probe.status.code(), Some(0));
-    assert_eq!(probe.stdout, b"Command line code|cli");
-
-    binary
-}
 
 fn ripht() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ripht"))
@@ -113,48 +45,19 @@ fn run_bounded(
     }
 
     let mut child = command.spawn().expect("PHP command starts");
-    let deadline = Instant::now() + CASE_DEADLINE;
-    let mut stdout = child.stdout.take().expect("stdout pipe");
-    let mut stderr = child.stderr.take().expect("stderr pipe");
-    let stdout_reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stdout.read_to_end(&mut bytes).expect("read stdout");
-        bytes
-    });
-    let stderr_reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stderr.read_to_end(&mut bytes).expect("read stderr");
-        bytes
-    });
-
     let writer = input.map(|input| {
         let mut stdin = child.stdin.take().expect("stdin pipe");
         let bytes = input.to_vec();
         thread::spawn(move || stdin.write_all(&bytes))
     });
-
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("wait for PHP") {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            child.kill().expect("stop exact timed-out PHP child");
-            child.wait().expect("reap timed-out PHP child");
-            panic!("PHP command exceeded {CASE_DEADLINE:?}: {binary:?} {args:?}");
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
+    let output = finish_within(child, CASE_DEADLINE);
     if let Some(writer) = writer
         && let Err(error) = writer.join().expect("stdin writer")
     {
         assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
     }
 
-    Output {
-        status,
-        stdout: stdout_reader.join().expect("stdout reader"),
-        stderr: stderr_reader.join().expect("stderr reader"),
-    }
+    output
 }
 
 fn pair(args: &[OsString], input: Option<&[u8]>, cwd: Option<&Path>) -> (Output, Output) {
@@ -164,6 +67,84 @@ fn pair(args: &[OsString], input: Option<&[u8]>, cwd: Option<&Path>) -> (Output,
         .collect::<Vec<_>>();
     let ripht = run_bounded(&ripht(), &ripht_args, input, cwd);
     (stock, ripht)
+}
+
+#[test]
+fn a_deleted_working_directory_runs_what_php_runs() {
+    let scripts = tempfile::tempdir().expect("script directory");
+    let script = scripts.path().join("answer.php");
+    fs::write(
+        &script,
+        "<?php var_dump(getcwd()); echo $argv[1] ?? 'none';",
+    )
+    .expect("script");
+    let script = script.to_str().expect("UTF-8 script path");
+
+    for args in [
+        &["-r", "var_dump(getcwd()); exit(3);"][..],
+        &["-n", script, "one"],
+        &["-n", "-f", script],
+        &["answer.php"],
+        &["-l", script],
+        &["-l", "answer.php"],
+        &["-B", "echo 'begin';", "-f", "answer.php"],
+        &["-v"],
+    ] {
+        let stock = run_in_a_deleted_directory(&stock_php(), &[], args);
+        let ripht = run_in_a_deleted_directory(&ripht(), &["run"], args);
+
+        assert_eq!(
+            ripht.status.code(),
+            stock.status.code(),
+            "{args:?}: {ripht:?}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&ripht.stderr),
+            String::from_utf8_lossy(&stock.stderr),
+            "{args:?}"
+        );
+        if args != ["-v"] {
+            assert_eq!(
+                String::from_utf8_lossy(&ripht.stdout),
+                String::from_utf8_lossy(&stock.stdout),
+                "{args:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn what_needs_the_working_directory_says_when_it_is_gone() {
+    for args in [
+        &["-S", "127.0.0.1:0"][..],
+        &["--child-entry", "App\\Task::run", "-r", "1;"],
+    ] {
+        let output = run_in_a_deleted_directory(&ripht(), &["run"], args);
+
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "error: Ripht could not open the working directory.\n  [os] No such file or directory (os error 2)\n",
+            "{args:?}"
+        );
+    }
+}
+
+/// `program`'s output when its working directory is gone before it starts.
+fn run_in_a_deleted_directory(program: &Path, command: &[&str], args: &[&str]) -> Output {
+    let home = tempfile::tempdir().expect("temporary home");
+    let directory = home.path().join("deleted");
+    fs::create_dir(&directory).expect("working directory");
+    let mut shell = isolated_command("/bin/sh", home.path());
+    shell
+        .args(["-c", "rmdir \"$PWD\" && exec \"$@\"", "sh"])
+        .arg(program)
+        .args(command)
+        .args(args)
+        .current_dir(&directory)
+        .stdin(Stdio::null());
+
+    output_within(&mut shell, CASE_DEADLINE)
 }
 
 #[test]
@@ -416,18 +397,7 @@ fn command_trace_stderr_failure_keeps_php_exit_status() {
 
     drop(child.stderr.take());
 
-    let deadline = Instant::now() + CASE_DEADLINE;
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("wait for PHP") {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            child.kill().expect("stop exact timed-out PHP child");
-            child.wait().expect("reap timed-out PHP child");
-            panic!("PHP command exceeded {CASE_DEADLINE:?} after stderr closed");
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
+    let status = exit_within(&mut child, CASE_DEADLINE);
 
     assert_eq!(status.code(), Some(23));
 }
@@ -447,11 +417,14 @@ fn os(args: &[&str]) -> Vec<OsString> {
     args.iter().map(OsString::from).collect()
 }
 
-/// `ripht run`'s output with its usage text's command name read as `php`'s.
+/// `ripht run`'s output with its usage text's command name read as `php`'s and
+/// without the options that only Ripht has, which come last.
 fn as_php(mut output: Output) -> Output {
-    output.stdout = String::from_utf8_lossy(&output.stdout)
-        .replace("ripht run", "php")
-        .into_bytes();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let php_s = stdout
+        .split_once("Ripht options (")
+        .map_or(&*stdout, |(php_s, _)| php_s);
+    output.stdout = php_s.replace("ripht run", "php").into_bytes();
     output
 }
 
@@ -467,6 +440,7 @@ fn help_and_option_errors_match_stock_php() {
         &["-h", "-i"],
         &["-h", "-f", "/dev/null"],
         &["-h", "-x"],
+        &["-a", "-h"],
         &["-x"],
         &["-n", "-x"],
         &["-nx"],
@@ -474,7 +448,8 @@ fn help_and_option_errors_match_stock_php() {
         &["-r"],
         &["-n", "-r"],
     ] {
-        let (stock, ripht) = pair(&os(args), None, Some(empty.path()));
+        let (mut stock, ripht) = pair(&os(args), None, Some(empty.path()));
+        stock.stdout = without_repeat(stock.stdout).into_bytes();
         assert_same_streams(&stock, &as_php(ripht));
     }
 
@@ -531,7 +506,6 @@ fn compatibility_flags_separator_and_missing_scripts_match_stock_php() {
         &["--ini", "missing"],
         &["--rf", "strlen", "missing.php"],
         &["-a", "-v"],
-        &["-a", "-h"],
     ] {
         let (stock, ripht) = pair(&os(args), Some(b""), Some(directory.path()));
         assert_same_streams(&stock, &as_php(ripht));
@@ -574,6 +548,73 @@ fn script_arguments_stdin_and_wrapped_exit_match_stock_php() {
     assert_eq!(ripht.stdout, stock.stdout);
     assert_eq!(ripht.stderr, stock.stderr);
     assert_eq!(ripht.status.code(), stock.status.code());
+}
+
+/// `php /dev/stdin`, `php <(printf …)` and a FIFO: none of them is a file that
+/// can be read twice.
+#[test]
+fn a_script_from_a_pipe_matches_stock_php() {
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let script = "#!/usr/bin/env php\n<?php\n\
+        echo __FILE__, '|', __LINE__, '|', implode(',', $argv), '|', $_SERVER['SCRIPT_FILENAME'], '|', \
+        count(get_included_files()), '|', getcwd(); trigger_error('noticed'); exit(7);";
+    let fifo = directory.path().join("script");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).expect("create the FIFO");
+    let in_bash = format!(
+        "\"$0\" \"$@\" <(printf '%s' \"{script}\") one",
+        script = script.replace('$', "\\$")
+    );
+    let run = |program: &Path, command: &[&str]| {
+        let run = |arguments: &[&str], input: Option<&[u8]>| {
+            let arguments = os(&[command, arguments].concat());
+            run_bounded(program, &arguments, input, Some(directory.path()))
+        };
+        let writer = thread::spawn({
+            let fifo = fifo.clone();
+            move || fs::write(fifo, script)
+        });
+        let from_fifo = run(&["script", "one"], None);
+        let written = writer.join().expect("the FIFO's writer");
+        let program = program.to_str().expect("UTF-8 program path");
+        let bash = [&["-c", &in_bash, program], command].concat();
+
+        [
+            run(&["/dev/stdin", "one"], Some(script.as_bytes())),
+            from_fifo,
+            run_bounded(
+                Path::new("/bin/bash"),
+                &os(&bash),
+                None,
+                Some(directory.path()),
+            ),
+            run(&["."], None),
+        ]
+        .map(|output| {
+            let text = [output.stdout, output.stderr].map(|text| without_pipe_numbers(&text));
+            (output.status.code(), text)
+        })
+        .into_iter()
+        .chain([(Some(i32::from(written.is_ok())), Default::default())])
+        .collect::<Vec<_>>()
+    };
+
+    let stock = run(&stock_php(), &[]);
+    assert_eq!(stock[0].0, Some(7));
+    assert_eq!(run(&ripht(), &["run"]), stock);
+}
+
+/// Linux names a pipe after a process and a number, as in `/proc/8104/fd/pipe:[44444730]`.
+fn without_pipe_numbers(text: &[u8]) -> String {
+    String::from_utf8_lossy(text)
+        .split_inclusive(['|', ' '])
+        .map(|part| {
+            if part.starts_with("/proc/") {
+                part.replace(|character: char| character.is_ascii_digit(), "")
+            } else {
+                part.to_owned()
+            }
+        })
+        .collect()
 }
 
 #[test]
@@ -991,6 +1032,33 @@ fn runtime_behavior_matches_stock_php() {
 }
 
 #[test]
+fn defined_settings_match_stock_php() {
+    let probe = r#"foreach (["html_errors", "implicit_flush", "max_execution_time", "max_input_time", "register_argc_argv"] as $name) { $setting = ini_get_all()[$name]; echo $name, "=", $setting["local_value"], "|", $setting["global_value"], "\n"; }"#;
+    let script = tempfile::NamedTempFile::new().expect("script file");
+    fs::write(&script, format!("<?php {probe}")).expect("write script");
+    let defines = [
+        "-d",
+        "html_errors=1",
+        "-d",
+        "implicit_flush=0",
+        "-d",
+        "max_execution_time=5",
+        "-d",
+        "max_input_time=9",
+    ];
+
+    for defines in [&[][..], &defines] {
+        for program in [
+            &["-r", probe][..],
+            &[script.path().to_str().expect("UTF-8 script path")],
+        ] {
+            let (stock, ripht) = pair(&os(&[&["-n"][..], defines, program].concat()), None, None);
+            assert_same_streams(&stock, &ripht);
+        }
+    }
+}
+
+#[test]
 fn a_configured_output_buffer_matches_stock_php() {
     let directory = tempfile::tempdir().expect("working directory");
     let home = directory.path().join(".ripht-test-home");
@@ -1085,17 +1153,8 @@ fn cli_functions_match_stock_php() {
 }
 
 fn run_command(mut command: Command, args: &[OsString], cwd: &Path) -> Output {
-    let output = command
-        .args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .output()
-        .expect("command runs");
-    Output {
-        status: output.status,
-        stdout: output.stdout,
-        stderr: output.stderr,
-    }
+    command.args(args).current_dir(cwd).stdin(Stdio::null());
+    output_within(&mut command, CASE_DEADLINE)
 }
 
 /// php-cli's stdin line modes, source modes, `-e` and `-H`, each against
@@ -1282,7 +1341,7 @@ fn closing_stdin_ends_the_line_loop() {
 #[cfg(target_os = "linux")]
 #[test]
 fn an_install_root_that_is_not_utf8_refuses_to_start() {
-    use std::os::unix::ffi::OsStrExt;
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
     let directory = tempfile::tempdir().expect("fixture directory");
     let root = directory.path().join(OsStr::from_bytes(b"root\xff"));
