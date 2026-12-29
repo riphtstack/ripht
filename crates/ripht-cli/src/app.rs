@@ -3,7 +3,8 @@
 //! On macOS and Linux, `ripht app pack` packages an application directory and
 //! its PHP entrypoint into a verified archive without clobbering an existing
 //! output file (staging outside the app directory if the output path sits
-//! inside it). `ripht app unpack` extracts that archive into a verified
+//! inside it). Every `.git` stays out, and a warning names the packed files that
+//! usually hold secrets. `ripht app unpack` extracts that archive into a verified
 //! application cache directory and checks integrity when reusing an existing
 //! extraction.
 
@@ -118,7 +119,11 @@ fn pack(args: PackArgs) -> Result<(), Box<Problem>> {
         .map_err(|error| open_problem("open", output_parent, &error))?;
 
     let inside_app = output_parent.starts_with(&app);
-    let builder = ApplicationBundleBuilder::new(app, args.entrypoint, BUNDLE_LIMITS);
+    let NoticedFiles { git, secrets } = NoticedFiles::in_application(&app)?;
+    let builder = git.into_iter().fold(
+        ApplicationBundleBuilder::new(app, args.entrypoint, BUNDLE_LIMITS),
+        ApplicationBundleBuilder::exclude,
+    );
     // Keep the staged archive out of the source tree until scanning is complete.
     let prepared = if inside_app {
         let mut scratch =
@@ -153,6 +158,14 @@ fn pack(args: PackArgs) -> Result<(), Box<Problem>> {
     staged
         .persist_noclobber(&args.output)
         .map_err(|error| open_problem("save", &args.output, &error.error))?;
+    if !secrets.is_empty() {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "Warning: '{}' holds files that usually contain secrets: {}. Anyone who has the archive can read them.",
+            args.output.display(),
+            secrets.join(", ")
+        );
+    }
     crate::write_stdout(|stdout| {
         writeln!(
             stdout,
@@ -163,6 +176,61 @@ fn pack(args: PackArgs) -> Result<(), Box<Problem>> {
     })
     .map_err(|error| stdout_problem(&error))?;
     Ok(())
+}
+
+/// Paths in an application, relative to it, that packing treats specially.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Default)]
+struct NoticedFiles {
+    /// Every `.git`, which stays out of the archive.
+    git: Vec<String>,
+    /// Files that usually hold secrets, sorted.
+    secrets: Vec<String>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl NoticedFiles {
+    fn in_application(app: &Path) -> Result<Self, Box<Problem>> {
+        let mut noticed = Self::default();
+        let mut pending = vec![app.to_path_buf()];
+
+        while let Some(directory) = pending.pop() {
+            let unreadable = |error| open_problem("read", &directory, &error);
+
+            for entry in fs::read_dir(&directory).map_err(unreadable)? {
+                let entry = entry.map_err(unreadable)?;
+                let path = entry.path();
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                let relative = || {
+                    let path = path.strip_prefix(app).unwrap_or(&path);
+                    path.to_string_lossy().into_owned()
+                };
+
+                if name == ".git" {
+                    noticed.git.push(relative());
+                } else if entry.file_type().map_err(unreadable)?.is_dir() {
+                    pending.push(path);
+                } else if holds_secrets(&directory, &name) {
+                    noticed.secrets.push(relative());
+                }
+            }
+        }
+
+        noticed.secrets.sort();
+        Ok(noticed)
+    }
+}
+
+/// Whether the file `name` in `directory` usually holds secrets, by the rule
+/// that `ripht::build::AppEmbedder` documents.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn holds_secrets(directory: &Path, name: &str) -> bool {
+    match name {
+        ".env" => true,
+        "auth.json" => directory.join("composer.json").is_file(),
+        _ => name.starts_with(".env.") && !name.ends_with(".example") && !name.ends_with(".dist"),
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
