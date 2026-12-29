@@ -6,7 +6,8 @@
 //! `composer.lock` before serving traffic. Runs Composer in its own process
 //! group with bounded stdout/stderr capture and a 60-second timeout, preferring
 //! `--composer`, then a local `composer.phar` (executed with the selected
-//! build's PHP), then `composer` on `PATH`.
+//! build's PHP), then `composer` on `PATH`. Ctrl-C reaches only `ripht`, which
+//! ends the whole group.
 
 use std::env;
 use std::fs::File;
@@ -18,6 +19,13 @@ use std::time::Duration;
 use command_group::AsyncCommandGroup;
 use ripht::PhpBuild;
 use ripht::advanced::execution::php_path;
+#[cfg(unix)]
+use ripht::advanced::execution::signal_action;
+#[cfg(unix)]
+use ripht::advanced::extension::exit_by_signal;
+use ripht::advanced::serve::{ServerSignal, ServerSignals, StopSignal};
+#[cfg(unix)]
+use ripht::process::ObservedSignal;
 use serde::Serialize;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -26,6 +34,9 @@ use tokio::process::Command;
 const COMPOSER_TIMEOUT: Duration = Duration::from_secs(60);
 const COMPOSER_STDOUT_LIMIT: usize = 64 * 1024;
 const COMPOSER_STDERR_LIMIT: usize = 16 * 1024;
+/// Keeps the console's Ctrl-C from a process and what it starts.
+#[cfg(windows)]
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 /// Composer's file names on `PATH`. On Windows the PHAR comes first because
 /// Ripht's PHP runs it, while `composer.bat` runs the `php` on `PATH`.
 const COMPOSER_NAMES: &[&str] = if cfg!(windows) {
@@ -127,6 +138,13 @@ impl ComposerReport {
         Self::new(dev, ComposerStatus::Passed, ComposerLockStatus::Used)
     }
 
+    fn did_not_run(dev: bool, error: &std::io::Error) -> Self {
+        Self::passed(dev).failed(
+            ComposerFailureCode::SpawnFailed,
+            format!("Composer did not run: {error}"),
+        )
+    }
+
     fn failed(self, code: ComposerFailureCode, error: impl Into<String>) -> Self {
         Self {
             status: code.status(),
@@ -190,39 +208,138 @@ enum ComposerProgram {
     Executable(PathBuf),
 }
 
+/// Why Composer has no result.
+#[derive(Debug)]
+enum Unfinished {
+    Failed(std::io::Error),
+    Stopped(StopSignal),
+}
+
+impl From<std::io::Error> for Unfinished {
+    fn from(error: std::io::Error) -> Self {
+        Self::Failed(error)
+    }
+}
+
 struct CapturedOutput {
     bytes: Vec<u8>,
     truncated: bool,
 }
 
-pub(crate) fn check(
+/// [`check`] for a command without a runtime. From here on a signal ends the command,
+/// and Composer first while it runs.
+pub(crate) fn check_blocking(
     app: &Path,
     bundle: &PhpBuild,
     composer_bin: Option<&Path>,
     dev: bool,
 ) -> ComposerReport {
+    let listening = check_runtime().and_then(|runtime| {
+        let signals = runtime.block_on(async { EndSignals::listen() })?;
+        Ok((runtime, signals))
+    });
+    let (runtime, mut signals) = match listening {
+        Ok(listening) => listening,
+        Err(error) => return ComposerReport::did_not_run(dev, &error),
+    };
+    let checked = runtime.block_on(check(app, bundle, composer_bin, dev, signals.next()));
+    let report = match checked {
+        Ok(report) => report,
+        Err(stop) => end_by(stop),
+    };
+
+    // The installed handlers stay, so a signal no longer ends the process by itself.
+    std::thread::spawn(move || end_by(runtime.block_on(signals.next())));
+
+    report
+}
+
+/// The signals that end a command which cannot reload.
+struct EndSignals {
+    signals: ServerSignals,
+    /// Whether `SIGHUP` was ignored at the start, as `nohup` leaves it.
+    hangup_ignored: bool,
+}
+
+impl EndSignals {
+    fn listen() -> std::io::Result<Self> {
+        // Asked first: the listener takes the place of an ignored signal.
+        #[cfg(unix)]
+        let hangup_ignored = signal_action(libc::SIGHUP)?.sa_sigaction == libc::SIG_IGN;
+        #[cfg(windows)]
+        let hangup_ignored = false;
+
+        Ok(Self {
+            signals: ServerSignals::listen()?,
+            hangup_ignored,
+        })
+    }
+
+    async fn next(&mut self) -> StopSignal {
+        loop {
+            match self.signals.next().await {
+                ServerSignal::Stop(stop) => return stop,
+                ServerSignal::Reload if self.hangup_ignored => {}
+                ServerSignal::Reload => return StopSignal::TerminalClosed,
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn end_by(stop: StopSignal) -> ! {
+    match stop {
+        StopSignal::Interrupt => exit_by_signal(ObservedSignal::Interrupt),
+        StopSignal::Terminate => exit_by_signal(ObservedSignal::Terminate),
+        // The status a shell reports for a program SIGHUP ended.
+        StopSignal::TerminalClosed => std::process::exit(129),
+    }
+}
+
+/// Exits with the status Windows gives a program that Ctrl-C ended.
+#[cfg(windows)]
+fn end_by(_: StopSignal) -> ! {
+    std::process::exit(windows_sys::Win32::Foundation::STATUS_CONTROL_C_EXIT)
+}
+
+fn check_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+}
+
+/// Checks the application's requirements. When `stopped` comes first, ends Composer and
+/// returns the signal.
+pub(crate) async fn check(
+    app: &Path,
+    bundle: &PhpBuild,
+    composer_bin: Option<&Path>,
+    dev: bool,
+    stopped: impl Future<Output = StopSignal>,
+) -> Result<ComposerReport, StopSignal> {
     let app = &*php_path(app);
     let composer_json = app.join("composer.json");
     if !composer_json.is_file() {
-        return ComposerReport::new(
+        return Ok(ComposerReport::new(
             dev,
             ComposerStatus::NotApplicable,
             ComposerLockStatus::NotApplicable,
-        );
+        ));
     }
 
     let lock = app.join("composer.lock");
     if !lock.is_file() {
-        return ComposerReport::new(dev, ComposerStatus::Failed, ComposerLockStatus::Missing)
-            .failed(
+        return Ok(
+            ComposerReport::new(dev, ComposerStatus::Failed, ComposerLockStatus::Missing).failed(
                 ComposerFailureCode::LockMissing,
                 "composer.lock is required when composer.json exists",
-            );
+            ),
+        );
     }
 
     let mut invocation = match resolve_composer(app, bundle, composer_bin) {
         Ok(invocation) => invocation,
-        Err((code, error)) => return ComposerReport::passed(dev).failed(code, error),
+        Err((code, error)) => return Ok(ComposerReport::passed(dev).failed(code, error)),
     };
     if cfg!(windows) {
         // `cmd.exe` runs `composer.bat` in the Windows directory when the app is on a share.
@@ -243,17 +360,11 @@ pub(crate) fn check(
         invocation.args.push("--no-dev".to_string());
     }
 
-    tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .enable_time()
-        .build()
-        .and_then(|runtime| runtime.block_on(run_composer(invocation, bundle, app, dev)))
-        .unwrap_or_else(|error| {
-            ComposerReport::passed(dev).failed(
-                ComposerFailureCode::SpawnFailed,
-                format!("Composer did not run: {error}"),
-            )
-        })
+    match run_composer(invocation, bundle, app, dev, stopped).await {
+        Ok(report) => Ok(report),
+        Err(Unfinished::Failed(error)) => Ok(ComposerReport::did_not_run(dev, &error)),
+        Err(Unfinished::Stopped(stop)) => Err(stop),
+    }
 }
 
 async fn run_composer(
@@ -261,13 +372,22 @@ async fn run_composer(
     bundle: &PhpBuild,
     app: &Path,
     dev: bool,
-) -> Result<ComposerReport, std::io::Error> {
+    stopped: impl Future<Output = StopSignal>,
+) -> Result<ComposerReport, Unfinished> {
     let command = match invocation.program {
         ComposerProgram::BuildPhp => bundle.php_command().map_err(std::io::Error::other)?,
         ComposerProgram::Executable(program) => Command::new(program),
     };
 
-    run_composer_with_timeout(command, invocation.args, app, dev, COMPOSER_TIMEOUT).await
+    run_composer_with_timeout(
+        command,
+        invocation.args,
+        app,
+        dev,
+        COMPOSER_TIMEOUT,
+        stopped,
+    )
+    .await
 }
 
 async fn run_composer_with_timeout(
@@ -276,7 +396,8 @@ async fn run_composer_with_timeout(
     app: &Path,
     dev: bool,
     timeout: Duration,
-) -> Result<ComposerReport, std::io::Error> {
+    stopped: impl Future<Output = StopSignal>,
+) -> Result<ComposerReport, Unfinished> {
     // Composer refuses to start without a home. An empty one holds no plugins or settings.
     let home = tempfile::tempdir()?;
     command
@@ -289,7 +410,13 @@ async fn run_composer_with_timeout(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = command.group_spawn()?;
+    let mut group = command.group();
+    // A killed `ripht` ends Composer too.
+    #[cfg(windows)]
+    group
+        .kill_on_drop(true)
+        .creation_flags(CREATE_NEW_PROCESS_GROUP);
+    let mut child = group.spawn()?;
     let stdout = child
         .inner()
         .stdout
@@ -303,14 +430,21 @@ async fn run_composer_with_timeout(
     let stdout_task = tokio::spawn(capture_bounded(stdout, COMPOSER_STDOUT_LIMIT));
     let stderr_task = tokio::spawn(capture_bounded(stderr, COMPOSER_STDERR_LIMIT));
 
-    let status = match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(Ok(status)) => Some(status),
-        Ok(Err(error)) => {
+    let status = tokio::select! {
+        biased;
+        stop = stopped => {
             let _ = child.kill().await;
-            let _ = join_capture_tasks(stdout_task, stderr_task).await;
-            return Err(error);
+            return Err(Unfinished::Stopped(stop));
         }
-        Err(_) => {
+        ended = child.wait() => match ended {
+            Ok(status) => Some(status),
+            Err(error) => {
+                let _ = child.kill().await;
+                let _ = join_capture_tasks(stdout_task, stderr_task).await;
+                return Err(error.into());
+            }
+        },
+        () = tokio::time::sleep(timeout) => {
             child.kill().await?;
             None
         }
@@ -524,10 +658,7 @@ mod tests {
         let app = tempfile::tempdir().unwrap();
         let args = vec!["-c".to_string(), script.to_string()];
 
-        tokio::runtime::Builder::new_current_thread()
-            .enable_io()
-            .enable_time()
-            .build()
+        check_runtime()
             .unwrap()
             .block_on(run_composer_with_timeout(
                 Command::new("sh"),
@@ -535,6 +666,7 @@ mod tests {
                 app.path(),
                 false,
                 timeout,
+                std::future::pending(),
             ))
             .unwrap()
     }
