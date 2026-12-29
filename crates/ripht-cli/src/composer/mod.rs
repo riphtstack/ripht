@@ -467,7 +467,13 @@ async fn run_composer_with_timeout(
         ..report
     };
     if !status.success() {
-        let written = String::from_utf8_lossy(&stderr.bytes);
+        // The report on stdout is in `details`. Any other text there says why Composer ended.
+        let written = if stderr.bytes.is_empty() && report.details.is_none() {
+            &stdout.bytes
+        } else {
+            &stderr.bytes
+        };
+        let written = String::from_utf8_lossy(written);
         return Ok(report.failed(
             ComposerFailureCode::ExitNonzero,
             if written.is_empty() {
@@ -675,6 +681,16 @@ mod tests {
 
         assert_eq!(report.failure_code, Some(ComposerFailureCode::Timeout));
         assert!(report.timed_out);
+    }
+
+    /// Composer writes this one to stdout: a PHP without `phar` cannot run its PHAR.
+    #[cfg(unix)]
+    #[test]
+    fn a_failure_that_composer_writes_to_stdout_is_reported() {
+        let report = run_script("echo 'phar is missing'; exit 1", COMPOSER_TIMEOUT);
+
+        assert_eq!(report.failure_code, Some(ComposerFailureCode::ExitNonzero));
+        assert_eq!(report.error.as_deref(), Some("phar is missing\n"));
     }
 
     #[cfg(unix)]
