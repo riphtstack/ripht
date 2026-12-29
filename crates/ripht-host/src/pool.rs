@@ -394,6 +394,8 @@ impl WorkerStopReason {
 pub(crate) struct WorkerPool<T> {
     config: PoolConfig,
     queue: VecDeque<Job<T>>,
+    /// Requests that have arrived and are not queued yet.
+    arriving: usize,
     slots: Vec<WorkerSlot>,
     control: ShutdownTracker,
     trace_demoted: u64,
@@ -456,6 +458,7 @@ impl<T> WorkerPool<T> {
         Self {
             config,
             queue: VecDeque::new(),
+            arriving: 0,
             slots,
             control: ShutdownTracker::running(0),
             trace_demoted: 0,
@@ -463,16 +466,27 @@ impl<T> WorkerPool<T> {
         }
     }
 
-    /// Admits a job when the host is running and a worker or queue place remains.
+    pub(crate) fn set_arriving(&mut self, requests: usize) {
+        self.arriving = requests;
+    }
+
+    /// Whether a worker is needed for a request it does not have yet.
+    pub(crate) fn awaits_requests(&self) -> bool {
+        let arriving = self.arriving > 0 && self.control.snapshot().phase.awaits_requests();
+
+        arriving || !self.queue.is_empty()
+    }
+
+    /// Admits a job that arrived before any stop when a worker or queue place
+    /// remains.
     ///
     /// # Errors
     ///
-    /// - [`AdmissionError::Draining`] — shutdown has been requested, so new
-    ///   admission is refused.
+    /// - [`AdmissionError::Draining`] — a stop waits for no more requests.
     /// - [`AdmissionError::QueueFull`] — active and queued jobs already fill
     ///   every serviceable worker and the configured queue.
     pub(crate) fn admit_reserved(&mut self, job: Job<T>) -> Result<(), AdmissionError> {
-        if !self.control.snapshot().admits_work() {
+        if !self.control.snapshot().phase.awaits_requests() {
             return Err(AdmissionError::Draining);
         }
         let serviceable = self
@@ -591,7 +605,7 @@ impl<T> WorkerPool<T> {
         request_id: u64,
     ) -> Result<CompletionAction, PoolError> {
         let draining = !self.control.snapshot().admits_work();
-        let queue_empty = self.queue.is_empty();
+        let awaits_requests = self.awaits_requests();
         let max_requests = self.config.max_requests().get();
         let roll_room = self.roll_has_room_besides(worker.slot_id());
         let slot = self.slot_mut(worker.slot_id())?;
@@ -611,7 +625,7 @@ impl<T> WorkerPool<T> {
         } else if roll_pending && roll_room {
             slot.status.state = WorkerState::Stopping;
             CompletionAction::Stop(WorkerStopReason::Roll)
-        } else if draining && queue_empty {
+        } else if draining && !awaits_requests {
             slot.status.state = WorkerState::Draining;
             CompletionAction::Stop(WorkerStopReason::Shutdown)
         } else if draining {
@@ -629,8 +643,8 @@ impl<T> WorkerPool<T> {
     }
 
     /// Records process exit and starts another generation unless the host shuts
-    /// down. A drain still starts one while requests are queued, unless it needs
-    /// a pause.
+    /// down. A drain still starts one while requests wait for a worker, unless it
+    /// needs a pause.
     ///
     /// # Errors
     ///
@@ -641,7 +655,7 @@ impl<T> WorkerPool<T> {
     ///   number would overflow.
     pub fn worker_exited(&mut self, worker: WorkerIdentity) -> Result<ExitAction, PoolError> {
         let phase = self.control.snapshot().phase;
-        let has_queued_jobs = !self.queue.is_empty();
+        let awaits_requests = self.awaits_requests();
         let slot = self.slot_mut(worker.slot_id())?;
 
         if slot.status.generation != worker.generation()
@@ -659,7 +673,7 @@ impl<T> WorkerPool<T> {
 
         let may_restart = match phase {
             ShutdownPhase::Running => true,
-            ShutdownPhase::Draining => has_queued_jobs && slot.restarts == 0,
+            ShutdownPhase::Draining => awaits_requests && slot.restarts == 0,
             ShutdownPhase::Canceling | ShutdownPhase::Forced | ShutdownPhase::Stopped => false,
         };
 
@@ -1131,7 +1145,8 @@ impl<T> WorkerPool<T> {
 
     /// Advances soft and hard shutdown deadlines.
     pub fn advance_shutdown(&mut self, elapsed: Duration) -> ShutdownSnapshot {
-        let unfinished = self.queue.len()
+        let unfinished = self.arriving
+            + self.queue.len()
             + self
                 .slots
                 .iter()
@@ -1666,30 +1681,29 @@ mod tests {
     }
 
     #[test]
-    fn drain_rejects_admission_and_stops_completed_lease() {
+    fn a_drain_keeps_its_worker_for_requests_that_arrived() {
         let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
         let identity = ready(&mut pool);
-
-        pool.admit_reserved(Job {
-            request_id: 7,
+        let job = |request_id| Job {
+            request_id,
             payload: "job",
-        })
-        .expect("job");
+        };
+
+        pool.admit_reserved(job(7)).expect("job");
         pool.lease_next(0).expect("lease").expect("job");
-        let request = ShutdownRequest::graceful().build().expect("shutdown");
+        pool.request_shutdown_at(
+            ShutdownRequest::graceful().build().expect("shutdown"),
+            Instant::now(),
+        )
+        .expect("shutdown");
+        pool.set_arriving(1);
+        assert_eq!(pool.complete(identity, 7), Ok(CompletionAction::Reuse));
 
-        pool.request_shutdown_at(request, Instant::now())
-            .expect("shutdown");
-
+        pool.admit_reserved(job(8)).expect("the request arrived");
+        pool.set_arriving(0);
+        pool.lease_next(0).expect("lease").expect("job");
         assert_eq!(
-            pool.admit_reserved(Job {
-                request_id: 8,
-                payload: "other",
-            }),
-            Err(AdmissionError::Draining)
-        );
-        assert_eq!(
-            pool.complete(identity, 7),
+            pool.complete(identity, 8),
             Ok(CompletionAction::Stop(WorkerStopReason::Shutdown))
         );
         assert_eq!(
@@ -1701,6 +1715,35 @@ mod tests {
         assert_eq!(
             pool.advance_shutdown(Duration::ZERO).phase,
             ShutdownPhase::Stopped
+        );
+    }
+
+    #[test]
+    fn a_drain_past_its_time_waits_for_no_request() {
+        let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
+
+        ready(&mut pool);
+        pool.request_shutdown_at(
+            ShutdownRequest::graceful()
+                .drain(Duration::ZERO)
+                .build()
+                .expect("shutdown"),
+            Instant::now(),
+        )
+        .expect("shutdown");
+        pool.set_arriving(1);
+        assert!(pool.awaits_requests());
+        assert_eq!(
+            pool.advance_shutdown(Duration::ZERO).phase,
+            ShutdownPhase::Canceling
+        );
+        assert!(!pool.awaits_requests());
+        assert_eq!(
+            pool.admit_reserved(Job {
+                request_id: 7,
+                payload: "job",
+            }),
+            Err(AdmissionError::Draining)
         );
     }
 

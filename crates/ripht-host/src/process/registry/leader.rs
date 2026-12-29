@@ -17,7 +17,7 @@ use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::process::inheritance::ChildDescriptors;
+use crate::process::inheritance::{ChildDescriptors, restore_open_file_limit};
 use crate::process::{
     ProcessIdentity, ProcessIdentityError, ProcessRegistryError, ProcessSignal,
     ProcessSignalOutcome,
@@ -358,6 +358,7 @@ fn prepare_child(command: &mut Command) {
                 libc::signal(signal, libc::SIG_DFL);
             }
             descriptors.close_on_exec_above(libc::STDERR_FILENO);
+            restore_open_file_limit();
             Ok(())
         });
     }

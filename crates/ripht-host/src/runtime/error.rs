@@ -97,8 +97,6 @@ pub enum RuntimeError {
     UnexpectedEof,
     /// A worker template ended, and the workers it forked ended with it.
     WorkerTemplateLost,
-    /// Axum server failed.
-    Serve(std::io::Error),
     /// Worker pool construction policy failed.
     PoolBuild(PoolBuildError),
     /// Worker pool transition failed.
@@ -239,7 +237,6 @@ impl std::fmt::Display for RuntimeError {
             Self::WorkerTemplateLost => {
                 formatter.write_str("the worker template exited, and the workers it forked with it")
             }
-            Self::Serve(error) => write!(formatter, "HTTP server failed: {error}"),
             Self::PoolBuild(error) => write!(formatter, "worker pool construction failed: {error}"),
             Self::Pool(error) => write!(formatter, "worker pool transition failed: {error}"),
             Self::Admission(error) => write!(formatter, "worker admission failed: {error}"),
@@ -383,8 +380,7 @@ impl std::error::Error for RuntimeError {
         match self {
             Self::Io(error)
             | Self::WorkerNotStarted { source: error, .. }
-            | Self::WorkerApplicationStdout(error)
-            | Self::Serve(error) => Some(error),
+            | Self::WorkerApplicationStdout(error) => Some(error),
             Self::Protocol(error) => Some(error),
             Self::RequestFrame(error) => Some(error),
             Self::PoolBuild(error) => Some(error),

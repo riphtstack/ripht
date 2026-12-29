@@ -29,12 +29,17 @@ mod native {
 
     const LIMIT: Duration = Duration::from_secs(20);
 
+    /// How many files the server may open when it starts, which it raises.
+    const OPEN_FILES: libc::rlim_t = 300;
+
     const INDEX: &str = r"<?php
 echo implode(' ', [
     getmypid(),
     Ripht\Test\Native\stop_a_program(),
     Ripht\Test\Native\leave_a_program_running(),
     Ripht\Test\Native\program_from_main_runs() ? 'running' : 'ended',
+    posix_getrlimit(POSIX_RLIMIT_NOFILE)[0],
+    trim(shell_exec('ulimit -n')),
 ]);
 ";
 
@@ -58,6 +63,7 @@ echo implode(' ', [
 
         // SAFETY: this process runs one thread. The workers inherit the name.
         unsafe { std::env::set_var(ROOT_ENV, project.path()) };
+        set_open_file_limit(OPEN_FILES)?;
 
         Runtime::new()?.block_on(async {
             let service = Service::launch(Config::new(sleeping(), NonZeroU64::MIN)).await?;
@@ -126,6 +132,9 @@ echo implode(' ', [
             .start()
             .await?;
 
+        assert!(open_file_limit()?.rlim_cur > OPEN_FILES);
+        assert_eq!(limit_of_a_program(root).await?, OPEN_FILES.to_string());
+
         for _ in 0..3 {
             let (worker, left_running) = serve_one(server.local_address()).await?;
 
@@ -141,7 +150,14 @@ echo implode(' ', [
     /// The worker that answered, and the program it left running.
     async fn serve_one(address: SocketAddr) -> Outcome<(u32, u32)> {
         let body = String::from_utf8(response_body(&request(address, "/").await?)?)?;
-        let [worker, stopped, left_running, from_main] = body
+        let [
+            worker,
+            stopped,
+            left_running,
+            from_main,
+            limit,
+            program_limit,
+        ] = body
             .split(' ')
             .collect::<Vec<_>>()
             .try_into()
@@ -149,7 +165,58 @@ echo implode(' ', [
 
         assert_eq!((stopped, from_main), ("9", "running"), "{body}");
 
+        let open_files = OPEN_FILES.to_string();
+
+        assert_eq!((limit, program_limit), (&*open_files, &*open_files));
+
         Ok((worker.parse()?, left_running.parse()?))
+    }
+
+    /// How many files a program may open that the host starts while it serves.
+    async fn limit_of_a_program(root: &Path) -> Outcome<String> {
+        let reported = root.join("limit");
+        let registry = OwnedProcessRegistry::default();
+        let program = registry
+            .launch(ProcessLaunchSpec::new("sh").arguments([
+                "-c",
+                "ulimit -n > \"$0\"",
+                &reported.to_string_lossy(),
+            ]))?
+            .identity();
+
+        while let ProcessWait::Running = registry.poll(program)? {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        Ok(fs::read_to_string(reported)?.trim().to_owned())
+    }
+
+    fn open_file_limit() -> Outcome<libc::rlimit> {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+
+        // SAFETY: `limit` is a live, writable `rlimit`.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+
+        Ok(limit)
+    }
+
+    fn set_open_file_limit(open_files: libc::rlim_t) -> Outcome {
+        let limit = libc::rlimit {
+            rlim_cur: open_files,
+            ..open_file_limit()?
+        };
+
+        // SAFETY: `limit` is a live `rlimit`.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+
+        Ok(())
     }
 
     fn is_alive(pid: u32) -> bool {

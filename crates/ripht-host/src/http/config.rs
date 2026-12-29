@@ -159,6 +159,11 @@ impl HostRouterConfig {
         self
     }
 
+    /// How many streams the router holds at once.
+    pub(crate) fn stream_limit(&self) -> usize {
+        self.held_streams.map_or(0, HeldStreams::limit)
+    }
+
     /// Enables held Server-Sent Events streams with the given [`HeldStreams`] limits.
     ///
     /// A PHP script grants a held stream by responding `200 OK` with

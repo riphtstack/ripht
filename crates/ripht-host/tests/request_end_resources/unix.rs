@@ -84,7 +84,7 @@ struct Served {
     address: std::net::SocketAddr,
     control: ControlSlot,
     shutdown: oneshot::Sender<()>,
-    server: tokio::task::JoinHandle<Result<(), RuntimeError>>,
+    server: tokio::task::JoinHandle<()>,
 }
 
 impl Served {
@@ -193,7 +193,7 @@ impl Served {
 
     async fn stop(self) -> Outcome {
         let _ = self.shutdown.send(());
-        self.server.await??;
+        self.server.await?;
         self.runtime
             .shutdown(ShutdownRequest::forced(Some("test complete".to_string())))
             .await?;
@@ -410,7 +410,7 @@ fn assert_hold_ended(end: &str, status: u16, body: &[u8]) {
         "redeclare" => (500, "Cannot redeclare function"),
         "memory" => (500, "Allowed memory size"),
         "deadline" => (504, ""),
-        "cancel" => (502, ""),
+        "cancel" => (503, ""),
         _ => (200, "held"),
     };
 

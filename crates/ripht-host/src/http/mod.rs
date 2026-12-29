@@ -50,17 +50,15 @@ use tokio_util::io::ReaderStream;
 use crate::access::{AccessObserver, ObservedBody};
 use crate::host::{DispatchOrigin, OwnedDispatch};
 use crate::resolver::StaticSource;
-use crate::runtime::NoDelayTcpListener;
 use crate::stream::{HeldStreams, Hold, HoldAttempt, HoldPermit, StreamHub, is_channel};
-use crate::write_deadline::WriteDeadlineListener;
 use crate::{
     AdmissionError, HostSnapshot, PhpPlan, RequestOutcome, RequestRoute, RouterDecline,
     RuntimeAdapter, RuntimeError, ServePlan, ServeRequest, SharedHostRuntime, StaticPlan,
     TrustedProxies,
 };
 use ripht_php_protocol::{
-    DEFAULT_RESPONSE_BUFFER_LIMIT, FrameBytes, WorkerControlAction, WorkerResponseFrame,
-    is_event_stream,
+    DEFAULT_RESPONSE_BUFFER_LIMIT, FrameBytes, WorkerAbortReason, WorkerControlAction,
+    WorkerResponseFrame, is_event_stream,
 };
 
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;

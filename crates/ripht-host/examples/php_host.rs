@@ -259,7 +259,8 @@ async fn serve(
             let _ = tokio::signal::ctrl_c().await;
         }
     };
-    let serve_result = serve_router(listener, router, shutdown).await;
+    serve_router(listener, router, shutdown).await;
+
     let shutdown_result = runtime
         .shutdown(
             ShutdownRequest::graceful()
@@ -269,7 +270,6 @@ async fn serve(
                 .build()?,
         )
         .await;
-    serve_result?;
     shutdown_result?;
     Ok(())
 }

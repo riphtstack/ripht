@@ -7,7 +7,7 @@
 //! - [`WorkerRequestControl`] lets a [`RuntimeAdapter`](crate::RuntimeAdapter)
 //!   send cooperative abort/disconnect signals to a running PHP request.
 //! - [`serve_router`] serves an axum `Router` over TCP with `TCP_NODELAY` and
-//!   [`Connection`] metadata attached for PHP.
+//!   [`Connection`](crate::Connection) metadata attached for PHP.
 //! - [`RuntimeError`] covers every worker startup, protocol, pool, timeout,
 //!   and cleanup error.
 
@@ -28,12 +28,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use axum::Router;
-use axum::serve::Listener;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::net::TcpStream;
 #[cfg(unix)]
 use tokio::process::{Child, Command};
 #[cfg(test)]
@@ -42,17 +40,15 @@ use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
 use crate::TimeoutPhase;
 use crate::host::HostRequestPort;
-use crate::http::Connection;
 use crate::pool::WorkerStopReason;
 #[cfg(unix)]
-use crate::process::inheritance::ChildDescriptors;
+use crate::process::inheritance::{ChildDescriptors, restore_open_file_limit};
 use crate::process::{ProcessIdentity, ProcessSignal, ProcessTopology};
 #[cfg(windows)]
 use crate::windows_worker::{FramePipes, JobProcess, WorkerLaunch};
 use crate::worker::ResponseSequence;
 #[cfg(unix)]
 use crate::worker_template::{ForkedWorker, WorkerTemplate};
-use crate::write_deadline::WriteDeadlineListener;
 use crate::{AdmissionError, PoolBuildError, PoolError, ShutdownError};
 #[cfg(unix)]
 use ripht_php_protocol::WORKER_APPLICATION_STDOUT_FD;
@@ -68,6 +64,7 @@ use ripht_php_protocol::{
 
 mod child;
 mod command;
+mod connections;
 mod error;
 mod serve;
 
@@ -81,7 +78,7 @@ pub(crate) use child::{
 };
 #[cfg(all(test, unix))]
 pub(crate) use command::ProcessFaultControl;
-pub(crate) use serve::{NoDelayTcpListener, serve_tcp, serve_with_acceptor};
+pub(crate) use connections::{ConnectionLimits, serve_connections};
 
 use child::*;
 use command::*;
