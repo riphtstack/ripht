@@ -35,6 +35,20 @@ const WORKER: &str = "worker.exe";
 #[cfg(windows)]
 const PHP: &str = WORKER;
 
+/// Runs `future` and fails with a timeout error naming `what` after `bound`.
+pub async fn within<T>(
+    bound: Duration,
+    what: &str,
+    future: impl Future<Output = T>,
+) -> io::Result<T> {
+    tokio::time::timeout(bound, future).await.map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("{what} did not finish within {bound:?}"),
+        )
+    })
+}
+
 /// Shuts `server` down gracefully and checks that it reached `Stopped`.
 ///
 /// A graceful shutdown that does not complete is forced, and the timeout is

@@ -10,7 +10,6 @@ mod support;
 
 use std::error::Error;
 use std::fs;
-use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::num::NonZeroU32;
@@ -32,7 +31,7 @@ use ripht::{App, PhpBuild, ServeErrorKind, ShutdownPhase};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use support::serve_fixture::{PHP_VERSION, request, response_body, stop, write_php_build};
+use support::serve_fixture::{PHP_VERSION, request, response_body, stop, within, write_php_build};
 
 /// The worker environment key that selects the extension set the worker
 /// registers.
@@ -808,16 +807,6 @@ fn ensure(condition: bool, what: &str) -> Result<(), Box<dyn Error>> {
     } else {
         Err(what.to_string().into())
     }
-}
-
-/// Runs `future` and fails with a timeout error naming `what` after `bound`.
-async fn within<T>(bound: Duration, what: &str, future: impl Future<Output = T>) -> io::Result<T> {
-    tokio::time::timeout(bound, future).await.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!("{what} did not finish within {bound:?}"),
-        )
-    })
 }
 
 fn write_application(root: &Path) -> io::Result<()> {

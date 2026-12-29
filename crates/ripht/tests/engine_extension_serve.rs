@@ -9,7 +9,6 @@ mod support;
 use std::error::Error;
 use std::ffi::c_void;
 use std::fs;
-use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
 use std::num::{NonZeroU32, NonZeroUsize};
@@ -34,7 +33,7 @@ use ripht::extension::{
 use ripht::{App, PhpBuild, ServeError, ServeErrorKind};
 use tempfile::TempDir;
 
-use support::serve_fixture::{PHP_VERSION, request, stop, write_php_build};
+use support::serve_fixture::{PHP_VERSION, request, stop, within, write_php_build};
 
 const ONE: ExtensionVersion = ExtensionVersion::new(1, 0, 0);
 
@@ -544,16 +543,6 @@ async fn fails_startup_when_a_worker_native_collides_with_a_php_function(
     );
 
     Ok(())
-}
-
-/// Runs `future` and fails with a timeout error naming `what` after `bound`.
-async fn within<T>(bound: Duration, what: &str, future: impl Future<Output = T>) -> io::Result<T> {
-    tokio::time::timeout(bound, future).await.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!("{what} did not finish within {bound:?}"),
-        )
-    })
 }
 
 /// Starts `builder` and returns the error that `start` reports.
