@@ -357,9 +357,13 @@ jobs:
       - name: Install Rust 1.96
         run: rustup toolchain install 1.96.0 --profile minimal && rustup default 1.96.0
 
-      # A re-run of this job alone must not release below a floor raised since the tarballs built.
+      # A re-run of this job alone must not release below a floor raised since the tarballs built,
+      # nor with a Composer that a newer one has replaced since.
       - name: Refuse stale PHP pins
         run: cargo xtask php-security-floor --check
+
+      - name: Refuse an outdated Composer
+        run: cargo xtask composer --check
 
       - name: Download the release assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
