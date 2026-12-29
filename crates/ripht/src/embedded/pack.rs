@@ -193,7 +193,7 @@ impl AppEmbedder {
             let reason = match around {
                 _ if path == "composer.json" => "App::embedded reads it".to_owned(),
                 _ if left_out.contains(path) => continue,
-                Some(directory) => format!("it is already left out with {directory:?}"),
+                Some(directory) => format!("already excluded under {directory:?}"),
                 None => {
                     "the application has no such path; paths look like \"vendor/bin\"".to_owned()
                 }
@@ -493,12 +493,9 @@ mod tests {
             ("missing", unknown),
             ("", unknown),
             ("composer.json", "App::embedded reads it"),
-            ("vendor/bin/", "it is already left out with \"vendor/bin\""),
-            (
-                "vendor/bin/tool",
-                "it is already left out with \"vendor/bin\"",
-            ),
-            ("public/index.php", "it is already left out with \"public\""),
+            ("vendor/bin/", "already excluded under \"vendor/bin\""),
+            ("vendor/bin/tool", "already excluded under \"vendor/bin\""),
+            ("public/index.php", "already excluded under \"public\""),
         ] {
             assert_eq!(
                 embedded(&app.clone().exclude("public").exclude(path)).unwrap_err(),
