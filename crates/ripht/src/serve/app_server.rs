@@ -1997,6 +1997,8 @@ mod reload {
             starts.end(during);
             assert!(!starts.need_reload(during, files(&["cache.php"])));
             assert_eq!(starts.quiet_at, None);
+            let later = starts.ended + QUIET_WINDOW * 2;
+            assert!(starts.need_reload(later, files(&["cache.php"])));
 
             starts.end(during);
             starts.end(during);
