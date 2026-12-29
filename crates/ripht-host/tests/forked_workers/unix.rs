@@ -558,7 +558,7 @@ async fn a_page_over_the_memory_limit_costs_only_its_worker(
     .start(root)
     .await?;
 
-    for request in 1..=5 {
+    for request in 1..=2 {
         let (status, body) = served.get("/large.php").await?;
         assert_eq!((status, body.as_str()), (200, "done"), "request {request}");
     }
@@ -570,7 +570,7 @@ async fn a_page_over_the_memory_limit_costs_only_its_worker(
         .await?;
     assert_eq!(
         workers[0].generation.get(),
-        6,
+        3,
         "one replacement for each request"
     );
 

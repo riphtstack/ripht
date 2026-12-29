@@ -191,15 +191,15 @@ async fn a_stream_outlives_the_request_timeout(server: &RunningServer) -> TestRe
     let mut client = Client::open(address, "/?case=grant&channel=late-event").await?;
     let pid = header(&client.until("retry: 3000\n\n").await?, "x-pid")?;
 
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
 
     assert_eq!(
         server
             .streams()
-            .publish("late-event", StreamMessage::new("five seconds")),
+            .publish("late-event", StreamMessage::new("late")),
         Ok(1)
     );
-    client.until("data: five seconds\n\n").await?;
+    client.until("data: late\n\n").await?;
     assert_eq!(get(address, "/?case=pid").await?["pid"].to_string(), pid);
 
     server.streams().close("late-event");

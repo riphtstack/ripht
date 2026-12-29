@@ -225,7 +225,12 @@ impl Tally {
             directory: tempfile::tempdir()?,
             cache: tempfile::tempdir()?,
         };
-        fs::copy(env!("CARGO_BIN_EXE_tally"), tally.executable())?;
+        let built = env!("CARGO_BIN_EXE_tally");
+        // macOS takes seconds to check a new file before it runs it, and Windows
+        // deletes no name of a file that still runs.
+        if cfg!(windows) || fs::hard_link(built, tally.executable()).is_err() {
+            fs::copy(built, tally.executable())?;
+        }
         #[cfg(windows)]
         copy_directory(
             &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("app"),

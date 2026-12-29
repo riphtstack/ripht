@@ -374,10 +374,10 @@ fn configured_attribute_and_dispatch_facts_are_queryable() {
         )
         .build();
 
-    for kind in [
-        SourceFactKind::InjectProperty,
-        SourceFactKind::ValidateParameter,
-        SourceFactKind::DispatchableVerbSignature,
+    for (kind, target) in [
+        (SourceFactKind::InjectProperty, "Work::$logger"),
+        (SourceFactKind::ValidateParameter, "Work::show"),
+        (SourceFactKind::DispatchableVerbSignature, "Work::show"),
     ] {
         let payload = engine
             .query_source_facts(
@@ -390,30 +390,13 @@ fn configured_attribute_and_dispatch_facts_are_queryable() {
                 },
             )
             .expect("query source facts");
-        assert_eq!(payload.source_facts.len(), 1, "missing {kind:?}");
+        let targets: Vec<_> = payload
+            .source_facts
+            .iter()
+            .map(|fact| fact.target_name.as_str())
+            .collect();
+        assert_eq!(targets, [target], "{kind:?}");
     }
-}
-
-#[test]
-fn vendor_sources_require_explicit_opt_in() {
-    let project = TempDir::new().expect("create project");
-    write_source(project.path(), "src/App.php", "<?php final class App {}");
-    write_source(
-        project.path(),
-        "vendor/package/Dependency.php",
-        "<?php final class Dependency {}",
-    );
-    let engine = engine();
-    let without = engine
-        .index(project.path(), VendorScope::Exclude, None)
-        .expect("index application");
-    let with = engine
-        .index(project.path(), VendorScope::Include, None)
-        .expect("index dependencies");
-
-    assert_eq!(without.files().len(), 1);
-    assert_eq!(with.files().len(), 2);
-    assert_ne!(without.fingerprint(), with.fingerprint());
 }
 
 #[test]

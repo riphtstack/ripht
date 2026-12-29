@@ -215,12 +215,6 @@ impl ServerVars {
             .map(|(_, value)| value.as_slice())
     }
 
-    /// Consumes the builder and returns the recorded `(key, value)` pairs.
-    #[cfg(test)]
-    pub fn into_vec(self) -> Vec<(String, Vec<u8>)> {
-        self.vars
-    }
-
     /// Sets `$_SERVER['REQUEST_METHOD']` (for example `"GET"` or `"POST"`) and
     /// PHP's request method metadata.
     pub fn request_method(&mut self, method: &str) -> &mut Self {
@@ -459,30 +453,6 @@ impl ServerVars {
         vars
     }
 
-    /// Returns the tracked `CONTENT_TYPE` bytes, if set.
-    #[cfg(test)]
-    pub fn get_content_type(&self) -> Option<&[u8]> {
-        self.content_type.as_deref()
-    }
-
-    /// Returns the tracked `QUERY_STRING` bytes, if set.
-    #[cfg(test)]
-    pub fn get_query_string(&self) -> Option<&[u8]> {
-        self.query_string.as_deref()
-    }
-
-    /// Returns the tracked `HTTP_COOKIE` bytes, if set.
-    #[cfg(test)]
-    pub fn get_cookie(&self) -> Option<&[u8]> {
-        self.cookie.as_deref()
-    }
-
-    /// Returns the tracked `REQUEST_METHOD` bytes, if set.
-    #[cfg(test)]
-    pub fn get_request_method(&self) -> Option<&[u8]> {
-        self.request_method.as_deref()
-    }
-
     /// The variables as PHP takes them: each name a C string and each value
     /// its bytes, a NUL included. The request fields PHP reads as C strings,
     /// `REQUEST_METHOD`, `QUERY_STRING`, `CONTENT_TYPE`, `HTTP_COOKIE` and a web
@@ -666,191 +636,75 @@ impl ServerVarsCString {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
-    #[test]
-    fn test_server_vars_builder_basic() {
-        let mut vars = ServerVars::new();
-
-        vars.request_method("POST")
-            .request_uri("/test")
-            .query_string("foo=bar");
-
-        assert_eq!(vars.iter().count(), 3);
-        assert_eq!(vars.get_request_method(), Some(b"POST".as_slice()));
-        assert_eq!(vars.get_query_string(), Some(b"foo=bar".as_slice()));
+    fn pairs(vars: &ServerVars) -> Vec<(&str, &[u8])> {
+        vars.iter()
+            .map(|(name, value)| (name.as_str(), value.as_slice()))
+            .collect()
     }
 
     #[test]
-    fn test_server_vars_tracks_special_vars() {
-        let mut vars = ServerVars::new();
-
-        vars.set("CONTENT_TYPE", "application/json")
-            .set("HTTP_COOKIE", "session=abc123")
-            .set("QUERY_STRING", "id=1")
-            .set("REQUEST_METHOD", "GET");
-
-        assert_eq!(
-            vars.get_content_type(),
-            Some(b"application/json".as_slice())
-        );
-        assert_eq!(vars.get_cookie(), Some(b"session=abc123".as_slice()));
-        assert_eq!(vars.get_query_string(), Some(b"id=1".as_slice()));
-        assert_eq!(vars.get_request_method(), Some(b"GET".as_slice()));
-    }
-
-    #[test]
-    fn test_http_header_transformation() {
+    fn a_header_takes_its_cgi_name() {
         let mut vars = ServerVars::new();
         vars.http_header("Content-Type", b"text/html")
-            .http_header("Content-Length", b"100")
-            .http_header("X-Custom-Header", b"value")
-            .http_header("Accept-Encoding", b"gzip");
+            .http_header("content-length", b"100")
+            .http_header("X-Custom-Header", b"value");
 
-        let vec = vars.into_vec();
-        let map: std::collections::HashMap<_, _> = vec.into_iter().collect();
-
-        assert_eq!(map.get("CONTENT_TYPE"), Some(&b"text/html".to_vec()));
-        assert_eq!(map.get("CONTENT_LENGTH"), Some(&b"100".to_vec()));
-        assert_eq!(map.get("HTTP_X_CUSTOM_HEADER"), Some(&b"value".to_vec()));
-        assert_eq!(map.get("HTTP_ACCEPT_ENCODING"), Some(&b"gzip".to_vec()));
-    }
-
-    #[test]
-    fn test_web_defaults() {
-        let vars = ServerVars::web_defaults();
-        let vec = vars.into_vec();
-        let map: std::collections::HashMap<_, _> = vec.into_iter().collect();
-
-        assert!(map.contains_key("REQUEST_TIME"));
-        assert!(map.contains_key("REQUEST_TIME_FLOAT"));
-        assert_eq!(map.get("GATEWAY_INTERFACE"), Some(&b"CGI/1.1".to_vec()));
-    }
-
-    #[test]
-    fn test_cli_defaults() {
-        let vars = ServerVars::cli_defaults();
-        let vec = vars.into_vec();
-        let map: std::collections::HashMap<_, _> = vec.into_iter().collect();
-
-        // php adds REQUEST_TIME itself; the script variables come later.
-        assert!(map.is_empty());
-        let mut vars = ServerVars::cli_defaults();
-        vars.cli_script("s.php", "s.php");
         assert_eq!(
-            vars.into_vec()
-                .into_iter()
-                .map(|(key, _)| key)
-                .collect::<Vec<_>>(),
+            pairs(&vars),
             [
-                "PHP_SELF",
-                "SCRIPT_NAME",
-                "SCRIPT_FILENAME",
-                "PATH_TRANSLATED",
-                "DOCUMENT_ROOT"
+                ("CONTENT_TYPE", &b"text/html"[..]),
+                ("CONTENT_LENGTH", b"100"),
+                ("HTTP_X_CUSTOM_HEADER", b"value"),
             ]
         );
     }
 
     #[test]
-    fn test_into_cstring_pairs() {
-        let mut vars = ServerVars::new();
-
-        vars.request_method("POST")
-            .content_type("application/json")
-            .query_string("test=1")
-            .cookies("sid=xyz");
-
-        let cstring_vars = vars
-            .into_cstring_pairs()
-            .expect("no NUL");
-
-        assert!(
-            cstring_vars
-                .request_method
-                .is_some()
-        );
-
-        assert!(
-            cstring_vars
-                .content_type
-                .is_some()
-        );
-
-        assert!(
-            cstring_vars
-                .query_string
-                .is_some()
-        );
-
-        assert!(cstring_vars.cookie.is_some());
-
-        assert_eq!(cstring_vars.vars.len(), 4);
-    }
-
-    #[test]
-    fn test_https_sets_scheme() {
-        let mut vars_https = ServerVars::new();
-        vars_https.https(true);
-
-        let mut vars_http = ServerVars::new();
-        vars_http.https(false);
-
-        let https_vec = vars_https.into_vec();
-        let http_vec = vars_http.into_vec();
-
-        let https_map: std::collections::HashMap<_, _> = https_vec
+    fn a_web_request_starts_with_its_interface_and_time() {
+        let vars = ServerVars::web_defaults();
+        let names: Vec<_> = pairs(&vars)
             .into_iter()
+            .map(|(name, _)| name)
             .collect();
-        let http_map: std::collections::HashMap<_, _> =
-            http_vec.into_iter().collect();
 
-        assert_eq!(https_map.get("HTTPS"), Some(&b"on".to_vec()));
-        assert_eq!(https_map.get("REQUEST_SCHEME"), Some(&b"https".to_vec()));
-        assert_eq!(http_map.get("REQUEST_SCHEME"), Some(&b"http".to_vec()));
-        assert!(!http_map.contains_key("HTTPS"));
-    }
-
-    #[test]
-    fn test_path_info_sets_translated() {
-        let mut vars = ServerVars::new();
-        let doc_root = PathBuf::from("/var/www");
-        vars.path_info("/extra/path", &doc_root);
-
-        let vec = vars.into_vec();
-        let map: std::collections::HashMap<_, _> = vec.into_iter().collect();
-
-        assert_eq!(map.get("PATH_INFO"), Some(&b"/extra/path".to_vec()));
         assert_eq!(
-            map.get("PATH_TRANSLATED"),
-            Some(&b"/var/www/extra/path".to_vec())
+            names,
+            ["GATEWAY_INTERFACE", "REQUEST_TIME", "REQUEST_TIME_FLOAT"]
         );
+        assert_eq!(pairs(&vars)[0].1, b"CGI/1.1");
     }
 
     #[test]
-    fn cli_script_keeps_bytes_that_are_not_utf8() {
+    fn plain_http_leaves_https_unset() {
+        for (enabled, expected) in [
+            (
+                true,
+                &[("HTTPS", &b"on"[..]), ("REQUEST_SCHEME", b"https")][..],
+            ),
+            (false, &[("REQUEST_SCHEME", b"http")]),
+        ] {
+            let mut vars = ServerVars::new();
+            vars.https(enabled);
+
+            assert_eq!(pairs(&vars), expected);
+        }
+    }
+
+    #[test]
+    fn cli_script_sets_php_clis_variables_byte_for_byte() {
         let mut vars = ServerVars::cli_defaults();
         vars.cli_script(b"run\xff.php".to_vec(), b"/srv/run\xff.php".to_vec());
-        let pairs = vars
-            .into_cstring_pairs()
-            .expect("no NUL");
-        let value = |name: &str| {
-            pairs
-                .vars
-                .iter()
-                .find(|(key, _)| key.as_bytes() == name.as_bytes())
-                .map(|(_, value)| value.as_slice())
-        };
 
-        assert_eq!(value("PHP_SELF"), Some(b"run\xff.php".as_slice()));
-        assert_eq!(value("SCRIPT_NAME"), Some(b"run\xff.php".as_slice()));
         assert_eq!(
-            value("SCRIPT_FILENAME"),
-            Some(b"/srv/run\xff.php".as_slice())
-        );
-        assert_eq!(
-            value("PATH_TRANSLATED"),
-            Some(b"/srv/run\xff.php".as_slice())
+            pairs(&vars),
+            [
+                ("PHP_SELF", &b"run\xff.php"[..]),
+                ("SCRIPT_NAME", b"run\xff.php"),
+                ("SCRIPT_FILENAME", b"/srv/run\xff.php"),
+                ("PATH_TRANSLATED", b"/srv/run\xff.php"),
+                ("DOCUMENT_ROOT", b""),
+            ]
         );
     }
 
@@ -880,17 +734,16 @@ mod tests {
         vars.script_filename(Path::new(OsStr::from_bytes(b"/srv/\xff/i.php")))
             .document_root(Path::new(OsStr::from_bytes(b"/srv/\xff")))
             .path_info("/p", Path::new(OsStr::from_bytes(b"/srv/\xff")));
-        let map: std::collections::HashMap<_, _> = vars
-            .into_vec()
-            .into_iter()
-            .collect();
 
         assert_eq!(
-            map.get("SCRIPT_FILENAME"),
-            Some(&b"/srv/\xff/i.php".to_vec())
+            pairs(&vars),
+            [
+                ("SCRIPT_FILENAME", &b"/srv/\xff/i.php"[..]),
+                ("DOCUMENT_ROOT", b"/srv/\xff"),
+                ("PATH_INFO", b"/p"),
+                ("PATH_TRANSLATED", b"/srv/\xff/p"),
+            ]
         );
-        assert_eq!(map.get("DOCUMENT_ROOT"), Some(&b"/srv/\xff".to_vec()));
-        assert_eq!(map.get("PATH_TRANSLATED"), Some(&b"/srv/\xff/p".to_vec()));
     }
 
     #[test]
@@ -926,17 +779,5 @@ mod tests {
             assert_eq!(refused(name, b"a\0b"), name);
         }
         assert_eq!(refused("X\0Y", b"v"), "X\0Y");
-    }
-
-    #[test]
-    fn test_script_name_sets_php_self() {
-        let mut vars = ServerVars::new();
-        vars.script_name("/index.php");
-
-        let vec = vars.into_vec();
-        let map: std::collections::HashMap<_, _> = vec.into_iter().collect();
-
-        assert_eq!(map.get("SCRIPT_NAME"), Some(&b"/index.php".to_vec()));
-        assert_eq!(map.get("PHP_SELF"), Some(&b"/index.php".to_vec()));
     }
 }

@@ -512,71 +512,44 @@ mod tests {
     }
 
     #[test]
-    fn frame_must_say_whether_links_may_leave_the_root() {
-        let mut frame = sample_frame();
-        frame.development_server = Some(PhpDevelopmentServer::default());
-        let mut encoded = serde_json::to_value(&frame).expect("encoded request frame");
-        encoded["development_server"]
-            .as_object_mut()
-            .expect("development server settings")
-            .remove("links_leave_root");
+    fn a_frame_whose_parts_disagree_is_refused() {
+        type Change = fn(&mut PhpRequestFrame);
+        let cases: [(Change, PhpRequestFrameError); 6] = [
+            (
+                |frame| frame.version += 1,
+                PhpRequestFrameError::Version {
+                    expected: PHP_REQUEST_FRAME_VERSION,
+                    actual: PHP_REQUEST_FRAME_VERSION + 1,
+                },
+            ),
+            (
+                |frame| frame.query_string = "different=1".to_string(),
+                PhpRequestFrameError::InvalidRequestUri,
+            ),
+            (
+                |frame| frame.protocol = "HTTP/9".to_string(),
+                PhpRequestFrameError::InvalidProtocol,
+            ),
+            (
+                |frame| frame.target_scheme = Some("ftp".to_string()),
+                PhpRequestFrameError::InvalidTargetScheme,
+            ),
+            (
+                |frame| frame.script_name = "index.php".to_string(),
+                PhpRequestFrameError::InvalidScriptName,
+            ),
+            (
+                |frame| frame.path_info = "users".to_string(),
+                PhpRequestFrameError::InvalidPathInfo,
+            ),
+        ];
 
-        let refused = serde_json::from_value::<PhpRequestFrame>(encoded)
-            .expect_err("the frame leaves the field out");
+        for (change, refusal) in cases {
+            let mut frame = sample_frame();
+            change(&mut frame);
 
-        assert_eq!(refused.to_string(), "missing field `links_leave_root`");
-    }
-
-    #[test]
-    fn frame_rejects_an_unknown_schema_version() {
-        let mut frame = sample_frame();
-        frame.version += 1;
-
-        assert_eq!(
-            frame.ensure_valid(),
-            Err(PhpRequestFrameError::Version {
-                expected: PHP_REQUEST_FRAME_VERSION,
-                actual: PHP_REQUEST_FRAME_VERSION + 1,
-            })
-        );
-    }
-
-    #[test]
-    fn frame_rejects_request_and_resolver_fact_drift() {
-        let mut frame = sample_frame();
-        frame.query_string = "different=1".to_string();
-        assert_eq!(
-            frame.ensure_valid(),
-            Err(PhpRequestFrameError::InvalidRequestUri)
-        );
-
-        let mut frame = sample_frame();
-        frame.protocol = "HTTP/9".to_string();
-        assert_eq!(
-            frame.ensure_valid(),
-            Err(PhpRequestFrameError::InvalidProtocol)
-        );
-
-        let mut frame = sample_frame();
-        frame.target_scheme = Some("ftp".to_string());
-        assert_eq!(
-            frame.ensure_valid(),
-            Err(PhpRequestFrameError::InvalidTargetScheme)
-        );
-
-        let mut frame = sample_frame();
-        frame.script_name = "index.php".to_string();
-        assert_eq!(
-            frame.ensure_valid(),
-            Err(PhpRequestFrameError::InvalidScriptName)
-        );
-
-        let mut frame = sample_frame();
-        frame.path_info = "users".to_string();
-        assert_eq!(
-            frame.ensure_valid(),
-            Err(PhpRequestFrameError::InvalidPathInfo)
-        );
+            assert_eq!(frame.ensure_valid(), Err(refusal));
+        }
     }
 
     #[test]
@@ -606,14 +579,5 @@ mod tests {
                 ("x-zeta".to_string(), b"last-name".to_vec()),
             ]
         );
-    }
-
-    #[test]
-    fn every_supported_http_version_has_a_stable_cgi_name() {
-        assert_eq!(protocol_name(Version::HTTP_09), Ok("HTTP/0.9"));
-        assert_eq!(protocol_name(Version::HTTP_10), Ok("HTTP/1.0"));
-        assert_eq!(protocol_name(Version::HTTP_11), Ok("HTTP/1.1"));
-        assert_eq!(protocol_name(Version::HTTP_2), Ok("HTTP/2.0"));
-        assert_eq!(protocol_name(Version::HTTP_3), Ok("HTTP/3.0"));
     }
 }

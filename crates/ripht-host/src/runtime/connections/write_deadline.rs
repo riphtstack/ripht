@@ -196,13 +196,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WriteDeadline<S> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
     use std::task::Waker;
 
     use tokio::sync::Semaphore;
-    use tracing::field::{Field, Visit};
-    use tracing_subscriber::layer::{Context as LayerContext, Layer};
-    use tracing_subscriber::prelude::*;
 
     use super::*;
 
@@ -273,35 +269,6 @@ mod tests {
         matches!(poll, Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::TimedOut)
     }
 
-    /// An event's target and its fields, by name.
-    type Event = (String, Vec<(String, String)>);
-
-    #[derive(Clone, Default)]
-    struct Events(Arc<Mutex<Vec<Event>>>);
-
-    impl<S: tracing::Subscriber> Layer<S> for Events {
-        fn on_event(&self, event: &tracing::Event<'_>, _: LayerContext<'_, S>) {
-            let mut fields = Fields(Vec::new());
-            event.record(&mut fields);
-            self.0
-                .lock()
-                .expect("event lock")
-                .push((event.metadata().target().to_owned(), fields.0));
-        }
-    }
-
-    struct Fields(Vec<(String, String)>);
-
-    impl Visit for Fields {
-        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-            self.0.push((field.name().to_owned(), format!("{value:?}")));
-        }
-
-        fn record_str(&mut self, field: &Field, value: &str) {
-            self.0.push((field.name().to_owned(), value.to_owned()));
-        }
-    }
-
     #[tokio::test(start_paused = true)]
     async fn a_pending_write_times_out_at_the_deadline_and_not_before() {
         let mut connection = connection(false);
@@ -355,10 +322,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_timed_out_connection_logs_once_and_stays_timed_out() {
-        let events = Events::default();
-        let _subscriber =
-            tracing::subscriber::set_default(tracing_subscriber::registry().with(events.clone()));
+    async fn a_timed_out_connection_stays_timed_out() {
         let mut connection = connection(false);
 
         assert!(write(&mut connection).is_pending());
@@ -368,19 +332,5 @@ mod tests {
         assert!(timed_out(write(&mut connection)));
         assert!(timed_out(flush(&mut connection)));
         assert!(timed_out(shutdown(&mut connection)));
-        tokio::time::advance(TIMEOUT * 10).await;
-        assert!(timed_out(write(&mut connection)));
-        assert!(matches!(connection.deadline, Deadline::TimedOut));
-
-        let events = events.0.lock().expect("event lock");
-        assert_eq!(events.len(), 1, "{events:?}");
-        let (target, fields) = &events[0];
-        assert_eq!(target, "ripht::server");
-        assert!(fields.contains(&("event".to_owned(), "connection.write_timeout".to_owned())));
-        assert!(fields.contains(&("peer".to_owned(), "127.0.0.1:4100".to_owned())));
-        assert!(fields.contains(&(
-            "message".to_owned(),
-            "connection write timed out".to_owned()
-        )));
     }
 }

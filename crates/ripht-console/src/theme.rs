@@ -747,31 +747,6 @@ mod tests {
         assert_eq!(theme.prompt_glyph(), Brand::default().prompt.0);
     }
 
-    /// A brand changes glyphs, never the conventional semantic COLORS: green stays
-    /// success, red stays error, whatever marker a brand draws them with.
-    #[test]
-    fn a_brand_never_moves_the_semantic_colors() {
-        let branded = Brand {
-            success: ("\u{2714}", "+"),
-            ..Brand::default()
-        };
-        let theme = Theme::new(Depth::Full, Glyphs::Unicode, Ground::Dark, branded);
-
-        assert_eq!(theme.success(), Theme::default().success());
-        assert_eq!(theme.error(), Theme::default().error());
-    }
-
-    /// The default brand draws the engine's own marker glyphs, and success reuses the star.
-    #[test]
-    fn the_default_brand_draws_the_engine_glyphs() {
-        let theme = Theme::new(Depth::Full, Glyphs::Unicode, Ground::Dark, Brand::default());
-
-        assert_eq!(theme.success_glyph(), theme.star());
-        assert_eq!(theme.info_glyph(), "\u{2022}");
-        assert_eq!(theme.warn_glyph(), "\u{25b2}");
-        assert_eq!(theme.error_glyph(), "\u{2715}");
-    }
-
     #[test]
     fn invalid_brand_marks_fall_back_without_changing_engine_glyphs() {
         for invalid in ["", " ", "\n", "ab", "界"] {

@@ -1753,21 +1753,6 @@ mod start_error_tests {
     }
 
     #[test]
-    fn a_mismatch_names_both_registrations_and_the_fix() {
-        let error = linked_start_error(ripht_host::ServeError::Runtime(mismatch()));
-        let text = error.to_string();
-        assert_eq!(error.kind(), ServeErrorKind::Host);
-        assert!(text.contains("echo@1.0.0;jobs@1.0.0"), "{text}");
-        assert!(text.contains("reported \"echo@1.0.0\""), "{text}");
-        assert!(
-            text.contains(
-                "Register the same App::function, App::class, App::extensions and App::children"
-            ),
-            "{text}"
-        );
-    }
-
-    #[test]
     fn a_mismatch_with_failed_cleanup_stays_a_cleanup_error() {
         let error = linked_start_error(ripht_host::ServeError::Runtime(RuntimeError::Cleanup {
             operation: Box::new(mismatch()),

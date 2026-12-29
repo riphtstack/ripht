@@ -11,7 +11,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 
-use support::{external_tool, isolated_command, stock_php, without_repeat};
+use support::{external_tool, isolated_command, place_ripht, stock_php, without_repeat};
 
 fn ripht() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ripht"))
@@ -105,14 +105,14 @@ fn php_binary_runs_ripht_as_php_again() {
 #[test]
 fn a_hard_linked_php_beside_ripht_is_php_binary() {
     let directory = tempfile::tempdir().expect("directory");
-    let copied = directory.path().join("ripht");
+    let ripht = directory.path().join("ripht");
     let php = directory.path().join("php");
-    std::fs::copy(ripht(), &copied).expect("copy ripht");
-    std::fs::hard_link(&copied, &php).expect("link php");
+    place_ripht(&ripht);
+    std::fs::hard_link(&ripht, &php).expect("link php");
 
     assert_eq!(
         stdout(&run(
-            &copied,
+            &ripht,
             &["run", "-r", "echo PHP_BINARY;"],
             directory.path()
         )),

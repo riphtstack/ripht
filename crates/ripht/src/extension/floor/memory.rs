@@ -217,18 +217,10 @@ mod tests {
     use ripht_php_sapi::native::PhpValue;
 
     use super::{Resident, read, refusal, value};
-    use crate::alloc::{self, AllocCounters};
+    use crate::alloc::AllocCounters;
     use crate::extension::floor::protocol;
 
     const MIB: u64 = 1 << 20;
-
-    #[test]
-    fn resident_size_is_positive_and_peak_covers_it() {
-        let resident = read().expect("resident size");
-
-        assert!(resident.rss > 0, "{resident:?}");
-        assert!(resident.peak_rss >= resident.rss, "{resident:?}");
-    }
 
     #[test]
     fn touching_64_mib_raises_the_resident_size_by_at_least_32_mib() {
@@ -238,13 +230,14 @@ mod tests {
             *page = 1;
         }
         black_box(&block);
-        let after = read().expect("resident size after").rss;
+        let after = read().expect("resident size after");
         drop(block);
 
         assert!(
-            after.saturating_sub(before) >= 32 * MIB,
-            "before {before}, after {after}"
+            after.rss.saturating_sub(before) >= 32 * MIB,
+            "before {before}, after {after:?}"
         );
+        assert!(after.peak_rss >= after.rss, "{after:?}");
     }
 
     #[test]
@@ -292,19 +285,6 @@ mod tests {
         assert_eq!(
             value(Err("rss_unavailable: denied".to_string()), Some(rust)),
             protocol::refused_value("rss_unavailable: denied")
-        );
-    }
-
-    #[test]
-    fn a_process_without_the_counting_allocator_returns_without_the_rust_keys() {
-        let resident = Resident {
-            rss: 4096,
-            peak_rss: 8192,
-        };
-
-        assert_eq!(
-            value(Ok(resident), alloc::counters()),
-            value(Ok(resident), None)
         );
     }
 

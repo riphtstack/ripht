@@ -94,13 +94,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_new() {
-        let h = ResponseHeader::new("Content-Type", "text/html");
-        assert_eq!(h.name(), "Content-Type");
-        assert_eq!(h.value(), "text/html");
-    }
-
-    #[test]
     fn debug_output_names_the_header_without_its_value() {
         let header = ResponseHeader::new("Set-Cookie", "sid=abc");
 
@@ -111,60 +104,41 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_basic() {
-        let h =
-            ResponseHeader::parse(b"Content-Type: application/json").unwrap();
-        assert_eq!(h.name(), "Content-Type");
-        assert_eq!(h.value(), "application/json");
+    fn a_header_line_splits_at_its_first_colon() {
+        for (line, name, value) in [
+            (
+                &b"Content-Type:application/json"[..],
+                "Content-Type",
+                "application/json",
+            ),
+            (
+                b"Content-Type:   text/html  ",
+                "Content-Type",
+                "text/html  ",
+            ),
+            (b"X-Empty:", "X-Empty", ""),
+            (b"X-Timestamp: 12:34:56", "X-Timestamp", "12:34:56"),
+            (b"X-Binary: caf\xe9", "X-Binary", "caf\u{FFFD}"),
+        ] {
+            let header = ResponseHeader::parse(line).expect(name);
+
+            assert_eq!((header.name(), header.value()), (name, value));
+        }
     }
 
     #[test]
-    fn test_parse_with_whitespace() {
-        let h = ResponseHeader::parse(b"Content-Type:   application/json  ")
-            .unwrap();
-        assert_eq!(h.name(), "Content-Type");
-        assert_eq!(h.value(), "application/json  ");
-    }
-
-    #[test]
-    fn test_parse_empty_value() {
-        let h = ResponseHeader::parse(b"X-Empty:").unwrap();
-        assert_eq!(h.name(), "X-Empty");
-        assert_eq!(h.value(), "");
-    }
-
-    #[test]
-    fn test_parse_no_colon() {
-        assert!(ResponseHeader::parse(b"InvalidHeader").is_none());
-    }
-
-    #[test]
-    fn test_parse_colon_at_start() {
-        assert!(ResponseHeader::parse(b": value").is_none());
-    }
-
-    #[test]
-    fn test_parse_whitespace_only_name() {
-        assert!(ResponseHeader::parse(b"   : value").is_none());
-    }
-
-    #[test]
-    fn test_parse_colon_in_value() {
-        let h = ResponseHeader::parse(b"X-Timestamp: 12:34:56").unwrap();
-        assert_eq!(h.name(), "X-Timestamp");
-        assert_eq!(h.value(), "12:34:56");
-    }
-
-    #[test]
-    fn test_parse_non_utf8_value() {
-        let h = ResponseHeader::parse(b"X-Binary: caf\xe9").unwrap();
-        assert_eq!(h.name(), "X-Binary");
-        assert_eq!(h.value(), "caf\u{FFFD}");
-        assert_eq!(h.value_bytes(), b"caf\xe9");
-    }
-
-    #[test]
-    fn test_parse_non_utf8_name() {
-        assert!(ResponseHeader::parse(b"X-\xff-Header: value").is_none());
+    fn a_line_without_a_readable_name_is_no_header() {
+        for line in [
+            &b"InvalidHeader"[..],
+            b": value",
+            b"   : value",
+            b"X-\xff-Header: value",
+        ] {
+            assert!(
+                ResponseHeader::parse(line).is_none(),
+                "{}",
+                String::from_utf8_lossy(line)
+            );
+        }
     }
 }

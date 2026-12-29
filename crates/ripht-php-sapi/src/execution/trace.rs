@@ -921,17 +921,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn patterns_accumulate_in_order() {
-        let patterns = TracePatterns::new()
-            .include("App\\*")
-            .include("Acme\\Database\\*")
-            .exclude("Acme\\Text\\Str::*");
-
-        assert_eq!(patterns.includes(), ["App\\*", "Acme\\Database\\*"]);
-        assert_eq!(patterns.excludes(), ["Acme\\Text\\Str::*"]);
-    }
-
-    #[test]
     fn pattern_lists_enforce_their_limits_independently() {
         let mut full = TracePatterns::new();
         for index in 0..MAX_TRACE_PATTERNS {
@@ -975,82 +964,59 @@ mod tests {
         );
     }
 
+    /// The host refuses a pattern before PHP starts and the tracer parses it
+    /// afterward, so both apply one grammar: a segment holds up to 159 bytes.
     #[test]
-    fn pattern_validation_matches_segment_boundaries() {
-        TracePatterns::new()
-            .include("x".repeat(159))
-            .include(format!("{}*", "x".repeat(159)))
-            .include(format!("Scope::{}", "x".repeat(159)))
-            .ensure_valid()
-            .expect("a parsed 159-byte segment fits");
+    fn the_host_and_the_tracer_accept_the_same_patterns() {
+        let long = |length: usize| "x".repeat(length);
 
-        for pattern in [
-            "x".repeat(160),
-            format!("{}*", "x".repeat(160)),
-            format!("Scope::{}", "x".repeat(160)),
-            format!("{}**", "x".repeat(159)),
-            format!("{}*{}", "x".repeat(79), "x".repeat(80)),
+        for (pattern, accepted) in [
+            ("::".to_owned(), true),
+            ("Scope::".to_owned(), true),
+            ("::method".to_owned(), true),
+            ("Scope::*middle*".to_owned(), true),
+            ("Scope::method::tail".to_owned(), true),
+            ("**".to_owned(), true),
+            (long(159), true),
+            (format!("{}*", long(159)), true),
+            (format!("Scope::{}", long(159)), true),
+            ("路".repeat(53), true),
+            (String::new(), false),
+            (long(160), false),
+            (format!("{}*", long(160)), false),
+            (format!("Scope::{}", long(160)), false),
+            (format!("{}**", long(159)), false),
+            (format!("{}*{}", long(79), long(80)), false),
+            ("路".repeat(54), false),
         ] {
-            let error = TracePatterns::new()
+            let refused = TracePatterns::new()
                 .include(pattern.clone())
                 .ensure_valid()
-                .expect_err("a parsed 160-byte segment must be refused");
-            assert!(
-                matches!(error, TraceError::InvalidPattern(text) if text == pattern)
-            );
-        }
-    }
+                .err();
+            let text = CString::new(pattern.as_str()).expect("no NUL");
+            // SAFETY: process-global tracer state, single-threaded in tests.
+            let parsed = unsafe {
+                ffi::ripht_tracer_clear_patterns();
+                ffi::ripht_tracer_add_pattern(0, text.as_ptr())
+            };
 
-    #[test]
-    fn pattern_validation_accepts_optional_halves_and_literal_stars() {
-        TracePatterns::new()
-            .include("::")
-            .include("Scope::")
-            .include("::method")
-            .include("Scope::method*")
-            .include("Scope::*middle*")
-            .include("Scope::method::tail")
-            .include("**")
-            .ensure_valid()
-            .expect("optional halves and interior stars follow engine grammar");
-    }
-
-    #[test]
-    fn pattern_validation_rejects_empty_nul_and_unicode_byte_overflow() {
-        for pattern in [String::new(), "Scope\0::method".to_owned()] {
-            let error = TracePatterns::new()
-                .include(pattern.clone())
-                .ensure_valid()
-                .expect_err("empty and NUL patterns must be refused");
-            assert!(
-                matches!(error, TraceError::InvalidPattern(text) if text == pattern)
-            );
+            assert_eq!(parsed == 1, accepted, "{pattern}");
+            match refused {
+                None => assert!(accepted, "{pattern}"),
+                Some(TraceError::InvalidPattern(text)) => {
+                    assert!(!accepted);
+                    assert_eq!(text, pattern);
+                }
+                Some(error) => panic!("{pattern}: {error}"),
+            }
         }
 
-        TracePatterns::new()
-            .include("路".repeat(53))
-            .ensure_valid()
-            .expect("fifty-three three-byte characters occupy 159 bytes");
-
-        let pattern = "路".repeat(54);
-        let error = TracePatterns::new()
-            .include(pattern.clone())
-            .ensure_valid()
-            .expect_err("the segment limit is bytes, not characters");
-        assert!(
-            matches!(error, TraceError::InvalidPattern(text) if text == pattern)
-        );
-    }
-
-    #[test]
-    fn an_empty_trace_reports_nothing_lost() {
-        let trace = FunctionTrace::default();
-
-        assert!(trace.nodes().is_empty());
-        assert_eq!(trace.started_ns(0), None);
-        assert_eq!(trace.calls(), 0);
-        assert!(!trace.is_truncated());
-        assert!(trace.roots().is_empty());
+        assert!(matches!(
+            TracePatterns::new()
+                .include("Scope\0::method")
+                .ensure_valid(),
+            Err(TraceError::InvalidPattern(_))
+        ));
     }
 
     #[test]
@@ -1065,23 +1031,6 @@ mod tests {
                 maximum: MAX_TRACE_NODES,
             }) if value == requested.get()
         ));
-    }
-
-    #[test]
-    fn the_node_layout_matches_c() {
-        // SAFETY: both read a compile-time `sizeof`.
-        unsafe {
-            assert_eq!(
-                ffi::ripht_tracer_node_size(),
-                std::mem::size_of::<ffi::ripht_trace_node>(),
-                "TraceNode's C mirror disagrees with the C definition"
-            );
-            assert_eq!(
-                ffi::ripht_tracer_name_size(),
-                std::mem::size_of::<ffi::ripht_trace_name>(),
-                "the name table's C mirror disagrees with the C definition"
-            );
-        }
     }
 
     #[test]
@@ -1174,15 +1123,19 @@ mod tests {
     }
 
     #[test]
-    fn the_pattern_limits_match_c() {
-        // SAFETY: both read a compile-time constant.
-        let (patterns, segment) = unsafe {
+    fn the_records_and_pattern_limits_match_c() {
+        // SAFETY: each reads a compile-time constant.
+        let (node, name, patterns, segment) = unsafe {
             (
+                ffi::ripht_tracer_node_size(),
+                ffi::ripht_tracer_name_size(),
                 ffi::ripht_tracer_max_patterns(),
                 ffi::ripht_tracer_pattern_segment_capacity(),
             )
         };
 
+        assert_eq!(node, std::mem::size_of::<ffi::ripht_trace_node>());
+        assert_eq!(name, std::mem::size_of::<ffi::ripht_trace_name>());
         assert_eq!(patterns as usize, MAX_TRACE_PATTERNS);
         assert_eq!(segment as usize, TRACE_PATTERN_SEGMENT_CAPACITY);
     }

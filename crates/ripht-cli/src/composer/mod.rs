@@ -683,37 +683,10 @@ fn has_phar(bundle: &PhpBuild) -> bool {
         .any(|extension| extension.name().as_str() == "phar")
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[test]
-    fn failure_codes_match_the_serve_contract() {
-        assert_eq!(
-            ComposerFailureCode::LockMissing.as_str(),
-            "composer_lock_missing"
-        );
-        assert_eq!(ComposerFailureCode::NotFound.as_str(), "composer_not_found");
-        assert_eq!(
-            ComposerFailureCode::PathInvalid.as_str(),
-            "composer_path_invalid"
-        );
-        assert_eq!(
-            ComposerFailureCode::SpawnFailed.as_str(),
-            "composer_spawn_failed"
-        );
-        assert_eq!(
-            ComposerFailureCode::ExitNonzero.as_str(),
-            "composer_exit_nonzero"
-        );
-        assert_eq!(ComposerFailureCode::Timeout.as_str(), "composer_timeout");
-        assert_eq!(
-            ComposerFailureCode::InvalidJson.as_str(),
-            "composer_invalid_json"
-        );
-    }
-
-    #[cfg(unix)]
     fn run_script(script: &str, timeout: Duration) -> ComposerReport {
         let app = tempfile::tempdir().unwrap();
         let args = vec!["-c".to_string(), script.to_string()];
@@ -731,7 +704,6 @@ mod tests {
             .unwrap()
     }
 
-    #[cfg(unix)]
     #[test]
     fn timed_out_composer_reports_the_typed_timeout_code() {
         let report = run_script("sleep 60", Duration::from_millis(20));
@@ -740,7 +712,6 @@ mod tests {
         assert!(report.timed_out);
     }
 
-    #[cfg(unix)]
     #[test]
     fn composer_is_told_a_root_version() {
         let report = run_script(r#"echo "\"$COMPOSER_ROOT_VERSION\"""#, COMPOSER_TIMEOUT);

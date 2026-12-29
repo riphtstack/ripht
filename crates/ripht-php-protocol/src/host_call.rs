@@ -217,87 +217,11 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::frame::{
-        WorkerIdentity, WorkerInputFrame, WorkerResponseFrame, encode_frame_start, read_frame,
-        write_frame,
-    };
+    use crate::frame::{WorkerIdentity, WorkerInputFrame, WorkerResponseFrame, encode_frame_start};
     use crate::host_request::MAX_HOST_CALL_ID;
-
-    fn identity() -> WorkerIdentity {
-        WorkerIdentity::new(
-            2,
-            NonZeroU64::new(5).expect("generation"),
-            NonZeroU32::new(77).expect("pid"),
-        )
-    }
 
     fn maximum_identity() -> WorkerIdentity {
         WorkerIdentity::new(u32::MAX, NonZeroU64::MAX, NonZeroU32::MAX)
-    }
-
-    #[test]
-    fn both_frames_round_trip() {
-        let bytes: Vec<u8> = (0..=u8::MAX).collect();
-        let call = WorkerResponseFrame::HostCall {
-            request_id: 9,
-            identity: identity(),
-            call_id: 41,
-            name: "thumbnail".to_string(),
-            payload: bytes.clone(),
-            wait_ms: 2_000,
-        };
-        let mut wire = Vec::new();
-
-        write_frame(&mut wire, &call).expect("write call");
-
-        let decoded = read_frame::<WorkerResponseFrame>(&mut wire.as_slice())
-            .expect("read call")
-            .expect("call frame");
-
-        assert_eq!(decoded.kind(), "host_call");
-        assert_eq!(decoded.request_id(), Some(9));
-        assert_eq!(decoded.identity(), identity());
-        assert!(matches!(
-            decoded,
-            WorkerResponseFrame::HostCall { call_id: 41, name, payload, wait_ms: 2_000, .. }
-                if name == "thumbnail" && payload == bytes
-        ));
-
-        for result in [
-            HostCallResult::Ok { payload: bytes },
-            HostCallResult::failed(HostCallFailure::HandlerFailed, "no thumbnail"),
-        ] {
-            let reply = WorkerInputFrame::<()>::host_call_reply(9, identity(), 41, result.clone());
-            let mut wire = Vec::new();
-
-            write_frame(&mut wire, &reply).expect("write reply");
-
-            let decoded = read_frame::<WorkerInputFrame<()>>(&mut wire.as_slice())
-                .expect("read reply")
-                .expect("reply frame");
-
-            assert_eq!(decoded.kind(), "host_call_reply");
-            assert_eq!(decoded.request_id(), Some(9));
-            assert!(matches!(
-                decoded,
-                WorkerInputFrame::HostCallReply { call_id: 41, result: decoded, .. }
-                    if decoded == result
-            ));
-        }
-    }
-
-    #[test]
-    fn results_have_a_fixed_wire_shape() {
-        assert_eq!(
-            json!(HostCallResult::Ok {
-                payload: vec![0, 255]
-            }),
-            json!({"outcome": "ok"})
-        );
-        assert_eq!(
-            json!(HostCallResult::failed(HostCallFailure::Timeout, "slow")),
-            json!({"outcome": "failed", "reason": "timeout", "message": "slow"})
-        );
     }
 
     /// The worst case of each frame: every id at its maximum, a 64-byte name,

@@ -795,7 +795,6 @@ fn redaction_reads_each_line_and_keeps_its_ending() {
 fn redaction_stays_fast_on_a_long_line() {
     let redactor = Redactor::default();
 
-    // Reading any of these lines more than once per character takes minutes.
     for piece in [
         "a[",
         "[",
@@ -820,7 +819,12 @@ fn redaction_stays_fast_on_a_long_line() {
         "key=\"\\",
         r"\nkey",
     ] {
-        redactor.redact(&piece.repeat(200_000));
+        let line = piece.repeat(200_000);
+        let started = Instant::now();
+
+        redactor.redact(&line);
+
+        assert!(started.elapsed() < Duration::from_secs(5), "{piece}");
     }
 
     let line = "token=x&page=2&".repeat(100_000);

@@ -1669,36 +1669,6 @@ fn uninit_zval() -> ReturnValue {
 mod tests {
     use super::*;
 
-    unsafe extern "C" fn fake_handler(
-        _execute_data: *mut c_void,
-        _return_value: *mut ReturnValue,
-    ) {
-    }
-
-    #[test]
-    fn function_wraps_static_zend_metadata() {
-        let name = b"ripht_test_native\0";
-
-        // SAFETY: the function name is static, this test does not invoke the handler,
-        // and a null arginfo pointer is enough to validate metadata wrapping.
-        let function = unsafe {
-            Function::new_unchecked(
-                name.as_ptr() as *const c_char,
-                fake_handler,
-                std::ptr::null(),
-                2,
-            )
-        };
-
-        let entry = function.entry();
-
-        assert_eq!(entry.fname, name.as_ptr() as *const c_char);
-        assert_eq!(entry.num_args, 2);
-        assert!(entry.handler.is_some());
-        assert!(entry.arg_info.is_null());
-        assert_eq!(function.num_args(), 2);
-    }
-
     #[test]
     fn function_name_is_none_for_an_entry_without_one() {
         let terminator = Function {
@@ -1706,29 +1676,6 @@ mod tests {
         };
 
         assert_eq!(terminator.name(), None);
-    }
-
-    #[test]
-    fn function_name_returns_the_registered_name() {
-        // SAFETY: the function name is static, this test does not invoke the
-        // handler, and the null arginfo pointer is never read.
-        let function = unsafe {
-            Function::new_unchecked(
-                c"ripht_test_native".as_ptr(),
-                fake_handler,
-                std::ptr::null(),
-                0,
-            )
-        };
-
-        assert_eq!(function.name(), Some(c"ripht_test_native"));
-    }
-
-    #[test]
-    fn builtin_function_names_lists_fastcgi_finish_request() {
-        let names = builtin_function_names();
-
-        assert_eq!(names.collect::<Vec<_>>(), vec![c"fastcgi_finish_request"]);
     }
 
     #[test]
@@ -1809,10 +1756,28 @@ mod tests {
 
     #[cfg(feature = "serde-json")]
     #[test]
-    fn serde_json_objects_project_as_php_arrays() {
-        let value = PhpValue::try_from(serde_json::json!({"name": "ripht"}))
-            .expect("JSON object should convert");
+    fn json_converts_unless_an_integer_is_too_large_for_php() {
+        let converted = PhpValue::try_from(
+            serde_json::json!({"name": "ripht", "sizes": [1, 2.5, null]}),
+        );
 
-        assert!(matches!(value, PhpValue::Array(_)));
+        assert_eq!(
+            converted.expect("PHP can hold each value"),
+            PhpValue::assoc([
+                ("name", PhpValue::from("ripht")),
+                (
+                    "sizes",
+                    PhpValue::List(vec![
+                        PhpValue::Int(1),
+                        PhpValue::Float(2.5),
+                        PhpValue::Null,
+                    ])
+                ),
+            ])
+        );
+        assert!(matches!(
+            PhpValue::try_from(serde_json::json!([u64::MAX])),
+            Err(NativeError::UnsupportedType { .. })
+        ));
     }
 }

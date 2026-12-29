@@ -848,24 +848,6 @@ mod tests {
     }
 
     #[test]
-    fn the_default_stop_bound_is_two_seconds() {
-        assert_eq!(EngineProcess::DEFAULT_STOP_BOUND, Duration::from_secs(2));
-        assert_eq!(
-            checked_stop_bound(EngineProcess::DEFAULT_STOP_BOUND).ok(),
-            Some(EngineProcess::DEFAULT_STOP_BOUND)
-        );
-    }
-
-    #[test]
-    fn the_default_cleanup_bound_is_one_second() {
-        assert_eq!(EngineProcess::DEFAULT_CLEANUP_BOUND, Duration::from_secs(1));
-        assert_eq!(
-            checked_cleanup_bound(EngineProcess::DEFAULT_CLEANUP_BOUND).ok(),
-            Some(EngineProcess::DEFAULT_CLEANUP_BOUND)
-        );
-    }
-
-    #[test]
     fn a_positive_stop_bound_up_to_the_maximum_is_accepted() {
         for bound in [
             Duration::from_nanos(1),

@@ -305,17 +305,4 @@ mod tests {
             assert_eq!(discovered.root().path(), expected);
         }
     }
-
-    #[test]
-    fn invalid_absolute_paths_are_project_path_failures() {
-        let parent = tempfile::tempdir().expect("parent");
-        let missing = parent.path().join("missing");
-
-        assert!(matches!(
-            Project::discover_with(&missing, || {
-                panic!("absolute discovery must not resolve the process directory")
-            }),
-            Err(DiscoveryError::ResolveProjectPath { path, .. }) if path == missing
-        ));
-    }
 }

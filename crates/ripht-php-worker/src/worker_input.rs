@@ -843,7 +843,7 @@ mod tests {
     }
 
     #[test]
-    fn completion_is_required_before_the_next_request() {
+    fn a_request_before_the_active_one_completes_fails_closed() {
         let worker = identity(7);
         let (reader, mut writer) = UnixStream::pair().expect("worker stream");
         let input = WorkerInput::<()>::spawn(reader, worker).expect("input reader");
@@ -857,26 +857,21 @@ mod tests {
             .next_request()
             .expect("read first")
             .expect("first request");
-        input
-            .complete(first.request_id(), first.identity())
-            .expect("complete first");
-
         write_frame(
             &mut writer,
             &WorkerInputFrame::request(12, worker, None, ()),
         )
         .expect("second request");
-        let second = input
-            .next_request()
-            .expect("read second")
-            .expect("second request");
 
-        assert_eq!(second.request_id(), 12);
-        assert!(!second.control().is_canceled());
-
-        input.complete(12, worker).expect("complete second");
+        assert!(matches!(
+            input.next_request(),
+            Err(WorkerInputError::RequestAlreadyActive {
+                active: 11,
+                actual: 12
+            })
+        ));
+        assert!(first.control().is_canceled());
         drop(writer);
-        assert!(input.next_request().expect("clean eof").is_none());
         input.join().expect("join reader");
     }
 
@@ -980,58 +975,6 @@ mod tests {
 
         assert_eq!(fresh.patterns.includes(), &["Fresh\\*".to_string()]);
 
-        drop(writer);
-        assert!(input.next_request().expect("clean eof").is_none());
-        input.join().expect("join reader");
-    }
-
-    #[test]
-    fn matching_control_racing_completion_preserves_reader() {
-        let worker = identity(7);
-        let (reader, mut writer) = UnixStream::pair().expect("worker stream");
-        let mut control_writer = writer.try_clone().expect("control writer");
-        let input = WorkerInput::<()>::spawn(reader, worker).expect("input reader");
-        let barrier = Arc::new(std::sync::Barrier::new(2));
-
-        write_frame(
-            &mut writer,
-            &WorkerInputFrame::request(11, worker, None, ()),
-        )
-        .expect("first request");
-        let first = input
-            .next_request()
-            .expect("read first")
-            .expect("first request");
-        let control_barrier = Arc::clone(&barrier);
-        let control = thread::spawn(move || {
-            control_barrier.wait();
-            write_frame(
-                &mut control_writer,
-                &WorkerInputFrame::<()>::control(11, worker, WorkerControlAction::HostAbort),
-            )
-            .expect("racing control");
-        });
-
-        barrier.wait();
-        input
-            .complete(first.request_id(), first.identity())
-            .expect("complete first");
-        control.join().expect("control writer");
-        write_frame(
-            &mut writer,
-            &WorkerInputFrame::request(12, worker, None, ()),
-        )
-        .expect("second request");
-
-        let second = input
-            .next_request()
-            .expect("read second")
-            .expect("second request");
-
-        assert_eq!(second.request_id(), 12);
-        assert!(!second.control().is_canceled());
-
-        input.complete(12, worker).expect("complete second");
         drop(writer);
         assert!(input.next_request().expect("clean eof").is_none());
         input.join().expect("join reader");

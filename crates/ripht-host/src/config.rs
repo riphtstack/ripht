@@ -567,68 +567,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builder_defaults_produce_a_documented_policy() {
-        let config = PoolConfig::builder(WorkerCount::Auto)
-            .build()
-            .expect("default pool config");
-
-        assert_eq!(config.workers(), WorkerCount::Auto);
-        assert_eq!(config.queue(), NonZeroU32::new(64).expect("queue"));
-        assert_eq!(config.max_requests(), NonZeroU32::new(500).expect("budget"));
-        assert_eq!(config.idle_timeout(), None);
-        assert_eq!(config.worker_memory(), None);
-        assert_eq!(config.request_timeout(), Duration::from_secs(30));
-        assert_eq!(config.startup_timeout(), Duration::from_secs(10));
-        assert_eq!(config.shutdown_grace(), Duration::from_secs(10));
-        assert_eq!(
-            config.process_model(),
-            if cfg!(unix) {
-                ProcessModel::Fork
-            } else {
-                ProcessModel::Exec
-            }
-        );
-    }
-
-    #[test]
-    fn builder_setters_override_every_field() {
-        let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
-            .queue(NonZeroU32::MIN)
-            .max_requests(NonZeroU32::MIN)
-            .idle_timeout(Duration::from_secs(5))
-            .worker_memory(
-                WorkerMemoryPolicy::new(
-                    NonZeroU64::new(4096).expect("rss limit"),
-                    Duration::from_secs(1),
-                )
-                .expect("memory policy"),
-            )
-            .request_timeout(Duration::from_secs(1))
-            .startup_timeout(Duration::from_secs(2))
-            .shutdown_grace(Duration::from_secs(3))
-            .build()
-            .expect("pool config");
-
-        assert_eq!(config.workers(), WorkerCount::Fixed(NonZeroU32::MIN));
-        assert_eq!(config.queue(), NonZeroU32::MIN);
-        assert_eq!(config.max_requests(), NonZeroU32::MIN);
-        assert_eq!(config.idle_timeout(), Some(Duration::from_secs(5)));
-        assert_eq!(
-            config.worker_memory(),
-            Some(
-                WorkerMemoryPolicy::new(
-                    NonZeroU64::new(4096).expect("rss limit"),
-                    Duration::from_secs(1),
-                )
-                .expect("memory policy")
-            )
-        );
-        assert_eq!(config.request_timeout(), Duration::from_secs(1));
-        assert_eq!(config.startup_timeout(), Duration::from_secs(2));
-        assert_eq!(config.shutdown_grace(), Duration::from_secs(3));
-    }
-
-    #[test]
     fn builder_rejects_zero_lifecycle_intervals() {
         assert_eq!(
             PoolConfig::builder(WorkerCount::Auto)

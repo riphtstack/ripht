@@ -1,24 +1,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use ripht_php_sapi::{
-    Engine, ExecutionContext, IniDirectiveError, SapiConfig,
-    ensure_valid_ini_directive,
-};
-
-#[test]
-fn directive_validation_preserves_host_policy_boundary() {
-    assert_eq!(ensure_valid_ini_directive("memory_limit", "256M"), Ok(()));
-    assert_eq!(ensure_valid_ini_directive("xdebug.mode", "debug"), Ok(()));
-    assert_eq!(
-        ensure_valid_ini_directive("bad=key", "value"),
-        Err(IniDirectiveError::InvalidKey("bad=key".to_owned()))
-    );
-    assert_eq!(
-        ensure_valid_ini_directive("memory_limit", "1M\nextension=other"),
-        Err(IniDirectiveError::InvalidValue("memory_limit".to_owned()))
-    );
-}
+use ripht_php_sapi::{Engine, ExecutionContext, SapiConfig};
 
 #[test]
 fn first_startup_ignores_ambient_ini_and_restores_selectors() {

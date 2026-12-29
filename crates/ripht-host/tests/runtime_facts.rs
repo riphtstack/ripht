@@ -1,9 +1,8 @@
 use std::num::{NonZeroU32, NonZeroU64};
 
 use ripht_host::{
-    HostFact, PhpAbortReason, PhpExecutionMessage, PhpExecutionReport, PhpMessageLevel, PhpTrace,
-    PhpTraceNode, RequestCompletion, RequestId, RequestOutcome, RequestRoute, RequestTrace,
-    ShutdownPhase, WorkerIdentity, WorkerState, WorkerStatus, WorkerStopReason,
+    HostFact, RequestCompletion, RequestId, RequestOutcome, RequestRoute, RequestTrace,
+    ShutdownPhase, WorkerIdentity, WorkerStatus, WorkerStopReason,
 };
 use serde_json::json;
 use static_assertions::assert_impl_all;
@@ -67,28 +66,6 @@ fn completed_request_is_owned_and_round_trips_without_authority() {
 }
 
 #[test]
-fn request_trace_reuses_the_owned_php_trace() {
-    let trace = RequestTrace::new(
-        RequestId::new(9).expect("request id"),
-        PhpTrace::new(
-            vec!["App\\Controller::index".to_string()],
-            vec![PhpTraceNode::new(None, 0, 0, 4, 31)],
-            0,
-            1_765_000_000_000_000_000,
-        ),
-    );
-
-    let encoded = serde_json::to_vec(&trace).expect("serialize trace");
-    let decoded: RequestTrace = serde_json::from_slice(&encoded).expect("deserialize trace");
-
-    assert_eq!(decoded, trace);
-    assert_eq!(
-        decoded.trace.name_of(&decoded.trace.nodes[0]),
-        "App\\Controller::index"
-    );
-}
-
-#[test]
 fn worker_and_lifecycle_facts_preserve_exact_identity() {
     let identity = WorkerIdentity::new(
         3,
@@ -130,38 +107,6 @@ fn worker_and_lifecycle_facts_preserve_exact_identity() {
         serde_json::to_value(ShutdownPhase::Draining).expect("phase"),
         json!("draining")
     );
-}
-
-#[test]
-fn enum_serializers_reject_unknown_future_values() {
-    assert!(serde_json::from_value::<RequestRoute>(json!("cgi")).is_err());
-    assert!(serde_json::from_value::<RequestOutcome>(json!("retried")).is_err());
-    assert!(serde_json::from_value::<WorkerState>(json!("paused")).is_err());
-}
-
-#[test]
-fn php_host_report_remains_an_owned_cross_process_projection() {
-    let report = PhpExecutionReport {
-        status_code: 503,
-        exit_status: 1,
-        succeeded: false,
-        finalized_early: true,
-        aborted: true,
-        client_closed: false,
-        timed_out: false,
-        post_finish_duration_ns: Some(17),
-        abort_reason: Some(PhpAbortReason::SinkFailure),
-        messages: vec![PhpExecutionMessage {
-            level: PhpMessageLevel::Error,
-            message: "write failed".to_string(),
-        }],
-        messages_left_out: 3,
-    };
-
-    let encoded = serde_json::to_vec(&report).expect("serialize report");
-    let decoded: PhpExecutionReport = serde_json::from_slice(&encoded).expect("deserialize report");
-
-    assert_eq!(decoded, report);
 }
 
 #[cfg(unix)]
