@@ -3,7 +3,7 @@
 //! Every `ripht` executable keeps its version in a section of its own. A
 //! stored build's executable is a `ripht`, so its version is read from the
 //! file and nothing has to start it. An executable without the section comes
-//! from a Ripht that didn't write one yet.
+//! from a Ripht that did not write one yet.
 
 use std::fs::{self, File};
 use std::hint::black_box;
@@ -52,7 +52,7 @@ pub(crate) fn php_branch(php_version: &str) -> String {
         .map_or_else(|| php_version.to_owned(), |release| release.branch())
 }
 
-/// Whether an older Ripht made `executable`. A file that isn't an executable
+/// Whether an older Ripht made `executable`. A file that is not an executable
 /// is no Ripht at all, and starting it reports why.
 fn is_older(executable: &Path) -> bool {
     let Ok(file) = File::open(executable) else {
@@ -71,7 +71,7 @@ fn is_older(executable: &Path) -> bool {
     precedence(version) < precedence(black_box(&STORED_VERSION))
 }
 
-/// Orders versions as Cargo does. Anything that isn't a version comes first.
+/// Orders versions as Cargo does. Anything that is not a version comes first.
 fn precedence(version: &[u8]) -> impl Ord {
     let version = str::from_utf8(version).ok()?.trim_end_matches('\0');
     let (release, prerelease) = version.split_once('-').unwrap_or((version, ""));

@@ -39,7 +39,7 @@ const LIBRARY_CODES: &[&[&str]] = &[
 
 fn catalog_message(code: &str) -> Option<&'static str> {
     Some(match code {
-        "config_directory_unavailable" => "Ripht couldn't open the working directory.",
+        "config_directory_unavailable" => "Ripht could not open the working directory.",
         "config_file_unreadable" => "Ripht couldn't read the project settings.",
         "config_toml_invalid" => "The project settings contain invalid TOML.",
         "config_key_unknown" => "The project settings contain an unknown setting.",

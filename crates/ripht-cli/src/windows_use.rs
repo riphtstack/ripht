@@ -243,7 +243,7 @@ impl UseCommand {
             .map_err(|error| {
                 install_failed(Problem::io(
                     CliProblemCode::PhpInstallFailed,
-                    format!("Ripht couldn't install PHP {version}."),
+                    format!("Ripht could not install PHP {version}."),
                     &error,
                 ))
             })?;

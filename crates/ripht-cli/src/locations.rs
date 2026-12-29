@@ -134,7 +134,7 @@ pub(crate) fn settings_problem(error: &(dyn Error + 'static)) -> Problem {
     if let Some(error) = error.downcast_ref::<io::Error>() {
         return Problem::io(
             CliProblemCode::ConfigDirectoryUnavailable,
-            "Ripht couldn't open the working directory.",
+            "Ripht could not open the working directory.",
             error,
         );
     }

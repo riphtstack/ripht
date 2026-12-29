@@ -372,7 +372,7 @@ pub(super) fn serve_problem(error: &ServeError, selected: &str) -> Problem {
     let (code, message) = match error.kind() {
         ServeErrorKind::Application => (
             CliProblemCode::ServeApplicationInvalid,
-            "Ripht couldn't open the PHP application. Check its public directory and front controller.",
+            "Ripht could not open the PHP application. Check its public directory and front controller.",
         ),
         ServeErrorKind::RuntimeIdentityMismatch => (
             CliProblemCode::ServeBuildMismatch,

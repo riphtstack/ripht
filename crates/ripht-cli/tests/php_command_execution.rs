@@ -122,7 +122,7 @@ fn what_needs_the_working_directory_says_when_it_is_gone() {
         assert_eq!(output.status.code(), Some(1), "{args:?}");
         assert_eq!(
             String::from_utf8_lossy(&output.stderr),
-            "error: Ripht couldn't open the working directory.\n  [os] No such file or directory (os error 2)\n",
+            "error: Ripht could not open the working directory.\n  [os] No such file or directory (os error 2)\n",
             "{args:?}"
         );
     }
