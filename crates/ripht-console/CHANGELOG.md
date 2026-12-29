@@ -32,14 +32,16 @@
 
 ### Removed
 
-- The `live`, `help`, `json`, `schema` and `surface` modules and the `Project`
-  trait. `human::render` draws `Element`s as text for a `Viewport`, and a
-  `session` draws them on a live terminal.
-- `report::{Report, Detail, Mode}`. `report::Stream` stays.
-- `terminal::{attended, is_terminal, size_of}`. `std::io::IsTerminal` tells
-  whether a stream is a terminal, and `terminal::width_of` measures its width.
-- `Element::tone`.
-- `facts::color_from`. `TerminalProfile::resolve` decides about color.
+- **Breaking:** The `live`, `help`, `json`, `schema` and `surface` modules and
+  the `Project` trait. `human::render` draws `Element`s as text for a
+  `Viewport`, and a `session` draws them on a live terminal.
+- **Breaking:** `report::{Report, Detail, Mode}`. `report::Stream` stays.
+- **Breaking:** `terminal::{attended, is_terminal, size_of}`.
+  `std::io::IsTerminal` tells whether a stream is a terminal, and
+  `terminal::width_of` measures its width.
+- **Breaking:** `Element::tone`.
+- **Breaking:** `facts::color_from` and `facts::ENV_NAMES`.
+  `TerminalProfile::resolve` decides about color.
 
 ## [0.4.0-beta.13] - 2026-12-28
 

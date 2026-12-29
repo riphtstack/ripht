@@ -4,6 +4,9 @@ use std::io;
 use std::path::PathBuf;
 
 /// Explains why a project root path was rejected before indexing.
+///
+/// Its text holds the underlying error, so
+/// [`source`](std::error::Error::source) does not return it.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum InvalidRootReason {
@@ -12,13 +15,13 @@ pub enum InvalidRootReason {
     Empty,
 
     /// The current working directory could not be read to resolve a relative root path.
-    #[error("failed to resolve the current directory")]
-    CurrentDirectory(#[source] io::Error),
+    #[error("failed to resolve the current directory: {0}")]
+    CurrentDirectory(io::Error),
 
     /// Canonicalizing or inspecting the root path failed (for example, it does not exist or
     /// permission was denied).
-    #[error("failed to resolve project root")]
-    Canonicalize(#[source] io::Error),
+    #[error("failed to resolve project root: {0}")]
+    Canonicalize(io::Error),
 
     /// The resolved root path exists, but it is a file or other non-directory entry.
     #[error("project root must be a directory")]
@@ -53,6 +56,9 @@ pub enum SourceInputError {
 /// PHP syntax errors inside a parsed file are *not* returned as `SourceError` — they are
 /// collected in [`ParsePayload::errors`](crate::ParsePayload::errors) and
 /// `ProjectIndex::errors()` so valid parts of a file or project can still be inspected.
+///
+/// Its text holds the underlying error, so
+/// [`source`](std::error::Error::source) does not return it.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SourceError {
@@ -115,8 +121,8 @@ pub enum SourceError {
         /// Path being opened or inspected when the error occurred.
         path: PathBuf,
         /// Underlying OS error.
-        #[source]
-        source: io::Error,
+        // `r#` keeps thiserror from returning it from `source()`.
+        r#source: io::Error,
     },
 
     /// Reading a PHP source file from disk failed.
@@ -125,12 +131,53 @@ pub enum SourceError {
         /// File path that could not be read.
         path: PathBuf,
         /// Underlying OS read error.
-        #[source]
-        source: io::Error,
+        r#source: io::Error,
     },
 
     /// Inline PHP source passed through [`JsonSourceAdapter`](crate::JsonSourceAdapter) was
     /// missing or contained invalid hexadecimal.
     #[error(transparent)]
     InvalidSource(#[from] SourceInputError),
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use super::*;
+
+    #[test]
+    fn a_cause_is_in_the_text_and_not_the_source() {
+        let unreadable = || io::Error::other("the disk is unreadable");
+        let path = || PathBuf::from("app");
+        let root = |reason| SourceError::InvalidRoot {
+            path: path(),
+            reason,
+        };
+        let errors: [Box<dyn Error>; 6] = [
+            InvalidRootReason::CurrentDirectory(unreadable()).into(),
+            InvalidRootReason::Canonicalize(unreadable()).into(),
+            root(InvalidRootReason::CurrentDirectory(unreadable())).into(),
+            root(InvalidRootReason::Canonicalize(unreadable())).into(),
+            SourceError::Io {
+                operation: "failed to open",
+                path: path(),
+                source: unreadable(),
+            }
+            .into(),
+            SourceError::SourceRead {
+                path: path(),
+                source: unreadable(),
+            }
+            .into(),
+        ];
+
+        for error in errors {
+            assert!(
+                error.to_string().ends_with(": the disk is unreadable"),
+                "{error}"
+            );
+            assert!(error.source().is_none(), "{error}");
+        }
+    }
 }

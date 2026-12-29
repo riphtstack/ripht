@@ -518,9 +518,9 @@ impl fmt::Display for ClientError {
 impl std::error::Error for ClientError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Identity(error) => Some(error),
-            Self::Transport(error) => Some(error),
-            Self::Encode(error) => Some(error),
+            Self::Identity(error) => error.source(),
+            Self::Transport(error) => error.source(),
+            Self::Encode(error) => error.source(),
             _ => None,
         }
     }

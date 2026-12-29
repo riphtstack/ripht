@@ -2,17 +2,44 @@
 
 ## [Unreleased]
 
+### Added
+
+- `WorkerReporter::children_ready` tells the host how many PHP children a worker
+  started ahead of requests.
+- `defer_shutdown_to` leaves Ctrl-C, `SIGTERM`, Ctrl-Break and a closing console
+  to the host process, and `shutdown_host` returns that process's id. A process
+  that works for a request calls `defer_shutdown_to` with it.
+  `WorkerError::ShutdownSignals` reports handlers that could not be installed.
+
 ### Changed
 
-- **Breaking:** Protocol 12: `WORKER_TOKEN` is `worker-v12`, and a worker refuses
-  a host on protocol 11.
-- `HostCallOutcome` -> `HostOutcome`; `HostRequestWriter` -> `HostWriter`;
-  `WorkerResponseSession::host_request_writer` -> `host_writer`.
-- `trace_observer_requested` -> `is_trace_observer_requested`;
+- **Breaking:** Protocol 12: `WORKER_TOKEN` is `worker-v12`, and host and worker
+  need the same protocol version. `is_worker_process` returns `true` for a host
+  of any version, and `PhpWorker::serve` then refuses another version and names
+  both.
+- **Breaking:** `PhpWorker::on_ready` passes a `WorkerReporter` to the hook.
+- **Breaking:** `execution_context` takes the `PhpRequestFrame` by value.
+- **Breaking:** `HostCallOutcome` -> `HostOutcome`; `HostRequestWriter` ->
+  `HostWriter`; `WorkerResponseSession::host_request_writer` -> `host_writer`.
+- **Breaking:** `trace_observer_requested` -> `is_trace_observer_requested`;
   `WorkerError::AfterRequest` -> `AfterRequestPanic`.
-- `TraceSelection` -> `TraceUpdate { revision, patterns: TracePatterns }`;
-  `WorkerInput::take_trace_selection` -> `take_trace_update`.
+- **Breaking:** `TraceSelection` -> `TraceUpdate { revision, patterns:
+  TracePatterns }`; `WorkerInput::take_trace_selection` -> `take_trace_update`.
+- A worker sends a response body in frames of up to 64 KiB.
+- Worker errors name their cause.
 - `examples/request-map.rs` -> `examples/request_map.rs`.
+
+### Removed
+
+- **Breaking:** `PhpWorker::shutdown_relay_source`,
+  `WorkerResponseSession::with_shutdown_relay_source`, `ShutdownRelay`, and
+  `WorkerResponseError::ShutdownRelaySource` and `ShutdownRelaySourceAfterSink`.
+  To stop the host from a worker, call `HostPort::request` with
+  `HostRequestKind::Drain`.
+- **Breaking:** `RequestMapError::NonTextHeader`,
+  `RequestMapError::InvalidContentType`,
+  `WorkerResponseError::UnsupportedAbortReason` and
+  `WorkerResponseSink::is_finished`.
 
 ### Fixed
 
@@ -20,17 +47,8 @@
   trailing commas (such as `Connection: close,`) are accepted.
 - Requests rejected with 400 log their reason
   (`ripht worker: request N answered 400: <error>`).
-
-### Removed
-
-- `PhpWorker::shutdown_relay_source`,
-  `WorkerResponseSession::with_shutdown_relay_source`, `ShutdownRelay`, and
-  `WorkerResponseError::ShutdownRelaySource` and `ShutdownRelaySourceAfterSink`.
-  To stop the host from a worker, call `HostPort::request` with
-  `HostRequestKind::Drain`.
-- **Breaking:** `RequestMapError::NonTextHeader`,
-  `RequestMapError::InvalidContentType`, and
-  `WorkerResponseError::UnsupportedAbortReason`.
+- A process that a worker's PHP script starts with `pcntl_fork` ends on `SIGINT`
+  and `SIGTERM` once the process that forked it has ended.
 
 ## [0.4.0-beta.13] - 2026-12-28
 

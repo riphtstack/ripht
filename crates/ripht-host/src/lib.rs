@@ -152,6 +152,9 @@ mod http;
 mod lifecycle;
 #[cfg(feature = "http")]
 mod listener;
+
+#[cfg(test)]
+mod logged_events;
 #[cfg(unix)]
 pub mod managed_service;
 #[cfg(feature = "http")]
