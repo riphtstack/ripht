@@ -430,7 +430,8 @@ pub(super) fn execute_arguments(
 
 /// Runs the `php -S` built-in development server on
 /// [`DevelopmentServer`](ripht::advanced::serve::DevelopmentServer) until
-/// `SIGINT`, `SIGTERM`, or Windows `Ctrl-C`/`Ctrl-Break`/console close.
+/// `SIGINT`, `SIGTERM`, `SIGHUP`, or Windows `Ctrl-C`/`Ctrl-Break`/console close.
+/// Under `nohup` it runs on through `SIGHUP`, as php does.
 ///
 /// Validates the document root, bind address, and optional router script in
 /// the same order and with the same error messages as stock `php -S`.
@@ -527,10 +528,13 @@ fn serve_development(
         .enable_all()
         .build()?;
     runtime.block_on(async move {
+        use ripht::advanced::serve::{ServerSignal, ServerSignals, StopSignal};
+        // Asked first: the listener takes the place of an ignored signal.
         #[cfg(unix)]
-        use ripht::advanced::serve::StopSignal;
-        use ripht::advanced::serve::StopSignals;
-        let mut signals = StopSignals::new()?;
+        let hangup_ignored = hangup_is_ignored()?;
+        #[cfg(windows)]
+        let hangup_ignored = false;
+        let mut signals = ServerSignals::listen()?;
         let running = match server.start().await {
             Ok(running) => running,
             Err(error) => {
@@ -550,26 +554,52 @@ fn serve_development(
         let control = running.control();
         let completion = running.wait();
         tokio::pin!(completion);
-        // php ends the server on SIGINT and is ended by SIGTERM; both drain first.
-        tokio::select! {
-            result = &mut completion => {
-                result?;
-            }
-            signal = signals.recv() => {
-                control.request_shutdown(signal.shutdown_request()).await?;
-                completion.await?;
-                #[cfg(unix)]
-                if signal == StopSignal::Terminate {
-                    return Err(SignalExit(SignalStop {
-                        signal: ripht::process::ObservedSignal::Terminate,
-                        deadline: std::time::Instant::now(),
-                    })
-                    .into());
+        let stop = loop {
+            tokio::select! {
+                result = &mut completion => {
+                    result?;
+                    return Ok(ExitCode::SUCCESS);
                 }
+                signal = signals.next() => match signal {
+                    ServerSignal::Stop(stop) => break stop,
+                    ServerSignal::Reload if hangup_ignored => {}
+                    ServerSignal::Reload => break StopSignal::TerminalClosed,
+                },
             }
+        };
+        control.request_shutdown(stop.shutdown_request()).await?;
+        completion.await?;
+        // php ends the server on SIGINT and is ended by SIGTERM and SIGHUP; each
+        // drains first.
+        match stop {
+            #[cfg(unix)]
+            StopSignal::Terminate => Err(SignalExit(SignalStop {
+                signal: ripht::process::ObservedSignal::Terminate,
+                deadline: std::time::Instant::now(),
+            })
+            .into()),
+            // The status a shell reports for a program SIGHUP ended.
+            #[cfg(unix)]
+            StopSignal::TerminalClosed => Ok(ExitCode::from(129)),
+            #[cfg(windows)]
+            StopSignal::TerminalClosed => Ok(ExitCode::SUCCESS),
+            StopSignal::Interrupt => Ok::<_, Box<dyn Error>>(ExitCode::SUCCESS),
         }
-        Ok::<_, Box<dyn Error>>(ExitCode::SUCCESS)
     })
+}
+
+/// Whether this process started with `SIGHUP` ignored, as `nohup` starts one.
+#[cfg(unix)]
+fn hangup_is_ignored() -> io::Result<bool> {
+    // SAFETY: zeroes are a valid action, and without a new one `sigaction` only
+    // writes the current one there.
+    unsafe {
+        let mut current: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(libc::SIGHUP, std::ptr::null(), &raw mut current) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(current.sa_sigaction == libc::SIG_IGN)
+    }
 }
 
 /// php's `php_cli_server_parse_addr`: `host:port` or `[host]:port`, with a
