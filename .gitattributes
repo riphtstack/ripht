@@ -1,1 +1,3 @@
 crates/ripht-runtime-manifest/tests/fixtures/*.json -text
+crates/ripht-composer/composer.phar binary
+crates/ripht-composer/LICENSES.txt text eol=lf

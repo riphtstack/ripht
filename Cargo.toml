@@ -4,6 +4,7 @@ members = [
     "crates/ripht/examples/embedded_app",
     "crates/ripht-app",
     "crates/ripht-cli",
+    "crates/ripht-composer",
     "crates/ripht-host",
     "crates/ripht-terminal",
     "crates/ripht-console",
@@ -20,6 +21,7 @@ default-members = [
     "crates/ripht",
     "crates/ripht-app",
     "crates/ripht-cli",
+    "crates/ripht-composer",
     "crates/ripht-host",
     "crates/ripht-terminal",
     "crates/ripht-console",
@@ -80,6 +82,7 @@ ripht = { version = "=0.4.0-beta.13", path = "crates/ripht" }
 ripht-app = { version = "=0.4.0-beta.13", path = "crates/ripht-app" }
 ripht-host = { version = "=0.4.0-beta.13", path = "crates/ripht-host", default-features = false }
 ripht-terminal = { version = "=0.4.0-beta.13", path = "crates/ripht-terminal" }
+ripht-composer = { version = "=0.4.0-beta.13", path = "crates/ripht-composer" }
 ripht-console = { version = "=0.4.0-beta.13", path = "crates/ripht-console" }
 ripht-php-ast = { version = "=0.4.0-beta.13", path = "crates/ripht-php-ast" }
 ripht-php-sapi = { version = "=0.4.0-beta.13", path = "crates/ripht-php-sapi", default-features = false, features = ["http"] }
