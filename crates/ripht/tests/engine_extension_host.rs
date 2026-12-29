@@ -142,14 +142,15 @@ fn a_malformed_prefix_is_wrapped_with_the_extension_that_used_it() {
 }
 
 #[test]
-fn a_malformed_prefix_keeps_its_own_error_as_the_source() {
-    let error = refusal([Mounts::new("alpha", &["/alpha", "/a/{id}"])]);
+fn a_malformed_prefix_keeps_its_own_error() {
+    let refused = refusal([Mounts::new("alpha", &["/alpha", "/a/{id}"])]);
 
+    let ExtensionError::RegistrationFailed { error, .. } = refused else {
+        panic!("{refused:?}");
+    };
     assert!(matches!(
-        error
-            .source()
-            .and_then(|source| source.downcast_ref::<ExtensionError>()),
-        Some(ExtensionError::InvalidMountPrefix(refused)) if refused.prefix() == "/a/{id}"
+        *error,
+        ExtensionError::InvalidMountPrefix(refused) if refused.prefix() == "/a/{id}"
     ));
 }
 
@@ -167,18 +168,14 @@ fn a_prefix_error_converts_into_an_extension_error() {
 }
 
 #[test]
-fn a_converted_prefix_error_is_its_own_source() {
+fn a_converted_prefix_error_keeps_its_text() {
     let refused = MountPrefix::new("/a?b").expect_err("the prefix is invalid");
+    let text = refused.to_string();
 
     let error = ExtensionError::from(refused);
 
-    assert_eq!(
-        error.source().map(ToString::to_string),
-        Some(
-            r#"mount prefix "/a?b" is invalid: a mount prefix may contain only A-Z, a-z, 0-9, '-', '.', '_', '~', and '/' (found '?')"#
-                .to_string()
-        )
-    );
+    assert_eq!(error.to_string(), text);
+    assert!(error.source().is_none(), "the text holds the cause");
 }
 
 #[test]
@@ -362,7 +359,7 @@ fn every_host_error_displays_its_text() {
 }
 
 #[test]
-fn a_wrapped_prefix_error_reports_its_code_through_the_source() {
+fn a_wrapped_prefix_error_reports_its_own_code() {
     let error = refusal([Mounts::new("alpha", &["/a/{id}"])]);
 
     assert_eq!(inner_code(&error), Some("extension_invalid_mount_prefix"));

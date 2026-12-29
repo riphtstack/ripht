@@ -299,9 +299,9 @@ fn compatible_series(minimum: ExtensionVersion) -> String {
 impl Error for ExtensionError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::RegistrationFailed { error, .. } => Some(error.as_ref()),
+            Self::RegistrationFailed { error, .. } => error.source(),
             #[cfg(feature = "serve")]
-            Self::InvalidMountPrefix(error) => Some(error),
+            Self::InvalidMountPrefix(error) => error.source(),
             _ => None,
         }
     }

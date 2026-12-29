@@ -5,8 +5,6 @@
 #![allow(dead_code, reason = "each test binary uses a different subset")]
 
 #[cfg(feature = "extension")]
-use std::error::Error;
-#[cfg(feature = "extension")]
 use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "extension")]
@@ -27,10 +25,10 @@ pub fn name(text: &str) -> ExtensionName {
 /// Returns the code of the extension error wrapped inside `error`.
 #[cfg(feature = "extension")]
 pub fn inner_code(error: &ExtensionError) -> Option<&'static str> {
-    error
-        .source()
-        .and_then(|source| source.downcast_ref::<ExtensionError>())
-        .map(ExtensionError::code)
+    match error {
+        ExtensionError::RegistrationFailed { error, .. } => Some(error.code()),
+        _ => None,
+    }
 }
 
 /// Adds `extensions` to one set, in the order given.

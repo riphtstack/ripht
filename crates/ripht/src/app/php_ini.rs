@@ -2,6 +2,8 @@
 
 use std::error::Error;
 
+#[cfg(feature = "native")]
+use crate::extension::floor::EngineProcessError;
 use ripht_app::{Config, ConfigSource};
 use ripht_php_sapi::{Engine, SapiConfig, SapiError};
 
@@ -91,11 +93,14 @@ pub(crate) fn unreadable(
     entries: &[PhpIniEntry],
     error: &(dyn Error + 'static),
 ) -> Option<RequestError> {
-    let mut causes = std::iter::successors(Some(error), |&error| error.source());
-    let directive = causes.find_map(|error| match error.downcast_ref() {
-        Some(SapiError::UnreadableIniDirective(directive)) => Some(directive),
-        _ => None,
-    })?;
+    #[cfg(feature = "native")]
+    let error = match error.downcast_ref() {
+        Some(EngineProcessError::Engine(engine)) => engine,
+        _ => error,
+    };
+    let Some(SapiError::UnreadableIniDirective(directive)) = error.downcast_ref() else {
+        return None;
+    };
     let entry = entries.iter().find(|entry| entry.name == *directive)?;
     Some(RequestError::UnreadableIniDirective {
         directive: entry.name.clone(),

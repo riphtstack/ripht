@@ -682,9 +682,9 @@ impl fmt::Display for EngineProcessError {
 impl Error for EngineProcessError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Secret(error) => Some(error),
-            Self::Engine(error) => Some(error),
-            Self::Signals(error) => Some(error),
+            Self::Secret(error) => error.source(),
+            Self::Engine(error) => error.source(),
+            Self::Signals(error) => error.source(),
             _ => None,
         }
     }
