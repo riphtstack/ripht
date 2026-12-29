@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- The feature `composer`, also part of `full`, puts Composer in your program.
+  `ripht::composer::Composer` runs it on the PHP your program carries, and the
+  project's scripts stay on that PHP.
+- `ripht::command::run_if_named_php` runs PHP when your program is started under
+  the name `php`. Call it first in `main`.
+
 ## [0.4.0-beta.14] - 2026-12-29
 
 ### Breaking changes

@@ -1,5 +1,43 @@
 # Changelog
 
+## [Unreleased]
+
+### Breaking changes
+
+- `ripht serve`, `ripht doctor` and `ripht ext check` no longer look for
+  `composer` on `PATH`. They use the Composer that `--composer` names, then the
+  app's `composer.phar`, then the one in Ripht.
+
+### Added
+
+- `ripht composer` runs the Composer in Ripht on the selected PHP build, and its
+  scripts stay on that build. On Windows, it runs on the PHP inside `ripht.exe`.
+  `ripht composer self-update` ends with an error, because Composer is updated
+  with Ripht.
+- The Cargo feature `composer`, on by default, adds `ripht composer` and the
+  Composer that checks an app.
+- The error code `composer_unavailable` means that Ripht could not write its
+  Composer to the Ripht home.
+
+### Changed
+
+- `ripht setup` writes everything that `ripht serve` and `ripht composer` need,
+  so both work with a read-only Ripht home afterwards.
+- The Composer check of `ripht serve`, `ripht doctor` and `ripht ext check` runs
+  no Composer scripts of the app.
+- When `--child-entry` needs a `vendor/autoload.php` that isn't there, the error
+  names `ripht composer install` as the command to run.
+
+### Fixed
+
+- The Composer check no longer ends your cached `sudo` login.
+- The Composer check shows the reason when Composer writes it to stdout, as it
+  does on a PHP build without `phar`.
+- On Windows, the Composer check runs no `cmd.exe`, `stty.bat` or `mode.bat`
+  from the app's directory.
+- When Ripht can't make the `php` command of a build, the error names the file
+  and the reason.
+
 ## [0.4.0-beta.14] - 2026-12-29
 
 ### Breaking changes
