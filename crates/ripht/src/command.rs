@@ -1276,7 +1276,7 @@ fn executable_root() -> Option<PathBuf> {
     None
 }
 
-/// The `extension_dir` default for a release tarball or runtime bundle rooted
+/// The `extension_dir` default for a release tarball or PHP build rooted
 /// at `root`: its `lib/php/extensions`. The compiled-in one names the build
 /// machine's prefix. A canonical Windows root loses its `\\?\` prefix, which
 /// PHP cannot open.

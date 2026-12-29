@@ -345,7 +345,7 @@ impl App {
     /// workers:
     /// - Calling `send()` or `output()` returns
     ///   [`RequestError::ExtensionsNeedServe`].
-    /// - Using a separate bundled worker source fails with
+    /// - Serving with the workers of a separate PHP build fails with
     ///   [`ServeErrorKind::Extensions`](crate::ServeErrorKind::Extensions).
     /// - In an async binary with Tokio, build the same `App` in synchronous
     ///   `main` and return early if [`crate::worker::dispatch_with`] returns

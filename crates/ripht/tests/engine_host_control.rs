@@ -1,6 +1,6 @@
 //! Real `serve` scenarios for the host-control extension.
 //!
-//! This binary is its own PHP worker: the runtime bundle copies the test
+//! This binary is its own PHP worker: the PHP build copies the test
 //! executable, and a worker start re-enters `main`. It runs without the libtest
 //! harness, so the process exit code is the result. The environment the host
 //! passes to its workers picks the extension set the worker registers and names
@@ -32,7 +32,7 @@ use ripht::{App, PhpBuild, ServeError, ServeErrorKind, ShutdownPhase};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use support::serve_fixture::{PHP_VERSION, request, response_body, stop, write_runtime_bundle};
+use support::serve_fixture::{PHP_VERSION, request, response_body, stop, write_php_build};
 
 /// The worker environment key that selects the extension set the worker
 /// registers.
@@ -145,7 +145,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// One application and one runtime bundle that every scenario serves.
+/// One application and one PHP build that every scenario serves.
 struct Fixture {
     _temp: TempDir,
     application_root: PathBuf,
@@ -161,7 +161,7 @@ impl Fixture {
 
         write_application(&application_root)?;
 
-        let fingerprint = write_runtime_bundle(&runtime_root, &std::env::current_exe()?)?;
+        let fingerprint = write_php_build(&runtime_root, &std::env::current_exe()?)?;
 
         Ok(Self {
             _temp: temp,

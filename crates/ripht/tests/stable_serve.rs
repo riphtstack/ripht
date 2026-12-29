@@ -15,7 +15,7 @@ use tempfile::TempDir;
 
 mod support;
 
-use support::serve_fixture::{PHP_VERSION, request, stop, write_runtime_bundle};
+use support::serve_fixture::{PHP_VERSION, request, stop, write_php_build};
 
 fn main() -> Result<(), Box<dyn Error>> {
     if ripht::advanced::serve::worker::is_worker_process() {
@@ -34,7 +34,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let application_root = temp.path().join("application");
     let runtime_root = temp.path().join("runtime");
     write_application(&application_root)?;
-    let fingerprint = write_runtime_bundle(&runtime_root, &std::env::current_exe()?)?;
+    let fingerprint = write_php_build(&runtime_root, &std::env::current_exe()?)?;
 
     let bundle = PhpBuild::open(&runtime_root)?;
     let runtime = RuntimeIdentity::new(PHP_VERSION, fingerprint)?;

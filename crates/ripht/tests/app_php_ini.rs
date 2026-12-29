@@ -19,7 +19,7 @@ use ripht::{App, HeldStreams, PhpBuild, PhpFunction};
 
 mod support;
 
-use support::serve_fixture::{request, response_body, stop, write_runtime_bundle};
+use support::serve_fixture::{request, response_body, stop, write_php_build};
 
 const SCENARIO: &str = "--php-ini-scenario";
 
@@ -244,7 +244,7 @@ fn scenario(name: &str) -> Result<String, Box<dyn Error>> {
         "bundled" | "bundled-phprc" | "bundled-unreadable" | "earlier-bundle" => {
             let runtime = Path::new("runtime");
             if !runtime.is_dir() {
-                write_runtime_bundle(runtime, &std::env::current_exe()?)?;
+                write_php_build(runtime, &std::env::current_exe()?)?;
             }
             let mut app = match name {
                 "bundled-unreadable" => unreadable.load_config()?,

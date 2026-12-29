@@ -76,7 +76,7 @@ pub enum WorkerSource {
     /// Re-execute the current binary and run its statically linked PHP engine.
     #[default]
     Linked,
-    /// Launch the verified worker executable from a standalone [`PhpBuild`] bundle.
+    /// Launch the verified worker executable of a standalone [`PhpBuild`].
     Build(Box<PhpBuild>),
 }
 

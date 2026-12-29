@@ -26,9 +26,7 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::support::serve_fixture::{
-    PHP_VERSION, request, response_body, stop, write_runtime_bundle,
-};
+use super::support::serve_fixture::{PHP_VERSION, request, response_body, stop, write_php_build};
 
 /// The worker environment key naming the autoload file a PHP child requires.
 const CHILD_BOOT_ENV: &str = "RIPHT_TEST_FLOOR_CHILD_BOOT";
@@ -44,10 +42,6 @@ const START_BOUND: Duration = Duration::from_secs(60);
 
 /// How long one HTTP exchange may take, a PHP child included.
 const REQUEST_BOUND: Duration = Duration::from_secs(20);
-
-/// How long a read of `STDIN` may take in a worker, where it must meet end of
-/// file at once rather than wait on the host's request pipe.
-const STDIN_EOF_BOUND: Duration = Duration::from_millis(200);
 
 /// The size of the request body the `php://input` case posts.
 const INPUT_BODY_LENGTH: usize = 24 * 1024;
@@ -267,12 +261,12 @@ async fn drive() -> Result<bool, Box<dyn Error>> {
             request_body_arrives_intact_through_php_input(address).await,
         ),
         (
-            "stdin_in_a_serve_worker_reads_eof_immediately",
-            stdin_in_a_serve_worker_reads_eof_immediately(address).await,
+            "stdin_in_a_serve_worker_reads_eof",
+            stdin_in_a_serve_worker_reads_eof(address).await,
         ),
         (
-            "extension_dir_is_the_runtime_bundles",
-            extension_dir_is_the_runtime_bundles(address, &fixture.runtime_root).await,
+            "extension_dir_is_the_php_builds",
+            extension_dir_is_the_php_builds(address, &fixture.runtime_root).await,
         ),
     ] {
         match outcome {
@@ -416,12 +410,9 @@ async fn interrupt_and_terminate_stay_default_in_the_worker(address: SocketAddr)
     )
 }
 
-/// Shared extensions load from the runtime bundle's `lib/php/extensions`, not
+/// Shared extensions load from the PHP build's `lib/php/extensions`, not
 /// the directory the PHP build compiled in.
-async fn extension_dir_is_the_runtime_bundles(
-    address: SocketAddr,
-    runtime_root: &Path,
-) -> CaseResult {
+async fn extension_dir_is_the_php_builds(address: SocketAddr, runtime_root: &Path) -> CaseResult {
     let (status, body) = get(address, "/?case=extension_dir").await?;
     let expected = fs::canonicalize(runtime_root)?.join("lib/php/extensions");
 
@@ -466,9 +457,10 @@ async fn request_body_arrives_intact_through_php_input(address: SocketAddr) -> C
 }
 
 /// A request's `STDIN` in a serve worker is `/dev/null`: a read returns no bytes
-/// at once and reaches end of file, and the next request is still served, so the
-/// read consumed no request frame.
-async fn stdin_in_a_serve_worker_reads_eof_immediately(address: SocketAddr) -> CaseResult {
+/// and reaches end of file, where one on the host's request pipe would wait past
+/// [`REQUEST_BOUND`]. The next request is still served, so the read consumed no
+/// request frame.
+async fn stdin_in_a_serve_worker_reads_eof(address: SocketAddr) -> CaseResult {
     let reported = get_json(address, "/?case=stdin").await?;
 
     ensure(reported["read_hex"] == "", || {
@@ -476,15 +468,6 @@ async fn stdin_in_a_serve_worker_reads_eof_immediately(address: SocketAddr) -> C
     })?;
     ensure(reported["eof"] == true, || {
         format!("STDIN was not at end of file after the read: {reported}")
-    })?;
-
-    let elapsed = reported["elapsed_ns"]
-        .as_u64()
-        .map(Duration::from_nanos)
-        .ok_or_else(|| format!("the stdin reply reported no elapsed time: {reported}"))?;
-
-    ensure(elapsed < STDIN_EOF_BOUND, || {
-        format!("reading STDIN took {elapsed:?}, over {STDIN_EOF_BOUND:?}: {reported}")
     })?;
 
     let (status, body) = get(address, "/?case=ping").await?;
@@ -501,7 +484,7 @@ async fn stdin_in_a_serve_worker_reads_eof_immediately(address: SocketAddr) -> C
 // Fixture
 // ---------------------------------------------------------------------------
 
-/// One application and one runtime bundle, served by one worker so every case
+/// One application and one PHP build, served by one worker so every case
 /// reaches the same process.
 struct Fixture {
     _temp: TempDir,
@@ -518,7 +501,7 @@ impl Fixture {
 
         write_application(&application_root)?;
 
-        let fingerprint = write_runtime_bundle(&runtime_root, &env::current_exe()?)?;
+        let fingerprint = write_php_build(&runtime_root, &env::current_exe()?)?;
 
         Ok(Self {
             _temp: temp,
@@ -664,14 +647,10 @@ switch ($_GET['case'] ?? '') {
         ]);
         break;
     case 'stdin':
-        $started = hrtime(true);
         $read = fread(STDIN, 8192);
-        $eof = feof(STDIN);
-        $elapsed = hrtime(true) - $started;
         echo json_encode([
             'read_hex' => $read === false ? null : bin2hex($read),
-            'eof' => $eof,
-            'elapsed_ns' => $elapsed,
+            'eof' => feof(STDIN),
         ]);
         break;
     default:

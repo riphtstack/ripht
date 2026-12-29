@@ -18,7 +18,7 @@ use ripht::{
 
 mod support;
 
-use support::serve_fixture::{request, response_body, stop, write_runtime_bundle};
+use support::serve_fixture::{request, response_body, stop, write_php_build};
 
 const SCENARIO: &str = "--transform-scenario";
 /// Set for a PHP child whose app has another transform than its worker's.
@@ -152,7 +152,7 @@ fn scenario(name: &str) -> Result<String, Box<dyn Error>> {
         }
         "bundled" => {
             let runtime = Path::new("runtime");
-            write_runtime_bundle(runtime, &std::env::current_exe()?)?;
+            write_php_build(runtime, &std::env::current_exe()?)?;
             let build = PhpBuild::open(runtime)?;
             refusal(serve_with(
                 app()?.transform(HELLO),

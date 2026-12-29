@@ -46,7 +46,7 @@ pub enum Error {
     #[cfg(feature = "serve")]
     #[error(transparent)]
     Serve(#[from] crate::ServeError),
-    /// Building an `EnvVars` bundle (or reading a `.env` file) failed.
+    /// Building an `EnvVars` (or reading a `.env` file) failed.
     #[cfg(feature = "env")]
     #[error(transparent)]
     EnvVars(#[from] ripht_app::EnvVarsBuildError),
