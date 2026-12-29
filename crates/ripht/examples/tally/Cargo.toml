@@ -6,9 +6,9 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-ripht = { path = "../..", features = ["serve"] }
+ripht = { path = "../..", features = ["native", "serve"] }
 
-[build-dependencies]
+[target.'cfg(unix)'.build-dependencies]
 ripht = { path = "../..", default-features = false, features = ["build"] }
 
 [dev-dependencies]
