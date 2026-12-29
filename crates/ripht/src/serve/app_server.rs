@@ -1482,7 +1482,7 @@ fn linked_registration(
                 .into());
             }
             let mut boot = boot.clone().resolve(app.root(), true).map_err(|error| {
-                ServeError::without_source(ServeErrorKind::Application, error.to_string())
+                ServeError::with_source(ServeErrorKind::Application, error.to_string(), error)
             })?;
             if app.embedded {
                 boot.embedded_cache = app.root().parent().map(Into::into);
@@ -1518,7 +1518,7 @@ fn linked_registration(
 mod start_error_tests {
     use ripht_host::RuntimeError;
 
-    use super::{ServeErrorKind, linked_start_error};
+    use super::*;
 
     fn mismatch() -> RuntimeError {
         RuntimeError::ExtensionMismatch {
@@ -1567,6 +1567,29 @@ mod start_error_tests {
         }));
         assert_eq!(error.kind(), ServeErrorKind::WorkerCleanup);
         assert!(error.to_string().contains("cleanup"), "{error}");
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn children_that_cannot_start_fail_with_the_reason_s_error() {
+        use crate::extension::floor::{ChildBoot, EngineProcessError, RuntimeFloorExtension};
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("composer.json"), "{}").unwrap();
+        let app = App::discover(root.path())
+            .unwrap()
+            .children(ChildBoot::new("vendor/autoload.php", "Mail::send"));
+        let registered = crate::extension::ExtensionSet::new()
+            .add(RuntimeFloorExtension)
+            .build()
+            .unwrap();
+
+        let error = linked_registration(Some(&app), Some(&registered))
+            .err()
+            .expect("the autoload file is missing");
+
+        let source = std::error::Error::source(&error).expect("the child boot's error");
+        assert!(source.is::<EngineProcessError>(), "{source:?}");
     }
 }
 
@@ -1627,8 +1650,15 @@ mod reload {
                 .map_err(ServeError::io)?;
             registered
                 .recv()
-                .map_err(|_| watch_error("the file watcher stopped before it started"))?
-                .map_err(|error| watch_error(error.to_string()))?;
+                .map_err(|_| {
+                    ServeError::without_source(
+                        ServeErrorKind::Watch,
+                        "the file watcher stopped before it started",
+                    )
+                })?
+                .map_err(|error| {
+                    ServeError::with_source(ServeErrorKind::Watch, error.to_string(), error)
+                })?;
             let request = match workers {
                 WorkerCount::Fixed(workers) => RollRequest::default().max_unavailable(workers),
                 _ => RollRequest::default(),
@@ -1836,10 +1866,6 @@ mod reload {
         }
     }
 
-    fn watch_error(message: impl Into<String>) -> crate::Error {
-        ServeError::without_source(ServeErrorKind::Watch, message).into()
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -1850,6 +1876,18 @@ mod reload {
 
         fn changed(kind: FilesystemEventKind, path: impl Into<PathBuf>) -> FilesystemEvent {
             FilesystemEvent::new(kind, vec![path.into()])
+        }
+
+        #[test]
+        fn a_missing_directory_fails_with_the_watcher_s_error() {
+            let root = tempfile::tempdir().unwrap();
+
+            let error = Watch::start(vec!["routes".into()], root.path(), WorkerCount::Auto)
+                .err()
+                .expect("nothing to watch");
+
+            let source = std::error::Error::source(&error).expect("the watcher's error");
+            assert!(source.is::<ripht_host::watch::Error>(), "{source:?}");
         }
 
         #[test]
