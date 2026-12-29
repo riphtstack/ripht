@@ -1,4 +1,4 @@
-//! Socket type passed to [`DuplexRegistry::endpoint`](crate::extension::duplex::DuplexRegistry::endpoint)
+//! Socket type passed to [`DuplexRegistry::register`](crate::extension::duplex::DuplexRegistry::register)
 //! handlers, plus its blocking `std` and async Tokio stream wrappers.
 //!
 //! ```text
@@ -72,13 +72,14 @@ const _: () = {
     moves_into_a_task::<DuplexSocket>();
 };
 
-/// One end of a full-duplex byte channel handed to a registered Rust endpoint
-/// handler when PHP calls `ripht_duplex_open`.
+/// The raw end of a duplex channel, which a handler turns into a blocking
+/// [`DuplexStdStream`] with [`into_std`](Self::into_std) or an async
+/// [`DuplexStream`] with [`into_tokio`](Self::into_tokio).
 ///
-/// Convert it to a blocking [`DuplexStdStream`] via [`into_std`](Self::into_std)
-/// or an async [`DuplexStream`] via [`into_tokio`](Self::into_tokio). Dropping
-/// the socket closes the channel so PHP reads EOF. The socket is marked
-/// close-on-exec / non-inheritable so child processes do not inherit it.
+/// Ripht hands it to the registered Rust endpoint handler when PHP calls
+/// `ripht_duplex_open`. Dropping the socket closes the channel so PHP reads EOF.
+/// The socket is marked close-on-exec / non-inheritable so child processes do not
+/// inherit it.
 #[derive(Debug)]
 pub struct DuplexSocket(pub(super) sys::Owned);
 
@@ -131,8 +132,8 @@ impl DuplexSocket {
     }
 }
 
-/// A blocking stream (`Read` + `Write`) between a Rust handler and PHP, created by
-/// [`DuplexSocket::into_std`].
+/// The blocking stream (`Read` + `Write`) of a duplex channel, for a handler that
+/// reads and writes on its own thread; [`DuplexSocket::into_std`] creates it.
 ///
 /// Once PHP called `ripht_fd_shutdown_write` or closed its handle, reads return what
 /// is left and then `0`. After `ripht_fd_shutdown_write` PHP still reads what this
@@ -246,8 +247,8 @@ impl AsRawSocket for DuplexStdStream {
     }
 }
 
-/// Async Tokio stream (`AsyncRead` + `AsyncWrite`) created by
-/// [`DuplexSocket::into_tokio`].
+/// The async Tokio stream (`AsyncRead` + `AsyncWrite`) of a duplex channel, for a
+/// handler that runs a Tokio runtime; [`DuplexSocket::into_tokio`] creates it.
 ///
 /// `AsyncWriteExt::shutdown` half-closes the write side so PHP reads EOF while
 /// reads from PHP continue.

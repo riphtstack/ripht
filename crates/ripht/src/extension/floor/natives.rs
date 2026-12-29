@@ -1010,7 +1010,8 @@ fn duplex_open(
 }
 
 /// `ripht_offload_call(string $job, string $input): array` → `{ok: true, handle: int}`
-/// or a refusal VALUE (`unknown_job`, a socketpair reason, or `offload_queue: …`).
+/// or a refusal VALUE (`unknown_job` for a valid name no extension registered, a
+/// socketpair reason, or `offload_queue: …`).
 ///
 /// Queues the NAMED job with a copy of `$input` on the floor's thread pool and returns
 /// the reactor handle PHP parks on and reads the one reply from
