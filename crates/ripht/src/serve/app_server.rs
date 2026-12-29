@@ -712,7 +712,7 @@ impl AppServer {
                 if self.settings.traced_workers.is_some() || self.settings.trace_sample.is_some() {
                     return Err(ServeError::without_source(
                         ServeErrorKind::Pool,
-                        "traced_workers and trace_sample apply to linked workers; a PHP build's workers all start traced.",
+                        "traced_workers and trace_sample apply to linked workers; the workers of a PHP build all start traced when the app has a trace selection.",
                     )
                     .into());
                 }
