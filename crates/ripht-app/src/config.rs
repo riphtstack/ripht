@@ -36,9 +36,8 @@ pub enum ConfigKey {
     /// directory (default: `<public>/index.php`, env override:
     /// `RIPHT_APP_FRONT_CONTROLLER`).
     FrontController,
-    /// `[build] store` — directory where the project stores PHP runtime
-    /// builds (default: none, env override:
-    /// `RIPHT_BUILD_STORE`).
+    /// `[build] store` — directory holding the project's PHP builds
+    /// (default: `$RIPHT_HOME/builds`, env override: `RIPHT_BUILD_STORE`).
     BuildStore,
     /// `[php] build` — PHP build pinned by the project (default: none;
     /// overridden via `RIPHT_PHP_BUILD` in [`PhpSelection::resolve`]).
@@ -750,7 +749,7 @@ pub enum ConfigDirectory {
 /// | `[app] front_controller` | `<public>/index.php` | `RIPHT_APP_FRONT_CONTROLLER` | PHP script answering non-file requests |
 /// | `[php] build` | none | `RIPHT_PHP_BUILD` (via [`PhpSelection::resolve`]) | Pinned PHP build name or ID |
 /// | `[php.ini]` | none | — | Startup PHP INI directives (all values must be TOML strings) |
-/// | `[build] store` | none | `RIPHT_BUILD_STORE` | Directory holding project PHP runtime builds |
+/// | `[build] store` | `$RIPHT_HOME/builds` | `RIPHT_BUILD_STORE` | Directory holding the project's PHP builds |
 /// | `[serve] address` | `127.0.0.1:8747` | `RIPHT_SERVE_ADDRESS` | IP address and port to listen on; `localhost` is `127.0.0.1` |
 /// | `[serve] workers` | `1` | `RIPHT_SERVE_WORKERS` | Number of PHP workers (must be >= 1) |
 /// | `[serve] connection_idle_timeout` | `75s` | `RIPHT_SERVE_CONNECTION_IDLE_TIMEOUT` | Closes a client connection that has no active request for this duration |
@@ -914,7 +913,8 @@ impl Config {
         &self.settings.front_controller
     }
 
-    /// Returns the resolved path to the build store.
+    /// Returns the resolved path to the build store, or `None` when no layer
+    /// sets it and `ripht` uses `$RIPHT_HOME/builds`.
     ///
     /// If `[build] store` is relative, it is resolved against the directory
     /// containing the `ripht.toml` file that set it, or against the invocation
