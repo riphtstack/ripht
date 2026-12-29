@@ -112,7 +112,8 @@ fn run_check_workspace() -> DynResult<()> {
     run_minimal_consumer_matrix(&workspace)?;
     run_pure_extension_gates(&workspace)?;
     eprintln!(
-        "workspace ok: facade, app, AST, build, CLI, protocol, manifest, SAPI, worker, host, and terminal"
+        "workspace ok: {}",
+        PRODUCTION_PACKAGES.map(|(name, _)| name).join(", ")
     );
     Ok(())
 }
