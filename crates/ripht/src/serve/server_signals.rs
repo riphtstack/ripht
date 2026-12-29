@@ -105,8 +105,8 @@ pub struct ServerSignals {
     ctrl_close: tokio::signal::windows::CtrlClose,
     #[cfg(windows)]
     worker_heard_close: ripht_host::ConsoleClosing,
-    /// A terminal closes once, and both the system and a shell or a worker can
-    /// report it.
+    /// A console closes once, and both the system and a worker can report it.
+    #[cfg(windows)]
     terminal_closed: bool,
 }
 
@@ -135,7 +135,6 @@ impl ServerSignals {
             hangup_settles: None,
             terminal_looks,
             looked_closed: false,
-            terminal_closed: false,
         })
     }
 
@@ -178,7 +177,7 @@ impl ServerSignals {
                 biased;
                 _ = self.interrupt.recv() => return ServerSignal::Stop(StopSignal::Interrupt),
                 _ = self.terminate.recv() => return ServerSignal::Stop(StopSignal::Terminate),
-                _ = self.hangup.recv(), if self.hangup_settles.is_none() && !self.terminal_closed => {
+                _ = self.hangup.recv(), if self.hangup_settles.is_none() => {
                     leave_closed_terminal();
                     self.hangup_settles = Some(Instant::now() + HANGUP_SETTLES);
                 }
@@ -187,7 +186,6 @@ impl ServerSignals {
                     if !leave_closed_terminal() || !self.hangup_may_stop {
                         return ServerSignal::Reload;
                     }
-                    self.terminal_closed = true;
                     return ServerSignal::Stop(StopSignal::TerminalClosed);
                 }
                 _ = self.terminal_looks.tick(), if self.hangup_may_stop && self.hangup_settles.is_none() => {
