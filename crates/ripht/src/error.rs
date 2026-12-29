@@ -198,14 +198,10 @@ impl From<TraceError> for Error {
 impl From<CommandExecutionError> for Error {
     fn from(error: CommandExecutionError) -> Self {
         match error {
-            CommandExecutionError::Execution(SapiExecutionError::WrongThread) => {
-                Self::ConcurrentEntry
-            }
-            CommandExecutionError::Execution(SapiExecutionError::EngineRetired) => Self::Retired,
-            CommandExecutionError::Execution(SapiExecutionError::ReentrantCall) => Self::Reentrant,
-            CommandExecutionError::Execution(SapiExecutionError::Initialization(error)) => {
-                Self::Initialization(error)
-            }
+            CommandExecutionError::Execution(error) => match error.into() {
+                Self::Execution(error) => Self::Command(CommandExecutionError::Execution(error)),
+                engine => engine,
+            },
             error => Self::Command(error),
         }
     }
@@ -257,5 +253,24 @@ mod tests {
             assert_eq!(error.code(), "execution_retired", "{error:?}");
             assert!(error.to_string().contains("retired"), "{error}");
         }
+    }
+
+    #[test]
+    fn a_command_reports_an_engine_failure_as_a_request_does() {
+        let failures: [fn() -> SapiExecutionError; 5] = [
+            || SapiExecutionError::Initialization(SapiError::EngineRetired),
+            || SapiExecutionError::Initialization(SapiError::ReentrantCall),
+            || SapiExecutionError::Initialization(SapiError::NotInitialized),
+            || SapiExecutionError::Trace(TraceError::Engine(SapiError::WrongThread)),
+            || SapiExecutionError::Trace(TraceError::InvalidPattern("A".to_owned())),
+        ];
+        for failure in failures {
+            let request = Error::from(failure());
+            let command = Error::from(CommandExecutionError::Execution(failure()));
+
+            assert_eq!(command.code(), request.code(), "{command:?}");
+        }
+        let startup = CommandExecutionError::Execution(SapiExecutionError::StartupFailed);
+        assert_eq!(Error::from(startup).code(), "execution_command_failed");
     }
 }
