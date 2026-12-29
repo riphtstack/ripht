@@ -312,7 +312,7 @@ fn an_error_names_the_setting_and_where_its_value_came_from() {
     let temp = tempfile::tempdir().expect("root");
     let root = temp.path().canonicalize().expect("canonical root");
     let file = root.join("ripht.toml");
-    let named = file.display();
+    let named = dunce::simplified(&file).display();
     let in_file = |contents: &str| {
         fs::write(&file, contents).expect("config");
         let error = ConfigBuilder::new(&root, &root)
