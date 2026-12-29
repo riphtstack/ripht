@@ -532,7 +532,7 @@ fn a_script_after_a_router_has_its_whole_limit() {
     assert_armed(
         microseconds(&parsed, "before"),
         2_500_000..=3_000_000,
-        "the router's 0.8 s don't count",
+        "the router's 0.8 s do not count",
     );
 }
 

@@ -7,7 +7,7 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use crate::process::ProcessIdentity;
-use crate::process::events::{ProcessEvent, ProcessEventWait, wake_channel};
+use crate::process::events::{ProcessEvent, ProcessEventError, ProcessEventWait, wake_channel};
 
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -16,19 +16,12 @@ pub(super) fn deadline() -> Instant {
 }
 
 pub(super) fn retire_group(leader: u32, deadline: Instant) -> io::Result<()> {
-    ensure_within_budget(deadline)?;
-
     let (_wake, receiver) = wake_channel().map_err(io::Error::other)?;
     let mut observer = ProcessEventWait::observer(receiver).map_err(io::Error::other)?;
     let mut terminal = HashSet::new();
 
     loop {
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "owned cleanup budget expired",
-            ));
-        }
+        ensure_within_budget(deadline)?;
 
         let mut pending = HashSet::new();
 
@@ -39,15 +32,18 @@ pub(super) fn retire_group(leader: u32, deadline: Instant) -> io::Result<()> {
                 continue;
             }
 
-            if let Err(error) = observer.watch(process) {
-                if !process.is_current().map_err(io::Error::other)? {
-                    continue;
+            match observer.watch(process) {
+                Ok(_) => {
+                    pending.insert(process);
                 }
-
-                return Err(io::Error::other(error));
+                // Linux can still list a dead process for a moment.
+                Err(ProcessEventError::ProcessGone(_)) => {}
+                Err(error) => {
+                    if process.is_current().map_err(io::Error::other)? {
+                        return Err(io::Error::other(error));
+                    }
+                }
             }
-
-            pending.insert(process);
         }
 
         // SAFETY: the caller retains an unreaped Child created with setsid.
@@ -93,7 +89,6 @@ pub(super) fn retire_group(leader: u32, deadline: Instant) -> io::Result<()> {
         // Recheck after every observed exit set: a producer could have forked
         // between the initial census and SIGKILL. Exited identities are kept
         // until the leader is reaped, without collecting descendant statuses.
-        ensure_within_budget(deadline)?;
     }
 }
 

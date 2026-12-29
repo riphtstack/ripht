@@ -263,7 +263,7 @@ pub struct ConfigOverrides {
     /// Front controller relative to the application root (for example,
     /// `public/index.php`).
     pub front_controller: Option<PathBuf>,
-    /// Runtime build store directory (relative to the invocation directory
+    /// Build store directory (relative to the invocation directory
     /// unless absolute).
     pub build_store: Option<PathBuf>,
     /// IP address or `localhost`, with a port (for example, `"127.0.0.1:8747"`).

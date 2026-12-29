@@ -405,7 +405,7 @@ fn solve(
 /// which taffy asks the measure for, and shrinks when the room is short. A fitting child keeps at
 /// least one line (or column), so the larger children give up their room first and a one-line header
 /// never shrinks away; past that, the layout overflows and the frame's height cut marks it. No other
-/// child has a minimum, so content that doesn't fit is cut inside its box rather than pushing the box
+/// child has a minimum, so content that does not fit is cut inside its box rather than pushing the box
 /// wider.
 fn leaf_style(direction: Direction, size: Size) -> Style {
     let (grow, shrink, basis) = match size {

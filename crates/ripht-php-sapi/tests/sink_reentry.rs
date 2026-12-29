@@ -23,11 +23,11 @@ fn request(directory: &tempfile::TempDir, script: &str) -> ExecutionContext {
         .expect("a request")
 }
 
-/// Sets a time zone PHP doesn't know, whose warning runs the script's error
+/// Sets a time zone PHP does not know, whose warning runs the script's error
 /// handler.
 fn run_the_error_handler() {
     Engine::set_ini("date.timezone", "Nowhere/Land")
-        .expect_err("PHP doesn't know the time zone");
+        .expect_err("PHP does not know the time zone");
 }
 
 /// Records each call as it ends, and runs the script's error handler inside

@@ -42,7 +42,7 @@ Patterns select PHP's built-in functions as well as yours, which is how `PDO::qu
 | `PDO\*` | Nothing (`PDO` is a class, not a namespace) |
 | `Pdo\*` | Driver classes such as `Pdo\Sqlite` |
 
-Each node has the function's `name`, its `depth` in the tree, and `elapsed_ns`, the wall time including the calls under it.
+Each node has the function's `name`, its `depth` in the tree, and `elapsed_ns`, the wall time including the calls under it. Each resume of a generator counts as one entry, and closures PHP gives the same name share one entry.
 
 PHP has to start with the tracer in place, so trace before anything else runs PHP in the process. An engine started without it answers `Error::Trace(TraceError::NotRegistered)`.
 
@@ -124,7 +124,7 @@ fn main() -> ripht::Result<()> {
 greet [[String]] -> [String]
 ```
 
-Each position lists the kinds of value seen there and up to four object classes. The first eight argument positions are kept, and later arguments count toward the eighth. A function whose every call threw has empty returns. A served app with these patterns gets the same in each trace's `types`, naming each function by its index in `names`. Recording adds about 1 ns to each call, 2 ns when it passes an object.
+Each position lists the kinds of value seen there and up to four object classes. The first eight argument positions are kept, and later arguments count toward the eighth. A function whose every call threw has empty returns, and a generator records no types. A served app with these patterns gets the same in each trace's `types`, naming each function by its index in `names`. Recording adds about 1 ns to each call, 2 ns when it passes an object.
 
 ## The server's event stream
 
@@ -226,7 +226,7 @@ For `ripht serve`, `--trace` replaces any resolved `[serve.trace] include` list,
 
 ## Access logs
 
-`ripht serve` logs one `ripht::access` event (`event="request.completed"`) per finished request on stderr at `INFO`, with the query string removed from `path`. Requests that finish while the server stops are logged too. With `--trace` or `[serve.trace]`, it emits one `ripht::trace` event (`event="request.traced"`) immediately before with the same `request_id`, indenting nested calls two spaces per level and showing up to 200 calls.
+`ripht serve` logs one `ripht::access` event (`event="request.completed"`) per finished request on stderr at `INFO`, with the query string removed from `path`. Requests that finish while the server stops are logged too. A client that disconnects before receiving a response is logged with status 499 and outcome `client_closed`. With `--trace` or `[serve.trace]`, it emits one `ripht::trace` event (`event="request.traced"`) immediately before with the same `request_id`, indenting nested calls two spaces per level and showing up to 200 calls.
 
 `--log-format auto` (the default) uses compact output on a terminal and JSON otherwise. Pass `--log-level info,ripht::access=off` to hide per-request lines.
 

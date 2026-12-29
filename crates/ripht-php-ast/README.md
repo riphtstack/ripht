@@ -35,7 +35,7 @@ References are syntactic—they tell you where a name appears in code without re
 use ripht_php_ast::SourceEngine;
 
 fn main() {
-    let engine = SourceEngine::builder().build().expect("valid engine");
+    let engine = SourceEngine::builder().build();
     let source = b"<?php namespace Acme; function greet(string $name): string { return $name; }";
     let parsed = engine.parse(source, Some("greet.php"));
 
@@ -47,14 +47,14 @@ fn main() {
 
 ### Index a full PHP project directory (macOS & Linux)
 
-`ProjectIndex` walks the repository safely without following symlinks outside the root, skips `vendor/` by default, and reuses cached parses for unchanged files:
+`ProjectIndex` walks the repository without following symlinks, skips `vendor/` by default, and reuses the cached index while no file has changed (tokens are read from disk on each query):
 
 ```rust
 use std::path::Path;
 use ripht_php_ast::{DeclarationKind, DeclarationQuery, SourceEngine, VendorScope};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let engine = SourceEngine::builder().build()?;
+    let engine = SourceEngine::builder().build();
     let index = engine.index(Path::new("."), VendorScope::Exclude, None)?;
     let classes = index.query_declarations(&DeclarationQuery {
         kind: Some(DeclarationKind::Class),

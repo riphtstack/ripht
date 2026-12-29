@@ -31,6 +31,12 @@
   `ensure_host_call_payload`.
 - Added `decode_versioned_frame`, `read_versioned_frame_with_limit`, and
   `read_versioned_frame` to check `protocol` before decoding handshake frames.
+- **Breaking:** `WorkerResponseFrame::Head` carries response header values as
+  raw bytes (`Vec<(String, Vec<u8>)>`).
+- **Breaking:** `PhpDevelopmentServer::links_leave_root`,
+  `PhpDevelopmentServer::server_name`, and
+  `PhpRequestFrame::development_server` are required JSON fields on the wire (no
+  `#[serde(default)]`).
 
 ### Removed
 

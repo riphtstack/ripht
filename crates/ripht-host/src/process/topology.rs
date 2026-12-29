@@ -25,6 +25,17 @@ pub enum ProcessSignal {
     Kill,
 }
 
+#[cfg(unix)]
+impl ProcessSignal {
+    pub(super) fn native(self) -> libc::c_int {
+        match self {
+            Self::Terminate => libc::SIGTERM,
+            Self::Urgent => libc::SIGURG,
+            Self::Kill => libc::SIGKILL,
+        }
+    }
+}
+
 /// Error returned when delivering a [`ProcessSignal`] to a specific
 /// [`ProcessIdentity`] failed.
 #[derive(Debug)]
@@ -121,8 +132,11 @@ impl From<ProcessIdentityError> for ProcessTopologyError {
 ///
 /// Use `ProcessTopology` when you need to remember a worker tree and later
 /// check which members are still alive, sample resource usage, or signal every
-/// surviving member during teardown. Every lookup and signal revalidates each
-/// member's start token so a recycled PID is never signaled by mistake.
+/// surviving member during teardown. Every lookup and signal checks each
+/// member's start token first, so a PID that names another process by then is
+/// left alone. Linux and Windows hold on to the checked process while they
+/// signal it. macOS cannot: a PID recycled between the check and the signal
+/// would still be signaled.
 #[derive(Clone, Debug)]
 pub struct ProcessTopology {
     root: ProcessIdentity,
@@ -142,10 +156,23 @@ impl ProcessTopology {
         root_pid: u32,
         advertised: &BTreeSet<u32>,
     ) -> Result<Self, ProcessTopologyError> {
-        let system = process_census();
-        let owned = descendant_pids(&system, root_pid);
         let root =
             ProcessIdentity::read(root_pid)?.ok_or(ProcessTopologyError::RootMissing(root_pid))?;
+
+        Self::capture_tree(root, advertised)
+    }
+
+    fn capture_tree(
+        root: ProcessIdentity,
+        advertised: &BTreeSet<u32>,
+    ) -> Result<Self, ProcessTopologyError> {
+        let root_pid = root.pid().get();
+        let system = process_census();
+        // The census names the root by PID alone.
+        if !root.is_current()? {
+            return Err(ProcessTopologyError::RootMissing(root_pid));
+        }
+        let owned = descendant_pids(&system, root_pid);
 
         if let Some(pid) = advertised.iter().find(|pid| !owned.contains(pid)) {
             return Err(ProcessTopologyError::NotDescendant {
@@ -208,12 +235,20 @@ impl ProcessTopology {
     /// Scans the OS process table and adds any new descendants that spawned
     /// under [`Self::root`] since the previous capture.
     ///
+    /// Adds nothing once the root has exited: its PID may name another process,
+    /// whose children do not belong to this tree.
+    ///
     /// # Errors
     ///
     /// Returns [`ProcessTopologyError::Identity`] if a visible descendant's
     /// identity cannot be read.
     pub fn refresh_descendants(&mut self) -> Result<(), ProcessTopologyError> {
         let system = process_census();
+        // Checked after the census, so the PID was the root's while it ran.
+        if !self.root.is_current()? {
+            return Ok(());
+        }
+
         self.merge_descendants(&system, self.root.pid().get())
     }
 
@@ -303,36 +338,111 @@ fn process_census() -> System {
     system
 }
 
+/// Signals an exact process, which may be another program's child.
+///
+/// macOS has no handle that names a process: there its PID could be reused
+/// between the identity check and `kill`, two system calls apart. A process
+/// this program launched is signaled through the registry instead, where the
+/// unreaped child keeps its PID.
 #[cfg(unix)]
 pub(super) fn signal_exact(
     identity: ProcessIdentity,
     signal: ProcessSignal,
 ) -> Result<(), ProcessSignalError> {
-    if !identity.is_current().map_err(|error| ProcessSignalError {
+    let refused = |source| ProcessSignalError {
         identity,
         signal,
-        source: io::Error::other(error),
-    })? {
+        source,
+    };
+    let pid = identity.pid().get() as libc::pid_t;
+
+    #[cfg(target_os = "linux")]
+    let process = match HeldProcess::open(pid) {
+        Ok(process) => process,
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return Ok(()),
+        Err(error) => return Err(refused(error)),
+    };
+
+    if !identity
+        .is_current()
+        .map_err(|error| refused(io::Error::other(error)))?
+    {
         return Ok(());
     }
 
-    let native = match signal {
-        ProcessSignal::Terminate => libc::SIGTERM,
-        ProcessSignal::Urgent => libc::SIGURG,
-        ProcessSignal::Kill => libc::SIGKILL,
-    };
-    // SAFETY: the PID is coupled to a start token and revalidated in this call.
-    let result = unsafe { libc::kill(identity.pid().get() as libc::pid_t, native) };
-    let error = io::Error::last_os_error();
-    if result == 0 || error.raw_os_error() == Some(libc::ESRCH) {
-        Ok(())
-    } else {
-        Err(ProcessSignalError {
-            identity,
-            signal,
-            source: error,
-        })
+    #[cfg(target_os = "linux")]
+    let sent = process.signal(signal);
+    #[cfg(not(target_os = "linux"))]
+    let sent = signal_pid(pid, signal);
+
+    match sent {
+        Err(error) if error.raw_os_error() != Some(libc::ESRCH) => Err(refused(error)),
+        _ => Ok(()),
     }
+}
+
+/// The process a PID named when it was opened. The descriptor never names
+/// another one, so a signal sent through it cannot reach a process that took the
+/// PID.
+#[cfg(target_os = "linux")]
+struct HeldProcess {
+    pid: libc::pid_t,
+    /// `None` where the kernel (before 5.3) or a seccomp filter has no
+    /// `pidfd_open`.
+    descriptor: Option<std::os::fd::OwnedFd>,
+}
+
+#[cfg(target_os = "linux")]
+impl HeldProcess {
+    fn open(pid: libc::pid_t) -> io::Result<Self> {
+        use rustix::io::Errno;
+        use rustix::process::{Pid, PidfdFlags, pidfd_open};
+
+        let process = Pid::from_raw(pid).ok_or(Errno::SRCH)?;
+        let descriptor = match pidfd_open(process, PidfdFlags::empty()) {
+            Ok(descriptor) => Some(descriptor),
+            Err(Errno::NOSYS | Errno::PERM) => None,
+            Err(error) => return Err(error.into()),
+        };
+
+        Ok(Self { pid, descriptor })
+    }
+
+    fn signal(&self, signal: ProcessSignal) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+
+        let Some(descriptor) = &self.descriptor else {
+            return signal_pid(self.pid, signal);
+        };
+
+        // SAFETY: the descriptor is open, and a null `siginfo_t` asks for the
+        // information `kill` sends.
+        let sent = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                descriptor.as_raw_fd(),
+                signal.native(),
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        };
+
+        if sent == -1 {
+            return Err(io::Error::last_os_error());
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn signal_pid(pid: libc::pid_t, signal: ProcessSignal) -> io::Result<()> {
+    // SAFETY: `kill` takes plain integers.
+    if unsafe { libc::kill(pid, signal.native()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok(())
 }
 
 /// Ends an exact process with `TerminateProcess`, the only signal Windows can
@@ -491,6 +601,86 @@ mod tests {
         assert!(live.is_current().expect("revalidate sentinel"));
         sentinel.kill().expect("stop sentinel");
         sentinel.wait().expect("reap sentinel");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_held_process_that_ended_is_not_confused_with_the_new_owner_of_its_pid() {
+        let sleep = || {
+            std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .expect("spawn sleep")
+        };
+        let mut ended = sleep();
+        let mut new_owner = sleep();
+        let mut held = HeldProcess::open(ended.id() as libc::pid_t).expect("open the process");
+
+        ended.kill().expect("end the process");
+        ended.wait().expect("reap the process");
+        held.pid = new_owner.id() as libc::pid_t;
+
+        let signaled = held.signal(ProcessSignal::Kill);
+        let still_runs = new_owner.try_wait().expect("check the new owner").is_none();
+
+        new_owner.kill().expect("stop the new owner");
+        new_owner.wait().expect("reap the new owner");
+
+        assert_eq!(
+            signaled.expect_err("the held process ended").raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        assert!(still_runs);
+    }
+
+    #[test]
+    fn a_root_that_ends_during_the_capture_is_missing() {
+        let current = ProcessIdentity::current().expect("current identity");
+        let ended = ProcessIdentity::from_start_token(
+            current.pid().get(),
+            current.start_token().wrapping_add(1),
+        )
+        .expect("identity of an ended root");
+
+        assert!(matches!(
+            ProcessTopology::capture_tree(ended, &BTreeSet::new()),
+            Err(ProcessTopologyError::RootMissing(pid)) if pid == ended.pid().get()
+        ));
+    }
+
+    #[test]
+    fn a_refresh_ignores_the_children_of_a_process_that_took_the_roots_pid() {
+        #[cfg(unix)]
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn child");
+        // `pause` waits on its piped stdin until the child is killed.
+        #[cfg(windows)]
+        let mut child = std::process::Command::new("cmd")
+            .args(["/d", "/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn child");
+        let current = ProcessIdentity::current().expect("current identity");
+        let ended = ProcessIdentity::from_start_token(
+            current.pid().get(),
+            current.start_token().wrapping_add(1),
+        )
+        .expect("identity of an ended root");
+        let mut topology = ProcessTopology {
+            root: ended,
+            processes: BTreeMap::from([(ended.pid().get(), ended)]),
+        };
+
+        let refreshed = topology.refresh_descendants();
+
+        child.kill().expect("stop child");
+        child.wait().expect("reap child");
+        refreshed.expect("refresh an ended root");
+
+        assert!(!topology.contains_captured(child.id()));
     }
 
     /// Worker teardown kills its remembered tree while the worker's own handle
