@@ -32,8 +32,8 @@ pub enum ExtensionError {
         /// The repeated extension name.
         extension: ExtensionName,
     },
-    /// An extension declared a capability whose Cargo feature (`serve` or
-    /// `native`) is disabled in this build.
+    /// An extension declared a capability whose Cargo features (`serve`,
+    /// `native`, or both for host calls) are disabled in this build.
     #[non_exhaustive]
     CapabilityNotCompiled {
         /// The extension that declared the capability.

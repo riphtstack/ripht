@@ -1328,17 +1328,12 @@ fn dispatch_linked(app: Option<&App>) -> Result<bool> {
     };
 
     let registration = linked_registration(app, registered.as_ref())?;
+    #[cfg(feature = "native")]
     if let Some(registered) = registered
         && !registered.linked_natives().is_empty()
     {
-        #[cfg(feature = "native")]
         return extension_worker(app, registered, settings, registration, held_streams)
             .map(|()| true);
-        #[cfg(not(feature = "native"))]
-        return Err(ApplicationWorkerError::configure(io::Error::other(
-            "extensions that run in the worker need the native feature",
-        ))
-        .into());
     }
     let worker = PhpWorker::new(move |mut init: LinkedWorkerInit| {
         let php_ini = std::mem::take(&mut init.php_ini);

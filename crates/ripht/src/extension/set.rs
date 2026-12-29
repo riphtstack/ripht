@@ -417,7 +417,7 @@ fn ensure_capability_available(
         Capability::PhpNative => cfg!(feature = "native"),
         Capability::Duplex => cfg!(feature = "native"),
         Capability::Offload => cfg!(feature = "native"),
-        Capability::HostCall => cfg!(feature = "serve"),
+        Capability::HostCall => cfg!(all(feature = "serve", feature = "native")),
     };
 
     if compiled {

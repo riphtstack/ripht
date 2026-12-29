@@ -372,6 +372,22 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "native"))]
+    #[test]
+    fn host_calls_need_the_native_feature() {
+        let error = ExtensionSet::new()
+            .add(Calls("alpha", &["thumbnail"]))
+            .build()
+            .expect_err("PHP cannot make a host call");
+
+        assert!(matches!(
+            error,
+            ExtensionError::CapabilityNotCompiled { extension, capability: Capability::HostCall }
+                if extension.as_str() == "alpha"
+        ));
+    }
+
+    #[cfg(feature = "native")]
     #[test]
     fn a_name_belongs_to_the_first_extension_that_registers_it() {
         let error = ExtensionSet::new()
@@ -387,6 +403,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "native")]
     #[test]
     fn a_name_outside_the_rule_is_refused() {
         let error = ExtensionSet::new()
