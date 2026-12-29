@@ -14,6 +14,8 @@ mod native {
     use ripht_host::managed_service::{Config, Service};
     #[cfg(target_os = "linux")]
     use ripht_host::managed_service::{Phase, Stop};
+    #[cfg(target_os = "macos")]
+    use ripht_host::process::ProcessRegistryError;
     use ripht_host::process::{
         OwnedProcessRegistry, ProcessLaunchSpec, ProcessSignal, ProcessWait,
     };
@@ -230,6 +232,12 @@ mod native {
             ("a reaped leader".to_string(), leaves_a_reaped_group_alone()),
         ];
 
+        #[cfg(target_os = "macos")]
+        results.push((
+            "a refused child".to_string(),
+            leaves_no_refused_child_behind(),
+        ));
+
         for ending in Ending::ALL {
             results.push((format!("{ending:?}"), leaves_nothing_behind(*ending)));
         }
@@ -340,6 +348,32 @@ mod native {
         }
 
         std::process::exit(0);
+    }
+
+    /// macOS does not tell when a set-user-ID program such as `top` started.
+    #[cfg(target_os = "macos")]
+    fn leaves_no_refused_child_behind() -> io::Result<()> {
+        let (launched, launch) = mpsc::channel();
+
+        std::thread::spawn(move || {
+            let endless = ProcessLaunchSpec::new("/usr/bin/top")
+                .arguments(["-l", "0"])
+                .capture_output(true);
+
+            launched.send(OwnedProcessRegistry::default().launch(endless))
+        });
+
+        let refused = launch.recv_timeout(HANG_LIMIT).map_err(io::Error::other)?;
+
+        if !matches!(refused, Err(ProcessRegistryError::Spawn { .. })) {
+            return Err(io::Error::other(format!("the launch gave {refused:?}")));
+        }
+
+        // SAFETY: only asks whether this program has a child.
+        match unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } {
+            -1 => Ok(()),
+            _ => Err(io::Error::other("the refused child is left")),
+        }
     }
 
     extern "C" fn launch_at_exit() {
