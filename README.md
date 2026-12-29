@@ -400,6 +400,7 @@ Depend on `ripht`; it re-exports everything an application needs behind feature 
 | `transform` | Edits to PHP files as PHP compiles them (`App::transform`) |
 | `embed` | Unpacking an embedded PHP app at runtime (`App::embedded`, `include_app!`; macOS and Linux, included in `serve`) |
 | `build` | Packing the PHP app into your executable (`AppEmbedder`, `embed_app`), PHP build recipes, app bundles (macOS and Linux) |
+| `composer` | Composer inside your program, on the PHP it carries (`Composer::in_dir`) |
 | `full` | All public capabilities (macOS and Linux) |
 
 | Crate | Role |
@@ -409,6 +410,7 @@ Depend on `ripht`; it re-exports everything an application needs behind feature 
 | [`ripht-host`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-host) | HTTP host, worker pool, held streams, process events |
 | [`ripht-app`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-app) | Composer discovery, `ripht.toml`, layered environment variables |
 | [`ripht-php-ast`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-php-ast) | PHP source parser and reference index (no PHP required) |
+| [`ripht-composer`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-composer) | The `composer.phar` that Ripht carries |
 | [`ripht-cli`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-cli) | The `ripht` and drop-in `php` commands |
 | [`ripht-console`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-console) · [`ripht-terminal`](https://github.com/riphtstack/ripht/tree/main/crates/ripht-terminal) | Terminal rendering, prompts, and raw input |
 
@@ -421,4 +423,4 @@ Internal bridge and build crates are mapped in [How Ripht works →](https://git
 - **Targets:** Release builds ship for macOS and Linux (glibc) on arm64 and x86_64, and Windows x86_64 (`ripht app`, `build`, `builds`, `add`, `remove`, `clean`, and `spc` are macOS/Linux only).
 - **Requirements:** Rust 1.96+ to build. Non-thread-safe PHP at or above `8.4.29`, `8.5.14`, or `8.6.1` on its branch.
 - **Status & limits:** Pre-1.0 beta—public APIs may change. WebSockets, automatic TLS certificate management, and hot-reloading Rust code aren't built yet ([Limits →](https://github.com/riphtstack/ripht/blob/main/docs/limits.md)).
-- **License:** `ripht` and `ripht-host` are `MIT AND PHP-3.01`. `ripht-php-sapi` is `MIT AND PostgreSQL AND PHP-3.01` ([vendored `ps_title.c`](https://github.com/riphtstack/ripht/blob/main/crates/ripht-php-sapi/csrc/vendor/php-8.5/ps_title.c)). See [LICENSE](https://github.com/riphtstack/ripht/blob/main/LICENSE) and [LICENSE-PHP](https://github.com/riphtstack/ripht/blob/main/LICENSE-PHP).
+- **License:** `ripht` and `ripht-host` are `MIT AND PHP-3.01`. `ripht-php-sapi` is `MIT AND PostgreSQL AND PHP-3.01` ([vendored `ps_title.c`](https://github.com/riphtstack/ripht/blob/main/crates/ripht-php-sapi/csrc/vendor/php-8.5/ps_title.c)). `ripht-composer` is `MIT AND BSD-3-Clause AND MPL-2.0`: ship its [LICENSES.txt](https://github.com/riphtstack/ripht/blob/main/crates/ripht-composer/LICENSES.txt) with a program that uses the `composer` feature. See [LICENSE](https://github.com/riphtstack/ripht/blob/main/LICENSE) and [LICENSE-PHP](https://github.com/riphtstack/ripht/blob/main/LICENSE-PHP).

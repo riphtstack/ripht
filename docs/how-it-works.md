@@ -36,6 +36,7 @@ The runtime floor is Ripht's set of low-level `ripht_*` PHP functions, registere
 | `ripht-php-protocol` | the wire format between the host and its workers |
 | `ripht-app` | Composer discovery, `ripht.toml`, environment variables |
 | `ripht-php-ast` | the source index |
+| `ripht-composer` | the `composer.phar` that Ripht carries |
 | `ripht-build` | PHP build recipes, the build store, static-php-cli |
 | `ripht-runtime-manifest` | runtime identity and the static-link contract for PHP builds |
 | `ripht-cli` | the `ripht` command |
