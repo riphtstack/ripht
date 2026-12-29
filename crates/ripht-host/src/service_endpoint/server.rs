@@ -1,8 +1,8 @@
 //! Loopback TCP server for a single managed-service run.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,6 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::Instant;
 
 use crate::managed_service::{Control, ControlError};
 use crate::process::{ProcessIdentity, ProcessIdentityError};
@@ -23,6 +24,10 @@ use super::protocol::{
 };
 
 const DEFAULT_IO_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// How long the endpoint waits before it accepts again after a failure that
+/// would repeat at once, such as having no file descriptor left.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 
 /// Connection, queue, and timeout limits for one [`Endpoint`].
 ///
@@ -393,6 +398,8 @@ async fn run_endpoint(
     let connection_permits = Arc::new(Semaphore::new(config.connection_limit.get()));
     let observer_permits = Arc::new(Semaphore::new(config.observer_limit.get()));
     let mut connections = JoinSet::new();
+    let mut accept_at = Instant::now();
+    let mut logged = HashSet::new();
 
     loop {
         tokio::select! {
@@ -402,10 +409,29 @@ async fn run_endpoint(
                     break;
                 }
             }
-            accepted = listener.accept() => {
-                let Ok((stream, peer)) = accepted else {
-                    break;
+            accepted = accept_after(&listener, accept_at) => {
+                let (stream, peer) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        if logged.insert(error.raw_os_error()) {
+                            tracing::warn!(
+                                target: "ripht::service",
+                                event = "service.accept_failed",
+                                %run_id,
+                                %error,
+                                "the managed-service endpoint could not accept a connection and keeps trying",
+                            );
+                        }
+                        if !is_lost_connection(&error) {
+                            accept_at = Instant::now() + ACCEPT_PAUSE;
+                        }
+
+                        continue;
+                    }
                 };
+
+                logged.clear();
+
                 if !peer.ip().is_loopback() {
                     continue;
                 }
@@ -433,6 +459,26 @@ async fn run_endpoint(
     drop(inbound_tx);
     while connections.join_next().await.is_some() {}
     let _ = dispatcher.await;
+}
+
+async fn accept_after(
+    listener: &TcpListener,
+    start: Instant,
+) -> std::io::Result<(TcpStream, SocketAddr)> {
+    tokio::time::sleep_until(start).await;
+
+    listener.accept().await
+}
+
+/// Whether `error` is about the one connection that was being accepted, so the
+/// next `accept` is unaffected.
+fn is_lost_connection(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionReset
+    )
 }
 
 async fn handle_connection(mut stream: TcpStream, context: ConnectionContext) {
@@ -476,8 +522,14 @@ async fn handle_connection(mut stream: TcpStream, context: ConnectionContext) {
         let response = wait_for_revision(controller, request, revision);
         tokio::pin!(response);
         let response = tokio::select! {
+            // A client that has only closed its sending side still gets an
+            // answer that is ready.
+            biased;
             response = &mut response => response,
             _ = shutdown.changed() => return,
+            // An observer sends nothing while it waits: this is its socket
+            // closing.
+            _ = stream.read_u8() => return,
         };
         let _ = tokio::time::timeout(io_timeout, write_response(&mut stream, &response)).await;
         return;
