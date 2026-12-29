@@ -376,35 +376,26 @@ fn prepare_only() -> ExitCode {
 }
 
 fn a_program_that_does_not_run_as_php_is_refused(composer: &Composer) -> Outcome {
-    let php = || composer.php();
     let without_environment = || {
-        let mut php = php();
+        let mut php = composer.php();
         php.env_clear();
         php
     };
-    let mut started = vec![
-        ("php", php()),
+    let mut wrapped = Command::new(env::current_exe()?);
+    wrapped.args(composer.php().get_args());
+
+    for (name, mut program) in [
+        ("php", composer.php()),
         ("no environment", without_environment()),
-        ("a wrapper", {
-            let mut program = Command::new(env::current_exe()?);
-            program.args(php().get_args());
-            program
-        }),
-    ];
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-
-        for (name, mut php) in [
-            ("another name", php()),
-            ("another name, no environment", without_environment()),
-        ] {
-            php.arg0("cedar");
-            started.push((name, php));
-        }
-    }
-
-    for (name, mut program) in started {
+        ("a wrapper", wrapped),
+        #[cfg(unix)]
+        ("another name", renamed(composer.php())),
+        #[cfg(unix)]
+        (
+            "another name, no environment",
+            renamed(without_environment()),
+        ),
+    ] {
         let output = program.arg(PREPARE_ONLY).output()?;
 
         assert_eq!(output.status.code(), Some(3), "{name}: {output:?}");
@@ -416,6 +407,14 @@ fn a_program_that_does_not_run_as_php_is_refused(composer: &Composer) -> Outcome
         );
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn renamed(mut php: Command) -> Command {
+    use std::os::unix::process::CommandExt;
+
+    php.arg0("cedar");
+    php
 }
 
 fn a_script_can_start_this_program(composer: &Composer) -> Outcome {
