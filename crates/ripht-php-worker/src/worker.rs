@@ -133,13 +133,13 @@ impl WorkerEngine {
 #[derive(Debug, Error)]
 pub enum WorkerError {
     /// Installing shutdown signal or console handlers failed.
-    #[error("installing worker shutdown signal handlers")]
+    #[error("installing worker shutdown signal handlers: {0}")]
     ShutdownSignals(#[source] io::Error),
     /// Reading the init frame failed, or it carried something unreadable.
-    #[error("reading the worker init frame")]
+    #[error("reading the worker init frame: {0}")]
     Init(#[source] ProtocolError),
     /// Announcing readiness failed.
-    #[error("announcing worker readiness")]
+    #[error("announcing worker readiness: {0}")]
     Ready(#[source] ProtocolError),
     /// The stream ended before the init frame.
     #[error("worker input ended before the init frame")]
@@ -169,16 +169,16 @@ pub enum WorkerError {
     #[error("worker bootstrap failed: {0}")]
     Bootstrap(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// Reading a request, or releasing it after execution, failed.
-    #[error("reading or completing a request")]
+    #[error("reading or completing a request: {0}")]
     Input(#[source] crate::worker_input::WorkerInputError),
     /// The input reader did not shut down cleanly.
-    #[error("shutting down the request reader")]
+    #[error("shutting down the request reader: {0}")]
     ReaderShutdown(#[source] crate::worker_input::WorkerInputError),
     /// Emitting or completing a response failed.
-    #[error("emitting or completing a response")]
+    #[error("emitting or completing a response: {0}")]
     Response(#[from] crate::worker_response::WorkerResponseError),
     /// PHP execution failed outright, as distinct from returning an error page.
-    #[error("PHP execution failed")]
+    #[error("PHP execution failed: {0}")]
     Execution(#[source] ripht_php_sapi::ExecutionError),
     /// The response to an unmappable request could not be sent.
     ///
@@ -203,7 +203,7 @@ pub enum WorkerError {
     #[error("the after-request hook panicked: {0}")]
     AfterRequestPanic(String),
     /// Opening the consumer's execution scope failed before PHP entered.
-    #[error("opening the request execution scope")]
+    #[error("opening the request execution scope: {0}")]
     RequestScope(#[source] Box<dyn StdError + Send + Sync>),
     /// The consumer's execution-scope factory panicked before PHP entered.
     #[error("the request execution-scope factory panicked: {0}")]
@@ -1167,6 +1167,38 @@ mod tests {
             run_after_request(Some(&panicking_hook)),
             Err(WorkerError::AfterRequestPanic(message)) if message == "reset failed"
         ));
+    }
+
+    /// A worker that ends logs its error alone, so the error has to name what
+    /// caused it.
+    #[test]
+    fn a_worker_error_names_its_cause() {
+        let too_large = || ProtocolError::FrameTooLarge {
+            length: 9,
+            limit: 8,
+        };
+        let refused = || io::Error::other("refused");
+
+        for error in [
+            WorkerError::ShutdownSignals(refused()),
+            WorkerError::Init(too_large()),
+            WorkerError::Ready(too_large()),
+            WorkerError::ProtocolStream(refused()),
+            WorkerError::RequestStream(refused()),
+            WorkerError::Bootstrap(refused().into()),
+            WorkerError::Input(too_large().into()),
+            WorkerError::ReaderShutdown(too_large().into()),
+            WorkerError::Response(too_large().into()),
+            WorkerError::Execution(ripht_php_sapi::ExecutionError::StartupFailed),
+            WorkerError::RequestScope(refused().into()),
+        ] {
+            let cause = error.source().expect("a cause").to_string();
+
+            assert!(
+                error.to_string().ends_with(&format!(": {cause}")),
+                "{error}"
+            );
+        }
     }
 
     /// A worker of another version has to start, because only its handshake
