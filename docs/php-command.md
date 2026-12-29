@@ -84,7 +84,7 @@ Run the parent script with the entry class and method:
 ripht run --child-entry 'App\ChildTask::run' parent.php
 ```
 
-Inside the child, `RIPHT_CHILD_HANDLE` holds the handle for talking back to the parent. In the parent, `ripht_process_run` returns the `handle` to write the task to and read the answer from, and the `pid` that `ripht_process_reap` waits for.
+Inside the child, `RIPHT_CHILD_HANDLE` holds the handle for talking back to the parent. In the parent, `ripht_process_run` returns the `handle` to write the task to and read the child's result from, and the `pid` that `ripht_process_reap` waits for.
 
 PHP children start in the app's root; under `ripht run`, in the directory you ran the command from. `ripht run` sets no limit on PHP children. `ripht serve` and `ripht run -S` allow 8 per worker, and past that `ripht_process_run` returns `child_capacity`. On Windows, a PHP child ends when the process that started it ends. Programs the child started keep running under `ripht run` and end with the worker under `ripht serve`.
 

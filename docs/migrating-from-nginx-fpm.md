@@ -14,7 +14,7 @@ A typical PHP deployment is two programs, their configs and a socket: nginx for 
 | `pm.max_requests = 500` | `.max_requests(500)`, the default |
 | `request_terminate_timeout = 30s` | `.request_timeout(Duration::from_secs(30))`, the default ([what the client gets](serving.md#what-each-setting-does)) |
 | `listen.backlog` | `.queue(n)`, default 64; a request that finds it full gets `503` |
-| `client_max_body_size` | `.request_body_limit(n)`, 128 MiB by default; `.request_body_budget(n)` limits what all uploads take together |
+| `client_max_body_size` | `.request_body_limit(n)`, 128 MiB by default and at most; `.request_body_budget(n)` limits what all uploads take together |
 | `client_body_timeout` | `.request_body_timeout(d)`, 60 s by default |
 | `keepalive_timeout 75s`, `client_header_timeout` | `.connection_idle_timeout(d)`, 75 s by default |
 | `send_timeout 60s` | `.write_timeout(d)`, 60 s by default |
@@ -48,7 +48,7 @@ When the client of a streamed response (`Content-Type: text/event-stream`) disco
 
 ## On a public server
 
-Ripht's listener speaks HTTP/1.1, and HTTP/2 to a client that opens with it, without TLS. In production, keep a TLS-terminating proxy in front of it, such as Caddy, nginx or your load balancer, or give the server an `Acceptor` that terminates TLS itself ([Your own listener](serving.md#your-own-listener)). Behind a proxy, PHP sees the proxy as the client until you name it in `[serve.trusted_proxies]` or `.trusted_proxies(p)`; then `REMOTE_ADDR`, `HTTPS`, `HTTP_HOST` and `SERVER_PORT` describe the original client. Name only the proxy's own addresses and only headers it sets itself, and let only the proxy reach Ripht's port:
+Ripht's listener speaks HTTP/1.1, and HTTP/2 to a client that opens with it, without TLS. In production, keep a TLS-terminating proxy in front of it, such as Caddy, nginx or your load balancer, or give the server an `Acceptor` that terminates TLS itself ([Your own listener](serving.md#your-own-listener)). Behind a proxy, PHP sees the proxy as the client until you name it in `[serve.trusted_proxies]` or `.trusted_proxies(p)`; then `REMOTE_ADDR`, `HTTPS`, `HTTP_HOST` and `SERVER_PORT` describe the original client. If you name `X-Forwarded-Port`, name `X-Forwarded-Proto` too: `HTTP_HOST` leaves out port 443 only when PHP sees HTTPS. Name only the proxy's own addresses and only headers it sets itself, and let only the proxy reach Ripht's port:
 
 ```text
 browser -> HTTPS -> proxy (TLS, HTTP/2) -> HTTP -> hello-host :8747 -> 4 PHP workers

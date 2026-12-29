@@ -6,7 +6,7 @@
 
 **Parse PHP files and index entire codebases from Rust with no PHP installed—powered by [Mago](https://github.com/carthage-software/mago)'s parser.**
 
-Ideal for linters, codemods, dependency maps, docs generators, and CI checks that need fast, typed answers about PHP source without booting PHP.
+Ideal for linters, codemods, dependency maps, docs generators, and CI checks that need fast, typed facts about PHP source without booting PHP.
 
 > Most applications depend on [`ripht`](https://github.com/riphtstack/ripht) (`ast` feature, enabled by default). Use `ripht-php-ast` directly for standalone static-analysis tools. Pre-1.0 beta.
 

@@ -1,10 +1,10 @@
 # Extending the server
 
-Your server is a Rust program, so it can do things a PHP server can't: answer some routes in Rust on the same listener, run Rust jobs that PHP hands work to, and open byte channels between PHP and Rust code. These come as extensions, registered on the `App` with `App::extensions`. Routes need the `serve` feature; jobs and channels also need `native`.
+Your server is a Rust program, so it can do things a PHP server can't: handle some routes in Rust on the same listener, run Rust jobs that PHP hands work to, and open byte channels between PHP and Rust code. These come as extensions, registered on the `App` with `App::extensions`. Routes need the `serve` feature; jobs and channels also need `native`.
 
 ## Rust routes beside PHP
 
-An extension that declares `Capability::Host` mounts an axum `Router` under a path prefix. Requests under the prefix go to Rust; everything else still goes to PHP. This server answers `/healthz` in Rust:
+An extension that declares `Capability::Host` mounts an axum `Router` under a path prefix. Requests under the prefix go to Rust; everything else still goes to PHP. This server handles `/healthz` in Rust:
 
 ```rust,no_run
 use ripht::App;
@@ -68,11 +68,11 @@ fn main() -> ripht::Result<()> {
 
 A layer added here wraps PHP's responses too. If the function panics, `run()` returns the panic's message as an error before anything binds or starts, unless the build sets `panic = "abort"`.
 
-A Rust route decides itself how long it waits for a request body; put a limit around reading it, such as `tokio::time::timeout`, where a slow client must not hold it. `CONNECT` to PHP or a file answers `405`; only a Rust route can accept it, such as a WebSocket over HTTP/2.
+A Rust route decides itself how long it waits for a request body; put a limit around reading it, such as `tokio::time::timeout`, where a slow client must not hold it. `request_body_limit` does not cover Rust routes. `CONNECT` to PHP or a file returns `405`; only a Rust route can accept it, such as a WebSocket over HTTP/2.
 
 ## PHP inside another server
 
-When another Rust server already owns the listener, `App::pool()` starts the PHP workers without one, and `service()` is a Tower service that answers with PHP. This program serves `/api/health` from axum and everything else from the `hello` app. It needs axum and Tokio:
+When another Rust server already owns the listener, `App::pool()` starts the PHP workers without one, and `service()` is a Tower service that runs PHP for each request. This program serves `/api/health` from axum and everything else from the `hello` app. It needs axum and Tokio:
 
 ```sh
 cargo add axum
@@ -124,9 +124,9 @@ ok
 {"hello":"Rust"}
 ```
 
-- `fallback_for` sends PHP every request the Rust routes don't answer, including a method a Rust path doesn't take: a `POST /api/health` reaches PHP rather than a 405. It only knows the routes added before it, so call it after the last `.route`.
+- `fallback_for` sends PHP every request the Rust routes don't take, including a method a Rust path doesn't take: a `POST /api/health` reaches PHP rather than a 405. It only knows the routes added before it, so call it after the last `.route`.
 - `into_make_service_with_connect_info::<Connection>()` gives PHP the client's `REMOTE_ADDR` and the `SERVER_PORT`; without it, every PHP request fails with a server error.
-- Shutdown happens in two steps. Ask the pool to drain inside axum's shutdown future, so requests in flight finish while axum stops accepting; then `wait()` returns once every worker has exited. Dropping the pool instead stops its workers at once, and the service answers 503 from then on.
+- Shutdown happens in two steps. Ask the pool to drain inside axum's shutdown future, so requests in flight finish while axum stops accepting; then `wait()` returns once every worker has exited. Dropping the pool instead stops its workers at once, and the service returns 503 from then on.
 
 ## Rust jobs and byte channels for PHP
 
@@ -332,7 +332,7 @@ A call that fails throws `\RuntimeException`. Its message starts with the reason
 | 10 | `host_abort` | the server stopped the request |
 | 11 | `shutting_down` | the server is stopping |
 | 12 | `busy` | this request already has a call waiting |
-| 13 | `no_port` | this PHP runs outside a served worker, so no server can answer |
+| 13 | `no_port` | this PHP runs outside a served worker, so there is no server to call |
 
 A worker built without the extension is refused at startup, the way any [extension mismatch](#every-worker-builds-the-same-set) is. `send()` and `output()` refuse an app with extensions (`RequestError::ExtensionsNeedServe`), so host calls only run in a served app.
 
