@@ -507,6 +507,17 @@ impl From<ProcessIdentityError> for ProcessRegistryError {
 /// A process that has left its group, with `setsid` for example, outlives this
 /// program however it ends.
 ///
+/// # Limits
+///
+/// - **Linux:** a child launched from any thread but the main one keeps one more
+///   thread of this program running until that child exits. A PHP worker starts
+///   only in a program with a single thread, so launch from the main thread
+///   before that.
+/// - **macOS** does not tell when a set-user-ID program such as `/bin/ps`
+///   started, so launching one ends it and returns
+///   [`ProcessRegistryError::Spawn`]: "could not start /bin/ps: could not
+///   inspect process: Operation not permitted".
+///
 /// # Example
 ///
 /// ```rust,no_run
