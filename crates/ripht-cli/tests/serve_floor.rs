@@ -974,6 +974,21 @@ fn serve_reloads_after_a_start_that_sighup_interrupted() {
     assert_eq!(server.logged("server.workers_rolled")["replaced"], 1);
 }
 
+/// The warning about the unknown variable comes before the check of the PHP build.
+#[test]
+fn serve_reloads_after_a_sighup_during_its_build_check() {
+    let fixture = Fixture::new();
+    let mut serve = Server::command(&fixture, &["--workers", "1"]);
+    serve.env("RIPHT_SERVE_WORKER", "4");
+    let mut server = Server::spawn(serve);
+    server.logged("server.variable_unknown");
+
+    assert_eq!(server.signal(false, libc::SIGHUP), 0);
+    server.address = listening_address(&server.stderr);
+
+    assert_eq!(server.logged("server.workers_rolled")["replaced"], 1);
+}
+
 /// A reload asked for before the workers start follows once they have.
 #[test]
 fn serve_reloads_after_a_sighup_during_its_composer_check() {

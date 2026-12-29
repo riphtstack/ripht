@@ -151,6 +151,26 @@ fn run_serve(
     build: Option<&LeasedBuild>,
 ) -> Result<Option<SignalStop>, Box<Problem>> {
     let started = Instant::now();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| {
+            Box::new(Problem::io(
+                CliProblemCode::ServeStartFailed,
+                "Ripht couldn't start the web server.",
+                &error,
+            ))
+        })?;
+    // Until this listens, a `SIGHUP` ends the start instead of asking for a reload.
+    let mut signals = runtime
+        .block_on(async { ServerSignals::listen() })
+        .map_err(|error| {
+            Box::new(Problem::io(
+                CliProblemCode::ServeStartFailed,
+                "Ripht couldn't listen for shutdown signals.",
+                &error,
+            ))
+        })?;
     let app = args
         .app
         .canonicalize()
@@ -184,25 +204,6 @@ fn run_serve(
         bundle.metadata().php_version()
     );
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| {
-            Box::new(Problem::io(
-                CliProblemCode::ServeStartFailed,
-                "Ripht couldn't start the web server.",
-                &error,
-            ))
-        })?;
-    let mut signals = runtime
-        .block_on(async { ServerSignals::listen() })
-        .map_err(|error| {
-            Box::new(Problem::io(
-                CliProblemCode::ServeStartFailed,
-                "Ripht couldn't listen for shutdown signals.",
-                &error,
-            ))
-        })?;
     let mut reload_once_started = false;
     let composer = match runtime.block_on(composer::check(
         &app,
