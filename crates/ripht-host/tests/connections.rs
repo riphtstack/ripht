@@ -1201,6 +1201,144 @@ async fn a_graceful_stop_answers_every_request_that_began() {
     );
 }
 
+/// A client that asks for `path` over HTTP/2 with room for all of it, on a
+/// socket that holds little.
+async fn http2_download(server: &RunningServer, path: &str) -> TcpStream {
+    const ROOM: [u8; 4] = (16_u32 * 1024 * 1024).to_be_bytes();
+
+    let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+
+    socket.set_recv_buffer_size(64 * 1024).expect("buffer size");
+
+    let mut client = socket
+        .connect(server.local_address())
+        .await
+        .expect("connect");
+    let start = [
+        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec(),
+        frame(0x4, 0, 0, &[&[0, 4], &ROOM[..]].concat()),
+        frame(0x8, 0, 0, &ROOM),
+        http2_get(path),
+    ];
+
+    client.write_all(&start.concat()).await.expect("request");
+    client.readable().await.expect("the first bytes");
+    client
+}
+
+/// Reads until the server ends the connection, with a `pause` and room for more
+/// after every 64 KiB. Returns the length of the first stream's body and whether
+/// its end arrived.
+async fn read_http2(client: &mut TcpStream, pause: Duration) -> (u64, bool) {
+    const DATA: u8 = 0x0;
+    const PING: u8 = 0x6;
+    const WINDOW_UPDATE: u8 = 0x8;
+    const END_STREAM_OR_ACK: u8 = 0x1;
+
+    let mut received = 0;
+    let mut ended = false;
+    let mut unreleased = 0_u32;
+    let mut head = [0; 9];
+
+    while client.read_exact(&mut head).await.is_ok() {
+        let [_, high, low, kind, flags, .., stream] = head;
+        let mut payload = vec![0; usize::from(u16::from_be_bytes([high, low]))];
+
+        if client.read_exact(&mut payload).await.is_err() {
+            break;
+        }
+        // The server may be gone by the time it is answered.
+        if kind == PING && flags & END_STREAM_OR_ACK == 0 {
+            let _ = client
+                .write_all(&frame(PING, END_STREAM_OR_ACK, 0, &payload))
+                .await;
+        }
+        if kind != DATA {
+            continue;
+        }
+        if stream == 1 {
+            received += payload.len() as u64;
+            ended |= flags & END_STREAM_OR_ACK != 0;
+        }
+
+        unreleased += payload.len() as u32;
+
+        if unreleased >= 64 * 1024 {
+            tokio::time::sleep(pause).await;
+
+            let _ = client
+                .write_all(&frame(WINDOW_UPDATE, 0, 0, &unreleased.to_be_bytes()))
+                .await;
+
+            unreleased = 0;
+        }
+    }
+
+    (received, ended)
+}
+
+/// The server is done with the answer while the end of it still waits in the
+/// system's buffers, and the client goes on sending as it reads.
+#[tokio::test]
+async fn a_graceful_stop_sends_the_end_of_an_http2_answer() {
+    let temp = TempDir::new().expect("tempdir");
+
+    let download = async |beside_events: bool, pause: Duration| {
+        let server = server(&temp).start().await.expect("server");
+        let mut client = http2_download(&server, "/large.bin").await;
+
+        if beside_events {
+            let mut events = http2_get("/events");
+
+            events[8] = 3;
+            client.write_all(&events).await.expect("second request");
+            tokio::time::sleep(IDLE / 4).await;
+        }
+
+        let (stopped, answer) = tokio::join!(server.shutdown(drain()), async {
+            let answer = read_http2(&mut client, pause).await;
+
+            drop(client);
+            answer
+        });
+
+        stopped.expect("shutdown");
+        assert_eq!(answer, (LARGE, true), "beside events: {beside_events}");
+    };
+
+    tokio::join!(
+        download(false, Duration::from_millis(5)),
+        download(true, Duration::from_millis(40)),
+    );
+}
+
+#[tokio::test]
+async fn a_connection_whose_client_does_not_close_it_gives_its_place_back() {
+    let temp = TempDir::new().expect("tempdir");
+    let server = server(&temp)
+        .max_connections(places(1))
+        .start()
+        .await
+        .expect("server");
+    let mut client = http2_download(&server, "/asset.txt").await;
+    let mut next = connect(&server).await;
+    let started = Instant::now();
+
+    let (answer, _) = tokio::join!(
+        read_http2(&mut client, Duration::ZERO),
+        exchange(&mut next, "/asset.txt"),
+    );
+
+    assert_eq!(answer, (6, true));
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "the next client waited {:?}",
+        started.elapsed()
+    );
+
+    stop(server).await;
+}
+
 #[tokio::test]
 async fn a_graceful_stop_reads_the_request_of_a_new_connection() {
     let temp = TempDir::new().expect("tempdir");

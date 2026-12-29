@@ -32,7 +32,7 @@ const GOODBYE: Duration = Duration::from_secs(1);
 
 /// How long the end of an answer may take to reach an HTTP/2 client that opens
 /// its window no further, once the connection is closing.
-const LAST_BYTES: Duration = Duration::from_secs(5);
+pub(super) const LAST_BYTES: Duration = Duration::from_secs(5);
 
 /// Shared by a connection's task, its transport and its requests.
 pub(super) struct Activity {
@@ -135,6 +135,13 @@ impl Activity {
     /// The server ends the connection whether or not requests are open on it.
     pub(super) fn cut_off(&self) {
         self.closed_by_server.set();
+    }
+
+    /// When the last request of an HTTP/2 connection moved on or ended.
+    pub(super) fn http2_answered_at(&self) -> Option<Instant> {
+        let state = self.lock();
+
+        (state.version == Some(Version::HTTP_2)).then_some(state.active_at)
     }
 
     /// Completes when another task calls [`Self::close`].
