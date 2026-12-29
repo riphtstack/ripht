@@ -25,8 +25,8 @@
 //! # Startup order
 //!
 //! The same binary plays three roles: the CLI frontend, a pool worker for
-//! `ripht serve` / `ripht doctor` / `php -S`, and a forked PHP child started by
-//! `ripht_process_run`. Before parsing normal CLI flags, `main` keeps forked
+//! `ripht serve` / `ripht doctor` / `php -S`, and a PHP child started by
+//! `ripht_process_run`. Before parsing normal CLI flags, `main` keeps PHP
 //! children and workers out of CLI parsing: on macOS and Linux it
 //! short-circuits `doctor --cargo`, resolves the selected PHP build via
 //! [`handoff::enter`], handles early `spc` and `build` commands, and enters
@@ -410,7 +410,7 @@ impl Error for JsonAlreadyRendered {}
 /// 2. Runs [`handoff::enter`] to `exec` into the selected PHP build's worker
 ///    binary while the process is still single-threaded.
 /// 3. Passes `ripht spc` and `ripht build` through before starting the engine.
-/// 4. Calls [`EngineProcess::enter`], which immediately boots forked children
+/// 4. Calls [`EngineProcess::enter`], which immediately boots PHP children
 ///    spawned by `ripht_process_run` without reaching CLI parsing.
 /// 5. Enters [`serve_as_worker`] when launched as a host worker process.
 ///
@@ -589,8 +589,8 @@ fn preflight_failed(arguments: &[std::ffi::OsString], problem: Problem) -> ExitC
 /// Children that `ripht_process_run` starts load the Composer autoload file that
 /// the development server names, or the one of the application root, where the
 /// host starts every other worker.
-/// Mints a per-worker ephemeral [`FingerprintSecret`] inherited by forked
-/// children out of band.
+/// Mints a per-worker ephemeral [`FingerprintSecret`] that its
+/// PHP children get out of band.
 fn serve_as_worker(
     process: &EngineProcess,
     php_binary: Option<&std::path::Path>,

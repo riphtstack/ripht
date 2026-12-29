@@ -3,7 +3,7 @@
 declare(strict_types=1);
 
 /**
- * Reads and writes the length-prefixed frames of a duplex or a fork child's handle, through the
+ * Reads and writes the length-prefixed frames of a duplex or a PHP child's handle, through the
  * `ripht_*` natives only.
  */
 function writeFrame(int $handle, string $body): bool

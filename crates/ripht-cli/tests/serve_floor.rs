@@ -1,8 +1,8 @@
 //! `ripht serve` and `ripht doctor` with `ripht` itself as the runtime's worker.
 //!
-//! The runtime bundle's worker artifact is a copy of the `ripht` binary, so a
+//! The PHP build's worker is a copy of the `ripht` binary, so a
 //! worker start re-enters `ripht`'s `main` with the worker token and no
-//! arguments, and a `ripht_process_run` inside a request re-executes it as a fork
+//! arguments, and a `ripht_process_run` inside a request re-executes it as a PHP
 //! child. The application is Composer-shaped without Composer: a `composer.json`,
 //! a `composer.lock`, a hand-written `vendor/autoload.php` whose fake
 //! `TestChild\Entry` answers one init frame, and an executable that
@@ -42,7 +42,7 @@ use support::{
 /// How long `ripht serve` may take to report its listener, worker start included.
 const READY_BOUND: Duration = Duration::from_secs(60);
 
-/// How long one HTTP exchange may take, a fork round trip included.
+/// How long one HTTP exchange may take, a child's round trip included.
 const REQUEST_BOUND: Duration = Duration::from_secs(20);
 
 /// How long `ripht serve` may take to exit after SIGTERM, or `ripht doctor` to finish.
@@ -53,11 +53,11 @@ const WORKER_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 const FRAMES: &str = include_str!("fixtures/frames.php");
 
-const FAKE_AUTOLOAD: &str = include_str!("fixtures/run_fork/autoload.php");
+const FAKE_AUTOLOAD: &str = include_str!("fixtures/children/autoload.php");
 
-const FORK_ROUND_TRIP: &str = include_str!("fixtures/run_fork/fork_round_trip.php");
+const ROUND_TRIP: &str = include_str!("fixtures/children/round_trip.php");
 
-/// The front controller: `?case=fork` runs one fork round trip; `?case=child`
+/// The front controller: `?case=round_trip` runs one child's round trip; `?case=child`
 /// runs [`CHILD_REPORT`]; otherwise it reports a floor handle of its own and,
 /// given `?handle=N`, what writing to a handle id an earlier request held
 /// answered.
@@ -69,8 +69,8 @@ const FRONT_CONTROLLER: &str = r#"<?php
 
 declare(strict_types=1);
 
-if (($_GET['case'] ?? '') === 'fork') {
-    require __DIR__ . '/fork_round_trip.php';
+if (($_GET['case'] ?? '') === 'round_trip') {
+    require __DIR__ . '/round_trip.php';
 
     return;
 }
@@ -152,7 +152,7 @@ impl Fixture {
         Self::recording(PHP_VERSION)
     }
 
-    /// A fixture whose runtime bundle records `php_version`.
+    /// A fixture whose PHP build records `php_version`.
     fn recording(php_version: &str) -> Self {
         Self::with_worker(Path::new(env!("CARGO_BIN_EXE_ripht")), php_version)
     }
@@ -176,7 +176,7 @@ impl Fixture {
         for (name, script) in [
             ("index.php", FRONT_CONTROLLER),
             ("child_report.php", CHILD_REPORT),
-            ("fork_round_trip.php", FORK_ROUND_TRIP),
+            ("round_trip.php", ROUND_TRIP),
             ("frames.php", FRAMES),
         ] {
             let path = app.join("public").join(name);
@@ -947,9 +947,9 @@ fn serve_runs_floor_natives_in_a_ripht_worker() {
         "the next request is handed a fresh handle, never the closed id: {second}"
     );
 
-    let round_trip = server.get_json("/?case=fork");
+    let round_trip = server.get_json("/?case=round_trip");
 
-    assert_eq!(round_trip["run"]["ok"], true, "fork refused: {round_trip}");
+    assert_eq!(round_trip["run"]["ok"], true, "child refused: {round_trip}");
     assert_eq!(round_trip["child_exit"], 0, "child failed: {round_trip}");
     assert_eq!(
         round_trip["reply"]["verify"]["ok"], true,
@@ -1163,12 +1163,12 @@ fn serve_reads_a_define_as_php_does() {
     server.stop();
 }
 
-/// An application with a Composer autoload has workers whose PHP forks children
+/// An application with a Composer autoload has workers whose PHP starts children
 /// through `ripht_process_run`, and those are handed the INI entries: entries
 /// too long for that are refused before any worker starts, by `ripht serve`
 /// and by `ripht doctor`.
 #[test]
-fn serve_and_doctor_refuse_php_ini_too_long_for_a_forking_worker() {
+fn serve_and_doctor_refuse_php_ini_too_long_for_a_php_child() {
     let fixture = Fixture::new();
 
     fs::write(
@@ -1286,7 +1286,7 @@ fn serve_without_child_entry_refuses_child_boot_unavailable_and_ignores_env() {
     let report = server.get_json("/?case=child");
     assert_eq!(report["child_entry"], false, "{report}");
 
-    let run = server.get_json("/?case=fork");
+    let run = server.get_json("/?case=round_trip");
     assert_eq!(run["run"]["kind"], "refused", "{run}");
     assert_eq!(run["run"]["reason"], "child_boot_unavailable", "{run}");
 
@@ -1376,10 +1376,10 @@ fn serve_and_doctor_refuse_child_entry_without_autoload() {
     }
 }
 
-/// `ripht serve` refuses a runtime bundle that records another PHP release
+/// `ripht serve` refuses a PHP build that records another PHP release
 /// before any worker starts, naming both releases under a stable reason code.
 #[test]
-fn serve_refuses_a_bundle_recording_another_php() {
+fn serve_refuses_a_build_recording_another_php() {
     let recorded = another_php();
     let fixture = Fixture::recording(recorded);
     let started = Instant::now();
@@ -1416,10 +1416,10 @@ fn serve_refuses_a_bundle_recording_another_php() {
     );
 }
 
-/// `ripht doctor` reports a runtime bundle that records another PHP release as
+/// `ripht doctor` reports a PHP build that records another PHP release as
 /// a failed `php_version` check, and starts no worker.
 #[test]
-fn doctor_refuses_a_bundle_recording_another_php() {
+fn doctor_refuses_a_build_recording_another_php() {
     let recorded = another_php();
     let fixture = Fixture::recording(recorded);
     let output = output_within(&mut fixture.ripht("doctor", &["--json"]), EXIT_BOUND);
@@ -1435,11 +1435,11 @@ fn doctor_refuses_a_bundle_recording_another_php() {
     );
 }
 
-/// A `ripht` worker started from a runtime bundle that records another PHP
+/// A `ripht` worker started from a PHP build that records another PHP
 /// release refuses it before announcing readiness, naming both releases on
 /// stderr and in the startup failure it sends the host.
 #[test]
-fn a_worker_refuses_a_bundle_recording_another_php() {
+fn a_worker_refuses_a_build_recording_another_php() {
     let recorded = another_php();
     let fixture = Fixture::recording(recorded);
     let generation = fixture

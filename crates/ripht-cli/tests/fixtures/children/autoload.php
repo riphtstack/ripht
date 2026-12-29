@@ -7,8 +7,8 @@ namespace TestChild;
 require __DIR__ . '/../frames.php';
 
 /**
- * A stand-in for the runtime library's fork-child entry, installed as a test
- * application's `vendor/autoload.php`, so `ripht run`'s fork is tested without
+ * A stand-in for a library's child entry, installed as a test
+ * application's `vendor/autoload.php`, so a PHP child is tested without
  * Composer or that library. It reads one length-prefixed init frame from the
  * inherited handle and replies with one JSON frame describing what the child saw.
  */

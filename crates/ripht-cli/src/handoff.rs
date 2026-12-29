@@ -86,9 +86,9 @@ impl LeasedBuild {
 /// `ripht serve` and `ripht doctor`, and `Ok(None)` for `ripht run`.
 pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<LeasedBuild>, Box<Problem>> {
     #[cfg(unix)]
-    let fork_child = std::env::var_os("RIPHT_CHILD_PROCESS").is_some_and(|value| value == "1");
+    let php_child = std::env::var_os("RIPHT_CHILD_PROCESS").is_some_and(|value| value == "1");
     #[cfg(unix)]
-    let child = fork_child || ripht::advanced::serve::worker::is_worker_process();
+    let child = php_child || ripht::advanced::serve::worker::is_worker_process();
     #[cfg(unix)]
     let passed = take_descriptor(child);
     let executable = running_executable()?;

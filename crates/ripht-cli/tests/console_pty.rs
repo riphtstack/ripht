@@ -29,7 +29,7 @@ const PTY_DRAW: &str = include_str!("fixtures/console/pty_draw.php");
 const DRAW_UNTIL_SIGNAL: &str = include_str!("fixtures/console/draw_until_signal.php");
 const FRAMES: &str = include_str!("fixtures/frames.php");
 const DUPLEX: &str = include_str!("fixtures/console/duplex.php");
-const FORK_CHILD_AUTOLOAD: &str = include_str!("fixtures/console/fork_child_autoload.php");
+const CHILD_AUTOLOAD: &str = include_str!("fixtures/console/child_autoload.php");
 const SESSION_CONFIG: &str = include_str!("../../ripht-console/tests/fixtures/session-config.json");
 
 /// Starts `ripht run main.php` on the terminal `slave` belongs to; returns everything written to it
@@ -94,7 +94,7 @@ fn drain(master: OwnedFd) -> mpsc::Receiver<String> {
     received
 }
 
-// Also asserts the fork-child stdin rule, which headless `console_endpoint.rs` can't isolate.
+// Also asserts the PHP child's stdin rule, which headless `console_endpoint.rs` cannot isolate.
 #[test]
 fn a_console_session_draws_in_process_and_restores_the_pty() {
     let app = tempfile::tempdir().expect("temporary application directory");
@@ -107,7 +107,7 @@ fn a_console_session_draws_in_process_and_restores_the_pty() {
     write("session-config.json", SESSION_CONFIG);
     fs::create_dir(app.path().join("vendor")).expect("create vendor");
     write("composer.json", "{}");
-    write("vendor/autoload.php", FORK_CHILD_AUTOLOAD);
+    write("vendor/autoload.php", CHILD_AUTOLOAD);
 
     let size = Winsize {
         ws_row: 24,
@@ -168,13 +168,13 @@ fn a_console_session_draws_in_process_and_restores_the_pty() {
         "raw mode was restored when the session closed: {after:?}"
     );
 
-    // The fork child shares the terminal on stdout but has stdin /dev/null: refused.
+    // The PHP child shares the terminal on stdout but has stdin /dev/null: refused.
     let child = &result["child"];
     let frames = child["frames"].as_array().expect("the child's exchange");
     let refusal: Value = serde_json::from_str(frames[0].as_str().expect("frame")).expect("JSON");
     assert_eq!(
         refusal["refused"], "terminal_unavailable",
-        "fork child refused: {child}"
+        "PHP child refused: {child}"
     );
 }
 

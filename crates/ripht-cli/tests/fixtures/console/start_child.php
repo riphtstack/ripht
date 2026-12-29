@@ -3,7 +3,7 @@
 declare(strict_types=1);
 
 /**
- * Forks one `ripht_process_run` child, whose stand-in `TestChild\Entry` (the application's
+ * Starts one `ripht_process_run` child, whose stand-in `TestChild\Entry` (the application's
  * `vendor/autoload.php`) opens the console and replies with what it got. Prints that reply.
  */
 require __DIR__ . '/frames.php';

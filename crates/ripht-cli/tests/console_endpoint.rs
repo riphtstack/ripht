@@ -3,7 +3,7 @@
 //!
 //! Each test builds a Composer-free application in a temporary directory: the fixture script as
 //! `main.php`, the raw-floor helpers, and the shared session config the console crate keeps valid. The
-//! scripts drive the duplex through the `ripht_*` natives only. The fork test is Unix-only: its
+//! scripts drive the duplex through the `ripht_*` natives only. The PHP child test is Unix-only: its
 //! parent reaps the child with `pcntl_waitpid`.
 
 #![cfg(feature = "console")]
@@ -25,13 +25,13 @@ const FRAMES: &str = include_str!("fixtures/frames.php");
 const DUPLEX: &str = include_str!("fixtures/console/duplex.php");
 const OFF_TTY: &str = include_str!("fixtures/console/off_tty.php");
 #[cfg(unix)]
-const FORK_PARENT: &str = include_str!("fixtures/console/fork_parent.php");
-const FORK_CHILD_AUTOLOAD: &str = include_str!("fixtures/console/fork_child_autoload.php");
+const START_CHILD: &str = include_str!("fixtures/console/start_child.php");
+const CHILD_AUTOLOAD: &str = include_str!("fixtures/console/child_autoload.php");
 const SESSION_CONFIG: &str = include_str!("../../ripht-console/tests/fixtures/session-config.json");
 
 /// A temporary application running `script`, with the raw-floor helpers and the session config
-/// beside it; `fork_child` also installs the stand-in fork-child entry as its Composer autoload.
-fn application(script: &str, fork_child: bool) -> TempDir {
+/// beside it; `child` also installs a stand-in child entry as its Composer autoload.
+fn application(script: &str, child: bool) -> TempDir {
     let root = tempfile::tempdir().expect("temporary application directory");
     let write = |name: &str, contents: &str| {
         fs::write(root.path().join(name), contents).expect("write fixture file");
@@ -42,10 +42,10 @@ fn application(script: &str, fork_child: bool) -> TempDir {
     write("duplex.php", DUPLEX);
     write("session-config.json", SESSION_CONFIG);
 
-    if fork_child {
+    if child {
         fs::create_dir(root.path().join("vendor")).expect("create vendor");
         write("composer.json", "{}");
-        write("vendor/autoload.php", FORK_CHILD_AUTOLOAD);
+        write("vendor/autoload.php", CHILD_AUTOLOAD);
     }
 
     root
@@ -101,17 +101,17 @@ fn ripht_run_off_tty_refuses_terminal_unavailable() {
     assert_eq!(reply["refused"], "terminal_unavailable");
 }
 
-// A fork child boots with the same endpoint set and is refused off a terminal. Headless, the
+// A PHP child boots with the same endpoint set and is refused off a terminal. Headless, the
 // parent's stdout is a pipe too, so this can't isolate the child's stdin=/dev/null rule;
 // `console_pty.rs` asserts that on a real terminal.
 #[cfg(unix)]
 #[test]
-fn a_fork_child_reaches_the_console_endpoint_and_is_refused_off_tty() {
-    let app = application(FORK_PARENT, true);
+fn a_php_child_reaches_the_console_endpoint_and_is_refused_off_tty() {
+    let app = application(START_CHILD, true);
 
     let parent = ripht_run_with(app.path(), &["--child-entry", "TestChild\\Entry::main"]);
 
-    assert_eq!(parent["child_exit"], 0, "the fork child ran: {parent}");
+    assert_eq!(parent["child_exit"], 0, "the PHP child ran: {parent}");
     let reply = only_reply(&parent["reply"]);
     assert_eq!(reply["refused"], "terminal_unavailable");
 }

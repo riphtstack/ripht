@@ -1,4 +1,4 @@
-//! `ripht run` carries the PHP-runtime floor: it forks a PHP child with its
+//! `ripht run` carries the PHP-runtime floor: it starts a PHP child with its
 //! fingerprint secret handed over out of band, and leaves the standard
 //! descriptors the way it found them.
 //!
@@ -27,12 +27,12 @@ const CASE_DEADLINE: Duration = Duration::from_secs(30);
 
 const FRAMES: &str = include_str!("fixtures/frames.php");
 
-const FAKE_AUTOLOAD: &str = include_str!("fixtures/run_fork/autoload.php");
+const FAKE_AUTOLOAD: &str = include_str!("fixtures/children/autoload.php");
 
-const FORK_ROUND_TRIP: &str = include_str!("fixtures/run_fork/fork_round_trip.php");
+const ROUND_TRIP: &str = include_str!("fixtures/children/round_trip.php");
 
 /// A temporary application holding `script` as `main.php`, with a Composer
-/// manifest and the fake fork-child autoload file when `composer` is set.
+/// manifest and the fake child's autoload file when `composer` is set.
 fn application(script: &str, composer: bool) -> TempDir {
     let root = tempfile::tempdir().expect("temporary application directory");
 
@@ -72,9 +72,9 @@ fn run_json(options: &[&str], application: &Path) -> Value {
     ))
 }
 
-/// The child's reply, after checking the fork round trip completed.
+/// The child's reply, after checking that the round trip completed.
 fn child_reply(round_trip: &Value) -> &Value {
-    assert_eq!(round_trip["run"]["ok"], true, "fork refused: {round_trip}");
+    assert_eq!(round_trip["run"]["ok"], true, "child refused: {round_trip}");
     assert_eq!(round_trip["child_exit"], 0, "child failed: {round_trip}");
     assert!(
         round_trip["reply"].is_object(),
@@ -85,8 +85,8 @@ fn child_reply(round_trip: &Value) -> &Value {
 }
 
 #[test]
-fn ripht_run_forks_a_child_with_the_secret_out_of_band() {
-    let application = application(FORK_ROUND_TRIP, true);
+fn ripht_run_starts_a_child_with_the_secret_out_of_band() {
+    let application = application(ROUND_TRIP, true);
     let round_trip = run_json(
         &["--child-entry", "TestChild\\Entry::main"],
         application.path(),
@@ -105,7 +105,7 @@ fn ripht_run_forks_a_child_with_the_secret_out_of_band() {
 
 #[test]
 fn a_child_starts_with_a_define_php_cannot_read_as_its_parent_does() {
-    let application = application(FORK_ROUND_TRIP, true);
+    let application = application(ROUND_TRIP, true);
     let options = [
         "--child-entry",
         "TestChild\\Entry::main",
@@ -117,10 +117,10 @@ fn a_child_starts_with_a_define_php_cannot_read_as_its_parent_does() {
 }
 
 /// Programs a child starts inherit its environment, so neither the secret nor a
-/// marker of the fork may stay in it.
+/// marker of the child may stay in it.
 #[test]
 fn a_child_s_environment_adds_nothing_to_its_parent_s() {
-    let application = application(FORK_ROUND_TRIP, true);
+    let application = application(ROUND_TRIP, true);
     let mut command = ripht_run(
         &["--child-entry", "TestChild\\Entry::main"],
         application.path(),
@@ -218,7 +218,7 @@ fn a_script_without_composer_refuses_child_boot_unavailable() {
     let application = application("<?php echo json_encode(ripht_process_run());", false);
     let run = run_json(&[], application.path());
 
-    assert_eq!(run["kind"], "refused", "the fork ran: {run}");
+    assert_eq!(run["kind"], "refused", "the child ran: {run}");
     assert_eq!(run["reason"], "child_boot_unavailable", "{run}");
 }
 
@@ -231,7 +231,7 @@ fn a_malformed_composer_json_still_runs_and_refuses_child_boot_unavailable() {
 
     let run = run_json(&[], application.path());
 
-    assert_eq!(run["kind"], "refused", "the fork ran: {run}");
+    assert_eq!(run["kind"], "refused", "the child ran: {run}");
     assert_eq!(run["reason"], "child_boot_unavailable", "{run}");
 }
 
@@ -243,7 +243,7 @@ fn a_project_without_its_autoload_file_refuses_child_boot_unavailable() {
 
     let run = run_json(&[], application.path());
 
-    assert_eq!(run["kind"], "refused", "the fork ran: {run}");
+    assert_eq!(run["kind"], "refused", "the child ran: {run}");
     assert_eq!(run["reason"], "child_boot_unavailable", "{run}");
 }
 

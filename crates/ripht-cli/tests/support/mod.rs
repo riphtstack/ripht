@@ -424,7 +424,7 @@ fn make_tree_writable(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The structural check `ripht` applies to every generation: it loads as a runtime bundle.
+/// The structural check `ripht` applies to every generation: it loads as a PHP build.
 pub fn ensure_php_build(path: &Path) -> Result<(), PhpBuildError> {
     PhpBuild::open(path).map(|_| ())
 }

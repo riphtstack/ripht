@@ -3,7 +3,7 @@
 declare(strict_types=1);
 
 /**
- * The parent side of one `ripht_process_run` fork: send one init frame carrying a
+ * The parent side of one `ripht_process_run` child: send one init frame carrying a
  * wire minted here, read the child's one reply frame, reap the child, and print
  * what both sides saw as JSON.
  */

@@ -254,8 +254,8 @@ pub(super) fn ensure_child_autoload(app: &Path, entry: &str) -> Result<(), Box<P
     ))
 }
 
-/// Checks that the `[php.ini]` entries fit in what a worker hands a PHP child it
-/// forks: 2,048 bytes.
+/// Checks that the `[php.ini]` entries fit in what a worker hands a PHP child:
+/// 2,048 bytes.
 #[cfg(unix)]
 pub(super) fn ensure_child_ini_fits(
     server: &PhpBuildServer,
@@ -266,7 +266,7 @@ pub(super) fn ensure_child_ini_fits(
         Ok(true) => Ok(()),
         Ok(false) => Err(Box::new(Problem::reported(
             CliProblemCode::ServePhpIniTooLong,
-            "The [php.ini] entries are too long: a PHP worker hands them to the processes it forks, and with its own settings they must fit in 2,048 bytes.",
+            "The [php.ini] entries are too long: a PHP worker hands them to the PHP children it starts, and with its own settings they must fit in 2,048 bytes.",
         ))),
         Err(error) => Err(Box::new(serve_problem(&error, selected))),
     }
