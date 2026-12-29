@@ -129,6 +129,10 @@
   a fatal error in a `tracing` subscriber.
 - Decimal integer strings such as `"42"` returned from Rust are integer array
   keys in PHP.
+- An object of a `native::OwnedClass` equals only itself with `==`. Two
+  different objects of a class were equal.
+- `native::OwnedFunction::new` accepts a PHP keyword such as `list` as the name
+  of a method. `Engine::start` refuses a function with such a name.
 - `ExecutionResult::into_http_response` skips a response header that HTTP does
   not allow instead of failing.
 - Repeated request headers join into one `$_SERVER` value, `Cookie` with `; `
