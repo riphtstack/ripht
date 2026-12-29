@@ -53,7 +53,7 @@ pub enum ForwardedHeader {
     /// `x-forwarded-proto` — whether the client's leg was TLS.
     Proto,
     /// `x-forwarded-port` — the port the client connected to, for `SERVER_PORT`
-    /// and `HTTP_HOST`.
+    /// and, unless it is the scheme's default port, `HTTP_HOST`.
     Port,
 }
 
@@ -357,6 +357,8 @@ impl TrustedProxies {
         }
 
         if let Some(port) = forwarded_port {
+            let default_port = if tls { 443 } else { 80 };
+            let port = (port != default_port).then_some(port);
             let projected = projected_authority_with_port(headers, authority, port)?;
 
             set_authority(headers, authority, projected)?;
@@ -513,11 +515,11 @@ fn forwarded_authority(value: &str) -> Result<Authority, ForwardedHeaderError> {
     Ok(authority)
 }
 
-/// Rebuilds the authority around a forwarded port, bracketing IPv6 hosts.
+/// Rebuilds the authority with `port`, or without one, bracketing IPv6 hosts.
 fn projected_authority_with_port(
     headers: &HeaderMap,
     authority: &Option<Authority>,
-    port: u16,
+    port: Option<u16>,
 ) -> Result<Authority, ForwardedHeaderError> {
     let projected = if let Some(projected) = authority.as_ref() {
         projected.clone()
@@ -533,13 +535,16 @@ fn projected_authority_with_port(
             .map_err(|_| ForwardedHeaderError::new("invalid host header"))?
     };
     let host = projected.host();
-    let host_and_port = if host.starts_with('[') || !host.contains(':') {
-        format!("{host}:{port}")
+    let mut authority = if host.starts_with('[') || !host.contains(':') {
+        host.to_owned()
     } else {
-        format!("[{host}]:{port}")
+        format!("[{host}]")
     };
+    if let Some(port) = port {
+        authority.push_str(&format!(":{port}"));
+    }
 
-    host_and_port
+    authority
         .parse::<Authority>()
         .map_err(|_| ForwardedHeaderError::new("invalid projected authority"))
 }
@@ -722,6 +727,33 @@ mod tests {
         assert_eq!(headers[HOST], "direct.test:9443");
         assert_eq!(authority.expect("authority").as_str(), "direct.test:9443");
         assert_eq!(target_scheme, Some(Scheme::HTTPS));
+    }
+
+    /// A browser leaves the scheme's default port out of `Host`.
+    #[test]
+    fn a_forwarded_default_port_is_left_out_of_the_host() {
+        for (host, proto, port, projected_host) in [
+            ("site.test", "https", 443, "site.test"),
+            ("site.test:8080", "https", 443, "site.test"),
+            ("[2001:db8::7]:8080", "https", 443, "[2001:db8::7]"),
+            ("site.test:8080", "http", 80, "site.test"),
+            ("site.test", "https", 80, "site.test:80"),
+            ("site.test", "http", 443, "site.test:443"),
+            ("[2001:db8::7]", "https", 8443, "[2001:db8::7]:8443"),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("host", HeaderValue::from_static(host));
+            headers.insert("x-forwarded-proto", HeaderValue::from_static(proto));
+            headers.insert("x-forwarded-port", HeaderValue::from(port));
+            let mut connection = Some(peer());
+
+            with_port()
+                .project(&mut headers, &mut connection, &mut None, &mut None)
+                .expect("projection");
+
+            assert_eq!(headers[HOST], projected_host, "{host} {proto} {port}");
+            assert_eq!(connection.expect("connection").local_addr().port(), port);
+        }
     }
 
     /// An untrusted peer's forwarded headers are never even parsed.
