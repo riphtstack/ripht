@@ -279,6 +279,15 @@ pub fn stock_php() -> PathBuf {
         .unwrap_or_else(|| build_prefix().join("bin/php"))
 }
 
+/// The usage text in php's `stdout` as Ripht prints it: Ripht refuses `--repeat`.
+#[cfg(unix)]
+pub fn without_repeat(stdout: Vec<u8>) -> String {
+    String::from_utf8(stdout).expect("UTF-8 usage").replace(
+        "  --repeat <count> Repeat script execution <count> times.\n                   For internal purposes only.\n\n",
+        "",
+    )
+}
+
 /// The PHP prefix this build links, selected as the build selects it.
 pub fn build_prefix() -> PathBuf {
     let home = std::env::home_dir();

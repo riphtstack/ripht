@@ -732,8 +732,13 @@ fn serve_rolls_its_workers_on_sighup_and_drains_on_sigterm_mid_roll() {
     let started = fixture.app.join("hold-started");
     let held = server.request("/?case=hold");
     wait_for_marker(&started);
+    // The held request keeps one worker busy, so the other one answers.
+    let idle = pid(&server);
     assert_eq!(server.signal(false, libc::SIGHUP), 0);
-    thread::sleep(Duration::from_millis(300));
+    let deadline = Instant::now() + READY_BOUND;
+    while pid(&server) == idle {
+        assert!(Instant::now() < deadline, "SIGHUP began no second roll");
+    }
     assert_eq!(server.signal(false, libc::SIGTERM), 0);
     server.wait_for_listener_to_close(Instant::now() + Duration::from_secs(4));
     fs::write(fixture.app.join("hold-release"), "").expect("release PHP");
@@ -890,7 +895,9 @@ exec /bin/sleep 30
     );
     wait_for_marker(&fixture.app.join("second-worker"));
     let _queued = server.request("/");
-    thread::sleep(Duration::from_millis(300));
+    // Served without PHP, and accepted after the queued request.
+    fs::write(fixture.app.join("public/cedar.txt"), "cedar").expect("write a file");
+    assert_eq!(server.get("/cedar.txt"), (200, b"cedar".to_vec()));
 
     assert_eq!(server.signal(false, libc::SIGTERM), 0);
     server.wait_for_listener_to_close(Instant::now() + Duration::from_secs(4));

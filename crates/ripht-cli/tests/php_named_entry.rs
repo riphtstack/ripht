@@ -11,7 +11,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 
-use support::{external_tool, isolated_command, stock_php};
+use support::{external_tool, isolated_command, stock_php, without_repeat};
 
 fn ripht() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ripht"))
@@ -117,6 +117,23 @@ fn a_hard_linked_php_beside_ripht_is_php_binary() {
             directory.path()
         )),
         php.to_str().expect("UTF-8 path")
+    );
+}
+
+#[test]
+fn another_php_beside_ripht_is_not_php_binary() {
+    let directory = tempfile::tempdir().expect("directory");
+    let ripht = link(directory.path(), "ripht");
+    std::fs::copy("/bin/sh", directory.path().join("php")).expect("another php");
+
+    let named = stdout(&run(
+        &ripht,
+        &["run", "-r", "echo PHP_BINARY;"],
+        directory.path(),
+    ));
+    assert_eq!(
+        std::fs::canonicalize(named).expect("PHP_BINARY exists"),
+        std::fs::canonicalize(self::ripht()).expect("ripht resolves")
     );
 }
 
@@ -231,7 +248,8 @@ fn php_takes_no_project_file() {
     let args = ["--config=ripht.toml", "-r", "echo 1;"];
 
     let output = run(&php, &args, directory.path());
-    let stock = run(&support::stock_php(), &args, directory.path());
+    let mut stock = run(&stock_php(), &args, directory.path());
+    stock.stdout = without_repeat(stock.stdout).into_bytes();
 
     assert_eq!(output, stock);
 }
@@ -354,7 +372,7 @@ fn ripht_trace_options_are_unknown_under_a_php_name() {
     let stock = run(&stock_php(), &args, directory.path());
     assert_eq!(
         String::from_utf8_lossy(&ripht.stdout),
-        String::from_utf8_lossy(&stock.stdout)
+        without_repeat(stock.stdout)
     );
     assert_eq!(
         String::from_utf8_lossy(&ripht.stderr),

@@ -12,7 +12,9 @@ use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::Duration;
 
-use support::{exit_within, finish_within, isolated_command, output_within, stock_php};
+use support::{
+    exit_within, finish_within, isolated_command, output_within, stock_php, without_repeat,
+};
 
 const CASE_DEADLINE: Duration = Duration::from_secs(10);
 
@@ -446,14 +448,7 @@ fn help_and_option_errors_match_stock_php() {
         &["-n", "-r"],
     ] {
         let (mut stock, ripht) = pair(&os(args), None, Some(empty.path()));
-        // Ripht refuses `--repeat`, so its usage leaves the option out.
-        stock.stdout = String::from_utf8(stock.stdout)
-            .expect("UTF-8 usage")
-            .replace(
-                "  --repeat <count> Repeat script execution <count> times.\n                   For internal purposes only.\n\n",
-                "",
-            )
-            .into_bytes();
+        stock.stdout = without_repeat(stock.stdout).into_bytes();
         assert_same_streams(&stock, &as_php(ripht));
     }
 

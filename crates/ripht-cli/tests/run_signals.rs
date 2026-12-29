@@ -1273,7 +1273,9 @@ fn an_inherited_ignored_sigint_stays_ignored() {
     let home = tempfile::tempdir().expect("temporary home");
     let mut command = isolated_command(env!("CARGO_BIN_EXE_ripht"), home.path());
     command
-        .args(["run", "-n", "-r", "usleep(600000); echo 'survived';"])
+        .args(["run", "-n", "-r"])
+        .arg("fwrite(STDERR, \"READY\\n\"); fgets(STDIN); echo 'survived';")
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     // SAFETY: `signal` is async-signal-safe and touches only the child's own
@@ -1284,12 +1286,10 @@ fn an_inherited_ignored_sigint_stays_ignored() {
             Ok(())
         });
     }
-    let child = command.spawn().expect("ripht run starts");
-    std::thread::sleep(Duration::from_millis(200));
-    // SAFETY: signals the exact child spawned above.
-    unsafe {
-        libc::kill(child.id() as libc::pid_t, libc::SIGINT);
-    }
+    let mut child = command.spawn().expect("ripht run starts");
+    let stderr = child.stderr.take().expect("stderr pipe");
+    let _stderr = await_ready(&mut child, stderr);
+    send(&child, libc::SIGINT);
     let output = child.wait_with_output().expect("ripht run ends");
 
     assert_eq!(output.status.code(), Some(0), "{output:?}");

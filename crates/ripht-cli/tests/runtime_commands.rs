@@ -781,8 +781,14 @@ fn a_waiting_command_writes_only_its_json() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    // Long enough for the command to reach the lock.
-    thread::sleep(Duration::from_secs(2));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !has_open(&child, &store.root().join(".publication.lock")) {
+        assert!(
+            Instant::now() < deadline,
+            "the command never opened the lock"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
     lock.unlock().unwrap();
     let output = support::finish_within(child, Duration::from_secs(60));
 
@@ -813,6 +819,25 @@ fn clean_never_removes_a_build_that_is_being_added() {
             assert!(output.status.success(), "{output:?}");
         }
     });
+}
+
+/// Whether `process` has `file` open.
+fn has_open(process: &Child, file: &Path) -> bool {
+    let file = file.canonicalize().unwrap();
+    if cfg!(target_os = "linux") {
+        return fs::read_dir(format!("/proc/{}/fd", process.id()))
+            .unwrap()
+            .filter_map(|open| fs::read_link(open.ok()?.path()).ok())
+            .any(|open| open == file);
+    }
+    let open = Command::new("/usr/sbin/lsof")
+        .args(["-Fn", "-p", &process.id().to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8(open.stdout)
+        .unwrap()
+        .lines()
+        .any(|line| line.strip_prefix('n') == file.to_str())
 }
 
 struct TestChild(Child);
