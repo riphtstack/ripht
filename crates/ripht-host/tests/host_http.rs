@@ -986,7 +986,7 @@ async fn a_response_with_too_many_headers_is_refused_and_logged() {
             .any(|event| {
                 event.get("event").map(String::as_str) == Some("response.refused")
                     && event.get("message").map(String::as_str)
-                        == Some("PHP response mapping failed: worker response has too many headers")
+                        == Some("worker response has too many headers")
             })
     );
     assert!(

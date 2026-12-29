@@ -997,8 +997,8 @@ where
     A::Response: Send + 'static,
 {
     dispatch.mark_runtime_error(&error);
-    if let RuntimeError::ResponseProjection(_) = &error {
-        tracing::warn!(target: "ripht::server", event = "response.refused", "{error}");
+    if let RuntimeError::ResponseProjection(reason) = &error {
+        tracing::warn!(target: "ripht::server", event = "response.refused", "{reason}");
     }
     send_control(dispatch.control(), WorkerControlAction::HostAbort).await;
     tokio::spawn(complete_background_dispatch(dispatch));

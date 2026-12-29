@@ -101,9 +101,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             "earlier-bundle",
             &[
                 concat!(
-                    "one made with a Ripht version other than ",
+                    "a worker built with a Ripht version other than ",
                     env!("CARGO_PKG_VERSION"),
-                    " ends this way too. Replace the PHP build"
+                    " also exits this way. If the PHP build came from another Ripht version"
                 ),
                 "rebuild it with this Ripht",
             ],

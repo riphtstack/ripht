@@ -1881,7 +1881,7 @@ impl ServeError {
         Self {
             kind: ServeErrorKind::WorkerNotReady,
             message: format!(
-                "{}. Replace the PHP build, or rebuild it with this Ripht, if another version made it",
+                "{}. If the PHP build came from another Ripht version, replace or rebuild it with this Ripht",
                 serve.message
             ),
             source: serve.source,
