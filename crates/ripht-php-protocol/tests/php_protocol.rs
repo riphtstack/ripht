@@ -38,7 +38,7 @@ fn request_and_report_frames_round_trip_through_one_contract() {
 
     assert_eq!(decoded_request.request_id(), Some(11));
     assert_eq!(decoded_request.identity(), identity());
-    assert_eq!(decoded_report.request_id(), 11);
+    assert_eq!(decoded_report.request_id(), Some(11));
     assert_eq!(decoded_report.identity(), identity());
     assert_eq!(decoded_report.kind(), "request_done");
 }

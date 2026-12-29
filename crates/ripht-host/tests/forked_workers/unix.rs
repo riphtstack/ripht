@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::error::Error;
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use ripht_host::{
     DynamicRequest, HostRouterConfig, HostRuntime, PhpRequestPayload, PhpResponseEvent, PoolConfig,
-    ProcessModel, ResolverConfig, RestartPolicy, RollError, RollRequest, RuntimeAdapter,
-    RuntimeError, ServeResolver, ShutdownRequest, WorkerCommand, WorkerCount, WorkerState,
+    ProcessModel, ResolverConfig, RollError, RollRequest, RuntimeAdapter, RuntimeError,
+    ServeResolver, ShutdownRequest, WorkerCommand, WorkerCount, WorkerMemoryPolicy, WorkerState,
     WorkerStatus, host_router, project_request, serve_router,
 };
 use ripht_php_sapi::{Engine, SapiConfig};
@@ -43,6 +43,13 @@ while (!file_exists(__DIR__ . '/release')) {
     usleep(1000);
 }
 echo getmypid();
+"#;
+
+const LARGE: &str = r#"<?php
+ini_set('memory_limit', '-1');
+$held = str_repeat('x', 200 << 20);
+usleep(500_000);
+echo 'done';
 "#;
 
 const STRESS: &str = r#"<?php
@@ -94,6 +101,7 @@ struct Pool {
     workers: u32,
     max_requests: u32,
     request_timeout: Duration,
+    startup_timeout: Duration,
     process_model: ProcessModel,
     worker: &'static [&'static str],
     /// The last slot runs a command of its own, so the pool forks from two
@@ -103,6 +111,7 @@ struct Pool {
     fail_while: Option<PathBuf>,
     /// The last slot's command waits to start while this file exists.
     slow_while: Option<PathBuf>,
+    memory: Option<WorkerMemoryPolicy>,
 }
 
 impl Pool {
@@ -111,11 +120,13 @@ impl Pool {
             workers,
             max_requests: 1_000,
             request_timeout: Duration::from_secs(10),
+            startup_timeout: Duration::from_secs(10),
             process_model: ProcessModel::Fork,
             worker: &["--worker", "1"],
             two_templates: false,
             fail_while: None,
             slow_while: None,
+            memory: None,
         }
     }
 
@@ -147,10 +158,13 @@ impl Pool {
         ))
         .max_requests(NonZeroU32::new(self.max_requests).ok_or("max_requests is zero")?)
         .request_timeout(self.request_timeout)
-        .startup_timeout(Duration::from_secs(10))
+        .startup_timeout(self.startup_timeout)
         .shutdown_grace(Duration::from_millis(50))
-        .restart(RestartPolicy::OnCrash)
-        .process_model(self.process_model)
+        .process_model(self.process_model);
+        let config = match self.memory {
+            Some(policy) => config.worker_memory(policy),
+            None => config,
+        }
         .build()?;
         let resolver = ServeResolver::new(root, &ResolverConfig::default())?;
         let mut commands = vec![first; self.workers as usize - 1];
@@ -327,6 +341,8 @@ async fn prove_forked_workers() -> Outcome {
     std::fs::write(public.join("warm.php"), WARM)?;
     std::fs::write(public.join("hold.php"), HOLD)?;
     std::fs::write(public.join("stress.php"), STRESS)?;
+    std::fs::write(public.join("crash.php"), "<?php posix_kill(getmypid(), 9);")?;
+    std::fs::write(public.join("large.php"), LARGE)?;
     for class in 0..40 {
         std::fs::write(
             public.join(format!("src/C{class}.php")),
@@ -339,8 +355,17 @@ async fn prove_forked_workers() -> Outcome {
     a_second_worker_finds_the_first_workers_scripts_cached(root.path()).await?;
     a_replacement_worker_compiles_nothing(root.path()).await?;
     exec_workers_are_the_hosts_children_and_forked_ones_are_not(root.path()).await?;
+    a_pool_whose_template_fails_answers_again_once_one_starts(root.path()).await?;
+    for process_model in [ProcessModel::Fork, ProcessModel::Exec] {
+        a_page_that_crashes_php_takes_down_no_other_request(root.path(), process_model).await?;
+        a_page_over_the_memory_limit_costs_only_its_worker(root.path(), process_model).await?;
+    }
     a_kill_reaches_only_the_worker_it_names(root.path()).await?;
     a_lost_template_takes_its_workers_and_a_new_one_serves_new_code(root.path()).await?;
+    a_template_that_hangs_holds_up_neither_an_answer_nor_a_shutdown(root.path()).await?;
+    for limit in [Duration::from_secs(10), Duration::from_millis(1500)] {
+        a_start_that_a_hung_template_leaves_unanswered_gets_a_new_one(root.path(), limit).await?;
+    }
     workers_killed_while_compiling_leave_the_cache_whole(root.path()).await?;
     a_template_with_a_second_thread_refuses_to_fork(root.path()).await?;
     a_roll_forks_every_worker_from_a_new_template_and_the_old_one_exits(root.path()).await?;
@@ -348,6 +373,7 @@ async fn prove_forked_workers() -> Outcome {
     no_template_is_published_when_the_second_fails_to_start(root.path()).await?;
     a_second_template_lost_mid_roll_ends_the_roll(root.path()).await?;
     a_template_still_starting_at_shutdown_is_stopped_unpublished(root.path()).await?;
+    a_shutdown_cancels_the_start_of_a_replacement_template(root.path()).await?;
     an_older_preparation_never_publishes_after_a_newer_roll_fails(root.path()).await?;
 
     eprintln!("forked_workers: passed");
@@ -458,6 +484,97 @@ async fn exec_workers_are_the_hosts_children_and_forked_ones_are_not(root: &Path
     Ok(())
 }
 
+async fn a_pool_whose_template_fails_answers_again_once_one_starts(root: &Path) -> Outcome {
+    let refuse = root.join("refuse");
+    let served = Pool {
+        fail_while: Some(refuse.clone()),
+        ..Pool::forked(2)
+    }
+    .start(root)
+    .await?;
+    let before = served.idle_pids(&BTreeSet::new()).await?;
+    let template = parent(*before.first().ok_or("no worker")?)?;
+
+    std::fs::write(&refuse, "")?;
+    signal(template, libc::SIGKILL);
+    served
+        .wait_for_workers("two failed starts in each slot", |workers| {
+            workers.iter().all(|worker| worker.generation.get() >= 4)
+        })
+        .await?;
+    assert_eq!(served.get("/index.php").await?.0, 503);
+
+    std::fs::remove_file(&refuse)?;
+    served.idle_pids(&before).await?;
+    assert_eq!(served.get("/index.php").await?.0, 200);
+
+    served.stop().await
+}
+
+async fn a_page_that_crashes_php_takes_down_no_other_request(
+    root: &Path,
+    process_model: ProcessModel,
+) -> Outcome {
+    lib(root, "v1")?;
+    let served = Pool {
+        process_model,
+        ..Pool::forked(1)
+    }
+    .start(root)
+    .await?;
+
+    for crash in 1..=10 {
+        let (status, _) = served.get("/crash.php").await?;
+        assert_eq!(status, 502, "crash {crash} in a row");
+    }
+    for crash in 1..=10 {
+        let (status, _) = served.get("/crash.php").await?;
+        assert_eq!(status, 502, "crash {crash} between good pages");
+        served.json("/warm.php").await?;
+    }
+
+    let generation = served.runtime.snapshot()?.workers()[0].generation.get();
+    assert_eq!(generation, 21, "one start for each crash");
+
+    served.stop().await
+}
+
+/// The page stays over the limit for longer than two samples are apart, so
+/// every request costs its worker.
+async fn a_page_over_the_memory_limit_costs_only_its_worker(
+    root: &Path,
+    process_model: ProcessModel,
+) -> Outcome {
+    let served = Pool {
+        process_model,
+        memory: Some(WorkerMemoryPolicy::new(
+            NonZeroU64::new(160 << 20).ok_or("memory limit")?,
+            Duration::from_millis(200),
+        )?),
+        ..Pool::forked(1)
+    }
+    .start(root)
+    .await?;
+
+    for request in 1..=5 {
+        let (status, body) = served.get("/large.php").await?;
+        assert_eq!((status, body.as_str()), (200, "done"), "request {request}");
+    }
+
+    let workers = served
+        .wait_for_workers("the last replacement", |workers| {
+            workers[0].state == WorkerState::Idle
+        })
+        .await?;
+    assert_eq!(
+        workers[0].generation.get(),
+        6,
+        "one replacement for each request"
+    );
+
+    served.stop().await
+}
+
 async fn a_kill_reaches_only_the_worker_it_names(root: &Path) -> Outcome {
     let public = root.join("public");
     let _ = std::fs::remove_file(public.join("release"));
@@ -535,8 +652,69 @@ async fn a_lost_template_takes_its_workers_and_a_new_one_serves_new_code(root: &
     .await
 }
 
+/// A process that got SIGSTOP answers nothing until SIGCONT or SIGKILL.
+async fn a_template_that_hangs_holds_up_neither_an_answer_nor_a_shutdown(root: &Path) -> Outcome {
+    let limit = Duration::from_secs(5);
+    let served = Pool::forked(2).start(root).await?;
+    let unused = served.idle_pids(&BTreeSet::new()).await?;
+    let worker = *unused.first().ok_or("no worker")?;
+    signal(parent(worker)?, libc::SIGSTOP);
+    signal(worker, libc::SIGKILL);
+    let before = served.idle_pids(&unused).await?;
+
+    let template = parent(*before.first().ok_or("no worker")?)?;
+    signal(template, libc::SIGSTOP);
+    let (status, _) = tokio::time::timeout(limit, served.get("/crash.php"))
+        .await
+        .map_err(|_| "the crashed page got no answer")??;
+    assert_eq!(status, 502);
+    wait_for(|| !is_alive(template), "the hung template to end").await?;
+    let after = served.idle_pids(&before).await?;
+    assert_eq!(served.get("/index.php").await?.0, 200);
+
+    let template = parent(*after.first().ok_or("no worker")?)?;
+    signal(template, libc::SIGSTOP);
+    tokio::time::timeout(limit, served.stop())
+        .await
+        .map_err(|_| "the shutdown waited for the hung template")??;
+    wait_for(|| !is_alive(template), "the hung template to end").await
+}
+
+async fn a_start_that_a_hung_template_leaves_unanswered_gets_a_new_one(
+    root: &Path,
+    startup_timeout: Duration,
+) -> Outcome {
+    let served = Pool {
+        startup_timeout,
+        ..Pool::forked(1)
+    }
+    .start(root)
+    .await?;
+    let mut worker = served.idle_pids(&BTreeSet::new()).await?;
+    let template = parent(*worker.first().ok_or("no worker")?)?;
+    // Each unused worker that ends doubles the pause before the next start.
+    for _ in 0..3 {
+        signal(*worker.first().ok_or("no worker")?, libc::SIGKILL);
+        worker = served.idle_pids(&worker).await?;
+    }
+    signal(*worker.first().ok_or("no worker")?, libc::SIGKILL);
+    served
+        .wait_for_workers("the pause before a start", |workers| {
+            workers[0].state == WorkerState::Retrying
+        })
+        .await?;
+
+    signal(template, libc::SIGSTOP);
+
+    let replacement = served.idle_pids(&worker).await?;
+    assert_ne!(parent(*replacement.first().ok_or("no worker")?)?, template);
+    assert_eq!(served.get("/index.php").await?.0, 200);
+    served.stop().await
+}
+
 async fn workers_killed_while_compiling_leave_the_cache_whole(root: &Path) -> Outcome {
-    const DURATION: Duration = Duration::from_secs(3);
+    const KILLS: usize = 60;
+    const CORRECT_BODIES: usize = 100;
 
     let served = Arc::new(Pool::forked(2).start(root).await?);
     let expected: String = (0..40)
@@ -545,7 +723,6 @@ async fn workers_killed_while_compiling_leave_the_cache_whole(root: &Path) -> Ou
         .join(",");
     let stop = Arc::new(AtomicBool::new(false));
     let correct = Arc::new(AtomicUsize::new(0));
-    let killed = Arc::new(AtomicUsize::new(0));
     let mut tasks = tokio::task::JoinSet::new();
 
     for client in 0..4 {
@@ -572,53 +749,41 @@ async fn workers_killed_while_compiling_leave_the_cache_whole(root: &Path) -> Ou
             Ok::<_, String>(())
         });
     }
-    {
-        let (served, stop, killed) = (Arc::clone(&served), Arc::clone(&stop), Arc::clone(&killed));
-        tasks.spawn(async move {
-            let mut round = 0_usize;
-            while !stop.load(Ordering::Relaxed) {
-                tokio::time::sleep(Duration::from_millis(40)).await;
-                let Ok(snapshot) = served.runtime.snapshot() else {
-                    continue;
-                };
-                let busy = snapshot
-                    .workers()
-                    .iter()
-                    .filter(|worker| worker.state == WorkerState::Leased)
-                    .find_map(|worker| worker.pid);
-                if let Some(pid) = busy {
-                    round += 1;
-                    // Two segmentation faults among the kills; each costs a
-                    // crash report on macOS.
-                    let fault = if round.is_multiple_of(20) && round <= 40 {
-                        libc::SIGSEGV
-                    } else {
-                        libc::SIGKILL
-                    };
-                    signal(pid, fault);
-                    killed.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            Ok(())
-        });
+    let mut killed = 0_usize;
+    while killed < KILLS {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let busy = served
+            .workers()?
+            .into_iter()
+            .find(|worker| worker.state == WorkerState::Leased)
+            .and_then(|worker| worker.pid);
+        if let Some(pid) = busy {
+            killed += 1;
+            // Two segmentation faults among the kills; each costs a crash
+            // report on macOS.
+            let fault = if matches!(killed, 20 | 40) {
+                libc::SIGSEGV
+            } else {
+                libc::SIGKILL
+            };
+            signal(pid, fault);
+        }
     }
-
-    tokio::time::sleep(DURATION).await;
+    wait_for(
+        || correct.load(Ordering::Relaxed) >= CORRECT_BODIES,
+        "correct bodies between the crashes",
+    )
+    .await?;
     stop.store(true, Ordering::Relaxed);
     while let Some(task) = tasks.join_next().await {
         task??;
     }
     served.idle_pids(&BTreeSet::new()).await?;
     let (status, body) = served.get("/stress.php").await?;
-    let (correct, killed) = (
-        correct.load(Ordering::Relaxed),
-        killed.load(Ordering::Relaxed),
-    );
+    let correct = correct.load(Ordering::Relaxed);
     eprintln!("forked_workers: {killed} workers killed mid-request, {correct} correct bodies");
 
     assert_eq!((status, body), (200, format!("{expected} 0")));
-    assert!(killed >= 10, "only {killed} kills");
-    assert!(correct >= 100, "only {correct} correct bodies");
 
     Arc::into_inner(served)
         .ok_or("the pool is still shared")?
@@ -943,6 +1108,38 @@ async fn a_template_still_starting_at_shutdown_is_stopped_unpublished(root: &Pat
     .await?;
     std::fs::remove_file(&slow)?;
     served.stop().await
+}
+
+async fn a_shutdown_cancels_the_start_of_a_replacement_template(root: &Path) -> Outcome {
+    let slow = root.join("slow");
+    let served = Pool {
+        slow_while: Some(slow.clone()),
+        ..Pool::forked(2)
+    }
+    .start(root)
+    .await?;
+    let template = parent(
+        *served
+            .idle_pids(&BTreeSet::new())
+            .await?
+            .first()
+            .ok_or("no worker")?,
+    )?;
+    std::fs::write(&slow, "")?;
+    signal(template, libc::SIGKILL);
+    let starting = starting_template(&slow).await?;
+
+    tokio::time::timeout(Duration::from_secs(5), served.stop())
+        .await
+        .map_err(|_| "the shutdown waited for the starting template")??;
+
+    wait_for(
+        || !is_alive(starting),
+        "the starting template to be stopped",
+    )
+    .await?;
+    std::fs::remove_file(&slow)?;
+    Ok(())
 }
 
 async fn an_older_preparation_never_publishes_after_a_newer_roll_fails(root: &Path) -> Outcome {

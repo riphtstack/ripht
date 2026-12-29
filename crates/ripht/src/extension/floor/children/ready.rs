@@ -1,6 +1,6 @@
 //! Pool of pre-booted single-use PHP child processes for linked workers.
 //!
-//! Each spare boots PHP, loads the autoloader and optional bootstrap script,
+//! Each child boots PHP, loads the autoloader and optional bootstrap script,
 //! signals readiness with `'R'`, and blocks waiting for a `'L'` lease byte. Its
 //! socket joins the request reactor only when leased to a PHP task.
 use std::collections::VecDeque;
@@ -13,8 +13,10 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use super::super::children::{self, Exit};
+use ripht_php_worker::WorkerReporter;
+
 use super::super::sys;
+use super::running::{self, Exit};
 use super::{Child, PREAMBLE_TIMEOUT, discard};
 
 /// The pause after a child failed to start. It doubles with every further failure.
@@ -46,6 +48,8 @@ struct State {
     /// The last child failed to start, so a task does not wait for the next.
     failing: bool,
     stopped: bool,
+    /// Told once, when the pool is first full.
+    reporter: Option<WorkerReporter>,
 }
 
 /// What one try to start a child did.
@@ -71,10 +75,15 @@ impl Pool {
         }
     }
 
-    /// Takes a ready spare. With none ready but one booting, waits for that one for
+    /// Has the pool tell the host when it is first full.
+    pub(super) fn report_to(&self, reporter: WorkerReporter) {
+        self.shared.lock().reporter = Some(reporter);
+    }
+
+    /// Takes a ready child. With none ready but one booting, waits for that one for
     /// up to `time_left`: it started first, so it is ready no later than a child
-    /// launched now. `None` asks the caller to launch its own, also while spares fail
-    /// to start.
+    /// launched now. `None` asks the caller to launch its own, also while ready
+    /// children fail to start.
     pub(super) fn take(&self, time_left: Option<Duration>) -> Option<Child> {
         let longest = time_left.map_or(PREAMBLE_TIMEOUT, |left| left.min(PREAMBLE_TIMEOUT));
         let (mut state, _) = self
@@ -200,8 +209,15 @@ fn longer(pause: Duration) -> Duration {
 
 fn start_one(shared: &Shared, target: usize, launch: impl Fn() -> Result<Child, String>) -> Step {
     let mut state = shared.lock();
-    if state.stopped || state.ready.len() >= target {
+    let ready = state.ready.len();
+    if state.stopped || ready >= target {
         state.refilling = false;
+        let reporter = state.reporter.take_if(|_| ready >= target);
+        drop(state);
+        if let Some(reporter) = reporter {
+            // A closed pipe means the host is stopping this worker.
+            let _ = reporter.children_ready(u32::try_from(ready).unwrap_or(u32::MAX));
+        }
         return Step::Done;
     }
     // Under the lock, so `shutdown` finds every child that was started.
@@ -250,7 +266,7 @@ impl NotReady {
     fn end(self, pid: u32) -> String {
         if matches!(self, Self::Ending) {
             // A kill now would replace the child's own exit status.
-            children::wait_for_end(pid, ENDING_BOUND);
+            running::wait_for_end(pid, ENDING_BOUND);
         }
         let ended = discard(pid);
 
@@ -313,7 +329,7 @@ mod tests {
             .spawn()
             .expect("sleep")
             .id();
-        children::record(pid, true);
+        running::record(pid, true);
 
         (
             Child {

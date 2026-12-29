@@ -1,5 +1,5 @@
 use std::future::Future;
-use std::num::{NonZeroU64, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -19,7 +19,9 @@ use crate::{
     HostSnapshot, ResolverConfig, RuntimeError, ServeResolver, ShutdownPhase, ShutdownRequest,
     WorkerState, WorkerStatus, fact_channel,
 };
-use ripht_php_protocol::{WorkerIdentity, WorkerInputFrame};
+use ripht_php_protocol::{
+    ProtocolError, TraceSelectionRefusal, WorkerIdentity, WorkerInputFrame, WorkerResponseFrame,
+};
 
 struct PayloadAdapter(Vec<u8>);
 
@@ -42,6 +44,21 @@ impl RuntimeAdapter<()> for PayloadAdapter {
 
 fn assert_status_unchanged(actual: &HostSnapshotPublication, expected: &HostSnapshotPublication) {
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn a_frame_meant_for_the_worker_transport_is_no_response_event() {
+    let refused = WorkerResponseFrame::TraceSelectionRefused {
+        request_id: 1,
+        identity: WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN),
+        revision: 3,
+        refusal: TraceSelectionRefusal::ObserverNotRegistered,
+    };
+
+    assert!(matches!(
+        PhpResponseEvent::from_frame(&refused),
+        Err(ProtocolError::UnsupportedFrame { .. })
+    ));
 }
 
 #[test]
@@ -128,19 +145,25 @@ fn a_stopped_listener_finds_its_stop_reason_delivered() {
 }
 
 #[test]
-fn cancellation_records_state_before_coalesced_maintenance_wake() {
-    let (maintenance, mut maintenance_rx) = super::MaintenanceWake::channel();
-    let (sender, receiver) = watch::channel(false);
-    let guard = super::CancellationGuard::new(sender, maintenance);
+fn only_a_client_that_leaves_early_wakes_the_supervisor() {
+    for left_early in [true, false] {
+        let (maintenance, mut wakes) = super::MaintenanceWake::channel();
+        let (sender, receiver) = mpsc::channel(1);
+        let frames = super::ResponseFrames {
+            receiver,
+            maintenance,
+        };
+        let worker = left_early.then_some(sender);
 
-    drop(guard);
+        drop(frames);
 
-    assert!(*receiver.borrow());
-    assert_eq!(maintenance_rx.try_recv(), Ok(()));
+        assert_eq!(worker.is_some_and(|worker| worker.is_closed()), left_early);
+        assert_eq!(wakes.try_recv().is_ok(), left_early);
+    }
 }
 
 #[tokio::test]
-async fn cancelled_shutdown_caller_cannot_cancel_delivery() {
+async fn canceled_shutdown_caller_cannot_cancel_delivery() {
     let initial_status = HostSnapshotPublication::Snapshot(Arc::new(HostSnapshot::new(
         HostSnapshotOrigin::allocate().initial_cursor(),
         ShutdownPhase::Running,
@@ -207,6 +230,7 @@ async fn encoded_request_size_is_rejected_before_queue_or_worker_use() {
         state: WorkerState::Idle,
         request_count: 3,
         last_request_id: Some(11),
+        prespawned_children: 2,
     };
     let initial_status = HostSnapshotPublication::Snapshot(Arc::new(HostSnapshot::new(
         HostSnapshotOrigin::allocate().initial_cursor(),
@@ -241,7 +265,7 @@ async fn encoded_request_size_is_rejected_before_queue_or_worker_use() {
     };
     let host_port = server_control.host_request_port(Duration::from_secs(1), HostCalls::default());
     let runtime = HostRuntime {
-        resolver,
+        resolver: watch::channel(Arc::new(resolver)).1,
         admission,
         server_control,
         host_port,

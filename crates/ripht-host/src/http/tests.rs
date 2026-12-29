@@ -10,45 +10,25 @@ use tempfile::TempDir;
 use crate::{ResolverConfig, ServePlan, ServeRequest, ServeResolver, SymlinkPolicy};
 
 #[tokio::test]
-async fn ordinary_body_drop_after_final_frame_is_complete() {
-    let contents = Bytes::from_static(b"complete");
-    let (mut body, dropped) = OrdinaryResponseBody::new(contents.clone());
+async fn ordinary_body_arrives_in_chunks_and_ends_with_its_last_byte() {
+    let mut body = OrdinaryResponseBody {
+        remaining: Bytes::from(vec![b'x'; STREAM_CHUNK_SIZE + 1]),
+        buffer_lease: None,
+    };
 
-    assert_eq!(body.size_hint().exact(), Some(contents.len() as u64));
-    assert_eq!(
-        body.frame()
+    for (length, left) in [(STREAM_CHUNK_SIZE, 1), (1, 0)] {
+        let frame = body
+            .frame()
             .await
             .expect("body frame")
             .expect("infallible body")
             .into_data()
-            .expect("data frame"),
-        contents
-    );
-    assert!(body.is_end_stream());
-    assert_eq!(body.size_hint().exact(), Some(0));
-    drop(body);
+            .expect("data frame");
 
-    assert_eq!(dropped.await, Ok(false));
-}
-
-#[tokio::test]
-async fn ordinary_body_partial_drop_reports_client_close() {
-    let contents = Bytes::from(vec![b'x'; STREAM_CHUNK_SIZE + 1]);
-    let (mut body, dropped) = OrdinaryResponseBody::new(contents);
-
-    let first = body
-        .frame()
-        .await
-        .expect("body frame")
-        .expect("infallible body")
-        .into_data()
-        .expect("data frame");
-    assert_eq!(first.len(), STREAM_CHUNK_SIZE);
-    assert!(!body.is_end_stream());
-    assert_eq!(body.size_hint().exact(), Some(1));
-    drop(body);
-
-    assert_eq!(dropped.await, Ok(true));
+        assert_eq!(frame.len(), length);
+        assert_eq!(body.size_hint().exact(), Some(left));
+        assert_eq!(body.is_end_stream(), left == 0);
+    }
 }
 
 #[test]
@@ -219,14 +199,15 @@ async fn response_buffer_lease_releases_after_body_drain() {
     let budget = Arc::new(ByteBudget::new(4));
     let mut lease = ByteLease::new(budget.clone());
     assert!(lease.try_reserve(4));
-    let (mut body, dropped) = OrdinaryResponseBody::with_lease(Bytes::from_static(b"body"), lease);
+    let mut body = OrdinaryResponseBody {
+        remaining: Bytes::from_static(b"body"),
+        buffer_lease: Some(lease),
+    };
 
     assert_eq!(budget.used.load(Ordering::Acquire), 4);
     assert!(body.frame().await.expect("body frame").is_ok());
     assert!(body.frame().await.is_none());
     assert_eq!(budget.used.load(Ordering::Acquire), 0);
-    drop(body);
-    assert_eq!(dropped.await, Ok(false));
 }
 
 #[test]

@@ -83,8 +83,16 @@ const KEPT: [(&str, &str, &str); 48] = [
         MIRRORS,
     ),
     ("ripht/src/extension/floor/signals.rs", "WATCHING", MIRRORS),
-    ("ripht/src/extension/floor/children.rs", "TABLE", MIRRORS),
-    ("ripht/src/extension/floor/children.rs", "CHANGED", MIRRORS),
+    (
+        "ripht/src/extension/floor/children/running.rs",
+        "TABLE",
+        MIRRORS,
+    ),
+    (
+        "ripht/src/extension/floor/children/running.rs",
+        "CHANGED",
+        MIRRORS,
+    ),
     ("ripht-php-worker/src/template.rs", "CHILD_EXITED", MIRRORS),
     ("ripht-php-worker/src/worker.rs", "CONSOLE_CLOSING", MIRRORS),
     (
@@ -623,7 +631,7 @@ fn a_kept_static_needs_its_phrase_in_its_comment() {
     let bare = "static TABLE: Mutex<Table> = Mutex::new(Table::new());\n";
     let reasoned = "/// One child table per process; this mirrors it.\n\
                     static TABLE: Mutex<Table> = Mutex::new(Table::new());\n";
-    let file = "ripht/src/extension/floor/children.rs";
+    let file = "ripht/src/extension/floor/children/running.rs";
 
     assert_eq!(refusals(file, bare).len(), 1);
     assert!(refusals(file, reasoned).is_empty());

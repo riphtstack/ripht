@@ -86,8 +86,7 @@ const EXECUTION_TIME_MARGIN: Duration = Duration::from_millis(50);
 ///   server. Repeat calls return the original outcome rather than starting a
 ///   second shutdown.
 /// - `ripht_host_recycle_worker()` marks only the current worker for
-///   replacement once this request completes (even under
-///   `RestartPolicy::Never`).
+///   replacement once this request completes.
 /// - Each call blocks the worker for at most 5 seconds, clamped to the
 ///   request's remaining `max_execution_time` minus 50 ms. If 50 ms or less
 ///   remains, it returns `['outcome' => 'unavailable', 'reason' => 'execution_time']`

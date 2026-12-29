@@ -19,6 +19,7 @@ use ripht::extension::{
     Capability, Extension, ExtensionDescriptor, ExtensionError, ExtensionName, ExtensionRegistry,
     ExtensionSet, ExtensionVersion, RegisteredExtensions,
 };
+use ripht::host::{HostFact, WorkerStatus};
 use ripht::{App, ServeErrorKind};
 
 const ONE: ExtensionVersion = ExtensionVersion::new(1, 0, 0);
@@ -393,10 +394,17 @@ final class Task
 
     fs::write(
         root.join("boot.php"),
-        // The pause after writing `booted` keeps each spare booting when its request arrives.
-        "<?php const CHILD_LABEL = 'Child Process'; const RECORD_PID = true; file_put_contents(__DIR__.'/booted', getmypid()); usleep(300000);",
+        // The pause after writing `booted` keeps the second child booting when its request arrives.
+        "<?php const CHILD_LABEL = 'Child Process'; const RECORD_PID = true; file_put_contents(__DIR__.'/booted', getmypid()); usleep(300000); touch(__DIR__.'/boot-ended');",
     )?;
-    let mut warm = spawn(project, "spares", &address)?;
+    let mut warm = spawn(project, "ready-child", &address)?;
+    let end = Instant::now() + Duration::from_secs(10);
+    while !root.join("prespawned").exists() {
+        assert!(Instant::now() < end, "the status shows no prespawned child");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(root.join("boot-ended").exists(), "a child still boots");
+    assert_eq!(fs::read_to_string(root.join("prespawned"))?, "1");
     assert_eq!(get(&address, "/healthz", &mut warm.0)?, "ok from rust");
     let booted = root.join("booted");
     let mut previous = String::new();
@@ -414,7 +422,7 @@ final class Task
         };
         let entered = root.join("entered");
         assert!(!entered.exists());
-        assert_eq!(get(&address, "/spare", &mut warm.0)?, pid);
+        assert_eq!(get(&address, "/ready-child", &mut warm.0)?, pid);
         assert_eq!(fs::read_to_string(&entered)?, pid);
         fs::remove_file(entered)?;
         previous = pid;
@@ -426,6 +434,7 @@ final class Task
         "where a ready child and one started by the request start"
     );
     warm.stop()?;
+    fs::remove_file(root.join("prespawned"))?;
 
     fs::write(
         root.join("boot.php"),
@@ -433,7 +442,7 @@ final class Task
     )?;
     let log = root.join("stderr");
     let mut broken = Server(
-        command(project, "spares", &address)
+        command(project, "ready-child", &address)
             .stdout(Stdio::null())
             .stderr(fs::File::create(&log)?)
             .spawn()?,
@@ -454,6 +463,7 @@ final class Task
         ":255",
         "the request's own child runs the bootstrap file"
     );
+    assert!(!root.join("prespawned").exists(), "no child booted");
 
     fs::remove_file(&booted)?;
     fs::write(
@@ -466,7 +476,7 @@ final class Task
         app,
         "where a child starts while a request is in another directory"
     );
-    assert_eq!(get(&address, "/spare", &mut broken.0)?, repaired);
+    assert_eq!(get(&address, "/ready-child", &mut broken.0)?, repaired);
     broken.stop()?;
     let stderr = fs::read_to_string(&log)?;
     let logged = stderr
@@ -481,7 +491,7 @@ final class Task
         root.join("boot.php"),
         "<?php file_put_contents(__DIR__.'/waiting', getmypid()); sleep(30);",
     )?;
-    let mut waiting = spawn(project, "spares", &address)?;
+    let mut waiting = spawn(project, "ready-child", &address)?;
     assert_eq!(get(&address, "/healthz", &mut waiting.0)?, "ok from rust");
     let end = Instant::now() + Duration::from_secs(5);
     let starting = loop {
@@ -584,8 +594,8 @@ fn extensions_for(kind: &str) -> Result<RegisteredExtensions, ExtensionError> {
         "parent-build-error" => set.add(Broken).build(),
         "worker-build-error" if worker => set.add(Broken).build(),
         #[cfg(feature = "native")]
-        "floor" | "spares" | "pool" | "childless" | "request-timeout" | "children-mismatch"
-        | "child-limit" | "child-program" => set
+        "floor" | "ready-child" | "pool" | "childless" | "request-timeout"
+        | "children-mismatch" | "child-limit" | "child-program" => set
             .add(ripht::advanced::extension::RuntimeFloorExtension)
             .add(worker_extensions::Jobs)
             .add(worker_extensions::Echo)
@@ -617,7 +627,7 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
     let root = std::env::var_os("RIPHT_TEST_APP_ROOT").expect("test app root");
     let app = App::discover(root)?.extensions(move || extensions_for(&owned_kind));
     #[cfg(feature = "native")]
-    let app = if matches!(kind, "floor" | "spares" | "pool" | "collision") {
+    let app = if matches!(kind, "floor" | "ready-child" | "pool" | "collision") {
         let php = ripht::PhpNamespace::new("Acme\\Text")?;
         let slugify = php.function("slugify", ["text"], |text: &str| {
             text.split_whitespace()
@@ -642,7 +652,7 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
     #[cfg(feature = "native")]
     let app = if matches!(
         kind,
-        "floor" | "spares" | "pool" | "without-floor" | "child-limit" | "child-program"
+        "floor" | "ready-child" | "pool" | "without-floor" | "child-limit" | "child-program"
     ) || kind == "children-mismatch" && !in_worker()
     {
         let worker = in_worker();
@@ -661,7 +671,7 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
             .bootstrap(root.join("boot.php"));
         app.children(
             boot.max_active(max_active)
-                .prespawn(usize::from(kind == "spares")),
+                .prespawn(usize::from(kind == "ready-child")),
         )
     } else {
         app
@@ -724,12 +734,17 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
             println!("retry served: {served}");
         }
         let mut facts = server.control().subscribe_facts();
+        for worker in server.control().snapshot()?.workers() {
+            record_prespawned(worker);
+        }
         tokio::spawn(async move {
             while let Ok(fact) = facts.receive().await {
-                if let ripht::host::HostFact::RequestTraced(request) = fact
-                    && !request.trace.names.is_empty()
-                {
-                    let _ = fs::write("app/traced-names", request.trace.names.join(","));
+                match fact {
+                    HostFact::RequestTraced(request) if !request.trace.names.is_empty() => {
+                        let _ = fs::write("app/traced-names", request.trace.names.join(","));
+                    }
+                    HostFact::WorkerChanged(worker) => record_prespawned(&worker),
+                    _ => {}
                 }
             }
         });
@@ -750,6 +765,14 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
             .await?;
         Ok::<(), Box<dyn Error>>(())
     })
+}
+
+/// Writes how many prespawned children the worker's status shows, once it
+/// shows any.
+fn record_prespawned(worker: &WorkerStatus) {
+    if worker.prespawned_children > 0 {
+        let _ = fs::write("app/prespawned", worker.prespawned_children.to_string());
+    }
 }
 
 /// The error's kind and text on stderr, where the parent test reads them.
@@ -896,10 +919,10 @@ if ($path === '/refused') {
     echo ripht_process_run()['reason'];
     exit;
 }
-if ($path === '/spare' || $path === '/child') {
+if ($path === '/ready-child' || $path === '/child') {
     putenv('RIPHT_REQUEST_LOCAL=request');
 }
-if ($path === '/spare') {
+if ($path === '/ready-child') {
     $run = ripht_process_run();
     ripht_fd_write($run['handle'], 'p');
     echo read_reply($run['handle']);

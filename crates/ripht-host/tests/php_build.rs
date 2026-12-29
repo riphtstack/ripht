@@ -21,7 +21,7 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 mod support;
 
 use support::{
-    WORKER, install_generation, static_library, tempdir, write_bundle, write_bundle_with_worker,
+    WORKER, install_build, static_library, tempdir, write_bundle, write_bundle_with_worker,
     write_variant_build,
 };
 
@@ -335,7 +335,7 @@ fn install_variant(
     variant: &str,
     activation: Option<BuildActivationMode>,
 ) -> BuildId {
-    install_generation(store, ensure_php_build, activation, |root| {
+    install_build(store, ensure_php_build, activation, |root| {
         write_variant_build(root, variant)
     })
 }
@@ -549,7 +549,7 @@ fn a_published_build_starts_its_own_worker_and_stays_leased() {
     let application = tempdir().unwrap();
     let store = store_at(temp.path());
     let smoke = fs::read(env!("CARGO_BIN_EXE_ripht-host-smoke")).unwrap();
-    let id = install_generation(temp.path(), ensure_php_build, None, |root| {
+    let id = install_build(temp.path(), ensure_php_build, None, |root| {
         write_bundle_with_worker(root, &smoke)
     });
     let bundle = PhpBuild::by_id(temp.path(), &id).unwrap();

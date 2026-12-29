@@ -57,12 +57,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Size and protect your PHP worker pool
 
-Configure `n` isolated workers (sized to your CPU cores or workload), queue depth, request timeout, recycle threshold, restart policy, and optional RSS memory caps:
+Configure `n` isolated workers (sized to your CPU cores or workload), queue depth, request timeout, recycle threshold, and optional RSS memory caps. While the host runs, it replaces every worker that ends.
 
 ```rust,no_run
 use std::num::{NonZeroU32, NonZeroU64};
 use std::time::Duration;
-use ripht_host::{PoolConfig, RestartPolicy, WorkerCount, WorkerMemoryPolicy};
+use ripht_host::{PoolConfig, WorkerCount, WorkerMemoryPolicy};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let workers = WorkerCount::Fixed(NonZeroU32::new(4).expect("non-zero"));
@@ -70,7 +70,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .queue(NonZeroU32::new(64).expect("non-zero"))
         .max_requests(NonZeroU32::new(500).expect("non-zero"))
         .request_timeout(Duration::from_secs(30))
-        .restart(RestartPolicy::OnCrash)
         .worker_memory(WorkerMemoryPolicy::new(
             NonZeroU64::new(256 * 1024 * 1024).expect("non-zero"),
             Duration::from_secs(1),

@@ -24,8 +24,8 @@ use ripht_php_protocol::{
     DEFAULT_FRAME_LIMIT, ProtocolError, TraceFunctionTypes, TraceTypeSet, TraceValueKind,
     WorkerAbortReason, WorkerExecutionMessage, WorkerExecutionReport, WorkerIdentity,
     WorkerMessageLevel, WorkerResponseFrame, WorkerTraceNode, encode_frame_with_limit,
-    ensure_worker_body_frame_size_with_limit, worker_body_frame_chunk_capacity_with_limit,
-    write_frame,
+    ensure_worker_body_frame_size_with_limit, is_event_stream,
+    worker_body_frame_chunk_capacity_with_limit, write_frame,
 };
 use ripht_php_sapi::{
     AbortReason, ExecutionMessage, ExecutionReport, ResponseHeader, ResponseSink, SinkResult,
@@ -38,6 +38,10 @@ use crate::host_port::{HostFrameWrite, HostFrameWriter, HostWriter};
 
 /// Default maximum byte size buffered for an ordinary (non-streaming) response.
 pub use ripht_php_protocol::DEFAULT_RESPONSE_BUFFER_LIMIT;
+
+/// The most body bytes one frame carries. Decoding a frame takes the host many
+/// times its size in memory.
+const BODY_FRAME_BYTES: usize = 64 * 1024;
 
 struct ResponseHead {
     status: u16,
@@ -270,11 +274,8 @@ where
     ) -> Result<HostFrameWrite, WorkerResponseError> {
         let body = encode_frame_with_limit(frame, limit)?;
 
-        // `write_frame` is a prefix write, a body write, and a flush. Sending
-        // the prefix and the body as one buffer is what keeps the frame whole
-        // for a reader that sees the bytes in write order, and holding the
-        // writer lock for that one write is what keeps it out of the middle of
-        // a response frame.
+        // One buffer, written under the writer lock, keeps the frame whole and
+        // out of the middle of a response frame.
         let mut frame = Vec::with_capacity(body.len() + 4);
 
         // The body is at most a host frame limit, far below `u32::MAX`.
@@ -622,7 +623,7 @@ fn body_chunk_length<W>(shared: &Shared<W>, bytes: &[u8]) -> Result<usize, Worke
         shared.identity,
         shared.frame_limit,
     )?;
-    let length = bytes.len().min(capacity);
+    let length = bytes.len().min(capacity).min(BODY_FRAME_BYTES);
     ensure_worker_body_frame_size_with_limit(
         shared.request_id,
         shared.identity,
@@ -643,17 +644,6 @@ fn record_failure<W>(shared: &Shared<W>, error: WorkerResponseError) {
 
 fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, WorkerResponseError> {
     mutex.lock().map_err(|_| WorkerResponseError::StatePoisoned)
-}
-
-fn is_event_stream(headers: &[(String, Vec<u8>)]) -> bool {
-    headers.iter().any(|(name, value)| {
-        name.eq_ignore_ascii_case("content-type")
-            && value
-                .split(|byte| *byte == b';')
-                .next()
-                .map(<[u8]>::trim_ascii)
-                .is_some_and(|mime| mime.eq_ignore_ascii_case(b"text/event-stream"))
-    })
 }
 
 fn worker_report(report: ExecutionReport) -> WorkerExecutionReport {
@@ -1228,6 +1218,31 @@ mod tests {
     }
 
     #[test]
+    fn a_large_answer_leaves_in_small_frames() {
+        let writer = SharedWriter::default();
+        let mut session = WorkerResponseSession::new(writer.clone(), 7, identity());
+        let mut sink = session.take_sink().expect("response sink");
+        let body = vec![b'x'; 1024 * 1024 + 1];
+
+        assert_eq!(sink.write(&body), SinkResult::Continue);
+        assert_eq!(sink.finish(), SinkResult::Continue);
+
+        let lengths = writer
+            .frames()
+            .iter()
+            .filter_map(|frame| match frame {
+                WorkerResponseFrame::Body { bytes, .. } => Some(bytes.len()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(lengths.iter().sum::<usize>(), body.len());
+        assert!(
+            lengths.iter().all(|length| *length <= 64 * 1024),
+            "{lengths:?}"
+        );
+    }
+
+    #[test]
     fn execution_message_and_duration_mappings_are_exact() {
         for (level, expected) in [
             (SyslogLevel::Emergency, WorkerMessageLevel::Emergency),
@@ -1611,6 +1626,6 @@ mod tests {
             })
             .count();
 
-        assert_eq!(whole_frames, FRAMES, "each host request is one write");
+        assert_eq!(whole_frames, 2 * FRAMES, "each frame is one write");
     }
 }

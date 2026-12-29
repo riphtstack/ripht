@@ -231,7 +231,7 @@ impl PidDirectory {
     }
 }
 
-/// The pool every scenario starts: default restart policy, `workers` slots.
+/// The pool every scenario starts, with `workers` slots.
 fn pool(workers: u32, shutdown_grace: Duration) -> Result<PoolConfig, Box<dyn Error>> {
     let workers = NonZeroU32::new(workers).ok_or("a pool needs a worker")?;
 

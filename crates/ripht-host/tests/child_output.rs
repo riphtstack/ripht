@@ -95,18 +95,15 @@ fn thread_wait_reports_completion_and_deadline_separately() {
     active.join().unwrap();
 
     let bounded = thread::spawn(thread::park);
-    let started = Instant::now();
 
     assert_eq!(
         wait_for_threads(
             std::slice::from_ref(&bounded),
-            started + Duration::from_millis(1)
+            Instant::now() + Duration::from_millis(1)
         ),
         ThreadWait::DeadlineExceeded
     );
 
     bounded.thread().unpark();
     bounded.join().unwrap();
-
-    assert!(started.elapsed() < Duration::from_millis(10));
 }

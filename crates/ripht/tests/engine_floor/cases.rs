@@ -42,7 +42,7 @@ use serde_json::Value;
 /// Selects the case a subprocess runs.
 const CASE_ENV: &str = "RIPHT_TEST_FLOOR_CASE";
 
-/// The preamble layout version this build speaks (`floor/fork.rs` `VERSION`).
+/// The preamble layout version this build speaks (`floor/children.rs` `VERSION`).
 const PREAMBLE_VERSION: u8 = 7;
 
 /// Names the file the duplex handler writes when its peer closes.
@@ -490,7 +490,7 @@ fn run_json(code: &str) -> Result<Value, Box<dyn Error>> {
     serde_json::from_str(&body).map_err(|error| format!("{error}: {body}").into())
 }
 
-/// The parent side of one fork: run, send one init frame, read one reply, reap.
+/// The parent side of one PHP child: run, send one init frame, read one reply, reap.
 /// `needle` is sent in the init frame for the child's environment scan.
 fn child_round_trip(needle: &str) -> Result<Value, Box<dyn Error>> {
     child_round_trip_with(needle, false, "")

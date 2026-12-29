@@ -220,7 +220,7 @@ fn runtime_mismatch_names_the_field_that_diverged() {
 }
 
 #[test]
-fn trace_refusal_requires_the_current_selection_generation() {
+fn trace_refusal_requires_the_current_selection_revision() {
     let identity = WorkerIdentity::new(
         2,
         NonZeroU64::new(3).expect("generation"),
@@ -385,7 +385,7 @@ async fn queued_control_after_deactivation_emits_no_frame() {
 }
 
 #[tokio::test]
-async fn cancelled_request_send_finishes_frame_and_preserves_reuse() {
+async fn canceled_request_send_finishes_frame_and_preserves_reuse() {
     let (mut child, mut stdout, input, owner) = input_process(true);
     let identity = input_identity();
     let request = WorkerInputFrame::request(7, identity, None, vec![u8::MAX; 1024 * 1024]);
@@ -394,7 +394,7 @@ async fn cancelled_request_send_finishes_frame_and_preserves_reuse() {
         tokio::spawn(async move { request_input.start_request(7, identity, &request).await });
     tokio::time::sleep(Duration::from_millis(20)).await;
     send.abort();
-    assert!(send.await.expect_err("send task cancelled").is_cancelled());
+    assert!(send.await.expect_err("send task canceled").is_cancelled());
 
     let decoded: WorkerInputFrame<Vec<u8>> = read_required(&mut stdout)
         .await
@@ -403,7 +403,7 @@ async fn cancelled_request_send_finishes_frame_and_preserves_reuse() {
     input
         .deactivate(7, identity)
         .await
-        .expect("deactivate cancelled caller request");
+        .expect("deactivate canceled caller request");
 
     let next = WorkerInputFrame::request(8, identity, None, vec![2_u8]);
     input
@@ -424,7 +424,7 @@ async fn cancelled_request_send_finishes_frame_and_preserves_reuse() {
 }
 
 #[tokio::test]
-async fn cancelled_control_send_finishes_frame_and_preserves_reuse() {
+async fn canceled_control_send_finishes_frame_and_preserves_reuse() {
     let (mut child, mut stdout, input, owner) = input_process(false);
     let identity = input_identity();
     let request = WorkerInputFrame::request(7, identity, None, vec![1_u8]);
@@ -447,7 +447,7 @@ async fn cancelled_control_send_finishes_frame_and_preserves_reuse() {
     }
 
     send.abort();
-    assert!(send.await.expect_err("send task cancelled").is_cancelled());
+    assert!(send.await.expect_err("send task canceled").is_cancelled());
     release.send(()).expect("release input owner");
 
     let decoded: WorkerInputFrame<()> = read_required(&mut stdout)
@@ -628,7 +628,7 @@ async fn a_host_request_without_a_port_is_refused_as_not_supported() {
     let mut worker =
         ChildWorker::from_test_child(child, 0, NonZeroU64::MIN, &command).expect("worker");
     let (frames, mut forwarded) = mpsc::channel(8);
-    let (_cancel, cancelled) = watch::channel(false);
+    let (_cancel, canceled) = watch::channel(None);
 
     worker
         .execute(
@@ -636,11 +636,12 @@ async fn a_host_request_without_a_port_is_refused_as_not_supported() {
             &(),
             true,
             tokio::time::Instant::now() + Duration::from_secs(5),
-            cancelled,
+            canceled,
             RequestSinks {
                 frames,
                 control: None,
                 host_port: None,
+                children_ready: |_| std::future::ready(()),
             },
         )
         .await
@@ -687,6 +688,270 @@ async fn a_host_request_without_a_port_is_refused_as_not_supported() {
             }
         )]
     );
+}
+
+/// A live worker, and the output the test writes for it.
+fn scripted_worker() -> (ChildWorker, tokio::io::DuplexStream) {
+    let child = Command::new("/bin/sleep")
+        .arg("30")
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("sleep process");
+    let command = WorkerCommand::new(PathBuf::from("/bin/sleep")).expect("absolute command");
+    let mut worker =
+        ChildWorker::from_test_child(child, 0, NonZeroU64::MIN, &command).expect("worker");
+    let (output, stdout) = tokio::io::duplex(64 * 1024);
+    worker.stdout = Box::new(stdout);
+
+    (worker, output)
+}
+
+fn children_ready_frame(worker: &ChildWorker, count: u32) -> Vec<u8> {
+    let report = WorkerResponseFrame::ChildrenReady {
+        identity: worker.identity(),
+        count,
+    };
+
+    framed(&serde_json::to_vec(&report).expect("report JSON"))
+}
+
+/// Polls for the worker's next event once, and cancels the wait.
+async fn cancel_next_event(worker: &mut ChildWorker) {
+    tokio::select! {
+        biased;
+        _ = worker.next_event() => panic!("no event is due"),
+        () = std::future::ready(()) => {}
+    }
+}
+
+#[tokio::test]
+async fn a_canceled_wait_keeps_the_part_of_a_report_it_read() {
+    let (mut worker, mut output) = scripted_worker();
+
+    for (children, cut) in [(1, 2), (2, 4), (3, 20)] {
+        let report = children_ready_frame(&worker, children);
+        output.write_all(&report[..cut]).await.expect("first part");
+        cancel_next_event(&mut worker).await;
+        output.write_all(&report[cut..]).await.expect("the rest");
+
+        assert!(matches!(
+            worker.next_event().await.expect("the report"),
+            IdleEvent::ChildrenReady(reported) if reported == children
+        ));
+    }
+}
+
+/// The report starts while the worker is idle and ends during its request.
+#[tokio::test]
+async fn a_request_delivers_a_report_that_a_canceled_wait_began_to_read() {
+    let (mut worker, mut output) = scripted_worker();
+    let (request_id, identity) = (7, worker.identity());
+    let report = children_ready_frame(&worker, 3);
+    output.write_all(&report[..10]).await.expect("first part");
+    cancel_next_event(&mut worker).await;
+    let mut rest = report[10..].to_vec();
+    for frame in [
+        WorkerResponseFrame::Head {
+            request_id,
+            identity,
+            status: 200,
+            headers: Vec::new(),
+        },
+        WorkerResponseFrame::ResponseEnd {
+            request_id,
+            identity,
+        },
+        WorkerResponseFrame::RequestDone {
+            request_id,
+            identity,
+            report: ripht_php_protocol::WorkerExecutionReport::success(200),
+        },
+    ] {
+        ripht_php_protocol::write_frame(&mut rest, &frame).expect("scripted frame");
+    }
+    output.write_all(&rest).await.expect("the rest");
+
+    let (frames, mut forwarded) = mpsc::channel(8);
+    let (_cancel, canceled) = watch::channel(None);
+    let reported = std::sync::Mutex::new(Vec::new());
+    worker
+        .execute(
+            request_id,
+            &(),
+            true,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            canceled,
+            RequestSinks {
+                frames,
+                control: None,
+                host_port: None,
+                children_ready: |children| {
+                    reported.lock().expect("reports").push(children);
+                    std::future::ready(())
+                },
+            },
+        )
+        .await
+        .expect("the request completes");
+
+    assert_eq!(*reported.lock().expect("reports"), [3]);
+    let mut kinds = Vec::new();
+    while let Some(frame) = forwarded.recv().await {
+        kinds.push(frame.kind());
+    }
+    assert_eq!(kinds, ["head", "response_end", "request_done"]);
+}
+
+/// This worker answers nothing, so a request it gets ends at the deadline.
+#[tokio::test]
+async fn a_request_whose_client_left_already_is_not_sent_to_the_worker() {
+    let (mut worker, _output) = scripted_worker();
+    let (frames, client) = mpsc::channel(8);
+    let (_cancel, canceled) = watch::channel(None);
+    drop(client);
+
+    worker
+        .execute(
+            7,
+            &(),
+            true,
+            tokio::time::Instant::now() + Duration::from_secs(1),
+            canceled,
+            RequestSinks {
+                frames,
+                control: None,
+                host_port: None,
+                children_ready: |_| std::future::ready(()),
+            },
+        )
+        .await
+        .expect("nothing to run");
+}
+
+/// The call ends only once the report was delivered.
+#[tokio::test]
+async fn a_report_during_a_host_call_is_delivered_at_once() {
+    let (mut worker, mut output) = scripted_worker();
+    let (request_id, identity) = (7, worker.identity());
+    worker
+        .input
+        .start_request(
+            request_id,
+            identity,
+            &WorkerInputFrame::request(request_id, identity, None, &()),
+        )
+        .await
+        .expect("the request starts");
+    let reply_to = HostCallReplyTo {
+        request_id,
+        identity,
+        call_id: 1,
+    };
+    let after_reply = WorkerResponseFrame::Flush {
+        request_id,
+        identity,
+    };
+    output
+        .write_all(&children_ready_frame(&worker, 3))
+        .await
+        .expect("report");
+    let delivered = tokio::sync::Notify::new();
+    let call = async {
+        delivered.notified().await;
+        output
+            .write_all(&framed(&serde_json::to_vec(&after_reply).expect("JSON")))
+            .await
+            .expect("frame after the reply");
+
+        HostCallResult::Ok {
+            payload: Vec::new(),
+        }
+    };
+
+    let read = tokio::time::timeout(
+        Duration::from_secs(10),
+        host_call_exchange(
+            call,
+            &mut worker.stdout,
+            &worker.input,
+            reply_to,
+            &|children| {
+                assert_eq!(children, 3);
+                delivered.notify_one();
+
+                std::future::ready(())
+            },
+        ),
+    )
+    .await
+    .expect("the report ends the call")
+    .expect("the exchange");
+
+    let kinds: Vec<_> = read.iter().map(WorkerResponseFrame::kind).collect();
+    assert_eq!(kinds, ["flush"]);
+}
+
+#[tokio::test]
+async fn a_response_frame_from_an_idle_worker_is_a_protocol_error() {
+    let (mut worker, mut output) = scripted_worker();
+    let flush = WorkerResponseFrame::Flush {
+        request_id: 7,
+        identity: worker.identity(),
+    };
+    output
+        .write_all(&framed(&serde_json::to_vec(&flush).expect("flush JSON")))
+        .await
+        .expect("flush");
+
+    assert!(matches!(
+        worker.next_event().await,
+        Err(RuntimeError::Protocol(ProtocolError::FrameOrder {
+            expected: "children_ready",
+            actual: "flush",
+        }))
+    ));
+}
+
+#[tokio::test]
+async fn a_children_report_that_names_another_worker_is_a_protocol_error() {
+    let (mut worker, mut output) = scripted_worker();
+    let identity = worker.identity();
+    let other = WorkerIdentity::new(
+        identity.slot_id() + 1,
+        identity.generation(),
+        identity.pid(),
+    );
+    let report = WorkerResponseFrame::ChildrenReady {
+        identity: other,
+        count: 3,
+    };
+    output
+        .write_all(&framed(&serde_json::to_vec(&report).expect("report JSON")))
+        .await
+        .expect("report");
+
+    assert!(matches!(
+        worker.next_event().await,
+        Err(RuntimeError::Protocol(_))
+    ));
+}
+
+#[tokio::test]
+async fn an_idle_worker_that_closed_its_output_is_waited_for() {
+    let (mut worker, output) = scripted_worker();
+    drop(output);
+    cancel_next_event(&mut worker).await;
+    let WorkerProcess::Exec(child) = &mut worker.child else {
+        unreachable!("the scripted worker is executed");
+    };
+    child.start_kill().expect("end the worker");
+
+    assert!(matches!(
+        worker.next_event().await.expect("the exit"),
+        IdleEvent::Exited(status) if !status.success()
+    ));
 }
 
 #[test]
@@ -801,6 +1066,42 @@ async fn a_host_reply_reaches_only_the_active_request() {
 }
 
 #[tokio::test]
+async fn a_start_that_fails_names_the_missing_program_or_directory() {
+    let missing = "No such file or directory (os error 2)";
+    let program = WorkerCommand::new(PathBuf::from("/ripht/missing-worker")).expect("command");
+    let directory = WorkerCommand::new(PathBuf::from("/bin/sleep"))
+        .expect("command")
+        .current_dir(PathBuf::from("/ripht/missing-app"));
+    let forked = program
+        .clone()
+        .fork_from(Arc::new(WorkerTemplate::default()));
+
+    for (command, expected) in [
+        (program, "cannot run /ripht/missing-worker: "),
+        (forked, "cannot run /ripht/missing-worker: "),
+        (directory, "cannot run /bin/sleep in /ripht/missing-app: "),
+    ] {
+        let started = ChildWorker::spawn(
+            &command,
+            0,
+            NonZeroU64::MIN,
+            (),
+            Duration::from_secs(10),
+            std::future::pending(),
+        )
+        .await;
+        let Err(failure) = started else {
+            panic!("{expected} a worker started")
+        };
+
+        assert_eq!(
+            failure.into_parts().0.to_string(),
+            format!("{expected}{missing}")
+        );
+    }
+}
+
+#[tokio::test]
 async fn spawn_failure_returns_exact_live_child_without_inline_cleanup() {
     let faults = ProcessFaultControl::default();
     faults.fail_persistently(false, true, true);
@@ -810,12 +1111,19 @@ async fn spawn_failure_returns_exact_live_child_without_inline_cleanup() {
         .with_process_fault_control(&faults);
 
     let started = tokio::time::Instant::now();
-    let failure =
-        match ChildWorker::spawn(&command, 0, NonZeroU64::MIN, (), Duration::from_millis(20)).await
-        {
-            Ok(_) => panic!("sleep never emits a worker handshake"),
-            Err(failure) => failure,
-        };
+    let failure = match ChildWorker::spawn(
+        &command,
+        0,
+        NonZeroU64::MIN,
+        (),
+        Duration::from_millis(20),
+        std::future::pending(),
+    )
+    .await
+    {
+        Ok(_) => panic!("sleep never emits a worker handshake"),
+        Err(failure) => failure,
+    };
     assert!(started.elapsed() < Duration::from_millis(250));
     let (error, retained) = failure.into_parts();
     assert!(matches!(error, RuntimeError::StartupTimeout));
@@ -895,7 +1203,8 @@ async fn parked_input_worker(faults: &ProcessFaultControl) -> (ChildWorker, ones
             input,
             input_owner: Some(input_owner),
             stdout: Box::new(stdout),
-            live: true,
+            partial_frame: PartialFrame::default(),
+            exit_status: None,
             process_faults: faults.0.clone(),
             descendants: WorkerDescendants::default(),
             trace_state: Arc::new(Mutex::new(None)),
@@ -977,7 +1286,8 @@ fn forking_worker() -> ChildWorker {
         input,
         input_owner: Some(input_owner),
         stdout: Box::new(stdout),
-        live: true,
+        partial_frame: PartialFrame::default(),
+        exit_status: None,
         process_faults: ProcessFaults::default(),
         descendants: WorkerDescendants::default(),
         trace_state: Arc::new(Mutex::new(None)),

@@ -189,7 +189,8 @@ pub enum PrecompressedEncoding {
 /// Validated settings for the fixed pool of PHP worker processes.
 ///
 /// Each PHP worker handles one request at a time in a fresh PHP request state,
-/// like PHP-FPM (`pm = static`). Construct through [`PoolConfig::builder`].
+/// like PHP-FPM (`pm = static`), and every worker that ends is replaced while
+/// the host runs. Construct through [`PoolConfig::builder`].
 pub struct PoolConfig {
     workers: WorkerCount,
     queue: NonZeroU32,
@@ -199,7 +200,6 @@ pub struct PoolConfig {
     request_timeout: Duration,
     startup_timeout: Duration,
     shutdown_grace: Duration,
-    restart: RestartPolicy,
     process_model: ProcessModel,
 }
 
@@ -211,14 +211,13 @@ impl PoolConfig {
     /// ```
     /// use std::num::NonZeroU32;
     /// use std::time::Duration;
-    /// use ripht_host::{PoolConfig, RestartPolicy, WorkerCount};
+    /// use ripht_host::{PoolConfig, WorkerCount};
     ///
     /// let workers = NonZeroU32::new(4).expect("nonzero");
     /// let config = PoolConfig::builder(WorkerCount::Fixed(workers))
     ///     .queue(NonZeroU32::new(64).expect("nonzero"))
     ///     .max_requests(NonZeroU32::new(500).expect("nonzero"))
     ///     .request_timeout(Duration::from_secs(30))
-    ///     .restart(RestartPolicy::OnCrash)
     ///     .build()?;
     ///
     /// assert_eq!(config.request_timeout(), Duration::from_secs(30));
@@ -275,11 +274,6 @@ impl PoolConfig {
         self.shutdown_grace
     }
 
-    /// Returns whether exited workers are automatically restarted.
-    pub fn restart(&self) -> RestartPolicy {
-        self.restart
-    }
-
     /// Returns how worker processes are started ([`ProcessModel::Fork`] or [`ProcessModel::Exec`]).
     pub fn process_model(&self) -> ProcessModel {
         self.process_model
@@ -301,7 +295,6 @@ impl PoolConfig {
 /// | `request_timeout` | `30s` (returns `504` before headers, cuts open streams) |
 /// | `startup_timeout` | `10s` |
 /// | `shutdown_grace` | `10s` |
-/// | `restart` | [`RestartPolicy::OnCrash`] |
 /// | `process_model` | [`ProcessModel::Fork`] on Unix, [`ProcessModel::Exec`] on Windows |
 pub struct PoolConfigBuilder {
     workers: WorkerCount,
@@ -312,7 +305,6 @@ pub struct PoolConfigBuilder {
     request_timeout: Duration,
     startup_timeout: Duration,
     shutdown_grace: Duration,
-    restart: RestartPolicy,
     process_model: ProcessModel,
 }
 
@@ -327,7 +319,6 @@ impl PoolConfigBuilder {
             request_timeout: Duration::from_secs(30),
             startup_timeout: Duration::from_secs(10),
             shutdown_grace: Duration::from_secs(10),
-            restart: RestartPolicy::OnCrash,
             process_model: ProcessModel::default(),
         }
     }
@@ -384,12 +375,6 @@ impl PoolConfigBuilder {
         self
     }
 
-    /// Sets when exited workers are automatically restarted (default [`RestartPolicy::OnCrash`]).
-    pub fn restart(mut self, restart: RestartPolicy) -> Self {
-        self.restart = restart;
-        self
-    }
-
     /// Sets whether workers fork from a shared PHP template or spawn fresh
     /// processes (default [`ProcessModel::Fork`] on Unix, [`ProcessModel::Exec`] on Windows).
     pub fn process_model(mut self, process_model: ProcessModel) -> Self {
@@ -431,7 +416,6 @@ impl PoolConfigBuilder {
             request_timeout: self.request_timeout,
             startup_timeout: self.startup_timeout,
             shutdown_grace: self.shutdown_grace,
-            restart: self.restart,
             process_model: self.process_model,
         })
     }
@@ -457,12 +441,14 @@ pub enum PoolConfigError {
 /// The host samples each worker's RSS at [`Self::sample_interval`]. When a
 /// worker meets or exceeds [`Self::rss_limit_bytes`]:
 ///
-/// - If it is idle, the host recycles it immediately.
-/// - If it is running a request, the host lets the request finish and recycles
+/// - If it is idle, the host replaces it.
+/// - If it is running a request, the host lets the request finish and replaces
 ///   the worker afterward (never killing an in-flight request).
-/// - If the same slot hits the memory limit three consecutive times without
-///   returning a healthy sample, the pool retires the slot instead of
-///   recycling in a loop.
+///
+/// A worker is replaced every time, however often it meets the limit. One that
+/// meets it before it takes a request is replaced like a worker that exits
+/// before then: at once the first time, then after a pause that doubles from
+/// 100 ms up to 10 seconds until a worker takes a request.
 ///
 /// # Examples
 ///
@@ -576,19 +562,6 @@ impl Default for ProcessModel {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Whether the pool spawns a replacement when a worker process exits.
-pub enum RestartPolicy {
-    /// Never spawn a replacement after a worker exits.
-    Never,
-    /// Spawn a replacement only after an unexpected crash (such as a fatal
-    /// signal, segfault, or non-zero exit). Intentional recycles still restart.
-    OnCrash,
-    /// Spawn a replacement after both clean exits and crashes (except slots
-    /// retired by the memory circuit breaker).
-    Always,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -615,7 +588,6 @@ mod tests {
                 ProcessModel::Exec
             }
         );
-        assert_eq!(config.restart(), RestartPolicy::OnCrash);
     }
 
     #[test]
@@ -634,7 +606,6 @@ mod tests {
             .request_timeout(Duration::from_secs(1))
             .startup_timeout(Duration::from_secs(2))
             .shutdown_grace(Duration::from_secs(3))
-            .restart(RestartPolicy::Never)
             .build()
             .expect("pool config");
 
@@ -655,7 +626,6 @@ mod tests {
         assert_eq!(config.request_timeout(), Duration::from_secs(1));
         assert_eq!(config.startup_timeout(), Duration::from_secs(2));
         assert_eq!(config.shutdown_grace(), Duration::from_secs(3));
-        assert_eq!(config.restart(), RestartPolicy::Never);
     }
 
     #[test]

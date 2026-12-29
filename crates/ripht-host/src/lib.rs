@@ -21,7 +21,7 @@
 //!   supervision, rolling reloads, held SSE streams, host calls, and graceful
 //!   shutdown.
 //! - `php-build` (macOS, Linux, and Windows; implies `http`): loads and
-//!   verifies immutable PHP runtime bundles via `PhpBuild`.
+//!   verifies immutable PHP builds via `PhpBuild`.
 //! - `watch`: filesystem change watching via the `watch` module.
 //!
 //! With `default-features = false`, this crate compiles only the process layer
@@ -202,7 +202,7 @@ mod write_deadline;
 #[cfg(feature = "http")]
 pub use config::{
     HiddenFiles, PoolConfig, PoolConfigBuilder, PoolConfigError, PrecompressedEncoding,
-    ProcessModel, ResolverConfig, RestartPolicy, ServeMode, SymlinkPolicy, TryFile, WorkerCount,
+    ProcessModel, ResolverConfig, ServeMode, SymlinkPolicy, TryFile, WorkerCount,
     WorkerMemoryPolicy, WorkerMemoryPolicyError,
 };
 #[cfg(feature = "http")]
@@ -246,7 +246,9 @@ pub use php_build::{PhpBuild, PhpBuildError, WorkerBuild};
 #[cfg(feature = "http")]
 pub use php_service::{PhpPool, PhpService};
 #[cfg(feature = "http")]
-pub use pool::{AdmissionError, PoolBuildError, PoolError, WorkerExit, WorkerState, WorkerStatus};
+pub use pool::{
+    AdmissionError, PoolBuildError, PoolError, WorkerState, WorkerStatus, WorkerStopReason,
+};
 #[cfg(feature = "http")]
 pub use request::{PhpRequestPayload, RequestProjectionError, project_request};
 #[cfg(feature = "http")]
