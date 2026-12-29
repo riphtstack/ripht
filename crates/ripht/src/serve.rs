@@ -1470,6 +1470,7 @@ where
         let resolver = ServeResolver::new(application.root(), &resolver_config)
             .map_err(ServeError::resolver)?;
         let fingerprint = fingerprint::render(&linked_natives);
+        let startup_timeout = pool.startup_timeout();
         let checking = std::time::Instant::now();
         let mut commands = worker_commands(
             &application,
@@ -1533,7 +1534,7 @@ where
             None => server.start().await,
         }
         .map(RunningServer::new)
-        .map_err(ServeError::php_build_host)
+        .map_err(|error| ServeError::php_build_host(error, startup_timeout))
     }
 }
 
@@ -1979,7 +1980,6 @@ fn observed_protocol_failure(error: &ripht_host::ServeError) -> bool {
 fn runtime_startup_failure(error: &RuntimeError) -> bool {
     match error {
         RuntimeError::Protocol(_)
-        | RuntimeError::StartupTimeout
         | RuntimeError::WorkerExitedBeforeReady(_)
         | RuntimeError::UnexpectedEof => true,
         // A worker that exits before its init frame breaks the pipe instead of
@@ -2132,10 +2132,14 @@ impl ServeError {
     }
 
     /// [`host`](Self::host) for a PHP build's workers: one that is never ready may
-    /// be a worker made by another Ripht version.
-    fn php_build_host(error: ripht_host::ServeError) -> Self {
+    /// be a worker made by another Ripht version. They had `startup_timeout` to be
+    /// ready.
+    fn php_build_host(error: ripht_host::ServeError, startup_timeout: Duration) -> Self {
         if let ripht_host::ServeError::Runtime(RuntimeError::WorkerStartupFailed(_)) = &error {
             return Self::with_source(ServeErrorKind::WorkerNotReady, error.to_string(), error);
+        }
+        if let ripht_host::ServeError::Runtime(RuntimeError::StartupTimeout) = &error {
+            return Self::worker_startup_timeout(error, startup_timeout);
         }
         let ended_early = observed_protocol_failure(&error);
         let serve = Self::host(error);
@@ -2150,6 +2154,16 @@ impl ServeError {
             ),
             source: serve.source,
         }
+    }
+
+    fn worker_startup_timeout(error: ripht_host::ServeError, limit: Duration) -> Self {
+        Self::with_source(
+            ServeErrorKind::WorkerNotReady,
+            format!(
+                "A PHP worker was not ready within {limit:?}. Start the server again: the first start of a new executable can be slow. If it fails again, check the worker's stderr."
+            ),
+            error,
+        )
     }
 
     fn host_runtime(error: RuntimeError) -> Self {
