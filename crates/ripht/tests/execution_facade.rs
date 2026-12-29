@@ -63,13 +63,3 @@ fn run_collects_the_buffered_php_result() {
         "{\"hello\":\"world\",\"engine\":\"ripht\"}\n"
     );
 }
-
-#[cfg(feature = "native")]
-#[test]
-fn native_registration_is_available_from_advanced_execution() {
-    fn accepts_function(_: ripht::advanced::execution::native::Function) {}
-    fn accepts_arg_info(_: ripht::advanced::execution::native::ArgInfo) {}
-
-    let _ = accepts_function;
-    let _ = accepts_arg_info;
-}

@@ -1,350 +1,91 @@
-#[cfg(feature = "run")]
-#[test]
-fn engine_and_execution_types_are_available_from_the_facade() {
-    fn accepts_engine(_: &ripht::Engine) {}
-    fn accepts_result(_: ripht::execution::ExecutionResult) {}
-    fn accepts_error(_: ripht::execution::ExecutionError) {}
-    fn accepts_invalid_method(_: ripht::execution::InvalidMethod) {}
-    fn accepts_config(_: ripht::advanced::execution::SapiConfig) {}
+//! Paths of the `ripht` crate that no example, other test or command names. An
+//! import compiles only while its path is public.
 
-    let _ = accepts_engine;
-    let _ = accepts_result;
-    let _ = accepts_error;
-    let _ = accepts_invalid_method;
-    let _ = accepts_config;
-}
+#![allow(unused_imports, reason = "importing a path is the check")]
 
 #[cfg(all(feature = "ast", any(target_os = "linux", target_os = "macos")))]
-#[test]
-fn source_intelligence_types_are_available_from_the_facade() {
-    fn accepts_engine(_: ripht::SourceEngine) {}
-    fn accepts_index(_: ripht::ast::ProjectIndex) {}
-    fn accepts_query(_: ripht::ast::TypeQuery) {}
-    fn accepts_policy(_: ripht::advanced::ast::SourceFactPolicy) {}
-    fn accepts_json(_: ripht::advanced::ast::JsonSourceAdapter<'_>) {}
-
-    let _ = accepts_engine;
-    let _ = accepts_index;
-    let _ = accepts_query;
-    let _ = accepts_policy;
-    let _ = accepts_json;
-}
-
-#[cfg(feature = "env")]
-#[test]
-fn env_var_types_are_available_from_the_facade() {
-    fn accepts_env_vars(_: ripht::EnvVars) {}
-    fn accepts_stable(_: ripht::env_vars::EnvVar, _: ripht::env_vars::EnvVarInputError) {}
-    fn accepts_advanced(
-        _: ripht::advanced::env_vars::EnvVarsBuilder,
-        _: ripht::advanced::env_vars::DotenvFile,
-        _: ripht::advanced::env_vars::Redactor,
-    ) {
-    }
-
-    let _ = accepts_env_vars;
-    let _ = accepts_stable;
-    let _ = accepts_advanced;
+mod source {
+    use ripht::advanced::ast::JsonSourceAdapter as _;
+    use ripht::ast::{ProjectIndex as _, TypeQuery as _};
 }
 
 #[cfg(feature = "app")]
-#[test]
-fn application_plan_is_available_from_the_facade() {
-    fn accepts_plan(_: ripht::advanced::app::ApplicationPlan) {}
-    fn accepts_identity(_: ripht::app::RuntimeIdentity) {}
-    fn accepts_error(_: ripht::app::PlanError) {}
-
-    let _ = accepts_plan;
-    let _ = accepts_identity;
-    let _ = accepts_error;
+mod app {
+    use ripht::advanced::env_vars::{DotenvFile as _, EnvVarsBuilder as _, Redactor as _};
+    use ripht::app::PlanError as _;
+    use ripht::env_vars::{EnvVar as _, EnvVarInputError as _};
 }
 
-#[cfg(feature = "app")]
-#[test]
-fn typed_configuration_is_available_from_the_facade() {
-    fn accepts_config(_: ripht::Config) {}
-    fn accepts_builder(_: ripht::config::ConfigBuilder) {}
-    fn accepts_error(_: ripht::config::ConfigError) {}
-
-    let _ = accepts_config;
-    let _ = accepts_builder;
-    let _ = accepts_error;
+#[cfg(feature = "run")]
+mod run {
+    use ripht::execution::InvalidMethod as _;
 }
 
 #[cfg(feature = "runtime")]
-#[test]
-fn runtime_types_are_available_from_the_facade() {
-    fn accepts_manifest(_: ripht::runtime::RuntimeProfile) {}
-    fn accepts_error(_: ripht::runtime::RuntimeProfileError) {}
-
-    let _ = accepts_manifest;
-    let _ = accepts_error;
+mod runtime {
+    use ripht::runtime::RuntimeProfileError as _;
 }
 
 #[cfg(feature = "terminal")]
-#[test]
-fn terminal_types_are_available_from_the_facade() {
-    fn accepts_event(_: ripht::terminal::TerminalEvent) {}
-    fn accepts_facts(_: ripht::terminal::TerminalFacts) {}
-    fn accepts_key(_: ripht::terminal::TerminalKeyEvent) {}
-    fn accepts_mouse(_: ripht::terminal::TerminalMouseEvent) {}
-    fn accepts_config(_: ripht::terminal::TerminalInputConfig) {}
-    fn accepts_input_error(_: ripht::terminal::TerminalInputError) {}
-    fn accepts_state(_: ripht::terminal::TerminalInputState) {}
-    fn accepts_publish_error(_: ripht::terminal::PublishError) {}
-
+mod terminal {
+    use ripht::terminal::{
+        PublishError as _, TerminalEvent as _, TerminalFacts as _, TerminalInputConfig as _,
+        TerminalInputError as _, TerminalInputState as _, TerminalKeyEvent as _,
+        TerminalMouseEvent as _,
+    };
     #[cfg(any(unix, windows))]
-    fn accepts_input(_: ripht::terminal::TerminalInput) {}
-
-    let _ = accepts_event;
-    let _ = accepts_facts;
-    let _ = accepts_key;
-    let _ = accepts_mouse;
-    let _ = accepts_config;
-    let _ = accepts_input_error;
-    let _ = accepts_state;
-    let _ = accepts_publish_error;
-
-    #[cfg(any(unix, windows))]
-    let _ = accepts_input;
+    use ripht::terminal::{TerminalInput as _, TerminalInputWait as _, TerminalInputWaker as _};
 }
 
 #[cfg(feature = "serve")]
-#[test]
-fn serving_and_worker_types_are_available_from_the_facade() {
-    #[derive(Clone, serde::Serialize)]
-    struct TestInit;
-
-    fn worker_sapi_config() -> ripht::advanced::execution::SapiConfig {
-        ripht::advanced::execution::SapiConfig::new()
-            .function_tracing(ripht::advanced::serve::worker::is_trace_observer_requested())
-    }
-    fn accepts_host(_: ripht::host::HostSnapshot) {}
-    fn accepts_host_query(
-        _: ripht::host::HostSnapshotChange,
-        _: ripht::host::HostSnapshotUnavailable,
-    ) {
-    }
-    fn accepts_host_facts(
-        _: ripht::host::HostSnapshotCursor,
-        _: ripht::host::RequestCompletion,
-        _: ripht::host::RequestTrace,
-        _: ripht::host::WorkerStatus,
-        _: ripht::host::WorkerIdentity,
-        _: ripht::ShutdownPhase,
-    ) {
-    }
-    fn accepts_process(
-        _: ripht::process::ProcessIdentity,
-        _: ripht::process::ProcessSample,
-        _: ripht::process::ProcessSignal,
-        _: ripht::process::ProcessTopology,
-    ) {
-    }
-    fn accepts_worker(_: ripht::advanced::serve::worker::WorkerEngine) {}
-    fn accepts_host_support(
-        _: ripht::advanced::serve::PoolConfigError,
-        _: ripht::advanced::serve::ConnectionMetadata,
-        _: ripht::host::WorkerIdentity,
-        _: ripht::advanced::serve::WorkerControlAction,
-        _: ripht::advanced::serve::WorkerProtocolError,
-    ) {
-    }
-    fn accepts_host_runtime_support(
-        _: ripht::advanced::runtime::WorkerRuntimeIdentity,
-        _: ripht::advanced::runtime::WorkerRuntimeIdentityError,
-        _: ripht::host::PhpTrace,
-        _: ripht::host::PhpTraceNode,
-    ) {
-    }
-    fn accepts_worker_errors(
-        _: ripht::advanced::serve::worker::WorkerError,
-        _: ripht::advanced::serve::worker::WorkerInputError,
-        _: ripht::advanced::serve::worker::WorkerResponseError,
-    ) {
-    }
-    fn accepts_stable_server(
-        _: ripht::advanced::serve::PhpBuildServer,
-        _: ripht::RunningServer,
-        _: ripht::HostControl,
-        _: ripht::ServeError,
-        _: ripht::ApplicationWorkerError,
-        _: ripht::ApplicationWorkerErrorKind,
-        _: ripht::ServeErrorKind,
-    ) {
-    }
-    fn accepts_stable_server_policy(
-        _: ripht::advanced::serve::PoolConfig,
-        _: ripht::ShutdownRequest,
-        _: ripht::ShutdownOutcome,
-        _: ripht::ShutdownPhase,
-        _: ripht::TracePatterns,
-    ) {
-    }
-    fn accepts_advanced_server<I, F, A>(
-        _: ripht::advanced::serve::ServerBuilder<I, F, A>,
-        _: ripht::advanced::serve::ConfiguredPhpBuildServer<I>,
-        _: ripht::RunningServer,
-        _: ripht::ServeError,
-    ) {
-    }
-    fn accepts_advanced_mounts(
-        _: ripht::advanced::serve::MountPrefix,
-        _: ripht::advanced::serve::MountPrefixError,
-        _: ripht::advanced::serve::RouteMount,
-        _: ripht::advanced::serve::RouteMountError,
-    ) {
-    }
-
-    let _ = accepts_host;
-    let _ = accepts_host_query;
-    let _ = accepts_host_facts;
-    let _ = worker_sapi_config;
-    let _ = accepts_process;
-    let _ = accepts_worker;
-    let _ = accepts_host_support;
-    let _ = accepts_host_runtime_support;
-    let _ = accepts_worker_errors;
-    let _ = accepts_stable_server;
-    let _ = accepts_stable_server_policy;
-    let _ = accepts_advanced_mounts;
-    let _ = accepts_advanced_server::<(), fn() -> (), ()>;
-    let _ = TestInit;
-    let _ = ripht::advanced::serve::worker::is_worker_process as fn() -> bool;
-    let _ = ripht::advanced::serve::run_application_worker
-        as fn() -> Result<(), ripht::ApplicationWorkerError>;
+mod serve {
+    use ripht::advanced::serve::worker::{
+        WorkerEngine as _, WorkerError as _, WorkerInputError as _, WorkerResponseError as _,
+        is_trace_observer_requested as _,
+    };
+    use ripht::advanced::serve::{
+        ConfiguredPhpBuildServer as _, ConnectionMetadata as _, PoolConfigError as _,
+        WorkerControlAction as _, WorkerProtocolError as _,
+    };
+    use ripht::host::{
+        HostSnapshot as _, HostSnapshotChange as _, HostSnapshotCursor as _,
+        HostSnapshotUnavailable as _, PhpTraceNode as _, WorkerIdentity as _,
+    };
+    use ripht::process::{ProcessIdentity as _, ProcessSample as _, ProcessTopology as _};
 }
 
 #[cfg(all(feature = "serve", unix))]
-#[test]
-fn unix_service_types_are_available_from_the_facade() {
-    fn accepts_failure(_: ripht::advanced::process::failure::FailureNotice) {}
-    fn accepts_endpoint(_: ripht::advanced::serve::service_endpoint::Snapshot) {}
-    fn accepts_wait(_: ripht::advanced::serve::child_output::ThreadWait) {}
-    fn accepts_managed_service_support(
-        _: ripht::advanced::serve::managed_service::CleanupCompletion,
-        _: ripht::advanced::serve::managed_service::CleanupError,
-        _: ripht::advanced::serve::managed_service::Completion,
-        _: ripht::host::Exit,
-        _: ripht::advanced::serve::managed_service::Health,
-        _: ripht::advanced::serve::managed_service::Status,
-    ) {
-    }
-    fn accepts_managed_service_outcomes(
-        _: ripht::advanced::serve::managed_service::LaunchError,
-        _: ripht::advanced::serve::managed_service::Phase,
-        _: ripht::host::Refusal,
-        _: ripht::advanced::serve::managed_service::WaitError,
-    ) {
-    }
-    fn accepts_process_launch(_: ripht::advanced::process::ProcessLaunch) {}
-    fn accepts_endpoint_support(
-        _: ripht::advanced::serve::service_endpoint::EndpointError,
-        _: ripht::advanced::serve::service_endpoint::EndpointReservation,
-        _: ripht::advanced::serve::service_endpoint::Outcome,
-    ) {
-    }
-    fn assert_wait_output<F>()
-    where
-        F: std::future::Future<
-                Output = Result<
-                    ripht::advanced::serve::managed_service::Completion,
-                    ripht::advanced::serve::managed_service::WaitError,
-                >,
-            >,
-    {
-    }
-
-    let _ = accepts_failure;
-    let _ = accepts_endpoint;
-    let _ = accepts_wait;
-    let _ = accepts_managed_service_support;
-    let _ = accepts_managed_service_outcomes;
-    let _ = accepts_process_launch;
-    let _ = accepts_endpoint_support;
-    let _ = assert_wait_output::<ripht::advanced::serve::managed_service::Wait>;
+mod services {
+    use ripht::advanced::process::ProcessLaunch as _;
+    use ripht::advanced::process::failure::FailureNotice as _;
+    use ripht::advanced::serve::child_output::ThreadWait as _;
+    use ripht::advanced::serve::managed_service::{
+        CleanupCompletion as _, CleanupError as _, Completion as _, Health as _, LaunchError as _,
+        Phase as _, Status as _, Wait as _, WaitError as _,
+    };
+    use ripht::advanced::serve::service_endpoint::{
+        EndpointError as _, EndpointReservation as _, Outcome as _, Snapshot as _,
+    };
+    use ripht::host::{Exit as _, Refusal as _};
 }
 
 #[cfg(feature = "php-build")]
-#[test]
-fn bundle_types_are_available_from_the_advanced_modules() {
-    fn accepts_bundle(_: ripht::PhpBuild) {}
-    fn accepts_link_plan(_: ripht::advanced::build::LinkPlanOutput) {}
-    fn accepts_bundle_support(
-        _: ripht::advanced::build::LinkPlanGenerateError,
-        _: ripht::advanced::runtime::WorkerCommand,
-        _: ripht::advanced::runtime::RuntimeError,
-        _: ripht::advanced::runtime::WorkerRuntimeIdentity,
-        _: ripht::advanced::runtime::WorkerRuntimeIdentityError,
-    ) {
-    }
-
-    let _ = accepts_bundle;
-    let _ = accepts_link_plan;
-    let _ = accepts_bundle_support;
+mod php_build {
+    use ripht::advanced::build::{LinkPlanGenerateError as _, LinkPlanOutput as _};
+    use ripht::advanced::runtime::{
+        WorkerCommand as _, WorkerRuntimeIdentity as _, WorkerRuntimeIdentityError as _,
+    };
 }
 
 #[cfg(feature = "build")]
-#[test]
-fn application_bundle_types_are_available_from_the_facade() {
-    fn accepts_values(
-        _: ripht::build::ApplicationBundle,
-        _: ripht::build::ApplicationBundleBuilder,
-        _: ripht::build::ApplicationBundleError,
-        _: ripht::build::ApplicationBundleId,
-        _: ripht::build::ApplicationBundleIdError,
-        _: ripht::build::ApplicationBundleLimits,
-        _: ripht::build::ApplicationManifest,
-    ) {
-    }
-    fn accepts_extractor(
-        _: ripht::advanced::build::ApplicationCache,
-        _: ripht::advanced::build::ExtractedApplication,
-        _: ripht::advanced::build::ExtractionDisposition,
-    ) {
-    }
-
-    let _ = accepts_values;
-    let _ = accepts_extractor;
-}
-
-#[cfg(feature = "build")]
-#[test]
-fn build_store_types_are_available_from_the_facade() {
-    type Validator = fn(&std::path::Path) -> Result<(), std::io::Error>;
-
-    fn accepts_read_values(
-        _: ripht::build::CurrentBuild,
-        _: ripht::build::BuildEntry,
-        _: ripht::build::BuildSelector,
-        _: ripht::build::BuildSelectorError,
-        _: ripht::build::BuildState,
-        _: ripht::build::BuildVerification,
-        _: ripht::build::BuildStoreListing,
-    ) {
-    }
-    fn accepts_write_values(
-        _: ripht::build::BuildKeepReason,
-        _: ripht::build::KeptBuild,
-        _: ripht::build::CleanLeftover,
-        _: ripht::build::CleanLeftoverOutcome,
-        _: ripht::build::BuildCleanReport,
-        _: ripht::build::BuildSelectDisposition,
-        _: ripht::build::BuildSelectOutcome,
-    ) {
-    }
-    fn accepts_store(
-        _: ripht::advanced::build::BuildLease,
-        _: ripht::advanced::build::BuildCleanMode,
-        _: ripht::advanced::build::BuildStore<Validator>,
-        _: ripht::advanced::build::BuildStoreError<std::io::Error>,
-        _: ripht::advanced::build::BuildVerificationMode,
-    ) {
-    }
-
-    let _ = accepts_read_values;
-    let _ = accepts_write_values;
-    let _ = accepts_store;
+mod build {
+    use ripht::advanced::build::ExtractedApplication as _;
+    use ripht::build::{
+        ApplicationBundle as _, ApplicationBundleId as _, ApplicationBundleIdError as _,
+        ApplicationManifest as _, BuildSelectDisposition as _, BuildSelectOutcome as _,
+        BuildSelectorError as _, BuildState as _, CleanLeftover as _, CleanLeftoverOutcome as _,
+        KeptBuild as _,
+    };
 }
 
 /// A temporary directory removed on drop, even after it held a frozen generation.

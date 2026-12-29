@@ -615,7 +615,8 @@ pub mod process {
 /// Inspect attached terminal dimensions and color support with
 /// `inspect_terminal`, switch into raw mode with a `RawMode` guard that
 /// restores the terminal on drop, and read normalized keyboard and mouse
-/// events with `TerminalInput`.
+/// events with `TerminalInput`. Another thread ends a wait for input with a
+/// `TerminalInputWaker`.
 #[cfg(feature = "terminal")]
 pub mod terminal {
     pub use ripht_terminal::{
@@ -629,7 +630,10 @@ pub mod terminal {
     };
 
     #[cfg(any(unix, windows))]
-    pub use ripht_terminal::{RawMode, TerminalControlError, TerminalInput, inspect_terminal};
+    pub use ripht_terminal::{
+        RawMode, TerminalControlError, TerminalInput, TerminalInputWait, TerminalInputWaker,
+        inspect_terminal,
+    };
 }
 
 #[cfg(feature = "serve")]
@@ -815,7 +819,7 @@ pub mod advanced {
         pub use crate::extension::php::{PhpRegistry, native_functions, owned_native_functions};
     }
 
-    /// Validated runtime bundles and worker-launch values.
+    /// Validated PHP builds and worker-launch values.
     #[cfg(any(feature = "serve", feature = "php-build"))]
     pub mod runtime {
         pub use ripht_host::{
