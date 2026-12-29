@@ -71,7 +71,7 @@ echo getmypid();
         fs::write(root.join("public/index.php"), INDEX)?;
         fs::write(root.join("public/program.php"), PROGRAM)?;
 
-        sighup_replaces_the_workers_and_sigterm_still_drains(root)?;
+        sighup_replaces_the_workers_and_never_hastens_a_sigterm(root)?;
         a_closed_terminal_drains_the_server_once(root)?;
         a_terminal_that_closes_after_sighup_stops_the_server(root)?;
         a_server_started_with_hangups_ignored_outlives_its_terminal(root)?;
@@ -82,7 +82,7 @@ echo getmypid();
         Ok(())
     }
 
-    fn sighup_replaces_the_workers_and_sigterm_still_drains(root: &Path) -> Outcome {
+    fn sighup_replaces_the_workers_and_never_hastens_a_sigterm(root: &Path) -> Outcome {
         let (_window, terminal) = open_terminal()?;
         let mut server = Server::start(root, terminal, libc::SIG_DFL)?;
         let old = server.workers()?;
@@ -94,6 +94,7 @@ echo getmypid();
         server.signal(libc::SIGHUP)?;
         thread::sleep(Duration::from_millis(300));
         server.signal(libc::SIGTERM)?;
+        server.signal(libc::SIGHUP)?;
         thread::sleep(Duration::from_millis(300));
         release(root, held)?;
         server.assert_stopped_cleanly()
