@@ -202,7 +202,7 @@ pub(crate) fn select_php(config: &ripht::Config) -> Result<PhpSelection<BuildLea
         (_, None) => {
             return Err(Box::new(Problem::reported(
                 CliProblemCode::PhpHomeUnavailable,
-                "Ripht couldn't find your home directory. Set RIPHT_HOME.",
+                "Ripht could not find your home directory. Set RIPHT_HOME.",
             )));
         }
         (PhpSelection::GlobalDefault(_), Some(store)) => lease(&store, |store| {

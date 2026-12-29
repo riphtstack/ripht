@@ -134,7 +134,7 @@ pub(crate) fn home_problem(error: &io::Error) -> Problem {
     }
     Problem::reported(
         CliProblemCode::PhpHomeUnavailable,
-        "Ripht couldn't find your PHP builds. Set RIPHT_HOME to an absolute directory you can use.",
+        "Ripht could not find your PHP builds. Set RIPHT_HOME to an absolute directory you can use.",
     )
     .debug(error)
 }
