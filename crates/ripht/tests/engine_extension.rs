@@ -195,15 +195,17 @@ fn a_repeated_requirement_is_checked_at_each_minimum() {
     let alpha = descriptor("alpha", 1)
         .requires(name("beta"), ExtensionVersion::new(1, 0, 0))
         .requires(name("beta"), ExtensionVersion::new(1, 5, 0));
-    let beta = ExtensionDescriptor::new(name("beta"), ExtensionVersion::new(1, 1, 0));
+    let beta = |minor| ExtensionDescriptor::new(name("beta"), ExtensionVersion::new(1, minor, 0));
 
-    let error = refusal([alpha, beta]);
+    let error = refusal([alpha.clone(), beta(1)]);
+    let registered = build([alpha, beta(5)]).expect("the set builds");
 
     assert!(matches!(
         &error,
         ExtensionError::IncompatibleDependency { minimum, .. }
             if *minimum == ExtensionVersion::new(1, 5, 0)
     ));
+    assert_eq!(names(&registered), ["beta", "alpha"]);
 }
 
 #[test]
