@@ -348,6 +348,7 @@ pub(crate) async fn check(
         [
             "check-platform-reqs",
             "--no-plugins",
+            "--no-scripts",
             "--lock",
             "--format=json",
         ]

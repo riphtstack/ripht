@@ -553,7 +553,11 @@ fn the_requirements_check_brings_its_own_composer() {
     let phars = fs::read_dir(release.home().join("composer")).unwrap();
     assert_eq!(phars.count(), 1, "`ripht setup` writes Composer");
     let app = release.app();
-    fs::write(app.join("composer.json"), r#"{"require":{"php":">=8.4"}}"#).unwrap();
+    fs::write(
+        app.join("composer.json"),
+        r#"{"require":{"php":">=8.4"},"scripts":{"pre-command-run":"exit 9"}}"#,
+    )
+    .unwrap();
     fs::write(
         app.join("composer.lock"),
         r#"{"packages":[],"packages-dev":[],"platform":{"php":">=8.4"},"platform-dev":{}}"#,

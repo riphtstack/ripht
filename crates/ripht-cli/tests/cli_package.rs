@@ -739,16 +739,20 @@ fn ext_check_runs_the_composer_in_ripht_on_the_selected_build() {
 }
 
 /// Composer refuses to start when neither `HOME` nor `COMPOSER_HOME` is set, and
-/// loads the plugins it finds there.
+/// loads the plugins it finds there. An application's script can fail or change files.
 #[cfg(all(unix, feature = "composer"))]
 #[test]
-fn ext_check_runs_composer_without_a_home_or_its_plugins() {
+fn ext_check_runs_composer_without_a_home_plugins_or_scripts() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("builds");
     install_current_build(&store, write_bundle);
     let app = temp.path().join("app");
     fs::create_dir(&app).unwrap();
-    fs::write(app.join("composer.json"), r#"{"require":{"php":">=8.4"}}"#).unwrap();
+    fs::write(
+        app.join("composer.json"),
+        r#"{"require":{"php":">=8.4"},"scripts":{"pre-command-run":"exit 9"}}"#,
+    )
+    .unwrap();
     fs::write(
         app.join("composer.lock"),
         r#"{"packages":[],"packages-dev":[],"platform":{"php":">=8.4"},"platform-dev":{}}"#,
