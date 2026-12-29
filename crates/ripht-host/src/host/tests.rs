@@ -302,9 +302,11 @@ async fn encoded_request_size_is_rejected_before_queue_or_worker_use() {
         _init: Arc::new(()),
     };
 
+    // No supervisor runs here, so an accepted request would wait forever.
+    let dispatch = runtime.dispatch((), PayloadAdapter(vec![u8::MAX]));
     assert!(matches!(
-        runtime.dispatch((), PayloadAdapter(vec![u8::MAX])).await,
-        Err(RuntimeError::RequestPayloadTooLarge { length, limit })
+        tokio::time::timeout(Duration::from_secs(5), dispatch).await,
+        Ok(Err(RuntimeError::RequestPayloadTooLarge { length, limit }))
             if length == frame_limit + 1 && limit == frame_limit
     ));
     assert!(matches!(
