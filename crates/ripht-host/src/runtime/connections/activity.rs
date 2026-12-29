@@ -258,3 +258,26 @@ impl HttpBody for AnswerBody {
         self.body.size_hint()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_is_idle_only_without_an_open_request() {
+        let limits = ConnectionLimits::default();
+        let activity = Arc::new(Activity::new());
+        let request = OpenRequest::begin(&activity);
+
+        tokio::time::advance(limits.idle_timeout * 10).await;
+        assert!(matches!(activity.next(&limits), Next::Wait(_)));
+        assert_eq!(activity.idle_since(), None);
+
+        let ended = Instant::now();
+
+        drop(request);
+        tokio::time::advance(limits.idle_timeout).await;
+        assert_eq!(activity.idle_since(), Some(ended));
+        assert!(matches!(activity.next(&limits), Next::Finish(_)));
+    }
+}
