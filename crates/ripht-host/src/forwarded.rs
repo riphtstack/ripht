@@ -28,8 +28,8 @@
 //! Proxies append hops left to right (e.g. nginx's `$proxy_add_x_forwarded_for`),
 //! so a client-forged header always appears on the left. [`TrustedProxies`] walks
 //! from the rightmost hop, skips hops belonging to trusted networks, and
-//! selects the first untrusted IP address — matching nginx's `real_ip_recursive`
-//! and RFC 7239.
+//! selects the first untrusted IP address, or the leftmost where all are trusted —
+//! matching nginx's `real_ip_recursive` and RFC 7239.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -220,7 +220,8 @@ fn mask_v6(prefix: u8) -> u128 {
 /// direct TCP peer address and connection scheme.
 ///
 /// `X-Forwarded-For` is read from right to left, and the first address outside
-/// the trusted networks is the client, as with nginx's `real_ip_recursive on`.
+/// the trusted networks is the client, or the leftmost where all are inside, as
+/// with nginx's `real_ip_recursive on`.
 /// List only headers the proxy sets on every request: one it passes through is
 /// the client's own.
 ///
@@ -390,11 +391,11 @@ impl TrustedProxies {
     /// speak, and stops at the first address that is not one of them — the
     /// client, as seen by the outermost proxy still under this host's control.
     ///
-    /// `None` when every hop is a trusted proxy, which means the request never
-    /// carried a client address distinct from the infrastructure's own. The
-    /// observed peer stands in that case.
+    /// The leftmost address where a trusted network vouches for all of them, and
+    /// `None` without the header.
     fn client_of(&self, headers: &HeaderMap) -> Result<Option<IpAddr>, ForwardedHeaderError> {
         let invalid = || ForwardedHeaderError::new("invalid x-forwarded-for header");
+        let mut client = None;
 
         for line in headers.get_all(ForwardedHeader::For.name()).iter().rev() {
             let line = line.to_str().map_err(|_| invalid())?;
@@ -402,13 +403,14 @@ impl TrustedProxies {
             for hop in line.rsplit(',') {
                 let hop = hop_address(hop.trim()).ok_or_else(invalid)?;
 
+                client = Some(hop);
                 if !self.trusts(hop) {
-                    return Ok(Some(hop));
+                    return Ok(client);
                 }
             }
         }
 
-        Ok(None)
+        Ok(client)
     }
 
     fn read<'a>(
@@ -914,37 +916,33 @@ mod tests {
         );
     }
 
-    /// Every hop being a trusted proxy leaves the observed peer in place.
+    /// A client inside a trusted network is the farthest address, on whichever line.
     #[test]
-    fn an_all_proxy_chain_yields_no_client_address() {
-        let mut headers = HeaderMap::new();
-        headers.insert("host", HeaderValue::from_static("direct.test"));
-        headers.insert(
-            "x-forwarded-for",
-            HeaderValue::from_static("127.0.0.1, 127.0.0.1"),
-        );
-        let mut connection = Some(peer());
-        let mut authority = None;
-        let mut target_scheme = None;
+    fn the_leftmost_of_only_trusted_addresses_is_the_client() {
+        let network = ProxyNetwork::new([127, 0, 0, 0].into(), 8).expect("network");
+        let proxies = TrustedProxies::new([network], [ForwardedHeader::For]);
 
-        standard()
-            .project(
-                &mut headers,
-                &mut connection,
-                &mut authority,
-                &mut target_scheme,
-            )
-            .expect("projection");
+        for lines in [
+            &["127.0.0.3, 127.0.0.2"][..],
+            &["127.0.0.3", "127.0.0.2"],
+            &["127.0.0.3"],
+        ] {
+            let mut headers = HeaderMap::new();
+            for line in lines {
+                headers.append("x-forwarded-for", HeaderValue::from_static(line));
+            }
+            let mut connection = Some(peer());
 
-        assert_eq!(
-            connection
-                .expect("connection")
-                .remote_addr()
-                .ip()
-                .to_string(),
-            "127.0.0.1",
-            "no hop identifies a client, so the observed peer stands"
-        );
+            proxies
+                .project(&mut headers, &mut connection, &mut None, &mut None)
+                .expect("projection");
+
+            assert_eq!(
+                connection.expect("connection").remote_addr().ip(),
+                IpAddr::from([127, 0, 0, 3]),
+                "{lines:?}"
+            );
+        }
     }
 
     /// Userinfo would put one host in `HTTP_HOST` and another in `SERVER_NAME`.
