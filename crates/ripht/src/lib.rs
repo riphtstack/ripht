@@ -555,7 +555,7 @@ pub mod runtime {
 /// (`ApplicationBundle`, `ApplicationBundleBuilder`, `ApplicationManifest`).
 ///
 /// Application bundles package a PHP project's file tree and are separate from
-/// `ripht::PhpBuild`, which represents a validated PHP runtime build.
+/// `ripht::PhpBuild`, which represents a validated PHP build.
 #[cfg(feature = "build")]
 pub mod build {
     pub use crate::embedded::{AppEmbedder, EmbedError, embed_app};

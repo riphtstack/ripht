@@ -9,6 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use ripht::advanced::build::{BuildPublicationStoreError, BuildStoreError};
+use ripht::advanced::execution::php_path;
 use ripht::config::{ConfigKey, ConfigOverrides, ConfigSource, PhpSelection};
 use ripht::{Config, PhpBuildError, execution::PHP_VERSION};
 
@@ -143,7 +144,7 @@ fn name_of(chosen: &PhpSelection<String>) -> Option<&str> {
 fn origin(chosen: &PhpSelection<String>) -> String {
     match chosen {
         PhpSelection::Environment(_) => " from RIPHT_PHP_BUILD".to_owned(),
-        PhpSelection::Project { file, .. } => format!(" from '{}'", file.display()),
+        PhpSelection::Project { file, .. } => format!(" from '{}'", php_path(file).display()),
         PhpSelection::GlobalDefault(_)
         | PhpSelection::ExplicitBuiltin
         | PhpSelection::FallbackBuiltin => String::new(),
@@ -185,7 +186,7 @@ pub(crate) fn use_here(config: &Config, php: &str) -> Vec<String> {
     if let Some(file) = config.config_file()
         && !is_found_here(file)
     {
-        command.extend(["--config".to_owned(), file.display().to_string()]);
+        command.extend(["--config".to_owned(), php_path(file).display().to_string()]);
     }
     command.extend(store_option(config));
     command
@@ -199,7 +200,7 @@ pub(crate) fn use_by_default(config: &Config, php: &str) -> Vec<String> {
     {
         command.extend([
             "env".to_owned(),
-            format!("RIPHT_BUILD_STORE={}", store.display()),
+            format!("RIPHT_BUILD_STORE={}", php_path(store).display()),
         ]);
     }
     command.extend(["ripht", "use", php, "--global"].map(str::to_owned));
@@ -222,7 +223,10 @@ pub(crate) fn store_from_option(config: &Config) -> Option<&Path> {
 
 fn store_option(config: &Config) -> Vec<String> {
     store_from_option(config).map_or_else(Vec::new, |store| {
-        vec!["--build-store".to_owned(), store.display().to_string()]
+        vec![
+            "--build-store".to_owned(),
+            php_path(store).display().to_string(),
+        ]
     })
 }
 

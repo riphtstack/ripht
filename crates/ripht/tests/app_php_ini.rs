@@ -25,14 +25,14 @@ const SCENARIO: &str = "--php-ini-scenario";
 
 const STARTED_EARLY: &str = "this program configured or started PHP before serving, so PHP cannot take the app's settings: call ripht::worker::dispatch_with(&app) first";
 
-/// Set on a bundled worker that stands in for one an earlier Ripht made: it
-/// does not take this host's worker token and exits before its handshake.
-const EARLIER_WORKER_ENV: &str = "ACME_EARLIER_WORKER";
+/// Set on a bundled worker that does not take this host's worker token and
+/// exits before its handshake.
+const REFUSES_TOKEN_ENV: &str = "ACME_WORKER_REFUSES_TOKEN";
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args = std::env::args().collect::<Vec<_>>();
     if args.len() == 1 && ripht::advanced::serve::worker::is_worker_process() {
-        if std::env::var_os(EARLIER_WORKER_ENV).is_some() {
+        if std::env::var_os(REFUSES_TOKEN_ENV).is_some() {
             eprintln!("Usage: ripht [OPTIONS] <COMMAND>");
             std::process::exit(2);
         }
@@ -121,7 +121,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("extension-after-run", &[STARTED_EARLY]),
         ("plan-without-config", &["configuration"]),
         (
-            "earlier-bundle",
+            "bundled-refuses-token",
             &[
                 concat!(
                     "a worker built with a Ripht version other than ",
@@ -149,7 +149,7 @@ fn run(project: &Path, name: &str) -> Result<String, Box<dyn Error>> {
         .current_dir(project)
         .env_remove("PHPRC")
         .env_remove("PHP_INI_SCAN_DIR")
-        .env_remove(EARLIER_WORKER_ENV);
+        .env_remove(REFUSES_TOKEN_ENV);
     if name.ends_with("phprc") {
         command.env("PHPRC", project.join("php.ini"));
     }
@@ -260,7 +260,7 @@ fn scenario(name: &str) -> Result<String, Box<dyn Error>> {
             )?;
             Ok("planned".to_owned())
         }
-        "bundled" | "bundled-phprc" | "bundled-unreadable" | "earlier-bundle" => {
+        "bundled" | "bundled-phprc" | "bundled-unreadable" | "bundled-refuses-token" => {
             let runtime = Path::new("runtime");
             if !runtime.is_dir() {
                 write_php_build(runtime, &std::env::current_exe()?)?;
@@ -269,10 +269,10 @@ fn scenario(name: &str) -> Result<String, Box<dyn Error>> {
                 "bundled-unreadable" => unreadable.load_config()?,
                 _ => app.load_config()?,
             };
-            if name == "earlier-bundle" {
+            if name == "bundled-refuses-token" {
                 app = app.env_vars(
                     ripht::EnvVars::builder()
-                        .values("test", [(EARLIER_WORKER_ENV, "1")])
+                        .values("test", [(REFUSES_TOKEN_ENV, "1")])
                         .build()?,
                 );
             }

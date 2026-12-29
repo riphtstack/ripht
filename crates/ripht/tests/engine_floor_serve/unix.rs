@@ -2,7 +2,6 @@ use std::env;
 use std::error::Error;
 use std::ffi::c_void;
 use std::fs;
-use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::num::NonZeroU32;
@@ -26,7 +25,9 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::support::serve_fixture::{PHP_VERSION, request, response_body, stop, write_php_build};
+use super::support::serve_fixture::{
+    PHP_VERSION, request, response_body, stop, within, write_php_build,
+};
 
 /// The worker environment key naming the autoload file a PHP child requires.
 const CHILD_BOOT_ENV: &str = "RIPHT_TEST_FLOOR_CHILD_BOOT";
@@ -750,16 +751,6 @@ async fn get_json(address: SocketAddr, path: &str) -> Result<Value, Box<dyn Erro
 
     serde_json::from_slice(&body)
         .map_err(|error| format!("{path}: {error}: {}", String::from_utf8_lossy(&body)).into())
-}
-
-/// Runs `future` and fails with a timeout error naming `what` after `bound`.
-async fn within<T>(bound: Duration, what: &str, future: impl Future<Output = T>) -> io::Result<T> {
-    tokio::time::timeout(bound, future).await.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!("{what} did not finish within {bound:?}"),
-        )
-    })
 }
 
 fn ensure(condition: bool, message: impl FnOnce() -> String) -> CaseResult {

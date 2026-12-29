@@ -153,9 +153,17 @@ impl std::fmt::Display for RuntimeError {
                 missing_dir,
                 source,
             } => {
-                write!(formatter, "cannot run {}", program.display())?;
+                write!(
+                    formatter,
+                    "cannot run {}",
+                    dunce::simplified(program).display()
+                )?;
                 if let Some(missing_dir) = missing_dir {
-                    write!(formatter, " in {}", missing_dir.display())?;
+                    write!(
+                        formatter,
+                        " in {}",
+                        dunce::simplified(missing_dir).display()
+                    )?;
                 }
                 write!(formatter, ": {source}")
             }
@@ -169,7 +177,7 @@ impl std::fmt::Display for RuntimeError {
             Self::WorkerExecutableChanged(path) => write!(
                 formatter,
                 "worker executable {} changed; restart the server",
-                path.display()
+                dunce::simplified(path).display()
             ),
             Self::MissingProgram => formatter.write_str("worker executable is required"),
             Self::ProgramMustBeAbsolute => {

@@ -629,8 +629,8 @@ impl fmt::Display for ProcessEventError {
 impl std::error::Error for ProcessEventError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Identity(error) => Some(error),
-            Self::Kernel { source, .. } => Some(source),
+            Self::Identity(error) => error.source(),
+            Self::Kernel { source, .. } => source.source(),
             _ => None,
         }
     }
