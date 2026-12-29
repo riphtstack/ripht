@@ -154,6 +154,29 @@ const COMPOSER: &str =
 /// which is also its process group.
 const WAITING_COMPOSER: &str = "#!/bin/sh\n/bin/sleep 60 &\nprintf '%s' $$ > composer-pid\n/bin/mv composer-pid composer-started\nwait\n";
 
+/// A Composer that passes and leaves a program of its group running, which holds its
+/// output. `composer-started` holds the group.
+const LEAVING_COMPOSER: &str = "#!/bin/sh\n/bin/sleep 600 &\nprintf '%s' $$ > composer-pid\n/bin/mv composer-pid composer-started\nprintf '[]'\n";
+
+/// Passes, and leaves a process in a session of its own that holds the output until
+/// `left` is gone.
+const LEAVE_A_SESSION: &str = r#"<?php
+if (pcntl_fork() === 0) {
+    posix_setsid();
+    touch('left');
+    while (is_file('left')) {
+        usleep(10000);
+        clearstatcache();
+    }
+    posix_kill(getmypid(), SIGKILL);
+}
+while (!is_file('left')) {
+    usleep(1000);
+    clearstatcache();
+}
+echo '[]';
+"#;
+
 /// A Composer that passes once `finish-composer` exists.
 const HELD_COMPOSER: &str = "#!/bin/sh\n: > composer-started\nwhile [ ! -e finish-composer ]; do /bin/sleep 0.01; done\nprintf '[]'\n";
 
@@ -726,6 +749,57 @@ fn a_signal_that_ends_ripht_ends_its_composer_check() {
             fs::remove_file(&started).expect("reset Composer's marker");
         }
     }
+}
+
+#[test]
+fn a_program_that_composer_leaves_running_ends_with_the_check() {
+    let fixture = Fixture::new();
+    fs::write(&fixture.composer, LEAVING_COMPOSER).expect("write composer");
+    let started = fixture.app.join("composer-started");
+
+    for (command, flags) in [
+        (
+            "serve",
+            ["--log-format", "json", "--address", "127.0.0.1:0"].as_slice(),
+        ),
+        ("doctor", &[]),
+        ("ext", &["check"]),
+    ] {
+        let mut ripht = Server::spawn(fixture.ripht(command, flags));
+        wait_for_marker(&started);
+
+        assert!(
+            group_ends(composer_group(&started)),
+            "ripht {command} left the program running"
+        );
+
+        if command == "serve" {
+            listening_address(&ripht.stderr);
+            ripht.stop();
+        } else {
+            let status = exit_within(&mut ripht.child, EXIT_BOUND);
+            assert!(status.success(), "ripht {command}: {status}");
+        }
+        fs::remove_file(&started).expect("reset Composer's marker");
+    }
+}
+
+#[test]
+fn a_program_outside_composer_s_group_does_not_hold_up_the_check() {
+    let fixture = Fixture::new();
+    fs::write(fixture.app.join("composer.php"), LEAVE_A_SESSION).expect("write composer.php");
+    fs::write(
+        &fixture.composer,
+        format!(
+            "#!/bin/sh\nexec '{}' run composer.php\n",
+            env!("CARGO_BIN_EXE_ripht")
+        ),
+    )
+    .expect("write composer");
+
+    let check = output_within(&mut fixture.ripht("ext", &["check"]), EXIT_BOUND);
+
+    assert!(check.status.success(), "{check:?}");
 }
 
 /// `nohup` starts a program with SIGHUP ignored.

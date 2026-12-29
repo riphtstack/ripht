@@ -7,7 +7,7 @@
 //! group with bounded stdout/stderr capture and a 60-second timeout, preferring
 //! `--composer`, then a local `composer.phar` (executed with the selected
 //! build's PHP), then `composer` on `PATH`. Ctrl-C reaches only `ripht`, which
-//! ends the whole group.
+//! ends the whole group. What Composer leaves running in its group ends with it.
 
 use std::env;
 use std::fs::File;
@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use command_group::AsyncCommandGroup;
+use command_group::{AsyncCommandGroup, AsyncGroupChild};
 use ripht::PhpBuild;
 use ripht::advanced::execution::php_path;
 #[cfg(unix)]
@@ -34,6 +34,9 @@ use tokio::process::Command;
 const COMPOSER_TIMEOUT: Duration = Duration::from_secs(60);
 const COMPOSER_STDOUT_LIMIT: usize = 64 * 1024;
 const COMPOSER_STDERR_LIMIT: usize = 16 * 1024;
+/// How long output may still come once Composer and its group have ended. Only a
+/// program that left the group and holds the output uses it up.
+const LAST_OUTPUT_TIMEOUT: Duration = Duration::from_secs(1);
 /// Keeps the console's Ctrl-C from a process and what it starts.
 #[cfg(windows)]
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -221,6 +224,7 @@ impl From<std::io::Error> for Unfinished {
     }
 }
 
+#[derive(Default)]
 struct CapturedOutput {
     bytes: Vec<u8>,
     truncated: bool,
@@ -417,18 +421,8 @@ async fn run_composer_with_timeout(
         .kill_on_drop(true)
         .creation_flags(CREATE_NEW_PROCESS_GROUP);
     let mut child = group.spawn()?;
-    let stdout = child
-        .inner()
-        .stdout
-        .take()
-        .ok_or_else(|| std::io::Error::other("Composer stdout was not piped"))?;
-    let stderr = child
-        .inner()
-        .stderr
-        .take()
-        .ok_or_else(|| std::io::Error::other("Composer stderr was not piped"))?;
-    let stdout_task = tokio::spawn(capture_bounded(stdout, COMPOSER_STDOUT_LIMIT));
-    let stderr_task = tokio::spawn(capture_bounded(stderr, COMPOSER_STDERR_LIMIT));
+    let mut stdout = CapturedOutput::default();
+    let mut stderr = CapturedOutput::default();
 
     let status = tokio::select! {
         biased;
@@ -436,20 +430,18 @@ async fn run_composer_with_timeout(
             let _ = child.kill().await;
             return Err(Unfinished::Stopped(stop));
         }
-        ended = child.wait() => match ended {
-            Ok(status) => Some(status),
+        finished = finish(&mut child, &mut stdout, &mut stderr) => match finished {
+            Ok(()) => Some(child.inner().wait().await?),
             Err(error) => {
                 let _ = child.kill().await;
-                let _ = join_capture_tasks(stdout_task, stderr_task).await;
                 return Err(error.into());
             }
         },
         () = tokio::time::sleep(timeout) => {
-            child.kill().await?;
+            let _ = child.kill().await;
             None
         }
     };
-    let (stdout, stderr) = join_capture_tasks(stdout_task, stderr_task).await?;
     let report = ComposerReport {
         stdout_truncated: stdout.truncated,
         stderr_truncated: stderr.truncated,
@@ -488,38 +480,89 @@ async fn run_composer_with_timeout(
     Ok(report)
 }
 
-async fn join_capture_tasks(
-    stdout_task: tokio::task::JoinHandle<Result<CapturedOutput, std::io::Error>>,
-    stderr_task: tokio::task::JoinHandle<Result<CapturedOutput, std::io::Error>>,
-) -> Result<(CapturedOutput, CapturedOutput), std::io::Error> {
-    let stdout = stdout_task
-        .await
-        .map_err(|error| std::io::Error::other(error.to_string()))?;
-    let stderr = stderr_task
-        .await
-        .map_err(|error| std::io::Error::other(error.to_string()))?;
+/// Reads what Composer writes until it has ended, then ends what it left running in its
+/// group. On macOS and Linux Composer stays unreaped, so that its group's id cannot name
+/// another group.
+async fn finish(
+    composer: &mut AsyncGroupChild,
+    stdout: &mut CapturedOutput,
+    stderr: &mut CapturedOutput,
+) -> std::io::Result<()> {
+    let child = composer.inner();
+    let (Some(stdout_pipe), Some(stderr_pipe)) = (child.stdout.take(), child.stderr.take()) else {
+        return Err(std::io::Error::other("Composer's output was not piped"));
+    };
+    let output = async {
+        tokio::try_join!(
+            capture_bounded(stdout_pipe, COMPOSER_STDOUT_LIMIT, stdout),
+            capture_bounded(stderr_pipe, COMPOSER_STDERR_LIMIT, stderr),
+        )
+    };
+    tokio::pin!(output);
 
-    Ok((stdout?, stderr?))
+    let output_ended = tokio::select! {
+        read = &mut output => {
+            read?;
+            true
+        }
+        exited = wait_for_exit(composer) => {
+            exited?;
+            false
+        }
+    };
+    if output_ended {
+        wait_for_exit(composer).await?;
+    }
+    let _ = composer.start_kill();
+
+    if !output_ended && let Ok(read) = tokio::time::timeout(LAST_OUTPUT_TIMEOUT, output).await {
+        read?;
+    }
+
+    Ok(())
+}
+
+/// Waits until Composer itself has ended, without reaping it.
+#[cfg(unix)]
+async fn wait_for_exit(composer: &mut AsyncGroupChild) -> std::io::Result<()> {
+    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut child_ended = signal(SignalKind::child())?;
+    let pid = composer
+        .id()
+        .and_then(|id| Pid::from_raw(id.cast_signed()))
+        .expect("Composer has not been reaped");
+    let unreaped = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+
+    while waitid(WaitId::Pid(pid), unreaped)?.is_none() {
+        child_ended.recv().await;
+    }
+
+    Ok(())
+}
+
+/// Waits until Composer itself has ended.
+#[cfg(windows)]
+async fn wait_for_exit(composer: &mut AsyncGroupChild) -> std::io::Result<()> {
+    composer.inner().wait().await.map(drop)
 }
 
 async fn capture_bounded<R: AsyncRead + Unpin>(
     mut reader: R,
     limit: usize,
-) -> Result<CapturedOutput, std::io::Error> {
-    let mut bytes = Vec::with_capacity(limit.min(8192));
+    captured: &mut CapturedOutput,
+) -> std::io::Result<()> {
     let mut buffer = [0_u8; 8192];
-    let mut truncated = false;
     loop {
         let read = reader.read(&mut buffer).await?;
         if read == 0 {
-            break;
+            return Ok(());
         }
-        let remaining = limit.saturating_sub(bytes.len());
-        let keep = remaining.min(read);
-        bytes.extend_from_slice(&buffer[..keep]);
-        truncated |= keep < read;
+        let keep = read.min(limit - captured.bytes.len());
+        captured.bytes.extend_from_slice(&buffer[..keep]);
+        captured.truncated |= keep < read;
     }
-    Ok(CapturedOutput { bytes, truncated })
 }
 
 fn resolve_composer(
