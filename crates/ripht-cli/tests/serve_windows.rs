@@ -566,9 +566,15 @@ fn closing_the_console_lets_the_children_of_a_request_finish() {
 fn assert_children_finish(flags: u32, stop: impl FnOnce(&Server) -> bool) {
     let release = Release::new();
     let app = release.app();
-    fs::write(app.join("composer.json"), "{}").unwrap();
     fs::create_dir(app.join("vendor")).unwrap();
-    fs::write(app.join("vendor").join("autoload.php"), CHILD_WITH_CHILD).unwrap();
+    for (file, contents) in [
+        ("composer.json", "{}"),
+        ("composer.lock", "{}"),
+        ("composer.phar", "[]"),
+        ("vendor/autoload.php", CHILD_WITH_CHILD),
+    ] {
+        fs::write(app.join(file), contents).unwrap();
+    }
     release.setup();
     let options = ["--child-entry", r"TestChild\Entry::main"];
     let mut server = Server::start_in(&release, &app, &options, flags);
