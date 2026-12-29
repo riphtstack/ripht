@@ -175,6 +175,7 @@ async fn serve_scenarios(root: &Path) -> TestResult {
         calls_return_bytes_and_name_their_failures(address).await?;
         the_wait_aborts_the_handler(address).await?;
         a_client_close_aborts_the_handler_and_keeps_the_worker(address).await?;
+        a_finished_page_calls_the_host_after_its_client_left(root, address).await?;
         server.shutdown(ShutdownRequest::forced(None)).await?;
     }
 
@@ -315,6 +316,32 @@ async fn a_client_close_aborts_the_handler_and_keeps_the_worker(address: SocketA
 
     assert_eq!(after["closed_code"], "9", "{after}");
     assert_eq!(after["pid"].to_string(), pid, "the worker was reused");
+
+    Ok(())
+}
+
+/// A page works on after `fastcgi_finish_request()` while its client leaves
+/// during the download: host control and host calls still answer.
+async fn a_finished_page_calls_the_host_after_its_client_left(
+    root: &Path,
+    address: SocketAddr,
+) -> TestResult {
+    let (left, called) = (root.join("client-left"), root.join("finished-calls"));
+    for file in [&left, &called] {
+        let _ = fs::remove_file(file);
+    }
+    let mut stream = TcpStream::connect(address).await?;
+    stream
+        .write_all(b"GET /?case=finished HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await?;
+    stream.read_exact(&mut [0_u8; 512]).await?;
+    drop(stream);
+    // The host sees the close before the page goes on.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    fs::write(&left, "")?;
+
+    wait_for("the page calls the host", || called.exists()).await?;
+    assert_eq!(fs::read_to_string(&called)?, "status|pong");
 
     Ok(())
 }
@@ -601,6 +628,22 @@ if ($case === 'stream') {
     }
 
     echo "data: done\n\n";
+
+    return;
+}
+
+if ($case === 'finished') {
+    echo str_repeat('x', 16 << 20);
+    fastcgi_finish_request();
+    $root = dirname(__DIR__);
+    while (!is_file($root . '/client-left')) {
+        usleep(1000);
+        clearstatcache();
+    }
+    $status = ripht_host_status()['outcome'];
+    $reply = failure(fn () => call('echo', 'pong'));
+    file_put_contents($root . '/calls', $status . '|' . ($reply['message'] ?? hex2bin($reply['reply'])));
+    rename($root . '/calls', $root . '/finished-calls');
 
     return;
 }

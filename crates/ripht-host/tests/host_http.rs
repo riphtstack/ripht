@@ -13,9 +13,9 @@ use std::time::Duration;
 use ripht_host::{
     DynamicRequest, ForwardedHeader, HostFact, HostRouterConfig, HostRuntime, PhpRequestPayload,
     PhpResponseEvent, PoolConfig, ProcessModel, ProxyNetwork, RequestCompletion, RequestTrace,
-    ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver, ServerBuilder,
-    ShutdownRequest, TracePatterns, TrustedProxies, WorkerCommand, WorkerCount, host_router,
-    project_request, serve_router,
+    ResolverConfig, RuntimeAdapter, RuntimeError, ServeResolver, ServerBuilder, ShutdownRequest,
+    TracePatterns, TrustedProxies, WorkerCommand, WorkerCount, host_router, project_request,
+    serve_router,
 };
 use ripht_php_worker::{
     HostDecision, HostPhase, HostStatusFacts, HostWorkerCounts, PhpRequestFrame, ProtocolError,
@@ -476,8 +476,10 @@ impl BlockingDispatch {
                         }
                     }
                     Err(_) => {
+                        // The dispatch ignored its cancellation, so a join
+                        // could wait forever.
                         self.result.take();
-                        self.join_thread()?;
+                        self.thread.take();
 
                         Err(BlockingDispatchError::CancellationTimedOut)
                     }
@@ -534,7 +536,17 @@ fn command(marker: &Path) -> WorkerCommand {
 }
 
 fn command_mode(mode: &str, marker: &Path) -> WorkerCommand {
-    WorkerCommand::new(PathBuf::from(env!("CARGO_BIN_EXE_ripht-host-smoke")))
+    static FIRST_RUN: std::sync::Once = std::sync::Once::new();
+    let program = env!("CARGO_BIN_EXE_ripht-host-smoke");
+
+    // macOS checks a new executable on its first run, which can outlast a start limit.
+    FIRST_RUN.call_once(|| {
+        std::process::Command::new(program)
+            .output()
+            .expect("run the smoke program");
+    });
+
+    WorkerCommand::new(PathBuf::from(program))
         .expect("command")
         .arg("--worker")
         .arg(mode)
@@ -550,7 +562,6 @@ fn config(workers: u32, queue: u32, timeout: Duration) -> PoolConfig {
     .request_timeout(timeout)
     .startup_timeout(Duration::from_secs(5))
     .shutdown_grace(Duration::from_millis(50))
-    .restart(RestartPolicy::OnCrash)
     .process_model(ProcessModel::Exec)
     .build()
     .expect("config")
@@ -1081,10 +1092,6 @@ async fn aggregate_response_buffer_rejects_held_body_and_recovers_after_close() 
         String::from_utf8_lossy(&headers)
     );
     wait_for_marker(&marker, "ordinary_response_end").await;
-    assert!(
-        !marker_contains(&marker, "ordinary_client_closed"),
-        "worker must complete before the slow client releases the body"
-    );
 
     let started = std::time::Instant::now();
     let rejected = request(address, "/budget-overload").await;
@@ -1099,13 +1106,21 @@ async fn aggregate_response_buffer_rejects_held_body_and_recovers_after_close() 
     .await;
     assert_eq!(completion.route, ripht_host::RequestRoute::FrontController);
 
+    // The budget comes back with the client, while its script still runs.
     drop(held);
-    wait_for_marker(&marker, "ordinary_client_closed").await;
-    wait_for_worker_idle(runtime.as_ref()).await;
-
-    let recovered = request(address, "/ordinary").await;
-    assert!(recovered.starts_with("HTTP/1.1 201"));
+    let recovered = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let response = request(address, "/ordinary").await;
+            if !response.starts_with("HTTP/1.1 503") {
+                return response;
+            }
+        }
+    })
+    .await
+    .expect("the budget comes back");
+    assert!(recovered.starts_with("HTTP/1.1 201"), "{recovered}");
     assert!(recovered.ends_with("ordinary"));
+    signal_marker(&marker, "ordinary_done");
 
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task").expect("server");
@@ -1997,7 +2012,8 @@ async fn detached_projection_failures_are_observable_and_recoverable() {
 }
 
 #[tokio::test]
-async fn large_ordinary_disconnect_controls_pending_request_done_cleanup() {
+async fn a_script_goes_on_when_its_client_leaves_the_download() {
+    access_events();
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
@@ -2026,7 +2042,17 @@ async fn large_ordinary_disconnect_controls_pending_request_done_cleanup() {
     wait_for_marker(&marker, "ordinary_response_end").await;
     drop(stream);
 
-    wait_for_marker(&marker, "ordinary_client_closed").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_ne!(
+        runtime.snapshot().expect("host snapshot").workers()[0].state,
+        ripht_host::WorkerState::Idle
+    );
+    signal_marker(&marker, "ordinary_done");
+    let completion = wait_for_completion("/ordinary-disconnect", |completion| {
+        completion.outcome == ripht_host::RequestOutcome::ClientClosed
+    })
+    .await;
+    assert_eq!(completion.status_code, 200);
     wait_for_worker_idle(runtime.as_ref()).await;
     let recovered = runtime.snapshot().expect("host snapshot");
     assert_eq!(recovered.workers()[0].generation, original.generation);
@@ -2378,21 +2404,6 @@ async fn host_request_decisions(
     )
 }
 
-fn never_restart_config(workers: u32, queue: u32, timeout: Duration) -> PoolConfig {
-    PoolConfig::builder(WorkerCount::Fixed(
-        NonZeroU32::new(workers).expect("workers"),
-    ))
-    .queue(NonZeroU32::new(queue).expect("queue"))
-    .max_requests(NonZeroU32::new(100).expect("requests"))
-    .request_timeout(timeout)
-    .startup_timeout(Duration::from_secs(5))
-    .shutdown_grace(Duration::from_millis(50))
-    .restart(RestartPolicy::Never)
-    .process_model(ProcessModel::Exec)
-    .build()
-    .expect("config")
-}
-
 async fn host_request_runtime(
     config: PoolConfig,
     temp: &TempDir,
@@ -2460,13 +2471,11 @@ async fn a_host_status_request_is_answered_and_never_reaches_the_adapter() {
 }
 
 /// A worker asks for its own replacement. The request finishes on the worker it
-/// ran on, the pool then recycles that generation, and a restart policy of
-/// never does not stand in the way of a recycle.
+/// ran on, and the pool then recycles that generation.
 #[tokio::test]
 async fn a_recycle_request_replaces_the_asking_worker_after_the_request_completes() {
     let temp = TempDir::new().expect("tempdir");
-    let (runtime, marker) =
-        host_request_runtime(never_restart_config(1, 1, Duration::from_secs(5)), &temp).await;
+    let (runtime, marker) = host_request_runtime(config(1, 1, Duration::from_secs(5)), &temp).await;
     let before = runtime.snapshot().expect("host snapshot").workers()[0].clone();
     let started = std::time::Instant::now();
 
@@ -2499,10 +2508,13 @@ async fn a_recycle_request_replaces_the_asking_worker_after_the_request_complete
             .iter()
             .any(|fact| matches!(
                 fact,
-                HostFact::WorkerExited { identity, exit: ripht_host::WorkerExit::Recycled }
+                HostFact::WorkerExited {
+                    identity,
+                    reason: Some(ripht_host::WorkerStopReason::RequestedByPhp),
+                }
                     if Some(identity.pid().get()) == before.pid
             )),
-        "the retired generation was reported as recycled"
+        "the exit fact says that PHP asked for the replacement"
     );
 
     let follow_up = runtime
@@ -2906,8 +2918,11 @@ async fn production_router_serves_static_and_dynamic_requests_concurrently() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(2, 2, Duration::from_secs(1)),
-            vec![command(&marker), command(&marker)],
+            config(2, 2, Duration::from_secs(10)),
+            vec![
+                command_mode("hold-request", &marker),
+                command_mode("hold-request", &marker),
+            ],
             TestInit {
                 application: "http",
             },
@@ -2942,12 +2957,14 @@ async fn production_router_serves_static_and_dynamic_requests_concurrently() {
     assert!(head_refusal.ends_with("\r\n\r\n"));
     assert_has_date(&head_refusal);
 
-    let started = tokio::time::Instant::now();
-    let (first, second) = tokio::join!(
-        request(address, "/sleep/150"),
-        request(address, "/sleep/150")
+    let (first, second, ()) = tokio::join!(
+        request(address, "/hold"),
+        request(address, "/hold"),
+        async {
+            wait_for_marker_count(&marker, "hold_entered", 2).await;
+            std::fs::write(format!("{}.release", marker.display()), "").expect("release signal");
+        }
     );
-    assert!(started.elapsed() < Duration::from_millis(275));
     assert!(first.starts_with("HTTP/1.1 200"));
     assert!(second.starts_with("HTTP/1.1 200"));
     assert_has_date(&first);
@@ -3452,7 +3469,7 @@ async fn production_router_maps_unavailable_worker_to_service_unavailable() {
     assert!(crash.starts_with("HTTP/1.1 502"));
     tokio::time::timeout(Duration::from_secs(10), async {
         while runtime.snapshot().expect("host snapshot").workers()[0].state
-            != ripht_host::WorkerState::Dead
+            != ripht_host::WorkerState::Retrying
         {
             tokio::task::yield_now().await;
         }
@@ -4075,6 +4092,86 @@ async fn an_expected_body_nothing_reads_is_refused_unsent() {
         .expect("runtime shutdown");
 }
 
+#[tokio::test]
+async fn a_client_that_leaves_frees_its_bytes_while_its_script_runs_on() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        start_runtime(
+            config(2, 2, Duration::from_secs(30)),
+            vec![command(&marker), command(&marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let upload = NonZeroUsize::new(1024).expect("body limit");
+    let (address, shutdown, task) = server_with_config(
+        Arc::clone(&runtime),
+        HostRouterConfig::new(upload)
+            .request_body_budget(upload)
+            .response_buffer_budget(NonZeroUsize::new(b"ordinary".len()).expect("budget")),
+    )
+    .await;
+    let answered = async |status: u16| {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !request_body(address, "POST", "/ordinary", &[b'x'; 1024])
+                .await
+                .starts_with(&format!("HTTP/1.1 {status}"))
+            {}
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no request was answered {status}"));
+    };
+    let states = || {
+        let snapshot = runtime.snapshot().expect("host snapshot");
+        snapshot
+            .workers()
+            .iter()
+            .map(|worker| (worker.state, worker.generation.get()))
+            .collect::<Vec<_>>()
+    };
+
+    let mut client = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("connect");
+    client
+        .write_all(
+            b"POST /ordinary-barrier HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1024\r\n\r\n",
+        )
+        .await
+        .expect("request");
+    client.write_all(&[b'x'; 1024]).await.expect("request body");
+    wait_for_marker(&marker, "ordinary_body").await;
+    answered(503).await;
+
+    drop(client);
+    answered(201).await;
+    assert!(
+        states().contains(&(ripht_host::WorkerState::Leased, 1)),
+        "{:?}",
+        states()
+    );
+    signal_marker(&marker, "ordinary_end");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while states() != [(ripht_host::WorkerState::Idle, 1); 2] {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the script did not end: {:?}", states()));
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
 /// However an upload ends, the bytes it held are free for the next one.
 #[tokio::test]
 async fn uploads_share_a_byte_budget() {
@@ -4286,20 +4383,13 @@ async fn requests_their_clients_abandon_are_logged_as_client_closed() {
 
     let mut waiting = connect().await;
     waiting
-        .write_all(b"GET /await-control HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .write_all(b"GET /ordinary-barrier HTTP/1.1\r\nHost: localhost\r\n\r\n")
         .await
         .expect("request");
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while runtime.snapshot().expect("host snapshot").workers()[0].state
-            != ripht_host::WorkerState::Leased
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the script runs");
+    wait_for_marker(&marker, "ordinary_body").await;
     drop(waiting);
-    let abandoned = wait_for_completion("/await-control", |_| true).await;
+    signal_marker(&marker, "ordinary_end");
+    let abandoned = wait_for_completion("/ordinary-barrier", |_| true).await;
     assert_eq!(
         (
             abandoned.status_code,

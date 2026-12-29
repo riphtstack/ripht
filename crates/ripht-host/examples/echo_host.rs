@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use ripht_host::{
     DynamicRequest, HostRouterConfig, HostRuntime, PhpResponseEvent, PoolConfig, ProcessModel,
-    ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownRequest,
-    WorkerCommand, WorkerCount, host_router, serve_router,
+    ResolverConfig, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownRequest, WorkerCommand,
+    WorkerCount, host_router, serve_router,
 };
 use serde::{Deserialize, Serialize};
 
@@ -98,7 +98,6 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .request_timeout(Duration::from_secs(10))
         .startup_timeout(Duration::from_secs(5))
         .shutdown_grace(Duration::from_secs(1))
-        .restart(RestartPolicy::OnCrash)
         .build()?;
 
     let runtime = Arc::new(

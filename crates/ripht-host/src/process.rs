@@ -61,7 +61,7 @@ mod registry;
 mod topology;
 
 #[cfg(unix)]
-pub(crate) use registry::RetainedCleanup;
+pub(crate) use registry::{FailedLaunch, RetainedCleanup};
 #[cfg(unix)]
 pub use registry::{
     OwnedProcessRegistry, ProcessLaunch, ProcessLaunchSpec, ProcessOutputActivity,
@@ -151,10 +151,21 @@ impl ProcessIdentity {
     /// process could not be queried.
     pub fn read(pid: u32) -> Result<Option<Self>, ProcessIdentityError> {
         let pid = NonZeroU32::new(pid).ok_or(ProcessIdentityError::InvalidPid(pid))?;
-        let Some(info) = processkit::process_info(pid.get())
-            .map_err(|error| ProcessIdentityError::Inspect(error.to_string()))?
-        else {
-            return Ok(None);
+        let info = match processkit::process_info(pid.get()) {
+            Ok(Some(info)) => info,
+            Ok(None) => return Ok(None),
+            // The process ended between opening its `/proc` entry and reading it.
+            #[cfg(target_os = "linux")]
+            Err(error)
+                if matches!(
+                    error.reason(),
+                    processkit::ErrorReason::Io(source)
+                        if source.raw_os_error() == Some(libc::ESRCH)
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(ProcessIdentityError::Inspect(error.to_string())),
         };
         let start_token = info
             .start_time()
@@ -427,6 +438,28 @@ mod tests {
             ProcessIdentity::read(0),
             Err(ProcessIdentityError::InvalidPid(0))
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_that_ends_during_the_lookup_is_gone() {
+        for _ in 0..500 {
+            let mut child = std::process::Command::new("true")
+                .spawn()
+                .expect("start a child");
+            let pid = child.id();
+            let reaper = std::thread::spawn(move || child.wait());
+
+            while ProcessIdentity::read(pid)
+                .expect("look up an ending process")
+                .is_some()
+            {}
+
+            reaper
+                .join()
+                .expect("the reaper ends")
+                .expect("reap the child");
+        }
     }
 
     #[test]

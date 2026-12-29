@@ -9,8 +9,13 @@
 //! - Changes to `php.ini` files loaded through `PHPRC` or PHP's scan directory.
 //! - A fresh OPcache (including preloading), so deploying with
 //!   `opcache.validate_timestamps = 0` picks up new code.
-//! - A fresh realpath cache, so swapping a deployment symlink into place takes
-//!   effect immediately.
+//! - The public root, read again from its configured path. When that path
+//!   holds a link, requests go to the directory the link names now, from the
+//!   moment the first new worker is ready.
+//! - A fresh realpath cache.
+//!
+//! A roll also starts, without a pause, every slot whose workers keep ending
+//! before they take a request.
 //!
 //! Changes to Rust code, the worker command, or INI settings baked into the
 //! server startup init payload require restarting the server process.
@@ -21,9 +26,10 @@
 //! and [`RollError::ReplacementFailed`] is returned.
 
 use std::num::NonZeroU32;
+use std::sync::Arc;
 use std::time::Duration;
 
-use crate::RuntimeError;
+use crate::{ResolverBuildError, RuntimeError};
 
 /// Options for a rolling worker reload passed to
 /// [`HostControl::roll_workers`](crate::HostControl::roll_workers).
@@ -81,8 +87,6 @@ impl RollRequest {
 #[non_exhaustive]
 pub struct RollOutcome {
     pub(crate) replaced: u32,
-    pub(crate) retired: u32,
-    pub(crate) stopped_by_policy: u32,
     pub(crate) elapsed: Duration,
 }
 
@@ -91,19 +95,6 @@ impl RollOutcome {
     #[must_use]
     pub fn replaced(&self) -> u32 {
         self.replaced
-    }
-
-    /// Number of worker slots previously retired by the memory limit (left retired).
-    #[must_use]
-    pub fn retired(&self) -> u32 {
-        self.retired
-    }
-
-    /// Number of worker slots left stopped due to [`RestartPolicy`](crate::RestartPolicy)
-    /// (including slots already stopped before the roll started).
-    #[must_use]
-    pub fn stopped_by_policy(&self) -> u32 {
-        self.stopped_by_policy
     }
 
     /// Total wall-clock time from the roll request until the final replacement
@@ -120,9 +111,15 @@ impl RollOutcome {
 pub enum RollError {
     /// The host is already draining or stopped, so no workers were rolled.
     NotRunning,
+    /// The configured public root cannot be served as it is now.
+    ///
+    /// No worker is stopped, and requests still go to the earlier root.
+    PublicRoot(Arc<ResolverBuildError>),
     /// A replacement worker or fresh fork template failed to start.
     ///
     /// No further workers are stopped; remaining healthy workers keep serving.
+    /// Requests keep going to the earlier public root unless a new worker was
+    /// ready before the failure.
     ReplacementFailed {
         /// Zero-based worker slot whose replacement failed, or `None` if a
         /// shared fork template failed before any slot stopped.
@@ -142,6 +139,7 @@ impl std::fmt::Display for RollError {
             Self::NotRunning => {
                 formatter.write_str("the host is not running, so workers do not roll")
             }
+            Self::PublicRoot(source) => write!(formatter, "no worker was replaced: {source}"),
             Self::ReplacementFailed {
                 slot: Some(slot),
                 source,
@@ -161,6 +159,7 @@ impl std::error::Error for RollError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::NotRunning => None,
+            Self::PublicRoot(source) => Some(&**source),
             Self::ReplacementFailed { source, .. } | Self::Runtime(source) => Some(source),
         }
     }

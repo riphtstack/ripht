@@ -20,6 +20,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::num::{NonZeroU32, NonZeroU64};
+use std::process::ExitStatus;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,21 +29,22 @@ use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use super::slot::{
-    OwnedChild, SharedChild, SlotCommand, SlotEvent, SlotExit, TRACE_CONFIGURATION_TIMEOUT,
-    finish_slot, run_slot,
+    OwnedChild, SharedChild, SlotCommand, SlotEvent, SlotExit, StartLimits,
+    TRACE_CONFIGURATION_TIMEOUT, finish_slot, run_slot,
 };
 use super::{
-    AdmissionCapacity, AdmissionCommand, BackgroundFailures, ShutdownCompletion, ShutdownOutcome,
-    TraceConfiguration, TracePatterns, Work, startup_cancelled,
+    AdmissionCapacity, AdmissionCommand, BackgroundFailures, Cancellation, ShutdownCompletion,
+    ShutdownOutcome, TraceConfiguration, TracePatterns, Work, cancel_request, startup_canceled,
 };
 use crate::access::AccessObserver;
 use crate::pool::{
-    CompletionAction, ConfigurationFailureAction, ExitAction, FailedSpawnOwnership, Job, Lease,
-    RollTally, WorkerPool,
+    CompletionAction, ConfigurationFailureAction, ExitAction, Job, Lease, WorkerPool,
+    WorkerStopReason,
 };
 use crate::roll::{RollError, RollOutcome, RollRequest};
 use crate::runtime::{
     ChildWorker, FailedSpawnChild, RuntimeError, WorkerCommand, WorkerTraceConfigurator,
+    exit_fields,
 };
 use crate::status::{HostSnapshotOrigin, HostSnapshotPublication};
 use crate::stream::StreamHub;
@@ -56,15 +58,16 @@ use crate::worker_memory::{
 use crate::worker_template::WorkerTemplate;
 use crate::{
     FactPublisher, HostFact, HostSnapshot, HostSnapshotCursor, HostSnapshotUnavailable, PoolConfig,
-    PoolError, ShutdownPhase, ShutdownRequest, ShutdownSnapshot, WorkerExit, WorkerState,
+    PoolError, ResolverBuildError, ServeResolver, ShutdownPhase, ShutdownRequest, ShutdownSnapshot,
+    WorkerState,
 };
 use ripht_php_protocol::{HostDecision, HostRefusal, WorkerIdentity};
 
 // Retry cadence for stopping a worker that still holds a retained exit —
 // the slot must confirm the reap before shutdown can complete.
 const RETAINED_RETRY_DELAY: Duration = Duration::from_millis(100);
-// Bootstrap respawn backoff: first retry fast, then doubling up to the max,
-// so a crash-looping worker command cannot spin the supervisor.
+// Pauses between attempts to reap the workers of a start that failed: the
+// first is short, and each attempt that reaps none doubles the next.
 const BOOTSTRAP_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(100);
 const BOOTSTRAP_RETRY_MAX_DELAY: Duration = Duration::from_secs(1);
 const MEMORY_SAMPLER_RETRY_DELAY: Duration = Duration::from_millis(100);
@@ -183,7 +186,9 @@ struct StopIntent {
     operation: OperationId,
     expected: WorkerIdentity,
     grace: Duration,
-    exit: WorkerExit,
+    /// Why the host stops the worker; `None` for one whose request failed on
+    /// its own.
+    reason: Option<WorkerStopReason>,
 }
 
 struct StopRecord {
@@ -245,9 +250,13 @@ impl FailureLedger {
         self.0.retain(|_, failure| failure.operation != operation);
     }
 
-    fn resolve_failed_spawn(&mut self, slot_id: u32) {
-        self.0
-            .retain(|key, _| !matches!(key, FailureKey::FailedSpawn { slot_id: key_slot, .. } if *key_slot == slot_id));
+    /// Resolves every failure of a process `slot_id` owned.
+    fn resolve_processes(&mut self, slot_id: u32) {
+        self.0.retain(|key, _| match key {
+            FailureKey::Worker(IdentityKey { slot_id: owner, .. })
+            | FailureKey::FailedSpawn { slot_id: owner, .. } => *owner != slot_id,
+            FailureKey::SlotTask(_) => true,
+        });
     }
 
     fn is_empty(&self) -> bool {
@@ -286,7 +295,10 @@ pub(super) struct SpawnIntent {
     pub(super) operation: OperationId,
     pub(super) slot_id: u32,
     pub(super) generation: NonZeroU64,
-    pub(super) dispatched: bool,
+    /// When the pause before this start ends; `None` once it may start.
+    pub(super) due: Option<tokio::time::Instant>,
+    /// When the spawn was sent to its slot.
+    pub(super) sent: Option<tokio::time::Instant>,
     /// Roll epoch when the spawn was sent; an executed worker belongs to it.
     pub(super) epoch: u64,
 }
@@ -303,16 +315,18 @@ type PreparedTemplates = Vec<crate::worker_template::PreparedTemplate>;
 #[cfg(not(unix))]
 type PreparedTemplates = Vec<std::convert::Infallible>;
 
-/// Rolls in progress, the templates they renew, and the one preparation of
-/// new templates in flight.
+/// Rolls in progress, the templates and resolver they renew, and the one
+/// preparation of new ones in flight.
 pub(super) struct Rolls {
     #[cfg(unix)]
     templates: Templates,
+    /// Resolves every request.
+    resolver: watch::Sender<Arc<ServeResolver>>,
+    /// Takes over once a worker of its epoch is ready.
+    next_resolver: Option<(u64, Arc<ServeResolver>)>,
     active: Option<ActiveRoll>,
-    /// The epoch being prepared and the task starting its templates.
+    /// The epoch being prepared and the task preparing it.
     preparing: Option<(u64, tokio::task::AbortHandle)>,
-    /// Only Unix templates send on it; holding it keeps `prepared_rx` open.
-    #[cfg_attr(not(unix), expect(dead_code))]
     prepared_tx: mpsc::UnboundedSender<Prepared>,
     prepared_rx: mpsc::UnboundedReceiver<Prepared>,
 }
@@ -321,30 +335,32 @@ struct ActiveRoll {
     waiters: Vec<(tokio::time::Instant, RollResult)>,
     /// Template losses counted before the roll began.
     losses: u64,
-    /// New templates for the latest epoch are not yet published, so no
-    /// worker is replaced.
-    renewing: bool,
 }
 
 /// How a roll ended, for every caller waiting on it.
 enum RollEnd {
-    Complete(RollTally),
+    Complete {
+        replaced: u32,
+    },
     NotRunning,
+    PublicRoot(Arc<ResolverBuildError>),
     Failed {
         slot: Option<u32>,
         source: RuntimeError,
     },
 }
 
-/// New templates for one epoch, every one started and ready, or the first
-/// failure.
+/// What the workers of one epoch start with, or why the roll ends.
 struct Prepared {
     epoch: u64,
-    result: Result<PreparedTemplates, RuntimeError>,
+    result: Result<(Arc<ServeResolver>, PreparedTemplates), RollEnd>,
 }
 
 impl Rolls {
-    pub(super) fn new(commands: &BTreeMap<u32, WorkerCommand>) -> Self {
+    pub(super) fn new(
+        commands: &BTreeMap<u32, WorkerCommand>,
+        resolver: watch::Sender<Arc<ServeResolver>>,
+    ) -> Self {
         let (prepared_tx, prepared_rx) = mpsc::unbounded_channel();
         #[cfg(unix)]
         let mut templates: Templates = Vec::new();
@@ -364,6 +380,8 @@ impl Rolls {
         Self {
             #[cfg(unix)]
             templates,
+            resolver,
+            next_resolver: None,
             active: None,
             preparing: None,
             prepared_tx,
@@ -382,34 +400,38 @@ impl Rolls {
         0
     }
 
-    /// Starts a new template for every command in a task of its own, in
-    /// place of any preparation still in flight. Returns `false` when workers
-    /// start without templates.
-    fn prepare<I>(&mut self, init: &Arc<I>, timeout: Duration, epoch: u64) -> bool
+    /// Reads the document root again and starts a new template for every
+    /// command in a task of its own, in place of any preparation still in
+    /// flight.
+    fn prepare<I>(&mut self, init: &Arc<I>, timeout: Duration, epoch: u64)
     where
         I: Serialize + Send + Sync + 'static,
     {
         self.cancel();
+        let resolver = Arc::clone(&self.resolver.borrow());
         #[cfg(unix)]
-        {
-            if self.templates.is_empty() {
-                return false;
-            }
-            let templates = self.templates.clone();
-            let init = Arc::clone(init);
-            let prepared = self.prepared_tx.clone();
-            let task = tokio::spawn(async move {
-                let result = prepare_templates(&templates, init.as_ref(), timeout, epoch).await;
-                let _ = prepared.send(Prepared { epoch, result });
-            });
-            self.preparing = Some((epoch, task.abort_handle()));
-            true
-        }
+        let (templates, init) = (self.templates.clone(), Arc::clone(init));
         #[cfg(not(unix))]
-        {
-            let _ = (init, timeout, epoch);
-            false
-        }
+        let _ = (init, timeout);
+        let prepared = self.prepared_tx.clone();
+        let task = tokio::spawn(async move {
+            let prepare = async {
+                let resolver = resolver
+                    .reopen()
+                    .map_err(|error| RollEnd::PublicRoot(Arc::new(error)))?;
+                #[cfg(unix)]
+                let templates = prepare_templates(&templates, init.as_ref(), timeout, epoch)
+                    .await
+                    .map_err(|source| RollEnd::Failed { slot: None, source })?;
+                #[cfg(not(unix))]
+                let templates = PreparedTemplates::new();
+
+                Ok((Arc::new(resolver), templates))
+            };
+            let result = prepare.await;
+            let _ = prepared.send(Prepared { epoch, result });
+        });
+        self.preparing = Some((epoch, task.abort_handle()));
     }
 
     /// Stops the preparation in flight; templates it started end with it.
@@ -420,7 +442,7 @@ impl Rolls {
     }
 
     /// Reports whether `prepared` answers the preparation in flight, and
-    /// clears it if so. A cancelled or superseded one does not.
+    /// clears it if so. A canceled or superseded one does not.
     fn answer(&mut self, prepared: &Prepared) -> bool {
         let current = self
             .preparing
@@ -467,6 +489,7 @@ pub(super) struct Supervisor<I, P> {
     pub(super) config: PoolConfig,
     pub(super) pool: WorkerPool<Work<P>>,
     pub(super) commands: BTreeMap<u32, WorkerCommand>,
+    pub(super) resolver_tx: watch::Sender<Arc<ServeResolver>>,
     pub(super) init: Arc<I>,
     pub(super) admission_rx: mpsc::UnboundedReceiver<AdmissionCommand<P>>,
     pub(super) maintenance_rx: mpsc::Receiver<()>,
@@ -510,10 +533,12 @@ struct SupervisorRuntime<I, P> {
     slot_owners: BTreeMap<u32, SharedChild>,
     task_slots: HashMap<tokio::task::Id, u32>,
     operations: OperationAllocator,
-    active_cancellations: BTreeMap<u32, watch::Sender<bool>>,
+    active_cancellations: BTreeMap<u32, Cancellation>,
     idle_since: BTreeMap<u32, tokio::time::Instant>,
     stopping: Stopping,
     pending_spawns: BTreeMap<u32, SpawnIntent>,
+    /// Set once a shutdown has no request left for a starting worker.
+    starts_canceled: watch::Sender<bool>,
     stop_failures: FailureLedger,
     retained_exits: BTreeMap<u32, OwnedChild>,
     retained_failure_ops: BTreeMap<u32, OperationId>,
@@ -556,9 +581,9 @@ where
                     failed,
                 } = *failure;
                 let retained = bootstrap_owned_children(ready, failed);
-                if let Some(cancelled) = startup_cancel {
+                if let Some(canceled) = startup_cancel {
                     cleanup_bootstrap_children(retained).await;
-                    let error = if *cancelled.borrow() {
+                    let error = if *canceled.borrow() {
                         RuntimeError::StartupInterrupted
                     } else {
                         error
@@ -582,13 +607,13 @@ where
         let mut children = BTreeMap::new();
         for (slot_id, command) in &self.commands {
             let spawning = tokio::time::Instant::now();
-            match ChildWorker::spawn_until(
+            match ChildWorker::spawn(
                 command,
                 *slot_id,
                 NonZeroU64::MIN,
                 self.init.as_ref().clone(),
                 self.config.startup_timeout(),
-                startup_cancelled(startup_cancel.as_mut()),
+                startup_canceled(startup_cancel.as_mut()),
             )
             .await
             {
@@ -601,15 +626,7 @@ where
                             failed: None,
                         }));
                     }
-                    tracing::info!(
-                        target: "ripht::worker",
-                        event = "worker.ready",
-                        slot_id,
-                        pid = child.identity().pid().get(),
-                        duration_ms =
-                            u64::try_from(spawning.elapsed().as_millis()).unwrap_or(u64::MAX),
-                        "worker {slot_id} ready"
-                    );
+                    log_ready(child.identity(), spawning.elapsed());
                     children.insert(*slot_id, child);
                 }
                 Err(failure) => {
@@ -656,6 +673,11 @@ where
             }
         }
         let (event_tx, event_rx) = mpsc::channel(event_capacity);
+        let (starts_canceled, canceled) = watch::channel(false);
+        let start_limits = StartLimits {
+            timeout: self.config.startup_timeout(),
+            canceled,
+        };
         let mut slots = BTreeMap::new();
         let mut slot_tasks = JoinSet::new();
         let mut slot_owners = BTreeMap::new();
@@ -677,7 +699,7 @@ where
                 Arc::clone(&owner),
                 command,
                 Arc::clone(&self.init),
-                self.config.startup_timeout(),
+                start_limits.clone(),
                 slot_rx,
                 event_tx.clone(),
             ));
@@ -701,7 +723,7 @@ where
             .map(|slot_id| (*slot_id, tokio::time::Instant::now()))
             .collect::<BTreeMap<_, _>>();
         let traced_slots = TracedSlots::new(&self.commands);
-        let rolls = Rolls::new(&self.commands);
+        let rolls = Rolls::new(&self.commands, self.resolver_tx);
         let mut runtime = SupervisorRuntime {
             config: self.config,
             pool: self.pool,
@@ -730,6 +752,7 @@ where
             idle_since,
             stopping: BTreeMap::new(),
             pending_spawns: BTreeMap::new(),
+            starts_canceled,
             stop_failures: FailureLedger::default(),
             retained_exits: BTreeMap::new(),
             retained_failure_ops: BTreeMap::new(),
@@ -844,10 +867,23 @@ where
             .then_some(self.next_memory_sample)
             .flatten();
 
-        [queued, idle, shutdown, memory, self.retained_retry_at]
-            .into_iter()
-            .flatten()
-            .min()
+        let start = self
+            .pending_spawns
+            .values()
+            .filter_map(|intent| intent.due)
+            .min();
+
+        [
+            queued,
+            idle,
+            shutdown,
+            memory,
+            start,
+            self.retained_retry_at,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     fn next_shutdown_deadline(&self) -> Option<tokio::time::Instant> {
@@ -940,21 +976,19 @@ where
                 return;
             }
         };
-        let renewing = self
-            .rolls
+        self.rolls
             .prepare(&self.init, self.config.startup_timeout(), epoch);
         let losses = self.rolls.template_losses();
         let roll = self.rolls.active.get_or_insert_with(|| ActiveRoll {
             waiters: Vec::new(),
             losses,
-            renewing,
         });
-        roll.renewing = renewing;
         roll.waiters.push((tokio::time::Instant::now(), result));
     }
 
-    /// Publishes the templates prepared for the latest epoch while its roll
-    /// runs and the host is running; otherwise drops them, which ends them.
+    /// Lets workers start with what was prepared for the latest epoch while its
+    /// roll runs and the host is running; otherwise drops it, which ends its
+    /// templates.
     fn handle_prepared(&mut self, prepared: Prepared) {
         if !self.rolls.answer(&prepared)
             || self.rolls.active.is_none()
@@ -963,13 +997,39 @@ where
             return;
         }
         match prepared.result {
-            Ok(templates) => {
+            Ok((resolver, templates)) => {
                 self.rolls.publish(templates);
-                if let Some(roll) = self.rolls.active.as_mut() {
-                    roll.renewing = false;
-                }
+                self.rolls.next_resolver = Some((prepared.epoch, resolver));
+                self.pool.roll_prepared();
             }
-            Err(source) => self.end_roll(RollEnd::Failed { slot: None, source }),
+            Err(end) => self.end_roll(end),
+        }
+    }
+
+    /// Resolves requests with the document root a roll read again once one of
+    /// its workers can run them.
+    fn serve_next_document_root(&mut self) {
+        if let Some((_, resolver)) = self
+            .rolls
+            .next_resolver
+            .take_if(|(epoch, _)| self.pool.has_ready_worker_since(*epoch))
+        {
+            self.rolls.resolver.send_replace(resolver);
+        }
+    }
+
+    /// Starts the slots a roll finds without a worker, with no pause.
+    fn start_missing_workers(&mut self) {
+        if !self.pool.is_replacing() {
+            return;
+        }
+        for (slot_id, action) in self.pool.roll_starts() {
+            apply_exit(
+                slot_id,
+                action,
+                &mut self.pending_spawns,
+                &mut self.operations,
+            );
         }
     }
 
@@ -980,18 +1040,19 @@ where
             return;
         };
         let losses = self.rolls.template_losses() - roll.losses;
-        if losses >= 2 || (losses == 1 && self.config.restart() == crate::RestartPolicy::Never) {
+        if losses >= 2 {
             self.end_roll(RollEnd::Failed {
                 slot: None,
                 source: RuntimeError::WorkerTemplateLost,
             });
             return;
         }
-        if roll.renewing {
+        if !self.pool.is_replacing() {
             return;
         }
-        if let Some(tally) = self.pool.roll_progress() {
-            self.end_roll(RollEnd::Complete(tally));
+        if self.pool.roll_is_complete() {
+            let replaced = u32::try_from(self.pool.status().len()).unwrap_or(u32::MAX);
+            self.end_roll(RollEnd::Complete { replaced });
             return;
         }
         for identity in self.pool.roll_stops() {
@@ -1005,7 +1066,7 @@ where
                 operation,
                 expected: identity,
                 grace: Duration::ZERO,
-                exit: WorkerExit::Recycled,
+                reason: Some(WorkerStopReason::Roll),
             };
             if let Err(error) = send_stop(intent, &self.slots, &mut self.stopping).await {
                 let _ = self.pool.stop_failed(identity);
@@ -1014,20 +1075,23 @@ where
         }
     }
 
-    /// Answers every caller of the roll. A failure's typed source goes to the
+    /// Answers every caller of the roll, and drops its document root if none of
+    /// its workers was ready to serve it. A failure's typed source goes to the
     /// latest caller; earlier callers get its message.
     fn end_roll(&mut self, end: RollEnd) {
         let Some(roll) = self.rolls.active.take() else {
             return;
         };
         self.rolls.cancel();
+        self.rolls.next_resolver = None;
         self.pool.end_roll();
         let mut waiters = roll.waiters;
         let latest = waiters.pop();
         for (started, waiter) in waiters {
             let answer = match &end {
-                RollEnd::Complete(tally) => Ok(roll_outcome(*tally, started)),
+                RollEnd::Complete { replaced } => Ok(roll_outcome(*replaced, started)),
                 RollEnd::NotRunning => Err(RollError::NotRunning),
+                RollEnd::PublicRoot(source) => Err(RollError::PublicRoot(Arc::clone(source))),
                 RollEnd::Failed { slot, source } => Err(RollError::ReplacementFailed {
                     slot: *slot,
                     source: RuntimeError::WorkerStartupFailed(source.to_string()),
@@ -1037,8 +1101,9 @@ where
         }
         if let Some((started, waiter)) = latest {
             let _ = waiter.send(match end {
-                RollEnd::Complete(tally) => Ok(roll_outcome(tally, started)),
+                RollEnd::Complete { replaced } => Ok(roll_outcome(replaced, started)),
                 RollEnd::NotRunning => Err(RollError::NotRunning),
+                RollEnd::PublicRoot(source) => Err(RollError::PublicRoot(source)),
                 RollEnd::Failed { slot, source } => {
                     Err(RollError::ReplacementFailed { slot, source })
                 }
@@ -1080,13 +1145,13 @@ where
     }
 
     async fn configure_trace(&mut self, selection: TracePatterns) -> Result<u64, RuntimeError> {
-        let generation = self.trace_configuration.as_ref().map_or(Ok(1), |current| {
+        let revision = self.trace_configuration.as_ref().map_or(Ok(1), |current| {
             current
                 .revision
                 .checked_add(1)
                 .ok_or(RuntimeError::TraceRevisionExhausted)
         })?;
-        let configuration = TraceConfiguration::new(generation, selection)?;
+        let configuration = TraceConfiguration::new(revision, selection)?;
 
         let deliveries = self
             .pool
@@ -1109,7 +1174,7 @@ where
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        // From this point the desired generation is valid and durable even if
+        // From this point the desired revision is valid and durable even if
         // one live worker disappears during fanout. Replacements replay it;
         // the result below names every slot that did not confirm delivery.
         self.trace_configuration = Some(configuration);
@@ -1124,12 +1189,12 @@ where
             deliveries_in_progress.spawn(async move {
                 let result = tokio::time::timeout(
                     TRACE_CONFIGURATION_TIMEOUT,
-                    configurator.configure(identity, generation, bytes),
+                    configurator.configure(identity, revision, bytes),
                 )
                 .await
                 .unwrap_or_else(|_| {
                     Err(RuntimeError::TraceDelivery {
-                        revision: generation,
+                        revision,
                         failed_slots: vec![identity.slot_id()],
                     })
                 });
@@ -1165,12 +1230,12 @@ where
             .collect::<Vec<_>>();
         if !failed_slots.is_empty() {
             return Err(RuntimeError::TraceDelivery {
-                revision: generation,
+                revision,
                 failed_slots,
             });
         }
 
-        Ok(generation)
+        Ok(revision)
     }
 
     async fn quarantine_trace_delivery_failures(&mut self, failed: &[WorkerIdentity]) {
@@ -1181,6 +1246,7 @@ where
             if action == ConfigurationFailureAction::Deferred {
                 continue;
             }
+            self.idle_since.remove(&identity.slot_id());
             let Some(operation) = self.operations.next() else {
                 self.enforce_operation_capacity();
                 continue;
@@ -1189,7 +1255,7 @@ where
                 operation,
                 expected: *identity,
                 grace: Duration::ZERO,
-                exit: WorkerExit::Recycled,
+                reason: Some(WorkerStopReason::TraceSelectionFailed),
             };
             if let Err(error) = send_stop(intent, &self.slots, &mut self.stopping).await {
                 let _ = self.pool.stop_failed(*identity);
@@ -1246,6 +1312,8 @@ where
             self.force_shutdown();
         }
         self.advance_shutdown();
+        self.serve_next_document_root();
+        self.start_missing_workers();
         prune_queued(&mut self.pool);
         if !self.pool.has_serviceable_workers() {
             fail_queued(&mut self.pool);
@@ -1258,6 +1326,7 @@ where
             &mut self.pending_spawns,
             self.trace_configuration.as_ref(),
             &self.traced_slots,
+            &mut self.operations,
         );
         self.observe_worker_memory().await;
         schedule(
@@ -1391,14 +1460,13 @@ where
                     rss_bytes,
                 } if rss_bytes >= policy.rss_limit_bytes().get() => {
                     self.memory_unavailable.remove(&identity.slot_id());
-                    match self.pool.worker_memory_exceeded(identity) {
+                    let reason = WorkerStopReason::MemoryLimit {
+                        rss_bytes,
+                        limit_bytes: policy.rss_limit_bytes().get(),
+                    };
+                    match self.pool.worker_memory_exceeded(identity, reason) {
                         Ok(crate::pool::MemoryAction::Recycle) => {
-                            self.stop_for_memory(identity, WorkerExit::Recycled, rss_bytes)
-                                .await;
-                        }
-                        Ok(crate::pool::MemoryAction::Retire) => {
-                            self.stop_for_memory(identity, WorkerExit::Retired, rss_bytes)
-                                .await;
+                            self.stop_for_memory(identity, reason).await;
                         }
                         Ok(crate::pool::MemoryAction::Deferred) => {}
                         Err(error) => tracing::debug!(
@@ -1411,21 +1479,8 @@ where
                         ),
                     }
                 }
-                WorkerMemoryObservation::Measured {
-                    identity,
-                    rss_bytes: _,
-                } => {
+                WorkerMemoryObservation::Measured { identity, .. } => {
                     self.memory_unavailable.remove(&identity.slot_id());
-                    if let Err(error) = self.pool.worker_memory_healthy(identity) {
-                        tracing::debug!(
-                            target: "ripht::worker",
-                            event = "worker.memory_observation_stale",
-                            slot_id = identity.slot_id(),
-                            generation = identity.generation().get(),
-                            pid = identity.pid().get(),
-                            error = %error,
-                        );
-                    }
                 }
                 WorkerMemoryObservation::Unavailable { identity, reason } => {
                     let entry = self.memory_unavailable.entry(identity.slot_id());
@@ -1469,36 +1524,18 @@ where
         }
     }
 
-    async fn stop_for_memory(
-        &mut self,
-        identity: WorkerIdentity,
-        exit: WorkerExit,
-        rss_bytes: u64,
-    ) {
-        let Some(policy) = self.config.worker_memory() else {
-            return;
-        };
+    async fn stop_for_memory(&mut self, identity: WorkerIdentity, reason: WorkerStopReason) {
         let Some(operation) = self.operations.next() else {
             let _ = self.pool.stop_failed(identity);
             self.enforce_operation_capacity();
             return;
         };
         self.idle_since.remove(&identity.slot_id());
-        tracing::warn!(
-            target: "ripht::worker",
-            event = "worker.memory_recycle",
-            slot_id = identity.slot_id(),
-            generation = identity.generation().get(),
-            pid = identity.pid().get(),
-            rss_bytes,
-            rss_limit_bytes = policy.rss_limit_bytes().get(),
-            action = ?exit,
-        );
         let intent = StopIntent {
             operation,
             expected: identity,
             grace: Duration::ZERO,
-            exit,
+            reason: Some(reason),
         };
         if let Err(error) = send_stop(intent, &self.slots, &mut self.stopping).await {
             if self.pool.shutdown_snapshot().phase == ShutdownPhase::Running {
@@ -1533,7 +1570,7 @@ where
             ShutdownPhase::Canceling | ShutdownPhase::Forced
         ) {
             for cancellation in self.active_cancellations.values() {
-                let _ = cancellation.send(true);
+                cancel_request(cancellation, WorkerStopReason::Shutdown);
             }
             abandon_queued(&mut self.pool, &mut self.abandoned_request_ids);
         }
@@ -1546,6 +1583,7 @@ where
         {
             return;
         }
+        self.starts_canceled.send_replace(true);
         let now = tokio::time::Instant::now();
         let requested_deadline = if self.pool.shutdown_snapshot().phase == ShutdownPhase::Forced {
             now
@@ -1568,10 +1606,6 @@ where
             cleanup_deadline,
         )
         .await;
-        if self.pool.shutdown_snapshot().phase != ShutdownPhase::Running {
-            self.shutdown_started
-                .get_or_insert_with(tokio::time::Instant::now);
-        }
     }
 
     fn finalize_if_reaped(&mut self) {
@@ -1591,9 +1625,9 @@ where
         // and `stop_live_slots` can only address a slot by pid — so a slot whose
         // spawn has not resolved is counted yet unreachable, and the gate waits
         // on a stop that is never sent. Dropping the command sender is the one
-        // stop that reaches such a slot: the actor breaks out at its next
-        // command receive and `finish_slot` stops and reaps whatever child it
-        // ends up holding.
+        // stop that reaches such a slot: its canceled start ends, the actor
+        // breaks out at its next command receive and `finish_slot` stops and
+        // reaps whatever child it ends up holding.
         //
         // No process outlives this: the emptiness checks below, not the pool
         // count, are what prove every actor has joined and surrendered its
@@ -1640,13 +1674,14 @@ where
 
     async fn handle_slot_event(&mut self, event: SlotEvent<P>) {
         if let SlotEvent::Spawned {
+            operation,
             identity,
-            trace_generation,
+            trace_revision,
             trace_configurator,
             ..
         } = &event
             && let Some(configuration) = self.trace_configuration.as_ref()
-            && *trace_generation != Some(configuration.revision)
+            && *trace_revision != Some(configuration.revision)
             && self.traced_slots.receives_selection(identity.slot_id())
         {
             let synchronized = async {
@@ -1674,13 +1709,9 @@ where
                     trace_revision,
                     error = %error,
                 );
-                let spawn_operation = match &event {
-                    SlotEvent::Spawned { operation, .. } => *operation,
-                    _ => unreachable!("spawn sync applies only to spawned events"),
-                };
                 let failed = handle_spawn_failed(
                     SpawnFailedEvent {
-                        operation: spawn_operation,
+                        operation: *operation,
                         slot_id: identity.slot_id(),
                         generation: identity.generation(),
                         error,
@@ -1690,6 +1721,7 @@ where
                     &mut self.pool,
                     &mut self.pending_spawns,
                     &mut self.stop_failures,
+                    &mut self.operations,
                 );
                 if let Some(source) = failed {
                     self.end_roll(RollEnd::Failed {
@@ -1702,24 +1734,12 @@ where
                         operation,
                         expected: *identity,
                         grace: Duration::ZERO,
-                        exit: WorkerExit::Recycled,
+                        reason: Some(WorkerStopReason::StartFailed),
                     };
-                    if !matches!(
-                        tokio::time::timeout(
-                            TRACE_CONFIGURATION_TIMEOUT,
-                            send_stop(intent, &self.slots, &mut self.stopping),
-                        )
-                        .await,
-                        Ok(Ok(()))
-                    ) {
-                        // Closing the sole supervisor sender makes the slot
-                        // actor leave its command loop. `finish_slot` then
-                        // stops and reaps the exact child before the actor can
-                        // join and the supervisor can create a replacement.
-                        self.slots.remove(&identity.slot_id());
+                    if let Err(error) = send_stop(intent, &self.slots, &mut self.stopping).await {
+                        error.record(intent, &mut self.stop_failures);
                     }
                 } else {
-                    self.slots.remove(&identity.slot_id());
                     self.enforce_operation_capacity();
                 }
                 self.capacity.reconcile(self.pool.unavailable_workers());
@@ -1734,34 +1754,6 @@ where
                 return;
             }
         }
-        let observed_exit = match &event {
-            SlotEvent::RequestFinished {
-                identity,
-                result,
-                child_live: false,
-                ..
-            } if pool_has_identity(&self.pool, *identity) => Some((
-                *identity,
-                if result.is_ok() {
-                    WorkerExit::Recycled
-                } else {
-                    WorkerExit::Crash
-                },
-            )),
-            SlotEvent::Stopped {
-                identity,
-                exit,
-                result,
-                child_live,
-                ..
-            } if (result.is_ok() || !child_live) && pool_has_identity(&self.pool, *identity) => {
-                Some((*identity, *exit))
-            }
-            SlotEvent::Exited { identity, exit } if pool_has_identity(&self.pool, *identity) => {
-                Some((*identity, *exit))
-            }
-            _ => None,
-        };
         let spawned = match &event {
             SlotEvent::Spawned {
                 identity,
@@ -1773,7 +1765,7 @@ where
         let retired = match &event {
             SlotEvent::RequestFinished {
                 identity,
-                child_live: false,
+                status: Some(_),
                 ..
             }
             | SlotEvent::Stopped { identity, .. }
@@ -1793,6 +1785,7 @@ where
                 pending_spawns: &mut self.pending_spawns,
                 stop_failures: &mut self.stop_failures,
                 operations: &mut self.operations,
+                facts: &self.facts,
                 accepted_spawn: Some(&mut accepted_spawn),
             },
             &mut directive,
@@ -1803,13 +1796,6 @@ where
                 slot: Some(slot),
                 source,
             });
-        }
-        if let Some((identity, exit)) = observed_exit
-            && !pool_has_identity(&self.pool, identity)
-        {
-            let _outcome = self
-                .facts
-                .publish(HostFact::WorkerExited { identity, exit });
         }
         if let Some(identity) = retired {
             self.trace_configurators.remove(&identity.into());
@@ -1874,7 +1860,7 @@ where
             return;
         }
 
-        self.reconcile_slot_exit(exit.slot_id, exit.identity, exit.generation);
+        self.reconcile_slot_exit(exit.slot_id, exit.identity, exit.generation, exit.status);
         self.enforce_operation_capacity();
     }
 
@@ -1934,16 +1920,20 @@ where
                 continue;
             };
             if child.stop().await.is_ok() && !child.is_live() {
-                reaped.push((slot_id, child.identity(), Some(child.generation())));
+                let status = match child {
+                    OwnedChild::Ready(worker) => worker.exit_status(),
+                    OwnedChild::Failed { .. } => None,
+                };
+                reaped.push((slot_id, child.identity(), child.generation(), status));
             }
         }
 
-        for (slot_id, identity, generation) in reaped {
+        for (slot_id, identity, generation, status) in reaped {
             self.retained_exits.remove(&slot_id);
             if let Some(operation) = self.retained_failure_ops.remove(&slot_id) {
                 self.stop_failures.resolve(operation);
             }
-            self.reconcile_slot_exit(slot_id, identity, generation);
+            self.reconcile_slot_exit(slot_id, identity, Some(generation), status);
         }
 
         self.retained_retry_at = (!self.retained_exits.is_empty())
@@ -1955,45 +1945,177 @@ where
         slot_id: u32,
         identity: Option<WorkerIdentity>,
         generation: Option<NonZeroU64>,
+        status: Option<ExitStatus>,
     ) {
+        self.stop_failures.resolve_processes(slot_id);
         if let Some(identity) = identity {
-            if let Some(record) = self.stopping.remove(&identity.into()) {
-                self.stop_failures.resolve(record.intent.operation);
-            }
+            let reason = match self.stopping.remove(&identity.into()) {
+                Some(record) => {
+                    self.stop_failures.resolve(record.intent.operation);
+                    record.intent.reason
+                }
+                None => self.shutdown_started.map(|_| WorkerStopReason::Shutdown),
+            };
             self.idle_since.remove(&slot_id);
-            if let Ok(action) = try_record_exit(&mut self.pool, identity, WorkerExit::Crash) {
-                let _outcome = self.facts.publish(HostFact::WorkerExited {
-                    identity,
-                    exit: WorkerExit::Crash,
-                });
-                apply_exit(
-                    slot_id,
-                    action,
-                    &mut self.pending_spawns,
-                    &mut self.operations,
-                );
-            }
+            worker_ended(
+                EndedWorker::new(identity, reason, status),
+                &mut self.pool,
+                &mut self.pending_spawns,
+                &mut self.operations,
+                &self.facts,
+            );
         } else if let Some(generation) = generation {
             let _ = self.pool.failed_spawn_reaped(slot_id, generation);
         }
     }
 }
 
-fn roll_outcome(tally: RollTally, started: tokio::time::Instant) -> RollOutcome {
-    RollOutcome {
-        replaced: tally.replaced,
-        retired: tally.retired,
-        stopped_by_policy: tally.stopped_by_policy,
-        elapsed: started.elapsed(),
+fn log_ready(identity: WorkerIdentity, startup: Duration) {
+    let slot_id = identity.slot_id();
+    tracing::info!(
+        target: "ripht::worker",
+        event = "worker.ready",
+        slot_id,
+        generation = identity.generation().get(),
+        pid = identity.pid().get(),
+        duration_ms = u64::try_from(startup.as_millis()).unwrap_or(u64::MAX),
+        "worker {slot_id} ready"
+    );
+}
+
+/// A worker process that ended.
+struct EndedWorker {
+    identity: WorkerIdentity,
+    /// Why the host stopped it; `None` when it ended on its own.
+    reason: Option<WorkerStopReason>,
+    /// The protocol error it was stopped for.
+    error: Option<String>,
+    /// Unknown only when its slot failed.
+    status: Option<ExitStatus>,
+}
+
+impl EndedWorker {
+    fn new(
+        identity: WorkerIdentity,
+        reason: Option<WorkerStopReason>,
+        status: Option<ExitStatus>,
+    ) -> Self {
+        Self {
+            identity,
+            reason,
+            error: None,
+            status,
+        }
+    }
+
+    /// A worker whose request or whose wait for one ended with `error`.
+    fn failed(
+        identity: WorkerIdentity,
+        error: &RuntimeError,
+        canceled: Option<WorkerStopReason>,
+        status: Option<ExitStatus>,
+    ) -> Self {
+        let reason = failure_reason(error, canceled);
+
+        Self {
+            identity,
+            reason,
+            error: (reason == Some(WorkerStopReason::ProtocolError)).then(|| error.to_string()),
+            status,
+        }
     }
 }
 
-fn pool_has_identity<P>(pool: &WorkerPool<P>, identity: WorkerIdentity) -> bool {
-    pool.status().any(|worker| {
-        worker.slot_id == identity.slot_id()
-            && worker.generation == identity.generation()
-            && worker.pid == Some(identity.pid().get())
-    })
+/// Why the host stops a worker whose request or whose wait for one ended with
+/// `error`; `None` when the worker ended on its own. `canceled` is why the host
+/// canceled the request, if it did.
+fn failure_reason(
+    error: &RuntimeError,
+    canceled: Option<WorkerStopReason>,
+) -> Option<WorkerStopReason> {
+    match error {
+        RuntimeError::RequestTimeout => Some(WorkerStopReason::RequestTimeout),
+        RuntimeError::RequestCanceled => canceled,
+        RuntimeError::Protocol(_) => Some(WorkerStopReason::ProtocolError),
+        RuntimeError::Cleanup { operation, .. } => failure_reason(operation, canceled),
+        _ => None,
+    }
+}
+
+/// Takes an ended worker out of the pool, reports it, and plans the start that
+/// follows. A worker the pool no longer holds changes nothing.
+fn worker_ended<P>(
+    ended: EndedWorker,
+    pool: &mut WorkerPool<Work<P>>,
+    pending_spawns: &mut BTreeMap<u32, SpawnIntent>,
+    operations: &mut OperationAllocator,
+    facts: &FactPublisher,
+) {
+    if let Ok(action) = pool.worker_exited(ended.identity) {
+        report_exit(facts, &ended, action);
+        apply_exit(ended.identity.slot_id(), action, pending_spawns, operations);
+    }
+}
+
+/// Publishes and logs an ended worker, with the pause before the start that
+/// follows if there is one.
+fn report_exit(facts: &FactPublisher, ended: &EndedWorker, action: ExitAction) {
+    let identity = ended.identity;
+    let _outcome = facts.publish(HostFact::WorkerExited {
+        identity,
+        reason: ended.reason,
+    });
+    let slot_id = identity.slot_id();
+    let generation = identity.generation().get();
+    let pid = identity.pid().get();
+    let (exit_code, signal) = ended.status.map_or((None, None), exit_fields);
+    let reason = ended.reason.map(WorkerStopReason::as_str);
+
+    if ended.reason.is_some_and(|reason| !reason.is_fault()) {
+        tracing::info!(
+            target: "ripht::worker",
+            event = "worker.exited",
+            slot_id,
+            generation,
+            pid,
+            exit_code,
+            signal,
+            reason,
+            "worker {slot_id} stopped"
+        );
+        return;
+    }
+
+    let (rss_bytes, rss_limit_bytes) = match ended.reason {
+        Some(WorkerStopReason::MemoryLimit {
+            rss_bytes,
+            limit_bytes,
+        }) => (Some(rss_bytes), Some(limit_bytes)),
+        _ => (None, None),
+    };
+    tracing::warn!(
+        target: "ripht::worker",
+        event = "worker.exited",
+        slot_id,
+        generation,
+        pid,
+        exit_code,
+        signal,
+        reason,
+        error = ended.error,
+        rss_bytes,
+        rss_limit_bytes,
+        retry_in_ms = action.pause_ms(),
+        "worker {slot_id} {}",
+        if reason.is_some() { "stopped" } else { "exited" }
+    );
+}
+
+fn roll_outcome(replaced: u32, started: tokio::time::Instant) -> RollOutcome {
+    RollOutcome {
+        replaced,
+        elapsed: started.elapsed(),
+    }
 }
 
 fn finalize_shutdown_lifecycle<P>(
@@ -2045,17 +2167,18 @@ enum SupervisorDirective {
 struct SlotEventContext<'a, P> {
     pool: &'a mut WorkerPool<Work<P>>,
     slots: &'a BTreeMap<u32, mpsc::Sender<SlotCommand<P>>>,
-    active_cancellations: &'a mut BTreeMap<u32, watch::Sender<bool>>,
+    active_cancellations: &'a mut BTreeMap<u32, Cancellation>,
     idle_since: &'a mut BTreeMap<u32, tokio::time::Instant>,
     stopping: &'a mut Stopping,
     pending_spawns: &'a mut BTreeMap<u32, SpawnIntent>,
     stop_failures: &'a mut FailureLedger,
     operations: &'a mut OperationAllocator,
+    facts: &'a FactPublisher,
     accepted_spawn: Option<&'a mut Option<WorkerIdentity>>,
 }
 
-/// Applies one slot event; returns the slot and error of a spawn the
-/// supervisor was waiting on that failed.
+/// Applies one slot event; returns the slot and error of a failed start that
+/// belongs to the latest roll.
 async fn apply_slot_event<P: Serialize + Send + Sync + 'static>(
     event: SlotEvent<P>,
     context: SlotEventContext<'_, P>,
@@ -2070,6 +2193,7 @@ async fn apply_slot_event<P: Serialize + Send + Sync + 'static>(
         pending_spawns,
         stop_failures,
         operations,
+        facts,
         accepted_spawn,
     } = context;
     match event {
@@ -2077,7 +2201,7 @@ async fn apply_slot_event<P: Serialize + Send + Sync + 'static>(
             identity,
             request_id,
             result,
-            child_live,
+            status,
             completion,
             observer,
         } => {
@@ -2086,7 +2210,7 @@ async fn apply_slot_event<P: Serialize + Send + Sync + 'static>(
                     identity,
                     request_id,
                     result,
-                    child_live,
+                    status,
                     completion,
                     observer,
                 },
@@ -2099,6 +2223,7 @@ async fn apply_slot_event<P: Serialize + Send + Sync + 'static>(
                     pending_spawns,
                     stop_failures,
                     operations,
+                    facts,
                 },
             )
             .await;
@@ -2118,7 +2243,7 @@ async fn apply_slot_event<P: Serialize + Send + Sync + 'static>(
             operation,
             identity,
             template_epoch,
-            trace_generation: _,
+            trace_revision: _,
             trace_configurator: _,
         } => {
             if handle_spawned(
@@ -2154,6 +2279,7 @@ async fn apply_slot_event<P: Serialize + Send + Sync + 'static>(
                 pool,
                 pending_spawns,
                 stop_failures,
+                operations,
             )
             .map(|error| (slot_id, error));
         }
@@ -2185,17 +2311,15 @@ async fn apply_slot_event<P: Serialize + Send + Sync + 'static>(
         SlotEvent::Stopped {
             operation,
             identity,
-            exit,
             result,
-            child_live,
+            status,
         } => {
             handle_stopped(
                 StoppedEvent {
                     operation,
                     identity,
-                    exit,
                     result,
-                    child_live,
+                    status,
                 },
                 StoppedContext {
                     pool,
@@ -2205,13 +2329,14 @@ async fn apply_slot_event<P: Serialize + Send + Sync + 'static>(
                     pending_spawns,
                     stop_failures,
                     operations,
+                    facts,
                 },
             )
             .await;
         }
-        SlotEvent::Exited { identity, exit } => handle_exited(
+        SlotEvent::Exited { identity, status } => handle_exited(
             identity,
-            exit,
+            status,
             ExitedContext {
                 pool,
                 idle_since,
@@ -2219,8 +2344,12 @@ async fn apply_slot_event<P: Serialize + Send + Sync + 'static>(
                 pending_spawns,
                 stop_failures,
                 operations,
+                facts,
             },
         ),
+        SlotEvent::ChildrenReady { identity, count } => {
+            pool.children_ready(identity, count);
+        }
         SlotEvent::StopRejected {
             operation,
             expected,
@@ -2231,15 +2360,24 @@ async fn apply_slot_event<P: Serialize + Send + Sync + 'static>(
             generation,
             result,
             child_live,
-        } => handle_failed_spawn_reaped(
-            operation,
-            slot_id,
-            generation,
-            result,
-            child_live,
-            pool,
-            stop_failures,
-        ),
+        } => match result {
+            Err(error) if child_live => {
+                let subject = retained_pid(pool, slot_id, generation).map_or(
+                    FailureSubject::FailedSpawn {
+                        slot_id,
+                        generation,
+                    },
+                    |pid| FailureSubject::Worker(WorkerIdentity::new(slot_id, generation, pid)),
+                );
+                stop_failures.record(operation, subject, error.to_string());
+            }
+            Ok(()) | Err(_) => {
+                if let Ok(action) = pool.failed_spawn_reaped(slot_id, generation) {
+                    apply_exit(slot_id, action, pending_spawns, operations);
+                }
+                stop_failures.resolve(operation);
+            }
+        },
     }
 
     None
@@ -2259,7 +2397,7 @@ fn handle_run_rejected<P>(
     expected: WorkerIdentity,
     lease: Lease<Work<P>>,
     pool: &mut WorkerPool<Work<P>>,
-    active_cancellations: &mut BTreeMap<u32, watch::Sender<bool>>,
+    active_cancellations: &mut BTreeMap<u32, Cancellation>,
     idle_since: &mut BTreeMap<u32, tokio::time::Instant>,
     pending_spawns: &mut BTreeMap<u32, SpawnIntent>,
     operations: &mut OperationAllocator,
@@ -2267,7 +2405,7 @@ fn handle_run_rejected<P>(
     active_cancellations.remove(&expected.slot_id());
     idle_since.remove(&expected.slot_id());
     if pool.cleanup_pending(expected, lease.job.request_id).is_ok()
-        && let Ok(action) = try_record_exit(pool, expected, WorkerExit::Crash)
+        && let Ok(action) = pool.worker_exited(expected)
     {
         apply_exit(expected.slot_id(), action, pending_spawns, operations);
     }
@@ -2289,18 +2427,25 @@ fn handle_spawned<P>(
     pending_spawns: &mut BTreeMap<u32, SpawnIntent>,
     stop_failures: &mut FailureLedger,
 ) -> bool {
-    let epoch = pending_spawns
+    let intent = pending_spawns
         .get(&identity.slot_id())
         .filter(|intent| {
             intent.operation == operation && intent.generation == identity.generation()
         })
-        .map(|intent| template_epoch.unwrap_or(intent.epoch));
-    if let Some(epoch) = epoch
-        && pool.mark_ready_from(identity, epoch).is_ok()
+        .copied();
+    if let Some(intent) = intent
+        && pool
+            .mark_ready_from(identity, template_epoch.unwrap_or(intent.epoch))
+            .is_ok()
     {
+        let now = tokio::time::Instant::now();
         pending_spawns.remove(&identity.slot_id());
-        stop_failures.resolve_failed_spawn(identity.slot_id());
-        idle_since.insert(identity.slot_id(), tokio::time::Instant::now());
+        stop_failures.resolve_processes(identity.slot_id());
+        idle_since.insert(identity.slot_id(), now);
+        log_ready(
+            identity,
+            intent.sent.map_or(Duration::ZERO, |sent| now - sent),
+        );
         return true;
     }
     false
@@ -2315,45 +2460,65 @@ struct SpawnFailedEvent {
     retained: Option<WorkerIdentity>,
 }
 
-/// Records a failed spawn; returns its error when the supervisor was waiting
-/// on it.
+/// Records and logs a failed spawn; returns its error when the supervisor was
+/// waiting on it and sent it in the latest roll's epoch.
 fn handle_spawn_failed<P>(
     event: SpawnFailedEvent,
     pool: &mut WorkerPool<Work<P>>,
     pending_spawns: &mut BTreeMap<u32, SpawnIntent>,
     stop_failures: &mut FailureLedger,
+    operations: &mut OperationAllocator,
 ) -> Option<RuntimeError> {
-    let matches = pending_spawns.get(&event.slot_id).is_some_and(|intent| {
-        intent.operation == event.operation && intent.generation == event.generation
-    });
-    if matches {
-        pending_spawns.remove(&event.slot_id);
-        let ownership = if event.child_retained {
-            FailedSpawnOwnership::Retained(event.retained)
-        } else {
-            FailedSpawnOwnership::Reaped
-        };
-        let _ = pool.start_failed(event.slot_id, event.generation, ownership);
+    let SpawnFailedEvent {
+        operation,
+        slot_id,
+        generation,
+        error,
+        child_retained,
+        retained,
+    } = event;
+    if child_retained {
         stop_failures.record(
-            event.operation,
+            operation,
             FailureSubject::FailedSpawn {
-                slot_id: event.slot_id,
-                generation: event.generation,
+                slot_id,
+                generation,
             },
-            event.error.to_string(),
+            error.to_string(),
         );
-        Some(event.error)
-    } else {
-        stop_failures.record(
-            event.operation,
-            FailureSubject::FailedSpawn {
-                slot_id: event.slot_id,
-                generation: event.generation,
-            },
-            format!("stale worker spawn failed: {}", event.error),
-        );
-        None
     }
+    let epoch = pending_spawns
+        .get(&slot_id)
+        .filter(|intent| intent.operation == operation && intent.generation == generation)?
+        .epoch;
+    pending_spawns.remove(&slot_id);
+
+    let mut retry_in_ms = None;
+    if child_retained {
+        let _ = pool.retain_failed_start(slot_id, generation, retained);
+    } else if let Ok(action) = pool.start_failed(slot_id, generation) {
+        retry_in_ms = action.pause_ms();
+        apply_exit(slot_id, action, pending_spawns, operations);
+    }
+    if matches!(error, RuntimeError::StartupInterrupted) {
+        return None;
+    }
+    let (exit_code, signal) = match &error {
+        RuntimeError::WorkerExitedBeforeReady(status) => exit_fields(*status),
+        _ => (None, None),
+    };
+    tracing::warn!(
+        target: "ripht::worker",
+        event = "worker.start_failed",
+        slot_id,
+        generation = generation.get(),
+        exit_code,
+        signal,
+        retry_in_ms,
+        "worker {slot_id} failed to start: {error}"
+    );
+
+    (epoch == pool.roll_epoch()).then_some(error)
 }
 
 struct ExitedContext<'a, P> {
@@ -2363,9 +2528,10 @@ struct ExitedContext<'a, P> {
     pending_spawns: &'a mut BTreeMap<u32, SpawnIntent>,
     stop_failures: &'a mut FailureLedger,
     operations: &'a mut OperationAllocator,
+    facts: &'a FactPublisher,
 }
 
-fn handle_exited<P>(identity: WorkerIdentity, exit: WorkerExit, context: ExitedContext<'_, P>) {
+fn handle_exited<P>(identity: WorkerIdentity, status: ExitStatus, context: ExitedContext<'_, P>) {
     let ExitedContext {
         pool,
         idle_since,
@@ -2373,14 +2539,19 @@ fn handle_exited<P>(identity: WorkerIdentity, exit: WorkerExit, context: ExitedC
         pending_spawns,
         stop_failures,
         operations,
+        facts,
     } = context;
     if let Some(record) = stopping.remove(&identity.into()) {
         stop_failures.resolve(record.intent.operation);
     }
     idle_since.remove(&identity.slot_id());
-    if let Ok(action) = try_record_exit(pool, identity, exit) {
-        apply_exit(identity.slot_id(), action, pending_spawns, operations);
-    }
+    worker_ended(
+        EndedWorker::new(identity, None, Some(status)),
+        pool,
+        pending_spawns,
+        operations,
+        facts,
+    );
 }
 
 fn handle_stop_rejected(
@@ -2406,7 +2577,7 @@ struct RequestFinishedEvent {
     identity: WorkerIdentity,
     request_id: u64,
     result: Result<(), RuntimeError>,
-    child_live: bool,
+    status: Option<ExitStatus>,
     completion: oneshot::Sender<Result<(), RuntimeError>>,
     observer: Option<AccessObserver>,
 }
@@ -2414,12 +2585,13 @@ struct RequestFinishedEvent {
 struct RequestFinishedContext<'a, P> {
     pool: &'a mut WorkerPool<Work<P>>,
     slots: &'a BTreeMap<u32, mpsc::Sender<SlotCommand<P>>>,
-    active_cancellations: &'a mut BTreeMap<u32, watch::Sender<bool>>,
+    active_cancellations: &'a mut BTreeMap<u32, Cancellation>,
     idle_since: &'a mut BTreeMap<u32, tokio::time::Instant>,
     stopping: &'a mut Stopping,
     pending_spawns: &'a mut BTreeMap<u32, SpawnIntent>,
     stop_failures: &'a mut FailureLedger,
     operations: &'a mut OperationAllocator,
+    facts: &'a FactPublisher,
 }
 
 async fn handle_request_finished<P>(
@@ -2430,7 +2602,7 @@ async fn handle_request_finished<P>(
         identity,
         request_id,
         result,
-        child_live,
+        status,
         completion,
         observer,
     } = event;
@@ -2443,8 +2615,11 @@ async fn handle_request_finished<P>(
         pending_spawns,
         stop_failures,
         operations,
+        facts,
     } = context;
-    active_cancellations.remove(&identity.slot_id());
+    let canceled = active_cancellations
+        .remove(&identity.slot_id())
+        .and_then(|cancellation| *cancellation.borrow());
     idle_since.remove(&identity.slot_id());
     match result {
         Ok(()) => {
@@ -2459,42 +2634,38 @@ async fn handle_request_finished<P>(
                 observer.mark_dispatch_terminal(None);
             }
             let _ = completion.send(Ok(()));
-            if !child_live {
-                if let Ok(exit) = try_record_exit(pool, identity, WorkerExit::Recycled) {
-                    apply_exit(identity.slot_id(), exit, pending_spawns, operations);
-                }
+            if status.is_some() {
+                worker_ended(
+                    EndedWorker::new(identity, None, status),
+                    pool,
+                    pending_spawns,
+                    operations,
+                    facts,
+                );
                 return;
             }
-            if matches!(
-                action,
-                CompletionAction::Recycle | CompletionAction::Retire | CompletionAction::Stop
-            ) {
-                let Some(operation) = operations.next() else {
-                    let _ = pool.stop_failed(identity);
-                    return;
-                };
-                let exit = match action {
-                    CompletionAction::Retire => WorkerExit::Retired,
-                    CompletionAction::Recycle | CompletionAction::Stop => WorkerExit::Recycled,
-                    CompletionAction::Reuse => unreachable!("reuse action handled above"),
-                };
-                let intent = StopIntent {
-                    operation,
-                    expected: identity,
-                    grace: Duration::ZERO,
-                    exit,
-                };
-                if let Err(error) = send_stop(intent, slots, stopping).await {
-                    if pool.shutdown_snapshot().phase == ShutdownPhase::Running {
-                        let _ = pool.stop_failed(identity);
-                    }
-                    error.record(intent, stop_failures);
-                }
-            } else {
+            let CompletionAction::Stop(reason) = action else {
                 idle_since.insert(identity.slot_id(), tokio::time::Instant::now());
+                return;
+            };
+            let Some(operation) = operations.next() else {
+                let _ = pool.stop_failed(identity);
+                return;
+            };
+            let intent = StopIntent {
+                operation,
+                expected: identity,
+                grace: Duration::ZERO,
+                reason: Some(reason),
+            };
+            if let Err(error) = send_stop(intent, slots, stopping).await {
+                if pool.shutdown_snapshot().phase == ShutdownPhase::Running {
+                    let _ = pool.stop_failed(identity);
+                }
+                error.record(intent, stop_failures);
             }
         }
-        Err(error) if child_live => {
+        Err(error) if status.is_none() => {
             if pool.cleanup_pending(identity, request_id).is_err() {
                 if let Some(observer) = observer.as_ref() {
                     observer.mark_dispatch_terminal(Some(&RuntimeError::WorkerUnavailable));
@@ -2505,6 +2676,7 @@ async fn handle_request_finished<P>(
             if let Some(observer) = observer.as_ref() {
                 observer.mark_dispatch_terminal(Some(&error));
             }
+            let reason = failure_reason(&error, canceled);
             let _ = completion.send(Err(error));
             let Some(operation) = operations.next() else {
                 let _ = pool.stop_failed(identity);
@@ -2514,7 +2686,7 @@ async fn handle_request_finished<P>(
                 operation,
                 expected: identity,
                 grace: Duration::ZERO,
-                exit: WorkerExit::Crash,
+                reason,
             };
             if let Err(stop_error) = send_stop(intent, slots, stopping).await {
                 if pool.shutdown_snapshot().phase == ShutdownPhase::Running {
@@ -2527,10 +2699,9 @@ async fn handle_request_finished<P>(
             if let Some(observer) = observer.as_ref() {
                 observer.mark_dispatch_terminal(Some(&error));
             }
+            let ended = EndedWorker::failed(identity, &error, canceled, status);
             let _ = completion.send(Err(error));
-            if let Ok(action) = try_record_exit(pool, identity, WorkerExit::Crash) {
-                apply_exit(identity.slot_id(), action, pending_spawns, operations);
-            }
+            worker_ended(ended, pool, pending_spawns, operations, facts);
         }
     }
 }
@@ -2578,11 +2749,7 @@ async fn handle_spawn_rejected<P>(event: SpawnRejection, context: SpawnRejection
     match actual {
         Some(identity) if identity.slot_id() == slot_id && identity.generation() == generation => {
             if pool
-                .start_failed(
-                    slot_id,
-                    generation,
-                    FailedSpawnOwnership::Retained(Some(identity)),
-                )
+                .retain_failed_start(slot_id, generation, Some(identity))
                 .is_ok()
             {
                 let Some(stop_operation) = operations.next() else {
@@ -2592,7 +2759,7 @@ async fn handle_spawn_rejected<P>(event: SpawnRejection, context: SpawnRejection
                     operation: stop_operation,
                     expected: identity,
                     grace: Duration::ZERO,
-                    exit: WorkerExit::Crash,
+                    reason: Some(WorkerStopReason::StartFailed),
                 };
                 if let Err(error) = send_stop(intent, slots, stopping).await {
                     error.record(intent, stop_failures);
@@ -2619,7 +2786,7 @@ async fn handle_spawn_rejected<P>(event: SpawnRejection, context: SpawnRejection
                     operation: stop_operation,
                     expected: identity,
                     grace: Duration::ZERO,
-                    exit: WorkerExit::Crash,
+                    reason: Some(WorkerStopReason::StartFailed),
                 };
                 if let Err(error) = send_stop(intent, slots, stopping).await {
                     error.record(intent, stop_failures);
@@ -2627,7 +2794,9 @@ async fn handle_spawn_rejected<P>(event: SpawnRejection, context: SpawnRejection
             }
         }
         None => {
-            let _ = pool.start_failed(slot_id, generation, FailedSpawnOwnership::Reaped);
+            if let Ok(action) = pool.start_failed(slot_id, generation) {
+                apply_exit(slot_id, action, pending_spawns, operations);
+            }
         }
     }
 }
@@ -2635,9 +2804,8 @@ async fn handle_spawn_rejected<P>(event: SpawnRejection, context: SpawnRejection
 struct StoppedEvent {
     operation: Option<OperationId>,
     identity: WorkerIdentity,
-    exit: WorkerExit,
     result: Result<(), RuntimeError>,
-    child_live: bool,
+    status: Option<ExitStatus>,
 }
 
 struct StoppedContext<'a, P> {
@@ -2648,15 +2816,15 @@ struct StoppedContext<'a, P> {
     pending_spawns: &'a mut BTreeMap<u32, SpawnIntent>,
     stop_failures: &'a mut FailureLedger,
     operations: &'a mut OperationAllocator,
+    facts: &'a FactPublisher,
 }
 
 async fn handle_stopped<P>(event: StoppedEvent, context: StoppedContext<'_, P>) {
     let StoppedEvent {
         operation,
         identity,
-        exit,
         result,
-        child_live,
+        status,
     } = event;
     let StoppedContext {
         pool,
@@ -2666,23 +2834,27 @@ async fn handle_stopped<P>(event: StoppedEvent, context: StoppedContext<'_, P>) 
         pending_spawns,
         stop_failures,
         operations,
+        facts,
     } = context;
     let matched_operation = operation.is_some_and(|operation| {
         stopping
             .get(&identity.into())
             .is_some_and(|record| record.intent.operation == operation)
     });
-    if matched_operation {
-        stopping.remove(&identity.into());
-    }
-    if result.is_ok() || !child_live {
+    let record = matched_operation
+        .then(|| stopping.remove(&identity.into()))
+        .flatten();
+    let ended = match (record, &result) {
+        (Some(record), _) => EndedWorker::new(identity, record.intent.reason, status),
+        (None, Err(error)) => EndedWorker::failed(identity, error, None, status),
+        (None, Ok(())) => EndedWorker::new(identity, None, status),
+    };
+    if result.is_ok() || status.is_some() {
         if let Some(operation) = operation {
             stop_failures.resolve(operation);
         }
         idle_since.remove(&identity.slot_id());
-        if let Ok(action) = try_record_exit(pool, identity, exit) {
-            apply_exit(identity.slot_id(), action, pending_spawns, operations);
-        }
+        worker_ended(ended, pool, pending_spawns, operations, facts);
         return;
     }
     let Err(error) = result else {
@@ -2703,49 +2875,10 @@ async fn handle_stopped<P>(event: StoppedEvent, context: StoppedContext<'_, P>) 
         operation: failed_operation,
         expected: identity,
         grace: Duration::ZERO,
-        exit,
+        reason: ended.reason,
     };
     if let Err(retry_error) = send_stop(retry, slots, stopping).await {
         retry_error.record(retry, stop_failures);
-    }
-}
-
-fn handle_failed_spawn_reaped<P>(
-    operation: OperationId,
-    slot_id: u32,
-    generation: NonZeroU64,
-    result: Result<(), RuntimeError>,
-    child_live: bool,
-    pool: &mut WorkerPool<Work<P>>,
-    stop_failures: &mut FailureLedger,
-) {
-    if result.is_ok() || !child_live {
-        let _ = pool.failed_spawn_reaped(slot_id, generation);
-        stop_failures.resolve(operation);
-        return;
-    }
-    let Err(error) = result else {
-        return;
-    };
-    let subject = retained_pid(pool, slot_id, generation).map_or(
-        FailureSubject::FailedSpawn {
-            slot_id,
-            generation,
-        },
-        |pid| FailureSubject::Worker(WorkerIdentity::new(slot_id, generation, pid)),
-    );
-    stop_failures.record(operation, subject, error.to_string());
-}
-
-fn try_record_exit<P>(
-    pool: &mut WorkerPool<Work<P>>,
-    identity: WorkerIdentity,
-    exit: WorkerExit,
-) -> Result<ExitAction, crate::PoolError> {
-    if pool.shutdown_snapshot().phase == ShutdownPhase::Running {
-        pool.worker_exited(identity, exit)
-    } else {
-        pool.worker_exited_during_shutdown(identity, exit)
     }
 }
 
@@ -2755,21 +2888,27 @@ fn apply_exit(
     pending_spawns: &mut BTreeMap<u32, SpawnIntent>,
     operations: &mut OperationAllocator,
 ) {
-    if let ExitAction::Restart { generation } = action {
-        let Some(operation) = operations.next() else {
-            return;
-        };
-        pending_spawns.insert(
+    let (generation, due) = match action {
+        ExitAction::Restart { generation } => (generation, None),
+        ExitAction::Retry { generation, after } => {
+            (generation, Some(tokio::time::Instant::now() + after))
+        }
+        ExitAction::Stop => return,
+    };
+    let Some(operation) = operations.next() else {
+        return;
+    };
+    pending_spawns.insert(
+        slot_id,
+        SpawnIntent {
+            operation,
             slot_id,
-            SpawnIntent {
-                operation,
-                slot_id,
-                generation,
-                dispatched: false,
-                epoch: 0,
-            },
-        );
-    }
+            generation,
+            due,
+            sent: None,
+            epoch: 0,
+        },
+    );
 }
 
 fn retained_pid<P>(
@@ -2790,53 +2929,67 @@ fn flush_pending_spawns<P>(
     pending: &mut BTreeMap<u32, SpawnIntent>,
     trace_configuration: Option<&TraceConfiguration>,
     traced_slots: &TracedSlots,
+    operations: &mut OperationAllocator,
 ) {
-    let attempts = pending.values().copied().collect::<Vec<_>>();
-    for mut intent in attempts {
-        intent.epoch = pool.roll_epoch();
-        let slot_id = intent.slot_id;
-        if intent.dispatched || stopping.keys().any(|identity| identity.slot_id == slot_id) {
-            continue;
+    let now = tokio::time::Instant::now();
+    pending.retain(|slot_id, intent| {
+        if intent.due.is_none_or(|due| now < due) {
+            return true;
         }
-        let Some(slot) = slots.get(&slot_id) else {
-            pending.remove(&slot_id);
-            let _ = pool.start_failed(slot_id, intent.generation, FailedSpawnOwnership::Reaped);
-            continue;
-        };
-        match slot.try_send(SlotCommand::Spawn {
+        intent.due = None;
+
+        pool.start_retry(*slot_id).is_ok()
+    });
+
+    let ready = pending
+        .values()
+        .filter(|intent| {
+            intent.due.is_none()
+                && intent.sent.is_none()
+                && !stopping
+                    .keys()
+                    .any(|identity| identity.slot_id == intent.slot_id)
+        })
+        .copied()
+        .collect::<Vec<_>>();
+    for mut intent in ready {
+        let slot_id = intent.slot_id;
+        intent.epoch = pool.start_epoch();
+        let command = SlotCommand::Spawn {
             intent,
             trace_configuration: trace_configuration
                 .filter(|_| traced_slots.receives_selection(slot_id))
                 .cloned(),
-        }) {
-            Ok(()) => {
-                if let Some(pending) = pending.get_mut(&slot_id)
-                    && pending.operation == intent.operation
-                {
-                    pending.dispatched = true;
-                    pending.epoch = intent.epoch;
+        };
+        if let Some(slot) = slots.get(&slot_id) {
+            match slot.try_send(command) {
+                Ok(()) => {
+                    intent.sent = Some(now);
+                    pending.insert(slot_id, intent);
+                    continue;
                 }
+                Err(mpsc::error::TrySendError::Full(_)) => continue,
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
             }
-            Err(mpsc::error::TrySendError::Full(_)) => {}
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                pending.remove(&slot_id);
-                let _ = pool.start_failed(slot_id, intent.generation, FailedSpawnOwnership::Reaped);
-            }
+        }
+
+        pending.remove(&slot_id);
+        if let Ok(action) = pool.start_failed(slot_id, intent.generation) {
+            apply_exit(slot_id, action, pending, operations);
         }
     }
 }
 
 fn prune_queued<P>(pool: &mut WorkerPool<Work<P>>) {
     let now = tokio::time::Instant::now();
+    // Nobody reads the error of a request whose client left.
     for job in
-        pool.remove_queued_if(|job| *job.payload.cancel_tx.borrow() || now >= job.payload.deadline)
+        pool.remove_queued_if(|job| job.payload.frames.is_closed() || now >= job.payload.deadline)
     {
-        let error = if *job.payload.cancel_tx.borrow() {
-            RuntimeError::RequestCanceled
-        } else {
-            RuntimeError::RequestTimeout
-        };
-        let _ = job.payload.completion.send(Err(error));
+        let _ = job
+            .payload
+            .completion
+            .send(Err(RuntimeError::RequestTimeout));
     }
 }
 
@@ -2852,7 +3005,7 @@ fn fail_queued<P>(pool: &mut WorkerPool<Work<P>>) {
 async fn schedule<P: Serialize + Send + Sync + 'static>(
     pool: &mut WorkerPool<Work<P>>,
     slots: &BTreeMap<u32, mpsc::Sender<SlotCommand<P>>>,
-    active_cancellations: &mut BTreeMap<u32, watch::Sender<bool>>,
+    active_cancellations: &mut BTreeMap<u32, Cancellation>,
     idle_since: &mut BTreeMap<u32, tokio::time::Instant>,
     traced_slots: &TracedSlots,
 ) {
@@ -2935,7 +3088,7 @@ async fn recycle_expired_idle<P>(
                 operation,
                 expected: identity,
                 grace: Duration::ZERO,
-                exit: WorkerExit::Recycled,
+                reason: Some(WorkerStopReason::IdleTimeout),
             };
             if let Err(error) = send_stop(intent, slots, stopping).await {
                 let _ = pool.stop_failed(identity);
@@ -2976,7 +3129,7 @@ async fn stop_live_slots<P>(
             operation,
             expected: identity,
             grace: deadline.saturating_duration_since(tokio::time::Instant::now()),
-            exit: WorkerExit::Recycled,
+            reason: Some(WorkerStopReason::Shutdown),
         };
         if let Err(error) = send_stop_at(intent, deadline, slots, stopping).await {
             error.record(intent, stop_failures);
@@ -3016,7 +3169,6 @@ async fn send_stop_at<P>(
             operation: intent.operation,
             expected: intent.expected,
             deadline: receiver,
-            exit: intent.exit,
         })
         .await
         .is_err()

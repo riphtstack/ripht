@@ -1,9 +1,11 @@
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Weak};
 
-use crate::managed_service::FailureGuard;
-use crate::process::ProcessLaunchSpec;
+use crate::managed_service::{CleanupError, FailureGuard};
 use crate::process::failure_conduit::{FailureListener, FailureReceiver};
+use crate::process::{
+    FailedLaunch, ProcessLaunchSpec, ProcessRegistryError, ProcessSignal, ProcessTopology,
+};
 
 use super::*;
 
@@ -83,6 +85,78 @@ async fn successful_launch_rollback_releases_the_endpoint_before_acknowledgment(
     assert!(cleanup.wait().await.is_ok());
 
     assert!(endpoint.upgrade().is_none());
+}
+
+#[tokio::test]
+async fn a_launch_that_cannot_be_rolled_back_fails_every_cleanup_subscriber() {
+    let (configuration, guard, _endpoint) = guarded();
+    let mut children = Children::new(OwnedProcessRegistry::default(), configuration.failure);
+    let mut cleanup = guard.subscribe_cleanup();
+    let error = children.roll_back(FailedLaunch::from(ProcessRegistryError::Cleanup {
+        program: "sleep".into(),
+        pid: 1,
+        source: std::io::Error::other("a member of the group remains"),
+    }));
+
+    drop(children);
+
+    assert!(matches!(error, ProcessRegistryError::Cleanup { .. }));
+
+    assert!(matches!(
+        cleanup.wait().await,
+        Err(CleanupError::LaunchRollbackUnverified)
+    ));
+}
+
+/// A process outside the group holds the output pipe open, so cleanup waits
+/// for it after it has reaped the leader.
+#[tokio::test]
+async fn other_tasks_run_while_cleanup_waits() {
+    let launch = ProcessLaunchSpec::new("bash")
+        .arguments([
+            "-c",
+            "set -m; sleep 30 & echo \"descendant:$!\"; exec sleep 30",
+        ])
+        .capture_output(true);
+    let mut service = Service::launch(Config::new(launch, NonZeroU64::MIN))
+        .await
+        .unwrap();
+    let leader = service.status.borrow().root.pid().get();
+    let descendant = captured_descendant(&service.control).await;
+
+    service.control.request_stop(Stop::Forced).await.unwrap();
+
+    while !is_reaped(leader) {
+        tokio::task::yield_now().await;
+    }
+
+    let finished = tokio::time::timeout(Duration::ZERO, &mut service.completion)
+        .await
+        .is_ok();
+
+    ProcessTopology::capture_descendants(descendant.pid().get())
+        .unwrap()
+        .signal_all(ProcessSignal::Kill)
+        .unwrap();
+
+    assert!(!finished, "cleanup finished before another task could run");
+
+    service.completion.await.unwrap().output.unwrap();
+}
+
+fn is_reaped(pid: u32) -> bool {
+    let mut information = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    // SAFETY: `information` is writable, and `WNOWAIT` reaps nothing.
+    let answered = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            information.as_mut_ptr(),
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+
+    answered == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
 }
 
 #[tokio::test]
@@ -256,7 +330,7 @@ async fn unverified_cleanup_fails_completion_and_every_cleanup_subscriber() {
 async fn failed_cleanup_keeps_the_endpoint_and_unreaped_leader_until_worker_completion() {
     let (configuration, guard, endpoint) = guarded();
     let mut cleanup = guard.subscribe_cleanup();
-    let registry = OwnedProcessRegistry::default();
+    let mut registry = OwnedProcessRegistry::default();
     let (release, worker) = registry.pause_retention();
     let launched = registry.launch(configuration.launch).unwrap();
     let identity = launched.identity();
@@ -273,29 +347,23 @@ async fn failed_cleanup_keeps_the_endpoint_and_unreaped_leader_until_worker_comp
     registry.inject_cleanup_failure(identity);
     let retained_cleanup_blocked = registry.block_retained_cleanup(identity);
 
-    let mut actor = ServiceActor {
-        registry: Some(registry),
+    let actor = ServiceActor {
+        children: Children::new(registry, configuration.failure),
         state,
         identity,
         captured: false,
         refusal_kill_after: configuration.refusal_kill_after,
         commands: command_rx,
         status,
-        completion: Some(completion),
+        completion,
         child_events: tokio::signal::unix::signal(SignalKind::child()).unwrap(),
         commands_open: true,
-        failure: configuration.failure,
-        cleanup_outcome: None,
-        cleanup_completion: None,
     };
-    let started = std::time::Instant::now();
-    actor.complete();
+
+    actor.complete().await;
+
     let completion = completed.await.unwrap();
     let mut retained_cleanup = Box::pin(completion.cleanup);
-
-    drop(actor);
-
-    assert!(started.elapsed() < Duration::from_millis(250));
 
     assert!(completion.output.is_err());
 

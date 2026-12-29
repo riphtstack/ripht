@@ -18,7 +18,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::access::{AccessObserver, ObserverLease, next_request_id};
 use crate::host_call::HostCalls;
-use crate::pool::WorkerPool;
+use crate::pool::{WorkerPool, WorkerStopReason};
 use crate::runtime::{
     RuntimeError, WorkerCommand, WorkerRequestControl, encode_trace_configuration,
 };
@@ -381,16 +381,16 @@ pub enum PhpResponseEvent {
 impl PhpResponseEvent {
     /// Projects one validated worker frame onto the adapter's event type.
     ///
-    /// A host request or host call has no event: the worker transport answers
-    /// it and never forwards it, so no frame that reaches an adapter is one. The arm returns
-    /// a typed error rather than panicking, so a frame that arrived here anyway
-    /// fails the request instead of the process.
+    /// # Errors
+    ///
+    /// [`ProtocolError::UnsupportedFrame`] for a frame the worker transport
+    /// handles itself and never forwards.
     fn from_frame(frame: &WorkerResponseFrame) -> Result<Self, ProtocolError> {
         Ok(match frame {
-            WorkerResponseFrame::TraceSelectionRefused { .. } => {
-                unreachable!("trace-selection refusals are consumed by the worker transport")
-            }
-            WorkerResponseFrame::HostRequest { .. } | WorkerResponseFrame::HostCall { .. } => {
+            WorkerResponseFrame::TraceSelectionRefused { .. }
+            | WorkerResponseFrame::HostRequest { .. }
+            | WorkerResponseFrame::HostCall { .. }
+            | WorkerResponseFrame::ChildrenReady { .. } => {
                 return Err(ProtocolError::UnsupportedFrame { kind: frame.kind() });
             }
             WorkerResponseFrame::Head {
@@ -586,7 +586,7 @@ pub struct ShutdownOutcome {
 /// and reaped cleanly; dropping the last runtime and [`HostControl`] handle
 /// triggers best-effort forced cleanup on Tokio instead.
 pub struct HostRuntime<I, P> {
-    resolver: ServeResolver,
+    resolver: watch::Receiver<Arc<ServeResolver>>,
     admission: mpsc::UnboundedSender<AdmissionCommand<P>>,
     server_control: HostControl,
     host_port: HostRequestPort,
@@ -875,12 +875,14 @@ where
         let streams = StreamHub::new(maintenance.clone());
         let (control, control_rx) = mpsc::channel(8);
         let (ready_tx, ready_rx) = oneshot::channel();
+        let (resolver_tx, resolver) = watch::channel(Arc::new(resolver));
 
         tokio::spawn(run_supervisor(
             Supervisor {
                 config,
                 pool,
                 commands,
+                resolver_tx,
                 init: Arc::clone(&init),
                 admission_rx,
                 maintenance_rx,
@@ -950,15 +952,22 @@ where
 
     /// Resolves a request without executing PHP or reading a static body.
     pub fn resolve(&self, request: &ServeRequest) -> ServePlan {
-        self.resolver.resolve(request)
+        let resolver = Arc::clone(&self.resolver.borrow());
+
+        resolver.resolve(request)
     }
 
     /// Whether requests are served as php's development server serves them.
     pub fn is_development_server(&self) -> bool {
-        self.resolver.is_development_server()
+        self.resolver.borrow().is_development_server()
     }
 
     /// Projects, admits, dispatches, and completes one dynamic request.
+    ///
+    /// A caller that drops the future gives up the response. A request still
+    /// in the queue then never starts. One a worker runs goes on to its end
+    /// within the request timeout, except an event stream, which stops at its
+    /// next output.
     pub async fn dispatch<Request, Adapter>(
         &self,
         request: Request,
@@ -976,16 +985,16 @@ where
 
     /// Replaces the trace selection applied at every worker's next request.
     ///
-    /// The returned generation is monotonic for this host. A newly spawned or
+    /// The returned revision is monotonic for this host. A newly spawned or
     /// recycled worker receives the latest selection before it can serve. A
     /// successful delivery confirms that the complete frame was written to
     /// every live worker's input pipe. PHP applies the frame before the next
     /// request frame that follows it and reports a typed refusal at that
     /// request boundary when its observer was not armed.
     ///
-    /// Selection validation failures preserve the preceding generation. A
-    /// delivery failure leaves the new generation durable, removes every
-    /// unconfirmed worker from service, and applies that generation to each
+    /// Selection validation failures preserve the preceding revision. A
+    /// delivery failure leaves the new revision durable, removes every
+    /// unconfirmed worker from service, and applies that revision to each
     /// replacement before it becomes available.
     pub async fn set_trace_patterns(&self, selection: TracePatterns) -> Result<u64, RuntimeError> {
         self.server_control.set_trace_patterns(selection).await
@@ -1012,11 +1021,12 @@ where
         if !snapshot.admits_work() {
             return Err(RuntimeError::Admission(crate::AdmissionError::Draining));
         }
-        if snapshot
-            .workers()
-            .iter()
-            .all(|worker| matches!(worker.state, WorkerState::Dead | WorkerState::Unavailable))
-        {
+        if snapshot.workers().iter().all(|worker| {
+            matches!(
+                worker.state,
+                WorkerState::Dead | WorkerState::Unavailable | WorkerState::Retrying
+            )
+        }) {
             return Err(RuntimeError::WorkerUnavailable);
         }
         reserve_admission(&self.capacity, self.request_timeout)
@@ -1068,6 +1078,10 @@ where
         let payload = adapter.project(request)?;
         validate_payload_size(&payload, self.frame_limit)?;
         let (frames_tx, frames_rx) = mpsc::channel(1);
+        let frames = ResponseFrames {
+            receiver: frames_rx,
+            maintenance: self.maintenance.clone(),
+        };
         let (completion_tx, completion_rx) = oneshot::channel();
         let wants_control = require_control || adapter.accepts_control();
         let (worker_control_tx, worker_control_rx) = if wants_control {
@@ -1076,7 +1090,7 @@ where
         } else {
             (None, None)
         };
-        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (cancel_tx, cancel_rx) = watch::channel(None);
         let (admitted_tx, admitted_rx) = oneshot::channel();
         let command = AdmissionCommand {
             request_id,
@@ -1084,7 +1098,7 @@ where
                 payload,
                 frames: frames_tx,
                 cancel_tx: cancel_tx.clone(),
-                cancelled: cancel_rx,
+                canceled: cancel_rx,
                 completion: completion_tx,
                 worker_control: worker_control_tx,
                 host_port: Some(self.host_port.clone()),
@@ -1097,7 +1111,6 @@ where
             admitted: admitted_tx,
         };
 
-        let mut cancellation = CancellationGuard::new(cancel_tx, self.maintenance.clone());
         self.admission
             .send(command)
             .map_err(|_| RuntimeError::SupervisorClosed)?;
@@ -1113,13 +1126,13 @@ where
                         .await
                         .map_err(|_| RuntimeError::SupervisorClosed)??;
 
-                    return Err(RuntimeError::ControlReceiverClosed);
+                    return Err(RuntimeError::SupervisorClosed);
                 }
             };
             if adapter.accepts_control()
                 && let Err(operation) = adapter.control(worker_control.clone())
             {
-                cancellation.cancel();
+                cancel_request(&cancel_tx, WorkerStopReason::ResponseRefused);
                 let cleanup = completion_rx
                     .await
                     .map_err(|_| RuntimeError::SupervisorClosed);
@@ -1136,9 +1149,9 @@ where
         }
         Ok(OwnedDispatch {
             adapter: Some(adapter),
-            frames: frames_rx,
+            frames,
             completion: Some(completion_rx),
-            cancellation,
+            cancellation: cancel_tx,
             control,
             observer,
             _request: PhantomData,
@@ -1226,7 +1239,7 @@ impl HostControl {
 
     /// Replaces the trace selection applied at every worker's next request.
     ///
-    /// The returned generation is monotonic for this host. A newly spawned or
+    /// The returned revision is monotonic for this host. A newly spawned or
     /// recycled worker receives the latest selection before it can serve.
     ///
     /// # Errors
@@ -1375,9 +1388,9 @@ fn stop_listener(listener_stop: &Mutex<Option<ListenerStop>>, reason: ListenerSt
     }
 }
 
-pub(crate) async fn startup_cancelled(cancellation: Option<&mut watch::Receiver<bool>>) {
+pub(crate) async fn startup_canceled(cancellation: Option<&mut watch::Receiver<bool>>) {
     if let Some(cancellation) = cancellation
-        && cancellation.wait_for(|cancelled| *cancelled).await.is_ok()
+        && cancellation.wait_for(|canceled| *canceled).await.is_ok()
     {
         return;
     }
@@ -1450,36 +1463,30 @@ fn reserve_admission(
     Ok(AdmissionReservation { permit, deadline })
 }
 
-struct CancellationGuard {
-    sender: watch::Sender<bool>,
+/// Holds why the host cancels a request, once it does.
+type Cancellation = watch::Sender<Option<WorkerStopReason>>;
+
+/// Cancels a request, unless it is canceled already.
+fn cancel_request(cancellation: &Cancellation, reason: WorkerStopReason) {
+    cancellation.send_if_modified(|canceled| {
+        let first = canceled.is_none();
+        canceled.get_or_insert(reason);
+
+        first
+    });
+}
+
+/// The frames of one response. Dropping them before the request ends says that
+/// its client left, which takes the request out of the queue.
+struct ResponseFrames {
+    receiver: mpsc::Receiver<WorkerResponseFrame>,
     maintenance: MaintenanceWake,
-    armed: bool,
 }
 
-impl CancellationGuard {
-    fn new(sender: watch::Sender<bool>, maintenance: MaintenanceWake) -> Self {
-        Self {
-            sender,
-            maintenance,
-            armed: true,
-        }
-    }
-
-    fn cancel(&mut self) {
-        let _ = self.sender.send(true);
-        self.maintenance.notify();
-        self.armed = false;
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for CancellationGuard {
+impl Drop for ResponseFrames {
     fn drop(&mut self) {
-        if self.armed {
-            let _ = self.sender.send(true);
+        if !self.receiver.is_closed() {
+            self.receiver.close();
             self.maintenance.notify();
         }
     }
@@ -1487,9 +1494,9 @@ impl Drop for CancellationGuard {
 
 pub(crate) struct OwnedDispatch<Request, Adapter> {
     adapter: Option<Adapter>,
-    frames: mpsc::Receiver<WorkerResponseFrame>,
+    frames: ResponseFrames,
     completion: Option<oneshot::Receiver<Result<(), RuntimeError>>>,
-    cancellation: CancellationGuard,
+    cancellation: Cancellation,
     control: Option<WorkerRequestControl>,
     observer: Option<AccessObserver>,
     _request: PhantomData<fn(Request)>,
@@ -1501,7 +1508,7 @@ where
     Adapter: RuntimeAdapter<Request>,
 {
     pub(crate) async fn next_frame(&mut self) -> Option<WorkerResponseFrame> {
-        self.frames.recv().await
+        self.frames.receiver.recv().await
     }
 
     pub(crate) fn emit(&mut self, frame: &WorkerResponseFrame) -> Result<(), RuntimeError> {
@@ -1555,7 +1562,6 @@ where
             }
             return Err(error);
         }
-        self.cancellation.disarm();
         let result = self
             .adapter
             .take()
@@ -1573,7 +1579,7 @@ where
     }
 
     pub(crate) async fn abort_cleanup(mut self, operation: RuntimeError) -> RuntimeError {
-        self.cancellation.cancel();
+        cancel_request(&self.cancellation, WorkerStopReason::ResponseRefused);
         let result = match self.await_completion().await {
             Ok(()) => operation,
             Err(cleanup) => RuntimeError::Cleanup {
@@ -1600,8 +1606,8 @@ where
 struct Work<P> {
     payload: P,
     frames: mpsc::Sender<WorkerResponseFrame>,
-    cancel_tx: watch::Sender<bool>,
-    cancelled: watch::Receiver<bool>,
+    cancel_tx: Cancellation,
+    canceled: watch::Receiver<Option<WorkerStopReason>>,
     completion: oneshot::Sender<Result<(), RuntimeError>>,
     worker_control: Option<oneshot::Sender<WorkerRequestControl>>,
     /// Answers the worker's host requests; a request without one is refused

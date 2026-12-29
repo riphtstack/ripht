@@ -98,7 +98,10 @@ pub(crate) struct ChildWorker {
     pub(super) input: WorkerInputWriter,
     pub(super) input_owner: Option<tokio::task::JoinHandle<()>>,
     pub(super) stdout: WorkerStdout,
-    pub(super) live: bool,
+    /// What a canceled [`next_event`](Self::next_event) read of a frame.
+    pub(super) partial_frame: PartialFrame,
+    /// How the process ended; `None` until it is reaped.
+    pub(super) exit_status: Option<ExitStatus>,
     pub(super) process_faults: ProcessFaults,
     pub(super) descendants: WorkerDescendants,
     pub(super) trace_state: Arc<Mutex<Option<u64>>>,
@@ -124,15 +127,15 @@ pub(super) struct WorkerInputWriter {
 
 /// Exact-worker handle for writing trace configuration while PHP is busy.
 ///
-/// The shared generation lock orders each configuration frame against the
-/// next request frame on the same input writer. A generation belongs to at
+/// The shared revision lock orders each configuration frame against the
+/// next request frame on the same input writer. A revision belongs to at
 /// most one request boundary: `ChildWorker::execute` takes it only after its
 /// request frame has been written.
 #[derive(Clone)]
 pub(crate) struct WorkerTraceConfigurator {
     pub(super) identity: WorkerIdentity,
     input: WorkerInputWriter,
-    pending_generation: Arc<Mutex<Option<u64>>>,
+    pending_revision: Arc<Mutex<Option<u64>>>,
 }
 
 impl WorkerTraceConfigurator {
@@ -149,7 +152,7 @@ impl WorkerTraceConfigurator {
             });
         }
 
-        let mut pending = self.pending_generation.lock().await;
+        let mut pending = self.pending_revision.lock().await;
         self.input.configure(bytes).await?;
         *pending = Some(revision);
 
@@ -157,8 +160,8 @@ impl WorkerTraceConfigurator {
     }
 
     #[cfg(all(test, unix))]
-    pub(crate) async fn pending_generation(&self) -> Option<u64> {
-        *self.pending_generation.lock().await
+    pub(crate) async fn pending_revision(&self) -> Option<u64> {
+        *self.pending_revision.lock().await
     }
 }
 
@@ -463,14 +466,23 @@ impl WorkerRequestControl {
     }
 }
 
+/// What an idle worker does next.
+pub(crate) enum IdleEvent {
+    Exited(ExitStatus),
+    /// Every PHP child it starts ahead of requests has booted, this many.
+    ChildrenReady(u32),
+}
+
 /// Where [`ChildWorker::execute`] delivers what a request's worker produces.
-pub(crate) struct RequestSinks<'a> {
+pub(crate) struct RequestSinks<'a, R> {
     /// Receives each validated response frame.
     pub(crate) frames: mpsc::Sender<WorkerResponseFrame>,
     /// Receives the request-bound control handle once the request is written.
     pub(crate) control: Option<oneshot::Sender<WorkerRequestControl>>,
     /// Answers the worker's host requests; `None` refuses them as unsupported.
     pub(crate) host_port: Option<&'a HostRequestPort>,
+    /// Called with the number of prespawned PHP children the worker reports.
+    pub(crate) children_ready: R,
 }
 
 pub(crate) struct SpawnFailure {
@@ -545,44 +557,28 @@ impl ChildWorker {
             input,
             input_owner: Some(input_owner),
             stdout: Box::new(stdout),
-            live: true,
+            partial_frame: PartialFrame::default(),
+            exit_status: None,
             process_faults: command.process_faults.clone(),
             descendants,
             trace_state,
         })
     }
 
-    /// Spawns and validates one exact worker generation handshake.
+    /// Spawns a worker and validates the handshake of its exact generation,
+    /// unless `canceled` ends first.
     pub(crate) async fn spawn<T: Serialize>(
         command: &WorkerCommand,
         slot_id: u32,
         generation: NonZeroU64,
         payload: T,
         timeout: Duration,
+        canceled: impl std::future::Future<Output = ()>,
     ) -> Result<Self, Box<SpawnFailure>> {
-        Self::spawn_until(
-            command,
-            slot_id,
-            generation,
-            payload,
-            timeout,
-            std::future::pending(),
-        )
-        .await
-    }
-
-    pub(crate) async fn spawn_until<T: Serialize>(
-        command: &WorkerCommand,
-        slot_id: u32,
-        generation: NonZeroU64,
-        payload: T,
-        timeout: Duration,
-        cancelled: impl std::future::Future<Output = ()>,
-    ) -> Result<Self, Box<SpawnFailure>> {
-        tokio::pin!(cancelled);
+        tokio::pin!(canceled);
         tokio::select! {
             biased;
-            () = &mut cancelled => return Err(Box::new(SpawnFailure {
+            () = &mut canceled => return Err(Box::new(SpawnFailure {
                 error: RuntimeError::StartupInterrupted,
                 retained: None,
             })),
@@ -604,7 +600,7 @@ impl ChildWorker {
         if let Some(template) = command.template.as_ref() {
             let forked = tokio::select! {
                 biased;
-                () = &mut cancelled => Err(RuntimeError::StartupInterrupted),
+                () = &mut canceled => Err(RuntimeError::StartupInterrupted),
                 result = tokio::time::timeout_at(
                     deadline,
                     template.fork(command, slot_id, generation, &payload),
@@ -622,8 +618,7 @@ impl ChildWorker {
                 init: None,
             };
 
-            return Self::handshake(command, slot_id, generation, launch, deadline, cancelled)
-                .await;
+            return Self::handshake(command, slot_id, generation, launch, deadline, canceled).await;
         }
 
         #[cfg(unix)]
@@ -631,7 +626,7 @@ impl ChildWorker {
         #[cfg(windows)]
         let launch = Self::launch_windows(command, payload).await?;
 
-        Self::handshake(command, slot_id, generation, launch, deadline, cancelled).await
+        Self::handshake(command, slot_id, generation, launch, deadline, canceled).await
     }
 
     /// Executes the worker with frames on its stdin and stdout, and the host's
@@ -647,7 +642,7 @@ impl ChildWorker {
         })?;
         let child = worker_stdout.spawn(&mut process);
         let mut child = child.map_err(|error| SpawnFailure {
-            error: RuntimeError::from(error),
+            error: command.not_started(error),
             retained: None,
         })?;
         let (stdin, stdout) = match (child.stdin.take(), child.stdout.take()) {
@@ -685,11 +680,13 @@ impl ChildWorker {
         command: &WorkerCommand,
         payload: T,
     ) -> Result<Launch<T>, Box<SpawnFailure>> {
-        let failure = |error: std::io::Error| SpawnFailure {
-            error: RuntimeError::from(error),
+        let failure = |error| SpawnFailure {
+            error,
             retained: None,
         };
-        let pipes = FramePipes::create().await.map_err(failure)?;
+        let pipes = FramePipes::create()
+            .await
+            .map_err(|error| failure(error.into()))?;
         let mut env = command.env.clone();
         insert_environment(
             &mut env,
@@ -702,7 +699,8 @@ impl ChildWorker {
             env: &env,
             current_dir: command.current_dir.as_deref(),
         };
-        let child = JobProcess::spawn(&launch, &pipes.client_handles()).map_err(failure)?;
+        let child = JobProcess::spawn(&launch, &pipes.client_handles())
+            .map_err(|error| failure(command.not_started(error)))?;
         // The host's copies of the client ends close here, so a worker that
         // exits ends both streams.
         let (requests, responses) = pipes.into_host_ends();
@@ -723,10 +721,10 @@ impl ChildWorker {
         generation: NonZeroU64,
         launch: Launch<T>,
         deadline: tokio::time::Instant,
-        mut cancelled: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+        mut canceled: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
     ) -> Result<Self, Box<SpawnFailure>> {
         let Launch {
-            child,
+            mut child,
             mut stdin,
             mut stdout,
             init,
@@ -766,7 +764,7 @@ impl ChildWorker {
         };
         let setup = tokio::select! {
             biased;
-            () = &mut cancelled => Err(RuntimeError::StartupInterrupted),
+            () = &mut canceled => Err(RuntimeError::StartupInterrupted),
             result = tokio::time::timeout_at(deadline, setup) =>
                 result.map_err(|_| RuntimeError::StartupTimeout).and_then(|result| result),
         };
@@ -777,6 +775,8 @@ impl ChildWorker {
                 if let Some(expected) = expected_identity {
                     read_descendants(&mut descendants, expected.pid()).await;
                 }
+                let error =
+                    exited_before_ready(error, command.process_faults.wait(&mut child)).await;
 
                 return Err(Box::new(SpawnFailure {
                     error,
@@ -807,7 +807,8 @@ impl ChildWorker {
             input,
             input_owner: Some(input_owner),
             stdout,
-            live: true,
+            partial_frame: PartialFrame::default(),
+            exit_status: None,
             process_faults: command.process_faults.clone(),
             descendants,
             trace_state,
@@ -836,19 +837,24 @@ impl ChildWorker {
         WorkerTraceConfigurator {
             identity: self.identity,
             input: self.input.clone(),
-            pending_generation: Arc::clone(&self.trace_state),
+            pending_revision: Arc::clone(&self.trace_state),
         }
     }
 
     /// Reports whether this exact child still requires termination or reaping.
     pub(crate) fn is_live(&self) -> bool {
-        self.live
+        self.exit_status.is_none()
+    }
+
+    /// How the process ended; `None` until it is reaped.
+    pub(crate) fn exit_status(&self) -> Option<ExitStatus> {
+        self.exit_status
     }
 
     /// Reports whether this worker's process tree has gone unread long enough
     /// to be worth another census.
     pub(crate) fn is_descendant_read_due(&self) -> bool {
-        self.live && self.descendants.is_read_due(tokio::time::Instant::now())
+        self.is_live() && self.descendants.is_read_due(tokio::time::Instant::now())
     }
 
     /// Re-reads this worker's process tree without stalling the reactor.
@@ -856,14 +862,14 @@ impl ChildWorker {
         read_descendants(&mut self.descendants, self.identity.pid()).await;
     }
 
-    /// Sends one worker-scoped trace selection to this exact generation.
+    /// Sends one worker-scoped trace selection to this exact worker.
     pub(crate) async fn configure_trace(
         &mut self,
-        generation: u64,
+        revision: u64,
         bytes: Vec<u8>,
     ) -> Result<(), RuntimeError> {
         self.trace_configurator()
-            .configure(self.identity, generation, bytes)
+            .configure(self.identity, revision, bytes)
             .await
     }
 
@@ -880,6 +886,11 @@ impl ChildWorker {
 
     /// Executes one request and forwards each validated frame to the caller.
     ///
+    /// A caller that drops the receiver of `frames` has lost its client. A
+    /// request not sent yet then stays unsent. A running script goes on to its
+    /// end, and the host discards its answer. An event stream could go on
+    /// forever, so its worker is told that the client left.
+    ///
     /// A worker-initiated host request is not forwarded. It is answered on the
     /// spot, through `sinks.host_port` when the request has one and with
     /// [`HostRefusal::NotSupported`] otherwise, and the worker's next frame is
@@ -887,48 +898,68 @@ impl ChildWorker {
     /// either: its handler runs while the worker's output is still read (see
     /// [`host_call_exchange`]). Reading stays in this loop, so every wait is
     /// inside the request deadline and the cancellation select.
-    pub(crate) async fn execute<T: Serialize + Sync + ?Sized>(
+    pub(crate) async fn execute<T, R, F>(
         &mut self,
         request_id: u64,
-        payload: &T,
+        payload: T,
         trace: bool,
         deadline: tokio::time::Instant,
-        mut cancelled: watch::Receiver<bool>,
-        sinks: RequestSinks<'_>,
-    ) -> Result<(), RuntimeError> {
+        mut canceled: watch::Receiver<Option<WorkerStopReason>>,
+        sinks: RequestSinks<'_, R>,
+    ) -> Result<(), RuntimeError>
+    where
+        T: Serialize,
+        R: Fn(u32) -> F,
+        F: Future<Output = ()>,
+    {
         let RequestSinks {
             frames,
             control,
             host_port,
+            children_ready,
         } = sinks;
+        if frames.is_closed() {
+            return Ok(());
+        }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let request =
             WorkerInputFrame::request(request_id, self.identity, Some(remaining), payload);
         let request = if trace { request } else { request.untraced() };
         let exchange = async {
-            let expected_trace_generation = {
+            let expected_trace_revision = {
                 let mut pending = self.trace_state.lock().await;
                 self.input
                     .start_request(request_id, self.identity, &request)
                     .await?;
                 pending.take()
             };
+            drop(request);
             if let Some(control) = control {
-                control
-                    .send(WorkerRequestControl {
-                        request_id,
-                        identity: self.identity,
-                        input: self.input.clone(),
-                    })
-                    .map_err(|_| RuntimeError::ControlReceiverClosed)?;
+                let _ = control.send(WorkerRequestControl {
+                    request_id,
+                    identity: self.identity,
+                    input: self.input.clone(),
+                });
             }
             let mut sequence = ResponseSequence::new(request_id, self.identity);
+            let mut event_stream = false;
             let mut read_during_call = VecDeque::new();
             while !sequence.is_reusable() {
                 let frame = match read_during_call.pop_front() {
                     Some(frame) => frame,
-                    None => read_response_frame(&mut self.stdout).await?,
+                    None => {
+                        decode_response_frame(&self.partial_frame.read(&mut self.stdout).await?)?
+                    }
                 };
+
+                if let WorkerResponseFrame::ChildrenReady { identity, count } = frame
+                    && identity == self.identity
+                {
+                    children_ready(count).await;
+
+                    continue;
+                }
+
                 sequence
                     .accept(&frame)
                     .map_err(RuntimeError::from_wire_protocol)?;
@@ -990,6 +1021,7 @@ impl ChildWorker {
                             identity: self.identity,
                             call_id,
                         },
+                        &children_ready,
                     )
                     .await?;
 
@@ -1003,16 +1035,21 @@ impl ChildWorker {
                     validate_trace_refusal(
                         request_id,
                         self.identity,
-                        expected_trace_generation,
+                        expected_trace_revision,
                         *revision,
                         refusal,
                     )?;
                     continue;
                 }
-                frames
-                    .send(frame)
-                    .await
-                    .map_err(|_| RuntimeError::ResponseReceiverClosed)?;
+                if let WorkerResponseFrame::Head { headers, .. } = &frame {
+                    event_stream = is_event_stream(headers);
+                }
+                let client_left = frames.send(frame).await.is_err();
+                if client_left && std::mem::take(&mut event_stream) {
+                    self.input
+                        .control(request_id, self.identity, WorkerControlAction::ClientClosed)
+                        .await?;
+                }
             }
             Ok::<_, RuntimeError>(())
         };
@@ -1021,7 +1058,7 @@ impl ChildWorker {
             result = tokio::time::timeout_at(deadline, exchange) => {
                 result.map_err(|_| RuntimeError::RequestTimeout).and_then(|result| result)
             }
-            changed = cancelled.changed() => {
+            changed = canceled.changed() => {
                 let _ = changed;
 
                 Err(RuntimeError::RequestCanceled)
@@ -1060,6 +1097,48 @@ impl ChildWorker {
         }
     }
 
+    /// Waits until this idle child exits or reports its prespawned PHP
+    /// children. Canceling the wait loses neither.
+    ///
+    /// # Errors
+    ///
+    /// [`RuntimeError::Protocol`] when the child writes any other frame.
+    pub(crate) async fn next_event(&mut self) -> Result<IdleEvent, RuntimeError> {
+        let frame = tokio::select! {
+            biased;
+            status = self.process_faults.wait(&mut self.child) => {
+                let status = status?;
+                self.exited(status);
+
+                return Ok(IdleEvent::Exited(status));
+            }
+            frame = self.partial_frame.read(&mut self.stdout) => frame,
+        };
+
+        match frame.and_then(|bytes| decode_response_frame(&bytes)) {
+            Ok(WorkerResponseFrame::ChildrenReady { identity, count })
+                if identity == self.identity =>
+            {
+                Ok(IdleEvent::ChildrenReady(count))
+            }
+            Ok(frame) => Err(RuntimeError::from_wire_protocol(
+                ProtocolError::FrameOrder {
+                    expected: "children_ready",
+                    actual: frame.kind(),
+                },
+            )),
+            // A child that closed its output is exiting; one that does not exit is stopped.
+            Err(RuntimeError::UnexpectedEof | RuntimeError::Io(_)) => {
+                match tokio::time::timeout(EXIT_STATUS_WAIT, self.wait()).await {
+                    Ok(status) => status,
+                    Err(_) => self.stop(Duration::ZERO).await,
+                }
+                .map(IdleEvent::Exited)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Waits for this exact child to exit without polling.
     pub(crate) async fn wait(&mut self) -> Result<ExitStatus, RuntimeError> {
         let status = self.process_faults.wait(&mut self.child).await?;
@@ -1070,7 +1149,7 @@ impl ChildWorker {
 
     /// Records the first observed exit of this child.
     fn exited(&mut self, status: ExitStatus) {
-        if self.live && status.code() == Some(PHP_HARD_MEMORY_LIMIT_EXIT) {
+        if self.is_live() && status.code() == Some(PHP_HARD_MEMORY_LIMIT_EXIT) {
             tracing::warn!(
                 target: "ripht::worker",
                 event = "worker.hard_memory_limit",
@@ -1080,7 +1159,7 @@ impl ChildWorker {
                  (memory_hard_limit_percent) reports; it is replaced like any crashed worker",
             );
         }
-        self.live = false;
+        self.exit_status = Some(status);
     }
 
     /// Stops and reaps this exact child, escalating after the grace period.
@@ -1095,14 +1174,10 @@ impl ChildWorker {
         &mut self,
         mut deadline: watch::Receiver<tokio::time::Instant>,
     ) -> Result<ExitStatus, RuntimeError> {
-        if !self.live {
+        if let Some(status) = self.exit_status {
             self.close_input().await;
 
-            return self
-                .process_faults
-                .wait(&mut self.child)
-                .await
-                .map_err(RuntimeError::from);
+            return Ok(status);
         }
 
         // Last call for the process tree. The worker is still running here, and
@@ -1178,7 +1253,7 @@ impl ChildWorker {
     }
 
     async fn kill_and_reap(&mut self) -> Result<(), RuntimeError> {
-        if self.live {
+        if self.is_live() {
             self.read_descendants_before_teardown();
 
             if let Some(status) = self.process_faults.try_wait(&mut self.child)? {

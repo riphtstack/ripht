@@ -157,6 +157,12 @@ impl From<PhpBuild> for WorkerSource {
 ///   async [`start`](Self::start) pattern and put server-only code after
 ///   [`crate::worker::dispatch_with`].
 ///
+/// # Logging
+///
+/// Ripht logs with [`tracing`]. Some events come from the thread that manages
+/// the workers, so your subscriber must not block: while it waits, no page is
+/// answered.
+///
 /// # Migrating from nginx / Apache and PHP-FPM
 ///
 /// | nginx / PHP-FPM | Ripht |
@@ -173,16 +179,19 @@ impl From<PhpBuild> for WorkerSource {
 /// | TLS termination | Reverse proxy (Caddy/nginx/ALB) setting `X-Forwarded-For` and `X-Forwarded-Proto` (configure trusted proxies in your PHP app and restrict direct access to Ripht's port), or terminate TLS directly with [`acceptor`](Self::acceptor) |
 ///
 /// Session cookies, multipart uploads (`$_FILES`), `header()`, and
-/// `fastcgi_finish_request()` work as expected, with three small differences
+/// `fastcgi_finish_request()` work as expected, with four small differences
 /// from PHP-FPM on client disconnects:
 ///
-/// 1. Ripht detects a disconnected client immediately when
+/// 1. A script whose response is not an event stream runs to its end (FPM
+///    stops it once it prints more than 8 KiB or calls `flush()`).
+/// 2. In an event stream, Ripht detects a disconnected client immediately when
 ///    `fastcgi_finish_request()` flushes buffered bytes (FPM only notices when
 ///    its 8 KiB buffer fills or on `flush()`).
-/// 2. If the client already disconnected before `fastcgi_finish_request()` and
-///    the script is allowed to continue (nothing left to send or
-///    `ignore_user_abort(true)`), Ripht returns `false` (FPM returns `true`).
-/// 3. After `fastcgi_finish_request()` returns `true`, later output is
+/// 3. If the client of an event stream already disconnected before
+///    `fastcgi_finish_request()` and the script is allowed to continue (nothing
+///    left to send or `ignore_user_abort(true)`), Ripht returns `false` (FPM
+///    returns `true`).
+/// 4. After `fastcgi_finish_request()` returns `true`, later output is
 ///    discarded without aborting the script even without
 ///    `ignore_user_abort(true)`.
 pub struct AppServer {
@@ -520,8 +529,9 @@ impl AppServer {
     /// File modifications (including metadata changes like `touch`, excluding
     /// plain reads) are debounced for 150 ms of quiet time (up to 1 second
     /// max), then every worker is replaced while keeping at least one old
-    /// worker serving until a replacement is ready. Roll errors are logged via
-    /// `tracing` and watching continues until shutdown.
+    /// worker serving until a replacement is ready. With one worker, requests
+    /// wait while it restarts. Roll errors are logged via `tracing` and
+    /// watching continues until shutdown.
     #[cfg(feature = "watch")]
     pub fn reload_on_change<P: Into<PathBuf>>(
         mut self,
@@ -818,8 +828,6 @@ fn roll_in_background(control: &super::HostControl) {
                 target: "ripht::server",
                 event = "server.workers_rolled",
                 replaced = outcome.replaced(),
-                retired = outcome.retired(),
-                stopped_by_policy = outcome.stopped_by_policy(),
                 duration_ms = u64::try_from(outcome.elapsed().as_millis()).unwrap_or(u64::MAX),
                 "replaced {} PHP workers",
                 outcome.replaced()
@@ -878,7 +886,8 @@ fn linked_builder(
     settings: &PoolSettings,
 ) -> Result<LinkedBuilder> {
     let config = project_resolver_config(app.config.as_ref(), app.web())?;
-    let resolver = ServeResolver::new(app.root(), &config).map_err(ServeError::resolver)?;
+    let root = app.project().root().declared();
+    let resolver = ServeResolver::new(root, &config).map_err(ServeError::resolver)?;
     let env_vars = app.env_vars.as_ref().map(|env_vars| {
         env_vars
             .entries()
@@ -891,7 +900,7 @@ fn linked_builder(
             .collect()
     });
     let init = LinkedWorkerInit {
-        root: app.root().to_owned(),
+        root: root.to_owned(),
         environment: env_vars,
         php_ini: php_ini::entries(app.config.as_ref(), &app.php_ini),
     };
@@ -1187,6 +1196,9 @@ fn is_linked_worker() -> bool {
 /// requests (so `main` should return immediately), and `Ok(false)` in the
 /// parent server process.
 ///
+/// Files and sockets opened before this call stay open in the worker. Forked
+/// workers share them with each other.
+///
 /// If your app registers `App::function`, `App::class`, `App::transform`,
 /// [`App::extensions`], or `App::children`, use [`dispatch_with`] instead so
 /// workers register the exact same set as the server.
@@ -1210,7 +1222,12 @@ pub fn dispatch() -> Result<bool> {
 ///
 /// Because workers re-execute `main`, anything before this call runs in workers
 /// too: keep it cheap and write logs to stderr (stdout carries worker protocol
-/// frames).
+/// frames). Files and sockets opened before this call stay open in the worker,
+/// and forked workers share them with each other.
+///
+/// Launch programs that must run before this call from the main thread: on Linux,
+/// one launched from another thread keeps a thread running until it exits, and
+/// the worker then refuses to start.
 ///
 /// # Errors
 ///
@@ -1429,7 +1446,7 @@ fn linked_registration(
             if app.embedded {
                 boot.embedded_cache = app.root().parent().map(Into::into);
             }
-            parts.push(boot.fingerprint());
+            parts.push(boot.fingerprint(app.root()));
             Some(boot)
         } else {
             None

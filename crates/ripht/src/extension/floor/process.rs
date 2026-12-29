@@ -588,14 +588,18 @@ impl ChildBoot {
     }
 
     /// Resolved paths stay private when the host reports a worker mismatch.
+    /// Those inside `root` count from there, so every release of an app has
+    /// the same fingerprint.
     #[cfg(feature = "serve")]
-    pub(crate) fn fingerprint(&self) -> String {
+    pub(crate) fn fingerprint(&self, root: &Path) -> String {
         use sha2::{Digest, Sha256};
+        let root = ripht_php_sapi::php_path(root);
+        let inside = |file: &Path| file.strip_prefix(&root).unwrap_or(file).to_owned();
         let mut hash = Sha256::new();
-        hash.update(self.autoload.as_os_str().as_encoded_bytes());
+        hash.update(inside(&self.autoload).as_os_str().as_encoded_bytes());
         hash.update([0]);
         if let Some(file) = &self.bootstrap {
-            hash.update(file.as_os_str().as_encoded_bytes());
+            hash.update(inside(file).as_os_str().as_encoded_bytes());
         }
         hash.update([0]);
         hash.update(self.entry.as_bytes());
@@ -806,6 +810,27 @@ mod tests {
                 "{refusal}"
             );
         }
+    }
+
+    #[cfg(feature = "serve")]
+    #[test]
+    fn a_child_boot_has_one_fingerprint_in_every_release() {
+        let releases = tempfile::tempdir().expect("releases");
+        let fingerprint = |release: &str, autoload: &str| {
+            let root = releases.path().join(release);
+            std::fs::create_dir_all(root.join("vendor")).expect("vendor");
+            std::fs::write(root.join(autoload), "<?php").expect("autoload");
+
+            super::ChildBoot::new(autoload, "App\\Child::main")
+                .resolve(&root, true)
+                .expect("boot")
+                .fingerprint(&root)
+        };
+
+        let first = fingerprint("release-a", "vendor/autoload.php");
+
+        assert_eq!(first, fingerprint("release-b", "vendor/autoload.php"));
+        assert_ne!(first, fingerprint("release-b", "vendor/other.php"));
     }
 
     #[test]

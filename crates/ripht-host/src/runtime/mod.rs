@@ -43,6 +43,7 @@ use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use crate::TimeoutPhase;
 use crate::host::HostRequestPort;
 use crate::http::Connection;
+use crate::pool::WorkerStopReason;
 #[cfg(unix)]
 use crate::process::inheritance::ChildDescriptors;
 use crate::process::{ProcessSignal, ProcessTopology};
@@ -62,7 +63,7 @@ use ripht_php_protocol::{
     HostCallFailure, HostCallResult, HostDecision, HostRefusal, ProtocolError,
     TRACE_CONFIGURATION_FRAME_LIMIT, TraceSelectionRefusal, WorkerControlAction, WorkerIdentity,
     WorkerInit, WorkerInputFrame, WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity,
-    WorkerStartupFailed, encode_frame_with_limit,
+    WorkerStartupFailed, encode_frame_with_limit, is_event_stream,
 };
 
 mod child;
@@ -75,7 +76,9 @@ pub use command::WorkerCommand;
 pub use error::RuntimeError;
 pub use serve::serve_router;
 
-pub(crate) use child::{ChildWorker, FailedSpawnChild, RequestSinks, WorkerTraceConfigurator};
+pub(crate) use child::{
+    ChildWorker, FailedSpawnChild, IdleEvent, RequestSinks, WorkerTraceConfigurator,
+};
 #[cfg(all(test, unix))]
 pub(crate) use command::ProcessFaultControl;
 pub(crate) use serve::{NoDelayTcpListener, serve_tcp, serve_with_acceptor};
@@ -117,14 +120,16 @@ struct HostCallReplyTo {
 /// handler. A trace or trace-selection refusal is not that proof, so the read
 /// continues past one; a request carries at most one of each
 /// ([`ResponseSequence`]), so a third such frame ends the request as a protocol
-/// error instead of growing the queue. When the handler answers first, the
-/// reply is written and the read already in flight is finished, never
+/// error instead of growing the queue. A report of prespawned children belongs
+/// to no request and goes to `children_ready`. When the handler answers first,
+/// the reply is written and the read already in flight is finished, never
 /// restarted: a read cut short after its length prefix would split a frame.
-async fn host_call_exchange(
+async fn host_call_exchange<F: Future<Output = ()>>(
     call: impl Future<Output = HostCallResult>,
     stdout: &mut WorkerStdout,
     input: &WorkerInputWriter,
     reply_to: HostCallReplyTo,
+    children_ready: &impl Fn(u32) -> F,
 ) -> Result<VecDeque<WorkerResponseFrame>, RuntimeError> {
     let HostCallReplyTo {
         request_id,
@@ -152,7 +157,16 @@ async fn host_call_exchange(
             }
             frame = &mut next => {
                 let frame = frame?;
-                let still_waiting = frame.request_id() == request_id
+
+                if let WorkerResponseFrame::ChildrenReady { identity: worker, count } = frame
+                    && worker == identity
+                {
+                    children_ready(count).await;
+
+                    continue;
+                }
+
+                let still_waiting = frame.request_id() == Some(request_id)
                     && frame.identity() == identity
                     && matches!(
                         frame,
@@ -207,7 +221,7 @@ fn encode_host_reply(
 }
 
 pub(crate) fn encode_trace_configuration(
-    generation: u64,
+    revision: u64,
     identity: WorkerIdentity,
     include: &[String],
     exclude: &[String],
@@ -215,7 +229,7 @@ pub(crate) fn encode_trace_configuration(
 ) -> Result<Vec<u8>, RuntimeError> {
     encode_frame_with_limit(
         &WorkerInputFrame::<()>::ConfigureTrace {
-            revision: generation,
+            revision,
             identity,
             include: include.to_vec(),
             exclude: exclude.to_vec(),
@@ -250,8 +264,11 @@ async fn write_encoded_frame<W: AsyncWrite + Unpin>(
 async fn read_response_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<WorkerResponseFrame, RuntimeError> {
-    let bytes = read_frame_bytes(reader).await?;
-    let frame: WorkerResponseFrame = decode_frame(&bytes)?;
+    decode_response_frame(&read_frame_bytes(reader).await?)
+}
+
+fn decode_response_frame(bytes: &[u8]) -> Result<WorkerResponseFrame, RuntimeError> {
+    let frame: WorkerResponseFrame = decode_frame(bytes)?;
     let limit = match frame {
         WorkerResponseFrame::HostRequest { .. } => HOST_REQUEST_FRAME_LIMIT,
         WorkerResponseFrame::HostCall { .. } => HOST_CALL_FRAME_LIMIT,
@@ -273,33 +290,108 @@ async fn read_response_frame<R: AsyncRead + Unpin>(
 pub(crate) async fn read_frame_bytes<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<Vec<u8>, RuntimeError> {
-    let mut length = [0_u8; 4];
-    reader
-        .read_exact(&mut length)
-        .await
-        .map_err(|error| match error.kind() {
+    PartialFrame::default().read(reader).await
+}
+
+/// The part of a frame read so far. A canceled read keeps it for the next one.
+#[derive(Default)]
+struct PartialFrame {
+    length: Vec<u8>,
+    body: Vec<u8>,
+}
+
+impl PartialFrame {
+    /// Reads the rest of the frame.
+    async fn read<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+    ) -> Result<Vec<u8>, RuntimeError> {
+        read_up_to(reader, &mut self.length, size_of::<u32>()).await?;
+        let length = self
+            .length
+            .first_chunk()
+            .map_or(0, |length| u32::from_be_bytes(*length)) as usize;
+
+        if length > DEFAULT_FRAME_LIMIT {
+            return Err(RuntimeError::from_wire_protocol(
+                ProtocolError::FrameTooLarge {
+                    length,
+                    limit: DEFAULT_FRAME_LIMIT,
+                },
+            ));
+        }
+
+        read_up_to(reader, &mut self.body, length).await?;
+        self.length.clear();
+
+        Ok(std::mem::take(&mut self.body))
+    }
+}
+
+/// Appends to `bytes` until it holds `length` of them.
+async fn read_up_to<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    bytes: &mut Vec<u8>,
+    length: usize,
+) -> Result<(), RuntimeError> {
+    bytes.reserve_exact(length - bytes.len());
+
+    while bytes.len() < length {
+        let missing = (length - bytes.len()) as u64;
+
+        match (&mut *reader).take(missing).read_buf(bytes).await {
+            Ok(0) => return Err(RuntimeError::UnexpectedEof),
+            Ok(_) => {}
             // Linux ends a Unix socket whose peer closed with input unread
             // with a reset, once the frames the peer sent have been read.
-            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset => {
-                RuntimeError::UnexpectedEof
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {
+                return Err(RuntimeError::UnexpectedEof);
             }
-            _ => RuntimeError::Io(error),
-        })?;
-    let length = u32::from_be_bytes(length) as usize;
-
-    if length > DEFAULT_FRAME_LIMIT {
-        return Err(RuntimeError::from_wire_protocol(
-            ProtocolError::FrameTooLarge {
-                length,
-                limit: DEFAULT_FRAME_LIMIT,
-            },
-        ));
+            Err(error) => return Err(RuntimeError::Io(error)),
+        }
     }
 
-    let mut bytes = vec![0_u8; length];
-    reader.read_exact(&mut bytes).await?;
+    Ok(())
+}
 
-    Ok(bytes)
+/// How long a start that failed on a closed stream waits for the status of a
+/// process that is exiting.
+pub(crate) const EXIT_STATUS_WAIT: Duration = Duration::from_secs(1);
+
+/// Replaces the `error` of a start whose stream closed with how the process
+/// ended, when it ends within [`EXIT_STATUS_WAIT`].
+pub(crate) async fn exited_before_ready(
+    error: RuntimeError,
+    exit: impl Future<Output = std::io::Result<ExitStatus>>,
+) -> RuntimeError {
+    let stream_closed = match &error {
+        RuntimeError::UnexpectedEof => true,
+        RuntimeError::Io(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionReset
+        ),
+        _ => false,
+    };
+    if !stream_closed {
+        return error;
+    }
+
+    match tokio::time::timeout(EXIT_STATUS_WAIT, exit).await {
+        Ok(Ok(status)) => RuntimeError::WorkerExitedBeforeReady(status),
+        Ok(Err(_)) | Err(_) => error,
+    }
+}
+
+/// The exit code and the signal that ended a process, for its log line.
+pub(crate) fn exit_fields(status: ExitStatus) -> (Option<i32>, Option<i32>) {
+    #[cfg(unix)]
+    let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+    #[cfg(windows)]
+    let signal = None;
+
+    (status.code(), signal)
 }
 
 /// Reads a worker's handshake, or the startup failure the `expected` worker

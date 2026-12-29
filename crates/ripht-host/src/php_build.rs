@@ -1,6 +1,6 @@
-//! Loading, verifying, and leasing immutable PHP runtime bundles (`php-build` feature).
+//! Loading, verifying, and leasing immutable PHP builds (`php-build` feature).
 //!
-//! A runtime bundle is a self-contained directory containing a static PHP
+//! A PHP build is a self-contained directory containing a static PHP
 //! prefix, a worker binary, manifests (`ripht-runtime.json`,
 //! `ripht-recipe.json`, `ripht-build-lock.json`, `ripht-licenses.json`), and
 //! SHA-256 digests. [`PhpBuild`] validates every manifest and digest before
@@ -80,7 +80,7 @@ fn validate_runtime_target(actual: &str) -> Result<(), PhpBuildError> {
     })
 }
 
-/// A verified, immutable PHP runtime bundle directory.
+/// A verified, immutable PHP build directory.
 ///
 /// Load a standalone directory with [`PhpBuild::open`], or open a managed store
 /// generation with [`PhpBuild::selected`], [`PhpBuild::named`],
@@ -268,7 +268,7 @@ impl PhpBuild {
         &self.metadata
     }
 
-    /// Creates a PHP command after revalidating this runtime generation.
+    /// Creates a PHP command after revalidating this PHP build.
     ///
     /// The child inherits only its standard input, output and error.
     #[cfg(unix)]
@@ -292,7 +292,7 @@ impl PhpBuild {
         Ok(command)
     }
 
-    /// Creates a PHP command after revalidating this runtime generation.
+    /// Creates a PHP command after revalidating this PHP build.
     ///
     /// A Windows generation's PHP binary is its Ripht worker, so the command
     /// runs it as `run`, which takes php's arguments.
@@ -1006,7 +1006,7 @@ fn reject_symlink_components(
     Ok(())
 }
 
-/// Failure while loading or validating a runtime generation.
+/// Failure while loading or validating a PHP build.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum PhpBuildError {
@@ -1044,7 +1044,7 @@ pub enum PhpBuildError {
     LinkPlanSourceMismatch {
         /// Link-plan source field that did not match.
         field: &'static str,
-        /// Value required by the runtime generation.
+        /// Value required by the PHP build.
         expected: String,
         /// Value declared by the link plan, if any.
         actual: Option<String>,
@@ -1128,8 +1128,8 @@ pub enum PhpBuildError {
         /// Bundle compilation target.
         actual: String,
     },
-    /// No runtime bundle target exists for the host architecture and
-    /// operating system; bundles are built for macOS and Linux on aarch64 or
+    /// No PHP build target exists for the host architecture and
+    /// operating system; PHP builds are made for macOS and Linux on aarch64 or
     /// x86_64, and for Windows on x86_64.
     UnsupportedHost {
         /// Host architecture.
@@ -1210,7 +1210,7 @@ impl fmt::Display for PhpBuildError {
             }
             Self::NotDirectory(path) => write!(
                 formatter,
-                "runtime bundle is not a directory: {}",
+                "PHP build is not a directory: {}",
                 path.display()
             ),
             Self::Metadata(error) => write!(formatter, "invalid {RUNTIME_METADATA_FILE}: {error}"),
@@ -1308,7 +1308,7 @@ impl fmt::Display for PhpBuildError {
             Self::Lease(error) => write!(formatter, "the PHP build isn't available: {error}"),
             Self::BuildChanged(path) => write!(
                 formatter,
-                "runtime generation changed after validation: {}",
+                "PHP build changed after validation: {}",
                 path.display()
             ),
             Self::ArtifactEscapes { path, resolved } => write!(
@@ -1318,21 +1318,18 @@ impl fmt::Display for PhpBuildError {
                 resolved.display()
             ),
             Self::TargetMismatch { expected, actual } => {
-                write!(
-                    formatter,
-                    "runtime bundle targets {actual}, host is {expected}"
-                )
+                write!(formatter, "PHP build targets {actual}, host is {expected}")
             }
             Self::UnsupportedHost { arch, os } => write!(
                 formatter,
-                "runtime bundles support macOS and Linux on aarch64 or x86_64, and Windows on \
+                "PHP builds support macOS and Linux on aarch64 or x86_64, and Windows on \
                  x86_64; host is {os} on {arch}"
             ),
             Self::UnsupportedSapi => {
-                formatter.write_str("runtime bundle must use the embedded PHP SAPI")
+                formatter.write_str("PHP build must use the embedded PHP SAPI")
             }
             Self::UnsupportedThreadModel => {
-                formatter.write_str("runtime bundle must use the non-ZTS PHP thread model")
+                formatter.write_str("PHP build must use the non-ZTS PHP thread model")
             }
             Self::Runtime(error) => error.fmt(formatter),
         }
@@ -1377,8 +1374,7 @@ mod tests {
     fn revalidation_keeps_the_lease_of_the_bundle_it_came_from() {
         let temp = support::tempdir().unwrap();
         let store = BuildStore::open(temp.path(), load_build).unwrap();
-        let leased =
-            support::install_generation(temp.path(), load_build, None, support::write_bundle);
+        let leased = support::install_build(temp.path(), load_build, None, support::write_bundle);
         let bundle = PhpBuild::by_id(temp.path(), &leased).unwrap();
 
         let revalidated = bundle.revalidate().unwrap();

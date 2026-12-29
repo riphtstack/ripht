@@ -13,6 +13,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
+use ripht_php_worker::WorkerReporter;
+
 use super::super::children::{self, Exit};
 use super::super::sys;
 use super::{Child, PREAMBLE_TIMEOUT, discard};
@@ -46,6 +48,8 @@ struct State {
     /// The last child failed to start, so a task does not wait for the next.
     failing: bool,
     stopped: bool,
+    /// Told once, when the pool is first full.
+    reporter: Option<WorkerReporter>,
 }
 
 /// What one try to start a child did.
@@ -69,6 +73,11 @@ impl Pool {
             target,
             shared: Arc::default(),
         }
+    }
+
+    /// Has the pool tell the host when it is first full.
+    pub(super) fn report_to(&self, reporter: WorkerReporter) {
+        self.shared.lock().reporter = Some(reporter);
     }
 
     /// Takes a ready spare. With none ready but one booting, waits for that one for
@@ -200,8 +209,15 @@ fn longer(pause: Duration) -> Duration {
 
 fn start_one(shared: &Shared, target: usize, launch: impl Fn() -> Result<Child, String>) -> Step {
     let mut state = shared.lock();
-    if state.stopped || state.ready.len() >= target {
+    let ready = state.ready.len();
+    if state.stopped || ready >= target {
         state.refilling = false;
+        let reporter = state.reporter.take_if(|_| ready >= target);
+        drop(state);
+        if let Some(reporter) = reporter {
+            // A closed pipe means the host is stopping this worker.
+            let _ = reporter.children_ready(u32::try_from(ready).unwrap_or(u32::MAX));
+        }
         return Step::Done;
     }
     // Under the lock, so `shutdown` finds every child that was started.

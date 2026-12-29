@@ -1,9 +1,9 @@
 use std::num::{NonZeroU32, NonZeroU64};
 
 use ripht_host::{
-    PhpAbortReason, PhpExecutionMessage, PhpExecutionReport, PhpMessageLevel, PhpTrace,
+    HostFact, PhpAbortReason, PhpExecutionMessage, PhpExecutionReport, PhpMessageLevel, PhpTrace,
     PhpTraceNode, RequestCompletion, RequestId, RequestOutcome, RequestRoute, RequestTrace,
-    ShutdownPhase, WorkerExit, WorkerIdentity, WorkerState, WorkerStatus,
+    ShutdownPhase, WorkerIdentity, WorkerState, WorkerStatus, WorkerStopReason,
 };
 use serde_json::json;
 use static_assertions::assert_impl_all;
@@ -100,7 +100,8 @@ fn worker_and_lifecycle_facts_preserve_exact_identity() {
         "pid": 701,
         "state": "idle",
         "request_count": 12,
-        "last_request_id": 9
+        "last_request_id": 9,
+        "prespawned_children": 2
     });
     let status: WorkerStatus =
         serde_json::from_value(status_value.clone()).expect("deserialize worker status");
@@ -114,8 +115,15 @@ fn worker_and_lifecycle_facts_preserve_exact_identity() {
         status_value
     );
     assert_eq!(
-        serde_json::to_value(WorkerExit::Crash).expect("exit"),
-        json!("crash")
+        serde_json::to_value(HostFact::WorkerExited {
+            identity,
+            reason: Some(WorkerStopReason::MemoryLimit {
+                rss_bytes: 2048,
+                limit_bytes: 1024,
+            }),
+        })
+        .expect("exit fact")["fact"]["reason"],
+        json!({ "memory_limit": { "rss_bytes": 2048, "limit_bytes": 1024 } })
     );
     assert_eq!(
         serde_json::to_value(ShutdownPhase::Draining).expect("phase"),

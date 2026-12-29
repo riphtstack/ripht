@@ -273,6 +273,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::thread::sleep(std::time::Duration::from_secs(60));
     }
 
+    if mode == "refusable"
+        && marker
+            .as_ref()
+            .is_some_and(|marker| std::path::Path::new(&format!("{marker}.refuse")).exists())
+    {
+        std::process::exit(3);
+    }
+
     if mode == "truncated-ready" {
         let (_, mut output) = frame_streams()?;
         output.write_all(&16_u32.to_be_bytes())?;
@@ -314,6 +322,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     )?;
 
+    if mode == "children-ready" {
+        write_frame(
+            &mut output,
+            &WorkerResponseFrame::ChildrenReady { identity, count: 3 },
+        )?;
+    }
+
     if mode == "no-read-request"
         || (matches!(mode.as_str(), "no-read-once" | "no-read-once-hold") && spawn_count == 1)
     {
@@ -322,6 +337,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if mode == "exit-once" && spawn_count == 1 {
         std::process::exit(42);
+    }
+
+    if mode == "finish-once" && spawn_count == 1 {
+        return Ok(());
     }
 
     let mut trace_revision = None;
@@ -1035,30 +1054,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
             )?;
             marker_event(marker.as_ref(), "ordinary_response_end")?;
-            let control = read_frame::<WorkerInputFrame<SmokePayload>>(&mut input)?
-                .ok_or("missing ordinary client-close control")?;
-            let WorkerInputFrame::Control {
-                request_id: control_request,
-                identity: control_identity,
-                action: WorkerControlAction::ClientClosed,
-            } = control
-            else {
-                return Err("ordinary disconnect fixture received unexpected input".into());
-            };
-            if control_request != request_id || control_identity != identity {
-                return Err("ordinary disconnect control identity mismatch".into());
-            }
-            marker_event(marker.as_ref(), "ordinary_client_closed")?;
-            let mut report = WorkerExecutionReport::success(200);
-            report.aborted = true;
-            report.client_closed = true;
-            report.abort_reason = Some(WorkerAbortReason::ClientClosed);
+            wait_for_signal(marker.as_ref(), "ordinary_done")?;
             write_frame(
                 &mut output,
                 &WorkerResponseFrame::RequestDone {
                     request_id,
                     identity,
-                    report,
+                    report: WorkerExecutionReport::success(200),
                 },
             )?;
             continue;
@@ -1073,20 +1075,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     format!(
                         "{key}={}",
                         std::env::var(key).unwrap_or_else(|_| "<missing>".to_string())
-                    )
-                    .into_bytes()
-                }
-                path if path.contains("/sleep/") => {
-                    let millis = path
-                        .rsplit_once('/')
-                        .and_then(|(_, millis)| millis.parse::<u64>().ok())
-                        .unwrap_or(250);
-                    std::thread::sleep(std::time::Duration::from_millis(millis));
-
-                    format!(
-                        "pid-{}:generation-{}:{path}",
-                        std::process::id(),
-                        identity.generation().get()
                     )
                     .into_bytes()
                 }

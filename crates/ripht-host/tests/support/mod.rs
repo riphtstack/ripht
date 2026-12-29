@@ -130,10 +130,10 @@ fn make_tree_writable(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Builds a generation with `write` in a scratch directory and installs it into
+/// Writes a PHP build with `write` in a scratch directory and installs it into
 /// the store at `store` through a real [`BuildStore`], so the result is a
-/// content-addressed, frozen generation.
-pub fn install_generation<E: Debug + Display>(
+/// content-addressed, frozen build.
+pub fn install_build<E: Debug + Display>(
     store: &Path,
     validator: impl Fn(&Path) -> Result<(), E>,
     activation: Option<BuildActivationMode>,

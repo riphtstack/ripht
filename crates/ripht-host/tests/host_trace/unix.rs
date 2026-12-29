@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use ripht_host::{
     DynamicRequest, FactSubscriber, HostFact, HostRouterConfig, HostRuntime, PhpRequestPayload,
-    PhpResponseEvent, PoolConfig, RequestTrace, ResolverConfig, RestartPolicy, RuntimeAdapter,
-    RuntimeError, ServeResolver, ShutdownRequest, TracePatterns, TraceValueKind, WorkerCommand,
-    WorkerCount, host_router, project_request, serve_router,
+    PhpResponseEvent, PoolConfig, RequestTrace, ResolverConfig, RuntimeAdapter, RuntimeError,
+    ServeResolver, ShutdownRequest, TracePatterns, TraceValueKind, WorkerCommand, WorkerCount,
+    host_router, project_request, serve_router,
 };
 use ripht_php_sapi::{Engine, SapiConfig};
 use ripht_php_worker::{
@@ -291,7 +291,6 @@ async fn runtime(
         .request_timeout(Duration::from_secs(5))
         .startup_timeout(Duration::from_secs(5))
         .shutdown_grace(Duration::from_millis(50))
-        .restart(RestartPolicy::OnCrash)
         .build()?;
     let resolver = ServeResolver::new(root, &ResolverConfig::default())?;
 

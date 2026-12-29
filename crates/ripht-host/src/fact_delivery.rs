@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 use crate::{
-    RequestCompletion, RequestTrace, ShutdownPhase, WorkerExit, WorkerIdentity, WorkerStatus,
+    RequestCompletion, RequestTrace, ShutdownPhase, WorkerIdentity, WorkerStatus, WorkerStopReason,
 };
 
 /// Number of facts buffered for each subscriber on a host runtime (`256`).
@@ -116,12 +116,12 @@ pub enum HostFact {
     RequestCompleted(RequestCompletion),
     /// Updated status for one worker slot (for example `Starting` -> `Idle` -> `Leased`).
     WorkerChanged(WorkerStatus),
-    /// One worker process exited (cleanly, crashed, recycled, or retired).
+    /// One worker process ended.
     WorkerExited {
-        /// Slot, generation, and OS PID of the exited worker.
+        /// Slot, generation, and OS PID of the ended worker.
         identity: WorkerIdentity,
-        /// Why the worker exited.
-        exit: WorkerExit,
+        /// Why the host stopped the worker, or `None` if it exited on its own.
+        reason: Option<WorkerStopReason>,
     },
     /// Host shutdown moved to a new [`ShutdownPhase`].
     ShutdownChanged(ShutdownPhase),

@@ -9,12 +9,12 @@ use std::os::unix::fs::MetadataExt;
 use nix::errno::Errno;
 use nix::fcntl::{FcntlArg, fcntl};
 
-use super::CapabilityError;
+use super::{CapabilityError, Reason};
 
 pub(super) struct Lease(File);
 
 fn unavailable(message: &'static str) -> CapabilityError {
-    CapabilityError::new("lease_unavailable", message)
+    CapabilityError::new(Reason::LeaseUnavailable, message)
 }
 
 impl Lease {
@@ -70,11 +70,11 @@ impl Lease {
             .map(|_| ())
             .map_err(|error| match error {
                 Errno::EACCES | Errno::EAGAIN => CapabilityError::new(
-                    "receiver_in_use",
+                    Reason::ReceiverInUse,
                     "another process owns the receiver lease",
                 ),
                 Errno::EINTR => CapabilityError::new(
-                    "claim_interrupted",
+                    Reason::ClaimInterrupted,
                     "receiver lease acquisition was interrupted",
                 ),
                 _ => unavailable("receiver lease acquisition failed"),

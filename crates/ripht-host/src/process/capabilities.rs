@@ -31,11 +31,9 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
-
-mod lease;
-use lease::Lease;
 use std::time::{Duration, Instant};
 
+use self::lease::Lease;
 use super::ProcessIdentity;
 use super::events::{
     ObservedSignal, ProcessEvent, ProcessEventError, ProcessEventOptions, ProcessEventWait,
@@ -87,13 +85,13 @@ impl fmt::Debug for CapabilityRuntime {
 /// methods so host bridges can map failures cleanly to PHP exceptions.
 #[derive(Debug)]
 pub struct CapabilityError {
-    reason: &'static str,
+    reason: Reason,
     message: String,
     is_receiver_consumed: bool,
 }
 
 impl CapabilityError {
-    fn new(reason: &'static str, message: impl Into<String>) -> Self {
+    fn new(reason: Reason, message: impl Into<String>) -> Self {
         Self {
             reason,
             message: message.into(),
@@ -105,7 +103,7 @@ impl CapabilityError {
     /// `"invalid_handle"`, `"stale_token"`, `"wrong_thread"`, or
     /// `"receiver_in_use"`).
     pub const fn reason(&self) -> &'static str {
-        self.reason
+        self.reason.code()
     }
 
     /// Returns `true` when [`CapabilityRuntime::after_fork`] already consumed
@@ -120,6 +118,73 @@ impl CapabilityError {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Reason {
+    AlreadyWatched,
+    Closed,
+    ClaimInterrupted,
+    ExactWatchUnsupported,
+    ForeignToken,
+    IdentityUnavailable,
+    InvalidHandle,
+    InvalidTimeout,
+    KernelError,
+    LeaseUnavailable,
+    ParentProcess,
+    ProcessGone,
+    ReceiverAlreadyClaimed,
+    ReceiverClosed,
+    ReceiverConsumed,
+    ReceiverInUse,
+    ReentrantCall,
+    ScopeActive,
+    SignalAuthorityInUse,
+    StaleHandle,
+    StaleProcessIdentity,
+    StaleToken,
+    TimeoutOutOfRange,
+    TokenExhausted,
+    WorkNotificationPending,
+    WrongKind,
+    WrongProcess,
+    WrongThread,
+}
+
+impl Reason {
+    const fn code(self) -> &'static str {
+        match self {
+            Self::AlreadyWatched => "already_watched",
+            Self::Closed => "closed",
+            Self::ClaimInterrupted => "claim_interrupted",
+            Self::ExactWatchUnsupported => "exact_watch_unsupported",
+            Self::ForeignToken => "foreign_token",
+            Self::IdentityUnavailable => "identity_unavailable",
+            Self::InvalidHandle => "invalid_handle",
+            Self::InvalidTimeout => "invalid_timeout",
+            Self::KernelError => "kernel_error",
+            Self::LeaseUnavailable => "lease_unavailable",
+            Self::ParentProcess => "parent_process",
+            Self::ProcessGone => "process_gone",
+            Self::ReceiverAlreadyClaimed => "receiver_already_claimed",
+            Self::ReceiverClosed => "receiver_closed",
+            Self::ReceiverConsumed => "receiver_consumed",
+            Self::ReceiverInUse => "receiver_in_use",
+            Self::ReentrantCall => "reentrant_call",
+            Self::ScopeActive => "scope_active",
+            Self::SignalAuthorityInUse => "signal_authority_in_use",
+            Self::StaleHandle => "stale_handle",
+            Self::StaleProcessIdentity => "stale_process_identity",
+            Self::StaleToken => "stale_token",
+            Self::TimeoutOutOfRange => "timeout_out_of_range",
+            Self::TokenExhausted => "token_exhausted",
+            Self::WorkNotificationPending => "work_notification_pending",
+            Self::WrongKind => "wrong_kind",
+            Self::WrongProcess => "wrong_process",
+            Self::WrongThread => "wrong_thread",
+        }
+    }
+}
+
 impl fmt::Display for CapabilityError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.message)
@@ -131,23 +196,25 @@ impl std::error::Error for CapabilityError {}
 impl From<ProcessEventError> for CapabilityError {
     fn from(error: ProcessEventError) -> Self {
         let reason = match &error {
-            ProcessEventError::Identity(_) => "identity_unavailable",
-            ProcessEventError::WrongProcess { .. } => "wrong_process",
-            ProcessEventError::WrongThread => "wrong_thread",
-            ProcessEventError::WakeReceiverClosed => "receiver_closed",
-            ProcessEventError::SignalAuthorityInUse => "signal_authority_in_use",
-            ProcessEventError::ProcessGone(_) => "process_gone",
-            ProcessEventError::StaleProcessIdentity { .. } => "stale_process_identity",
-            ProcessEventError::AlreadyWatched(_) => "already_watched",
+            ProcessEventError::Identity(_) => Reason::IdentityUnavailable,
+            ProcessEventError::WrongProcess { .. } => Reason::WrongProcess,
+            ProcessEventError::WrongThread => Reason::WrongThread,
+            ProcessEventError::WakeReceiverClosed => Reason::ReceiverClosed,
+            ProcessEventError::SignalAuthorityInUse => Reason::SignalAuthorityInUse,
+            ProcessEventError::ProcessGone(_) => Reason::ProcessGone,
+            ProcessEventError::StaleProcessIdentity { .. } => Reason::StaleProcessIdentity,
+            ProcessEventError::AlreadyWatched(_) => Reason::AlreadyWatched,
             ProcessEventError::ForeignWatchToken | ProcessEventError::ForeignWorkToken => {
-                "foreign_token"
+                Reason::ForeignToken
             }
-            ProcessEventError::StaleWatchToken | ProcessEventError::StaleWorkToken => "stale_token",
-            ProcessEventError::WorkNotificationPending(_) => "work_notification_pending",
-            ProcessEventError::TokenExhausted(_) => "token_exhausted",
-            ProcessEventError::DeadlineOutOfRange => "timeout_out_of_range",
-            ProcessEventError::ExactProcessWatchUnsupported => "exact_watch_unsupported",
-            ProcessEventError::Kernel { .. } => "kernel_error",
+            ProcessEventError::StaleWatchToken | ProcessEventError::StaleWorkToken => {
+                Reason::StaleToken
+            }
+            ProcessEventError::WorkNotificationPending(_) => Reason::WorkNotificationPending,
+            ProcessEventError::TokenExhausted(_) => Reason::TokenExhausted,
+            ProcessEventError::DeadlineOutOfRange => Reason::TimeoutOutOfRange,
+            ProcessEventError::ExactProcessWatchUnsupported => Reason::ExactWatchUnsupported,
+            ProcessEventError::Kernel { .. } => Reason::KernelError,
         };
 
         Self::new(reason, error.to_string())
@@ -155,7 +222,7 @@ impl From<ProcessEventError> for CapabilityError {
 }
 
 fn kernel(error: std::io::Error) -> CapabilityError {
-    CapabilityError::new("kernel_error", error.to_string())
+    CapabilityError::new(Reason::KernelError, error.to_string())
 }
 
 impl Runtime {
@@ -165,7 +232,10 @@ impl Runtime {
                 current.checked_add(1)
             })
             .map_err(|_| {
-                CapabilityError::new("token_exhausted", "capability identity space exhausted")
+                CapabilityError::new(
+                    Reason::TokenExhausted,
+                    "capability identity space exhausted",
+                )
             })
     }
 }
@@ -220,14 +290,14 @@ impl CapabilityScope {
             .unwrap_or_else(|error| error.into_inner());
         if senders.is_some() {
             return Err(CapabilityError::new(
-                "scope_active",
+                Reason::ScopeActive,
                 "a capability scope is already active",
             ));
         }
         let _claim = StateClaim::acquire(inner)?;
         if !inner.state.load(Ordering::Acquire).is_null() {
             return Err(CapabilityError::new(
-                "scope_active",
+                Reason::ScopeActive,
                 "a capability scope is already active",
             ));
         }
@@ -373,6 +443,15 @@ enum Kind {
 }
 
 impl Kind {
+    const ALL: [Self; 6] = [
+        Self::Sender,
+        Self::Receiver,
+        Self::RecoverableReceiver,
+        Self::Waiter,
+        Self::Watch,
+        Self::Work,
+    ];
+
     const fn code(self) -> &'static str {
         match self {
             Self::Sender => "s",
@@ -399,7 +478,8 @@ struct Id {
 
 impl Id {
     fn parse(value: &str) -> Result<Self, CapabilityError> {
-        let invalid = || CapabilityError::new("invalid_handle", "invalid capability identifier");
+        let invalid =
+            || CapabilityError::new(Reason::InvalidHandle, "invalid capability identifier");
         if value.len() > 180 {
             return Err(invalid());
         }
@@ -407,15 +487,11 @@ impl Id {
         if fields.next() != Some("pe1") {
             return Err(invalid());
         }
-        let kind = match fields.next() {
-            Some("s") => Kind::Sender,
-            Some("r") => Kind::Receiver,
-            Some("q") => Kind::RecoverableReceiver,
-            Some("e") => Kind::Waiter,
-            Some("t") => Kind::Watch,
-            Some("w") => Kind::Work,
-            _ => return Err(invalid()),
-        };
+        let code = fields.next().ok_or_else(invalid)?;
+        let kind = Kind::ALL
+            .into_iter()
+            .find(|kind| kind.code() == code)
+            .ok_or_else(invalid)?;
         let mut number = || {
             let text = fields.next().ok_or_else(invalid)?;
             let value = u64::from_str_radix(text, 16).map_err(|_| invalid())?;
@@ -515,7 +591,7 @@ impl<T> Table<T> {
         }
         if slot.id.pid != id.pid || slot.id.birth != id.birth {
             return Err(CapabilityError::new(
-                "wrong_process",
+                Reason::WrongProcess,
                 "capability was not inherited by this process",
             ));
         }
@@ -524,9 +600,9 @@ impl<T> Table<T> {
         }
         if slot.value.is_none() {
             return Err(if slot.consumed {
-                CapabilityError::new("receiver_consumed", "receiver was consumed").consumed()
+                CapabilityError::new(Reason::ReceiverConsumed, "receiver was consumed").consumed()
             } else {
-                CapabilityError::new("closed", "capability is closed")
+                CapabilityError::new(Reason::Closed, "capability is closed")
             });
         }
 
@@ -636,7 +712,7 @@ impl CapabilityRuntime {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let state = store.as_mut().ok_or_else(|| {
-            CapabilityError::new("wrong_thread", "no execution capability scope exists")
+            CapabilityError::new(Reason::WrongThread, "no execution capability scope exists")
         })?;
 
         // A sender callback on the surviving execution thread retires inherited
@@ -702,7 +778,7 @@ impl State {
         }
         if id.thread != self.thread {
             return Err(CapabilityError::new(
-                "wrong_thread",
+                Reason::WrongThread,
                 "capability belongs to another execution thread",
             ));
         }
@@ -715,7 +791,7 @@ impl State {
         ) && (id.pid != self.process.pid().get() || id.birth != self.process.start_token())
         {
             return Err(CapabilityError::new(
-                "wrong_process",
+                Reason::WrongProcess,
                 "capability belongs to another process",
             ));
         }
@@ -731,13 +807,16 @@ impl State {
 }
 
 fn busy() -> CapabilityError {
-    CapabilityError::new("reentrant_call", "capability callback is already active")
+    CapabilityError::new(
+        Reason::ReentrantCall,
+        "capability callback is already active",
+    )
 }
 fn stale() -> CapabilityError {
-    CapabilityError::new("stale_handle", "capability generation is stale")
+    CapabilityError::new(Reason::StaleHandle, "capability generation is stale")
 }
 fn wrong_kind() -> CapabilityError {
-    CapabilityError::new("wrong_kind", "incorrect capability kind")
+    CapabilityError::new(Reason::WrongKind, "incorrect capability kind")
 }
 
 impl CapabilityRuntime {
@@ -753,13 +832,13 @@ impl CapabilityRuntime {
                 .unwrap_or_else(|error| error.into_inner());
             let active = store.as_ref().ok_or_else(|| {
                 CapabilityError::new(
-                    "wrong_thread",
+                    Reason::WrongThread,
                     "no capability scope exists on this execution thread",
                 )
             })?;
             if active.owner_thread != std::thread::current().id() {
                 return Err(CapabilityError::new(
-                    "wrong_thread",
+                    Reason::WrongThread,
                     "no capability scope exists on this execution thread",
                 ));
             }
@@ -769,7 +848,7 @@ impl CapabilityRuntime {
         let state = self.inner.state.load(Ordering::Acquire);
         if state.is_null() {
             return Err(CapabilityError::new(
-                "wrong_thread",
+                Reason::WrongThread,
                 "no capability scope exists on this execution thread",
             ));
         }
@@ -908,7 +987,7 @@ impl CapabilityRuntime {
             }
             if id.pid == state.process.pid().get() && id.birth == state.process.start_token() {
                 return Err(CapabilityError::new(
-                    "parent_process",
+                    Reason::ParentProcess,
                     "receiver must be claimed after fork",
                 ));
             }
@@ -939,7 +1018,7 @@ impl CapabilityRuntime {
                 }
                 Ok(false) => {
                     return Err(CapabilityError::new(
-                        "receiver_already_claimed",
+                        Reason::ReceiverAlreadyClaimed,
                         "another descendant claimed the receiver",
                     )
                     .consumed());
@@ -990,8 +1069,8 @@ impl CapabilityRuntime {
     }
 
     fn token_error(error: CapabilityError) -> CapabilityError {
-        if matches!(error.reason(), "closed" | "stale_handle") {
-            CapabilityError::new("stale_token", "token is no longer active")
+        if matches!(error.reason, Reason::Closed | Reason::StaleHandle) {
+            CapabilityError::new(Reason::StaleToken, "token is no longer active")
         } else {
             error
         }
@@ -1000,7 +1079,7 @@ impl CapabilityRuntime {
     fn ensure_token_owner(id: Id, waiter: &Waiter) -> Result<(), CapabilityError> {
         if id.owner != waiter.owner {
             return Err(CapabilityError::new(
-                "foreign_token",
+                Reason::ForeignToken,
                 "token belongs to another waiter",
             ));
         }
@@ -1037,12 +1116,12 @@ impl CapabilityRuntime {
         timeout
             .map(|nanoseconds| {
                 let nanoseconds = u64::try_from(nanoseconds).map_err(|_| {
-                    CapabilityError::new("invalid_timeout", "timeout must be nonnegative")
+                    CapabilityError::new(Reason::InvalidTimeout, "timeout must be nonnegative")
                 })?;
                 now.checked_add(Duration::from_nanos(nanoseconds))
                     .ok_or_else(|| {
                         CapabilityError::new(
-                            "timeout_out_of_range",
+                            Reason::TimeoutOutOfRange,
                             "timeout exceeds the monotonic clock range",
                         )
                     })
@@ -1083,7 +1162,7 @@ impl CapabilityRuntime {
                             .find(|slot| slot.value.as_ref() == Some(&watch))
                             .ok_or_else(|| {
                                 CapabilityError::new(
-                                    "stale_token",
+                                    Reason::StaleToken,
                                     "exit watch token is unavailable",
                                 )
                             })?;
@@ -1159,6 +1238,8 @@ impl CapabilityRuntime {
         })
     }
 }
+
+mod lease;
 
 #[cfg(test)]
 mod tests;
