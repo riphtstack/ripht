@@ -593,7 +593,7 @@ fn ripht_composer_writes_nothing_after_setup() {
 /// Composer refuses to start when neither `APPDATA` nor `COMPOSER_HOME` is set.
 #[cfg(feature = "composer")]
 #[test]
-fn the_requirements_check_brings_its_own_composer() {
+fn the_requirements_check_brings_its_own_composer_and_runs_no_program_of_the_app() {
     let release = Release::new();
     release.setup();
     let app = release.app();
@@ -607,6 +607,10 @@ fn the_requirements_check_brings_its_own_composer() {
         r#"{"packages":[],"packages-dev":[],"platform":{"php":">=8.4"},"platform-dev":{}}"#,
     )
     .unwrap();
+    // Composer measures the terminal with both.
+    for tool in ["stty.bat", "mode.bat"] {
+        fs::write(app.join(tool), "@echo %~n0>> \"%~dp0ran.txt\"\r\n").unwrap();
+    }
 
     for app in iter::once(app.clone()).chain(on_a_share(&app)) {
         let output = release
@@ -624,6 +628,8 @@ fn the_requirements_check_brings_its_own_composer() {
         assert_eq!(report["data"]["composer"]["details"][0]["name"], "php");
         assert_eq!(report["data"]["application_probe"]["status"], 200);
     }
+    let ran = fs::read_to_string(app.join("ran.txt")).unwrap_or_default();
+    assert_eq!(ran, "");
 }
 
 #[cfg(feature = "composer")]

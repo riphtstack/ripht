@@ -430,6 +430,10 @@ async fn run_composer_with_timeout(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Unset, Windows looks in the app first for the programs that Composer runs: `cmd`, `stty`
+    // and `mode`.
+    #[cfg(windows)]
+    command.env("NoDefaultCurrentDirectoryInExePath", "1");
 
     let mut group = command.group();
     // A killed `ripht` ends Composer too.
