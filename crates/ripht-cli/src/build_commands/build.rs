@@ -151,16 +151,6 @@ impl Session {
                 home.ok_or_else(|| io::Error::other("Set RIPHT_HOME to a writable directory."))
             })
             .map_err(|error| inputs(home_problem(&error)))?;
-        let scratch = self.scratch(&home)?;
-        let log = home
-            .join("logs")
-            .join(
-                scratch
-                    .path()
-                    .file_name()
-                    .expect("a build directory has a name"),
-            )
-            .with_extension("log");
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -175,6 +165,16 @@ impl Session {
         runtime
             .block_on(ensure_cargo_version(&cargo))
             .map_err(|problem| inputs(*problem))?;
+        let scratch = self.scratch(&home)?;
+        let log = home
+            .join("logs")
+            .join(
+                scratch
+                    .path()
+                    .file_name()
+                    .expect("a build directory has a name"),
+            )
+            .with_extension("log");
         let source = runtime
             .block_on(static_php_cli::Source::prepare(&spc, scratch.path()))
             .map_err(|error| {
