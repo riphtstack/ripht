@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io::Write;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -71,39 +71,15 @@ pub(super) fn main() -> Result<(), Box<dyn std::error::Error>> {
         return worker();
     }
 
-    const MANUAL_CASE_COUNT: usize = 5;
-
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
         .block_on(async {
-            let mut completed_cases = 0;
-
             verify_bidirectional_execution_control()?;
-            completed_cases += 1;
-
             verify_worker_response_bridge()?;
-            completed_cases += 1;
-
             verify_pre_execution_completion()?;
-            completed_cases += 1;
-
             real_php_request_mapping().await?;
-            completed_cases += 1;
-
-            php_files_run_by_every_name().await?;
-            completed_cases += 1;
-
-            if completed_cases != MANUAL_CASE_COUNT {
-                return Err(io::Error::other(format!(
-                    "request_map completed {completed_cases} of {MANUAL_CASE_COUNT} manual cases"
-                ))
-                .into());
-            }
-
-            eprintln!("request_map: {completed_cases} manual cases passed");
-
-            Ok(())
+            php_files_run_by_every_name().await
         })
 }
 
