@@ -7,6 +7,8 @@
 //! connect_tcp       non-blocking outbound TCP connect
 //! connect_outcome   pending SO_ERROR result after writable readiness
 //! recv / send       single non-blocking or blocking read/write (std marks stdio handles)
+//! wait_readable     wait in poll until a deadline (Unix)
+//! wait_for_data     wait in poll before a blocking socket read (macOS)
 //! shutdown_write    half-close socket write direction
 //! peer_closed       non-blocking check for remote hang-up
 //! adopt_std         wrap stdin/stdout/stderr as a pollable non-blocking handle

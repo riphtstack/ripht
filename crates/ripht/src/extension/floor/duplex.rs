@@ -10,11 +10,10 @@
 //! worker. Every handler thread's `JoinHandle` is tracked so shutdown can wait
 //! up to a bounded deadline ([`DuplexEndpoints::join_handlers_until`]).
 //!
-//! On macOS, a blocking `recv` on an `AF_UNIX` stream socket can miss a peer
-//! half-close wakeup arriving right after the last bytes; handlers waiting for
-//! EOF should use a receive timeout or non-blocking polling (such as
-//! `DuplexSocket::into_tokio`). On Windows, avoid socket read/write timeouts
-//! and use non-blocking I/O or `into_tokio` when ticks are needed.
+//! On macOS, a blocking `recv` on a bare `AF_UNIX` stream socket can miss PHP's
+//! half-close; the streams of `DuplexSocket::into_std` and `into_tokio` see every
+//! one. On Windows, avoid socket read/write timeouts and use non-blocking I/O or
+//! `into_tokio` when ticks are needed.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -351,7 +350,7 @@ mod tests {
                 continue;
             }
 
-            let bytes = reactor.read(handle, 4096).expect("PHP read");
+            let bytes = reactor.read(handle, 4096, None).expect("PHP read");
 
             if bytes.is_empty() {
                 return received;

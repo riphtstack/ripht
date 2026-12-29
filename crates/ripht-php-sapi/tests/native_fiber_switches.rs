@@ -38,22 +38,14 @@ fn start() {
         // `ArgInfo::return_type` and whose other rows name static parameters.
         let owned = unsafe {
             [
-                OwnedFunction::throwing_parsed(
-                    c"take_text",
-                    &TAKES_TEXT,
-                    1,
-                    |call| {
-                        let text = call.typed_arg(1, ZvalRef::string)?;
-                        Ok(PhpValue::Int(text.len() as i64))
-                    },
-                ),
-                OwnedFunction::throwing_parsed(
-                    c"finish",
-                    &RETURNS_BOOL,
-                    0,
-                    |call| Ok(PhpValue::Bool(call.finish_current_request())),
-                ),
-                OwnedFunction::throwing_parsed(
+                OwnedFunction::new(c"take_text", &TAKES_TEXT, 1, |call| {
+                    let text = call.typed_arg(1, ZvalRef::string)?;
+                    Ok(PhpValue::Int(text.len() as i64))
+                }),
+                OwnedFunction::new(c"finish", &RETURNS_BOOL, 0, |call| {
+                    Ok(PhpValue::Bool(call.finish_current_request()))
+                }),
+                OwnedFunction::new(
                     c"change_time_zone",
                     &TAKES_NAME,
                     1,

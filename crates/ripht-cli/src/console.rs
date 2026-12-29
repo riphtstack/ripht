@@ -39,9 +39,9 @@ impl Extension for ConsoleEndpoint {
                 // end-of-file, as it does when the session's own socket setup fails.
                 if let Ok(stream) = socket.into_std() {
                     #[cfg(unix)]
-                    crate::terminal_signals::serve_console(stream);
+                    crate::terminal_signals::serve_console(stream.into());
                     #[cfg(windows)]
-                    ripht_console::session::serve(stream);
+                    ripht_console::session::serve(stream.into());
                 }
             })
     }

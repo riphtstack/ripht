@@ -23,9 +23,10 @@
 //! sys        OS-specific socket, standard-stream, and thread-mask wrappers
 //! ```
 //!
-//! Every `ripht_*` function returns an associative array value (`['ok' => true, ...]`
-//! on success, or `['protocol' => 1, 'kind' => 'refused', 'reason' => ...]`)
-//! rather than throwing PHP exceptions or unwinding Rust panics across FFI.
+//! Every `ripht_*` function returns an associative array value: `['ok' => true, ...]`
+//! on success, or `['protocol' => 1, 'kind' => 'refused', 'reason' => ...]`. A wrong
+//! argument throws the `TypeError`, `ArgumentCountError` or `ValueError` PHP's own
+//! functions throw.
 //!
 //! On Windows, the same 27 functions register; the six Unix-only
 //! `ripht_reactor_*` process-event functions return `unsupported_platform`.

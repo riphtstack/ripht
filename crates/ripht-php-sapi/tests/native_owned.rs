@@ -30,6 +30,9 @@ static ONE_STRING: [ArgInfo; 2] = [
 
 static CLASSIC_CALLS: AtomicUsize = AtomicUsize::new(0);
 
+/// How often the closure of `owned_typed` ran.
+static TYPED_CALLS: AtomicUsize = AtomicUsize::new(0);
+
 /// `owned_classic(): int`, a `Function` with a bare handler beside the owned
 /// natives.
 unsafe extern "C" fn zif_owned_classic(
@@ -64,76 +67,43 @@ fn owned_functions(beta_calls: Arc<AtomicUsize>) -> Vec<OwnedFunction> {
     let beta = String::from("beta-captured");
     let prefix = String::from("prefix:");
     let survivor = String::from("survived");
-    let thrower = String::from("thrower survived");
 
     // SAFETY: every table is a static whose row 0 comes from
     // `ArgInfo::return_type` and whose later rows come from
     // `ArgInfo::required` with static C-string literal names.
     unsafe {
         vec![
-            OwnedFunction::new(
-                c"owned_alpha",
-                &NO_ARGS,
-                0,
-                PhpValue::Null,
-                move |_| Ok(PhpValue::from(alpha.as_str())),
-            )
+            OwnedFunction::new(c"owned_alpha", &NO_ARGS, 0, move |_| {
+                Ok(PhpValue::from(alpha.as_str()))
+            })
             .expect("owned_alpha builds"),
-            OwnedFunction::new(
-                c"owned_beta",
-                &NO_ARGS,
-                0,
-                PhpValue::Null,
-                move |_| {
-                    let calls = beta_calls.fetch_add(1, Ordering::Relaxed) + 1;
+            OwnedFunction::new(c"owned_beta", &NO_ARGS, 0, move |_| {
+                let calls = beta_calls.fetch_add(1, Ordering::Relaxed) + 1;
 
-                    Ok(PhpValue::from(format!("{beta}#{calls}")))
-                },
-            )
+                Ok(PhpValue::from(format!("{beta}#{calls}")))
+            })
             .expect("owned_beta builds"),
-            OwnedFunction::new(
-                c"owned_panics",
-                &ONE_BOOL,
-                1,
-                PhpValue::from("fallback"),
-                move |call| {
-                    if call.typed_arg(1, ZvalRef::bool)? {
-                        panic!("owned closure panicked on purpose");
-                    }
+            OwnedFunction::new(c"owned_panics", &ONE_BOOL, 1, move |call| {
+                if call.typed_arg(1, ZvalRef::bool)? {
+                    panic!("owned closure panicked on purpose");
+                }
 
-                    Ok(PhpValue::from(survivor.as_str()))
-                },
-            )
+                Ok(PhpValue::from(survivor.as_str()))
+            })
             .expect("owned_panics builds"),
-            OwnedFunction::throwing(
-                c"owned_throwing",
-                &ONE_BOOL,
-                1,
-                move |call| {
-                    if call.typed_arg(1, ZvalRef::bool)? {
-                        panic!("owned throwing closure panicked on purpose");
-                    }
+            OwnedFunction::new(c"owned_typed", &ONE_STRING, 1, move |call| {
+                TYPED_CALLS.fetch_add(1, Ordering::Relaxed);
 
-                    Ok(PhpValue::from(thrower.as_str()))
-                },
-            )
-            .expect("owned_throwing builds"),
-            OwnedFunction::throwing(
-                c"owned_typed",
-                &ONE_STRING,
-                1,
-                move |call| {
-                    let suffix = call.typed_arg(1, ZvalRef::string)?;
-                    if suffix.is_empty() {
-                        return Err(PhpException::argument_value(
-                            1,
-                            "must not be empty",
-                        ));
-                    }
+                let suffix = call.typed_arg(1, ZvalRef::string)?;
+                if suffix.is_empty() {
+                    return Err(PhpException::argument_value(
+                        1,
+                        "must not be empty",
+                    ));
+                }
 
-                    Ok(PhpValue::from(format!("{prefix}{suffix}")))
-                },
-            )
+                Ok(PhpValue::from(format!("{prefix}{suffix}")))
+            })
             .expect("owned_typed builds"),
         ]
     }
@@ -204,36 +174,50 @@ fn a_panic_is_contained_and_the_closure_stays_registered() {
     let value = run(r#"
         $thrown = null;
         try {
-            owned_throwing(true);
+            owned_panics(true);
         } catch (Error $error) {
             $thrown = [get_class($error), $error->getMessage()];
         }
-        echo json_encode([
-            'fallback' => owned_panics(true),
-            'after_fallback' => owned_panics(false),
-            'thrown' => $thrown,
-            'after_thrown' => owned_throwing(false),
-        ]);
+        echo json_encode(['thrown' => $thrown, 'after' => owned_panics(false)]);
     "#);
 
-    assert_eq!(value["fallback"], "fallback");
-    assert_eq!(value["after_fallback"], "survived");
     assert_eq!(
-        value["thrown"],
-        serde_json::json!(["Error", "native function panicked"])
+        value,
+        serde_json::json!({
+            "thrown": ["Error", "native function panicked"],
+            "after": "survived",
+        })
     );
-    assert_eq!(value["after_thrown"], "thrower survived");
 
-    // A later request still reaches the same closures.
+    // A later request still reaches the same closure.
     assert_eq!(run("echo json_encode(owned_panics(false));"), "survived");
 }
 
-fn errors_from_a_throwing_closure_read_as_php_exceptions() {
+fn an_error_from_a_closure_reads_as_a_php_exception() {
+    let value = run(r#"
+        try {
+            owned_typed('');
+        } catch (Throwable $error) {
+            echo json_encode([get_class($error), $error->getMessage()]);
+        }
+    "#);
+
+    assert_eq!(
+        value,
+        serde_json::json!([
+            "ValueError",
+            "owned_typed(): Argument #1 ($suffix) must not be empty"
+        ])
+    );
+}
+
+fn a_wrong_argument_never_reaches_the_closure() {
+    let before = TYPED_CALLS.load(Ordering::Relaxed);
     let value = run(r#"
         $caught = [];
-        foreach ([fn () => owned_typed(''), fn () => owned_typed([])] as $call) {
+        foreach ([[], [[]], ['x', 'y']] as $arguments) {
             try {
-                $call();
+                owned_typed(...$arguments);
             } catch (Throwable $error) {
                 $caught[] = [get_class($error), $error->getMessage()];
             }
@@ -245,14 +229,39 @@ fn errors_from_a_throwing_closure_read_as_php_exceptions() {
         value,
         serde_json::json!([
             [
-                "ValueError",
-                "owned_typed(): Argument #1 ($suffix) must not be empty"
+                "ArgumentCountError",
+                "owned_typed() expects exactly 1 argument, 0 given"
             ],
             [
                 "TypeError",
                 "owned_typed(): Argument #1 ($suffix) must be of type string, array given"
             ],
+            [
+                "ArgumentCountError",
+                "owned_typed() expects exactly 1 argument, 2 given"
+            ],
         ])
+    );
+    assert_eq!(TYPED_CALLS.load(Ordering::Relaxed), before);
+}
+
+fn the_calling_file_decides_which_scalars_are_converted() {
+    let value = run(r#"
+        $strict = tempnam(sys_get_temp_dir(), 'strict');
+        file_put_contents($strict, '<?php declare(strict_types=1);
+            try { return owned_typed(5); }
+            catch (TypeError $error) { return $error->getMessage(); }');
+        $answer = require $strict;
+        unlink($strict);
+        echo json_encode(['weak' => owned_typed(5), 'strict' => $answer]);
+    "#);
+
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "weak": "prefix:5",
+            "strict": "owned_typed(): Argument #1 ($suffix) must be of type string, int given",
+        })
     );
 }
 
@@ -304,7 +313,9 @@ fn owned_natives_run_their_own_closures() {
     a_captured_value_reaches_php();
     each_owned_native_sees_its_own_closure();
     a_panic_is_contained_and_the_closure_stays_registered();
-    errors_from_a_throwing_closure_read_as_php_exceptions();
+    an_error_from_a_closure_reads_as_a_php_exception();
+    a_wrong_argument_never_reaches_the_closure();
+    the_calling_file_decides_which_scalars_are_converted();
     first_class_callables_and_named_arguments_reach_the_closure();
     a_classic_native_keeps_its_own_handler();
 }
@@ -321,23 +332,21 @@ fn malformed_arginfo_is_refused_before_startup() {
     assert_eq!(
         // SAFETY: the empty static table is refused before anything reads it.
         invalid(unsafe {
-            OwnedFunction::new(c"x", &EMPTY, 0, PhpValue::Null, |_| {
-                Ok(PhpValue::Null)
-            })
+            OwnedFunction::new(c"x", &EMPTY, 0, |_| Ok(PhpValue::Null))
         }),
         "arg_info has no return-type row"
     );
     assert_eq!(
         // SAFETY: `NO_ARGS` is a static holding one `ArgInfo::return_type` row.
         invalid(unsafe {
-            OwnedFunction::throwing(c"x", &NO_ARGS, 1, |_| Ok(PhpValue::Null))
+            OwnedFunction::new(c"x", &NO_ARGS, 1, |_| Ok(PhpValue::Null))
         }),
         "num_args exceeds the parameter rows arg_info holds"
     );
     assert_eq!(
         // SAFETY: as above.
         invalid(unsafe {
-            OwnedFunction::throwing(c"", &NO_ARGS, 0, |_| Ok(PhpValue::Null))
+            OwnedFunction::new(c"", &NO_ARGS, 0, |_| Ok(PhpValue::Null))
         }),
         "the name is empty"
     );

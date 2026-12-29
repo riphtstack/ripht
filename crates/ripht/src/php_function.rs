@@ -305,7 +305,7 @@ impl PhpFunction {
 
         // SAFETY: the validated C strings and the full arginfo table live for
         // the process, with one return row and exactly count argument rows.
-        unsafe { OwnedFunction::throwing_parsed(name, info, count, move |call| callback(call)) }
+        unsafe { OwnedFunction::new(name, info, count, move |call| callback(call)) }
     }
 }
 
