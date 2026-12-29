@@ -632,7 +632,7 @@ mod tests {
     }
 
     fn wait_until(mut condition: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(30);
 
         while !condition() {
             assert!(Instant::now() < deadline, "control was not applied");

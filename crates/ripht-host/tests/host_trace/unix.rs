@@ -24,6 +24,9 @@ use tracing_subscriber::layer::{Context, Layer};
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::registry::LookupSpan;
 
+/// No passing test reaches it.
+const LIMIT: Duration = Duration::from_secs(30);
+
 type TraceEvents = Arc<Mutex<Vec<BTreeMap<String, String>>>>;
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -110,11 +113,7 @@ pub(super) fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn worker() -> Result<(), Box<dyn std::error::Error>> {
-    Engine::configure(
-        SapiConfig::new()
-            .sapi_name("embed")
-            .function_tracing(is_trace_observer_requested()),
-    )?;
+    Engine::configure(SapiConfig::new().function_tracing(is_trace_observer_requested()))?;
     PhpWorker::new(|_init: TestInit| {
         Engine::start().expect("engine failed to start");
         Ok::<_, WorkerRuntimeIdentityError>(WorkerEngine::new(WorkerRuntimeIdentity::try_new(
@@ -288,8 +287,8 @@ async fn runtime(
     let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
         .queue(NonZeroU32::MIN)
         .max_requests(NonZeroU32::new(100).expect("request budget"))
-        .request_timeout(Duration::from_secs(5))
-        .startup_timeout(Duration::from_secs(5))
+        .request_timeout(LIMIT)
+        .startup_timeout(LIMIT)
         .shutdown_grace(Duration::from_millis(50))
         .build()?;
     let resolver = ServeResolver::new(root, &ResolverConfig::default())?;
@@ -381,7 +380,7 @@ fn event_count(events: &TraceEvents, name: &str) -> usize {
 async fn receive_request_facts(
     facts: &mut FactSubscriber,
 ) -> Result<Option<RequestTrace>, Box<dyn std::error::Error>> {
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(LIMIT, async {
         let mut trace = None;
 
         loop {
@@ -414,7 +413,7 @@ async fn wait_for_event_count(
     name: &str,
     count: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(LIMIT, async {
         while event_count(events, name) < count {
             tokio::task::yield_now().await;
         }

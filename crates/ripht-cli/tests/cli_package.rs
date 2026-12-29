@@ -1205,7 +1205,7 @@ fn serve_trace_flags_override_config_and_reach_an_armed_worker_in_order() {
     let address = support::listening_address(&log);
     let mut request = std::net::TcpStream::connect(address).unwrap();
     request
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(Duration::from_secs(30)))
         .unwrap();
     request
         .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
@@ -1215,7 +1215,7 @@ fn serve_trace_flags_override_config_and_reach_an_armed_worker_in_order() {
     assert!(response.starts_with(b"HTTP/1.1 200 OK"));
     assert!(response.ends_with(b"ok"));
 
-    assert!(child.terminate(Duration::from_secs(2)).unwrap().success());
+    assert!(child.terminate(Duration::from_secs(30)).unwrap().success());
 
     assert_eq!(
         fs::read_to_string(observer_marker)

@@ -147,6 +147,37 @@ fn a_relative_home_gives_a_configuration_error() {
 }
 
 #[test]
+fn every_command_that_needs_the_home_refuses_a_relative_one_alike() {
+    let root = tempdir().unwrap();
+    for arguments in [
+        &["builds"][..],
+        &["use", "8.5", "--build-store", "builds"],
+        &["spc", "--version"],
+    ] {
+        let output = ripht_command(root.path())
+            .env("RIPHT_HOME", "local-builds")
+            .args(arguments)
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(1), "{arguments:?}");
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            "error: RIPHT_HOME must be an absolute path.\n",
+            "{arguments:?}"
+        );
+    }
+
+    let download = ripht_command(root.path())
+        .env("RIPHT_HOME", "local-builds")
+        .args(["use", "8.5", "--build-store", "builds", "--json"])
+        .output()
+        .unwrap();
+    let report = json_report(&download, "use", false);
+    assert_eq!(report["error"]["code"], "php_home_unavailable");
+}
+
+#[test]
 fn management_reports_allow_a_reader_to_close_stdout() {
     let root = tempdir().unwrap();
     for args in [&["use"][..], &["use", "--json"][..]] {

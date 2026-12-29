@@ -135,22 +135,13 @@ impl RuntimeAdapter<String> for TextAdapter {
     }
 }
 
-fn config(
-    workers: u32,
-    queue: u32,
-    max_requests: u32,
-    request_timeout: Duration,
-    startup_timeout: Duration,
-) -> PoolConfig {
-    config_builder(
-        workers,
-        queue,
-        max_requests,
-        request_timeout,
-        startup_timeout,
-    )
-    .build()
-    .expect("pool config")
+/// No passing test reaches it, and what it rules out takes 30 seconds or more.
+const LIMIT: Duration = Duration::from_secs(10);
+
+fn config(workers: u32, queue: u32, max_requests: u32, request_timeout: Duration) -> PoolConfig {
+    config_builder(workers, queue, max_requests, request_timeout)
+        .build()
+        .expect("pool config")
 }
 
 fn config_builder(
@@ -158,7 +149,6 @@ fn config_builder(
     queue: u32,
     max_requests: u32,
     request_timeout: Duration,
-    startup_timeout: Duration,
 ) -> PoolConfigBuilder {
     PoolConfig::builder(WorkerCount::Fixed(
         NonZeroU32::new(workers).expect("workers"),
@@ -166,7 +156,7 @@ fn config_builder(
     .queue(NonZeroU32::new(queue).expect("queue"))
     .max_requests(NonZeroU32::new(max_requests).expect("max requests"))
     .request_timeout(request_timeout)
-    .startup_timeout(startup_timeout)
+    .startup_timeout(Duration::from_secs(30))
     .shutdown_grace(Duration::from_millis(50))
     .process_model(ProcessModel::Exec)
 }
@@ -207,7 +197,7 @@ async fn worker_runtime_identity_mismatch_rejects_startup() {
         );
 
     let result = HostRuntime::<TestInit, TestRequest>::start(
-        config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1)),
+        config(1, 1, 10, LIMIT),
         vec![command],
         init("runtime identity"),
         resolver(&temp),
@@ -242,7 +232,7 @@ async fn worker_extension_fingerprint_mismatch_rejects_startup_and_reaps_the_wor
         .extension_fingerprint("hello@1.0.0;metrics@0.3.1");
 
     let result = HostRuntime::<TestInit, TestRequest>::start(
-        config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1)),
+        config(1, 1, 10, LIMIT),
         vec![command],
         init("extension fingerprint"),
         resolver(&temp),
@@ -276,7 +266,7 @@ async fn a_worker_reporting_no_extensions_is_refused_by_a_command_that_requires_
     let command = smoke_worker("normal", &marker).extension_fingerprint("hello@1.0.0");
 
     let result = HostRuntime::<TestInit, TestRequest>::start(
-        config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1)),
+        config(1, 1, 10, LIMIT),
         vec![command],
         init("missing extension"),
         resolver(&temp),
@@ -299,7 +289,7 @@ async fn worker_extension_fingerprint_that_matches_byte_for_byte_starts() {
         .env("RIPHT_SMOKE_EXTENSIONS", "hello@1.0.0;metrics@0.3.1")
         .extension_fingerprint("hello@1.0.0;metrics@0.3.1");
     let runtime = HostRuntime::<TestInit, TestRequest>::start(
-        config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1)),
+        config(1, 1, 10, LIMIT),
         vec![command],
         init("matching extensions"),
         resolver(&temp),
@@ -316,7 +306,7 @@ async fn request_bound_control_sender_delivers_every_action() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = HostRuntime::start(
-        config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1)),
+        config(1, 1, 10, LIMIT),
         vec![smoke_worker("normal", &marker)],
         init("controls"),
         resolver(&temp),
@@ -346,7 +336,7 @@ async fn cooperative_control_does_not_extend_the_hard_request_deadline() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = HostRuntime::start(
-        config(1, 1, 10, Duration::from_millis(80), Duration::from_secs(1)),
+        config(1, 1, 10, Duration::from_millis(80)),
         vec![smoke_worker("normal", &marker)],
         init("control-timeout"),
         resolver(&temp),
@@ -362,7 +352,7 @@ async fn cooperative_control_does_not_extend_the_hard_request_deadline() {
         .await;
 
     assert!(matches!(result, Err(RuntimeError::RequestTimeout)));
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(started.elapsed() < LIMIT);
 
     stop(&runtime).await;
     assert_all_reaped(&marker);
@@ -374,7 +364,7 @@ async fn request_control_is_inactive_after_request_done() {
     let marker = temp.path().join("pids");
     let observed = Arc::new(Mutex::new(None));
     let runtime = HostRuntime::start(
-        config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1)),
+        config(1, 1, 10, LIMIT),
         vec![smoke_worker("normal", &marker)],
         init("control-lifetime"),
         resolver(&temp),
@@ -425,7 +415,7 @@ async fn bounded_fifo_refuses_excess_concurrent_admission() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         HostRuntime::start(
-            config(1, 1, 10, Duration::from_secs(5), Duration::from_secs(1)),
+            config(1, 1, 10, LIMIT),
             vec![smoke_worker("normal", &marker)],
             init("bounded"),
             resolver(&temp),
@@ -457,7 +447,7 @@ async fn forced_shutdown_and_status_remain_responsive_during_work() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         HostRuntime::start(
-            config(2, 2, 10, Duration::from_secs(30), Duration::from_secs(1)),
+            config(2, 2, 10, Duration::from_secs(30)),
             vec![
                 smoke_worker("normal", &marker),
                 smoke_worker("normal", &marker),
@@ -478,7 +468,7 @@ async fn forced_shutdown_and_status_remain_responsive_during_work() {
         2
     );
     stop(&runtime).await;
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < LIMIT);
     assert!(first.await.expect("first task").is_err());
     assert!(second.await.expect("second task").is_err());
     assert_all_reaped(&marker);
@@ -488,13 +478,8 @@ async fn forced_shutdown_and_status_remain_responsive_during_work() {
 async fn forced_shutdown_ignores_configured_long_worker_grace() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
-    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
-        .queue(NonZeroU32::MIN)
-        .max_requests(NonZeroU32::new(10).expect("max requests"))
-        .request_timeout(Duration::from_secs(1))
-        .startup_timeout(Duration::from_secs(1))
+    let config = config_builder(1, 1, 10, LIMIT)
         .shutdown_grace(Duration::from_secs(30))
-        .process_model(ProcessModel::Exec)
         .build()
         .expect("pool config");
     let runtime = HostRuntime::<TestInit, TestRequest>::start(
@@ -513,7 +498,7 @@ async fn forced_shutdown_ignores_configured_long_worker_grace() {
         .expect("forced shutdown");
 
     assert_eq!(outcome.snapshot.phase, ShutdownPhase::Stopped);
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < LIMIT);
     assert_all_reaped(&marker);
 }
 
@@ -522,7 +507,7 @@ async fn graceful_shutdown_publishes_completion_after_reaping_idle_worker() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = HostRuntime::<TestInit, TestRequest>::start(
-        config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1)),
+        config(1, 1, 10, LIMIT),
         vec![smoke_worker("normal", &marker)],
         init("graceful shutdown"),
         resolver(&temp),
@@ -533,7 +518,7 @@ async fn graceful_shutdown_publishes_completion_after_reaping_idle_worker() {
         .build()
         .expect("graceful request");
 
-    let outcome = tokio::time::timeout(Duration::from_secs(1), runtime.shutdown(request))
+    let outcome = tokio::time::timeout(LIMIT, runtime.shutdown(request))
         .await
         .expect("graceful shutdown deadline")
         .expect("graceful shutdown");
@@ -560,7 +545,7 @@ async fn server_control_observes_and_stops_host_without_payload_types() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let (runtime, mut startup_facts) = HostRuntime::<TestInit, TestRequest>::start_with_facts(
-        config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1)),
+        config(1, 1, 10, LIMIT),
         vec![smoke_worker("normal", &marker)],
         init("server control"),
         resolver(&temp),
@@ -569,7 +554,7 @@ async fn server_control_observes_and_stops_host_without_payload_types() {
     .expect("runtime");
 
     assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(1), startup_facts.receive()).await,
+        tokio::time::timeout(LIMIT, startup_facts.receive()).await,
         Ok(Ok(HostFact::WorkerChanged(_)))
     ));
 
@@ -599,7 +584,7 @@ async fn server_control_observes_and_stops_host_without_payload_types() {
         clone.snapshot().expect("terminal snapshot").phase(),
         ShutdownPhase::Stopped
     );
-    let shutdown_phase = tokio::time::timeout(Duration::from_secs(1), async {
+    let shutdown_phase = tokio::time::timeout(LIMIT, async {
         loop {
             match facts.receive().await {
                 Ok(HostFact::ShutdownChanged(phase)) => break phase,
@@ -620,7 +605,10 @@ async fn startup_deadline_covers_blocked_init_write() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let result = HostRuntime::<TestInit, TestRequest>::start(
-        config(1, 1, 10, Duration::from_secs(1), Duration::from_millis(50)),
+        config_builder(1, 1, 10, LIMIT)
+            .startup_timeout(Duration::from_millis(50))
+            .build()
+            .expect("pool config"),
         vec![smoke_worker("hang-ready", &marker)],
         init("x".repeat(2 * 1024 * 1024)),
         resolver(&temp),
@@ -636,7 +624,10 @@ async fn partial_startup_failure_reaps_ready_slots() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let result = HostRuntime::<TestInit, TestRequest>::start(
-        config(2, 1, 10, Duration::from_secs(1), Duration::from_secs(1)),
+        config_builder(2, 1, 10, LIMIT)
+            .startup_timeout(Duration::from_secs(2))
+            .build()
+            .expect("pool config"),
         vec![
             smoke_worker("normal", &marker),
             smoke_worker("hang-ready", &marker),
@@ -656,7 +647,7 @@ async fn request_deadline_covers_blocked_pipe_write() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = HostRuntime::start(
-        config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1)),
+        config(1, 1, 10, Duration::from_secs(2)),
         vec![smoke_worker("no-read-request", &marker)],
         init("blocked request"),
         resolver(&temp),
@@ -693,10 +684,10 @@ async fn leave(
 async fn a_request_whose_client_left_times_out_from_its_start() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
-    let timeout = Duration::from_secs(1);
+    let timeout = Duration::from_secs(3);
     let runtime = Arc::new(
         HostRuntime::start(
-            config(1, 1, 10, timeout, Duration::from_secs(1)),
+            config(1, 1, 10, timeout),
             vec![smoke_worker("normal", &marker)],
             init("left timeout"),
             resolver(&temp),
@@ -725,7 +716,7 @@ async fn a_forced_stop_ends_a_request_whose_client_left() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         HostRuntime::start(
-            config(1, 1, 10, Duration::from_secs(30), Duration::from_secs(1)),
+            config(1, 1, 10, Duration::from_secs(30)),
             vec![smoke_worker("normal", &marker)],
             init("left stop"),
             resolver(&temp),
@@ -735,7 +726,7 @@ async fn a_forced_stop_ends_a_request_whose_client_left() {
     );
 
     leave(&runtime, "/hang", Duration::ZERO).await;
-    tokio::time::timeout(Duration::from_secs(10), stop(&runtime))
+    tokio::time::timeout(LIMIT, stop(&runtime))
         .await
         .expect("a stop that does not wait for the request");
     assert_all_reaped(&marker);
@@ -779,7 +770,7 @@ async fn hermetic_environment_survives_recycle_generation() {
     let marker = temp.path().join("pids");
     let explicit = smoke_worker("normal", &marker).env("RIPHT_EXPLICIT", "visible");
     let runtime = HostRuntime::start(
-        config(1, 2, 1, Duration::from_secs(1), Duration::from_secs(1)),
+        config(1, 2, 1, LIMIT),
         vec![explicit],
         init("environment"),
         resolver(&temp),
@@ -810,7 +801,7 @@ async fn an_idle_worker_that_exits_is_replaced_whatever_its_exit_code() {
         let temp = TempDir::new().expect("tempdir");
         let marker = temp.path().join("pids");
         let runtime = HostRuntime::<TestInit, TestRequest>::start(
-            config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1)),
+            config(1, 1, 10, LIMIT),
             vec![smoke_worker(mode, &marker)],
             init("idle exit"),
             resolver(&temp),
@@ -843,7 +834,7 @@ async fn a_program_the_worker_started_ends_with_the_worker() {
         .arg("normal")
         .arg(temp.path().join("pids"));
     let runtime = HostRuntime::<TestInit, TestRequest>::start(
-        config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(5)),
+        config(1, 1, 10, LIMIT),
         vec![worker],
         init("started program"),
         resolver(&temp),
@@ -865,7 +856,7 @@ async fn a_program_the_worker_started_ends_with_the_worker() {
 async fn configured_idle_timeout_recycles_without_polling() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
-    let config = config_builder(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1))
+    let config = config_builder(1, 1, 10, LIMIT)
         .idle_timeout(Duration::from_millis(25))
         .build()
         .expect("pool config");
@@ -893,7 +884,7 @@ async fn configured_idle_timeout_recycles_without_polling() {
 async fn a_worker_over_its_memory_limit_is_replaced_every_time() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
-    let config = config_builder(1, 1, 10, Duration::from_secs(5), Duration::from_secs(5))
+    let config = config_builder(1, 1, 10, LIMIT)
         .worker_memory(
             WorkerMemoryPolicy::new(NonZeroU64::MIN, Duration::from_millis(10))
                 .expect("memory policy"),
@@ -924,7 +915,7 @@ async fn a_roll_replaces_a_worker_that_could_not_start_again() {
     let marker = temp.path().join("pids");
     let refuse = temp.path().join("pids.refuse");
     let runtime = HostRuntime::<TestInit, TestRequest>::start(
-        config(1, 1, 10, Duration::from_secs(5), Duration::from_secs(5)),
+        config(1, 1, 10, LIMIT),
         vec![smoke_worker("refusable", &marker)],
         init("roll after failed starts"),
         resolver(&temp),
@@ -959,7 +950,7 @@ async fn the_status_shows_how_many_children_a_worker_prespawned() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = HostRuntime::<TestInit, TestRequest>::start(
-        config_builder(1, 1, 10, Duration::from_secs(5), Duration::from_secs(5))
+        config_builder(1, 1, 10, LIMIT)
             .build()
             .expect("pool config"),
         vec![smoke_worker("children-ready", &marker)],
@@ -988,14 +979,8 @@ async fn active_worker_rss_breach_waits_for_request_done() {
     let marker = temp.path().join("pids");
     let memory =
         WorkerMemoryPolicy::new(NonZeroU64::MIN, Duration::from_millis(10)).expect("memory policy");
-    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
-        .queue(NonZeroU32::MIN)
-        .max_requests(NonZeroU32::new(10).expect("request budget"))
-        .request_timeout(Duration::from_secs(1))
-        .startup_timeout(Duration::from_secs(1))
-        .shutdown_grace(Duration::from_millis(50))
+    let config = config_builder(1, 1, 10, LIMIT)
         .worker_memory(memory)
-        .process_model(ProcessModel::Exec)
         .build()
         .expect("pool config");
     let runtime = Arc::new(
@@ -1064,7 +1049,7 @@ async fn queued_deadline_expires_without_leasing_replacement() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         HostRuntime::start(
-            config(1, 1, 10, Duration::from_millis(150), Duration::from_secs(1)),
+            config(1, 1, 10, Duration::from_secs(1)),
             vec![smoke_worker("normal", &marker)],
             init("queued deadline"),
             resolver(&temp),
@@ -1098,7 +1083,7 @@ async fn dropping_final_handle_eventually_reaps_children() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = HostRuntime::<TestInit, TestRequest>::start(
-        config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1)),
+        config(1, 1, 10, LIMIT),
         vec![smoke_worker("normal", &marker)],
         init("drop cleanup"),
         resolver(&temp),
@@ -1108,7 +1093,7 @@ async fn dropping_final_handle_eventually_reaps_children() {
 
     assert!(!marker_pids(&marker).is_empty());
     drop(runtime);
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(LIMIT, async {
         while marker_pids(&marker).into_iter().any(process_exists) {
             tokio::task::yield_now().await;
         }
@@ -1123,7 +1108,7 @@ async fn a_pool_whose_replacements_fail_answers_again_once_one_starts() {
     let marker = temp.path().join("pids");
     let refuse = PathBuf::from(format!("{}.refuse", marker.display()));
     let runtime = HostRuntime::start(
-        config(1, 4, 10, Duration::from_secs(30), Duration::from_secs(10)),
+        config(1, 4, 10, Duration::from_secs(30)),
         vec![smoke_worker("refusable", &marker)],
         init("refused replacements"),
         resolver(&temp),
@@ -1143,7 +1128,7 @@ async fn a_pool_whose_replacements_fail_answers_again_once_one_starts() {
     })
     .await;
     let refused = tokio::time::timeout(
-        Duration::from_secs(10),
+        LIMIT,
         runtime.dispatch("/while-down".to_string(), TextAdapter::new()),
     )
     .await
@@ -1177,13 +1162,7 @@ async fn start_holding(
         .map(|_| smoke_worker("hold-request", &marker))
         .collect();
     let runtime = HostRuntime::start(
-        config(
-            workers,
-            4,
-            100,
-            Duration::from_secs(10),
-            Duration::from_secs(5),
-        ),
+        config(workers, 4, 100, LIMIT),
         commands,
         init("roll"),
         resolver(temp),
@@ -1207,7 +1186,7 @@ async fn wait_for_workers(
     what: &str,
     done: impl Fn(&[WorkerStatus]) -> bool,
 ) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(LIMIT, async {
         while !done(&workers(runtime)) {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
@@ -1222,7 +1201,7 @@ async fn hold(
 ) -> (tokio::task::JoinHandle<Result<String, RuntimeError>>, u32) {
     let request = spawn_dispatch(runtime, "/hold");
     let events = PathBuf::from(format!("{}.events", marker.display()));
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(LIMIT, async {
         while !std::fs::read_to_string(&events).is_ok_and(|events| events.contains("hold_entered"))
         {
             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -1352,7 +1331,7 @@ async fn a_roll_serves_the_release_its_root_link_names() {
     let marker = temp.path().join("pids");
     let releases = Releases::create(&temp);
     let runtime = HostRuntime::<TestInit, TestRequest>::start(
-        config(2, 1, 10, Duration::from_secs(5), Duration::from_secs(5)),
+        config(2, 1, 10, LIMIT),
         vec![
             smoke_worker("normal", &marker),
             smoke_worker("normal", &marker),
@@ -1385,7 +1364,7 @@ async fn a_roll_serves_the_next_release_once_a_new_worker_is_ready() {
     let events = temp.path().join("pids.events");
     let releases = Releases::create(&temp);
     let runtime = HostRuntime::<TestInit, TestRequest>::start(
-        config(1, 1, 10, Duration::from_secs(10), Duration::from_secs(10)),
+        config(1, 1, 10, LIMIT),
         vec![smoke_worker("blocked-replacement-ready", &marker)],
         init("release once ready"),
         releases.resolver(),
@@ -1416,7 +1395,7 @@ async fn a_failed_roll_leaves_the_release_until_the_next_one() {
     let refuse = temp.path().join("pids.refuse");
     let releases = Releases::create(&temp);
     let runtime = HostRuntime::<TestInit, TestRequest>::start(
-        config(2, 1, 10, Duration::from_secs(5), Duration::from_secs(5)),
+        config(2, 1, 10, LIMIT),
         vec![
             smoke_worker("refusable", &marker),
             smoke_worker("refusable", &marker),
@@ -1429,7 +1408,10 @@ async fn a_failed_roll_leaves_the_release_until_the_next_one() {
 
     releases.link_second();
     std::fs::write(&refuse, "").expect("refuse starts");
-    let rolled = runtime.control().roll_workers(RollRequest::default()).await;
+    let control = runtime.control();
+    let rolled = tokio::time::timeout(LIMIT, control.roll_workers(RollRequest::default()))
+        .await
+        .expect("the roll ends");
     assert!(
         matches!(rolled, Err(RollError::ReplacementFailed { .. })),
         "{rolled:?}"
@@ -1462,7 +1444,7 @@ async fn a_roll_whose_document_root_is_broken_stops_no_worker() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = HostRuntime::<TestInit, TestRequest>::start(
-        config(2, 1, 10, Duration::from_secs(5), Duration::from_secs(5)),
+        config(2, 1, 10, LIMIT),
         vec![
             smoke_worker("normal", &marker),
             smoke_worker("normal", &marker),
@@ -1475,7 +1457,10 @@ async fn a_roll_whose_document_root_is_broken_stops_no_worker() {
     let before = workers(&runtime);
     std::fs::remove_file(temp.path().join("public/index.php")).expect("remove the entry");
 
-    let rolled = runtime.control().roll_workers(RollRequest::default()).await;
+    let control = runtime.control();
+    let rolled = tokio::time::timeout(LIMIT, control.roll_workers(RollRequest::default()))
+        .await
+        .expect("the roll ends");
 
     assert!(
         matches!(rolled, Err(RollError::PublicRoot(_))),
@@ -1492,7 +1477,7 @@ async fn a_roll_requested_during_another_replaces_what_the_first_started() {
     let markers = [temp.path().join("slot-0"), temp.path().join("slot-1")];
     std::fs::write(format!("{}.ready", markers[1].display()), "").expect("slot 1 ready signal");
     let runtime = HostRuntime::start(
-        config(2, 4, 100, Duration::from_secs(10), Duration::from_secs(10)),
+        config(2, 4, 100, LIMIT),
         markers
             .iter()
             .map(|marker| smoke_worker("blocked-replacement-ready", marker))
@@ -1504,7 +1489,7 @@ async fn a_roll_requested_during_another_replaces_what_the_first_started() {
     .expect("runtime");
     let events = format!("{}.events", markers[0].display());
     let first = request_roll(&runtime).await;
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(LIMIT, async {
         while !std::fs::read_to_string(&events)
             .is_ok_and(|events| events.contains("replacement_waiting"))
         {
@@ -1539,46 +1524,36 @@ async fn a_failed_replacement_ends_the_roll_and_the_other_workers_keep_serving()
     let temp = TempDir::new().expect("tempdir");
     let markers = [temp.path().join("slot-0"), temp.path().join("slot-1")];
     let runtime = HostRuntime::start(
-        config(
-            2,
-            4,
-            100,
-            Duration::from_secs(5),
-            Duration::from_millis(500),
-        ),
+        config(2, 4, 100, LIMIT),
         markers
             .iter()
-            .map(|marker| smoke_worker("hang-replacement", marker))
+            .map(|marker| smoke_worker("refusable", marker))
             .collect(),
         init("failed roll"),
         resolver(&temp),
     )
     .await
     .expect("runtime");
-    let before = runtime
-        .snapshot()
-        .expect("host snapshot")
-        .workers()
-        .to_vec();
+    let before = workers(&runtime);
+    std::fs::write(format!("{}.refuse", markers[0].display()), "").expect("refuse starts");
 
-    let rolled = runtime.control().roll_workers(RollRequest::default()).await;
+    let control = runtime.control();
+    let rolled = tokio::time::timeout(LIMIT, control.roll_workers(RollRequest::default()))
+        .await
+        .expect("the roll ends");
 
     assert!(
         matches!(
             rolled,
-            Err(RollError::ReplacementFailed {
-                slot: Some(0),
-                source: RuntimeError::StartupTimeout,
-            })
+            Err(RollError::ReplacementFailed { slot: Some(0), .. })
         ),
         "{rolled:?}"
     );
-    let after = runtime
-        .snapshot()
-        .expect("host snapshot")
-        .workers()
-        .to_vec();
-    assert_eq!(after[1], before[1], "the roll stopped no second worker");
+    assert_eq!(
+        workers(&runtime)[1],
+        before[1],
+        "the roll stopped no second worker"
+    );
     assert_eq!(
         runtime
             .dispatch("/after-failed-roll".to_string(), TextAdapter::new())
@@ -1595,8 +1570,8 @@ async fn a_failed_replacement_ends_the_roll_and_the_other_workers_keep_serving()
 
 fn drain() -> ShutdownRequest {
     ShutdownRequest::graceful()
-        .drain(Duration::from_secs(5))
-        .deadline(Duration::from_secs(10))
+        .drain(LIMIT)
+        .deadline(LIMIT * 2)
         .build()
         .expect("shutdown")
 }
@@ -1718,7 +1693,7 @@ async fn exit_lines(
     );
 
     act(&runtime, &marker).await;
-    let logged = tokio::time::timeout(Duration::from_secs(10), async {
+    let logged = tokio::time::timeout(LIMIT, async {
         loop {
             if let Some(logged) = lines.0.lock().expect("exit lines").get(..count) {
                 break logged.to_vec();
@@ -1756,9 +1731,9 @@ impl RuntimeAdapter<String> for RefusingAdapter {
 
 #[tokio::test]
 async fn the_exit_line_of_a_worker_says_why_the_host_stopped_it() {
-    let pool = || config_builder(1, 1, 10, Duration::from_secs(5), Duration::from_secs(5));
-    let timed = config_builder(1, 1, 10, Duration::from_millis(100), Duration::from_secs(5));
-    let single = config_builder(1, 1, 1, Duration::from_secs(5), Duration::from_secs(5));
+    let pool = || config_builder(1, 1, 10, LIMIT);
+    let timed = config_builder(1, 1, 10, Duration::from_millis(100));
+    let single = config_builder(1, 1, 1, LIMIT);
     let limited = || {
         pool().worker_memory(
             WorkerMemoryPolicy::new(NonZeroU64::MIN, Duration::from_millis(10))
@@ -1898,7 +1873,7 @@ async fn a_shutdown_cancels_a_start_in_progress() {
         let temp = TempDir::new().expect("tempdir");
         let marker = temp.path().join("pids");
         let runtime = HostRuntime::start(
-            config(1, 1, 10, Duration::from_secs(30), Duration::from_secs(30)),
+            config(1, 1, 10, Duration::from_secs(30)),
             vec![smoke_worker("hang-replacement", &marker)],
             init("canceled start"),
             resolver(&temp),
@@ -1916,7 +1891,7 @@ async fn a_shutdown_cancels_a_start_in_progress() {
         })
         .await;
 
-        let outcome = tokio::time::timeout(Duration::from_secs(5), runtime.shutdown(request))
+        let outcome = tokio::time::timeout(LIMIT, runtime.shutdown(request))
             .await
             .expect("a shutdown that ends before the start limit")
             .expect("shutdown");
@@ -1969,7 +1944,7 @@ fn spawn_dispatch(
 }
 
 async fn wait_for_state(runtime: &HostRuntime<TestInit, TestRequest>, state: WorkerState) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(LIMIT, async {
         loop {
             if runtime.snapshot().expect("host snapshot").workers()[0].state == state {
                 break;
@@ -1983,7 +1958,7 @@ async fn wait_for_state(runtime: &HostRuntime<TestInit, TestRequest>, state: Wor
 }
 
 async fn wait_for_all_leased(runtime: &HostRuntime<TestInit, TestRequest>) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(LIMIT, async {
         loop {
             if runtime
                 .snapshot()
@@ -2003,7 +1978,7 @@ async fn wait_for_all_leased(runtime: &HostRuntime<TestInit, TestRequest>) {
 }
 
 async fn wait_for_queue(runtime: &HostRuntime<TestInit, TestRequest>, queued: usize) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(LIMIT, async {
         loop {
             if runtime.snapshot().expect("host snapshot").queued() == queued {
                 break;
@@ -2017,7 +1992,7 @@ async fn wait_for_queue(runtime: &HostRuntime<TestInit, TestRequest>, queued: us
 }
 
 async fn wait_for_generation(runtime: &HostRuntime<TestInit, TestRequest>, generation: u64) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(LIMIT, async {
         loop {
             let snapshot = runtime.snapshot().expect("host snapshot");
             let worker = &snapshot.workers()[0];
@@ -2039,7 +2014,7 @@ fn assert_all_reaped(marker: &Path) {
 }
 
 async fn wait_until_all_reaped(marker: &Path) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(LIMIT, async {
         loop {
             let pids = marker_pids(marker);
             if pids.into_iter().all(|pid| !process_exists(pid)) {

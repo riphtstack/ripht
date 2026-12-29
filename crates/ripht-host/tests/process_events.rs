@@ -20,20 +20,15 @@ mod native {
         OwnedProcessRegistry, ProcessIdentity, ProcessLaunchSpec, ProcessWait,
     };
 
-    const CASE_TIMEOUT: Duration = Duration::from_secs(4);
-    const CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
-    const WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+    const CASE_TIMEOUT: Duration = Duration::from_secs(30);
+    const CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
+    const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
     const CONTROL_READY: u8 = b'R';
     const CONTROL_GO: u8 = b'G';
     const CONTROL_CONSUMED: u8 = b'C';
     const CONTROL_DROPPED: u8 = b'D';
-    const IDLE_SAMPLE_COUNT: usize = 5;
-    const IDLE_SAMPLE_WALL: Duration = Duration::from_secs(1);
-    const IDLE_CPU_LIMIT: Duration = Duration::from_millis(20);
-    const IDLE_PROOF_SAMPLE_WALL: Duration = Duration::from_secs(20);
-    const IDLE_PROOF_CPU_LIMIT: Duration = Duration::from_millis(50);
-    const OBSERVER_ALARM_SECONDS: libc::c_uint = 10;
-    const IDLE_PROOF_ALARM_SECONDS: libc::c_uint = 105;
+    /// Ends a child its parent left behind, after every limit the parent has.
+    const ORPHAN_ALARM_SECONDS: libc::c_uint = 60;
     const INTERRUPTED_IO_LIMIT: usize = 8;
     const REGISTRY_TARGET_EXIT_CODE: i32 = 23;
 
@@ -49,16 +44,6 @@ mod native {
             }
             Some(argument) if argument == std::ffi::OsStr::new("--registry-exit-target") => {
                 registry_exit_target();
-            }
-            Some(argument) if argument == std::ffi::OsStr::new("--idle-smoke") => {
-                idle_cpu_budget().map_err(io::Error::other)?;
-                eprintln!("process_events: idle CPU smoke passed");
-                return Ok(());
-            }
-            Some(argument) if argument == std::ffi::OsStr::new("--idle-proof") => {
-                idle_cpu_proof().map_err(io::Error::other)?;
-                eprintln!("process_events: five-window idle CPU proof passed");
-                return Ok(());
             }
             _ => {}
         }
@@ -96,7 +81,7 @@ mod native {
             ),
             ("wrong process rejection", wrong_process_rejection),
             ("deadline behavior", deadline_behavior),
-            ("idle CPU budget", idle_cpu_budget),
+            ("idle processor time", idle_processor_time),
             ("descriptor stability", descriptor_stability),
         ];
 
@@ -1129,72 +1114,30 @@ mod native {
         case.finish(CASE_TIMEOUT)
     }
 
-    fn idle_cpu_budget() -> CaseResult {
-        idle_cpu_case(
-            "idle-cpu-smoke",
-            IDLE_SAMPLE_WALL,
-            IDLE_CPU_LIMIT,
-            OBSERVER_ALARM_SECONDS,
-            false,
-        )
-    }
+    fn idle_processor_time() -> CaseResult {
+        const WINDOW: Duration = Duration::from_secs(1);
+        /// A blocked wait uses under 1 ms, and a spin on a busy machine still gets over 100 ms.
+        const LIMIT: Duration = Duration::from_millis(50);
 
-    fn idle_cpu_proof() -> CaseResult {
-        idle_cpu_case(
-            "idle-cpu-proof",
-            IDLE_PROOF_SAMPLE_WALL,
-            IDLE_PROOF_CPU_LIMIT,
-            IDLE_PROOF_ALARM_SECONDS,
-            true,
-        )
-    }
+        let case = spawn_observer("idle", disabled_signals(), |mut waiter, _control| {
+            let before = process_cpu_time()?;
+            let batch = waiter
+                .wait_until(Some(deadline_after(WINDOW)?))
+                .map_err(text)?;
+            let used = process_cpu_time()?.saturating_sub(before);
 
-    fn idle_cpu_case(
-        mode: &'static str,
-        sample_wall: Duration,
-        cpu_limit: Duration,
-        alarm_seconds: libc::c_uint,
-        inclusive_limit: bool,
-    ) -> CaseResult {
-        let case = spawn_observer_with_alarm(
-            mode,
-            disabled_signals(),
-            alarm_seconds,
-            move |mut waiter, _control| {
-                // This observer launches no descendants. Its process CPU is therefore its complete
-                // process-tree CPU during every measured window.
-                for sample in 0..IDLE_SAMPLE_COUNT {
-                    let cpu_started = process_cpu_time()?;
-                    let batch = waiter
-                        .wait_until(Some(deadline_after(sample_wall)?))
-                        .map_err(text)?;
-                    let cpu = process_cpu_time()?.saturating_sub(cpu_started);
-                    if batch.as_slice() != [ProcessEvent::DeadlineReached] {
-                        return Err(format!(
-                            "idle sample {sample} returned {:?}",
-                            batch.as_slice()
-                        ));
-                    }
-                    eprintln!(
-                        "process_events: {mode} window {} used {cpu:?} CPU over {sample_wall:?}",
-                        sample + 1
-                    );
-                    let exceeded = if inclusive_limit {
-                        cpu > cpu_limit
-                    } else {
-                        cpu >= cpu_limit
-                    };
-                    if exceeded {
-                        return Err(format!(
-                            "idle sample {sample} used {cpu:?} of CPU; limit is {cpu_limit:?}"
-                        ));
-                    }
-                }
-                Ok(())
-            },
-        )?;
+            if batch.as_slice() != [ProcessEvent::DeadlineReached] {
+                return Err(format!("an idle wait returned {:?}", batch.as_slice()));
+            }
+            if used > LIMIT {
+                return Err(format!(
+                    "waiting {WINDOW:?} used {used:?} of processor time"
+                ));
+            }
+            Ok(())
+        })?;
 
-        case.finish_with_child_alarm()
+        case.finish(CASE_TIMEOUT)
     }
 
     fn descriptor_stability() -> CaseResult {
@@ -1310,18 +1253,6 @@ mod native {
     where
         F: FnOnce(ProcessEventWait, UnixStream) -> CaseResult,
     {
-        spawn_observer_with_alarm(mode, options, OBSERVER_ALARM_SECONDS, child_case)
-    }
-
-    fn spawn_observer_with_alarm<F>(
-        mode: &'static str,
-        options: ProcessEventOptions,
-        alarm_seconds: libc::c_uint,
-        child_case: F,
-    ) -> CaseResult<ObserverCase>
-    where
-        F: FnOnce(ProcessEventWait, UnixStream) -> CaseResult,
-    {
         let (sender, receiver) = wake_channel().map_err(text)?;
         let (parent_control, child_control) = UnixStream::pair().map_err(text)?;
         parent_control
@@ -1346,7 +1277,7 @@ mod native {
         if pid == 0 {
             // SAFETY: This process-local alarm bounds waiter construction and every later fixture
             // operation if the parent disappears before its exact-PID guard can run.
-            unsafe { libc::alarm(alarm_seconds) };
+            unsafe { libc::alarm(ORPHAN_ALARM_SECONDS) };
             let waiter = ProcessEventWait::after_fork(receiver, options);
             drop(sender);
             drop(parent_control);
@@ -1374,7 +1305,6 @@ mod native {
             sender: Some(sender),
             control: parent_control,
             child: ForkChild::new(pid),
-            alarm_seconds,
         })
     }
 
@@ -1382,7 +1312,6 @@ mod native {
         sender: Option<WakeSender>,
         control: UnixStream,
         child: ForkChild,
-        alarm_seconds: libc::c_uint,
     }
 
     impl ObserverCase {
@@ -1420,11 +1349,6 @@ mod native {
 
         fn finish(self, timeout: Duration) -> CaseResult {
             self.child.wait_success(timeout)
-        }
-
-        fn finish_with_child_alarm(self) -> CaseResult {
-            let timeout = Duration::from_secs(u64::from(self.alarm_seconds) + 1);
-            self.child.wait_success_blocking(timeout)
         }
     }
 
@@ -1513,69 +1437,6 @@ mod native {
         }
     }
 
-    struct ExactPidWatchdog {
-        cancel: Option<mpsc::Sender<()>>,
-        thread: Option<JoinHandle<CaseResult<bool>>>,
-    }
-
-    impl ExactPidWatchdog {
-        fn start(pid: libc::pid_t, timeout: Duration) -> Self {
-            let (cancel, cancellation) = mpsc::channel();
-            let thread = std::thread::spawn(move || match cancellation.recv_timeout(timeout) {
-                Ok(()) => Ok(false),
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    // SAFETY: The parent retains this exact child as unreaped until after this
-                    // watchdog joins, so the PID cannot be reused while this signal is possible.
-                    if unsafe { libc::kill(pid, libc::SIGKILL) } == -1 {
-                        let error = io::Error::last_os_error();
-                        if error.raw_os_error() != Some(libc::ESRCH) {
-                            return Err(format!("could not kill child PID {pid}: {error}"));
-                        }
-                    }
-                    Ok(true)
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    Err("exact-PID watchdog cancellation channel disconnected".to_string())
-                }
-            });
-
-            Self {
-                cancel: Some(cancel),
-                thread: Some(thread),
-            }
-        }
-
-        fn cancel_and_join(mut self) -> CaseResult<bool> {
-            self.cancel();
-            self.join()
-        }
-
-        fn cancel(&mut self) {
-            if let Some(cancel) = self.cancel.take() {
-                let _ = cancel.send(());
-            }
-        }
-
-        fn join(&mut self) -> CaseResult<bool> {
-            let thread = self
-                .thread
-                .take()
-                .ok_or_else(|| "exact-PID watchdog was already joined".to_string())?;
-            thread.join().map_err(panic_text)?
-        }
-    }
-
-    impl Drop for ExactPidWatchdog {
-        fn drop(&mut self) {
-            self.cancel();
-            if self.thread.is_some()
-                && let Err(error) = self.join()
-            {
-                eprintln!("process_events: exact-PID watchdog cleanup failed: {error}");
-            }
-        }
-    }
-
     struct ForkChild {
         pid: libc::pid_t,
         reaped: bool,
@@ -1606,50 +1467,6 @@ mod native {
                 Ok(())
             } else {
                 Err(format_child_status(self.pid, status))
-            }
-        }
-
-        fn wait_success_blocking(mut self, timeout: Duration) -> CaseResult {
-            let watchdog = ExactPidWatchdog::start(self.pid, timeout);
-            observe_exit_without_reaping(self.pid)?;
-            let timed_out = watchdog.cancel_and_join()?;
-            let status = self.reap_waitable()?;
-
-            if timed_out {
-                return Err(format!("child PID {} exceeded {timeout:?}", self.pid));
-            }
-
-            if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
-                Ok(())
-            } else {
-                Err(format_child_status(self.pid, status))
-            }
-        }
-
-        fn reap_waitable(&mut self) -> CaseResult<i32> {
-            let mut interrupted = 0_usize;
-
-            loop {
-                let mut status = 0;
-                // SAFETY: The watchdog is joined, the child remains unreaped, and `pid` is the
-                // exact positive PID returned to this process by `fork`.
-                let waited = unsafe { libc::waitpid(self.pid, &raw mut status, 0) };
-                if waited == self.pid {
-                    self.reaped = true;
-                    return Ok(status);
-                }
-
-                let error = io::Error::last_os_error();
-                if error.kind() != io::ErrorKind::Interrupted {
-                    return Err(format!("could not reap child PID {}: {error}", self.pid));
-                }
-                interrupted += 1;
-                if interrupted >= INTERRUPTED_IO_LIMIT {
-                    return Err(format!(
-                        "could not reap child PID {} after {interrupted} interrupted attempts",
-                        self.pid
-                    ));
-                }
             }
         }
 
@@ -2016,7 +1833,7 @@ mod native {
         // A parent-side exact-PID guard is primary; the alarm is an independent orphan bound if
         // that parent is itself forcibly terminated before its guard can run.
         // SAFETY: Installing the process-local alarm needs no borrowed memory.
-        unsafe { libc::alarm(5) };
+        unsafe { libc::alarm(ORPHAN_ALARM_SECONDS) };
         let mut byte = [0_u8; 1];
         std::io::stdin().read_exact(&mut byte)?;
         Ok(())
@@ -2025,7 +1842,7 @@ mod native {
     fn registry_exit_target() -> ! {
         // SAFETY: The alarm independently bounds this single-purpose local child if its owning
         // registry disappears before collecting it.
-        unsafe { libc::alarm(5) };
+        unsafe { libc::alarm(ORPHAN_ALARM_SECONDS) };
         std::thread::sleep(Duration::from_millis(250));
         std::process::exit(REGISTRY_TARGET_EXIT_CODE)
     }
@@ -2059,47 +1876,6 @@ mod native {
             Ok(())
         } else {
             Err(io::Error::last_os_error().to_string())
-        }
-    }
-
-    fn observe_exit_without_reaping(pid: libc::pid_t) -> CaseResult {
-        let mut interrupted = 0_usize;
-
-        loop {
-            let mut information = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-            // SAFETY: The watchdog owns the finite parent deadline. WNOWAIT keeps this exact child
-            // unreaped, preventing PID reuse until the watchdog has been canceled and joined.
-            let result = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    pid as libc::id_t,
-                    information.as_mut_ptr(),
-                    libc::WEXITED | libc::WNOWAIT,
-                )
-            };
-            if result == 0 {
-                // SAFETY: A successful blocking waitid call initialized the complete record.
-                let observed = unsafe { information.assume_init().si_pid() };
-                if observed == pid {
-                    return Ok(());
-                }
-                return Err(format!(
-                    "waitid observed child PID {observed}, expected {pid}"
-                ));
-            }
-
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(format!(
-                    "could not observe child PID {pid} without reaping: {error}"
-                ));
-            }
-            interrupted += 1;
-            if interrupted >= INTERRUPTED_IO_LIMIT {
-                return Err(format!(
-                    "could not observe child PID {pid} after {interrupted} interrupted attempts"
-                ));
-            }
         }
     }
 

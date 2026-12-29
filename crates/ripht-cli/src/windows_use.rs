@@ -51,11 +51,7 @@ pub(crate) fn select(
         )));
     }
     let (config, store_root) = if args.global {
-        let root = global_build_store_path()
-            .and_then(|store| {
-                store.ok_or_else(|| io::Error::other("Cannot find your home directory."))
-            })
-            .map_err(|error| failed(home_problem(&error)))?;
+        let root = global_build_store_path().map_err(|error| failed(home_problem(&error)))?;
         (None, root)
     } else {
         let mut overrides = ConfigOverrides::default();
@@ -65,6 +61,11 @@ pub(crate) fn select(
         let root = build_store_path(&config).map_err(|error| failed(home_problem(&error)))?;
         (Some(config), root)
     };
+    let project = config.as_ref().and_then(project_file);
+    if project.is_some() {
+        // The lock on the project's settings is in the home directory.
+        ripht_home().map_err(|error| failed(home_problem(&error)))?;
+    }
     let store = PrefixStore::open(&store_root, ensure_linkable).map_err(|error| {
         failed(Problem::io(
             CliProblemCode::BuildStoreUnavailable,
@@ -78,7 +79,7 @@ pub(crate) fn select(
     let command = UseCommand {
         json,
         store,
-        project: config.as_ref().and_then(project_file),
+        project,
         config,
     };
     match args.name {
@@ -218,10 +219,7 @@ impl UseCommand {
             self.problem(Some(ProblemPhase::Download), problem)
         };
         let home = ripht_home()
-            .and_then(|home| {
-                home.ok_or_else(|| io::Error::other("Set RIPHT_HOME to a writable directory."))
-            })
-            .map_err(fail)?;
+            .map_err(|error| self.problem(Some(ProblemPhase::Config), home_problem(&error)))?;
         let settings = ReleaseSettings::read(&home).map_err(fail)?;
         self.announce(&format!(
             "Looking for PHP {requested} in Ripht {RELEASE_TAG}…"

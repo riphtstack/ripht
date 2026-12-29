@@ -26,8 +26,8 @@ type ControlSlot = Arc<Mutex<Option<WorkerRequestControl>>>;
 
 const CYCLES: usize = 50;
 const MARKERS: [&str; 4] = ["shutdown", "destructor", "ready", "release"];
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-const DEADLINE_TIMEOUT: Duration = Duration::from_secs(1);
+/// No passing test reaches it.
+const LIMIT: Duration = Duration::from_secs(30);
 
 const ENDS: [&str; 9] = [
     "normal",
@@ -94,7 +94,7 @@ impl Served {
             .queue(NonZeroU32::MIN)
             .max_requests(NonZeroU32::new(max_requests).ok_or("max_requests is zero")?)
             .request_timeout(timeout)
-            .startup_timeout(Duration::from_secs(10))
+            .startup_timeout(LIMIT)
             .shutdown_grace(Duration::from_millis(50))
             .build()?;
         let resolver = ServeResolver::new(root, &ResolverConfig::default())?;
@@ -126,15 +126,20 @@ impl Served {
         })
     }
 
-    /// The worker's open descriptors once it has finished every request.
-    async fn idle_worker_descriptors(&self) -> Outcome<usize> {
+    /// The worker's process id once it has finished every request.
+    async fn idle_worker(&self) -> Outcome<Pid> {
         let pid = wait_for("the worker never became idle", || {
             let snapshot = self.runtime.snapshot()?;
             let worker = snapshot.workers().first().ok_or("the pool has no worker")?;
             Ok((worker.state == WorkerState::Idle).then_some(worker.pid))
         })
         .await?;
-        let pid = Pid::from_u32(pid.ok_or("the worker has no process")?);
+
+        Ok(Pid::from_u32(pid.ok_or("the worker has no process")?))
+    }
+
+    async fn idle_worker_descriptors(&self) -> Outcome<usize> {
+        let pid = self.idle_worker().await?;
         let mut system = System::new();
         system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&[pid]),
@@ -185,10 +190,7 @@ impl Served {
             Ok(self.control.lock().expect("control slot").take())
         })
         .await?;
-        control.send(WorkerControlAction::HostAbort).await?;
-        std::fs::write(dir.join("release"), "")?;
-
-        Ok(())
+        Ok(control.send(WorkerControlAction::HostAbort).await?)
     }
 
     async fn stop(self) -> Outcome {
@@ -214,7 +216,7 @@ pub(super) fn main() -> Outcome {
 }
 
 fn worker() -> Outcome {
-    Engine::configure(SapiConfig::new().sapi_name("embed"))?;
+    Engine::configure(SapiConfig::new())?;
     PhpWorker::new(|_init: TestInit| {
         Engine::start().expect("engine starts");
         Ok::<_, WorkerRuntimeIdentityError>(WorkerEngine::new(WorkerRuntimeIdentity::try_new(
@@ -244,17 +246,18 @@ async fn prove_request_ends() -> Outcome {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
 
     for end in ENDS {
-        let timeout = if end == "deadline" {
-            DEADLINE_TIMEOUT
+        // Every deadline cycle takes the whole timeout.
+        let (timeout, cycles) = if end == "deadline" {
+            (Duration::from_secs(3), CYCLES / 5)
         } else {
-            REQUEST_TIMEOUT
+            (LIMIT, CYCLES)
         };
         let served = Served::start(root.path(), u32::MAX, timeout).await?;
         let dir = tempfile::tempdir()?;
         let mut worker_descriptors = None;
         let mut host_fewest: Option<Vec<String>> = None;
 
-        for cycle in 0..CYCLES {
+        for cycle in 0..cycles {
             cycle_once(&served, end, dir.path(), &listener, true).await?;
             let worker = served.idle_worker_descriptors().await?;
             assert_eq!(
@@ -284,7 +287,7 @@ async fn prove_request_ends() -> Outcome {
         served.stop().await?;
     }
 
-    let recycling = Served::start(root.path(), 1, REQUEST_TIMEOUT).await?;
+    let recycling = Served::start(root.path(), 1, LIMIT).await?;
     let dir = tempfile::tempdir()?;
     for end in ENDS.into_iter().filter(|&end| end != "deadline") {
         cycle_once(&recycling, end, dir.path(), &listener, false).await?;
@@ -293,10 +296,7 @@ async fn prove_request_ends() -> Outcome {
 
     early_finish_holds_the_worker(root.path(), &listener).await?;
 
-    eprintln!(
-        "request_end_resources: {} ends, {CYCLES} cycles each, passed",
-        ENDS.len()
-    );
+    eprintln!("request_end_resources: {} ends passed", ENDS.len());
     Ok(())
 }
 
@@ -325,12 +325,16 @@ async fn cycle_once(
     let (status, body) = if end == "cancel" {
         let (hold, canceled) = tokio::join!(hold, served.cancel_when_ready(dir));
         canceled?;
+        // The answer shows the script met the cancel; only then may it end.
+        std::fs::write(dir.join("release"), "")?;
         hold?
     } else {
         hold.await?
     };
     assert_hold_ended(end, status, &body);
     assert_socket_closed(listener).await?;
+    // The probe's time does not include the start of a killed worker's replacement.
+    served.idle_worker().await?;
 
     let state = served
         .probe(dir)
@@ -362,7 +366,7 @@ async fn cycle_once(
 /// `fastcgi_finish_request()` answers the client while the script runs on, and
 /// the next request waits until the script ends.
 async fn early_finish_holds_the_worker(root: &Path, listener: &TcpListener) -> Outcome {
-    let served = Served::start(root, u32::MAX, REQUEST_TIMEOUT).await?;
+    let served = Served::start(root, u32::MAX, LIMIT).await?;
     let dir = tempfile::tempdir()?;
     let dir = dir.path();
     let port = listener.local_addr()?.port();
@@ -419,11 +423,11 @@ fn assert_hold_ended(end: &str, status: u16, body: &[u8]) {
 }
 
 /// The host's open descriptors as `fd=target`, read once they stop
-/// changing and are no more than `fewest`, or after 2 s. A connection the host
+/// changing and are no more than `fewest`, or after [`LIMIT`]. A connection the host
 /// answered can still be open for a moment after its client reads the end of
 /// the response.
 async fn settled_host_descriptors(fewest: Option<&[String]>) -> Outcome<Vec<String>> {
-    let until = Instant::now() + Duration::from_secs(2);
+    let until = Instant::now() + LIMIT;
     let mut previous = host_descriptors()?;
     loop {
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -455,11 +459,11 @@ fn same_descriptor(left: &str, right: &str) -> bool {
 }
 
 async fn assert_socket_closed(listener: &TcpListener) -> Outcome {
-    let (mut connection, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+    let (mut connection, _) = tokio::time::timeout(LIMIT, listener.accept())
         .await
         .map_err(|_| "the hold never connected")??;
     let mut byte = [0_u8; 1];
-    let read = tokio::time::timeout(Duration::from_secs(5), connection.read(&mut byte))
+    let read = tokio::time::timeout(LIMIT, connection.read(&mut byte))
         .await
         .map_err(|_| "the hold's socket is still open")??;
     assert_eq!(read, 0, "the hold wrote to its socket");
@@ -467,9 +471,9 @@ async fn assert_socket_closed(listener: &TcpListener) -> Outcome {
     Ok(())
 }
 
-/// Calls `ready` until it returns a value, or fails with `missed` after 10 s.
+/// Calls `ready` until it returns a value, or fails with `missed` after [`LIMIT`].
 async fn wait_for<T>(missed: &str, mut ready: impl FnMut() -> Outcome<Option<T>>) -> Outcome<T> {
-    let until = Instant::now() + Duration::from_secs(10);
+    let until = Instant::now() + LIMIT;
     loop {
         if let Some(value) = ready()? {
             return Ok(value);

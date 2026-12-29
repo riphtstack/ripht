@@ -15,6 +15,7 @@ use ripht::advanced::build::PhpRelease;
 use serde::Serialize;
 
 use super::Session;
+use crate::locations::{home_problem, ripht_home};
 use crate::problem::{CliProblemCode, Problem, ProblemPhase, Source};
 use crate::release::{RELEASE_TAG, Release, ReleaseSettings, RequestedPhp};
 use crate::unusable_build::use_here;
@@ -75,11 +76,8 @@ impl Session {
             };
             self.problem(Some(ProblemPhase::Download), problem)
         };
-        let home = crate::locations::ripht_home()
-            .and_then(|home| {
-                home.ok_or_else(|| io::Error::other("Set RIPHT_HOME to a writable directory."))
-            })
-            .map_err(fail)?;
+        let home = ripht_home()
+            .map_err(|error| self.problem(Some(ProblemPhase::Config), home_problem(&error)))?;
         let settings = ReleaseSettings::read(&home).map_err(fail)?;
         if !self.json {
             let _ = writeln!(
