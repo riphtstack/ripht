@@ -4,6 +4,17 @@
 
 ### Added
 
+- `[serve]` keys `connection_idle_timeout`, `max_connections`,
+  `request_body_limit`, `request_body_budget`, `request_body_timeout`,
+  `response_buffer_limit` and `response_buffer_budget`, and
+  `[serve.trusted_proxies]` with `networks` and `headers`. Each has a
+  `RIPHT_SERVE_*` variable and a `ConfigKey`.
+- `Config::limits` returns them as `ServeLimits`, and
+  `Config::trusted_proxy_networks` and `Config::trusted_proxy_headers` return
+  the proxies. `ConfigOverrides` has the same three as fields, and `parse_size`
+  and `parse_network` read a size and a network as `ripht.toml` does.
+- `ConfigError::TrustedProxiesIncomplete` (`config_trusted_proxies_incomplete`)
+  when only one of `networks` and `headers` is set.
 - `Config::unknown_variables` lists unrecognized `RIPHT_*` environment
   variables.
 - `ProjectRoot::declared` returns the project directory as it was given, with
@@ -29,10 +40,15 @@
 - **Breaking:** `Config::address()` returns `SocketAddr` instead of `&str` and
   accepts IP addresses or `localhost` with a port (other hostnames are
   refused).
+- **Breaking:** `Config::write_timeout()` -> `Config::limits().write_timeout`;
+  `ConfigOverrides::write_timeout` -> `ConfigOverrides::limits.write_timeout`.
 - **Breaking:** `ConfigError` variants add structured fields (`Directory.path`,
-  `UnknownKey.name`, `InvalidSection.name`, `DuplicateEnvironment.variable`,
-  `FrontControllerOutsidePublic.public_root`); values set in Rust code report
-  source `code`.
+  `UnknownKey.name`, `InvalidSection.name`, `InvalidValue.value`,
+  `DuplicateEnvironment.variable`, `FrontControllerOutsidePublic.public_root`);
+  values set in Rust code report source `code`.
+- `ConfigError::InvalidValue` shows the refused value, except a path, a PHP
+  build's name or a trace pattern. A file with several mistakes reports the
+  first one in it.
 - **Breaking:** `PsrRoot` replaces `Psr0Root` and `Psr4Root`;
   `EnvVarInputError::{InvalidDotenvName, InvalidDotenvValue}` replace
   `EnvVarInputError::InvalidFileEncoding`.
@@ -40,6 +56,9 @@
   directory named `composer.json`.
 - **Breaking:** `DiscoveryError::ResolveCurrentDirectory` holds the `io::Error`
   alone.
+- **Breaking:** The text of `DiscoveryError` and `EnvVarsBuildError` holds the
+  cause, and `source()` returns only a cause the text leaves out. A program that
+  prints the whole chain prints each cause once.
 - `ConfigError` messages write keys, directories and lines as plain text.
 - `Project::discover` takes a path of only spaces as a directory with that name.
   An empty path is the current directory.
@@ -97,6 +116,7 @@
 - `[php.ini]` errors never print array values or sensitive directive values
   (including in `Debug`).
 - Unclosed `${` sequences in `.env` files scan in linear time.
+- On Windows, errors show a path as `C:\app` instead of `\\?\C:\app`.
 
 ## [0.4.0-beta.13] - 2026-12-28
 

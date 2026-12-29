@@ -33,7 +33,9 @@ use ripht::config::{ConfigOverrides, PhpSelection};
 use ripht_runtime_manifest::{BuildId, BuildName};
 
 use crate::host::resolve_config;
-use crate::locations::{config_builder, served_store_path_if_available};
+use crate::locations::{
+    config_builder, home_problem, missing_home, served_store_path_if_available,
+};
 use crate::problem::CliProblemCode;
 use crate::unusable_build::{self, UnusableBuild};
 use crate::{Cli, CommandKind, Problem, run};
@@ -173,7 +175,7 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<LeasedBuild>, Box<P
     #[cfg(windows)]
     {
         let store = crate::locations::served_store_path(&config)
-            .map_err(|error| Box::new(crate::locations::home_problem(&error)))?;
+            .map_err(|error| Box::new(home_problem(&error)))?;
         Ok(Some(LeasedBuild { store, lease }))
     }
 }
@@ -199,12 +201,7 @@ pub(crate) fn select_php(config: &ripht::Config) -> Result<PhpSelection<BuildLea
     let lease = match (&chosen, store) {
         (PhpSelection::ExplicitBuiltin, _) => return Ok(PhpSelection::ExplicitBuiltin),
         (PhpSelection::FallbackBuiltin, _) => return Ok(PhpSelection::FallbackBuiltin),
-        (_, None) => {
-            return Err(Box::new(Problem::reported(
-                CliProblemCode::PhpHomeUnavailable,
-                "Ripht could not find your home directory. Set RIPHT_HOME.",
-            )));
-        }
+        (_, None) => return Err(Box::new(home_problem(&missing_home()))),
         (PhpSelection::GlobalDefault(_), Some(store)) => lease(&store, |store| {
             store
                 .lease_default_worker()?
@@ -238,7 +235,7 @@ fn chosen_php(
         return Ok((PhpSelection::ExplicitBuiltin, None));
     }
     let store = served_store_path_if_available(config)
-        .map_err(|error| Box::new(crate::locations::home_problem(&error)))?
+        .map_err(|error| Box::new(home_problem(&error)))?
         .map(open_store)
         .transpose()?;
     let chosen = PhpSelection::resolve(

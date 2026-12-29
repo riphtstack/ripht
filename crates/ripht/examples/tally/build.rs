@@ -1,4 +1,5 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    ripht::build::embed_app("hello")?;
+    #[cfg(unix)]
+    ripht::build::embed_app("app")?;
     Ok(())
 }

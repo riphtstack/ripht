@@ -46,6 +46,9 @@
   `WebRequest::headers` accept raw byte slices (`impl AsRef<[u8]>`).
 - **Breaking:** `WebRequest::build` returns `WebRequestError`, and
   `CliRequest::build` returns `CliRequestError`.
+- **Breaking:** `PhpException::source` returns the `NativeError` only when the
+  text leaves out the type or the number of arguments PHP passed.
+  `PhpException::native_error` always returns it.
 - `WebRequest` keeps `display_errors`, `log_errors`, `html_errors`,
   `implicit_flush`, and `output_buffering` from PHP's startup settings, and
   `CliRequest` keeps the last two.

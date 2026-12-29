@@ -146,11 +146,7 @@ impl Session {
             | PhpSelection::GlobalDefault(lease) => lease.worker(),
         };
 
-        let home = ripht_home()
-            .and_then(|home| {
-                home.ok_or_else(|| io::Error::other("Set RIPHT_HOME to a writable directory."))
-            })
-            .map_err(|error| inputs(home_problem(&error)))?;
+        let home = ripht_home().map_err(|error| inputs(home_problem(&error)))?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
