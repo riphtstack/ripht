@@ -2193,7 +2193,8 @@ pub enum ServeErrorKind {
     /// [`AppServer::start`] instead).
     NestedRuntime,
     /// A setting of the server or its worker pool is invalid, such as zero
-    /// workers, `trace_sample` without trace patterns, or a timeout of zero.
+    /// workers, `trace_sample` without trace patterns, a timeout of zero, or a body
+    /// limit over 128 MiB.
     Pool,
     /// The application plan is missing a required serving input (such as a web entrypoint).
     Application,

@@ -18,6 +18,9 @@ use super::*;
 /// [`serve_router`](crate::serve_router) or any axum server using
 /// `into_make_service_with_connect_info::<Connection>()`.
 ///
+/// The limits and timeouts of `config` are not checked here. Starting a
+/// [`ServerBuilder`](crate::ServerBuilder) checks them.
+///
 /// # Examples
 ///
 /// ```
