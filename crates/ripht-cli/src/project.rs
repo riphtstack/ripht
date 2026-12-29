@@ -19,7 +19,7 @@ pub(crate) fn project_file(config: &ripht::Config) -> Option<PathBuf> {
         return Some(dunce::simplified(path).to_path_buf());
     }
     let root = dunce::simplified(config.app_root());
-    let home = std::env::home_dir().and_then(|home| dunce::canonicalize(home).ok());
+    let home = crate::locations::home_dir().and_then(|home| dunce::canonicalize(home).ok());
     let boundary = home
         .as_deref()
         .filter(|home| root.starts_with(home))
