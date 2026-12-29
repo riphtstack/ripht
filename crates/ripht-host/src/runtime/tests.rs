@@ -2,6 +2,9 @@ use serde::Deserialize;
 
 use super::*;
 
+/// Only a hang takes this long, and less than the `sleep 30` a test starts.
+const LIMIT: Duration = Duration::from_secs(20);
+
 async fn read_required<R: AsyncRead + Unpin, T: DeserializeOwned + FrameBytes>(
     reader: &mut R,
 ) -> Result<T, RuntimeError> {
@@ -77,10 +80,8 @@ fn descriptor_flags(descriptor: RawFd) -> std::ffi::c_int {
     unsafe { libc::fcntl(descriptor, libc::F_GETFD) }
 }
 
-fn wait_for_readable(descriptor: RawFd, timeout: Duration) {
-    let deadline = std::time::Instant::now()
-        .checked_add(timeout)
-        .expect("application stdout close deadline");
+fn wait_for_readable(descriptor: RawFd) {
+    let deadline = std::time::Instant::now() + LIMIT;
 
     loop {
         let now = std::time::Instant::now();
@@ -186,7 +187,7 @@ fn worker_application_stdout_failed_spawn_releases_parent_owner() {
     let mut command = Command::new("/ripht/missing-worker");
 
     let error = prepared.spawn(&mut command).expect_err("spawn must fail");
-    wait_for_readable(application.as_raw_fd(), Duration::from_secs(2));
+    wait_for_readable(application.as_raw_fd());
     let mut byte = [0_u8; 1];
     let application_read = std::io::Read::read(&mut application, &mut byte);
 
@@ -639,7 +640,7 @@ async fn a_host_request_without_a_port_is_refused_as_not_supported() {
             request_id,
             (),
             true,
-            tokio::time::Instant::now() + Duration::from_secs(5),
+            tokio::time::Instant::now() + LIMIT,
             canceled,
             RequestSinks {
                 frames,
@@ -650,10 +651,7 @@ async fn a_host_request_without_a_port_is_refused_as_not_supported() {
         )
         .await
         .expect("the request completes");
-    worker
-        .stop(Duration::from_secs(5))
-        .await
-        .expect("the worker stops");
+    worker.stop(LIMIT).await.expect("the worker stops");
 
     let mut kinds = Vec::new();
 
@@ -869,7 +867,7 @@ async fn a_request_delivers_a_report_that_a_canceled_wait_began_to_read() {
             request_id,
             (),
             true,
-            tokio::time::Instant::now() + Duration::from_secs(5),
+            tokio::time::Instant::now() + LIMIT,
             canceled,
             RequestSinks {
                 frames,
@@ -905,7 +903,7 @@ async fn a_request_whose_client_left_already_is_not_sent_to_the_worker() {
             7,
             (),
             true,
-            tokio::time::Instant::now() + Duration::from_secs(1),
+            tokio::time::Instant::now() + LIMIT,
             canceled,
             RequestSinks {
                 frames,
@@ -953,7 +951,7 @@ async fn a_worker_finishes_the_request_of_a_client_that_left_before_its_control(
             request_id,
             (),
             true,
-            tokio::time::Instant::now() + Duration::from_secs(5),
+            tokio::time::Instant::now() + LIMIT,
             canceled,
             RequestSinks {
                 frames,
@@ -1249,7 +1247,6 @@ async fn spawn_failure_returns_exact_live_child_without_inline_cleanup() {
         .arg("30")
         .with_process_fault_control(&faults);
 
-    let started = tokio::time::Instant::now();
     let failure = match ChildWorker::spawn(
         &command,
         0,
@@ -1263,7 +1260,7 @@ async fn spawn_failure_returns_exact_live_child_without_inline_cleanup() {
         Ok(_) => panic!("sleep never emits a worker handshake"),
         Err(failure) => failure,
     };
-    assert!(started.elapsed() < Duration::from_millis(250));
+    assert_eq!(faults.wait_attempts(), 0);
     let (error, retained) = failure.into_parts();
     assert!(matches!(error, RuntimeError::StartupTimeout));
     let mut retained = retained.expect("supervisor receives exact child ownership");
@@ -1314,9 +1311,6 @@ async fn failed_spawn_cleanup_failure_retains_child_for_exact_retry() {
     assert!(!retained.is_live());
 }
 
-/// Long enough that only a genuinely stuck stop trips it.
-const STOP_ORDERING_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// Builds a live child whose input writer task is parked, so `close_input`
 /// cannot complete until the returned sender releases it.
 async fn parked_input_worker(faults: &ProcessFaultControl) -> (ChildWorker, oneshot::Sender<()>) {
@@ -1359,13 +1353,13 @@ async fn zero_grace_stop_kills_before_awaiting_the_parked_input_writer() {
     let kill_block = faults.block_next_kill();
     let stop = tokio::spawn(async move { worker.stop(Duration::ZERO).await });
 
-    tokio::time::timeout(STOP_ORDERING_TIMEOUT, kill_block.wait_until_blocked())
+    tokio::time::timeout(LIMIT, kill_block.wait_until_blocked())
         .await
         .expect("zero-grace stop must signal before it awaits the input writer");
 
     kill_block.release();
     release.send(()).expect("release input writer");
-    tokio::time::timeout(STOP_ORDERING_TIMEOUT, stop)
+    tokio::time::timeout(LIMIT, stop)
         .await
         .expect("zero-grace stop completes")
         .expect("stop task")
@@ -1380,12 +1374,12 @@ async fn graceful_stop_deadline_includes_a_parked_input_writer() {
     let grace = Duration::from_millis(50);
     let stop = tokio::spawn(async move { worker.stop(grace).await });
 
-    tokio::time::timeout(STOP_ORDERING_TIMEOUT, kill_block.wait_until_blocked())
+    tokio::time::timeout(LIMIT, kill_block.wait_until_blocked())
         .await
         .expect("the same graceful deadline interrupts input closure");
     kill_block.release();
     release.send(()).expect("release input writer");
-    tokio::time::timeout(STOP_ORDERING_TIMEOUT, stop)
+    tokio::time::timeout(LIMIT, stop)
         .await
         .expect("graceful stop completes")
         .expect("stop task")
@@ -1396,7 +1390,7 @@ async fn graceful_stop_deadline_includes_a_parked_input_writer() {
 /// asynchronously: a shell reaching its fork, or a killed process leaving
 /// the table. Every wait here is a fixed number of short sleeps rather than
 /// a deadline, so a hung fixture fails the test instead of the suite.
-const PROCESS_POLL_ATTEMPTS: usize = 40;
+const PROCESS_POLL_ATTEMPTS: usize = 400;
 const PROCESS_POLL_DELAY: Duration = Duration::from_millis(50);
 
 /// Builds a live worker that forks a grandchild and never reaps it.

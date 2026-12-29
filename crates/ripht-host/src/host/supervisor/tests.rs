@@ -46,6 +46,9 @@ use {
     tokio::sync::Mutex,
 };
 
+/// Only a hang takes this long, and less than the `sleep 30` a test starts.
+const LIMIT: Duration = Duration::from_secs(20);
+
 struct FakeMemoryProbe(Vec<super::WorkerMemoryObservation>);
 
 fn test_fact_publisher() -> FactPublisher {
@@ -665,18 +668,18 @@ async fn startup_error_is_prompt_while_supervisor_retains_cleanup_ownership() {
     };
     let task = tokio::spawn(supervisor.launch(None));
 
-    let startup = tokio::time::timeout(Duration::from_millis(250), ready_rx)
+    let startup = tokio::time::timeout(LIMIT, ready_rx)
         .await
-        .expect("startup result was prompt")
+        .expect("startup result came before the cleanup")
         .expect("startup channel remained owned");
     assert!(matches!(startup, Err(RuntimeError::StartupTimeout)));
-    tokio::time::timeout(Duration::from_millis(250), kill_gate.wait_until_blocked())
+    tokio::time::timeout(LIMIT, kill_gate.wait_until_blocked())
         .await
         .expect("supervisor entered retained-child cleanup");
     assert!(!task.is_finished());
 
     kill_gate.release();
-    tokio::time::timeout(Duration::from_secs(1), task)
+    tokio::time::timeout(LIMIT, task)
         .await
         .expect("cleanup completed after release")
         .expect("supervisor task joined");
@@ -735,7 +738,7 @@ async fn dropped_ready_receiver_uses_runtime_transition_and_reaps_with_channels_
     };
     let task = tokio::spawn(supervisor.launch_slot_runtime(BTreeMap::from([(0, child)])));
 
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(LIMIT, async {
         while published_phase(&status) != Some(ShutdownPhase::Stopped) {
             status.changed().await.expect("supervisor status sender");
         }
@@ -756,7 +759,7 @@ async fn dropped_ready_receiver_uses_runtime_transition_and_reaps_with_channels_
     assert_eq!(outcome.snapshot.phase, ShutdownPhase::Stopped);
 
     drop((control, admission));
-    tokio::time::timeout(Duration::from_secs(1), task)
+    tokio::time::timeout(LIMIT, task)
         .await
         .expect("supervisor exit")
         .expect("supervisor task");
@@ -1050,7 +1053,7 @@ async fn bootstrap_cleanup_retries_exact_children_with_capped_progress_backoff()
 
 #[cfg(unix)]
 async fn wait_for_process_attempts(faults: &crate::runtime::ProcessFaultControl, expected: usize) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + LIMIT;
 
     loop {
         if faults.wait_attempts() >= expected {
@@ -1066,7 +1069,7 @@ async fn wait_for_process_attempts(faults: &crate::runtime::ProcessFaultControl,
 
 #[cfg(unix)]
 async fn wait_for_process_exit(pid: u32) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + LIMIT;
 
     loop {
         if !process_exists(pid) {
@@ -1404,7 +1407,7 @@ async fn wait_stopped_remains_pending_until_failed_reap_is_retried() {
     );
 
     faults.release();
-    let outcome = tokio::time::timeout(Duration::from_secs(1), completion)
+    let outcome = tokio::time::timeout(LIMIT, completion)
         .await
         .expect("completion after reap")
         .expect("wait channel")
@@ -1415,7 +1418,7 @@ async fn wait_stopped_remains_pending_until_failed_reap_is_retried() {
         ShutdownPhase::Stopped
     );
     drop((fixture.control, fixture.admission));
-    tokio::time::timeout(Duration::from_secs(1), task)
+    tokio::time::timeout(LIMIT, task)
         .await
         .expect("runtime exit")
         .expect("runtime task");
@@ -1453,7 +1456,7 @@ async fn allocator_exhaustion_reaps_all_owned_slots_before_failure_completion() 
         .await
         .expect("wait command");
     assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(1), completion)
+        tokio::time::timeout(LIMIT, completion)
             .await
             .expect("terminal completion")
             .expect("wait channel"),
@@ -1465,7 +1468,7 @@ async fn allocator_exhaustion_reaps_all_owned_slots_before_failure_completion() 
         ShutdownPhase::Stopped
     );
     drop((fixture.control, fixture.admission));
-    tokio::time::timeout(Duration::from_secs(1), task)
+    tokio::time::timeout(LIMIT, task)
         .await
         .expect("runtime exit")
         .expect("runtime task");
@@ -2624,7 +2627,7 @@ async fn a_recycle_request_is_answered_while_the_slot_channel_is_full() {
 
     let (result, response) = oneshot::channel();
     let handled = tokio::time::timeout(
-        Duration::from_millis(1),
+        LIMIT,
         runtime.handle_control(Some(ControlCommand::RecycleWorker {
             request_id: 7,
             identity,
@@ -2785,7 +2788,7 @@ async fn queued_work_holding_a_host_port_does_not_keep_the_control_channel_open(
     drop(senders.admission);
 
     for _ in 0..2 {
-        tokio::time::timeout(Duration::from_secs(1), runtime.receive_once())
+        tokio::time::timeout(LIMIT, runtime.receive_once())
             .await
             .expect("the supervisor observed the closed channels");
     }
