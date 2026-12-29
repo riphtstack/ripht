@@ -13,6 +13,10 @@ if (in_array($commandName, ['self-update', 'selfupdate'], strict: true)) {
     exit(1);
 }
 
-Phar::loadPhar(__DIR__.'/../{phar}', 'composer.phar');
+$phar = __DIR__.'/../{phar}';
+// PHP opens the PHAR again for each file it loads, which is slow on a Windows network share unless
+// the PHAR is already open.
+$openPhar = fopen($phar, 'rb');
+Phar::loadPhar($phar, 'composer.phar');
 
 require 'phar://composer.phar/bin/composer';
