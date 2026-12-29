@@ -364,6 +364,49 @@ mod tests {
         }
     }
 
+    /// One entry whose name is written as it is, where `tar::Builder` refuses `..`.
+    fn entry(kind: tar::EntryType, name: &str, contents: &[u8]) -> Vec<u8> {
+        let mut header = tar::Header::new_gnu();
+        header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+        header.set_entry_type(kind);
+        header.set_mode(0o644);
+        header.set_size(contents.len() as u64);
+        header.set_cksum();
+        let mut bytes = header.as_bytes().to_vec();
+        bytes.extend_from_slice(contents);
+        bytes.resize(bytes.len().next_multiple_of(512), 0);
+        bytes
+    }
+
+    #[test]
+    fn an_archive_only_writes_new_files_below_its_destination() {
+        let file = |name| entry(tar::EntryType::Regular, name, b"escaped");
+        let link = entry(tar::EntryType::Symlink, "build/link", b"");
+        for (entries, reason) in [
+            (file("../escaped"), "the archive contains an invalid path"),
+            (
+                file("build/../../escaped"),
+                "the archive contains an invalid path",
+            ),
+            (file("/escaped"), "the archive contains an invalid path"),
+            (
+                [file("build/file"), file("build/FILE")].concat(),
+                "the archive contains a duplicate path",
+            ),
+            (link, "the archive contains an unsupported entry"),
+        ] {
+            let root = TempDir::new().expect("directory");
+            let destination = root.path().join("destination");
+            fs::create_dir(&destination).expect("destination");
+
+            let error = unpack(entries.as_slice(), &destination, ArchiveKind::PhpBuild)
+                .expect_err("the entry is refused");
+
+            assert_eq!(error.to_string(), reason);
+            assert_eq!(fs::read_dir(root.path()).expect("directory").count(), 1);
+        }
+    }
+
     #[test]
     fn a_file_cut_short_is_refused() {
         let mut archive = archive_with_file("build/file", 0o644, &[7; 1024]);
