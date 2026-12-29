@@ -353,7 +353,15 @@ impl HttpBody for AnswerBody {
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.body.size_hint()
+        let rest = self.rest.len() as u64;
+        let mut hint = self.body.size_hint();
+
+        if let Some(upper) = hint.upper() {
+            hint.set_upper(upper.saturating_add(rest));
+        }
+        hint.set_lower(hint.lower().saturating_add(rest));
+
+        hint
     }
 }
 
@@ -662,12 +670,17 @@ mod tests {
             let activity = Arc::new(Activity::new());
             let open = OpenRequest::begin(&activity, version);
             let mut answer = AnswerBody::new(Body::from(vec![0; 2 * PIECE + 1]), open);
+            let mut left = 2 * PIECE + 1;
             let mut taken = Vec::new();
 
             while !answer.is_end_stream() {
-                let frame = answer.frame().await.expect("a frame").expect("data");
+                assert_eq!(answer.size_hint().exact(), Some(left as u64));
 
-                taken.push(frame.into_data().expect("data").len());
+                let frame = answer.frame().await.expect("a frame").expect("data");
+                let size = frame.into_data().expect("data").len();
+
+                left -= size;
+                taken.push(size);
             }
 
             assert_eq!(taken, sizes, "{version:?}");
