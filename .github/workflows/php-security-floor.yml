@@ -1,7 +1,8 @@
 name: PHP security floor
 
-# Fails when PHP ships a release newer than the floor or a recipe pin, so a new
-# security release is noticed the day it lands.
+# Fails when PHP ships a release newer than the floor or a recipe pin, or
+# Composer one newer than ripht-composer carries, so a new security release is
+# noticed the day it lands.
 
 on:
   schedule:
@@ -28,3 +29,7 @@ jobs:
 
       - name: Compare the floor and pins with PHP's releases
         run: cargo xtask php-security-floor --check
+
+      - name: Compare the bundled Composer with Composer's releases
+        if: ${{ !cancelled() }}
+        run: cargo xtask composer --check
