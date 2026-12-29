@@ -196,7 +196,7 @@ impl DuplexStdStream {
 
 impl Read for DuplexStdStream {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        // On Linux `recv` waits for data even when it is asked for none.
+        // On Linux and Windows a socket waits for data even when asked for none.
         if buffer.is_empty() {
             return Ok(0);
         }
