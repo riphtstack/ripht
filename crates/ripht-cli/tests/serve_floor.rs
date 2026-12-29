@@ -24,7 +24,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -143,6 +143,13 @@ echo json_encode([
 /// The stand-in for `composer check-platform-reqs --format=json`.
 const COMPOSER: &str =
     "#!/bin/sh\nprintf '%s' '[{\"name\":\"php\",\"version\":\"8.5.14\",\"status\":\"success\"}]'\n";
+
+/// A Composer that waits for a program it started. `composer-started` holds its PID,
+/// which is also its process group.
+const WAITING_COMPOSER: &str = "#!/bin/sh\n/bin/sleep 60 &\nprintf '%s' $$ > composer-pid\n/bin/mv composer-pid composer-started\nwait\n";
+
+/// A Composer that passes once `finish-composer` exists.
+const HELD_COMPOSER: &str = "#!/bin/sh\n: > composer-started\nwhile [ ! -e finish-composer ]; do /bin/sleep 0.01; done\nprintf '[]'\n";
 
 struct Fixture {
     temp: TempDirectory,
@@ -678,6 +685,112 @@ exec /bin/sleep 30
     }
 }
 
+#[test]
+fn a_signal_that_ends_ripht_ends_its_composer_check() {
+    let fixture = Fixture::new();
+    fs::write(&fixture.composer, WAITING_COMPOSER).expect("write composer");
+    let started = fixture.app.join("composer-started");
+    let commands: [(&str, &[&str], &[libc::c_int]); 3] = [
+        (
+            "serve",
+            &["--address", "127.0.0.1:0"],
+            &[libc::SIGINT, libc::SIGTERM],
+        ),
+        ("doctor", &[], &[libc::SIGINT, libc::SIGTERM, libc::SIGHUP]),
+        (
+            "ext",
+            &["check"],
+            &[libc::SIGINT, libc::SIGTERM, libc::SIGHUP],
+        ),
+    ];
+
+    for (command, flags, signals) in commands {
+        for &signal in signals {
+            let mut ripht = Server::spawn(fixture.ripht(command, flags));
+            wait_for_marker(&started);
+            let composer = composer_group(&started);
+
+            assert_eq!(ripht.signal(false, signal), 0);
+
+            let status = exit_within(&mut ripht.child, EXIT_BOUND);
+            let ended = group_ends(composer);
+            assert_eq!(shell_status(status), 128 + signal, "ripht {command}");
+            assert!(ended, "Composer outlived ripht {command}");
+            fs::remove_file(&started).expect("reset Composer's marker");
+        }
+    }
+}
+
+/// `nohup` starts a program with SIGHUP ignored.
+#[test]
+fn a_doctor_started_with_sighup_ignored_ends_by_other_signals_only() {
+    let fixture = Fixture::new();
+    fs::write(&fixture.composer, WAITING_COMPOSER).expect("write composer");
+    let started = fixture.app.join("composer-started");
+    let mut doctor = fixture.ripht("doctor", &[]);
+    // SAFETY: the closure makes one async-signal-safe system call.
+    unsafe {
+        doctor.pre_exec(|| {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let mut doctor = Server::spawn(doctor);
+    wait_for_marker(&started);
+
+    assert_eq!(doctor.signal(false, libc::SIGHUP), 0);
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(doctor.signal(false, libc::SIGTERM), 0);
+
+    let status = exit_within(&mut doctor.child, EXIT_BOUND);
+    assert!(group_ends(composer_group(&started)));
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "{status}");
+}
+
+fn composer_group(started: &Path) -> libc::pid_t {
+    fs::read_to_string(started)
+        .expect("Composer's PID")
+        .parse()
+        .expect("valid PID")
+}
+
+/// The status a shell reports for a program that ended with `status`.
+fn shell_status(status: ExitStatus) -> i32 {
+    status.signal().map_or_else(
+        || status.code().expect("an exit code"),
+        |signal| 128 + signal,
+    )
+}
+
+/// Waits for every process of `group` to end; kills those that do not.
+fn group_ends(group: libc::pid_t) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    // SAFETY: a fixture started this group, and signal zero only looks for it.
+    while unsafe { libc::kill(-group, 0) } == 0 {
+        if Instant::now() >= deadline {
+            // SAFETY: as above, and a process of the group still runs, so the
+            // group is the fixture's.
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+#[test]
+fn ctrl_c_ends_a_doctor_that_waits_for_the_application() {
+    let fixture = Fixture::new();
+    let (started, _) = blocking_front_controller(&fixture);
+    let mut doctor = Server::spawn(fixture.ripht("doctor", &[]));
+    wait_for_marker(&started);
+
+    assert_eq!(doctor.signal(false, libc::SIGINT), 0);
+
+    let status = exit_within(&mut doctor.child, EXIT_BOUND);
+    assert_eq!(status.signal(), Some(libc::SIGINT), "{status}");
+}
+
 /// A worker that waits for `start-worker` in the application's directory before
 /// it starts, and says so with `worker-started`.
 fn held_worker(directory: &Path) -> PathBuf {
@@ -748,6 +861,30 @@ fn serve_reloads_after_a_start_that_sighup_interrupted() {
     assert_eq!(server.signal(false, libc::SIGHUP), 0);
     thread::sleep(Duration::from_millis(300));
     fs::write(fixture.app.join("start-worker"), "").expect("release the worker");
+    server.address = listening_address(&server.stderr);
+
+    assert_eq!(server.logged("server.workers_rolled")["replaced"], 1);
+}
+
+/// A reload asked for before the workers start follows once they have.
+#[test]
+fn serve_reloads_after_a_sighup_during_its_composer_check() {
+    let fixture = Fixture::new();
+    fs::write(&fixture.composer, HELD_COMPOSER).expect("write composer");
+    let flags = [
+        "--log-format",
+        "json",
+        "--address",
+        "127.0.0.1:0",
+        "--workers",
+        "1",
+    ];
+    let mut server = Server::spawn(fixture.ripht("serve", &flags));
+    wait_for_marker(&fixture.app.join("composer-started"));
+
+    assert_eq!(server.signal(false, libc::SIGHUP), 0);
+    thread::sleep(Duration::from_millis(300));
+    fs::write(fixture.app.join("finish-composer"), "").expect("release Composer");
     server.address = listening_address(&server.stderr);
 
     assert_eq!(server.logged("server.workers_rolled")["replaced"], 1);

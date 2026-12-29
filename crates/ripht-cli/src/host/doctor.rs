@@ -188,7 +188,7 @@ pub(crate) fn run(
             .map_err(|error| failed(ProblemPhase::Application, *error))?;
     }
     let builds = DoctorBuilds::inspect(&config, &bundle, build);
-    let composer = composer::check(&app, &bundle, args.composer.as_deref(), args.dev);
+    let composer = composer::check_blocking(&app, &bundle, args.composer.as_deref(), args.dev);
     let probe = probe_application(ProbeRequest {
         app: &app,
         bundle: &bundle,

@@ -52,6 +52,7 @@ const WM_CLOSE: u32 = 0x0010;
 const PROCESS_TERMINATE: u32 = 0x0001;
 const PROCESS_SYNCHRONIZE: u32 = 0x0010_0000;
 const WAIT_OBJECT_0: u32 = 0;
+const STATUS_CONTROL_C_EXIT: i32 = 0xC000_013A_u32.cast_signed();
 /// `close_console_helper`'s exit code when the server's console has no window
 /// to close: a pseudo console's window ignores `WM_CLOSE`.
 const NO_WINDOW_TO_CLOSE: i32 = 3;
@@ -204,6 +205,16 @@ impl Release {
         ] {
             fs::write(app.join(file), contents).unwrap();
         }
+    }
+
+    /// Gives the application a Composer that runs [`CHILD_WITH_PROGRAM`].
+    fn write_waiting_composer(&self) {
+        self.write_child(CHILD_WITH_PROGRAM);
+        fs::write(
+            self.app().join("composer.phar"),
+            r"<?php require 'vendor/autoload.php'; TestChild\Entry::main();",
+        )
+        .unwrap();
     }
 
     /// `program` with this release's home, in the application.
@@ -519,6 +530,60 @@ fn the_requirements_check_runs_composer_however_it_is_installed() {
             ran(&app, &installed)
         );
     }
+}
+
+#[test]
+fn composer_ends_with_a_server_that_is_stopped_or_killed() {
+    let release = Release::new();
+    release.write_waiting_composer();
+    release.setup();
+    let app = release.app();
+
+    for killed in [false, true] {
+        let mut server = Server::spawn(&release, &app, &[], CREATE_NEW_CONSOLE);
+        assert!(wait_until_held(&app), "no check\n{}", server.log());
+        let composer = child_and_program(&app);
+
+        if killed {
+            server.child.kill().unwrap();
+        } else {
+            server.send("ctrl-c");
+            let status = server.exit_within(DEADLINE);
+            assert_eq!(status.code(), Some(0), "{}", server.log());
+        }
+
+        for process in composer {
+            assert!(process.ends_within(DEADLINE), "killed: {killed}");
+        }
+        fs::remove_file(app.join("held")).unwrap();
+    }
+}
+
+#[test]
+fn ctrl_c_ends_doctor_and_its_composer_check() {
+    let release = Release::new();
+    release.write_waiting_composer();
+    release.setup();
+    let mut started = release
+        .command(Path::new(env!("CARGO_BIN_EXE_ripht")))
+        .arg("doctor")
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let doctor = RunningProcess::open(started.id());
+    assert!(wait_until_held(&release.app()), "no check");
+    let composer = child_and_program(&release.app());
+
+    send_console_event(started.id(), "ctrl-c");
+
+    assert!(doctor.ends_within(DEADLINE), "doctor goes on");
+    for process in composer {
+        assert!(process.ends_within(DEADLINE), "Composer outlived doctor");
+    }
+    assert_eq!(started.wait().unwrap().code(), Some(STATUS_CONTROL_C_EXIT));
 }
 
 #[test]
@@ -927,6 +992,37 @@ impl Drop for RunningProcess {
     }
 }
 
+/// Sends `event` to the console of `process` through [`close_console_helper`];
+/// `false` when the console has no window to close.
+#[allow(
+    clippy::disallowed_macros,
+    reason = "Test reports a scenario this console cannot run"
+)]
+fn send_console_event(process: u32, event: &str) -> bool {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "close_console_helper", "--nocapture"])
+        .env(SEND_ENV, format!("{process}:{event}"))
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    if output.status.code() == Some(NO_WINDOW_TO_CLOSE) {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI opens closable consoles"
+        );
+        eprintln!("serve_windows: skipped closing: the console has no window to close");
+        return false;
+    }
+    assert!(
+        output.status.success(),
+        "{event}: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
 /// `ripht serve` of the release's application, killed by its exact PID when
 /// dropped while still running; its workers end with it, in their jobs.
 struct Server {
@@ -942,6 +1038,12 @@ impl Server {
     }
 
     fn start_in(release: &Release, app: &Path, options: &[&str], flags: u32) -> Self {
+        let mut server = Self::spawn(release, app, options, flags);
+        server.wait_until_ready();
+        server
+    }
+
+    fn spawn(release: &Release, app: &Path, options: &[&str], flags: u32) -> Self {
         let address = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -966,14 +1068,12 @@ impl Server {
             .stderr(File::create(&log).unwrap())
             .spawn()
             .unwrap();
-        let mut server = Self {
+        Self {
             child,
             address,
             app: app.to_path_buf(),
             log,
-        };
-        server.wait_until_ready();
-        server
+        }
     }
 
     fn wait_until_ready(&mut self) {
@@ -1030,35 +1130,9 @@ impl Server {
         assert_ne!(sent, 0, "Ctrl-Break: {}", std::io::Error::last_os_error());
     }
 
-    /// Sends `event` to the server's console through [`close_console_helper`];
-    /// `false` when the console has no window to close.
-    #[allow(
-        clippy::disallowed_macros,
-        reason = "Test reports a scenario this console cannot run"
-    )]
+    /// [`send_console_event`] to the server.
     fn send(&self, event: &str) -> bool {
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "close_console_helper", "--nocapture"])
-            .env(SEND_ENV, format!("{}:{event}", self.child.id()))
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        if output.status.code() == Some(NO_WINDOW_TO_CLOSE) {
-            assert!(
-                std::env::var_os("CI").is_none(),
-                "CI opens closable consoles"
-            );
-            eprintln!("serve_windows: skipped closing: the console has no window to close");
-            return false;
-        }
-        assert!(
-            output.status.success(),
-            "{event}: {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        true
+        send_console_event(self.child.id(), event)
     }
 
     fn exit_within(&mut self, bound: Duration) -> ExitStatus {
