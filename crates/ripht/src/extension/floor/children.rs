@@ -77,14 +77,19 @@ const CHILD_OWNER_ENV: &str = "RIPHT_CHILD_OWNER";
 /// once.
 const CHILD_SPARE_ENV: &str = "RIPHT_CHILD_SPARE";
 
+/// The process id of the host that ends this child's worker, or empty when a
+/// shutdown signal ends the child. Stripped from the child's environment at once.
+const CHILD_HOST_ENV: &str = "RIPHT_CHILD_HOST";
+
 /// Every variable that tells a PHP child how to start.
-pub(crate) const CHILD_ENV: [&str; 6] = [
+pub(crate) const CHILD_ENV: [&str; 7] = [
     CHILD_PROCESS_ENV,
     CHILD_SOCKET_ENV,
     CHILD_HANDLE_ENV,
     CHILD_EMBEDDED_CACHE_ENV,
     CHILD_OWNER_ENV,
     CHILD_SPARE_ENV,
+    CHILD_HOST_ENV,
 ];
 
 /// The preamble's leading bytes.
@@ -456,6 +461,15 @@ fn environment(state: &ChildProcessState) -> Environment {
         .collect()
 }
 
+/// The host this process leaves Ctrl-C, `SIGTERM` and a closing console to. Only a
+/// worker that drains, and its children, have one.
+fn shutdown_host() -> Option<u32> {
+    #[cfg(feature = "serve")]
+    return ripht_php_worker::shutdown_host();
+    #[cfg(not(feature = "serve"))]
+    None
+}
+
 /// Starts a child. A `prespawned` one boots and then waits for the byte that hands it
 /// to a task.
 fn launch(
@@ -467,6 +481,7 @@ fn launch(
     let exe = env::current_exe().map_err(|error| format!("current_exe: {error}"))?;
     let (socket, child_end) = Reactor::child_sockets(preamble)?;
     let owner = std::process::id().to_string();
+    let host = shutdown_host().map_or_else(String::new, |host| host.to_string());
     let spawned = platform::spawn(
         &exe,
         &[],
@@ -476,6 +491,7 @@ fn launch(
             (CHILD_PROCESS_ENV, "1"),
             (CHILD_OWNER_ENV, &owner),
             (CHILD_SPARE_ENV, if prespawned { "1" } else { "0" }),
+            (CHILD_HOST_ENV, &host),
         ],
         &child_end,
     );
@@ -925,6 +941,8 @@ enum ChildBootError {
         child: String,
         parent: String,
     },
+    #[cfg(feature = "serve")]
+    Shutdown(String),
     Engine(String),
     Reactor(String),
     #[cfg(unix)]
@@ -943,6 +961,8 @@ impl fmt::Display for ChildBootError {
                 child.replace('\0', ", "),
                 parent.replace('\0', ", ")
             ),
+            #[cfg(feature = "serve")]
+            Self::Shutdown(reason) => write!(formatter, "leave shutdown to the host: {reason}"),
             Self::Engine(reason) => write!(formatter, "engine: {reason}"),
             Self::Reactor(reason) => write!(formatter, "reactor: {reason}"),
             #[cfg(unix)]
@@ -971,9 +991,8 @@ pub(crate) fn run_child(
         prespawned: env::var_os(CHILD_SPARE_ENV).is_some_and(|v| v == "1"),
     };
     #[cfg(unix)]
-    let owner = env::var(CHILD_OWNER_ENV)
-        .ok()
-        .and_then(|pid| pid.parse::<u32>().ok());
+    let owner = process_id(CHILD_OWNER_ENV);
+    let deferred = defer_shutdown();
 
     let booted = crate::process_env::remove_while_single_threaded(&CHILD_ENV)
         .map(|()| {
@@ -983,6 +1002,7 @@ pub(crate) fn run_child(
             unsafe { ripht_php_sapi::capture_process_title() };
         })
         .map_err(ChildBootError::Environment)
+        .and(deferred)
         .and_then(|()| {
             #[cfg(unix)]
             if let Some(owner) = owner {
@@ -1022,6 +1042,24 @@ pub(crate) fn run_child(
     }
 
     std::process::exit(status);
+}
+
+/// Leaves shutdown to the host that ends this child's worker, when it has one.
+fn defer_shutdown() -> Result<(), ChildBootError> {
+    #[cfg(feature = "serve")]
+    if let Some(host) = process_id(CHILD_HOST_ENV) {
+        ripht_php_worker::defer_shutdown_to(host)
+            .map_err(|error| ChildBootError::Shutdown(error.to_string()))?;
+        #[cfg(unix)]
+        platform::unblock_shutdown_signals();
+    }
+
+    Ok(())
+}
+
+/// The process id in the variable `name`.
+fn process_id(name: &str) -> Option<u32> {
+    env::var(name).ok()?.parse().ok()
 }
 
 /// What this child's environment said before its variables were removed.

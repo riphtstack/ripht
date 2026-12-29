@@ -28,6 +28,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use nix::pty::{OpenptyResult, openpty};
 use ripht::advanced::build::PHP_SECURITY_FLOOR;
 use ripht::execution::PHP_VERSION;
 use ripht_php_protocol::{
@@ -338,10 +339,47 @@ impl Server {
         (server, reader)
     }
 
+    /// Starts `ripht serve` with `flags` as the foreground process group of a
+    /// new terminal, as a shell does, and returns the terminal's other end.
+    fn start_on_terminal(fixture: &Fixture, flags: &[&str]) -> (Self, File) {
+        let OpenptyResult { master, slave } = openpty(None, None).expect("open a pty");
+        let flags = [&["--log-format", "json", "--address", "127.0.0.1:0"], flags].concat();
+        let mut serve = fixture.ripht("serve", &flags);
+
+        serve
+            .stdin(Stdio::from(
+                slave.try_clone().expect("duplicate the terminal"),
+            ))
+            .stdout(Stdio::from(slave));
+        // SAFETY: runs in the forked child before exec, where only async-signal-safe
+        // calls are allowed. `setsid` and `ioctl` are system calls that allocate
+        // nothing and take no lock; fd 0 is already the terminal.
+        unsafe {
+            serve.pre_exec(|| {
+                if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        let terminal = File::from(master);
+        let mut screen = terminal.try_clone().expect("duplicate the terminal");
+        // macOS holds a session leader's exit until its terminal's output is read.
+        thread::spawn(move || std::io::copy(&mut screen, &mut std::io::sink()));
+
+        (Self::follow_log(serve).ready(), terminal)
+    }
+
     fn run(mut serve: Command) -> Self {
+        serve.process_group(0).stdout(Stdio::null());
+
+        Self::follow_log(serve)
+    }
+
+    /// Starts `serve`, which leads its own process group, and follows its log.
+    fn follow_log(mut serve: Command) -> Self {
         let mut child = serve
-            .process_group(0)
-            .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
             .expect("ripht serve starts");
@@ -636,6 +674,90 @@ fn serve_drains_an_in_flight_request_on_group_signals() {
                 .expect("ripht serve exits")
                 .success()
         );
+        fs::remove_file(&started).expect("reset started marker");
+        fs::remove_file(&release).expect("reset release marker");
+    }
+}
+
+/// A page that prints what its PHP child wrote and how the child ended. The child
+/// passes on what a child of its own writes once the test releases it.
+const PAGE_WITH_CHILD: &str = r#"<?php
+$run = ripht_process_run();
+$answer = '';
+while (($read = ripht_fd_read($run['handle'], 1024))['ok'] && $read['data'] !== '') {
+    $answer .= $read['data'];
+}
+echo $answer, '|', json_encode(ripht_process_reap($run['pid']));
+"#;
+
+const CHILD_WITH_CHILD: &str = r#"<?php
+namespace TestChild;
+
+final class Entry
+{
+    public static function main(): int
+    {
+        $root = dirname(__DIR__);
+        $page = (int) getenv('RIPHT_CHILD_HANDLE');
+        if (@mkdir($root . '/outer')) {
+            $run = ripht_process_run();
+            while (($read = ripht_fd_read($run['handle'], 1024))['ok'] && $read['data'] !== '') {
+                ripht_fd_write($page, $read['data']);
+            }
+            ripht_fd_write($page, ' and outer');
+
+            return 0;
+        }
+        touch($root . '/request-started');
+        $deadline = microtime(true) + 15;
+        while (!is_file($root . '/release-request') && microtime(true) < $deadline) {
+            usleep(10000);
+            clearstatcache();
+        }
+        ripht_fd_write($page, 'inner');
+
+        return 0;
+    }
+}
+"#;
+
+/// Ctrl-C on a terminal, or a SIGTERM to a whole service, reaches the PHP
+/// children of a request as well. The request still gets their whole answer.
+#[test]
+fn serve_drains_a_request_that_waits_for_its_children() {
+    let fixture = Fixture::new();
+    fs::write(fixture.app.join("public/index.php"), PAGE_WITH_CHILD).expect("write the page");
+    fs::write(fixture.app.join("vendor/autoload.php"), CHILD_WITH_CHILD).expect("write the child");
+    let started = fixture.app.join("request-started");
+    let release = fixture.app.join("release-request");
+
+    for stop in ["ctrl-c", "sigterm"] {
+        let (mut server, mut terminal) = Server::start_on_terminal(
+            &fixture,
+            &["--workers", "1", "--child-entry", "TestChild\\Entry::main"],
+        );
+        let response = server.request("/");
+        wait_for_marker(&started);
+        match stop {
+            "ctrl-c" => terminal.write_all(b"\x03").expect("press Ctrl-C"),
+            _ => server.signal_group(libc::SIGTERM),
+        }
+        server.wait_for_listener_to_close(Instant::now() + Duration::from_secs(4));
+        fs::write(&release, "").expect("release the child");
+
+        let (status, body) = Server::read_response(response);
+        assert_eq!(
+            (status, String::from_utf8_lossy(&body).as_ref()),
+            (200, r#"inner and outer|{"ok":true,"exit":0}"#),
+            "{stop}"
+        );
+        assert!(
+            wait_bounded(&mut server.child)
+                .expect("ripht serve exits")
+                .success(),
+            "{stop}"
+        );
+        fs::remove_dir(fixture.app.join("outer")).expect("reset the outer child's marker");
         fs::remove_file(&started).expect("reset started marker");
         fs::remove_file(&release).expect("reset release marker");
     }

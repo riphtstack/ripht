@@ -956,6 +956,53 @@ fn a_process_run_child_gets_no_live_signal_subscription() {
     assert_no_live_subscription(&json_line(&output.stdout, "CHILD:"));
 }
 
+/// A child under `ripht run` has no host to leave a stop to.
+#[test]
+fn a_process_run_child_ends_on_the_first_signal() {
+    let application = application(
+        r#"<?php
+            foreach ([SIGINT, SIGTERM] as $signal) {
+                $run = ripht_process_run();
+                ripht_fd_read($run['handle'], 1);
+                posix_kill($run['pid'], $signal);
+                echo json_encode(ripht_process_reap($run['pid']));
+            }
+        "#,
+    );
+
+    fs::create_dir(application.path().join("vendor")).expect("create vendor");
+    fs::write(application.path().join("composer.json"), "{}").expect("write composer.json");
+    fs::write(
+        application.path().join("vendor/autoload.php"),
+        r#"<?php
+            final class Waiting
+            {
+                public static function main(): int
+                {
+                    ripht_fd_write((int) getenv('RIPHT_CHILD_HANDLE'), 'r');
+                    sleep(10);
+
+                    return 0;
+                }
+            }
+        "#,
+    )
+    .expect("write vendor/autoload.php");
+
+    let output = ripht_run(application.path())
+        .args(["--child-entry", "Waiting::main"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("ripht run runs");
+
+    assert_eq!(
+        text(&output.stdout),
+        r#"{"ok":true,"signal":2}{"ok":true,"signal":15}"#,
+        "stderr {}",
+        text(&output.stderr)
+    );
+}
+
 const WAIT_FOR_SIGNAL: &str = r#"
     function waitForSignal(int $signals, ?int $timeout): int
     {

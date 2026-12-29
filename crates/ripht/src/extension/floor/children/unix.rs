@@ -16,6 +16,42 @@ use super::{
 };
 use crate::extension::floor::sys::unix::set_cloexec;
 
+const SHUTDOWN_SIGNALS: [libc::c_int; 2] = [libc::SIGINT, libc::SIGTERM];
+
+/// The signal mask a child starts with, whichever thread starts it: empty, or
+/// `SIGINT` and `SIGTERM` when this process leaves them to its host. Such a child
+/// calls [`unblock_shutdown_signals`] once it leaves them to the host too.
+fn starting_mask() -> libc::sigset_t {
+    if super::shutdown_host().is_some() {
+        signal_set(&SHUTDOWN_SIGNALS)
+    } else {
+        signal_set(&[])
+    }
+}
+
+/// Lets the signals through that [`starting_mask`] blocked.
+#[cfg(feature = "serve")]
+pub(super) fn unblock_shutdown_signals() {
+    let blocked = signal_set(&SHUTDOWN_SIGNALS);
+
+    // SAFETY: `blocked` is initialized, and the previous mask is not asked for.
+    unsafe { libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const blocked, std::ptr::null_mut()) };
+}
+
+fn signal_set(signals: &[libc::c_int]) -> libc::sigset_t {
+    // SAFETY: an all-zero `sigset_t` is a valid value for `sigemptyset` to fill, and
+    // `sigaddset` then changes the initialized set.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+
+        libc::sigemptyset(&raw mut set);
+        for &signal in signals {
+            libc::sigaddset(&raw mut set, signal);
+        }
+        set
+    }
+}
+
 /// Where the macOS child finds its socket: the first descriptor after stderr.
 #[cfg(target_os = "macos")]
 const CHILD_DESCRIPTOR: RawFd = 3;
@@ -45,8 +81,8 @@ pub(super) fn child_descriptor(child_end: &OwnedFd) -> RawFd {
 /// descriptor stays behind, including one another thread opened without `CLOEXEC`
 /// while this spawn ran. `posix_spawn` with `POSIX_SPAWN_CLOEXEC_DEFAULT` closes
 /// everything its file actions did not name, and the socket is named by a `dup2` to
-/// [`CHILD_DESCRIPTOR`], which also clears its `CLOEXEC`. The child starts with an
-/// empty signal mask and `SIGPIPE` at its default action, as a `Command` child does.
+/// [`CHILD_DESCRIPTOR`], which also clears its `CLOEXEC`. The child starts with
+/// [`starting_mask`] and `SIGPIPE` at its default action.
 ///
 /// # Errors
 ///
@@ -255,8 +291,8 @@ struct Attributes(libc::posix_spawnattr_t);
 
 #[cfg(target_os = "macos")]
 impl Attributes {
-    /// `POSIX_SPAWN_CLOEXEC_DEFAULT`, an empty signal mask, and `SIGPIPE` reset
-    /// to its default action.
+    /// `POSIX_SPAWN_CLOEXEC_DEFAULT`, [`starting_mask`], and `SIGPIPE` reset to its
+    /// default action.
     fn closing_by_default() -> io::Result<Self> {
         let mut attributes = Self(std::ptr::null_mut());
 
@@ -267,21 +303,19 @@ impl Attributes {
             | libc::POSIX_SPAWN_SETSIGMASK
             | libc::POSIX_SPAWN_SETSIGDEF;
 
-        // SAFETY: an all-zero `sigset_t` is a valid value for `sigemptyset` to fill.
-        let mut signals: libc::sigset_t = unsafe { std::mem::zeroed() };
+        let blocked = starting_mask();
+        let reset = signal_set(&[libc::SIGPIPE]);
 
-        // SAFETY: `signals` is a valid `sigset_t` for both calls, and `attributes`
-        // is initialized; each setter copies what it is given.
+        // SAFETY: both sets are initialized, and so is `attributes`; each setter
+        // copies what it is given.
         unsafe {
-            libc::sigemptyset(&raw mut signals);
             ensure_zero(libc::posix_spawnattr_setsigmask(
                 &raw mut attributes.0,
-                &raw const signals,
+                &raw const blocked,
             ))?;
-            libc::sigaddset(&raw mut signals, libc::SIGPIPE);
             ensure_zero(libc::posix_spawnattr_setsigdefault(
                 &raw mut attributes.0,
-                &raw const signals,
+                &raw const reset,
             ))?;
             ensure_zero(libc::posix_spawnattr_setflags(
                 &raw mut attributes.0,
@@ -352,6 +386,7 @@ pub(super) fn spawn(
     use std::process::{Command, Stdio};
 
     let socket = child_end.as_raw_fd();
+    let blocked = starting_mask();
     let mut command = Command::new(program);
 
     command
@@ -369,12 +404,7 @@ pub(super) fn spawn(
     // async-signal-safe system calls: it allocates nothing and takes no lock.
     unsafe {
         command.pre_exec(move || {
-            // A refill thread blocks asynchronous signals. Start each child with
-            // the same empty mask as a child spawned through posix_spawn.
-            let mut mask = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
-            if libc::sigemptyset(mask.as_mut_ptr()) != 0
-                || libc::sigprocmask(libc::SIG_SETMASK, mask.as_ptr(), std::ptr::null_mut()) != 0
-            {
+            if libc::sigprocmask(libc::SIG_SETMASK, &raw const blocked, std::ptr::null_mut()) != 0 {
                 return Err(io::Error::last_os_error());
             }
             keep_only(socket)
