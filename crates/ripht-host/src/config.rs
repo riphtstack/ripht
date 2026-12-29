@@ -567,6 +567,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_pool_has_the_documented_defaults_and_every_setting_it_is_given() {
+        let number = |value| NonZeroU32::new(value).expect("nonzero");
+        let seconds = Duration::from_secs;
+        let defaults = PoolConfig {
+            workers: WorkerCount::Auto,
+            queue: number(64),
+            max_requests: number(500),
+            idle_timeout: None,
+            worker_memory: None,
+            request_timeout: seconds(30),
+            startup_timeout: seconds(10),
+            shutdown_grace: seconds(10),
+            process_model: if cfg!(unix) {
+                ProcessModel::Fork
+            } else {
+                ProcessModel::Exec
+            },
+        };
+        let memory = WorkerMemoryPolicy::new(NonZeroU64::MIN, seconds(1)).expect("memory policy");
+        let given = PoolConfig {
+            workers: WorkerCount::Fixed(number(2)),
+            queue: number(3),
+            max_requests: number(4),
+            idle_timeout: Some(seconds(5)),
+            worker_memory: Some(memory),
+            request_timeout: seconds(6),
+            startup_timeout: seconds(7),
+            shutdown_grace: seconds(8),
+            process_model: ProcessModel::Exec,
+        };
+        let built = PoolConfig::builder(given.workers)
+            .queue(given.queue)
+            .max_requests(given.max_requests)
+            .idle_timeout(seconds(5))
+            .worker_memory(memory)
+            .request_timeout(given.request_timeout)
+            .startup_timeout(given.startup_timeout)
+            .shutdown_grace(given.shutdown_grace)
+            .process_model(given.process_model)
+            .build();
+
+        assert_eq!(PoolConfig::builder(WorkerCount::Auto).build(), Ok(defaults));
+        assert_eq!(built, Ok(given));
+    }
+
+    #[test]
     fn builder_rejects_zero_lifecycle_intervals() {
         assert_eq!(
             PoolConfig::builder(WorkerCount::Auto)
