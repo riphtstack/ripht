@@ -1610,14 +1610,19 @@ async fn a_reused_pid_never_costs_another_program_its_children() {
     worker.descendants.topology = Some(ProcessTopology::rooted_at(ended_worker));
 
     worker.read_descendants().await;
+    let running_members = worker
+        .descendants
+        .topology
+        .take()
+        .expect("the ended worker's tree")
+        .matching()
+        .expect("revalidate the members");
     drop(worker);
-    tokio::time::sleep(PROCESS_POLL_DELAY).await;
-    let child_runs = child.is_current().expect("revalidate the child");
     ProcessTopology::rooted_at(child)
         .signal_all(ProcessSignal::Kill)
         .expect("stop the child");
 
-    assert!(child_runs);
+    assert_eq!(running_members, [], "the host would end these");
 }
 
 #[tokio::test]
