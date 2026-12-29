@@ -1449,7 +1449,7 @@ fn linked_start_error(error: ripht_host::ServeError) -> ServeError {
     if !cleanup_failed && observed_protocol_failure(&error) {
         return ServeError::with_source(
             ServeErrorKind::WorkerNotReady,
-            "PHP worker was not ready: it exited, timed out or wrote to stdout before its handshake. Check the worker's stderr for details.",
+            format!("PHP worker was not ready: {error}. Check the worker's stderr for details."),
             error,
         );
     }
@@ -1558,6 +1558,7 @@ mod start_error_tests {
             std::io::Error::from(std::io::ErrorKind::BrokenPipe),
         )));
         assert_eq!(error.kind(), ServeErrorKind::WorkerNotReady);
+        assert!(error.to_string().contains("broken pipe"), "{error}");
     }
 
     #[test]
