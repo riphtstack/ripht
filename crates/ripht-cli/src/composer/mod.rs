@@ -261,33 +261,50 @@ pub(crate) fn check_blocking(
 /// The signals that end a command which cannot reload.
 struct EndSignals {
     signals: ServerSignals,
-    /// Whether `SIGHUP` was ignored at the start, as `nohup` leaves it.
-    hangup_ignored: bool,
+    /// The signals that were ignored at the start, as `nohup` leaves `SIGHUP`.
+    ignored: Vec<ServerSignal>,
 }
 
 impl EndSignals {
     fn listen() -> std::io::Result<Self> {
         // Asked first: the listener takes the place of an ignored signal.
         #[cfg(unix)]
-        let hangup_ignored = signal_action(libc::SIGHUP)?.sa_sigaction == libc::SIG_IGN;
+        let ignored = ignored_signals()?;
         #[cfg(windows)]
-        let hangup_ignored = false;
+        let ignored = Vec::new();
 
         Ok(Self {
             signals: ServerSignals::listen()?,
-            hangup_ignored,
+            ignored,
         })
     }
 
     async fn next(&mut self) -> StopSignal {
         loop {
             match self.signals.next().await {
+                signal if self.ignored.contains(&signal) => {}
                 ServerSignal::Stop(stop) => return stop,
-                ServerSignal::Reload if self.hangup_ignored => {}
                 ServerSignal::Reload => return StopSignal::TerminalClosed,
             }
         }
     }
+}
+
+#[cfg(unix)]
+fn ignored_signals() -> std::io::Result<Vec<ServerSignal>> {
+    let mut ignored = Vec::new();
+
+    for (number, signal) in [
+        (libc::SIGINT, ServerSignal::Stop(StopSignal::Interrupt)),
+        (libc::SIGTERM, ServerSignal::Stop(StopSignal::Terminate)),
+        (libc::SIGHUP, ServerSignal::Reload),
+    ] {
+        if signal_action(number)?.sa_sigaction == libc::SIG_IGN {
+            ignored.push(signal);
+        }
+    }
+
+    Ok(ignored)
 }
 
 #[cfg(unix)]

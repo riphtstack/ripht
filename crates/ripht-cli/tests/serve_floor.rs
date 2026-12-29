@@ -802,30 +802,57 @@ fn a_program_outside_composer_s_group_does_not_hold_up_the_check() {
     assert!(check.status.success(), "{check:?}");
 }
 
-/// `nohup` starts a program with SIGHUP ignored.
+/// `nohup` starts a program with SIGHUP ignored, and a shell script starts its
+/// background programs with SIGINT ignored.
 #[test]
-fn a_doctor_started_with_sighup_ignored_ends_by_other_signals_only() {
+fn a_command_finishes_after_a_signal_it_was_started_to_ignore() {
+    let fixture = Fixture::new();
+    fs::write(&fixture.composer, HELD_COMPOSER).expect("write composer");
+    let [started, finish] =
+        ["composer-started", "finish-composer"].map(|name| fixture.app.join(name));
+
+    for (command, flags) in [("doctor", [].as_slice()), ("ext", &["check"])] {
+        for ignored in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
+            let mut ripht = Server::spawn(ignoring(ignored, fixture.ripht(command, flags)));
+            wait_for_marker(&started);
+
+            assert_eq!(ripht.signal(false, ignored), 0);
+            fs::write(&finish, "").expect("release Composer");
+
+            let status = exit_within(&mut ripht.child, EXIT_BOUND);
+            assert!(status.success(), "ripht {command}, {ignored}: {status}");
+            for file in [&started, &finish] {
+                fs::remove_file(file).expect("reset Composer's files");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_doctor_started_with_sighup_ignored_ends_by_sigterm() {
     let fixture = Fixture::new();
     fs::write(&fixture.composer, WAITING_COMPOSER).expect("write composer");
     let started = fixture.app.join("composer-started");
-    let mut doctor = fixture.ripht("doctor", &[]);
-    // SAFETY: the closure makes one async-signal-safe system call.
-    unsafe {
-        doctor.pre_exec(|| {
-            libc::signal(libc::SIGHUP, libc::SIG_IGN);
-            Ok(())
-        });
-    }
-    let mut doctor = Server::spawn(doctor);
+    let mut doctor = Server::spawn(ignoring(libc::SIGHUP, fixture.ripht("doctor", &[])));
     wait_for_marker(&started);
 
-    assert_eq!(doctor.signal(false, libc::SIGHUP), 0);
-    thread::sleep(Duration::from_millis(300));
     assert_eq!(doctor.signal(false, libc::SIGTERM), 0);
 
     let status = exit_within(&mut doctor.child, EXIT_BOUND);
     assert!(group_ends(composer_group(&started)));
     assert_eq!(status.signal(), Some(libc::SIGTERM), "{status}");
+}
+
+/// `command`, started with `signal` ignored.
+fn ignoring(signal: libc::c_int, mut command: Command) -> Command {
+    // SAFETY: the closure makes one async-signal-safe system call.
+    unsafe {
+        command.pre_exec(move || {
+            libc::signal(signal, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    command
 }
 
 fn composer_group(started: &Path) -> libc::pid_t {
@@ -1314,14 +1341,7 @@ fn programs_php_starts_ignore_sighup_when_ripht_serve_was_started_so() {
         if exec_workers {
             serve.env("RIPHT_TEST_EXEC_WORKERS", "1");
         }
-        // SAFETY: the closure makes one async-signal-safe system call.
-        unsafe {
-            serve.pre_exec(|| {
-                libc::signal(libc::SIGHUP, libc::SIG_IGN);
-                Ok(())
-            });
-        }
-        let server = Server::listening(serve);
+        let server = Server::listening(ignoring(libc::SIGHUP, serve));
 
         assert_eq!(server.get("/"), (200, b"survived\n".to_vec()));
         server.stop();
