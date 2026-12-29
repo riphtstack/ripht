@@ -2971,6 +2971,54 @@ fn test_request_scoped_ini_overrides_apply_and_do_not_leak() {
     assert_eq!(display_errors(WebRequest::get()), "1");
 }
 
+fn a_web_script_php_cannot_open_gives_status_500() {
+    let directory = tempfile::tempdir().expect("script directory");
+    let script = directory
+        .path()
+        .join("index.php");
+    let handler = directory
+        .path()
+        .join("handler.php");
+    std::fs::write(&script, "<?php echo http_response_code();")
+        .expect("write the script");
+    std::fs::write(
+        &handler,
+        "<?php set_error_handler(function () { echo 'handled'; });",
+    )
+    .expect("write the error handler");
+
+    let run = |script: &Path, prepended: &Path, displayed: &str| {
+        let request = WebRequest::get()
+            .ini("display_errors", displayed)
+            .ini("auto_prepend_file", prepended.to_string_lossy())
+            .build(script)
+            .expect("a web request");
+        Engine::execute(request).expect("the request runs")
+    };
+    let none = Path::new("");
+
+    for displayed in ["1", "0"] {
+        // PHP does not open a directory as a script.
+        for (script, prepended) in [
+            (directory.path(), none),
+            (directory.path(), &handler),
+            (&script, Path::new("missing.php")),
+        ] {
+            let failed = run(script, prepended, displayed);
+
+            assert_eq!(
+                failed.status(),
+                500,
+                "display_errors={displayed}: {}",
+                failed.text()
+            );
+        }
+
+        let opened = run(&script, none, displayed);
+        assert_eq!((opened.status(), opened.text().as_str()), (200, "200"));
+    }
+}
+
 fn host_hook_panic_unwinds_to_caller_and_engine_recovers() {
     struct PanickingStartHooks;
 
@@ -3612,6 +3660,10 @@ static ENGINE_CASES: &[support::Case] = &[
     (
         "test_request_scoped_ini_overrides_apply_and_do_not_leak",
         test_request_scoped_ini_overrides_apply_and_do_not_leak,
+    ),
+    (
+        "a_web_script_php_cannot_open_gives_status_500",
+        a_web_script_php_cannot_open_gives_status_500,
     ),
     (
         "host_hook_panic_unwinds_to_caller_and_engine_recovers",

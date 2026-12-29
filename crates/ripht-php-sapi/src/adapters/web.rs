@@ -479,9 +479,10 @@ impl WebRequest {
     /// when PHP should populate `$_POST`.
     ///
     /// The script runs in its own directory, as under PHP-FPM. That is the whole
-    /// process's current directory until the request ends, so use absolute paths in
-    /// sinks, hooks, native functions and code on other threads. When the process
-    /// could not enter its present directory again, the script runs there instead.
+    /// process's current directory until the script ends, before shutdown functions
+    /// run, so use absolute paths in sinks, hooks, native functions and code on
+    /// other threads. When the process could not enter its present directory again,
+    /// the script runs there instead.
     ///
     /// # Errors
     ///
