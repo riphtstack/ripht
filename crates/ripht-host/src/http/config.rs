@@ -38,7 +38,7 @@ pub type StatusBody = Arc<dyn Fn(&HostSnapshot) -> serde_json::Value + Send + Sy
 pub struct HostRouterConfig {
     pub(super) request_body_limit: NonZeroUsize,
     request_body_budget: Option<NonZeroUsize>,
-    request_body_timeout: Duration,
+    pub(crate) request_body_timeout: Duration,
     pub(super) response_buffer_limit: NonZeroUsize,
     response_buffer_budget: Option<NonZeroUsize>,
     pub(super) status_path: Option<String>,
@@ -83,6 +83,13 @@ impl HostRouterConfig {
         }
     }
 
+    /// Replaces the maximum request-body size given to [`Self::new`].
+    #[must_use]
+    pub fn request_body_limit(mut self, limit: NonZeroUsize) -> Self {
+        self.request_body_limit = limit;
+        self
+    }
+
     /// Sets the byte budget all request bodies share, from a body's first byte
     /// until a worker has it (default: four times the size limit).
     ///
@@ -109,6 +116,9 @@ impl HostRouterConfig {
     ///
     /// The time PHP takes counts from the end of the body, against
     /// [`PoolConfigBuilder::request_timeout`](crate::PoolConfigBuilder::request_timeout).
+    ///
+    /// Starting a [`ServerBuilder`](crate::ServerBuilder) refuses a zero timeout
+    /// with [`ServeError::RequestBodyTimeout`](crate::ServeError::RequestBodyTimeout).
     #[must_use]
     pub fn request_body_timeout(mut self, timeout: Duration) -> Self {
         self.request_body_timeout = timeout;
