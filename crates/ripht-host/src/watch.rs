@@ -584,13 +584,16 @@ fn saturating_instant_add(start: Instant, duration: Duration) -> Instant {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::thread;
 
     use static_assertions::assert_not_impl_any;
 
     use super::*;
+
+    /// Only a hang takes this long.
+    const LIMIT: Duration = Duration::from_secs(20);
 
     #[test]
     fn backend_event_keeps_rename_and_rescan_separate() {
@@ -725,16 +728,19 @@ mod tests {
             deliver(Ok(notify::Event::new(EventKind::Any)));
         });
         entered_receiver
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(LIMIT)
             .expect("callback entered");
 
+        // The pause lets a close that does not wait return first.
+        let released = Arc::new(AtomicBool::new(false));
+        let releasing = Arc::clone(&released);
         let release_thread = thread::spawn(move || {
             thread::sleep(Duration::from_millis(100));
+            releasing.store(true, Ordering::SeqCst);
             release_sender.send(()).expect("release callback");
         });
-        let started = Instant::now();
         watcher.close();
-        assert!(started.elapsed() >= Duration::from_millis(75));
+        assert!(released.load(Ordering::SeqCst));
         again_sender.send(()).expect("retry callback delivery");
 
         release_thread.join().expect("release worker");
@@ -758,7 +764,7 @@ mod tests {
 
         let file = root.path().join("A.php");
         fs::write(&file, b"content").expect("write watched file");
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + LIMIT;
         let mut observed = false;
         while Instant::now() < deadline {
             let Ok(event) = receiver.recv_timeout(Duration::from_millis(100)) else {
@@ -797,7 +803,7 @@ mod tests {
             watcher.close();
         }
 
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + LIMIT;
         loop {
             let after = fs::read_dir(descriptor_directory)
                 .expect("descriptor directory")

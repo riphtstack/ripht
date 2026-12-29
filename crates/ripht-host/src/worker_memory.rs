@@ -527,6 +527,9 @@ mod tests {
 
     use super::*;
 
+    /// Only a hang takes this long.
+    const LIMIT: Duration = Duration::from_secs(20);
+
     fn identity(slot_id: u32, generation: u64, pid: u32) -> WorkerIdentity {
         WorkerIdentity::new(
             slot_id,
@@ -752,7 +755,7 @@ mod tests {
     }
 
     async fn receive_sample(sampler: &mut MemorySampler) -> Vec<WorkerMemoryObservation> {
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(LIMIT, async {
             loop {
                 match sampler.poll() {
                     MemorySamplerPoll::Observations(observations) => return observations,
@@ -804,7 +807,7 @@ mod tests {
             sampler.request_sample(&[worker]),
             MemorySamplerRequestStatus::Queued
         );
-        let failure = tokio::time::timeout(Duration::from_secs(1), async {
+        let failure = tokio::time::timeout(LIMIT, async {
             loop {
                 match sampler.poll() {
                     MemorySamplerPoll::Failed(failure) => return failure,
@@ -834,7 +837,7 @@ mod tests {
             sampler.request_sample(&[worker]),
             MemorySamplerRequestStatus::Queued
         );
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(LIMIT, async {
             while !started.load(Ordering::Acquire) {
                 tokio::task::yield_now().await;
             }
