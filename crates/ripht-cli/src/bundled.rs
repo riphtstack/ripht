@@ -203,7 +203,24 @@ fn set_aside(store: &BuildStore<Validator>, id: &BuildId) -> Result<(), Box<Stor
         .map(|sequence| path.with_file_name(format!(".retired-{id}-{sequence}")))
         .find(|retired| fs::symlink_metadata(retired).is_err())
         .expect("an unused name");
+    #[cfg(unix)]
+    make_writable(&path).map_err(|error| failed("set aside damaged build", &path, error))?;
     fs::rename(&path, &retired).map_err(|error| failed("set aside damaged build", &path, error))
+}
+
+/// Lets the owner write to `directory`: macOS 15 renames no directory without it.
+#[cfg(unix)]
+fn make_writable(directory: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let metadata = fs::symlink_metadata(directory)?;
+    // A symlink passes the new permissions on to its target.
+    if !metadata.is_dir() {
+        return Ok(());
+    }
+    let mut permissions = metadata.permissions();
+    permissions.set_mode(permissions.mode() | 0o200);
+    fs::set_permissions(directory, permissions)
 }
 
 pub(crate) fn locate(executable: &Path) -> Result<Option<PathBuf>, Box<Problem>> {
