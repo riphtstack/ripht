@@ -961,7 +961,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_canceled_install_whose_turn_comes_leaves_no_files() {
-        let deadline = Instant::now() + Duration::from_secs(20);
         let root = TempDir::new().unwrap();
         let store = store_with_a_build(root.path());
         let scratch = TempDir::new_in(root.path()).unwrap();
@@ -971,6 +970,7 @@ mod tests {
         cancel.cancel();
         let other = lock(&store);
         let other = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(20);
             while work.exists() {
                 assert!(
                     Instant::now() < deadline,
