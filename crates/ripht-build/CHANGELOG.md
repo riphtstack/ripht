@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0-beta.14] - 2026-12-29
 
 ### Breaking changes
 
@@ -68,6 +68,7 @@ The `static-php-cli` items are in the module `static_php_cli`, without
 | `StaticPhpCliLicenseError` | `static_php_cli::LicenseError` |
 | `StaticPhpCliLicenseError::Bundle` | `static_php_cli::LicenseError::Notices` |
 | `StaticPhpCliOutput` | `static_php_cli::Output` |
+| `StaticPhpCliOutput::resolved_extensions` | `static_php_cli::Output::built_extensions` |
 | `StaticPhpCliOutputReadError` | `static_php_cli::OutputReadError` |
 | `StaticPhpCliPlatformCommandFailure` | `static_php_cli::PlatformCommandFailure` |
 | `StaticPhpCliPlatformError` | `static_php_cli::PlatformError` |

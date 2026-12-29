@@ -1013,14 +1013,17 @@ impl PreparedCommand {
     }
 
     /// [`Self::execute_to_stdout`], but waits for a reader as long as `php-cli`
-    /// does: without a limit.
+    /// does: without a write timeout.
     ///
     /// # Errors
     ///
     /// Returns the errors of [`Self::execute_to_stdout`], except `TimedOut`.
     #[doc(hidden)]
-    pub fn execute_to_stdout_without_limit(self) -> Result<ExecutionResult, CommandExecutionError> {
-        let stdout = stdout::ChunkStdout::without_limit().map_err(CommandExecutionError::Output)?;
+    pub fn execute_to_stdout_without_timeout(
+        self,
+    ) -> Result<ExecutionResult, CommandExecutionError> {
+        let stdout =
+            stdout::ChunkStdout::without_timeout().map_err(CommandExecutionError::Output)?;
 
         self.execute_to_writer(stdout)
     }

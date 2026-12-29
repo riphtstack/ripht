@@ -100,6 +100,7 @@ Cedar Cable: 2 parts USD
 Rust drops the value when PHP frees the object, at the end of the request at the latest. Arguments, return values, exceptions and panics work as they do for functions.
 
 - The class is final, and PHP refuses to clone or serialize its objects or give them properties.
+- An object equals only itself: `==` is false for two different objects, even when their Rust values are equal.
 - A constructor that returns `Err` throws, and no object is made. Calling `__construct` again on an object throws `Error`.
 - A class with only static methods needs no constructor, and PHP refuses `new` for it.
 - `default_null` takes the method name first, `__construct` for the constructor.

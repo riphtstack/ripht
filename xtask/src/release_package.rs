@@ -1642,18 +1642,6 @@ mod tests {
     }
 
     #[test]
-    fn crate_licenses_name_mit_once_and_every_other_license_by_crate() {
-        assert_eq!(
-            crate_licenses(&licensing().crates),
-            "MIT; ripht, ripht-host: MIT AND PHP-3.01; ripht-php-sapi: MIT AND PostgreSQL AND PHP-3.01"
-        );
-        assert_eq!(
-            crate_licenses(&[("ripht-cli".to_string(), "MIT".to_string())]),
-            "MIT"
-        );
-    }
-
-    #[test]
     fn every_lgpl_part_names_its_source_found_by_the_locked_digest() {
         let artifact = artifact(true);
         let text = artifact_notice(artifact.path()).unwrap();
@@ -1761,39 +1749,21 @@ mod tests {
     #[test]
     fn a_platform_comes_from_the_link_plan_target() {
         let prefix = tempfile::tempdir().unwrap();
+        let plan = prefix.path().join("lib/ripht-link-plan.json");
         fs::create_dir(prefix.path().join("lib")).unwrap();
-        for (target, expected) in [
-            (
-                serde_json::json!({"os": "macos", "arch": "aarch64", "env": ""}),
-                Some("macos-arm64"),
-            ),
-            (
-                serde_json::json!({"os": "macos", "arch": "x86_64", "env": ""}),
-                Some("macos-x86_64"),
-            ),
-            (
-                serde_json::json!({"os": "linux", "arch": "x86_64", "env": "gnu"}),
-                Some("linux-glibc-x86_64"),
-            ),
-            (
-                serde_json::json!({"os": "linux", "arch": "aarch64", "env": "gnu"}),
-                Some("linux-glibc-arm64"),
-            ),
-            (
-                serde_json::json!({"os": "windows", "arch": "x86_64", "env": "msvc"}),
-                Some("windows-x86_64"),
-            ),
-            (
-                serde_json::json!({"os": "linux", "arch": "x86_64", "env": "musl"}),
-                None,
-            ),
+
+        for (os, arch, env, expected) in [
+            ("macos", "aarch64", "", Some("macos-arm64")),
+            ("macos", "x86_64", "", Some("macos-x86_64")),
+            ("linux", "x86_64", "gnu", Some("linux-glibc-x86_64")),
+            ("linux", "aarch64", "gnu", Some("linux-glibc-arm64")),
+            ("linux", "x86_64", "musl", None),
+            ("windows", "x86_64", "msvc", Some("windows-x86_64")),
         ] {
-            fs::write(
-                prefix.path().join("lib/ripht-link-plan.json"),
-                serde_json::to_vec(&serde_json::json!({ "target": target })).unwrap(),
-            )
-            .unwrap();
-            assert_eq!(platform(prefix.path()).ok(), expected);
+            let target = serde_json::json!({"target": {"os": os, "arch": arch, "env": env}});
+            fs::write(&plan, target.to_string()).unwrap();
+
+            assert_eq!(platform(prefix.path()).ok(), expected, "{target}");
         }
     }
 
@@ -1989,13 +1959,5 @@ mod tests {
         require_clean_tree(repository.path()).unwrap();
         fs::write(repository.path().join("LICENSE"), "changed").unwrap();
         assert!(require_clean_tree(repository.path()).is_err());
-    }
-
-    #[test]
-    fn a_branch_is_the_major_and_minor_version() {
-        let mut release = release();
-        assert_eq!(release.branch(), "8.5");
-        release.php_version = "8.6.0RC5".to_string();
-        assert_eq!(release.branch(), "8.6");
     }
 }

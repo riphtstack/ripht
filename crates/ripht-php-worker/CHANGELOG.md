@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0-beta.14] - 2026-12-29
 
 ### Breaking changes
 
@@ -61,7 +61,9 @@
   comma, such as `Connection: close,`, is accepted.
 - A worker logs why it refused a request with `400`.
 - A process that a worker's PHP script starts with `pcntl_fork` ends on `SIGINT`
-  and `SIGTERM` once the process that forked it has ended.
+  and `SIGTERM` once the process that forked it has ended. What it prints is
+  left out of the response, and the worker's next request no longer fails with a
+  `502` after it exits.
 
 ## [0.4.0-beta.13] - 2026-12-28
 

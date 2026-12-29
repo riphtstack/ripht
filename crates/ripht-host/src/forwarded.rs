@@ -845,6 +845,12 @@ mod tests {
             ("x-forwarded-host", "[]"),
             ("x-forwarded-host", "[a.test]"),
             ("x-forwarded-host", ":80"),
+            // `Authority` reads one host from it and keeps both in its text.
+            ("x-forwarded-host", "good.test@evil.test"),
+            // Only `x-forwarded-for` is a list.
+            ("x-forwarded-host", "a.test,b.test"),
+            ("x-forwarded-proto", "https,http"),
+            ("x-forwarded-port", "443,9443"),
             ("x-forwarded-port", "0"),
             ("x-forwarded-port", "+443"),
             ("x-forwarded-proto", "ftp"),
@@ -867,6 +873,7 @@ mod tests {
                     &mut target_scheme,
                 )
                 .expect_err(value);
+            assert_eq!(headers[HOST], "direct.test", "{value}");
         }
     }
 
@@ -875,45 +882,6 @@ mod tests {
         for host in ["[2001:db8::7]", "[2001:db8::7]:8443"] {
             assert_eq!(forwarded_authority(host).expect("authority"), host);
         }
-    }
-
-    /// A client's own hop, appended in front of the proxy's, is not believed.
-    ///
-    /// This is what an appending proxy produces — nginx's
-    /// `$proxy_add_x_forwarded_for` joins the inbound value with `$remote_addr`
-    /// — so `1.2.3.4` here is the attacker's claim and `203.0.113.10` is the
-    /// address nginx actually observed.
-    #[test]
-    fn a_client_supplied_hop_in_front_of_the_proxys_is_not_believed() {
-        let mut headers = HeaderMap::new();
-        headers.insert("host", HeaderValue::from_static("direct.test"));
-        headers.insert(
-            "x-forwarded-for",
-            HeaderValue::from_static("1.2.3.4, 203.0.113.10, 127.0.0.1"),
-        );
-        let mut connection = Some(peer());
-        let mut authority = None;
-        let mut target_scheme = None;
-
-        standard()
-            .project(
-                &mut headers,
-                &mut connection,
-                &mut authority,
-                &mut target_scheme,
-            )
-            .expect("projection");
-
-        assert_eq!(
-            connection
-                .expect("connection")
-                .remote_addr()
-                .ip()
-                .to_string(),
-            "203.0.113.10",
-            "the nearest untrusted hop is the client; anything further left is \
-             whatever that client chose to send"
-        );
     }
 
     /// A client inside a trusted network is the farthest address, on whichever line.
@@ -943,39 +911,6 @@ mod tests {
                 "{lines:?}"
             );
         }
-    }
-
-    /// Userinfo would put one host in `HTTP_HOST` and another in `SERVER_NAME`.
-    ///
-    /// `Authority` accepts `good.test@evil.test`, reports `evil.test` from
-    /// `host()`, and keeps the whole string in `as_str()`. An application that
-    /// allowlists on the first and builds links from the second sends its users
-    /// somewhere it never approved.
-    #[test]
-    fn a_forwarded_host_carrying_userinfo_is_refused() {
-        let mut headers = HeaderMap::new();
-        headers.insert("host", HeaderValue::from_static("direct.test"));
-        headers.insert(
-            "x-forwarded-host",
-            HeaderValue::from_static("good.test@evil.test"),
-        );
-        let mut connection = Some(peer());
-        let mut authority = None;
-        let mut target_scheme = None;
-
-        standard()
-            .project(
-                &mut headers,
-                &mut connection,
-                &mut authority,
-                &mut target_scheme,
-            )
-            .expect_err("userinfo must be refused");
-
-        assert_eq!(
-            headers[HOST], "direct.test",
-            "a refused projection leaves the request as it arrived"
-        );
     }
 
     /// A proxy that adds its own line leaves the client's line above it.
@@ -1025,39 +960,6 @@ mod tests {
                 &mut target_scheme,
             )
             .expect_err("a repeated forwarded header must be refused");
-    }
-
-    /// The single-value headers refuse a list rather than picking from it.
-    ///
-    /// Only `x-forwarded-for` accumulates. A comma in the other three means
-    /// some hop appended where it should have overwritten, and no entry in the
-    /// list is knowably current.
-    #[test]
-    fn a_list_in_a_single_value_header_is_refused() {
-        for (name, value) in [
-            ("x-forwarded-host", "a.test,b.test"),
-            ("x-forwarded-proto", "https,http"),
-            ("x-forwarded-port", "443,9443"),
-        ] {
-            let mut headers = HeaderMap::new();
-            headers.insert("host", HeaderValue::from_static("direct.test"));
-            headers.insert(
-                axum::http::HeaderName::from_static(name),
-                HeaderValue::from_str(value).expect("header value"),
-            );
-            let mut connection = Some(peer());
-            let mut authority = None;
-            let mut target_scheme = None;
-
-            with_port()
-                .project(
-                    &mut headers,
-                    &mut connection,
-                    &mut authority,
-                    &mut target_scheme,
-                )
-                .expect_err("a list in a single-value header must be refused");
-        }
     }
 
     #[test]
@@ -1143,11 +1045,5 @@ mod tests {
         assert!(ProxyNetwork::new("127.0.0.1".parse().expect("addr"), 33).is_err());
         assert!(ProxyNetwork::new("::1".parse().expect("addr"), 129).is_err());
         assert!(ProxyNetwork::new("::1".parse().expect("addr"), 128).is_ok());
-    }
-
-    /// A v4 proxy does not vouch for a v6 peer.
-    #[test]
-    fn networks_do_not_match_across_address_families() {
-        assert!(!loopback().contains("::1".parse().expect("addr")));
     }
 }

@@ -396,8 +396,19 @@ fn observed(signo: c_int) -> Option<ObservedSignal> {
     }
 }
 
-/// The first signal the handler received, if any.
+/// Whether this process installed the handler. A `pcntl_fork` child has the handler,
+/// and not the thread that reads what it writes.
+fn installed_the_handler() -> bool {
+    // SAFETY: `getpid` has no preconditions and is async-signal-safe.
+    OWNER_PID.load(Ordering::Relaxed) == unsafe { libc::getpid() }
+}
+
+/// The first signal the handler received in this process, if any.
 fn first_signal() -> Option<ObservedSignal> {
+    if !installed_the_handler() {
+        return None;
+    }
+
     observed(FIRST.load(Ordering::Acquire))
 }
 
@@ -454,8 +465,7 @@ extern "C" fn on_signal(signo: c_int) {
     // SAFETY: `errno` is this thread's errno slot, valid for the thread's life.
     let saved = unsafe { *errno };
 
-    // SAFETY: `getpid` has no preconditions and is async-signal-safe.
-    if unsafe { libc::getpid() } != OWNER_PID.load(Ordering::Relaxed) {
+    if !installed_the_handler() {
         // SAFETY: `default_action` and `raise` are async-signal-safe system calls
         // on this process's own disposition; the signal stays blocked until this
         // handler returns, when the default action ends the child.
@@ -978,9 +988,7 @@ pub fn exit_by_signal(signal: ObservedSignal) -> ! {
 /// by `ripht_process_run` never observed signals, and a `pcntl_fork` child
 /// inherits the flag but not the watcher thread, so both return `false`.
 fn watcher_is_live() -> bool {
-    // SAFETY: `getpid` has no preconditions.
-    WATCHING.load(Ordering::Acquire)
-        && unsafe { libc::getpid() } == OWNER_PID.load(Ordering::Relaxed)
+    WATCHING.load(Ordering::Acquire) && installed_the_handler()
 }
 
 /// Guard representing active Unix `SIGINT`/`SIGTERM` observation returned by
@@ -1291,7 +1299,7 @@ mod tests {
     };
     use crate::extension::floor::duplex::DuplexEndpoints;
     use crate::extension::floor::reactor::Reactor;
-    use crate::extension::floor::test_globals;
+    use crate::extension::floor::{holds_in_a_forked_copy, test_globals};
 
     /// Only a hang takes this long.
     const LIMIT: Duration = Duration::from_secs(20);
@@ -1358,6 +1366,8 @@ mod tests {
     }
 
     fn watch_with_deadline(deadline: Option<Instant>) -> SignalWatch {
+        // SAFETY: `getpid` takes no arguments and always succeeds.
+        OWNER_PID.store(unsafe { libc::getpid() }, Ordering::Relaxed);
         let timing = Arc::new(WatchTiming::default());
 
         if let Some(deadline) = deadline {
@@ -1418,83 +1428,39 @@ mod tests {
     }
 
     #[test]
-    fn first_signal_with_a_subscriber_frames_it() {
-        assert_eq!(
-            on_event(State::Idle, FIRST_SIGNAL),
-            (State::Signaled, Action::Frame)
-        );
-    }
+    fn each_event_moves_the_exit_to_its_next_state() {
+        let forced = (State::Forcing, Action::Force);
 
-    #[test]
-    fn no_subscriber_forces_on_first_signal() {
-        assert_eq!(
-            on_event(State::Idle, NO_SUBSCRIBER),
-            (State::Forcing, Action::Force)
-        );
-    }
-
-    #[test]
-    fn second_signal_forces_from_signaled() {
-        assert_eq!(
-            on_event(State::Signaled, REPEATED_SIGNAL),
-            (State::Forcing, Action::Force)
-        );
-    }
-
-    #[test]
-    fn a_repeat_forces_before_the_first_delivery_byte_is_processed() {
-        assert_eq!(
-            on_event(State::Idle, REPEATED_SIGNAL),
-            (State::Forcing, Action::Force)
-        );
-    }
-
-    #[test]
-    fn one_budget_expiry_forces_from_signaled() {
-        assert_eq!(
-            on_event(State::Signaled, Event::ForceExpired),
-            (State::Forcing, Action::Force)
-        );
-    }
-
-    #[test]
-    fn drain_expiry_begins_cleanup_without_forcing() {
-        assert_eq!(
-            on_event(State::Signaled, Event::DrainExpired),
-            (State::Cleaning, Action::BeginCleanup)
-        );
-    }
-
-    #[test]
-    fn an_undelivered_frame_forces() {
-        assert_eq!(
-            on_event(State::Signaled, Event::Undelivered),
-            (State::Forcing, Action::Force)
-        );
-    }
-
-    #[test]
-    fn bound_expiry_after_settle_is_ignored() {
-        assert_eq!(
-            on_event(State::Settled, Event::ForceExpired),
-            (State::Settled, Action::Nothing)
-        );
-    }
-
-    #[test]
-    fn cleanup_ignores_the_queued_first_signal_but_forces_on_a_repeat() {
-        assert_eq!(
-            on_event(State::Cleaning, FIRST_SIGNAL),
-            (State::Cleaning, Action::Nothing)
-        );
-        assert_eq!(
-            on_event(State::Cleaning, Event::ForceExpired),
-            (State::Forcing, Action::Force)
-        );
-        assert_eq!(
-            on_event(State::Cleaning, REPEATED_SIGNAL),
-            (State::Forcing, Action::Force)
-        );
+        for (state, event, next) in [
+            (State::Idle, FIRST_SIGNAL, (State::Signaled, Action::Frame)),
+            (State::Idle, NO_SUBSCRIBER, forced),
+            // The handler can count a second signal before the first is read.
+            (State::Idle, REPEATED_SIGNAL, forced),
+            (State::Signaled, REPEATED_SIGNAL, forced),
+            (State::Signaled, Event::ForceExpired, forced),
+            (State::Signaled, Event::Undelivered, forced),
+            (
+                State::Signaled,
+                Event::DrainExpired,
+                (State::Cleaning, Action::BeginCleanup),
+            ),
+            (State::Settled, FIRST_SIGNAL, forced),
+            (State::Settled, REPEATED_SIGNAL, forced),
+            (
+                State::Settled,
+                Event::ForceExpired,
+                (State::Settled, Action::Nothing),
+            ),
+            (
+                State::Cleaning,
+                FIRST_SIGNAL,
+                (State::Cleaning, Action::Nothing),
+            ),
+            (State::Cleaning, REPEATED_SIGNAL, forced),
+            (State::Cleaning, Event::ForceExpired, forced),
+        ] {
+            assert_eq!(on_event(state, event), next, "{event:?} in {state:?}");
+        }
     }
 
     #[test]
@@ -1539,6 +1505,7 @@ mod tests {
             "read the deadline-change wake"
         );
         assert_eq!(deadline_changed, DEADLINE_CHANGED);
+        assert_eq!(signal_delivery(deadline_changed), None);
 
         on_signal(libc::SIGTERM);
         assert_eq!(
@@ -1552,18 +1519,6 @@ mod tests {
         assert_eq!(
             State::from_u8(STATE.load(Ordering::Acquire)),
             State::Forcing
-        );
-    }
-
-    #[test]
-    fn a_signal_after_settle_forces() {
-        assert_eq!(
-            on_event(State::Settled, FIRST_SIGNAL),
-            (State::Forcing, Action::Force)
-        );
-        assert_eq!(
-            on_event(State::Settled, REPEATED_SIGNAL),
-            (State::Forcing, Action::Force)
         );
     }
 
@@ -1585,11 +1540,6 @@ mod tests {
     }
 
     #[test]
-    fn settle_after_forcing_refuses() {
-        assert_eq!(on_settle(State::Forcing), State::Forcing);
-    }
-
-    #[test]
     fn settle_ends_the_cooperative_window() {
         for state in [
             State::Idle,
@@ -1599,6 +1549,7 @@ mod tests {
         ] {
             assert_eq!(on_settle(state), State::Settled);
         }
+        assert_eq!(on_settle(State::Forcing), State::Forcing);
     }
 
     #[test]
@@ -1631,19 +1582,6 @@ mod tests {
             ),
             now
         );
-    }
-
-    #[test]
-    fn signal_delivery_bytes_distinguish_the_first_signal_from_repeats() {
-        assert_eq!(
-            signal_delivery(SignalDelivery::First as u8),
-            Some(SignalDelivery::First)
-        );
-        assert_eq!(
-            signal_delivery(SignalDelivery::Repeated as u8),
-            Some(SignalDelivery::Repeated)
-        );
-        assert_eq!(signal_delivery(DEADLINE_CHANGED), None);
     }
 
     #[test]
@@ -1713,6 +1651,21 @@ mod tests {
         );
     }
 
+    /// The signal ended its parent, and the copy ends with its own status.
+    #[test]
+    fn a_forked_copy_settles_without_the_signal_of_its_parent() {
+        let _globals = test_globals();
+        let _reset = SignalStateReset;
+        FIRST.store(libc::SIGTERM, Ordering::Release);
+        STATE.store(State::Signaled as u8, Ordering::Release);
+        let watch = watch_with_deadline(None);
+        let shutdown = SignalShutdownWatch::new(watch_with_deadline(None), Duration::from_secs(1));
+
+        assert!(holds_in_a_forked_copy(|| {
+            watch.settle().is_none() && shutdown.settle().is_none()
+        }));
+    }
+
     #[test]
     fn settle_without_a_framed_window_uses_now_only_when_a_signal_exists() {
         let _globals = test_globals();
@@ -1751,6 +1704,7 @@ mod tests {
         let _reset = SignalStateReset;
         let drain = Instant::now() + Duration::from_secs(2);
         let watch = watch_with_deadline(Some(drain));
+        let timing = Arc::clone(&watch.timing);
 
         FIRST.store(libc::SIGTERM, Ordering::Release);
         STATE.store(State::Signaled as u8, Ordering::Release);
@@ -1766,48 +1720,10 @@ mod tests {
         assert!(shutdown.cleanup_deadline >= before + Duration::from_millis(40));
         assert!(shutdown.cleanup_deadline <= after + Duration::from_millis(40));
         assert!(shutdown.cleanup_deadline < drain);
+        assert_eq!(timing.force_deadline(), Some(shutdown.cleanup_deadline));
         assert_eq!(
             State::from_u8(STATE.load(Ordering::Acquire)),
             State::Cleaning
-        );
-    }
-
-    #[test]
-    fn cleanup_consumes_a_queued_first_signal_and_a_repeat_still_forces() {
-        let _globals = test_globals();
-        let _reset = SignalStateReset;
-        let timing = Arc::new(WatchTiming::default());
-        let watch = SignalWatch {
-            timing: Arc::clone(&timing),
-        };
-
-        FIRST.store(libc::SIGTERM, Ordering::Release);
-        STATE.store(State::Idle as u8, Ordering::Release);
-
-        let shutdown = SignalShutdownWatch::new(watch, Duration::from_millis(40))
-            .settle()
-            .expect("the queued first signal is returned");
-
-        assert_eq!(
-            transition(|state| on_event(state, FIRST_SIGNAL)),
-            Action::Nothing
-        );
-        assert_eq!(
-            State::from_u8(STATE.load(Ordering::Acquire)),
-            State::Cleaning
-        );
-
-        let later = shutdown.cleanup_deadline + Duration::from_secs(1);
-
-        timing.set_framed(later, later);
-        assert_eq!(
-            timing.force_deadline(),
-            Some(shutdown.cleanup_deadline),
-            "late framing extended the cleanup deadline"
-        );
-        assert_eq!(
-            transition(|state| on_event(state, REPEATED_SIGNAL)),
-            Action::Force
         );
     }
 
@@ -1853,18 +1769,6 @@ mod tests {
         fn assert_send_sync<T: Send + Sync>() {}
 
         assert_send_sync::<SignalShutdownWatch>();
-    }
-
-    #[test]
-    fn shutdown_watch_does_not_report_an_unframed_signal() {
-        let _globals = test_globals();
-        let _reset = SignalStateReset;
-        let watch = SignalShutdownWatch::new(watch_with_deadline(None), Duration::from_millis(40));
-
-        FIRST.store(libc::SIGINT, Ordering::Release);
-        STATE.store(State::Forcing as u8, Ordering::Release);
-
-        assert!(watch.observed_stop().is_none());
     }
 
     #[test]

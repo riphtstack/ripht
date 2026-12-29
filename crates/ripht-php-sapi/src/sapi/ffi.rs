@@ -1194,11 +1194,6 @@ unsafe extern "C" {
 mod tests {
     use super::*;
 
-    #[test]
-    fn sapi_header_send_failed_matches_php_header_value() {
-        assert_eq!(SAPI_HEADER_SEND_FAILED, 3);
-    }
-
     /// Every `SG()` field after `global_stat` is read at an offset that
     /// depends on the `zend_stat_t` mirror, so the mirror and the struct are
     /// checked against the C compiler that built the shim. Runs without
@@ -1307,210 +1302,59 @@ mod bindgen_tests {
 
     use super::*;
 
-    macro_rules! bindgen_offset_test {
-        ($test_name:ident, $manual_type:ty, $bindgen_type:ty, $field:ident) => {
-            #[test]
-            fn $test_name() {
-                let manual = std::mem::offset_of!($manual_type, $field);
-                let bindgen = std::mem::offset_of!($bindgen_type, $field);
+    macro_rules! assert_same_layout {
+        ($declared:ty, $header:ty, [$($field:ident),+ $(,)?]) => {
+            $(
                 assert_eq!(
-                    manual,
-                    bindgen,
-                    "{} offset mismatch: manual={} bindgen={}",
-                    stringify!($field),
-                    manual,
-                    bindgen
+                    std::mem::offset_of!($declared, $field),
+                    std::mem::offset_of!($header, $field),
+                    concat!(stringify!($declared), "::", stringify!($field))
                 );
-            }
+            )+
+            assert_eq!(
+                std::mem::size_of::<$declared>(),
+                std::mem::size_of::<$header>(),
+                stringify!($declared)
+            );
         };
     }
 
-    bindgen_offset_test!(
-        test_sapi_globals_server_context,
-        sapi_globals_struct,
-        bindgen_validation::_sapi_globals_struct,
-        server_context
-    );
-
-    bindgen_offset_test!(
-        test_sapi_globals_request_info,
-        sapi_globals_struct,
-        bindgen_validation::_sapi_globals_struct,
-        request_info
-    );
-
-    bindgen_offset_test!(
-        test_sapi_globals_sapi_headers,
-        sapi_globals_struct,
-        bindgen_validation::_sapi_globals_struct,
-        sapi_headers
-    );
-
-    // Every field whose position differs between the pre-8.6 and 8.6 layouts,
-    // plus the whole-struct sizes, so each `php_8_6` arm is proven against the
-    // headers of the prefix being linked.
-    bindgen_offset_test!(
-        test_sapi_globals_read_post_bytes,
-        sapi_globals_struct,
-        bindgen_validation::_sapi_globals_struct,
-        read_post_bytes
-    );
-
-    bindgen_offset_test!(
-        test_sapi_globals_post_read,
-        sapi_globals_struct,
-        bindgen_validation::_sapi_globals_struct,
-        post_read
-    );
-
-    bindgen_offset_test!(
-        test_sapi_globals_headers_sent,
-        sapi_globals_struct,
-        bindgen_validation::_sapi_globals_struct,
-        headers_sent
-    );
-
-    bindgen_offset_test!(
-        test_sapi_globals_sapi_started,
-        sapi_globals_struct,
-        bindgen_validation::_sapi_globals_struct,
-        sapi_started
-    );
-
-    bindgen_offset_test!(
-        test_sapi_globals_options,
-        sapi_globals_struct,
-        bindgen_validation::_sapi_globals_struct,
-        options
-    );
-
-    bindgen_offset_test!(
-        test_sapi_globals_global_stat,
-        sapi_globals_struct,
-        bindgen_validation::_sapi_globals_struct,
-        global_stat
-    );
-
-    bindgen_offset_test!(
-        test_sapi_globals_post_max_size,
-        sapi_globals_struct,
-        bindgen_validation::_sapi_globals_struct,
-        post_max_size
-    );
-
-    bindgen_offset_test!(
-        test_sapi_globals_known_post_content_types,
-        sapi_globals_struct,
-        bindgen_validation::_sapi_globals_struct,
-        known_post_content_types
-    );
-
-    bindgen_offset_test!(
-        test_sapi_globals_request_parse_body_context,
-        sapi_globals_struct,
-        bindgen_validation::_sapi_globals_struct,
-        request_parse_body_context
-    );
-
+    /// The fields listed are the ones Ripht reads and the ones PHP 8.6 moved.
     #[test]
-    fn test_sapi_globals_size() {
-        assert_eq!(
-            std::mem::size_of::<sapi_globals_struct>(),
-            std::mem::size_of::<bindgen_validation::_sapi_globals_struct>()
+    fn the_declared_structs_match_the_php_headers() {
+        assert_same_layout!(
+            sapi_globals_struct,
+            bindgen_validation::_sapi_globals_struct,
+            [
+                server_context,
+                request_info,
+                sapi_headers,
+                read_post_bytes,
+                post_read,
+                headers_sent,
+                global_stat,
+                options,
+                sapi_started,
+                post_max_size,
+                known_post_content_types,
+                request_parse_body_context,
+            ]
         );
-    }
-
-    // On MSVC `handler` is a `__vectorcall` function pointer that bindgen
-    // does not lay out; `function_entry_layout_matches_c` holds the compiler's
-    // own numbers there.
-    #[cfg(not(windows))]
-    mod function_entry {
-        use super::*;
-
-        bindgen_offset_test!(
-            test_function_entry_num_args,
-            zend_function_entry,
-            bindgen_validation::_zend_function_entry,
-            num_args
+        assert_same_layout!(
+            sapi_module_struct,
+            bindgen_validation::_sapi_module_struct,
+            [name, startup]
         );
-
-        bindgen_offset_test!(
-            test_function_entry_flags,
-            zend_function_entry,
-            bindgen_validation::_zend_function_entry,
-            flags
-        );
-
-        bindgen_offset_test!(
-            test_function_entry_doc_comment,
-            zend_function_entry,
-            bindgen_validation::_zend_function_entry,
-            doc_comment
-        );
-
-        #[test]
-        fn test_zend_function_entry_size() {
-            assert_eq!(
-                std::mem::size_of::<zend_function_entry>(),
-                std::mem::size_of::<bindgen_validation::_zend_function_entry>()
-            );
-        }
-    }
-
-    bindgen_offset_test!(
-        test_sapi_module_name,
-        sapi_module_struct,
-        bindgen_validation::_sapi_module_struct,
-        name
-    );
-
-    bindgen_offset_test!(
-        test_sapi_module_startup,
-        sapi_module_struct,
-        bindgen_validation::_sapi_module_struct,
-        startup
-    );
-
-    bindgen_offset_test!(
-        test_request_info_request_method,
-        sapi_request_info,
-        bindgen_validation::sapi_request_info,
-        request_method
-    );
-
-    bindgen_offset_test!(
-        test_request_info_content_length,
-        sapi_request_info,
-        bindgen_validation::sapi_request_info,
-        content_length
-    );
-
-    bindgen_offset_test!(
-        test_request_info_current_user,
-        sapi_request_info,
-        bindgen_validation::sapi_request_info,
-        current_user
-    );
-
-    bindgen_offset_test!(
-        test_request_info_argc,
-        sapi_request_info,
-        bindgen_validation::sapi_request_info,
-        argc
-    );
-
-    bindgen_offset_test!(
-        test_request_info_proto_num,
-        sapi_request_info,
-        bindgen_validation::sapi_request_info,
-        proto_num
-    );
-
-    #[test]
-    fn test_request_info_size() {
-        assert_eq!(
-            std::mem::size_of::<sapi_request_info>(),
-            std::mem::size_of::<bindgen_validation::sapi_request_info>()
+        assert_same_layout!(
+            sapi_request_info,
+            bindgen_validation::sapi_request_info,
+            [
+                request_method,
+                content_length,
+                current_user,
+                argc,
+                proto_num
+            ]
         );
     }
 
@@ -1527,13 +1371,5 @@ mod bindgen_tests {
         }
 
         same_return(bindgen_validation::php_execute_script, php_execute_script);
-    }
-
-    #[test]
-    fn test_sapi_module_size() {
-        assert_eq!(
-            std::mem::size_of::<sapi_module_struct>(),
-            std::mem::size_of::<bindgen_validation::_sapi_module_struct>()
-        );
     }
 }

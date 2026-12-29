@@ -34,7 +34,7 @@ Release builds of Ripht target macOS and Linux with glibc, each on arm64 and x86
 
 ## Security updates
 
-A PHP security release reaches you as a Ripht release with new PHP builds. Install that release (from [Releases](https://github.com/riphtstack/ripht/releases), or with the installer from [Install](../README.md#install) using `https://github.com/riphtstack/ripht/releases/download/$tag/install.sh`). Then, in your project, select the patched version by its full number (`ripht use 8.5.14`, say: a branch name keeps the build you already have), run `ripht use` with no argument to check the version it prints, rebuild, and redeploy the executable.
+A PHP security release reaches you as a Ripht release with new PHP builds. Install that release (from [Releases](https://github.com/riphtstack/ripht/releases), or with the installer from [Install](../README.md#install) using `https://github.com/riphtstack/ripht/releases/download/$tag/install.sh`). Then, in your project, select the patched version by its full number (`ripht use 8.5.14`, say: a branch name keeps the build you already have), run `ripht use` with no argument to check the version it prints, rebuild, redeploy the executable, and restart the server.
 
 After you update Ripht, replace every PHP build an older Ripht made. `ripht builds` marks those builds, and selecting one fails with the `ripht use` command that replaces it (add `--global` for your default build). A build made by a newer Ripht needs a Ripht update. `ripht setup`, `ripht use` and `ripht add` replace an older build with the same name on their own, and move the default along with it.
 
@@ -117,4 +117,4 @@ The [`tally` example](https://github.com/riphtstack/ripht/tree/main/crates/ripht
 
 ## App bundles
 
-To move the app as one file, `ripht app pack --output hello.bundle hello` writes the app directory, not the executable, as one deterministic archive, and `ripht app unpack --cache DIR hello.bundle` extracts it on the server. Ship the executable beside it.
+To move the app as one file, `ripht app pack --output hello.bundle hello` writes the app directory, not the executable, as one deterministic archive, and `ripht app unpack --cache DIR hello.bundle` extracts it on the server. Ship the executable beside it. `.git` stays out. Files that usually contain secrets are packed, and a warning names them: `.env`, `.env.*` (`.env.example` and `.env.dist` are fine) and Composer's `auth.json`.

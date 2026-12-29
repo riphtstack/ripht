@@ -31,7 +31,8 @@ use ripht_php_sapi::{
 use serde_json::Value;
 use support::php_script_path;
 
-const CYCLES: usize = 50;
+/// A descriptor left open by each request shows in the second cycle.
+const CYCLES: usize = 10;
 const MARKERS: [&str; 4] = ["shutdown", "destructor", "ready", "release"];
 
 const ENDS: [&str; 9] = [

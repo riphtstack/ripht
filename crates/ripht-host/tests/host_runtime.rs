@@ -576,7 +576,7 @@ async fn server_control_observes_and_stops_host_without_payload_types() {
         .request_shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
         .expect("shutdown request");
-    let outcome = clone.wait_stopped().await.expect("stopped");
+    let outcome = clone.wait().await.expect("stopped");
 
     assert_eq!(requested.phase, ShutdownPhase::Forced);
     assert_eq!(outcome.snapshot.phase, ShutdownPhase::Stopped);
@@ -959,7 +959,7 @@ async fn the_status_shows_how_many_children_a_worker_prespawned() {
     )
     .await
     .expect("runtime");
-    let prespawned = |workers: &[WorkerStatus]| workers[0].prespawned_children == 3;
+    let prespawned = |workers: &[WorkerStatus]| workers[0].children_ready_at_start == 3;
     wait_for_workers(&runtime, "the report", prespawned).await;
 
     runtime
@@ -969,7 +969,7 @@ async fn the_status_shows_how_many_children_a_worker_prespawned() {
 
     assert!(prespawned(&workers(&runtime)));
     stop(&runtime).await;
-    assert_eq!(workers(&runtime)[0].prespawned_children, 0);
+    assert_eq!(workers(&runtime)[0].children_ready_at_start, 0);
     assert_all_reaped(&marker);
 }
 

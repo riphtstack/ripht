@@ -17,7 +17,7 @@ mod support;
 use support::serve_fixture::{LIMIT, PHP_VERSION, request, stop, within, write_php_build};
 
 fn main() -> Result<(), Box<dyn Error>> {
-    if ripht::advanced::serve::worker::is_worker_process() {
+    if ripht::advanced::serve::php_worker::is_worker_process() {
         ripht::advanced::serve::run_application_worker()?;
         return Ok(());
     }
@@ -95,7 +95,7 @@ async fn the_configuration_of_a_plan_serves_unless_the_builder_overrides_it(
     let configuration = root.join("ripht.toml");
     fs::write(
         &configuration,
-        "[serve]\nworkers = 2\n[serve.trace]\ninclude = [\"strtoupper\"]\n",
+        "[serve]\nworkers = 2\nrequest_timeout = \"5s\"\n[serve.trace]\ninclude = [\"strtoupper\"]\n",
     )?;
     let serve = || -> Result<_, Box<dyn Error>> {
         let application = ripht::advanced::app::plan(
@@ -114,9 +114,9 @@ async fn the_configuration_of_a_plan_serves_unless_the_builder_overrides_it(
             vec![],
         ));
 
-    for (server, workers, traced) in [
-        (configured, 2, ["strtoupper"]),
-        (overridden, 1, ["strtolower"]),
+    for (server, workers, traced, long_page) in [
+        (configured, 2, ["strtoupper"], "HTTP/1.1 504"),
+        (overridden, 1, ["strtolower"], "HTTP/1.1 200"),
     ] {
         let server = server.start().await?;
         let control = server.control();
@@ -131,10 +131,16 @@ async fn the_configuration_of_a_plan_serves_unless_the_builder_overrides_it(
         })
         .await;
         let started = control.snapshot()?.workers().len();
+        let response = request(server.local_address(), "/?seconds=6").await?;
         stop(server, control).await?;
 
         assert_eq!(started, workers);
         assert_eq!(names??, traced);
+        assert!(
+            response.starts_with(long_page.as_bytes()),
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
     }
     fs::remove_file(configuration)?;
     Ok(())
@@ -148,6 +154,6 @@ fn write_application(root: &Path) -> io::Result<()> {
     )?;
     fs::write(
         root.join("public/index.php"),
-        "<?php echo strtolower(strtoupper($_GET['text'] ?? 'STABLE-SERVE-OK'));",
+        "<?php sleep((int) ($_GET['seconds'] ?? 0)); echo strtolower(strtoupper($_GET['text'] ?? 'STABLE-SERVE-OK'));",
     )
 }

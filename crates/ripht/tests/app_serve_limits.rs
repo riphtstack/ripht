@@ -5,11 +5,11 @@
 use std::error::Error;
 use std::fs;
 use std::net::SocketAddr;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use ripht::advanced::serve::PhpBuildServer;
+use ripht::advanced::serve::{PhpBuildServer, PoolConfig, WorkerCount};
 use ripht::{
     App, AppServer, Config, ForwardedHeader, HeldStreams, PhpBuild, ProxyNetwork, RunningServer,
     ServeErrorKind, TrustedProxies,
@@ -25,6 +25,7 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 const SETTINGS: &str = r#"
 [serve]
+request_timeout = "5s"
 connection_idle_timeout = "1s"
 max_connections = 2
 request_body_limit = "1K"
@@ -40,6 +41,11 @@ if (isset($_GET['bytes'])) {
     echo str_repeat('x', (int) $_GET['bytes']);
     return;
 }
+if (isset($_GET['seconds'])) {
+    sleep((int) $_GET['seconds']);
+    echo 'done';
+    return;
+}
 echo implode(' ', [$_SERVER['REMOTE_ADDR'], $_SERVER['HTTPS'] ?? 'off', strlen(file_get_contents('php://input'))]);
 ";
 
@@ -50,7 +56,7 @@ fn main() -> TestResult {
     if ripht::worker::dispatch()? {
         return Ok(());
     }
-    if ripht::advanced::serve::worker::is_worker_process() {
+    if ripht::advanced::serve::php_worker::is_worker_process() {
         return Ok(ripht::advanced::serve::run_application_worker()?);
     }
 
@@ -64,27 +70,39 @@ fn main() -> TestResult {
     write_php_build(&root.join("build"), &std::env::current_exe()?)?;
 
     tokio::runtime::Runtime::new()?.block_on(async {
-        for separate_build in [false, true] {
-            these_settings_apply(server(root, separate_build)?.start().await?).await?;
-            a_method_overrides_the_configuration(server(root, separate_build)?).await?;
-            an_unusable_setting_is_refused(|| server(root, separate_build)).await?;
-        }
+        let build = PhpBuild::open(root.join("build"))?;
+        // Boxed, since the main thread of a Windows program has 1 MB of stack.
+        let with_workers_of = async |build: Option<&PhpBuild>| {
+            tokio::try_join!(
+                Box::pin(async { these_settings_apply(server(root, build)?.start().await?).await }),
+                Box::pin(async {
+                    a_method_overrides_the_configuration(server(root, build)?).await
+                }),
+                Box::pin(an_unusable_setting_is_refused(|| server(root, build))),
+            )
+        };
 
-        a_setting_the_configuration_lacks_stays(root).await
+        tokio::try_join!(
+            with_workers_of(None),
+            with_workers_of(Some(&build)),
+            a_setting_the_configuration_lacks_stays(root, &build),
+        )?;
+
+        Ok(())
     })
 }
 
 /// It allows held streams, for which a default connection limit has room.
-fn server(root: &Path, separate_build: bool) -> TestResult<AppServer> {
+fn server(root: &Path, build: Option<&PhpBuild>) -> TestResult<AppServer> {
     let server = App::discover(root)?
         .load_config()?
         .serve("127.0.0.1:0")
         .workers(1)
         .held_streams(HeldStreams::default());
 
-    Ok(match separate_build {
-        true => server.worker_source(PhpBuild::open(root.join("build"))?),
-        false => server,
+    Ok(match build {
+        Some(build) => server.worker_source(build.clone()),
+        None => server,
     })
 }
 
@@ -113,18 +131,27 @@ async fn these_settings_apply(server: RunningServer) -> TestResult {
     let uploads = [upload(address).await?, upload(address).await?];
     the_next_client_waits_for(uploads, address).await?;
 
+    // Last, since the server replaces its only worker.
+    let page = exchange(address, "GET /?seconds=60", "");
+    let response = tokio::time::timeout(Duration::from_secs(20), page).await??;
+    assert!(response.starts_with("HTTP/1.1 504"), "{response}");
+
     let control = server.control();
     stop(server, control).await
 }
 
-async fn a_setting_the_configuration_lacks_stays(root: &Path) -> TestResult {
+async fn a_setting_the_configuration_lacks_stays(root: &Path, build: &PhpBuild) -> TestResult {
     let bytes = |count| NonZeroUsize::new(count).ok_or("zero");
     let proxies = TrustedProxies::new(
         [ProxyNetwork::new([127, 0, 0, 0].into(), 8)?],
         [ForwardedHeader::For, ForwardedHeader::Proto],
     );
-    let server = PhpBuildServer::directory(root, PhpBuild::open(root.join("build"))?)
+    let pool = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+        .request_timeout(Duration::from_secs(5))
+        .build()?;
+    let server = PhpBuildServer::directory(root, build.clone())
         .bind(([127, 0, 0, 1], 0).into())
+        .pool(pool)
         .connection_idle_timeout(Duration::from_secs(1))
         .max_connections(bytes(2)?)
         .request_body_limit(bytes(1024)?)
@@ -139,6 +166,7 @@ async fn a_setting_the_configuration_lacks_stays(root: &Path) -> TestResult {
 
 async fn a_method_overrides_the_configuration(server: AppServer) -> TestResult {
     let server = server
+        .request_timeout(Duration::from_secs(60))
         .request_body_limit(NonZeroUsize::new(2048).ok_or("zero")?)
         .trusted_proxies(TrustedProxies::default())
         .max_connections(NonZeroUsize::MIN)
@@ -149,6 +177,8 @@ async fn a_method_overrides_the_configuration(server: AppServer) -> TestResult {
     let response = post(address, 1025).await?;
     assert!(response.ends_with("127.0.0.1 off 1025"), "{response}");
     the_next_client_waits_for([upload(address).await?], address).await?;
+    let response = exchange(address, "GET /?seconds=6", "").await?;
+    assert!(response.ends_with("done"), "{response}");
 
     let control = server.control();
     stop(server, control).await
@@ -158,6 +188,7 @@ async fn an_unusable_setting_is_refused(server: impl Fn() -> TestResult<AppServe
     let too_large = NonZeroUsize::new(129 << 20).ok_or("zero")?;
 
     for (refused, reason) in [
+        (server()?.request_timeout(Duration::ZERO), "zero"),
         (server()?.connection_idle_timeout(Duration::ZERO), "zero"),
         (server()?.write_timeout(Duration::ZERO), "zero"),
         (server()?.request_body_timeout(Duration::ZERO), "zero"),

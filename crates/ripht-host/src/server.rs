@@ -444,11 +444,9 @@ where
         );
         let mut listener = listener_authority.clone();
         let task = tokio::spawn(async move {
-            let workers = task_control.wait_stopped();
+            let workers = task_control.wait();
             let stopped = match first_exit(supervisor_stopped, workers, listener.finished()).await {
-                ServerExit::Asked(ListenerStopReason::Control) => {
-                    Some(task_control.wait_stopped().await)
-                }
+                ServerExit::Asked(ListenerStopReason::Control) => Some(task_control.wait().await),
                 ServerExit::Asked(ListenerStopReason::Drop) => {
                     let request =
                         ShutdownRequest::forced(Some("running server dropped".to_string()));

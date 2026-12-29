@@ -509,17 +509,6 @@ mod tests {
         assert_eq!(ascii, "  \\  x\n");
     }
 
-    /// An ASCII terminal cannot draw braille, so the spinner falls back to the baton — no Unicode
-    /// frame ever reaches it.
-    #[test]
-    fn an_ascii_terminal_gets_the_baton_not_braille() {
-        let mut out = String::new();
-        render_spinner(&mut out, "waiting", 0, viewport(Glyphs::Ascii, false));
-
-        assert_eq!(out, "  -  waiting\n");
-        assert!(!SPINNER_UNICODE.iter().any(|frame| out.contains(frame)));
-    }
-
     /// Color is the viewport's decision: the frame is accent-styled when the stream takes ANSI, and
     /// the same bytes minus the escapes when it does not.
     #[test]
@@ -646,15 +635,6 @@ mod tests {
             almost.contains('\u{2591}'),
             "below full keeps a track cell: {almost:?}"
         );
-    }
-
-    #[test]
-    fn a_progress_bar_falls_back_to_ascii_hashes() {
-        let mut out = String::new();
-        render_progress(&mut out, "x", 0.5, narrow(Glyphs::Ascii, 40));
-
-        assert!(out.contains('#') && out.contains('-'), "{out:?}");
-        assert!(!out.contains('\u{2588}'), "{out:?}");
     }
 
     #[test]

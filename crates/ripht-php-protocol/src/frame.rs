@@ -1851,270 +1851,9 @@ pub fn read_versioned_frame<T: DeserializeOwned>(
 }
 
 #[cfg(test)]
-mod trace_frame_tests {
-    use super::*;
-
-    fn identity() -> WorkerIdentity {
-        WorkerIdentity::new(
-            1,
-            NonZeroU64::new(1).expect("generation"),
-            NonZeroU32::new(77).expect("pid"),
-        )
-    }
-
-    fn frame(nodes: Vec<WorkerTraceNode>, names: Vec<String>, dropped: u64) -> WorkerResponseFrame {
-        WorkerResponseFrame::Trace {
-            request_id: 9,
-            identity: identity(),
-            names,
-            nodes,
-            dropped,
-            started_unix_ns: 1_765_000_000_000_000_000,
-            types: Vec::new(),
-        }
-    }
-
-    /// The frame survives the wire with its structure intact.
-    #[test]
-    fn a_trace_frame_round_trips() {
-        let original = frame(
-            vec![
-                WorkerTraceNode {
-                    parent: None,
-                    name: 0,
-                    elapsed_ns: 900,
-                    depth: 0,
-                    started_ns: 0,
-                },
-                WorkerTraceNode {
-                    parent: Some(0),
-                    name: 1,
-                    elapsed_ns: 400,
-                    depth: 1,
-                    started_ns: 100,
-                },
-                WorkerTraceNode {
-                    parent: Some(0),
-                    name: 1,
-                    elapsed_ns: 100,
-                    depth: 1,
-                    started_ns: 600,
-                },
-            ],
-            vec![
-                "App\\Outer::handle".to_string(),
-                "App\\Inner::leaf".to_string(),
-            ],
-            0,
-        );
-
-        let encoded = serde_json::to_vec(&original).expect("encode");
-        let decoded: WorkerResponseFrame = serde_json::from_slice(&encoded).expect("decode");
-
-        assert_eq!(decoded.request_id(), Some(9));
-        assert_eq!(decoded.identity(), identity());
-        assert_eq!(decoded.kind(), "trace");
-
-        let WorkerResponseFrame::Trace {
-            names,
-            nodes,
-            dropped,
-            started_unix_ns,
-            ..
-        } = decoded
-        else {
-            panic!("decoded to the wrong variant");
-        };
-        assert_eq!(dropped, 0);
-        assert_eq!(
-            names.len(),
-            2,
-            "the name table must not be expanded per node"
-        );
-        assert_eq!(nodes.len(), 3);
-        assert_eq!(
-            nodes[1].name, nodes[2].name,
-            "siblings share one name entry"
-        );
-        assert_eq!(nodes[1].parent, Some(0));
-        assert_eq!(
-            nodes.iter().map(|node| node.started_ns).collect::<Vec<_>>(),
-            [0, 100, 600]
-        );
-        assert_eq!(started_unix_ns, 1_765_000_000_000_000_000);
-    }
-
-    #[test]
-    fn a_type_profile_round_trips_with_its_trace() {
-        let WorkerResponseFrame::Trace {
-            names,
-            nodes,
-            dropped,
-            ..
-        } = frame(Vec::new(), vec!["App\\total".to_string()], 0)
-        else {
-            unreachable!("frame builds a trace");
-        };
-        let types = vec![TraceFunctionTypes {
-            name: 0,
-            arguments: vec![TraceTypeSet {
-                kinds: vec![TraceValueKind::Object],
-                classes: vec!["App\\Invoice".to_string()],
-                overflowed: false,
-            }],
-            returns: TraceTypeSet {
-                kinds: vec![TraceValueKind::Int, TraceValueKind::Null],
-                ..TraceTypeSet::default()
-            },
-        }];
-        let original = WorkerResponseFrame::Trace {
-            request_id: 9,
-            identity: identity(),
-            names,
-            nodes,
-            dropped,
-            started_unix_ns: 0,
-            types: types.clone(),
-        };
-
-        let encoded = serde_json::to_vec(&original).expect("encode");
-        let WorkerResponseFrame::Trace { types: decoded, .. } =
-            serde_json::from_slice(&encoded).expect("decode")
-        else {
-            panic!("decoded to the wrong variant");
-        };
-
-        assert_eq!(decoded, types);
-        assert!(
-            String::from_utf8(encoded)
-                .expect("utf8")
-                .contains(r#""kinds":["int","null"]"#)
-        );
-    }
-
-    /// Deduplication is the point: a repeated name costs one table entry, not
-    /// one copy per node.
-    #[test]
-    fn the_name_table_is_shared_across_nodes() {
-        const NAME: &str = "App\\Persistence\\Query\\Builder::where";
-
-        let shared = frame(
-            (0..1_000)
-                .map(|_| WorkerTraceNode {
-                    parent: Some(0),
-                    name: 0,
-                    elapsed_ns: 1,
-                    depth: 1,
-                    started_ns: 0,
-                })
-                .collect(),
-            vec![NAME.to_string()],
-            0,
-        );
-        let encoded =
-            String::from_utf8(serde_json::to_vec(&shared).expect("encode")).expect("utf8");
-
-        // The direct property, independent of how much the node encoding
-        // happens to cost: the text appears once however many nodes use it.
-        assert_eq!(
-            encoded.matches("Builder::where").count(),
-            1,
-            "the name was repeated per node instead of shared"
-        );
-
-        // At 1,000 nodes sharing saves about half the frame.
-        let inlined = serde_json::to_vec(&frame(
-            (0..1_000)
-                .map(|index| WorkerTraceNode {
-                    parent: Some(0),
-                    name: index,
-                    elapsed_ns: 1,
-                    depth: 1,
-                    started_ns: 0,
-                })
-                .collect(),
-            (0..1_000).map(|_| NAME.to_string()).collect(),
-            0,
-        ))
-        .expect("encode");
-
-        assert!(
-            encoded.len() < inlined.len() * 2 / 3,
-            "sharing saved too little to justify the indirection: {} vs {}",
-            encoded.len(),
-            inlined.len()
-        );
-    }
-
-    /// `ConfigureTrace` is worker-scoped, so it has no request to name.
-    #[test]
-    fn configure_carries_no_request_id() {
-        let configure = WorkerInputFrame::<()>::ConfigureTrace {
-            revision: 3,
-            identity: identity(),
-            include: vec!["App\\*".to_string()],
-            exclude: Vec::new(),
-            capture_types: false,
-        };
-
-        assert_eq!(configure.request_id(), None);
-        assert_eq!(configure.identity(), identity());
-
-        let encoded = serde_json::to_vec(&configure).expect("encode");
-        let decoded: WorkerInputFrame<()> = serde_json::from_slice(&encoded).expect("decode");
-        assert_eq!(decoded.request_id(), None);
-    }
-
-    #[test]
-    fn a_report_of_prespawned_children_names_no_request() {
-        let report = WorkerResponseFrame::ChildrenReady {
-            identity: identity(),
-            count: 3,
-        };
-        let encoded = serde_json::to_value(&report).expect("encode");
-
-        assert_eq!(
-            encoded,
-            serde_json::json!({
-                "kind": "children_ready",
-                "identity": {"slot_id": 1, "generation": 1, "pid": 77},
-                "count": 3,
-            })
-        );
-        let decoded: WorkerResponseFrame = serde_json::from_value(encoded).expect("decode");
-        assert_eq!(decoded.request_id(), None);
-        assert_eq!(decoded.identity(), identity());
-        assert_eq!(decoded.kind(), "children_ready");
-    }
-
-    #[test]
-    fn trace_selection_refusal_round_trips_with_request_identity() {
-        let refusal = WorkerResponseFrame::TraceSelectionRefused {
-            request_id: 41,
-            identity: identity(),
-            revision: 7,
-            refusal: TraceSelectionRefusal::ObserverNotRegistered,
-        };
-        let encoded = serde_json::to_vec(&refusal).expect("encode");
-        let decoded: WorkerResponseFrame = serde_json::from_slice(&encoded).expect("decode");
-
-        assert_eq!(decoded.request_id(), Some(41));
-        assert_eq!(decoded.identity(), identity());
-        assert_eq!(decoded.kind(), "trace_selection_refused");
-        assert!(matches!(
-            decoded,
-            WorkerResponseFrame::TraceSelectionRefused {
-                revision: 7,
-                refusal: TraceSelectionRefusal::ObserverNotRegistered,
-                ..
-            }
-        ));
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::HostCallFailure;
 
     fn identity() -> WorkerIdentity {
         WorkerIdentity::new(
@@ -2159,171 +1898,243 @@ mod tests {
         wire
     }
 
-    #[test]
-    fn ready_requires_exact_slot_generation_and_pid() {
-        let ready = WorkerReady {
-            protocol: PROTOCOL_VERSION,
-            identity: WorkerIdentity::new(
-                1,
-                NonZeroU64::new(3).expect("generation"),
-                NonZeroU32::new(42).expect("pid"),
-            ),
-            runtime: WorkerRuntimeIdentity::try_new("sha256:test", "8.5.0", Vec::new())
-                .expect("valid runtime identity"),
-            extension_fingerprint: String::new(),
-        };
+    fn crossed<T: std::fmt::Debug + Serialize + DeserializeOwned + FrameBytes>(
+        frame: &T,
+    ) -> serde_json::Value {
+        let decoded: T = read_frame(&mut written(frame).as_slice())
+            .expect("read frame")
+            .expect("frame");
 
-        assert!(
-            ready
-                .ensure_valid(
-                    1,
-                    NonZeroU64::new(3).expect("generation"),
-                    NonZeroU32::new(42).expect("pid"),
-                )
-                .is_ok()
-        );
-        assert!(matches!(
-            ready.ensure_valid(
-                1,
-                NonZeroU64::new(4).expect("generation"),
-                NonZeroU32::new(42).expect("pid"),
-            ),
-            Err(ProtocolError::WorkerIdentity { .. })
-        ));
+        assert_eq!(format!("{decoded:?}"), format!("{frame:?}"));
+
+        serde_json::to_value(&decoded).expect("encode the decoded frame")
     }
 
-    fn ready(protocol: u32, extension_fingerprint: &str) -> WorkerReady {
-        WorkerReady {
-            protocol,
-            identity: WorkerIdentity::new(
-                1,
-                NonZeroU64::new(3).expect("generation"),
-                NonZeroU32::new(42).expect("pid"),
-            ),
-            runtime: WorkerRuntimeIdentity::try_new("sha256:test", "8.5.0", Vec::new())
-                .expect("valid runtime identity"),
-            extension_fingerprint: extension_fingerprint.to_string(),
+    #[test]
+    fn every_response_frame_crosses_the_wire_whole() {
+        let request_id = 9;
+        let identity = identity();
+        let call = TraceTypeSet {
+            kinds: vec![TraceValueKind::Object, TraceValueKind::Null],
+            classes: vec!["App\\Invoice".to_string()],
+            overflowed: true,
+        };
+        let node = |parent, name| WorkerTraceNode {
+            parent,
+            name,
+            elapsed_ns: 400,
+            depth: name,
+            started_ns: 100,
+        };
+
+        for frame in [
+            WorkerResponseFrame::TraceSelectionRefused {
+                request_id,
+                identity,
+                revision: 7,
+                refusal: TraceSelectionRefusal::TooManyPatterns { maximum: 64 },
+            },
+            WorkerResponseFrame::Trace {
+                request_id,
+                identity,
+                names: vec!["App\\outer".to_string(), "App\\inner".to_string()],
+                nodes: vec![node(None, 0), node(Some(0), 1)],
+                dropped: 3,
+                started_unix_ns: 1_765_000_000_000_000_000,
+                types: vec![TraceFunctionTypes {
+                    name: 1,
+                    arguments: vec![call.clone()],
+                    returns: call,
+                }],
+            },
+            WorkerResponseFrame::Head {
+                request_id,
+                identity,
+                status: 201,
+                headers: vec![("x-name".to_string(), b"caf\xe9".to_vec())],
+            },
+            body(b"payload"),
+            WorkerResponseFrame::Flush {
+                request_id,
+                identity,
+            },
+            WorkerResponseFrame::ResponseEnd {
+                request_id,
+                identity,
+            },
+            WorkerResponseFrame::RouterDeclined {
+                request_id,
+                identity,
+            },
+            WorkerResponseFrame::ResponseAbort {
+                request_id,
+                identity,
+                reason: WorkerAbortReason::HostAbort,
+            },
+            WorkerResponseFrame::HostRequest {
+                request_id,
+                identity,
+                call_id: 41,
+                request: HostRequestKind::RecycleWorker,
+            },
+            WorkerResponseFrame::HostCall {
+                request_id,
+                identity,
+                call_id: 41,
+                name: "thumbnail".to_string(),
+                payload: (0..=u8::MAX).collect(),
+                wait_ms: 2_000,
+            },
+            WorkerResponseFrame::RequestDone {
+                request_id,
+                identity,
+                report: WorkerExecutionReport {
+                    status_code: 503,
+                    exit_status: 17,
+                    succeeded: true,
+                    finalized_early: true,
+                    aborted: true,
+                    client_closed: true,
+                    timed_out: true,
+                    post_finish_duration_ns: Some(42),
+                    abort_reason: Some(WorkerAbortReason::DeadlineExceeded),
+                    messages: vec![WorkerExecutionMessage {
+                        level: WorkerMessageLevel::Warning,
+                        message: "deadline reached".to_string(),
+                    }],
+                    messages_left_out: 2,
+                },
+            },
+            WorkerResponseFrame::ChildrenReady { identity, count: 3 },
+        ] {
+            let json = crossed(&frame);
+
+            assert_eq!(json["kind"], frame.kind());
+            assert_eq!(json["request_id"].as_u64(), frame.request_id(), "{json}");
+            assert_eq!(frame.identity(), identity, "{json}");
         }
     }
 
-    fn validate_ready(ready: &WorkerReady) -> Result<WorkerIdentity, ProtocolError> {
-        ready.ensure_valid(
-            1,
-            NonZeroU64::new(3).expect("generation"),
-            NonZeroU32::new(42).expect("pid"),
-        )
+    #[test]
+    fn every_input_frame_crosses_the_wire_whole() {
+        let identity = identity();
+
+        for frame in [
+            WorkerInputFrame::request(9, identity, Some(Duration::from_millis(25)), ()),
+            WorkerInputFrame::ConfigureTrace {
+                revision: 3,
+                identity,
+                include: vec!["App\\*".to_string()],
+                exclude: vec!["App\\Secret".to_string()],
+                capture_types: true,
+            },
+            WorkerInputFrame::control(9, identity, WorkerControlAction::HostAbort),
+            WorkerInputFrame::host_reply(9, identity, 41, HostDecision::Accepted),
+            WorkerInputFrame::host_call_reply(
+                9,
+                identity,
+                41,
+                HostCallResult::Ok {
+                    payload: (0..=u8::MAX).collect(),
+                },
+            ),
+            WorkerInputFrame::host_call_reply(
+                9,
+                identity,
+                41,
+                HostCallResult::failed(HostCallFailure::HandlerFailed, "no thumbnail"),
+            ),
+        ] {
+            let json = crossed(&frame);
+
+            assert_eq!(json["kind"], frame.kind());
+            assert_eq!(json["request_id"].as_u64(), frame.request_id(), "{json}");
+            assert_eq!(frame.identity(), identity, "{json}");
+        }
     }
 
     #[test]
-    fn template_frames_are_tagged_by_kind() {
-        let fork = TemplateCommand::Fork {
-            slot_id: 2,
-            generation: NonZeroU64::new(5).expect("generation"),
+    fn a_ready_message_is_refused_unless_it_is_from_the_worker_that_was_started() {
+        let ready = |protocol, extension_fingerprint: String| WorkerReady {
+            protocol,
+            identity: identity(),
+            runtime: WorkerRuntimeIdentity::try_new("sha256:test", "8.5.0", Vec::new())
+                .expect("valid runtime identity"),
+            extension_fingerprint,
         };
-        let exited = TemplateEvent::Exited {
-            pid: NonZeroU32::new(77).expect("pid"),
-            status: 9,
+        let ensure = |ready: &WorkerReady, slot_id, generation, pid| {
+            ready.ensure_valid(
+                slot_id,
+                NonZeroU64::new(generation).expect("generation"),
+                NonZeroU32::new(pid).expect("pid"),
+            )
         };
+        let longest = ready(PROTOCOL_VERSION, "x".repeat(MAX_EXTENSION_FINGERPRINT_LEN));
 
-        assert_eq!(
-            serde_json::to_value(fork).expect("encode fork"),
-            serde_json::json!({"kind": "fork", "slot_id": 2, "generation": 5})
-        );
-        assert_eq!(
-            serde_json::to_value(&exited).expect("encode exit"),
-            serde_json::json!({"kind": "exited", "pid": 77, "status": 9})
-        );
-    }
-
-    #[test]
-    fn the_version_and_the_worker_token_move_together() {
-        assert_eq!(PROTOCOL_VERSION, 12);
-        assert_eq!(WORKER_TOKEN, "worker-v12");
-        assert_eq!(WORKER_TOKEN, format!("worker-v{PROTOCOL_VERSION}"));
-    }
-
-    /// A worker built before host calls cannot reach `UnsupportedFrame` in the
-    /// middle of a request: its handshake is refused first.
-    #[test]
-    fn a_ready_from_the_previous_protocol_is_refused_by_version() {
-        for protocol in [6, 11] {
+        assert!(ensure(&longest, 2, 5, 77).is_ok());
+        for (slot_id, generation, pid) in [(1, 5, 77), (2, 4, 77), (2, 5, 78)] {
             assert!(matches!(
-                validate_ready(&ready(protocol, "")),
-                Err(ProtocolError::Version {
-                    expected: 12,
-                    actual,
-                }) if actual == protocol
+                ensure(&longest, slot_id, generation, pid),
+                Err(ProtocolError::WorkerIdentity { .. })
             ));
         }
-        assert!(validate_ready(&ready(PROTOCOL_VERSION, "")).is_ok());
-    }
 
-    /// A worker on another protocol version writes a handshake without
-    /// `extension_fingerprint`. Version-first decoding rejects it by version
-    /// before checking the handshake fields.
-    #[test]
-    fn a_v6_ready_payload_is_refused_by_version() {
-        let v6 = serde_json::json!({
-            "protocol": 6,
-            "identity": {"slot_id": 1, "generation": 3, "pid": 42},
-            "runtime": {
-                "fingerprint": "sha256:test",
-                "php_version": "8.5.0",
-                "extensions": [],
-            },
-        });
-        let bytes = serde_json::to_vec(&v6).expect("encode v6 handshake");
-
+        let too_long = "x".repeat(MAX_EXTENSION_FINGERPRINT_LEN + 1);
         assert!(matches!(
-            decode_versioned_frame::<WorkerReady>(&bytes),
-            Err(ProtocolError::Version {
-                expected: 12,
-                actual: 6,
+            ensure(&ready(PROTOCOL_VERSION, too_long.clone()), 2, 5, 77),
+            Err(ProtocolError::FieldTooLong {
+                field: "extension_fingerprint",
+                ..
             })
         ));
-    }
-
-    #[test]
-    fn a_fingerprint_over_the_cap_is_refused_and_one_at_the_cap_is_accepted() {
-        let at_cap = "x".repeat(MAX_EXTENSION_FINGERPRINT_LEN);
-        let over_cap = "x".repeat(MAX_EXTENSION_FINGERPRINT_LEN + 1);
-
-        assert!(validate_ready(&ready(PROTOCOL_VERSION, &at_cap)).is_ok());
-
-        let error = validate_ready(&ready(PROTOCOL_VERSION, &over_cap))
-            .expect_err("a fingerprint over the cap is refused");
-
         assert!(matches!(
-            error,
-            ProtocolError::FieldTooLong {
-                field: "extension_fingerprint",
-                length: 4097,
-                limit: 4096,
-            }
-        ));
-        assert_eq!(
-            error.to_string(),
-            "worker handshake field extension_fingerprint is 4097 bytes; the limit is 4096"
-        );
-    }
-
-    /// The version check comes first, so a worker on another protocol version
-    /// is reported as one whatever its fingerprint holds.
-    #[test]
-    fn the_version_is_refused_before_the_fingerprint_is_measured() {
-        let over_cap = "x".repeat(MAX_EXTENSION_FINGERPRINT_LEN + 1);
-
-        assert!(matches!(
-            validate_ready(&ready(6, &over_cap)),
+            ensure(&ready(PROTOCOL_VERSION - 1, too_long), 2, 5, 77),
             Err(ProtocolError::Version { .. })
         ));
     }
 
     #[test]
-    fn a_host_call_id_error_names_the_valid_range() {
+    fn the_worker_token_names_the_protocol_version() {
+        assert_eq!(WORKER_TOKEN, format!("worker-v{PROTOCOL_VERSION}"));
+    }
+
+    /// Every protocol version writes these messages as one length and JSON.
+    /// None of them has every field of a [`WorkerReady`], and the version is
+    /// what the refusal names.
+    #[test]
+    fn a_peer_on_another_version_is_refused_by_version() {
+        let other = PROTOCOL_VERSION - 1;
+
+        for fields in [
+            r#""slot_id":0,"generation":1,"payload":null"#,
+            r#""payload":null"#,
+            r#""identity":{"slot_id":0,"generation":1,"pid":7}"#,
+            r#""kind":"ready","pid":7"#,
+        ] {
+            let json = format!(r#"{{"protocol":{other},{fields}}}"#);
+            let message = [&(json.len() as u32).to_be_bytes()[..], json.as_bytes()].concat();
+            let refused = read_versioned_frame::<WorkerReady>(&mut message.as_slice());
+
+            assert!(
+                matches!(
+                    refused,
+                    Err(ProtocolError::Version {
+                        expected: PROTOCOL_VERSION,
+                        actual
+                    }) if actual == other
+                ),
+                "{json}: {refused:?}"
+            );
+        }
+
+        let mut message = Vec::new();
+        write_versioned_frame(&mut message, &TemplateInit::new("app")).expect("write init");
+        let (length, json) = message.split_first_chunk().expect("a length");
+
+        assert_eq!(u32::from_be_bytes(*length) as usize, json.len());
         assert_eq!(
-            ProtocolError::HostCallId { call_id: 0 }.to_string(),
-            "host request call id 0 is outside 1..=281474976710655"
+            json,
+            format!(r#"{{"protocol":{PROTOCOL_VERSION},"payload":"app"}}"#).as_bytes()
         );
     }
 
@@ -2391,283 +2202,6 @@ mod tests {
         ));
     }
 
-    /// Protocol 11 reads and writes every message this way: one length, then
-    /// JSON.
-    #[test]
-    fn a_peer_on_version_11_and_this_one_read_each_others_version() {
-        for (name, json) in [
-            (
-                "worker init",
-                r#"{"protocol":11,"slot_id":0,"generation":1,"payload":null}"#,
-            ),
-            ("template init", r#"{"protocol":11,"payload":null}"#),
-            (
-                "worker ready",
-                r#"{"protocol":11,"identity":{"slot_id":0,"generation":1,"pid":7}}"#,
-            ),
-            (
-                "template ready",
-                r#"{"kind":"ready","protocol":11,"pid":7}"#,
-            ),
-        ] {
-            let message = [&(json.len() as u32).to_be_bytes()[..], json.as_bytes()].concat();
-
-            assert!(
-                matches!(
-                    read_versioned_frame::<serde_json::Value>(&mut message.as_slice()),
-                    Err(ProtocolError::Version {
-                        expected: 12,
-                        actual: 11
-                    })
-                ),
-                "{name}"
-            );
-        }
-
-        let mut message = Vec::new();
-        write_versioned_frame(&mut message, &TemplateInit::new("app")).expect("write init");
-        let (length, json) = message.split_first_chunk().expect("a length");
-
-        assert_eq!(u32::from_be_bytes(*length) as usize, json.len());
-        assert_eq!(json, br#"{"protocol":12,"payload":"app"}"#);
-    }
-
-    #[test]
-    fn the_extension_fingerprint_survives_the_wire_untouched() {
-        for fingerprint in ["", "host-control@1;metrics@0.3.1"] {
-            let mut bytes = Vec::new();
-
-            write_versioned_frame(&mut bytes, &ready(PROTOCOL_VERSION, fingerprint))
-                .expect("write ready");
-
-            let decoded = read_versioned_frame::<WorkerReady>(&mut bytes.as_slice())
-                .expect("read ready")
-                .expect("ready frame");
-
-            assert_eq!(decoded.extension_fingerprint, fingerprint);
-            assert!(validate_ready(&decoded).is_ok());
-        }
-
-        assert_eq!(
-            serde_json::to_value(ready(PROTOCOL_VERSION, "a@1")).expect("encode ready"),
-            serde_json::json!({
-                "protocol": 12,
-                "identity": {"slot_id": 1, "generation": 3, "pid": 42},
-                "runtime": {
-                    "fingerprint": "sha256:test",
-                    "php_version": "8.5.0",
-                    "extensions": [],
-                },
-                "extension_fingerprint": "a@1",
-            })
-        );
-    }
-
-    #[test]
-    fn a_host_request_frame_has_a_fixed_wire_shape() {
-        let frame = WorkerResponseFrame::HostRequest {
-            request_id: 9,
-            identity: identity(),
-            call_id: 41,
-            request: HostRequestKind::RecycleWorker,
-        };
-
-        assert_eq!(
-            serde_json::to_value(&frame).expect("encode request"),
-            serde_json::json!({
-                "kind": "host_request",
-                "request_id": 9,
-                "identity": {"slot_id": 2, "generation": 5, "pid": 77},
-                "call_id": 41,
-                "request": "recycle_worker",
-            })
-        );
-
-        let mut bytes = Vec::new();
-
-        write_frame(&mut bytes, &frame).expect("write request");
-
-        let decoded = read_frame::<WorkerResponseFrame>(&mut bytes.as_slice())
-            .expect("read request")
-            .expect("request frame");
-
-        assert_eq!(decoded.request_id(), Some(9));
-        assert_eq!(decoded.identity().pid().get(), 77);
-        assert_eq!(decoded.kind(), "host_request");
-        assert!(matches!(
-            decoded,
-            WorkerResponseFrame::HostRequest {
-                call_id: 41,
-                request: HostRequestKind::RecycleWorker,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn a_host_reply_frame_has_a_fixed_wire_shape() {
-        let identity = identity();
-        let frame = WorkerInputFrame::<()>::host_reply(
-            9,
-            identity,
-            41,
-            HostDecision::Refused {
-                reason: crate::HostRefusal::StaleIdentity,
-            },
-        );
-
-        assert_eq!(
-            serde_json::to_value(&frame).expect("encode reply"),
-            serde_json::json!({
-                "kind": "host_reply",
-                "request_id": 9,
-                "identity": {"slot_id": 2, "generation": 5, "pid": 77},
-                "call_id": 41,
-                "decision": {"outcome": "refused", "reason": "stale_identity"},
-            })
-        );
-        assert_eq!(frame.request_id(), Some(9));
-        assert_eq!(frame.identity(), identity);
-        assert_eq!(frame.kind(), "host_reply");
-    }
-
-    #[test]
-    fn input_frame_kinds_are_the_wire_tags() {
-        let identity = identity();
-        let frames = [
-            WorkerInputFrame::request(9, identity, None, ()),
-            WorkerInputFrame::ConfigureTrace {
-                revision: 1,
-                identity,
-                include: Vec::new(),
-                exclude: Vec::new(),
-                capture_types: false,
-            },
-            WorkerInputFrame::control(9, identity, WorkerControlAction::HostAbort),
-            WorkerInputFrame::host_reply(9, identity, 1, HostDecision::Accepted),
-            WorkerInputFrame::host_call_reply(
-                9,
-                identity,
-                1,
-                HostCallResult::Ok {
-                    payload: Vec::new(),
-                },
-            ),
-        ];
-
-        for frame in frames {
-            let value = serde_json::to_value(&frame).expect("encode frame");
-
-            assert_eq!(value["kind"], frame.kind());
-        }
-    }
-
-    #[test]
-    fn unsupported_frames_name_the_refused_kind() {
-        let error = ProtocolError::UnsupportedFrame {
-            kind: "host_request",
-        };
-
-        assert_eq!(
-            error.to_string(),
-            "frame kind host_request is not supported by this peer"
-        );
-    }
-
-    #[test]
-    fn frames_round_trip_without_losing_identity() {
-        let frame = WorkerResponseFrame::ResponseEnd {
-            request_id: 9,
-            identity: identity(),
-        };
-        let mut bytes = Vec::new();
-
-        write_frame(&mut bytes, &frame).expect("write frame");
-
-        let decoded = read_frame::<WorkerResponseFrame>(&mut bytes.as_slice())
-            .expect("read frame")
-            .expect("frame");
-
-        assert_eq!(decoded.request_id(), Some(9));
-        assert_eq!(decoded.identity().pid().get(), 77);
-        assert_eq!(decoded.kind(), "response_end");
-    }
-
-    #[test]
-    fn input_frames_distinguish_requests_from_controls() {
-        let identity = identity();
-        let request = WorkerInputFrame::request(9, identity, Some(Duration::from_millis(25)), ());
-        let control = WorkerInputFrame::<()>::control(9, identity, WorkerControlAction::HostAbort);
-        let mut bytes = Vec::new();
-
-        write_frame(&mut bytes, &request).expect("write request");
-        write_frame(&mut bytes, &control).expect("write control");
-
-        let mut bytes = bytes.as_slice();
-        let request = read_frame::<WorkerInputFrame<()>>(&mut bytes)
-            .expect("read request")
-            .expect("request");
-        let control = read_frame::<WorkerInputFrame<()>>(&mut bytes)
-            .expect("read control")
-            .expect("control");
-
-        assert!(matches!(
-            request,
-            WorkerInputFrame::Request {
-                request_id: 9,
-                deadline_remaining_ns: Some(25_000_000),
-                ..
-            }
-        ));
-        assert!(matches!(
-            control,
-            WorkerInputFrame::Control {
-                request_id: 9,
-                action: WorkerControlAction::HostAbort,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn completion_report_round_trips_without_sapi_types() {
-        let report = WorkerExecutionReport {
-            status_code: 503,
-            exit_status: 17,
-            succeeded: false,
-            finalized_early: true,
-            aborted: true,
-            client_closed: false,
-            timed_out: true,
-            post_finish_duration_ns: Some(42),
-            abort_reason: Some(WorkerAbortReason::DeadlineExceeded),
-            messages: vec![WorkerExecutionMessage {
-                level: WorkerMessageLevel::Warning,
-                message: "deadline reached".to_string(),
-            }],
-            messages_left_out: 2,
-        };
-        let frame = WorkerResponseFrame::RequestDone {
-            request_id: 9,
-            identity: identity(),
-            report: report.clone(),
-        };
-        let mut bytes = Vec::new();
-
-        write_frame(&mut bytes, &frame).expect("write completion");
-        let decoded = read_frame::<WorkerResponseFrame>(&mut bytes.as_slice())
-            .expect("read completion")
-            .expect("completion");
-        let WorkerResponseFrame::RequestDone {
-            report: decoded, ..
-        } = decoded
-        else {
-            panic!("completion frame changed kind");
-        };
-
-        assert_eq!(decoded, report);
-    }
-
     #[test]
     fn a_stream_that_ends_between_messages_has_no_more() {
         assert!(matches!(
@@ -2695,20 +2229,6 @@ mod tests {
             read_frame::<WorkerResponseFrame>(&mut wire.as_slice()).expect("read body"),
             Some(WorkerResponseFrame::Body { bytes: read, .. }) if read == bytes
         ));
-    }
-
-    #[test]
-    fn a_frame_without_bytes_has_a_second_length_of_zero() {
-        let json =
-            br#"{"kind":"flush","request_id":9,"identity":{"slot_id":2,"generation":5,"pid":77}}"#;
-
-        assert_eq!(
-            written(&WorkerResponseFrame::Flush {
-                request_id: 9,
-                identity: identity(),
-            }),
-            [&[0, 0, 0, 80, 0, 0, 0, 0], &json[..]].concat()
-        );
     }
 
     #[test]

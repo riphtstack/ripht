@@ -53,7 +53,7 @@ pub(super) fn run(argv0: &OsStr, arguments: &[OsString]) -> Result<ExitCode, Box
     let result = match command.action {
         CommandAction::Lint { paths } if !paths.is_empty() => lint_each(paths),
         action => match action.prepare() {
-            Ok(prepared) => prepared.execute_to_stdout_without_limit(),
+            Ok(prepared) => prepared.execute_to_stdout_without_timeout(),
             Err(CommandExecutionError::Request(CliRequestError::ScriptNotFound(path))) => {
                 return Ok(could_not_open(path.as_os_str()));
             }
@@ -182,7 +182,7 @@ pub fn lint_each(paths: Vec<OsString>) -> Result<ExecutionResult, CommandExecuti
         };
         match lint
             .prepare()
-            .and_then(|prepared| prepared.execute_to_stdout_without_limit())
+            .and_then(|prepared| prepared.execute_to_stdout_without_timeout())
         {
             Ok(result) => {
                 if result.exit_status() != 0 {

@@ -121,7 +121,7 @@ where
                         "state": worker.state.as_str(),
                         "request_count": worker.request_count,
                         "last_request_id": worker.last_request_id,
-                        "prespawned_children": worker.prespawned_children,
+                        "children_ready_at_start": worker.children_ready_at_start,
                     })).collect::<Vec<_>>(),
                 }),
             };
@@ -672,8 +672,7 @@ where
         match frame {
             // Unreachable, and present for exhaustiveness. `ResponseSequence`
             // admits a trace only once the response is terminal, and this loop
-            // has already returned by then. The frame still reaches the observer
-            // through `dispatch.emit` above, on the drain that follows.
+            // has already returned by then.
             WorkerResponseFrame::TraceSelectionRefused { .. }
             | WorkerResponseFrame::Trace { .. } => {}
             WorkerResponseFrame::Body { bytes, .. } => {

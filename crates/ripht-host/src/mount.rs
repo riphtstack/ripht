@@ -459,62 +459,16 @@ mod tests {
             "/a/b/c",
             "/v1.2/API/x9",
             "/_ripht",
+            "/.well-known",
+            "/a..b",
+            "/...",
+            "/a./.b",
+            "/..a/b..",
         ] {
             let accepted = MountPrefix::new(prefix).expect(prefix);
 
             assert_eq!(accepted.as_str(), prefix);
             assert_eq!(accepted.to_string(), prefix);
-        }
-    }
-
-    #[test]
-    fn structural_mistakes_name_the_rule_they_break() {
-        assert!(matches!(
-            prefix_error(""),
-            MountPrefixError::MissingLeadingSlash { .. }
-        ));
-        assert!(matches!(
-            prefix_error("alpha"),
-            MountPrefixError::MissingLeadingSlash { .. }
-        ));
-        assert!(matches!(
-            prefix_error("/"),
-            MountPrefixError::NoSegment { .. }
-        ));
-        assert!(matches!(
-            prefix_error("/alpha/"),
-            MountPrefixError::TrailingSlash { .. }
-        ));
-        assert!(matches!(
-            prefix_error("/a//b"),
-            MountPrefixError::EmptySegment { .. }
-        ));
-    }
-
-    #[test]
-    fn dot_and_double_dot_segments_are_refused_wherever_they_appear() {
-        for prefix in ["/.", "/..", "/a/./b", "/a/../b", "/a/..", "/./a", "/../a"] {
-            assert_eq!(
-                prefix_error(prefix),
-                MountPrefixError::DotSegment {
-                    prefix: prefix.to_string(),
-                },
-                "{prefix:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn dots_inside_a_longer_segment_stay_valid() {
-        for prefix in [
-            "/.well-known",
-            "/a..b",
-            "/v1.2",
-            "/...",
-            "/a./.b",
-            "/..a/b..",
-        ] {
-            assert_eq!(MountPrefix::new(prefix).expect(prefix).as_str(), prefix);
         }
     }
 
@@ -551,71 +505,25 @@ mod tests {
     }
 
     #[test]
-    fn prefix_errors_carry_the_text_a_reason_and_a_code() {
-        let error = prefix_error("/a b");
-
-        assert_eq!(error.prefix(), "/a b");
-        assert_eq!(error.code(), "mount_prefix_invalid_character");
-        assert!(error.reason().contains("A-Z"));
-        assert_eq!(
-            error.to_string(),
-            "mount prefix \"/a b\" is invalid: a mount prefix may contain only A-Z, a-z, 0-9, '-', '.', '_', '~', and '/' (found ' ')"
-        );
-        assert_eq!(prefix_error("/").code(), "mount_prefix_no_segment");
-    }
-
-    #[test]
     fn overlap_is_equality_or_whole_leading_segments() {
-        let api = MountPrefix::new("/api").expect("prefix");
+        for (prefix, path, overlaps) in [
+            ("/api", "/api", true),
+            ("/api", "/api/v1", true),
+            ("/api/v1", "/api", true),
+            ("/a/b/c", "/a", true),
+            ("/a/b/c", "/a/b/c/d", true),
+            ("/a/b/c", "/a/c", false),
+            ("/api", "/api-v2", false),
+            ("/api", "/ap", false),
+            ("/api/v1", "/api-v1", false),
+            ("/api", "/", false),
+            ("/api", "", false),
+            ("/api", "api/v1", false),
+        ] {
+            let prefix = MountPrefix::new(prefix).expect("prefix");
 
-        assert!(api.overlaps("/api"));
-        assert!(api.overlaps("/api/v1"));
-        assert!(api.overlaps("/api/v1/users"));
-        assert!(!api.overlaps("/api-v2"));
-        assert!(!api.overlaps("/ap"));
-        assert!(!api.overlaps("/apiary"));
-        assert!(!api.overlaps("/other"));
-
-        let deep = MountPrefix::new("/api/v1").expect("prefix");
-
-        assert!(deep.overlaps("/api"));
-        assert!(!deep.overlaps("/api/v2"));
-        assert!(!deep.overlaps("/api-v1"));
-    }
-
-    #[test]
-    fn overlap_treats_text_that_is_not_an_absolute_path_as_no_overlap() {
-        let api = MountPrefix::new("/api").expect("prefix");
-
-        assert!(!api.overlaps(""));
-        assert!(!api.overlaps("/"));
-        assert!(!api.overlaps("api"));
-        assert!(!api.overlaps("api/v1"));
-    }
-
-    #[test]
-    fn a_prefix_under_the_root_overlaps_only_an_equal_or_nested_path() {
-        let api = MountPrefix::new("/api").expect("prefix");
-        let deep = MountPrefix::new("/a/b/c").expect("prefix");
-
-        assert!(api.overlaps("/api"));
-        assert!(deep.overlaps("/a"));
-        assert!(deep.overlaps("/a/b"));
-        assert!(deep.overlaps("/a/b/c/d"));
-        assert!(!deep.overlaps("/a/c"));
-        assert!(!deep.overlaps("/"));
-    }
-
-    #[test]
-    fn a_mount_set_of_distinct_prefixes_is_accepted() {
-        let mounts = [
-            mount("/alpha"),
-            mount("/beta"),
-            mount("/api"),
-            mount("/api-v2"),
-        ];
-
-        assert_eq!(ensure_valid_mounts(&mounts, Some("/_ripht/status")), Ok(()));
+            assert_eq!(prefix.overlaps(path), overlaps, "{prefix} {path:?}");
+        }
     }
 
     #[test]
@@ -656,109 +564,66 @@ mod tests {
     }
 
     #[test]
-    fn a_router_axum_cannot_nest_is_a_typed_error_with_the_panic_text() {
-        let legacy = Router::new()
-            .without_v07_checks()
-            .route("/:id", get(|| async { "x" }));
-        let mounts = [
-            mount("/fine"),
-            RouteMount::new(MountPrefix::new("/legacy").expect("prefix"), legacy),
-        ];
-
-        let error = ensure_valid_mounts(&mounts, None).expect_err("nesting must be refused");
-
-        assert_eq!(error.code(), "route_mount_nesting");
-        match error {
-            RouteMountError::Nesting { prefix, message } => {
-                assert_eq!(prefix.as_str(), "/legacy");
-                assert!(message.contains("must not start with `:`"), "{message}");
-            }
-            other => panic!("expected a nesting error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn every_prefix_error_has_a_code_a_reason_and_a_display() {
-        let cases = [
+    fn a_malformed_prefix_is_refused_with_the_rule_it_breaks() {
+        for (prefix, code, reason) in [
             (
-                prefix_error("alpha"),
+                "",
                 "mount_prefix_missing_leading_slash",
-                "a mount prefix must start with '/'",
-                r#"mount prefix "alpha" is invalid: a mount prefix must start with '/'"#,
+                "must start with '/'",
             ),
             (
-                prefix_error("/"),
+                "alpha",
+                "mount_prefix_missing_leading_slash",
+                "must start with '/'",
+            ),
+            (
+                "/",
                 "mount_prefix_no_segment",
-                "a mount prefix must name at least one segment",
-                r#"mount prefix "/" is invalid: a mount prefix must name at least one segment"#,
+                "must name at least one segment",
             ),
             (
-                prefix_error("/a/"),
+                "/a/",
                 "mount_prefix_trailing_slash",
-                "a mount prefix must not end with '/'",
-                r#"mount prefix "/a/" is invalid: a mount prefix must not end with '/'"#,
+                "must not end with '/'",
             ),
             (
-                prefix_error("/a//b"),
+                "/a//b",
                 "mount_prefix_empty_segment",
-                "a mount prefix must not contain an empty segment",
-                r#"mount prefix "/a//b" is invalid: a mount prefix must not contain an empty segment"#,
+                "must not contain an empty segment",
             ),
             (
-                prefix_error("/a/../b"),
+                "/.",
                 "mount_prefix_dot_segment",
-                "a mount prefix must not contain a '.' or '..' segment",
-                r#"mount prefix "/a/../b" is invalid: a mount prefix must not contain a '.' or '..' segment"#,
+                "must not contain a '.' or '..' segment",
             ),
             (
-                prefix_error("/a?b"),
+                "/a/./b",
+                "mount_prefix_dot_segment",
+                "must not contain a '.' or '..' segment",
+            ),
+            (
+                "/a/..",
+                "mount_prefix_dot_segment",
+                "must not contain a '.' or '..' segment",
+            ),
+            (
+                "/../a",
+                "mount_prefix_dot_segment",
+                "must not contain a '.' or '..' segment",
+            ),
+            (
+                "/a?b",
                 "mount_prefix_invalid_character",
-                "a mount prefix may contain only A-Z, a-z, 0-9, '-', '.', '_', '~', and '/'",
-                r#"mount prefix "/a?b" is invalid: a mount prefix may contain only A-Z, a-z, 0-9, '-', '.', '_', '~', and '/' (found '?')"#,
+                "may contain only A-Z, a-z, 0-9, '-', '.', '_', '~', and '/' (found '?')",
             ),
-        ];
+        ] {
+            let error = prefix_error(prefix);
 
-        for (error, code, reason, display) in cases {
-            assert_eq!(error.code(), code);
-            assert_eq!(error.reason(), reason);
-            assert_eq!(error.to_string(), display);
-        }
-    }
-
-    #[test]
-    fn every_route_mount_error_has_a_code_and_a_display() {
-        let api = MountPrefix::new("/api").expect("prefix");
-        let versioned = MountPrefix::new("/api/v1").expect("prefix");
-        let cases = [
-            (
-                RouteMountError::Overlap {
-                    first: api.clone(),
-                    second: versioned,
-                },
-                "route_mount_overlap",
-                "route mount /api overlaps route mount /api/v1",
-            ),
-            (
-                RouteMountError::StatusPath {
-                    prefix: api.clone(),
-                    status_path: "/api/status".to_string(),
-                },
-                "route_mount_status_path",
-                "route mount /api overlaps the host status path /api/status",
-            ),
-            (
-                RouteMountError::Nesting {
-                    prefix: api,
-                    message: "axum refused".to_string(),
-                },
-                "route_mount_nesting",
-                "route mount /api cannot be nested: axum refused",
-            ),
-        ];
-
-        for (error, code, display) in cases {
-            assert_eq!(error.code(), code);
-            assert_eq!(error.to_string(), display);
+            assert_eq!(error.code(), code, "{prefix:?}");
+            assert_eq!(
+                error.to_string(),
+                format!("mount prefix {prefix:?} is invalid: a mount prefix {reason}")
+            );
         }
     }
 

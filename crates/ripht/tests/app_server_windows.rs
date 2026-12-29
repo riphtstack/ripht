@@ -2,8 +2,9 @@
 //! its own console drain the request in flight, a second one stops at once, and
 //! a script cannot send console events. Closing the console drains the request
 //! in flight too, or lets the drain go on, and leaves the program time for the
-//! code after `run`. The workers of one server share one OPcache, and a server
-//! whose executable is a copy at another path starts beside it.
+//! code after `run`. Ctrl-C also stops a server whose workers are still
+//! starting. The workers of one server share one OPcache, and a server whose
+//! executable is a copy at another path starts beside it.
 //!
 //! The binary is its own host and linked worker: `--serve <root> <address>`
 //! serves through `AppServer::run`, and `--send <pid> ctrl-c|close` attaches
@@ -102,7 +103,10 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
                     .with_ansi(false)
                     .with_env_filter("debug,hyper=info,h2=info,mio=info,tokio=info")
                     .init();
-                let worker = ripht::advanced::serve::worker::is_worker_process();
+                let worker = ripht::advanced::serve::php_worker::is_worker_process();
+                if worker {
+                    wait_while_slow_start(Path::new(&args[2]))?;
+                }
                 ripht::App::discover(&args[2])?
                     .serve(args[3].as_str())
                     .workers(2)
@@ -160,6 +164,11 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
             project,
         )?;
         scenario(
+            "ctrl_c_on_its_console_stops_a_start",
+            ctrl_c_on_its_console_stops_a_start,
+            project,
+        )?;
+        scenario(
             "closing_the_console_responds_to_the_request_in_flight",
             closing_the_console_responds_to_the_request_in_flight,
             project,
@@ -174,6 +183,25 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
             closing_the_console_stops_inside_the_bound,
             project,
         )
+    }
+
+    /// Keeps a worker from its start while the file `slow-start` exists. Ctrl-C reaches
+    /// every process of the console, and this one ignores it, as a started worker does.
+    fn wait_while_slow_start(root: &Path) -> Outcome {
+        let slow_start = root.join("slow-start");
+        if !slow_start.is_file() {
+            return Ok(());
+        }
+        // SAFETY: a null handler with `TRUE` only has this process ignore Ctrl-C.
+        if unsafe { SetConsoleCtrlHandler(None, 1) } == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        fs::write(root.join("starting"), "")?;
+        let deadline = Instant::now() + DEADLINE;
+        while slow_start.is_file() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
     }
 
     /// Runs one scenario, naming it as it starts and in its failure.
@@ -238,6 +266,24 @@ echo isset($_GET['seen']) ? implode(',', $others) : 'ready';
             &format!("in-flight request: {response}"),
         )?;
         let status = host.exit_within(DEADLINE)?;
+        host.ensure(status.code() == Some(0), &format!("exit: {status:?}"))
+    }
+
+    fn ctrl_c_on_its_console_stops_a_start(project: &Path) -> Outcome {
+        let slow_start = project.join("app").join("slow-start");
+        fs::write(&slow_start, "")?;
+        let mut host = Host::start(project, CREATE_NEW_CONSOLE)?;
+        let deadline = Instant::now() + DEADLINE;
+        while !host.root.join("starting").is_file() {
+            if Instant::now() >= deadline {
+                return host.fail("no worker started");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        host.send("ctrl-c")?;
+        let status = host.exit_within(FORCED_BOUND)?;
+        fs::remove_file(slow_start)?;
         host.ensure(status.code() == Some(0), &format!("exit: {status:?}"))
     }
 

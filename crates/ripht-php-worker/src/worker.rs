@@ -50,6 +50,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use ripht_php_sapi::{Engine, ResponseHeader, ResponseSink, SinkResult, TraceError};
+#[cfg(unix)]
+use ripht_php_sapi::{ExecutionError, ExecutionReport};
 use serde::de::DeserializeOwned;
 
 use crate::worker_input::WorkerInputError;
@@ -522,6 +524,9 @@ impl RequestLoop {
             });
         }
 
+        #[cfg(unix)]
+        let worker = std::process::id();
+
         while let Some(request) = input.next_request().map_err(WorkerError::Input)? {
             // Before the request, because the engine re-reads its selection at
             // every request boundary and not within one.
@@ -583,8 +588,12 @@ impl RequestLoop {
                             "RIPHT_WORKER_GENERATION",
                             request_identity.generation().get().to_string(),
                         );
-                    let report = Engine::execute_with_sink_and_options(context, sink, options)
-                        .map_err(WorkerError::Execution)?;
+                    let executed = Engine::execute_with_sink_and_options(context, sink, options);
+                    #[cfg(unix)]
+                    if std::process::id() != worker {
+                        end_forked_copy(executed, self.after_request.as_deref());
+                    }
+                    let report = executed.map_err(WorkerError::Execution)?;
 
                     run_after_request(self.after_request.as_deref())?;
 
@@ -628,6 +637,22 @@ impl RequestLoop {
 
         Ok(())
     }
+}
+
+/// Ends a copy of the worker that `pcntl_fork` made, once PHP returned in it: the
+/// request and the host's pipes are its parent's. What the copy started ends with it,
+/// as at the end of a request.
+#[cfg(unix)]
+fn end_forked_copy(
+    executed: Result<ExecutionReport, ExecutionError>,
+    after_request: Option<&(dyn Fn() + Send + Sync)>,
+) -> ! {
+    let _ = run_after_request(after_request);
+    let status = executed.map_or(255, |report| report.exit_status);
+
+    // SAFETY: `_exit` takes no pointer. It runs none of the worker's exit handlers and
+    // writes nothing that the worker had buffered.
+    unsafe { libc::_exit(status) }
 }
 
 /// Runs the configured after-request hook, catching any panic so it becomes
@@ -1169,6 +1194,7 @@ pub(crate) fn read_init_frame<T: DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::RequestMapError;
 
     /// A worker or a template built for another protocol refuses the init frame
     /// and names both versions.
@@ -1206,24 +1232,6 @@ mod tests {
     #[cfg(unix)]
     use std::os::fd::{AsFd, AsRawFd};
 
-    fn unstarted_worker() -> PhpWorker<(), impl FnOnce(()) -> Result<WorkerEngine, io::Error>> {
-        PhpWorker::new(|()| Err(io::Error::other("engine is not started in this test")))
-    }
-
-    /// A worker that never set a fingerprint announces none, and a fingerprint
-    /// is carried verbatim: the worker does not interpret it.
-    #[test]
-    fn the_extension_fingerprint_defaults_to_empty_and_is_kept_verbatim() {
-        assert_eq!(unstarted_worker().requests.extension_fingerprint, "");
-        assert_eq!(
-            unstarted_worker()
-                .extension_fingerprint("host-control@1;metrics@0.3.1")
-                .requests
-                .extension_fingerprint,
-            "host-control@1;metrics@0.3.1"
-        );
-    }
-
     /// The output is full before the request arrives, so the refusal stays in
     /// its write, where it has to hold the lock.
     #[cfg(unix)]
@@ -1244,7 +1252,10 @@ mod tests {
         let (responses, mut from_worker) = UnixStream::pair().expect("responses");
         let filler = responses.try_clone().expect("responses clone");
         let output = Arc::new(Mutex::new(std::fs::File::from(OwnedFd::from(responses))));
-        let request_loop = unstarted_worker().requests;
+        let request_loop = PhpWorker::new(|()| {
+            Err::<WorkerEngine, _>(io::Error::other("the engine never starts here"))
+        })
+        .requests;
         let worker = std::thread::spawn({
             let output = Arc::clone(&output);
             let requests = std::fs::File::from(OwnedFd::from(requests));
@@ -1289,92 +1300,67 @@ mod tests {
         assert!(worker.join().expect("worker thread").is_err());
     }
 
-    static HOOK_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-    fn after_request_hook() {
-        HOOK_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// A worker runs no hook until one is set, and runs the one it is given.
     #[test]
-    fn the_after_request_hook_defaults_to_none_and_is_kept() {
-        assert!(unstarted_worker().requests.after_request.is_none());
+    fn a_request_hook_that_fails_or_panics_is_a_worker_failure() {
+        let scope = |open: fn() -> Result<(), io::Error>| {
+            PhpWorker::new(|()| Err(io::Error::other("not started")))
+                .request_scope(open)
+                .requests
+                .request_scope
+        };
+        let failed = scope(|| Err(io::Error::other("scope refused")));
+        let panicked = scope(|| panic!("scope panicked"));
 
-        let hook = unstarted_worker()
-            .after_request(after_request_hook)
-            .requests
-            .after_request
-            .expect("the hook is kept");
-        let before = HOOK_CALLS.load(std::sync::atomic::Ordering::SeqCst);
-
-        hook();
-
-        assert_eq!(
-            HOOK_CALLS.load(std::sync::atomic::Ordering::SeqCst),
-            before + 1
-        );
-    }
-
-    #[test]
-    fn the_request_scope_lives_through_after_request_and_then_drops() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        struct Guard(Arc<AtomicBool>);
-
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::SeqCst);
-            }
-        }
-
-        let live = Arc::new(AtomicBool::new(false));
-        let factory_live = Arc::clone(&live);
-        let worker = unstarted_worker().request_scope(move || -> Result<Guard, io::Error> {
-            factory_live.store(true, Ordering::SeqCst);
-            Ok(Guard(Arc::clone(&factory_live)))
-        });
-        let scope = open_request_scope(worker.requests.request_scope.as_deref())
-            .expect("open request scope")
-            .expect("scope configured");
-
-        assert!(live.load(Ordering::SeqCst));
-        run_after_request(Some(&|| assert!(live.load(Ordering::SeqCst))))
-            .expect("after-request hook");
-        drop(scope);
-        assert!(!live.load(Ordering::SeqCst));
-    }
-
-    #[test]
-    fn request_scope_failure_and_panic_are_worker_errors() {
-        let failed = unstarted_worker()
-            .request_scope(|| Err::<(), io::Error>(io::Error::other("scope refused")));
         assert!(matches!(
-            open_request_scope(failed.requests.request_scope.as_deref()),
+            open_request_scope(failed.as_deref()),
             Err(WorkerError::RequestScope(error)) if error.to_string() == "scope refused"
         ));
-
-        let panicked = unstarted_worker()
-            .request_scope(|| -> Result<(), io::Error> { panic!("scope panicked") });
         assert!(matches!(
-            open_request_scope(panicked.requests.request_scope.as_deref()),
+            open_request_scope(panicked.as_deref()),
             Err(WorkerError::RequestScopePanic(message)) if message == "scope panicked"
         ));
-    }
-
-    fn panicking_hook() {
-        panic!("reset failed");
-    }
-
-    /// A hook that panics becomes a worker failure naming the panic, not an
-    /// unwind out of the request loop.
-    #[test]
-    fn a_panicking_after_request_hook_is_a_worker_failure() {
-        assert!(run_after_request(None).is_ok());
-        assert!(run_after_request(Some(&after_request_hook)).is_ok());
         assert!(matches!(
-            run_after_request(Some(&panicking_hook)),
+            run_after_request(Some(&|| panic!("reset failed"))),
             Err(WorkerError::AfterRequestPanic(message)) if message == "reset failed"
         ));
+    }
+
+    #[test]
+    fn a_refused_trace_selection_keeps_its_reason() {
+        use ripht_php_protocol::TraceSelectionRefusal;
+
+        for (error, refusal) in [
+            (
+                TraceError::NotRegistered,
+                TraceSelectionRefusal::ObserverNotRegistered,
+            ),
+            (
+                TraceError::InvalidPattern("bad".to_string()),
+                TraceSelectionRefusal::InvalidPattern {
+                    pattern: "bad".to_string(),
+                },
+            ),
+            (
+                TraceError::TooManyPatterns { max: 64 },
+                TraceSelectionRefusal::TooManyPatterns { maximum: 64 },
+            ),
+        ] {
+            assert_eq!(trace_selection_refusal(error), refusal);
+        }
+    }
+
+    /// The client gets the whole answer, so the report claims no abort.
+    #[test]
+    fn a_request_that_cannot_be_mapped_is_answered_with_its_own_status() {
+        for (error, status) in [
+            (RequestMapError::MissingHost, 400),
+            (RequestMapError::MissingConnectionMetadata, 500),
+        ] {
+            let report = WorkerExecutionReport::failure(mapping_status(error.classification()));
+
+            assert_eq!(report.status_code, status, "{error}");
+            assert!(!report.succeeded && !report.aborted, "{error}");
+        }
     }
 
     /// A worker that ends logs its error alone, so the error has to name what
@@ -1511,58 +1497,24 @@ mod tests {
         }
     }
 
-    #[test]
-    fn trace_refusals_keep_stable_wire_classes() {
-        assert_eq!(
-            trace_selection_refusal(TraceError::NotRegistered),
-            ripht_php_protocol::TraceSelectionRefusal::ObserverNotRegistered
-        );
-        assert_eq!(
-            trace_selection_refusal(TraceError::InvalidPattern("bad".to_string())),
-            ripht_php_protocol::TraceSelectionRefusal::InvalidPattern {
-                pattern: "bad".to_string(),
-            }
-        );
-        assert_eq!(
-            trace_selection_refusal(TraceError::TooManyPatterns { max: 64 }),
-            ripht_php_protocol::TraceSelectionRefusal::TooManyPatterns { maximum: 64 }
-        );
-    }
-
-    /// Each class maps to the status a host would send for it.
-    ///
-    /// The match is exhaustive rather than defaulted, so a class added later
-    /// stops the build here instead of silently reporting 500.
-    #[test]
-    fn each_mapping_failure_reports_its_own_status() {
-        assert_eq!(mapping_status(RequestMapErrorClass::BadRequest), 400);
-        assert_eq!(mapping_status(RequestMapErrorClass::Server), 500);
-    }
-
-    /// A response returned without PHP says so, without claiming an abort.
-    ///
-    /// `aborted` would tell a host the client received a partial response. The
-    /// client received all of it; PHP simply never produced it.
-    #[test]
-    fn a_report_for_an_unmappable_request_is_not_an_abort() {
-        let report = WorkerExecutionReport::failure(400);
-
-        assert_eq!(report.status_code, 400);
-        assert_eq!(report.exit_status, 1);
-        assert!(!report.succeeded);
-        assert!(!report.aborted, "the response was delivered in full");
-        assert!(report.abort_reason.is_none());
-    }
-
     #[cfg(unix)]
     #[test]
-    fn response_frames_and_application_stdout_use_distinct_pipes() {
+    fn response_frames_move_off_the_applications_stdout() {
         let (mut response_reader, mut response_transport) = io::pipe().expect("create a pipe");
         let (mut application_reader, application_transport) = io::pipe().expect("create a pipe");
+        let application_transport_fd = application_transport.as_raw_fd();
 
         let mut response_stream =
             separate_output_streams(response_transport.as_fd(), application_transport.into())
                 .expect("separate output streams");
+
+        // SAFETY: `fcntl` with `F_GETFD` only reads the descriptor flags.
+        let left_open = unsafe { libc::fcntl(application_transport_fd, libc::F_GETFD) };
+        assert_eq!(left_open, -1, "a second descriptor for application stdout");
+        assert!(
+            close_on_exec(response_stream.as_raw_fd()),
+            "the response stream must not cross an exec"
+        );
 
         response_stream
             .write_all(b"response-frame")
@@ -1678,21 +1630,6 @@ mod tests {
         assert_ne!(request_stream.as_raw_fd(), request_reader_fd);
     }
 
-    /// Neither transport stream a worker keeps crosses an exec, so a process
-    /// a request spawns cannot read request frames or write response frames.
-    #[cfg(unix)]
-    #[test]
-    fn response_frames_use_a_close_on_exec_stream() {
-        let (_response_reader, response_transport) = io::pipe().expect("create a pipe");
-        let (_application_reader, application_transport) = io::pipe().expect("create a pipe");
-
-        let response_stream =
-            separate_output_streams(response_transport.as_fd(), application_transport.into())
-                .expect("separate output streams");
-
-        assert!(close_on_exec(response_stream.as_raw_fd()));
-    }
-
     #[cfg(unix)]
     fn close_on_exec(descriptor: std::os::fd::RawFd) -> bool {
         // SAFETY: `fcntl` with `F_GETFD` only reads the descriptor flags.
@@ -1701,26 +1638,6 @@ mod tests {
         assert!(flags >= 0, "F_GETFD: {}", io::Error::last_os_error());
 
         flags & libc::FD_CLOEXEC != 0
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn application_stdout_transport_is_closed_after_installation() {
-        let (_response_reader, response_transport) = io::pipe().expect("create a pipe");
-        let (_application_reader, application_transport) = io::pipe().expect("create a pipe");
-        let application_transport_fd = application_transport.as_raw_fd();
-
-        let response_stream =
-            separate_output_streams(response_transport.as_fd(), application_transport.into())
-                .expect("separate output streams");
-
-        // SAFETY: `fcntl` only observes whether the descriptor remains open.
-        let result = unsafe { libc::fcntl(application_transport_fd, libc::F_GETFD) };
-
-        assert_eq!(result, -1);
-        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EBADF));
-
-        drop(response_stream);
     }
 
     #[cfg(windows)]

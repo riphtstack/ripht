@@ -55,6 +55,7 @@ impl ServeArgs {
         overrides.build_store = self.build_store.clone();
         overrides.address = self.address.clone();
         overrides.workers = self.workers;
+        overrides.limits.request_timeout = self.request_timeout;
         overrides.limits.connection_idle_timeout = self.connection_idle_timeout;
         overrides.limits.write_timeout = self.write_timeout;
         overrides.limits.max_connections = self.max_connections;
@@ -247,8 +248,8 @@ pub(super) fn application_server(
 ) -> PhpBuildServer {
     PhpBuildServer::directory(app, bundle.clone())
         .php_ini(config)
-        .http_settings(config)
         .pool(pool)
+        .http_settings(config)
         .extensions(extensions)
         .resolver(resolver)
 }

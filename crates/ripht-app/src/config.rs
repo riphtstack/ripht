@@ -62,6 +62,10 @@ pub enum ConfigKey {
     /// request traces (default: `[]`, env override:
     /// `RIPHT_SERVE_TRACE_EXCLUDE` as a JSON string array).
     TraceExclude,
+    /// `[serve] request_timeout` — how long a PHP request may take, including
+    /// time waiting for a worker, before the server ends it and replaces its
+    /// worker (default: `30s`, env override: `RIPHT_SERVE_REQUEST_TIMEOUT`).
+    RequestTimeout,
     /// `[serve] connection_idle_timeout` — how long a client connection may go
     /// without an active request before the server closes it (default: `75s`, env
     /// override: `RIPHT_SERVE_CONNECTION_IDLE_TIMEOUT`).
@@ -271,11 +275,14 @@ struct IniValue {
     origin: ConfigOrigin,
 }
 
-/// The limits of `[serve]` on client connections, request bodies and buffered
-/// responses.
+/// The limits of `[serve]` on requests, client connections, request bodies and
+/// buffered responses.
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct ServeLimits {
+    /// How long a PHP request may take, including time waiting for a worker.
+    /// `None`: 30 seconds.
+    pub request_timeout: Option<Duration>,
     /// How long a client connection may go without an active request. `None`: 75
     /// seconds.
     pub connection_idle_timeout: Option<Duration>,
@@ -328,8 +335,8 @@ pub struct ConfigOverrides {
     pub trace_include: Option<Vec<String>>,
     /// Ordered function patterns excluded from request traces.
     pub trace_exclude: Option<Vec<String>>,
-    /// Limits on connections, request bodies and buffered responses. Each
-    /// duration must be nonzero and a whole number of milliseconds.
+    /// Limits on requests, connections, request bodies and buffered responses.
+    /// Each duration must be nonzero and a whole number of milliseconds.
     pub limits: ServeLimits,
     /// Networks (`10.0.0.0/8`) and addresses of trusted reverse proxies.
     pub trusted_proxy_networks: Option<Vec<String>>,
@@ -364,6 +371,7 @@ impl ConfigOverrides {
             ),
             (ConfigKey::TraceInclude, list(&self.trace_include)),
             (ConfigKey::TraceExclude, list(&self.trace_exclude)),
+            (ConfigKey::RequestTimeout, time(limits.request_timeout)),
             (
                 ConfigKey::ConnectionIdleTimeout,
                 time(limits.connection_idle_timeout),
@@ -602,7 +610,7 @@ impl fmt::Display for ConfigKey {
 
 impl ConfigKey {
     /// Every setting.
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 19] = [
         Self::PublicRoot,
         Self::FrontController,
         Self::BuildStore,
@@ -611,6 +619,7 @@ impl ConfigKey {
         Self::Workers,
         Self::TraceInclude,
         Self::TraceExclude,
+        Self::RequestTimeout,
         Self::ConnectionIdleTimeout,
         Self::WriteTimeout,
         Self::MaxConnections,
@@ -635,6 +644,7 @@ impl ConfigKey {
             Self::Workers => ("serve", "workers"),
             Self::TraceInclude => ("serve.trace", "include"),
             Self::TraceExclude => ("serve.trace", "exclude"),
+            Self::RequestTimeout => ("serve", "request_timeout"),
             Self::ConnectionIdleTimeout => ("serve", "connection_idle_timeout"),
             Self::WriteTimeout => ("serve", "write_timeout"),
             Self::MaxConnections => ("serve", "max_connections"),
@@ -685,7 +695,10 @@ impl ConfigKey {
             Self::TraceInclude | Self::TraceExclude => {
                 r#"a list of names in quotes, such as ["strlen"]"#
             }
-            Self::ConnectionIdleTimeout | Self::WriteTimeout | Self::RequestBodyTimeout => {
+            Self::RequestTimeout
+            | Self::ConnectionIdleTimeout
+            | Self::WriteTimeout
+            | Self::RequestBodyTimeout => {
                 r#"a whole number above zero with ms, s, m, or h, such as "30s""#
             }
             Self::RequestBodyLimit
@@ -715,6 +728,7 @@ impl ConfigKey {
             | Self::TraceExclude => false,
             Self::Address
             | Self::Workers
+            | Self::RequestTimeout
             | Self::ConnectionIdleTimeout
             | Self::WriteTimeout
             | Self::MaxConnections
@@ -771,6 +785,7 @@ pub enum ConfigDirectory {
 /// | `[build] store` | `$RIPHT_HOME/builds` | `RIPHT_BUILD_STORE` | Directory holding the project's PHP builds |
 /// | `[serve] address` | `127.0.0.1:8747` | `RIPHT_SERVE_ADDRESS` | IP address and port to listen on; `localhost` is `127.0.0.1` |
 /// | `[serve] workers` | `1` | `RIPHT_SERVE_WORKERS` | Number of PHP workers (must be >= 1) |
+/// | `[serve] request_timeout` | `30s` | `RIPHT_SERVE_REQUEST_TIMEOUT` | Ends a PHP request that takes longer, including time waiting for a worker, and replaces its worker |
 /// | `[serve] connection_idle_timeout` | `75s` | `RIPHT_SERVE_CONNECTION_IDLE_TIMEOUT` | Closes a client connection that has no active request for this duration |
 /// | `[serve] write_timeout` | `60s` | `RIPHT_SERVE_WRITE_TIMEOUT` | Closes a client connection that reads no response bytes for this duration |
 /// | `[serve] max_connections` | `1024`, plus one for each held stream the server allows | `RIPHT_SERVE_MAX_CONNECTIONS` | Client connections open at once |
@@ -1369,6 +1384,7 @@ impl Settings {
             ConfigKey::TraceExclude => {
                 self.trace_exclude = written.entries(trace_pattern, TRACE_PATTERN)?;
             }
+            ConfigKey::RequestTimeout => self.limits.request_timeout = Some(written.duration()?),
             ConfigKey::ConnectionIdleTimeout => {
                 self.limits.connection_idle_timeout = Some(written.duration()?);
             }

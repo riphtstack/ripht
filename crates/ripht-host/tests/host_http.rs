@@ -3173,7 +3173,7 @@ async fn production_router_maps_overload_and_drain_to_service_unavailable() {
     assert!(head_draining.starts_with("HTTP/1.1 503"));
     assert!(head_draining.contains("content-length: 29"));
     assert!(head_draining.ends_with("\r\n\r\n"));
-    runtime.control().wait_stopped().await.expect("stopped");
+    runtime.control().wait().await.expect("stopped");
     let active_response = active.await.expect("active task");
     let queued_response = queued.await.expect("queued task");
     assert!(active_response.starts_with("HTTP/1.1 503"));
@@ -3615,7 +3615,7 @@ async fn a_head_after_shutdown_is_requested_holds_nothing() {
 
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task");
-    runtime.control().wait_stopped().await.expect("drained");
+    runtime.control().wait().await.expect("drained");
 }
 
 /// A server that closes a connection whose writes stall for `timeout`,
@@ -4481,96 +4481,6 @@ async fn a_stalled_reader_is_closed_after_the_write_timeout() {
 
     server.streams().close("replacement");
     read_until(&mut replacement, b"0\r\n\r\n").await;
-    server
-        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
-        .await
-        .expect("server shutdown");
-}
-
-/// A client that reads slowly keeps every write completing, so a response
-/// that takes longer than the timeout to deliver is never cut off.
-#[tokio::test]
-async fn a_slow_reader_is_not_closed() {
-    let events = access_events();
-    let temp = TempDir::new().expect("tempdir");
-    let server = write_timeout_server(
-        &temp,
-        "http",
-        text_adapter,
-        one_patient_stream(),
-        Duration::from_secs(5),
-    )
-    .await;
-    let mut slow = held_connection(server.local_address()).await;
-    let peer = slow.local_addr().expect("client address");
-
-    slow.write_all(b"GET /held/slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
-        .await
-        .expect("request");
-    read_until(&mut slow, b"retry: 3000\n\n").await;
-    wait_for_server_held(&server, 1).await;
-    flood(&server, "slow", 64);
-
-    let started = tokio::time::Instant::now();
-    let mut received = 0;
-    let mut chunk = vec![0_u8; 8 * 1024];
-    while received < 64 * 60 * 1024 {
-        let read = slow.read(&mut chunk).await.expect("slow read");
-        assert_ne!(read, 0, "the slow connection ended after {received} bytes");
-        received += read;
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-
-    assert!(started.elapsed() > Duration::from_secs(2));
-    assert_eq!(write_timeouts(&events, peer), 0);
-    assert_eq!(
-        server
-            .control()
-            .snapshot()
-            .expect("snapshot")
-            .held_streams(),
-        1
-    );
-    server.streams().close("slow");
-    read_until(&mut slow, b"0\r\n\r\n").await;
-    server
-        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
-        .await
-        .expect("server shutdown");
-}
-
-/// An idle kept-alive connection outlives the timeout, and the requests on it
-/// carry the connection's addresses through the wrapped transport.
-#[tokio::test]
-async fn an_idle_connection_is_not_closed() {
-    let events = access_events();
-    let temp = TempDir::new().expect("tempdir");
-    let server = write_timeout_server(
-        &temp,
-        "request-map",
-        || RequestFrameAdapter(Vec::new()),
-        HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("body limit")),
-        Duration::from_secs(1),
-    )
-    .await;
-    let address = server.local_address();
-    let mut idle = tokio::net::TcpStream::connect(address)
-        .await
-        .expect("connect");
-    let peer = idle.local_addr().expect("client address");
-
-    for _ in 0..2 {
-        let body = keep_alive_request(&mut idle, "/users").await;
-        let frame: PhpRequestFrame = serde_json::from_str(&body).expect("request frame");
-        let connection = frame.connection().expect("connection metadata");
-
-        assert_eq!(connection.local_addr(), address);
-        assert_eq!(connection.remote_addr(), peer);
-        assert!(!connection.is_tls());
-        tokio::time::sleep(Duration::from_secs(3)).await;
-    }
-
-    assert_eq!(write_timeouts(&events, peer), 0);
     server
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await

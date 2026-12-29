@@ -20,6 +20,8 @@ use tokio::sync::{oneshot, watch};
 
 use crate::child_output;
 
+#[cfg(target_os = "macos")]
+pub(super) use self::leader::pid_has_exited;
 use self::leader::{Leader, Recipient};
 use super::topology::signal_exact;
 use super::{
@@ -1760,6 +1762,29 @@ mod tests {
                 .expect("signal stale"),
             ProcessSignalOutcome::Gone
         );
+    }
+
+    #[test]
+    fn a_stopped_child_runs_until_it_exits() {
+        let registry = OwnedProcessRegistry::default();
+        let child = registry
+            .launch(ProcessLaunchSpec::new("/bin/sh").arguments(["-c", "kill -STOP $$; exit 7"]))
+            .expect("launch stopping child")
+            .identity();
+        let pid = child.pid().get();
+        retirement_tests::wait_until_stopped(pid);
+
+        assert_eq!(
+            registry.poll(child).expect("poll stopped child"),
+            ProcessWait::Running
+        );
+
+        // SAFETY: `pid` is this fixture's unreaped child.
+        assert_eq!(unsafe { libc::kill(pid.cast_signed(), libc::SIGCONT) }, 0);
+        assert!(matches!(
+            wait_for_exit(&registry, child),
+            ProcessWait::Exited { code: Some(7), .. }
+        ));
     }
 
     #[test]

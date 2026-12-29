@@ -503,9 +503,10 @@ pub mod worker {
     //! serves PHP with linked workers, call [`dispatch_with`] (or [`dispatch`]) in
     //! synchronous `main` **before** starting Tokio. If the current process was
     //! spawned as a PHP worker, dispatch runs the worker loop and returns
-    //! `Ok(true)` so `main` can exit immediately.
+    //! `Ok(true)` so `main` can exit immediately. A program with arguments of its
+    //! own asks [`is_worker_or_child`] first.
 
-    pub use crate::serve::{dispatch, dispatch_with};
+    pub use crate::serve::{dispatch, dispatch_with, is_worker_or_child};
 }
 
 #[cfg(feature = "serve")]
@@ -665,9 +666,6 @@ pub mod host {
         RequestOutcome, RequestRoute, RequestTrace, ShutdownSnapshot, TraceFunctionTypes,
         TraceTypeSet, TraceValueKind, WorkerIdentity, WorkerState, WorkerStatus, WorkerStopReason,
     };
-
-    #[cfg(unix)]
-    pub use ripht_host::managed_service::{Exit, Outcome, Readiness, Refusal};
 }
 
 #[cfg(feature = "extension")]
@@ -941,8 +939,8 @@ pub mod advanced {
         pub mod managed_service {
             pub use ripht_host::managed_service::{
                 Cleanup, CleanupCompletion, CleanupError, Completion, Config, Control,
-                ControlError, Drain, FailureGuard, Health, LaunchError, Phase, Service, Status,
-                Stop, Wait, WaitError,
+                ControlError, Drain, Exit, FailureGuard, Health, LaunchError, Outcome, Phase,
+                Readiness, Refusal, Service, Status, Stop, Wait, WaitError,
             };
         }
 
@@ -967,7 +965,7 @@ pub mod advanced {
         }
 
         /// Ordinary PHP worker bootstrap.
-        pub mod worker {
+        pub mod php_worker {
             pub use ripht_php_worker::{
                 DEFAULT_RESPONSE_BUFFER_LIMIT, PhpWorker, WORKER_ENV, WORKER_TOKEN, WorkerEngine,
                 WorkerError, WorkerInputError, WorkerResponseError, is_trace_observer_requested,

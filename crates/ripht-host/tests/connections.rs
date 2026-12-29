@@ -1,6 +1,7 @@
 //! How a server limits, closes and drains its client connections.
 
 use std::num::{NonZeroU32, NonZeroUsize};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,7 +17,7 @@ use ripht_host::{
     Acceptor, DynamicRequest, FactSubscriber, FrameBytes, HeldStreams, HostFact, HostRouterConfig,
     PhpResponseEvent, PoolConfig, ProcessModel, RequestOutcome, ResolverConfig, RunningServer,
     RuntimeAdapter, RuntimeError, ServeError, ServeResolver, ServerBuilder, ServerListener,
-    ShutdownRequest, StreamMessage, WorkerCount,
+    ShutdownPhase, ShutdownRequest, StreamMessage, WorkerCount,
 };
 use serde::Serialize;
 use tempfile::TempDir;
@@ -144,6 +145,8 @@ fn server(temp: &TempDir) -> Builder<ServerListener> {
 /// - `/slow` responds after three idle limits.
 /// - `/whole` returns what `/large.bin` does, in one piece.
 /// - `/events` is an event stream that sends one event and never ends.
+/// - `/two-events` is one that ends with its second event, once the test has
+///   called [`resume`].
 /// - `/upgrade` upgrades its connection, or over HTTP/2 its stream, which echoes
 ///   one byte and ends.
 fn php(temp: &TempDir) -> Builder {
@@ -166,6 +169,7 @@ fn php(temp: &TempDir) -> Builder {
         .expect("pool config");
     let router = HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("body limit"))
         .held_streams(HeldStreams::default());
+    let resumed = resumed(temp);
 
     ServerBuilder::unbound(
         pool,
@@ -177,7 +181,7 @@ fn php(temp: &TempDir) -> Builder {
         (|| Adapter) as fn() -> Adapter,
         router,
     )
-    .router_transform(|router: Router| {
+    .router_transform(move |router: Router| {
         router
             .route(
                 "/slow",
@@ -189,6 +193,7 @@ fn php(temp: &TempDir) -> Builder {
             )
             .route("/whole", get(|| async { vec![0; LARGE as usize] }))
             .route("/events", get(events))
+            .route("/two-events", get(move || two_events(resumed)))
             .route("/upgrade", any(echo_one_byte))
     })
 }
@@ -200,6 +205,28 @@ async fn events() -> impl IntoResponse {
         [(CONTENT_TYPE, "text/event-stream")],
         Body::from_stream(first.chain(tokio_stream::pending())),
     )
+}
+
+async fn two_events(resumed: PathBuf) -> impl IntoResponse {
+    let first = tokio_stream::once("data: first\n\n");
+    let second = tokio_stream::once(resumed).then(|resumed| async move {
+        while !resumed.exists() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        "data: second\n\n"
+    });
+    let events = first.chain(second).map(Ok::<_, std::convert::Infallible>);
+
+    (
+        [(CONTENT_TYPE, "text/event-stream")],
+        Body::from_stream(events),
+    )
+}
+
+/// The file the worker's `/sse-barrier` waits for.
+fn resumed(temp: &TempDir) -> PathBuf {
+    temp.path().join("marker.continue")
 }
 
 async fn echo_one_byte(request: Request<Body>) -> impl IntoResponse {
@@ -305,16 +332,7 @@ async fn a_connection_that_sends_no_whole_request_is_closed() {
         .await
         .expect("server");
 
-    for (phase, sent) in [
-        ("nothing", &b""[..]),
-        ("half a request line", b"GET /asset"),
-        ("half a header", b"GET /asset.txt HTTP/1.1\r\nHost: local"),
-        ("half an HTTP/2 preface", b"PRI * HTTP/2.0\r\n\r\nS"),
-        (
-            "an HTTP/2 preface and no request",
-            b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00",
-        ),
-    ] {
+    let closes_after = async |phase: &str, sent: &[u8]| {
         let started = Instant::now();
         let mut client = connect(&server).await;
 
@@ -327,16 +345,29 @@ async fn a_connection_that_sends_no_whole_request_is_closed() {
             (IDLE..IDLE + LATE).contains(&open),
             "{phase}: closed after {open:?}"
         );
-    }
+    };
+
+    tokio::join!(
+        closes_after("nothing", b""),
+        closes_after("half a request line", b"GET /asset"),
+        closes_after("half a header", b"GET /asset.txt HTTP/1.1\r\nHost: local"),
+        closes_after("half an HTTP/2 preface", b"PRI * HTTP/2.0\r\n\r\nS"),
+        closes_after(
+            "an HTTP/2 preface and no request",
+            b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00",
+        ),
+    );
 
     stop(server).await;
 }
 
+/// The write limit, which is shorter, does not run while it is idle.
 #[tokio::test]
 async fn an_answered_connection_is_closed_once_idle() {
     let temp = TempDir::new().expect("tempdir");
     let server = server(&temp)
-        .connection_idle_timeout(IDLE)
+        .connection_idle_timeout(IDLE * 2)
+        .write_timeout(IDLE)
         .start()
         .await
         .expect("server");
@@ -348,7 +379,7 @@ async fn an_answered_connection_is_closed_once_idle() {
 
     let open = started.elapsed();
 
-    assert!((IDLE * 4..IDLE * 4 + LATE).contains(&open), "{open:?}");
+    assert!((IDLE * 5..IDLE * 5 + LATE).contains(&open), "{open:?}");
 
     stop(server).await;
 }
@@ -426,18 +457,13 @@ async fn pings_keep_no_http2_connection_open() {
         .await
         .expect("server");
     let pings = frame(0x6, 0, 0, b"any data").repeat(4);
+    let download = http2_get("/large.bin");
 
-    for (phase, request) in [
-        ("without a request", Vec::new()),
-        (
-            "with a response it takes nothing of",
-            http2_get("/large.bin"),
-        ),
-    ] {
+    let closes = async |phase: &str, request: &[u8]| {
         let mut client = connect(&server).await;
 
         client.write_all(&http2_start()).await.expect("send");
-        client.write_all(&request).await.expect("send");
+        client.write_all(request).await.expect("send");
         tokio::time::timeout(IDLE + LATE, async {
             while client.write_all(&pings).await.is_ok() {
                 tokio::time::sleep(IDLE / 8).await;
@@ -445,7 +471,12 @@ async fn pings_keep_no_http2_connection_open() {
         })
         .await
         .unwrap_or_else(|_| panic!("a connection {phase} stayed open"));
-    }
+    };
+
+    tokio::join!(
+        closes("without a request", b""),
+        closes("with a response it takes nothing of", &download,),
+    );
 
     stop(server).await;
 }
@@ -666,13 +697,15 @@ async fn an_http2_client_that_reads_slowly_gets_everything() {
         .await
         .expect("server");
 
-    for path in ["/large.bin", "/whole"] {
+    let gets_everything = async |path: &str| {
         let started = Instant::now();
         let (_client, body, _connection) = http2_body(&server, path).await;
 
         assert_eq!(read_slowly(body).await, LARGE, "{path}");
         assert!(started.elapsed() > WRITE_TIMEOUT * 3);
-    }
+    };
+
+    tokio::join!(gets_everything("/large.bin"), gets_everything("/whole"));
 
     stop(server).await;
 }
@@ -1458,6 +1491,54 @@ async fn a_graceful_stop_waits_for_no_event_stream() {
             .expect("shutdown");
         assert_eq!(records(facts), ["/sse-disconnect 200 canceled"]);
     }
+}
+
+/// A stream of PHP, one of a Rust route, and one the server holds for PHP, which
+/// the stop ends.
+#[tokio::test]
+async fn an_event_stream_that_ends_during_a_stop_is_whole() {
+    for (path, event) in [
+        ("/sse-barrier", "data: first"),
+        ("/two-events", "data: first"),
+        ("/held/news", "retry: 3000"),
+    ] {
+        let temp = TempDir::new().expect("tempdir");
+        let server = server(&temp).start().await.expect("server");
+        let mut client = connect(&server).await;
+
+        client
+            .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .await
+            .expect("request");
+        read_until(&mut client, event).await;
+        server
+            .control()
+            .request_shutdown(drain())
+            .await
+            .expect("the stop begins");
+        std::fs::write(resumed(&temp), "").expect("the script goes on");
+
+        let received = String::from_utf8(until_closed(&mut client).await).expect("text");
+        assert!(received.ends_with("0\r\n\r\n"), "{path}: {received:?}");
+        server.wait().await.expect("shutdown");
+    }
+}
+
+/// A second Ctrl-C can arrive just as the server has stopped.
+#[tokio::test]
+async fn a_stopped_server_accepts_another_stop() {
+    let temp = TempDir::new().expect("tempdir");
+    let server = server(&temp).start().await.expect("server");
+    let control = server.control();
+    let stopped = server.shutdown(drain()).await.expect("shutdown");
+
+    let again = control
+        .request_shutdown(ShutdownRequest::forced(None))
+        .await
+        .expect("no error");
+
+    assert_eq!(stopped.snapshot.phase, ShutdownPhase::Stopped);
+    assert_eq!(again.phase, ShutdownPhase::Stopped);
 }
 
 #[tokio::test]

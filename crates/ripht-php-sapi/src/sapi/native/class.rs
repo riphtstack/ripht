@@ -140,7 +140,8 @@ impl Function {
 /// [`Call::this_state`], and PHP drops it when the object is freed (at request
 /// end at the latest). Without `__construct`, the class has only static
 /// methods and PHP refuses `new`. Every `OwnedClass` is `final` and refuses
-/// cloning, serialization, and dynamic properties.
+/// cloning, serialization, and dynamic properties, and `==` is true only for an
+/// object and itself.
 ///
 /// Register with [`Registrations::owned_classes`](super::Registrations::owned_classes)
 /// before PHP starts. Clones share the underlying closures.

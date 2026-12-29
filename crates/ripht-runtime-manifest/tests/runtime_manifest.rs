@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,15 +11,18 @@ use ripht_runtime_manifest::cargo_selection::{
 };
 use ripht_runtime_manifest::{
     LINK_OWNER_ENV, LINK_PLAN, LINK_PLAN_SCHEMA_VERSION, LINUX_REQUIRED_LINK_DIRECTIVES,
-    LinkPlanGenerateError, LinkPlanInput, LinkPlanOutput, LinkPlanSchema,
-    MACOS_REQUIRED_LINK_DIRECTIVES, PHP_CONFIG, PHP_VERSION_ENV, PHP_VERSION_SELECTORS,
-    PhpConfigQueryError, PhpRelease, PhpVersionSelectionError, PrefixCandidates,
-    PrefixReleaseError, PrefixSelectionError, PrefixValidationError, REQUIRED_PHP_HEADERS,
-    StaticPhpLinkOwner, archive_name, cargo_plan_from_bytes,
+    LinkPlanInput, LinkPlanOutput, LinkPlanSchema, MACOS_REQUIRED_LINK_DIRECTIVES, PHP_VERSION_ENV,
+    PHP_VERSION_SELECTORS, PhpConfigQueryError, PhpRelease, PhpVersionSelectionError,
+    PrefixCandidates, PrefixReleaseError, PrefixSelectionError, PrefixValidationError,
+    REQUIRED_PHP_HEADERS, StaticPhpLinkOwner, cargo_plan_from_bytes,
     complete_generated_platform_directives, ensure_php_prefix, ensure_php_release,
-    fallback_prefixes, generate_link_plan as generate, inspect_link_plan, is_docs_rs,
-    libphp_contains_cli_sapi, link_plan_input, link_plan_schema, php_version_id, prefix_candidates,
-    query_libs, sapi_shim_defines, select_php_prefix,
+    fallback_prefixes, inspect_link_plan, libphp_contains_cli_sapi, link_plan_input,
+    link_plan_schema, php_version_id, prefix_candidates, query_libs, sapi_shim_defines,
+    select_php_prefix,
+};
+#[cfg(unix)]
+use ripht_runtime_manifest::{
+    LinkPlanGenerateError, PHP_CONFIG, archive_name, generate_link_plan as generate, is_docs_rs,
 };
 use ripht_runtime_manifest::{
     WINDOWS_EMBED_LIBRARY, WINDOWS_REQUIRED_LINK_DIRECTIVES, WINDOWS_REQUIRED_PHP_HEADERS,
@@ -34,6 +38,7 @@ fn never_queried(path: &Path) -> Result<String, PhpConfigQueryError> {
 }
 
 /// The fixture's `php-config --libs`, captured as the build does.
+#[cfg(unix)]
 fn php_config_libs(prefix: &Path) -> String {
     query_libs(&prefix.join(PHP_CONFIG)).expect("php-config --libs")
 }
@@ -1852,6 +1857,7 @@ fn write_php_config(prefix: &Path, libs: &str) {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("php-config mode");
 }
 
+#[cfg(unix)]
 fn write_compiler_rt(prefix: &Path) {
     fs::write(prefix.join("lib/libclang_rt.osx.a"), b"builtins").expect("compiler-rt archive");
 }

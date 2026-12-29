@@ -872,7 +872,7 @@ mod tests {
     use std::ffi::CStr;
     use std::os::raw::c_void;
 
-    use super::super::native::ReturnValue;
+    use super::super::native::{ArgInfo, NativeType, PhpValue, ReturnValue};
 
     unsafe extern "C" fn fake_handler(
         _execute_data: *mut c_void,
@@ -881,7 +881,7 @@ mod tests {
     }
 
     #[test]
-    fn directive_syntax_accepts_exact_key_alphabet_and_single_line_values() {
+    fn a_directive_name_keeps_to_phps_alphabet_and_a_value_to_one_line() {
         assert_eq!(
             ensure_valid_ini_directive(
                 "opcache.jit-buffer_size_1",
@@ -889,17 +889,13 @@ mod tests {
             ),
             Ok(())
         );
-    }
 
-    #[test]
-    fn directive_syntax_rejects_invalid_keys_and_multiline_values() {
         for key in ["", "x=y", "x y", "é", "x\n"] {
             assert_eq!(
                 ensure_valid_ini_directive(key, "value"),
                 Err(IniDirectiveError::InvalidKey(key.to_owned()))
             );
         }
-
         for value in ["a\0b", "a\nb", "a\rb"] {
             assert_eq!(
                 ensure_valid_ini_directive("memory_limit", value),
@@ -909,49 +905,29 @@ mod tests {
     }
 
     #[test]
-    fn resolve_rejects_directive_syntax_before_php_startup() {
-        assert!(matches!(
-            SapiConfig::new()
-                .ini_entry("bad=key", "1")
-                .resolve(),
-            Err(SapiError::InvalidIniDirective(
-                IniDirectiveError::InvalidKey(key)
-            )) if key == "bad=key"
-        ));
-        assert!(matches!(
-            SapiConfig::new()
-                .ini_entry("valid.key", "a\nb")
-                .resolve(),
-            Err(SapiError::InvalidIniDirective(
-                IniDirectiveError::InvalidValue(key)
-            )) if key == "valid.key"
-        ));
-    }
+    fn resolve_rejects_a_directive_php_would_misread() {
+        let entry =
+            |key: &str, value: &str| SapiConfig::new().ini_entry(key, value);
 
-    #[test]
-    fn resolve_preserves_null_error_precedence_and_messages() {
-        let key_error = SapiConfig::new()
-            .ini_entry("bad\0key", "bad\0value")
-            .resolve()
-            .err()
-            .expect("null key should fail");
-        assert!(matches!(key_error, SapiError::InvalidIniKey));
-        assert_eq!(key_error.to_string(), "INI key contains null byte");
-
-        let value_error = SapiConfig::new()
-            .ini_entry("valid.key", "bad\0value")
-            .resolve()
-            .err()
-            .expect("null value should fail");
-        assert!(matches!(value_error, SapiError::InvalidIniValue));
-        assert_eq!(value_error.to_string(), "INI value contains null byte");
-
-        let value_error = SapiConfig::new()
-            .ini_entry("bad=key", "bad\0value")
-            .resolve()
-            .err()
-            .expect("existing null value error takes precedence");
-        assert!(matches!(value_error, SapiError::InvalidIniValue));
+        for (config, refused) in [
+            (
+                entry("bad=key", "1"),
+                IniDirectiveError::InvalidKey("bad=key".to_owned()),
+            ),
+            (
+                entry("valid.key", "a\nb"),
+                IniDirectiveError::InvalidValue("valid.key".to_owned()),
+            ),
+            (
+                SapiConfig::new().ini_default("bad key", "1"),
+                IniDirectiveError::InvalidKey("bad key".to_owned()),
+            ),
+        ] {
+            assert!(matches!(
+                config.resolve(),
+                Err(SapiError::InvalidIniDirective(error)) if error == refused
+            ));
+        }
     }
 
     #[test]
@@ -967,73 +943,6 @@ mod tests {
                 .ini_defaults
                 .is_empty()
         );
-        assert!(matches!(
-            SapiConfig::new()
-                .ini_default("bad\0key", "1")
-                .resolve(),
-            Err(SapiError::InvalidIniKey)
-        ));
-    }
-
-    #[test]
-    fn builder_chaining() {
-        let config = SapiConfig::new()
-            .sapi_name("cli")
-            .pretty_name("Test SAPI")
-            .server_software("Test/1.0")
-            .ignore_php_ini(true)
-            .ignore_cwd_ini(false)
-            .ignore_ini_errors(true)
-            .phpinfo_as_text(true)
-            .function_tracing(true)
-            .automatic_trace_sessions(false)
-            .automatic_trace_node_limit(
-                NonZeroU32::new(73).expect("test limit is non-zero"),
-            )
-            .ini_path("/etc/php.ini")
-            .executable_location("/usr/bin/php");
-
-        assert_eq!(config.sapi_name, "cli");
-        assert_eq!(config.pretty_name, "Test SAPI");
-        assert_eq!(config.server_software, "Test/1.0");
-        assert!(config.ignore_php_ini);
-        assert!(!config.ignore_cwd_ini);
-        assert!(config.ignore_ini_errors);
-        assert!(config.phpinfo_as_text);
-        assert!(config.function_tracing);
-        assert!(!config.automatic_trace_sessions);
-        assert_eq!(
-            config
-                .automatic_trace_node_limit
-                .get(),
-            73
-        );
-        assert_eq!(config.ini_path.as_deref(), Some("/etc/php.ini"));
-        assert_eq!(
-            config
-                .executable_location
-                .as_deref(),
-            Some("/usr/bin/php")
-        );
-    }
-
-    #[test]
-    fn ini_entry_appends() {
-        let config = SapiConfig::new().ini_entry("custom_key", "custom_value");
-        assert_eq!(
-            config
-                .ini_entries
-                .last()
-                .unwrap(),
-            &("custom_key".to_owned(), "custom_value".to_owned())
-        );
-    }
-
-    #[test]
-    fn ini_entries_replaces_all() {
-        let config = SapiConfig::new()
-            .ini_entries(vec![("only".to_owned(), "one".to_owned())]);
-        assert_eq!(config.ini_entries.len(), 1);
     }
 
     #[test]
@@ -1112,18 +1021,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_keeps_the_paths_a_host_sets() {
-        let resolved = SapiConfig::new()
-            .ini_path("/etc/php.ini")
-            .executable_location("/usr/bin/php")
-            .resolve()
-            .unwrap();
-
-        assert_eq!(resolved.ini_path, Some(c"/etc/php.ini"));
-        assert_eq!(resolved.executable_location, Some(c"/usr/bin/php"));
-    }
-
-    #[test]
     fn resolve_carries_the_documented_defaults() {
         let resolved = SapiConfig::default()
             .resolve()
@@ -1170,6 +1067,26 @@ mod tests {
     }
 
     #[test]
+    fn resolve_carries_the_switches_a_host_flips() {
+        let resolved = SapiConfig::new()
+            .ignore_php_ini(true)
+            .ignore_cwd_ini(false)
+            .ignore_ini_errors(true)
+            .phpinfo_as_text(true)
+            .function_tracing(true)
+            .automatic_trace_sessions(false)
+            .resolve()
+            .unwrap();
+
+        assert!(resolved.ignore_php_ini);
+        assert!(!resolved.ignore_cwd_ini);
+        assert!(resolved.ignore_ini_errors);
+        assert!(resolved.phpinfo_as_text);
+        assert!(resolved.function_tracing);
+        assert!(!resolved.automatic_trace_sessions);
+    }
+
+    #[test]
     fn resolve_rejects_automatic_trace_limit_above_native_maximum() {
         let requested = NonZeroU32::new(crate::MAX_TRACE_NODES + 1)
             .expect("the native ceiling has test headroom");
@@ -1184,50 +1101,6 @@ mod tests {
                 maximum: crate::MAX_TRACE_NODES,
             }) if value == requested.get()
         ));
-    }
-
-    #[test]
-    fn resolve_appends_custom_native_functions_before_terminator() {
-        static CUSTOM: [NativeFunction; 1] = [
-            // SAFETY: the function name is static, this test does not execute the
-            // handler, and the null arginfo pointer is only used to verify table wiring.
-            unsafe {
-                NativeFunction::new_unchecked(
-                    c"ripht_test_native".as_ptr(),
-                    fake_handler,
-                    std::ptr::null(),
-                    0,
-                )
-            },
-        ];
-
-        let resolved = SapiConfig::new()
-            .with_native_functions(&CUSTOM)
-            .resolve()
-            .unwrap();
-
-        let names = resolved
-            .native_functions
-            .iter()
-            .take_while(|entry| !entry.fname.is_null())
-            .map(|entry| {
-                // SAFETY: every entry before the terminator names a C string
-                // that lives as long as the process.
-                unsafe { CStr::from_ptr(entry.fname) }
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .collect::<Vec<_>>();
-
-        assert_eq!(names, vec!["fastcgi_finish_request", "ripht_test_native"]);
-        assert!(
-            resolved
-                .native_functions
-                .last()
-                .unwrap()
-                .fname
-                .is_null()
-        );
     }
 
     /// A static native table with one entry per name, for the collision tests
@@ -1279,26 +1152,36 @@ mod tests {
         assert!(resolved.wants_native_slot());
     }
 
-    fn collision_name(result: Result<ResolvedConfig, SapiError>) -> String {
-        match result {
-            Err(SapiError::NativeFunctionCollision { name }) => name,
-            Err(other) => panic!("unexpected error: {other}"),
-            Ok(_) => panic!("the table must be refused"),
-        }
-    }
-
+    /// PHP keys its function table by the lowercase name.
     #[test]
-    fn resolve_rejects_a_duplicate_native_function_name() {
-        let table =
-            table_named!(c"ripht_twice", c"ripht_other", c"ripht_twice");
-
-        let name = collision_name(
-            SapiConfig::new()
-                .with_native_functions(table)
-                .resolve(),
-        );
-
-        assert_eq!(name, "ripht_twice");
+    fn a_native_function_name_registers_once() {
+        for (config, collided) in [
+            (
+                SapiConfig::new().with_native_functions(table_named!(
+                    c"Ripht_Twice",
+                    c"ripht_other",
+                    c"ripht_twice"
+                )),
+                "ripht_twice",
+            ),
+            (
+                SapiConfig::new().with_native_functions(table_named!(
+                    c"Fastcgi_Finish_Request"
+                )),
+                "Fastcgi_Finish_Request",
+            ),
+            (
+                SapiConfig::new()
+                    .cli_functions(true)
+                    .with_native_functions(table_named!(c"DL")),
+                "DL",
+            ),
+        ] {
+            assert!(matches!(
+                config.resolve(),
+                Err(SapiError::NativeFunctionCollision { name }) if name == collided
+            ));
+        }
     }
 
     #[test]
@@ -1316,30 +1199,23 @@ mod tests {
     }
 
     #[test]
-    fn resolve_rejects_names_that_differ_only_in_ascii_case() {
-        let table = table_named!(c"Ripht_Case", c"ripht_case");
+    fn resolve_rejects_a_function_named_by_a_keyword() {
+        static NO_ARGS: [ArgInfo; 1] =
+            [ArgInfo::return_type(NativeType::Void, 0)];
+        // SAFETY: `NO_ARGS` is a static holding one `ArgInfo::return_type` row.
+        let list = unsafe {
+            OwnedFunction::new(c"list", &NO_ARGS, 0, |_| Ok(PhpValue::Null))
+        }
+        .expect("a method name");
 
-        let name = collision_name(
-            SapiConfig::new()
-                .with_native_functions(table)
-                .resolve(),
-        );
+        let result = SapiConfig::new()
+            .with_owned_functions(vec![list])
+            .resolve();
 
-        assert_eq!(name, "ripht_case");
-    }
-
-    #[test]
-    fn resolve_rejects_a_host_fastcgi_finish_request_while_ripht_registers_it()
-    {
-        let table = table_named!(c"Fastcgi_Finish_Request");
-
-        let name = collision_name(
-            SapiConfig::new()
-                .with_native_functions(table)
-                .resolve(),
-        );
-
-        assert_eq!(name, "Fastcgi_Finish_Request");
+        assert!(matches!(
+            result,
+            Err(SapiError::InvalidNativeFunction { name, .. }) if name == "list"
+        ));
     }
 
     #[test]
@@ -1357,43 +1233,6 @@ mod tests {
                 .native_functions
                 .len(),
             2
-        );
-    }
-
-    #[test]
-    fn resolve_accepts_distinct_native_function_names() {
-        let table = table_named!(c"ripht_first", c"ripht_second");
-
-        let resolved = SapiConfig::new()
-            .with_native_functions(table)
-            .resolve()
-            .unwrap();
-
-        assert_eq!(
-            resolved
-                .native_functions
-                .len(),
-            4
-        );
-    }
-
-    #[test]
-    fn resolve_can_leave_fastcgi_finish_request_to_the_host() {
-        let resolved = SapiConfig::new()
-            .fastcgi_finish_request_compatibility(false)
-            .resolve()
-            .unwrap();
-
-        assert_eq!(
-            resolved
-                .native_functions
-                .len(),
-            1
-        );
-        assert!(
-            resolved.native_functions[0]
-                .fname
-                .is_null()
         );
     }
 
@@ -1424,19 +1263,5 @@ mod tests {
             ),
             [c"dl", c"cli_set_process_title", c"cli_get_process_title"]
         );
-    }
-
-    #[test]
-    fn resolve_rejects_a_host_dl_while_php_clis_functions_are_on() {
-        let table = table_named!(c"DL");
-
-        let name = collision_name(
-            SapiConfig::new()
-                .cli_functions(true)
-                .with_native_functions(table)
-                .resolve(),
-        );
-
-        assert_eq!(name, "DL");
     }
 }

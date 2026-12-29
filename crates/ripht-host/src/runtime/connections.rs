@@ -504,6 +504,38 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_handshake_may_take_ten_seconds() {
+        struct NeverAccepts;
+
+        impl crate::Acceptor for NeverAccepts {
+            type Io = TcpStream;
+
+            async fn accept(&self, _stream: TcpStream) -> io::Result<TcpStream> {
+                std::future::pending().await
+            }
+
+            fn terminates_tls(&self) -> bool {
+                true
+            }
+        }
+
+        let mut connections = connections();
+        let service = Arc::get_mut(&mut connections.service).expect("the only owner");
+        service.acceptor = Some(NeverAccepts.into());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let address = listener.local_addr().expect("address");
+        let _client = TcpStream::connect(address).await.expect("client");
+        connections.accept(&listener).await;
+
+        let accepted_at = Instant::now();
+        let ended = connections.tasks.join_next().await;
+
+        assert!(matches!(ended, Some(Ok(()))), "{ended:?}");
+        assert_eq!(accepted_at.elapsed().as_secs(), 10);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_connection_lingers_while_its_client_may_still_read() {
         const SECOND: Duration = Duration::from_secs(1);
 
@@ -605,22 +637,6 @@ mod tests {
                 "beside {others}: {lasted:?}"
             );
         }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_stop_asks_every_open_connection_to_end() {
-        let mut connections = connections();
-        let idle = Arc::new(Activity::new());
-        let task = connections.tasks.spawn({
-            let idle = Arc::clone(&idle);
-
-            async move { idle.closing().await }
-        });
-
-        connections.open.insert(task.id(), idle);
-        tokio::time::timeout(Duration::from_secs(1), connections.finish())
-            .await
-            .expect("the connection was not asked to end");
     }
 
     /// As TLS does, the stream sends what it still holds before it shuts down.

@@ -278,6 +278,9 @@ struct ServeArgs {
     /// Number of PHP worker processes.
     #[arg(long, value_parser = worker_count)]
     workers: Option<u32>,
+    /// End a PHP request that takes longer than this duration (default: 30s).
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+    request_timeout: Option<Duration>,
     /// Close a client connection without an active request after this duration (default: 75s).
     #[arg(long, value_name = "DURATION", value_parser = parse_duration, hide_short_help = true)]
     connection_idle_timeout: Option<Duration>,
@@ -518,8 +521,7 @@ impl Error for JsonAlreadyRendered {}
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().collect();
-    if !ripht::advanced::serve::worker::is_worker_process()
-        && !problem::is_env_enabled("RIPHT_CHILD_PROCESS")
+    if !ripht::worker::is_worker_or_child()
         && arguments
             .first()
             .is_some_and(|argv0| !php::is_php_name(argv0))
@@ -536,9 +538,7 @@ fn main() -> ExitCode {
         Ok(build) => build,
         Err(problem) => return preflight_failed(&arguments, *problem),
     };
-    if !ripht::advanced::serve::worker::is_worker_process()
-        && !problem::is_env_enabled("RIPHT_CHILD_PROCESS")
-    {
+    if !ripht::worker::is_worker_or_child() {
         if let Some((cli, arguments)) = split_passed_on(&arguments) {
             let ended = match cli.command {
                 #[cfg(feature = "composer")]
@@ -579,7 +579,7 @@ fn main() -> ExitCode {
     #[cfg(feature = "console")]
     process.before_forced_exit(terminal_signals::close_consoles);
 
-    if ripht::advanced::serve::worker::is_worker_process() {
+    if ripht::advanced::serve::php_worker::is_worker_process() {
         let code = exit_code(
             serve_as_worker(
                 &process,
@@ -639,7 +639,7 @@ fn main() -> ExitCode {
         }
     };
 
-    if ripht::advanced::serve::worker::is_worker_process() {
+    if ripht::advanced::serve::php_worker::is_worker_process() {
         let code = exit_code(
             serve_as_worker(&process, None)
                 .map(|()| ExitCode::SUCCESS)

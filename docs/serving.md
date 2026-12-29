@@ -23,7 +23,7 @@ fn main() -> ripht::Result<()> {
 | `.workers(n)` | 1 | `n` PHP worker processes, fixed for the server's life. Each runs one request at a time |
 | `.queue(n)` | 64 | Requests wait here when every worker is busy. When the queue is full, the next one gets `503` |
 | `.max_requests(n)` | 500 | A worker that has served `n` requests is replaced with a fresh one |
-| `.request_timeout(d)` | 30 s | A request still running after `d` is stopped and its worker replaced. The client gets `504` if PHP hasn't sent a response yet, and Ripht cuts a [stream](#server-sent-events) that's already open |
+| `.request_timeout(d)` | 30 s | A request that takes longer than `d`, including time waiting for a worker, is stopped and its worker replaced. The client gets `504` if PHP has not sent a response yet, and Ripht cuts a [stream](#server-sent-events) that's already open |
 | `.process_model(m)` | `Fork`; `Exec` on Windows | `Fork`: workers fork from one process that started PHP once and share its OPcache; not available on Windows. `Exec`: each worker starts PHP itself ([How it works](how-it-works.md#how-the-server-starts-its-workers)) |
 | `.traced_workers(n)` | every worker, when the app traces | Only `n` workers start with the tracer ([Trace part of the pool](observing.md#trace-part-of-the-pool)) |
 | `.trace_sample(s)` | every request | Which requests traced workers record (same section) |
@@ -31,21 +31,21 @@ fn main() -> ripht::Result<()> {
 | `.write_timeout(d)` | 60 s | A client that reads no response bytes for `d` is disconnected. Every write that completes starts the time over, and a request that waits for PHP, such as a quiet event stream, is never closed |
 | `.max_connections(n)` | 1,024, plus one for each held stream the server allows | At most `n` client connections are open at once, held streams included. When they are all taken, the one idle longest closes to make room; if none is idle, new ones wait in the system's queue |
 | `.request_body_limit(n)` | 128 MiB, which is the maximum | A request body over `n` bytes gets `413` |
-| `.request_body_budget(n)` | 4× the limit | The bytes all request bodies share while they arrive. One that needs more gets `503`. A budget below the limit counts as the limit |
+| `.request_body_budget(n)` | 4× the limit | The bytes all request bodies share while arriving. One that needs more gets `503`. A budget below the limit counts as the limit |
 | `.request_body_timeout(d)` | 60 s | A request body that sends nothing for `d` gets `408` |
 | `.response_buffer_limit(n)` | 128 MiB, which is the maximum | PHP's response over `n` bytes is replaced with `502`. [Streams](#server-sent-events) are not buffered |
 | `.response_buffer_budget(n)` | 4× the limit | The bytes all buffered responses share. One that needs more is replaced with `503`. A budget below the limit counts as the limit |
 | `.trusted_proxies(p)` | none | PHP sees the client that these reverse proxies name, in `REMOTE_ADDR`, `HTTPS`, `HTTP_HOST` and `SERVER_PORT` ([On a public server](migrating-from-nginx-fpm.md#on-a-public-server)) |
 
-`.workers()` and the settings from `.connection_idle_timeout()` down are also keys under `[serve]` in [`ripht.toml`](configuration.md#riphttoml), which a program reads with `App::load_config()`, and flags of `ripht serve`. A method wins over `ripht.toml`.
+`.workers()`, `.request_timeout()` and the settings from `.connection_idle_timeout()` down are also keys under `[serve]` in [`ripht.toml`](configuration.md#riphttoml), which a program reads with `App::load_config()`, and flags of `ripht serve`. A method wins over `ripht.toml`.
 
-`ripht serve` has the same limits for the queue, requests per worker and request time. It gives a worker 30 seconds to start, and `App::serve` gives it 10.
+`ripht serve` has the same limits for the queue and requests per worker. It gives a worker 30 seconds to start, and `App::serve` gives it 10.
 
 A worker that crashes, from a segfault in PHP or a C extension, is replaced while the others keep serving. If a worker can't start, or exits before it takes a request, Ripht tries again at once, then after 100 ms, doubling the pause up to 10 seconds until a worker takes a request. Meanwhile a request that no worker can take gets a `503`. The log line of each stopped worker gives the reason.
 
-Ctrl-C or `SIGTERM` starts a graceful drain: the server takes no new connections and finishes the requests that began, uploads included. PHP gets 5 seconds; a script still running then is stopped and its client gets `503`. Downloads get 10 seconds in all. WebSockets and event streams are not waited for: they close within a second, or with the last response under way on the same HTTP/2 connection, and their clients connect again. A PHP script that writes an event stream learns of it as if its client had left. An HTTP/2 client that leaves its connection open after its last response can make the stop take 5 seconds longer, or more while it keeps sending, but never past those 10 seconds.
+Ctrl-C or `SIGTERM` starts a graceful drain: the server takes no new connections and finishes the requests that began, uploads included. PHP gets 5 seconds; a script still running then is stopped and its client gets `503`. Downloads get 10 seconds in all. An event stream that ends within a second is sent whole. WebSockets and the other event streams are closed within that second, or with the last response under way on the same HTTP/2 connection, and their clients reconnect. A PHP script whose event stream is closed learns of it as if its client had left. In a terminal, Ctrl-C also reaches programs that a page started with `exec()` or `proc_open()`; `kill -INT` or `SIGTERM` to the server does not. An HTTP/2 client that leaves its connection open after its last response can make the stop take 5 seconds longer, or more while it keeps sending, but never past those 10 seconds.
 
-On macOS and Linux, closing the server's terminal drains it the same way, and closing it during a drain changes nothing. Start the server with `nohup` or from a service manager to keep it running. On Windows, Ctrl-C and Ctrl-Break drain, and closing the console window gives requests 3 seconds, since Windows ends the process after 5. A second Ctrl-C, Ctrl-Break or `SIGTERM` stops the server at once.
+On macOS and Linux, closing the server's terminal drains it the same way, and closing it during a drain changes nothing. Start the server with `nohup` or from a service manager to keep it running. On Windows, Ctrl-C and Ctrl-Break drain, and closing the console window gives requests 3 seconds, since Windows ends the process after 5. A second Ctrl-C, Ctrl-Break or `SIGTERM` stops the server at once, and so does the first while its workers are still starting.
 
 A served response is buffered and sent when PHP finishes, except for the streams below. `fastcgi_finish_request()` sends it early while PHP keeps running in that worker, as under FPM.
 
@@ -284,7 +284,9 @@ A roll picks up what PHP reads when it starts:
 | the realpath cache | `ripht.toml`, `.env` and `composer.json` |
 | the release that a link in the app's path names. Give the server the link's path (`ripht serve /srv/app/current`): started from inside the directory with `.`, it can't see the link | |
 
-With PHP's default `opcache.validate_timestamps=1`, an edited `.php` file shows up within about 2 seconds without a roll; set it to `0` in production and roll on deploy. Under `ProcessModel::Fork`, the roll first starts a new process to fork from and waits until it's ready; if that fails, no worker stops and the roll returns the error. After a failed roll the server keeps serving the current release until the next one, unless a new worker was already ready. A roll also starts missing workers without waiting for the next try.
+On macOS and Windows, restart an `App::serve` program after you replace its executable. Until then, on macOS a roll fails and PHP children are refused, and on Windows every new worker runs the new file.
+
+With PHP's default `opcache.validate_timestamps=1`, an edited `.php` file shows up within about 2 seconds without a roll; set it to `0` in production and roll on deploy. Under `ProcessModel::Fork`, the roll first starts a new process to fork from and waits until it's ready; if that fails, no worker stops and the roll returns the error. A roll also ends with an error when a new worker exits before its first request. After a failed roll the server keeps serving the current release until the next one, unless a new worker was already ready. A roll also starts missing workers without waiting for the next try.
 
 In a Tokio program, `roll_workers` on the server's control rolls and returns what happened:
 

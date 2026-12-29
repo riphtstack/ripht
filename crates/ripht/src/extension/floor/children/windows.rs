@@ -23,11 +23,11 @@
 use std::ffi::{OsStr, OsString, c_void};
 use std::io::{self, Read};
 use std::mem::size_of;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{
     AsRawHandle, AsRawSocket, FromRawHandle, FromRawSocket, OwnedHandle, OwnedSocket, RawHandle,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -52,13 +52,53 @@ use windows_sys::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
     EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, InitializeProcThreadAttributeList,
     LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
-    UpdateProcThreadAttribute,
+    PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
+    QueryFullProcessImageNameW, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
 };
 
 use super::{
     CHILD_SOCKET_ENV, ChildBootError, Environment, PREAMBLE_TIMEOUT, Preamble, read_preamble,
 };
+
+/// The program this process runs. Windows lets nothing replace its file, only rename it.
+#[derive(Clone)]
+pub(super) struct OwnProgram;
+
+impl OwnProgram {
+    pub(super) fn of_this_process() -> Self {
+        Self
+    }
+
+    /// The path that starts the program, by its file's current name:
+    /// `std::env::current_exe` keeps the one it started with, which another program can
+    /// have by now.
+    pub(super) fn path(&self) -> Result<PathBuf, String> {
+        /// The most UTF-16 units a Windows path has.
+        const LONGEST_PATH: u32 = 32_768;
+
+        let mut path = vec![0; LONGEST_PATH as usize];
+        let mut length = LONGEST_PATH;
+
+        // SAFETY: the pseudo-handle names this process, and `path` has room for the
+        // `length` units the call is told of, which it replaces with the units it wrote.
+        let named = unsafe {
+            QueryFullProcessImageNameW(
+                GetCurrentProcess(),
+                PROCESS_NAME_WIN32,
+                path.as_mut_ptr(),
+                &raw mut length,
+            )
+        };
+        if named == 0 {
+            return Err(format!(
+                "current executable path: {}",
+                io::Error::last_os_error()
+            ));
+        }
+
+        Ok(OsString::from_wide(&path[..length as usize]).into())
+    }
+}
 
 /// Spawns `program` with `args` in `directory` (the parent's own when `None`), with
 /// the environment `inherited` plus `env` and [`CHILD_SOCKET_ENV`] naming

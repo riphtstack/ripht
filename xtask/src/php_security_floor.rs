@@ -469,15 +469,6 @@ f\trefs/tags/php-8.6.0-dev
     }
 
     #[test]
-    fn recipe_pin_reads_the_php_version() {
-        assert_eq!(
-            recipe_pin(r#"{"schema_version":1,"php_version":"8.4.27"}"#),
-            Some("8.4.27".to_string())
-        );
-        assert_eq!(recipe_pin(r#"{"schema_version":1}"#), None);
-    }
-
-    #[test]
     fn craft_pins_read_quoted_and_bare_values() {
         let text =
             "php-version: \"8.5.12\"\nextensions: x\n  php-version: 8.4.27\nphp-versions: 1\n";

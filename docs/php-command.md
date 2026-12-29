@@ -30,7 +30,7 @@ HELLO, RUST
 [Sun Dec 13 04:27:34 2026] PHP 8.5.14 Development Server (http://127.0.0.1:8000) started
 ```
 
-`php -S` resolves files and runs a router script the way PHP's built-in server does, and logs each request in the same format, without `php`'s `Accepted`, `Closing` and reason text; on macOS and Linux, Ripht's tests compare it against stock PHP. For a script in a linked directory, `SCRIPT_FILENAME` is the resolved path, where `php` gives the link's path. A raw `<` in a URL is refused. Unlike PHP's server, it doesn't start with a `-d` value PHP can't read. `PHP_SAPI` reports `cli` under it, not `cli-server`. Closing its terminal stops it, as it stops `php`; under `nohup` it keeps running.
+`php -S` resolves files and runs a router script the way PHP's built-in server does, and logs each request in the same format, without `php`'s `Accepted`, `Closing` and reason text; on macOS and Linux, Ripht's tests compare it against stock PHP. For a script in a linked directory, `SCRIPT_FILENAME` is the resolved path, where `php` gives the link's path. A raw `<` in a URL is refused. Unlike PHP's server, it doesn't start with a `-d` value PHP can't read. `PHP_SAPI` reports `cli` under it, not `cli-server`. It prints no PHP messages of a page whose client has left. Closing its terminal stops it, as it stops `php`; under `nohup` it keeps running.
 
 `ripht run` takes the same arguments as `php`, so `ripht run -r …` works when `php` isn't linked. On macOS and Linux, `php` and `ripht run` pick their PHP build from `RIPHT_PHP_BUILD`, then the project's `ripht use` selection, then your global default; a server executable you built keeps the PHP it was built with. In a Composer script, `php` stays on the PHP that runs Composer.
 

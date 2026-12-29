@@ -25,7 +25,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc;
+use std::sync::{LazyLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -109,6 +109,12 @@ if (($_GET['case'] ?? '') === 'ini-strings') {
     return;
 }
 
+if (($_GET['case'] ?? '') === 'sleep') {
+    sleep(60);
+
+    return;
+}
+
 if (($_GET['case'] ?? '') === 'client') {
     echo $_SERVER['REMOTE_ADDR'], '|', strlen((string) file_get_contents('php://input'));
 
@@ -180,6 +186,75 @@ echo '[]';
 /// A Composer that passes once `finish-composer` exists.
 const HELD_COMPOSER: &str = "#!/bin/sh\n: > composer-started\nwhile [ ! -e finish-composer ]; do /bin/sleep 0.01; done\nprintf '[]'\n";
 
+/// What most tests serve with, made once for all of them: a build whose worker is
+/// the whole `ripht` binary, and [`COMPOSER`].
+struct Shared {
+    directory: TempDirectory,
+    store: PathBuf,
+    composer: PathBuf,
+}
+
+static SHARED: LazyLock<Shared> = LazyLock::new(|| {
+    let directory = tempdir().expect("temporary directory");
+    let store = directory.path().join("runtime/default");
+    let composer = directory.path().join("composer");
+
+    install_worker(&store, Path::new(env!("CARGO_BIN_EXE_ripht")), PHP_VERSION);
+    write_composer(&composer, COMPOSER);
+    for program in [Path::new(env!("CARGO_BIN_EXE_ripht")), &composer] {
+        run_once(program, directory.path());
+    }
+    // SAFETY: the callback takes no argument and does not unwind.
+    let registered = unsafe { libc::atexit(remove_shared) };
+    assert_eq!(registered, 0, "atexit accepts the callback");
+
+    Shared {
+        directory,
+        store,
+        composer,
+    }
+});
+
+/// Nothing drops a static, so the directory goes when the process exits.
+extern "C" fn remove_shared() {
+    let _ = SHARED.directory.remove();
+}
+
+/// Installs a build of `php_version` with a copy of `worker` in `store` and selects it.
+fn install_worker(store: &Path, worker: &Path, php_version: &str) {
+    install_current_build(store, |build| {
+        support::write_bundle_with_worker_binary(build, worker, php_version);
+    });
+    run_once(&store.join("current/worker"), store);
+}
+
+fn write_composer(path: &Path, script: &str) {
+    fs::write(path, script).expect("write composer");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("make composer executable");
+}
+
+/// Runs the new `program` with `--version`.
+///
+/// macOS assesses a file the first time it is executed, one file at a time across the
+/// whole system, and the new process waits at dyld until that finishes. A long
+/// assessment queue then slows the fixture instead of spending [`READY_BOUND`] and the
+/// worker's startup timeout.
+fn run_once(program: &Path, home: &Path) {
+    let status = support::isolated_command(program, &home.join(".ripht-test-home"))
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap_or_else(|error| panic!("run {}: {error}", program.display()));
+
+    assert!(
+        status.success(),
+        "{} --version: {status}",
+        program.display()
+    );
+}
+
 struct Fixture {
     temp: TempDirectory,
     store: PathBuf,
@@ -189,23 +264,8 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        Self::recording(PHP_VERSION)
-    }
-
-    /// A fixture whose PHP build records `php_version`.
-    fn recording(php_version: &str) -> Self {
-        Self::with_worker(Path::new(env!("CARGO_BIN_EXE_ripht")), php_version)
-    }
-
-    fn with_worker(worker: &Path, php_version: &str) -> Self {
         let temp = tempdir().expect("temporary directory");
-        let store = temp.path().join("runtime/default");
         let app = temp.path().join("app");
-        let composer = temp.path().join("composer");
-
-        install_current_build(&store, |generation| {
-            support::write_bundle_with_worker_binary(generation, worker, php_version);
-        });
 
         fs::create_dir_all(app.join("public")).expect("create public");
         fs::create_dir_all(app.join("vendor")).expect("create vendor");
@@ -229,41 +289,34 @@ impl Fixture {
 
         fs::write(app.join("ripht-binary"), env!("CARGO_BIN_EXE_ripht"))
             .expect("write ripht-binary");
-        fs::write(&composer, COMPOSER).expect("write composer");
-        fs::set_permissions(&composer, fs::Permissions::from_mode(0o755))
-            .expect("make composer executable");
-
-        // macOS assesses a file the first time it is executed, one file at a time
-        // across the whole system, and the new process waits at dyld until that
-        // finishes. Every executable `ripht serve` starts is new to this fixture, so
-        // run each once here: a long assessment queue then slows the fixture instead
-        // of spending READY_BOUND and the worker's startup timeout.
-        for program in [
-            PathBuf::from(env!("CARGO_BIN_EXE_ripht")),
-            store.join("current/worker"),
-            composer.clone(),
-        ] {
-            let status = support::isolated_command(&program, &temp.path().join(".ripht-test-home"))
-                .arg("--version")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .unwrap_or_else(|error| panic!("run {}: {error}", program.display()));
-
-            assert!(
-                status.success(),
-                "{} --version: {status}",
-                program.display()
-            );
-        }
 
         Self {
             temp,
-            store,
+            store: SHARED.store.clone(),
             app,
-            composer,
+            composer: SHARED.composer.clone(),
         }
+    }
+
+    /// A fixture whose PHP build records `php_version`.
+    fn recording(php_version: &str) -> Self {
+        Self::with_worker(Path::new(env!("CARGO_BIN_EXE_ripht")), php_version)
+    }
+
+    /// A fixture with a build of its own, whose worker is a copy of `worker`.
+    fn with_worker(worker: &Path, php_version: &str) -> Self {
+        let mut fixture = Self::new();
+        fixture.store = fixture.temp.path().join("runtime/default");
+        install_worker(&fixture.store, worker, php_version);
+        fixture
+    }
+
+    /// A fixture whose Composer is `script`.
+    fn with_composer(script: &str) -> Self {
+        let mut fixture = Self::new();
+        fixture.composer = fixture.temp.path().join("composer");
+        write_composer(&fixture.composer, script);
+        fixture
     }
 
     /// Writes `fail.php`, which logs a line and then throws, and shows neither.
@@ -567,7 +620,8 @@ impl Server {
                 .stderr
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .unwrap_or_else(|_| panic!("ripht serve logged no finished request: {events:?}"));
-            let event = serde_json::from_str::<Value>(&line).unwrap_or(Value::Null);
+            let event = serde_json::from_str::<Value>(&line)
+                .unwrap_or_else(|_| panic!("ripht serve logged a line that is no event: {line}"));
             let name = event["event"].as_str().unwrap_or_default().to_owned();
 
             if name.starts_with("request.") || name.starts_with("php.") {
@@ -731,8 +785,7 @@ exec /bin/sleep 30
 
 #[test]
 fn a_signal_that_ends_ripht_ends_its_composer_check() {
-    let fixture = Fixture::new();
-    fs::write(&fixture.composer, WAITING_COMPOSER).expect("write composer");
+    let fixture = Fixture::with_composer(WAITING_COMPOSER);
     let started = fixture.app.join("composer-started");
     let commands: [(&str, &[&str], &[libc::c_int]); 3] = [
         (
@@ -767,8 +820,7 @@ fn a_signal_that_ends_ripht_ends_its_composer_check() {
 
 #[test]
 fn a_program_that_composer_leaves_running_ends_with_the_check() {
-    let fixture = Fixture::new();
-    fs::write(&fixture.composer, LEAVING_COMPOSER).expect("write composer");
+    let fixture = Fixture::with_composer(LEAVING_COMPOSER);
     let started = fixture.app.join("composer-started");
 
     for (command, flags) in [
@@ -800,16 +852,11 @@ fn a_program_that_composer_leaves_running_ends_with_the_check() {
 
 #[test]
 fn a_program_outside_composer_s_group_does_not_hold_up_the_check() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::with_composer(&format!(
+        "#!/bin/sh\nexec '{}' run composer.php\n",
+        env!("CARGO_BIN_EXE_ripht")
+    ));
     fs::write(fixture.app.join("composer.php"), LEAVE_A_SESSION).expect("write composer.php");
-    fs::write(
-        &fixture.composer,
-        format!(
-            "#!/bin/sh\nexec '{}' run composer.php\n",
-            env!("CARGO_BIN_EXE_ripht")
-        ),
-    )
-    .expect("write composer");
 
     let check = output_within(&mut fixture.ripht("ext", &["check"]), EXIT_BOUND);
 
@@ -820,8 +867,7 @@ fn a_program_outside_composer_s_group_does_not_hold_up_the_check() {
 /// background programs with SIGINT ignored.
 #[test]
 fn a_command_finishes_after_a_signal_it_was_started_to_ignore() {
-    let fixture = Fixture::new();
-    fs::write(&fixture.composer, HELD_COMPOSER).expect("write composer");
+    let fixture = Fixture::with_composer(HELD_COMPOSER);
     let [started, finish] =
         ["composer-started", "finish-composer"].map(|name| fixture.app.join(name));
 
@@ -844,8 +890,7 @@ fn a_command_finishes_after_a_signal_it_was_started_to_ignore() {
 
 #[test]
 fn a_doctor_started_with_sighup_ignored_ends_by_sigterm() {
-    let fixture = Fixture::new();
-    fs::write(&fixture.composer, WAITING_COMPOSER).expect("write composer");
+    let fixture = Fixture::with_composer(WAITING_COMPOSER);
     let started = fixture.app.join("composer-started");
     let mut doctor = Server::spawn(ignoring(libc::SIGHUP, fixture.ripht("doctor", &[])));
     wait_for_marker(&started);
@@ -1006,8 +1051,7 @@ fn serve_reloads_after_a_sighup_during_its_build_check() {
 /// A reload asked for before the workers start follows once they have.
 #[test]
 fn serve_reloads_after_a_sighup_during_its_composer_check() {
-    let fixture = Fixture::new();
-    fs::write(&fixture.composer, HELD_COMPOSER).expect("write composer");
+    let fixture = Fixture::with_composer(HELD_COMPOSER);
     let flags = [
         "--log-format",
         "json",
@@ -2090,6 +2134,65 @@ fn serve_logs_what_php_reports() {
     server.stop();
 }
 
+/// The log says why a page failed after its client left, also when it goes on
+/// after `fastcgi_finish_request()`.
+#[test]
+fn serve_logs_what_php_reports_after_the_client_left() {
+    let fixture = Fixture::new();
+    let started = fixture.app.join("late-started");
+    let release = fixture.app.join("late-release");
+    fs::write(
+        fixture.app.join("public/late.php"),
+        r#"<?php
+$root = dirname(__DIR__);
+touch($root . '/late-started');
+while (!is_file($root . '/late-release')) {
+    usleep(1_000);
+    clearstatcache();
+}
+if (isset($_GET['finish'])) {
+    fastcgi_finish_request();
+}
+json_encode([]);
+throw new RuntimeException('no paper');
+"#,
+    )
+    .expect("write late.php");
+    let server = Server::start_with(&fixture, &["--trace", "json_encode"]);
+
+    for path in ["/late.php", "/late.php?finish"] {
+        let client = server.request(path);
+        wait_for_marker(&started);
+        drop(client);
+        thread::sleep(Duration::from_millis(200));
+        fs::write(&release, "").expect("release the page");
+
+        let events = server.logged_request();
+        let [failed, traced, completed] = &events[..] else {
+            panic!("expected a message, a call tree and a request: {events:?}");
+        };
+
+        for (event, target) in [(failed, "ripht::php"), (traced, "ripht::trace")] {
+            assert_eq!(event["target"], target);
+            assert_eq!(event["request_id"], completed["request_id"]);
+        }
+        assert_eq!(failed["path"], "/late.php");
+        assert!(
+            failed["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("Uncaught RuntimeException: no paper")),
+            "{failed}"
+        );
+        assert_eq!(completed["status"], 499);
+        assert_eq!(completed["outcome"], "client_closed");
+
+        fs::remove_file(&started).expect("remove the marker");
+        fs::remove_file(&release).expect("remove the release");
+    }
+
+    server.stop();
+}
+
 #[test]
 fn serve_hides_php_messages_when_asked() {
     let fixture = Fixture::new();
@@ -2615,6 +2718,24 @@ fn serve_applies_its_limits_and_trusted_proxies() {
     server.stop();
 }
 
+/// A flag wins over `ripht.toml`.
+#[test]
+fn serve_ends_a_page_at_its_request_timeout() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.app.join("ripht.toml"),
+        "[serve]\nrequest_timeout = '1h'\n",
+    )
+    .expect("write ripht.toml");
+    let server = Server::start_with(&fixture, &["--request-timeout", "1s"]);
+    let sent = Instant::now();
+
+    assert_eq!(server.get("/?case=sleep").0, 504);
+    assert!(sent.elapsed() >= Duration::from_secs(1));
+
+    server.stop();
+}
+
 #[test]
 fn serve_and_doctor_name_the_variables_ripht_does_not_read() {
     let fixture = Fixture::new();
@@ -2796,7 +2917,8 @@ fn serve_refuses_a_build_recording_another_php() {
 
 #[test]
 fn serve_names_the_worker_program_it_cannot_run() {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
+    fixture.store = fixture.temp.path().join("runtime/default");
     let script = fixture.temp.path().join("worker");
     fs::write(&script, "#!/ripht/missing-interpreter\n").expect("write worker script");
     install_current_build(&fixture.store, |build| {

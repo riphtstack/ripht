@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0-beta.14] - 2026-12-29
 
 ### Breaking changes
 
@@ -12,7 +12,7 @@
     `ripht::advanced::process`, `ripht::advanced::watch`, `ripht::PhpBuild`,
     `ripht::RollOutcome`, `ripht::TracePatterns`:
     [`ripht-host`](../ripht-host/CHANGELOG.md)
-  - `ripht::advanced::serve::worker`:
+  - `ripht::advanced::serve::php_worker`:
     [`ripht-php-worker`](../ripht-php-worker/CHANGELOG.md)
   - `ripht::advanced::serve::WorkerProtocolError`, there `ProtocolError`:
     [`ripht-php-protocol`](../ripht-php-protocol/CHANGELOG.md)
@@ -41,6 +41,8 @@
   and throw `TypeError` or `ArgumentCountError`. A name that is not UTF-8 throws
   `ValueError` in the `ripht_*` functions. The refusal reason `internal_error`
   is gone.
+- A PHP page that is not an event stream runs to its end when its client leaves,
+  and keeps its worker busy until it ends or reaches the request timeout.
 - A server closes a connection whose client reads no response bytes for 60
   seconds, and one without an open request after 75. It has up to 1,024
   connections open at once, plus one for each held stream allowed.
@@ -109,6 +111,7 @@
 | `ConfiguredServeBuilder` | `ConfiguredPhpBuildServer` |
 | `ServerControl` | `HostControl` |
 | `ServerControl::set_trace_selection` | `HostControl::set_trace_patterns` |
+| `ServerControl::wait_stopped` | `HostControl::wait` |
 | `DevelopmentServer::router` | `DevelopmentServer::router_script` |
 | `ServeErrorKind::RuntimePathNotUtf8` | `ServeErrorKind::PhpBuildPathNotUtf8` |
 | `Command::parse_with_trace` | `Command::parse_ripht_run`, which also reads `--child-entry` |
@@ -119,7 +122,12 @@
 | `ForwardedHeader`, `ProxyNetwork`, `ProxyNetworkError` and `TrustedProxies` in `ripht::advanced::serve` | the same names in `ripht` |
 | `TraceError` and `TracePatterns` in `ripht::advanced::execution` | the same names in `ripht::execution` |
 | `MountPrefix`, `MountPrefixError` and `RouteMount` in `ripht::advanced::extension` | the same names in `ripht::advanced::serve` |
-| `ripht::advanced::serve::is_worker_process` | `ripht::advanced::serve::worker::is_worker_process` |
+| `ripht::host::ManagedServiceExit` | `ripht::advanced::serve::managed_service::Exit` |
+| `ripht::host::ManagedServiceOutcome` | `ripht::advanced::serve::managed_service::Outcome` |
+| `ripht::host::ManagedServiceReadiness` | `ripht::advanced::serve::managed_service::Readiness` |
+| `ripht::host::ManagedServiceRefusal` | `ripht::advanced::serve::managed_service::Refusal` |
+| `ripht::advanced::serve::worker` | `ripht::advanced::serve::php_worker` |
+| `ripht::advanced::serve::is_worker_process` | `ripht::advanced::serve::php_worker::is_worker_process` |
 
 What `ripht_process_run` returns and what a PHP child finds in its environment:
 
@@ -156,6 +164,9 @@ What `ripht_process_run` returns and what a PHP child finds in its environment:
   `request_body_timeout`, `response_buffer_limit`, `response_buffer_budget` and
   `trusted_proxies`. `[serve]` and `[serve.trusted_proxies]` in `ripht.toml` set
   the same after `App::load_config`, and a method overrides them.
+- `[serve] request_timeout` in `ripht.toml` sets how long a PHP request may take.
+  `AppServer::request_timeout`, `AppPool::request_timeout` and
+  `PhpBuildServer::pool` override it.
 - `PhpBuildServer::http_settings` applies the limits and trusted proxies of a
   `Config`. A setting the `Config` lacks keeps its value.
 - A served app's PHP errors and `error_log()` lines arrive as `tracing` events
@@ -172,6 +183,8 @@ What `ripht_process_run` returns and what a PHP child finds in its environment:
   of the HTTP server, match `ripht::advanced::serve::HostServeError`.
 - `ExtensionError::InvalidRegistration::key`, the refused name, which the text
   shows too. An invalid host call name is refused with it.
+- `ripht::worker::is_worker_or_child` tells a program that Ripht started it as a
+  PHP worker or a PHP child, before it reads its own arguments.
 - `PhpClass::new`, `PhpClass::namespace`, `PhpNamespace::name` and
   `ExtensionSet::new`.
 - New exports: `ripht::terminal::{TerminalInputWait, TerminalInputWaker}`,
@@ -207,9 +220,12 @@ What `ripht_process_run` returns and what a PHP child finds in its environment:
   the error settings of `App::php_ini` and `[php.ini]`.
 - `CommandStartup::sapi_config` sets `implicit_flush = 1` at startup and leaves
   `output_buffering` to `php.ini` and `-d`.
+- When a PHP worker is not ready in time, the error of the server says so and
+  gives the limit.
 - A write timeout of zero is `ServeErrorKind::Pool` instead of `Host`.
-- `ServeErrorKind::RuntimeIdentityMismatch` says "does not match the PHP
-  build's" and names both values.
+- `ServeErrorKind::RuntimeIdentityMismatch` names both values, the
+  application's and the PHP build's.
+- `ExtensionError::CapabilityNotCompiled` names the Cargo features to turn on.
 
 ### Fixed
 
@@ -222,6 +238,8 @@ What `ripht_process_run` returns and what a PHP child finds in its environment:
   that process is killed. Programs the child started end with the worker of a
   server and keep running under `ripht run`.
 - A server whose workers could not start responds again once they can.
+- Ctrl-C and `SIGTERM` stop `AppServer::run` at once while its workers are still
+  starting. The start had to finish first.
 - `reload_on_change` stops reloading for a file that PHP writes at each start,
   and logs a warning that names it (`reload.file_ignored`).
 - An app can `send()` a request before it serves, and its workers still use the
@@ -239,13 +257,21 @@ What `ripht_process_run` returns and what a PHP child finds in its environment:
   a refused function registration repeats its reason each time.
 - The application's environment cannot set the variables Ripht starts workers
   and children with.
+- On macOS, Ctrl-Z and `fg` in `ripht run` keep a PHP child that
+  `ripht_process_reap` waits for. The wait failed with "child still running after
+  its wait", and the child ended with the script.
 - A PHP child that cannot load its autoload file, class or method says which,
   and its entry can have any name PHP allows. An entry that returns nothing ends
   with status 0.
 - All output of a PHP child arrives, and programs a child starts do not inherit
   its socket.
+- On Linux and Windows, PHP children start from the running program after an
+  update replaced its file. On macOS, `ripht_process_run` refuses them until the
+  program restarts.
 - The first `ripht_fd_poll` waits as long as it is asked to, and `ripht_fd_read`
   returns at once when asked for 0 bytes.
+- On Linux, `ripht_fd_poll` no longer returns early without an event after a
+  process that the script forked with `pcntl_fork` has ended.
 - `ripht_net_connect` tries every address of a name, and
   `ripht_net_connect_result` names each one and why it failed. Before the
   connection is open it returns `connect_pending`.
@@ -254,6 +280,10 @@ What `ripht_process_run` returns and what a PHP child finds in its environment:
   `ripht_fd_read`.
 - PHP's Reflection shows the default values of the `ripht_*` functions'
   parameters.
+- A `PhpClass` method can have a PHP keyword as its name, such as `list` or
+  `print`.
+- An object of a `PhpClass` equals only itself with `==`. Two different objects
+  of a class were equal, also for `in_array` and `switch`.
 - `App::discover` takes a path of only spaces as a directory with that name.
 - The fixes of [`ripht-host`](../ripht-host/CHANGELOG.md),
   [`ripht-php-sapi`](../ripht-php-sapi/CHANGELOG.md) and the other crates above.

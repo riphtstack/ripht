@@ -788,8 +788,8 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
 /// Writes how many prespawned children the worker's status shows, once it
 /// shows any.
 fn record_prespawned(worker: &WorkerStatus) {
-    if worker.prespawned_children > 0 {
-        let _ = fs::write("app/prespawned", worker.prespawned_children.to_string());
+    if worker.children_ready_at_start > 0 {
+        let _ = fs::write("app/prespawned", worker.children_ready_at_start.to_string());
     }
 }
 

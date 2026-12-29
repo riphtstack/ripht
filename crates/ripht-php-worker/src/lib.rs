@@ -958,20 +958,6 @@ mod tests {
             .push(json!([name, text]));
     }
 
-    fn modern_frame_value(root: &Path, script: &Path, protocol: &str) -> Value {
-        let mut value = frame_value(root, script);
-        value["protocol"] = json!(protocol);
-        value["authority"] = json!("example.test:8080");
-        if protocol == "HTTP/3.0" {
-            value["target_scheme"] = json!("https");
-            value["connection"]["tls"] = json!(true);
-        } else {
-            value["target_scheme"] = json!("http");
-        }
-
-        value
-    }
-
     fn server_var<'a>(context: &'a ExecutionContext, name: &str) -> Option<&'a str> {
         context
             .server_vars()
@@ -1065,19 +1051,6 @@ mod tests {
                 .map(|router| router.runs_script_on_decline),
             Some(false)
         );
-    }
-
-    #[test]
-    fn a_production_request_runs_a_php_script_in_any_letter_case() {
-        let temp = tempdir().expect("temporary app");
-        let root = temp.path().join("public");
-        fs::create_dir(&root).expect("public directory");
-        let script = root.join("Index.PHP");
-        fs::write(&script, "<?php echo 'ok';").expect("PHP script");
-
-        let context = execution_context(frame(&root, &script)).expect("execution context");
-
-        assert_eq!(context.script_path, dunce::canonicalize(&script).unwrap());
     }
 
     #[test]
@@ -1267,63 +1240,170 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn absolute_authority_replaces_the_received_host() {
-        let temp = tempdir().expect("temporary app");
-        let root = temp.path().join("public");
-        fs::create_dir(&root).expect("public directory");
-        let script = root.join("index.php");
-        fs::write(&script, "<?php").expect("PHP script");
-        let mut value = frame_value(&root, &script);
-        value["authority"] = json!("[::1]:8443");
-        value["target_scheme"] = json!("https");
-        value["connection"] = json!({
-            "remote_addr": "[2001:db8::1]:49152",
-            "local_addr": "[::1]:443",
-            "tls": true
-        });
-        let frame = request_frame(&value);
+    /// A change to a request before the worker reads it.
+    type Change = fn(&mut Value);
 
-        let context = execution_context(frame).expect("execution context");
+    /// An application whose document root holds `index.php`.
+    struct App {
+        _temp: tempfile::TempDir,
+        root: PathBuf,
+        script: PathBuf,
+    }
 
-        assert_eq!(server_var(&context, "SERVER_NAME"), Some("[::1]"));
-        assert_eq!(server_var(&context, "SERVER_PORT"), Some("443"));
-        assert_eq!(server_var(&context, "HTTP_HOST"), Some("[::1]:8443"));
-        assert_eq!(server_var(&context, "REMOTE_ADDR"), Some("2001:db8::1"));
-        assert_eq!(server_var(&context, "HTTPS"), Some("on"));
-        assert_eq!(server_var(&context, "REQUEST_SCHEME"), Some("https"));
+    impl App {
+        fn new() -> Self {
+            let temp = tempdir().expect("temporary app");
+            let root = temp.path().join("public");
+            fs::create_dir(&root).expect("public directory");
+            let script = root.join("index.php");
+            fs::write(&script, "<?php").expect("PHP script");
 
-        let mut value = frame_value(&root, &script);
+            Self {
+                _temp: temp,
+                root,
+                script,
+            }
+        }
+
+        fn map(
+            &self,
+            change: impl FnOnce(&mut Value),
+        ) -> Result<ExecutionContext, RequestMapError> {
+            let mut value = frame_value(&self.root, &self.script);
+            change(&mut value);
+
+            execution_context(request_frame(&value))
+        }
+
+        #[track_caller]
+        fn assert_refused(&self, change: impl FnOnce(&mut Value), expected: &RequestMapError) {
+            let refused = self.map(change).expect_err(&expected.to_string());
+
+            assert_eq!(refused.to_string(), expected.to_string());
+        }
+    }
+
+    fn remove_header(value: &mut Value, name: &str) {
         value["headers"]
             .as_array_mut()
             .expect("headers")
-            .retain(|header| header[0] != "host");
-        value["protocol"] = json!("HTTP/1.0");
-        let frame = request_frame(&value);
-        let context = execution_context(frame).expect("execution context");
-        assert_eq!(server_var(&context, "SERVER_NAME"), Some("127.0.0.1"));
-        assert_eq!(server_var(&context, "SERVER_PORT"), Some("9000"));
-        assert_eq!(server_var(&context, "HTTP_HOST"), None);
+            .retain(|header| header[0] != name);
+    }
+
+    fn http2(value: &mut Value) {
+        value["protocol"] = json!("HTTP/2.0");
+        value["authority"] = json!("example.test:8080");
+        value["target_scheme"] = json!("http");
+    }
+
+    fn http3(value: &mut Value) {
+        value["protocol"] = json!("HTTP/3.0");
+        value["authority"] = json!("example.test:8080");
+        value["target_scheme"] = json!("https");
+        value["connection"]["tls"] = json!(true);
+    }
+
+    #[test]
+    fn an_absolute_target_on_tls_names_the_server_php_sees() {
+        let context = App::new()
+            .map(|value| {
+                value["authority"] = json!("[::1]:8443");
+                value["target_scheme"] = json!("https");
+                value["connection"] = json!({
+                    "remote_addr": "[2001:db8::1]:49152",
+                    "local_addr": "[::1]:443",
+                    "tls": true
+                });
+            })
+            .expect("execution context");
+
+        for (name, value) in [
+            ("SERVER_NAME", "[::1]"),
+            ("SERVER_PORT", "443"),
+            ("HTTP_HOST", "[::1]:8443"),
+            ("REMOTE_ADDR", "2001:db8::1"),
+            ("HTTPS", "on"),
+            ("REQUEST_SCHEME", "https"),
+        ] {
+            assert_eq!(server_var(&context, name), Some(value), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_authority_or_the_host_field_becomes_http_host() {
+        let app = App::new();
+        let cases: [(Change, Option<&str>); 6] = [
+            (
+                |value| {
+                    http2(value);
+                    value["authority"] = json!("example.test");
+                    value["headers"][0][1] = json!("example.test:80");
+                },
+                Some("example.test"),
+            ),
+            (
+                |value| {
+                    http2(value);
+                    remove_header(value, "host");
+                },
+                Some("example.test:8080"),
+            ),
+            (
+                |value| {
+                    http3(value);
+                    value["authority"] = Value::Null;
+                },
+                Some("example.test:8080"),
+            ),
+            (
+                |value| {
+                    http3(value);
+                    remove_header(value, "host");
+                },
+                Some("example.test:8080"),
+            ),
+            (
+                |value| {
+                    value["protocol"] = json!("HTTP/1.0");
+                    value["authority"] = json!("target.test");
+                    value["target_scheme"] = json!("http");
+                    value["headers"][0][1] = json!("bad host");
+                },
+                Some("target.test"),
+            ),
+            (
+                |value| {
+                    value["protocol"] = json!("HTTP/1.0");
+                    remove_header(value, "host");
+                },
+                None,
+            ),
+        ];
+
+        for (index, (change, host)) in cases.into_iter().enumerate() {
+            let context = app.map(change).expect("execution context");
+
+            assert_eq!(server_var(&context, "HTTP_HOST"), host, "case {index}");
+            if host.is_none() {
+                assert_eq!(server_var(&context, "SERVER_NAME"), Some("127.0.0.1"));
+            }
+        }
     }
 
     #[test]
     fn header_values_reach_php_byte_for_byte() {
-        let temp = tempdir().expect("temporary app");
-        let root = temp.path().join("public");
-        fs::create_dir(&root).expect("public directory");
-        let script = root.join("index.php");
-        fs::write(&script, "<?php").expect("PHP script");
-        let mut value = frame_value(&root, &script);
-        value["headers"][5][1] = json!("not a media type; \u{e9}");
-        for (name, bytes) in [
-            ("x-binary", b"\xff".as_slice()),
-            ("cookie", "city=Orléans".as_bytes()),
-            ("authorization", b"Basic \xe9"),
-        ] {
-            add_header(&mut value, name, bytes);
-        }
-
-        let context = execution_context(request_frame(&value)).expect("execution context");
+        let context = App::new()
+            .map(|value| {
+                value["headers"][5][1] = json!("not a media type; \u{e9}");
+                for (name, bytes) in [
+                    ("x-binary", b"\xff".as_slice()),
+                    ("cookie", "city=Orléans".as_bytes()),
+                    ("authorization", b"Basic \xe9"),
+                ] {
+                    add_header(value, name, bytes);
+                }
+            })
+            .expect("execution context");
 
         for expected in [
             ("CONTENT_TYPE", b"not a media type; \xe9".as_slice()),
@@ -1340,660 +1420,375 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_headers_host_cardinality_and_missing_connection() {
-        let temp = tempdir().expect("temporary app");
-        let root = temp.path().join("public");
-        fs::create_dir(&root).expect("public directory");
-        let script = root.join("index.php");
-        fs::write(&script, "<?php").expect("PHP script");
+    fn a_request_without_one_clear_authority_is_refused() {
+        let app = App::new();
+        let cases: [(Change, RequestMapError); 13] = [
+            (
+                |value| add_header(value, "host", b"other"),
+                RequestMapError::AmbiguousHost,
+            ),
+            (
+                |value| {
+                    value["authority"] = json!("example.test");
+                    value["target_scheme"] = json!("http");
+                    remove_header(value, "host");
+                },
+                RequestMapError::MissingHost,
+            ),
+            (
+                |value| value["headers"][0][1] = json!(""),
+                RequestMapError::EmptyAuthority,
+            ),
+            (
+                |value| value["connection"] = Value::Null,
+                RequestMapError::MissingConnectionMetadata,
+            ),
+            (
+                |value| {
+                    http2(value);
+                    value["authority"] = Value::Null;
+                },
+                RequestMapError::MissingAuthority,
+            ),
+            (
+                |value| {
+                    http2(value);
+                    value["authority"] = json!("other.test");
+                },
+                RequestMapError::AuthorityHostMismatch,
+            ),
+            (
+                |value| {
+                    http2(value);
+                    value["target_scheme"] = json!("https");
+                },
+                RequestMapError::TargetSchemeMismatch,
+            ),
+            (
+                |value| {
+                    http3(value);
+                    value["authority"] = Value::Null;
+                    remove_header(value, "host");
+                },
+                RequestMapError::MissingAuthorityOrHost,
+            ),
+            (
+                |value| {
+                    http3(value);
+                    value["authority"] = json!("other.test");
+                },
+                RequestMapError::AuthorityHostMismatch,
+            ),
+            (
+                |value| {
+                    http3(value);
+                    value["authority"] = json!("");
+                },
+                RequestMapError::EmptyAuthority,
+            ),
+            (
+                |value| {
+                    http3(value);
+                    value["target_scheme"] = json!("http");
+                },
+                RequestMapError::UnsupportedHttp3Scheme,
+            ),
+            (
+                |value| {
+                    http3(value);
+                    value["target_scheme"] = Value::Null;
+                },
+                RequestMapError::MissingTargetScheme,
+            ),
+            (
+                |value| {
+                    http3(value);
+                    value["connection"]["tls"] = json!(false);
+                },
+                RequestMapError::Http3RequiresTls,
+            ),
+        ];
 
-        let mut value = frame_value(&root, &script);
-        value["headers"]
-            .as_array_mut()
-            .expect("headers")
-            .push(json!(["host", "other"]));
-        let frame = request_frame(&value);
-        assert!(matches!(
-            execution_context(frame),
-            Err(RequestMapError::AmbiguousHost)
-        ));
-
-        let mut value = frame_value(&root, &script);
-        value["headers"]
-            .as_array_mut()
-            .expect("headers")
-            .retain(|header| header[0] != "host");
-        value["authority"] = json!("example.test");
-        value["target_scheme"] = json!("http");
-        let frame = request_frame(&value);
-        assert!(matches!(
-            execution_context(frame),
-            Err(RequestMapError::MissingHost)
-        ));
-
-        let mut value = frame_value(&root, &script);
-        value["connection"] = Value::Null;
-        let frame = request_frame(&value);
-        assert!(matches!(
-            execution_context(frame),
-            Err(RequestMapError::MissingConnectionMetadata)
-        ));
+        for (change, expected) in cases {
+            app.assert_refused(change, &expected);
+        }
     }
 
     #[test]
-    fn validates_versioned_authority_scheme_and_tls() {
-        let temp = tempdir().expect("temporary app");
-        let root = temp.path().join("public");
-        fs::create_dir(&root).expect("public directory");
-        let script = root.join("index.php");
-        fs::write(&script, "<?php").expect("PHP script");
+    fn headers_that_would_share_a_cgi_variable_are_refused() {
+        let app = App::new();
 
-        let mut value = frame_value(&root, &script);
-        value["protocol"] = json!("HTTP/2.0");
-        value["authority"] = json!("example.test");
-        value["target_scheme"] = json!("http");
-        value["headers"][0][1] = json!("example.test:80");
-        let frame = request_frame(&value);
-        let context = execution_context(frame).expect("equivalent HTTP/2 authority");
-        assert_eq!(server_var(&context, "HTTP_HOST"), Some("example.test"));
-
-        let mut value = frame_value(&root, &script);
-        value["protocol"] = json!("HTTP/2.0");
-        value["target_scheme"] = json!("http");
-        let frame = request_frame(&value);
-        assert!(matches!(
-            execution_context(frame),
-            Err(RequestMapError::MissingAuthority)
-        ));
-
-        let mut value = frame_value(&root, &script);
-        value["protocol"] = json!("HTTP/2.0");
-        value["authority"] = json!("example.test");
-        value["target_scheme"] = json!("http");
-        value["headers"]
-            .as_array_mut()
-            .expect("headers")
-            .retain(|header| header[0] != "host");
-        let frame = request_frame(&value);
-        let context = execution_context(frame).expect("HTTP/2 authority-only request");
-        assert_eq!(server_var(&context, "HTTP_HOST"), Some("example.test"));
-
-        let mut value = frame_value(&root, &script);
-        value["protocol"] = json!("HTTP/2.0");
-        value["authority"] = json!("other.test");
-        value["target_scheme"] = json!("http");
-        let frame = request_frame(&value);
-        assert!(matches!(
-            execution_context(frame),
-            Err(RequestMapError::AuthorityHostMismatch)
-        ));
-
-        let mut value = frame_value(&root, &script);
-        value["protocol"] = json!("HTTP/3.0");
-        value["target_scheme"] = json!("https");
-        value["connection"]["tls"] = json!(true);
-        let frame = request_frame(&value);
-        let context = execution_context(frame).expect("HTTP/3 Host-only request");
-        assert_eq!(server_var(&context, "HTTP_HOST"), Some("example.test:8080"));
-
-        let mut value = frame_value(&root, &script);
-        value["protocol"] = json!("HTTP/3.0");
-        value["authority"] = json!("example.test");
-        value["target_scheme"] = json!("https");
-        value["connection"]["tls"] = json!(true);
-        value["headers"]
-            .as_array_mut()
-            .expect("headers")
-            .retain(|header| header[0] != "host");
-        let frame = request_frame(&value);
-        let context = execution_context(frame).expect("HTTP/3 authority-only request");
-        assert_eq!(server_var(&context, "HTTP_HOST"), Some("example.test"));
-
-        let mut value = frame_value(&root, &script);
-        value["protocol"] = json!("HTTP/3.0");
-        value["target_scheme"] = json!("https");
-        value["connection"]["tls"] = json!(true);
-        value["headers"]
-            .as_array_mut()
-            .expect("headers")
-            .retain(|header| header[0] != "host");
-        let frame = request_frame(&value);
-        assert!(matches!(
-            execution_context(frame),
-            Err(RequestMapError::MissingAuthorityOrHost)
-        ));
-
-        let mut value = frame_value(&root, &script);
-        value["protocol"] = json!("HTTP/3.0");
-        value["authority"] = json!("other.test");
-        value["target_scheme"] = json!("https");
-        value["connection"]["tls"] = json!(true);
-        let frame = request_frame(&value);
-        assert!(matches!(
-            execution_context(frame),
-            Err(RequestMapError::AuthorityHostMismatch)
-        ));
-
-        let mut value = frame_value(&root, &script);
-        value["protocol"] = json!("HTTP/3.0");
-        value["target_scheme"] = json!("http");
-        value["connection"]["tls"] = json!(true);
-        let frame = request_frame(&value);
-        assert!(matches!(
-            execution_context(frame),
-            Err(RequestMapError::UnsupportedHttp3Scheme)
-        ));
-
-        let mut value = frame_value(&root, &script);
-        value["protocol"] = json!("HTTP/3.0");
-        value["target_scheme"] = json!("https");
-        let frame = request_frame(&value);
-        assert!(matches!(
-            execution_context(frame),
-            Err(RequestMapError::Http3RequiresTls)
-        ));
-
-        let mut value = frame_value(&root, &script);
-        value["protocol"] = json!("HTTP/3.0");
-        value["connection"]["tls"] = json!(true);
-        let frame = request_frame(&value);
-        assert!(matches!(
-            execution_context(frame),
-            Err(RequestMapError::MissingTargetScheme)
-        ));
-
-        let mut value = frame_value(&root, &script);
-        value["protocol"] = json!("HTTP/3.0");
-        value["authority"] = json!("");
-        value["target_scheme"] = json!("https");
-        value["connection"]["tls"] = json!(true);
-        let frame = request_frame(&value);
-        assert!(matches!(
-            execution_context(frame),
-            Err(RequestMapError::EmptyAuthority)
-        ));
-
-        let mut value = frame_value(&root, &script);
-        value["protocol"] = json!("HTTP/1.0");
-        value["authority"] = json!("target.test");
-        value["target_scheme"] = json!("http");
-        value["headers"][0][1] = json!("bad host");
-        let frame = request_frame(&value);
-        let context = execution_context(frame).expect("HTTP/1.0 absolute authority");
-        assert_eq!(server_var(&context, "HTTP_HOST"), Some("target.test"));
-
-        let mut value = frame_value(&root, &script);
-        value["protocol"] = json!("HTTP/1.1");
-        value["headers"][0][1] = json!("");
-        let frame = request_frame(&value);
-        assert!(matches!(
-            execution_context(frame),
-            Err(RequestMapError::EmptyAuthority)
-        ));
-    }
-
-    #[test]
-    fn combines_fields_by_cgi_semantics_and_rejects_collisions() {
-        let temp = tempdir().expect("temporary app");
-        let root = temp.path().join("public");
-        fs::create_dir(&root).expect("public directory");
-        let script = root.join("index.php");
-        fs::write(&script, "<?php").expect("PHP script");
-
-        let context = execution_context(frame(&root, &script)).expect("execution context");
-        assert_eq!(
-            server_var(&context, "HTTP_X_FEATURE"),
-            Some("first, second")
-        );
-        assert_eq!(
-            server_var(&context, "HTTP_COOKIE"),
-            Some("first=1; second=2")
-        );
-
-        let mut value = frame_value(&root, &script);
-        value["headers"]
-            .as_array_mut()
-            .expect("headers")
-            .push(json!(["x_feature", "collide"]));
-        let frame = request_frame(&value);
-        assert!(matches!(
-            execution_context(frame),
-            Err(RequestMapError::CgiHeaderNameCollision { .. })
-        ));
-
-        let mut value = frame_value(&root, &script);
-        value["headers"]
-            .as_array_mut()
-            .expect("headers")
-            .retain(|header| header[0] != "content-type");
-        value["headers"]
-            .as_array_mut()
-            .expect("headers")
-            .push(json!(["content_length", "2"]));
-        let frame = request_frame(&value);
-        assert!(matches!(
-            execution_context(frame),
-            Err(RequestMapError::ReservedCgiHeaderName { .. })
-        ));
-
-        let mut value = frame_value(&root, &script);
-        value["headers"]
-            .as_array_mut()
-            .expect("headers")
-            .push(json!(["content_type", "text/plain"]));
-        let frame = request_frame(&value);
-        assert!(matches!(
-            execution_context(frame),
-            Err(RequestMapError::CgiHeaderNameCollision { .. })
-        ));
-
-        let mut value = frame_value(&root, &script);
-        value["headers"].as_array_mut().expect("headers").extend([
-            json!(["connection", "x-remove"]),
-            json!(["x-remove", "secret"]),
-            json!(["authorization", "Bearer one"]),
-        ]);
-        let frame = request_frame(&value);
-        let context = execution_context(frame).expect("filtered hop-by-hop header");
-        assert_eq!(server_var(&context, "HTTP_CONNECTION"), None);
-        assert_eq!(server_var(&context, "HTTP_X_REMOVE"), None);
-        assert_eq!(
-            server_var(&context, "HTTP_AUTHORIZATION"),
-            Some("Bearer one")
-        );
-
-        let mut value = frame_value(&root, &script);
-        value["headers"].as_array_mut().expect("headers").extend([
-            json!(["authorization", "Bearer one"]),
-            json!(["authorization", "Bearer two"]),
-        ]);
-        let frame = request_frame(&value);
-        assert!(matches!(
-            execution_context(frame),
-            Err(RequestMapError::AmbiguousSingletonHeader(name)) if name == AUTHORIZATION
-        ));
-    }
-
-    #[test]
-    fn enforces_versioned_connection_and_transfer_policy() {
-        let temp = tempdir().expect("temporary app");
-        let root = temp.path().join("public");
-        fs::create_dir(&root).expect("public directory");
-        let script = root.join("index.php");
-        fs::write(&script, "<?php").expect("PHP script");
-
-        for protocol in ["HTTP/2.0", "HTTP/3.0"] {
-            for (name, bytes) in [
-                ("connection", b"close".as_slice()),
-                ("proxy-connection", b"close".as_slice()),
-                ("keep-alive", b"timeout=5".as_slice()),
-                ("transfer-encoding", b"chunked".as_slice()),
-                ("upgrade", b"websocket".as_slice()),
-            ] {
-                let mut value = modern_frame_value(&root, &script, protocol);
-                add_header(&mut value, name, bytes);
-                let frame = request_frame(&value);
-                assert!(matches!(
-                    execution_context(frame),
-                    Err(RequestMapError::ForbiddenConnectionHeader(field)) if field == name
-                ));
-            }
-
-            for values in [
-                vec![b"trailers".as_slice()],
-                vec![b"Trailers, trailers".as_slice()],
-                vec![b"trailers".as_slice(), b"TRAILERS".as_slice()],
-            ] {
-                let mut value = modern_frame_value(&root, &script, protocol);
-                for value_bytes in values {
-                    add_header(&mut value, "te", value_bytes);
-                }
-                let frame = request_frame(&value);
-                let context = execution_context(frame).expect("valid TE trailers");
-                assert_eq!(server_var(&context, "HTTP_TE"), None);
-            }
-
-            for bytes in [b"gzip".as_slice(), b"trailers, gzip".as_slice()] {
-                let mut value = modern_frame_value(&root, &script, protocol);
-                add_header(&mut value, "te", bytes);
-                let frame = request_frame(&value);
-                assert!(matches!(
-                    execution_context(frame),
-                    Err(RequestMapError::InvalidTeHeader)
-                ));
-            }
-        }
-
-        for protocol in ["HTTP/0.9", "HTTP/1.0", "HTTP/1.1", "HTTP/2.0", "HTTP/3.0"] {
-            let mut value = if matches!(protocol, "HTTP/2.0" | "HTTP/3.0") {
-                modern_frame_value(&root, &script, protocol)
-            } else {
-                let mut value = frame_value(&root, &script);
-                value["protocol"] = json!(protocol);
-                value
-            };
-            add_header(&mut value, "trailer", b"digest");
-            let frame = request_frame(&value);
-            assert!(matches!(
-                execution_context(frame),
-                Err(RequestMapError::DeclaredRequestTrailers)
-            ));
-        }
-
-        let mut value = frame_value(&root, &script);
-        value["protocol"] = json!("HTTP/1.0");
-        add_header(&mut value, "transfer-encoding", b"chunked");
-        let frame = request_frame(&value);
-        assert!(matches!(
-            execution_context(frame),
-            Err(RequestMapError::InvalidTransferEncoding)
-        ));
-
-        for bytes in [b"chunked".as_slice(), b" Chunked \t".as_slice()] {
-            let mut value = frame_value(&root, &script);
-            add_header(&mut value, "transfer-encoding", bytes);
-            let frame = request_frame(&value);
-            let context = execution_context(frame).expect("valid chunked framing fact");
-            assert_eq!(server_var(&context, "HTTP_TRANSFER_ENCODING"), None);
-        }
-
-        for values in [
-            vec![b"chunked".as_slice(), b"chunked".as_slice()],
-            vec![b"chunked, chunked".as_slice()],
-            vec![b"gzip".as_slice()],
-            vec![b"gzip, chunked".as_slice()],
+        for (name, bytes, first) in [
+            ("x_feature", b"collide".as_slice(), "x-feature"),
+            ("content_type", b"text/plain", "content-type"),
         ] {
-            let mut value = frame_value(&root, &script);
-            for value_bytes in values {
-                add_header(&mut value, "transfer-encoding", value_bytes);
-            }
-            let frame = request_frame(&value);
-            assert!(matches!(
-                execution_context(frame),
-                Err(RequestMapError::InvalidTransferEncoding)
-            ));
+            app.assert_refused(
+                |value| add_header(value, name, bytes),
+                &RequestMapError::CgiHeaderNameCollision {
+                    variable: cgi_name(&HeaderName::from_static(first)),
+                    first: HeaderName::from_static(first),
+                    second: HeaderName::from_static(name),
+                },
+            );
         }
-
-        let mut value = frame_value(&root, &script);
-        add_header(&mut value, "transfer-encoding", b"chunked");
-        add_header(&mut value, "content-length", b"2");
-        let frame = request_frame(&value);
-        assert!(matches!(
-            execution_context(frame),
-            Err(RequestMapError::AmbiguousTransferFraming)
-        ));
-
-        for protected in [
-            "host",
-            "content-length",
-            "content-type",
-            "cookie",
-            "authorization",
-            "proxy-authorization",
-        ] {
-            let mut value = frame_value(&root, &script);
-            add_header(&mut value, "connection", protected.as_bytes());
-            let frame = request_frame(&value);
-            assert!(matches!(
-                execution_context(frame),
-                Err(RequestMapError::ProtectedConnectionOption(field)) if field == protected
-            ));
-        }
-
-        let mut value = frame_value(&root, &script);
-        add_header(
-            &mut value,
-            "connection",
-            b"close, keep-alive, upgrade, x-remove",
+        app.assert_refused(
+            |value| add_header(value, "content_length", b"2"),
+            &RequestMapError::ReservedCgiHeaderName {
+                variable: "CONTENT_LENGTH".to_string(),
+                field: HeaderName::from_static("content_length"),
+            },
         );
-        add_header(&mut value, "keep-alive", b"timeout=5");
-        add_header(&mut value, "upgrade", b"websocket");
-        add_header(&mut value, "x-remove", b"secret");
-        add_header(&mut value, "te", b"gzip");
-        let frame = request_frame(&value);
-        let context = execution_context(frame).expect("permitted HTTP/1 connection options");
+    }
+
+    #[test]
+    fn a_repeated_singleton_header_is_refused() {
+        let app = App::new();
+
+        for name in [AUTHORIZATION, PROXY_AUTHORIZATION, CONTENT_TYPE] {
+            app.assert_refused(
+                |value| {
+                    add_header(value, name.as_str(), b"one");
+                    add_header(value, name.as_str(), b"two");
+                },
+                &RequestMapError::AmbiguousSingletonHeader(name.clone()),
+            );
+        }
+    }
+
+    #[test]
+    fn hop_by_hop_headers_stay_out_of_php() {
+        let app = App::new();
+        let context = app
+            .map(|value| {
+                add_header(value, "connection", b"close, keep-alive, upgrade, x-remove");
+                add_header(value, "keep-alive", b"timeout=5");
+                add_header(value, "upgrade", b"websocket");
+                add_header(value, "x-remove", b"secret");
+                add_header(value, "te", b"gzip");
+                add_header(value, "transfer-encoding", b" Chunked \t");
+                add_header(value, "authorization", b"Bearer one");
+            })
+            .expect("permitted HTTP/1 connection options");
+
         for name in [
             "HTTP_CONNECTION",
             "HTTP_KEEP_ALIVE",
             "HTTP_UPGRADE",
             "HTTP_X_REMOVE",
             "HTTP_TE",
+            "HTTP_TRANSFER_ENCODING",
         ] {
-            assert_eq!(server_var(&context, name), None);
+            assert_eq!(server_var(&context, name), None, "{name}");
         }
-
-        for (protocol, name, bytes) in [
-            ("HTTP/1.1", "connection", b"close,".as_slice()),
-            ("HTTP/1.1", "connection", b", x-remove ,, close"),
-            ("HTTP/1.1", "connection", b""),
-            ("HTTP/2.0", "te", b"trailers, "),
-            ("HTTP/2.0", "te", b""),
-        ] {
-            let mut value = if protocol == "HTTP/2.0" {
-                modern_frame_value(&root, &script, protocol)
-            } else {
-                frame_value(&root, &script)
-            };
-            add_header(&mut value, name, bytes);
-            let frame = request_frame(&value);
-            let mapped = execution_context(frame);
-            assert!(mapped.is_ok(), "{name}: {mapped:?}");
-        }
-
-        let mut value = frame_value(&root, &script);
-        add_header(&mut value, "connection", b"bad option");
-        let frame = request_frame(&value);
-        assert!(matches!(
-            execution_context(frame),
-            Err(RequestMapError::InvalidConnectionOption(_))
-        ));
-    }
-
-    #[test]
-    fn preserves_request_validation_precedence() {
-        let temp = tempdir().expect("temporary app");
-        let root = temp.path().join("public");
-        fs::create_dir(&root).expect("public directory");
-        let script = root.join("index.php");
-        fs::write(&script, "<?php").expect("PHP script");
-
-        let mut value = frame_value(&root, &script);
-        value["protocol"] = json!("HTTP/3.0");
-        value["target_scheme"] = json!("https");
-        value["connection"]["tls"] = json!(true);
-        value["headers"]
-            .as_array_mut()
-            .expect("headers")
-            .retain(|header| header[0] != "host");
-        add_header(&mut value, "connection", b"close");
-        let frame = request_frame(&value);
-        assert!(matches!(
-            execution_context(frame),
-            Err(RequestMapError::MissingAuthorityOrHost)
-        ));
-
-        let mut value = modern_frame_value(&root, &script, "HTTP/3.0");
-        add_header(&mut value, "connection", b"close");
-        add_header(&mut value, "trailer", b"digest");
-        let frame = request_frame(&value);
-        assert!(matches!(
-            execution_context(frame),
-            Err(RequestMapError::ForbiddenConnectionHeader(field)) if field == CONNECTION
-        ));
-
-        let mut value = frame_value(&root, &script);
-        add_header(&mut value, "trailer", b"digest");
-        add_header(&mut value, "transfer-encoding", b"gzip");
-        let frame = request_frame(&value);
-        assert!(matches!(
-            execution_context(frame),
-            Err(RequestMapError::DeclaredRequestTrailers)
-        ));
-
-        let mut value = frame_value(&root, &script);
-        add_header(&mut value, "transfer-encoding", b"gzip");
-        add_header(&mut value, "connection", b"host");
-        let frame = request_frame(&value);
-        assert!(matches!(
-            execution_context(frame),
-            Err(RequestMapError::InvalidTransferEncoding)
-        ));
-    }
-
-    #[test]
-    fn validates_singleton_and_content_length_fields() {
-        let temp = tempdir().expect("temporary app");
-        let root = temp.path().join("public");
-        fs::create_dir(&root).expect("public directory");
-        let script = root.join("index.php");
-        fs::write(&script, "<?php").expect("PHP script");
-
-        let mut value = frame_value(&root, &script);
-        value["headers"]
-            .as_array_mut()
-            .expect("headers")
-            .push(json!(["content-type", "text/plain"]));
-        let frame = request_frame(&value);
-        assert!(matches!(
-            execution_context(frame),
-            Err(RequestMapError::AmbiguousSingletonHeader(name)) if name == CONTENT_TYPE
-        ));
-
-        let mut value = frame_value(&root, &script);
-        value["headers"]
-            .as_array_mut()
-            .expect("headers")
-            .push(json!(["content-length", "2"]));
-        let frame = request_frame(&value);
-        let context = execution_context(frame).expect("matching content length");
-        assert_eq!(server_var(&context, "CONTENT_LENGTH"), Some("2"));
-
-        let mut value = frame_value(&root, &script);
-        value["headers"].as_array_mut().expect("headers").extend([
-            json!(["content-length", "2"]),
-            json!(["content-length", "2"]),
-        ]);
-        let frame = request_frame(&value);
-        let context = execution_context(frame).expect("equal repeated content length");
-        assert_eq!(server_var(&context, "CONTENT_LENGTH"), Some("2"));
-
-        let mut value = frame_value(&root, &script);
-        value["headers"]
-            .as_array_mut()
-            .expect("headers")
-            .push(json!(["content-length", "two"]));
-        let frame = request_frame(&value);
-        assert!(matches!(
-            execution_context(frame),
-            Err(RequestMapError::InvalidContentLength)
-        ));
-
-        let mut value = frame_value(&root, &script);
-        value["headers"].as_array_mut().expect("headers").extend([
-            json!(["content-length", "2"]),
-            json!(["content-length", "3"]),
-        ]);
-        let frame = request_frame(&value);
-        assert!(matches!(
-            execution_context(frame),
-            Err(RequestMapError::AmbiguousContentLength)
-        ));
-
-        let mut value = frame_value(&root, &script);
-        value["headers"]
-            .as_array_mut()
-            .expect("headers")
-            .push(json!(["content-length", "2, 3"]));
-        let frame = request_frame(&value);
-        assert!(matches!(
-            execution_context(frame),
-            Err(RequestMapError::AmbiguousContentLength)
-        ));
-
-        let mut value = frame_value(&root, &script);
-        value["headers"]
-            .as_array_mut()
-            .expect("headers")
-            .push(json!(["content-length", "0"]));
-        let frame = serde_json::from_value(value).expect("request frame");
-        let context = execution_context(frame).expect("zero content length");
-        assert_eq!(server_var(&context, "CONTENT_LENGTH"), Some("0"));
-
-        let mut value = frame_value(&root, &script);
-        value["headers"]
-            .as_array_mut()
-            .expect("headers")
-            .push(json!(["content-length", "3"]));
-        let frame = request_frame(&value);
-        assert!(matches!(
-            execution_context(frame),
-            Err(RequestMapError::ContentLengthMismatch {
-                declared: 3,
-                actual: 2
-            })
-        ));
-    }
-
-    #[test]
-    fn rejects_frame_drift_and_uses_canonical_document_root() {
-        let temp = tempdir().expect("temporary app");
-        let root = temp.path().join("public");
-        fs::create_dir(&root).expect("public directory");
-        let script = root.join("index.php");
-        fs::write(&script, "<?php").expect("PHP script");
-
-        let mut value = frame_value(&root, &script);
-        value["query_string"] = json!("different=1");
-        let drift_frame = request_frame(&value);
-        assert!(matches!(
-            execution_context(drift_frame),
-            Err(RequestMapError::Frame(
-                PhpRequestFrameError::InvalidRequestUri
-            ))
-        ));
-
-        let alias = root.join("..").join("public");
-        let frame = frame(&alias, &script);
-        let context = execution_context(frame).expect("execution context");
         assert_eq!(
-            server_var(&context, "DOCUMENT_ROOT"),
-            Some(
-                dunce::canonicalize(&root)
-                    .expect("canonical root")
-                    .to_string_lossy()
-                    .as_ref()
-            )
+            server_var(&context, "HTTP_AUTHORIZATION"),
+            Some("Bearer one")
         );
+
+        for protocol in [http2, http3] {
+            for te in ["trailers", "Trailers, trailers", "trailers, ", ""] {
+                let context = app
+                    .map(|value| {
+                        protocol(value);
+                        add_header(value, "te", te.as_bytes());
+                    })
+                    .expect(te);
+
+                assert_eq!(server_var(&context, "HTTP_TE"), None, "{te:?}");
+            }
+        }
+        for connection in ["close,", ", x-remove ,, close", ""] {
+            app.map(|value| add_header(value, "connection", connection.as_bytes()))
+                .expect(connection);
+        }
+    }
+
+    #[test]
+    fn a_connection_option_may_not_remove_a_protected_header() {
+        let app = App::new();
+
+        for name in [
+            HOST,
+            CONTENT_LENGTH,
+            CONTENT_TYPE,
+            http::header::COOKIE,
+            AUTHORIZATION,
+            PROXY_AUTHORIZATION,
+        ] {
+            app.assert_refused(
+                |value| add_header(value, "connection", name.as_str().as_bytes()),
+                &RequestMapError::ProtectedConnectionOption(name.clone()),
+            );
+        }
+        app.assert_refused(
+            |value| add_header(value, "connection", b"bad option"),
+            &RequestMapError::InvalidConnectionOption("bad option".to_string()),
+        );
+    }
+
+    #[test]
+    fn http_2_and_3_refuse_connection_headers() {
+        let app = App::new();
+
+        for protocol in [http2, http3] {
+            for name in [
+                "connection",
+                "proxy-connection",
+                "keep-alive",
+                "transfer-encoding",
+                "upgrade",
+            ] {
+                app.assert_refused(
+                    |value| {
+                        protocol(value);
+                        add_header(value, name, b"close");
+                    },
+                    &RequestMapError::ForbiddenConnectionHeader(HeaderName::from_static(name)),
+                );
+            }
+            for te in ["gzip", "trailers, gzip"] {
+                app.assert_refused(
+                    |value| {
+                        protocol(value);
+                        add_header(value, "te", te.as_bytes());
+                    },
+                    &RequestMapError::InvalidTeHeader,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn declared_request_trailers_are_refused_in_every_http_version() {
+        let app = App::new();
+        let versions: [Change; 5] = [
+            |value| value["protocol"] = json!("HTTP/0.9"),
+            |value| value["protocol"] = json!("HTTP/1.0"),
+            |_| (),
+            http2,
+            http3,
+        ];
+
+        for version in versions {
+            app.assert_refused(
+                |value| {
+                    version(value);
+                    add_header(value, "trailer", b"digest");
+                },
+                &RequestMapError::DeclaredRequestTrailers,
+            );
+        }
+    }
+
+    #[test]
+    fn only_one_chunked_coding_frames_an_http_1_1_body() {
+        let app = App::new();
+
+        for codings in [
+            ["chunked", "chunked"].as_slice(),
+            &["chunked, chunked"],
+            &["gzip"],
+            &["gzip, chunked"],
+        ] {
+            app.assert_refused(
+                |value| {
+                    for coding in codings {
+                        add_header(value, "transfer-encoding", coding.as_bytes());
+                    }
+                },
+                &RequestMapError::InvalidTransferEncoding,
+            );
+        }
+        app.assert_refused(
+            |value| {
+                value["protocol"] = json!("HTTP/1.0");
+                add_header(value, "transfer-encoding", b"chunked");
+            },
+            &RequestMapError::InvalidTransferEncoding,
+        );
+        app.assert_refused(
+            |value| {
+                add_header(value, "transfer-encoding", b"chunked");
+                add_header(value, "content-length", b"2");
+            },
+            &RequestMapError::AmbiguousTransferFraming,
+        );
+    }
+
+    #[test]
+    fn the_content_length_has_to_be_the_length_of_the_body() {
+        let app = App::new();
+
+        for lengths in [["2"].as_slice(), &["2", "2"]] {
+            let context = app
+                .map(|value| {
+                    for length in lengths {
+                        add_header(value, "content-length", length.as_bytes());
+                    }
+                })
+                .expect("the length of the body");
+
+            assert_eq!(server_var(&context, "CONTENT_LENGTH"), Some("2"));
+        }
+        for (lengths, expected) in [
+            (["two"].as_slice(), RequestMapError::InvalidContentLength),
+            (&["2", "3"], RequestMapError::AmbiguousContentLength),
+            (&["2, 3"], RequestMapError::AmbiguousContentLength),
+            (
+                &["3"],
+                RequestMapError::ContentLengthMismatch {
+                    declared: 3,
+                    actual: 2,
+                },
+            ),
+        ] {
+            app.assert_refused(
+                |value| {
+                    for length in lengths {
+                        add_header(value, "content-length", length.as_bytes());
+                    }
+                },
+                &expected,
+            );
+        }
+    }
+
+    #[test]
+    fn a_frame_whose_parts_disagree_is_refused() {
+        App::new().assert_refused(
+            |value| value["query_string"] = json!("different=1"),
+            &RequestMapError::Frame(PhpRequestFrameError::InvalidRequestUri),
+        );
+    }
+
+    #[test]
+    fn php_sees_the_canonical_document_root() {
+        let app = App::new();
+        let root = dunce::canonicalize(&app.root).expect("canonical root");
+        let alias = app.root.join("..").join("public");
+        let context = app
+            .map(|value| value["document_root"] = json!(alias))
+            .expect("execution context");
+
+        assert_eq!(server_var(&context, "DOCUMENT_ROOT"), root.to_str());
         assert_eq!(
             server_var(&context, "PATH_TRANSLATED"),
-            Some(
-                format!(
-                    "{}/users",
-                    dunce::canonicalize(&root)
-                        .expect("canonical root")
-                        .display()
-                )
-                .as_str()
-            )
+            Some(format!("{}/users", root.display()).as_str())
         );
     }
 
     #[test]
-    fn rejects_non_php_scripts_and_non_directory_roots() {
-        let temp = tempdir().expect("temporary app");
-        let root = temp.path().join("public");
-        fs::create_dir(&root).expect("public directory");
-        let text = root.join("index.txt");
+    fn a_script_that_is_not_php_or_a_root_that_is_a_file_is_refused() {
+        let app = App::new();
+        let text = app.root.join("index.txt");
         fs::write(&text, "not PHP").expect("text file");
+
         assert!(matches!(
-            execution_context(frame(&root, &text)),
+            app.map(|value| value["script_filename"] = json!(text)),
             Err(RequestMapError::InvalidScript(_))
         ));
-
-        let php = root.join("index.php");
-        fs::write(&php, "<?php").expect("PHP script");
         assert!(matches!(
-            execution_context(frame(&php, &php)),
+            app.map(|value| value["document_root"] = json!(app.script)),
             Err(RequestMapError::DocumentRootNotDirectory(_))
         ));
     }

@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 #[cfg(target_os = "macos")]
 use std::os::fd::AsFd;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
 #[cfg(target_os = "macos")]
 use std::time::Duration;
@@ -25,7 +25,32 @@ use super::super::reactor::lock;
 /// also lands on the terminal or pipe the process inherited; [`restore_std_flags`]
 /// puts every recorded original back so it never outlives the floor.
 /// It mirrors the process's one set of standard descriptors.
-static STD_FLAGS: Mutex<Vec<(RawFd, i32)>> = Mutex::new(Vec::new());
+static STD_FLAGS: Mutex<OriginalFlags> = Mutex::new(OriginalFlags {
+    process: 0,
+    recorded: Vec::new(),
+});
+
+/// The flags of each descriptor that `process` made non-blocking.
+struct OriginalFlags {
+    process: u32,
+    recorded: Vec<(RawFd, i32)>,
+}
+
+/// The flags this process recorded. A copy of it that `pcntl_fork` made leaves those it
+/// inherited to its parent, which shares the open files.
+fn original_flags() -> MutexGuard<'static, OriginalFlags> {
+    let mut flags = lock(&STD_FLAGS);
+    let process = std::process::id();
+
+    if flags.process != process {
+        *flags = OriginalFlags {
+            process,
+            recorded: Vec::new(),
+        };
+    }
+
+    flags
+}
 
 /// Starts a thread that blocks every signal except the synchronous faults. The
 /// kernel gives a signal sent to the process to any thread that accepts it, so a
@@ -288,9 +313,9 @@ pub(crate) fn std_reset() {
 /// until every descriptor is restored, so a concurrent call returns only once the
 /// flags are back.
 pub(crate) fn restore_std_flags() {
-    let mut recorded = lock(&STD_FLAGS);
+    let mut original = original_flags();
 
-    for (fd, flags) in recorded.drain(..) {
+    for (fd, flags) in original.recorded.drain(..) {
         // SAFETY: F_SETFL only rewrites the open-file flags of descriptor `fd`; it
         // touches no memory. A descriptor closed since adoption fails with EBADF,
         // which is ignored — there is then nothing left to restore.
@@ -303,9 +328,9 @@ pub(crate) fn restore_std_flags() {
 /// Records `fd`'s current open-file flags as its original, unless an earlier
 /// adoption already recorded them (that earlier value is the true original).
 fn record_original_flags(fd: RawFd) -> Result<(), String> {
-    let mut recorded = lock(&STD_FLAGS);
+    let mut original = original_flags();
 
-    if recorded.iter().any(|(known, _)| *known == fd) {
+    if original.recorded.iter().any(|(known, _)| *known == fd) {
         return Ok(());
     }
 
@@ -315,7 +340,7 @@ fn record_original_flags(fd: RawFd) -> Result<(), String> {
         return Err(format!("fcntl_getfl: {}", std::io::Error::last_os_error()));
     }
 
-    recorded.push((fd, flags));
+    original.recorded.push((fd, flags));
 
     Ok(())
 }

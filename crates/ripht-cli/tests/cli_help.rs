@@ -127,6 +127,10 @@ fn usage_explains_typos_and_bad_values_without_debug() {
             &["'xml'", "expected one of: auto, compact, json"][..],
         ),
         (
+            &["serve", "--request-timeout", "0s"][..],
+            &["'0s'", "a whole number above zero with ms, s, m, or h"][..],
+        ),
+        (
             &["serve", "--write-timeout", "0s"][..],
             &["'0s'", "a whole number above zero with ms, s, m, or h"][..],
         ),
@@ -244,7 +248,7 @@ fn version_surface_is_stable() {
     assert!(output.stderr.is_empty());
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        "ripht 0.4.0-beta.13\n"
+        "ripht 0.4.0-beta.14\n"
     );
 }
 

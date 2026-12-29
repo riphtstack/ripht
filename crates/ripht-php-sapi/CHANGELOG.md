@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0-beta.14] - 2026-12-29
 
 ### Breaking changes
 
@@ -119,8 +119,8 @@
 
 - On macOS and Linux, the script of a CLI request can be a pipe, a FIFO or
   `/dev/stdin`. Web requests refuse them.
-- A web script that PHP cannot open returns status 500 with `display_errors` on
-  too. It returned 200.
+- A web request whose script or `auto_prepend_file` PHP cannot open returns
+  status 500 with `display_errors` on too. It returned 200.
 - A router script whose return value throws in its destructor returns status 500
   instead of ending the process.
 - Messages PHP logs outside a request, such as a startup warning about an
@@ -129,6 +129,10 @@
   a fatal error in a `tracing` subscriber.
 - Decimal integer strings such as `"42"` returned from Rust are integer array
   keys in PHP.
+- An object of a `native::OwnedClass` equals only itself with `==`. Two
+  different objects of a class were equal.
+- `native::OwnedFunction::new` accepts a PHP keyword such as `list` as the name
+  of a method. `Engine::start` refuses a function with such a name.
 - `ExecutionResult::into_http_response` skips a response header that HTTP does
   not allow instead of failing.
 - Repeated request headers join into one `$_SERVER` value, `Cookie` with `; `
@@ -143,6 +147,7 @@
   a script read from stdin starts do not inherit its temporary descriptor.
 - Closures declared on separate lines have distinct names in a trace, and
   switching fibers takes the same time however many are alive.
+- On Windows, a program that uses only this crate links with PHP 8.6.
 - On Windows, a script on a network share gets a working directory PHP can read
   (`\\host\share\…`).
 

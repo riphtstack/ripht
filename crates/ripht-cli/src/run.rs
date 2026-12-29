@@ -275,7 +275,7 @@ pub(super) fn execute_arguments(
                 process.child_boot(ChildBoot::new(autoload, entry).unlimited())?;
             }
 
-            prepared.execute_to_stdout_without_limit()
+            prepared.execute_to_stdout_without_timeout()
         }
     };
 

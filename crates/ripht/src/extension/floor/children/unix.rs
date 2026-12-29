@@ -8,7 +8,7 @@
 use std::ffi::OsStr;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use super::{
@@ -50,6 +50,66 @@ fn signal_set(signals: &[libc::c_int]) -> libc::sigset_t {
         }
         set
     }
+}
+
+/// The program this process runs, whatever file has its name by now.
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+pub(super) struct OwnProgram;
+
+#[cfg(target_os = "linux")]
+impl OwnProgram {
+    const PATH: &str = "/proc/self/exe";
+
+    pub(super) fn of_this_process() -> Self {
+        Self
+    }
+
+    /// The path that starts the program.
+    pub(super) fn path(&self) -> Result<PathBuf, String> {
+        Ok(PathBuf::from(Self::PATH))
+    }
+}
+
+/// The program this process runs, known by the device and inode of its file.
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+pub(super) struct OwnProgram(Option<(u64, u64)>);
+
+#[cfg(target_os = "macos")]
+impl OwnProgram {
+    /// The file this process runs, asked before an update can replace it.
+    pub(super) fn of_this_process() -> Self {
+        let file = std::env::current_exe().and_then(|program| device_and_inode(&program));
+
+        Self(file.ok())
+    }
+
+    /// The path that starts the program.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a path where another file is by now: macOS starts a program only by its
+    /// path.
+    pub(super) fn path(&self) -> Result<PathBuf, String> {
+        let program = std::env::current_exe().map_err(|error| format!("current_exe: {error}"))?;
+
+        if device_and_inode(&program).ok() != self.0 {
+            return Err(format!(
+                "program executable {} was replaced; restart the program",
+                program.display()
+            ));
+        }
+
+        Ok(program)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn device_and_inode(file: &Path) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+
+    file.metadata().map(|file| (file.dev(), file.ino()))
 }
 
 /// Where the macOS child finds its socket: the first descriptor after stderr.
@@ -398,6 +458,11 @@ pub(super) fn spawn(
         .env(CHILD_SOCKET_ENV, child_descriptor(child_end).to_string());
     if let Some(directory) = directory {
         command.current_dir(directory);
+    }
+    if program == Path::new(OwnProgram::PATH)
+        && let Some(name) = std::env::args_os().next()
+    {
+        command.arg0(name);
     }
 
     // SAFETY: the closure runs in the forked child before `execve`, and makes only

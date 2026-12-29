@@ -177,6 +177,7 @@ async fn verify(root: &Path) -> Result<(), Box<dyn Error>> {
     let server = App::discover(root)?
         .serve(provided)
         .acceptor(transport)
+        .connection_idle_timeout(Duration::from_secs(2))
         .workers(2)
         .start()
         .await?;
@@ -194,7 +195,7 @@ async fn verify(root: &Path) -> Result<(), Box<dyn Error>> {
     assert_eq!(
         tokio::time::timeout(LIMIT, silent.read(&mut [0])).await??,
         0,
-        "a TCP peer that does not send a ClientHello is closed at the handshake timeout",
+        "a TCP peer that does not send a ClientHello is closed at the idle limit",
     );
 
     let mut pending = TcpStream::connect(address).await?;

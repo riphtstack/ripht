@@ -262,6 +262,20 @@ impl PoolConfig {
         self.request_timeout
     }
 
+    /// Returns these settings with `timeout` as the request timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoolConfigError::RequestTimeoutRequired`] if `timeout` is zero.
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Result<Self, PoolConfigError> {
+        if timeout.is_zero() {
+            return Err(PoolConfigError::RequestTimeoutRequired);
+        }
+        self.request_timeout = timeout;
+
+        Ok(self)
+    }
+
     /// Returns how long the host waits for a new worker process to complete
     /// its startup handshake.
     pub fn startup_timeout(&self) -> Duration {
@@ -567,65 +581,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builder_defaults_produce_a_documented_policy() {
-        let config = PoolConfig::builder(WorkerCount::Auto)
-            .build()
-            .expect("default pool config");
-
-        assert_eq!(config.workers(), WorkerCount::Auto);
-        assert_eq!(config.queue(), NonZeroU32::new(64).expect("queue"));
-        assert_eq!(config.max_requests(), NonZeroU32::new(500).expect("budget"));
-        assert_eq!(config.idle_timeout(), None);
-        assert_eq!(config.worker_memory(), None);
-        assert_eq!(config.request_timeout(), Duration::from_secs(30));
-        assert_eq!(config.startup_timeout(), Duration::from_secs(10));
-        assert_eq!(config.shutdown_grace(), Duration::from_secs(10));
-        assert_eq!(
-            config.process_model(),
-            if cfg!(unix) {
+    fn a_pool_has_the_documented_defaults_and_every_setting_it_is_given() {
+        let number = |value| NonZeroU32::new(value).expect("nonzero");
+        let seconds = Duration::from_secs;
+        let defaults = PoolConfig {
+            workers: WorkerCount::Auto,
+            queue: number(64),
+            max_requests: number(500),
+            idle_timeout: None,
+            worker_memory: None,
+            request_timeout: seconds(30),
+            startup_timeout: seconds(10),
+            shutdown_grace: seconds(10),
+            process_model: if cfg!(unix) {
                 ProcessModel::Fork
             } else {
                 ProcessModel::Exec
-            }
-        );
-    }
+            },
+        };
+        let memory = WorkerMemoryPolicy::new(NonZeroU64::MIN, seconds(1)).expect("memory policy");
+        let given = PoolConfig {
+            workers: WorkerCount::Fixed(number(2)),
+            queue: number(3),
+            max_requests: number(4),
+            idle_timeout: Some(seconds(5)),
+            worker_memory: Some(memory),
+            request_timeout: seconds(6),
+            startup_timeout: seconds(7),
+            shutdown_grace: seconds(8),
+            process_model: ProcessModel::Exec,
+        };
+        let built = PoolConfig::builder(given.workers)
+            .queue(given.queue)
+            .max_requests(given.max_requests)
+            .idle_timeout(seconds(5))
+            .worker_memory(memory)
+            .request_timeout(given.request_timeout)
+            .startup_timeout(given.startup_timeout)
+            .shutdown_grace(given.shutdown_grace)
+            .process_model(given.process_model)
+            .build();
 
-    #[test]
-    fn builder_setters_override_every_field() {
-        let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
-            .queue(NonZeroU32::MIN)
-            .max_requests(NonZeroU32::MIN)
-            .idle_timeout(Duration::from_secs(5))
-            .worker_memory(
-                WorkerMemoryPolicy::new(
-                    NonZeroU64::new(4096).expect("rss limit"),
-                    Duration::from_secs(1),
-                )
-                .expect("memory policy"),
-            )
-            .request_timeout(Duration::from_secs(1))
-            .startup_timeout(Duration::from_secs(2))
-            .shutdown_grace(Duration::from_secs(3))
-            .build()
-            .expect("pool config");
-
-        assert_eq!(config.workers(), WorkerCount::Fixed(NonZeroU32::MIN));
-        assert_eq!(config.queue(), NonZeroU32::MIN);
-        assert_eq!(config.max_requests(), NonZeroU32::MIN);
-        assert_eq!(config.idle_timeout(), Some(Duration::from_secs(5)));
-        assert_eq!(
-            config.worker_memory(),
-            Some(
-                WorkerMemoryPolicy::new(
-                    NonZeroU64::new(4096).expect("rss limit"),
-                    Duration::from_secs(1),
-                )
-                .expect("memory policy")
-            )
-        );
-        assert_eq!(config.request_timeout(), Duration::from_secs(1));
-        assert_eq!(config.startup_timeout(), Duration::from_secs(2));
-        assert_eq!(config.shutdown_grace(), Duration::from_secs(3));
+        assert_eq!(PoolConfig::builder(WorkerCount::Auto).build(), Ok(defaults));
+        assert_eq!(built, Ok(given));
     }
 
     #[test]

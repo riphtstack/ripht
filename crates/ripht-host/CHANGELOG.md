@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0-beta.14] - 2026-12-29
 
 ### Breaking changes
 
@@ -12,6 +12,9 @@
   worker takes a request. `RestartPolicy`, `PoolConfig::restart`,
   `PoolConfigBuilder::restart`, `RollOutcome::stopped_by_policy` and
   `RollOutcome::retired` are gone.
+- A PHP page that is not an event stream runs to its end when its client leaves,
+  also after `fastcgi_finish_request()`, and its worker stays. It keeps that
+  worker busy until it ends or reaches the request timeout.
 - `ServerBuilder::write_timeout` is 60 seconds unless set. It also closes an
   HTTP/2 connection once every open stream waits for a client that takes no more
   bytes.
@@ -67,23 +70,27 @@
 | --- | --- |
 | `ServerControl` | `HostControl` |
 | `ServerControl::set_trace_selection` | `HostControl::set_trace_patterns` |
+| `HostRuntime::set_trace_selection` | `HostRuntime::set_trace_patterns` |
 | `ServerBuilder::trace_selection` | `ServerBuilder::trace_patterns` |
 | `TraceSelection` | `TracePatterns`, built with `new`, `include`, `exclude` and `capture_types`, or `from_lists` |
 | `HostRuntime::subscribe_facts` | `HostControl::subscribe_facts` |
 | `HostRuntime::snapshot_after` | `HostControl::snapshot_after` |
 | `HostRuntime::request_shutdown` | `HostControl::shutdown` |
-| `HostRuntime::wait_stopped` | `HostControl::wait_stopped` |
+| `HostRuntime::wait_stopped`, `ServerControl::wait_stopped` | `HostControl::wait` |
 | `ControlSnapshot` | `ShutdownSnapshot` |
 | `ControlSnapshot::generation` | `ShutdownSnapshot::revision` |
 | `ControlError` | `ShutdownError` |
 | `ControlError::GenerationExhausted` | `ShutdownError::RevisionExhausted` |
 | `HostSnapshotState` | `ShutdownPhase` |
+| `HostSnapshotState::Terminal` | `ShutdownPhase::Stopped` |
 | `HostSnapshot::state` | `HostSnapshot::phase` |
 | `ShutdownPhase::Cancelling` | `ShutdownPhase::Canceling` |
 | `RequestOutcome::Cancelled` | `RequestOutcome::Canceled` |
 | `HostFact::RequestTrace` | `HostFact::RequestTraced` |
 | `HostFact::WorkerExited::exit` | `HostFact::WorkerExited::reason` |
 | `WorkerExit` | `WorkerStopReason` |
+| `WorkerExit::Clean`, `WorkerExit::Crash` | `reason: None` in `HostFact::WorkerExited` |
+| `WorkerExit::Recycle`, `WorkerExit::Retired` | the exact reason, such as `WorkerStopReason::MaxRequests` or `WorkerStopReason::Shutdown` |
 | `PhpExecutionReport::php_success` | `PhpExecutionReport::succeeded` |
 | `RuntimeError::RequestCancelled` | `RuntimeError::RequestCanceled` |
 | `RuntimeError::Control` | `RuntimeError::Shutdown` |
@@ -99,7 +106,9 @@
 | `ResolverBuildError::EntryNotAFile` | `ResolverBuildError::FrontControllerNotAFile` |
 | `ResolverBuildError::EntryNotPhp` | `ResolverBuildError::FrontControllerNotPhp` |
 | `ResolverBuildError::EntryOutsidePublicRoot` | `ResolverBuildError::FrontControllerOutsidePublicRoot` |
+| field `entry` of these five errors | `front_controller` |
 | `ResolverBuildError::RouterNotAFile` | `ResolverBuildError::RouterScriptNotAFile` |
+| `ResolverBuildError::RouterNotAFile::router` | `ResolverBuildError::RouterScriptNotAFile::router_script` |
 | `RouterPlan::then_script` | `RouterPlan::runs_script_on_decline` |
 | `HostRouterConfig::status_route` | `HostRouterConfig::with_status_path` |
 | `Connection::tls` | `Connection::is_tls` |
@@ -111,7 +120,6 @@
 | `child_output::Cancel` | `child_output::CancelSignal` |
 | `child_output::Woken` | `child_output::OutputWait` |
 | `child_output::Woken::Cancelled` | `child_output::OutputWait::Canceled` |
-| `ProcessLaunch::captured` | `ProcessLaunch::captures_output` |
 | `ProcessOutputBatch::known` | `ProcessOutputBatch::is_known` |
 | `ProcessOutputBatch::captured` | `ProcessOutputBatch::is_captured` |
 | `ProcessOutputBatch::more` | `ProcessOutputBatch::has_more` |
@@ -132,6 +140,7 @@
 | `service_endpoint::Credentials::generation` | `service_endpoint::Credentials::run_id` |
 | `service_endpoint::Snapshot::generation` | `service_endpoint::Snapshot::run_id` |
 | `service_endpoint::EndpointError::GenerationMismatch` | `service_endpoint::EndpointError::RunIdMismatch` |
+| `EndpointError::GenerationMismatch::controller` | `EndpointError::RunIdMismatch::control` |
 | `service_endpoint::Endpoint::bind` | `Endpoint::reserve`, then `EndpointReservation::start` |
 | `watch::FilesystemKind` | `watch::FilesystemEventKind` |
 | `watch::FilesystemEvent::rescan` | `watch::FilesystemEvent::needs_rescan` |
@@ -172,6 +181,9 @@
 - `watch::DirectoryIdentity`, `watch::ContentFingerprint` and
   `watch::relative_watch_path`. A watcher from `FilesystemWatcher::polling`
   compares file contents.
+- `FactSubscriber::blocking_receive`, `PhpTrace::with_types` and
+  `ProcessLaunch::captured`. Await `FactSubscriber::receive`, and set the public
+  field `PhpTrace::types`.
 - `TrustedProxies::project` and the width field of `ProxyNetworkError`.
 - `ExtensionPreset`. List the extensions in `ExtensionInputs::baseline`.
 
@@ -197,6 +209,8 @@
   request, after 75 seconds unless set. A connection that has not finished its
   TLS handshake closes after 10 seconds.
   `ServeError::ConnectionIdleTimeout` refuses a duration the server cannot use.
+- `PoolConfig::with_request_timeout` returns the settings with another request
+  timeout.
 - `ServerBuilder::max_connections` limits open connections, 1,024 plus one for
   each held stream the server allows unless set. When all are taken, the one
   idle longest closes to make room; if none is idle, new ones wait in the
@@ -210,8 +224,8 @@
   `worker.start_failed` reports a worker that did not start. Both have
   `retry_in_ms` when the next start waits.
 - `WorkerState::Retrying` (`"retrying"`) for a worker whose start is tried
-  again, and `WorkerStatus::prespawned_children`, the PHP children it had ready
-  when it first filled its pool.
+  again, and `WorkerStatus::children_ready_at_start`, the PHP children it had
+  ready when it first filled its pool.
 - `RuntimeError::WorkerNotStarted` names the worker program and a missing
   directory, and `RuntimeError::WorkerExitedBeforeReady` the exit status.
 - `RollError::PublicRoot`.
@@ -247,8 +261,9 @@
   its request and is replaced every time.
 - Soft limits on open files are raised to 3 per connection and 256 more, up to
   the hard limit. Workers keep the original limit.
-- A graceful stop does not wait for WebSockets and event streams, and
-  `ShutdownOutcome` reports the reason and deadlines of the stop itself.
+- A graceful stop does not wait for WebSockets, and gives an event stream one
+  second to end by itself. `ShutdownOutcome` reports the reason and deadlines of
+  the stop itself.
 - `CONNECT` to PHP or a file returns `405`.
 - `HEAD` on an event stream returns as soon as PHP has sent the headers, and the
   script stops as if its client had left.
@@ -275,15 +290,23 @@
   On every system a process is identified by its ID and start time, so a program
   that got the ID of an ended child or parent is never signaled, reaped or
   counted as a child. If you run Ripht on Windows, upgrade.
-- A PHP page that is not an event stream runs to its end when its client leaves,
-  also after `fastcgi_finish_request()`, and its worker stays.
 - A graceful stop finishes the requests that began: queued ones even with one
   worker, uploads, downloads, the end of a large HTTP/2 response and a first
   request that was half sent.
 - A server stopped right after it starts to listen stops as asked. It could end
   with `ServeError::ListenerStopped`.
 - A forced stop ends a worker that is still starting.
-- When PHP's own time limit ends a request, the client gets `504`.
+- When the server's request timeout ends a request, the client gets `504`. It
+  could get `502`.
+- A roll ends with `RollError::ReplacementFailed` when a new worker ends before
+  its first request. It could go on without end.
+- A PHP request whose client left before the response has its report in
+  `RequestCompletion::php`, and its call tree if it was traced.
+- A static file dated before 1970 or after 9999 is sent, without `ETag` and
+  `Last-Modified`. The connection closed without a response.
+- A request body in a transfer coding other than `chunked`, such as
+  `Transfer-Encoding: gzip, chunked`, is refused with `501`. PHP got it still
+  compressed and could not tell.
 - Uploads up to `request_body_limit` reach PHP whatever bytes they hold.
 - A process that forks workers and does not respond for 2 seconds is killed and
   replaced.
@@ -303,9 +326,12 @@
 - Outcomes in the request log:
   - `completed` for a finished download, which was `client_closed`.
   - `client_closed` with status `499` for a client that leaves before the
-    response, also during an upload, and one record for each request.
-  - `rejected` for an oversized or malformed body, trailers, a full queue and a
-    frame too large for a worker.
+    response, also during an upload. A client that closes its connection right
+    after sending may leave no record.
+  - `rejected` for an oversized or malformed body, trailers, a full queue, a
+    held stream refused with `503` and a frame too large for a worker.
+  - `server_error` for a static file that gets shorter or cannot be read during
+    its download.
   - `canceled` for a request the server ended.
 - A request to the status route that is not a `GET` is logged, and its unread
   body does not break the connection.
@@ -322,6 +348,12 @@
 - On macOS, a process that cannot be read does not keep the rest of its tree
   from being stopped. On Linux, one that ends while it is looked up counts as
   gone.
+- On macOS, a child can be reaped as soon as `ProcessEvent::ProcessExited`
+  arrives. A few times in ten thousand, `OwnedProcessRegistry::poll` still
+  returned `ProcessWait::Running` then, and no second event followed.
+- On macOS, a child stopped with `SIGSTOP` stays alive and can continue.
+  `OwnedProcessRegistry::poll` and managed services took it for ended and killed
+  it.
 
 ## [0.4.0-beta.13] - 2026-12-28
 

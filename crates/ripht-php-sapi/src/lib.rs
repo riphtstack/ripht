@@ -214,7 +214,7 @@
 //!
 //! | Feature | Default | Adds |
 //! |---|---|---|
-//! | `serde` | yes | `TryFrom<serde_json::Value>` for [`native::PhpValue`] |
+//! | `serde-json` | yes | `TryFrom<serde_json::Value>` for [`native::PhpValue`] |
 //! | `http` | yes | [`from_http_parts`] and [`from_http_request`] interop with the `http` crate |
 //! | `tracing` | no | Structured spans and events via the `tracing` crate |
 //!

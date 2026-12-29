@@ -255,6 +255,20 @@ const CASES: &[Case] = &[
         "a_poll_ends_at_the_hosts_deadline",
         a_poll_ends_at_the_hosts_deadline,
     ),
+    #[cfg(unix)]
+    (
+        "a_forked_copy_leaves_the_children_of_its_parent_running",
+        a_forked_copy_leaves_the_children_of_its_parent_running,
+    ),
+    #[cfg(unix)]
+    (
+        "a_forked_copy_leaves_the_waits_of_its_parent_alone",
+        a_forked_copy_leaves_the_waits_of_its_parent_alone,
+    ),
+    (
+        "a_child_runs_the_program_of_its_parent_after_an_update",
+        a_child_runs_the_program_of_its_parent_after_an_update,
+    ),
 ];
 
 /// Writes the marker file once its peer closes the channel.
@@ -2109,4 +2123,153 @@ fn a_poll_ends_at_the_hosts_deadline(process: EngineProcess) -> CaseResult {
     ensure(started.elapsed() < CASE_BOUND / 2, || {
         format!("the poll returned after {:?}", started.elapsed())
     })
+}
+
+/// Declares `fork()`, which runs `$copy` and `exit()` in a copy of this process and
+/// waits for the copy to end.
+///
+/// The copy returns from the engine as its parent does, finds no JSON, and ends with
+/// the case.
+#[cfg(unix)]
+const FORK_PHP: &str = r#"
+    function fork(callable $copy): void {
+        if (($pid = pcntl_fork()) === 0) {
+            $copy();
+            exit(0);
+        }
+        pcntl_waitpid($pid, $status);
+    }
+"#;
+
+#[cfg(unix)]
+fn a_forked_copy_leaves_the_children_of_its_parent_running(process: EngineProcess) -> CaseResult {
+    process.child_boot(tasks_boot())?;
+    process.start(cli_config())?;
+
+    let value = run_json(&format!(
+        r#"{TASKS_PHP} {FORK_PHP}
+        $ends = [
+            'exits' => fn (array $run) => null,
+            'kills' => fn (array $run) => ripht_process_kill($run['pid']),
+            'starts its own' => fn (array $run) => reply(start('directory')),
+        ];
+        echo json_encode(array_map(function (callable $end) {{
+            $run = ripht_process_run();
+            fork(fn () => $end($run));
+            ripht_fd_write($run['handle'], 'directory');
+            return [reply($run) === getcwd(), ripht_process_reap($run['pid'])['exit'] ?? null];
+        }}, $ends));
+        "#
+    ))?;
+
+    ensure(
+        value
+            == serde_json::json!({
+                "exits": [true, 0],
+                "kills": [true, 0],
+                "starts its own": [true, 0],
+            }),
+        || format!("the children responded and ended with {value}"),
+    )
+}
+
+#[cfg(unix)]
+fn a_forked_copy_leaves_the_waits_of_its_parent_alone(process: EngineProcess) -> CaseResult {
+    process.start(cli_config())?;
+
+    let value = run_json(&format!(
+        r#"{FORK_PHP}
+        ripht_fd_open();
+        ['read' => $read, 'write' => $write] = ripht_fd_socketpair();
+        ripht_fd_arm($read, true, false);
+        $ends = [
+            'exits' => fn () => null,
+            'closes' => fn () => ripht_fd_close($read),
+            'waits' => fn () => ripht_fd_poll(10_000_000),
+        ];
+        echo json_encode(array_map(function (callable $end) use ($read, $write) {{
+            fork($end);
+            $started = hrtime(true);
+            $early = ripht_fd_poll(200_000_000)['events'];
+            $waited = hrtime(true) - $started >= 200_000_000;
+            ripht_fd_write($write, 'x');
+            $ready = array_column(ripht_fd_poll(5_000_000_000)['events'], 'handle');
+            ripht_fd_read($read, 1);
+            return [$early, $waited, $ready === [$read]];
+        }}, $ends));
+        "#
+    ))?;
+
+    let undisturbed = serde_json::json!([[], true, true]);
+    ensure(
+        value
+            == serde_json::json!({
+                "exits": undisturbed,
+                "closes": undisturbed,
+                "waits": undisturbed,
+            }),
+        || format!("the waits returned {value}"),
+    )
+}
+
+/// Set for the copy of this binary that
+/// [`a_child_runs_the_program_of_its_parent_after_an_update`] replaces.
+const COPY_ENV: &str = "RIPHT_TEST_FLOOR_COPY";
+
+/// An update gives another program the name of the running one's file. macOS starts a
+/// program only by its name, and there the child is refused.
+fn a_child_runs_the_program_of_its_parent_after_an_update(process: EngineProcess) -> CaseResult {
+    if env::var_os(COPY_ENV).is_none() {
+        let directory = tempfile::tempdir()?;
+        let copy = directory
+            .path()
+            .join(format!("program{}", env::consts::EXE_SUFFIX));
+        // macOS takes seconds to check a new file before it runs it, and Windows
+        // deletes no name of a file that still runs.
+        if cfg!(windows) || fs::hard_link(env::current_exe()?, &copy).is_err() {
+            fs::copy(env::current_exe()?, &copy)?;
+        }
+        let copy = Command::new(copy)
+            .env(COPY_ENV, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let (status, _, stderr) = wait_bounded(copy, CASE_BOUND / 2)?;
+
+        return ensure(status == Some(0), || {
+            format!("exit {status:?}: {}", String::from_utf8_lossy(&stderr))
+        });
+    }
+
+    start_with_children(&process, FingerprintSecret::ephemeral()?)?;
+    let program = env::current_exe()?;
+    let other = program.with_extension("new");
+    #[cfg(unix)]
+    {
+        fs::write(&other, "#!/bin/sh\nexit 3\n")?;
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o755))?;
+    }
+    #[cfg(windows)]
+    {
+        let system = PathBuf::from(env::var_os("SystemRoot").ok_or("no SystemRoot")?);
+        fs::copy(system.join("System32").join("whoami.exe"), &other)?;
+        fs::rename(&program, program.with_extension("old"))?;
+    }
+    fs::rename(&other, &program)?;
+
+    let round_trip = child_round_trip("")?;
+
+    if cfg!(target_os = "macos") {
+        let refused = format!(
+            "program executable {} was replaced; restart the program",
+            program.display()
+        );
+
+        return ensure(round_trip["run"]["reason"] == refused, || {
+            format!("the child was not refused: {round_trip}")
+        });
+    }
+
+    child_reply(&round_trip).map(|_| ())
 }

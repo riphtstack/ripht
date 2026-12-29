@@ -418,7 +418,7 @@ fn wait_for_exit(pid: u32) {
 
 /// Fails with `ECHILD` when `pid` is no child of this process: other code reaped
 /// it, or this is a forked copy of its parent.
-fn pid_has_exited(pid: u32) -> io::Result<bool> {
+pub(in crate::process) fn pid_has_exited(pid: u32) -> io::Result<bool> {
     let mut information = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
     // SAFETY: `information` is writable, and `WNOWAIT` leaves the child to be
     // reaped later.
@@ -434,9 +434,14 @@ fn pid_has_exited(pid: u32) -> io::Result<bool> {
         return Err(io::Error::last_os_error());
     }
 
-    // SAFETY: the storage started zeroed, and a zero PID is what `WNOHANG`
-    // reports for a child that is still running.
-    Ok(unsafe { information.assume_init().si_pid() } != 0)
+    // SAFETY: the storage started zeroed, which is a valid `siginfo_t`.
+    let information = unsafe { information.assume_init() };
+    // SAFETY: `waitid` fills in the PID or, for a child that still runs, leaves
+    // it zero.
+    let reported = unsafe { information.si_pid() } != 0;
+
+    // macOS also reports a child that is only stopped.
+    Ok(reported && information.si_code != libc::CLD_STOPPED)
 }
 
 #[cfg(not(target_os = "macos"))]

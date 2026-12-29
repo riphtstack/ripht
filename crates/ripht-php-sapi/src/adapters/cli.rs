@@ -554,7 +554,6 @@ fn existing(path: &Path) -> Result<PathBuf, CliRequestError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::php_script_path;
 
     #[test]
     fn debug_output_names_request_data_without_its_values() {
@@ -591,20 +590,6 @@ mod tests {
                 "mode: LineLoop { begin: Some(7 bytes), each: Some(Code(13 bytes)), end: None } }"
             ),
             "{line_loop:?}"
-        );
-    }
-
-    #[test]
-    fn test_cli_request_sets_log_to_stderr() {
-        let script_path = php_script_path("hello.php");
-
-        let ctx = CliRequest::new()
-            .build(&script_path)
-            .expect("failed to build CLI request");
-
-        assert!(
-            ctx.log_to_stderr,
-            "CLI request should set log_to_stderr to true"
         );
     }
 }

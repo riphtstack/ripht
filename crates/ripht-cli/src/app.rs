@@ -123,7 +123,7 @@ fn pack(args: PackArgs) -> Result<(), Box<Problem>> {
     let refused = |error| bundle_problem("pack", &args.app, &error);
 
     let inside_app = output_parent.starts_with(&app);
-    let NoticedFiles { git, secrets } = NoticedFiles::in_application(&app)?;
+    let SpecialFiles { git, secrets } = SpecialFiles::in_application(&app)?;
     let builder = git.into_iter().fold(
         ApplicationBundleBuilder::new(app, args.entrypoint, BUNDLE_LIMITS),
         ApplicationBundleBuilder::exclude,
@@ -185,7 +185,7 @@ fn pack(args: PackArgs) -> Result<(), Box<Problem>> {
 /// Paths in an application, relative to it, that packing treats specially.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[derive(Default)]
-struct NoticedFiles {
+struct SpecialFiles {
     /// Every `.git`, which stays out of the archive.
     git: Vec<String>,
     /// Files that usually hold secrets, sorted.
@@ -193,7 +193,7 @@ struct NoticedFiles {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-impl NoticedFiles {
+impl SpecialFiles {
     fn in_application(app: &Path) -> Result<Self, Box<Problem>> {
         let mut noticed = Self::default();
         let mut pending = vec![app.to_path_buf()];

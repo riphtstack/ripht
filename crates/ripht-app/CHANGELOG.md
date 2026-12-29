@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0-beta.14] - 2026-12-29
 
 ### Breaking changes
 
@@ -73,12 +73,12 @@
 
 ### Added
 
-- `[serve]` keys `connection_idle_timeout`, `max_connections`,
-  `request_body_limit`, `request_body_budget`, `request_body_timeout`,
-  `response_buffer_limit` and `response_buffer_budget`, and
-  `[serve.trusted_proxies]` with `networks` and `headers`. The two limits take
-  at most `128M` (`MAX_BODY_BYTES`). Each key has a `RIPHT_SERVE_*` variable and
-  a `ConfigKey`.
+- `[serve]` keys `request_timeout`, `connection_idle_timeout`,
+  `max_connections`, `request_body_limit`, `request_body_budget`,
+  `request_body_timeout`, `response_buffer_limit` and `response_buffer_budget`,
+  and `[serve.trusted_proxies]` with `networks` and `headers`. The two limits
+  take at most `128M` (`MAX_BODY_BYTES`). Each key has a `RIPHT_SERVE_*`
+  variable and a `ConfigKey`.
 - `Config::limits` returns them as `ServeLimits`, and
   `Config::trusted_proxy_networks` and `Config::trusted_proxy_headers` return
   the proxies. `ConfigOverrides` has the same three as fields.
@@ -86,8 +86,8 @@
   does. `ValueError` (`Invalid`, `TooLarge`) says why one was refused.
 - `ConfigError::TrustedProxiesIncomplete` (`config_trusted_proxies_incomplete`)
   when only one of `networks` and `headers` is set.
-- `Config::unknown_variables` lists the `RIPHT_*` environment variables that
-  Ripht does not read.
+- `Config::unknown_variables` lists the environment variables that start with
+  `RIPHT_APP_`, `RIPHT_PHP_` or `RIPHT_SERVE_` and that Ripht does not read.
 - `ProjectRoot::declared` returns the project directory as it was given, with
   its links. For a link such as `current`, it follows the link to a new release.
 - `ConfigSourceSite::described` says in words where a setting came from. The
@@ -97,9 +97,8 @@
 
 ### Changed
 
-- When neither `[app] public` nor `[app] front_controller` is set, the public
-  directory is the first of `public`, `web`, `htdocs` and `www` that contains
-  `index.php`, or `public`.
+- When `[app] public` is not set, the public directory is the first of `public`,
+  `web`, `htdocs` and `www` that contains `index.php`, or `public`.
 - `ripht.toml` can set one of `public` and `front_controller` and an environment
   variable, a flag or Rust code the other, as long as the pair is valid.
 - `ripht.toml` sections can be inline tables. A file with several mistakes

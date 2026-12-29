@@ -213,10 +213,20 @@ impl fmt::Display for ExtensionError {
             Self::CapabilityNotCompiled {
                 extension,
                 capability,
-            } => write!(
-                formatter,
-                "extension {extension} declares the {capability} capability, which this build does not compile"
-            ),
+            } => {
+                let features = capability.missing_features();
+                let noun = if features.len() == 1 {
+                    "feature"
+                } else {
+                    "features"
+                };
+
+                write!(
+                    formatter,
+                    "extension {extension} declares the {capability} capability, which needs the ripht Cargo {noun} {}",
+                    features.join(" and ")
+                )
+            }
             Self::UndeclaredCapability {
                 extension,
                 capability,

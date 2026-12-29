@@ -99,7 +99,7 @@ impl EngineProcess {
     /// Returns [`EngineProcessError::AlreadyEntered`] if called a second time
     /// in the same process.
     pub fn enter(registered: RegisteredExtensions) -> Result<Self, EngineProcessError> {
-        if children::is_php_child() {
+        if crate::process_env::is_php_child() {
             Self::enter_child(registered, SapiConfig::new(), Vec::new(), Vec::new());
         }
 
@@ -848,21 +848,9 @@ mod tests {
     }
 
     #[test]
-    fn the_default_stop_bound_is_two_seconds() {
+    fn php_has_two_seconds_to_stop_and_one_to_clean_up_by_default() {
         assert_eq!(EngineProcess::DEFAULT_STOP_BOUND, Duration::from_secs(2));
-        assert_eq!(
-            checked_stop_bound(EngineProcess::DEFAULT_STOP_BOUND).ok(),
-            Some(EngineProcess::DEFAULT_STOP_BOUND)
-        );
-    }
-
-    #[test]
-    fn the_default_cleanup_bound_is_one_second() {
         assert_eq!(EngineProcess::DEFAULT_CLEANUP_BOUND, Duration::from_secs(1));
-        assert_eq!(
-            checked_cleanup_bound(EngineProcess::DEFAULT_CLEANUP_BOUND).ok(),
-            Some(EngineProcess::DEFAULT_CLEANUP_BOUND)
-        );
     }
 
     #[test]

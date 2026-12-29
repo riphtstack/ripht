@@ -516,6 +516,8 @@ pub(crate) struct RequestSinks<'a, R> {
     pub(crate) host_port: Option<&'a HostRequestPort>,
     /// Called with the number of prespawned PHP children the worker reports.
     pub(crate) children_ready: R,
+    /// Records what the worker sends, also once nobody receives its frames.
+    pub(crate) observer: Option<&'a AccessObserver>,
 }
 
 pub(crate) struct SpawnFailure {
@@ -962,6 +964,7 @@ impl ChildWorker {
             control,
             host_port,
             children_ready,
+            observer,
         } = sinks;
         if frames.is_closed() {
             return Ok(());
@@ -1087,6 +1090,9 @@ impl ChildWorker {
                 }
                 if let WorkerResponseFrame::Head { headers, .. } = &frame {
                     event_stream = is_event_stream(headers);
+                }
+                if let Some(observer) = observer {
+                    observer.observe_frame(&frame)?;
                 }
                 let client_left = frames.send(frame).await.is_err();
                 if client_left && std::mem::take(&mut event_stream) {

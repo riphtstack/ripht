@@ -273,6 +273,41 @@ async fn unexpected_child_exit_is_not_relabeled_as_a_clean_stop() {
 }
 
 #[tokio::test]
+async fn a_stopped_child_keeps_its_service_until_it_exits() {
+    let service = Service::launch(configuration("kill -STOP $$; exit 7"))
+        .await
+        .expect("launch managed service");
+    let pid = service.status.borrow().root.pid().get();
+    let mut information = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    // SAFETY: `information` is writable, and `WNOWAIT` leaves the child as it is.
+    let stopped = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid,
+            information.as_mut_ptr(),
+            libc::WSTOPPED | libc::WNOWAIT,
+        )
+    };
+    assert_eq!(stopped, 0);
+
+    let ready = service.control.report_ready().await.expect("report ready");
+
+    assert_eq!(ready.phase, Phase::Ready);
+
+    // SAFETY: `pid` is the service's child, which it has not reaped.
+    assert_eq!(unsafe { libc::kill(pid.cast_signed(), libc::SIGCONT) }, 0);
+    let completion = tokio::time::timeout(LIMIT, service.completion)
+        .await
+        .expect("exit deadline")
+        .expect("exit completion");
+
+    assert!(matches!(
+        completion.status.outcome,
+        Some(Outcome::Exited { exit }) if exit.code == Some(7)
+    ));
+}
+
+#[tokio::test]
 async fn dropping_every_controller_forces_owned_cleanup() {
     let service = Service::launch(configuration("trap '' TERM; while sleep 30; do :; done"))
         .await

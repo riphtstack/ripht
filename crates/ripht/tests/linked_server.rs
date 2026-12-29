@@ -308,7 +308,7 @@ fn child_main(args: &[String]) -> Result<(), Box<dyn Error>> {
     #[cfg(feature = "native")]
     let app = {
         let parameter =
-            if args[4] == "mismatch" && ripht::advanced::serve::worker::is_worker_process() {
+            if args[4] == "mismatch" && ripht::advanced::serve::php_worker::is_worker_process() {
                 "environment"
             } else {
                 "mode"
