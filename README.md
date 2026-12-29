@@ -42,10 +42,11 @@ irm https://github.com/riphtstack/ripht/releases/latest/download/install.ps1 | i
 ```sh
 ripht use 8.6          # downloads static PHP 8.6 on first use (no system PHP needed)
 ripht run script.php   # run any standalone PHP file (no Composer required; or use `php script.php`)
+ripht composer --working-dir=app install   # install the app's packages (Composer is included)
 ripht serve ./app      # serve a Composer app on a PHP worker pool at http://127.0.0.1:8747
 ```
 
-`ripht serve` needs Composer installed and a `composer.lock` in the app. On Windows, `ripht use` selects the PHP that Cargo links; `ripht run`, `php` and `ripht serve` use the version built into `ripht.exe`.
+`ripht serve` needs a `composer.lock` in the app; `ripht composer install` writes one. On Windows, `ripht use` selects the PHP that Cargo links; `ripht run`, `php`, `ripht composer` and `ripht serve` use the version built into `ripht.exe`.
 
 **Trace a script's function calls** (no Xdebug required):
 
@@ -367,6 +368,7 @@ Try it live: `cargo run -p ripht --features serve --example observe_served_trace
 |---|---|---|
 | **Isolated PHP worker pool** | Fixed pool of `n` worker processes sharing OPcache under `Fork`, automatic crash replacement, request recycling, and `kill -HUP` rolling reloads that keep the listener open; with two or more workers, at least one keeps serving | [Serving & reloading →](https://github.com/riphtstack/ripht/blob/main/docs/serving.md#reloading-workers) |
 | **Terminal UI & prompts** | `ripht-console` + `ripht-terminal` provide themed tables, trees, spinners, progress bars, and interactive prompts with plain text down pipes | [`ripht-console` gallery →](https://github.com/riphtstack/ripht/blob/main/crates/ripht-console/examples/gallery.rs) |
+| **Composer included** | `ripht composer install` works on a machine without PHP and Composer. With the `composer` feature, your own program runs Composer on the PHP inside it | [Run Composer →](https://github.com/riphtstack/ripht/blob/main/docs/php-command.md#run-composer) |
 | **Single-binary shipping** | `ripht use 8.4 && cargo build --release` links PHP statically against only system libraries—no PHP needed on the server | [Shipping →](https://github.com/riphtstack/ripht/blob/main/docs/shipping.md) |
 | **Parse PHP with no PHP installed** | With `cargo add ripht --no-default-features --features app,ast`, `App::discover("app")?.index()?` indexes classes, methods, functions, and references without linking PHP (macOS and Linux) | [Reading PHP source →](https://github.com/riphtstack/ripht/blob/main/docs/reading-source.md) |
 
@@ -400,7 +402,7 @@ Depend on `ripht`; it re-exports everything an application needs behind feature 
 | `transform` | Edits to PHP files as PHP compiles them (`App::transform`) |
 | `embed` | Unpacking an embedded PHP app at runtime (`App::embedded`, `include_app!`; macOS and Linux, included in `serve`) |
 | `build` | Packing the PHP app into your executable (`AppEmbedder`, `embed_app`), PHP build recipes, app bundles (macOS and Linux) |
-| `composer` | Composer inside your program, on the PHP it carries (`Composer::in_dir`) |
+| `composer` | [Composer inside your program](https://github.com/riphtstack/ripht/blob/main/docs/php-command.md#composer-in-your-own-program), on the PHP it carries (`Composer::in_dir`; also in `full`) |
 | `full` | All public capabilities (macOS and Linux) |
 
 | Crate | Role |

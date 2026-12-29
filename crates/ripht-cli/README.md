@@ -64,17 +64,18 @@ ripht ext list         # prints built-in extensions (curl, gd, intl, pdo_mysql, 
 ripht doctor ./app     # checks your app's locked Composer requirements against this build
 ```
 
-On Windows, `ripht use` selects the PHP that Cargo links; `ripht run`, `php` and `ripht serve` use the version built into `ripht.exe`.
+On Windows, `ripht use` selects the PHP that Cargo links; `ripht run`, `php`, `ripht composer` and `ripht serve` use the version built into `ripht.exe`.
 
 ### 3. Serve a Composer app on a PHP worker pool
 
-No nginx, no Apache, and no PHP-FPM daemon to configure:
+No nginx, no Apache, no PHP-FPM daemon to configure, and no Composer to install:
 
 ```sh
+ripht composer --working-dir=app install   # installs the app's packages and writes composer.lock
 ripht serve ./app
 ```
 
-Listens on `http://127.0.0.1:8747`, serves static files (including `.br`, `.gz`, and `.zst` variants), and routes requests across isolated PHP workers with shared OPcache. The app needs a `composer.lock`, and Composer has to be installed.
+Listens on `http://127.0.0.1:8747`, serves static files (including `.br`, `.gz`, and `.zst` variants), and routes requests across isolated PHP workers with shared OPcache. The app needs a `composer.lock`.
 
 ### 4. Trace slow PHP calls straight from the terminal
 
@@ -113,6 +114,7 @@ ripht run --trace='Acme\TraceDemo\*' --trace='PDO*' --trace='json_encode' --trac
 | Command | What it does |
 | --- | --- |
 | `ripht run` | Run PHP code or scripts (`-r`, `-d`, `-a`), trace calls (`--trace`), start PHP children (`--child-entry`), or start the dev server (`-S`) |
+| `ripht composer` | Run the Composer that Ripht carries, on the selected PHP build |
 | `ripht serve` | Serve a Composer app on a PHP worker pool (optional `--child-entry`) |
 | `ripht use` | Show or select the PHP build (`8.4`, `8.5`, `8.6`, or exact version) |
 | `ripht doctor` | Verify the selected PHP build matches an app's Composer lock file |
@@ -128,6 +130,6 @@ Every command supports `--help`, and most support `--json` for scripting. Full w
 
 ## Platform, features & license
 
-- **Targets:** macOS and Linux (glibc) on arm64 and x86_64, and Windows x86_64. On Windows, `php.exe`, `ripht run` and `ripht serve` use the PHP built into `ripht.exe`; `ripht app`, `build`, `builds`, `add`, `remove`, `clean`, and `spc` are macOS/Linux only.
-- **Features:** `console` (default) registers the `"console"` duplex endpoint for PHP scripts under `ripht run` (`ripht_duplex_open('console')`). While a `pcntl_fork` child holds a copy of the console, `ripht_fd_close` does not end it: the console ends with that child or with the process, whichever comes first. Ctrl-Z with an open console leaves the terminal as the console set it. `test-support` is internal to this crate's tests.
+- **Targets:** macOS and Linux (glibc) on arm64 and x86_64, and Windows x86_64. On Windows, `php.exe`, `ripht run`, `ripht composer` and `ripht serve` use the PHP built into `ripht.exe`; `ripht app`, `build`, `builds`, `add`, `remove`, `clean`, and `spc` are macOS/Linux only.
+- **Features:** `composer` (default) adds `ripht composer` and the Composer that checks an app; without it, pass `--composer PATH` or keep a `composer.phar` in the app. `console` (default) registers the `"console"` duplex endpoint for PHP scripts under `ripht run` (`ripht_duplex_open('console')`). While a `pcntl_fork` child holds a copy of the console, `ripht_fd_close` does not end it: the console ends with that child or with the process, whichever comes first. Ctrl-Z with an open console leaves the terminal as the console set it. `test-support` is internal to this crate's tests.
 - **Requirements:** Rust 1.96+ to build from source. MIT licensed (see [`LICENSE`](https://github.com/riphtstack/ripht/blob/main/LICENSE)).
