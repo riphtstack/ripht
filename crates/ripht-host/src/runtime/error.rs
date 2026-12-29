@@ -153,9 +153,17 @@ impl std::fmt::Display for RuntimeError {
                 missing_dir,
                 source,
             } => {
-                write!(formatter, "cannot run {}", program.display())?;
+                write!(
+                    formatter,
+                    "cannot run {}",
+                    dunce::simplified(program).display()
+                )?;
                 if let Some(missing_dir) = missing_dir {
-                    write!(formatter, " in {}", missing_dir.display())?;
+                    write!(
+                        formatter,
+                        " in {}",
+                        dunce::simplified(missing_dir).display()
+                    )?;
                 }
                 write!(formatter, ": {source}")
             }
@@ -169,7 +177,7 @@ impl std::fmt::Display for RuntimeError {
             Self::WorkerExecutableChanged(path) => write!(
                 formatter,
                 "worker executable {} changed; restart the server",
-                path.display()
+                dunce::simplified(path).display()
             ),
             Self::MissingProgram => formatter.write_str("worker executable is required"),
             Self::ProgramMustBeAbsolute => {
@@ -268,15 +276,21 @@ impl std::fmt::Display for RuntimeError {
                 formatter,
                 "worker operation failed ({operation}) and cleanup failed ({cleanup})"
             ),
-            Self::StopFailures(failures) => write!(
-                formatter,
-                "{} worker processes could not be stopped and reaped",
-                failures.len()
-            ),
+            Self::StopFailures(failures) => {
+                let failures: Vec<_> = failures
+                    .iter()
+                    .map(|(slot, reason)| format!("slot {slot}: {reason}"))
+                    .collect();
+                write!(
+                    formatter,
+                    "could not stop every worker: {}",
+                    failures.join("; ")
+                )
+            }
             Self::SpawnCleanup(failures) => write!(
                 formatter,
-                "{} failed-spawn cleanup operations failed",
-                failures.len()
+                "could not clean up a worker that did not start: {}",
+                failures.join("; ")
             ),
         }
     }
@@ -380,14 +394,14 @@ impl std::error::Error for RuntimeError {
         match self {
             Self::Io(error)
             | Self::WorkerNotStarted { source: error, .. }
-            | Self::WorkerApplicationStdout(error) => Some(error),
-            Self::Protocol(error) => Some(error),
-            Self::RequestFrame(error) => Some(error),
-            Self::PoolBuild(error) => Some(error),
-            Self::Pool(error) => Some(error),
-            Self::Admission(error) => Some(error),
-            Self::Shutdown(error) => Some(error),
-            Self::Cleanup { operation, .. } => Some(operation),
+            | Self::WorkerApplicationStdout(error) => error.source(),
+            Self::Protocol(error) => error.source(),
+            Self::RequestFrame(error) => error.source(),
+            Self::PoolBuild(error) => error.source(),
+            Self::Pool(error) => error.source(),
+            Self::Admission(error) => error.source(),
+            Self::Shutdown(error) => error.source(),
+            Self::Cleanup { operation, .. } => operation.source(),
             _ => None,
         }
     }

@@ -71,7 +71,7 @@ impl fmt::Display for ProcessSignalError {
 
 impl std::error::Error for ProcessSignalError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.source)
+        self.source.source()
     }
 }
 
@@ -106,7 +106,7 @@ impl fmt::Display for ProcessTopologyError {
                 )
             }
             Self::MemberMissing(pid) => {
-                write!(formatter, "advertised process {pid} is not running")
+                write!(formatter, "reported process {pid} is not running")
             }
             Self::Identity(error) => error.fmt(formatter),
         }
@@ -116,7 +116,7 @@ impl fmt::Display for ProcessTopologyError {
 impl std::error::Error for ProcessTopologyError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Identity(error) => Some(error),
+            Self::Identity(error) => error.source(),
             _ => None,
         }
     }
@@ -533,6 +533,18 @@ mod tests {
             .stdout(std::process::Stdio::null());
 
         command.spawn().expect("start an idle child")
+    }
+
+    #[test]
+    fn a_refused_signal_prints_its_cause_once() {
+        let error = ProcessSignalError {
+            identity: ProcessIdentity::current().expect("this process"),
+            signal: ProcessSignal::Kill,
+            source: io::Error::other("not permitted"),
+        };
+
+        assert!(error.to_string().ends_with(": not permitted"), "{error}");
+        assert!(std::error::Error::source(&error).is_none());
     }
 
     #[test]

@@ -521,7 +521,7 @@ impl EnvVarsBuilder {
     pub fn dotenv(self, path: impl AsRef<Path>) -> Self {
         let path = path.as_ref();
         self.dotenv_file(DotenvFile::optional(
-            EnvVarSource::named(path.display().to_string()),
+            EnvVarSource::named(dunce::simplified(path).display().to_string()),
             path,
         ))
     }
@@ -531,7 +531,7 @@ impl EnvVarsBuilder {
     pub fn dotenv_required(self, path: impl AsRef<Path>) -> Self {
         let path = path.as_ref();
         self.dotenv_file(DotenvFile::required(
-            EnvVarSource::named(path.display().to_string()),
+            EnvVarSource::named(dunce::simplified(path).display().to_string()),
             path,
         ))
     }
@@ -936,13 +936,13 @@ pub enum EnvVarInputError {
     ValueContainsNul,
     /// A file added via [`EnvVarsBuilder::dotenv_required`] or
     /// [`DotenvFile::required`] did not exist on disk.
-    #[error("required environment file does not exist: {path}")]
+    #[error("required environment file does not exist: {}", dunce::simplified(path).display())]
     RequiredFileMissing {
         /// Path to the missing `.env` file.
         path: PathBuf,
     },
     /// A `.env` file existed (or could not be queried) and failed to read.
-    #[error("failed to read environment file {path}: {source}")]
+    #[error("failed to read environment file {}: {source}", dunce::simplified(path).display())]
     ReadFile {
         /// Path to the unreadable `.env` file.
         path: PathBuf,
@@ -953,7 +953,7 @@ pub enum EnvVarInputError {
     /// A line of a `.env` file has no valid variable name.
     #[error(
         "{} (line {line}): expected NAME=value, where NAME uses only letters, digits, '_', and '.'",
-        path.display()
+        dunce::simplified(path).display()
     )]
     InvalidDotenvName {
         /// Path to the `.env` file.
@@ -965,7 +965,7 @@ pub enum EnvVarInputError {
     ///
     /// The message leaves the name out, because a line of an unquoted secret
     /// that contains `=` reads as a name too.
-    #[error("{} (line {line}): {problem}", path.display())]
+    #[error("{} (line {line}): {problem}", dunce::simplified(path).display())]
     InvalidDotenvValue {
         /// Path to the `.env` file.
         path: PathBuf,

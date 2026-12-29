@@ -147,11 +147,11 @@ pub enum ServeMode {
 /// Policy for path segments that start with `.` (such as `/.env` or `/.git`).
 pub enum HiddenFiles {
     /// Reject with `403 Forbidden` any request that names a hidden path segment,
-    /// or that leads to a file or folder with a hidden segment in its path
+    /// or that leads to a file or directory with a hidden segment in its path
     /// inside `public_root`. `/.well-known/` is not hidden, though hidden names
     /// below it are. A link to the [`ResolverConfig::front_controller`] script runs
-    /// it, wherever the script is, and a link may lead to a file or folder whose
-    /// name starts with `..`, as in a mounted Kubernetes volume.
+    /// it, wherever the script is, and a link may lead to a file or directory
+    /// whose name starts with `..`, as in a mounted Kubernetes volume.
     Deny,
     /// Allow hidden path segments inside `public_root`.
     Allow,

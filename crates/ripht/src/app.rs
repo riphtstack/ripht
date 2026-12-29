@@ -221,7 +221,7 @@ impl App {
     ///
     /// Call this before `get()`/`post()` or `serve()` when you want Ripht to
     /// honor `[app] public`, `[app] front_controller`, `[php.ini]`, `[serve]`,
-    /// and `[serve.trace]` from `ripht.toml`.
+    /// `[serve.trace]` and `[serve.trusted_proxies]` from `ripht.toml`.
     ///
     /// # Errors
     ///

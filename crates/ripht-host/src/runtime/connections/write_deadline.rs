@@ -9,7 +9,7 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{OwnedSemaphorePermit, oneshot};
 use tokio::time::{Instant, Sleep};
 
 use super::Activity;
@@ -27,17 +27,29 @@ pub(super) fn log_write_timeout(peer: SocketAddr) {
 /// [`io::ErrorKind::TimedOut`] once one stays pending for `timeout` with none
 /// completing.
 ///
-/// Once timed out it stays timed out, so the close is logged once.
+/// Once timed out it stays timed out, so the close is logged once. Dropped before
+/// that, it hands `inner` back.
 pub(super) struct WriteDeadline<S> {
-    inner: S,
-    /// Its place among the server's connections, given back once `inner` is
-    /// closed.
+    /// `None` only while it is dropped.
+    inner: Option<S>,
+    /// When the client last sent something.
+    heard_at: Instant,
+    returned: Option<oneshot::Sender<Returned<S>>>,
+    /// Its place among the server's connections, given back once HTTP is done
+    /// with `inner`.
     _place: OwnedSemaphorePermit,
     timeout: Duration,
     peer: SocketAddr,
     activity: Arc<Activity>,
     deadline: Deadline,
     sleep: Option<Pin<Box<Sleep>>>,
+}
+
+/// A transport that HTTP is done with.
+pub(super) struct Returned<S> {
+    pub(super) stream: S,
+    /// When its client last sent something.
+    pub(super) heard_at: Instant,
 }
 
 enum Deadline {
@@ -53,15 +65,39 @@ impl<S> WriteDeadline<S> {
         peer: SocketAddr,
         place: OwnedSemaphorePermit,
         activity: Arc<Activity>,
-    ) -> Self {
-        Self {
-            inner,
+    ) -> (Self, oneshot::Receiver<Returned<S>>) {
+        let (returned, receiver) = oneshot::channel();
+        let stream = Self {
+            inner: Some(inner),
+            heard_at: Instant::now(),
+            returned: Some(returned),
             _place: place,
             timeout,
             peer,
             activity,
             deadline: Deadline::Clear,
             sleep: None,
+        };
+
+        (stream, receiver)
+    }
+
+    fn inner(&mut self) -> &mut S {
+        self.inner.as_mut().expect("the transport is not dropped")
+    }
+}
+
+impl<S> Drop for WriteDeadline<S> {
+    fn drop(&mut self) {
+        if let Deadline::TimedOut = self.deadline {
+            return;
+        }
+        if let (Some(stream), Some(returned)) = (self.inner.take(), self.returned.take()) {
+            // After an upgrade nobody waits for it.
+            let _ = returned.send(Returned {
+                stream,
+                heard_at: self.heard_at,
+            });
         }
     }
 }
@@ -75,7 +111,7 @@ impl<S: Unpin> WriteDeadline<S> {
         if let Deadline::TimedOut = self.deadline {
             return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
         }
-        match operation(Pin::new(&mut self.inner), cx) {
+        match operation(Pin::new(self.inner()), cx) {
             Poll::Ready(result) => {
                 if let Deadline::Armed = self.deadline {
                     self.deadline = Deadline::Clear;
@@ -113,7 +149,15 @@ impl<S: AsyncRead + Unpin> AsyncRead for WriteDeadline<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let polled = Pin::new(this.inner()).poll_read(cx, buf);
+
+        if buf.filled().len() > before {
+            this.heard_at = Instant::now();
+        }
+
+        polled
     }
 }
 
@@ -137,7 +181,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WriteDeadline<S> {
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.inner.is_write_vectored()
+        self.inner.as_ref().is_some_and(S::is_write_vectored)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -210,6 +254,7 @@ mod tests {
                 .expect("a place"),
             Arc::new(Activity::new()),
         )
+        .0
     }
 
     fn write(connection: &mut WriteDeadline<Wire>) -> Poll<io::Result<usize>> {
@@ -274,9 +319,9 @@ mod tests {
 
         assert!(write(&mut connection).is_pending());
         tokio::time::advance(TIMEOUT - MILLISECOND).await;
-        connection.inner.open = true;
+        connection.inner().open = true;
         assert!(matches!(write(&mut connection), Poll::Ready(Ok(5))));
-        connection.inner.open = false;
+        connection.inner().open = false;
         assert!(write(&mut connection).is_pending());
         tokio::time::advance(TIMEOUT - MILLISECOND).await;
         assert!(write(&mut connection).is_pending());
@@ -303,7 +348,7 @@ mod tests {
         assert!(matches!(write(&mut connection), Poll::Ready(Ok(5))));
         assert!(matches!(connection.deadline, Deadline::Clear));
         tokio::time::advance(TIMEOUT * 10).await;
-        connection.inner.open = false;
+        connection.inner().open = false;
         assert!(write(&mut connection).is_pending());
         tokio::time::advance(TIMEOUT - MILLISECOND).await;
         assert!(write(&mut connection).is_pending());
@@ -319,7 +364,7 @@ mod tests {
         assert!(write(&mut connection).is_pending());
         tokio::time::advance(TIMEOUT).await;
         assert!(timed_out(write(&mut connection)));
-        connection.inner.open = true;
+        connection.inner().open = true;
         assert!(timed_out(write(&mut connection)));
         assert!(timed_out(flush(&mut connection)));
         assert!(timed_out(shutdown(&mut connection)));

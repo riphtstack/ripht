@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use ripht::Config;
 use ripht::PhpBuild;
+use ripht::advanced::execution::php_path;
 use ripht::config::PhpSelection;
 use ripht_runtime_manifest::cargo_selection::{
     BUILD_ENV, CargoPhpSource, CargoPrefixOrigin, HOME_ENV, PROJECT_ENV, STORE_ENV,
@@ -188,7 +189,7 @@ impl DoctorBuilds {
 
 /// What `ripht run` and Cargo need to find a build in `store`.
 fn store_note(store: &Path) -> String {
-    format!(", with {STORE_ENV}={}", store.display())
+    format!(", with {STORE_ENV}={}", php_path(store).display())
 }
 
 fn differs(left: &BuildChoice, right: &BuildChoice) -> bool {
@@ -250,7 +251,9 @@ fn described(
 ) -> Option<(&ripht::advanced::build::BuildLease, String)> {
     match selection {
         PhpSelection::Environment(lease) => Some((lease, "from RIPHT_PHP_BUILD".into())),
-        PhpSelection::Project { file, build } => Some((build, format!("from {}", file.display()))),
+        PhpSelection::Project { file, build } => {
+            Some((build, format!("from {}", php_path(file).display())))
+        }
         PhpSelection::GlobalDefault(lease) => Some((lease, "from your default".into())),
         PhpSelection::ExplicitBuiltin | PhpSelection::FallbackBuiltin => None,
     }

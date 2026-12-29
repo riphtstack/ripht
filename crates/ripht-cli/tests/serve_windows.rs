@@ -2,7 +2,8 @@
 //! release's PHP build into the store and links nothing, `ripht serve` and
 //! `ripht doctor` run the selected build's workers, Ctrl-Break drains a request
 //! in flight, its PHP children included, a second Ctrl-C stops at once, and
-//! closing the console drains too, or lets the drain go on.
+//! closing the console drains too, or lets the drain go on. A killed `ripht`
+//! leaves no PHP child running.
 //!
 //! The release's runtime is a fixture generation whose worker is this build's
 //! `ripht.exe`. Console events go only to a process group or console this test
@@ -16,6 +17,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::iter;
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -47,9 +49,14 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CTRL_C_EVENT: u32 = 0;
 const CTRL_BREAK_EVENT: u32 = 1;
 const WM_CLOSE: u32 = 0x0010;
+const PROCESS_TERMINATE: u32 = 0x0001;
+const PROCESS_SYNCHRONIZE: u32 = 0x0010_0000;
+const WAIT_OBJECT_0: u32 = 0;
+const STATUS_CONTROL_C_EXIT: i32 = 0xC000_013A_u32.cast_signed();
 /// `close_console_helper`'s exit code when the server's console has no window
 /// to close: a pseudo console's window ignores `WM_CLOSE`.
 const NO_WINDOW_TO_CLOSE: i32 = 3;
+const CHILD_ENTRY: [&str; 2] = ["--child-entry", r"TestChild\Entry::main"];
 /// Names the server and event `close_console_helper` sends.
 const SEND_ENV: &str = "RIPHT_TEST_CONSOLE_EVENT";
 
@@ -61,6 +68,9 @@ unsafe extern "system" {
     fn GetConsoleProcessList(processes: *mut u32, count: u32) -> u32;
     fn GetConsoleWindow() -> *mut std::ffi::c_void;
     fn SetConsoleCtrlHandler(handler: *const std::ffi::c_void, add: i32) -> i32;
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> RawHandle;
+    fn TerminateProcess(process: RawHandle, exit_code: u32) -> i32;
+    fn WaitForSingleObject(handle: RawHandle, milliseconds: u32) -> u32;
 }
 
 #[link(name = "user32")]
@@ -125,6 +135,27 @@ final class Entry
 }
 "#;
 
+/// A PHP child that starts a program, writes both PIDs and waits.
+const CHILD_WITH_PROGRAM: &str = r#"<?php
+namespace TestChild;
+
+final class Entry
+{
+    public static function main(): int
+    {
+        $root = dirname(__DIR__);
+        $nul = ['file', 'NUL', 'r+'];
+        $program = proc_open(['ping', '-n', '60', '127.0.0.1'], [$nul, $nul, $nul], $pipes);
+        $pids = [getmypid(), proc_get_status($program)['pid']];
+        file_put_contents($root . '/pids', json_encode($pids));
+        touch($root . '/held');
+        sleep(60);
+
+        return 0;
+    }
+}
+"#;
+
 /// An unpacked release: `bin\ripht.exe` and the `runtime\` built for it, a
 /// Ripht home of its own, and an application.
 struct Release {
@@ -159,6 +190,31 @@ impl Release {
 
     fn app(&self) -> PathBuf {
         self.root.path().join("app")
+    }
+
+    /// Makes the application a Composer project whose PHP children run `autoload`'s
+    /// `TestChild\Entry::main`.
+    fn write_child(&self, autoload: &str) {
+        let app = self.app();
+        fs::create_dir(app.join("vendor")).unwrap();
+        for (file, contents) in [
+            ("composer.json", "{}"),
+            ("composer.lock", "{}"),
+            ("composer.phar", "[]"),
+            ("vendor/autoload.php", autoload),
+        ] {
+            fs::write(app.join(file), contents).unwrap();
+        }
+    }
+
+    /// Gives the application a Composer that runs [`CHILD_WITH_PROGRAM`].
+    fn write_waiting_composer(&self) {
+        self.write_child(CHILD_WITH_PROGRAM);
+        fs::write(
+            self.app().join("composer.phar"),
+            r"<?php require 'vendor/autoload.php'; TestChild\Entry::main();",
+        )
+        .unwrap();
     }
 
     /// `program` with this release's home, in the application.
@@ -477,6 +533,60 @@ fn the_requirements_check_runs_composer_however_it_is_installed() {
 }
 
 #[test]
+fn composer_ends_with_a_server_that_is_stopped_or_killed() {
+    let release = Release::new();
+    release.write_waiting_composer();
+    release.setup();
+    let app = release.app();
+
+    for killed in [false, true] {
+        let mut server = Server::spawn(&release, &app, &[], CREATE_NEW_CONSOLE);
+        assert!(wait_until_held(&app), "no check\n{}", server.log());
+        let composer = child_and_program(&app);
+
+        if killed {
+            server.child.kill().unwrap();
+        } else {
+            server.send("ctrl-c");
+            let status = server.exit_within(DEADLINE);
+            assert_eq!(status.code(), Some(0), "{}", server.log());
+        }
+
+        for process in composer {
+            assert!(process.ends_within(DEADLINE), "killed: {killed}");
+        }
+        fs::remove_file(app.join("held")).unwrap();
+    }
+}
+
+#[test]
+fn ctrl_c_ends_doctor_and_its_composer_check() {
+    let release = Release::new();
+    release.write_waiting_composer();
+    release.setup();
+    let mut started = release
+        .command(Path::new(env!("CARGO_BIN_EXE_ripht")))
+        .arg("doctor")
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let doctor = RunningProcess::open(started.id());
+    assert!(wait_until_held(&release.app()), "no check");
+    let composer = child_and_program(&release.app());
+
+    send_console_event(started.id(), "ctrl-c");
+
+    assert!(doctor.ends_within(DEADLINE), "doctor goes on");
+    for process in composer {
+        assert!(process.ends_within(DEADLINE), "Composer outlived doctor");
+    }
+    assert_eq!(started.wait().unwrap().code(), Some(STATUS_CONTROL_C_EXIT));
+}
+
+#[test]
 fn a_release_s_own_launcher_installs_its_build_on_first_use() {
     let release = Release::new();
     let launcher = release.release().join("bin").join("ripht.exe");
@@ -695,19 +805,9 @@ fn closing_the_console_lets_the_children_of_a_request_finish() {
 /// `stop` returns `false` when this console cannot run the scenario.
 fn assert_children_finish(flags: u32, stop: impl FnOnce(&Server) -> bool) {
     let release = Release::new();
-    let app = release.app();
-    fs::create_dir(app.join("vendor")).unwrap();
-    for (file, contents) in [
-        ("composer.json", "{}"),
-        ("composer.lock", "{}"),
-        ("composer.phar", "[]"),
-        ("vendor/autoload.php", CHILD_WITH_CHILD),
-    ] {
-        fs::write(app.join(file), contents).unwrap();
-    }
+    release.write_child(CHILD_WITH_CHILD);
     release.setup();
-    let options = ["--child-entry", r"TestChild\Entry::main"];
-    let mut server = Server::start_in(&release, &app, &options, flags);
+    let mut server = Server::start_in(&release, &release.app(), &CHILD_ENTRY, flags);
     let held = server.hold("/?child");
 
     if !stop(&server) {
@@ -724,6 +824,57 @@ fn assert_children_finish(flags: u32, stop: impl FnOnce(&Server) -> bool) {
     );
     let status = server.exit_within(DEADLINE);
     assert_eq!(status.code(), Some(0), "{}", server.log());
+}
+
+#[test]
+fn a_php_child_ends_with_a_killed_ripht_run() {
+    let release = Release::new();
+    let app = release.app();
+    release.write_child(CHILD_WITH_PROGRAM);
+    fs::write(
+        app.join("parent.php"),
+        "<?php ripht_process_run(); sleep(60);",
+    )
+    .unwrap();
+    let mut started = release
+        .command(Path::new(env!("CARGO_BIN_EXE_ripht")))
+        .arg("run")
+        .args(CHILD_ENTRY)
+        .arg("parent.php")
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let ripht = RunningProcess::open(started.id());
+    assert!(wait_until_held(&app), "the child never started");
+    let [child, program] = child_and_program(&app);
+
+    ripht.kill();
+    started.wait().unwrap();
+
+    assert!(child.ends_within(DEADLINE), "the child outlived ripht");
+    assert!(
+        !program.ends_within(Duration::from_secs(1)),
+        "what the child started ended with it"
+    );
+}
+
+#[test]
+fn a_killed_server_leaves_nothing_a_request_started() {
+    let release = Release::new();
+    release.write_child(CHILD_WITH_PROGRAM);
+    release.setup();
+    let mut server = Server::start_in(&release, &release.app(), &CHILD_ENTRY, 0);
+    let held = server.hold("/?child");
+    let [child, program] = child_and_program(&server.app);
+
+    server.child.kill().unwrap();
+
+    assert!(child.ends_within(DEADLINE), "the child outlived the server");
+    assert!(
+        program.ends_within(DEADLINE),
+        "what the child started outlived the server"
+    );
+    assert!(held.join().unwrap().is_err());
 }
 
 /// Attaches to the console of the process `RIPHT_TEST_CONSOLE_EVENT` names and
@@ -797,6 +948,92 @@ fn on_a_share(path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Waits until PHP says it holds; `false` when it never does.
+fn wait_until_held(app: &Path) -> bool {
+    let deadline = Instant::now() + DEADLINE;
+    while !app.join("held").is_file() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+/// The processes [`CHILD_WITH_PROGRAM`] names.
+fn child_and_program(app: &Path) -> [RunningProcess; 2] {
+    let pids: [u32; 2] = serde_json::from_slice(&fs::read(app.join("pids")).unwrap()).unwrap();
+    pids.map(RunningProcess::open)
+}
+
+/// A process opened while it ran, so its PID cannot name another one. Killed when
+/// dropped.
+struct RunningProcess(OwnedHandle);
+
+impl RunningProcess {
+    fn open(pid: u32) -> Self {
+        // SAFETY: plain values; the handle is checked before it is owned.
+        let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, pid) };
+        assert!(
+            !process.is_null(),
+            "open process {pid}: {}",
+            std::io::Error::last_os_error()
+        );
+        // SAFETY: `OpenProcess` succeeded, so the handle is open and owned here alone.
+        let process = Self(unsafe { OwnedHandle::from_raw_handle(process) });
+        assert!(!process.ends_within(Duration::ZERO), "{pid} has ended");
+        process
+    }
+
+    fn ends_within(&self, bound: Duration) -> bool {
+        let bound = u32::try_from(bound.as_millis()).unwrap();
+        // SAFETY: the handle is open and allows waiting.
+        unsafe { WaitForSingleObject(self.0.as_raw_handle(), bound) == WAIT_OBJECT_0 }
+    }
+
+    fn kill(&self) {
+        // SAFETY: the handle is open and allows ending the process.
+        unsafe { TerminateProcess(self.0.as_raw_handle(), 1) };
+    }
+}
+
+impl Drop for RunningProcess {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// Sends `event` to the console of `process` through [`close_console_helper`];
+/// `false` when the console has no window to close.
+#[allow(
+    clippy::disallowed_macros,
+    reason = "Test reports a scenario this console cannot run"
+)]
+fn send_console_event(process: u32, event: &str) -> bool {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "close_console_helper", "--nocapture"])
+        .env(SEND_ENV, format!("{process}:{event}"))
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    if output.status.code() == Some(NO_WINDOW_TO_CLOSE) {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI opens closable consoles"
+        );
+        eprintln!("skipped: this console has no window to close; one of Windows Console Host does");
+        return false;
+    }
+    assert!(
+        output.status.success(),
+        "{event}: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
 /// `ripht serve` of the release's application, killed by its exact PID when
 /// dropped while still running; its workers end with it, in their jobs.
 struct Server {
@@ -812,6 +1049,12 @@ impl Server {
     }
 
     fn start_in(release: &Release, app: &Path, options: &[&str], flags: u32) -> Self {
+        let mut server = Self::spawn(release, app, options, flags);
+        server.wait_until_ready();
+        server
+    }
+
+    fn spawn(release: &Release, app: &Path, options: &[&str], flags: u32) -> Self {
         let address = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -836,14 +1079,12 @@ impl Server {
             .stderr(File::create(&log).unwrap())
             .spawn()
             .unwrap();
-        let mut server = Self {
+        Self {
             child,
             address,
             app: app.to_path_buf(),
             log,
-        };
-        server.wait_until_ready();
-        server
+        }
     }
 
     fn wait_until_ready(&mut self) {
@@ -868,15 +1109,11 @@ impl Server {
     fn hold(&self, target: &'static str) -> JoinHandle<Result<String, String>> {
         let address = self.address;
         let held = thread::spawn(move || get(address, target));
-        let deadline = Instant::now() + DEADLINE;
-        while !self.app.join("held").is_file() {
-            assert!(
-                Instant::now() < deadline,
-                "the held request never started\n{}",
-                self.log()
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
+        assert!(
+            wait_until_held(&self.app),
+            "the held request never started\n{}",
+            self.log()
+        );
         held
     }
 
@@ -904,37 +1141,9 @@ impl Server {
         assert_ne!(sent, 0, "Ctrl-Break: {}", std::io::Error::last_os_error());
     }
 
-    /// Sends `event` to the server's console through [`close_console_helper`];
-    /// `false` when the console has no window to close.
-    #[allow(
-        clippy::disallowed_macros,
-        reason = "Test reports a scenario this console cannot run"
-    )]
+    /// [`send_console_event`] to the server.
     fn send(&self, event: &str) -> bool {
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "close_console_helper", "--nocapture"])
-            .env(SEND_ENV, format!("{}:{event}", self.child.id()))
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        if output.status.code() == Some(NO_WINDOW_TO_CLOSE) {
-            assert!(
-                std::env::var_os("CI").is_none(),
-                "CI opens closable consoles"
-            );
-            eprintln!(
-                "skipped: this console has no window to close; one of Windows Console Host does"
-            );
-            return false;
-        }
-        assert!(
-            output.status.success(),
-            "{event}: {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        true
+        send_console_event(self.child.id(), event)
     }
 
     fn exit_within(&mut self, bound: Duration) -> ExitStatus {

@@ -59,7 +59,9 @@ fn status_path_must_be_one_absolute_origin_path() {
 #[test]
 fn each_byte_budget_defaults_to_four_times_its_limit() {
     let bytes = |count| NonZeroUsize::new(count).expect("byte count");
-    let config = HostRouterConfig::new(bytes(8)).response_buffer_limit(bytes(4));
+    let config = HostRouterConfig::new(bytes(1))
+        .request_body_limit(bytes(8))
+        .response_buffer_limit(bytes(4));
     assert_eq!(config.request_body_limits().budget.limit, 32);
     assert_eq!(config.response_budget().limit, 16);
 

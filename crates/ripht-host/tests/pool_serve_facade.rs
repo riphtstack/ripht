@@ -193,6 +193,33 @@ async fn an_unusable_write_timeout_is_refused_before_binding_or_starting_workers
 }
 
 #[tokio::test]
+async fn a_zero_request_body_timeout_is_refused_before_binding_or_starting_workers() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let occupied = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("occupied listener");
+    let builder = || {
+        ServerBuilder::unbound(
+            config(),
+            vec![command(&marker)],
+            init(),
+            resolver(&temp),
+            || TestAdapter,
+            router().request_body_timeout(Duration::ZERO),
+        )
+    };
+    let address = occupied.local_addr().expect("occupied address");
+
+    let server = builder().bind(address).start().await;
+    assert!(matches!(server, Err(ServeError::RequestBodyTimeout)));
+
+    let pool = builder().start_pool().await;
+    assert!(matches!(pool, Err(ServeError::RequestBodyTimeout)));
+    assert!(marker_pids(&marker).is_empty());
+}
+
+#[tokio::test]
 async fn router_transform_panics_before_binding_or_starting_workers() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");

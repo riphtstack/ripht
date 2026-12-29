@@ -23,6 +23,7 @@ use ripht::advanced::build::BuildTreeError;
 use ripht::advanced::build::{
     BuildPublicationStoreError, BuildStoreError, LINK_PLAN_SCHEMA_VERSION,
 };
+use ripht::advanced::execution::php_path;
 use ripht::config::ConfigError;
 
 use crate::Cli;
@@ -48,6 +49,9 @@ fn catalog_message(code: &str) -> Option<&'static str> {
         "config_environment_duplicate" => "An environment setting was supplied twice.",
         "config_front_controller_outside_public" => {
             "The front-controller script (relative to the application root, such as public/index.php) must be inside the public directory."
+        }
+        "config_trusted_proxies_incomplete" => {
+            "Trusted proxies need both their networks and their headers."
         }
         "config_php_ini_not_string" => "Each [php.ini] value in the project settings is a string.",
         "build_file_unavailable" => "A file needed by the PHP build is missing or unreadable.",
@@ -625,7 +629,7 @@ impl Problem {
                 PhpBuildError::Io { path, source } => {
                     problem = Self::io(
                         ProblemCode::Library(code),
-                        format!("Ripht couldn't read '{}'.", path.display()),
+                        format!("Ripht couldn't read '{}'.", php_path(path).display()),
                         source,
                     );
                 }
@@ -668,7 +672,7 @@ impl Problem {
             CliProblemCode::BuildNotFound,
             format!(
                 "PHP build '{name}'{origin} is not installed in '{}'.",
-                store.display()
+                php_path(store).display()
             ),
         )
     }
@@ -761,11 +765,14 @@ impl Problem {
                 "Ripht can't finish an interrupted change to your PHP builds.",
             )
             .external(Source::Ripht, reason)
-            .next(["rm", "-r", &path.to_string_lossy()]),
+            .next(["rm", "-r", &php_path(path).to_string_lossy()]),
             BuildStoreError::Storage(BuildPublicationStoreError::Io { path, source, .. }) => {
                 Self::io(
                     ProblemCode::Library(code),
-                    format!("Ripht could not read or change '{}'.", path.display()),
+                    format!(
+                        "Ripht could not read or change '{}'.",
+                        php_path(path).display()
+                    ),
                     source,
                 )
             }
@@ -904,12 +911,16 @@ fn config_problem(error: &ConfigError, mut problem: Problem) -> Problem {
         reason: io::ErrorKind::NotFound,
     } = error
     {
-        problem.what = format!("The settings file '{}' does not exist.", file.display()).into();
+        problem.what = format!(
+            "The settings file '{}' does not exist.",
+            php_path(file).display()
+        )
+        .into();
         problem.debug_detail = None;
         return problem;
     }
     if let ConfigError::ReadFile { file, reason } = error {
-        problem.what = format!("Ripht couldn't read '{}'.", file.display()).into();
+        problem.what = format!("Ripht couldn't read '{}'.", php_path(file).display()).into();
         problem.source = Source::Os;
         problem.detail = Some(reason.to_string());
         return problem;

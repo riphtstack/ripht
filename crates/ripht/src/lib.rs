@@ -362,7 +362,8 @@ pub mod config {
 
     pub use ripht_app::{
         ConfigBuilder, ConfigDirectory, ConfigError, ConfigKey, ConfigOrigin, ConfigOverrides,
-        ConfigSource, ConfigSourceSite, PhpSelection, SourceLocation, parse_duration,
+        ConfigSource, ConfigSourceSite, PhpSelection, ServeLimits, SourceLocation, parse_duration,
+        parse_network, parse_size,
     };
 }
 
@@ -461,8 +462,9 @@ mod process_env;
 
 #[cfg(feature = "serve")]
 pub use ripht_host::{
-    Acceptor, Connection, HeldStreams, HeldStreamsError, PhpPool, ProcessModel, RollError,
-    RollOutcome, RollRequest, StreamError, StreamHub, StreamMessage, TraceSample,
+    Acceptor, Connection, ForwardedHeader, HeldStreams, HeldStreamsError, PhpPool, ProcessModel,
+    ProxyNetwork, ProxyNetworkError, RollError, RollOutcome, RollRequest, StreamError, StreamHub,
+    StreamMessage, TraceSample, TrustedProxies,
 };
 #[cfg(feature = "serve")]
 pub use serve::{
@@ -553,7 +555,7 @@ pub mod runtime {
 /// (`ApplicationBundle`, `ApplicationBundleBuilder`, `ApplicationManifest`).
 ///
 /// Application bundles package a PHP project's file tree and are separate from
-/// `ripht::PhpBuild`, which represents a validated PHP runtime build.
+/// `ripht::PhpBuild`, which represents a validated PHP build.
 #[cfg(feature = "build")]
 pub mod build {
     pub use crate::embedded::{AppEmbedder, EmbedError, embed_app};
@@ -911,18 +913,18 @@ pub mod advanced {
             run_development_worker_in,
         };
         pub use ripht_host::ListenerSource;
+        pub use ripht_host::ServeError as HostServeError;
         pub use ripht_host::{
             AdmissionError, ConnectionMetadata, DynamicRequest, FactChannelError,
-            FactPublishOutcome, FactPublisher, ForwardedHeader, FrameBytes, HOST_FACT_CAPACITY,
-            HiddenFiles, HostRouterConfig, HostRouterConfigError, HostRuntime, MAX_FACT_CAPACITY,
-            MountPrefix, MountPrefixError, PhpPlan, PhpRequestPayload, PhpResponseEvent,
-            PoolBuildError, PoolConfig, PoolConfigBuilder, PoolConfigError, PoolError,
-            PrecompressedEncoding, ProxyNetwork, ProxyNetworkError, PublicRoot,
-            RequestProjectionError, ResolverBuildError, ResolverConfig, RouteMount,
+            FactPublishOutcome, FactPublisher, FrameBytes, HOST_FACT_CAPACITY, HiddenFiles,
+            HostRouterConfig, HostRouterConfigError, HostRuntime, MAX_FACT_CAPACITY, MountPrefix,
+            MountPrefixError, PhpPlan, PhpRequestPayload, PhpResponseEvent, PoolBuildError,
+            PoolConfig, PoolConfigBuilder, PoolConfigError, PoolError, PrecompressedEncoding,
+            PublicRoot, RequestProjectionError, ResolverBuildError, ResolverConfig, RouteMount,
             RouteMountError, RuntimeAdapter, ScriptPath, ServeMode, ServePlan, ServeRequest,
             ServeResolver, ServerBuilder, ServerListener, SharedHostRuntime, ShutdownError,
-            StaticFileError, StaticPlan, StatusBody, SymlinkPolicy, TimeoutPhase, TrustedProxies,
-            TryFile, WorkerControlAction, WorkerCount, WorkerMemoryPolicy, WorkerMemoryPolicyError,
+            StaticFileError, StaticPlan, StatusBody, SymlinkPolicy, TimeoutPhase, TryFile,
+            WorkerControlAction, WorkerCount, WorkerMemoryPolicy, WorkerMemoryPolicyError,
             WorkerProtocolError, WorkerRequestControl, fact_channel, host_router, project_request,
             serve_router, static_response,
         };

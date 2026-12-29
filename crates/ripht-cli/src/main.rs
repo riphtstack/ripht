@@ -38,13 +38,15 @@
 use std::error::Error;
 use std::ffi::OsString;
 use std::io::{self, Write};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use clap::builder::{OsStringValueParser, TypedValueParser};
+use clap::builder::{OsStringValueParser, PossibleValuesParser, TypedValueParser};
 use clap::error::ErrorKind;
 use clap::{Arg, Args, Parser, Subcommand, ValueEnum};
+use ripht::ForwardedHeader;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use ripht::advanced::extension::exit_by_signal;
 use ripht::advanced::extension::{ChildBoot, EngineProcess, FingerprintSecret};
@@ -127,7 +129,7 @@ enum CommandKind {
     /// Run PHP code or a PHP script.
     Run(run::RunArgs),
     /// Serve a PHP application.
-    Serve(ServeArgs),
+    Serve(Box<ServeArgs>),
     /// Show or select the PHP build for this project.
     Use(build_args::UseArgs),
     /// List installed PHP builds.
@@ -206,6 +208,13 @@ enum CommandKind {
     Doctor(DoctorArgs),
 }
 
+const FORWARDED_HEADERS: [ForwardedHeader; 4] = [
+    ForwardedHeader::For,
+    ForwardedHeader::Host,
+    ForwardedHeader::Proto,
+    ForwardedHeader::Port,
+];
+
 #[derive(Debug, Args)]
 #[command(
     after_help = "Trace precedence: any --trace flags replace the resolved lower-precedence include list, and any --trace-exclude flags replace the resolved lower-precedence exclude list. Omitting either flag preserves that list. Use include = [] or exclude = [] in ripht.toml or [] in RIPHT_SERVE_TRACE_INCLUDE or RIPHT_SERVE_TRACE_EXCLUDE to clear a list."
@@ -229,9 +238,41 @@ struct ServeArgs {
     /// Number of PHP worker processes.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     workers: Option<u32>,
-    /// Close connections stalled on writes for this duration (for example, 30s).
-    #[arg(long, value_name = "DURATION", value_parser = write_timeout)]
+    /// Close a client connection without an active request after this duration (default: 75s).
+    #[arg(long, value_name = "DURATION", value_parser = duration, hide_short_help = true)]
+    connection_idle_timeout: Option<Duration>,
+    /// Close a client connection that reads no response bytes for this duration (default: 60s).
+    #[arg(long, value_name = "DURATION", value_parser = duration)]
     write_timeout: Option<Duration>,
+    /// Client connections open at once (default: 1024).
+    #[arg(long, value_name = "COUNT")]
+    max_connections: Option<NonZeroUsize>,
+    /// Largest request body (default: 128M).
+    #[arg(long, value_name = "SIZE", value_parser = size)]
+    request_body_limit: Option<NonZeroUsize>,
+    /// Bytes all request bodies share while they arrive (default: four times the limit).
+    #[arg(long, value_name = "SIZE", value_parser = size, hide_short_help = true)]
+    request_body_budget: Option<NonZeroUsize>,
+    /// Stop reading a request body that sends nothing for this duration (default: 60s).
+    #[arg(long, value_name = "DURATION", value_parser = duration, hide_short_help = true)]
+    request_body_timeout: Option<Duration>,
+    /// Largest buffered response (default: 128M).
+    #[arg(long, value_name = "SIZE", value_parser = size, hide_short_help = true)]
+    response_buffer_limit: Option<NonZeroUsize>,
+    /// Bytes all buffered responses share (default: four times the limit).
+    #[arg(long, value_name = "SIZE", value_parser = size, hide_short_help = true)]
+    response_buffer_budget: Option<NonZeroUsize>,
+    /// Address or network of a reverse proxy whose forwarded headers are trusted; repeat for more.
+    #[arg(long = "trusted-proxy", value_name = "NETWORK", value_parser = network)]
+    trusted_proxy: Vec<String>,
+    /// Header that a trusted proxy sets; repeat for more.
+    #[arg(
+        long = "trusted-proxy-header",
+        value_name = "NAME",
+        ignore_case = true,
+        value_parser = PossibleValuesParser::new(FORWARDED_HEADERS.map(ForwardedHeader::name))
+    )]
+    trusted_proxy_header: Vec<String>,
     /// Static method called in PHP child processes (for example, App\Task::run).
     #[arg(long, value_name = "CLASS::METHOD", value_parser = child_entry)]
     child_entry: Option<String>,
@@ -286,10 +327,23 @@ fn php_ini_define(define: &str) -> Result<(String, String), String> {
     Ok((name.to_owned(), value.to_owned()))
 }
 
-fn write_timeout(value: &str) -> Result<Duration, String> {
+fn duration(value: &str) -> Result<Duration, String> {
     ripht::config::parse_duration(value)
         .filter(|duration| !duration.is_zero())
-        .ok_or_else(|| "a whole number of ms, s, m or h above zero, such as 30s".to_owned())
+        .ok_or_else(|| "a whole number above zero with ms, s, m, or h, such as 30s".to_owned())
+}
+
+fn size(value: &str) -> Result<NonZeroUsize, String> {
+    ripht::config::parse_size(value).ok_or_else(|| {
+        "a whole number of bytes above zero, or with K, M, or G, such as 128M".to_owned()
+    })
+}
+
+fn network(value: &str) -> Result<String, String> {
+    match ripht::config::parse_network(value) {
+        Some(_) => Ok(value.to_owned()),
+        None => Err("an IP address or network, such as 10.0.0.0/8".to_owned()),
+    }
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -421,7 +475,7 @@ impl Error for JsonAlreadyRendered {}
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().collect();
     if !ripht::advanced::serve::worker::is_worker_process()
-        && std::env::var_os("RIPHT_CHILD_PROCESS").is_none_or(|value| value != "1")
+        && !problem::is_env_enabled("RIPHT_CHILD_PROCESS")
         && arguments
             .first()
             .is_some_and(|argv0| !run::is_php_name(argv0))
@@ -439,7 +493,7 @@ fn main() -> ExitCode {
         Err(problem) => return preflight_failed(&arguments, *problem),
     };
     if !ripht::advanced::serve::worker::is_worker_process()
-        && std::env::var_os("RIPHT_CHILD_PROCESS").is_none_or(|value| value != "1")
+        && !problem::is_env_enabled("RIPHT_CHILD_PROCESS")
     {
         if let Some(arguments) = spc::arguments(&arguments) {
             return exit_code(spc::execute(arguments).map_err(|problem| problem as Box<dyn Error>));
@@ -694,7 +748,11 @@ impl std::fmt::Display for PhpDiagnostic {
     }
 }
 
-impl Error for PhpDiagnostic {}
+impl Error for PhpDiagnostic {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.0.source()
+    }
+}
 
 fn php_diagnostic(error: Box<dyn Error>) -> Box<dyn Error> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -747,7 +805,7 @@ fn run(cli: Cli, context: CommandContext<'_>) -> Result<ExitCode, Box<dyn Error>
         CommandKind::Run(args) => {
             run::execute(args, context.process, context.php_binary()).map_err(php_diagnostic)
         }
-        CommandKind::Serve(args) => host::serve::run(args, config_file, extensions, context.build),
+        CommandKind::Serve(args) => host::serve::run(*args, config_file, extensions, context.build),
         CommandKind::Use(args) => build_commands::select(args, config_file),
         CommandKind::Builds(args) => {
             build_commands::execute(CommandName::Builds, args.options, config_file, |session| {
@@ -791,7 +849,7 @@ fn run(cli: Cli, context: CommandContext<'_>) -> Result<ExitCode, Box<dyn Error>
     match cli.command {
         CommandKind::Run(args) => run::execute(args, context.process, None).map_err(php_diagnostic),
         CommandKind::Serve(args) => host::serve::run(
-            args,
+            *args,
             cli.config.as_deref(),
             context.process.registered(),
             context.build,
@@ -950,6 +1008,32 @@ mod tests {
     use clap::CommandFactory;
 
     use super::*;
+
+    #[test]
+    fn a_php_error_keeps_only_the_cause_its_text_leaves_out() {
+        #[derive(Debug)]
+        struct Unreadable(io::Error);
+
+        impl std::fmt::Display for Unreadable {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("php.ini cannot be read")
+            }
+        }
+
+        impl Error for Unreadable {
+            fn source(&self) -> Option<&(dyn Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+
+        let error = php_diagnostic(Box::new(Unreadable(io::Error::other("the disk is full"))));
+
+        assert_eq!(error.to_string(), "php.ini cannot be read");
+        assert_eq!(
+            error.source().map(ToString::to_string).as_deref(),
+            Some("the disk is full")
+        );
+    }
 
     #[test]
     fn json_flags_are_local_to_their_leaf_commands() {

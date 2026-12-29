@@ -80,8 +80,8 @@ mod private_php_worker {
     impl std::error::Error for BootstrapError {
         fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
             match self {
-                Self::RuntimeIdentity(error) => Some(error),
-                Self::EngineStartup(error) => Some(error),
+                Self::RuntimeIdentity(error) => error.source(),
+                Self::EngineStartup(error) => error.source(),
             }
         }
     }

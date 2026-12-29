@@ -298,8 +298,8 @@ where
         self
     }
 
-    /// Closes a client connection that takes no bytes of its answers for
-    /// `timeout` (default: 60 seconds).
+    /// Closes a client connection that reads no response bytes for `timeout`
+    /// (default: 60 seconds).
     ///
     /// Frees the sockets and [`HeldStreams`](crate::HeldStreams) slots of
     /// clients that stop reading without closing TCP. Every completed write
@@ -575,6 +575,9 @@ where
     A::Response: Send + 'static,
 {
     fn prepare_router(&mut self) -> Result<Option<(Router, LatePhp)>, ServeError> {
+        if self.router.request_body_timeout.is_zero() {
+            return Err(ServeError::RequestBodyTimeout);
+        }
         ensure_valid_mounts(&self.mounts, self.router.status_path())
             .map_err(ServeError::RouteMount)?;
 
@@ -870,6 +873,8 @@ pub enum ServeError {
     WriteTimeout(Duration),
     /// The connection idle timeout is zero or too long for the timer.
     ConnectionIdleTimeout(Duration),
+    /// The request body timeout is zero.
+    RequestBodyTimeout,
 }
 
 impl fmt::Display for ServeError {
@@ -897,6 +902,9 @@ impl fmt::Display for ServeError {
                 formatter,
                 "connection idle timeout {timeout:?} must be greater than zero and short enough for the timer"
             ),
+            Self::RequestBodyTimeout => {
+                formatter.write_str("request body timeout must be greater than zero")
+            }
         }
     }
 }
@@ -904,15 +912,16 @@ impl fmt::Display for ServeError {
 impl Error for ServeError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::RouteMount(error) => Some(error),
-            Self::Bind { source, .. } | Self::ProvidedListener(source) => Some(source),
-            Self::Runtime(error) => Some(error),
-            Self::Cleanup { operation, .. } => Some(operation),
-            Self::ListenerTask(error) => Some(error),
+            Self::RouteMount(error) => error.source(),
+            Self::Bind { source, .. } | Self::ProvidedListener(source) => source.source(),
+            Self::Runtime(error) => error.source(),
+            Self::Cleanup { operation, .. } => operation.source(),
+            Self::ListenerTask(error) => error.source(),
             Self::RouterTransform { .. }
             | Self::ListenerStopped
             | Self::WriteTimeout(_)
-            | Self::ConnectionIdleTimeout(_) => None,
+            | Self::ConnectionIdleTimeout(_)
+            | Self::RequestBodyTimeout => None,
         }
     }
 }
@@ -925,6 +934,35 @@ mod tests {
 
     use super::*;
     use crate::host::{Drain, MaintenanceWake};
+
+    #[tokio::test]
+    async fn a_serve_error_prints_its_cause_once() {
+        let full = || std::io::Error::other("the disk is full");
+        let bind = || ServeError::Bind {
+            address: ([127, 0, 0, 1], 80).into(),
+            source: full(),
+        };
+        let nesting = RouteMountError::Nesting {
+            prefix: crate::MountPrefix::new("/api").expect("a prefix"),
+            message: "the disk is full".to_owned(),
+        };
+        let task = tokio::spawn(async { panic!("the disk is full") });
+
+        for error in [
+            ServeError::RouteMount(nesting),
+            bind(),
+            ServeError::ProvidedListener(full()),
+            ServeError::Runtime(RuntimeError::Io(full())),
+            ServeError::Cleanup {
+                operation: Box::new(bind()),
+                cleanup: RuntimeError::UnexpectedEof,
+            },
+            ServeError::ListenerTask(task.await.expect_err("the task panicked")),
+        ] {
+            assert!(error.to_string().contains("the disk is full"), "{error}");
+            assert!(error.source().is_none(), "{error}");
+        }
+    }
 
     #[tokio::test]
     async fn listener_authority_aborts_and_observes_completion() {

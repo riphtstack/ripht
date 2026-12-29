@@ -18,7 +18,7 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::{Id, JoinError, JoinSet};
@@ -32,10 +32,14 @@ mod activity;
 mod open_files;
 mod write_deadline;
 
-use activity::{Activity, AnswerBody, Next, OpenRequest};
-use write_deadline::{WriteDeadline, log_write_timeout};
+use activity::{Activity, AnswerBody, LAST_BYTES, Next, OpenRequest};
+use write_deadline::{Returned, WriteDeadline, log_write_timeout};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long the server reads on from an HTTP/2 client before it closes the
+/// socket.
+const LINGER: Duration = Duration::from_secs(30);
 
 /// How long to wait for a place or a file before looking again for a
 /// connection to close.
@@ -106,6 +110,7 @@ pub(crate) async fn serve_connections(
         router: router.with_state(()),
         acceptor,
         limits,
+        lingering: Semaphore::new(limits.max_connections),
     });
     let mut stop = pin!(stop);
 
@@ -284,6 +289,9 @@ struct ConnectionService {
     router: Router,
     acceptor: Option<TransportAcceptor>,
     limits: ConnectionLimits,
+    /// Lets as many connections linger as may be open. One that lingers holds its
+    /// socket but no place.
+    lingering: Semaphore,
 }
 
 impl ConnectionService {
@@ -328,7 +336,7 @@ impl ConnectionService {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let peer = connection.remote_addr();
-        let stream = WriteDeadline::new(
+        let (stream, mut returned) = WriteDeadline::new(
             stream,
             self.limits.write_timeout,
             peer,
@@ -345,31 +353,42 @@ impl ConnectionService {
         // A WebSocket over HTTP/2 needs it.
         builder.http2().enable_connect_protocol();
 
-        let mut http = pin!(builder.serve_connection_with_upgrades(TokioIo::new(stream), service));
-        let mut look = pin!(tokio::time::sleep_until(Instant::now()));
+        {
+            let mut http =
+                pin!(builder.serve_connection_with_upgrades(TokioIo::new(stream), service));
+            let mut look = pin!(tokio::time::sleep_until(Instant::now()));
 
-        loop {
-            tokio::select! {
-                biased;
-                ended = http.as_mut() => {
-                    if let Err(error) = ended {
-                        tracing::debug!(%peer, %error, "connection ended with an error");
+            loop {
+                tokio::select! {
+                    biased;
+                    ended = http.as_mut() => {
+                        if let Err(error) = ended {
+                            tracing::debug!(%peer, %error, "connection ended with an error");
+                        }
+                        break;
                     }
-                    return;
+                    () = activity.closing() => {}
+                    () = look.as_mut() => {}
                 }
-                () = activity.closing() => {}
-                () = look.as_mut() => {}
-            }
 
-            match activity.next(&self.limits) {
-                Next::Wait(until) => look.as_mut().reset(until),
-                Next::Finish(until) => {
-                    http.as_mut().graceful_shutdown();
-                    look.as_mut().reset(until);
+                match activity.next(&self.limits) {
+                    Next::Wait(until) => look.as_mut().reset(until),
+                    Next::Finish(until) => {
+                        http.as_mut().graceful_shutdown();
+                        look.as_mut().reset(until);
+                    }
+                    Next::End => break,
+                    Next::Stalled => return log_write_timeout(peer),
                 }
-                Next::End => return,
-                Next::Stalled => return log_write_timeout(peer),
             }
+        }
+
+        if let Some(answered_at) = activity.http2_answered_at()
+            && let Ok(returned) = returned.try_recv()
+            && let Ok(_lingering) = self.lingering.try_acquire()
+        {
+            activity.close();
+            linger(returned, answered_at).await;
         }
     }
 
@@ -398,6 +417,31 @@ impl ConnectionService {
             Ok(response.map(|body| AnswerBody::new(body, open)))
         }
     }
+}
+
+/// Reads on for [`LINGER`], or until the client closes the connection or has
+/// been silent for [`LAST_BYTES`] since its last answer ended at `answered_at`.
+///
+/// A client sends HTTP/2 frames while it reads. A closed socket answers them with
+/// a reset, and the system drops what it has not sent of the last answer.
+async fn linger<S>(returned: Returned<S>, answered_at: Instant)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut stream = returned.stream;
+    let mut heard_at = returned.heard_at.max(answered_at);
+    let mut discarded = vec![0; 4096];
+
+    let _ = tokio::time::timeout(LINGER, async {
+        let _ = stream.shutdown().await;
+
+        while let Ok(Ok(1..)) =
+            tokio::time::timeout_at(heard_at + LAST_BYTES, stream.read(&mut discarded)).await
+        {
+            heard_at = Instant::now();
+        }
+    })
+    .await;
 }
 
 fn is_event_stream(headers: &HeaderMap) -> bool {
@@ -431,6 +475,7 @@ mod tests {
                 max_connections: 1,
                 ..ConnectionLimits::default()
             },
+            lingering: Semaphore::new(1),
         })
     }
 
@@ -445,6 +490,62 @@ mod tests {
 
         tokio::time::sleep(EPISODE * 2).await;
         assert!(connections.full.begins(), "another one");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_lingers_while_its_client_may_still_read() {
+        const SECOND: Duration = Duration::from_secs(1);
+
+        /// What the client does once the connection has ended.
+        #[derive(Clone, Copy, Debug)]
+        enum Client {
+            Silent,
+            SendsEverySecond,
+            Closes,
+        }
+
+        for (client, answered, lingers) in [
+            (Client::Silent, SECOND, LAST_BYTES - SECOND),
+            (Client::Silent, LAST_BYTES * 2, Duration::ZERO),
+            (Client::SendsEverySecond, SECOND, LINGER),
+            (Client::Closes, SECOND, Duration::ZERO),
+        ] {
+            let connected_at = Instant::now();
+            let (stream, mut other) = tokio::io::duplex(64);
+
+            tokio::time::advance(answered + SECOND).await;
+
+            let returned = Returned {
+                stream,
+                heard_at: connected_at,
+            };
+            let ended_at = Instant::now();
+            let acts = async {
+                match client {
+                    Client::Silent => std::future::pending().await,
+                    Client::SendsEverySecond => loop {
+                        tokio::time::sleep(SECOND).await;
+                        let _ = other.write_all(b"frame").await;
+                    },
+                    Client::Closes => {
+                        drop(other);
+                        std::future::pending().await
+                    }
+                }
+            };
+
+            tokio::select! {
+                () = linger(returned, connected_at + SECOND) => {}
+                () = acts => {}
+            }
+
+            let lingered = ended_at.elapsed();
+
+            assert!(
+                (lingers..=lingers + Duration::from_millis(1)).contains(&lingered),
+                "{client:?} {answered:?} after its answer: {lingered:?}"
+            );
+        }
     }
 
     #[cfg(unix)]

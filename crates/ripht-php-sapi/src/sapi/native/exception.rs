@@ -215,6 +215,8 @@ impl PhpException {
     }
 
     /// Returns the [`NativeError`] this exception was converted from, if any.
+    /// [`source`](std::error::Error::source) returns it only when the text
+    /// leaves out the type or the number of arguments PHP passed.
     pub fn native_error(&self) -> Option<&NativeError> {
         self.source.as_ref()
     }
@@ -402,8 +404,63 @@ impl fmt::Display for PhpException {
 
 impl std::error::Error for PhpException {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.source
-            .as_ref()
-            .map(|error| error as &(dyn std::error::Error + 'static))
+        match &self.source {
+            // PHP's message for these leaves out what the caller passed.
+            Some(
+                error @ (NativeError::TypeMismatch { .. }
+                | NativeError::ArgumentCountMismatch { .. }),
+            ) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use super::*;
+
+    #[test]
+    fn a_native_error_is_in_the_text_or_the_source() {
+        for error in [
+            NativeError::MissingArgument { index: 2 },
+            NativeError::ValueTypeMismatch {
+                expected: "int",
+                actual: "string",
+            },
+            NativeError::InvalidUtf8,
+            NativeError::UnsupportedType { actual: "resource" },
+            NativeError::RecursionLimit,
+        ] {
+            let exception = PhpException::from(error);
+
+            assert!(exception.source().is_none(), "{exception}");
+        }
+
+        for error in [
+            NativeError::ArgumentCountMismatch {
+                expected: 2,
+                actual: 1,
+            },
+            NativeError::TypeMismatch {
+                index: 1,
+                expected: "int",
+                actual: "string",
+            },
+        ] {
+            let passed = error.to_string();
+            let exception = PhpException::from(error);
+
+            let source = exception
+                .source()
+                .expect("what PHP passed");
+            assert_eq!(source.to_string(), passed);
+            assert!(
+                exception
+                    .native_error()
+                    .is_some()
+            );
+        }
     }
 }

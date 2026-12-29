@@ -91,7 +91,7 @@ impl WorkerDescendants {
         for error in topology.signal_all(ProcessSignal::Kill) {
             tracing::warn!(
                 target: "ripht::worker",
-                event = "worker.process_left",
+                event = "worker.process_left_running",
                 pid = topology.root().pid().get(),
                 process_pid = error.identity().pid().get(),
                 "a process the worker started is still running: {error}",
@@ -1375,7 +1375,7 @@ mod macos_tests {
             [
                 "WARN ripht::worker a process the worker started is still running: could not send Kill \
                  to process 1@0: could not inspect process: Operation not permitted (os error 1) \
-                 event=worker.process_left pid=1 process_pid=1"
+                 event=worker.process_left_running pid=1 process_pid=1"
             ]
         );
     }

@@ -28,6 +28,7 @@ http = [
     "dep:axum",
     "dep:cap-fs-ext",
     "dep:cap-std",
+    "dep:dunce",
     "dep:http",
     "dep:http-body",
     "dep:http-body-util",
@@ -51,6 +52,7 @@ watch = ["dep:notify"]
 axum = { workspace = true, features = ["http2"], optional = true }
 cap-fs-ext = { workspace = true, optional = true }
 cap-std = { workspace = true, optional = true }
+dunce = { workspace = true, optional = true }
 getrandom.workspace = true
 http-body = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
@@ -171,6 +173,11 @@ required-features = ["php-build"]
 [[test]]
 name = "connections"
 path = "tests/connections.rs"
+required-features = ["http"]
+
+[[test]]
+name = "error_causes"
+path = "tests/error_causes.rs"
 required-features = ["http"]
 
 [[test]]
