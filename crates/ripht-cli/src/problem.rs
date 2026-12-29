@@ -24,7 +24,7 @@ use ripht::advanced::build::{
     BuildPublicationStoreError, BuildStoreError, LINK_PLAN_SCHEMA_VERSION,
 };
 use ripht::advanced::execution::php_path;
-use ripht::config::ConfigError;
+use ripht::config::{ConfigError, ConfigKey, ConfigSource};
 
 use crate::Cli;
 
@@ -919,6 +919,18 @@ fn config_problem(error: &ConfigError, mut problem: Problem) -> Problem {
         problem.debug_detail = None;
         return problem;
     }
+    if let ConfigError::TrustedProxiesIncomplete { set, site, .. } = error
+        && site.source == ConfigSource::Cli
+    {
+        problem.what = if *set == ConfigKey::TrustedProxyNetworks {
+            "`--trusted-proxy` needs `--trusted-proxy-header`: name the headers your proxy sets, such as `x-forwarded-for`."
+        } else {
+            "`--trusted-proxy-header` needs `--trusted-proxy`: name your proxy's address or network, such as 10.0.0.0/8."
+        }
+        .into();
+        problem.debug_detail = None;
+        return problem;
+    }
     if let ConfigError::ReadFile { file, reason } = error {
         problem.what = format!("Ripht couldn't read '{}'.", php_path(file).display()).into();
         problem.source = Source::Os;
@@ -956,6 +968,7 @@ pub(crate) fn is_json_requested(arguments: &[OsString]) -> bool {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+    use ripht::config::{ConfigBuilder, ConfigOverrides};
 
     use super::*;
 
@@ -981,6 +994,43 @@ mod tests {
         assert_eq!(
             classified.message(),
             "The environment variable RIPHT_SERVE_WORKERS is set more than once."
+        );
+    }
+
+    #[test]
+    fn half_of_the_trusted_proxy_settings_names_the_other_half() {
+        let app = tempfile::tempdir().unwrap();
+        let refused = |overrides, toml: &str| {
+            std::fs::write(app.path().join("ripht.toml"), toml).unwrap();
+            let error = ConfigBuilder::new(app.path(), app.path().to_path_buf())
+                .cli(overrides)
+                .build()
+                .unwrap_err();
+            Problem::from_library(&error).unwrap().log_message()
+        };
+
+        let mut networks = ConfigOverrides::default();
+        networks.trusted_proxy_networks = Some(vec!["10.0.0.0/8".to_owned()]);
+        assert_eq!(
+            refused(networks, ""),
+            "`--trusted-proxy` needs `--trusted-proxy-header`: name the headers your proxy sets, such as `x-forwarded-for`."
+        );
+
+        let mut headers = ConfigOverrides::default();
+        headers.trusted_proxy_headers = Some(vec!["x-forwarded-for".to_owned()]);
+        assert_eq!(
+            refused(headers, ""),
+            "`--trusted-proxy-header` needs `--trusted-proxy`: name your proxy's address or network, such as 10.0.0.0/8."
+        );
+
+        let written = refused(
+            ConfigOverrides::default(),
+            "[serve.trusted_proxies]\nnetworks = [\"10.0.0.0/8\"]\n",
+        );
+        assert!(
+            written.starts_with("[serve.trusted_proxies] networks from ")
+                && written.ends_with("does nothing without [serve.trusted_proxies] headers."),
+            "{written}"
         );
     }
 
