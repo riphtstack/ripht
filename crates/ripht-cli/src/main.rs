@@ -131,9 +131,10 @@ enum CommandKind {
     Run(run::RunArgs),
     /// Run bundled Composer using the selected PHP build.
     ///
-    /// Run ripht composer list for Composer's commands.
+    /// Run ripht composer list for Composer's commands. On Windows, Composer runs on the PHP
+    /// inside ripht.exe.
     #[cfg(feature = "composer")]
-    #[command(override_usage = "ripht composer [ARGS]...")]
+    #[command(override_usage = "ripht [--config <PATH>] composer [ARGS]...")]
     Composer,
     /// Serve a PHP application.
     Serve(Box<ServeArgs>),

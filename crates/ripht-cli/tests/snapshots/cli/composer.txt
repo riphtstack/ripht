@@ -1,8 +1,8 @@
 Run bundled Composer using the selected PHP build.
 
-Run ripht composer list for Composer's commands.
+Run ripht composer list for Composer's commands. On Windows, Composer runs on the PHP inside ripht.exe.
 
-Usage: ripht composer [ARGS]...
+Usage: ripht [--config <PATH>] composer [ARGS]...
 
 Options:
       --config <PATH>
