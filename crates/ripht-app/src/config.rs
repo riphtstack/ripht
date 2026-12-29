@@ -61,9 +61,9 @@ pub enum ConfigKey {
     /// without an active request before the server closes it (default: `75s`, env
     /// override: `RIPHT_SERVE_CONNECTION_IDLE_TIMEOUT`).
     ConnectionIdleTimeout,
-    /// `[serve] write_timeout` — how long a client connection may take no bytes
-    /// of its responses before the server closes it (default: `60s`, env
-    /// override: `RIPHT_SERVE_WRITE_TIMEOUT`).
+    /// `[serve] write_timeout` — how long a client connection may read no response
+    /// bytes before the server closes it (default: `60s`, env override:
+    /// `RIPHT_SERVE_WRITE_TIMEOUT`).
     WriteTimeout,
     /// `[serve] max_connections` — client connections open at once (default:
     /// `1024`, plus one for each held stream the server allows; env override:
@@ -87,7 +87,7 @@ pub enum ConfigKey {
     /// `RIPHT_SERVE_RESPONSE_BUFFER_BUDGET`).
     ResponseBufferBudget,
     /// `[serve.trusted_proxies] networks` — addresses and networks of the reverse
-    /// proxies whose headers count (default: none, env override:
+    /// proxies whose forwarded headers are trusted (default: none, env override:
     /// `RIPHT_SERVE_TRUSTED_PROXIES_NETWORKS` as a JSON string array).
     TrustedProxyNetworks,
     /// `[serve.trusted_proxies] headers` — `X-Forwarded-*` headers those proxies
@@ -271,8 +271,8 @@ pub struct ServeLimits {
     /// How long a client connection may go without an active request. `None`: 75
     /// seconds.
     pub connection_idle_timeout: Option<Duration>,
-    /// How long a client connection may take no bytes of its responses. `None`:
-    /// 60 seconds.
+    /// How long a client connection may read no response bytes. `None`: 60
+    /// seconds.
     pub write_timeout: Option<Duration>,
     /// Client connections open at once. `None`: 1,024, plus one for each held
     /// stream the server allows.
@@ -667,13 +667,13 @@ impl ConfigKey {
                 r#"a list of names in quotes, such as ["strlen"]"#
             }
             Self::ConnectionIdleTimeout | Self::WriteTimeout | Self::RequestBodyTimeout => {
-                r#"a positive whole number with ms, s, m, or h, such as "30s""#
+                r#"a whole number above zero with ms, s, m, or h, such as "30s""#
             }
             Self::RequestBodyLimit
             | Self::RequestBodyBudget
             | Self::ResponseBufferLimit
             | Self::ResponseBufferBudget => {
-                r#"a whole number of bytes above zero, or of K, M or G, such as "128M""#
+                r#"a whole number of bytes above zero, or with K, M, or G, such as "128M""#
             }
             Self::TrustedProxyNetworks => {
                 r#"a list of networks and IP addresses in quotes, such as ["10.0.0.0/8", "::1"]"#
@@ -753,7 +753,7 @@ pub enum ConfigDirectory {
 /// | `[serve] address` | `127.0.0.1:8747` | `RIPHT_SERVE_ADDRESS` | IP address and port to listen on; `localhost` is `127.0.0.1` |
 /// | `[serve] workers` | `1` | `RIPHT_SERVE_WORKERS` | Number of PHP workers (must be >= 1) |
 /// | `[serve] connection_idle_timeout` | `75s` | `RIPHT_SERVE_CONNECTION_IDLE_TIMEOUT` | Closes a client connection that has no active request for this duration |
-/// | `[serve] write_timeout` | `60s` | `RIPHT_SERVE_WRITE_TIMEOUT` | Closes a client connection that takes no bytes of its responses for this duration |
+/// | `[serve] write_timeout` | `60s` | `RIPHT_SERVE_WRITE_TIMEOUT` | Closes a client connection that reads no response bytes for this duration |
 /// | `[serve] max_connections` | `1024`, plus one for each held stream the server allows | `RIPHT_SERVE_MAX_CONNECTIONS` | Client connections open at once |
 /// | `[serve] request_body_limit` | `128M` | `RIPHT_SERVE_REQUEST_BODY_LIMIT` | Largest request body |
 /// | `[serve] request_body_budget` | four times the limit | `RIPHT_SERVE_REQUEST_BODY_BUDGET` | Bytes all request bodies share |
@@ -762,7 +762,7 @@ pub enum ConfigDirectory {
 /// | `[serve] response_buffer_budget` | four times the limit | `RIPHT_SERVE_RESPONSE_BUFFER_BUDGET` | Bytes all buffered responses share |
 /// | `[serve.trace] include` | `[]` | `RIPHT_SERVE_TRACE_INCLUDE` (JSON array) | Ordered function patterns included in request traces |
 /// | `[serve.trace] exclude` | `[]` | `RIPHT_SERVE_TRACE_EXCLUDE` (JSON array) | Ordered function patterns excluded from request traces |
-/// | `[serve.trusted_proxies] networks` | none | `RIPHT_SERVE_TRUSTED_PROXIES_NETWORKS` (JSON array) | Addresses and networks of the reverse proxies whose headers count |
+/// | `[serve.trusted_proxies] networks` | none | `RIPHT_SERVE_TRUSTED_PROXIES_NETWORKS` (JSON array) | Addresses and networks of the reverse proxies whose forwarded headers are trusted |
 /// | `[serve.trusted_proxies] headers` | none | `RIPHT_SERVE_TRUSTED_PROXIES_HEADERS` (JSON array) | `X-Forwarded-*` headers those proxies set |
 ///
 /// A size is a number of bytes, or a string with `K`, `M` or `G` as in `php.ini`

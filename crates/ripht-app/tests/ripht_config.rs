@@ -417,7 +417,7 @@ fn an_error_names_the_setting_and_where_its_value_came_from() {
         (
             "RIPHT_SERVE_WRITE_TIMEOUT",
             "30",
-            "[serve] write_timeout from the environment variable RIPHT_SERVE_WRITE_TIMEOUT must be a positive whole number with ms, s, m, or h, such as \"30s\", not \"30\"",
+            "[serve] write_timeout from the environment variable RIPHT_SERVE_WRITE_TIMEOUT must be a whole number above zero with ms, s, m, or h, such as \"30s\", not \"30\"",
         ),
         (
             "RIPHT_SERVE_TRACE_INCLUDE",

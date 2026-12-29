@@ -135,13 +135,13 @@ impl From<PhpBuild> for WorkerSource {
 /// | Setting | Default | What happens |
 /// |---|---|---|
 /// | [`connection_idle_timeout(d)`](Self::connection_idle_timeout) | `75 s` | Closes a client connection that has no active request for `d` |
-/// | [`write_timeout(d)`](Self::write_timeout) | `60 s` | Closes a client connection that takes no bytes of its answers for `d` |
+/// | [`write_timeout(d)`](Self::write_timeout) | `60 s` | Closes a client connection that reads no response bytes for `d` |
 /// | [`max_connections(n)`](Self::max_connections) | `1024`, plus one for each held stream allowed | Closes the longest-idle connection to make room; new clients wait while none is idle |
-/// | [`request_body_limit(n)`](Self::request_body_limit) | 128 MiB | Answers a larger request body with `413` |
-/// | [`request_body_budget(n)`](Self::request_body_budget) | four times the limit | Answers `503` when the bodies being uploaded together need more |
-/// | [`request_body_timeout(d)`](Self::request_body_timeout) | `60 s` | Answers `408` when an upload sends nothing for `d` |
-/// | [`response_buffer_limit(n)`](Self::response_buffer_limit) | 128 MiB | Answers `502` when one buffered response is larger |
-/// | [`response_buffer_budget(n)`](Self::response_buffer_budget) | four times the limit | Answers `503` when the buffered responses together need more |
+/// | [`request_body_limit(n)`](Self::request_body_limit) | 128 MiB | Returns `413` for a larger request body |
+/// | [`request_body_budget(n)`](Self::request_body_budget) | four times the limit | Returns `503` when active request bodies together need more |
+/// | [`request_body_timeout(d)`](Self::request_body_timeout) | `60 s` | Returns `408` when a request body sends nothing for `d` |
+/// | [`response_buffer_limit(n)`](Self::response_buffer_limit) | 128 MiB | Returns `502` when one buffered response is larger |
+/// | [`response_buffer_budget(n)`](Self::response_buffer_budget) | four times the limit | Returns `503` when buffered responses together need more |
 /// | [`trusted_proxies(p)`](Self::trusted_proxies) | none | Shows PHP the client that these reverse proxies name |
 ///
 /// After [`App::load_config`], `[serve]` in `ripht.toml` and its `RIPHT_SERVE_*`
@@ -532,10 +532,9 @@ impl AppServer {
         self
     }
 
-    /// Closes a client connection that takes no bytes of its answers for
-    /// `timeout` (default: 60 seconds, or `[serve] write_timeout` in
-    /// `ripht.toml` when loaded with [`App::load_config`]; this method
-    /// overrides the config file).
+    /// Closes a client connection that reads no response bytes for `timeout`
+    /// (default: 60 seconds, or `[serve] write_timeout` in `ripht.toml` when
+    /// loaded with [`App::load_config`]; this method overrides the config file).
     ///
     /// Every completed write starts the time anew, and a request that waits for
     /// PHP, such as a quiet held stream, is never closed. Behind an
@@ -624,7 +623,7 @@ impl AppServer {
         self
     }
 
-    /// Sets the reverse proxies whose `X-Forwarded-*` headers are believed
+    /// Sets the reverse proxies whose `X-Forwarded-*` headers are trusted
     /// (default: none, or `[serve.trusted_proxies]`).
     ///
     /// For a request from one of them, PHP sees the client the headers name in

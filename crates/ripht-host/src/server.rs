@@ -298,8 +298,8 @@ where
         self
     }
 
-    /// Closes a client connection that takes no bytes of its answers for
-    /// `timeout` (default: 60 seconds).
+    /// Closes a client connection that reads no response bytes for `timeout`
+    /// (default: 60 seconds).
     ///
     /// Frees the sockets and [`HeldStreams`](crate::HeldStreams) slots of
     /// clients that stop reading without closing TCP. Every completed write

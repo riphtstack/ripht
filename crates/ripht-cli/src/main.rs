@@ -241,7 +241,7 @@ struct ServeArgs {
     /// Close a client connection without an active request after this duration (default: 75s).
     #[arg(long, value_name = "DURATION", value_parser = duration, hide_short_help = true)]
     connection_idle_timeout: Option<Duration>,
-    /// Close a client connection that takes no bytes of its answers for this duration (default: 60s).
+    /// Close a client connection that reads no response bytes for this duration (default: 60s).
     #[arg(long, value_name = "DURATION", value_parser = duration)]
     write_timeout: Option<Duration>,
     /// Client connections open at once (default: 1024).
@@ -253,7 +253,7 @@ struct ServeArgs {
     /// Bytes all request bodies share while they arrive (default: four times the limit).
     #[arg(long, value_name = "SIZE", value_parser = size, hide_short_help = true)]
     request_body_budget: Option<NonZeroUsize>,
-    /// Give up a request body that sends nothing for this duration (default: 60s).
+    /// Stop reading a request body that sends nothing for this duration (default: 60s).
     #[arg(long, value_name = "DURATION", value_parser = duration, hide_short_help = true)]
     request_body_timeout: Option<Duration>,
     /// Largest buffered response (default: 128M).
@@ -262,7 +262,7 @@ struct ServeArgs {
     /// Bytes all buffered responses share (default: four times the limit).
     #[arg(long, value_name = "SIZE", value_parser = size, hide_short_help = true)]
     response_buffer_budget: Option<NonZeroUsize>,
-    /// Address or network of a reverse proxy whose headers are believed; repeat for more.
+    /// Address or network of a reverse proxy whose forwarded headers are trusted; repeat for more.
     #[arg(long = "trusted-proxy", value_name = "NETWORK", value_parser = network)]
     trusted_proxy: Vec<String>,
     /// Header that a trusted proxy sets; repeat for more.
@@ -330,19 +330,19 @@ fn php_ini_define(define: &str) -> Result<(String, String), String> {
 fn duration(value: &str) -> Result<Duration, String> {
     ripht::config::parse_duration(value)
         .filter(|duration| !duration.is_zero())
-        .ok_or_else(|| "a whole number of ms, s, m or h above zero, such as 30s".to_owned())
+        .ok_or_else(|| "a whole number above zero with ms, s, m, or h, such as 30s".to_owned())
 }
 
 fn size(value: &str) -> Result<NonZeroUsize, String> {
     ripht::config::parse_size(value).ok_or_else(|| {
-        "a whole number of bytes above zero, or of K, M or G, such as 128M".to_owned()
+        "a whole number of bytes above zero, or with K, M, or G, such as 128M".to_owned()
     })
 }
 
 fn network(value: &str) -> Result<String, String> {
     match ripht::config::parse_network(value) {
         Some(_) => Ok(value.to_owned()),
-        None => Err("an IP address or a network, such as 10.0.0.0/8".to_owned()),
+        None => Err("an IP address or network, such as 10.0.0.0/8".to_owned()),
     }
 }
 

@@ -200,7 +200,7 @@ impl HostRouterConfig {
         self
     }
 
-    /// Sets the reverse proxies whose `X-Forwarded-*` headers are believed
+    /// Sets the reverse proxies whose `X-Forwarded-*` headers are trusted
     /// (default: none).
     ///
     /// For a request from one of them, PHP sees the client the headers name in

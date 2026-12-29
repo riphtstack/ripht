@@ -263,10 +263,11 @@ impl PhpBuildServer {
     }
 
     /// Applies the limits ([`Config::limits`]) and the trusted reverse proxies of
-    /// `[serve]` in `config`, as [`new`](Self::new) does with the configuration of
-    /// its application plan.
+    /// `[serve]` in `config`, but not its workers or address.
+    ///
+    /// [`new`](Self::new) does this with the configuration of its application plan.
     #[must_use]
-    pub fn limits(mut self, config: &Config) -> Self {
+    pub fn http_settings(mut self, config: &Config) -> Self {
         self.router = self
             .router
             .trusted_proxies(configured_trusted_proxies(config));
@@ -401,9 +402,9 @@ impl PhpBuildServer {
         self
     }
 
-    /// Closes a client connection that takes no bytes of its answers for
-    /// `timeout`, overriding `[serve] write_timeout` from the application plan
-    /// (default: 60 seconds).
+    /// Closes a client connection that reads no response bytes for `timeout`,
+    /// overriding `[serve] write_timeout` from the application plan (default: 60
+    /// seconds).
     ///
     /// See [`AppServer::write_timeout`] for completion semantics and HTTP/2
     /// behavior.
@@ -470,7 +471,7 @@ impl PhpBuildServer {
         self
     }
 
-    /// Sets the reverse proxies whose `X-Forwarded-*` headers are believed
+    /// Sets the reverse proxies whose `X-Forwarded-*` headers are trusted
     /// (default: none). See [`AppServer::trusted_proxies`].
     #[must_use]
     pub fn trusted_proxies(mut self, proxies: TrustedProxies) -> Self {

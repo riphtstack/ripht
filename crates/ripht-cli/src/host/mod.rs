@@ -245,7 +245,7 @@ pub(super) fn application_server(
 ) -> PhpBuildServer {
     PhpBuildServer::directory(app, bundle.clone())
         .php_ini(config)
-        .limits(config)
+        .http_settings(config)
         .pool(pool)
         .extensions(extensions)
         .resolver(resolver)

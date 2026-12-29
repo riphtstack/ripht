@@ -212,7 +212,7 @@ fn an_unusable_value_is_refused_by_name() {
     let unusable = [
         (
             &durations[..],
-            r#"a positive whole number with ms, s, m, or h, such as "30s""#,
+            r#"a whole number above zero with ms, s, m, or h, such as "30s""#,
             &[
                 ("'0s'", r#""0s""#),
                 ("30", "30"),
@@ -234,7 +234,7 @@ fn an_unusable_value_is_refused_by_name() {
         ),
         (
             &sizes[..],
-            r#"a whole number of bytes above zero, or of K, M or G, such as "128M""#,
+            r#"a whole number of bytes above zero, or with K, M, or G, such as "128M""#,
             &[
                 ("0", "0"),
                 ("-1", "-1"),

@@ -120,15 +120,15 @@ fn usage_explains_typos_and_bad_values_without_debug() {
         ),
         (
             &["serve", "--write-timeout", "0s"][..],
-            &["'0s'", "a whole number of ms, s, m or h above zero"][..],
+            &["'0s'", "a whole number above zero with ms, s, m, or h"][..],
         ),
         (
             &["serve", "--write-timeout", "30"][..],
-            &["'30'", "a whole number of ms, s, m or h above zero"][..],
+            &["'30'", "a whole number above zero with ms, s, m, or h"][..],
         ),
         (
             &["serve", "--request-body-limit", "128MB"][..],
-            &["'128MB'", "--request-body-limit", "such as 128M"][..],
+            &["'128MB'", "--request-body-limit", "or with K, M, or G"][..],
         ),
         (
             &["serve", "--max-connections", "0"][..],
@@ -136,7 +136,7 @@ fn usage_explains_typos_and_bad_values_without_debug() {
         ),
         (
             &["serve", "--trusted-proxy", "10.0.0.0/33"][..],
-            &["'10.0.0.0/33'", "--trusted-proxy", "such as 10.0.0.0/8"][..],
+            &["'10.0.0.0/33'", "--trusted-proxy", "IP address or network"][..],
         ),
         (
             &["serve", "--trusted-proxy-header", "Forwarded"][..],
