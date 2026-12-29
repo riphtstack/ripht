@@ -568,7 +568,7 @@ async fn a_file_that_every_start_writes_rolls_once_more(root: &Path) -> Outcome 
     let control = server.control();
     let ignored = format!(
         "{} changed again during reload; skipping further reloads for these paths. Watch source directories only.",
-        root.join("watched/cache.php").display()
+        root.join("watched").join("cache.php").display()
     );
 
     // The start and the roll after it each wrote the file.
