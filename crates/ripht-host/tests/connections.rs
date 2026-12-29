@@ -334,11 +334,13 @@ async fn a_connection_that_sends_no_whole_request_is_closed() {
     stop(server).await;
 }
 
+/// The write limit, which is shorter, does not run while it is idle.
 #[tokio::test]
 async fn an_answered_connection_is_closed_once_idle() {
     let temp = TempDir::new().expect("tempdir");
     let server = server(&temp)
-        .connection_idle_timeout(IDLE)
+        .connection_idle_timeout(IDLE * 2)
+        .write_timeout(IDLE)
         .start()
         .await
         .expect("server");
@@ -350,7 +352,7 @@ async fn an_answered_connection_is_closed_once_idle() {
 
     let open = started.elapsed();
 
-    assert!((IDLE * 4..IDLE * 4 + LATE).contains(&open), "{open:?}");
+    assert!((IDLE * 5..IDLE * 5 + LATE).contains(&open), "{open:?}");
 
     stop(server).await;
 }
