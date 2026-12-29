@@ -382,6 +382,46 @@ async fn an_idle_http2_connection_is_closed() {
 }
 
 #[tokio::test]
+async fn php_and_files_refuse_connect() {
+    let temp = TempDir::new().expect("tempdir");
+    let server = server(&temp).start().await.expect("server");
+    let (mut client, _body, _connection) = http2_body(&server, "/asset.txt").await;
+
+    for (path, allowed) in [
+        ("/", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS"),
+        ("/asset.txt", "GET, HEAD"),
+    ] {
+        let request = Request::connect(format!("http://localhost{path}"))
+            .extension(h2::ext::Protocol::from_static("websocket"))
+            .body(())
+            .expect("request");
+        let (response, _) = client.send_request(request, false).expect("send request");
+        let response = response.await.expect("response");
+
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED, "{path}");
+        assert_eq!(response.headers()["allow"], allowed, "{path}");
+    }
+
+    let mut client = connect(&server).await;
+
+    client
+        .write_all(b"CONNECT localhost:80 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .expect("request");
+
+    let refused = answer(&mut client).await;
+
+    assert!(refused.starts_with("HTTP/1.1 405 "), "{refused}");
+    assert!(
+        exchange(&mut client, "/asset.txt")
+            .await
+            .ends_with("static")
+    );
+
+    stop(server).await;
+}
+
+#[tokio::test]
 async fn an_event_stream_is_never_idle() {
     let temp = TempDir::new().expect("tempdir");
     let server = server(&temp)

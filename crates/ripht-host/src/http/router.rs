@@ -226,7 +226,17 @@ where
 
     // The file lookups stay on this thread, like nginx's: on a local disk,
     // handing them to a blocking thread costs as much as they do.
-    let plan = state.runtime.resolve(&serve_request);
+    let plan = match state.runtime.resolve(&serve_request) {
+        // Only a Rust route can open a tunnel.
+        ServePlan::PhpFrontController(_) | ServePlan::PhpScriptFile(_)
+            if method == Method::CONNECT =>
+        {
+            ServePlan::MethodNotAllowed {
+                allow: "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS",
+            }
+        }
+        plan => plan,
+    };
     let development = state.runtime.is_development_server();
     let logged = development.then(|| {
         (
