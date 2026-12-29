@@ -68,7 +68,7 @@ fn main() -> TestResult {
                 run_scenarios(&root).map_err(|error| error.to_string())
             })?
             .join()
-            .expect("the scenarios don't panic")
+            .expect("no scenario panics")
             .map_err(Box::<dyn Error>::from)
     })?;
 
@@ -497,8 +497,9 @@ async fn a_graceful_shutdown_ends_every_held_stream(root: &Path) -> TestResult {
     Ok(())
 }
 
-/// A head that arrives once the drain is under way, and one that arrives as soon as the shutdown request is acknowledged, hold nothing and
-/// end after PHP's body.
+/// A head that arrives once the drain is under way, and one that arrives as
+/// soon as the shutdown request is acknowledged, hold nothing and end after
+/// PHP's body.
 async fn a_head_after_shutdown_holds_nothing(root: &Path) -> TestResult {
     let server = App::discover(root)?
         .serve("127.0.0.1:0")
