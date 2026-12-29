@@ -29,7 +29,7 @@ use ripht_php_sapi::{Engine, SapiConfig, SapiError};
 
 #[cfg(unix)]
 use super::SignalSubscribers;
-use super::fork;
+use super::children;
 use super::mac::{FingerprintSecret, SecretError};
 #[cfg(unix)]
 use super::signals::{self, ObserveError, SignalShutdownWatch, SignalWatch};
@@ -99,7 +99,7 @@ impl EngineProcess {
     /// Returns [`EngineProcessError::AlreadyEntered`] if called a second time
     /// in the same process.
     pub fn enter(registered: RegisteredExtensions) -> Result<Self, EngineProcessError> {
-        if fork::is_php_child() {
+        if children::is_php_child() {
             Self::enter_child(registered, SapiConfig::new(), Vec::new(), Vec::new());
         }
 
@@ -113,7 +113,7 @@ impl EngineProcess {
         classes: Vec<ripht_php_sapi::native::OwnedClass>,
     ) -> ! {
         let floor = registered.take_floor();
-        fork::run_child(registered, floor, config, functions, classes)
+        children::run_child(registered, floor, config, functions, classes)
     }
 
     /// [`enter`](Self::enter) for a process that is not a PHP child.
@@ -163,15 +163,15 @@ impl EngineProcess {
     pub fn child_boot(&self, boot: ChildBoot) -> Result<(), EngineProcessError> {
         let boot = boot.resolve(Path::new("."), false)?;
 
-        if fork::recorded_compile_transforms(&self.facts.fork) {
+        if children::recorded_compile_transforms(&self.facts.children) {
             return Err(EngineProcessError::ChildCompileTransforms);
         }
 
-        if !fork::recorded_ini_fits(&self.facts.fork) {
+        if !children::recorded_ini_fits(&self.facts.children) {
             return Err(EngineProcessError::ChildIniTooLarge);
         }
 
-        if !fork::set_boot(&self.facts.fork, boot) {
+        if !children::set_boot(&self.facts.children, boot) {
             return Err(EngineProcessError::ChildBootAlreadySet);
         }
 
@@ -211,7 +211,9 @@ impl EngineProcess {
     /// `config` has compile transforms, or [`EngineProcessError::Engine`] if
     /// PHP configuration or startup fails.
     pub fn start(&self, config: SapiConfig) -> Result<(), EngineProcessError> {
-        if fork::boot_is_set(&self.facts.fork) && config.compile_transform_identity().is_some() {
+        if children::boot_is_set(&self.facts.children)
+            && config.compile_transform_identity().is_some()
+        {
             return Err(EngineProcessError::ChildCompileTransforms);
         }
 
@@ -229,13 +231,15 @@ impl EngineProcess {
     ) -> Result<(), EngineProcessError> {
         let inherited = config.clone();
 
-        if fork::boot_is_set(&self.facts.fork) && !fork::InheritedIni::of(&inherited).fits() {
+        if children::boot_is_set(&self.facts.children)
+            && !children::InheritedIni::of(&inherited).fits()
+        {
             return Err(EngineProcessError::ChildIniTooLarge);
         }
 
         configure_engine_with(config, &self.registered, owned, classes)
             .map_err(EngineProcessError::Engine)?;
-        fork::set_start(&self.facts.fork, &inherited);
+        children::set_start(&self.facts.children, &inherited);
         Engine::start().map_err(EngineProcessError::Engine)?;
         #[cfg(unix)]
         ignore_sigpipe();
@@ -503,7 +507,7 @@ impl ChildBoot {
     /// that PHP can declare. `self`, `static` and `parent` name no class here.
     #[must_use]
     pub fn is_valid_entry(entry: &str) -> bool {
-        fork::checked_entry(entry).is_ok()
+        children::checked_entry(entry).is_ok()
     }
 
     /// Requires a PHP bootstrap script after loading the autoloader and before
@@ -562,7 +566,7 @@ impl ChildBoot {
             }
             length += file.as_os_str().len();
         }
-        if length > fork::MAX_AUTOLOAD_LENGTH {
+        if length > children::MAX_AUTOLOAD_LENGTH {
             return Err(invalid("combined paths longer than 4096 bytes"));
         }
         if self
@@ -575,7 +579,7 @@ impl ChildBoot {
         if self.prespawn > most {
             return Err(invalid(&format!("prespawn must be at most {most}")));
         }
-        self.entry = match fork::checked_entry(&self.entry) {
+        self.entry = match children::checked_entry(&self.entry) {
             Ok(entry) => entry.to_owned(),
             Err(problem) => {
                 return Err(invalid(&format!(

@@ -397,7 +397,7 @@ final class Task
         // The pause after writing `booted` keeps the second child booting when its request arrives.
         "<?php const CHILD_LABEL = 'Child Process'; const RECORD_PID = true; file_put_contents(__DIR__.'/booted', getmypid()); usleep(300000); touch(__DIR__.'/boot-ended');",
     )?;
-    let mut warm = spawn(project, "spares", &address)?;
+    let mut warm = spawn(project, "ready-child", &address)?;
     let end = Instant::now() + Duration::from_secs(10);
     while !root.join("prespawned").exists() {
         assert!(Instant::now() < end, "the status shows no prespawned child");
@@ -422,7 +422,7 @@ final class Task
         };
         let entered = root.join("entered");
         assert!(!entered.exists());
-        assert_eq!(get(&address, "/spare", &mut warm.0)?, pid);
+        assert_eq!(get(&address, "/ready-child", &mut warm.0)?, pid);
         assert_eq!(fs::read_to_string(&entered)?, pid);
         fs::remove_file(entered)?;
         previous = pid;
@@ -442,7 +442,7 @@ final class Task
     )?;
     let log = root.join("stderr");
     let mut broken = Server(
-        command(project, "spares", &address)
+        command(project, "ready-child", &address)
             .stdout(Stdio::null())
             .stderr(fs::File::create(&log)?)
             .spawn()?,
@@ -476,7 +476,7 @@ final class Task
         app,
         "where a child starts while a request is in another directory"
     );
-    assert_eq!(get(&address, "/spare", &mut broken.0)?, repaired);
+    assert_eq!(get(&address, "/ready-child", &mut broken.0)?, repaired);
     broken.stop()?;
     let stderr = fs::read_to_string(&log)?;
     let logged = stderr
@@ -491,7 +491,7 @@ final class Task
         root.join("boot.php"),
         "<?php file_put_contents(__DIR__.'/waiting', getmypid()); sleep(30);",
     )?;
-    let mut waiting = spawn(project, "spares", &address)?;
+    let mut waiting = spawn(project, "ready-child", &address)?;
     assert_eq!(get(&address, "/healthz", &mut waiting.0)?, "ok from rust");
     let end = Instant::now() + Duration::from_secs(5);
     let starting = loop {
@@ -594,8 +594,8 @@ fn extensions_for(kind: &str) -> Result<RegisteredExtensions, ExtensionError> {
         "parent-build-error" => set.add(Broken).build(),
         "worker-build-error" if worker => set.add(Broken).build(),
         #[cfg(feature = "native")]
-        "floor" | "spares" | "pool" | "childless" | "request-timeout" | "children-mismatch"
-        | "child-limit" | "child-program" => set
+        "floor" | "ready-child" | "pool" | "childless" | "request-timeout"
+        | "children-mismatch" | "child-limit" | "child-program" => set
             .add(ripht::advanced::extension::RuntimeFloorExtension)
             .add(worker_extensions::Jobs)
             .add(worker_extensions::Echo)
@@ -627,7 +627,7 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
     let root = std::env::var_os("RIPHT_TEST_APP_ROOT").expect("test app root");
     let app = App::discover(root)?.extensions(move || extensions_for(&owned_kind));
     #[cfg(feature = "native")]
-    let app = if matches!(kind, "floor" | "spares" | "pool" | "collision") {
+    let app = if matches!(kind, "floor" | "ready-child" | "pool" | "collision") {
         let php = ripht::PhpNamespace::new("Acme\\Text")?;
         let slugify = php.function("slugify", ["text"], |text: &str| {
             text.split_whitespace()
@@ -652,7 +652,7 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
     #[cfg(feature = "native")]
     let app = if matches!(
         kind,
-        "floor" | "spares" | "pool" | "without-floor" | "child-limit" | "child-program"
+        "floor" | "ready-child" | "pool" | "without-floor" | "child-limit" | "child-program"
     ) || kind == "children-mismatch" && !in_worker()
     {
         let worker = in_worker();
@@ -671,7 +671,7 @@ fn child(kind: &str, address: &str) -> Result<(), Box<dyn Error>> {
             .bootstrap(root.join("boot.php"));
         app.children(
             boot.max_active(max_active)
-                .prespawn(usize::from(kind == "spares")),
+                .prespawn(usize::from(kind == "ready-child")),
         )
     } else {
         app
@@ -919,10 +919,10 @@ if ($path === '/refused') {
     echo ripht_process_run()['reason'];
     exit;
 }
-if ($path === '/spare' || $path === '/child') {
+if ($path === '/ready-child' || $path === '/child') {
     putenv('RIPHT_REQUEST_LOCAL=request');
 }
-if ($path === '/spare') {
+if ($path === '/ready-child') {
     $run = ripht_process_run();
     ripht_fd_write($run['handle'], 'p');
     echo read_reply($run['handle']);

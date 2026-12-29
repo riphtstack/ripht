@@ -16,8 +16,8 @@
 //! endpoint   DuplexSocket and its std/Tokio stream conversions
 //! memory     process RSS and peak RSS from the OS (plus optional Rust allocator stats)
 //! offload    worker-local thread pool for registered offload jobs
-//! fork       ripht_process_run child spawn, preamble transfer, and child boot
-//! children   spawned child tracking table: kill, reap, timeouts, and hard exit
+//! children   ripht_process_run child spawn, preamble transfer, and child boot, the
+//!            running children (kill, reap, timeouts, hard exit) and the ready ones
 //! signals    Unix SIGINT/SIGTERM watcher, forced exit, and "signals" duplex endpoint
 //! process    EngineProcess: process-wide startup, child dispatch, and shutdown handle
 //! sys        OS-specific socket, standard-stream, and thread-mask wrappers
@@ -32,15 +32,14 @@
 //! Child spawning, killing, and reaping work on macOS, Linux, and Windows.
 
 mod children;
+#[cfg(all(feature = "serve", any(target_os = "linux", target_os = "macos")))]
+pub(crate) use children::CHILD_EMBEDDED_CACHE_ENV;
+#[cfg(feature = "serve")]
+pub(crate) use children::CHILD_ENV;
+#[cfg(feature = "serve")]
+pub(crate) use children::is_php_child;
 mod duplex;
 mod endpoint;
-mod fork;
-#[cfg(all(feature = "serve", any(target_os = "linux", target_os = "macos")))]
-pub(crate) use fork::CHILD_EMBEDDED_CACHE_ENV;
-#[cfg(feature = "serve")]
-pub(crate) use fork::CHILD_ENV;
-#[cfg(feature = "serve")]
-pub(crate) use fork::is_php_child;
 mod mac;
 mod memory;
 mod natives;
@@ -77,12 +76,12 @@ use reactor::Reactor;
 /// is handed.
 #[cfg(all(feature = "serve", any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn child_ini_fits(config: &ripht_php_sapi::SapiConfig) -> bool {
-    fork::InheritedIni::of(config).fits()
+    children::InheritedIni::of(config).fits()
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct ProcessFacts {
-    fork: fork::ForkState,
+    children: children::ChildProcessState,
     fingerprints: mac::FingerprintState,
     clock: protocol::ProtocolClock,
     #[cfg(unix)]
@@ -161,8 +160,8 @@ impl Floor {
     /// child exits.
     pub(crate) fn reset(&self) {
         #[cfg(feature = "serve")]
-        fork::shutdown(&self.facts.fork);
-        children::end_request();
+        children::shutdown(&self.facts.children);
+        children::running::end_request();
         self.reactor.reset();
     }
 
@@ -182,7 +181,7 @@ impl Floor {
         &self,
     ) -> impl FnOnce(ripht_php_worker::WorkerReporter) + Send + Sync + 'static {
         let facts = self.facts();
-        move |reporter| fork::ready(&facts, reporter)
+        move |reporter| children::prespawn(&facts, reporter)
     }
 
     /// The serve worker's after-request hook. It ends the request's PHP children and
@@ -195,9 +194,9 @@ impl Floor {
         let facts = self.facts();
 
         move || {
-            children::end_request();
+            children::running::end_request();
             reactor.end_request();
-            fork::refill(&facts);
+            children::refill(&facts);
         }
     }
 
@@ -260,13 +259,13 @@ impl Extension for RuntimeFloorExtension {
 /// Unix, `TerminateProcess` through its handle on Windows. A pid already reaped
 /// here is answered without a signal; any other pid is refused `unknown_process`.
 pub(crate) fn process_kill(pid: i64) -> Result<(), String> {
-    children::kill(pid).map(drop)
+    children::running::kill(pid).map(drop)
 }
 
 /// Waits for the spawned child `pid` and reaps it behind `ripht_process_reap`,
 /// returning its exit status or signal, or neither when it was reaped before.
-pub(crate) fn process_reap(pid: i64) -> Result<children::Exit, String> {
-    children::reap(pid)
+pub(crate) fn process_reap(pid: i64) -> Result<children::running::Exit, String> {
+    children::running::reap(pid)
 }
 
 /// Waits up to `bound` for the stdout relay to deliver every byte PHP's stdout

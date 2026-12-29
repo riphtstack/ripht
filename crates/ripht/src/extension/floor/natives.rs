@@ -14,7 +14,7 @@
 //!   binary as a child PHP process over an inherited socket (`{ok, handle, pid}`).
 //! - **child control** (`ripht_process_kill`, `ripht_process_reap`,
 //!   `ripht_process_hard_exit`): kill/reap tracked children and immediate
-//!   self-termination without teardown ([`super::children`]).
+//!   self-termination without teardown ([`super::children::running`]).
 //! - **duplex channels** (`ripht_duplex_open`): opens a named bidirectional byte
 //!   channel to a registered Rust handler thread ([`super::duplex`]).
 //! - **HMAC fingerprinting** (`ripht_fingerprint_mint`, `ripht_fingerprint_verify`):
@@ -52,9 +52,11 @@ use ripht_php_sapi::native::{
     self, ArgInfo, Call, Callback, Function, NativeResult, NativeType, PhpValue, ReturnValue,
 };
 
-use super::children::{self, Exit};
+use super::children::{
+    self,
+    running::{self, Exit},
+};
 use super::duplex::DuplexEndpoints;
-use super::fork;
 use super::mac::{FingerprintState, VerifyOutcome};
 use super::memory;
 use super::offload::OffloadPool;
@@ -982,8 +984,8 @@ fn process_run(
     };
     let control = call.request_state::<Weak<ExecutionControl>>().cloned();
     Ok(
-        match fork::spawn_child(
-            &facts.fork,
+        match children::spawn_child(
+            &facts.children,
             &facts.fingerprints,
             reactor,
             deadline,
@@ -1004,7 +1006,7 @@ fn process_run(
 /// reactor's handles first. No engine teardown, shutdown function, destructor, or
 /// exit handler runs.
 fn process_hard_exit(reactor: &Reactor, _call: &Call<'_>) -> NativeResult<PhpValue> {
-    children::hard_exit(reactor)
+    running::hard_exit(reactor)
 }
 
 /// `ripht_duplex_open(string $endpoint): array` → `{ok: true, handle: int}` or a

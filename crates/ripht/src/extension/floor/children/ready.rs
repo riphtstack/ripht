@@ -1,6 +1,6 @@
 //! Pool of pre-booted single-use PHP child processes for linked workers.
 //!
-//! Each spare boots PHP, loads the autoloader and optional bootstrap script,
+//! Each child boots PHP, loads the autoloader and optional bootstrap script,
 //! signals readiness with `'R'`, and blocks waiting for a `'L'` lease byte. Its
 //! socket joins the request reactor only when leased to a PHP task.
 use std::collections::VecDeque;
@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use ripht_php_worker::WorkerReporter;
 
-use super::super::children::{self, Exit};
 use super::super::sys;
+use super::running::{self, Exit};
 use super::{Child, PREAMBLE_TIMEOUT, discard};
 
 /// The pause after a child failed to start. It doubles with every further failure.
@@ -80,10 +80,10 @@ impl Pool {
         self.shared.lock().reporter = Some(reporter);
     }
 
-    /// Takes a ready spare. With none ready but one booting, waits for that one for
+    /// Takes a ready child. With none ready but one booting, waits for that one for
     /// up to `time_left`: it started first, so it is ready no later than a child
-    /// launched now. `None` asks the caller to launch its own, also while spares fail
-    /// to start.
+    /// launched now. `None` asks the caller to launch its own, also while ready
+    /// children fail to start.
     pub(super) fn take(&self, time_left: Option<Duration>) -> Option<Child> {
         let longest = time_left.map_or(PREAMBLE_TIMEOUT, |left| left.min(PREAMBLE_TIMEOUT));
         let (mut state, _) = self
@@ -266,7 +266,7 @@ impl NotReady {
     fn end(self, pid: u32) -> String {
         if matches!(self, Self::Ending) {
             // A kill now would replace the child's own exit status.
-            children::wait_for_end(pid, ENDING_BOUND);
+            running::wait_for_end(pid, ENDING_BOUND);
         }
         let ended = discard(pid);
 
@@ -329,7 +329,7 @@ mod tests {
             .spawn()
             .expect("sleep")
             .id();
-        children::record(pid, true);
+        running::record(pid, true);
 
         (
             Child {

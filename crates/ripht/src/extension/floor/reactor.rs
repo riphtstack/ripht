@@ -544,7 +544,7 @@ impl Reactor {
     /// it.
     ///
     /// Neither end is inheritable, so neither leaks into a process anything else in
-    /// this host spawns; [`spawn_child`](super::fork::spawn_child) hands the CHILD end to its child alone. The
+    /// this host spawns; [`spawn_child`](super::children::spawn_child) hands the CHILD end to its child alone. The
     /// parent end receives `preamble` before the caller can register it in the
     /// reactor as a handle for PHP, so anything PHP later writes follows the
     /// preamble in the stream. The caller drops its copy of the child end right after
