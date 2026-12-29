@@ -18,12 +18,15 @@ type Outcome<T = ()> = Result<T, Box<dyn Error>>;
 
 const ROLE: &str = "CEDAR_ROLE";
 const CEDAR: &str = "Cedar's tools";
+/// Makes this program only prepare Composer. An argument reaches a process that has no
+/// environment.
+const PREPARE_ONLY: &str = "prepare-composer-only";
 
 fn main() -> Outcome<ExitCode> {
-    let role = env::var(ROLE).unwrap_or_default();
-    if role == "forgets run_if_named_php" {
-        return start_php_without_running_as_php();
+    if env::args_os().any(|argument| argument == PREPARE_ONLY) {
+        return Ok(prepare_only());
     }
+    let role = env::var(ROLE).unwrap_or_default();
     if let Some(code) = run_if_named_php() {
         return Ok(code);
     }
@@ -94,11 +97,13 @@ fn check() -> Outcome {
     exit_codes_are_composers(&composer)?;
     self_update_is_refused(&composer)?;
     php_runs_a_script(&composer)?;
+    php_starts_without_a_warning(&composer)?;
     changed_files_are_written_again(&composer)?;
     #[cfg(unix)]
     a_right_link_stays_when_a_script_changed(&composer)?;
     many_threads_can_prepare_one_directory()?;
-    a_program_that_does_not_run_as_php_stops_at_the_first_child()?;
+    a_program_that_does_not_run_as_php_is_refused(&composer)?;
+    a_script_can_start_this_program(&composer)?;
     a_directory_that_path_cannot_hold_is_refused()?;
     #[cfg(unix)]
     {
@@ -116,6 +121,8 @@ fn write_project() -> Outcome {
     } else {
         "echo $PHP_BINARY"
     };
+    let program = env::current_exe()?;
+    let program = program.display();
     fs::create_dir("home")?;
     fs::create_dir_all("project/src")?;
     fs::create_dir_all("greet/bin")?;
@@ -142,6 +149,7 @@ fn write_project() -> Outcome {
                 "exec-php": run("execPhp"),
                 "fail": "@php -r \"exit(7);\"",
                 "update-composer": "@composer self-update",
+                "this-program": format!("cd .. && \"{program}\" {PREPARE_ONLY}"),
             },
         })
         .to_string(),
@@ -344,35 +352,74 @@ fn many_threads_can_prepare_one_directory() -> Outcome {
     })
 }
 
-/// A child that gets past [`Composer::in_dir`] ends here, before it starts one of its own.
-fn start_php_without_running_as_php() -> Outcome<ExitCode> {
-    let is_child = env::args().nth(1).is_some_and(|argument| argument == "-v");
+fn php_starts_without_a_warning(composer: &Composer) -> Outcome {
+    let output = in_project(composer.php().arg("-i"))?;
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(text(&output.stderr), "");
+    let stdout = text(&output.stdout);
+    assert!(stdout.starts_with("phpinfo()\n"), "{stdout}");
+    Ok(())
+}
+
+/// Starts no process, so a test that starts it ends even when nothing refuses it.
+fn prepare_only() -> ExitCode {
     match Composer::in_dir(CEDAR) {
+        Ok(_) => ExitCode::SUCCESS,
         Err(error) => {
             println!("{error}");
-            Ok(ExitCode::from(3))
-        }
-        Ok(_) if is_child => Ok(ExitCode::from(9)),
-        Ok(composer) => {
-            let status = composer.php().arg("-v").status()?;
-            Ok(ExitCode::from(u8::try_from(
-                status.code().ok_or("the child ended by a signal")?,
-            )?))
+            ExitCode::from(3)
         }
     }
 }
 
-fn a_program_that_does_not_run_as_php_stops_at_the_first_child() -> Outcome {
-    let output = Command::new(env::current_exe()?)
-        .env(ROLE, "forgets run_if_named_php")
-        .output()?;
+fn a_program_that_does_not_run_as_php_is_refused(composer: &Composer) -> Outcome {
+    let php = || composer.php();
+    let without_environment = || {
+        let mut php = php();
+        php.env_clear();
+        php
+    };
+    let mut started = vec![
+        ("php", php()),
+        ("no environment", without_environment()),
+        ("a wrapper", {
+            let mut program = Command::new(env::current_exe()?);
+            program.args(php().get_args());
+            program
+        }),
+    ];
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
 
-    assert_eq!(
-        text(&output.stdout),
-        "this program was started as php and did not run PHP; call \
-         ripht::command::run_if_named_php first in main\n"
-    );
-    assert_eq!(output.status.code(), Some(3), "{output:?}");
+        for (name, mut php) in [
+            ("another name", php()),
+            ("another name, no environment", without_environment()),
+        ] {
+            php.arg0("cedar");
+            started.push((name, php));
+        }
+    }
+
+    for (name, mut program) in started {
+        let output = program.arg(PREPARE_ONLY).output()?;
+
+        assert_eq!(output.status.code(), Some(3), "{name}: {output:?}");
+        assert_eq!(
+            text(&output.stdout),
+            "this program was started as php and did not run PHP; call \
+             ripht::command::run_if_named_php first in main, and keep the arg0 of the command\n",
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+fn a_script_can_start_this_program(composer: &Composer) -> Outcome {
+    let output = in_project(composer.command().args(["run-script", "this-program"]))?;
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
     Ok(())
 }
 

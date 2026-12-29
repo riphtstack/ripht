@@ -61,6 +61,9 @@ use crate::command::php::{is_executable, is_php_name};
 
 const PHP: &str = if cfg!(windows) { "php.exe" } else { "php" };
 const ENTRY: &str = "composer";
+/// A setting that PHP ignores. A process with this argument was started to run PHP, whatever its
+/// name is, and its children do not have it.
+const STARTED_AS_PHP: &str = "ripht.started_as_php=1";
 #[cfg(windows)]
 const BATCH: (&str, &str) = ("composer.bat", "@\"%~dp0php.exe\" \"%~dp0composer\" %*\r\n");
 
@@ -86,12 +89,12 @@ impl Composer {
     /// # Errors
     ///
     /// Fails when a file has to be written and `dir` does not allow it, when `PATH` cannot hold
-    /// `dir` because of a `:` in its name (`"` on Windows), and in a program that was started as
-    /// `php` and did not call [`run_if_named_php`](crate::command::run_if_named_php).
+    /// `dir` because of a `:` in its name (`"` on Windows), and in a process that was started as
+    /// `php` and did not run PHP: it would start itself again without end.
     pub fn in_dir(dir: impl Into<PathBuf>) -> io::Result<Self> {
-        if env::args_os().next().is_some_and(|name| is_php_name(&name)) {
+        if was_started_as_php() {
             return Err(io::Error::other(
-                "this program was started as php and did not run PHP; call ripht::command::run_if_named_php first in main",
+                "this program was started as php and did not run PHP; call ripht::command::run_if_named_php first in main, and keep the arg0 of the command",
             ));
         }
         let dir = std::path::absolute(dir.into())?;
@@ -131,7 +134,9 @@ impl Composer {
 
     /// Starts Composer on this program's PHP; add Composer's arguments.
     ///
-    /// Composer and the scripts it runs find this `php` and this `composer` first on `PATH`.
+    /// Composer and the scripts it runs find this `php` and this `composer` first on `PATH`. Keep
+    /// the command's program and `arg0`: a process under another name runs your program instead of
+    /// PHP, and [`in_dir`](Self::in_dir) fails there.
     pub fn command(&self) -> Command {
         let mut command = self.php();
         command.arg(&self.entry);
@@ -144,9 +149,18 @@ impl Composer {
     /// [`run_if_named_php`](crate::command::run_if_named_php) describes.
     pub fn php(&self) -> Command {
         let mut command = Command::new(&self.php);
-        command.env("PHP_BINARY", &self.php).env("PATH", &self.path);
+        command
+            .args(["-d", STARTED_AS_PHP])
+            .env("PHP_BINARY", &self.php)
+            .env("PATH", &self.path);
         command
     }
+}
+
+fn was_started_as_php() -> bool {
+    let mut arguments = env::args_os();
+    arguments.next().is_some_and(|name| is_php_name(&name))
+        || arguments.any(|argument| argument == STARTED_AS_PHP)
 }
 
 /// Names the directory of `program`. A hard link stays on the old file when an update replaces
