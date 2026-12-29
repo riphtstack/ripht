@@ -31,9 +31,9 @@ unsafe extern "C" fn zif_ripht_held_finish(
 ) {
     let held = Held;
     // SAFETY: PHP supplies both pointers for this active native invocation;
-    // `invoke_throwing` contains every panic.
+    // `invoke` contains every panic.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |call| {
+        native::invoke(execute_data, return_value, |call| {
             Ok(PhpValue::Bool(call.finish_current_request()))
         })
     };

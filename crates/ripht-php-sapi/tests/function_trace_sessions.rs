@@ -33,9 +33,9 @@ unsafe extern "C" fn zif_ripht_trace_test_begin(
     return_value: *mut ReturnValue,
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation;
-    // `invoke_throwing` contains a Rust panic.
+    // `invoke` contains a Rust panic.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |call| {
+        native::invoke(execute_data, return_value, |call| {
             call.ensure_arg_count(0)?;
             let session = call
                 .begin_trace_session()
@@ -54,7 +54,7 @@ unsafe extern "C" fn zif_ripht_trace_test_finish(
     // SAFETY: the token is copied from the active PHP call frame before C
     // releases the session; no PHP-owned value crosses the callback boundary.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |call| {
+        native::invoke(execute_data, return_value, |call| {
             call.ensure_arg_count(1)?;
             let session = call.arg_value(1)?.int()?;
             let session = u64::try_from(session).map_err(|_| {
@@ -93,7 +93,7 @@ unsafe extern "C" fn zif_ripht_trace_test_discard(
 ) {
     // SAFETY: the token is copied before the C-owned session is released.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |call| {
+        native::invoke(execute_data, return_value, |call| {
             call.ensure_arg_count(1)?;
             let session = call.arg_value(1)?.int()?;
             let session = u64::try_from(session).map_err(|_| {

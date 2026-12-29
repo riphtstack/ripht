@@ -105,7 +105,7 @@ unsafe extern "C" fn zif_ripht_state_label(
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |call| {
+        native::invoke(execute_data, return_value, |call| {
             call.ensure_arg_count(0)?;
 
             Ok(PhpValue::string(
@@ -122,7 +122,7 @@ unsafe extern "C" fn zif_ripht_state_unrelated(
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |call| {
+        native::invoke(execute_data, return_value, |call| {
             call.ensure_arg_count(0)?;
 
             Ok(PhpValue::string(
@@ -145,7 +145,7 @@ unsafe extern "C" fn zif_ripht_state_drops(
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |call| {
+        native::invoke(execute_data, return_value, |call| {
             call.ensure_arg_count(0)?;
 
             Ok(PhpValue::from(
@@ -162,7 +162,7 @@ unsafe extern "C" fn zif_ripht_state_panic(
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |call| {
+        native::invoke(execute_data, return_value, |call| {
             call.ensure_arg_count(0)?;
             let label = call
                 .request_state::<Marker>()
@@ -179,7 +179,7 @@ unsafe extern "C" fn zif_ripht_time_remaining_us(
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |call| {
+        native::invoke(execute_data, return_value, |call| {
             call.ensure_arg_count(0)?;
 
             let microseconds = call
@@ -199,7 +199,7 @@ unsafe extern "C" fn zif_ripht_time_park(
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |call| {
+        native::invoke(execute_data, return_value, |call| {
             call.ensure_arg_count(1)?;
 
             let requested = Duration::from_millis(
@@ -236,7 +236,7 @@ static ARGINFO_PARK: [ArgInfo; 2] = [
 fn native_functions() -> &'static [Function] {
     static FUNCTIONS: [Function; 6] = [
         // SAFETY: names and arginfo are immutable statics with process
-        // lifetime, and every handler forwards PHP's pointers to `invoke_throwing`.
+        // lifetime, and every handler forwards PHP's pointers to `invoke`.
         unsafe {
             Function::new_unchecked(
                 c"ripht_state_label".as_ptr(),

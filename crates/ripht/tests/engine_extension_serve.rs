@@ -42,9 +42,9 @@ unsafe extern "C" fn zif_ripht_ext_greeting(
     return_value: *mut ReturnValue,
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation;
-    // `invoke_throwing` validates them and contains Rust panics.
+    // `invoke` validates them and contains Rust panics.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |_call| {
+        native::invoke(execute_data, return_value, |_call| {
             Ok(PhpValue::string(b"native-ok".to_vec()))
         })
     };

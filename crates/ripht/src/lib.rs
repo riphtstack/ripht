@@ -728,7 +728,7 @@ pub mod advanced {
             pub use ripht_php_sapi::native::{
                 ArgInfo, Call, Callback, Class, Function, NativeError, NativeResult, NativeType,
                 OwnedClass, OwnedFunction, PhpKey, PhpResult, Registrations, ReturnValue, ZvalRef,
-                builtin_function_names, class_name_problem, configure_startup, invoke_throwing,
+                builtin_function_names, class_name_problem, configure_startup, invoke,
                 is_class_declared,
             };
         }

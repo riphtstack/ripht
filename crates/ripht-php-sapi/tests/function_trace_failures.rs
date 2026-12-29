@@ -37,9 +37,9 @@ unsafe extern "C" fn zif_ripht_trace_test_begin(
     return_value: *mut ReturnValue,
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation;
-    // `invoke_throwing` contains a Rust panic.
+    // `invoke` contains a Rust panic.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |call| {
+        native::invoke(execute_data, return_value, |call| {
             call.ensure_arg_count(0)?;
             let session = call
                 .begin_trace_session()
@@ -58,7 +58,7 @@ unsafe extern "C" fn zif_ripht_trace_test_finish(
     // SAFETY: the token is copied from the active PHP call frame before C
     // releases the session; no PHP-owned value crosses the callback boundary.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |call| {
+        native::invoke(execute_data, return_value, |call| {
             call.ensure_arg_count(1)?;
             let session = session_arg(call)?;
             let trace = call
@@ -90,7 +90,7 @@ unsafe extern "C" fn zif_ripht_trace_test_discard(
 ) {
     // SAFETY: the token is copied before the C-owned session is released.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |call| {
+        native::invoke(execute_data, return_value, |call| {
             call.ensure_arg_count(1)?;
             let session = session_arg(call)?;
             let outcome = match call.discard_trace_session(session) {
@@ -120,7 +120,7 @@ unsafe extern "C" fn zif_ripht_trace_test_fail_stack(
     // SAFETY: the test binary serializes requests; this changes only the next
     // Fiber binding allocation in its own process.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |call| {
+        native::invoke(execute_data, return_value, |call| {
             call.ensure_arg_count(0)?;
             ripht_tracer_test_fail_fiber_storage_allocation(1);
             Ok(PhpValue::Null)
@@ -134,7 +134,7 @@ unsafe extern "C" fn zif_ripht_trace_test_fail_ancestor(
 ) {
     // SAFETY: as above; stage two proves partial allocation cleanup.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |call| {
+        native::invoke(execute_data, return_value, |call| {
             call.ensure_arg_count(0)?;
             ripht_tracer_test_fail_fiber_storage_allocation(2);
             Ok(PhpValue::Null)
@@ -149,7 +149,7 @@ unsafe extern "C" fn zif_ripht_trace_test_reset(
     // SAFETY: the test lock excludes concurrent tracer access. Reset detaches
     // tracer state only; it does not invalidate this PHP call frame.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |call| {
+        native::invoke(execute_data, return_value, |call| {
             call.ensure_arg_count(0)?;
             ripht_tracer_reset();
             Ok(PhpValue::Null)

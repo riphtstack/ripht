@@ -33,7 +33,7 @@ unsafe extern "C" fn zif_ripht_arity_none(
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |call| {
+        native::invoke(execute_data, return_value, |call| {
             call.ensure_arg_count(0)?;
             NONE_CALLS.fetch_add(1, Ordering::Relaxed);
 
@@ -48,7 +48,7 @@ unsafe extern "C" fn zif_ripht_arity_two(
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |call| {
+        native::invoke(execute_data, return_value, |call| {
             call.ensure_arg_count(2)?;
             TWO_CALLS.fetch_add(1, Ordering::Relaxed);
 

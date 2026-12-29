@@ -61,9 +61,9 @@ unsafe extern "C" fn zif_sigpipe_ignored(
     return_value: *mut ReturnValue,
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation;
-    // `invoke_throwing` validates them and contains Rust panics.
+    // `invoke` validates them and contains Rust panics.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |_call| {
+        native::invoke(execute_data, return_value, |_call| {
             Ok(sigpipe_ignored().map_or(PhpValue::Null, PhpValue::from))
         })
     };
@@ -74,9 +74,9 @@ unsafe extern "C" fn zif_signal_dispositions(
     return_value: *mut ReturnValue,
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation;
-    // `invoke_throwing` validates them and contains Rust panics.
+    // `invoke` validates them and contains Rust panics.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |_call| {
+        native::invoke(execute_data, return_value, |_call| {
             Ok(PhpValue::assoc([
                 ("sigint", PhpValue::from(disposition(libc::SIGINT))),
                 ("sigterm", PhpValue::from(disposition(libc::SIGTERM))),

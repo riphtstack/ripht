@@ -1,9 +1,9 @@
 /* Exceptions a native handler raises into PHP.
  *
  * Every function here runs inside an active internal-function call: Rust calls
- * them from `native::invoke_throwing` while it holds the callback's engine
- * entry, so `EG(current_execute_data)` is the native's own frame. That frame
- * names the function and its parameters, so an argument error reads
+ * them from `native::invoke` while it holds the callback's engine entry, so
+ * `EG(current_execute_data)` is the native's own frame. That frame names the
+ * function and its parameters, so an argument error reads
  * `Class::method(): Argument #n ($name) …`, exactly as a built-in function's
  * `zend_parse_parameters` failure does.
  *

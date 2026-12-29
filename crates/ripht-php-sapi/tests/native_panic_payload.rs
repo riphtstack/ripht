@@ -28,9 +28,9 @@ unsafe extern "C" fn zif_ripht_recursive_panic(
     return_value: *mut ReturnValue,
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
-    // `invoke_throwing` must abandon the caught payload before it throws.
+    // `invoke` must abandon the caught payload before it throws.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |call| {
+        native::invoke(execute_data, return_value, |call| {
             call.ensure_arg_count(0)?;
             std::panic::panic_any(RecursivePanicPayload);
         })
@@ -43,7 +43,7 @@ unsafe extern "C" fn zif_ripht_after_recursive_panic(
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |call| {
+        native::invoke(execute_data, return_value, |call| {
             call.ensure_arg_count(0)?;
             RECOVERY_CALLS.fetch_add(1, Ordering::Relaxed);
 
@@ -58,7 +58,7 @@ static ARGINFO_STRING: [ArgInfo; 1] =
 fn native_functions() -> &'static [Function] {
     static FUNCTIONS: [Function; 2] = [
         // SAFETY: the name and arginfo have process lifetime, and the handler
-        // forwards PHP's callback pointers through `native::invoke_throwing`.
+        // forwards PHP's callback pointers through `native::invoke`.
         unsafe {
             Function::new_unchecked(
                 c"ripht_recursive_panic".as_ptr(),

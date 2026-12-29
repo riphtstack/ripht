@@ -42,9 +42,9 @@ unsafe extern "C" fn zif_ripht_engine_park(
     return_value: *mut ReturnValue,
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation;
-    // `invoke_throwing` holds callback-scoped engine authority and contains all panics.
+    // `invoke` holds callback-scoped engine authority and contains all panics.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |_| {
+        native::invoke(execute_data, return_value, |_| {
             PARKED.store(true, Ordering::Release);
 
             // Bounded so a regression fails the test instead of hanging the
@@ -69,11 +69,11 @@ unsafe extern "C" fn zif_ripht_missing_frame(
 
     // SAFETY: PHP supplies the return slot, which holds nothing to release.
     // Passing a null call frame is the malformed-input fixture:
-    // `invoke_throwing` must write `null` before returning `MissingCallFrame`,
-    // and the handler must never run.
+    // `invoke` must write `null` before returning `MissingCallFrame`, and the
+    // handler must never run.
     let _ = unsafe {
         (*return_value).type_info = IS_TRUE;
-        native::invoke_throwing(std::ptr::null_mut(), return_value, |_| {
+        native::invoke(std::ptr::null_mut(), return_value, |_| {
             panic!("malformed call frame must not reach the handler")
         })
     };

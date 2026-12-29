@@ -28,10 +28,10 @@ unsafe extern "C" fn demo_trace_begin(
     execute_data: *mut c_void,
     return_value: *mut ReturnValue,
 ) {
-    // SAFETY: PHP passes valid pointers for this native call; `invoke_throwing`
+    // SAFETY: PHP passes valid pointers for this native call; `invoke`
     // contains panics and throws errors into PHP.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |call| {
+        native::invoke(execute_data, return_value, |call| {
             call.ensure_arg_count(0)?;
             let session = call
                 .begin_trace_session()
@@ -48,7 +48,7 @@ unsafe extern "C" fn demo_trace_finish(
     // SAFETY: PHP passes valid pointers for this native call; `session` is
     // copied out before C releases the session.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |call| {
+        native::invoke(execute_data, return_value, |call| {
             call.ensure_arg_count(1)?;
             let session = call.arg_value(1)?.int()?;
             let session = u64::try_from(session).map_err(|_| {
@@ -80,7 +80,7 @@ unsafe extern "C" fn demo_trace_finish(
 fn native_functions() -> &'static [Function] {
     static FUNCTIONS: [Function; 2] = [
         // SAFETY: static C names and arginfo live for the process; handlers use
-        // `native::invoke_throwing` to contain panics.
+        // `native::invoke` to contain panics.
         unsafe {
             Function::new_unchecked(
                 c"demo_trace_begin".as_ptr(),

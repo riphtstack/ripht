@@ -68,9 +68,8 @@ extern "C" fn ripht_startup_hook() -> Option<extern "C" fn()> {
 /// # Safety
 ///
 /// Must be called only from a [`configure_startup`] hook or while holding an
-/// active native callback frame ([`invoke_throwing`](super::invoke_throwing)).
-/// Calling elsewhere can read an uninitialized or concurrently mutated class
-/// table.
+/// active native callback frame ([`invoke`](super::invoke)). Calling elsewhere
+/// can read an uninitialized or concurrently mutated class table.
 pub unsafe fn is_class_declared(name: &str) -> bool {
     let name = name
         .strip_prefix('\\')

@@ -46,9 +46,9 @@ unsafe extern "C" fn zif_ripht_reenter(
     return_value: *mut ReturnValue,
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation;
-    // `invoke_throwing` contains every panic.
+    // `invoke` contains every panic.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |_| {
+        native::invoke(execute_data, return_value, |_| {
             let nested = Engine::execute(
                 WebRequest::get()
                     .build(hello())

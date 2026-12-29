@@ -17,9 +17,9 @@ unsafe extern "C" fn zif_ripht_content_hash(
     return_value: *mut ReturnValue,
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation;
-    // `invoke_throwing` validates them and contains Rust panics.
+    // `invoke` validates them and contains Rust panics.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |call| {
+        native::invoke(execute_data, return_value, |call| {
             let Some(value) = call.arg_string(1) else {
                 return Ok(PhpValue::Null);
             };

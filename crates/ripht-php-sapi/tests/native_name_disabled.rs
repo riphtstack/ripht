@@ -23,9 +23,7 @@ unsafe extern "C" fn zif_ripht_disabled_probe(
     // SAFETY: PHP supplies both pointers for this active native invocation.
     // `disable_functions` removes the function, so the test never reaches it.
     let _ = unsafe {
-        native::invoke_throwing(execute_data, return_value, |_| {
-            Ok(PhpValue::Int(0))
-        })
+        native::invoke(execute_data, return_value, |_| Ok(PhpValue::Int(0)))
     };
 }
 
