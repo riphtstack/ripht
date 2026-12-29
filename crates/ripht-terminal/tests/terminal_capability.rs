@@ -166,9 +166,11 @@ impl PtyChild {
         let deadline = Instant::now() + DEADLINE;
 
         loop {
-            if let Some(status) = self.child.try_wait()? {
-                self.read_available()?;
+            let status = self.child.try_wait()?;
+            // macOS delays the exit of a program whose output nobody reads.
+            self.read_available()?;
 
+            if let Some(status) = status {
                 return Ok(status);
             }
 
