@@ -448,7 +448,7 @@ fn refuses_duplex_when_it_is_not_compiled() {
     ));
     assert_eq!(
         error.to_string(),
-        "extension alpha declares the duplex capability, which this build does not compile"
+        "extension alpha declares the duplex capability, which needs the Cargo feature native of ripht"
     );
 }
 
@@ -490,6 +490,23 @@ fn refuses_host_calls_when_serve_is_not_compiled() {
         ExtensionError::CapabilityNotCompiled { extension, capability, .. }
             if *extension == name("alpha") && *capability == Capability::HostCall
     ));
+}
+
+#[cfg(not(all(feature = "serve", feature = "native")))]
+#[test]
+fn a_refused_host_call_names_the_features_to_turn_on() {
+    let features = match (cfg!(feature = "serve"), cfg!(feature = "native")) {
+        (false, false) => "the Cargo features serve and native",
+        (false, true) => "the Cargo feature serve",
+        (true, _) => "the Cargo feature native",
+    };
+
+    assert_eq!(
+        refusal([descriptor("alpha", 1).declares(Capability::HostCall)]).to_string(),
+        format!(
+            "extension alpha declares the host_call capability, which needs {features} of ripht"
+        )
+    );
 }
 
 #[test]
@@ -969,7 +986,7 @@ fn uncompiled_host_error() -> Option<ErrorRow> {
     Some((
         refusal([descriptor("alpha", 1).declares(Capability::Host)]),
         "extension_capability_not_compiled",
-        "extension alpha declares the host capability, which this build does not compile"
+        "extension alpha declares the host capability, which needs the Cargo feature serve of ripht"
             .to_string(),
     ))
 }

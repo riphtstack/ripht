@@ -176,6 +176,24 @@ impl Capability {
             Self::HostCall => "host_call",
         }
     }
+
+    /// The Cargo features of `ripht` it needs and this build does not have.
+    pub(super) fn missing_features(self) -> Vec<&'static str> {
+        const SERVE: (&str, bool) = ("serve", cfg!(feature = "serve"));
+        const NATIVE: (&str, bool) = ("native", cfg!(feature = "native"));
+
+        let needed: &[_] = match self {
+            Self::Host => &[SERVE],
+            Self::PhpNative | Self::Duplex | Self::Offload => &[NATIVE],
+            Self::HostCall => &[SERVE, NATIVE],
+        };
+
+        needed
+            .iter()
+            .filter(|(_, enabled)| !enabled)
+            .map(|(feature, _)| *feature)
+            .collect()
+    }
 }
 
 impl fmt::Display for Capability {

@@ -210,6 +210,7 @@ What `ripht_process_run` returns and what a PHP child finds in its environment:
 - A write timeout of zero is `ServeErrorKind::Pool` instead of `Host`.
 - `ServeErrorKind::RuntimeIdentityMismatch` names both values, the
   application's and the PHP build's.
+- `ExtensionError::CapabilityNotCompiled` names the Cargo features to turn on.
 
 ### Fixed
 
