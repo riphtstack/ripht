@@ -2,10 +2,19 @@
 
 ## [Unreleased]
 
+### Added
+
+- `Config::unknown_variables` lists unrecognized `RIPHT_*` environment
+  variables.
+- `DotenvProblem` (`SpaceWithoutQuotes`, `TextAfterQuote`, `MissingQuote`,
+  `UnknownEscape`, `NulByte`, `NotUtf8`) and
+  `EnvVarInputError::{InvalidDotenvName, InvalidDotenvValue}`.
+- `PsrRoot` (replacing `Psr0Root` and `Psr4Root`).
+
 ### Changed
 
-- `App::discover` takes a path of only spaces as a directory with that name, not
-  as the current directory. An empty path is still the current directory.
+- `Project::discover` takes a path of only spaces as a directory with that name,
+  not as the current directory. An empty path is still the current directory.
 - **Breaking:** Merged `ripht_app::App` and `ProjectDescriptor` into
   `ripht_app::Project` (`ripht_app::Project` is what is on disk; `ripht::App`
   is the application you configure and run).
@@ -20,13 +29,42 @@
 - **Breaking:** `VarError::NotUnicode` -> `VarError::NotUtf8`.
 - **Breaking:** `ConfigError` Display now formats keys, directories, and line
   locations with `Display` instead of `Debug` formatting.
+- **Breaking:** `Config::address()` returns `SocketAddr` instead of `&str` and
+  accepts IP addresses or `localhost` with a port (other hostnames are
+  refused).
+- **Breaking:** `ConfigError` variants add structured fields (`Directory.path`,
+  `UnknownKey.name`, `InvalidSection.name`, `DuplicateEnvironment.variable`,
+  `FrontControllerOutsidePublic.public_root`); values set in Rust code report
+  source `code`.
+- **Breaking:** `PsrRoot` replaces `Psr0Root` and `Psr4Root`;
+  `EnvVarInputError::{InvalidDotenvName, InvalidDotenvValue}` replace
+  `EnvVarInputError::InvalidFileEncoding`.
+- When neither `[app] public` nor `[app] front_controller` is explicitly set,
+  `Config` defaults to the first of `public`, `web`, `htdocs`, and `www`
+  containing `index.php` (falling back to `public` / `public/index.php`).
+- `ripht.toml` and an environment variable, CLI flag, or code override can each
+  set one of `public` and `front_controller` as long as the resolved pair is
+  valid.
+- `ripht.toml` sections accept inline tables as well as standard TOML tables.
+- `.env` parsing supports `export`, comments, quotes and escapes, multi-line
+  values, `${NAME}` expansion, and UTF-8 byte-order marks, reporting file and
+  line without printing variable names or secret values.
+- `Redactor` hides `PHP_AUTH_USER`, `PHP_AUTH_PW`, and `PHP_AUTH_DIGEST` in
+  full, and treats names ending in `pw` as sensitive.
+
+### Fixed
+
+- Console script detection checks `.php` case-insensitively.
+- `[php.ini]` errors never print array values or sensitive directive values
+  (including in `Debug`).
+- Unclosed `${` sequences in `.env` files scan in linear time.
 
 ### Removed
 
 - `ConfigOverrides::entry_script`, `ConfigError::ConflictingScripts`, and
   `"config_scripts_conflict"`; use app-relative `front_controller`.
 
-- `ApplicationPlan::new`. Use `App::into_plan`.
+- `ApplicationPlan::new`. Use `Project::into_plan`.
 - `ProjectRoot::try_from_path`. `Project::discover` and `Project::at` return
   the project root.
 - `ComposerProject::declares_requirement`. Search
@@ -36,8 +74,8 @@
   `EntrypointPolicy::public_root_candidates`, which returned the values passed to
   the constructor.
 - `discover_from`, `ProjectDiscovery`, `ProjectSelection` and
-  `ProjectCandidate`. `App::discover` reads the Composer project at or above a
-  directory, and `App::at` reads the one in it.
+  `ProjectCandidate`. `Project::discover` reads the Composer project at or above
+  a directory, and `Project::at` reads the one in it.
 - `ComposerManifestMatch`. `locate_composer_from` takes only the directory, and
   skips a directory named `composer.json`.
 - `DiscoveryError::CurrentDirectoryNotDirectory`, and the path in
@@ -54,7 +92,7 @@
 - `EnvVars::select`, `EnvVarSelection`, `EnvVarPattern`, `EnvVarsView` and
   `EnvVarInputError::InvalidPattern`. Filter `EnvVars::entries` instead.
 - `RiphtConfig::to_toml_string` and `ConfigError::NotPortable`.
-  `RiphtConfig::origin` names the layer that set a value.
+  `Config::origin` names the layer that set a value.
 
 ## [0.4.0-beta.13] - 2026-12-28
 

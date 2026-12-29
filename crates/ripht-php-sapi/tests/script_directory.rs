@@ -1,10 +1,10 @@
-//! The folder PHP code runs in.
+//! The directory PHP code runs in.
 //!
-//! A web request runs its script in the script's own folder, as php-fpm and
-//! `php -S` do, and leaves the process in the folder it was in. A CLI request
-//! runs in the process's folder, as `php FILE` does.
+//! A web request runs its script in the script's own directory, as php-fpm and
+//! `php -S` do, and leaves the process in the directory it was in. A CLI
+//! request runs in the process's directory, as `php FILE` does.
 //!
-//! Its own binary: the process has one current folder.
+//! Its own binary: the process has one current directory.
 
 use std::path::{Path, PathBuf};
 
@@ -55,7 +55,7 @@ impl Application {
 
 impl Drop for Application {
     fn drop(&mut self) {
-        // Windows removes no folder a process is in.
+        // Windows removes no directory a process is in.
         let _ = std::env::set_current_dir(std::env::temp_dir());
     }
 }
@@ -64,26 +64,26 @@ fn resolved(path: &Path) -> PathBuf {
     dunce::canonicalize(path).expect("resolve the path")
 }
 
-fn process_folder() -> PathBuf {
-    std::env::current_dir().expect("the process's folder")
+fn process_directory() -> PathBuf {
+    std::env::current_dir().expect("the process's directory")
 }
 
-/// Which folder the process is in, whatever its path.
+/// Which directory the process is in, whatever its path.
 #[cfg(unix)]
-fn process_folder_inode() -> u64 {
+fn process_directory_inode() -> u64 {
     use std::os::unix::fs::MetadataExt;
 
     std::fs::metadata(".")
-        .expect("the process's folder")
+        .expect("the process's directory")
         .ino()
 }
 
 #[cfg(unix)]
-fn set_mode(folder: &Path, mode: u32) {
+fn set_mode(directory: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
 
-    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode))
-        .expect("set the folder's permissions");
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode))
+        .expect("set the directory's permissions");
 }
 
 fn printed(request: ExecutionContext) -> String {
@@ -93,23 +93,23 @@ fn printed(request: ExecutionContext) -> String {
 }
 
 #[test]
-fn a_web_request_runs_in_its_scripts_folder() {
+fn a_web_request_runs_in_its_scripts_directory() {
     let application =
         Application::new("echo getcwd(), '|', include './part.php';");
     let expected = format!("{}|part", application.public().display());
 
     assert_eq!(printed(application.web_request()), expected);
-    assert_eq!(process_folder(), application.root());
+    assert_eq!(process_directory(), application.root());
 
     let relative = WebRequest::get()
         .build("public/index.php")
         .expect("a web request");
     assert_eq!(printed(relative), expected, "a relative script path");
-    assert_eq!(process_folder(), application.root());
+    assert_eq!(process_directory(), application.root());
 }
 
 #[test]
-fn a_cli_request_runs_in_the_processs_folder() {
+fn a_cli_request_runs_in_the_process_directory() {
     let application = Application::new("echo getcwd();");
     printed(application.web_request());
 
@@ -135,11 +135,11 @@ fn a_cli_scripts_chdir_stays() {
 
     printed(request);
 
-    assert_eq!(process_folder(), application.public());
+    assert_eq!(process_directory(), application.public());
 }
 
 #[test]
-fn a_program_the_script_starts_runs_in_the_scripts_folder() {
+fn a_program_the_script_starts_runs_in_the_scripts_directory() {
     let application = Application::new(
         "echo trim(shell_exec(PHP_OS_FAMILY === 'Windows' ? 'cd' : 'pwd -P'));",
     );
@@ -155,7 +155,7 @@ fn a_program_the_script_starts_runs_in_the_scripts_folder() {
 
 /// However the script ends, and wherever it went.
 #[test]
-fn a_web_request_leaves_the_process_in_its_folder() {
+fn a_web_request_leaves_the_process_in_its_directory() {
     for script in [
         "chdir('/');",
         "chdir('/'); exit(3);",
@@ -171,13 +171,14 @@ fn a_web_request_leaves_the_process_in_its_folder() {
 
         printed(application.web_request());
 
-        assert_eq!(process_folder(), application.root(), "{script}");
+        assert_eq!(process_directory(), application.root(), "{script}");
     }
 }
 
-/// As under php-fpm: PHP leaves the script's folder once the script has ended.
+/// As under php-fpm: PHP leaves the script's directory once the script has
+/// ended.
 #[test]
-fn shutdown_functions_run_in_the_processs_folder() {
+fn shutdown_functions_run_in_the_process_directory() {
     let application = Application::new(
         "register_shutdown_function(fn () => print(getcwd()));",
     );
@@ -191,14 +192,14 @@ fn shutdown_functions_run_in_the_processs_folder() {
     );
 }
 
-/// `php -S` runs its router in the process's folder, so that a relative path to
-/// it works, and undoes the router's own `chdir()`.
+/// `php -S` runs its router in the process's directory, so that a relative path
+/// to it works, and undoes the router's own `chdir()`.
 #[test]
-fn a_router_runs_in_the_processs_folder() {
+fn a_router_runs_in_the_process_directory() {
     let application = Application::new("echo getcwd();");
     let root = application.root();
     let tools = root.join("tools");
-    std::fs::create_dir(&tools).expect("create the router's folder");
+    std::fs::create_dir(&tools).expect("create the router's directory");
     let routed = |answer: &str| {
         std::fs::write(
             tools.join("router.php"),
@@ -230,13 +231,13 @@ fn a_router_runs_in_the_processs_folder() {
         format!("{root}||{root}"),
         "the router runs alone"
     );
-    assert_eq!(process_folder(), application.root());
+    assert_eq!(process_directory(), application.root());
 }
 
-/// Windows refuses the new name. Elsewhere the process stays in the folder, and
-/// a new folder under the old name changes nothing.
+/// Windows refuses the new name. Elsewhere the process stays in the directory,
+/// and a new directory under the old name changes nothing.
 #[test]
-fn a_process_folder_renamed_during_a_request_stays_the_processs_folder() {
+fn a_process_directory_renamed_during_a_request_stays_the_process_directory() {
     for replaced in [false, true] {
         for script_is_in_it in [false, true] {
             let application = Application::new("");
@@ -246,14 +247,15 @@ fn a_process_folder_renamed_during_a_request_stays_the_processs_folder() {
             let renamed = application
                 .root()
                 .join("renamed");
-            std::fs::create_dir(&start).expect("create the process's folder");
+            std::fs::create_dir(&start)
+                .expect("create the process's directory");
             std::env::set_current_dir(&start).expect("enter it");
-            let folder = if script_is_in_it {
+            let directory = if script_is_in_it {
                 start.clone()
             } else {
                 application.public()
             };
-            let script = folder.join("rename.php");
+            let script = directory.join("rename.php");
             std::fs::write(
                 &script,
                 "<?php
@@ -274,50 +276,51 @@ fn a_process_folder_renamed_during_a_request_stays_the_processs_folder() {
                 .build(&script)
                 .expect("a web request");
 
-            let shutdown_folder = printed(request);
+            let shutdown_directory = printed(request);
 
             let expected = if cfg!(windows) { start } else { renamed };
-            assert_eq!(process_folder(), expected);
-            assert_eq!(shutdown_folder, expected.display().to_string());
+            assert_eq!(process_directory(), expected);
+            assert_eq!(shutdown_directory, expected.display().to_string());
         }
     }
 }
 
-/// Behind a closed folder, or at the end of a path longer than the system takes.
+/// Behind a closed directory, or at the end of a path longer than the system
+/// takes.
 #[cfg(unix)]
 #[test]
-fn a_process_folder_no_path_leads_to_stays_the_processs_folder() {
+fn a_process_directory_no_path_leads_to_stays_the_process_directory() {
     // SAFETY: takes no argument.
     if unsafe { libc::geteuid() } == 0 {
-        return; // A superuser may enter every folder.
+        return; // A superuser may enter every directory.
     }
     let long_name = "d".repeat(200);
-    // Linux still names a folder below one the process may not enter, and PHP
-    // opens a relative script by that name.
-    let below_a_closed_folder = if cfg!(target_os = "linux") {
+    // Linux still names a directory below one the process may not enter, and
+    // PHP opens a relative script by that name.
+    let below_a_closed_directory = if cfg!(target_os = "linux") {
         "Failed opening required 'public/index.php'"
     } else {
         "relative"
     };
 
-    for (mode, folders, answer) in [
-        (0o000, vec!["start"], below_a_closed_folder),
+    for (mode, directories, answer) in [
+        (0o000, vec!["start"], below_a_closed_directory),
         (0o755, vec![long_name.as_str(); 25], "relative"),
     ] {
         let application = Application::new("echo include './part.php';");
         let above = application
             .root()
             .join("above");
-        std::fs::create_dir(&above).expect("create the folder above");
+        std::fs::create_dir(&above).expect("create the directory above");
         std::env::set_current_dir(&above).expect("enter it");
-        for folder in folders {
-            std::fs::create_dir(folder).expect("create a folder");
-            std::env::set_current_dir(folder).expect("enter it");
+        for directory in directories {
+            std::fs::create_dir(directory).expect("create a directory");
+            std::env::set_current_dir(directory).expect("enter it");
         }
         std::fs::create_dir("public").expect("create public");
         std::fs::write("public/index.php", "<?php echo 'relative';")
             .expect("write the script");
-        let start = process_folder_inode();
+        let start = process_directory_inode();
         set_mode(&above, mode);
 
         for _ in 0..2 {
@@ -326,10 +329,10 @@ fn a_process_folder_no_path_leads_to_stays_the_processs_folder() {
                 .expect("a web request");
             let text = printed(relative);
             assert!(text.contains(answer), "{text}");
-            assert_eq!(process_folder_inode(), start);
+            assert_eq!(process_directory_inode(), start);
 
             assert_eq!(printed(application.web_request()), "part");
-            assert_eq!(process_folder_inode(), start);
+            assert_eq!(process_directory_inode(), start);
         }
         set_mode(&above, 0o755);
     }
@@ -337,17 +340,17 @@ fn a_process_folder_no_path_leads_to_stays_the_processs_folder() {
 
 #[cfg(unix)]
 #[test]
-fn a_web_request_stays_in_a_folder_the_process_could_not_enter_again() {
+fn a_web_request_stays_in_a_directory_the_process_could_not_enter_again() {
     // SAFETY: takes no argument.
     if unsafe { libc::geteuid() } == 0 {
-        return; // A superuser may enter every folder.
+        return; // A superuser may enter every directory.
     }
     let application =
         Application::new("echo (@include './part.php') ?: 'no part';");
     let start = application
         .root()
         .join("start");
-    std::fs::create_dir(&start).expect("create the process's folder");
+    std::fs::create_dir(&start).expect("create the process's directory");
     std::env::set_current_dir(&start).expect("enter it");
 
     set_mode(&start, 0o000);
@@ -355,13 +358,13 @@ fn a_web_request_stays_in_a_folder_the_process_could_not_enter_again() {
     set_mode(&start, 0o755);
 
     assert_eq!(text, "no part");
-    assert_eq!(process_folder(), start);
+    assert_eq!(process_directory(), start);
 }
 
-/// A folder that gives no listing still runs its scripts.
+/// A directory that gives no listing still runs its scripts.
 #[cfg(unix)]
 #[test]
-fn a_script_in_an_unlistable_folder_runs() {
+fn a_script_in_an_unlistable_directory_runs() {
     let application = Application::new("echo file_get_contents('part.php');");
     let public = application.public();
 
@@ -370,24 +373,28 @@ fn a_script_in_an_unlistable_folder_runs() {
     set_mode(&public, 0o755);
 
     assert_eq!(text, "<?php return 'part';");
-    assert_eq!(process_folder(), application.root());
+    assert_eq!(process_directory(), application.root());
 }
 
 #[cfg(unix)]
 #[test]
-fn a_folder_deleted_during_the_request_stops_no_request() {
+fn a_directory_deleted_during_the_request_stops_no_request() {
     let application = Application::new(
         "unlink(__DIR__ . '/part.php'); unlink(__FILE__); echo rmdir(__DIR__) ? 'deleted' : 'kept';",
     );
 
     assert_eq!(printed(application.web_request()), "deleted");
-    assert_eq!(process_folder(), application.root(), "the script's folder");
+    assert_eq!(
+        process_directory(),
+        application.root(),
+        "the script's directory"
+    );
 
     let application = Application::new("echo getcwd();");
     let gone = application
         .root()
         .join("gone");
-    std::fs::create_dir(&gone).expect("create the process's folder");
+    std::fs::create_dir(&gone).expect("create the process's directory");
     std::env::set_current_dir(&gone).expect("enter it");
     std::fs::remove_dir(&gone).expect("delete it");
 
@@ -398,7 +405,7 @@ fn a_folder_deleted_during_the_request_stops_no_request() {
                 .public()
                 .display()
                 .to_string(),
-            "the process's folder"
+            "the process's directory"
         );
     }
 }

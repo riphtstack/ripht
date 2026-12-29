@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- `DeclarationKind::EnumCase` (`"enum-case"`) and
+  `CodeNodeKind::StaticPropertyAccess` (`"static-property-access"`).
+- Indexing covers nested declarations, anonymous classes
+  (`App\Base@anonymous` / `class@anonymous`), promoted constructor properties,
+  enum cases, enum interfaces, callables (such as `strlen(...)`), and static
+  property accesses.
+
 ### Changed
 
 - **Breaking:** `SOURCE_SCHEMA_VERSION` bumped from `1` to `2`:
@@ -20,6 +29,39 @@
   `DeclarationKind` (now `Serialize`/`Deserialize`), `TypeKind`, `CodeNodeKind`,
   `ReferenceKind`, `SourceFactKind`, `TargetKind`, `TypeQueryFilter`,
   `Visibility`, `WriteVisibility`, and `PropertyShape`.
+- **Breaking:** `SourceEngineBuilder::build()` returns `SourceEngine` directly
+  instead of `Result<SourceEngine, SourceError>`.
+- **Breaking:** `ProjectIndex::query_tokens` returns
+  `Result<TokenQueryPayload, SourceError>` and reads tokens from files on demand
+  (removing `ProjectSummaryPayload::token_count` and `ProjectIndex::tokens`).
+- **Breaking:** `file` fields on AST records are `Option<Arc<str>>` (omitted in
+  JSON when `None`).
+- **Breaking:** JSON requests (`SourceRequest` and query structs) reject unknown
+  fields (`deny_unknown_fields`); `SourceRequest::ParseFile` no longer accepts
+  `vendor_scope`.
+- Source facts carry fully qualified attribute names and match rules by full or
+  short name.
+- `TypeQuery` class, interface, trait, and attribute filters match
+  case-insensitively.
+- Generic build and cache directories (`build`, `cache`, `coverage`, `dist`,
+  `storage`, `target`, `tmp`, `var`) are skipped only directly below the project
+  root; `vendor`, `node_modules`, `__pycache__`, and hidden entries stay skipped
+  at any depth.
+- Unreadable directories, non-UTF-8 filenames, and non-regular files below the
+  root are recorded in `ProjectIndex::errors()` while indexing continues for the
+  rest of the project.
+- Project cache keeps one entry per `(root, vendor_scope)` and evicts
+  least-recently-used indexes first.
+
+### Fixed
+
+- Property declarations no longer appear as symbol references, visibility no
+  longer depends on modifier order, and a property with only asymmetric write
+  visibility (`private(set)`) reports `visibility: null`.
+- `namespace\...` class names resolve according to PHP rules.
+- Parsing from memory and from disk strips UTF-8 BOMs identically.
+- Files with very long expressions (up to ~100,000 terms) are indexed on the
+  engine's larger worker stack instead of overflowing the caller stack.
 
 ### Removed
 
@@ -37,6 +79,10 @@
 - `SourceMetadata::source`, `SourceMetadata::project`,
   `TypeRecord::with_relative_file`, and `with_file` on the other records. The
   fields are public.
+- **Breaking:** `ProjectSourcePolicy::excluding_extension`,
+  `ProjectIndex::{tokens, tokens_matching, declarations_matching,
+  nodes_matching, references_matching, source_facts_matching}` (use `query_*`),
+  and `SourceError::{PathContainsNul, NotRegularFile}`.
 
 ## [0.4.0-beta.13] - 2026-12-28
 

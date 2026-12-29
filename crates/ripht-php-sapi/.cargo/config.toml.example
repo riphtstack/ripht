@@ -10,5 +10,5 @@
 
 #### Testing
 
-# We're using the non-ZTS build of PHP, the tests must be run serially
+# This uses the non-ZTS build of PHP, so the tests must be run serially
 RUST_TEST_THREADS = "1"

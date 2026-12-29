@@ -9,7 +9,7 @@
 pub struct ResponseHeader {
     name: String,
     value: String,
-    /// The bytes behind `value`, where they aren't UTF-8.
+    /// The bytes behind `value`, where they are not UTF-8.
     non_utf8_value: Option<Vec<u8>>,
 }
 
@@ -35,7 +35,7 @@ impl ResponseHeader {
     }
 
     /// Returns the header value as text, with leading whitespace after `:`
-    /// trimmed. Each byte sequence that isn't UTF-8 is replaced by `U+FFFD`;
+    /// trimmed. Each byte sequence that is not UTF-8 is replaced by `U+FFFD`;
     /// [`value_bytes`](Self::value_bytes) has the original.
     pub fn value(&self) -> &str {
         &self.value

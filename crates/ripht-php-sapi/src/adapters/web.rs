@@ -478,10 +478,10 @@ impl WebRequest {
     /// Call [`content_type`](Self::content_type) with a form or multipart type
     /// when PHP should populate `$_POST`.
     ///
-    /// The script runs in its own folder, as under PHP-FPM. That is the whole
-    /// process's current folder until the request ends, so use absolute paths in
+    /// The script runs in its own directory, as under PHP-FPM. That is the whole
+    /// process's current directory until the request ends, so use absolute paths in
     /// sinks, hooks, native functions and code on other threads. When the process
-    /// could not enter its present folder again, the script runs there instead.
+    /// could not enter its present directory again, the script runs there instead.
     ///
     /// # Errors
     ///

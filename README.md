@@ -366,7 +366,7 @@ Try it live: `cargo run -p ripht --features serve --example observe_served_trace
 | Capability | What you get | Learn more |
 |---|---|---|
 | **Isolated PHP worker pool** | Fixed pool of `n` worker processes sharing OPcache under `Fork`, automatic crash replacement, request recycling, and `kill -HUP` rolling reloads that keep the listener open; with two or more workers, at least one keeps serving | [Serving & reloading →](https://github.com/riphtstack/ripht/blob/main/docs/serving.md#reloading-workers) |
-| **Terminal UI & prompts** | `ripht-console` + `ripht-terminal` provide themed tables, trees, spinners, progress bars, and interactive prompts with automatic plain-text/ASCII fallback down pipes—usable from Rust or PHP via `ripht run` | [`ripht-console` gallery →](https://github.com/riphtstack/ripht/blob/main/crates/ripht-console/examples/gallery.rs) |
+| **Terminal UI & prompts** | `ripht-console` + `ripht-terminal` provide themed tables, trees, spinners, progress bars, and interactive prompts with plain text down pipes | [`ripht-console` gallery →](https://github.com/riphtstack/ripht/blob/main/crates/ripht-console/examples/gallery.rs) |
 | **Single-binary shipping** | `ripht use 8.4 && cargo build --release` links PHP statically against only system libraries—no PHP needed on the server | [Shipping →](https://github.com/riphtstack/ripht/blob/main/docs/shipping.md) |
 | **Parse PHP with no PHP installed** | With `cargo add ripht --no-default-features --features app,ast`, `App::discover("app")?.index()?` indexes classes, methods, functions, and references without linking PHP (macOS and Linux) | [Reading PHP source →](https://github.com/riphtstack/ripht/blob/main/docs/reading-source.md) |
 

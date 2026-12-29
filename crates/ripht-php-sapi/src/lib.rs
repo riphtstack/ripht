@@ -86,10 +86,11 @@
 //!   `memory_limit`, or `memory_limit` plus 1 GiB above 1 GiB), PHP terminates
 //!   the whole process immediately with exit status `137` without running Rust
 //!   destructors. Run PHP in a worker process if the host process must stay up.
-//! - **A web request changes the process's current folder**: The script runs in
-//!   its own folder, and the process goes back when the request ends. Until then
-//!   every relative path in the process starts from the script's folder, so use
-//!   absolute paths in sinks, hooks, native functions and code on other threads.
+//! - **A web request changes the process's current directory**: The script runs
+//!   in its own directory, and the process goes back when the request ends. Until
+//!   then every relative path in the process starts from the script's
+//!   directory, so use absolute paths in sinks, hooks, native functions and code
+//!   on other threads.
 //! - **Leave `ZEND_MM_MAX_ALLOCS` unset**: PHP reads this internal test
 //!   environment variable on every request startup.
 //! - **Session upload progress is disabled by default**:
