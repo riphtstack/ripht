@@ -304,6 +304,7 @@ impl Session {
                 &name,
                 scratch,
                 &cancel,
+                SHUTDOWN_GRACE,
             ))
             .ok_or_else(|| self.canceled(&log))?
             .map_err(|error| self.fail(&error))?;
@@ -523,7 +524,7 @@ async fn end_on_cancel(cancel: CancellationToken) {
 }
 
 /// Installs the build at `source`, a directory in `scratch`, as `name`. `None` when
-/// `cancel` ended it first.
+/// `cancel` ended it first. A canceled install has `grace` to finish.
 ///
 /// An install that waits for another command has written nothing, so it is left
 /// waiting on its thread until this process ends.
@@ -534,6 +535,7 @@ async fn install(
     name: &BuildName,
     scratch: TempDir,
     cancel: &CancellationToken,
+    grace: Duration,
 ) -> Option<Result<BuildPublicationOutcome, StoreError>> {
     let (finished, mut installed) = tokio::sync::oneshot::channel();
     std::thread::spawn({
@@ -553,7 +555,7 @@ async fn install(
 
     // An install that is copying fails without its source and removes its copy.
     drop(scratch);
-    match tokio::time::timeout(SHUTDOWN_GRACE, installed).await {
+    match tokio::time::timeout(grace, installed).await {
         Ok(Ok(Ok(outcome))) => Some(Ok(outcome)),
         _ => None,
     }
@@ -880,6 +882,7 @@ mod tests {
             &name("custom-pine"),
             scratch,
             &cancel,
+            SHUTDOWN_GRACE,
         ));
 
         assert!(outcome.is_none(), "{outcome:?}");
@@ -985,6 +988,7 @@ mod tests {
             &name("custom-pine"),
             scratch,
             &cancel,
+            Duration::from_secs(60),
         )
         .await;
 
@@ -1012,6 +1016,7 @@ mod tests {
             &name,
             scratch,
             &CANCEL,
+            Duration::from_secs(60),
         )
         .await;
 
