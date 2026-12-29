@@ -265,6 +265,10 @@ const CASES: &[Case] = &[
         "a_forked_copy_leaves_the_waits_of_its_parent_alone",
         a_forked_copy_leaves_the_waits_of_its_parent_alone,
     ),
+    (
+        "a_child_runs_the_program_of_its_parent_after_an_update",
+        a_child_runs_the_program_of_its_parent_after_an_update,
+    ),
 ];
 
 /// Writes the marker file once its peer closes the channel.
@@ -2206,4 +2210,62 @@ fn a_forked_copy_leaves_the_waits_of_its_parent_alone(process: EngineProcess) ->
             }),
         || format!("the waits returned {value}"),
     )
+}
+
+/// Set for the copy of this binary that
+/// [`a_child_runs_the_program_of_its_parent_after_an_update`] replaces.
+const COPY_ENV: &str = "RIPHT_TEST_FLOOR_COPY";
+
+/// An update gives another program the name of the running one's file. macOS starts a
+/// program only by its name, and there the child is refused.
+fn a_child_runs_the_program_of_its_parent_after_an_update(process: EngineProcess) -> CaseResult {
+    if env::var_os(COPY_ENV).is_none() {
+        let directory = tempfile::tempdir()?;
+        let copy = directory
+            .path()
+            .join(format!("program{}", env::consts::EXE_SUFFIX));
+        fs::copy(env::current_exe()?, &copy)?;
+        let copy = Command::new(copy)
+            .env(COPY_ENV, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let (status, _, stderr) = wait_bounded(copy, CASE_BOUND / 2)?;
+
+        return ensure(status == Some(0), || {
+            format!("exit {status:?}: {}", String::from_utf8_lossy(&stderr))
+        });
+    }
+
+    start_with_children(&process, FingerprintSecret::ephemeral()?)?;
+    let program = env::current_exe()?;
+    let other = program.with_extension("new");
+    #[cfg(unix)]
+    {
+        fs::write(&other, "#!/bin/sh\nexit 3\n")?;
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o755))?;
+    }
+    #[cfg(windows)]
+    {
+        let system = PathBuf::from(env::var_os("SystemRoot").ok_or("no SystemRoot")?);
+        fs::copy(system.join("System32").join("whoami.exe"), &other)?;
+        fs::rename(&program, program.with_extension("old"))?;
+    }
+    fs::rename(&other, &program)?;
+
+    let round_trip = child_round_trip("")?;
+
+    if cfg!(target_os = "macos") {
+        let refused = format!(
+            "worker executable {} changed; restart the server",
+            program.display()
+        );
+
+        return ensure(round_trip["run"]["reason"] == refused, || {
+            format!("the child was not refused: {round_trip}")
+        });
+    }
+
+    child_reply(&round_trip).map(|_| ())
 }
