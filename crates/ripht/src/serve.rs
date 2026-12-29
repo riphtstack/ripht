@@ -1012,25 +1012,6 @@ pub(crate) fn worker_closing_entries(
     config
 }
 
-/// An `opcache.cache_id` for this executable within `server`, as of its
-/// `roll`th roll.
-///
-/// Windows maps one OPcache segment per id, and a process whose executable
-/// sits at another path dies attaching to another's: "Opcode handlers are
-/// unusable due to ASLR". A segment lives until its last process ends, so the
-/// workers a roll starts beside older ones need an id of their own.
-#[cfg(windows)]
-#[doc(hidden)]
-pub fn opcache_cache_id(server: &str, roll: u64) -> std::io::Result<String> {
-    use std::hash::{Hash, Hasher};
-
-    let mut hasher = std::hash::DefaultHasher::new();
-    server.hash(&mut hasher);
-    roll.hash(&mut hasher);
-    std::env::current_exe()?.hash(&mut hasher);
-    Ok(format!("{:016x}", hasher.finish()))
-}
-
 /// Names one server to each of its workers, so the workers of one roll share
 /// one OPcache and no other server's workers attach to it.
 #[cfg(windows)]
@@ -1151,7 +1132,7 @@ impl WorkerSettings {
             drain_on_signal: std::env::var_os(DRAIN_WORKER_ON_SIGNAL_ENV)
                 .is_some_and(|value| value == "1"),
             #[cfg(windows)]
-            opcache_cache_id: opcache_cache_id(
+            opcache_cache_id: crate::command::php::opcache_cache_id(
                 &std::env::var(SERVER_INSTANCE_ENV).unwrap_or_default(),
                 std::env::var(ripht_php_worker::WORKER_ROLL_ENV)
                     .ok()

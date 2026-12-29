@@ -10,6 +10,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use ripht::Config;
+pub(crate) use ripht::command::php::is_executable;
 use ripht::config::{ConfigBuilder, ConfigKey, ConfigOverrides, ConfigSource};
 
 use crate::problem::{CliProblemCode, Problem};
@@ -109,22 +110,6 @@ pub(crate) fn ripht_home() -> io::Result<Option<PathBuf>> {
     match std::env::var_os(HOME_ENV).filter(|value| !value.is_empty()) {
         Some(value) => absolute_path(HOME_ENV, value.into()).map(Some),
         None => Ok(std::env::home_dir().map(|home| home.join(".ripht"))),
-    }
-}
-
-/// Whether `path` is a file somebody may run. On Windows, every file is.
-pub(crate) fn is_executable(path: &Path) -> bool {
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        metadata.is_file()
     }
 }
 

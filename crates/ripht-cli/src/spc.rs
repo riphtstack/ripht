@@ -28,7 +28,7 @@ const INSTALL: &str = "Install static-php-cli 3.x, which builds PHP, and put spc
 
 // Clap interprets flags and removes `--`. SPC receives the original suffix.
 pub(super) fn arguments(arguments: &[OsString]) -> Option<&[OsString]> {
-    if crate::run::is_php_name(arguments.first()?) {
+    if ripht::command::php::is_php_name(arguments.first()?) {
         return None;
     }
     for (index, argument) in arguments.iter().enumerate().skip(1).take(3) {

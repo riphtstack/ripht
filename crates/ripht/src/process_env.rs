@@ -7,6 +7,7 @@
 //! environment access internally, so mutations are always permitted there.
 
 use std::error::Error;
+#[cfg(any(feature = "serve", feature = "native"))]
 use std::ffi::OsStr;
 use std::fmt;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -46,6 +47,7 @@ impl fmt::Display for OtherThreads {
 impl Error for OtherThreads {}
 
 /// Whether `name` is one of `names`. Windows ignores case in variable names.
+#[cfg(any(feature = "serve", feature = "native"))]
 pub(crate) fn is_one_of(name: &OsStr, names: &[&str]) -> bool {
     names.iter().any(|known| {
         if cfg!(windows) {
@@ -58,6 +60,7 @@ pub(crate) fn is_one_of(name: &OsStr, names: &[&str]) -> bool {
 
 /// Removes every name in `names` from the process environment, when this
 /// process runs only the calling thread.
+#[cfg(any(feature = "serve", feature = "native"))]
 pub(crate) fn remove_while_single_threaded(names: &[&str]) -> Result<(), OtherThreads> {
     while_single_threaded(|| {
         for name in names {

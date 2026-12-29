@@ -29,6 +29,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Parser;
 use ripht::advanced::build::{BuildLease, BuildStore, BuildStoreError};
+use ripht::command::php;
 use ripht::config::{ConfigOverrides, PhpSelection};
 use ripht_runtime_manifest::{BuildId, BuildName};
 
@@ -317,7 +318,7 @@ fn application(arguments: &[OsString]) -> Option<Startup> {
         overrides: ConfigOverrides::default(),
         announce: false,
     };
-    if run::is_php_name(argv0) {
+    if php::is_php_name(argv0) {
         return Some(php(None));
     }
     if let Some((command, rest)) = rest.split_first()

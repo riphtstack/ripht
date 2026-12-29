@@ -456,7 +456,7 @@ pub use transform::{Edit, Rejection, SourceFile, Transform, TransformError};
 #[cfg(feature = "serve")]
 mod serve;
 
-#[cfg(any(feature = "serve", feature = "native"))]
+#[cfg(feature = "run")]
 mod process_env;
 
 #[cfg(feature = "serve")]
@@ -894,9 +894,6 @@ pub mod advanced {
     /// HTTP hosting, worker-pool, and child-service capabilities.
     #[cfg(feature = "serve")]
     pub mod serve {
-        #[cfg(windows)]
-        #[doc(hidden)]
-        pub use crate::serve::opcache_cache_id;
         pub use crate::serve::{
             ApplicationWorkerInit, ConfiguredPhpBuildServer, DevelopmentServer,
             DevelopmentWorkerInit, PhpBuildServer, is_development_worker, run_application_worker,

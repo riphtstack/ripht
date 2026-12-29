@@ -38,6 +38,8 @@
 //! ```
 
 mod getopt;
+#[doc(hidden)]
+pub mod php;
 pub(crate) mod stdout;
 
 use std::borrow::Cow;
@@ -47,6 +49,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::rc::Rc;
 
 pub use getopt::{OptionError, OptionErrorKind};
@@ -1115,6 +1118,43 @@ const USAGE_OPTIONS_8_4: &str =
 #[must_use]
 pub fn exit_code(result: &ExecutionResult) -> u8 {
     (result.exit_status() as u32 & 0xff) as u8
+}
+
+/// Runs PHP and returns its exit code when this process was started under the
+/// name `php`.
+///
+/// Call it first in `main` and return the code it gives. A link to your program
+/// named `php` (`php.exe` on Windows) then takes the arguments that `php` takes,
+/// and `PHP_BINARY` is the path it was started by, so a tool that starts PHP
+/// again stays on the PHP in your program. A name with a version, such as
+/// `php8.5`, counts too. Under any other name this returns `None`.
+///
+/// Scripts run on plain PHP, without the functions, classes and settings your
+/// program registers. `php -S` ends with exit code 1: the development server is
+/// part of the `ripht` command.
+///
+/// # Examples
+///
+/// ```no_run
+/// use std::process::ExitCode;
+///
+/// fn main() -> ExitCode {
+///     if let Some(code) = ripht::command::run_if_named_php() {
+///         return code;
+///     }
+///     println!("The program itself starts here.");
+///     ExitCode::SUCCESS
+/// }
+/// ```
+#[must_use = "return the exit code from `main`"]
+pub fn run_if_named_php() -> Option<ExitCode> {
+    let mut arguments = std::env::args_os();
+    let argv0 = arguments.next().filter(|argv0| php::is_php_name(argv0))?;
+    let code = php::run(&argv0, &arguments.collect::<Vec<_>>()).unwrap_or_else(|error| {
+        php::report(error);
+        ExitCode::FAILURE
+    });
+    Some(code)
 }
 
 fn program_bytes(arguments: Vec<OsString>) -> Result<Vec<Vec<u8>>, CommandExecutionError> {

@@ -115,6 +115,12 @@ harness = false
 required-features = ["app", "ast"]
 
 [[test]]
+name = "run_if_named_php"
+path = "tests/run_if_named_php.rs"
+harness = false
+required-features = ["run"]
+
+[[test]]
 name = "stable_serve"
 path = "tests/stable_serve.rs"
 harness = false

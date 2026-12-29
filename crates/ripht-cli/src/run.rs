@@ -17,7 +17,6 @@
 
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
-use std::fmt::Display;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -29,10 +28,11 @@ use ripht::advanced::execution::SapiConfig;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use ripht::advanced::extension::SignalStop;
 use ripht::advanced::extension::{ChildBoot, EngineProcess, FingerprintSecret};
+use ripht::command::php::{self, could_not_open, invoked_path, lint_each, report, show};
 use ripht::command::{
     self, Command, CommandAction, CommandExecutionError, CommandParseError, CommandStartup,
 };
-use ripht::execution::{CliRequestError, ExecutionError, FunctionTrace};
+use ripht::execution::{CliRequestError, FunctionTrace};
 
 use crate::locations::settings_problem;
 
@@ -80,22 +80,16 @@ Ripht options (before the script or -r code):
 pub(super) enum Invocation<'a> {
     /// `ripht run ARGS`; `argv0` as invoked.
     Run(&'a OsStr),
-    /// `ripht` under a php name (see [`is_php_name`]); `argv0` as invoked.
+    /// `ripht` under a php name (see [`php::is_php_name`]); `argv0` as invoked.
     Php(&'a OsStr),
 }
 
 impl Invocation<'_> {
-    /// The command name usage shows. php names itself by the base name it
-    /// was run as when that was a path, and `php` otherwise.
+    /// The command name usage shows.
     fn program(self) -> String {
         match self {
             Self::Run(_) => "ripht run".to_string(),
-            Self::Php(argv0) if Path::new(argv0).components().count() > 1 => Path::new(argv0)
-                .file_name()
-                .unwrap_or(argv0)
-                .to_string_lossy()
-                .into_owned(),
-            Self::Php(_) => "php".to_string(),
+            Self::Php(argv0) => php::program_name(argv0),
         }
     }
 
@@ -122,40 +116,6 @@ impl Invocation<'_> {
     }
 }
 
-/// Reports whether `argv0` looks like a PHP executable name (`php`, `php8.5`,
-/// `php85`, etc., case-insensitively and ignoring `.exe` on Windows).
-///
-/// Rejects tool names such as `phpunit`, `php-cgi`, `php8.5-fpm`, and `phpize`.
-pub(super) fn is_php_name(argv0: &OsStr) -> bool {
-    let Some(name) = Path::new(argv0).file_name().and_then(OsStr::to_str) else {
-        return false;
-    };
-    let name = name.to_ascii_lowercase();
-    let name = if cfg!(windows) {
-        name.strip_suffix(".exe").unwrap_or(&name)
-    } else {
-        &name
-    };
-    name.strip_prefix("php").is_some_and(|version| {
-        version
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || byte == b'.')
-    })
-}
-
-/// `argv0` as a path, found on `PATH` when it names no directory, as
-/// php's `php_binary_init` finds it, but with its symlinks kept.
-fn invoked_path(argv0: &OsStr) -> Option<PathBuf> {
-    let invoked = Path::new(argv0);
-    if invoked.components().count() > 1 {
-        return std::path::absolute(invoked).ok();
-    }
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|directory| directory.join(invoked))
-        .find(|candidate| crate::locations::is_executable(candidate))
-        .and_then(|candidate| std::path::absolute(candidate).ok())
-}
-
 /// A `php` that is the binary itself, as a link or a hard link, beside it as
 /// invoked, as the OS reports it, or as resolved. Linux reports the resolved
 /// path, so the invoked directory is searched first.
@@ -172,82 +132,6 @@ fn sibling_php(argv0: &OsStr, executable: &Path) -> Option<PathBuf> {
     .flatten()
     .map(|directory| directory.join(&name))
     .find(|candidate| same_file::is_same_file(candidate, &resolved).unwrap_or(false))
-}
-
-/// Runs `php -l` across multiple files, executing each file in its own request,
-/// reporting unreadable files to `stderr`, and returning the last failure code
-/// (`255` for syntax errors, `1` for missing files).
-fn lint_each(
-    paths: Vec<OsString>,
-) -> Result<ripht::execution::ExecutionResult, CommandExecutionError> {
-    let mut exit_status = 0;
-    for path in paths {
-        let lint = CommandAction::Lint {
-            paths: vec![path.clone()],
-        };
-        match lint
-            .prepare()
-            .and_then(|prepared| prepared.execute_to_stdout())
-        {
-            Ok(result) => {
-                if result.exit_status() != 0 {
-                    exit_status = result.exit_status();
-                }
-            }
-            Err(CommandExecutionError::Execution(ExecutionError::ScriptNotFound(_))) => {
-                let _ = could_not_open(path.as_encoded_bytes());
-                exit_status = 1;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(ripht::execution::ExecutionResult::new(
-        200,
-        exit_status,
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-    ))
-}
-
-/// php's exit status when nobody reads a text it prints before it runs a script.
-/// macOS keeps that text, so php's last flush fails too and php aborts; Linux drops
-/// it, and php keeps the status it had.
-const UNREAD: Option<u8> = if cfg!(target_os = "macos") {
-    Some(255)
-} else {
-    None
-};
-
-/// Writes `text` to stdout.
-fn show(text: impl Display) -> io::Result<()> {
-    let mut stdout = io::stdout().lock();
-    write!(stdout, "{text}")?;
-    stdout.flush()
-}
-
-/// Prints why php refuses its options.
-fn refuse_options(message: impl Display) -> ExitCode {
-    let status = match show(format_args!("{message}\n")) {
-        Ok(()) => 1,
-        Err(_) => UNREAD.unwrap_or(1),
-    };
-    ExitCode::from(status)
-}
-
-/// Writes `line` to stderr. php goes on when nobody reads it.
-fn report(line: impl Display) {
-    let _ = writeln!(io::stderr().lock(), "{line}");
-}
-
-/// Prints PHP CLI's standard `"Could not open input file: <name>"` message to
-/// `stderr` and returns exit code `1`.
-fn could_not_open(name: &[u8]) -> ExitCode {
-    let mut stderr = io::stderr().lock();
-    let _ = stderr.write_all(b"Could not open input file: ");
-    let _ = stderr.write_all(name);
-    let _ = stderr.write_all(b"\n");
-    ExitCode::from(1)
 }
 
 /// Parses and runs PHP CLI `arguments`, matching `php`'s usage output, option
@@ -271,14 +155,6 @@ pub(super) fn execute_arguments(
     };
     let command = match parsed {
         Ok(command) => command,
-        Err(CommandParseError::Option(error)) => {
-            let mut stderr = io::stderr().lock();
-            let _ = stderr.write_all(&error.message());
-            let _ = stderr.write_all(b"\n");
-            let _ = show(invocation.usage());
-            return Ok(ExitCode::from(1));
-        }
-        Err(CommandParseError::Parameter(message)) => return Ok(refuse_options(message)),
         Err(CommandParseError::MissingOperand {
             option: "--child-entry",
         }) => {
@@ -287,7 +163,7 @@ pub(super) fn execute_arguments(
             );
             return Ok(ExitCode::from(1));
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => return Ok(php::refuse(error, &invocation.usage())?),
     };
     if command.action == CommandAction::Help {
         let _ = show(invocation.usage());
@@ -355,24 +231,8 @@ pub(super) fn execute_arguments(
         Engine::set_trace_patterns(&trace.into_patterns())?;
     }
 
-    // php refuses -a while parsing when readline installed no shell, and
-    // announces the shell before it opens any script.
-    if interactive {
-        if !Engine::has_interactive_shell() {
-            return Ok(refuse_options(
-                "Interactive shell (-a) requires the readline extension.",
-            ));
-        }
-        if show("Interactive shell\n\n").is_err()
-            && let Some(status) = UNREAD
-        {
-            return Ok(ExitCode::from(status));
-        }
-    }
-    if let Some(path) = &checked_script
-        && !opens(path)
-    {
-        return Ok(could_not_open(path.as_encoded_bytes()));
+    if let Some(status) = php::stop_before_action(interactive, checked_script.as_deref()) {
+        return Ok(status);
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let _capabilities = process.capability_scope()?;
@@ -386,7 +246,7 @@ pub(super) fn execute_arguments(
             let prepared = match action.prepare() {
                 Ok(prepared) => prepared,
                 Err(CommandExecutionError::Request(CliRequestError::ScriptNotFound(_))) => {
-                    return Ok(could_not_open(named.as_encoded_bytes()));
+                    return Ok(could_not_open(&named));
                 }
                 Err(error) => return Err(error.into()),
             };
@@ -526,7 +386,7 @@ fn serve_development(
     if let Some(router) = router {
         let path = std::path::absolute(router)?;
         if !path.is_file() {
-            return Ok(could_not_open(router.as_encoded_bytes()));
+            return Ok(could_not_open(router));
         }
         server = server.router_script(path);
     }
@@ -645,7 +505,7 @@ fn server_port(port: &str) -> Option<u16> {
 pub(super) struct SignalExit(pub(super) SignalStop);
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-impl Display for SignalExit {
+impl std::fmt::Display for SignalExit {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "ended by {:?}", self.0.signal)
     }
@@ -672,13 +532,6 @@ pub(super) fn split_config(arguments: &[OsString]) -> Option<(Option<&OsStr>, &[
         Some(unsafe { OsStr::from_encoded_bytes_unchecked(path) }),
         rest,
     ))
-}
-
-/// Whether PHP can open the script `path`. A pipe is not tried: its writer
-/// would lose its reader.
-fn opens(path: &OsStr) -> bool {
-    std::fs::metadata(path)
-        .is_ok_and(|file| !(file.is_file() || file.is_dir()) || std::fs::File::open(path).is_ok())
 }
 
 fn working_directory() -> Result<PathBuf, Box<dyn Error>> {
@@ -738,10 +591,7 @@ fn configure(
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
     // Below php.ini and `-d`, which may name another.
     #[cfg(windows)]
-    let config = config.ini_default(
-        "opcache.cache_id",
-        ripht::advanced::serve::opcache_cache_id("", 0)?,
-    );
+    let config = config.ini_default("opcache.cache_id", php::opcache_cache_id("", 0)?);
     Ok(config.function_tracing(trace_enabled))
 }
 
@@ -852,47 +702,11 @@ mod tests {
     }
 
     #[test]
-    fn php_names_are_php_and_a_version() {
-        for name in [
-            "php",
-            "php8",
-            "php8.5",
-            "php85",
-            "/usr/local/bin/php8.5",
-            "bin/php",
-            "PHP",
-            "Php8.5",
-        ] {
-            assert!(is_php_name(OsStr::new(name)), "{name}");
-        }
-        for name in [
-            "phpunit",
-            "php-cgi",
-            "php8.5-fpm",
-            "ripht",
-            "",
-            "/",
-            "xphp",
-            "phpize",
-        ] {
-            assert!(!is_php_name(OsStr::new(name)), "{name}");
-        }
-    }
-
-    #[test]
     fn usage_names_the_command_as_invoked() {
         assert_eq!(Invocation::Run(OsStr::new("ripht")).program(), "ripht run");
         assert_eq!(
             Invocation::Php(OsStr::new("/opt/bin/php8.5")).program(),
             "php8.5"
         );
-        assert_eq!(Invocation::Php(OsStr::new("php8.5")).program(), "php");
-    }
-
-    #[test]
-    fn an_invoked_path_with_a_directory_is_kept_unresolved() {
-        let invoked = invoked_path(OsStr::new("bin/php")).expect("a path");
-        assert_eq!(invoked, std::env::current_dir().unwrap().join("bin/php"));
-        assert!(invoked_path(OsStr::new("ripht-no-such-command-on-path")).is_none());
     }
 }

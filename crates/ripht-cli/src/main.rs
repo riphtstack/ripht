@@ -48,6 +48,7 @@ use clap::{Arg, Args, Parser, Subcommand, ValueEnum};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use ripht::advanced::extension::exit_by_signal;
 use ripht::advanced::extension::{ChildBoot, EngineProcess, FingerprintSecret};
+use ripht::command::php;
 use serde::Serialize;
 
 mod app;
@@ -424,7 +425,7 @@ fn main() -> ExitCode {
         && std::env::var_os("RIPHT_CHILD_PROCESS").is_none_or(|value| value != "1")
         && arguments
             .first()
-            .is_some_and(|argv0| !run::is_php_name(argv0))
+            .is_some_and(|argv0| !php::is_php_name(argv0))
         && arguments.iter().any(|argument| argument == "--cargo")
         && let Ok(Cli {
             command: CommandKind::Doctor(args),
@@ -446,7 +447,7 @@ fn main() -> ExitCode {
         }
         if arguments
             .first()
-            .is_some_and(|argv0| !run::is_php_name(argv0))
+            .is_some_and(|argv0| !php::is_php_name(argv0))
             && arguments
                 .iter()
                 .skip(1)
@@ -636,7 +637,7 @@ fn dispatch(
     context: CommandContext<'_>,
 ) -> Result<ExitCode, Box<dyn Error>> {
     if let Some(argv0) = arguments.first()
-        && run::is_php_name(argv0)
+        && php::is_php_name(argv0)
     {
         return run::execute_arguments(
             &arguments[1..],
