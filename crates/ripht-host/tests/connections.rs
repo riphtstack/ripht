@@ -903,7 +903,8 @@ fn run_alone(test: &str) {
 
     assert!(
         output.status.success(),
-        "{}{}",
+        "{}\n{}{}",
+        output.status,
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
@@ -1390,22 +1391,15 @@ async fn a_stop_ends_once_every_request_is_recorded() {
     let facts = server.control().subscribe_facts();
     let mut downloads = Vec::new();
 
-    for _ in 0..50 {
-        let mut download = connect(&server).await;
-
-        download
-            .write_all(b"GET /large.bin HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            .await
-            .expect("request");
-        read_until(&mut download, "\r\n\r\n").await;
-        downloads.push(download);
+    for _ in 0..100 {
+        downloads.push(http2_body(&server, "/large.bin").await);
     }
 
     server
         .shutdown(ShutdownRequest::forced(None))
         .await
         .expect("shutdown");
-    assert_eq!(records(facts), vec!["/large.bin 200 canceled"; 50]);
+    assert_eq!(records(facts), vec!["/large.bin 200 canceled"; 100]);
 }
 
 /// The server closed them, so the records do not say that the clients left.
