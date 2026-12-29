@@ -12,6 +12,9 @@
   worker takes a request. `RestartPolicy`, `PoolConfig::restart`,
   `PoolConfigBuilder::restart`, `RollOutcome::stopped_by_policy` and
   `RollOutcome::retired` are gone.
+- A PHP page that is not an event stream runs to its end when its client leaves,
+  also after `fastcgi_finish_request()`, and its worker stays. It keeps that
+  worker busy until it ends or reaches the request timeout.
 - `ServerBuilder::write_timeout` is 60 seconds unless set. It also closes an
   HTTP/2 connection once every open stream waits for a client that takes no more
   bytes.
@@ -249,8 +252,9 @@
   its request and is replaced every time.
 - Soft limits on open files are raised to 3 per connection and 256 more, up to
   the hard limit. Workers keep the original limit.
-- A graceful stop does not wait for WebSockets and event streams, and
-  `ShutdownOutcome` reports the reason and deadlines of the stop itself.
+- A graceful stop does not wait for WebSockets, and gives an event stream one
+  second to end by itself. `ShutdownOutcome` reports the reason and deadlines of
+  the stop itself.
 - `CONNECT` to PHP or a file returns `405`.
 - `HEAD` on an event stream returns as soon as PHP has sent the headers, and the
   script stops as if its client had left.
@@ -277,8 +281,6 @@
   On every system a process is identified by its ID and start time, so a program
   that got the ID of an ended child or parent is never signaled, reaped or
   counted as a child. If you run Ripht on Windows, upgrade.
-- A PHP page that is not an event stream runs to its end when its client leaves,
-  also after `fastcgi_finish_request()`, and its worker stays.
 - A graceful stop finishes the requests that began: queued ones even with one
   worker, uploads, downloads, the end of a large HTTP/2 response and a first
   request that was half sent.
