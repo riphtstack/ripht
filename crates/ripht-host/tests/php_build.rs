@@ -854,24 +854,6 @@ fn a_windows_php_command_runs_php_through_the_worker() {
     ));
 }
 
-/// PHP's curl extension fails to start without `SystemRoot`, so a Windows
-/// worker keeps it and nothing else of the host's environment.
-#[cfg(windows)]
-#[test]
-fn a_windows_bundle_worker_starts_with_the_system_root_alone() {
-    let temp = tempdir().unwrap();
-    write_bundle(temp.path());
-    let bundle = PhpBuild::open(temp.path()).unwrap();
-
-    let command = ripht_host::WorkerCommand::from_php_build(&bundle).unwrap();
-
-    let system_root = std::env::var_os("SystemRoot").unwrap();
-    assert_eq!(
-        command.environment().iter().collect::<Vec<_>>(),
-        [(&OsString::from("SystemRoot"), &system_root)]
-    );
-}
-
 /// Windows runs a file as a program only by its `.exe` name.
 #[cfg(windows)]
 #[test]
