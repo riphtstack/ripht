@@ -1,5 +1,5 @@
-//! Request bodies, uploaded files, responses and header values between an HTTP
-//! client and a PHP script, at sizes up to the body limit and with every byte.
+//! Request bodies, uploaded files, form fields, responses and header values between
+//! an HTTP client and a PHP script, at sizes up to the body limit and with every byte.
 //!
 //! The worker is this binary in `--worker` mode.
 
@@ -57,6 +57,9 @@ switch ($_SERVER['REQUEST_URI']) {
     case '/header':
         header("X-Bytes: {$_SERVER['HTTP_X_BYTES']}");
         echo bin2hex($_SERVER['HTTP_X_BYTES']);
+        break;
+    case '/fields?name=Zo%C3%AB':
+        echo "{$_GET['name']} in {$_POST['city']}";
         break;
 }
 "#;
@@ -156,6 +159,15 @@ async fn bodies_and_headers_arrive_whole() -> TestResult {
             assert!(returned.body == content, "{size} bytes from {path}");
         }
     }
+
+    let fields = send(
+        address,
+        "/fields?name=Zo%C3%AB",
+        "application/x-www-form-urlencoded",
+        &["city=Köln".as_bytes()],
+    )
+    .await?;
+    assert_eq!(String::from_utf8(fields.body)?, "Zoë in Köln");
 
     let refused = exchange(
         address,
