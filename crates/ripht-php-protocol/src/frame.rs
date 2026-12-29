@@ -51,7 +51,7 @@
 //! host → worker   WorkerInputFrame::ConfigureTrace { revision, identity,
 //!                                               include, exclude, capture_types }*
 //! host → worker   WorkerInputFrame::Request { request_id, identity,
-//!                                             deadline_remaining_ns, trace, payload }
+//!                                             deadline_remaining_ns, traced, payload }
 //! worker → host   WorkerResponseFrame::TraceSelectionRefused { .. }?       (response fd)
 //! worker → host   WorkerResponseFrame::Head { status, headers, .. }        (response fd)
 //!                 WorkerResponseFrame::Body { bytes, .. }*
