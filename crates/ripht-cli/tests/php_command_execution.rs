@@ -440,6 +440,7 @@ fn help_and_option_errors_match_stock_php() {
         &["-h", "-i"],
         &["-h", "-f", "/dev/null"],
         &["-h", "-x"],
+        &["-a", "-h"],
         &["-x"],
         &["-n", "-x"],
         &["-nx"],
@@ -505,7 +506,6 @@ fn compatibility_flags_separator_and_missing_scripts_match_stock_php() {
         &["--ini", "missing"],
         &["--rf", "strlen", "missing.php"],
         &["-a", "-v"],
-        &["-a", "-h"],
     ] {
         let (stock, ripht) = pair(&os(args), Some(b""), Some(directory.path()));
         assert_same_streams(&stock, &as_php(ripht));
