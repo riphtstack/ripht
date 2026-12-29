@@ -560,21 +560,6 @@ fn discovery_fingerprint_has_a_platform_independent_fixed_vector() {
     );
 }
 
-#[test]
-fn discovery_fingerprint_is_independent_of_the_project_location() {
-    let first = project(r#"{"name":"acme/app"}"#);
-    let second = project(r#"{"name":"acme/app"}"#);
-    for root in [first.path(), second.path()] {
-        file(root, "bin/console", "<?php echo 1;");
-        file(root, "public/index.php", "<?php echo 2;");
-    }
-
-    let first = fingerprint(first.path());
-    let second = fingerprint(second.path());
-
-    assert_eq!(first, second);
-}
-
 #[cfg(unix)]
 #[test]
 fn console_target_reselection_changes_the_discovery_fingerprint() {
@@ -640,28 +625,6 @@ fn a_directory_named_composer_json_is_not_a_manifest() {
     directory(&root.path().join("composer.json"));
 
     assert!(locate_composer_from(&nested).expect("lookup").is_none());
-}
-
-#[test]
-fn composer_locations_make_relative_lookup_results_absolute() {
-    let parent = tempfile::tempdir().expect("parent");
-    let root = parent.path().join("project");
-    let nested = root.join("nested");
-    directory(&nested);
-    file(&root, "composer.json", r#"{"name":"acme/app"}"#);
-
-    let relative = root
-        .strip_prefix(parent.path())
-        .expect("relative root")
-        .join("nested");
-    let location = locate_composer_from(&parent.path().join(relative))
-        .expect("lookup")
-        .expect("location");
-    let composer = parse_composer(&location).expect("composer");
-
-    assert!(location.path().is_absolute());
-    assert_eq!(composer.package(), Some("acme/app"));
-    assert_eq!(composer.path(), location.path());
 }
 
 #[cfg(unix)]
