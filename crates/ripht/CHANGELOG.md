@@ -257,6 +257,9 @@ What `ripht_process_run` returns and what a PHP child finds in its environment:
   a refused function registration repeats its reason each time.
 - The application's environment cannot set the variables Ripht starts workers
   and children with.
+- On macOS, Ctrl-Z and `fg` in `ripht run` keep a PHP child that
+  `ripht_process_reap` waits for. The wait failed with "child still running after
+  its wait", and the child ended with the script.
 - A PHP child that cannot load its autoload file, class or method says which,
   and its entry can have any name PHP allows. An entry that returns nothing ends
   with status 0.

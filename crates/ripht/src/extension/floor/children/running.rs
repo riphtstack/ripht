@@ -482,11 +482,15 @@ fn reap_fd(key: u32, fd: &Arc<OwnedFd>) -> Result<Option<Exit>, String> {
 /// Blocks until the child `pid` has ended, leaving it waitable.
 #[cfg(unix)]
 fn wait_until_waitable(pid: libc::pid_t) -> io::Result<()> {
-    wait_child_nowait(pid, 0).map(drop)
+    while !wait_child_nowait(pid, 0)? {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    Ok(())
 }
 
 /// Whether the child `pid` has ended, leaving it waitable. Without `WNOHANG` in
-/// `options` this blocks until it has.
+/// `options` this blocks until it has; macOS also returns for a stopped child.
 #[cfg(unix)]
 fn wait_child_nowait(pid: libc::pid_t, options: libc::c_int) -> io::Result<bool> {
     let id = pid.unsigned_abs();
@@ -508,7 +512,7 @@ fn wait_child_nowait(pid: libc::pid_t, options: libc::c_int) -> io::Result<bool>
 
         if waited == 0 {
             // `WNOHANG` leaves the signal number zero for a child that still runs.
-            return Ok(info.si_signo != 0);
+            return Ok(info.si_signo != 0 && info.si_code != libc::CLD_STOPPED);
         }
 
         let error = io::Error::last_os_error();
@@ -760,6 +764,41 @@ mod tests {
         record(pid, true);
 
         assert_eq!(reap(i64::from(pid)), Ok(Exit::Exited(7)));
+    }
+
+    #[test]
+    fn a_stopped_child_is_active_and_reaped_only_once_it_exits() {
+        let _globals = test_globals();
+        let before = active();
+        let pid = spawn("sh", &["-c", "kill -STOP $$; exit 7"]);
+        // SAFETY: an all-zero `siginfo_t` is a valid value for `waitid` to fill.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+
+        record(pid, true);
+        track(pid, None, None).expect("stopping child");
+        // SAFETY: `info` is a valid out pointer, and `WNOWAIT` leaves the child as it is.
+        let stopped = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                &raw mut info,
+                libc::WSTOPPED | libc::WNOWAIT,
+            )
+        };
+
+        assert_eq!(stopped, 0);
+        assert_eq!(active(), before + 1);
+
+        let resumer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+
+            // SAFETY: the child is not reaped before it resumes.
+            unsafe { libc::kill(pid.cast_signed(), libc::SIGCONT) }
+        });
+
+        assert_eq!(reap(i64::from(pid)), Ok(Exit::Exited(7)));
+        assert_eq!(resumer.join().expect("resumer"), 0);
+        assert_eq!(active(), before);
     }
 
     /// A reap waits on its own pid only: an unrelated child that exited first is
