@@ -32,7 +32,7 @@ use super::{Session, StoreError, add::extract_release_source, download::source_a
 use crate::build_args::BuildArgs;
 use crate::bundled::{Validator, ensure_php_build};
 use crate::locations::{home_problem, ripht_home};
-use crate::problem::{CliProblemCode, CommandName, Problem, ProblemPhase, Source};
+use crate::problem::{CliProblemCode, CommandName, Problem, ProblemPhase, Source, printable};
 
 const SPACE_BYTES: u128 = 4 * 1024 * 1024 * 1024;
 const CRAFT_LIMIT: u64 = 256 * 1024;
@@ -562,10 +562,7 @@ fn source_problem(
     found: Option<&str>,
 ) -> Problem {
     let message = match found {
-        Some(version) => format!(
-            "{error} It reports static-php-cli {}.",
-            version.escape_default()
-        ),
+        Some(version) => format!("{error} It reports static-php-cli {}.", printable(version)),
         None => error.to_string(),
     };
     let mut problem = Problem::reported(CliProblemCode::SpcSourceInvalid, message);
@@ -679,7 +676,7 @@ async fn ensure_cargo_version(cargo: &Path) -> Result<(), Box<Problem>> {
             "Ripht needs Cargo {} or later. The Cargo at '{}' reported '{}'.",
             env!("CARGO_PKG_RUST_VERSION"),
             cargo.display(),
-            found.escape_default()
+            printable(found)
         ),
     )))
 }

@@ -27,7 +27,7 @@ use crate::locations::{
     settings_problem,
 };
 use crate::prefix_store::PrefixStore;
-use crate::problem::{CliProblemCode, CommandName, Problem, ProblemPhase, Source};
+use crate::problem::{CliProblemCode, CommandName, Problem, ProblemPhase, Source, printable};
 use crate::project::{cargo, project_build, project_file, set_project_build};
 use crate::release::{RELEASE_TAG, Release, ReleaseSettings, RequestedPhp};
 use crate::unusable_build::use_here;
@@ -111,7 +111,7 @@ impl UseCommand {
                     CliProblemCode::SelectorInvalid,
                     format!(
                         "'{}' is not a valid PHP build name. Use up to 64 letters, numbers, dots, dashes or underscores, starting with a letter or number, and not `builtin`.",
-                        requested.escape_default()
+                        printable(requested)
                     ),
                 ),
             )

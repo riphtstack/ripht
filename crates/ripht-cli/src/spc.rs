@@ -21,7 +21,7 @@ use processkit::{Command, JobRunner, Outcome, OutputBufferPolicy, ProcessResult,
 use toml_edit::DocumentMut;
 
 use crate::locations::{home_problem, ripht_home_if_available};
-use crate::problem::{CliProblemCode, Problem, Source, toml_reason};
+use crate::problem::{CliProblemCode, Problem, Source, printable, toml_reason};
 use crate::{Cli, CommandKind};
 
 const INSTALL: &str = "Install static-php-cli 3.x, which builds PHP, and put spc on PATH or set RIPHT_SPC to its executable.";
@@ -173,7 +173,7 @@ fn ensure_supported_version(program: &Path) -> Result<(), Box<Problem>> {
             format!(
                 "Ripht needs static-php-cli 3.x. The executable at '{}' reported '{}'. {INSTALL}",
                 program.display(),
-                found.escape_default()
+                printable(found)
             ),
         )
         .next(["ripht", "help", "spc"]),

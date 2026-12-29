@@ -555,27 +555,24 @@ impl Problem {
         let context_text = |kind| error.get(kind).map(|value| value.to_string());
         let mut why = context
             .and_then(context_text)
-            .map(|arg| format!("'{}'", arg.escape_default()))
+            .map(|arg| format!("'{}'", printable(&arg)))
             .unwrap_or_default();
 
         if let Some(invalid) = context_text(ContextKind::InvalidValue) {
-            why = format!("'{}' for {why}", invalid.escape_default());
+            why = format!("'{}' for {why}", printable(&invalid));
             if let Some(valid) =
                 context_text(ContextKind::ValidValue).filter(|values| !values.is_empty())
             {
-                why.push_str(&format!(" (expected one of: {})", valid.escape_default()));
+                why.push_str(&format!(" (expected one of: {})", printable(&valid)));
             } else if let Some(reason) = error.source() {
-                why.push_str(&format!(" ({})", reason.to_string().escape_default()));
+                why.push_str(&format!(" ({})", printable(&reason.to_string())));
             }
         }
         if let Some(suggestion) = context_text(ContextKind::SuggestedSubcommand)
             .or_else(|| context_text(ContextKind::SuggestedArg))
             .filter(|suggestion| !suggestion.is_empty())
         {
-            why.push_str(&format!(
-                ". Did you mean '{}'?",
-                suggestion.escape_default()
-            ));
+            why.push_str(&format!(". Did you mean '{}'?", printable(&suggestion)));
         }
 
         let mut problem = Self::reported(CliProblemCode::UsageInvalid, what);
@@ -886,6 +883,25 @@ impl Problem {
     }
 }
 
+/// `text` with an escape for every character that a terminal acts on instead of
+/// showing it: control characters and marks that change the text's direction.
+pub(crate) fn printable(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+
+    for character in text.chars() {
+        let turns_text = matches!(
+            character,
+            '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        );
+        if turns_text || character.is_control() {
+            shown.extend(character.escape_default());
+        } else {
+            shown.push(character);
+        }
+    }
+    shown
+}
+
 /// Says that the record of PHP builds at `path` is damaged, and how to go on.
 pub(crate) fn damaged_record(path: &Path, reason: &impl fmt::Display) -> String {
     let (record, way_out) = if path.ends_with(SELECTION_FILE) {
@@ -963,7 +979,7 @@ fn too_large(error: &clap::Error) -> Option<String> {
 
     Some(format!(
         "`{flag}` must be {maximum}, not '{}'.",
-        value.escape_default()
+        printable(&value)
     ))
 }
 
@@ -1133,6 +1149,32 @@ mod tests {
             let mut text = Vec::new();
             problem.write_to(&mut text, false).unwrap();
             assert!(!String::from_utf8(text).unwrap().contains("Usage:"));
+        }
+    }
+
+    fn usage_message(arguments: &[&str]) -> String {
+        let error = Cli::try_parse_from(arguments).unwrap_err();
+        let arguments = arguments.iter().map(OsString::from).collect::<Vec<_>>();
+
+        Problem::usage(&error, &arguments).message().into_owned()
+    }
+
+    #[test]
+    fn a_usage_error_shows_what_was_typed_without_control_characters() {
+        for (typed, shown) in [
+            (r"App\Foo", r"App\Foo"),
+            ("Café 'é' \"日本\"", "Café 'é' \"日本\""),
+            (
+                "a\n\u{1b}[31m\u{202e}b\u{2066}",
+                r"a\n\u{1b}[31m\u{202e}b\u{2066}",
+            ),
+        ] {
+            assert_eq!(
+                usage_message(&["ripht", "serve", "--child-entry", typed]),
+                format!(
+                    r"invalid value '{shown}' for '--child-entry <CLASS::METHOD>' (invalid --child-entry `{shown}`: expected Class::method or Namespace\Class::method)"
+                )
+            );
         }
     }
 
