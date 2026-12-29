@@ -61,6 +61,8 @@ use crate::command::php::{invoked_path, is_executable, is_php_name};
 
 const PHP: &str = if cfg!(windows) { "php.exe" } else { "php" };
 const ENTRY: &str = "composer";
+/// Where macOS and Linux keep their commands. A shell looks there only when `PATH` is not set.
+const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 /// A setting that PHP ignores. A process with this argument was started to run PHP, whatever its
 /// name is, and its children do not have it.
 const STARTED_AS_PHP: &str = "ripht.started_as_php=1";
@@ -108,7 +110,7 @@ impl Composer {
             io::Error::new(error.kind(), format!("{}: {error}", program.display()))
         })?;
         let program_dir = dir.join(program_id(&program, &program)?);
-        let path = env::var_os("PATH");
+        let path = env::var_os("PATH").or_else(|| cfg!(unix).then(|| SYSTEM_PATH.into()));
         let path = path.iter().flat_map(env::split_paths);
         let path = env::join_paths(iter::once(program_dir.clone()).chain(path))
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;

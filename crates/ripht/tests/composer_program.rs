@@ -107,6 +107,7 @@ fn check() -> Outcome {
     a_directory_that_path_cannot_hold_is_refused()?;
     #[cfg(unix)]
     {
+        scripts_find_system_commands_without_path()?;
         a_read_only_directory_that_holds_the_files_is_enough()?;
         a_directory_that_cannot_be_written_is_named()?;
     }
@@ -149,6 +150,7 @@ fn write_project() -> Outcome {
                 "exec-php": run("execPhp"),
                 "fail": "@php -r \"exit(7);\"",
                 "update-composer": "@composer self-update",
+                "system-command": "ls",
                 "this-program": format!("cd .. && \"{program}\" {PREPARE_ONLY}"),
             },
         })
@@ -433,6 +435,18 @@ fn a_directory_that_path_cannot_hold_is_refused() -> Outcome {
         "{error}"
     );
     assert!(!Path::new(named).exists(), "nothing is written");
+    Ok(())
+}
+
+#[cfg(unix)]
+fn scripts_find_system_commands_without_path() -> Outcome {
+    let output = Command::new(env::current_exe()?)
+        .args(["--working-dir=project", "run-script", "system-command"])
+        .env(ROLE, "waits for composer")
+        .env_remove("PATH")
+        .output()?;
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
     Ok(())
 }
 
