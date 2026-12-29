@@ -57,12 +57,19 @@ fn application(script: &str) -> TempDir {
 }
 
 fn ripht_run(application: &Path) -> Command {
+    ripht_run_with(&[], application)
+}
+
+fn ripht_run_with(options: &[&str], application: &Path) -> Command {
     let mut command = isolated_command(
         env!("CARGO_BIN_EXE_ripht"),
         &application.join(".ripht-test-home"),
     );
 
-    command.arg("run").arg(application.join("main.php"));
+    command
+        .arg("run")
+        .args(options)
+        .arg(application.join("main.php"));
 
     command
 }
@@ -919,9 +926,8 @@ fn a_process_run_child_gets_no_live_signal_subscription() {
     )
     .expect("write vendor/autoload.php");
 
-    let output = ripht_run(application.path())
-        .arg("--child-entry")
-        .arg("TestChild\\Entry::main")
+    let options = ["--child-entry", "TestChild\\Entry::main"];
+    let output = ripht_run_with(&options, application.path())
         .stdin(Stdio::null())
         .output()
         .expect("ripht run runs");
@@ -934,7 +940,7 @@ fn a_process_run_child_gets_no_live_signal_subscription() {
     );
     assert!(
         text(&output.stdout).contains("PARENT:0"),
-        "the fork child failed: {}; stderr {}",
+        "the PHP child failed: {}; stderr {}",
         text(&output.stdout),
         text(&output.stderr)
     );
