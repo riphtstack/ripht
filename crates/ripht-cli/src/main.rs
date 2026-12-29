@@ -8,7 +8,7 @@
 //!
 //! - **Running PHP:** `php` / `ripht run` execute scripts, `-r` one-liners,
 //!   `-l` syntax checks, `--trace` function traces, and the `php -S`
-//!   development server.
+//!   development server. `ripht composer` runs the Composer in Ripht.
 //! - **Serving apps:** `ripht serve` runs a Composer PHP application behind a
 //!   managed worker pool; `ripht doctor` checks build agreement, Composer
 //!   requirements, and a live probe request; `ripht ext list` and
@@ -29,7 +29,7 @@
 //! `ripht_process_run`. Before parsing normal CLI flags, `main` keeps PHP
 //! children and workers out of CLI parsing: on macOS and Linux it
 //! short-circuits `doctor --cargo`, resolves the selected PHP build via
-//! [`handoff::enter`], handles early `spc` and `build` commands, and enters
+//! [`handoff::enter`], handles early `composer`, `spc` and `build` commands, and enters
 //! [`EngineProcess`]; on Windows it enters [`EngineProcess`] and worker mode
 //! first, then leases the selected PHP build via [`handoff::enter`].
 
@@ -129,6 +129,12 @@ fn unused_config() -> Arg {
 enum CommandKind {
     /// Run PHP code or a PHP script.
     Run(run::RunArgs),
+    /// Run bundled Composer using the selected PHP build.
+    ///
+    /// Run ripht composer list for Composer's commands.
+    #[cfg(feature = "composer")]
+    #[command(override_usage = "ripht composer [ARGS]...")]
+    Composer,
     /// Serve a PHP application.
     Serve(Box<ServeArgs>),
     /// Show or select the PHP build for this project.
@@ -207,6 +213,33 @@ enum CommandKind {
     Ext(ExtArgs),
     /// Check the PHP build for Cargo or an application.
     Doctor(DoctorArgs),
+}
+
+impl CommandKind {
+    /// Whether another program gets the arguments that follow the command.
+    const fn passes_arguments_on(&self) -> bool {
+        match self {
+            #[cfg(feature = "composer")]
+            Self::Composer => true,
+            Self::Spc => true,
+            _ => false,
+        }
+    }
+}
+
+/// Splits `arguments` after a command that passes the rest on. Clap would interpret their flags
+/// and remove `--`.
+fn split_passed_on(arguments: &[OsString]) -> Option<(Cli, &[OsString])> {
+    if php::is_php_name(arguments.first()?) {
+        return None;
+    }
+    (2..=arguments.len().min(4)).find_map(|end| {
+        let (command, passed_on) = arguments.split_at(end);
+        let cli = Cli::try_parse_from(command).ok()?;
+        cli.command
+            .passes_arguments_on()
+            .then_some((cli, passed_on))
+    })
 }
 
 const FORWARDED_HEADERS: [ForwardedHeader; 4] = [
@@ -465,7 +498,7 @@ impl Error for JsonAlreadyRendered {}
 /// 1. Short-circuits `ripht doctor --cargo` so it never triggers PHP handoff.
 /// 2. Runs [`handoff::enter`] to `exec` into the selected PHP build's worker
 ///    binary while the process is still single-threaded.
-/// 3. Passes `ripht spc` and `ripht build` through before starting the engine.
+/// 3. Passes `ripht composer`, `ripht spc` and `ripht build` through before starting the engine.
 /// 4. Calls [`EngineProcess::enter`], which immediately boots PHP children
 ///    spawned by `ripht_process_run` without reaching CLI parsing.
 /// 5. Enters [`serve_as_worker`] when launched as a host worker process.
@@ -496,8 +529,13 @@ fn main() -> ExitCode {
     if !ripht::advanced::serve::worker::is_worker_process()
         && std::env::var_os("RIPHT_CHILD_PROCESS").is_none_or(|value| value != "1")
     {
-        if let Some(arguments) = spc::arguments(&arguments) {
-            return exit_code(spc::execute(arguments).map_err(|problem| problem as Box<dyn Error>));
+        if let Some((cli, arguments)) = split_passed_on(&arguments) {
+            let ended = match cli.command {
+                #[cfg(feature = "composer")]
+                CommandKind::Composer => composer::bundled::execute(arguments),
+                _ => spc::execute(arguments),
+            };
+            return exit_code(ended.map_err(|problem| problem as Box<dyn Error>));
         }
         if arguments
             .first()
@@ -710,6 +748,12 @@ fn dispatch(
         )
         .map_err(php_diagnostic);
     }
+    #[cfg(all(windows, feature = "composer"))]
+    if let Some((cli, arguments)) = split_passed_on(arguments)
+        && matches!(cli.command, CommandKind::Composer)
+    {
+        return composer::bundled::execute(arguments).map_err(|problem| problem as Box<dyn Error>);
+    }
 
     match Cli::try_parse_from(arguments) {
         Ok(cli) => run(cli, context),
@@ -802,6 +846,10 @@ fn run(cli: Cli, context: CommandContext<'_>) -> Result<ExitCode, Box<dyn Error>
         CommandKind::Run(args) => {
             run::execute(args, context.process, context.php_binary()).map_err(php_diagnostic)
         }
+        #[cfg(feature = "composer")]
+        CommandKind::Composer => {
+            composer::bundled::execute(&[]).map_err(|problem| problem as Box<dyn Error>)
+        }
         CommandKind::Serve(args) => host::serve::run(*args, config_file, extensions, context.build),
         CommandKind::Use(args) => build_commands::select(args, config_file),
         CommandKind::Builds(args) => {
@@ -845,6 +893,10 @@ fn run(cli: Cli, context: CommandContext<'_>) -> Result<ExitCode, Box<dyn Error>
 fn run(cli: Cli, context: CommandContext<'_>) -> Result<ExitCode, Box<dyn Error>> {
     match cli.command {
         CommandKind::Run(args) => run::execute(args, context.process, None).map_err(php_diagnostic),
+        #[cfg(feature = "composer")]
+        CommandKind::Composer => {
+            composer::bundled::execute(&[]).map_err(|problem| problem as Box<dyn Error>)
+        }
         CommandKind::Serve(args) => host::serve::run(
             *args,
             cli.config.as_deref(),

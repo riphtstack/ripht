@@ -203,7 +203,7 @@ fn a_missing_composer_json_is_named_before_the_autoload_file() {
     assert_eq!(
         refusal().trim_end(),
         "No vendor/autoload.php was found for --child-entry App\\Task::run. \
-         Run `composer install` first."
+         Run `ripht composer install` first."
     );
 }
 

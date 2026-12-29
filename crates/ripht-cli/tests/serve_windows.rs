@@ -450,10 +450,9 @@ fn doctor_runs_the_build_ripht_php_build_names() {
     assert_eq!(report["data"]["application_probe"]["status"], 200);
 }
 
-/// Composer's Windows installer puts a `composer` shell script, which Windows
-/// can't run, beside `composer.bat` and `composer.phar`.
+/// Composer's Windows installer puts `composer.bat` beside `composer.phar`.
 #[test]
-fn the_requirements_check_runs_composer_however_it_is_installed() {
+fn the_requirements_check_runs_the_composer_it_is_given() {
     let release = Release::new();
     release.setup();
     let app = release.app();
@@ -468,29 +467,21 @@ fn the_requirements_check_runs_composer_however_it_is_installed() {
         }
         directory
     };
-    let installer = directory(
-        "installer",
-        &[
-            ("composer", "#!/bin/sh\nexit 1\n"),
-            ("composer.bat", "@exit /b 1\r\n"),
-            ("composer.phar", phar),
-        ],
-    );
+    let named = directory("named", &[("composer.phar", phar)]).join("composer.phar");
     let batch = directory(
         "batch",
         &[(
             "composer.bat",
             "@set \"argument=%~1\"\r\n@echo {\"argument\": \"%argument:\\=/%\"}\r\n",
         )],
-    );
-    let nothing = directory("nothing", &[]);
-    let check = |app: &Path, path: &Path, arguments: &[&str]| {
+    )
+    .join("composer.bat");
+    let check = |app: &Path, composer: Option<&Path>| {
         let output = release
             .command(Path::new(env!("CARGO_BIN_EXE_ripht")))
-            .env("PATH", path)
             .args(["ext", "check", "--json"])
             .arg(app)
-            .args(arguments)
+            .args(composer.map(|composer| format!("--composer={}", composer.display())))
             .output()
             .unwrap();
         json_report(&output, "ext.check", true)["data"]["composer"]["details"].clone()
@@ -503,16 +494,12 @@ fn the_requirements_check_runs_composer_however_it_is_installed() {
         })
     };
     let app = dunce::canonicalize(app).unwrap();
-    let installed = dunce::canonicalize(installer.join("composer.phar")).unwrap();
+    let named = dunce::canonicalize(named).unwrap();
 
     for app in iter::once(app.clone()).chain(on_a_share(&app)) {
-        assert_eq!(check(&app, &installer, &[]), ran(&app, &installed));
+        assert_eq!(check(&app, Some(&named)), ran(&app, &named));
         assert_eq!(
-            check(&app, &nothing, &["--composer", installed.to_str().unwrap()]),
-            ran(&app, &installed)
-        );
-        assert_eq!(
-            check(&app, &batch, &[]),
+            check(&app, Some(&batch)),
             serde_json::json!({
                 "argument": format!("--working-dir={}", app.display()).replace('\\', "/"),
             })
@@ -520,15 +507,96 @@ fn the_requirements_check_runs_composer_however_it_is_installed() {
 
         let local = app.join("composer.phar");
         fs::write(&local, phar).unwrap();
-        assert_eq!(check(&app, &nothing, &[]), ran(&app, &local));
+        assert_eq!(check(&app, None), ran(&app, &local));
         fs::remove_file(local).unwrap();
     }
 
-    if let Some(installed) = on_a_share(&installed) {
-        assert_eq!(
-            check(&app, &nothing, &["--composer", installed.to_str().unwrap()]),
-            ran(&app, &installed)
-        );
+    if let Some(named) = on_a_share(&named) {
+        assert_eq!(check(&app, Some(&named)), ran(&app, &named));
+    }
+}
+
+/// Composer refuses to start when neither `APPDATA` nor `COMPOSER_HOME` is set.
+#[cfg(feature = "composer")]
+#[test]
+fn the_requirements_check_brings_its_own_composer() {
+    let release = Release::new();
+    release.setup();
+    let phars = fs::read_dir(release.home().join("composer")).unwrap();
+    assert_eq!(phars.count(), 1, "`ripht setup` writes Composer");
+    let app = release.app();
+    fs::write(app.join("composer.json"), r#"{"require":{"php":">=8.4"}}"#).unwrap();
+    fs::write(
+        app.join("composer.lock"),
+        r#"{"packages":[],"packages-dev":[],"platform":{"php":">=8.4"},"platform-dev":{}}"#,
+    )
+    .unwrap();
+
+    for app in iter::once(app.clone()).chain(on_a_share(&app)) {
+        let output = release
+            .command(Path::new(env!("CARGO_BIN_EXE_ripht")))
+            .env("PATH", release.home())
+            .env_remove("APPDATA")
+            .env_remove("COMPOSER_HOME")
+            .args(["doctor", "--json"])
+            .arg(app)
+            .output()
+            .unwrap();
+
+        let report = json_report(&output, "doctor", true);
+        assert_eq!(report["data"]["composer"]["status"], "passed");
+        assert_eq!(report["data"]["composer"]["details"][0]["name"], "php");
+        assert_eq!(report["data"]["application_probe"]["status"], 200);
+    }
+}
+
+#[cfg(feature = "composer")]
+#[test]
+fn composer_and_its_scripts_end_with_an_interrupted_or_killed_ripht() {
+    let release = Release::new();
+    release.write_child(CHILD_WITH_PROGRAM);
+    let app = release.app();
+    fs::write(
+        app.join("composer.json"),
+        r#"{"scripts": {"wait": "@php wait.php"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        app.join("wait.php"),
+        r"<?php require 'vendor/autoload.php'; TestChild\Entry::main();",
+    )
+    .unwrap();
+
+    for killed in [false, true] {
+        let mut ripht = release
+            .command(Path::new(env!("CARGO_BIN_EXE_ripht")))
+            .env("COMPOSER_HOME", release.home())
+            .env("COMPOSER_CACHE_DIR", release.home())
+            .env("COMPOSER_ALLOW_SUPERUSER", "1")
+            .env("COMPOSER_DISABLE_NETWORK", "1")
+            .args(["composer", "run-script", "wait"])
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(wait_until_held(&app), "the script does not run");
+        let started = child_and_program(&app);
+
+        if killed {
+            ripht.kill().unwrap();
+        } else {
+            send_console_event(ripht.id(), "ctrl-c");
+            let status = support::exit_within(&mut ripht, DEADLINE);
+            assert_eq!(status.code(), Some(STATUS_CONTROL_C_EXIT), "{status}");
+        }
+
+        for process in started {
+            assert!(process.ends_within(DEADLINE), "killed: {killed}");
+        }
+        ripht.wait().unwrap();
+        fs::remove_file(app.join("held")).unwrap();
     }
 }
 

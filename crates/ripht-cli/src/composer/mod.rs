@@ -5,11 +5,10 @@
 //! the chosen PHP version and extensions satisfy an application's
 //! `composer.lock` before serving traffic. Runs Composer in its own process
 //! group with bounded stdout/stderr capture and a 60-second timeout, preferring
-//! `--composer`, then a local `composer.phar` (executed with the selected
-//! build's PHP), then `composer` on `PATH`. Ctrl-C reaches only `ripht`, which
+//! `--composer`, then a local `composer.phar`, then the Composer in Ripht. The
+//! selected build's PHP runs both PHARs. Ctrl-C reaches only `ripht`, which
 //! ends the whole group.
 
-use std::env;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -31,24 +30,15 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
+#[cfg(feature = "composer")]
+pub(crate) mod bundled;
+
 const COMPOSER_TIMEOUT: Duration = Duration::from_secs(60);
 const COMPOSER_STDOUT_LIMIT: usize = 64 * 1024;
 const COMPOSER_STDERR_LIMIT: usize = 16 * 1024;
 /// Keeps the console's Ctrl-C from a process and what it starts.
 #[cfg(windows)]
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-/// Composer's file names on `PATH`. On Windows the PHAR comes first because
-/// Ripht's PHP runs it, while `composer.bat` runs the `php` on `PATH`.
-const COMPOSER_NAMES: &[&str] = if cfg!(windows) {
-    &[
-        "composer.phar",
-        "composer.exe",
-        "composer.bat",
-        "composer.cmd",
-    ]
-} else {
-    &["composer"]
-};
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,9 +58,14 @@ pub(crate) enum ComposerLockStatus {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(
+    dead_code,
+    reason = "the `composer` feature decides between NotFound and Unavailable"
+)]
 pub(crate) enum ComposerFailureCode {
     LockMissing,
     NotFound,
+    Unavailable,
     PathInvalid,
     SpawnFailed,
     ExitNonzero,
@@ -83,6 +78,7 @@ impl ComposerFailureCode {
         match self {
             Self::LockMissing => "composer_lock_missing",
             Self::NotFound => "composer_not_found",
+            Self::Unavailable => "composer_unavailable",
             Self::PathInvalid => "composer_path_invalid",
             Self::SpawnFailed => "composer_spawn_failed",
             Self::ExitNonzero => "composer_exit_nonzero",
@@ -95,6 +91,7 @@ impl ComposerFailureCode {
         match self {
             Self::LockMissing | Self::ExitNonzero => ComposerStatus::Failed,
             Self::NotFound
+            | Self::Unavailable
             | Self::PathInvalid
             | Self::SpawnFailed
             | Self::Timeout
@@ -406,6 +403,8 @@ async fn run_composer_with_timeout(
         .env("COMPOSER_HOME", home.path())
         // Unset, Composer runs git, hg, fossil and svn to guess a version this check never reads.
         .env("COMPOSER_ROOT_VERSION", "1.0.0")
+        // Unset, Composer runs `sudo -K`, which ends the user's cached `sudo` login.
+        .env("COMPOSER_ALLOW_SUPERUSER", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -539,25 +538,19 @@ fn resolve_composer(
         });
     }
 
-    let path = env::var_os("PATH")
-        .into_iter()
-        .flat_map(|paths| env::split_paths(&paths).collect::<Vec<_>>())
-        .flat_map(|directory| COMPOSER_NAMES.iter().map(move |name| directory.join(name)))
-        .find(|path| {
-            if cfg!(windows) {
-                path.is_file()
-            } else {
-                is_executable_program(path)
-            }
-        })
-        .ok_or_else(|| {
-            (
-                ComposerFailureCode::NotFound,
-                "Composer was not found on PATH; install Composer or pass --composer PATH"
-                    .to_string(),
-            )
-        })?;
-    invocation_for_path(&path, bundle)
+    #[cfg(feature = "composer")]
+    return match bundled::phar() {
+        Ok(phar) => Ok(ComposerInvocation {
+            program: ComposerProgram::BuildPhp,
+            args: vec![phar.to_string_lossy().into_owned()],
+        }),
+        Err(error) => Err((ComposerFailureCode::Unavailable, error)),
+    };
+    #[cfg(not(feature = "composer"))]
+    Err((
+        ComposerFailureCode::NotFound,
+        "This Ripht has no bundled Composer. Pass --composer PATH.".to_owned(),
+    ))
 }
 
 fn invocation_for_path(
@@ -634,6 +627,10 @@ mod tests {
             "composer_lock_missing"
         );
         assert_eq!(ComposerFailureCode::NotFound.as_str(), "composer_not_found");
+        assert_eq!(
+            ComposerFailureCode::Unavailable.as_str(),
+            "composer_unavailable"
+        );
         assert_eq!(
             ComposerFailureCode::PathInvalid.as_str(),
             "composer_path_invalid"

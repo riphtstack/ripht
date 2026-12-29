@@ -722,6 +722,40 @@ fn setup_installs_the_release_and_reuses_its_launcher() {
     assert_eq!(fs::metadata(&launcher).unwrap().ino(), inode);
 }
 
+/// A container image often runs with a read-only file system.
+#[cfg(feature = "composer")]
+#[test]
+fn a_read_only_home_is_enough_once_setup_has_run() {
+    let release = Release::new(true);
+    let source = release.root.path().to_str().unwrap();
+    json_report(
+        &release.run(&["setup", "--from", source, "--json"]),
+        "setup",
+        true,
+    );
+    let app = release.root.path().join("app");
+    fs::create_dir_all(app.join("public")).unwrap();
+    fs::write(app.join("public/index.php"), "ready").unwrap();
+    fs::write(app.join("composer.json"), "{}").unwrap();
+    fs::write(app.join("composer.lock"), "{}").unwrap();
+    let requirements = release.root.path().join("requirements.json");
+    fs::write(&requirements, "[]").unwrap();
+    let home = release.home.join(".ripht");
+
+    set_writable(&home, false);
+    let output = release
+        .command(&home.join("bin/ripht"), &["doctor", "--json"])
+        .current_dir(&app)
+        .env("RIPHT_TEST_PHP_ARGS", "/dev/null")
+        .env("RIPHT_TEST_COMPOSER_OUTPUT", &requirements)
+        .output();
+    set_writable(&home, true);
+
+    let report = json_report(&output.unwrap(), "doctor", true);
+    assert_eq!(report["data"]["composer"]["status"], "passed");
+    assert_eq!(report["data"]["application_probe"]["status"], 200);
+}
+
 /// The running `ripht` could not use the build it installed, and the release's
 /// own `ripht` can.
 #[test]

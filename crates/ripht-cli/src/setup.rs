@@ -8,7 +8,8 @@
 //! Windows, elsewhere when none is set. On macOS and Linux, also atomically installs `ripht` and symlinks
 //! `php` into the target `bin/` directory (leaving any pre-existing non-Ripht
 //! `php` untouched). On Windows, the external installer places `ripht.exe` and
-//! `php.exe` after this command publishes the runtime.
+//! `php.exe` after this command publishes the runtime. Everything `ripht serve`
+//! needs in the Ripht home is there afterward, so the home can be read-only.
 
 use std::error::Error;
 use std::fs;
@@ -77,6 +78,15 @@ pub(crate) fn install(
                 home_problem(&error),
             )
         })?;
+    #[cfg(feature = "composer")]
+    crate::composer::bundled::ensure_phar(&home).map_err(|error| {
+        render_problem(
+            json,
+            CommandName::Setup,
+            Some(ProblemPhase::Tools),
+            crate::composer::bundled::unavailable(error),
+        )
+    })?;
     let bin = bin.map_or_else(|| home.join("bin"), Path::to_path_buf);
     let directory = std::path::absolute(&bin).map_err(|error| file_problem(json, &bin, &error))?;
     let destination = directory.join(LAUNCHER);
@@ -278,6 +288,10 @@ fn install_launcher(
 
     let name = BuildName::parse(PHP_VERSION).expect("PHP version is a valid build name");
     let (store, published) = release.publish(&name, previous.as_deref())?;
+    // A read-only home can run the build only when this link is there.
+    crate::handoff::php_entry(&published.lease).map_err(|problem| {
+        render_problem(json, CommandName::Setup, Some(ProblemPhase::Link), *problem)
+    })?;
 
     if let Some(launcher) = pending {
         launcher

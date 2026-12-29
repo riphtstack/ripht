@@ -1,8 +1,8 @@
 //! `ripht spc`: locates and invokes an installed static-php-cli 3.x executable
 //! on macOS and Linux.
 //!
-//! Intercepts `ripht spc ...` before clap processes flags so every argument
-//! (including `--help` and `--`) is passed straight through to `spc`. Searches
+//! Every argument after `ripht spc` (including `--help` and `--`) is passed
+//! straight through to `spc`. Searches
 //! `RIPHT_SPC`, `[spc] path` in `$RIPHT_HOME/config.toml`, `spc` on `PATH`,
 //! and `$RIPHT_HOME/tools/static-php-cli`, verifying that the binary reports
 //! version 3.x before `exec`ing it.
@@ -16,33 +16,13 @@ use std::path::{self, Path, PathBuf};
 use std::process::{self, ExitCode};
 use std::time::Duration;
 
-use clap::Parser;
 use processkit::{Command, JobRunner, Outcome, OutputBufferPolicy, ProcessResult, ProcessRunner};
 use toml_edit::DocumentMut;
 
 use crate::locations::ripht_home;
 use crate::problem::{CliProblemCode, Problem, Source};
-use crate::{Cli, CommandKind};
 
 const INSTALL: &str = "Install static-php-cli 3.x, which builds PHP, and put spc on PATH or set RIPHT_SPC to its executable.";
-
-// Clap interprets flags and removes `--`. SPC receives the original suffix.
-pub(super) fn arguments(arguments: &[OsString]) -> Option<&[OsString]> {
-    if ripht::command::php::is_php_name(arguments.first()?) {
-        return None;
-    }
-    for (index, argument) in arguments.iter().enumerate().skip(1).take(3) {
-        if argument == "spc"
-            && let Ok(Cli {
-                command: CommandKind::Spc,
-                ..
-            }) = Cli::try_parse_from(&arguments[..=index])
-        {
-            return Some(&arguments[index + 1..]);
-        }
-    }
-    None
-}
 
 pub(super) fn execute(arguments: &[OsString]) -> Result<ExitCode, Box<Problem>> {
     let program = executable()?;

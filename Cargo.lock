@@ -1970,6 +1970,7 @@ dependencies = [
  "processkit",
  "ripht",
  "ripht-build",
+ "ripht-composer",
  "ripht-console",
  "ripht-php-protocol",
  "ripht-runtime-manifest",

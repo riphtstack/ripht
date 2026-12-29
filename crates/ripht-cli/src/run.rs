@@ -555,9 +555,16 @@ pub(super) fn child_autoload(directory: &Path) -> Result<PathBuf, MissingAutoloa
 pub(super) enum MissingAutoload {
     /// No `composer.json` says where the file is.
     ComposerJson,
-    /// `composer install` has not written the file.
+    /// [`INSTALL`] has not written the file.
     File,
 }
+
+/// The command that writes the Composer autoload file.
+pub(super) const INSTALL: &[&str] = if cfg!(feature = "composer") {
+    &["ripht", "composer", "install"]
+} else {
+    &["composer", "install"]
+};
 
 impl MissingAutoload {
     pub(super) fn message(self, entry: &str) -> String {
@@ -575,7 +582,7 @@ fn no_child_autoload(missing: MissingAutoload, entry: &str) -> ExitCode {
     match missing {
         MissingAutoload::ComposerJson => report(format_args!("{message}")),
         MissingAutoload::File => {
-            report(format_args!("{message} Run `composer install` first."));
+            report(format_args!("{message} Run `{}` first.", INSTALL.join(" ")));
         }
     }
     ExitCode::from(1)

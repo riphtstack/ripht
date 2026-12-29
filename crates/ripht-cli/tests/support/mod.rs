@@ -849,6 +849,7 @@ fn write_bundle_files(
         fs::write(
             root.join(PHP),
             br#"#!/bin/sh
+[ -z "$RIPHT_TEST_PHP" ] || exec "$RIPHT_TEST_PHP" "$@"
 printf '%s\n' "$@" > "$RIPHT_TEST_PHP_ARGS"
 cat "$RIPHT_TEST_COMPOSER_OUTPUT"
 exit "${RIPHT_TEST_PHP_EXIT:-0}"

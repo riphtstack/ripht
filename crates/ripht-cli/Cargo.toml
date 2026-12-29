@@ -13,7 +13,9 @@ categories = ["command-line-utilities", "web-programming"]
 autobins = false
 
 [features]
-default = ["console"]
+default = ["composer", "console"]
+# `ripht composer`, and the Composer that checks an application's requirements.
+composer = ["ripht/composer", "dep:ripht-composer"]
 # The "console" duplex endpoint (`src/console.rs`), on by default in the shipped `ripht`.
 console = ["dep:ripht-console"]
 test-support = ["dep:ripht-php-protocol"]
@@ -27,6 +29,7 @@ flate2.workspace = true
 http.workspace = true
 object.workspace = true
 ripht = { workspace = true, features = ["app", "native"] }
+ripht-composer = { workspace = true, optional = true }
 ripht-console = { workspace = true, optional = true }
 ripht-php-protocol = { workspace = true, optional = true }
 ripht-runtime-manifest.workspace = true

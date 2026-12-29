@@ -23,6 +23,10 @@ fn assert_help(args: &[&str], expected: &str) {
 fn help_surfaces_are_stable() {
     assert_help(&["--help"], include_str!("snapshots/cli/root.txt"));
     assert_help(&["help", "run"], include_str!("snapshots/cli/run.txt"));
+    assert_help(
+        &["help", "composer"],
+        include_str!("snapshots/cli/composer.txt"),
+    );
     assert_help(&["serve", "-h"], include_str!("snapshots/cli/serve.txt"));
     assert_help(&["use", "-h"], include_str!("snapshots/cli/use.txt"));
     assert_help(&["builds", "-h"], include_str!("snapshots/cli/builds.txt"));

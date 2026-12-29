@@ -30,7 +30,7 @@ use crate::handoff::{LeasedBuild, refusal};
 use crate::locations::{config_builder, home_problem, served_store_path};
 use crate::made_by::php_branch;
 use crate::problem::{CliProblemCode, Problem, ProblemCode, Source, shell_text};
-use crate::run::{MissingAutoload, child_autoload};
+use crate::run::{INSTALL, MissingAutoload, child_autoload};
 use crate::unusable_build::{UnusableBuild, use_by_default};
 use crate::{DoctorArgs, ServeArgs};
 
@@ -260,7 +260,7 @@ pub(super) fn ensure_child_autoload(app: &Path, entry: &str) -> Result<(), Box<P
     let problem = Problem::reported(CliProblemCode::ChildAutoloadMissing, missing.message(entry));
     Err(Box::new(match missing {
         MissingAutoload::ComposerJson => problem,
-        MissingAutoload::File => problem.next(["composer", "install"]),
+        MissingAutoload::File => problem.next(INSTALL.iter().copied()),
     }))
 }
 
@@ -532,20 +532,21 @@ pub(super) fn composer_problem(
 ) -> Problem {
     use composer::ComposerFailureCode::{
         ExitNonzero, InvalidJson, LockMissing, NotFound, PathInvalid, SpawnFailed, Timeout,
+        Unavailable,
     };
     let code = report.failure_code.unwrap_or(SpawnFailed);
     let message = match code {
         LockMissing => {
             "Generate composer.lock in the application directory before checking its PHP requirements."
         }
-        NotFound => "Ripht couldn't find Composer. Install Composer or supply it with --composer.",
+        NotFound | Unavailable => report.error.as_deref().unwrap_or_default(),
         PathInvalid => "Check the Composer executable or PHAR supplied with --composer.",
         SpawnFailed => "Ripht couldn't start Composer.",
         ExitNonzero => "This PHP build did not pass the Composer requirements check.",
         Timeout => "Composer took too long to check the PHP requirements.",
         InvalidJson => "Composer returned an unreadable requirements report.",
     };
-    let mut problem = Problem::reported(ProblemCode::Library(code.as_str()), message);
+    let mut problem = Problem::reported(ProblemCode::Library(code.as_str()), message.to_owned());
     let unmet = report.unmet_requirements();
     if code == ExitNonzero && !unmet.is_empty() {
         problem = problem.advice(format!("In composer.lock, {}.", unmet.join("; ")));
@@ -559,7 +560,10 @@ pub(super) fn composer_problem(
                 shell_text(&check)
             ));
         }
-    } else if include_output && let Some(error) = &report.error {
+    } else if include_output
+        && let Some(error) = &report.error
+        && error != message
+    {
         problem = problem.debug(error);
     }
     problem

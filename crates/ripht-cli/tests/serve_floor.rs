@@ -2431,7 +2431,7 @@ fn serve_and_doctor_refuse_invalid_child_entry() {
 }
 
 /// Passing `--child-entry` when `vendor/autoload.php` is absent refuses to
-/// start and names `composer install`.
+/// start and names `ripht composer install`.
 #[test]
 fn serve_and_doctor_refuse_child_entry_without_autoload() {
     let fixture = Fixture::new();
@@ -2471,7 +2471,7 @@ fn serve_and_doctor_refuse_child_entry_without_autoload() {
             assert_eq!(error["phase"], "application", "{error}");
             assert_eq!(
                 error["next"],
-                serde_json::json!(["composer", "install"]),
+                serde_json::json!(["ripht", "composer", "install"]),
                 "{error}"
             );
         } else {

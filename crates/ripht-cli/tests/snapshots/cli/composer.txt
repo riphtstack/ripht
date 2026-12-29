@@ -1,0 +1,12 @@
+Run bundled Composer using the selected PHP build.
+
+Run ripht composer list for Composer's commands.
+
+Usage: ripht composer [ARGS]...
+
+Options:
+      --config <PATH>
+          Configuration file; otherwise discover ripht.toml for this command
+
+  -h, --help
+          Print help (see a summary with '-h')

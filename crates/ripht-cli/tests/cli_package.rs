@@ -14,7 +14,7 @@ mod support;
 
 #[cfg(unix)]
 use support::{
-    external_tool, install_current_build, write_bundle, write_bundle_with_baseline,
+    install_current_build, write_bundle, write_bundle_with_baseline,
     write_bundle_with_trace_markers, write_bundle_with_worker_marker,
 };
 use support::{json_report, tempdir};
@@ -647,7 +647,7 @@ fn ext_check_runs_composer_with_the_php_of_the_build() {
 /// `PATH`. A build without `phar` can't open it, so that `php` still runs it.
 #[cfg(unix)]
 #[test]
-fn ext_check_runs_composer_from_path_on_the_selected_build() {
+fn ext_check_runs_a_named_composer_on_the_selected_build() {
     use std::os::unix::fs::PermissionsExt;
 
     let temp = tempdir().unwrap();
@@ -673,6 +673,8 @@ fn ext_check_runs_composer_from_path_on_the_selected_build() {
             .args(["ext", "check", "--json"])
             .arg("--build-store")
             .arg(&store)
+            .arg("--composer")
+            .arg(bin.join("composer"))
             .arg(&app)
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
             .env("RIPHT_TEST_PHP_ARGS", temp.path().join("php-args.log"))
@@ -689,30 +691,61 @@ fn ext_check_runs_composer_from_path_on_the_selected_build() {
     assert_eq!(php_that_ran_composer("without-phar", &[]), "php on PATH");
 }
 
-/// Composer refuses to start when neither `HOME` nor `COMPOSER_HOME` is set, and
-/// loads the plugins it finds there.
-#[cfg(unix)]
+/// The application's own `composer.phar` comes first, and a `composer` on `PATH` never runs.
+#[cfg(all(unix, feature = "composer"))]
 #[test]
-fn ext_check_runs_composer_without_a_home_or_its_plugins() {
+fn ext_check_runs_the_composer_in_ripht_on_the_selected_build() {
     use std::os::unix::fs::PermissionsExt;
 
-    let Some(phar) = external_tool("RIPHT_COMPOSER", "composer") else {
-        return;
-    };
     let temp = tempdir().unwrap();
     let store = temp.path().join("builds");
     install_current_build(&store, write_bundle);
-    let composer = temp.path().join("composer");
-    fs::write(
-        &composer,
-        format!(
-            "#!/bin/sh\nexec '{}' '{}' \"$@\"\n",
-            support::stock_php().display(),
-            phar.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&composer, fs::Permissions::from_mode(0o755)).unwrap();
+    let app = temp.path().join("app");
+    fs::create_dir(&app).unwrap();
+    fs::write(app.join("composer.json"), "{}").unwrap();
+    fs::write(app.join("composer.lock"), "{}").unwrap();
+    let on_path = temp.path().join("composer");
+    fs::write(&on_path, "#!/bin/sh\nexit 9\n").unwrap();
+    fs::set_permissions(&on_path, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = temp.path().join("output.json");
+    fs::write(&output, "[]").unwrap();
+    let php_args = temp.path().join("php-args.log");
+    let phar_that_ran = || {
+        let output = support::ripht_command(temp.path())
+            .args(["ext", "check", "--json", "--build-store"])
+            .arg(&store)
+            .arg(&app)
+            .env("PATH", format!("{}:/usr/bin:/bin", temp.path().display()))
+            .env("RIPHT_TEST_PHP_ARGS", &php_args)
+            .env("RIPHT_TEST_COMPOSER_OUTPUT", &output)
+            .output()
+            .unwrap();
+        let report = json_report(&output, "ext.check", true);
+        assert_eq!(report["data"]["composer"]["status"], "passed");
+        let args = fs::read_to_string(&php_args).unwrap();
+        std::path::PathBuf::from(args.lines().next().unwrap())
+    };
+
+    let phar = phar_that_ran();
+    assert!(phar.is_file(), "{phar:?}");
+    assert!(
+        phar.starts_with(temp.path().join(".ripht-test-home/composer")),
+        "{phar:?}"
+    );
+
+    let local = app.canonicalize().unwrap().join("composer.phar");
+    fs::write(&local, "").unwrap();
+    assert_eq!(phar_that_ran(), local);
+}
+
+/// Composer refuses to start when neither `HOME` nor `COMPOSER_HOME` is set, and
+/// loads the plugins it finds there.
+#[cfg(all(unix, feature = "composer"))]
+#[test]
+fn ext_check_runs_composer_without_a_home_or_its_plugins() {
+    let temp = tempdir().unwrap();
+    let store = temp.path().join("builds");
+    install_current_build(&store, write_bundle);
     let app = temp.path().join("app");
     fs::create_dir(&app).unwrap();
     fs::write(app.join("composer.json"), r#"{"require":{"php":">=8.4"}}"#).unwrap();
@@ -730,9 +763,7 @@ fn ext_check_runs_composer_without_a_home_or_its_plugins() {
             .args(["ext", "check", "--json", "--build-store"])
             .arg(&store)
             .arg(&app)
-            .arg("--composer")
-            .arg(&composer)
-            .env("RIPHT_HOME", temp.path().join("ripht-home"))
+            .env("RIPHT_TEST_PHP", support::stock_php())
             .env_remove("HOME")
             .env_remove("COMPOSER_HOME");
         if let Some(home) = home {
@@ -741,7 +772,57 @@ fn ext_check_runs_composer_without_a_home_or_its_plugins() {
         let report = json_report(&command.output().unwrap(), "ext.check", true);
 
         assert_eq!(report["data"]["composer"]["status"], "passed");
+        assert_eq!(report["data"]["composer"]["details"][0]["name"], "php");
     }
+}
+
+#[cfg(all(unix, feature = "composer"))]
+#[test]
+fn a_check_names_the_directory_where_ripht_cannot_write_composer() {
+    let temp = tempdir().unwrap();
+    let store = temp.path().join("builds");
+    install_current_build(&store, write_bundle);
+    let app = temp.path().join("app");
+    fs::create_dir(&app).unwrap();
+    fs::write(app.join("composer.json"), "{}").unwrap();
+    fs::write(app.join("composer.lock"), "{}").unwrap();
+    let home = temp.path().join(".ripht-test-home");
+    fs::create_dir(&home).unwrap();
+    fs::write(home.join("composer"), "a file").unwrap();
+    let error = format!(
+        "Ripht couldn't write Composer to '{}': Not a directory (os error 20)",
+        home.join("composer").display()
+    );
+    let run = |command: &[&str]| {
+        support::ripht_command(temp.path())
+            .args(command)
+            .arg("--build-store")
+            .arg(&store)
+            .arg(&app)
+            .output()
+            .unwrap()
+    };
+
+    let report = json_report(&run(&["ext", "check", "--json"]), "ext.check", false);
+    assert_eq!(report["data"]["composer"]["status"], "error");
+    assert_eq!(report["data"]["composer"]["error"], error);
+    assert_eq!(report["error"]["message"], error);
+    let stderr = run(&["ext", "check"]).stderr;
+    assert_eq!(
+        String::from_utf8(stderr).unwrap(),
+        format!("error: {error}\n")
+    );
+
+    let output = run(&["serve", "--log-format", "json", "--address", "127.0.0.1:0"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let log = String::from_utf8(output.stderr).unwrap();
+    let event = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|event| event["event"] == "server.error")
+        .unwrap_or_else(|| panic!("no server.error event: {log}"));
+    assert_eq!(event["reason_code"], "composer_unavailable");
+    assert_eq!(event["error"], error);
 }
 
 #[cfg(unix)]

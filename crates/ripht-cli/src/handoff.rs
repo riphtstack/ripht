@@ -1,7 +1,7 @@
 //! Selecting and handing off execution to the active PHP build.
 //!
-//! On macOS and Linux, `php`, `ripht run`, `ripht serve`, and `ripht doctor`
-//! pick a PHP build using this precedence order:
+//! On macOS and Linux, `php`, `ripht run`, `ripht composer`, `ripht serve`, and
+//! `ripht doctor` pick a PHP build using this precedence order:
 //! 1. `RIPHT_PHP_BUILD` environment variable (or `"builtin"` to force the PHP
 //!    linked into the running binary),
 //! 2. the current project's `ripht use` pin in `ripht.toml`,
@@ -13,8 +13,9 @@
 //! the selected build's `worker` binary, passing an open lease file descriptor
 //! via `RIPHT_LEASE_FD` so garbage collection cannot remove the build mid-run.
 //!
-//! On Windows, `php` and `ripht run` run the PHP built into `ripht.exe`, while
-//! [`enter`] leases the selected build for `ripht serve` and `ripht doctor`.
+//! On Windows, `php`, `ripht run`, and `ripht composer` run the PHP built into
+//! `ripht.exe`, while [`enter`] leases the selected build for `ripht serve` and
+//! `ripht doctor`.
 
 use std::convert::Infallible;
 #[cfg(unix)]
@@ -326,6 +327,12 @@ fn application(arguments: &[OsString]) -> Option<Startup> {
     {
         return Some(php(run::split_config(rest).and_then(|(file, _)| file)));
     }
+    #[cfg(feature = "composer")]
+    if let Some((cli, _)) = crate::split_passed_on(arguments)
+        && matches!(cli.command, CommandKind::Composer)
+    {
+        return Some(php(cli.config.as_deref().map(Path::as_os_str)));
+    }
     let cli = Cli::try_parse_from(arguments).ok()?;
     let (app, overrides, announce) = match cli.command {
         CommandKind::Serve(args) => {
@@ -386,17 +393,23 @@ fn adopt_leased_build(
         Some(lease) => lease,
         None => store.lease_build_worker(&id).map_err(unavailable_build)?,
     };
-    let php = lease.php_entry().map_err(|error| {
+    let php = php_entry(&lease)?;
+    Ok(LeasedBuild {
+        store: store.root().to_owned(),
+        lease,
+        php,
+    })
+}
+
+/// The `php` that starts the worker of `lease`'s build, made on first use.
+#[cfg(unix)]
+pub(crate) fn php_entry(lease: &BuildLease) -> Result<PathBuf, Box<Problem>> {
+    lease.php_entry().map_err(|error| {
         Problem::with_debug(
             CliProblemCode::PhpLinkFailed,
             "Ripht couldn't open the PHP command for this build.",
             &error,
         )
-    })?;
-    Ok(LeasedBuild {
-        store: store.root().to_owned(),
-        lease,
-        php,
     })
 }
 
