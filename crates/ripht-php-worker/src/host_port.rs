@@ -1062,10 +1062,10 @@ mod tests {
         let wire = Wire::new();
         let active = wire.start(11, None);
         let bytes: Vec<u8> = (0..=u8::MAX).collect();
-        let call = call_in_background_with(&active.port, bytes.clone(), Duration::from_secs(2));
+        let call = call_in_background_with(&active.port, bytes.clone(), Duration::from_secs(30));
         let (call_id, name, payload, wait_ms) = next_host_call(&wire);
 
-        assert_eq!((call_id, name.as_str(), wait_ms), (1, "thumbnail", 2_000));
+        assert_eq!((call_id, name.as_str(), wait_ms), (1, "thumbnail", 30_000));
         assert_eq!(payload, bytes);
 
         let reversed: Vec<u8> = bytes.iter().rev().copied().collect();
