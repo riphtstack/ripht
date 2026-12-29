@@ -63,12 +63,19 @@ $waitForChildren = static function () use ($startChild): void {
     }
     min($exits) < 0.5 || exit(6);
 };
+$waitForLock = static function (): void {
+    [$held, $wanted] = [fopen(__FILE__, 'r'), fopen(__FILE__, 'r')];
+    flock($held, LOCK_EX);
+    flock($wanted, LOCK_EX) || touch('interrupted');
+    sleep(30);
+};
 match ($end) {
     'exit', 'in_child' => null,
     'close' => ripht_fd_close($console),
     'sleep' => sleep(30),
     'usleep' => usleep(30_000_000),
     'stream_select' => $waitForStream(),
+    'flock' => $waitForLock(),
     'hang_up_child' => $endChild(),
     'wait_for_children' => $waitForChildren(),
 };

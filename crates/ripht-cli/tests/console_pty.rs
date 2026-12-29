@@ -206,6 +206,18 @@ fn a_signal_during_a_wait_gives_the_terminal_back() {
     }
 }
 
+/// A system call that can go on after a signal does, so PHP sees no failure before it ends.
+#[test]
+fn a_signal_fails_no_call_php_waits_in() {
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT].repeat(3) {
+        let screen = signal_while_drawing(signal, END_WITH_CONSOLE, &["flock"]);
+
+        assert_eq!(screen.status, 128 + signal, "{:?}", screen.output);
+        assert!(!screen.was_interrupted, "{signal}: {:?}", screen.output);
+        assert_restored(&screen);
+    }
+}
+
 /// A `pcntl_fork` child holds a copy of the console's socket and outlives `ripht run`.
 #[test]
 fn a_living_child_never_keeps_the_terminal() {
@@ -334,6 +346,8 @@ struct Screen {
     status: i32,
     /// `stty -a` from the shell that ran it.
     modes: String,
+    /// Whether the script saw its lock fail.
+    was_interrupted: bool,
 }
 
 fn assert_restored(screen: &Screen) {
@@ -413,5 +427,6 @@ fn run_with_console(script: &str, arguments: &[&str], signal: Option<libc::c_int
         output: output.to_owned(),
         status: status.parse().expect("an exit status"),
         modes: modes.to_owned(),
+        was_interrupted: app.path().join("interrupted").exists(),
     }
 }
