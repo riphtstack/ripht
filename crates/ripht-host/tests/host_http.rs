@@ -4768,9 +4768,9 @@ async fn a_stalled_http2_connection_is_closed() {
         .expect("server shutdown");
 }
 
-/// One HTTP/2 stream stalled on its own flow-control window leaves the
-/// connection's transport writing for the other streams, so the connection
-/// stays open past the timeout.
+/// One HTTP/2 stream stalled on its own flow-control window leaves its
+/// connection open past the timeout while the client takes the answers to its
+/// other requests.
 #[tokio::test]
 async fn an_isolated_http2_stream_stall_is_not_closed() {
     let events = access_events();
@@ -4807,7 +4807,7 @@ async fn an_isolated_http2_stream_stall_is_not_closed() {
     assert_eq!(stalled.status(), axum::http::StatusCode::OK);
     wait_for_server_held(&server, 1).await;
     flood(&server, "isolated", 16);
-    for _ in 0..3 {
+    for _ in 0..8 {
         let (response, _) = client
             .send_request(
                 axum::http::Request::get("http://localhost/follow-up")
@@ -4825,7 +4825,7 @@ async fn an_isolated_http2_stream_stall_is_not_closed() {
                 .release_capacity(chunk.len())
                 .expect("release capacity");
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 
     assert_eq!(write_timeouts(&events, peer), 0);

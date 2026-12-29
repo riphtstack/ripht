@@ -9,8 +9,9 @@
 //!   ([`HostRouterConfig`]),
 //! - optional Rust routes mounted beside PHP ([`RouteMount`]), custom axum
 //!   layers ([`ServerBuilder::router_transform`]), shared-state [`HostCalls`],
-//!   function tracing ([`TracePatterns`], [`TraceSample`]), and stalled-write
-//!   timeouts ([`ServerBuilder::write_timeout`]).
+//!   function tracing ([`TracePatterns`], [`TraceSample`]), and the limits of
+//!   client connections ([`ServerBuilder::connection_idle_timeout`],
+//!   [`ServerBuilder::write_timeout`]).
 //!
 //! Calling [`ServerBuilder::start`] returns a [`RunningServer`] that exposes
 //! the bound address, [`HostControl`], [`StreamHub`](crate::StreamHub), and
@@ -42,8 +43,7 @@ use tower::Service;
 use crate::host::{ListenerStopReason, startup_canceled};
 use crate::mount::{ensure_valid_mounts, panic_message};
 use crate::php_service::{PhpPool, drop_shutdown};
-use crate::runtime::{serve_tcp, serve_with_acceptor};
-use crate::write_deadline::ensure_valid_write_timeout;
+use crate::runtime::{ConnectionLimits, serve_connections};
 use crate::{
     DynamicRequest, FactSubscriber, HostCalls, HostControl, HostRouterConfig, HostRuntime,
     RouteMount, RouteMountError, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownOutcome,
@@ -137,7 +137,7 @@ where
 /// Builder for a complete HTTP + PHP server ([`Self::start`]) or a standalone
 /// PHP worker pool for your own axum server ([`Self::start_pool`]).
 ///
-/// Validates route mounts, router transforms, and write timeouts *before*
+/// Validates route mounts, router transforms, and connection limits *before*
 /// binding any socket or spawning any PHP worker process.
 #[must_use]
 pub struct ServerBuilder<I, F, A> {
@@ -154,7 +154,7 @@ pub struct ServerBuilder<I, F, A> {
     mounts: Vec<RouteMount>,
     host_calls: HostCalls,
     router_transform: Option<RouterTransform>,
-    write_timeout: Option<Duration>,
+    connections: ConnectionLimits,
     _adapter: PhantomData<fn() -> A>,
 }
 
@@ -208,7 +208,7 @@ where
             mounts: Vec::new(),
             host_calls: HostCalls::default(),
             router_transform: None,
-            write_timeout: None,
+            connections: ConnectionLimits::default(),
             _adapter: PhantomData,
         }
     }
@@ -232,29 +232,42 @@ where
         self
     }
 
-    /// Closes a client connection when a write, flush, or socket shutdown
-    /// remains stuck for `timeout` without completing (disabled by default).
+    /// Closes a client connection that takes no bytes of its answers for
+    /// `timeout` (default: 60 seconds).
     ///
-    /// Useful for reclaiming sockets and [`HeldStreams`](crate::HeldStreams)
-    /// slots from clients that stop reading without closing TCP. Any completed
-    /// write resets the timer, and idle connections with nothing to write are
-    /// never closed.
+    /// Frees the sockets and [`HeldStreams`](crate::HeldStreams) slots of
+    /// clients that stop reading without closing TCP. Every completed write
+    /// starts the time anew, and a request that waits for PHP, such as a quiet
+    /// event stream, is never closed.
     ///
-    /// - Writes only stall after the client's and kernel's socket buffers fill;
-    ///   clients reading slower than roughly one socket buffer per `timeout`
-    ///   are also closed.
+    /// - A write only waits once the client's and the kernel's socket buffers
+    ///   are full; a client that reads less than roughly one socket buffer per
+    ///   `timeout` is closed too.
     /// - With a TLS [`Self::acceptor`], a write counts as done when the TLS
     ///   stream accepts the bytes, and a TLS flush still sending after
     ///   `timeout` is closed too.
-    /// - An HTTP/2 connection closes along with all of its streams; streams
-    ///   paused by HTTP/2 flow control have no write pending on the socket and
-    ///   are not closed by this timer.
-    /// - Each timeout logs once at `info` with `event = "connection.write_timeout"`.
+    /// - An HTTP/2 connection closes with all of its streams, once every open
+    ///   one waits for the client to make room.
+    /// - Each close logs once at `info` with `event = "connection.write_timeout"`.
     ///
     /// [`Self::start`] rejects a zero duration or clock overflow with
     /// [`ServeError::WriteTimeout`] before binding the listener.
     pub fn write_timeout(mut self, timeout: Duration) -> Self {
-        self.write_timeout = Some(timeout);
+        self.connections.write_timeout = timeout;
+        self
+    }
+
+    /// Closes a client connection that has had no open request for `timeout`
+    /// (default: 75 seconds).
+    ///
+    /// Covers a client that sends nothing, one that never completes a request's
+    /// headers, and a kept-alive connection between requests. An open request
+    /// or event stream is never idle, however long it takes.
+    ///
+    /// [`Self::start`] rejects a zero duration or clock overflow with
+    /// [`ServeError::ConnectionIdleTimeout`] before binding the listener.
+    pub fn connection_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.connections.idle_timeout = timeout;
         self
     }
 
@@ -363,10 +376,10 @@ where
     ) -> Result<RunningServer, ServeError> {
         let prepared = self.prepare_router()?;
         let listener_source = self.listener.take().ok_or(ServeError::ListenerRequired)?;
-        let write_timeout = self.write_timeout;
-        if let Some(timeout) = write_timeout {
-            ensure_valid_write_timeout(timeout)?;
-        }
+        let connections = self.connections;
+
+        connections.ensure_valid()?;
+
         let (listener, local_address) = listener_source.open().await?;
         let acceptor = self.acceptor.take();
         let StartedRouter {
@@ -383,12 +396,10 @@ where
             let shutdown = async move {
                 let _ = listener_stopped.await;
             };
-            match acceptor {
-                Some(acceptor) => {
-                    serve_with_acceptor(listener, router, acceptor, write_timeout, shutdown).await
-                }
-                None => serve_tcp(listener, router, write_timeout, shutdown).await,
-            }
+
+            serve_connections(listener, router, acceptor, connections, shutdown).await;
+
+            Ok(())
         });
         let drop_cleanup = drop_shutdown(
             &control,
@@ -755,6 +766,8 @@ pub enum ServeError {
     ListenerStopped,
     /// The write timeout is zero or past the monotonic clock range.
     WriteTimeout(Duration),
+    /// The connection idle timeout is zero or past the monotonic clock range.
+    ConnectionIdleTimeout(Duration),
 }
 
 impl fmt::Display for ServeError {
@@ -782,6 +795,10 @@ impl fmt::Display for ServeError {
                 formatter,
                 "write timeout {timeout:?} must be above zero and within the monotonic clock range"
             ),
+            Self::ConnectionIdleTimeout(timeout) => write!(
+                formatter,
+                "connection idle timeout {timeout:?} must be above zero and within the monotonic clock range"
+            ),
         }
     }
 }
@@ -797,7 +814,8 @@ impl Error for ServeError {
             Self::ListenerRequired
             | Self::RouterTransform { .. }
             | Self::ListenerStopped
-            | Self::WriteTimeout(_) => None,
+            | Self::WriteTimeout(_)
+            | Self::ConnectionIdleTimeout(_) => None,
         }
     }
 }

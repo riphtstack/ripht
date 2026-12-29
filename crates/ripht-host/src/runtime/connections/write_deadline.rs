@@ -4,71 +4,22 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use axum::serve::Listener;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::{Instant, Sleep};
 
-use crate::{Connection, ServeError};
+use super::Activity;
 
-/// Refuses a write timeout of zero or one past the monotonic clock range.
-pub(crate) fn ensure_valid_write_timeout(timeout: Duration) -> Result<(), ServeError> {
-    if timeout.is_zero() || Instant::now().checked_add(timeout).is_none() {
-        return Err(ServeError::WriteTimeout(timeout));
-    }
-    Ok(())
-}
-
-/// The peer a listener's accepted address names.
-pub(crate) trait PeerAddr {
-    fn peer_addr(&self) -> SocketAddr;
-}
-
-impl PeerAddr for SocketAddr {
-    fn peer_addr(&self) -> SocketAddr {
-        *self
-    }
-}
-
-impl PeerAddr for Connection {
-    fn peer_addr(&self) -> SocketAddr {
-        self.remote_addr()
-    }
-}
-
-/// Wraps every connection `inner` accepts in a [`WriteDeadline`].
-pub(crate) struct WriteDeadlineListener<L> {
-    inner: L,
-    timeout: Duration,
-}
-
-impl<L> WriteDeadlineListener<L> {
-    pub(crate) fn new(inner: L, timeout: Duration) -> Self {
-        Self { inner, timeout }
-    }
-}
-
-impl<L> Listener for WriteDeadlineListener<L>
-where
-    L: Listener,
-    L::Addr: PeerAddr,
-{
-    type Io = WriteDeadline<L::Io>;
-    type Addr = L::Addr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        let (io, address) = self.inner.accept().await;
-        (
-            WriteDeadline::new(io, self.timeout, address.peer_addr()),
-            address,
-        )
-    }
-
-    fn local_addr(&self) -> io::Result<Self::Addr> {
-        self.inner.local_addr()
-    }
+pub(super) fn log_write_timeout(peer: SocketAddr) {
+    tracing::info!(
+        target: "ripht::server",
+        event = "connection.write_timeout",
+        %peer,
+        "connection write timed out"
+    );
 }
 
 /// A transport whose write, flush or shutdown fails with
@@ -76,10 +27,11 @@ where
 /// completing.
 ///
 /// Once timed out it stays timed out, so the close is logged once.
-pub(crate) struct WriteDeadline<S> {
+pub(super) struct WriteDeadline<S> {
     inner: S,
     timeout: Duration,
     peer: SocketAddr,
+    activity: Arc<Activity>,
     deadline: Deadline,
     sleep: Option<Pin<Box<Sleep>>>,
 }
@@ -91,18 +43,20 @@ enum Deadline {
 }
 
 impl<S> WriteDeadline<S> {
-    pub(crate) fn new(inner: S, timeout: Duration, peer: SocketAddr) -> Self {
+    pub(super) fn new(
+        inner: S,
+        timeout: Duration,
+        peer: SocketAddr,
+        activity: Arc<Activity>,
+    ) -> Self {
         Self {
             inner,
             timeout,
             peer,
+            activity,
             deadline: Deadline::Clear,
             sleep: None,
         }
-    }
-
-    pub(crate) fn get_ref(&self) -> &S {
-        &self.inner
     }
 }
 
@@ -117,11 +71,26 @@ impl<S: Unpin> WriteDeadline<S> {
         }
         match operation(Pin::new(&mut self.inner), cx) {
             Poll::Ready(result) => {
-                self.deadline = Deadline::Clear;
+                if let Deadline::Armed = self.deadline {
+                    self.deadline = Deadline::Clear;
+                    self.activity.set_writing(false);
+                }
                 Poll::Ready(result)
             }
             Poll::Pending => self.poll_deadline(cx).map(Err),
         }
+    }
+
+    fn guard_write(
+        &mut self,
+        cx: &mut Context<'_>,
+        write: impl FnOnce(Pin<&mut S>, &mut Context<'_>) -> Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<usize>> {
+        let written = ready!(self.guard(cx, write))?;
+
+        self.activity.wrote(written);
+
+        Poll::Ready(Ok(written))
     }
 
     fn poll_deadline(&mut self, cx: &mut Context<'_>) -> Poll<io::Error> {
@@ -136,16 +105,12 @@ impl<S: Unpin> WriteDeadline<S> {
                 None => self.sleep = Some(Box::pin(tokio::time::sleep_until(at))),
             }
             self.deadline = Deadline::Armed;
+            self.activity.set_writing(true);
         }
         let sleep = self.sleep.as_mut().expect("an armed deadline has a timer");
         ready!(sleep.as_mut().poll(cx));
         self.deadline = Deadline::TimedOut;
-        tracing::info!(
-            target: "ripht::server",
-            event = "connection.write_timeout",
-            peer = %self.peer,
-            "connection write timed out"
-        );
+        log_write_timeout(self.peer);
         Poll::Ready(io::ErrorKind::TimedOut.into())
     }
 }
@@ -167,7 +132,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WriteDeadline<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         self.get_mut()
-            .guard(cx, |inner, cx| inner.poll_write(cx, buf))
+            .guard_write(cx, |inner, cx| inner.poll_write(cx, buf))
     }
 
     fn poll_write_vectored(
@@ -176,7 +141,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WriteDeadline<S> {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         self.get_mut()
-            .guard(cx, |inner, cx| inner.poll_write_vectored(cx, bufs))
+            .guard_write(cx, |inner, cx| inner.poll_write_vectored(cx, bufs))
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -195,7 +160,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WriteDeadline<S> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
     use std::task::Waker;
 
     use tracing::field::{Field, Visit};
@@ -247,6 +212,7 @@ mod tests {
             Wire { open },
             TIMEOUT,
             SocketAddr::from(([127, 0, 0, 1], 4100)),
+            Arc::new(Activity::new()),
         )
     }
 
@@ -375,19 +341,5 @@ mod tests {
             "message".to_owned(),
             "connection write timed out".to_owned()
         )));
-    }
-
-    #[tokio::test]
-    async fn zero_and_unrepresentable_timeouts_are_refused() {
-        for timeout in [Duration::ZERO, Duration::MAX] {
-            assert!(
-                matches!(
-                    ensure_valid_write_timeout(timeout),
-                    Err(ServeError::WriteTimeout(refused)) if refused == timeout
-                ),
-                "{timeout:?}"
-            );
-        }
-        assert!(ensure_valid_write_timeout(Duration::from_secs(30)).is_ok());
     }
 }

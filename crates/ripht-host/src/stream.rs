@@ -22,8 +22,8 @@
 //! - **15-second keepalive**: idle held streams receive an SSE comment (`:\n\n`)
 //!   every 15 seconds so reverse proxies do not time out the connection.
 //! - **Slow clients**: a stream that falls more than `queue` messages behind is
-//!   closed so it cannot slow down other subscribers. To also reclaim sockets
-//!   from clients that stop reading TCP altogether, set
+//!   closed so it cannot slow down other subscribers. A client that stops
+//!   reading altogether is closed after
 //!   [`ServerBuilder::write_timeout`](crate::ServerBuilder::write_timeout).
 //! - **Graceful shutdown**: every held stream closes automatically when the
 //!   host starts draining.
