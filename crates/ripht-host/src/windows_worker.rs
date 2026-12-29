@@ -552,6 +552,8 @@ unsafe extern "system" fn handle_signaled(context: *mut c_void, _timed_out: bool
 }
 
 /// A job object whose last handle closing ends every process in it.
+///
+/// It sets neither breakaway limit, so what a process in it starts is in it too.
 fn kill_on_close_job() -> io::Result<OwnedHandle> {
     // SAFETY: null attributes and name create an unnamed, non-inheritable job.
     let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
@@ -921,16 +923,18 @@ mod tests {
     use std::io::Write;
     use std::mem::ManuallyDrop;
     use std::os::windows::fs::FileExt;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+    use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0,
+        ERROR_ACCESS_DENIED, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::System::Console::GetConsoleProcessList;
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+        CREATE_BREAKAWAY_FROM_JOB, OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        TerminateProcess, WaitForSingleObject,
     };
 
     use super::{JobProcess, WorkerLaunch};
@@ -990,16 +994,37 @@ mod tests {
                 write!(output, "done").expect("write");
             }
             "tree" => {
-                let mut grandchild =
-                    std::process::Command::new(std::env::current_exe().expect("exe"))
-                        .args([FIXTURE, "--exact", "--ignored", "--nocapture"])
-                        .env(ROLE, "sleep")
-                        .env(REPORT, report.with_extension("grandchild"))
-                        .spawn()
-                        .expect("grandchild");
+                let mut grandchild = fixture_command("sleep", &report.with_extension("grandchild"))
+                    .spawn()
+                    .expect("grandchild");
                 write!(output, "{}", grandchild.id()).expect("write");
                 std::thread::sleep(Duration::from_secs(60));
                 let _ = grandchild.wait();
+            }
+            "ends-first" => {
+                #[expect(
+                    clippy::zombie_processes,
+                    reason = "the process it starts outlives this one"
+                )]
+                let child = fixture_command("sleep", &report.with_extension("child"))
+                    .spawn()
+                    .expect("child");
+                write!(output, "{}", child.id()).expect("write");
+            }
+            "orphan" => {
+                let parent_report = report.with_extension("parent");
+                fixture_command("ends-first", &parent_report)
+                    .status()
+                    .expect("parent");
+                write!(output, "{}", report_text(&parent_report)).expect("write");
+                std::thread::sleep(Duration::from_secs(60));
+            }
+            "breakaway" => {
+                let started = fixture_command("exit", &report.with_extension("child"))
+                    .creation_flags(CREATE_BREAKAWAY_FROM_JOB)
+                    .spawn();
+                let refusal = started.err().and_then(|error| error.raw_os_error());
+                write!(output, "{refusal:?}").expect("write");
             }
             "host" => {
                 let worker_report = report.with_extension("worker");
@@ -1068,6 +1093,16 @@ mod tests {
         JobProcess::spawn(&launch, inherited).expect("spawn fixture")
     }
 
+    /// This test binary as a process that runs the fixture's `role`.
+    fn fixture_command(role: &str, report: &Path) -> std::process::Command {
+        let mut command = std::process::Command::new(std::env::current_exe().expect("exe"));
+        command
+            .args(fixture_args(&[]))
+            .env(ROLE, role)
+            .env(REPORT, report);
+        command
+    }
+
     fn fixture_args(extra: &[OsString]) -> Vec<OsString> {
         let mut args: Vec<OsString> = [FIXTURE, "--exact", "--ignored", "--nocapture"]
             .into_iter()
@@ -1093,29 +1128,33 @@ mod tests {
         }
     }
 
-    fn exits_within(pid: u32, limit: Duration) -> bool {
-        // SAFETY: opening a process by id has no effect on it.
-        let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
-        if process.is_null() {
-            return true;
-        }
-        // SAFETY: `process` is open for this call and closed once below.
-        let exited =
-            unsafe { WaitForSingleObject(process, limit.as_millis() as u32) } == WAIT_OBJECT_0;
-        // SAFETY: closed once.
-        unsafe { CloseHandle(process) };
-        exited
+    /// Opens the running process that a fixture reports. Its PID names no other
+    /// process while the handle is open.
+    fn reported_process(report: &Path) -> OwnedHandle {
+        let pid = report_text(report).parse().expect("reported PID");
+        // SAFETY: `OpenProcess` reads only its three arguments.
+        let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, pid) };
+        assert!(!process.is_null(), "process {pid} has ended");
+
+        // SAFETY: `OpenProcess` succeeded, so `process` is open and owned here.
+        unsafe { OwnedHandle::from_raw_handle(process) }
     }
 
-    fn terminate(pid: u32) {
-        // SAFETY: the pid was read from a fixture this test started.
-        let process = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
-        if !process.is_null() {
-            // SAFETY: `process` is open for these calls and closed once.
-            unsafe {
-                TerminateProcess(process, 9);
-                CloseHandle(process);
+    fn is_running(process: &OwnedHandle) -> bool {
+        // SAFETY: `process` is open with `PROCESS_SYNCHRONIZE`.
+        unsafe { WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_TIMEOUT }
+    }
+
+    /// Waits up to 5 s for `process` to end by itself, and ends it otherwise.
+    fn ends_by_itself(process: &OwnedHandle) -> bool {
+        // SAFETY: `process` is open with the access both calls need.
+        unsafe {
+            let ended = WaitForSingleObject(process.as_raw_handle(), 5_000) == WAIT_OBJECT_0;
+            if !ended {
+                TerminateProcess(process.as_raw_handle(), 9);
             }
+
+            ended
         }
     }
 
@@ -1201,14 +1240,10 @@ mod tests {
     /// returns the worker's report and what reached the host's stdout.
     fn run_console_host(flags: u32) -> (String, String) {
         use std::io::Read;
-        use std::os::windows::process::CommandExt;
 
         let dir = tempfile::tempdir().expect("temp dir");
         let report = dir.path().join("report");
-        let mut host = std::process::Command::new(std::env::current_exe().expect("exe"))
-            .args(fixture_args(&[]))
-            .env(ROLE, "console-host")
-            .env(REPORT, &report)
+        let mut host = fixture_command("console-host", &report)
             .creation_flags(flags)
             .stdout(std::process::Stdio::piped())
             .spawn()
@@ -1316,43 +1351,68 @@ mod tests {
 
     #[tokio::test]
     async fn ending_a_worker_ends_the_processes_it_started() {
+        for role in ["tree", "orphan"] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let report = dir.path().join("report");
+            let worker = spawn_fixture(&fixture_env(role, &report, &[]), &[], &[]);
+            let started = reported_process(&report);
+
+            worker.kill().expect("kill");
+            worker.wait().await.expect("wait");
+            drop(worker);
+
+            assert!(
+                ends_by_itself(&started),
+                "{role}: a process outlived the job"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_ended_by_itself_leaves_its_processes_to_its_job() {
         let dir = tempfile::tempdir().expect("temp dir");
         let report = dir.path().join("report");
-        let env = fixture_env("tree", &report, &[]);
-        let worker = spawn_fixture(&env, &[], &[]);
-        let grandchild: u32 = report_text(&report).parse().expect("grandchild pid");
+        let worker = spawn_fixture(&fixture_env("ends-first", &report, &[]), &[], &[]);
+        let started = reported_process(&report);
 
-        worker.kill().expect("kill");
         worker.wait().await.expect("wait");
+        let outlived_worker = is_running(&started);
         drop(worker);
 
-        let ended = exits_within(grandchild, Duration::from_secs(5));
-        terminate(grandchild);
-        assert!(ended, "the worker's child outlived the worker's job");
+        assert!(ends_by_itself(&started), "a process outlived the job");
+        assert!(outlived_worker, "the process ended before the job closed");
+    }
+
+    #[tokio::test]
+    async fn a_worker_cannot_start_a_process_outside_its_job() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let report = dir.path().join("report");
+        let worker = spawn_fixture(&fixture_env("breakaway", &report, &[]), &[], &[]);
+
+        worker.wait().await.expect("wait");
+
+        assert_eq!(
+            report_text(&report),
+            format!("{:?}", Some(ERROR_ACCESS_DENIED as i32))
+        );
     }
 
     #[test]
     fn a_host_that_dies_takes_its_workers_and_their_children_with_it() {
         let dir = tempfile::tempdir().expect("temp dir");
         let report = dir.path().join("report");
-        let mut host = std::process::Command::new(std::env::current_exe().expect("exe"))
-            .args(fixture_args(&[]))
-            .env(ROLE, "host")
-            .env(REPORT, &report)
+        let mut host = fixture_command("host", &report)
             .spawn()
             .expect("host fixture");
-        let worker: u32 = report_text(&report).parse().expect("worker pid");
-        let grandchild: u32 = report_text(&report.with_extension("worker"))
-            .parse()
-            .expect("grandchild pid");
+        let worker = reported_process(&report);
+        let grandchild = reported_process(&report.with_extension("worker"));
 
         host.kill().expect("terminate host");
         host.wait().expect("host exit");
 
-        let worker_ended = exits_within(worker, Duration::from_secs(5));
-        let grandchild_ended = exits_within(grandchild, Duration::from_secs(5));
-        terminate(worker);
-        terminate(grandchild);
+        let worker_ended = ends_by_itself(&worker);
+        let grandchild_ended = ends_by_itself(&grandchild);
+
         assert!(worker_ended, "the worker outlived its host");
         assert!(grandchild_ended, "the worker's child outlived its host");
     }
