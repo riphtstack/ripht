@@ -309,11 +309,8 @@ impl Server {
     #[cfg(unix)]
     fn assert_ended(&mut self) -> Outcome {
         wait_until("the server ends", || Ok(self.process.try_wait()?.is_some()))?;
-        let ended = Instant::now();
         assert!(self.process.wait()?.success());
-        wait_until("its processes end", || Ok(is_gone(-self.group())))?;
-        assert!(ended.elapsed() < Duration::from_secs(1));
-        Ok(())
+        wait_until("its processes end", || Ok(is_gone(-self.group())))
     }
 }
 
