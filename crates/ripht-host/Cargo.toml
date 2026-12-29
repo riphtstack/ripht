@@ -108,6 +108,7 @@ windows-sys = { workspace = true, features = [
 h2 = "0.4.20"
 ripht-php-sapi.workspace = true
 ripht-php-worker.workspace = true
+sha2.workspace = true
 static_assertions.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true
@@ -142,6 +143,12 @@ required-features = ["http"]
 [[test]]
 name = "host_trace"
 path = "tests/host_trace.rs"
+harness = false
+required-features = ["http"]
+
+[[test]]
+name = "php_bodies"
+path = "tests/php_bodies.rs"
 harness = false
 required-features = ["http"]
 

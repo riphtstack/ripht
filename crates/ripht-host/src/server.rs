@@ -41,6 +41,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinError, JoinHandle};
 use tower::Service;
 
+use crate::FrameBytes;
 use crate::host::{ListenerStopReason, startup_canceled};
 use crate::mount::{ensure_valid_mounts, panic_message};
 use crate::php_service::{PhpPool, drop_shutdown};
@@ -181,7 +182,7 @@ where
     I: Clone + Serialize + Send + Sync + 'static,
     F: Fn() -> A + Clone + Send + Sync + 'static,
     A: RuntimeAdapter<DynamicRequest> + Send + 'static,
-    A::Payload: Serialize + Send + Sync + 'static,
+    A::Payload: Serialize + FrameBytes + Send + Sync + 'static,
     A::Response: Send + 'static,
 {
     /// Starts building a server that binds `address` and serves static files

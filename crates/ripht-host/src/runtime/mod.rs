@@ -43,7 +43,7 @@ use crate::host::HostRequestPort;
 use crate::pool::WorkerStopReason;
 #[cfg(unix)]
 use crate::process::inheritance::{ChildDescriptors, restore_open_file_limit};
-use crate::process::{ProcessSignal, ProcessTopology};
+use crate::process::{ProcessIdentity, ProcessSignal, ProcessTopology};
 #[cfg(windows)]
 use crate::windows_worker::{FramePipes, JobProcess, WorkerLaunch};
 use crate::worker::ResponseSequence;
@@ -55,11 +55,11 @@ use ripht_php_protocol::WORKER_APPLICATION_STDOUT_FD;
 #[cfg(windows)]
 use ripht_php_protocol::WORKER_CHANNEL_ENV;
 use ripht_php_protocol::{
-    DEFAULT_FRAME_LIMIT, HOST_CALL_FRAME_LIMIT, HOST_REPLY_FRAME_LIMIT, HOST_REQUEST_FRAME_LIMIT,
-    HostCallFailure, HostCallResult, HostDecision, HostRefusal, ProtocolError,
-    TRACE_CONFIGURATION_FRAME_LIMIT, TraceSelectionRefusal, WorkerControlAction, WorkerIdentity,
-    WorkerInit, WorkerInputFrame, WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity,
-    WorkerStartupFailed, encode_frame_with_limit, is_event_stream,
+    DEFAULT_FRAME_LIMIT, FrameBytes, FrameLengths, HOST_CALL_FRAME_LIMIT, HOST_REPLY_FRAME_LIMIT,
+    HOST_REQUEST_FRAME_LIMIT, HostCallFailure, HostCallResult, HostDecision, HostRefusal,
+    ProtocolError, TRACE_CONFIGURATION_FRAME_LIMIT, TraceSelectionRefusal, WorkerControlAction,
+    WorkerIdentity, WorkerInit, WorkerInputFrame, WorkerReady, WorkerResponseFrame,
+    WorkerRuntimeIdentity, WorkerStartupFailed, encode_frame_start, is_event_stream,
 };
 
 mod child;
@@ -84,17 +84,46 @@ use child::*;
 use command::*;
 use error::*;
 
-pub(crate) async fn write_frame_async<W: AsyncWrite + Unpin, T: Serialize>(
+/// Writes one handshake message.
+pub(crate) async fn write_versioned_frame<W: AsyncWrite + Unpin, T: Serialize>(
     writer: &mut W,
     value: &T,
 ) -> Result<(), RuntimeError> {
-    let bytes = encode_frame(value)?;
+    let mut message = Vec::new();
+    ripht_php_protocol::write_versioned_frame(&mut message, value)
+        .map_err(RuntimeError::from_wire_protocol)?;
+    writer.write_all(&message).await?;
+    writer.flush().await?;
 
-    write_encoded_frame(writer, &bytes).await
+    Ok(())
 }
 
-pub(crate) fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, RuntimeError> {
-    encode_frame_with_limit(value, DEFAULT_FRAME_LIMIT).map_err(RuntimeError::from_wire_protocol)
+/// A frame ready to write: its lengths and JSON, and the bytes after them.
+pub(crate) struct EncodedFrame {
+    start: Vec<u8>,
+    bytes: Vec<u8>,
+}
+
+impl EncodedFrame {
+    /// Takes the bytes out of `frame`, so a request body is held once.
+    fn new<T: Serialize + FrameBytes>(mut frame: T, limit: usize) -> Result<Self, RuntimeError> {
+        let bytes = match frame.bytes_mut() {
+            Some(bytes) => std::mem::take(bytes),
+            None => frame.bytes().to_vec(),
+        };
+        let start = encode_frame_start(&frame, bytes.len(), limit)
+            .map_err(RuntimeError::from_wire_protocol)?;
+
+        Ok(Self { start, bytes })
+    }
+
+    async fn write<W: AsyncWrite + Unpin>(&self, writer: &mut W) -> Result<(), RuntimeError> {
+        writer.write_all(&self.start).await?;
+        writer.write_all(&self.bytes).await?;
+        writer.flush().await?;
+
+        Ok(())
+    }
 }
 
 /// Frames a worker may write while its native waits on a host call: one
@@ -120,7 +149,7 @@ struct HostCallReplyTo {
 /// error instead of growing the queue. A report of prespawned children belongs
 /// to no request and goes to `children_ready`. When the handler answers first,
 /// the reply is written and the read already in flight is finished, never
-/// restarted: a read cut short after its length prefix would split a frame.
+/// restarted: a read cut short after its lengths would split a frame.
 async fn host_call_exchange<F: Future<Output = ()>>(
     call: impl Future<Output = HostCallResult>,
     stdout: &mut WorkerStdout,
@@ -196,12 +225,11 @@ fn encode_host_call_reply(
     identity: WorkerIdentity,
     call_id: u64,
     result: HostCallResult,
-) -> Result<Vec<u8>, RuntimeError> {
-    encode_frame_with_limit(
-        &WorkerInputFrame::<()>::host_call_reply(request_id, identity, call_id, result),
+) -> Result<EncodedFrame, RuntimeError> {
+    EncodedFrame::new(
+        WorkerInputFrame::<()>::host_call_reply(request_id, identity, call_id, result),
         HOST_CALL_FRAME_LIMIT,
     )
-    .map_err(RuntimeError::from_wire_protocol)
 }
 
 fn encode_host_reply(
@@ -209,12 +237,11 @@ fn encode_host_reply(
     identity: WorkerIdentity,
     call_id: u64,
     decision: HostDecision,
-) -> Result<Vec<u8>, RuntimeError> {
-    encode_frame_with_limit(
-        &WorkerInputFrame::<()>::host_reply(request_id, identity, call_id, decision),
+) -> Result<EncodedFrame, RuntimeError> {
+    EncodedFrame::new(
+        WorkerInputFrame::<()>::host_reply(request_id, identity, call_id, decision),
         HOST_REPLY_FRAME_LIMIT,
     )
-    .map_err(RuntimeError::from_wire_protocol)
 }
 
 pub(crate) fn encode_trace_configuration(
@@ -223,9 +250,9 @@ pub(crate) fn encode_trace_configuration(
     include: &[String],
     exclude: &[String],
     capture_types: bool,
-) -> Result<Vec<u8>, RuntimeError> {
-    encode_frame_with_limit(
-        &WorkerInputFrame::<()>::ConfigureTrace {
+) -> Result<EncodedFrame, RuntimeError> {
+    EncodedFrame::new(
+        WorkerInputFrame::<()>::ConfigureTrace {
             revision,
             identity,
             include: include.to_vec(),
@@ -234,20 +261,6 @@ pub(crate) fn encode_trace_configuration(
         },
         TRACE_CONFIGURATION_FRAME_LIMIT,
     )
-    .map_err(RuntimeError::from_wire_protocol)
-}
-
-async fn write_encoded_frame<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    bytes: &[u8],
-) -> Result<(), RuntimeError> {
-    writer
-        .write_all(&(bytes.len() as u32).to_be_bytes())
-        .await?;
-    writer.write_all(bytes).await?;
-    writer.flush().await?;
-
-    Ok(())
 }
 
 /// Reads one worker response frame and applies the bound a host request or a
@@ -261,68 +274,91 @@ async fn write_encoded_frame<W: AsyncWrite + Unpin>(
 async fn read_response_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<WorkerResponseFrame, RuntimeError> {
-    decode_response_frame(&read_frame_bytes(reader).await?)
+    decode_response_frame(PartialFrame::default().read(reader).await?)
 }
 
-fn decode_response_frame(bytes: &[u8]) -> Result<WorkerResponseFrame, RuntimeError> {
-    let frame: WorkerResponseFrame = decode_frame(bytes)?;
+fn decode_response_frame(parts: FrameParts) -> Result<WorkerResponseFrame, RuntimeError> {
+    let length = parts.json.len() + parts.bytes.len();
+    let frame = parts.decode()?;
     let limit = match frame {
         WorkerResponseFrame::HostRequest { .. } => HOST_REQUEST_FRAME_LIMIT,
         WorkerResponseFrame::HostCall { .. } => HOST_CALL_FRAME_LIMIT,
         _ => DEFAULT_FRAME_LIMIT,
     };
 
-    if bytes.len() > limit {
+    if length > limit {
         return Err(RuntimeError::from_wire_protocol(
-            ProtocolError::FrameTooLarge {
-                length: bytes.len(),
-                limit,
-            },
+            ProtocolError::FrameTooLarge { length, limit },
         ));
     }
 
     Ok(frame)
 }
 
-pub(crate) async fn read_frame_bytes<R: AsyncRead + Unpin>(
-    reader: &mut R,
-) -> Result<Vec<u8>, RuntimeError> {
-    PartialFrame::default().read(reader).await
+/// The JSON and the bytes of one whole frame.
+pub(crate) struct FrameParts {
+    json: Vec<u8>,
+    bytes: Vec<u8>,
+}
+
+impl FrameParts {
+    pub(crate) fn decode<T: DeserializeOwned + FrameBytes>(self) -> Result<T, RuntimeError> {
+        ripht_php_protocol::decode_frame(&self.json, self.bytes)
+            .map_err(RuntimeError::from_wire_protocol)
+    }
 }
 
 /// The part of a frame read so far. A canceled read keeps it for the next one.
 #[derive(Default)]
-struct PartialFrame {
-    length: Vec<u8>,
-    body: Vec<u8>,
+pub(crate) struct PartialFrame {
+    lengths: Vec<u8>,
+    json: Vec<u8>,
+    bytes: Vec<u8>,
 }
 
 impl PartialFrame {
     /// Reads the rest of the frame.
-    async fn read<R: AsyncRead + Unpin>(
+    pub(crate) async fn read<R: AsyncRead + Unpin>(
         &mut self,
         reader: &mut R,
-    ) -> Result<Vec<u8>, RuntimeError> {
-        read_up_to(reader, &mut self.length, size_of::<u32>()).await?;
-        let length = self
-            .length
-            .first_chunk()
-            .map_or(0, |length| u32::from_be_bytes(*length)) as usize;
+    ) -> Result<FrameParts, RuntimeError> {
+        read_up_to(reader, &mut self.lengths, FrameLengths::SIZE).await?;
+        let start = self.lengths.first_chunk().expect("read above");
+        let lengths = FrameLengths::decode(*start, DEFAULT_FRAME_LIMIT)
+            .map_err(RuntimeError::from_wire_protocol)?;
 
-        if length > DEFAULT_FRAME_LIMIT {
-            return Err(RuntimeError::from_wire_protocol(
-                ProtocolError::FrameTooLarge {
-                    length,
-                    limit: DEFAULT_FRAME_LIMIT,
-                },
-            ));
-        }
+        read_up_to(reader, &mut self.json, lengths.json).await?;
+        read_up_to(reader, &mut self.bytes, lengths.bytes).await?;
+        self.lengths.clear();
 
-        read_up_to(reader, &mut self.body, length).await?;
-        self.length.clear();
-
-        Ok(std::mem::take(&mut self.body))
+        Ok(FrameParts {
+            json: std::mem::take(&mut self.json),
+            bytes: std::mem::take(&mut self.bytes),
+        })
     }
+}
+
+/// Reads the JSON of one handshake message.
+pub(crate) async fn read_versioned_json<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<Vec<u8>, RuntimeError> {
+    let mut length = Vec::new();
+    read_up_to(reader, &mut length, size_of::<u32>()).await?;
+    let length = u32::from_be_bytes(*length.first_chunk().expect("read above")) as usize;
+
+    if length > DEFAULT_FRAME_LIMIT {
+        return Err(RuntimeError::from_wire_protocol(
+            ProtocolError::FrameTooLarge {
+                length,
+                limit: DEFAULT_FRAME_LIMIT,
+            },
+        ));
+    }
+
+    let mut json = Vec::new();
+    read_up_to(reader, &mut json, length).await?;
+
+    Ok(json)
 }
 
 /// Appends to `bytes` until it holds `length` of them.
@@ -397,21 +433,15 @@ async fn read_handshake<R: AsyncRead + Unpin>(
     reader: &mut R,
     expected: WorkerIdentity,
 ) -> Result<WorkerReady, RuntimeError> {
-    let bytes = read_frame_bytes(reader).await?;
-    if let Ok(failed) = ripht_php_protocol::decode_versioned_frame::<WorkerStartupFailed>(&bytes) {
+    let json = read_versioned_json(reader).await?;
+    if let Ok(failed) = ripht_php_protocol::decode_versioned_frame::<WorkerStartupFailed>(&json) {
         failed
             .ensure_valid(expected.slot_id(), expected.generation(), expected.pid())
             .map_err(RuntimeError::from_wire_protocol)?;
         return Err(RuntimeError::WorkerStartupFailed(failed.startup_failure));
     }
 
-    ripht_php_protocol::decode_versioned_frame(&bytes).map_err(RuntimeError::from_wire_protocol)
-}
-
-pub(crate) fn decode_frame<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, RuntimeError> {
-    serde_json::from_slice(bytes)
-        .map_err(ProtocolError::from)
-        .map_err(RuntimeError::from_wire_protocol)
+    ripht_php_protocol::decode_versioned_frame(&json).map_err(RuntimeError::from_wire_protocol)
 }
 
 #[cfg(all(test, unix))]

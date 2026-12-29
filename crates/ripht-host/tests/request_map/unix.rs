@@ -380,7 +380,7 @@ fn verify_bidirectional_execution_control() -> Result<(), Box<dyn std::error::Er
         |writer, request_id, identity, _finished| {
             write_frame(
                 writer,
-                &WorkerInputFrame::<PathBuf>::control(
+                &WorkerInputFrame::<()>::control(
                     request_id,
                     identity,
                     WorkerControlAction::ClientClosed,
@@ -406,7 +406,7 @@ fn verify_bidirectional_execution_control() -> Result<(), Box<dyn std::error::Er
                 std::thread::sleep(Duration::from_millis(10));
                 write_frame(
                     &mut writer,
-                    &WorkerInputFrame::<PathBuf>::control(
+                    &WorkerInputFrame::<()>::control(
                         request_id,
                         identity,
                         WorkerControlAction::HostAbort,
@@ -446,7 +446,7 @@ fn verify_bidirectional_execution_control() -> Result<(), Box<dyn std::error::Er
                     .expect("response finish");
                 write_frame(
                     &mut writer,
-                    &WorkerInputFrame::<PathBuf>::control(
+                    &WorkerInputFrame::<()>::control(
                         request_id,
                         identity,
                         WorkerControlAction::ClientClosed,
@@ -484,10 +484,10 @@ where
         NonZeroU32::new(std::process::id()).ok_or("zero PID")?,
     );
     let (reader, mut writer) = UnixStream::pair()?;
-    let input = WorkerInput::<PathBuf>::spawn(reader, identity)?;
+    let input = WorkerInput::<()>::spawn(reader, identity)?;
     write_frame(
         &mut writer,
-        &WorkerInputFrame::request(request_id, identity, deadline_remaining, script),
+        &WorkerInputFrame::request(request_id, identity, deadline_remaining, ()),
     )?;
     let request = input.next_request()?.ok_or("missing control request")?;
     let (finish_tx, finish_rx) = mpsc::sync_channel(1);
@@ -504,7 +504,7 @@ where
         }
     }
 
-    let (script, options) = request.into_payload_and_options();
+    let ((), options) = request.into_payload_and_options();
     let sink = FinishSignalSink::new(finish_tx);
     let report = Engine::execute_with_sink_and_options(
         ripht_php_sapi::ExecutionContext::script(script),
@@ -824,17 +824,14 @@ fn verify_modern_php_projection(
             Some("h2.test:8443"),
             "http",
             false,
-            vec![("te", b"trailers".as_slice())],
+            vec![("te", "trailers")],
         ),
         (
             "HTTP/3.0",
             None,
             "https",
             true,
-            vec![
-                ("host", b"h3.test:9443".as_slice()),
-                ("te", b"Trailers, trailers".as_slice()),
-            ],
+            vec![("host", "h3.test:9443"), ("te", "Trailers, trailers")],
         ),
     ] {
         let frame: PhpRequestFrame = serde_json::from_value(json!({
@@ -844,7 +841,6 @@ fn verify_modern_php_projection(
             "request_uri": "/",
             "query_string": "",
             "headers": headers,
-            "body": [],
             "script_filename": script,
             "script_name": "/index.php",
             "path_info": "",
@@ -858,7 +854,7 @@ fn verify_modern_php_projection(
             }
         }))?;
         let expected_host = authority.unwrap_or("h3.test:9443");
-        let result = Engine::execute(execution_context(&frame)?)?;
+        let result = Engine::execute(execution_context(frame)?)?;
         let mapped: Value = serde_json::from_slice(result.body())?;
         assert_eq!(mapped["server"]["host"], expected_host);
         assert_eq!(mapped["server"]["te"], Value::Null);

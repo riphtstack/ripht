@@ -16,9 +16,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ripht_host::{
-    DynamicRequest, HostRouterConfig, HostRuntime, PhpResponseEvent, PoolConfig, ProcessModel,
-    ResolverConfig, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownRequest, WorkerCommand,
-    WorkerCount, host_router, serve_router,
+    DynamicRequest, FrameBytes, HostRouterConfig, HostRuntime, PhpResponseEvent, PoolConfig,
+    ProcessModel, ResolverConfig, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownRequest,
+    WorkerCommand, WorkerCount, host_router, serve_router,
 };
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +35,9 @@ struct EchoPayload {
     path: String,
     query: String,
 }
+
+/// The payload is all JSON.
+impl FrameBytes for EchoPayload {}
 
 /// Adapter: HTTP request -> payload, response frames -> HTTP body.
 #[derive(Default)]
@@ -150,7 +153,8 @@ mod private_echo_worker {
     use super::{EchoInit, EchoPayload};
     use ripht_php_worker::{
         PROTOCOL_VERSION, WorkerExecutionReport, WorkerIdentity, WorkerInit, WorkerInputFrame,
-        WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity, read_frame, write_frame,
+        WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity, read_frame, read_versioned_frame,
+        write_frame, write_versioned_frame,
     };
 
     pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -158,13 +162,13 @@ mod private_echo_worker {
         let mut stdout = std::io::stdout().lock();
 
         let init: WorkerInit<EchoInit> =
-            read_frame(&mut stdin)?.ok_or("host closed before init")?;
+            read_versioned_frame(&mut stdin)?.ok_or("host closed before init")?;
         let identity = WorkerIdentity::new(
             init.slot_id,
             init.generation,
             NonZeroU32::new(std::process::id()).ok_or("pid")?,
         );
-        write_frame(
+        write_versioned_frame(
             &mut stdout,
             &WorkerReady {
                 protocol: PROTOCOL_VERSION,

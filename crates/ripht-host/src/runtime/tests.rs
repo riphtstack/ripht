@@ -1,9 +1,32 @@
+use serde::Deserialize;
+
 use super::*;
 
-async fn read_required<R: AsyncRead + Unpin, T: DeserializeOwned>(
+async fn read_required<R: AsyncRead + Unpin, T: DeserializeOwned + FrameBytes>(
     reader: &mut R,
 ) -> Result<T, RuntimeError> {
-    decode_frame(&read_frame_bytes(reader).await?)
+    PartialFrame::default().read(reader).await?.decode()
+}
+
+/// A payload that is only bytes.
+#[derive(Deserialize, Serialize)]
+struct Upload {
+    #[serde(skip)]
+    content: Vec<u8>,
+}
+
+impl FrameBytes for Upload {
+    fn bytes(&self) -> &[u8] {
+        &self.content
+    }
+
+    fn bytes_mut(&mut self) -> Option<&mut Vec<u8>> {
+        Some(&mut self.content)
+    }
+}
+
+fn upload(content: Vec<u8>) -> Upload {
+    Upload { content }
 }
 
 #[test]
@@ -304,12 +327,12 @@ fn input_process(
 async fn queued_control_after_deactivation_emits_no_frame() {
     let (mut child, mut stdout, input, owner) = input_process(false);
     let identity = input_identity();
-    let request = WorkerInputFrame::request(7, identity, None, vec![1_u8]);
+    let request = WorkerInputFrame::request(7, identity, None, upload(vec![1_u8]));
     input
-        .start_request(7, identity, &request)
+        .start_request(7, identity, request)
         .await
         .expect("start request");
-    let _: WorkerInputFrame<Vec<u8>> = read_required(&mut stdout).await.expect("request frame");
+    let _: WorkerInputFrame<Upload> = read_required(&mut stdout).await.expect("request frame");
     let control = WorkerRequestControl {
         request_id: 7,
         identity,
@@ -346,12 +369,12 @@ async fn queued_control_after_deactivation_emits_no_frame() {
         "inactive control emitted bytes"
     );
 
-    let next = WorkerInputFrame::request(8, identity, None, vec![2_u8]);
+    let next = WorkerInputFrame::request(8, identity, None, upload(vec![2_u8]));
     input
-        .start_request(8, identity, &next)
+        .start_request(8, identity, next)
         .await
         .expect("start next request");
-    let decoded: WorkerInputFrame<Vec<u8>> = read_required(&mut stdout)
+    let decoded: WorkerInputFrame<Upload> = read_required(&mut stdout)
         .await
         .expect("next request frame");
     assert_eq!(decoded.request_id(), Some(8));
@@ -368,29 +391,29 @@ async fn queued_control_after_deactivation_emits_no_frame() {
 async fn canceled_request_send_finishes_frame_and_preserves_reuse() {
     let (mut child, mut stdout, input, owner) = input_process(true);
     let identity = input_identity();
-    let request = WorkerInputFrame::request(7, identity, None, vec![u8::MAX; 1024 * 1024]);
+    let request = WorkerInputFrame::request(7, identity, None, upload(vec![u8::MAX; 1024 * 1024]));
     let request_input = input.clone();
-    let send =
-        tokio::spawn(async move { request_input.start_request(7, identity, &request).await });
+    let send = tokio::spawn(async move { request_input.start_request(7, identity, request).await });
     tokio::time::sleep(Duration::from_millis(20)).await;
     send.abort();
     assert!(send.await.expect_err("send task canceled").is_cancelled());
 
-    let decoded: WorkerInputFrame<Vec<u8>> = read_required(&mut stdout)
+    let decoded: WorkerInputFrame<Upload> = read_required(&mut stdout)
         .await
         .expect("complete request frame");
     assert_eq!(decoded.request_id(), Some(7));
+    assert!(decoded.bytes() == [u8::MAX; 1024 * 1024]);
     input
         .deactivate(7, identity)
         .await
         .expect("deactivate canceled caller request");
 
-    let next = WorkerInputFrame::request(8, identity, None, vec![2_u8]);
+    let next = WorkerInputFrame::request(8, identity, None, upload(vec![2_u8]));
     input
-        .start_request(8, identity, &next)
+        .start_request(8, identity, next)
         .await
         .expect("start next request");
-    let decoded: WorkerInputFrame<Vec<u8>> = read_required(&mut stdout)
+    let decoded: WorkerInputFrame<Upload> = read_required(&mut stdout)
         .await
         .expect("next request frame");
     assert_eq!(decoded.request_id(), Some(8));
@@ -407,12 +430,12 @@ async fn canceled_request_send_finishes_frame_and_preserves_reuse() {
 async fn canceled_control_send_finishes_frame_and_preserves_reuse() {
     let (mut child, mut stdout, input, owner) = input_process(false);
     let identity = input_identity();
-    let request = WorkerInputFrame::request(7, identity, None, vec![1_u8]);
+    let request = WorkerInputFrame::request(7, identity, None, upload(vec![1_u8]));
     input
-        .start_request(7, identity, &request)
+        .start_request(7, identity, request)
         .await
         .expect("start request");
-    let _: WorkerInputFrame<Vec<u8>> = read_required(&mut stdout).await.expect("request frame");
+    let _: WorkerInputFrame<Upload> = read_required(&mut stdout).await.expect("request frame");
     let (entered, release) = input.pause().await.expect("pause input owner");
     entered.await.expect("input owner paused");
     let control = WorkerRequestControl {
@@ -446,12 +469,12 @@ async fn canceled_control_send_finishes_frame_and_preserves_reuse() {
         .await
         .expect("deactivate request");
 
-    let next = WorkerInputFrame::request(8, identity, None, vec![2_u8]);
+    let next = WorkerInputFrame::request(8, identity, None, upload(vec![2_u8]));
     input
-        .start_request(8, identity, &next)
+        .start_request(8, identity, next)
         .await
         .expect("start next request");
-    let decoded: WorkerInputFrame<Vec<u8>> = read_required(&mut stdout)
+    let decoded: WorkerInputFrame<Upload> = read_required(&mut stdout)
         .await
         .expect("next request frame");
     assert_eq!(decoded.request_id(), Some(8));
@@ -464,15 +487,14 @@ async fn canceled_control_send_finishes_frame_and_preserves_reuse() {
     child.wait().await.expect("input process exit");
 }
 
-fn framed(bytes: &[u8]) -> Vec<u8> {
-    let mut frame = (bytes.len() as u32).to_be_bytes().to_vec();
+fn framed(frame: &WorkerResponseFrame) -> Vec<u8> {
+    let mut wire = Vec::new();
+    ripht_php_protocol::write_frame(&mut wire, frame).expect("write frame");
 
-    frame.extend_from_slice(bytes);
-
-    frame
+    wire
 }
 
-/// A host request frame padded with trailing JSON whitespace to `length`.
+/// A host request frame whose JSON trailing whitespace fills to `length`.
 fn host_request_bytes(length: usize) -> Vec<u8> {
     let mut bytes = serde_json::to_vec(&WorkerResponseFrame::HostRequest {
         request_id: 7,
@@ -485,19 +507,19 @@ fn host_request_bytes(length: usize) -> Vec<u8> {
     assert!(bytes.len() <= length, "the frame itself fits the limit");
     bytes.resize(length, b' ');
 
-    bytes
+    [&(length as u32).to_be_bytes()[..], &[0; 4], &bytes].concat()
 }
 
 #[tokio::test]
 async fn a_host_request_frame_is_bounded_by_its_own_limit() {
-    let at_limit = framed(&host_request_bytes(HOST_REQUEST_FRAME_LIMIT));
+    let at_limit = host_request_bytes(HOST_REQUEST_FRAME_LIMIT);
     let frame = read_response_frame(&mut at_limit.as_slice())
         .await
         .expect("a frame at the limit is read");
 
     assert!(matches!(frame, WorkerResponseFrame::HostRequest { .. }));
 
-    let over_limit = framed(&host_request_bytes(HOST_REQUEST_FRAME_LIMIT + 1));
+    let over_limit = host_request_bytes(HOST_REQUEST_FRAME_LIMIT + 1);
 
     assert!(matches!(
         read_response_frame(&mut over_limit.as_slice()).await,
@@ -508,36 +530,56 @@ async fn a_host_request_frame_is_bounded_by_its_own_limit() {
     ));
 }
 
+#[tokio::test]
+async fn a_host_call_is_bounded_with_its_payload() {
+    let call = framed(&WorkerResponseFrame::HostCall {
+        request_id: 7,
+        identity: input_identity(),
+        call_id: 1,
+        name: "echo".to_string(),
+        payload: vec![b'x'; HOST_CALL_FRAME_LIMIT],
+        wait_ms: 1_000,
+    });
+
+    assert!(matches!(
+        read_response_frame(&mut call.as_slice()).await,
+        Err(RuntimeError::Protocol(ProtocolError::FrameTooLarge {
+            limit: HOST_CALL_FRAME_LIMIT,
+            ..
+        }))
+    ));
+}
+
 /// Linux resets the socket of a peer that exits with input unread, which
 /// is how a template that fails before reading its init frame ends.
 #[tokio::test]
 async fn a_peer_that_exits_with_input_unread_ends_the_stream_after_its_frames() {
     let (host, peer) = std::os::unix::net::UnixStream::pair().expect("socket pair");
-    std::io::Write::write_all(&mut &host, &framed(b"init")).expect("host frame");
-    std::io::Write::write_all(&mut &peer, &framed(b"failed")).expect("peer frame");
+    std::io::Write::write_all(&mut &host, b"unread").expect("host message");
+    std::io::Write::write_all(&mut &peer, b"\0\0\0\x06failed").expect("peer message");
     drop(peer);
     host.set_nonblocking(true).expect("nonblocking socket");
     let mut host = tokio::net::UnixStream::from_std(host).expect("tokio socket");
 
     assert_eq!(
-        read_frame_bytes(&mut host).await.expect("the peer's frame"),
+        read_versioned_json(&mut host)
+            .await
+            .expect("the peer's message"),
         b"failed"
     );
     assert!(matches!(
-        read_frame_bytes(&mut host).await,
+        read_versioned_json(&mut host).await,
         Err(RuntimeError::UnexpectedEof)
     ));
 }
 
 #[tokio::test]
 async fn only_a_host_request_has_the_small_frame_bound() {
-    let body = serde_json::to_vec(&WorkerResponseFrame::Body {
+    let body = framed(&WorkerResponseFrame::Body {
         request_id: 7,
         identity: input_identity(),
         bytes: vec![b'x'; 4 * HOST_REQUEST_FRAME_LIMIT],
-    })
-    .expect("body JSON");
-    let body = framed(&body);
+    });
 
     assert!(matches!(
         read_response_frame(&mut body.as_slice()).await,
@@ -613,7 +655,7 @@ async fn a_host_request_without_a_port_is_refused_as_not_supported() {
     worker
         .execute(
             request_id,
-            &(),
+            (),
             true,
             tokio::time::Instant::now() + Duration::from_secs(5),
             canceled,
@@ -647,9 +689,8 @@ async fn a_host_request_without_a_port_is_refused_as_not_supported() {
     let mut host_frames = &written[script.len()..];
     let mut replies = Vec::new();
 
-    while let Some(frame) =
-        ripht_php_protocol::read_frame::<WorkerInputFrame<serde_json::Value>>(&mut host_frames)
-            .expect("a frame the host wrote")
+    while let Some(frame) = ripht_php_protocol::read_frame::<WorkerInputFrame<()>>(&mut host_frames)
+        .expect("a frame the host wrote")
     {
         if let WorkerInputFrame::HostReply {
             call_id, decision, ..
@@ -694,7 +735,7 @@ fn children_ready_frame(worker: &ChildWorker, count: u32) -> Vec<u8> {
         count,
     };
 
-    framed(&serde_json::to_vec(&report).expect("report JSON"))
+    framed(&report)
 }
 
 /// Polls for the worker's next event once, and cancels the wait.
@@ -710,7 +751,7 @@ async fn cancel_next_event(worker: &mut ChildWorker) {
 async fn a_canceled_wait_keeps_the_part_of_a_report_it_read() {
     let (mut worker, mut output) = scripted_worker();
 
-    for (children, cut) in [(1, 2), (2, 4), (3, 20)] {
+    for (children, cut) in [(1, 2), (2, 4), (3, 8), (4, 20)] {
         let report = children_ready_frame(&worker, children);
         output.write_all(&report[..cut]).await.expect("first part");
         cancel_next_event(&mut worker).await;
@@ -721,6 +762,91 @@ async fn a_canceled_wait_keeps_the_part_of_a_report_it_read() {
             IdleEvent::ChildrenReady(reported) if reported == children
         ));
     }
+}
+
+fn payload_frame() -> Vec<u8> {
+    framed(&WorkerResponseFrame::Body {
+        request_id: 7,
+        identity: input_identity(),
+        bytes: b"payload".to_vec(),
+    })
+}
+
+/// The cuts fall in both lengths, the JSON and the bytes.
+#[tokio::test]
+async fn a_canceled_read_goes_on_where_it_stopped() {
+    let wire = payload_frame();
+
+    for cut in 1..wire.len() {
+        let (mut output, mut stdout) = tokio::io::duplex(wire.len());
+        let mut frame = PartialFrame::default();
+        output.write_all(&wire[..cut]).await.expect("first part");
+        tokio::select! {
+            biased;
+            _ = frame.read(&mut stdout) => panic!("the frame is not whole"),
+            () = std::future::ready(()) => {}
+        }
+        output.write_all(&wire[cut..]).await.expect("the rest");
+        drop(output);
+
+        let parts = frame.read(&mut stdout).await.expect("the whole frame");
+        assert!(
+            matches!(
+                decode_response_frame(parts),
+                Ok(WorkerResponseFrame::Body { bytes, .. }) if bytes == b"payload"
+            ),
+            "canceled after {cut} bytes"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_frame_that_ends_early_is_an_error_at_every_byte() {
+    let wire = payload_frame();
+
+    for cut in 0..wire.len() {
+        assert!(
+            matches!(
+                read_response_frame(&mut &wire[..cut]).await,
+                Err(RuntimeError::UnexpectedEof)
+            ),
+            "after {cut} bytes"
+        );
+    }
+}
+
+/// Nothing follows the lengths here, so reading on would report the end of the
+/// stream instead of the limit.
+#[tokio::test]
+async fn lengths_over_the_limit_are_refused_before_the_frame_is_read() {
+    let limit = DEFAULT_FRAME_LIMIT as u32;
+
+    for (json, bytes) in [
+        (limit + 1, 0),
+        (0, limit + 1),
+        (limit, 1),
+        (u32::MAX, u32::MAX),
+    ] {
+        let lengths = [json.to_be_bytes(), bytes.to_be_bytes()];
+
+        assert!(
+            matches!(
+                read_response_frame(&mut lengths.as_flattened()).await,
+                Err(RuntimeError::Protocol(ProtocolError::FrameTooLarge {
+                    limit: DEFAULT_FRAME_LIMIT,
+                    ..
+                }))
+            ),
+            "{json} bytes of JSON and {bytes} after it"
+        );
+    }
+    assert!(matches!(
+        read_versioned_json(&mut (limit + 1).to_be_bytes().as_slice()).await,
+        Err(RuntimeError::Protocol(ProtocolError::FrameTooLarge {
+            limit: DEFAULT_FRAME_LIMIT,
+            ..
+        }))
+    ));
 }
 
 /// The report starts while the worker is idle and ends during its request.
@@ -759,7 +885,7 @@ async fn a_request_delivers_a_report_that_a_canceled_wait_began_to_read() {
     worker
         .execute(
             request_id,
-            &(),
+            (),
             true,
             tokio::time::Instant::now() + Duration::from_secs(5),
             canceled,
@@ -795,7 +921,7 @@ async fn a_request_whose_client_left_already_is_not_sent_to_the_worker() {
     worker
         .execute(
             7,
-            &(),
+            (),
             true,
             tokio::time::Instant::now() + Duration::from_secs(1),
             canceled,
@@ -810,6 +936,54 @@ async fn a_request_whose_client_left_already_is_not_sent_to_the_worker() {
         .expect("nothing to run");
 }
 
+/// The client leaves once its request was sent, before the host has the control
+/// of the request.
+#[tokio::test]
+async fn a_worker_finishes_the_request_of_a_client_that_left_before_its_control() {
+    let (mut worker, mut output) = scripted_worker();
+    let (request_id, identity) = (7, worker.identity());
+    for frame in [
+        WorkerResponseFrame::Head {
+            request_id,
+            identity,
+            status: 200,
+            headers: Vec::new(),
+        },
+        WorkerResponseFrame::ResponseEnd {
+            request_id,
+            identity,
+        },
+        WorkerResponseFrame::RequestDone {
+            request_id,
+            identity,
+            report: ripht_php_protocol::WorkerExecutionReport::success(200),
+        },
+    ] {
+        output.write_all(&framed(&frame)).await.expect("frame");
+    }
+    let (frames, _forwarded) = mpsc::channel(8);
+    let (control, client) = oneshot::channel();
+    let (_cancel, canceled) = watch::channel(None);
+    drop(client);
+
+    worker
+        .execute(
+            request_id,
+            (),
+            true,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            canceled,
+            RequestSinks {
+                frames,
+                control: Some(control),
+                host_port: None,
+                children_ready: |_| std::future::ready(()),
+            },
+        )
+        .await
+        .expect("the request completes");
+}
+
 /// The call ends only once the report was delivered.
 #[tokio::test]
 async fn a_report_during_a_host_call_is_delivered_at_once() {
@@ -820,7 +994,7 @@ async fn a_report_during_a_host_call_is_delivered_at_once() {
         .start_request(
             request_id,
             identity,
-            &WorkerInputFrame::request(request_id, identity, None, &()),
+            WorkerInputFrame::request(request_id, identity, None, ()),
         )
         .await
         .expect("the request starts");
@@ -841,7 +1015,7 @@ async fn a_report_during_a_host_call_is_delivered_at_once() {
     let call = async {
         delivered.notified().await;
         output
-            .write_all(&framed(&serde_json::to_vec(&after_reply).expect("JSON")))
+            .write_all(&framed(&after_reply))
             .await
             .expect("frame after the reply");
 
@@ -880,10 +1054,7 @@ async fn a_response_frame_from_an_idle_worker_is_a_protocol_error() {
         request_id: 7,
         identity: worker.identity(),
     };
-    output
-        .write_all(&framed(&serde_json::to_vec(&flush).expect("flush JSON")))
-        .await
-        .expect("flush");
+    output.write_all(&framed(&flush)).await.expect("flush");
 
     assert!(matches!(
         worker.next_event().await,
@@ -907,10 +1078,7 @@ async fn a_children_report_that_names_another_worker_is_a_protocol_error() {
         identity: other,
         count: 3,
     };
-    output
-        .write_all(&framed(&serde_json::to_vec(&report).expect("report JSON")))
-        .await
-        .expect("report");
+    output.write_all(&framed(&report)).await.expect("report");
 
     assert!(matches!(
         worker.next_event().await,
@@ -935,6 +1103,17 @@ async fn an_idle_worker_that_closed_its_output_is_waited_for() {
 }
 
 #[test]
+fn a_frame_is_written_from_where_its_bytes_are() {
+    let content = b"the body".to_vec();
+    let received_at = content.as_ptr();
+
+    let frame = EncodedFrame::new(upload(content), DEFAULT_FRAME_LIMIT).expect("frame");
+
+    assert_eq!(frame.bytes, b"the body");
+    assert_eq!(frame.bytes.as_ptr(), received_at, "the bytes were copied");
+}
+
+#[test]
 fn the_largest_host_reply_fits_its_frame_limit() {
     let mut workers = ripht_php_protocol::HostWorkerCounts::default();
     workers.starting = u32::MAX;
@@ -951,28 +1130,26 @@ fn the_largest_host_reply_fits_its_frame_limit() {
         workers,
         background_failures: u32::MAX,
     });
-    let bytes = encode_host_reply(
+    encode_host_reply(
         u64::MAX,
         WorkerIdentity::new(u32::MAX, NonZeroU64::MAX, NonZeroU32::MAX),
         u64::MAX,
         maximum,
     )
     .expect("the largest reply fits");
-
-    assert!(bytes.len() <= HOST_REPLY_FRAME_LIMIT);
 }
 
 #[tokio::test]
 async fn a_host_reply_reaches_only_the_active_request() {
     let (mut child, mut stdout, input, owner) = input_process(false);
     let identity = input_identity();
-    let request = WorkerInputFrame::request(7, identity, None, vec![1_u8]);
+    let request = WorkerInputFrame::request(7, identity, None, upload(vec![1_u8]));
 
     input
-        .start_request(7, identity, &request)
+        .start_request(7, identity, request)
         .await
         .expect("start request");
-    let _: WorkerInputFrame<Vec<u8>> = read_required(&mut stdout).await.expect("request frame");
+    let _: WorkerInputFrame<Upload> = read_required(&mut stdout).await.expect("request frame");
 
     input
         .host_reply(
@@ -1269,12 +1446,12 @@ fn forking_worker() -> ChildWorker {
         partial_frame: PartialFrame::default(),
         exit_status: None,
         process_faults: ProcessFaults::default(),
-        descendants: WorkerDescendants::default(),
+        descendants: WorkerDescendants::of(pid),
         trace_state: Arc::new(Mutex::new(None)),
     }
 }
 
-fn retained_descendant(worker: &ChildWorker) -> Option<crate::process::ProcessIdentity> {
+fn retained_descendant(worker: &ChildWorker) -> Option<ProcessIdentity> {
     worker
         .descendants
         .topology
@@ -1286,7 +1463,7 @@ fn retained_descendant(worker: &ChildWorker) -> Option<crate::process::ProcessId
 }
 
 /// Reads the worker's tree until the fork it started shows up.
-async fn awaited_descendant(worker: &mut ChildWorker) -> crate::process::ProcessIdentity {
+async fn awaited_descendant(worker: &mut ChildWorker) -> ProcessIdentity {
     for _ in 0..PROCESS_POLL_ATTEMPTS {
         worker.read_descendants().await;
         if let Some(descendant) = retained_descendant(worker) {
@@ -1298,7 +1475,7 @@ async fn awaited_descendant(worker: &mut ChildWorker) -> crate::process::Process
     panic!("the forking worker never produced an observable descendant");
 }
 
-async fn assert_descendant_is_gone(descendant: crate::process::ProcessIdentity) {
+async fn assert_descendant_is_gone(descendant: ProcessIdentity) {
     for _ in 0..PROCESS_POLL_ATTEMPTS {
         if !descendant
             .is_current()
@@ -1396,6 +1573,38 @@ async fn a_worker_that_dies_unasked_leaves_no_fork_behind() {
     assert_descendant_is_gone(descendant).await;
 }
 
+/// The worker is recorded with another start token than the shell that has its
+/// PID, as after the operating system reused the PID.
+#[tokio::test]
+async fn a_reused_pid_never_costs_another_program_its_children() {
+    let mut worker = forking_worker();
+    let child = awaited_descendant(&mut worker).await;
+    let program = ProcessIdentity::read(worker.identity.pid().get())
+        .expect("read the program")
+        .expect("running program");
+    let ended_worker = ProcessIdentity::from_start_token(
+        program.pid().get(),
+        program.start_token().wrapping_add(1),
+    )
+    .expect("identity of the ended worker");
+    worker.descendants.topology = Some(ProcessTopology::rooted_at(ended_worker));
+
+    worker.read_descendants().await;
+    let running_members = worker
+        .descendants
+        .topology
+        .take()
+        .expect("the ended worker's tree")
+        .matching()
+        .expect("revalidate the members");
+    drop(worker);
+    ProcessTopology::rooted_at(child)
+        .signal_all(ProcessSignal::Kill)
+        .expect("stop the child");
+
+    assert_eq!(running_members, [], "the host would end these");
+}
+
 #[tokio::test]
 async fn a_live_workers_tree_is_read_at_most_once_per_interval() {
     let mut worker = forking_worker();
@@ -1422,7 +1631,7 @@ async fn a_live_workers_tree_is_read_at_most_once_per_interval() {
 
 fn startup_failure(pid: u32, startup_failure: String) -> Vec<u8> {
     let mut frame = Vec::new();
-    ripht_php_protocol::write_frame(
+    ripht_php_protocol::write_versioned_frame(
         &mut frame,
         &WorkerStartupFailed {
             protocol: ripht_php_protocol::PROTOCOL_VERSION,
@@ -1471,6 +1680,26 @@ async fn a_startup_failure_from_another_process_is_a_protocol_error() {
             RuntimeError::Protocol(ProtocolError::WorkerIdentity { .. })
         ),
         "{error:?}"
+    );
+}
+
+/// Version 11 names a field `extensions` that version 12 does not have.
+#[tokio::test]
+async fn the_answer_of_a_worker_on_version_11_names_both_versions() {
+    let expected = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::new(42).expect("pid"));
+    let ready =
+        br#"{"protocol":11,"identity":{"slot_id":0,"generation":1,"pid":42},"extensions":""}"#;
+    let wire = [&(ready.len() as u32).to_be_bytes()[..], ready].concat();
+
+    let error = read_handshake(&mut wire.as_slice(), expected)
+        .await
+        .expect_err("another version");
+
+    assert!(
+        error
+            .to_string()
+            .contains("worker protocol version 11 does not match 12"),
+        "{error}"
     );
 }
 

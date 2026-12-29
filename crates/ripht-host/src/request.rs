@@ -11,7 +11,7 @@ use std::fmt;
 use crate::DynamicRequest;
 
 pub(crate) use ripht_php_protocol::{ConnectionMetadata, PhpRequestFrame, PhpRequestParts};
-use ripht_php_protocol::{PhpDevelopmentServer, PhpRequestRouter};
+use ripht_php_protocol::{FrameBytes, PhpDevelopmentServer, PhpRequestRouter};
 
 /// Serializable HTTP request payload sent from the host to a PHP worker.
 ///
@@ -20,6 +20,16 @@ use ripht_php_protocol::{PhpDevelopmentServer, PhpRequestRouter};
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(transparent)]
 pub struct PhpRequestPayload(PhpRequestFrame);
+
+impl FrameBytes for PhpRequestPayload {
+    fn bytes(&self) -> &[u8] {
+        self.0.bytes()
+    }
+
+    fn bytes_mut(&mut self) -> Option<&mut Vec<u8>> {
+        self.0.bytes_mut()
+    }
+}
 
 /// Error returned by [`project_request`] when an HTTP request cannot be
 /// represented as a valid PHP worker request.
@@ -195,7 +205,7 @@ pub fn project_request(
         request_uri,
         query_string,
         headers: &headers,
-        body: &body,
+        body: body.into(),
         script_filename,
         script_name,
         path_info,
@@ -309,11 +319,15 @@ mod tests {
             uri: "/missing?name=ripht".to_string(),
             path: "/missing".to_string(),
             headers: HeaderMap::new(),
-            body: Bytes::new(),
+            body: Bytes::from(b"the body".to_vec()),
         };
+        let received_at = request.body.as_ptr();
 
         let payload = project_request(request).unwrap();
-        let encoded = serde_json::to_value(payload).unwrap();
+        let encoded = serde_json::to_value(&payload).unwrap();
+
+        assert_eq!(payload.bytes(), b"the body");
+        assert_eq!(payload.bytes().as_ptr(), received_at, "the body was copied");
 
         assert_eq!(encoded["method"], "GET");
         assert_eq!(encoded["request_uri"], "/missing?name=ripht");

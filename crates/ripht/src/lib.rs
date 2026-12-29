@@ -905,18 +905,18 @@ pub mod advanced {
         pub use ripht_host::ListenerSource;
         pub use ripht_host::{
             AdmissionError, ConnectionMetadata, DynamicRequest, FactChannelError,
-            FactPublishOutcome, FactPublisher, ForwardedHeader, HOST_FACT_CAPACITY, HiddenFiles,
-            HostRouterConfig, HostRouterConfigError, HostRuntime, MAX_FACT_CAPACITY, MountPrefix,
-            MountPrefixError, PhpPlan, PhpRequestPayload, PhpResponseEvent, PoolBuildError,
-            PoolConfig, PoolConfigBuilder, PoolConfigError, PoolError, PrecompressedEncoding,
-            ProxyNetwork, ProxyNetworkError, PublicRoot, RequestProjectionError,
-            ResolverBuildError, ResolverConfig, RouteMount, RouteMountError, RuntimeAdapter,
-            ScriptPath, ServeMode, ServePlan, ServeRequest, ServeResolver, ServerBuilder,
-            ServerListener, SharedHostRuntime, ShutdownError, StaticFileError, StaticPlan,
-            StatusBody, SymlinkPolicy, TimeoutPhase, TrustedProxies, TryFile, WorkerControlAction,
-            WorkerCount, WorkerMemoryPolicy, WorkerMemoryPolicyError, WorkerProtocolError,
-            WorkerRequestControl, fact_channel, host_router, project_request, serve_router,
-            static_response,
+            FactPublishOutcome, FactPublisher, ForwardedHeader, FrameBytes, HOST_FACT_CAPACITY,
+            HiddenFiles, HostRouterConfig, HostRouterConfigError, HostRuntime, MAX_FACT_CAPACITY,
+            MountPrefix, MountPrefixError, PhpPlan, PhpRequestPayload, PhpResponseEvent,
+            PoolBuildError, PoolConfig, PoolConfigBuilder, PoolConfigError, PoolError,
+            PrecompressedEncoding, ProxyNetwork, ProxyNetworkError, PublicRoot,
+            RequestProjectionError, ResolverBuildError, ResolverConfig, RouteMount,
+            RouteMountError, RuntimeAdapter, ScriptPath, ServeMode, ServePlan, ServeRequest,
+            ServeResolver, ServerBuilder, ServerListener, SharedHostRuntime, ShutdownError,
+            StaticFileError, StaticPlan, StatusBody, SymlinkPolicy, TimeoutPhase, TrustedProxies,
+            TryFile, WorkerControlAction, WorkerCount, WorkerMemoryPolicy, WorkerMemoryPolicyError,
+            WorkerProtocolError, WorkerRequestControl, fact_channel, host_router, project_request,
+            serve_router, static_response,
         };
 
         /// Generic child-service lifecycle.

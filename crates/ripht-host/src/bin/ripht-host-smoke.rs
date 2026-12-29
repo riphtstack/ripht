@@ -6,10 +6,11 @@ use std::io::{Read, Write};
 use std::num::NonZeroU32;
 
 use ripht_php_protocol::{
-    HostCallResult, HostRequestKind, PROTOCOL_VERSION, PhpRequestFrame, TraceSelectionRefusal,
-    WorkerAbortReason, WorkerControlAction, WorkerExecutionReport, WorkerIdentity, WorkerInit,
-    WorkerInputFrame, WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity, WorkerTraceNode,
-    read_frame, write_frame,
+    FrameBytes, HostCallResult, HostRequestKind, PROTOCOL_VERSION, PhpRequestFrame,
+    TraceSelectionRefusal, WorkerAbortReason, WorkerControlAction, WorkerExecutionReport,
+    WorkerIdentity, WorkerInit, WorkerInputFrame, WorkerReady, WorkerResponseFrame,
+    WorkerRuntimeIdentity, WorkerTraceNode, read_frame, read_versioned_frame, write_frame,
+    write_versioned_frame,
 };
 use serde::{Deserialize, Serialize};
 
@@ -58,8 +59,24 @@ enum SmokePayload {
     Php(Box<PhpRequestFrame>),
 }
 
+impl FrameBytes for SmokePayload {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Path(_) => &[],
+            Self::Php(payload) => payload.bytes(),
+        }
+    }
+
+    fn bytes_mut(&mut self) -> Option<&mut Vec<u8>> {
+        match self {
+            Self::Path(_) => None,
+            Self::Php(payload) => payload.bytes_mut(),
+        }
+    }
+}
+
 /// The worker side of a native function that calls a host handler: one call,
-/// the reply read before anything else, and a response that reports it.
+/// the reply read before anything else, and a response that lists its bytes.
 ///
 /// - `echo` calls `echo` with the bytes `0..=255` and answers with the result.
 /// - `split` calls `after-split` and writes the first half of its next frame
@@ -96,20 +113,19 @@ fn host_call(
         identity,
         bytes,
     };
-    let result = match script {
+    let reply = match script {
         "echo" => {
             write_frame(output, &call("echo", (0..=u8::MAX).collect()))?;
-            let result = host_call_reply(input, request_id, identity)?;
+            let reply = host_call_reply(input, request_id, identity)?;
 
             write_frame(output, &head("application/json"))?;
 
-            result
+            reply
         }
         "split" => {
-            let head = serde_json::to_vec(&head("application/json"))?;
-            let mut framed = (head.len() as u32).to_be_bytes().to_vec();
+            let mut framed = Vec::new();
 
-            framed.extend_from_slice(&head);
+            write_frame(&mut framed, &head("application/json"))?;
 
             let (first, rest) = framed.split_at(framed.len() / 2);
 
@@ -117,12 +133,12 @@ fn host_call(
             output.write_all(first)?;
             output.flush()?;
 
-            let result = host_call_reply(input, request_id, identity)?;
+            let reply = host_call_reply(input, request_id, identity)?;
 
             output.write_all(rest)?;
             output.flush()?;
 
-            result
+            reply
         }
         "until-closed" => {
             write_frame(output, &head("text/event-stream"))?;
@@ -148,9 +164,7 @@ fn host_call(
                 }
             }
 
-            HostCallResult::Ok {
-                payload: b"closed".to_vec(),
-            }
+            b"closed".to_vec()
         }
         "traces" => {
             write_frame(output, &call("hold", Vec::new()))?;
@@ -177,7 +191,7 @@ fn host_call(
         other => return Err(format!("unknown host call script: {other}").into()),
     };
 
-    write_frame(output, &body(serde_json::to_vec(&result)?))?;
+    write_frame(output, &body(serde_json::to_vec(&reply)?))?;
     write_frame(
         output,
         &WorkerResponseFrame::ResponseEnd {
@@ -197,19 +211,20 @@ fn host_call(
     Ok(())
 }
 
-/// Reads the reply to call 1 of the request, which must be the next frame.
+/// Reads the reply to call 1 of the request, which must be the next frame, and
+/// returns the handler's bytes.
 fn host_call_reply(
     input: &mut impl Read,
     request_id: u64,
     identity: WorkerIdentity,
-) -> Result<HostCallResult, Box<dyn std::error::Error>> {
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     match read_frame::<WorkerInputFrame<SmokePayload>>(input)?.ok_or("missing host call reply")? {
         WorkerInputFrame::HostCallReply {
             request_id: reply_request,
             identity: reply_identity,
             call_id: 1,
-            result,
-        } if reply_request == request_id && reply_identity == identity => Ok(result),
+            result: HostCallResult::Ok { payload },
+        } if reply_request == request_id && reply_identity == identity => Ok(payload),
         other => Err(format!("expected the host call reply, read {}", other.kind()).into()),
     }
 }
@@ -291,7 +306,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let (mut input, mut output) = frame_streams()?;
-    let init: WorkerInit<SmokeInit> = read_frame(&mut input)?.ok_or("missing init")?;
+    let init: WorkerInit<SmokeInit> = read_versioned_frame(&mut input)?.ok_or("missing init")?;
     let _application = init.payload.application;
     let pid = NonZeroU32::new(std::process::id()).ok_or("zero pid")?;
     let ready_pid = if mode == "wrong-identity" {
@@ -312,7 +327,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         wait_for_signal(marker.as_ref(), "ready")?;
     }
 
-    write_frame(
+    write_versioned_frame(
         &mut output,
         &WorkerReady {
             protocol: PROTOCOL_VERSION,
@@ -1088,7 +1103,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let body = match &payload {
-            SmokePayload::Php(payload) => serde_json::to_vec(payload)?,
+            SmokePayload::Php(payload) => [&serde_json::to_vec(payload)?, payload.body()].concat(),
             SmokePayload::Path(payload) => match payload.path.as_str() {
                 "/asset.txt" => b"static-smoke".to_vec(),
                 path if path.starts_with("/env/") => {
@@ -1129,6 +1144,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ]
                 .map(|(name, value)| (name.to_string(), value.as_bytes().to_vec()))
                 .to_vec(),
+            ),
+            "/many-headers" => (
+                200,
+                (0..40_000)
+                    .map(|number| (format!("x-{number}"), b"1".to_vec()))
+                    .collect(),
             ),
             "/content-length-mismatch" => {
                 (200, vec![("content-length".to_string(), b"1".to_vec())])

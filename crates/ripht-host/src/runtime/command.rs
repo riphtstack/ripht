@@ -363,8 +363,10 @@ fn injected_process_error(operation: &str) -> std::io::Error {
 impl WorkerCommand {
     /// Creates a hermetic worker command for a nonempty absolute executable path.
     ///
-    /// Workers inherit no ambient environment. Callers must add every required
-    /// environment value explicitly with [`Self::env`].
+    /// Workers inherit no ambient environment, except that a Windows worker
+    /// keeps the host's `SystemRoot`, without which PHP's curl extension fails to
+    /// start. Callers must add every other required environment value explicitly
+    /// with [`Self::env`].
     ///
     /// # Errors
     ///
@@ -381,6 +383,14 @@ impl WorkerCommand {
             return Err(RuntimeError::ProgramMustBeAbsolute);
         }
 
+        #[cfg(not(windows))]
+        let env = BTreeMap::new();
+        #[cfg(windows)]
+        let env = std::env::var_os("SystemRoot")
+            .map(|root| ("SystemRoot".into(), root))
+            .into_iter()
+            .collect();
+
         Ok(Self {
             program,
             #[cfg(target_os = "macos")]
@@ -388,7 +398,7 @@ impl WorkerCommand {
             args: Vec::new(),
             #[cfg(unix)]
             arg0: None,
-            env: BTreeMap::new(),
+            env,
             current_dir: None,
             runtime: None,
             extension_fingerprint: String::new(),
@@ -410,9 +420,7 @@ impl WorkerCommand {
     /// Creates a hermetic worker command from a validated PHP build.
     ///
     /// The PHP build owns path and digest validation; callers cannot substitute
-    /// an arbitrary worker path while retaining the profile identity. A Windows
-    /// worker keeps the host's `SystemRoot`, without which PHP's curl extension
-    /// fails to start.
+    /// an arbitrary worker path while retaining the profile identity.
     #[cfg(all(
         feature = "php-build",
         any(target_os = "macos", target_os = "linux", windows)
@@ -430,15 +438,9 @@ impl WorkerCommand {
                 .collect(),
         )
         .expect("validated runtime profile must produce a canonical worker identity");
-        let command = Self::new(program)?
+        Ok(Self::new(program)?
             .current_dir(bundle.root().to_path_buf())
-            .runtime_identity(runtime_identity);
-        #[cfg(windows)]
-        let command = match std::env::var_os("SystemRoot") {
-            Some(root) => command.env("SystemRoot", root),
-            None => command,
-        };
-        Ok(command)
+            .runtime_identity(runtime_identity))
     }
 
     /// Appends one worker-mode argument.
@@ -497,7 +499,8 @@ impl WorkerCommand {
             .contains_key(std::ffi::OsStr::new(ripht_php_protocol::WORKER_TRACE_ENV))
     }
 
-    /// Replaces the complete explicit worker environment.
+    /// Replaces the complete worker environment, including the `SystemRoot` that
+    /// [`Self::new`] keeps on Windows.
     pub fn replace_envs<I, K, V>(mut self, values: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
@@ -706,12 +709,23 @@ mod windows_environment_tests {
     use super::*;
 
     #[test]
+    fn a_worker_keeps_the_system_root_and_nothing_else_of_the_host() {
+        let command = WorkerCommand::new(PathBuf::from(r"C:\true.exe")).expect("command");
+
+        let system_root = std::env::var_os("SystemRoot").expect("SystemRoot");
+        assert_eq!(
+            command.environment().iter().collect::<Vec<_>>(),
+            [(&OsString::from("SystemRoot"), &system_root)]
+        );
+    }
+
+    #[test]
     fn worker_environment_uses_windows_native_name_comparison() {
         let first_surrogate = OsString::from_wide(&[0xd800, b'a' as u16]);
         let later_surrogate = OsString::from_wide(&[0xd800, b'A' as u16]);
         let command = WorkerCommand::new(PathBuf::from(r"C:\true.exe"))
             .expect("command")
-            .env("Päth", "first")
+            .replace_envs([("Päth", "first")])
             .env("PÄTH", "second")
             .env(first_surrogate, "first")
             .env(later_surrogate.clone(), "second");

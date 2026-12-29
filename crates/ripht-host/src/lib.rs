@@ -258,8 +258,8 @@ pub use resolver::{
 #[cfg(feature = "http")]
 #[doc(hidden)]
 pub use ripht_php_protocol::{
-    ConnectionMetadata, ProtocolError as WorkerProtocolError, WorkerControlAction, WorkerIdentity,
-    WorkerRuntimeIdentity, WorkerRuntimeIdentityError,
+    ConnectionMetadata, FrameBytes, ProtocolError as WorkerProtocolError, WorkerControlAction,
+    WorkerIdentity, WorkerRuntimeIdentity, WorkerRuntimeIdentityError,
 };
 #[cfg(feature = "http")]
 pub use ripht_php_protocol::{TraceFunctionTypes, TraceTypeSet, TraceValueKind};

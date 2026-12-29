@@ -21,25 +21,41 @@ const DESCENDANT_READ_INTERVAL: Duration = Duration::from_secs(5);
 /// signal name one exact process instead of whatever now answers to that PID.
 #[derive(Clone, Default)]
 pub(super) struct WorkerDescendants {
+    /// `None` for a worker that ended before its identity was read, or whose
+    /// identity could not be read. The programs that worker started then stay
+    /// unknown and outlive it, except on Windows, where its job ends them. The
+    /// identity is not read again, because the PID can name another program by
+    /// then.
     pub(super) topology: Option<ProcessTopology>,
     read_at: Option<tokio::time::Instant>,
 }
 
 impl WorkerDescendants {
+    /// The tree of the worker that has just started as `pid`.
+    ///
+    /// Its start token is read here, because a forked worker's PID can name
+    /// another program as soon as the template has reaped the worker.
+    pub(super) fn of(pid: NonZeroU32) -> Self {
+        Self {
+            topology: ProcessIdentity::read(pid.get())
+                .ok()
+                .flatten()
+                .map(ProcessTopology::rooted_at),
+            read_at: None,
+        }
+    }
+
     /// Reads the tree, adding anything forked since the previous read.
     ///
     /// Costs one full process census. Parent links are the only portable way to
     /// prove descent, and they can only be walked across the whole table, so
     /// this is deliberately kept off every hot path. A failed read leaves the
     /// previously known members intact rather than forgetting them.
-    fn read(&mut self, root_pid: NonZeroU32) {
+    fn read(&mut self) {
         self.read_at = Some(tokio::time::Instant::now());
 
-        match self.topology.as_mut() {
-            Some(topology) => {
-                let _ = topology.refresh_descendants();
-            }
-            None => self.topology = ProcessTopology::capture_descendants(root_pid.get()).ok(),
+        if let Some(topology) = self.topology.as_mut() {
+            let _ = topology.refresh_descendants();
         }
     }
 
@@ -74,11 +90,11 @@ impl WorkerDescendants {
 /// would stall every other connection that thread is driving. The set is cloned
 /// across the boundary so a runtime that refuses the blocking task leaves the
 /// known members untouched.
-async fn read_descendants(descendants: &mut WorkerDescendants, root_pid: NonZeroU32) {
+async fn read_descendants(descendants: &mut WorkerDescendants) {
     let mut pending = descendants.clone();
 
     if let Ok(read) = tokio::task::spawn_blocking(move || {
-        pending.read(root_pid);
+        pending.read();
         pending
     })
     .await
@@ -143,7 +159,7 @@ impl WorkerTraceConfigurator {
         &self,
         expected: WorkerIdentity,
         revision: u64,
-        bytes: Vec<u8>,
+        frame: EncodedFrame,
     ) -> Result<(), RuntimeError> {
         if self.identity != expected {
             return Err(RuntimeError::TraceDelivery {
@@ -153,7 +169,7 @@ impl WorkerTraceConfigurator {
         }
 
         let mut pending = self.pending_revision.lock().await;
-        self.input.configure(bytes).await?;
+        self.input.configure(frame).await?;
         *pending = Some(revision);
 
         Ok(())
@@ -177,19 +193,19 @@ impl WorkerInputWriter {
         (Self { commands }, owner)
     }
 
-    pub(super) async fn start_request<T: Serialize>(
+    pub(super) async fn start_request<T: Serialize + FrameBytes>(
         &self,
         request_id: u64,
         identity: WorkerIdentity,
-        frame: &T,
+        frame: T,
     ) -> Result<(), RuntimeError> {
-        let bytes = encode_frame(frame)?;
+        let frame = EncodedFrame::new(frame, DEFAULT_FRAME_LIMIT)?;
         let (result, response) = oneshot::channel();
 
         self.send(WorkerInputCommand::Start {
             request_id,
             identity,
-            bytes,
+            frame,
             result,
         })
         .await?;
@@ -205,15 +221,16 @@ impl WorkerInputWriter {
         identity: WorkerIdentity,
         action: WorkerControlAction,
     ) -> Result<(), RuntimeError> {
-        let bytes = encode_frame(&WorkerInputFrame::<()>::control(
-            request_id, identity, action,
-        ))?;
+        let frame = EncodedFrame::new(
+            WorkerInputFrame::<()>::control(request_id, identity, action),
+            DEFAULT_FRAME_LIMIT,
+        )?;
         let (result, response) = oneshot::channel();
 
         self.send(WorkerInputCommand::Control {
             request_id,
             identity,
-            bytes,
+            frame,
             result,
         })
         .await?;
@@ -226,21 +243,20 @@ impl WorkerInputWriter {
     /// Writes one encoded host reply or host call reply to the worker that owns
     /// the active request.
     ///
-    /// The frame is encoded into a single buffer by the caller and written
-    /// whole by the input owner, so it cannot interleave with a control or
-    /// request frame.
+    /// The input owner writes the whole frame, so it cannot interleave with a
+    /// control or request frame.
     pub(super) async fn host_reply(
         &self,
         request_id: u64,
         identity: WorkerIdentity,
-        bytes: Vec<u8>,
+        frame: EncodedFrame,
     ) -> Result<(), RuntimeError> {
         let (result, response) = oneshot::channel();
 
         self.send(WorkerInputCommand::HostReply {
             request_id,
             identity,
-            bytes,
+            frame,
             result,
         })
         .await?;
@@ -250,10 +266,10 @@ impl WorkerInputWriter {
             .map_err(|_| RuntimeError::InputWriterClosed)?
     }
 
-    async fn configure(&self, bytes: Vec<u8>) -> Result<(), RuntimeError> {
+    async fn configure(&self, frame: EncodedFrame) -> Result<(), RuntimeError> {
         let (result, response) = oneshot::channel();
 
-        self.send(WorkerInputCommand::Configure { bytes, result })
+        self.send(WorkerInputCommand::Configure { frame, result })
             .await?;
 
         response
@@ -316,23 +332,23 @@ pub(super) enum WorkerInputCommand {
     Start {
         request_id: u64,
         identity: WorkerIdentity,
-        bytes: Vec<u8>,
+        frame: EncodedFrame,
         result: oneshot::Sender<Result<(), RuntimeError>>,
     },
     Control {
         request_id: u64,
         identity: WorkerIdentity,
-        bytes: Vec<u8>,
+        frame: EncodedFrame,
         result: oneshot::Sender<Result<(), RuntimeError>>,
     },
     HostReply {
         request_id: u64,
         identity: WorkerIdentity,
-        bytes: Vec<u8>,
+        frame: EncodedFrame,
         result: oneshot::Sender<Result<(), RuntimeError>>,
     },
     Configure {
-        bytes: Vec<u8>,
+        frame: EncodedFrame,
         result: oneshot::Sender<Result<(), RuntimeError>>,
     },
     Deactivate {
@@ -359,7 +375,7 @@ async fn run_worker_input<W: AsyncWrite + Unpin>(
             WorkerInputCommand::Start {
                 request_id,
                 identity,
-                bytes,
+                frame,
                 result,
             } => {
                 if active.is_some() {
@@ -367,7 +383,7 @@ async fn run_worker_input<W: AsyncWrite + Unpin>(
                     continue;
                 }
 
-                if let Err(error) = write_encoded_frame(&mut stdin, &bytes).await {
+                if let Err(error) = frame.write(&mut stdin).await {
                     let _ = result.send(Err(error));
                     return;
                 }
@@ -378,13 +394,13 @@ async fn run_worker_input<W: AsyncWrite + Unpin>(
             WorkerInputCommand::Control {
                 request_id,
                 identity,
-                bytes,
+                frame,
                 result,
             }
             | WorkerInputCommand::HostReply {
                 request_id,
                 identity,
-                bytes,
+                frame,
                 result,
             } => {
                 if active != Some((request_id, identity)) {
@@ -392,15 +408,15 @@ async fn run_worker_input<W: AsyncWrite + Unpin>(
                     continue;
                 }
 
-                if let Err(error) = write_encoded_frame(&mut stdin, &bytes).await {
+                if let Err(error) = frame.write(&mut stdin).await {
                     let _ = result.send(Err(error));
                     return;
                 }
 
                 let _ = result.send(Ok(()));
             }
-            WorkerInputCommand::Configure { bytes, result } => {
-                if let Err(error) = write_encoded_frame(&mut stdin, &bytes).await {
+            WorkerInputCommand::Configure { frame, result } => {
+                if let Err(error) = frame.write(&mut stdin).await {
                     let _ = result.send(Err(error));
                     return;
                 }
@@ -522,8 +538,8 @@ impl FailedSpawnChild {
     }
 
     pub(crate) async fn stop(&mut self) -> Result<(), RuntimeError> {
-        if let Some(identity) = self.identity.filter(|_| self.live) {
-            self.descendants.read(identity.pid());
+        if self.live {
+            self.descendants.read();
         }
         reap_failed_spawn(&mut self.child, &self.process_faults).await?;
         self.live = false;
@@ -548,8 +564,8 @@ impl ChildWorker {
         let stdout = child.stdout.take().ok_or(RuntimeError::MissingStdout)?;
         let (input, input_owner) = WorkerInputWriter::spawn(stdin);
         let trace_state = Arc::new(Mutex::new(None));
-        let mut descendants = WorkerDescendants::default();
-        descendants.read(pid);
+        let mut descendants = WorkerDescendants::of(pid);
+        descendants.read();
 
         Ok(Self {
             identity: WorkerIdentity::new(slot_id, generation, pid),
@@ -733,11 +749,14 @@ impl ChildWorker {
             .id()
             .and_then(NonZeroU32::new)
             .map(|pid| WorkerIdentity::new(slot_id, generation, pid));
+        let mut descendants = expected_identity
+            .map(|identity| WorkerDescendants::of(identity.pid()))
+            .unwrap_or_default();
         let setup = async {
             let identity = expected_identity.ok_or(RuntimeError::MissingPid)?;
 
             if let Some(payload) = init {
-                write_frame_async(&mut stdin, &WorkerInit::new(slot_id, generation, payload))
+                write_versioned_frame(&mut stdin, &WorkerInit::new(slot_id, generation, payload))
                     .await?;
             }
             let ready = read_handshake(&mut stdout, identity).await?;
@@ -771,10 +790,7 @@ impl ChildWorker {
         let (identity, stdin, stdout) = match setup {
             Ok(parts) => parts,
             Err(error) => {
-                let mut descendants = WorkerDescendants::default();
-                if let Some(expected) = expected_identity {
-                    read_descendants(&mut descendants, expected.pid()).await;
-                }
+                read_descendants(&mut descendants).await;
                 let error =
                     exited_before_ready(error, command.process_faults.wait(&mut child)).await;
 
@@ -798,8 +814,7 @@ impl ChildWorker {
         // process manager, say — has already done so by the time it reports
         // ready, so this one read covers a case that a read taken at fork time
         // would always be too early to see.
-        let mut descendants = WorkerDescendants::default();
-        read_descendants(&mut descendants, identity.pid()).await;
+        read_descendants(&mut descendants).await;
 
         Ok(Self {
             identity,
@@ -859,17 +874,17 @@ impl ChildWorker {
 
     /// Re-reads this worker's process tree without stalling the reactor.
     pub(crate) async fn read_descendants(&mut self) {
-        read_descendants(&mut self.descendants, self.identity.pid()).await;
+        read_descendants(&mut self.descendants).await;
     }
 
     /// Sends one worker-scoped trace selection to this exact worker.
     pub(crate) async fn configure_trace(
         &mut self,
         revision: u64,
-        bytes: Vec<u8>,
+        frame: EncodedFrame,
     ) -> Result<(), RuntimeError> {
         self.trace_configurator()
-            .configure(self.identity, revision, bytes)
+            .configure(self.identity, revision, frame)
             .await
     }
 
@@ -881,7 +896,7 @@ impl ChildWorker {
     /// signal — turning a bounded stretch of CPU into an unbounded scheduling
     /// wait, on the one path whose whole contract is that it does not wait.
     fn read_descendants_before_teardown(&mut self) {
-        self.descendants.read(self.identity.pid());
+        self.descendants.read();
     }
 
     /// Executes one request and forwards each validated frame to the caller.
@@ -908,7 +923,7 @@ impl ChildWorker {
         sinks: RequestSinks<'_, R>,
     ) -> Result<(), RuntimeError>
     where
-        T: Serialize,
+        T: Serialize + FrameBytes,
         R: Fn(u32) -> F,
         F: Future<Output = ()>,
     {
@@ -929,11 +944,10 @@ impl ChildWorker {
             let expected_trace_revision = {
                 let mut pending = self.trace_state.lock().await;
                 self.input
-                    .start_request(request_id, self.identity, &request)
+                    .start_request(request_id, self.identity, request)
                     .await?;
                 pending.take()
             };
-            drop(request);
             if let Some(control) = control {
                 let _ = control.send(WorkerRequestControl {
                     request_id,
@@ -948,7 +962,7 @@ impl ChildWorker {
                 let frame = match read_during_call.pop_front() {
                     Some(frame) => frame,
                     None => {
-                        decode_response_frame(&self.partial_frame.read(&mut self.stdout).await?)?
+                        decode_response_frame(self.partial_frame.read(&mut self.stdout).await?)?
                     }
                 };
 
@@ -1115,7 +1129,7 @@ impl ChildWorker {
             frame = self.partial_frame.read(&mut self.stdout) => frame,
         };
 
-        match frame.and_then(|bytes| decode_response_frame(&bytes)) {
+        match frame.and_then(decode_response_frame) {
             Ok(WorkerResponseFrame::ChildrenReady { identity, count })
                 if identity == self.identity =>
             {

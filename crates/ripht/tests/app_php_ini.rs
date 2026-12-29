@@ -23,8 +23,8 @@ use support::serve_fixture::{request, response_body, stop, write_runtime_bundle}
 
 const SCENARIO: &str = "--php-ini-scenario";
 
-/// Set on a bundled worker that stands in for one built by an earlier Ripht,
-/// which does not take this host's worker token and exits before its handshake.
+/// Set on a bundled worker that stands in for one an earlier Ripht made: it
+/// does not take this host's worker token and exits before its handshake.
 const EARLIER_WORKER_ENV: &str = "ACME_EARLIER_WORKER";
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -99,7 +99,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("plan-without-config", &["configuration"]),
         (
             "earlier-bundle",
-            &["made by an earlier Ripht", "rebuild the PHP build"],
+            &[
+                concat!(
+                    "a worker built with a Ripht version other than ",
+                    env!("CARGO_PKG_VERSION"),
+                    " also exits this way. If the PHP build came from another Ripht version"
+                ),
+                "rebuild it with this Ripht",
+            ],
         ),
     ] {
         let outcome = run(project.path(), name)?;

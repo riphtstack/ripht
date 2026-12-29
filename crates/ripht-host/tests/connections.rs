@@ -13,7 +13,7 @@ use axum::response::IntoResponse;
 use axum::routing::{any, get};
 use hyper_util::rt::TokioIo;
 use ripht_host::{
-    Acceptor, DynamicRequest, FactSubscriber, HeldStreams, HostFact, HostRouterConfig,
+    Acceptor, DynamicRequest, FactSubscriber, FrameBytes, HeldStreams, HostFact, HostRouterConfig,
     PhpResponseEvent, PoolConfig, ProcessModel, RequestOutcome, ResolverConfig, RunningServer,
     RuntimeAdapter, RuntimeError, ServeError, ServeResolver, ServerBuilder, ServerListener,
     ShutdownRequest, StreamMessage, WorkerCount,
@@ -53,6 +53,8 @@ struct Init {
 struct Payload {
     path: String,
 }
+
+impl FrameBytes for Payload {}
 
 struct Adapter;
 

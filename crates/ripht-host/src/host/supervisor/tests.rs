@@ -2368,9 +2368,11 @@ async fn every_exit_and_failed_start_is_logged_with_its_exit_code() {
         [
             "WARN ripht::worker worker 0 exited event=worker.exited slot_id=0 generation=1 pid=1 exit_code=42".to_string(),
             format!(
-                "WARN ripht::worker worker 0 failed to start: the worker exited before it was ready ({}) \
+                "WARN ripht::worker worker 0 failed to start: the worker exited before it was ready ({}); \
+                 a worker built with a Ripht version other than {} also exits this way \
                  event=worker.start_failed slot_id=0 generation=2 exit_code=3 retry_in_ms=100",
-                exit_status(3)
+                exit_status(3),
+                env!("CARGO_PKG_VERSION")
             ),
         ]
     );
