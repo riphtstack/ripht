@@ -6,7 +6,7 @@
 
 **The [Composer](https://getcomposer.org) that Ripht carries: one `composer.phar`, compiled into your program and written to a directory you name.**
 
-This crate holds the file and nothing that runs it. Start it with PHP 7.2.5 or newer.
+This crate holds the file and nothing that runs it. Start it with PHP 7.2.5 or newer, or use [`ripht`](https://crates.io/crates/ripht) with its `composer` feature, which runs it on the PHP inside your program.
 
 ```sh
 cargo add ripht-composer

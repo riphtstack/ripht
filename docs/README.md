@@ -11,6 +11,7 @@ Every guide uses the `hello` app from the [Tutorial](tutorial.md). Pick the page
 
 - [Calling PHP from Rust](calling-php.md): requests, responses, PHP errors as values, console scripts, streaming output.
 - [Rust functions in PHP](rust-functions.md): the argument and return types, throwing PHP exceptions, panics.
+- [Composer in your own program](php-command.md#composer-in-your-own-program): install packages and run Composer scripts on the PHP your program carries.
 - [Seeing what PHP did](observing.md): call trees with timings, tracing a sample on part of the pool, argument and return types, server events, access logs.
 
 ## Run a server
@@ -22,7 +23,7 @@ Every guide uses the `hello` app from the [Tutorial](tutorial.md). Pick the page
 
 ## Tools and internals
 
-- [Ripht as your `php`](php-command.md): the `php` command, the development server, tracing a script.
+- [Ripht as your `php`](php-command.md): the `php` command, the development server, Composer, tracing a script.
 - [Reading PHP source](reading-source.md): declarations and references from Rust, with no PHP build.
 - [How Ripht works](how-it-works.md): the embedded engine, worker processes, safety, and the full crate map.
 - [Limits](limits.md): what Ripht doesn't do yet, and what to use meanwhile.

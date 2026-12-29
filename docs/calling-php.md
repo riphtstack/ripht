@@ -80,5 +80,6 @@ For long-running PHP you can read output as it arrives and stop a request that r
 
 ## Related
 
+- [Composer in your own program](php-command.md#composer-in-your-own-program) to install packages and run Composer scripts on the PHP your program carries.
 - [Rust functions in PHP](rust-functions.md) to call back from PHP into your Rust code.
 - [Seeing what PHP did](observing.md) for the call tree of a request.
