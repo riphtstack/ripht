@@ -832,11 +832,11 @@ pub mod advanced {
         #[cfg(any(feature = "build", feature = "php-build"))]
         pub use ripht_build::{
             BuildLease, BuildPublicationOutcome, BuildPublicationStoreError, BuildStore,
-            BuildStoreError,
+            BuildStoreError, BuildVerification, BuildVerificationMode,
         };
 
         #[cfg(feature = "build")]
-        pub use ripht_build::{BuildCleanMode, BuildVerificationMode};
+        pub use ripht_build::BuildCleanMode;
 
         #[cfg(all(feature = "build", unix))]
         pub use ripht_build::BuildTreeError;

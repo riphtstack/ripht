@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use ripht::Config;
 use ripht::PhpBuild;
-use ripht::config::{ConfigOverrides, PhpSelection};
+use ripht::config::PhpSelection;
 use ripht_runtime_manifest::cargo_selection::{
     BUILD_ENV, CargoPhpSource, CargoPrefixOrigin, HOME_ENV, PROJECT_ENV, STORE_ENV,
     managed_php_prefix, prefix_diagnostic, selection_diagnostic,
@@ -25,10 +25,10 @@ use ripht_runtime_manifest::{
 use serde::Serialize;
 use toml_edit::DocumentMut;
 
-use super::settings_problem;
 use crate::handoff::{self, LeasedBuild};
-use crate::locations::resolve_php_config;
+use crate::locations::store_without_option;
 use crate::problem::{CliProblemCode, CommandName, Problem, ProblemPhase};
+use crate::unusable_build::store_from_option;
 use crate::{JsonAlreadyRendered, emit_json_response, write_stdout};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -101,20 +101,13 @@ impl BuildChoice {
 }
 
 impl DoctorBuilds {
-    pub(super) fn inspect(
-        config: &Config,
-        config_file: Option<&Path>,
-        bundle: &PhpBuild,
-        build: Option<&LeasedBuild>,
-    ) -> Self {
-        let run =
-            match resolve_php_config(config.app_root(), config_file, ConfigOverrides::default()) {
-                Ok(config) => run_choice(&config),
-                Err(error) => BuildChoice::unavailable(
-                    "unavailable",
-                    Some(settings_problem(error.as_ref()).to_string()),
-                ),
-            };
+    pub(super) fn inspect(config: &Config, bundle: &PhpBuild, build: Option<&LeasedBuild>) -> Self {
+        // `ripht run` and Cargo have no --build-store, only the variable.
+        let named_store = store_without_option(config).and_then(|_| store_from_option(config));
+        let mut run = run_choice(config);
+        if let Some(store) = named_store.filter(|_| run.build_id.is_some()) {
+            run.source.push_str(&store_note(store));
+        }
         let serve_id = build
             .map(LeasedBuild::build_id)
             .cloned()
@@ -136,7 +129,7 @@ impl DoctorBuilds {
                 serve_source,
             )
         };
-        let cargo = cargo_choice(config.app_root(), None, Some(bundle));
+        let cargo = cargo_choice(config.app_root(), None, Some(bundle), named_store);
         // Windows serves from its own store, apart from the prefixes Cargo links,
         // so the two never share a generation.
         let cargo_differs = if cfg!(windows) {
@@ -163,13 +156,24 @@ impl DoctorBuilds {
         }
     }
 
-    pub(super) fn is_healthy(&self) -> bool {
-        matches!(
-            self.agreement,
+    /// Why `ripht run`, `ripht serve` and Cargo do not use the same PHP, if they
+    /// do not.
+    pub(super) fn disagreement(&self) -> Option<String> {
+        match self.agreement {
             BuildAgreement::Match
-                | BuildAgreement::VersionMatch
-                | BuildAgreement::CargoNotConfigured
-        )
+            | BuildAgreement::VersionMatch
+            | BuildAgreement::CargoNotConfigured => None,
+            BuildAgreement::Different => Some(
+                "`ripht run`, `ripht serve` and Cargo do not use the same PHP build.".to_owned(),
+            ),
+            BuildAgreement::Unavailable => {
+                let [run, cargo] = [("`ripht run`", &self.run), ("Cargo", &self.cargo)]
+                    .map(|(user, choice)| Some((user, choice.error.as_deref()?)));
+                run.or(cargo).map(|(user, error)| {
+                    format!("Ripht cannot tell which PHP build {user} uses. {error}")
+                })
+            }
+        }
     }
 
     pub(super) fn text(&self) -> String {
@@ -180,6 +184,11 @@ impl DoctorBuilds {
             self.cargo.report(),
         )
     }
+}
+
+/// What `ripht run` and Cargo need to find a build in `store`.
+fn store_note(store: &Path) -> String {
+    format!(", with {STORE_ENV}={}", store.display())
 }
 
 fn differs(left: &BuildChoice, right: &BuildChoice) -> bool {
@@ -270,7 +279,7 @@ pub(super) fn cargo_doctor(
             ),
         )
     })?;
-    let cargo = cargo_choice(&directory, manifest_path, None);
+    let cargo = cargo_choice(&directory, manifest_path, None, None);
     let target = host_target();
     let problem = cargo.php_version.is_none().then(|| {
         if cargo.inconclusive {
@@ -312,6 +321,7 @@ fn cargo_choice(
     directory: &Path,
     manifest_path: Option<&Path>,
     bundle: Option<&PhpBuild>,
+    named_store: Option<&Path>,
 ) -> BuildChoice {
     let manifest = match manifest_path {
         Some(path) => Some(directory.join(path)),
@@ -340,7 +350,7 @@ fn cargo_choice(
         Ok(settings) => settings,
         Err(error) => return inconclusive(&error),
     };
-    match configured_cargo_choice(directory, bundle, &settings) {
+    match configured_cargo_choice(directory, bundle, &settings, named_store) {
         Ok(choice) => choice,
         Err(error) => BuildChoice::unavailable("Cargo PHP unavailable", Some(error.to_string())),
     }
@@ -378,12 +388,13 @@ fn configured_cargo_choice(
     project: &Path,
     bundle: Option<&PhpBuild>,
     settings: &CargoSettings,
+    named_store: Option<&Path>,
 ) -> Result<BuildChoice, Box<dyn std::error::Error>> {
-    let env = |key: &str| {
-        settings
-            .get(key)
-            .map(|(value, _)| value.clone())
-            .or_else(|| std::env::var_os(key))
+    let named_store = named_store.filter(|_| !settings.contains_key(STORE_ENV));
+    let env = |key: &str| match (settings.get(key), named_store) {
+        (Some((value, _)), _) => Some(value.clone()),
+        (None, Some(store)) if key == STORE_ENV => Some(store.into()),
+        _ => std::env::var_os(key),
     };
     let source = |key: &str| match settings.get(key) {
         Some((_, Some(file))) => format!(
@@ -413,7 +424,7 @@ fn configured_cargo_choice(
                         CargoPrefixOrigin::Managed
                     }
                 };
-                let origin = match selected.source {
+                let mut origin = match selected.source {
                     CargoPhpSource::Environment => source(BUILD_ENV),
                     CargoPhpSource::Project(path) => {
                         if settings
@@ -427,6 +438,7 @@ fn configured_cargo_choice(
                     }
                     CargoPhpSource::Default => "from your default".into(),
                 };
+                origin.push_str(&named_store.map(store_note).unwrap_or_default());
                 (Some(selected.prefix), origin, prefix_origin)
             }
             None => (

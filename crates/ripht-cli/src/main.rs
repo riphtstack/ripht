@@ -62,7 +62,7 @@ mod engine;
 mod handoff;
 mod host;
 mod locations;
-mod older_ripht;
+mod made_by;
 #[cfg(any(windows, test))]
 mod prefix_store;
 mod problem;
@@ -75,6 +75,7 @@ mod setup;
 mod spc;
 #[cfg(all(unix, feature = "console"))]
 mod terminal_signals;
+mod unusable_build;
 mod waiting;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]

@@ -2,6 +2,9 @@
 
 use std::fs;
 
+use ripht::advanced::build::PhpRelease;
+use ripht::execution::PHP_VERSION;
+
 mod support;
 
 use support::{json_report, ripht_command, tempdir};
@@ -28,7 +31,7 @@ fn a_bad_project_file_names_the_file_and_keeps_parser_details_in_debug() {
 }
 
 #[test]
-fn build_lookup_suggests_a_command_and_leaves_record_details_in_debug() {
+fn a_missing_build_names_its_store_and_leaves_record_details_in_debug() {
     let temp = tempdir().unwrap();
     let output = ripht_command(temp.path())
         .env("RIPHT_STRICT_ERRORS", "1")
@@ -37,14 +40,15 @@ fn build_lookup_suggests_a_command_and_leaves_record_details_in_debug() {
         .unwrap();
     let report = json_report(&output, "use", false);
     assert_eq!(report["error"]["code"], "build_not_found");
+    let store = temp.path().join(".ripht-test-home/builds");
     assert_eq!(
         report["error"]["message"],
-        "PHP build 'cedar-cable' is not installed."
+        format!(
+            "PHP build 'cedar-cable' is not installed in '{}'.",
+            store.display()
+        )
     );
-    assert_eq!(
-        report["error"]["next"],
-        serde_json::json!(["ripht", "builds"])
-    );
+    assert!(report["error"]["next"].is_null());
     assert!(report["error"]["detail"].is_null());
 }
 
@@ -206,7 +210,9 @@ fn a_failed_start_is_reported_whatever_the_log_level() {
 #[test]
 fn run_takes_a_project_file_before_or_after_its_name() {
     let temp = tempdir().unwrap();
-    fs::write(temp.path().join("other.toml"), "[php]\nbuild = \"cedar\"\n").unwrap();
+    let other = temp.path().canonicalize().unwrap().join("other.toml");
+    let branch = PhpRelease::parse(PHP_VERSION).unwrap().branch();
+    fs::write(&other, "[php]\nbuild = \"cedar\"\n").unwrap();
     fs::write(temp.path().join("plain.toml"), "").unwrap();
     let run = |arguments: &[&str]| {
         let output = ripht_command(temp.path())
@@ -230,7 +236,14 @@ fn run_takes_a_project_file_before_or_after_its_name() {
 
         assert_eq!((code, stdout.as_str()), (Some(1), ""), "{arguments:?}");
         assert_eq!(
-            stderr, "error: PHP build 'cedar' is not installed.\n  next: ripht builds\n",
+            stderr,
+            format!(
+                "error: PHP build 'cedar' from '{}' is not installed in '{}'.\n  \
+                 next: ripht use {branch} --config {}\n",
+                other.display(),
+                temp.path().join(".ripht-test-home/builds").display(),
+                other.display()
+            ),
             "{arguments:?}"
         );
     }

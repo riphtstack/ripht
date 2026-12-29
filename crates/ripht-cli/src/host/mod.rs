@@ -17,14 +17,18 @@ use ripht::advanced::runtime::RuntimeError;
 use ripht::advanced::serve::PhpBuildServer;
 use ripht::advanced::serve::{HostRouterConfig, PoolConfig, ResolverConfig, WorkerCount};
 use ripht::config::ConfigOverrides;
+use ripht::execution::PHP_VERSION;
 use ripht::extension::RegisteredExtensions;
 use ripht::runtime::RuntimeProfile;
 use ripht::{Config, PhpBuild, PhpBuildError, ServeError, ServeErrorKind};
+use ripht_runtime_manifest::BuildId;
 
 use crate::composer;
-use crate::handoff::LeasedBuild;
-use crate::locations::{config_builder, home_problem, served_store_path, settings_problem};
+use crate::handoff::{LeasedBuild, refusal};
+use crate::locations::{config_builder, home_problem, served_store_path};
+use crate::made_by::php_branch;
 use crate::problem::{CliProblemCode, Problem, ProblemCode, Source};
+use crate::unusable_build::{UnusableBuild, use_by_default};
 use crate::{DoctorArgs, ServeArgs};
 
 pub(crate) mod doctor;
@@ -108,15 +112,12 @@ pub(crate) fn php_build_problem(error: &PhpBuildError) -> Problem {
     Problem::from_library(error).expect("registered PHP build error")
 }
 
-pub(super) fn missing_build() -> Problem {
-    let branch = ripht_runtime_manifest::PhpRelease::parse(ripht::execution::PHP_VERSION)
-        .expect("the linked PHP release passed the build contract")
-        .branch();
+fn missing_build(config: &Config) -> Problem {
     Problem::reported(
         CliProblemCode::BuildLoadFailed,
         "No PHP build is ready to use.",
     )
-    .next_build(["ripht", "use", branch.as_str()])
+    .next_build(use_by_default(config, &php_branch(PHP_VERSION)))
 }
 
 pub(super) fn load_configured_build(
@@ -145,30 +146,34 @@ pub(super) fn load_configured_build(
         | PhpSelection::GlobalDefault(lease) => Some(lease),
     };
     match lease {
-        Some(lease) => PhpBuild::by_id(&store, lease.build_id())
-            .map_err(|error| Box::new(php_build_problem(&error))),
-        None => load_current_build(&store),
+        Some(lease) => load_build(&store, lease.build_id(), config),
+        None => load_current_build(&store, config),
     }
 }
 
-pub(super) fn load_leased_build(build: &LeasedBuild) -> Result<PhpBuild, Box<Problem>> {
-    PhpBuild::by_id(build.store(), build.build_id())
-        .map_err(|error| Box::new(php_build_problem(&error)))
+/// Opens the build `id` in `store`, which `config` and `RIPHT_PHP_BUILD` select.
+pub(super) fn load_build(
+    store: &Path,
+    id: &BuildId,
+    config: &Config,
+) -> Result<PhpBuild, Box<Problem>> {
+    PhpBuild::by_id(store, id)
+        .map_err(|error| Box::new(refusal(UnusableBuild::from_build(store, &error), config)))
 }
 
-pub(super) fn load_current_build(store: &Path) -> Result<PhpBuild, Box<Problem>> {
+pub(super) fn load_current_build(store: &Path, config: &Config) -> Result<PhpBuild, Box<Problem>> {
     PhpBuild::current(store).map_err(|error| {
         let problem = match &error {
             PhpBuildError::Io { path, source }
                 if path == store && source.kind() == io::ErrorKind::NotFound =>
             {
-                missing_build()
+                missing_build(config)
             }
             PhpBuildError::Lease(
                 BuildStoreError::NoCurrentBuild
                 | BuildStoreError::CurrentUnusable { .. }
                 | BuildStoreError::BuildMissing { .. },
-            ) => missing_build(),
+            ) => missing_build(config),
             _ => php_build_problem(&error),
         };
         Box::new(problem.debug(&error))
@@ -260,7 +265,8 @@ pub(super) fn ensure_child_autoload(app: &Path, entry: &str) -> Result<(), Box<P
 pub(super) fn ensure_child_ini_fits(
     server: &PhpBuildServer,
     build: Option<&LeasedBuild>,
-    selected: &str,
+    config: &Config,
+    bundle: &PhpBuild,
 ) -> Result<(), Box<Problem>> {
     match server.fits_child_ini(build.and_then(LeasedBuild::php_binary)) {
         Ok(true) => Ok(()),
@@ -268,7 +274,7 @@ pub(super) fn ensure_child_ini_fits(
             CliProblemCode::ServePhpIniTooLong,
             "The [php.ini] entries are too long: a PHP worker hands them to the PHP children it starts, and with its own settings they must fit in 2,048 bytes.",
         ))),
-        Err(error) => Err(Box::new(serve_problem(&error, selected))),
+        Err(error) => Err(Box::new(serve_problem(&error, config, bundle))),
     }
 }
 
@@ -278,7 +284,8 @@ pub(super) fn ensure_child_ini_fits(
 pub(super) fn ensure_child_ini_fits(
     _server: &PhpBuildServer,
     _build: Option<&LeasedBuild>,
-    _selected: &str,
+    _config: &Config,
+    _bundle: &PhpBuild,
 ) -> Result<(), Box<Problem>> {
     Ok(())
 }
@@ -320,16 +327,17 @@ fn worker_problem(error: &RuntimeError) -> Option<String> {
     }
 }
 
-pub(super) fn serve_problem(error: &ServeError, selected: &str) -> Problem {
+pub(super) fn serve_problem(error: &ServeError, config: &Config, bundle: &PhpBuild) -> Problem {
     if error.kind() == ServeErrorKind::PhpVersionMismatch {
         return Problem::reported(
             CliProblemCode::PhpVersionMismatch,
             format!(
-                "The selected build uses PHP {selected}. This Ripht executable uses PHP {}.",
-                ripht::execution::PHP_VERSION
+                "The selected build uses PHP {}. This Ripht executable uses PHP {}.",
+                bundle.metadata().php_version(),
+                PHP_VERSION
             ),
         )
-        .next_build(["ripht", "use"])
+        .next_build(use_by_default(config, &php_branch(PHP_VERSION)))
         .debug(error);
     }
     let message = std::iter::successors(error.source(), |error| (*error).source())
@@ -359,20 +367,15 @@ pub(super) fn serve_problem(error: &ServeError, selected: &str) -> Problem {
         .debug(error);
     }
     if error.kind() == ServeErrorKind::WorkerNotReady {
-        let branch = ripht_runtime_manifest::PhpRelease::parse(selected)
-            .map_or_else(|| selected.to_owned(), |release| release.branch());
-        let replacement = if cfg!(windows) {
-            "`ripht setup --from <release-dir> --replace-existing`".to_owned()
-        } else {
-            format!("`ripht use {branch}` or rebuild it with `ripht build`")
+        // A worker that another Ripht made does not understand this one.
+        return match UnusableBuild::ensure_made_by_this_ripht(bundle.root(), bundle.root()) {
+            Err(unusable) => refusal(unusable, config),
+            Ok(()) => Problem::reported(
+                CliProblemCode::ServeWorkerNotReady,
+                "A PHP worker ended before it was ready.",
+            )
+            .debug(error),
         };
-        return Problem::reported(
-            CliProblemCode::ServeWorkerNotReady,
-            format!(
-                "A PHP worker ended before it was ready. If its PHP build was made by an earlier Ripht, replace it with {replacement}."
-            ),
-        )
-        .debug(error);
     }
     let (code, message) = match error.kind() {
         ServeErrorKind::Application => (
@@ -400,12 +403,7 @@ pub(super) fn serve_problem(error: &ServeError, selected: &str) -> Problem {
             "Ripht couldn't start or keep the web server running.",
         ),
     };
-    let problem = Problem::reported(code, message).debug(error);
-    if code == CliProblemCode::ServeBuildMismatch {
-        problem.next_build(["ripht", "use"])
-    } else {
-        problem
-    }
+    Problem::reported(code, message).debug(error)
 }
 
 pub(super) fn is_startup_timeout(error: &(dyn Error + 'static)) -> bool {

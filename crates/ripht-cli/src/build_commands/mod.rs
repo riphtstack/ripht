@@ -23,7 +23,7 @@ use ripht::build::{
     BuildCleanReport, BuildEntry, BuildId, BuildName, BuildSelection, BuildStoreListing,
     BuildVerification, CurrentBuild,
 };
-use ripht::config::ConfigOverrides;
+use ripht::config::{ConfigError, ConfigOverrides, PhpSelection};
 use serde::Serialize;
 
 use crate::build_args::{BuildOptions, SetupArgs, UseArgs};
@@ -32,10 +32,12 @@ use crate::locations::{
     build_store_path, global_build_store_path, home_problem, resolve_php_config, ripht_home,
     settings_problem,
 };
-use crate::older_ripht::{older_php_version, php_branch};
+use crate::made_by::{MadeBy, php_branch};
 use crate::problem::{
-    CliProblemCode, CommandName, JsonProblem, Problem, ProblemCode, ProblemPhase,
+    CliProblemCode, CommandName, JsonProblem, Problem, ProblemCode, ProblemPhase, shell_text,
 };
+use crate::release::RequestedPhp;
+use crate::unusable_build::{UnusableBuild, remove, use_by_default, use_here};
 use crate::waiting::announce_store_wait;
 use crate::{JsonAlreadyRendered, command_error, emit_json_response, render_problem, write_stdout};
 
@@ -297,7 +299,50 @@ impl Session {
     }
 
     fn fail(&self, error: &StoreError) -> Box<dyn Error> {
-        store_failure(self.json, self.label, error)
+        match error {
+            StoreError::BuildNotFound { name } => {
+                let store = self.store.root().to_path_buf();
+                self.unusable(name, UnusableBuild::NotInstalled { store })
+            }
+            _ => store_failure(self.json, self.label, error),
+        }
+    }
+
+    /// Reports that the build `name`, which this command was asked for, cannot be used.
+    fn unusable(&self, name: &BuildName, unusable: UnusableBuild) -> Box<dyn Error> {
+        self.problem(
+            None,
+            match unusable {
+                UnusableBuild::NotInstalled { store } => {
+                    let problem = Problem::not_installed(name.as_str(), "", &store);
+                    let installed = self
+                        .store
+                        .named_builds()
+                        .unwrap_or_default()
+                        .into_keys()
+                        .map(|name| name.to_string())
+                        .collect::<Vec<_>>();
+                    if installed.is_empty() {
+                        problem
+                    } else {
+                        problem.advice(format!("Installed: {}.", installed.join(", ")))
+                    }
+                }
+                UnusableBuild::MadeByOlderRipht { php_version } => {
+                    Problem::older_build(&php_version).advice("Build it again with this Ripht.")
+                }
+                UnusableBuild::MadeByNewerRipht { php_version } => {
+                    Problem::newer_build(&php_version)
+                }
+                UnusableBuild::Damaged(cause) => {
+                    cause.of_damaged_build(name.as_str()).advice(format!(
+                        "Remove it with `{}` and build it again.",
+                        shell_text(&remove(self.config.as_ref(), name.as_str()))
+                    ))
+                }
+                UnusableBuild::Unavailable(problem) => *problem,
+            },
+        )
     }
 
     /// Prints `text`, or `data` as a `ripht.cli` response.
@@ -361,46 +406,95 @@ impl Session {
             .store
             .default_build()
             .map_err(|error| self.fail(&error))?;
-        let older = names
+        let made_by = names
             .iter()
-            .filter_map(|(name, id)| {
-                let php_version = older_php_version(&self.store.build_path(id)).ok()??;
-                Some((name, php_version))
-            })
+            .filter_map(|(name, id)| Some((name, MadeBy::read(&self.store.build_path(id)).ok()?)))
             .collect::<BTreeMap<_, _>>();
-        let mut text = if names.is_empty() {
-            "No PHP builds installed.".to_owned()
-        } else {
-            names
-                .keys()
-                .map(|name| {
-                    let default = default
-                        .as_ref()
-                        .is_some_and(|default| &default.name == name);
-                    match (default, older.contains_key(name)) {
-                        (true, true) => format!("{name} (default, made by an older Ripht)"),
-                        (true, false) => format!("{name} (default)"),
-                        (false, true) => format!("{name} (made by an older Ripht)"),
-                        (false, false) => name.to_string(),
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
+        let is_default = |name| {
+            default
+                .as_ref()
+                .is_some_and(|default| &default.name == name)
         };
-        if let Some(php_version) = older.values().next() {
-            text.push_str(&format!(
-                "\nReplace a build made by an older Ripht with 'ripht use {}'.",
-                php_branch(php_version)
+        let mut lines = names
+            .keys()
+            .map(|name| {
+                let notes = [
+                    is_default(name).then_some("default"),
+                    match made_by.get(name) {
+                        Some(MadeBy::Older { .. }) => Some("made by an older Ripht"),
+                        Some(MadeBy::Newer { .. }) => Some("made by a newer Ripht"),
+                        Some(MadeBy::Same) | None => None,
+                    },
+                ];
+                match notes.into_iter().flatten().collect::<Vec<_>>().join(", ") {
+                    notes if notes.is_empty() => name.to_string(),
+                    notes => format!("{name} ({notes})"),
+                }
+            })
+            .collect::<Vec<_>>();
+        if lines.is_empty() {
+            lines.push(format!(
+                "No PHP builds installed in '{}'.",
+                self.store.root().display()
             ));
         }
+        for (name, made_by) in &made_by {
+            if let MadeBy::Older { php_version } = made_by {
+                let php = php_branch(php_version);
+                lines.push(self.replacement_note(&names, name, &php, is_default(name)));
+            }
+        }
+        let mut text = lines.join("\n");
         if verify {
             text.push_str(&format!("\n{}", list_text(&listing)));
         }
         self.render(
-            &BuildListReport::new(&listing, &names, &older, default.as_ref()),
+            &BuildListReport::new(&listing, &names, &made_by, default.as_ref()),
             &text,
             failure,
         )
+    }
+
+    /// How to get rid of the build `name`, which an older Ripht made: `php`
+    /// takes its place in the project and as the default, wherever it is used.
+    fn replacement_note(
+        &self,
+        names: &BTreeMap<BuildName, BuildId>,
+        name: &BuildName,
+        php: &str,
+        is_default: bool,
+    ) -> String {
+        let config = self.config.as_ref().expect("project session");
+        let pin = PhpSelection::resolve(
+            config,
+            None,
+            |pin| Ok::<_, ConfigError>(pin.to_owned()),
+            || Ok(None),
+        );
+        let mut commands = Vec::new();
+        if let Ok(PhpSelection::Project { build, .. }) = &pin
+            && selection::is_pinned(names, build, name)
+        {
+            commands.push(use_here(config, php));
+        }
+        if is_default {
+            commands.push(use_by_default(config, php));
+        }
+        let verb = if commands.is_empty() {
+            "Remove"
+        } else {
+            "Replace"
+        };
+        // `ripht use` puts the new build under a PHP version's name, and leaves any other name.
+        if commands.is_empty() || RequestedPhp::parse(name.as_str()).is_none() {
+            commands.push(remove(Some(config), name.as_str()));
+        }
+        let commands = commands
+            .iter()
+            .map(|command| shell_text(command))
+            .collect::<Vec<_>>()
+            .join(" && ");
+        format!("{verb} {name} with `{commands}`.")
     }
 
     /// Reports a generation that was published, or found already published.
@@ -560,7 +654,7 @@ impl<'a> BuildListReport<'a> {
     fn new(
         listing: &'a BuildStoreListing,
         names: &'a BTreeMap<BuildName, BuildId>,
-        older: &BTreeMap<&BuildName, String>,
+        made_by: &BTreeMap<&BuildName, MadeBy>,
         default: Option<&'a BuildSelection>,
     ) -> Self {
         Self {
@@ -570,7 +664,8 @@ impl<'a> BuildListReport<'a> {
                 .map(|(name, id)| NamedBuildView {
                     name: name.as_str(),
                     build_id: id.as_str(),
-                    made_by_older_ripht: older.contains_key(name),
+                    made_by_older_ripht: matches!(made_by.get(name), Some(MadeBy::Older { .. })),
+                    made_by_newer_ripht: matches!(made_by.get(name), Some(MadeBy::Newer { .. })),
                 })
                 .collect(),
             default: default.map(|selection| selection.name.as_str()),
@@ -592,6 +687,7 @@ struct NamedBuildView<'a> {
     name: &'a str,
     build_id: &'a str,
     made_by_older_ripht: bool,
+    made_by_newer_ripht: bool,
 }
 
 #[derive(Serialize)]

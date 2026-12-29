@@ -147,8 +147,18 @@ fn json_command_load_failures_use_the_versioned_error_envelope() {
             .branch();
         (
             "No PHP build is ready to use.",
-            serde_json::json!(["ripht", "use", branch]),
-            format!("  next: ripht use {branch}\n"),
+            serde_json::json!([
+                "env",
+                format!("RIPHT_BUILD_STORE={}", missing_store.display()),
+                "ripht",
+                "use",
+                branch,
+                "--global"
+            ]),
+            format!(
+                "  next: env RIPHT_BUILD_STORE={} ripht use {branch} --global\n",
+                missing_store.display()
+            ),
         )
     };
     // Windows serves from its own store, which `ripht use` never fills.
@@ -156,7 +166,7 @@ fn json_command_load_failures_use_the_versioned_error_envelope() {
     let (message, next, next_line) = (
         "No PHP build is ready to use. Run `ripht setup --from <release-dir>` with the directory this Ripht was installed from.",
         serde_json::Value::Null,
-        String::new(),
+        "  Set RIPHT_DEBUG=1 and run the command again to see the cause.\n",
     );
 
     let ext_list = || {
@@ -344,6 +354,10 @@ fn doctor_reports_cargo_config_and_checks_exact_php_builds() {
     )).unwrap();
     let refused = json_report(&doctor(), "doctor", false);
     assert_eq!(refused["data"]["builds"]["agreement"], "different");
+    assert_eq!(
+        refused["error"]["message"],
+        "`ripht run`, `ripht serve` and Cargo do not use the same PHP build."
+    );
     assert_eq!(
         refused["data"]["builds"]["cargo"]["php_version"],
         PHP_VERSION

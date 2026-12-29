@@ -408,6 +408,7 @@ impl UseCommand {
                     build_id: id.map(BuildId::as_str),
                     file,
                     default,
+                    build_store: None,
                 }),
                 None,
             )?;

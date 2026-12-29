@@ -1,10 +1,11 @@
-//! Recognizing a PHP build that an older Ripht made.
+//! Recognizing a PHP build that another Ripht made.
 //!
 //! Every `ripht` executable keeps its version in a section of its own. A
 //! stored build's executable is a `ripht`, so its version is read from the
 //! file and nothing has to start it. An executable without the section comes
 //! from a Ripht that did not write one yet.
 
+use std::cmp::Ordering;
 use std::fs::{self, File};
 use std::hint::black_box;
 use std::path::Path;
@@ -27,23 +28,44 @@ static STORED_VERSION: [u8; VERSION.len()] = match VERSION.as_bytes().first_chun
     None => unreachable!(),
 };
 
-/// The PHP version of the build at `build`, when an older Ripht made it.
-///
-/// Fails like [`PhpBuild::ensure_link_plan_schema`] for a build a newer Ripht
-/// made.
-pub(crate) fn older_php_version(build: &Path) -> Result<Option<String>, PhpBuildError> {
-    match PhpBuild::ensure_link_plan_schema(build) {
-        Err(PhpBuildError::UnsupportedLinkPlanSchema {
-            php_version, found, ..
-        }) if found < LINK_PLAN_SCHEMA_VERSION => return Ok(Some(php_version)),
-        result => result?,
-    }
-    let path = build.join("ripht-runtime.json");
-    let profile = fs::read_to_string(&path).map_err(|source| PhpBuildError::Io { path, source })?;
-    let profile = RuntimeProfile::from_json(&profile).map_err(PhpBuildError::Metadata)?;
-    let worker = build.join(profile.artifacts().worker().as_str());
+/// The Ripht that made a PHP build, compared with this one.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum MadeBy {
+    Same,
+    Older { php_version: String },
+    Newer { php_version: String },
+}
 
-    Ok(is_older(&worker).then(|| profile.php_version().to_owned()))
+impl MadeBy {
+    /// Reads which Ripht made the build at `build`.
+    pub(crate) fn read(build: &Path) -> Result<Self, PhpBuildError> {
+        match PhpBuild::ensure_link_plan_schema(build) {
+            Err(PhpBuildError::UnsupportedLinkPlanSchema {
+                php_version, found, ..
+            }) => {
+                return Ok(Self::new(found.cmp(&LINK_PLAN_SCHEMA_VERSION), php_version));
+            }
+            result => result?,
+        }
+        let path = build.join("ripht-runtime.json");
+        let profile =
+            fs::read_to_string(&path).map_err(|source| PhpBuildError::Io { path, source })?;
+        let profile = RuntimeProfile::from_json(&profile).map_err(PhpBuildError::Metadata)?;
+        let worker = build.join(profile.artifacts().worker().as_str());
+
+        Ok(Self::new(
+            version_order(&worker),
+            profile.php_version().to_owned(),
+        ))
+    }
+
+    fn new(order: Ordering, php_version: String) -> Self {
+        match order {
+            Ordering::Less => Self::Older { php_version },
+            Ordering::Equal => Self::Same,
+            Ordering::Greater => Self::Newer { php_version },
+        }
+    }
 }
 
 /// The branch `ripht use` takes for `php_version`: `8.5` for `8.5.14`.
@@ -52,15 +74,15 @@ pub(crate) fn php_branch(php_version: &str) -> String {
         .map_or_else(|| php_version.to_owned(), |release| release.branch())
 }
 
-/// Whether an older Ripht made `executable`. A file that is not an executable
-/// is no Ripht at all, and starting it reports why.
-fn is_older(executable: &Path) -> bool {
+/// Compares the Ripht version of `executable` with this one. A file that is not
+/// an executable is no Ripht at all, and starting it reports why.
+fn version_order(executable: &Path) -> Ordering {
     let Ok(file) = File::open(executable) else {
-        return false;
+        return Ordering::Equal;
     };
     let contents = ReadCache::new(file);
     let Ok(executable) = object::File::parse(&contents) else {
-        return false;
+        return Ordering::Equal;
     };
     let version = executable
         .section_by_name(VERSION_SECTION)
@@ -68,7 +90,7 @@ fn is_older(executable: &Path) -> bool {
         .unwrap_or_default();
 
     // Read through `black_box`, or the linker drops the section as unused.
-    precedence(version) < precedence(black_box(&STORED_VERSION))
+    precedence(version).cmp(&precedence(black_box(&STORED_VERSION)))
 }
 
 /// Orders versions as Cargo does. Anything that is not a version comes first.
@@ -109,9 +131,9 @@ mod tests {
     }
 
     #[test]
-    fn this_executable_is_not_older() {
+    fn this_executable_has_this_version() {
         let executable = std::env::current_exe().unwrap();
 
-        assert!(!is_older(&executable));
+        assert_eq!(version_order(&executable), Ordering::Equal);
     }
 }

@@ -11,6 +11,7 @@ use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::{self, Write};
+use std::path::Path;
 
 use clap::CommandFactory;
 use clap::error::{ContextKind, ErrorKind};
@@ -25,7 +26,6 @@ use ripht::advanced::build::{
 use ripht::config::ConfigError;
 
 use crate::Cli;
-use crate::older_ripht::php_branch;
 
 #[cfg(test)]
 const LIBRARY_CODES: &[&[&str]] = &[
@@ -155,14 +155,6 @@ impl Source {
 struct NextCommand(Vec<String>);
 
 impl NextCommand {
-    fn shell_text(&self) -> String {
-        self.0
-            .iter()
-            .map(|arg| shell_argument(arg))
-            .collect::<Vec<_>>()
-            .join(" ")
-    }
-
     fn help(arguments: &[OsString]) -> Self {
         let mut command = vec!["ripht".to_owned()];
         if let Ok(matches) = Cli::command()
@@ -282,6 +274,7 @@ pub(crate) enum CliProblemCode {
     AppFailed,
     ApplicationPathInvalid,
     ApplicationUnavailable,
+    BuildFromNewerRipht,
     BuildFromOlderRipht,
     BuildInUse,
     BuildInvalid,
@@ -370,6 +363,7 @@ impl CliProblemCode {
             Self::AppFailed => "app_failed",
             Self::ApplicationPathInvalid => "application_path_invalid",
             Self::ApplicationUnavailable => "application_unavailable",
+            Self::BuildFromNewerRipht => "build_from_newer_ripht",
             Self::BuildFromOlderRipht => "build_from_older_ripht",
             Self::BuildInUse => "build_in_use",
             Self::BuildInvalid => "build_invalid",
@@ -458,6 +452,7 @@ impl CliProblemCode {
         Self::AppFailed,
         Self::ApplicationPathInvalid,
         Self::ApplicationUnavailable,
+        Self::BuildFromNewerRipht,
         Self::BuildFromOlderRipht,
         Self::BuildInUse,
         Self::BuildInvalid,
@@ -731,7 +726,7 @@ impl Problem {
                     problem = if *found < LINK_PLAN_SCHEMA_VERSION {
                         Self::older_build(php_version)
                     } else {
-                        Self::newer_build(php_version, code)
+                        Self::newer_build(php_version)
                     }
                     .debug(error);
                 }
@@ -741,25 +736,48 @@ impl Problem {
         Some(problem)
     }
 
-    /// Refuses a build an older Ripht made, with the command that replaces it.
     pub(crate) fn older_build(php_version: &str) -> Self {
         Self::reported(
             CliProblemCode::BuildFromOlderRipht,
             format!("PHP {php_version} was made by an older Ripht."),
         )
-        .next_build(["ripht", "use", &php_branch(php_version)])
     }
 
-    fn newer_build(php_version: &str, code: &'static str) -> Self {
-        let problem = Self::reported(
-            ProblemCode::Library(code),
+    pub(crate) fn newer_build(php_version: &str) -> Self {
+        Self::reported(
+            CliProblemCode::BuildFromNewerRipht,
             format!("PHP {php_version} was made by a newer Ripht. Update Ripht to use it."),
-        );
-        if cfg!(windows) {
-            problem
-        } else {
-            problem.next(["ripht", "builds"])
-        }
+        )
+    }
+
+    /// Reports that `store` holds no build `name`, which `origin` asked for.
+    pub(crate) fn not_installed(name: &str, origin: &str, store: &Path) -> Self {
+        Self::reported(
+            CliProblemCode::BuildNotFound,
+            format!(
+                "PHP build '{name}'{origin} is not installed in '{}'.",
+                store.display()
+            ),
+        )
+    }
+
+    /// Reports that the PHP build `name` is damaged, with this problem as the cause.
+    pub(crate) fn of_damaged_build(mut self, name: &str) -> Self {
+        self.what = format!("PHP build '{name}' is damaged. {}", self.message()).into();
+        self.why = None;
+        self
+    }
+
+    /// Replaces the message, and keeps the code and the cause.
+    pub(crate) fn saying(mut self, message: impl Into<Cow<'static, str>>) -> Self {
+        self.what = message.into();
+        self
+    }
+
+    /// Says what to do where no command helps.
+    pub(crate) fn advice(mut self, advice: impl Into<String>) -> Self {
+        self.why = Some(advice.into());
+        self
     }
 
     pub(crate) fn debug(mut self, error: impl fmt::Display) -> Self {
@@ -810,17 +828,13 @@ impl Problem {
             BuildStoreError::BuildNotFound { name } => Self::reported(
                 ProblemCode::Library(code),
                 format!("PHP build '{name}' is not installed."),
-            )
-            .next_build(["ripht", "builds"]),
+            ),
             BuildStoreError::LeaseContended => {
                 return Self::reported(
                     CliProblemCode::BuildInUse,
                     "This PHP build is in use. Try again when the programs that use it have ended.",
                 );
             }
-            BuildStoreError::NoCurrentBuild
-            | BuildStoreError::CurrentUnusable { .. }
-            | BuildStoreError::BuildMissing { .. } => problem.next_build(["ripht", "builds"]),
             BuildStoreError::BuildChanged { name } => {
                 problem.next_build(["ripht", "use", name.as_str()])
             }
@@ -878,7 +892,7 @@ impl Problem {
             }
         }
         if let Some(next) = &self.next {
-            let command = next.shell_text();
+            let command = shell_text(&next.0);
             report.push_str(&format!(" Next, run {command}."));
         } else if !debug && self.leaves_out_its_cause() {
             report.push_str(&format!(" {SHOW_CAUSE}"));
@@ -932,13 +946,22 @@ impl Problem {
             }
         }
         if let Some(next) = &self.next {
-            let command = next.shell_text();
+            let command = shell_text(&next.0);
             writeln!(output, "  next: {command}")?;
         } else if !debug && self.leaves_out_its_cause() {
             writeln!(output, "  {SHOW_CAUSE}")?;
         }
         Ok(())
     }
+}
+
+/// `command` as a shell reads it.
+pub(crate) fn shell_text(command: &[String]) -> String {
+    command
+        .iter()
+        .map(|argument| shell_argument(argument))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn shell_argument(value: &str) -> Cow<'_, str> {
@@ -998,7 +1021,6 @@ pub(crate) fn is_json_requested(arguments: &[OsString]) -> bool {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
-    use ripht_runtime_manifest::BuildName;
 
     use super::*;
 
@@ -1086,21 +1108,22 @@ mod tests {
 
     #[test]
     fn a_missing_build_names_a_command_this_platform_runs() {
-        let error = BuildStoreError::<PhpBuildError>::BuildNotFound {
-            name: BuildName::parse("8.5").unwrap(),
-        };
+        let command = ["ripht", "use", "8.5"];
 
-        let problem = Problem::store(&error);
+        let problem = Problem::not_installed("8.5", "", Path::new("/builds")).next_build(command);
 
+        let message = "PHP build '8.5' is not installed in '/builds'.";
         if cfg!(windows) {
             assert_eq!(
                 problem.message(),
-                "PHP build '8.5' is not installed. Run `ripht setup --from <release-dir>` with the directory this Ripht was installed from."
+                format!(
+                    "{message} Run `ripht setup --from <release-dir>` with the directory this Ripht was installed from."
+                )
             );
             assert!(problem.next.is_none());
         } else {
-            assert_eq!(problem.message(), "PHP build '8.5' is not installed.");
-            assert_eq!(problem.next.unwrap().0, ["ripht", "builds"]);
+            assert_eq!(problem.message(), message);
+            assert_eq!(problem.next.unwrap().0, command);
         }
     }
 
@@ -1155,13 +1178,9 @@ mod tests {
 
     #[test]
     fn the_composer_next_command_quotes_application_paths() {
-        let command = NextCommand(
-            ["ripht", "ext", "check", "Cedar Cable"]
-                .map(String::from)
-                .into(),
-        );
-        assert!(Cli::try_parse_from(&command.0).is_ok());
-        assert_eq!(command.shell_text(), "ripht ext check 'Cedar Cable'");
+        let command = ["ripht", "ext", "check", "Cedar Cable"].map(String::from);
+        assert!(Cli::try_parse_from(&command).is_ok());
+        assert_eq!(shell_text(&command), "ripht ext check 'Cedar Cable'");
     }
 
     #[test]

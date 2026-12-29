@@ -10,16 +10,19 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use ripht::advanced::build::{BuildLease, BuildPublicationOutcome, BuildStore, BuildStoreError};
+use ripht::advanced::build::{
+    BuildLease, BuildPublicationOutcome, BuildPublicationStoreError, BuildStore, BuildStoreError,
+    BuildVerification, BuildVerificationMode,
+};
 use ripht::{Config, PhpBuild, PhpBuildError};
-use ripht_runtime_manifest::BuildName;
+use ripht_runtime_manifest::{BuildId, BuildName};
 use sha2::{Digest, Sha256};
 
 use crate::locations::served_store_path_if_available;
-use crate::older_ripht::older_php_version;
+use crate::made_by::MadeBy;
 use crate::problem::{CliProblemCode, Problem};
 use crate::render_problem;
-use crate::waiting::announce_store_wait;
+use crate::waiting::{STORE_LOCK, announce_store_wait};
 
 pub(crate) type StoreError = BuildStoreError<PhpBuildError>;
 pub(crate) type Validator = fn(&Path) -> Result<(), PhpBuildError>;
@@ -102,21 +105,17 @@ pub(crate) fn install(
 
 /// Installs the build at `source` as `name`. Another build that holds the name
 /// loses it only when an older Ripht made it.
-pub(crate) fn install_named<V, E>(
-    store: &BuildStore<V>,
+pub(crate) fn install_named(
+    store: &BuildStore<Validator>,
     source: &Path,
     name: &BuildName,
-) -> Result<BuildPublicationOutcome, BuildStoreError<E>>
-where
-    V: Fn(&Path) -> Result<(), E>,
-    E: std::fmt::Display,
-{
+) -> Result<BuildPublicationOutcome, StoreError> {
     // A build without a name is one `ripht clean` removes, so both go in together.
-    match store.install_named(source, name) {
+    match repairing(store, || store.install_named(source, name)) {
         Err(BuildStoreError::BuildNameTaken { .. }) => {}
         outcome => return outcome,
     }
-    let outcome = store.install(source)?;
+    let outcome = repairing(store, || store.install(source))?;
     match store.name_build(name, &outcome.build_id) {
         Err(BuildStoreError::BuildNameTaken { .. }) => {}
         named => return named.map(|()| outcome),
@@ -124,10 +123,82 @@ where
     let older = store
         .named_builds()?
         .remove(name)
-        .filter(|held| matches!(older_php_version(&store.build_path(held)), Ok(Some(_))))
+        .filter(|held| {
+            let made_by = MadeBy::read(&store.build_path(held));
+            matches!(made_by, Ok(MadeBy::Older { .. }))
+        })
         .ok_or_else(|| BuildStoreError::BuildNameTaken { name: name.clone() })?;
     store.replace_name(name, &older, &outcome.build_id)?;
     Ok(outcome)
+}
+
+/// Runs `install`, and runs it again once a damaged copy of the same build is
+/// out of its way.
+pub(crate) fn repairing<T>(
+    store: &BuildStore<Validator>,
+    install: impl Fn() -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    let outcome = install();
+    let Some(damaged) = outcome
+        .as_ref()
+        .err()
+        .and_then(|error| damaged_build(store, error))
+    else {
+        return outcome;
+    };
+    set_aside(store, &damaged)?;
+    install()
+}
+
+/// The installed build whose files stopped an installation: the store installs
+/// a build under the digest of its files, so only the same build gets there.
+fn damaged_build(store: &BuildStore<Validator>, error: &StoreError) -> Option<BuildId> {
+    let (StoreError::Validation { path, .. }
+    | StoreError::Identity { path, .. }
+    | StoreError::Storage(
+        BuildPublicationStoreError::UnsafePath { path, .. }
+        | BuildPublicationStoreError::Io { path, .. },
+    )) = error
+    else {
+        return None;
+    };
+    let build = path.strip_prefix(store.root().join("generations")).ok()?;
+    BuildId::parse(build.iter().next()?.to_str()?).ok()
+}
+
+/// Renames the damaged build `id` to the name of a build that `ripht clean`
+/// has retired, so that command deletes it once no program uses it.
+fn set_aside(store: &BuildStore<Validator>, id: &BuildId) -> Result<(), StoreError> {
+    let failed = |operation, path: &Path, source| {
+        StoreError::Storage(BuildPublicationStoreError::Io {
+            operation,
+            path: path.to_path_buf(),
+            source,
+        })
+    };
+    let lock_path = store.root().join(STORE_LOCK);
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|error| failed("open publication lock", &lock_path, error))?;
+    lock.lock()
+        .map_err(|error| failed("lock publication store", &lock_path, error))?;
+    // Another command may have repaired the build before this one got the lock.
+    let is_repaired = store
+        .list(BuildVerificationMode::Full)?
+        .builds
+        .iter()
+        .any(|build| build.id == *id && build.verification == Some(BuildVerification::Verified));
+    if is_repaired {
+        return Ok(());
+    }
+    let path = store.build_path(id);
+    let retired = (0..)
+        .map(|sequence| path.with_file_name(format!(".retired-{id}-{sequence}")))
+        .find(|retired| fs::symlink_metadata(retired).is_err())
+        .expect("an unused name");
+    fs::rename(&path, &retired).map_err(|error| failed("set aside damaged build", &path, error))
 }
 
 pub(crate) fn locate(executable: &Path) -> Result<Option<PathBuf>, Box<Problem>> {

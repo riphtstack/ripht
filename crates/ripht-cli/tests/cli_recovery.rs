@@ -7,6 +7,7 @@ use std::fs;
 use std::io::{Write, pipe};
 use std::path::Path;
 
+use ripht::advanced::build::PhpRelease;
 use ripht::build::BuildName;
 use ripht::execution::PHP_VERSION;
 use serde_json::json;
@@ -98,7 +99,8 @@ fn global_selection_uses_home_or_the_environment_store() {
         fs::canonicalize(store).unwrap(),
         fs::canonicalize(&project_store).unwrap()
     );
-    assert_eq!(&next[2..], &["ripht", "use", "<name>", "--global"]);
+    let branch = PhpRelease::parse(PHP_VERSION).unwrap().branch();
+    assert_eq!(&next[2..], &["ripht", "use", &branch, "--global"]);
 
     let relative = ripht_command(&project)
         .env("RIPHT_BUILD_STORE", "php-builds")

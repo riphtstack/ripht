@@ -32,7 +32,7 @@ impl Release {
     fn new(worker_matches: bool) -> Self {
         let root = tempdir().unwrap();
         let bin = root.path().join("bin");
-        let home = root.path().join("home");
+        let home = root.path().canonicalize().unwrap().join("home");
         fs::create_dir(&bin).unwrap();
         fs::create_dir(&home).unwrap();
         let launcher = bin.join("ripht");
@@ -85,7 +85,7 @@ impl Release {
             Older::Unmarked => env!("CARGO_BIN_EXE_ripht-cli-test-worker").into(),
             Older::Version => {
                 let worker = self.root.path().join("older-ripht");
-                fs::write(&worker, with_version_zero(&self.launcher)).unwrap();
+                fs::write(&worker, with_version_digits(&self.launcher, b'0')).unwrap();
                 worker
             }
         };
@@ -98,20 +98,78 @@ impl Release {
 
     fn install_default(&self, name: &str, staged: &Path) -> BuildId {
         let store = self.store();
-        let id = store.install(staged).unwrap().build_id;
-        let name = BuildName::parse(name).unwrap();
-        store.name_build(&name, &id).unwrap();
-        store.select_named(&name, &id).unwrap();
+        let id = install_named(&store, name, staged);
+        store
+            .select_named(&BuildName::parse(name).unwrap(), &id)
+            .unwrap();
         id
     }
 
     fn store(&self) -> AnyStore {
-        BuildStore::open(
-            self.home.join(".ripht/builds"),
-            accept_any as fn(&Path) -> _,
-        )
-        .unwrap()
+        self.store_at(&self.home.join(".ripht/builds"))
     }
+
+    fn store_at(&self, root: &Path) -> AnyStore {
+        BuildStore::open(root, accept_any as fn(&Path) -> _).unwrap()
+    }
+
+    /// Runs `ripht` with `arguments`, which fails, then the command it names,
+    /// then the first one again. Returns the error.
+    #[track_caller]
+    fn follow_the_hint(
+        &self,
+        arguments: &[&str],
+        variables: &[(&str, &str)],
+        hint: &str,
+    ) -> String {
+        let run = || {
+            self.command(&self.launcher, arguments)
+                .envs(variables.iter().copied())
+                .output()
+                .unwrap()
+        };
+
+        let refused = run();
+        let stderr = String::from_utf8(refused.stderr).unwrap();
+        assert!(!refused.status.success(), "{arguments:?}");
+        let (error, next) = stderr
+            .split_once("\n  next: ")
+            .unwrap_or_else(|| panic!("{arguments:?} names no command: {stderr}"));
+        assert_eq!(next, format!("{hint}\n"), "{arguments:?}");
+
+        self.run_in_shell(next);
+
+        let again = run();
+        assert!(
+            again.status.success(),
+            "{arguments:?} after {hint}: {}",
+            String::from_utf8_lossy(&again.stderr)
+        );
+        error.to_owned()
+    }
+
+    #[track_caller]
+    fn run_in_shell(&self, command: &str) {
+        let bin = self.launcher.parent().unwrap();
+        let output = self
+            .command(Path::new("/bin/sh"), &["-c", command])
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{command}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+fn install_named(store: &AnyStore, name: &str, staged: &Path) -> BuildId {
+    let id = store.install(staged).unwrap().build_id;
+    store
+        .name_build(&BuildName::parse(name).unwrap(), &id)
+        .unwrap();
+    id
 }
 
 /// How a build shows that an older Ripht made it.
@@ -125,8 +183,8 @@ enum Older {
     Version,
 }
 
-/// `ripht`'s bytes with every digit of the version it holds set to zero.
-fn with_version_zero(ripht: &Path) -> Vec<u8> {
+/// `ripht`'s bytes with every digit of the version it holds set to `digit`.
+fn with_version_digits(ripht: &Path, digit: u8) -> Vec<u8> {
     let mut bytes = fs::read(ripht).unwrap();
     let (start, size) = object::File::parse(&*bytes)
         .unwrap()
@@ -135,10 +193,16 @@ fn with_version_zero(ripht: &Path) -> Vec<u8> {
         .expect("ripht holds its version");
     let version = &mut bytes[start as usize..(start + size) as usize];
     assert_eq!(version, env!("CARGO_PKG_VERSION").as_bytes());
-    for digit in version.iter_mut().filter(|byte| byte.is_ascii_digit()) {
-        *digit = b'0';
+    for byte in version.iter_mut().filter(|byte| byte.is_ascii_digit()) {
+        *byte = digit;
     }
     bytes
+}
+
+fn set_writable(build: &Path, writable: bool) {
+    let mode = if writable { "u+w" } else { "a-w" };
+    let status = Command::new("chmod").args(["-R", mode]).arg(build).status();
+    assert!(status.unwrap().success());
 }
 
 type AnyStore = BuildStore<fn(&Path) -> Result<(), std::io::Error>>;
@@ -192,6 +256,265 @@ fn an_older_default_is_refused_with_the_command_that_replaces_it() {
 }
 
 #[test]
+fn the_command_a_refusal_names_lets_the_refused_command_run() {
+    let release = Release::new(true);
+    let root = release.root.path().canonicalize().unwrap();
+    let branch = PhpRelease::parse(PHP_VERSION).unwrap().branch();
+    let run = ["run", "-r", "echo PHP_VERSION;"];
+    let older = release.older_build(Older::Unmarked);
+    install_named(&release.store(), "custom", &older);
+    let pin = |file: &str, build: &str| {
+        let file = root.join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, format!("[php]\nbuild = \"{build}\"\n")).unwrap();
+    };
+
+    // The project file that `ripht` finds here, and one that only its option names.
+    pin("ripht.toml", "custom");
+    release.follow_the_hint(&run, &[], &format!("ripht use {branch}"));
+    pin("other settings.toml", "custom");
+    let other = root.join("other settings.toml");
+    release.follow_the_hint(
+        &[&["run", "--config", "other settings.toml"], &run[1..]].concat(),
+        &[],
+        &format!("ripht use {branch} --config '{}'", other.display()),
+    );
+
+    // An application in another directory.
+    pin("app/ripht.toml", "custom");
+    fs::create_dir(root.join("app/public")).unwrap();
+    fs::write(root.join("app/public/index.php"), "ok").unwrap();
+    release.follow_the_hint(
+        &["doctor", "app"],
+        &[],
+        &format!(
+            "ripht use {branch} --config {}",
+            root.join("app/ripht.toml").display()
+        ),
+    );
+}
+
+#[test]
+fn a_refusal_names_the_build_store_of_the_refused_command() {
+    let release = Release::new(true);
+    let root = release.root.path().canonicalize().unwrap();
+    let branch = PhpRelease::parse(PHP_VERSION).unwrap().branch();
+    let older = release.older_build(Older::Unmarked);
+    let list = ["ext", "list", "--build-store", "other store"];
+    let path = root.join("other store");
+    let store = release.store_at(&path);
+    let id = install_named(&store, "custom", &older);
+
+    store
+        .select_named(&BuildName::parse("custom").unwrap(), &id)
+        .unwrap();
+    release.follow_the_hint(
+        &list,
+        &[],
+        &format!(
+            "env 'RIPHT_BUILD_STORE={}' ripht use {branch} --global",
+            path.display()
+        ),
+    );
+
+    fs::write(root.join("ripht.toml"), "[php]\nbuild = \"custom\"\n").unwrap();
+    release.follow_the_hint(
+        &list,
+        &[],
+        &format!("ripht use {branch} --build-store '{}'", path.display()),
+    );
+}
+
+#[test]
+fn a_build_that_is_not_installed_names_where_it_was_asked_for_and_the_store() {
+    let release = Release::new(true);
+    let root = release.root.path().canonicalize().unwrap();
+    let file = root.join("ripht.toml");
+    let store = release.home.join(".ripht/builds");
+    let branch = PhpRelease::parse(PHP_VERSION).unwrap().branch();
+    let run = ["run", "-r", "echo PHP_VERSION;"];
+    let missing = |name: &str, origin: &str| {
+        format!(
+            "error: PHP build '{name}' from {origin} is not installed in '{}'.",
+            store.display()
+        )
+    };
+
+    // This Ripht has the first version itself, and another patch of the second one's branch.
+    let first_patch = format!("{branch}.0");
+    for (pin, php) in [
+        (PHP_VERSION, PHP_VERSION),
+        (&first_patch, &branch),
+        ("cedar", &branch),
+    ] {
+        fs::write(&file, format!("[php]\nbuild = \"{pin}\"\n")).unwrap();
+        let refused = release.follow_the_hint(&run, &[], &format!("ripht use {php}"));
+        let origin = format!("'{}'", file.display());
+        assert_eq!(refused, missing(pin, &origin));
+    }
+    for name in ["8.2", "cedar"] {
+        let refused = release
+            .command(&release.launcher, &run)
+            .env("RIPHT_PHP_BUILD", name)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(refused.stderr).unwrap(),
+            format!(
+                "{} Unset RIPHT_PHP_BUILD or set it to another PHP build.\n",
+                missing(name, "RIPHT_PHP_BUILD")
+            )
+        );
+    }
+}
+
+#[test]
+fn a_branch_in_the_environment_names_the_command_that_installs_it() {
+    let release = Release::new(true);
+    let branch = PhpRelease::parse(PHP_VERSION).unwrap().branch();
+    let variable = [("RIPHT_PHP_BUILD", branch.as_str())];
+
+    release.follow_the_hint(
+        &["run", "-r", "echo PHP_VERSION;"],
+        &variable,
+        &format!("ripht use {branch}"),
+    );
+}
+
+#[test]
+fn use_replaces_a_damaged_build_of_this_release() {
+    type Damage = fn(&Path);
+    let branch = PhpRelease::parse(PHP_VERSION).unwrap().branch();
+    let run = &["run", "-r", "echo 'ran';"][..];
+    let release = Release::new(true);
+    let runtime = release.root.path().join("runtime");
+    let id = release.install_default(PHP_VERSION, &runtime);
+    let build = release.store().build_path(&id);
+    let damages: [(&[&str], Damage); 4] = [
+        (run, |build| fs::remove_dir_all(build).unwrap()),
+        (run, |build| fs::write(build.join("worker"), "").unwrap()),
+        (run, |build| {
+            fs::write(build.join("ripht-runtime.json"), "{").unwrap();
+        }),
+        // PHP runs without its link plan, and `ripht ext` checks the whole build.
+        (&["ext", "list"], |build| {
+            fs::remove_file(build.join("prefix/lib/ripht-link-plan.json")).unwrap();
+        }),
+    ];
+
+    for (arguments, damage) in damages {
+        set_writable(&build, true);
+        damage(&build);
+        if build.exists() {
+            set_writable(&build, false);
+        }
+
+        let hint = format!("ripht use {branch} --global");
+        let refused = release.follow_the_hint(arguments, &[], &hint);
+        let start = format!("error: PHP build '{PHP_VERSION}' is damaged. ");
+        assert!(refused.starts_with(&start), "{refused}");
+    }
+
+    // The damaged copies are gone once nothing uses them.
+    assert!(release.run(&["clean"]).status.success());
+    let kept = fs::read_dir(build.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(kept, [build]);
+}
+
+#[test]
+fn use_keeps_a_damaged_build_that_somebody_made() {
+    let release = Release::new(true);
+    let own = release.root.path().join("own");
+    let worker = release.root.path().join("own-ripht");
+    let mut bytes = fs::read(&release.launcher).unwrap();
+    bytes.push(0);
+    fs::write(&worker, bytes).unwrap();
+    write_bundle_with_worker_binary(&own, &worker, PHP_VERSION);
+    let id = release.install_default(PHP_VERSION, &own);
+    install_named(&release.store(), "own", &own);
+    let build = release.store().build_path(&id);
+    set_writable(&build, true);
+    fs::remove_file(build.join("worker")).unwrap();
+    set_writable(&build, false);
+
+    for name in [PHP_VERSION, "own"] {
+        let refused = release.run(&["use", name]);
+        let stderr = String::from_utf8(refused.stderr).unwrap();
+        assert!(!refused.status.success());
+        assert!(
+            stderr.starts_with(&format!("error: PHP build '{name}' is damaged. ")),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!(
+                " Remove it with `ripht remove {name}` and build it again."
+            )),
+            "{stderr}"
+        );
+    }
+    assert!(build.join("ripht-runtime.json").exists());
+}
+
+#[test]
+fn use_with_a_build_store_says_what_other_commands_need() {
+    let release = Release::new(true);
+    let root = release.root.path().canonicalize().unwrap();
+    let file = root.join("ripht.toml");
+    let store = root.join("other store");
+    fs::write(&file, "").unwrap();
+    fs::create_dir(root.join("public")).unwrap();
+    fs::write(root.join("public/index.php"), "ok").unwrap();
+
+    let selected = release.run(&["use", PHP_VERSION, "--build-store", "other store"]);
+
+    assert_eq!(
+        String::from_utf8(selected.stdout).unwrap(),
+        format!(
+            "PHP {PHP_VERSION} (from {})\nDefault: not set\n\
+             Commands without --build-store look in '{}'. \
+             Repeat `--build-store '{store}'`, or set `'RIPHT_BUILD_STORE={store}'`, which `ripht run` needs.\n",
+            file.display(),
+            release.home.join(".ripht/builds").display(),
+            store = store.display()
+        )
+    );
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        format!("[php]\nbuild = \"{PHP_VERSION}\"\n")
+    );
+    let run = ["run", "-r", "echo PHP_VERSION;"];
+    let ran = release
+        .command(&release.launcher, &run)
+        .env("RIPHT_BUILD_STORE", &store)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8(ran.stdout).unwrap(), PHP_VERSION);
+    let missed = release.run(&run);
+    assert!(
+        String::from_utf8(missed.stderr)
+            .unwrap()
+            .contains("is not installed in")
+    );
+
+    let checked = release.run(&["doctor", "--build-store", "other store", "--json"]);
+    let report = json_report(&checked, "doctor", true);
+    let builds = &report["data"]["builds"];
+    assert_eq!(
+        builds["run"]["source"],
+        format!(
+            "from {}, with RIPHT_BUILD_STORE={}",
+            file.display(),
+            store.display()
+        ),
+        "{report}"
+    );
+    assert_eq!(builds["run"]["build_id"], builds["serve"]["build_id"]);
+}
+
+#[test]
 fn every_command_reports_an_older_build_the_same_way() {
     let release = Release::new(true);
     release.install_older_default("custom");
@@ -199,63 +522,133 @@ fn every_command_reports_an_older_build_the_same_way() {
     let older = release.root.path().join("older");
     let older = older.to_str().unwrap();
 
-    for (arguments, command, next) in [
-        (&["use", "--json"][..], "use", &["--global"][..]),
-        (
-            &["use", "custom", "--global", "--json"],
-            "use",
-            &["--global"],
-        ),
-        (&["use", "custom", "--json"], "use", &[]),
-        (&["add", older, "--json"], "add", &[]),
-        (&["doctor", "--json"], "doctor", &["--global"]),
-        (&["ext", "list", "--json"], "ext.list", &["--global"]),
+    for (arguments, command, replaced) in [
+        (&["use", "--json"][..], "use", true),
+        (&["use", "custom", "--global", "--json"], "use", false),
+        (&["use", "custom", "--json"], "use", false),
+        (&["add", older, "--json"], "add", false),
+        (&["doctor", "--json"], "doctor", true),
+        (&["ext", "list", "--json"], "ext.list", true),
     ] {
         let report = json_report(&release.run(arguments), command, false);
 
         let error = &report["error"];
+        let mut message = format!("PHP {PHP_VERSION} was made by an older Ripht.");
+        let mut next = serde_json::json!(["ripht", "use", branch, "--global"]);
+        if !replaced {
+            message.push_str(" Build it again with this Ripht.");
+            next = serde_json::Value::Null;
+        }
         assert_eq!(error["code"], "build_from_older_ripht", "{arguments:?}");
-        assert_eq!(
-            error["message"],
-            format!("PHP {PHP_VERSION} was made by an older Ripht."),
-            "{arguments:?}"
-        );
-        let next = [&["ripht", "use", &branch], next].concat();
-        assert_eq!(error["next"], serde_json::json!(next), "{arguments:?}");
+        assert_eq!(error["message"], message, "{arguments:?}");
+        assert_eq!(error["next"], next, "{arguments:?}");
     }
 }
 
 #[test]
-fn the_build_list_names_the_command_that_replaces_an_older_build() {
-    let release = Release::new(true);
-    release.install_older_default("custom");
+fn the_build_list_names_the_commands_that_remove_every_older_build() {
     let branch = PhpRelease::parse(PHP_VERSION).unwrap().branch();
+    for (name, pin, notes) in [
+        (
+            "custom",
+            None,
+            format!(
+                "Replace custom with `ripht use {branch} --global && ripht remove custom`.\n\
+                 Remove spare with `ripht remove spare`.\n"
+            ),
+        ),
+        (
+            "custom",
+            Some("custom"),
+            format!(
+                "Replace custom with `ripht use {branch} && ripht use {branch} --global && ripht remove custom`.\n\
+                 Remove spare with `ripht remove spare`.\n"
+            ),
+        ),
+        (
+            PHP_VERSION,
+            None,
+            format!(
+                "Replace {PHP_VERSION} with `ripht use {branch} --global`.\n\
+                 Remove spare with `ripht remove spare`.\n"
+            ),
+        ),
+    ] {
+        let release = Release::new(true);
+        let older = release.older_build(Older::Unmarked);
+        release.install_default(name, &older);
+        install_named(&release.store(), "spare", &older);
+        if let Some(pin) = pin {
+            let file = release.root.path().join("ripht.toml");
+            fs::write(file, format!("[php]\nbuild = \"{pin}\"\n")).unwrap();
+        }
 
-    let listed = release.run(&["builds"]);
+        let listed = String::from_utf8(release.run(&["builds"]).stdout).unwrap();
+        assert_eq!(
+            listed,
+            format!(
+                "{name} (default, made by an older Ripht)\nspare (made by an older Ripht)\n{notes}"
+            )
+        );
+        for command in listed.split('`').skip(1).step_by(2) {
+            release.run_in_shell(command);
+        }
 
-    assert_eq!(
-        String::from_utf8_lossy(&listed.stdout),
-        format!(
-            "custom (default, made by an older Ripht)\nReplace a build made by an older Ripht with 'ripht use {branch}'.\n"
-        )
-    );
+        let listed = String::from_utf8(release.run(&["builds"]).stdout).unwrap();
+        assert_eq!(listed, format!("{PHP_VERSION} (default)\n"));
+    }
 }
 
 #[test]
-fn a_default_made_by_a_newer_ripht_is_refused_without_a_replacement() {
-    let release = Release::new(true);
-    let staged = release.root.path().join("newer");
-    write_bundle_with_worker_binary(&staged, &release.launcher, PHP_VERSION);
-    stage_under_schema(&staged, 99);
-    release.install_default(PHP_VERSION, &staged);
+fn a_build_made_by_a_newer_ripht_asks_for_an_update() {
+    for newer in ["link plan", "version"] {
+        let release = Release::new(true);
+        let staged = release.root.path().join("newer");
+        if newer == "version" {
+            let worker = release.root.path().join("newer-ripht");
+            fs::write(&worker, with_version_digits(&release.launcher, b'9')).unwrap();
+            write_bundle_with_worker_binary(&staged, &worker, PHP_VERSION);
+        } else {
+            write_bundle_with_worker_binary(&staged, &release.launcher, PHP_VERSION);
+            stage_under_schema(&staged, 99);
+        }
+        release.install_default(PHP_VERSION, &staged);
+        let message =
+            format!("PHP {PHP_VERSION} was made by a newer Ripht. Update Ripht to use it.");
 
-    let refused = release.run(&["run", "-r", "echo 'ran';"]);
-
-    let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(!refused.status.success());
-    assert!(refused.stdout.is_empty(), "{stderr}");
-    assert!(stderr.contains("was made by a newer Ripht"), "{stderr}");
-    assert!(stderr.contains("next: ripht builds"), "{stderr}");
+        let refused = release.run(&["run", "-r", "echo 'ran';"]);
+        assert!(!refused.status.success(), "{newer}");
+        assert!(refused.stdout.is_empty(), "{newer}");
+        assert_eq!(
+            String::from_utf8(refused.stderr).unwrap(),
+            format!("error: {message}\n"),
+            "{newer}"
+        );
+        for (arguments, command) in [
+            (&["use", PHP_VERSION, "--json"][..], "use"),
+            (&["add", staged.to_str().unwrap(), "--json"], "add"),
+            (&["ext", "list", "--json"], "ext.list"),
+        ] {
+            let error = &json_report(&release.run(arguments), command, false)["error"];
+            assert_eq!(
+                error["code"], "build_from_newer_ripht",
+                "{newer} {arguments:?}"
+            );
+            assert_eq!(error["message"], message, "{newer} {arguments:?}");
+            assert_eq!(
+                error["next"],
+                serde_json::Value::Null,
+                "{newer} {arguments:?}"
+            );
+        }
+        assert_eq!(
+            String::from_utf8(release.run(&["builds"]).stdout).unwrap(),
+            format!("{PHP_VERSION} (default, made by a newer Ripht)\n"),
+            "{newer}"
+        );
+        let listed = json_report(&release.run(&["builds", "--json"]), "builds", true);
+        assert_eq!(listed["data"]["builds"][0]["made_by_newer_ripht"], true);
+    }
 }
 
 #[test]

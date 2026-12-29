@@ -95,6 +95,26 @@ impl<'a> RequestedPhp<'a> {
             .then_some(Self::Branch(request))
     }
 
+    /// Whether this Ripht's release has the requested PHP: every branch, and of
+    /// each branch the version that Ripht is built with.
+    pub(crate) fn is_released(self) -> bool {
+        match self {
+            Self::Exact(version) => PHP_SECURITY_FLOOR
+                .iter()
+                .map(|(_, floor)| *floor)
+                .chain([ripht::execution::PHP_VERSION])
+                .any(|released| PhpRelease::parse(released) == Some(version)),
+            Self::Branch(_) => true,
+        }
+    }
+
+    pub(crate) fn branch(self) -> String {
+        match self {
+            Self::Exact(version) => version.branch(),
+            Self::Branch(branch) => branch.to_owned(),
+        }
+    }
+
     pub(crate) fn matches(self, release: PhpRelease) -> bool {
         match self {
             Self::Exact(version) => version == release,

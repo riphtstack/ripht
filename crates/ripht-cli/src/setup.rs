@@ -28,10 +28,10 @@ use serde::Serialize;
 use tempfile::NamedTempFile;
 
 use crate::bundled::{
-    StoreError, Validator, ensure_php_build, executable_digest, store_failure, verify,
+    StoreError, Validator, ensure_php_build, executable_digest, repairing, store_failure, verify,
 };
 use crate::locations::{SERVED_STORE_DIR, home_problem, is_executable, ripht_home};
-use crate::older_ripht::older_php_version;
+use crate::made_by::MadeBy;
 use crate::problem::{CliProblemCode, CommandName, Problem, ProblemPhase};
 use crate::waiting::announce_store_wait;
 use crate::{emit_json_response, render_problem, write_stdout};
@@ -129,7 +129,8 @@ impl Release<'_> {
         }
         let published = match store.lease_named(name) {
             Ok(existing) => {
-                let is_older = matches!(older_php_version(existing.path()), Ok(Some(_)));
+                let made_by = MadeBy::read(existing.path());
+                let is_older = matches!(made_by, Ok(MadeBy::Older { .. }));
                 let existing_build = PhpBuild::open(existing.path());
                 let already_installed = existing_build
                     .as_ref()
@@ -177,7 +178,7 @@ impl Release<'_> {
         named: &BuildId,
     ) -> Result<Published, Box<dyn Error>> {
         let store_error = |error: StoreError| store_failure(self.json, CommandName::Setup, &error);
-        let outcome = store.install(self.runtime).map_err(store_error)?;
+        let outcome = repairing(store, || store.install(self.runtime)).map_err(store_error)?;
         store
             .replace_name(name, named, &outcome.build_id)
             .map_err(store_error)?;

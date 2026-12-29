@@ -17,6 +17,7 @@ use serde::Serialize;
 use super::Session;
 use crate::problem::{CliProblemCode, Problem, ProblemPhase, Source};
 use crate::release::{RELEASE_TAG, Release, ReleaseSettings, RequestedPhp};
+use crate::unusable_build::use_here;
 
 /// Where downloads stay in Ripht's home, in one directory for each release.
 const RELEASES: &str = "cache/releases";
@@ -87,14 +88,31 @@ impl Session {
             );
         }
         let release = Release::fetch(&settings).map_err(fail)?;
-        let Some((version, file)) =
-            release.php_file(requested, ARCHIVE_PREFIX, &format!("-{platform}.tar.gz"))
-        else {
-            return Err(self.error(
+        let suffix = format!("-{platform}.tar.gz");
+        let Some((version, file)) = release.php_file(requested, ARCHIVE_PREFIX, &suffix) else {
+            let branch = requested.branch();
+            let problem = Problem::reported(
                 CliProblemCode::PhpDownloadUnavailable,
-                Some(ProblemPhase::Download),
                 format!("Ripht {RELEASE_TAG} has no PHP {name} download for this computer."),
-            ));
+            );
+            let other = release
+                .php_file(RequestedPhp::Branch(&branch), ARCHIVE_PREFIX, &suffix)
+                .filter(|_| branch != name);
+            let problem = match other {
+                Some((version, _)) => {
+                    let command = match &self.config {
+                        Some(config) => use_here(config, &branch),
+                        None => ["ripht", "use", &branch, "--global"]
+                            .map(str::to_owned)
+                            .to_vec(),
+                    };
+                    problem
+                        .advice(format!("It has PHP {version}."))
+                        .next(command)
+                }
+                None => problem,
+            };
+            return Err(self.problem(Some(ProblemPhase::Download), problem));
         };
         let cache = home.join(RELEASES).join(RELEASE_TAG);
         let archive = release

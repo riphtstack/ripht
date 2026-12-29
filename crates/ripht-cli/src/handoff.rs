@@ -32,10 +32,10 @@ use ripht::advanced::build::{BuildLease, BuildStore, BuildStoreError};
 use ripht::config::{ConfigOverrides, PhpSelection};
 use ripht_runtime_manifest::{BuildId, BuildName};
 
-use crate::host::{php_build_problem, resolve_config};
-use crate::locations::{config_builder, served_store_path_if_available, uses_global_build_store};
-use crate::older_ripht::{older_php_version, php_branch};
+use crate::host::resolve_config;
+use crate::locations::{config_builder, served_store_path_if_available};
 use crate::problem::CliProblemCode;
+use crate::unusable_build::{self, UnusableBuild};
 use crate::{Cli, CommandKind, Problem, run};
 
 #[cfg(unix)]
@@ -164,11 +164,17 @@ pub(crate) fn enter(arguments: &[OsString]) -> Result<Option<LeasedBuild>, Box<P
             ))
         })?;
         let error = exec_worker(&lease.worker(), arguments, &descriptor).unwrap_err();
-        Err(Box::new(Problem::io(
+        let problem = Problem::io(
             CliProblemCode::PhpExecFailed,
-            "Ripht couldn't start the selected PHP build.",
+            "Ripht could not start the selected PHP build.",
             &error,
-        )))
+        );
+        Err(Box::new(match error.raw_os_error() {
+            Some(libc::ENOEXEC | libc::ENOENT) => {
+                refusal(UnusableBuild::Damaged(Box::new(problem)), &config)
+            }
+            _ => problem,
+        }))
     }
     #[cfg(windows)]
     {
@@ -193,70 +199,85 @@ pub(crate) fn running_executable() -> Result<PathBuf, Box<Problem>> {
 }
 
 /// Leases the PHP build `config` and `RIPHT_PHP_BUILD` select, and refuses one
-/// another Ripht made.
+/// that cannot run, with the way to run another.
 pub(crate) fn select_php(config: &ripht::Config) -> Result<PhpSelection<BuildLease>, Box<Problem>> {
+    let (chosen, store) = chosen_php(config)?;
+    let lease = match (&chosen, store) {
+        (PhpSelection::ExplicitBuiltin, _) => return Ok(PhpSelection::ExplicitBuiltin),
+        (PhpSelection::FallbackBuiltin, _) => return Ok(PhpSelection::FallbackBuiltin),
+        (_, None) => {
+            return Err(Box::new(Problem::reported(
+                CliProblemCode::PhpHomeUnavailable,
+                "Ripht couldn't find your home directory. Set RIPHT_HOME.",
+            )));
+        }
+        (PhpSelection::GlobalDefault(_), Some(store)) => lease(&store, |store| {
+            store
+                .lease_default_worker()?
+                .ok_or(BuildStoreError::NoCurrentBuild)
+        }),
+        (
+            PhpSelection::Environment(name) | PhpSelection::Project { build: name, .. },
+            Some(store),
+        ) => match (BuildId::parse(name), BuildName::parse(name)) {
+            (Ok(id), _) => lease(&store, |store| store.lease_build_worker(&id)),
+            (_, Ok(name)) => lease(&store, |store| store.lease_named_worker(&name)),
+            (_, Err(_)) => return Err(Box::new(unusable_build::invalid_name(config, &chosen))),
+        },
+    }
+    .map_err(|unusable| Box::new(unusable.chosen_problem(config, &chosen)))?;
+
+    Ok(match chosen {
+        PhpSelection::Environment(_) => PhpSelection::Environment(lease),
+        PhpSelection::Project { file, .. } => PhpSelection::Project { file, build: lease },
+        _ => PhpSelection::GlobalDefault(lease),
+    })
+}
+
+/// The name of the PHP build that `config` and `RIPHT_PHP_BUILD` select, and
+/// the store that holds it.
+fn chosen_php(
+    config: &ripht::Config,
+) -> Result<(PhpSelection<String>, Option<Store>), Box<Problem>> {
     let choice = std::env::var_os("RIPHT_PHP_BUILD");
     if choice.as_deref().is_some_and(|value| value == "builtin") {
-        return Ok(PhpSelection::ExplicitBuiltin);
+        return Ok((PhpSelection::ExplicitBuiltin, None));
     }
     let store = served_store_path_if_available(config)
         .map_err(|error| Box::new(crate::locations::home_problem(&error)))?
         .map(open_store)
         .transpose()?;
-    let selection = PhpSelection::resolve(
+    let chosen = PhpSelection::resolve(
         config,
         choice.as_deref(),
-        |name| {
-            let store = store.as_ref().ok_or_else(|| {
-                Box::new(Problem::reported(
-                    CliProblemCode::PhpHomeUnavailable,
-                    "Ripht couldn't find your home directory. Set RIPHT_HOME.",
-                ))
-            })?;
-            if let Ok(id) = BuildId::parse(name) {
-                return store.lease_build_worker(&id).map_err(unavailable_build);
-            }
-            let name = BuildName::parse(name).map_err(|error| {
-                Problem::with_debug(
-                    CliProblemCode::PhpBuildInvalid,
-                    "Ripht couldn't use the requested PHP build name.",
-                    &error,
-                )
-            })?;
-            store.lease_named_worker(&name).map_err(unavailable_build)
-        },
-        || match &store {
-            Some(store) => store.lease_default_worker().map_err(unavailable_build),
-            None => Ok(None),
+        |name| Ok::<_, Box<Problem>>(name.to_owned()),
+        || {
+            let default = store.as_ref().map(BuildStore::default_build).transpose();
+            Ok(default
+                .map_err(unavailable_build)?
+                .flatten()
+                .map(|default| default.name.to_string()))
         },
     )?;
-    ensure_not_older(&selection, uses_global_build_store(config))?;
-    Ok(selection)
+    Ok((chosen, store))
 }
 
-fn ensure_not_older(
-    selection: &PhpSelection<BuildLease>,
-    has_global_store: bool,
-) -> Result<(), Box<Problem>> {
-    let lease = match selection {
-        PhpSelection::ExplicitBuiltin | PhpSelection::FallbackBuiltin => return Ok(()),
-        PhpSelection::Environment(lease)
-        | PhpSelection::Project { build: lease, .. }
-        | PhpSelection::GlobalDefault(lease) => lease,
-    };
-    let Some(php_version) =
-        older_php_version(lease.path()).map_err(|error| Box::new(php_build_problem(&error)))?
-    else {
-        return Ok(());
-    };
-    let problem = Problem::older_build(&php_version);
-    Err(Box::new(match selection {
-        PhpSelection::Environment(_) => problem.next_build(["ripht", "builds"]),
-        PhpSelection::GlobalDefault(_) if has_global_store => {
-            problem.next_build(["ripht", "use", &php_branch(&php_version), "--global"])
-        }
-        _ => problem,
-    }))
+/// Reports that the PHP build `config` and `RIPHT_PHP_BUILD` select is
+/// `unusable`, with the way to run another.
+pub(crate) fn refusal(unusable: UnusableBuild, config: &ripht::Config) -> Problem {
+    match chosen_php(config) {
+        Ok((chosen, _)) => unusable.chosen_problem(config, &chosen),
+        Err(problem) => *problem,
+    }
+}
+
+fn lease(
+    store: &Store,
+    lease: impl FnOnce(&Store) -> Result<BuildLease, BuildStoreError<Infallible>>,
+) -> Result<BuildLease, UnusableBuild> {
+    let lease = lease(store).map_err(|error| UnusableBuild::from_store(store.root(), &error))?;
+    UnusableBuild::ensure_made_by_this_ripht(store.root(), lease.path())?;
+    Ok(lease)
 }
 
 #[cfg(unix)]

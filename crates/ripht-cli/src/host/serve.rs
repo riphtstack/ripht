@@ -17,9 +17,8 @@ use super::request_log;
 use super::stderr_log::StderrLog;
 use super::{
     application_problem, application_resolver_config, application_server, composer_problem,
-    elapsed_millis, ensure_child_autoload, ensure_child_ini_fits, host_pool_config,
-    load_current_build, load_leased_build, resolve_config, serve_problem, unknown_variable_warning,
-    unknown_variables,
+    elapsed_millis, ensure_child_autoload, ensure_child_ini_fits, host_pool_config, load_build,
+    load_current_build, resolve_config, serve_problem, unknown_variable_warning, unknown_variables,
 };
 use crate::handoff::LeasedBuild;
 use crate::locations::{home_problem, served_store_path, settings_problem};
@@ -157,9 +156,10 @@ fn run_serve(
     // The bundle holds the generation's lease, so it must stay in scope until
     // the server has stopped.
     let bundle = match build {
-        Some(build) => load_leased_build(build),
+        Some(build) => load_build(build.store(), build.build_id(), &config),
         None => load_current_build(
             &served_store_path(&config).map_err(|error| Box::new(home_problem(&error)))?,
+            &config,
         ),
     }?;
     tracing::info!(
@@ -211,7 +211,7 @@ fn run_serve(
     if let Some(entry) = args.child_entry.as_deref() {
         ensure_child_autoload(&app, entry)?;
         server = server.child_entry(entry);
-        ensure_child_ini_fits(&server, build, bundle.metadata().php_version())?;
+        ensure_child_ini_fits(&server, build, &config, &bundle)?;
     }
     let traced = !config.trace_includes().is_empty() || !config.trace_excludes().is_empty();
     server = server.function_tracing(traced);
@@ -257,8 +257,7 @@ fn run_serve(
         let (cancel_start, canceled) = tokio::sync::watch::channel(false);
         let startup = server.start_with_cancellation(canceled);
         tokio::pin!(startup);
-        let startup_error =
-            |error: ServeError| Box::new(serve_problem(&error, bundle.metadata().php_version()));
+        let startup_error = |error: ServeError| Box::new(serve_problem(&error, &config, &bundle));
         let mut server = 'startup: {
             let signal = tokio::select! {
                 biased;
@@ -344,8 +343,7 @@ fn run_serve(
         };
         let _ = stop_log.send(());
         let _ = request_log.await;
-        let outcome = outcome
-            .map_err(|error| Box::new(serve_problem(&error, bundle.metadata().php_version())))?;
+        let outcome = outcome.map_err(|error| Box::new(serve_problem(&error, &config, &bundle)))?;
 
         let abandoned = outcome.abandoned_request_ids.len();
         if abandoned != 0 {

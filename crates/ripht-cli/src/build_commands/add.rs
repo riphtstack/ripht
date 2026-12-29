@@ -20,10 +20,11 @@ use ripht::build::BuildTree;
 use tempfile::TempDir;
 
 use super::Session;
-use crate::bundled::install_named;
+use crate::bundled::{StoreError, install_named};
 use crate::host::php_build_problem;
-use crate::older_ripht::older_php_version;
+use crate::made_by::MadeBy;
 use crate::problem::{CliProblemCode, Problem, ProblemCode, Source};
+use crate::unusable_build::UnusableBuild;
 
 impl Session {
     pub(crate) fn add(&self, source: &Path, worker: Option<&Path>) -> Result<(), Box<dyn Error>> {
@@ -78,8 +79,15 @@ impl Session {
         source: &Path,
         version: Option<&str>,
     ) -> Result<(BuildPublicationOutcome, BuildName), Box<dyn Error>> {
-        if let Ok(Some(php_version)) = older_php_version(source) {
-            return Err(self.problem(None, Problem::older_build(&php_version)));
+        match MadeBy::read(source) {
+            Ok(MadeBy::Older { php_version }) => {
+                let problem = Problem::older_build(&php_version);
+                return Err(self.problem(None, problem.advice("Build it again with this Ripht.")));
+            }
+            Ok(MadeBy::Newer { php_version }) => {
+                return Err(self.problem(None, Problem::newer_build(&php_version)));
+            }
+            Ok(MadeBy::Same) | Err(_) => {}
         }
         let bundle = PhpBuild::open(source).map_err(|error| {
             self.problem(
@@ -98,8 +106,16 @@ impl Session {
             ));
         }
         let name = self.parse_name(actual)?;
-        let outcome = install_named(self.store_to_change(), source, &name)
-            .map_err(|error| self.fail(&error))?;
+        let outcome = install_named(self.store_to_change(), source, &name).map_err(|error| {
+            match self.lease_usable(&name) {
+                Err(unusable @ UnusableBuild::Damaged(_))
+                    if matches!(error, StoreError::BuildNameTaken { .. }) =>
+                {
+                    self.unusable(&name, unusable)
+                }
+                _ => self.fail(&error),
+            }
+        })?;
         Ok((outcome, name))
     }
 }

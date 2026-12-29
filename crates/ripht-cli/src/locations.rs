@@ -76,6 +76,17 @@ pub(crate) fn served_store_path_if_available(config: &Config) -> io::Result<Opti
     }
 }
 
+/// Where a command without `--build-store` looks for the builds of `config`,
+/// when that is not the store of `config`.
+pub(crate) fn store_without_option(config: &Config) -> Option<PathBuf> {
+    let config_file = config.config_file();
+    let default = ConfigOverrides::default();
+    let elsewhere = resolve_php_config(config.app_root(), config_file, default).ok()?;
+    let elsewhere = build_store_path_if_available(&elsewhere).ok()??;
+
+    (Some(elsewhere.as_path()) != config.build_store()).then_some(elsewhere)
+}
+
 pub(crate) fn uses_global_build_store(config: &Config) -> bool {
     matches!(
         config.origin(ConfigKey::BuildStore).winner().source,

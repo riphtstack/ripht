@@ -22,9 +22,9 @@ use super::doctor_builds::{self, DoctorBuilds};
 use super::redirected_stdout::RedirectedStdout;
 use super::{
     application_problem, application_resolver_config, application_server, composer_problem,
-    elapsed_millis, ensure_child_autoload, ensure_child_ini_fits, host_pool_config,
-    load_current_build, load_leased_build, profile_message, resolve_config, serve_problem,
-    unknown_variable_warning, unknown_variables,
+    elapsed_millis, ensure_child_autoload, ensure_child_ini_fits, host_pool_config, load_build,
+    load_current_build, profile_message, resolve_config, serve_problem, unknown_variable_warning,
+    unknown_variables,
 };
 use crate::handoff::LeasedBuild;
 use crate::locations::{home_problem, served_store_path, settings_problem};
@@ -187,11 +187,11 @@ pub(crate) fn run(
         }
     }
     let bundle = match build {
-        Some(build) => load_leased_build(build),
+        Some(build) => load_build(build.store(), build.build_id(), &config),
         None => {
             let store = served_store_path(&config)
                 .map_err(|error| failed(ProblemPhase::Config, home_problem(&error)))?;
-            load_current_build(&store)
+            load_current_build(&store, &config)
         }
     }
     .map_err(|error| failed(ProblemPhase::Build, *error))?;
@@ -203,7 +203,7 @@ pub(crate) fn run(
         ensure_child_autoload(&app, entry)
             .map_err(|error| failed(ProblemPhase::Application, *error))?;
     }
-    let builds = DoctorBuilds::inspect(&config, config_file, &bundle, build);
+    let builds = DoctorBuilds::inspect(&config, &bundle, build);
     let composer = composer::check(&app, &bundle, args.composer.as_deref(), args.dev);
     let probe = probe_application(ProbeRequest {
         app: &app,
@@ -226,7 +226,7 @@ pub(crate) fn run(
         })
         .map(|error| error.message.as_str());
     let application_probe_error = probe.as_ref().err().map(|error| error.message.as_str());
-    let healthy = builds.is_healthy() && composer.is_satisfied() && probe.is_ok();
+    let healthy = builds.disagreement().is_none() && composer.is_satisfied() && probe.is_ok();
     let worker_startup = match probe.as_ref() {
         Ok(_) => WorkerStartupStatus::Ok,
         Err(error) if matches!(error.phase, ProbePhase::WorkerStartup) => {
@@ -274,16 +274,10 @@ pub(crate) fn run(
             CliProblemCode::DoctorFailed,
             format!("Ripht couldn't finish the application check. {error}"),
         ))
-    } else if !builds.is_healthy() {
-        Some(
-            Problem::reported(
-                CliProblemCode::DoctorFailed,
-                "The PHP build checks did not agree.",
-            )
-            .next(["ripht", "use"]),
-        )
     } else {
-        None
+        builds
+            .disagreement()
+            .map(|message| Problem::reported(CliProblemCode::DoctorFailed, message))
     };
     if args.json {
         emit_json_response(
@@ -379,7 +373,7 @@ fn probe_application(request: ProbeRequest<'_>) -> Result<ProbeOutcome, ProbeFai
     .bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)));
     if let Some(entry) = child_entry {
         server = server.child_entry(entry);
-        ensure_child_ini_fits(&server, build, bundle.metadata().php_version())
+        ensure_child_ini_fits(&server, build, app_config, bundle)
             .map_err(|problem| ProbeFailure::new(ProbePhase::WorkerCommand, problem.to_string()))?;
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -401,7 +395,7 @@ fn probe_application(request: ProbeRequest<'_>) -> Result<ProbeOutcome, ProbeFai
         let server = server
             .start()
             .await
-            .map_err(|error| probe_startup_failure(error, bundle.metadata().php_version()))?;
+            .map_err(|error| probe_startup_failure(error, app_config, bundle))?;
         let control = server.control();
         let mut facts = control.subscribe_facts();
         let operation = execute_probe_request(server.local_address(), probe_path, &mut facts).await;
@@ -431,7 +425,7 @@ fn probe_application(request: ProbeRequest<'_>) -> Result<ProbeOutcome, ProbeFai
     })
 }
 
-fn probe_startup_failure(error: ServeError, selected: &str) -> ProbeFailure {
+fn probe_startup_failure(error: ServeError, config: &Config, bundle: &PhpBuild) -> ProbeFailure {
     let phase = if error.kind() == ServeErrorKind::PhpVersionMismatch {
         ProbePhase::PhpVersion
     } else if error.kind().is_worker_command_failure() {
@@ -439,7 +433,7 @@ fn probe_startup_failure(error: ServeError, selected: &str) -> ProbeFailure {
     } else {
         ProbePhase::WorkerStartup
     };
-    ProbeFailure::new(phase, serve_problem(&error, selected).to_string())
+    ProbeFailure::new(phase, serve_problem(&error, config, bundle).to_string())
 }
 
 /// Sends the probe request over loopback and checks the host's completion fact
