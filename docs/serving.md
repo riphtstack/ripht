@@ -27,13 +27,19 @@ fn main() -> ripht::Result<()> {
 | `.process_model(m)` | `Fork`; `Exec` on Windows | `Fork`: workers fork from one process that started PHP once and share its OPcache; not available on Windows. `Exec`: each worker starts PHP itself ([How it works](how-it-works.md#how-the-server-starts-its-workers)) |
 | `.traced_workers(n)` | every worker, when the app traces | Only `n` workers start with the tracer ([Trace part of the pool](observing.md#trace-part-of-the-pool)) |
 | `.trace_sample(s)` | every request | Which requests traced workers record (same section) |
-| `.write_timeout(d)` | off | A connection whose writes stay stuck for `d`, none completing, is closed. Any write that completes starts the clock over, and an idle connection is never touched. `write_timeout = "30s"` under `[serve]` in `ripht.toml` sets it too (`ms`, `s`, `m` or `h`) when `App::load_config()` is called; the method wins |
+| `.write_timeout(d)` | 60 s | A client that takes no bytes of its answers for `d` is disconnected. Every write that completes starts the time over, and a request that waits for PHP, such as a quiet event stream, is never closed. `write_timeout = "30s"` under `[serve]` in `ripht.toml` sets it too (`ms`, `s`, `m` or `h`) when `App::load_config()` is called; the method wins |
 
-A worker that crashes, from a segfault in PHP or a C extension, is replaced while the others keep serving. Ctrl-C or `SIGTERM` starts a graceful drain: the server stops taking requests, gives the ones in flight 5 seconds to finish, then stops the workers still busy, and exits within 10 seconds. A second signal stops at once. On Windows, Ctrl-C and Ctrl-Break drain the same way, and closing the console window gives them 3 seconds, since Windows ends the process after 5.
+`ripht serve` has the same limits for the queue, requests per worker and request time. It gives a worker 30 seconds to start, and `App::serve` gives it 10.
+
+A connection without an open request closes after 75 seconds. Up to 1,024 connections are open at once, plus one for each held stream the server allows. When they are all taken, the one idle longest closes to make room; if none is idle, new ones wait in the system's queue.
+
+A worker that crashes, from a segfault in PHP or a C extension, is replaced while the others keep serving. If a worker can't start, or exits before it takes a request, Ripht tries again at once, then after 100 ms, doubling the pause up to 10 seconds until a worker takes a request. Meanwhile a request that no worker can take gets a `503`. The log line of each stopped worker gives the reason.
+
+Ctrl-C or `SIGTERM` starts a graceful drain: the server takes no new connections and answers the requests that began, uploads included. PHP gets 5 seconds; a script still running then is stopped and its client gets `503`. Downloads get 10 seconds in all. WebSockets and event streams are not waited for: they close within a second, or with the last answer under way on the same HTTP/2 connection, and their clients connect again. A PHP script that writes an event stream learns of it as if its client had left. A second signal ends everything at once. On Windows, Ctrl-C and Ctrl-Break drain the same way, and closing the console window gives them 3 seconds, since Windows ends the process after 5.
 
 A served response is buffered and sent when PHP finishes, except for the streams below. `fastcgi_finish_request()` sends it early while PHP keeps running in that worker, as under FPM.
 
-A request takes a worker only after its body arrives, capped at 128 MiB (PHP workers also enforce a JSON frame limit; see [Limits](limits.md)). `HostRouterConfig` in `ripht-host` configures a shared upload budget of 4× that limit (exhausting it answers `503` with `Retry-After: 5`), a 60 s idle read timeout (`408`), and slow-upload eviction so uploads that keep sending end with `408` when another upload hits the budget if they have not received another hundredth of the limit (about 1.3 MB by default) within five minutes.
+A request takes a worker only after its body arrives, capped at 128 MiB. PHP's own `post_max_size` and `upload_max_filesize` apply too; raise them for large uploads. `HostRouterConfig` in `ripht-host` configures a shared upload budget of 4× that limit (exhausting it answers `503` with `Retry-After: 5`), a 60 s idle read timeout (`408`), and slow-upload eviction so uploads that keep sending end with `408` when another upload hits the budget if they have not received another hundredth of the limit (about 1.3 MB by default) within five minutes.
 
 ## Each request starts clean
 
@@ -75,7 +81,7 @@ data: 13:10:49
 data: 13:10:50
 ```
 
-An open stream holds one worker for as long as it's open, and the request timeout still applies to it: with the default 30 seconds, the stream is cut at 30 seconds and its worker replaced, and browsers' `EventSource` reconnects on its own. A `HEAD` request on a stream answers as soon as PHP sends its headers and stops the script. For many long-lived streams, hold them in the server instead.
+An open stream holds one worker for as long as it's open, and the request timeout still applies to it: with the default 30 seconds, the stream is cut at 30 seconds and its worker replaced, and browsers' `EventSource` reconnects on its own. A `HEAD` request on a stream answers as soon as PHP sends its headers, and the script stops as if its client had left. For many long-lived streams, hold them in the server instead.
 
 ## Held streams
 
@@ -139,7 +145,7 @@ What holds and what doesn't:
 - A message published while PHP is still writing its grant waits until PHP's body is sent, as long as the server had already seen the response's headers. With output buffered in PHP, the headers reach the server only when PHP flushes or ends.
 - A message's data may span lines; CRLF, CR and LF each start a new `data:` line.
 - A client too slow to keep up, more than the queue behind, loses its stream and reconnects, and the messages in between are lost.
-- A client that stops reading altogether keeps its socket and its `max_streams` slot for as long as its connection stays open; a full queue drops its backlog but not the slot. Set `.write_timeout(d)` and the connection closes once its writes stay stuck for `d`, freeing the slot. Writes only get stuck once the client's and the kernel's buffers are full, which on a quiet channel with only heartbeats can take a very long time. Writes also complete in bursts as that space frees, so a client reading slower than about one socket buffer per `d` is closed too. Behind an `Acceptor`, a write counts as done when the TLS stream takes the bytes, and a TLS flush still sending after `d` counts as stuck. An HTTP/2 connection closes with all its streams; a stream or connection held up by HTTP/2 flow control has nothing pending to write, so it isn't caught.
+- A client that stops reading keeps its `max_streams` slot until `.write_timeout(d)` closes its connection, 60 seconds by default. Writes only get stuck once the client's and the kernel's buffers are full, which can take long on a quiet channel. They complete in bursts as that space frees, so a client that reads less than about one socket buffer per `d` is closed too. Behind an `Acceptor`, a write counts as done when the TLS stream takes the bytes, and a TLS flush still sending after `d` counts as stuck. An HTTP/2 connection closes with all its streams once every open one waits for the client; a client that reads one stream keeps the others.
 - When the server starts draining, it ends every held stream.
 - Workers built from a PHP build hold streams too, but only Rust can publish to them.
 
@@ -188,7 +194,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 ```
 
-`dispatch_with(&app)` returns `true` in a worker, after it has served its requests. It needs the same `App`, with the same Rust functions and extensions, that the server uses. [Seeing what PHP did](observing.md) adds a subscriber for the server's events to this program. When your own axum server should own the listener instead, see [PHP inside another server](extending.md#php-inside-another-server).
+`dispatch_with(&app)` returns `true` in a worker, after it has served its requests. It needs the same `App`, with the same Rust functions and extensions, that the server uses. [Seeing what PHP did](observing.md) adds a subscriber for the server's events to this program. Ripht logs with `tracing` from the thread that manages the workers, so a `tracing` subscriber you install must not block. When your own axum server should own the listener instead, see [PHP inside another server](extending.md#php-inside-another-server).
 
 ## Your own listener
 
@@ -249,7 +255,7 @@ fn serve_https(config: Arc<ServerConfig>) -> ripht::Result<()> {
 }
 ```
 
-Put `h2` and `http/1.1` in the `ServerConfig`'s ALPN protocols to offer HTTP/2 over TLS. Because `terminates_tls` returns `true`, PHP sees `HTTPS` set to `on`. Up to 1,024 handshakes run at once, and one that hasn't finished after 10 seconds closes its connection without holding up the others.
+Put `h2` and `http/1.1` in the `ServerConfig`'s ALPN protocols to offer HTTP/2 over TLS. Because `terminates_tls` returns `true`, PHP sees `HTTPS` set to `on`. A connection counts toward the limit from its handshake on, and a handshake that hasn't finished after 10 seconds closes its connection without holding up the others.
 
 ## Reloading workers
 
@@ -261,9 +267,10 @@ A roll picks up what PHP reads when it starts:
 |---|---|
 | `php.ini` found through `PHPRC` and the scan directory | `App::php_ini` and the `[php.ini]` table in `ripht.toml` |
 | a fresh OPcache, preloading included | Rust code: the server keeps running the executable it started with |
-| the realpath cache, so a release symlink swapped into place is seen | |
+| the realpath cache | `ripht.toml`, `.env` and `composer.json` |
+| the release that a link in the app's path names. Give the server the link's path (`ripht serve /srv/app/current`): started from inside the directory with `.`, it can't see the link | |
 
-With PHP's default `opcache.validate_timestamps=1`, an edited `.php` file shows up within about 2 seconds without a roll; set it to `0` in production and roll on deploy. Under `ProcessModel::Fork`, the roll first starts a new process to fork from and waits until it's ready; if that fails, no worker stops and the roll returns the error.
+With PHP's default `opcache.validate_timestamps=1`, an edited `.php` file shows up within about 2 seconds without a roll; set it to `0` in production and roll on deploy. Under `ProcessModel::Fork`, the roll first starts a new process to fork from and waits until it's ready; if that fails, no worker stops and the roll returns the error. After a failed roll the server keeps serving the current release until the next one, unless a new worker was already ready. A roll also starts missing workers without waiting for the next try.
 
 In a Tokio program, `roll_workers` on the server's control rolls and returns what happened:
 
@@ -297,7 +304,7 @@ It waits for 150 ms without a further change, or at most a second, and then repl
 
 ## Worker memory
 
-A PHP worker that leaks memory is replaced after `max_requests`. `App::serve` keeps the default restart policy and sets no memory ceiling. A ceiling that replaces a worker whose resident memory grows past a limit, and restart policies, are on `ripht::advanced::serve::PhpBuildServer` through `PoolConfig`; the [`pool_policy` example](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/pool_policy.rs) shows them.
+A PHP worker that leaks memory is replaced after `max_requests`. `App::serve` sets no memory ceiling. A ceiling that replaces a worker whose resident memory grows past a limit is on `ripht::advanced::serve::PhpBuildServer` through `PoolConfig`; the [`pool_policy` example](https://github.com/riphtstack/ripht/blob/main/crates/ripht/examples/pool_policy.rs) shows it. A worker over the ceiling finishes its request and is replaced, however often that happens.
 
 ## Related
 
