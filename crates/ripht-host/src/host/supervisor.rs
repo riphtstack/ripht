@@ -61,7 +61,7 @@ use crate::{
     PoolError, ResolverBuildError, ServeResolver, ShutdownPhase, ShutdownRequest, ShutdownSnapshot,
     WorkerState,
 };
-use ripht_php_protocol::{HostDecision, HostRefusal, WorkerIdentity};
+use ripht_php_protocol::{FrameBytes, HostDecision, HostRefusal, WorkerIdentity};
 
 // Retry cadence for stopping a worker that still holds a retained exit —
 // the slot must confirm the reap before shutdown can complete.
@@ -561,7 +561,7 @@ pub(super) async fn run_supervisor<I, P>(
     startup_cancel: Option<watch::Receiver<bool>>,
 ) where
     I: Clone + Serialize + Send + Sync + 'static,
-    P: Serialize + Send + Sync + 'static,
+    P: Serialize + FrameBytes + Send + Sync + 'static,
 {
     supervisor.launch(startup_cancel).await;
 }
@@ -569,7 +569,7 @@ pub(super) async fn run_supervisor<I, P>(
 impl<I, P> Supervisor<I, P>
 where
     I: Clone + Serialize + Send + Sync + 'static,
-    P: Serialize + Send + Sync + 'static,
+    P: Serialize + FrameBytes + Send + Sync + 'static,
 {
     async fn launch(mut self, mut startup_cancel: Option<watch::Receiver<bool>>) {
         let children = match self.start_initial_children(&mut startup_cancel).await {
@@ -781,7 +781,7 @@ where
 impl<I, P> SupervisorRuntime<I, P>
 where
     I: Clone + Serialize + Send + Sync + 'static,
-    P: Serialize + Send + Sync + 'static,
+    P: Serialize + FrameBytes + Send + Sync + 'static,
 {
     async fn run(mut self) {
         loop {
@@ -1170,7 +1170,7 @@ where
             .map(|identity| {
                 configuration
                     .encoded_for(identity)
-                    .map(|bytes| (identity, bytes))
+                    .map(|frame| (identity, frame))
             })
             .collect::<Result<Vec<_>, _>>()?;
 
@@ -1181,7 +1181,7 @@ where
 
         let mut failed = Vec::new();
         let mut deliveries_in_progress = JoinSet::new();
-        for (identity, bytes) in deliveries {
+        for (identity, frame) in deliveries {
             let Some(configurator) = self.trace_configurators.get(&identity.into()).cloned() else {
                 failed.push(identity);
                 continue;
@@ -1189,7 +1189,7 @@ where
             deliveries_in_progress.spawn(async move {
                 let result = tokio::time::timeout(
                     TRACE_CONFIGURATION_TIMEOUT,
-                    configurator.configure(identity, revision, bytes),
+                    configurator.configure(identity, revision, frame),
                 )
                 .await
                 .unwrap_or_else(|_| {
@@ -1685,10 +1685,10 @@ where
             && self.traced_slots.receives_selection(identity.slot_id())
         {
             let synchronized = async {
-                let bytes = configuration.encoded_for(*identity)?;
+                let frame = configuration.encoded_for(*identity)?;
                 tokio::time::timeout(
                     TRACE_CONFIGURATION_TIMEOUT,
-                    trace_configurator.configure(*identity, configuration.revision, bytes),
+                    trace_configurator.configure(*identity, configuration.revision, frame),
                 )
                 .await
                 .map_err(|_| RuntimeError::TraceDelivery {
@@ -2179,7 +2179,7 @@ struct SlotEventContext<'a, P> {
 
 /// Applies one slot event; returns the slot and error of a failed start that
 /// belongs to the latest roll.
-async fn apply_slot_event<P: Serialize + Send + Sync + 'static>(
+async fn apply_slot_event<P: Serialize + FrameBytes + Send + Sync + 'static>(
     event: SlotEvent<P>,
     context: SlotEventContext<'_, P>,
     directive: &mut SupervisorDirective,
@@ -2384,7 +2384,7 @@ async fn apply_slot_event<P: Serialize + Send + Sync + 'static>(
 }
 
 #[cfg(test)]
-async fn handle_slot_event<P: Serialize + Send + Sync + 'static>(
+async fn handle_slot_event<P: Serialize + FrameBytes + Send + Sync + 'static>(
     event: SlotEvent<P>,
     context: SlotEventContext<'_, P>,
 ) -> SupervisorDirective {
@@ -3002,7 +3002,7 @@ fn fail_queued<P>(pool: &mut WorkerPool<Work<P>>) {
     }
 }
 
-async fn schedule<P: Serialize + Send + Sync + 'static>(
+async fn schedule<P: Serialize + FrameBytes + Send + Sync + 'static>(
     pool: &mut WorkerPool<Work<P>>,
     slots: &BTreeMap<u32, mpsc::Sender<SlotCommand<P>>>,
     active_cancellations: &mut BTreeMap<u32, Cancellation>,

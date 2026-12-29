@@ -1,0 +1,269 @@
+//! Request bodies, uploaded files, responses and header values between an HTTP
+//! client and a PHP script, at sizes up to the body limit and with every byte.
+//!
+//! The worker is this binary in `--worker` mode.
+
+use std::net::SocketAddr;
+use std::num::{NonZeroU32, NonZeroUsize};
+use std::time::Duration;
+
+use ripht_host::{
+    DynamicRequest, HostRouterConfig, PhpRequestPayload, PhpResponseEvent, PoolConfig,
+    ResolverConfig, RuntimeAdapter, RuntimeError, ServeResolver, ServerBuilder, ShutdownRequest,
+    WorkerCommand, WorkerCount, project_request,
+};
+use ripht_php_sapi::{Engine, SapiConfig};
+use ripht_php_worker::{
+    PhpWorker, WorkerEngine, WorkerRuntimeIdentity, WorkerRuntimeIdentityError,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+const MIB: usize = 1024 * 1024;
+
+const SIZES: [usize; 5] = [1, 8 * MIB, 31 * MIB, 33 * MIB, 128 * MIB];
+
+/// Room for a 128 MiB file and the multipart lines around it.
+const BODY_LIMIT: usize = 128 * MIB + 4096;
+
+const BOUNDARY: &str = "between-the-parts";
+
+/// Answers with the digest of the upload, or with the upload itself, in one
+/// piece at the end or flushed piece by piece.
+const SCRIPT: &str = r#"<?php
+
+declare(strict_types=1);
+
+$upload = $_FILES['upload']['tmp_name'] ?? 'php://input';
+
+switch ($_SERVER['REQUEST_URI']) {
+    case '/digest':
+        echo hash_file('sha256', $upload);
+        break;
+    case '/whole':
+        readfile($upload);
+        break;
+    case '/flushed':
+        $input = fopen($upload, 'rb') ?: throw new RuntimeException('no upload');
+        while (!feof($input)) {
+            echo fread($input, 1 << 20);
+            flush();
+        }
+        break;
+    case '/header':
+        header("X-Bytes: {$_SERVER['HTTP_X_BYTES']}");
+        echo bin2hex($_SERVER['HTTP_X_BYTES']);
+        break;
+}
+"#;
+
+#[derive(Clone, Deserialize, Serialize)]
+struct TestInit;
+
+struct PhpAdapter;
+
+impl RuntimeAdapter<DynamicRequest> for PhpAdapter {
+    type Payload = PhpRequestPayload;
+    type Response = ();
+
+    fn project(&mut self, request: DynamicRequest) -> Result<Self::Payload, RuntimeError> {
+        project_request(request).map_err(Into::into)
+    }
+
+    fn emit(&mut self, _event: &PhpResponseEvent) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Self::Response, RuntimeError> {
+        Ok(())
+    }
+}
+
+fn main() -> TestResult {
+    if std::env::args().nth(1).as_deref() == Some("--worker") {
+        return worker();
+    }
+
+    tokio::runtime::Runtime::new()?.block_on(bodies_and_headers_arrive_whole())?;
+    eprintln!("php_bodies: every size and every byte arrived");
+
+    Ok(())
+}
+
+fn worker() -> TestResult {
+    Engine::configure(
+        SapiConfig::new()
+            .sapi_name("embed")
+            .ini_entry("post_max_size", "0")
+            .ini_entry("upload_max_filesize", "128M"),
+    )?;
+    PhpWorker::new(|_init: TestInit| {
+        Engine::start().expect("engine failed to start");
+        Ok::<_, WorkerRuntimeIdentityError>(WorkerEngine::new(WorkerRuntimeIdentity::try_new(
+            "fixture:php-bodies",
+            "fixture",
+            Vec::new(),
+        )?))
+    })
+    .serve()?;
+
+    Ok(())
+}
+
+async fn bodies_and_headers_arrive_whole() -> TestResult {
+    let project = tempfile::tempdir()?;
+    std::fs::create_dir(project.path().join("public"))?;
+    std::fs::write(project.path().join("public/index.php"), SCRIPT)?;
+    let server = ServerBuilder::new(
+        "127.0.0.1:0".parse()?,
+        PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+            .request_timeout(Duration::from_secs(120))
+            .build()?,
+        vec![WorkerCommand::new(std::env::current_exe()?)?.arg("--worker")],
+        TestInit,
+        ServeResolver::new(project.path(), &ResolverConfig::default())?,
+        || PhpAdapter,
+        HostRouterConfig::new(NonZeroUsize::new(BODY_LIMIT).ok_or("body limit")?),
+    )
+    .start()
+    .await?;
+    let address = server.local_address();
+
+    for size in SIZES {
+        let content = content(size);
+        let digest = hex(&Sha256::digest(&content));
+        let raw = [content.as_slice()];
+        let (before, after) = file_part();
+        let file = [before.as_bytes(), &content, after.as_bytes()];
+
+        for (kind, parts) in [
+            ("application/octet-stream", raw.as_slice()),
+            (&multipart(), file.as_slice()),
+        ] {
+            let received = send(address, "/digest", kind, parts).await?;
+            assert_eq!(
+                (received.status, String::from_utf8(received.body)?),
+                (200, digest.clone()),
+                "{size} bytes as {kind}"
+            );
+        }
+        for path in ["/whole", "/flushed"] {
+            let returned = send(address, path, "application/octet-stream", &raw).await?;
+            assert_eq!(returned.status, 200, "{size} bytes from {path}");
+            assert!(returned.body == content, "{size} bytes from {path}");
+        }
+    }
+
+    let refused = exchange(
+        address,
+        format!(
+            "PUT /digest HTTP/1.0\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            BODY_LIMIT + 1
+        )
+        .as_bytes(),
+        &[],
+    )
+    .await?;
+    assert_eq!(refused.status, 413);
+
+    // Every byte an HTTP header value may hold, most of which are not UTF-8.
+    let value: Vec<u8> = (b'!'..=b'~').chain(0x80..=0xff).collect();
+    let answered = exchange(
+        address,
+        &[
+            b"GET /header HTTP/1.0\r\nHost: localhost\r\nX-Bytes: ",
+            value.as_slice(),
+            b"\r\n\r\n",
+        ]
+        .concat(),
+        &[],
+    )
+    .await?;
+    assert_eq!(String::from_utf8(answered.body)?, hex(&value));
+    let line = [b"x-bytes: ", value.as_slice(), b"\r\n"].concat();
+    assert!(answered.head.windows(line.len()).any(|part| part == line));
+
+    server
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await?;
+
+    Ok(())
+}
+
+/// `size` bytes of every value, in a block of a prime length, so a piece that is
+/// missing or in another place changes them.
+fn content(size: usize) -> Vec<u8> {
+    let block: Vec<u8> = (0..65_521_u32).map(|n| (n ^ (n >> 8)) as u8).collect();
+    let mut content = block.repeat(size / block.len() + 1);
+    content.truncate(size);
+
+    content
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn multipart() -> String {
+    format!("multipart/form-data; boundary={BOUNDARY}")
+}
+
+/// The lines before and after the content of the one file in a multipart body.
+fn file_part() -> (String, String) {
+    (
+        format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"upload.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        ),
+        format!("\r\n--{BOUNDARY}--\r\n"),
+    )
+}
+
+struct Response {
+    status: u16,
+    head: Vec<u8>,
+    body: Vec<u8>,
+}
+
+async fn send(
+    address: SocketAddr,
+    path: &str,
+    content_type: &str,
+    parts: &[&[u8]],
+) -> TestResult<Response> {
+    let length: usize = parts.iter().map(|part| part.len()).sum();
+    let head = format!(
+        "POST {path} HTTP/1.0\r\nHost: localhost\r\nContent-Type: {content_type}\r\nContent-Length: {length}\r\n\r\n"
+    );
+
+    exchange(address, head.as_bytes(), parts).await
+}
+
+/// Sends one HTTP/1.0 request, whose answer is never chunked and ends with the
+/// connection.
+async fn exchange(address: SocketAddr, head: &[u8], parts: &[&[u8]]) -> TestResult<Response> {
+    let mut stream = TcpStream::connect(address).await?;
+    stream.write_all(head).await?;
+    for part in parts {
+        stream.write_all(part).await?;
+    }
+
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await?;
+    let end = answer
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or("the answer has no head")?
+        + 4;
+    let body = answer.split_off(end);
+    let status = std::str::from_utf8(answer.get(9..12).ok_or("the answer has no status")?)?;
+
+    Ok(Response {
+        status: status.parse()?,
+        head: answer,
+        body,
+    })
+}

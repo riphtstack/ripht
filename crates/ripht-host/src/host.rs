@@ -20,7 +20,7 @@ use crate::access::{AccessObserver, ObserverLease, next_request_id};
 use crate::host_call::HostCalls;
 use crate::pool::{WorkerPool, WorkerStopReason};
 use crate::runtime::{
-    RuntimeError, WorkerCommand, WorkerRequestControl, encode_trace_configuration,
+    EncodedFrame, RuntimeError, WorkerCommand, WorkerRequestControl, encode_trace_configuration,
 };
 use crate::status::{HostSnapshotOrigin, HostSnapshotPublication, latest_snapshot, snapshot_after};
 use crate::stream::StreamHub;
@@ -31,8 +31,8 @@ use crate::{
     ServeResolver, ShutdownRequest, ShutdownSnapshot, WorkerCount, WorkerState, fact_channel,
 };
 use ripht_php_protocol::{
-    DEFAULT_FRAME_LIMIT, ProtocolError, TraceFunctionTypes, WorkerIdentity, WorkerResponseFrame,
-    ensure_worker_request_size_with_limit,
+    DEFAULT_FRAME_LIMIT, FrameBytes, ProtocolError, TraceFunctionTypes, WorkerIdentity,
+    WorkerResponseFrame, ensure_worker_request_size_with_limit,
 };
 
 /// Reason a PHP response stopped before finishing normally.
@@ -264,7 +264,10 @@ impl TraceConfiguration {
         Ok(configuration)
     }
 
-    pub(super) fn encoded_for(&self, identity: WorkerIdentity) -> Result<Vec<u8>, RuntimeError> {
+    pub(super) fn encoded_for(
+        &self,
+        identity: WorkerIdentity,
+    ) -> Result<EncodedFrame, RuntimeError> {
         encode_trace_configuration(
             self.revision,
             identity,
@@ -542,8 +545,9 @@ impl PhpExecutionReport {
 /// # Ok::<(), RuntimeError>(())
 /// ```
 pub trait RuntimeAdapter<Request>: Sized {
-    /// Serializable payload sent to the worker for one request.
-    type Payload: Serialize;
+    /// Payload sent to the worker for one request: its JSON, and the bytes
+    /// [`FrameBytes`] names after it.
+    type Payload: Serialize + FrameBytes;
     /// Output produced after PHP finishes the request.
     type Response;
 
@@ -767,7 +771,7 @@ pub type SharedHostRuntime<I, P> = Arc<HostRuntime<I, P>>;
 impl<I, P> HostRuntime<I, P>
 where
     I: Clone + Serialize + Send + Sync + 'static,
-    P: Serialize + Send + Sync + 'static,
+    P: Serialize + FrameBytes + Send + Sync + 'static,
 {
     /// Starts every configured slot and validates each worker handshake.
     ///
@@ -1438,7 +1442,7 @@ async fn begin_shutdown(
         .map_err(|_| RuntimeError::SupervisorClosed)?
 }
 
-fn validate_payload_size<T: Serialize + ?Sized>(
+fn validate_payload_size<T: Serialize + FrameBytes>(
     payload: &T,
     limit: usize,
 ) -> Result<(), RuntimeError> {

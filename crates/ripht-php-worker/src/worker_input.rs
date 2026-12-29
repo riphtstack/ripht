@@ -13,7 +13,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ripht_php_protocol::{
-    ProtocolError, WorkerControlAction, WorkerIdentity, WorkerInputFrame, read_frame,
+    FrameBytes, ProtocolError, WorkerControlAction, WorkerIdentity, WorkerInputFrame, read_frame,
 };
 use ripht_php_sapi::{ExecutionControl, ExecutionOptions, TracePatterns};
 use serde::de::DeserializeOwned;
@@ -167,7 +167,7 @@ pub struct WorkerInput<T> {
 
 impl<T> WorkerInput<T>
 where
-    T: DeserializeOwned + Send + 'static,
+    T: DeserializeOwned + FrameBytes + Send + 'static,
 {
     /// Starts the background reader thread for this worker's host input pipe.
     ///
@@ -280,7 +280,7 @@ fn read_inputs<R, T>(
     requests: SyncSender<Result<WorkerExecution<T>, WorkerInputError>>,
 ) where
     R: Read,
-    T: DeserializeOwned,
+    T: DeserializeOwned + FrameBytes,
 {
     // Held for the life of the thread so a blocked native never waits on a
     // reader that no longer exists, whichever way the thread ends.
@@ -834,9 +834,8 @@ mod tests {
             .expect("read request")
             .expect("request");
         writer
-            .write_all(&3_u32.to_be_bytes())
-            .expect("invalid frame length");
-        writer.write_all(b"not").expect("invalid frame");
+            .write_all(b"\0\0\0\x03\0\0\0\0not")
+            .expect("a frame that is not JSON");
 
         assert!(matches!(
             input.next_request(),

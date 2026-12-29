@@ -24,7 +24,7 @@ use super::*;
 /// use std::num::NonZeroUsize;
 /// use ripht_host::{HostRouterConfig, host_router};
 /// # fn demo<I, P, A>(runtime: ripht_host::SharedHostRuntime<I, P>, factory: impl Fn() -> A + Clone + Send + Sync + 'static)
-/// # where I: Clone + serde::Serialize + Send + Sync + 'static, P: serde::Serialize + Send + Sync + 'static,
+/// # where I: Clone + serde::Serialize + Send + Sync + 'static, P: serde::Serialize + ripht_host::FrameBytes + Send + Sync + 'static,
 /// #       A: ripht_host::RuntimeAdapter<ripht_host::DynamicRequest, Payload = P> + Send + 'static, A::Response: Send + 'static {
 /// let limit = NonZeroUsize::new(8 * 1024 * 1024).expect("8 MiB");
 /// let config = HostRouterConfig::new(limit);
@@ -39,7 +39,7 @@ pub fn host_router<I, P, F, A>(
 ) -> Router
 where
     I: Clone + Serialize + Send + Sync + 'static,
-    P: Serialize + Send + Sync + 'static,
+    P: Serialize + FrameBytes + Send + Sync + 'static,
     F: Fn() -> A + Clone + Send + Sync + 'static,
     A: RuntimeAdapter<DynamicRequest, Payload = P> + Send + 'static,
     A::Response: Send + 'static,
@@ -82,7 +82,7 @@ async fn host_status<I, P, F>(
 ) -> Response
 where
     I: Clone + Serialize + Send + Sync + 'static,
-    P: Serialize + Send + Sync + 'static,
+    P: Serialize + FrameBytes + Send + Sync + 'static,
     F: Clone + Send + Sync + 'static,
 {
     let (parts, body) = request.into_parts();
@@ -161,7 +161,7 @@ async fn route_host_request<I, P, F, A>(
 ) -> Response
 where
     I: Clone + Serialize + Send + Sync + 'static,
-    P: Serialize + Send + Sync + 'static,
+    P: Serialize + FrameBytes + Send + Sync + 'static,
     F: Fn() -> A + Clone + Send + Sync + 'static,
     A: RuntimeAdapter<DynamicRequest, Payload = P> + Send + 'static,
     A::Response: Send + 'static,

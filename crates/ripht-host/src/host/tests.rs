@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use serde::Serialize;
 use tempfile::TempDir;
 use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{mpsc, watch};
@@ -20,17 +21,37 @@ use crate::{
     WorkerState, WorkerStatus, fact_channel,
 };
 use ripht_php_protocol::{
-    ProtocolError, TraceSelectionRefusal, WorkerIdentity, WorkerInputFrame, WorkerResponseFrame,
+    FrameBytes, ProtocolError, TraceSelectionRefusal, WorkerIdentity, WorkerInputFrame,
+    WorkerResponseFrame,
 };
 
 struct PayloadAdapter(Vec<u8>);
 
+/// A payload that is only bytes.
+#[derive(Serialize)]
+struct Upload {
+    #[serde(skip)]
+    content: Vec<u8>,
+}
+
+impl FrameBytes for Upload {
+    fn bytes(&self) -> &[u8] {
+        &self.content
+    }
+
+    fn bytes_mut(&mut self) -> Option<&mut Vec<u8>> {
+        Some(&mut self.content)
+    }
+}
+
 impl RuntimeAdapter<()> for PayloadAdapter {
-    type Payload = Vec<u8>;
+    type Payload = Upload;
     type Response = ();
 
     fn project(&mut self, (): ()) -> Result<Self::Payload, RuntimeError> {
-        Ok(std::mem::take(&mut self.0))
+        Ok(Upload {
+            content: std::mem::take(&mut self.0),
+        })
     }
 
     fn emit(&mut self, _event: &PhpResponseEvent) -> Result<(), RuntimeError> {
@@ -252,7 +273,9 @@ async fn encoded_request_size_is_rejected_before_queue_or_worker_use() {
         u64::MAX,
         WorkerIdentity::new(u32::MAX, NonZeroU64::MAX, std::num::NonZeroU32::MAX),
         Some(Duration::from_nanos(u64::MAX)),
-        &Vec::<u8>::new(),
+        &Upload {
+            content: Vec::new(),
+        },
     ))
     .expect("empty maximum request envelope")
     .len();
@@ -280,9 +303,9 @@ async fn encoded_request_size_is_rejected_before_queue_or_worker_use() {
     };
 
     assert!(matches!(
-        runtime.dispatch((), PayloadAdapter(vec![u8::MAX; 8])).await,
+        runtime.dispatch((), PayloadAdapter(vec![u8::MAX])).await,
         Err(RuntimeError::RequestPayloadTooLarge { length, limit })
-            if length > limit && limit == frame_limit
+            if length == frame_limit + 1 && limit == frame_limit
     ));
     assert!(matches!(
         admission_rx.try_recv(),
@@ -300,7 +323,7 @@ async fn encoded_request_size_is_rejected_before_queue_or_worker_use() {
             completion,
             ..
         } = command.work;
-        assert!(payload.is_empty());
+        assert!(payload.bytes().is_empty());
         drop(frames);
         completion.send(Ok(())).expect("completion response");
     };

@@ -27,7 +27,7 @@ use ripht::advanced::serve::ApplicationWorkerInit;
 use ripht_php_protocol::{
     PROTOCOL_VERSION, PhpRequestFrame, WORKER_TEMPLATE_ENV, WorkerExecutionReport, WorkerIdentity,
     WorkerInit, WorkerInputFrame, WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity,
-    read_frame, read_versioned_frame, write_frame,
+    read_frame, read_versioned_frame, write_frame, write_versioned_frame,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -53,7 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Vec::new(),
     )?;
 
-    write_frame(
+    write_versioned_frame(
         &mut output,
         &WorkerReady {
             protocol: PROTOCOL_VERSION,

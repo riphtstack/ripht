@@ -12,7 +12,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::frame::ProtocolError;
+use crate::frame::{FrameBytes, ProtocolError};
 
 /// Maximum byte length of a host call's request or reply payload (1 MiB).
 ///
@@ -25,14 +25,13 @@ pub const HOST_CALL_PAYLOAD_LIMIT: usize = 1024 * 1024;
 /// messages on a UTF-8 character boundary.
 pub const HOST_CALL_MESSAGE_LIMIT: usize = 1024;
 
-/// Maximum encoded byte length of a `HostCall` or `HostCallReply` JSON frame.
+/// Maximum length of a `HostCall` or `HostCallReply` frame:
+/// [`HOST_CALL_PAYLOAD_LIMIT`] and 16 KiB for the JSON before the payload.
 ///
-/// Because raw bytes serialize as JSON arrays of integers (`0`–`255`, up to
-/// four bytes per element as `"255,"`), this bound is
-/// `4 * HOST_CALL_PAYLOAD_LIMIT + 16 KiB` for envelope fields. The host reads
-/// frames up to [`DEFAULT_FRAME_LIMIT`](crate::DEFAULT_FRAME_LIMIT) and
-/// rejects decoded host-call frames larger than this before dispatching them.
-pub const HOST_CALL_FRAME_LIMIT: usize = 4 * HOST_CALL_PAYLOAD_LIMIT + 16 * 1024;
+/// The host reads frames up to [`DEFAULT_FRAME_LIMIT`](crate::DEFAULT_FRAME_LIMIT)
+/// and rejects decoded host-call frames larger than this before dispatching
+/// them.
+pub const HOST_CALL_FRAME_LIMIT: usize = HOST_CALL_PAYLOAD_LIMIT + 16 * 1024;
 
 /// Stable reason a host call failed instead of returning a byte payload.
 ///
@@ -143,7 +142,9 @@ impl HostCallFailure {
 pub enum HostCallResult {
     /// The handler succeeded and returned raw response bytes.
     Ok {
-        /// Handler output, at most [`HOST_CALL_PAYLOAD_LIMIT`] bytes.
+        /// Handler output, at most [`HOST_CALL_PAYLOAD_LIMIT`] bytes, sent
+        /// after the JSON.
+        #[serde(skip)]
         payload: Vec<u8>,
     },
     /// The call failed without returning a payload.
@@ -154,6 +155,22 @@ pub enum HostCallResult {
         /// bytes.
         message: String,
     },
+}
+
+impl FrameBytes for HostCallResult {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Ok { payload } => payload,
+            Self::Failed { .. } => &[],
+        }
+    }
+
+    fn bytes_mut(&mut self) -> Option<&mut Vec<u8>> {
+        match self {
+            Self::Ok { payload } => Some(payload),
+            Self::Failed { .. } => None,
+        }
+    }
 }
 
 impl HostCallResult {
@@ -201,7 +218,7 @@ mod tests {
 
     use super::*;
     use crate::frame::{
-        WorkerIdentity, WorkerInputFrame, WorkerResponseFrame, encode_frame_with_limit, read_frame,
+        WorkerIdentity, WorkerInputFrame, WorkerResponseFrame, encode_frame_start, read_frame,
         write_frame,
     };
     use crate::host_request::MAX_HOST_CALL_ID;
@@ -275,7 +292,7 @@ mod tests {
             json!(HostCallResult::Ok {
                 payload: vec![0, 255]
             }),
-            json!({"outcome": "ok", "payload": [0, 255]})
+            json!({"outcome": "ok"})
         );
         assert_eq!(
             json!(HostCallResult::failed(HostCallFailure::Timeout, "slow")),
@@ -284,8 +301,8 @@ mod tests {
     }
 
     /// The worst case of each frame: every id at its maximum, a 64-byte name,
-    /// 1 MiB of `0xff` (four characters a byte), and the longest message made
-    /// of characters JSON escapes as six.
+    /// 1 MiB of payload, and the longest message made of characters JSON
+    /// escapes as six.
     #[test]
     fn a_one_mebibyte_payload_fits_the_frame_bound() {
         let payload = vec![u8::MAX; HOST_CALL_PAYLOAD_LIMIT];
@@ -298,7 +315,7 @@ mod tests {
             wait_ms: u64::MAX,
         };
 
-        assert!(encode_frame_with_limit(&call, HOST_CALL_FRAME_LIMIT).is_ok());
+        assert!(encode_frame_start(&call, HOST_CALL_PAYLOAD_LIMIT, HOST_CALL_FRAME_LIMIT).is_ok());
 
         for result in [
             HostCallResult::Ok { payload },
@@ -314,7 +331,7 @@ mod tests {
                 result,
             );
 
-            assert!(encode_frame_with_limit(&reply, HOST_CALL_FRAME_LIMIT).is_ok());
+            assert!(encode_frame_start(&reply, reply.bytes().len(), HOST_CALL_FRAME_LIMIT).is_ok());
         }
     }
 

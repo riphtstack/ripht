@@ -52,7 +52,7 @@ fn request_schema_is_versioned_and_validated() {
         request_uri: "/index.php?name=ripht".to_string(),
         query_string: "name=ripht".to_string(),
         headers: &headers,
-        body: &[],
+        body: Vec::new(),
         script_filename: "/srv/public/index.php".to_string(),
         script_name: "/index.php".to_string(),
         path_info: String::new(),

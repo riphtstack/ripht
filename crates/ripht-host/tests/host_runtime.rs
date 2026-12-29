@@ -5,10 +5,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ripht_host::{
-    AdmissionError, HostFact, HostRuntime, HostSnapshotChange, PhpResponseEvent, PoolConfig,
-    PoolConfigBuilder, ProcessModel, ResolverConfig, RollError, RollOutcome, RollRequest,
-    RuntimeAdapter, RuntimeError, ServeResolver, ShutdownPhase, ShutdownRequest, WorkerCommand,
-    WorkerControlAction, WorkerCount, WorkerMemoryPolicy, WorkerRequestControl,
+    AdmissionError, FrameBytes, HostFact, HostRuntime, HostSnapshotChange, PhpResponseEvent,
+    PoolConfig, PoolConfigBuilder, ProcessModel, ResolverConfig, RollError, RollOutcome,
+    RollRequest, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownPhase, ShutdownRequest,
+    WorkerCommand, WorkerControlAction, WorkerCount, WorkerMemoryPolicy, WorkerRequestControl,
     WorkerRuntimeIdentity, WorkerState, WorkerStatus, WorkerStopReason,
 };
 use serde::Serialize;
@@ -94,6 +94,8 @@ impl RuntimeAdapter<String> for ControlAdapter {
 struct TestRequest {
     path: String,
 }
+
+impl FrameBytes for TestRequest {}
 
 struct TextAdapter {
     body: Vec<u8>,

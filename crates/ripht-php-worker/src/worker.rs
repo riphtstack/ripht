@@ -59,7 +59,7 @@ use ripht_php_protocol::PhpRequestFrame;
 use ripht_php_protocol::{
     PROTOCOL_VERSION, ProtocolError, WorkerExecutionReport, WorkerIdentity, WorkerInit,
     WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity, WorkerStartupFailed,
-    read_versioned_frame, write_frame,
+    read_versioned_frame, write_frame, write_versioned_frame,
 };
 
 /// Environment variable that marks a process as a Ripht worker.
@@ -361,7 +361,7 @@ where
             return match crate::template::serve(self.bootstrap)? {
                 Some(forked) => self.requests.run(
                     forked.requests,
-                    SharedOutput::new(forked.responses),
+                    Arc::new(Mutex::new(forked.responses)),
                     forked.identity,
                     forked.runtime,
                 ),
@@ -380,10 +380,8 @@ where
 
         let pid = NonZeroU32::new(std::process::id()).ok_or(WorkerError::ProcessIdentity)?;
         let identity = WorkerIdentity::new(init.slot_id, init.generation, pid);
-        #[cfg(windows)]
-        let mut output = SharedOutput::new(responses);
         #[cfg(unix)]
-        let mut output = SharedOutput::new(protocol_stream().map_err(WorkerError::ProtocolStream)?);
+        let responses = protocol_stream().map_err(WorkerError::ProtocolStream)?;
 
         // Everything that can fail happens before the ready frame. A worker
         // that announces readiness and then fails to start has already told the
@@ -393,8 +391,8 @@ where
             Err(error) => {
                 // The worker exits on the bootstrap error either way; the frame
                 // only lets the host name it.
-                let _ = write_frame(
-                    &mut output,
+                let _ = write_versioned_frame(
+                    &mut &responses,
                     &WorkerStartupFailed {
                         protocol: PROTOCOL_VERSION,
                         identity,
@@ -404,8 +402,12 @@ where
                 return Err(WorkerError::Bootstrap(Box::new(error)));
             }
         };
-        self.requests
-            .run(requests, output, identity, engine.runtime)
+        self.requests.run(
+            requests,
+            Arc::new(Mutex::new(responses)),
+            identity,
+            engine.runtime,
+        )
     }
 }
 
@@ -415,15 +417,15 @@ impl RequestLoop {
     fn run(
         self,
         requests: std::fs::File,
-        mut output: SharedOutput,
+        output: SharedOutput,
         identity: WorkerIdentity,
         runtime: WorkerRuntimeIdentity,
     ) -> Result<(), WorkerError> {
         let input = WorkerInput::<PhpRequestFrame>::spawn(requests, identity)
             .map_err(WorkerError::Input)?;
 
-        write_frame(
-            &mut output,
+        write_versioned_frame(
+            &mut *lock(&output),
             &WorkerReady {
                 protocol: PROTOCOL_VERSION,
                 identity,
@@ -434,7 +436,7 @@ impl RequestLoop {
         .map_err(WorkerError::Ready)?;
         if let Some(ready) = self.on_ready {
             ready(WorkerReporter {
-                output: output.clone(),
+                output: Arc::clone(&output),
                 identity,
             });
         }
@@ -462,7 +464,7 @@ impl RequestLoop {
 
                 if let Err(error) = apply_trace_update(&update) {
                     write_frame(
-                        &mut output,
+                        &mut *lock(&output),
                         &WorkerResponseFrame::TraceSelectionRefused {
                             request_id: request.request_id(),
                             identity: request.identity(),
@@ -476,8 +478,8 @@ impl RequestLoop {
 
             let request_id = request.request_id();
             let request_identity = request.identity();
-            let mut session = WorkerResponseSession::with_buffer_limit(
-                output.clone(),
+            let mut session = WorkerResponseSession::with_shared_writer(
+                Arc::clone(&output),
                 request_id,
                 request_identity,
                 self.buffer_limit,
@@ -490,7 +492,7 @@ impl RequestLoop {
             let (payload, options) = request.into_payload_and_options();
             let sink = session.take_sink()?;
 
-            match execution_context(&payload) {
+            match execution_context(payload) {
                 Ok(context) => {
                     let _request_scope = open_request_scope(self.request_scope.as_deref())?;
                     let context = context
@@ -866,35 +868,13 @@ fn separate_output_streams(
     Ok(response_stream.into())
 }
 
-/// Cloneable handle to the worker's response pipe, shared by the startup
-/// handshake, each [`WorkerResponseSession`] and the [`WorkerReporter`].
-#[derive(Clone, Debug)]
-struct SharedOutput(Arc<Mutex<std::fs::File>>);
+/// The worker's response pipe, shared by each [`WorkerResponseSession`] and the
+/// [`WorkerReporter`]. A frame takes two writes, so whoever writes one keeps the
+/// lock for both.
+type SharedOutput = Arc<Mutex<std::fs::File>>;
 
-impl SharedOutput {
-    fn new(output: std::fs::File) -> Self {
-        Self(Arc::new(Mutex::new(output)))
-    }
-
-    fn lock(&self) -> MutexGuard<'_, std::fs::File> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-impl Write for SharedOutput {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.lock().write(bytes)
-    }
-
-    /// Holds the lock until all `bytes` are written, so a frame passed whole
-    /// is never split by another writer's.
-    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.lock().write_all(bytes)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.lock().flush()
-    }
+fn lock(output: &SharedOutput) -> MutexGuard<'_, std::fs::File> {
+    output.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Reports to the host what this worker has ready, outside any request.
@@ -919,7 +899,7 @@ impl WorkerReporter {
     /// [`ProtocolError::Io`] when the host has closed the response pipe.
     pub fn children_ready(&self, count: u32) -> Result<(), ProtocolError> {
         write_frame(
-            &mut self.output.clone(),
+            &mut *lock(&self.output),
             &WorkerResponseFrame::ChildrenReady {
                 identity: self.identity,
                 count,
@@ -1340,34 +1320,55 @@ mod tests {
         assert_eq!(application, b"application-stdout");
     }
 
-    /// Frames that two threads write at once arrive whole.
+    /// A response frame that has bytes takes two writes, and another thread's
+    /// report never comes between them.
     #[cfg(unix)]
     #[test]
-    fn frames_of_two_threads_arrive_whole() {
+    fn a_report_never_splits_a_response_frame() {
         let (mut reader, transport) = io::pipe().expect("create a pipe");
-        let output = SharedOutput::new(std::os::fd::OwnedFd::from(transport).into());
-        let writers = ["a", "b"].map(|name| {
-            let mut output = output.clone();
-            std::thread::spawn(move || {
-                for _ in 0..2_000 {
-                    write_frame(&mut output, &name.repeat(20_000)).expect("write frame");
-                }
-            })
+        let output: SharedOutput =
+            Arc::new(Mutex::new(std::os::fd::OwnedFd::from(transport).into()));
+        let identity = WorkerIdentity::new(0, std::num::NonZeroU64::MIN, NonZeroU32::MIN);
+        let reporter = WorkerReporter {
+            output: Arc::clone(&output),
+            identity,
+        };
+        let reports = std::thread::spawn(move || {
+            for count in 0..2_000 {
+                reporter.children_ready(count).expect("report children");
+            }
         });
-        drop(output);
+        let responses = std::thread::spawn(move || {
+            let mut session = WorkerResponseSession::with_shared_writer(output, 1, identity, 0);
+            let mut sink = session.take_sink().expect("response sink");
+            let headers = [ResponseHeader::new("content-type", "text/event-stream")];
 
-        let mut frames = 0;
-        while let Some(frame) =
-            ripht_php_protocol::read_frame::<String>(&mut reader).expect("a whole frame")
+            assert_eq!(sink.send_headers(200, &headers), SinkResult::Continue);
+            for _ in 0..2_000 {
+                assert_eq!(sink.write(&[b'x'; 20_000]), SinkResult::Continue);
+            }
+        });
+
+        let (mut bodies, mut counts) = (0, 0);
+        while let Some(frame) = ripht_php_protocol::read_frame(&mut reader).expect("a whole frame")
         {
-            assert_eq!(frame.len(), 20_000);
-            frames += 1;
+            match frame {
+                WorkerResponseFrame::Head { .. } => {}
+                WorkerResponseFrame::Body { bytes, .. } => {
+                    assert_eq!(bytes, [b'x'; 20_000]);
+                    bodies += 1;
+                }
+                WorkerResponseFrame::ChildrenReady { count, .. } => {
+                    assert_eq!(count, counts);
+                    counts += 1;
+                }
+                other => panic!("unexpected {} frame", other.kind()),
+            }
         }
 
-        assert_eq!(frames, 4_000);
-        for writer in writers {
-            writer.join().expect("writer");
-        }
+        assert_eq!((bodies, counts), (2_000, 2_000));
+        reports.join().expect("reports");
+        responses.join().expect("responses");
     }
 
     /// The request frames move to a private close-on-exec stream, and the

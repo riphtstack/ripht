@@ -2,23 +2,39 @@
 //!
 //! # Wire format
 //!
-//! Every frame is a 4-byte **big-endian `u32` length prefix** followed by that
-//! many bytes of **UTF-8 JSON**, flushed after each frame. Frames larger than
-//! [`DEFAULT_FRAME_LIMIT`] (128 MiB) are rejected on both ends. Tagged enums
-//! serialize with `"kind": "<snake_case variant>"`:
+//! Every frame is two 4-byte **big-endian `u32` lengths**, then as many bytes of
+//! **UTF-8 JSON** as the first length says, then as many **raw bytes** as the
+//! second says:
 //!
-//! - Host -> worker (`WorkerInputFrame`): `configure`, `request`, `control`,
-//!   `host_reply`, `host_call_reply`.
+//! ```text
+//! [JSON length][bytes length][JSON][bytes]
+//! ```
+//!
+//! The bytes are the one long list of bytes a message has, which its JSON leaves
+//! out: the body of a request (`request`), a chunk of a response (`body`), or
+//! what a host call sends and gets back (`host_call`, `host_call_reply`). Every
+//! other frame has a second length of zero. [`FrameBytes`] says which field of
+//! a message that is. A reader refuses a frame whose two lengths together
+//! exceed [`DEFAULT_FRAME_LIMIT`] before it reserves memory for it.
+//!
+//! The first message in each direction is a **handshake message**, and it has the
+//! one layout every protocol version reads: a single length, then JSON with a
+//! `protocol` field ([`write_versioned_frame`], [`read_versioned_frame`]). Two
+//! sides built for different versions can therefore name both versions.
+//!
+//! Tagged enums serialize with `"kind": "<snake_case variant>"`:
+//!
+//! - Host -> worker (`WorkerInputFrame`): `configure_trace`, `request`,
+//!   `control`, `host_reply`, `host_call_reply`.
 //! - Worker -> host (`WorkerResponseFrame`): `trace_selection_refused`, `head`,
 //!   `body`, `flush`, `response_end`, `router_declined`, `response_abort`,
 //!   `trace`, `host_request`, `host_call`, `request_done`, `children_ready`.
 //!
 //! Two details matter when writing or debugging a protocol peer:
 //!
-//! - **Body bytes and header values serialize as a JSON array of integers
-//!   (`0`–`255`)**, not base64. In the worst case each byte encodes as four characters (`"255,"`),
-//!   which is why [`worker_body_frame_chunk_capacity_with_limit`] divides the
-//!   remaining frame budget by four.
+//! - **A header value is JSON text with one character for each byte**, U+0000
+//!   to U+00FF. An ASCII value reads as it is, and a value that is not UTF-8
+//!   keeps its bytes.
 //! - **The inherited stdout pipe carries protocol frames only.** On startup,
 //!   the worker moves that pipe to a private descriptor and restores process
 //!   fd 1 from [`WORKER_APPLICATION_STDOUT_FD`]. Any stray byte written to the
@@ -28,8 +44,9 @@
 //! # Handshake and request flow
 //!
 //! ```text
-//! host → worker   WorkerInit { protocol, slot_id, generation, payload }   (stdin)
-//! worker → host   WorkerReady { protocol, identity, runtime, extension_fingerprint } (response fd)
+//! host → worker   WorkerInit { protocol, slot_id, generation, payload }   (handshake, stdin)
+//! worker → host   WorkerReady { protocol, identity, runtime,                (handshake,
+//!                               extension_fingerprint }                      response fd)
 //!                 or WorkerStartupFailed { protocol, identity, startup_failure }, then exit
 //! host → worker   WorkerInputFrame::ConfigureTrace { revision, identity,
 //!                                               include, exclude, capture_types }*
@@ -104,13 +121,13 @@
 //! state so they share OPcache memory:
 //!
 //! ```text
-//! host → template   TemplateInit { protocol, payload }
-//! template → host   TemplateEvent::Ready { protocol, pid }
+//! host → template   TemplateInit { protocol, payload }                     (handshake)
+//! template → host   TemplateEvent::Ready { protocol, pid }                 (handshake)
 //!                   or TemplateEvent::StartupFailed { protocol, startup_failure }, then exit
 //! host → template   TemplateCommand::Fork { slot_id, generation }   (+ FORK_DESCRIPTORS via SCM_RIGHTS)
 //! template → host   TemplateEvent::Forked { slot_id, generation, pid }
 //!                   or TemplateEvent::ForkFailed { slot_id, generation, error }
-//! worker → host     WorkerReady { protocol, identity, runtime, extension_fingerprint } (response fd)
+//! worker → host     WorkerReady { .. }                                     (handshake, response fd)
 //! host → template   TemplateCommand::Kill { pid }
 //! template → host   TemplateEvent::Exited { pid, status }                 (once per forked worker)
 //! ```
@@ -139,9 +156,9 @@ use crate::host_request::{HostDecision, HostRequestKind};
 
 /// Current worker protocol version (`12`).
 pub const PROTOCOL_VERSION: u32 = 12;
-/// Maximum encoded JSON frame size accepted by [`read_frame`] and
-/// [`write_frame`] (128 MiB).
-pub const DEFAULT_FRAME_LIMIT: usize = 128 * 1024 * 1024;
+/// Largest frame [`read_frame`] and [`write_frame`] accept, its JSON and its
+/// bytes together (129 MiB): a body of 128 MiB and 1 MiB of JSON.
+pub const DEFAULT_FRAME_LIMIT: usize = 129 * 1024 * 1024;
 /// Maximum encoded size of a host-to-worker [`WorkerInputFrame::ConfigureTrace`]
 /// trace-configuration frame (64 KiB).
 pub const TRACE_CONFIGURATION_FRAME_LIMIT: usize = 64 * 1024;
@@ -149,8 +166,8 @@ pub const TRACE_CONFIGURATION_FRAME_LIMIT: usize = 64 * 1024;
 /// [`WorkerReady::ensure_valid`] (4096 bytes).
 pub const MAX_EXTENSION_FINGERPRINT_LEN: usize = 4096;
 /// Default maximum response body buffered in memory for non-streaming
-/// responses (matches [`DEFAULT_FRAME_LIMIT`]).
-pub const DEFAULT_RESPONSE_BUFFER_LIMIT: usize = DEFAULT_FRAME_LIMIT;
+/// responses (128 MiB).
+pub const DEFAULT_RESPONSE_BUFFER_LIMIT: usize = 128 * 1024 * 1024;
 /// Environment variable set by `ripht-host` to launch a binary in worker mode
 /// (`RIPHT_WORKER`).
 pub const WORKER_ENV: &str = "RIPHT_WORKER";
@@ -206,16 +223,6 @@ impl Write for EncodedLength {
     }
 }
 
-#[derive(Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum BorrowedResponseFrame<'a> {
-    Body {
-        request_id: u64,
-        identity: WorkerIdentity,
-        bytes: &'a [u8],
-    },
-}
-
 fn encoded_length<T: Serialize + ?Sized>(value: &T) -> Result<usize, ProtocolError> {
     let mut length = EncodedLength(0);
     serde_json::to_writer(&mut length, value)?;
@@ -223,86 +230,48 @@ fn encoded_length<T: Serialize + ?Sized>(value: &T) -> Result<usize, ProtocolErr
     Ok(length.0)
 }
 
-pub(crate) fn ensure_frame_size_with_limit<T: Serialize + ?Sized>(
-    value: &T,
-    limit: usize,
-) -> Result<(), ProtocolError> {
-    let length = encoded_length(value)?;
-
-    if length > limit {
-        return Err(ProtocolError::FrameTooLarge { length, limit });
+/// The bytes a message sends after its JSON.
+///
+/// A message without any keeps both defaults. One that has them returns the
+/// same field from both methods and leaves that field out of its JSON with
+/// `#[serde(skip)]`.
+///
+/// ```
+/// use ripht_php_protocol::FrameBytes;
+/// use serde::{Deserialize, Serialize};
+///
+/// #[derive(Deserialize, Serialize)]
+/// struct Upload {
+///     name: String,
+///     #[serde(skip)]
+///     content: Vec<u8>,
+/// }
+///
+/// impl FrameBytes for Upload {
+///     fn bytes(&self) -> &[u8] {
+///         &self.content
+///     }
+///
+///     fn bytes_mut(&mut self) -> Option<&mut Vec<u8>> {
+///         Some(&mut self.content)
+///     }
+/// }
+/// ```
+pub trait FrameBytes {
+    /// The bytes to send, empty for a message that has none.
+    fn bytes(&self) -> &[u8] {
+        &[]
     }
 
-    Ok(())
-}
-
-/// Validates that a [`WorkerResponseFrame::Body`] carrying `bytes` fits within
-/// `limit` encoded JSON bytes without allocating a copy of `bytes`.
-///
-/// # Errors
-///
-/// - [`ProtocolError::FrameTooLarge`] — the encoded body frame exceeds
-///   `limit`.
-/// - [`ProtocolError::Json`] — JSON encoding failed while measuring the frame.
-pub fn ensure_worker_body_frame_size_with_limit(
-    request_id: u64,
-    identity: WorkerIdentity,
-    bytes: &[u8],
-    limit: usize,
-) -> Result<(), ProtocolError> {
-    ensure_frame_size_with_limit(
-        &BorrowedResponseFrame::Body {
-            request_id,
-            identity,
-            bytes,
-        },
-        limit,
-    )
-}
-
-/// Computes the maximum raw body chunk length guaranteed to encode inside
-/// `limit` JSON bytes even if every byte is `255` (4 characters per byte in
-/// JSON).
-///
-/// # Errors
-///
-/// - [`ProtocolError::FrameTooLarge`] — `limit` is too small for even a
-///   one-byte body frame.
-/// - [`ProtocolError::Json`] — JSON encoding failed while measuring the frame
-///   envelope.
-pub fn worker_body_frame_chunk_capacity_with_limit(
-    request_id: u64,
-    identity: WorkerIdentity,
-    limit: usize,
-) -> Result<usize, ProtocolError> {
-    let empty = BorrowedResponseFrame::Body {
-        request_id,
-        identity,
-        bytes: &[],
-    };
-    let empty_length = encoded_length(&empty)?;
-    let remaining = limit
-        .checked_sub(empty_length)
-        .ok_or(ProtocolError::FrameTooLarge {
-            length: empty_length,
-            limit,
-        })?;
-    let capacity = remaining.saturating_add(1) / 4;
-
-    if capacity == 0 {
-        let one_byte = BorrowedResponseFrame::Body {
-            request_id,
-            identity,
-            bytes: &[u8::MAX],
-        };
-        return Err(ProtocolError::FrameTooLarge {
-            length: encoded_length(&one_byte)?,
-            limit,
-        });
+    /// The field that holds the bytes, or `None` for a message without one.
+    fn bytes_mut(&mut self) -> Option<&mut Vec<u8>> {
+        None
     }
-
-    Ok(capacity)
 }
+
+impl FrameBytes for () {}
+impl FrameBytes for String {}
+impl FrameBytes for serde_json::Value {}
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 /// Exact identity of one process generation in a fixed worker slot.
@@ -696,6 +665,8 @@ pub enum TemplateCommand {
     },
 }
 
+impl FrameBytes for TemplateCommand {}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 /// Template-to-host event.
@@ -740,6 +711,8 @@ pub enum TemplateEvent {
         status: i32,
     },
 }
+
+impl FrameBytes for TemplateEvent {}
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -828,6 +801,24 @@ pub enum WorkerInputFrame<T> {
         /// How the call ended.
         result: HostCallResult,
     },
+}
+
+impl<T: FrameBytes> FrameBytes for WorkerInputFrame<T> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Request { payload, .. } => payload.bytes(),
+            Self::HostCallReply { result, .. } => result.bytes(),
+            Self::ConfigureTrace { .. } | Self::Control { .. } | Self::HostReply { .. } => &[],
+        }
+    }
+
+    fn bytes_mut(&mut self) -> Option<&mut Vec<u8>> {
+        match self {
+            Self::Request { payload, .. } => payload.bytes_mut(),
+            Self::HostCallReply { result, .. } => result.bytes_mut(),
+            Self::ConfigureTrace { .. } | Self::Control { .. } | Self::HostReply { .. } => None,
+        }
+    }
 }
 
 impl<T> WorkerInputFrame<T> {
@@ -937,15 +928,15 @@ impl<T> WorkerInputFrame<T> {
     }
 }
 
-/// Validates that a serialized [`WorkerInputFrame::Request`] wrapping
-/// `payload` (even with maximum-width ID and deadline fields) fits within
-/// `limit` bytes.
+/// Validates that a [`WorkerInputFrame::Request`] with `payload` (even with
+/// maximum-width ID and deadline fields) fits within `limit` bytes, its JSON
+/// and the payload's bytes together.
 ///
 /// # Errors
 ///
-/// - [`ProtocolError::FrameTooLarge`] — the encoded request exceeds `limit`.
+/// - [`ProtocolError::FrameTooLarge`] — the request exceeds `limit`.
 /// - [`ProtocolError::Json`] — JSON encoding failed while measuring the frame.
-pub fn ensure_worker_request_size_with_limit<T: Serialize + ?Sized>(
+pub fn ensure_worker_request_size_with_limit<T: Serialize + FrameBytes>(
     payload: &T,
     limit: usize,
 ) -> Result<(), ProtocolError> {
@@ -955,7 +946,13 @@ pub fn ensure_worker_request_size_with_limit<T: Serialize + ?Sized>(
         Some(Duration::from_nanos(u64::MAX)),
         payload,
     );
-    ensure_frame_size_with_limit(&request, limit)
+    let length = encoded_length(&request)?.saturating_add(payload.bytes().len());
+
+    if length > limit {
+        return Err(ProtocolError::FrameTooLarge { length, limit });
+    }
+
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -1223,6 +1220,7 @@ pub enum WorkerResponseFrame {
         /// HTTP response status code.
         status: u16,
         /// Ordered HTTP response headers, each value the bytes PHP sent.
+        #[serde(with = "crate::header_values")]
         headers: Vec<(String, Vec<u8>)>,
     },
     /// Carries one response-body chunk.
@@ -1231,7 +1229,8 @@ pub enum WorkerResponseFrame {
         request_id: u64,
         /// Worker generation emitting the frame.
         identity: WorkerIdentity,
-        /// Response-body bytes.
+        /// Response-body bytes, sent after the JSON.
+        #[serde(skip)]
         bytes: Vec<u8>,
     },
     /// Preserves one semantic response flush barrier.
@@ -1304,7 +1303,8 @@ pub enum WorkerResponseFrame {
         call_id: u64,
         /// The handler's registered name.
         name: String,
-        /// The bytes the handler receives.
+        /// The bytes the handler receives, sent after the JSON.
+        #[serde(skip)]
         payload: Vec<u8>,
         /// How long the worker waits for the reply, in milliseconds.
         wait_ms: u64,
@@ -1326,6 +1326,40 @@ pub enum WorkerResponseFrame {
         /// How many children it holds.
         count: u32,
     },
+}
+
+impl FrameBytes for WorkerResponseFrame {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Body { bytes, .. } | Self::HostCall { payload: bytes, .. } => bytes,
+            Self::TraceSelectionRefused { .. }
+            | Self::Head { .. }
+            | Self::Flush { .. }
+            | Self::ResponseEnd { .. }
+            | Self::RouterDeclined { .. }
+            | Self::ResponseAbort { .. }
+            | Self::Trace { .. }
+            | Self::HostRequest { .. }
+            | Self::RequestDone { .. }
+            | Self::ChildrenReady { .. } => &[],
+        }
+    }
+
+    fn bytes_mut(&mut self) -> Option<&mut Vec<u8>> {
+        match self {
+            Self::Body { bytes, .. } | Self::HostCall { payload: bytes, .. } => Some(bytes),
+            Self::TraceSelectionRefused { .. }
+            | Self::Head { .. }
+            | Self::Flush { .. }
+            | Self::ResponseEnd { .. }
+            | Self::RouterDeclined { .. }
+            | Self::ResponseAbort { .. }
+            | Self::Trace { .. }
+            | Self::HostRequest { .. }
+            | Self::RequestDone { .. }
+            | Self::ChildrenReady { .. } => None,
+        }
+    }
 }
 
 impl WorkerResponseFrame {
@@ -1395,10 +1429,15 @@ pub enum ProtocolError {
     Json(serde_json::Error),
     /// A frame exceeded the configured transport bound.
     FrameTooLarge {
-        /// Encoded frame length.
+        /// Frame length, its JSON and its bytes together.
         length: usize,
         /// Maximum accepted frame length.
         limit: usize,
+    },
+    /// A frame has bytes after its JSON, and its kind has no field for them.
+    UnexpectedBytes {
+        /// How many bytes follow the JSON.
+        length: usize,
     },
     /// The peer reported an unsupported protocol version.
     Version {
@@ -1482,6 +1521,10 @@ impl fmt::Display for ProtocolError {
                     "worker frame length {length} exceeds limit {limit}"
                 )
             }
+            Self::UnexpectedBytes { length } => write!(
+                formatter,
+                "worker frame has {length} bytes after its JSON, and its kind takes none"
+            ),
             Self::Version { expected, actual } => {
                 write!(
                     formatter,
@@ -1552,58 +1595,157 @@ impl From<serde_json::Error> for ProtocolError {
     }
 }
 
-/// Encodes `value` as the JSON body of one frame and bounds it by `limit`.
-///
-/// The bytes carry no length prefix and are not written anywhere: a caller
-/// that owns the transport adds the prefix described in the module
-/// documentation and writes the frame itself.
-///
-/// # Errors
-///
-/// - [`ProtocolError::Json`] — the value failed JSON serialization.
-/// - [`ProtocolError::FrameTooLarge`] — the encoded body exceeds `limit`.
-pub fn encode_frame_with_limit<T: Serialize + ?Sized>(
-    value: &T,
-    limit: usize,
-) -> Result<Vec<u8>, ProtocolError> {
-    let bytes = serde_json::to_vec(value)?;
-
-    if bytes.len() > limit {
-        return Err(ProtocolError::FrameTooLarge {
-            length: bytes.len(),
-            limit,
-        });
-    }
-
-    Ok(bytes)
+/// The two lengths at the start of every frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameLengths {
+    /// Length of the JSON.
+    pub json: usize,
+    /// Length of the bytes after it.
+    pub bytes: usize,
 }
 
-/// Writes one length-prefixed JSON frame with a single `write_all` and flushes
-/// the stream.
+impl FrameLengths {
+    /// How many bytes both lengths take on the wire.
+    pub const SIZE: usize = 8;
+
+    /// Reads both lengths from the start of a frame.
+    ///
+    /// # Errors
+    ///
+    /// [`ProtocolError::FrameTooLarge`] when the two together exceed `limit`.
+    pub fn decode(start: [u8; Self::SIZE], limit: usize) -> Result<Self, ProtocolError> {
+        let [a, b, c, d, e, f, g, h] = start;
+        let lengths = Self {
+            json: u32::from_be_bytes([a, b, c, d]) as usize,
+            bytes: u32::from_be_bytes([e, f, g, h]) as usize,
+        };
+        let length = lengths.json.saturating_add(lengths.bytes);
+
+        if length > limit {
+            return Err(ProtocolError::FrameTooLarge { length, limit });
+        }
+
+        Ok(lengths)
+    }
+}
+
+/// Encodes what one frame has before its bytes: both lengths and `value` as
+/// JSON. The caller writes `bytes` more bytes right after it.
 ///
 /// # Errors
 ///
 /// - [`ProtocolError::Json`] — the value failed JSON serialization.
-/// - [`ProtocolError::FrameTooLarge`] — the encoded frame exceeds
-///   [`DEFAULT_FRAME_LIMIT`].
-/// - [`ProtocolError::Io`] — writing or flushing the stream failed.
-pub fn write_frame<T: Serialize>(writer: &mut impl Write, value: &T) -> Result<(), ProtocolError> {
-    let mut frame = vec![0_u8; 4];
-    serde_json::to_writer(&mut frame, value)?;
-    let length = frame.len() - 4;
+/// - [`ProtocolError::FrameTooLarge`] — the JSON and `bytes` together exceed
+///   `limit`.
+pub fn encode_frame_start<T: Serialize>(
+    value: &T,
+    bytes: usize,
+    limit: usize,
+) -> Result<Vec<u8>, ProtocolError> {
+    let mut start = vec![0_u8; FrameLengths::SIZE];
+    serde_json::to_writer(&mut start, value)?;
+    let json = start.len() - FrameLengths::SIZE;
+    let length = json.saturating_add(bytes);
 
-    if length > DEFAULT_FRAME_LIMIT {
-        return Err(ProtocolError::FrameTooLarge {
-            length,
-            limit: DEFAULT_FRAME_LIMIT,
-        });
+    if length > limit {
+        return Err(ProtocolError::FrameTooLarge { length, limit });
     }
 
-    frame[..4].copy_from_slice(&(length as u32).to_be_bytes());
-    writer.write_all(&frame)?;
+    start[..4].copy_from_slice(&(json as u32).to_be_bytes());
+    start[4..8].copy_from_slice(&(bytes as u32).to_be_bytes());
+
+    Ok(start)
+}
+
+/// Writes one frame and flushes the stream.
+///
+/// The JSON and the bytes are two writes, so a writer that several threads
+/// share must be locked for the whole call.
+///
+/// # Errors
+///
+/// - [`ProtocolError::Json`] — the value failed JSON serialization.
+/// - [`ProtocolError::FrameTooLarge`] — the frame exceeds
+///   [`DEFAULT_FRAME_LIMIT`].
+/// - [`ProtocolError::Io`] — writing or flushing the stream failed.
+pub fn write_frame<T: Serialize + FrameBytes>(
+    writer: &mut impl Write,
+    value: &T,
+) -> Result<(), ProtocolError> {
+    let bytes = value.bytes();
+    let start = encode_frame_start(value, bytes.len(), DEFAULT_FRAME_LIMIT)?;
+
+    writer.write_all(&start)?;
+    writer.write_all(bytes)?;
     writer.flush()?;
 
     Ok(())
+}
+
+/// Puts a frame together from the JSON and the bytes that were read.
+///
+/// # Errors
+///
+/// - [`ProtocolError::Json`] — `json` is not valid protocol JSON.
+/// - [`ProtocolError::UnexpectedBytes`] — the message has no field for `bytes`.
+pub fn decode_frame<T: DeserializeOwned + FrameBytes>(
+    json: &[u8],
+    bytes: Vec<u8>,
+) -> Result<T, ProtocolError> {
+    let mut frame: T = serde_json::from_slice(json)?;
+
+    match frame.bytes_mut() {
+        Some(field) => *field = bytes,
+        None if bytes.is_empty() => {}
+        None => {
+            return Err(ProtocolError::UnexpectedBytes {
+                length: bytes.len(),
+            });
+        }
+    }
+
+    Ok(frame)
+}
+
+/// Reads one frame, returning `None` only on clean EOF.
+///
+/// # Errors
+///
+/// - [`ProtocolError::Io`] — the stream failed, or ended inside a frame
+///   (`UnexpectedEof`).
+/// - [`ProtocolError::FrameTooLarge`] — the two lengths together exceed
+///   [`DEFAULT_FRAME_LIMIT`].
+/// - [`ProtocolError::Json`] — the frame's JSON is not valid protocol JSON.
+/// - [`ProtocolError::UnexpectedBytes`] — the message has no field for the
+///   frame's bytes.
+pub fn read_frame<T: DeserializeOwned + FrameBytes>(
+    reader: &mut impl Read,
+) -> Result<Option<T>, ProtocolError> {
+    let Some(start) = read_start(reader)? else {
+        return Ok(None);
+    };
+    let lengths = FrameLengths::decode(start, DEFAULT_FRAME_LIMIT)?;
+
+    let mut json = vec![0_u8; lengths.json];
+    reader.read_exact(&mut json)?;
+
+    let mut bytes = vec![0_u8; lengths.bytes];
+    reader.read_exact(&mut bytes)?;
+
+    decode_frame(&json, bytes).map(Some)
+}
+
+/// Reads the `N` bytes a message starts with, or `None` when the stream ended
+/// before the first of them.
+fn read_start<const N: usize>(reader: &mut impl Read) -> Result<Option<[u8; N]>, ProtocolError> {
+    let mut start = [0_u8; N];
+
+    if reader.read(&mut start[..1])? == 0 {
+        return Ok(None);
+    }
+    reader.read_exact(&mut start[1..])?;
+
+    Ok(Some(start))
 }
 
 #[derive(Deserialize)]
@@ -1611,8 +1753,8 @@ struct ProtocolHeader {
     protocol: u32,
 }
 
-/// Decodes a handshake frame after checking its `protocol` field equals
-/// [`PROTOCOL_VERSION`].
+/// Decodes the JSON of a handshake message after checking its `protocol` field
+/// equals [`PROTOCOL_VERSION`].
 ///
 /// Checking `protocol` before deserializing `T` ensures a peer from another
 /// protocol version fails with [`ProtocolError::Version`] even when required
@@ -1620,94 +1762,37 @@ struct ProtocolHeader {
 ///
 /// # Errors
 ///
-/// - [`ProtocolError::Json`] — `bytes` is not valid JSON or lacks a numeric
+/// - [`ProtocolError::Json`] — `json` is not valid JSON or lacks a numeric
 ///   `protocol` field.
 /// - [`ProtocolError::Version`] — `protocol` does not equal
 ///   [`PROTOCOL_VERSION`].
-pub fn decode_versioned_frame<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ProtocolError> {
-    let header: ProtocolHeader = serde_json::from_slice(bytes)?;
+pub fn decode_versioned_frame<T: DeserializeOwned>(json: &[u8]) -> Result<T, ProtocolError> {
+    let header: ProtocolHeader = serde_json::from_slice(json)?;
     if header.protocol != PROTOCOL_VERSION {
         return Err(ProtocolError::Version {
             expected: PROTOCOL_VERSION,
             actual: header.protocol,
         });
     }
-    Ok(serde_json::from_slice(bytes)?)
+    Ok(serde_json::from_slice(json)?)
 }
 
-/// Reads one length-prefixed JSON handshake frame bounded by `limit`, checking
-/// `protocol` before decoding `T`. Returns `None` only on clean EOF.
+/// Writes one handshake message in the layout every protocol version reads: a
+/// 4-byte length, then JSON.
 ///
 /// # Errors
 ///
-/// - [`ProtocolError::Io`] — the stream failed, or ended inside a frame
-///   (`UnexpectedEof`).
-/// - [`ProtocolError::FrameTooLarge`] — the length prefix exceeds `limit`.
-/// - [`ProtocolError::Json`] — the frame bytes are not valid JSON or lack a
-///   numeric `protocol` field.
-/// - [`ProtocolError::Version`] — `protocol` does not equal
-///   [`PROTOCOL_VERSION`].
-pub fn read_versioned_frame_with_limit<T: DeserializeOwned>(
-    reader: &mut impl Read,
-    limit: usize,
-) -> Result<Option<T>, ProtocolError> {
-    let mut length = [0_u8; 4];
-
-    match reader.read(&mut length[..1]) {
-        Ok(0) => return Ok(None),
-        Ok(1) => {}
-        Ok(_) => unreachable!("one-byte buffer cannot accept more than one byte"),
-        Err(error) => return Err(error.into()),
-    }
-
-    reader.read_exact(&mut length[1..])?;
-
-    let length = u32::from_be_bytes(length) as usize;
-
-    if length > limit {
-        return Err(ProtocolError::FrameTooLarge { length, limit });
-    }
-
-    let mut bytes = vec![0_u8; length];
-    reader.read_exact(&mut bytes)?;
-
-    decode_versioned_frame(&bytes).map(Some)
-}
-
-/// Reads one length-prefixed JSON handshake frame bounded by
-/// [`DEFAULT_FRAME_LIMIT`], checking `protocol` before decoding `T`.
-///
-/// # Errors
-///
-/// Same as [`read_versioned_frame_with_limit`].
-pub fn read_versioned_frame<T: DeserializeOwned>(
-    reader: &mut impl Read,
-) -> Result<Option<T>, ProtocolError> {
-    read_versioned_frame_with_limit(reader, DEFAULT_FRAME_LIMIT)
-}
-
-/// Reads one length-prefixed JSON frame, returning `None` only on clean EOF.
-///
-/// # Errors
-///
-/// - [`ProtocolError::Io`] — the stream failed, or ended inside a frame
-///   (`UnexpectedEof`).
-/// - [`ProtocolError::FrameTooLarge`] — the length prefix exceeds
+/// - [`ProtocolError::Json`] — the value failed JSON serialization.
+/// - [`ProtocolError::FrameTooLarge`] — the JSON exceeds
 ///   [`DEFAULT_FRAME_LIMIT`].
-/// - [`ProtocolError::Json`] — the frame bytes are not valid protocol JSON.
-pub fn read_frame<T: DeserializeOwned>(reader: &mut impl Read) -> Result<Option<T>, ProtocolError> {
-    let mut length = [0_u8; 4];
-
-    match reader.read(&mut length[..1]) {
-        Ok(0) => return Ok(None),
-        Ok(1) => {}
-        Ok(_) => unreachable!("one-byte buffer cannot accept more than one byte"),
-        Err(error) => return Err(error.into()),
-    }
-
-    reader.read_exact(&mut length[1..])?;
-
-    let length = u32::from_be_bytes(length) as usize;
+/// - [`ProtocolError::Io`] — writing or flushing the stream failed.
+pub fn write_versioned_frame<T: Serialize>(
+    writer: &mut impl Write,
+    value: &T,
+) -> Result<(), ProtocolError> {
+    let mut message = vec![0_u8; 4];
+    serde_json::to_writer(&mut message, value)?;
+    let length = message.len() - 4;
 
     if length > DEFAULT_FRAME_LIMIT {
         return Err(ProtocolError::FrameTooLarge {
@@ -1716,10 +1801,45 @@ pub fn read_frame<T: DeserializeOwned>(reader: &mut impl Read) -> Result<Option<
         });
     }
 
-    let mut bytes = vec![0_u8; length];
-    reader.read_exact(&mut bytes)?;
+    message[..4].copy_from_slice(&(length as u32).to_be_bytes());
+    writer.write_all(&message)?;
+    writer.flush()?;
 
-    Ok(Some(serde_json::from_slice(&bytes)?))
+    Ok(())
+}
+
+/// Reads one handshake message bounded by [`DEFAULT_FRAME_LIMIT`], checking
+/// `protocol` before decoding `T`. Returns `None` only on clean EOF.
+///
+/// # Errors
+///
+/// - [`ProtocolError::Io`] — the stream failed, or ended inside a message
+///   (`UnexpectedEof`).
+/// - [`ProtocolError::FrameTooLarge`] — the length exceeds
+///   [`DEFAULT_FRAME_LIMIT`].
+/// - [`ProtocolError::Json`] — the message is not valid JSON or lacks a
+///   numeric `protocol` field.
+/// - [`ProtocolError::Version`] — `protocol` does not equal
+///   [`PROTOCOL_VERSION`].
+pub fn read_versioned_frame<T: DeserializeOwned>(
+    reader: &mut impl Read,
+) -> Result<Option<T>, ProtocolError> {
+    let Some(start) = read_start(reader)? else {
+        return Ok(None);
+    };
+    let length = u32::from_be_bytes(start) as usize;
+
+    if length > DEFAULT_FRAME_LIMIT {
+        return Err(ProtocolError::FrameTooLarge {
+            length,
+            limit: DEFAULT_FRAME_LIMIT,
+        });
+    }
+
+    let mut json = vec![0_u8; length];
+    reader.read_exact(&mut json)?;
+
+    decode_versioned_frame(&json).map(Some)
 }
 
 #[cfg(test)]
@@ -1988,10 +2108,27 @@ mod trace_frame_tests {
 mod tests {
     use super::*;
 
-    #[derive(Serialize)]
-    struct BytePayload {
-        bytes: Vec<u8>,
-        headers: Vec<(String, Vec<u8>)>,
+    fn identity() -> WorkerIdentity {
+        WorkerIdentity::new(
+            2,
+            NonZeroU64::new(5).expect("generation"),
+            NonZeroU32::new(77).expect("pid"),
+        )
+    }
+
+    fn body(bytes: &[u8]) -> WorkerResponseFrame {
+        WorkerResponseFrame::Body {
+            request_id: 9,
+            identity: identity(),
+            bytes: bytes.to_vec(),
+        }
+    }
+
+    fn written<T: Serialize + FrameBytes>(frame: &T) -> Vec<u8> {
+        let mut wire = Vec::new();
+        write_frame(&mut wire, frame).expect("write frame");
+
+        wire
     }
 
     #[test]
@@ -2163,19 +2300,108 @@ mod tests {
     }
 
     #[test]
-    fn an_encoded_frame_is_bounded_by_the_limit_it_is_given() {
+    fn the_limit_counts_the_json_and_the_bytes() {
         let value = serde_json::json!({"kind": "flush"});
-        let length = serde_json::to_vec(&value).expect("encode").len();
+        let length = 16 + 7;
 
         assert_eq!(
-            encode_frame_with_limit(&value, length).expect("at the limit"),
-            serde_json::to_vec(&value).expect("encode")
+            encode_frame_start(&value, 7, length).expect("at the limit"),
+            [&[0, 0, 0, 16, 0, 0, 0, 7], &br#"{"kind":"flush"}"#[..]].concat()
         );
         assert!(matches!(
-            encode_frame_with_limit(&value, length - 1),
-            Err(ProtocolError::FrameTooLarge { length: actual, limit })
-                if actual == length && limit == length - 1
+            encode_frame_start(&value, 7, length - 1),
+            Err(ProtocolError::FrameTooLarge {
+                length: 23,
+                limit: 22
+            })
         ));
+        assert_eq!(
+            FrameLengths::decode([0, 0, 0, 16, 0, 0, 0, 7], length).expect("at the limit"),
+            FrameLengths { json: 16, bytes: 7 }
+        );
+        assert!(matches!(
+            FrameLengths::decode([0, 0, 0, 16, 0, 0, 0, 7], length - 1),
+            Err(ProtocolError::FrameTooLarge {
+                length: 23,
+                limit: 22
+            })
+        ));
+    }
+
+    /// The longest request envelope counts against the limit, so a request the
+    /// check accepts always fits its frame.
+    #[test]
+    fn a_request_is_measured_with_its_body_and_the_longest_envelope() {
+        struct Upload(Vec<u8>);
+
+        impl Serialize for Upload {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str("upload")
+            }
+        }
+
+        impl FrameBytes for Upload {
+            fn bytes(&self) -> &[u8] {
+                &self.0
+            }
+        }
+
+        let upload = Upload(vec![u8::MAX; 1_000]);
+        let envelope = serde_json::to_vec(&WorkerInputFrame::request(
+            u64::MAX,
+            WorkerIdentity::new(u32::MAX, NonZeroU64::MAX, NonZeroU32::MAX),
+            Some(Duration::from_nanos(u64::MAX)),
+            &upload,
+        ))
+        .expect("encode request")
+        .len();
+
+        assert!(ensure_worker_request_size_with_limit(&upload, envelope + 1_000).is_ok());
+        assert!(matches!(
+            ensure_worker_request_size_with_limit(&upload, envelope + 999),
+            Err(ProtocolError::FrameTooLarge { length, .. }) if length == envelope + 1_000
+        ));
+    }
+
+    /// Protocol 11 reads and writes every message this way: one length, then
+    /// JSON.
+    #[test]
+    fn a_peer_on_version_11_and_this_one_read_each_others_version() {
+        for (name, json) in [
+            (
+                "worker init",
+                r#"{"protocol":11,"slot_id":0,"generation":1,"payload":null}"#,
+            ),
+            ("template init", r#"{"protocol":11,"payload":null}"#),
+            (
+                "worker ready",
+                r#"{"protocol":11,"identity":{"slot_id":0,"generation":1,"pid":7}}"#,
+            ),
+            (
+                "template ready",
+                r#"{"kind":"ready","protocol":11,"pid":7}"#,
+            ),
+        ] {
+            let message = [&(json.len() as u32).to_be_bytes()[..], json.as_bytes()].concat();
+
+            assert!(
+                matches!(
+                    read_versioned_frame::<serde_json::Value>(&mut message.as_slice()),
+                    Err(ProtocolError::Version {
+                        expected: 12,
+                        actual: 11
+                    })
+                ),
+                "{name}"
+            );
+        }
+
+        let mut message = Vec::new();
+        write_versioned_frame(&mut message, &TemplateInit::new("app")).expect("write init");
+        let (length, json) = message.split_first_chunk().expect("a length");
+
+        assert_eq!(u32::from_be_bytes(*length) as usize, json.len());
+        assert_eq!(json, br#"{"protocol":12,"payload":"app"}"#);
     }
 
     #[test]
@@ -2183,9 +2409,10 @@ mod tests {
         for fingerprint in ["", "host-control@1;metrics@0.3.1"] {
             let mut bytes = Vec::new();
 
-            write_frame(&mut bytes, &ready(PROTOCOL_VERSION, fingerprint)).expect("write ready");
+            write_versioned_frame(&mut bytes, &ready(PROTOCOL_VERSION, fingerprint))
+                .expect("write ready");
 
-            let decoded = read_frame::<WorkerReady>(&mut bytes.as_slice())
+            let decoded = read_versioned_frame::<WorkerReady>(&mut bytes.as_slice())
                 .expect("read ready")
                 .expect("ready frame");
 
@@ -2212,11 +2439,7 @@ mod tests {
     fn a_host_request_frame_has_a_fixed_wire_shape() {
         let frame = WorkerResponseFrame::HostRequest {
             request_id: 9,
-            identity: WorkerIdentity::new(
-                2,
-                NonZeroU64::new(5).expect("generation"),
-                NonZeroU32::new(77).expect("pid"),
-            ),
+            identity: identity(),
             call_id: 41,
             request: HostRequestKind::RecycleWorker,
         };
@@ -2255,11 +2478,7 @@ mod tests {
 
     #[test]
     fn a_host_reply_frame_has_a_fixed_wire_shape() {
-        let identity = WorkerIdentity::new(
-            2,
-            NonZeroU64::new(5).expect("generation"),
-            NonZeroU32::new(77).expect("pid"),
-        );
+        let identity = identity();
         let frame = WorkerInputFrame::<String>::host_reply(
             9,
             identity,
@@ -2286,11 +2505,7 @@ mod tests {
 
     #[test]
     fn input_frame_kinds_are_the_wire_tags() {
-        let identity = WorkerIdentity::new(
-            2,
-            NonZeroU64::new(5).expect("generation"),
-            NonZeroU32::new(77).expect("pid"),
-        );
+        let identity = identity();
         let frames = [
             WorkerInputFrame::request(9, identity, None, String::new()),
             WorkerInputFrame::ConfigureTrace {
@@ -2335,11 +2550,7 @@ mod tests {
     fn frames_round_trip_without_losing_identity() {
         let frame = WorkerResponseFrame::ResponseEnd {
             request_id: 9,
-            identity: WorkerIdentity::new(
-                2,
-                NonZeroU64::new(5).expect("generation"),
-                NonZeroU32::new(77).expect("pid"),
-            ),
+            identity: identity(),
         };
         let mut bytes = Vec::new();
 
@@ -2356,11 +2567,7 @@ mod tests {
 
     #[test]
     fn input_frames_distinguish_requests_from_controls() {
-        let identity = WorkerIdentity::new(
-            2,
-            NonZeroU64::new(5).expect("generation"),
-            NonZeroU32::new(77).expect("pid"),
-        );
+        let identity = identity();
         let request = WorkerInputFrame::request(
             9,
             identity,
@@ -2420,11 +2627,7 @@ mod tests {
         };
         let frame = WorkerResponseFrame::RequestDone {
             request_id: 9,
-            identity: WorkerIdentity::new(
-                2,
-                NonZeroU64::new(5).expect("generation"),
-                NonZeroU32::new(77).expect("pid"),
-            ),
+            identity: identity(),
             report: report.clone(),
         };
         let mut bytes = Vec::new();
@@ -2444,86 +2647,153 @@ mod tests {
     }
 
     #[test]
-    fn clean_eof_is_not_a_frame() {
-        let mut bytes = [].as_slice();
+    fn a_stream_that_ends_between_messages_has_no_more() {
+        assert!(matches!(
+            read_frame::<WorkerResponseFrame>(&mut [].as_slice()),
+            Ok(None)
+        ));
+        assert!(matches!(
+            read_versioned_frame::<WorkerReady>(&mut [].as_slice()),
+            Ok(None)
+        ));
+    }
 
-        assert!(
-            read_frame::<WorkerReady>(&mut bytes)
-                .expect("clean eof")
-                .is_none()
+    #[test]
+    fn a_frame_sends_its_bytes_after_its_json() {
+        let bytes: Vec<u8> = (0..=u8::MAX).collect();
+        let json =
+            br#"{"kind":"body","request_id":9,"identity":{"slot_id":2,"generation":5,"pid":77}}"#;
+        let wire = written(&body(&bytes));
+
+        assert_eq!(
+            wire,
+            [&[0, 0, 0, 79, 0, 0, 1, 0], &json[..], &bytes[..]].concat()
+        );
+        assert!(matches!(
+            read_frame::<WorkerResponseFrame>(&mut wire.as_slice()).expect("read body"),
+            Some(WorkerResponseFrame::Body { bytes: read, .. }) if read == bytes
+        ));
+    }
+
+    #[test]
+    fn a_frame_without_bytes_has_a_second_length_of_zero() {
+        let json =
+            br#"{"kind":"flush","request_id":9,"identity":{"slot_id":2,"generation":5,"pid":77}}"#;
+
+        assert_eq!(
+            written(&WorkerResponseFrame::Flush {
+                request_id: 9,
+                identity: identity(),
+            }),
+            [&[0, 0, 0, 80, 0, 0, 0, 0], &json[..]].concat()
         );
     }
 
     #[test]
-    fn truncated_prefix_and_body_are_protocol_errors() {
-        let mut prefix = [0_u8, 0].as_slice();
-        let mut body = [0_u8, 0, 0, 4, b'{'].as_slice();
-
-        assert!(matches!(
-            read_frame::<WorkerReady>(&mut prefix),
-            Err(ProtocolError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof
-        ));
-        assert!(matches!(
-            read_frame::<WorkerReady>(&mut body),
-            Err(ProtocolError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof
-        ));
-    }
-
-    #[test]
-    fn request_size_gate_counts_json_byte_expansion_and_maximum_envelope() {
-        let payload = BytePayload {
-            bytes: vec![u8::MAX; 8],
+    fn a_header_value_stays_readable_and_keeps_every_byte() {
+        let every_byte: Vec<u8> = (0..=u8::MAX).collect();
+        let head = WorkerResponseFrame::Head {
+            request_id: 9,
+            identity: identity(),
+            status: 200,
             headers: vec![
-                ("x-repeat".to_string(), vec![u8::MAX; 4]),
-                ("x-repeat".to_string(), vec![u8::MAX; 4]),
+                ("content-type".to_string(), b"text/html".to_vec()),
+                ("x-name".to_string(), b"caf\xe9".to_vec()),
+                ("x-bytes".to_string(), every_byte.clone()),
             ],
         };
-        let request = WorkerInputFrame::request(
-            1,
-            WorkerIdentity::new(
-                1,
-                NonZeroU64::new(1).expect("generation"),
-                NonZeroU32::new(1).expect("pid"),
-            ),
-            Some(Duration::from_secs(1)),
-            &payload,
-        );
-        let actual = serde_json::to_vec(&request).expect("encoded request").len();
-        let mut maximum = EncodedLength(0);
-        serde_json::to_writer(
-            &mut maximum,
-            &WorkerInputFrame::request(
-                u64::MAX,
-                WorkerIdentity::new(u32::MAX, NonZeroU64::MAX, NonZeroU32::MAX),
-                Some(Duration::from_nanos(u64::MAX)),
-                &payload,
-            ),
-        )
-        .expect("count maximum request");
+        let json = serde_json::to_value(&head).expect("encode head");
 
-        assert!(maximum.0 > actual);
-        assert!(ensure_worker_request_size_with_limit(&payload, maximum.0).is_ok());
+        assert_eq!(
+            json["headers"][0],
+            serde_json::json!(["content-type", "text/html"])
+        );
+        assert_eq!(
+            json["headers"][1],
+            serde_json::json!(["x-name", "caf\u{e9}"])
+        );
         assert!(matches!(
-            ensure_worker_request_size_with_limit(&payload, maximum.0 - 1),
-            Err(ProtocolError::FrameTooLarge { length, limit })
-                if length == maximum.0 && limit == maximum.0 - 1
+            read_frame(&mut written(&head).as_slice()).expect("read head"),
+            Some(WorkerResponseFrame::Head { headers, .. })
+                if headers[1].1 == b"caf\xe9" && headers[2].1 == every_byte
         ));
-        assert!(maximum.0 >= 32 + actual);
+
+        let mut json = json;
+        json["headers"][1][1] = serde_json::json!("caf\u{101}");
+        let error = serde_json::from_value::<WorkerResponseFrame>(json)
+            .expect_err("a character no byte stands for");
+        assert_eq!(
+            error.to_string(),
+            "a header value has a character over U+00FF"
+        );
     }
 
     #[test]
-    fn borrowed_body_preflight_finds_exact_worst_case_boundary() {
-        let identity = WorkerIdentity::new(u32::MAX, NonZeroU64::MAX, NonZeroU32::MAX);
-        let limit = 256;
-        let capacity =
-            worker_body_frame_chunk_capacity_with_limit(9, identity, limit).expect("body capacity");
-        let mut body = vec![u8::MAX; capacity];
+    fn a_frame_that_ends_early_is_an_error_at_every_byte() {
+        let wire = written(&body(b"payload"));
 
-        assert!(ensure_worker_body_frame_size_with_limit(9, identity, &body, limit).is_ok());
-        body.push(u8::MAX);
-        assert!(matches!(
-            ensure_worker_body_frame_size_with_limit(9, identity, &body, limit),
-            Err(ProtocolError::FrameTooLarge { length, limit: 256 }) if length > 256
-        ));
+        for cut in 1..wire.len() {
+            assert!(
+                matches!(
+                    read_frame::<WorkerResponseFrame>(&mut &wire[..cut]),
+                    Err(ProtocolError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof
+                ),
+                "after {cut} bytes"
+            );
+        }
+    }
+
+    /// A length over the limit has nothing after it here, so reading on would
+    /// report the end of the stream instead of the limit.
+    #[test]
+    fn a_broken_frame_is_refused() {
+        let limit = DEFAULT_FRAME_LIMIT as u32;
+        let flush =
+            br#"{"kind":"flush","request_id":9,"identity":{"slot_id":2,"generation":5,"pid":77}}"#;
+        let size = flush.len() as u32;
+        let over_limit = "exceeds limit 135266304";
+        let cases = [
+            ("JSON over the limit", limit + 1, 0, &b""[..], over_limit),
+            ("bytes over the limit", 0, limit + 1, b"", over_limit),
+            ("both over the limit together", limit, 1, b"", over_limit),
+            ("the largest lengths", u32::MAX, u32::MAX, b"", over_limit),
+            ("no JSON", 0, 0, b"", "EOF while parsing a value"),
+            ("only bytes", 0, 3, b"abc", "EOF while parsing a value"),
+            (
+                "JSON cut short",
+                size - 1,
+                1,
+                flush,
+                "EOF while parsing an object",
+            ),
+            (
+                "JSON that is not JSON",
+                3,
+                0,
+                b"\xff\x00\xff",
+                "expected value",
+            ),
+            (
+                "bytes counted as JSON",
+                size + 3,
+                0,
+                &[&flush[..], b"abc"].concat(),
+                "trailing characters",
+            ),
+            (
+                "bytes the frame has no place for",
+                size,
+                3,
+                &[&flush[..], b"abc"].concat(),
+                "3 bytes after its JSON",
+            ),
+        ];
+
+        for (name, json, bytes, rest, message) in cases {
+            let wire = [&json.to_be_bytes()[..], &bytes.to_be_bytes(), rest].concat();
+            let error = read_frame::<WorkerResponseFrame>(&mut wire.as_slice()).expect_err(name);
+
+            assert!(error.to_string().contains(message), "{name}: {error}");
+        }
     }
 }

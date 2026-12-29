@@ -30,12 +30,12 @@ use tokio::time::Instant;
 
 use crate::process::inheritance::ChildDescriptors;
 use crate::runtime::{
-    EXIT_STATUS_WAIT, RuntimeError, WorkerCommand, decode_frame, encode_frame, exit_fields,
-    exited_before_ready, read_frame_bytes, write_frame_async,
+    EXIT_STATUS_WAIT, FrameParts, PartialFrame, RuntimeError, WorkerCommand, exit_fields,
+    exited_before_ready, read_versioned_json, write_versioned_frame,
 };
 use ripht_php_protocol::{
-    FORK_DESCRIPTORS, ProtocolError, TemplateCommand, TemplateEvent, TemplateInit,
-    WORKER_TEMPLATE_ENV,
+    DEFAULT_FRAME_LIMIT, FORK_DESCRIPTORS, ProtocolError, TemplateCommand, TemplateEvent,
+    TemplateInit, WORKER_TEMPLATE_ENV, encode_frame_start,
 };
 
 /// How long a template may leave a fork or a kill unanswered while it sends
@@ -236,8 +236,8 @@ impl TemplateProcess {
         let (mut events, mut writer) = tokio::net::UnixStream::from_std(host)?.into_split();
 
         let answer = async {
-            write_frame_async(&mut writer, &TemplateInit::new(payload)).await?;
-            read_frame_bytes(&mut events).await
+            write_versioned_frame(&mut writer, &TemplateInit::new(payload)).await?;
+            read_versioned_json(&mut events).await
         };
         let answer = match answer.await {
             Ok(answer) => answer,
@@ -464,9 +464,8 @@ async fn send_command(
     command: &TemplateCommand,
     descriptors: &[OwnedFd],
 ) -> Result<(), RuntimeError> {
-    let body = encode_frame(command)?;
-    let mut frame = (body.len() as u32).to_be_bytes().to_vec();
-    frame.extend_from_slice(&body);
+    let frame = encode_frame_start(command, 0, DEFAULT_FRAME_LIMIT)
+        .map_err(RuntimeError::from_wire_protocol)?;
 
     let mut sent = 0;
     if !descriptors.is_empty() {
@@ -550,14 +549,15 @@ async fn read_events(
     let mut hangs = false;
 
     loop {
-        let bytes = tokio::select! {
+        let mut frame = PartialFrame::default();
+        let parts = tokio::select! {
             () = hung.notified() => {
                 hangs = true;
                 break;
             }
-            bytes = read_frame_bytes(&mut events) => bytes,
+            parts = frame.read(&mut events) => parts,
         };
-        let Ok(event) = bytes.and_then(|bytes| decode_frame::<TemplateEvent>(&bytes)) else {
+        let Ok(event) = parts.and_then(FrameParts::decode::<TemplateEvent>) else {
             break;
         };
         lock(&state).last_event = Instant::now();

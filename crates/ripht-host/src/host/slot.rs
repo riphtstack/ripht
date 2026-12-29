@@ -26,7 +26,7 @@ use crate::runtime::{
 };
 #[cfg(windows)]
 use ripht_php_protocol::WORKER_ROLL_ENV;
-use ripht_php_protocol::WorkerIdentity;
+use ripht_php_protocol::{FrameBytes, WorkerIdentity};
 
 // Retry cadence for the three externally-paced operations: reaping the child
 // of a failed spawn, reaping a child that has not exited yet, and re-sending
@@ -219,7 +219,7 @@ pub(super) async fn run_slot<I, P>(
 ) -> SlotExit
 where
     I: Clone + Serialize + Send + Sync + 'static,
-    P: Serialize + Send + Sync + 'static,
+    P: Serialize + FrameBytes + Send + Sync + 'static,
 {
     let mut child = owner.lock().await;
     let actor = SlotActor {
@@ -250,7 +250,7 @@ where
 impl<I, P> SlotActor<I, P>
 where
     I: Clone + Serialize + Send + Sync + 'static,
-    P: Serialize + Send + Sync + 'static,
+    P: Serialize + FrameBytes + Send + Sync + 'static,
 {
     async fn run(mut self, child: &mut Option<OwnedChild>) {
         loop {
@@ -482,8 +482,8 @@ where
                     .as_ref()
                     .map(|configuration| configuration.revision);
                 if let Some(configuration) = trace_configuration {
-                    let bytes = match configuration.encoded_for(identity) {
-                        Ok(bytes) => bytes,
+                    let frame = match configuration.encoded_for(identity) {
+                        Ok(frame) => frame,
                         Err(error) => {
                             return self
                                 .fail_configured_spawn(intent, spawned, error, child)
@@ -492,7 +492,7 @@ where
                     };
                     if let Err(error) = tokio::time::timeout(
                         TRACE_CONFIGURATION_TIMEOUT,
-                        spawned.configure_trace(configuration.revision, bytes),
+                        spawned.configure_trace(configuration.revision, frame),
                     )
                     .await
                     .unwrap_or_else(|_| {

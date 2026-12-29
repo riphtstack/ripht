@@ -384,7 +384,7 @@ mod tests {
     use std::thread::{self, JoinHandle};
 
     use ripht_php_protocol::{
-        HostRefusal, WorkerControlAction, WorkerExecutionReport, WorkerInputFrame,
+        FrameBytes, HostRefusal, WorkerControlAction, WorkerExecutionReport, WorkerInputFrame,
         WorkerResponseFrame, read_frame, write_frame,
     };
     use serde::{Deserialize, Deserializer};
@@ -792,6 +792,8 @@ mod tests {
     /// A payload type whose decoder panics, standing in for any way the reader
     /// thread can die without reaching its own error path.
     struct Trigger;
+
+    impl FrameBytes for Trigger {}
 
     impl<'de> Deserialize<'de> for Trigger {
         fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
