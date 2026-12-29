@@ -159,8 +159,8 @@ impl std::error::Error for RollError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::NotRunning => None,
-            Self::PublicRoot(source) => Some(&**source),
-            Self::ReplacementFailed { source, .. } | Self::Runtime(source) => Some(source),
+            Self::PublicRoot(source) => source.source(),
+            Self::ReplacementFailed { source, .. } | Self::Runtime(source) => source.source(),
         }
     }
 }

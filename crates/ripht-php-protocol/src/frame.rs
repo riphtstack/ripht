@@ -1577,8 +1577,8 @@ impl fmt::Display for ProtocolError {
 impl std::error::Error for ProtocolError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io(error) => Some(error),
-            Self::Json(error) => Some(error),
+            Self::Io(error) => error.source(),
+            Self::Json(error) => error.source(),
             _ => None,
         }
     }
@@ -2115,6 +2115,26 @@ mod tests {
             NonZeroU64::new(5).expect("generation"),
             NonZeroU32::new(77).expect("pid"),
         )
+    }
+
+    #[test]
+    fn a_cause_is_in_the_text_and_not_the_source() {
+        let json = || serde_json::from_str::<u32>("{").expect_err("incomplete JSON");
+        let errors = [
+            (
+                ProtocolError::Io(io::Error::other("the pipe broke")),
+                "the pipe broke".to_owned(),
+            ),
+            (ProtocolError::Json(json()), json().to_string()),
+        ];
+
+        for (error, cause) in errors {
+            assert!(
+                error.to_string().ends_with(&format!(": {cause}")),
+                "{error}"
+            );
+            assert!(std::error::Error::source(&error).is_none(), "{error}");
+        }
     }
 
     fn body(bytes: &[u8]) -> WorkerResponseFrame {

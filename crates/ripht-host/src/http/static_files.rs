@@ -31,8 +31,8 @@ impl fmt::Display for StaticFileError {
 impl std::error::Error for StaticFileError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Open(error) | Self::Metadata(error) | Self::Seek(error) => Some(error),
-            Self::OpenTask(error) => Some(error),
+            Self::Open(error) | Self::Metadata(error) | Self::Seek(error) => error.source(),
+            Self::OpenTask(error) => error.source(),
             Self::NotAFile => None,
         }
     }

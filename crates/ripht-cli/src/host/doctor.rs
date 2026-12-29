@@ -588,33 +588,7 @@ struct ProbeOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ripht::advanced::runtime::RuntimeError;
     use ripht::advanced::serve::{ServeRequest, ServeResolver};
-
-    #[derive(Debug)]
-    struct Wrapped(RuntimeError);
-
-    impl std::fmt::Display for Wrapped {
-        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("worker startup failed")
-        }
-    }
-
-    impl Error for Wrapped {
-        fn source(&self) -> Option<&(dyn Error + 'static)> {
-            Some(&self.0)
-        }
-    }
-
-    #[test]
-    fn only_a_startup_timeout_in_the_chain_is_reported_as_one() {
-        assert!(super::super::is_startup_timeout(&Wrapped(
-            RuntimeError::StartupTimeout
-        )));
-        assert!(!super::super::is_startup_timeout(&Wrapped(
-            RuntimeError::UnexpectedEof
-        )));
-    }
 
     #[test]
     fn a_served_application_plan_is_never_a_development_server_plan() {

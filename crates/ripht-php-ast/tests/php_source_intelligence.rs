@@ -636,5 +636,4 @@ fn file_read_errors_preserve_the_path_and_operating_system_source() {
         }
         other => panic!("unexpected source error: {other}"),
     }
-    assert!(std::error::Error::source(&error).is_some());
 }

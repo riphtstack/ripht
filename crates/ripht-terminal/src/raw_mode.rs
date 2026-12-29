@@ -99,7 +99,7 @@ impl fmt::Display for TerminalControlError {
 impl std::error::Error for TerminalControlError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Backend(error) => Some(error),
+            Self::Backend(error) => error.source(),
             _ => None,
         }
     }
