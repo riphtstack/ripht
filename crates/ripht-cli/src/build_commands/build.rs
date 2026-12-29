@@ -146,11 +146,7 @@ impl Session {
             | PhpSelection::GlobalDefault(lease) => lease.worker(),
         };
 
-        let home = ripht_home()
-            .and_then(|home| {
-                home.ok_or_else(|| io::Error::other("Set RIPHT_HOME to a writable directory."))
-            })
-            .map_err(|error| inputs(home_problem(&error)))?;
+        let home = ripht_home().map_err(|error| inputs(home_problem(&error)))?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -732,6 +728,7 @@ mod tests {
     use ripht_runtime_manifest::{PHP_VERSION_HEADER, REQUIRED_PHP_HEADERS};
 
     use super::*;
+    use crate::waiting::STORE_LOCK;
 
     const STORE: &str = "RIPHT_TEST_STORE";
     const SCRATCH: &str = "RIPHT_TEST_SCRATCH";
@@ -759,7 +756,7 @@ mod tests {
 
     /// The store's lock, held as another command holds it.
     fn lock(store: &BuildStore<Validator>) -> File {
-        let lock = File::open(store.root().join(".publication.lock")).unwrap();
+        let lock = File::open(store.root().join(STORE_LOCK)).unwrap();
         lock.lock().unwrap();
         lock
     }

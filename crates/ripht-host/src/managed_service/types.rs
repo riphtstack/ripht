@@ -352,8 +352,8 @@ impl fmt::Display for LaunchError {
 impl std::error::Error for LaunchError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::ChildEvents(error) => Some(error),
-            Self::Process(error) => Some(error),
+            Self::ChildEvents(error) => error.source(),
+            Self::Process(error) => error.source(),
             Self::RuntimeStopped => None,
         }
     }

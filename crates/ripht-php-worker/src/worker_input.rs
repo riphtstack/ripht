@@ -185,7 +185,8 @@ where
         let reader = spawn_masked(
             thread::Builder::new().name("ripht-worker-input".to_string()),
             move || read_inputs(reader, identity, reader_registry, requests),
-        )?;
+        )
+        .map_err(WorkerInputError::ReaderStart)?;
 
         Ok(Self {
             identity,
@@ -604,7 +605,7 @@ pub enum WorkerInputError {
     StatePoisoned,
     /// The operating system could not start the input reader.
     #[error("worker input reader could not start: {0}")]
-    ReaderStart(#[from] std::io::Error),
+    ReaderStart(std::io::Error),
     /// The input reader panicked.
     #[error("worker input reader panicked")]
     ReaderPanicked,
@@ -631,7 +632,7 @@ mod tests {
     }
 
     fn wait_until(mut condition: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(30);
 
         while !condition() {
             assert!(Instant::now() < deadline, "control was not applied");

@@ -9,7 +9,6 @@ mod support;
 use std::error::Error;
 use std::ffi::c_void;
 use std::fs;
-use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
 use std::num::{NonZeroU32, NonZeroUsize};
@@ -22,7 +21,8 @@ use ripht::advanced::execution::native::{self, ArgInfo, Function, NativeType, Re
 use ripht::advanced::extension::{Router, routing};
 use ripht::advanced::serve::PhpBuildServer;
 use ripht::advanced::serve::{
-    DevelopmentServer, HostRouterConfig, MountPrefix, PoolConfig, RouteMountError, WorkerCount,
+    DevelopmentServer, HostRouterConfig, HostServeError, MountPrefix, PoolConfig, RouteMountError,
+    WorkerCount,
 };
 use ripht::app::RuntimeIdentity;
 use ripht::command::CommandStartup;
@@ -31,10 +31,9 @@ use ripht::extension::{
     ExtensionSet, ExtensionVersion, RegisteredExtensions,
 };
 use ripht::{App, PhpBuild, ServeError, ServeErrorKind};
-use ripht_host::ServeError as HostServeError;
 use tempfile::TempDir;
 
-use support::serve_fixture::{PHP_VERSION, request, stop, write_php_build};
+use support::serve_fixture::{PHP_VERSION, request, stop, within, write_php_build};
 
 const ONE: ExtensionVersion = ExtensionVersion::new(1, 0, 0);
 
@@ -428,12 +427,11 @@ async fn refuses_overlapping_mounts_before_the_listener_binds(
     );
     assert!(
         matches!(
-            source_of::<RouteMountError>(&error),
-            Some(RouteMountError::Overlap { first, second, .. })
+            host_error(&error),
+            Some(HostServeError::RouteMount(RouteMountError::Overlap { first, second, .. }))
                 if first.as_str() == "/api" && second.as_str() == "/api/v1"
         ),
-        "{:?}",
-        source_of::<RouteMountError>(&error)
+        "{error:?}"
     );
 
     Ok(())
@@ -457,12 +455,11 @@ async fn refuses_a_mount_on_the_status_path_before_the_listener_binds(
     assert_eq!(error.kind(), ServeErrorKind::Extensions, "{error}");
     assert!(
         matches!(
-            source_of::<RouteMountError>(&error),
-            Some(RouteMountError::StatusPath { prefix, status_path, .. })
+            host_error(&error),
+            Some(HostServeError::RouteMount(RouteMountError::StatusPath { prefix, status_path, .. }))
                 if prefix.as_str() == "/_ripht" && status_path == "/_ripht/status"
         ),
-        "{:?}",
-        source_of::<RouteMountError>(&error)
+        "{error:?}"
     );
 
     Ok(())
@@ -472,9 +469,8 @@ async fn refuses_a_mount_on_the_status_path_before_the_listener_binds(
 /// address fail at the bind, so the probe does distinguish a refusal that
 /// happens before the bind from one that happens at it.
 ///
-/// The failure must be the host's `Bind` error for the occupied address. A
-/// failure of another kind, or one that carries a `RouteMountError`, would mean
-/// the control does not reach the bind.
+/// The failure must be the host's `Bind` error for the occupied address. Any
+/// other error would mean the control does not reach the bind.
 async fn reports_an_occupied_port_as_a_host_failure(
     fixture: &Fixture,
 ) -> Result<(), Box<dyn Error>> {
@@ -494,16 +490,10 @@ async fn reports_an_occupied_port_as_a_host_failure(
     );
     assert!(
         matches!(
-            source_of::<HostServeError>(&error),
+            host_error(&error),
             Some(HostServeError::Bind { address, .. }) if *address == occupied
         ),
-        "{:?}",
-        source_of::<HostServeError>(&error)
-    );
-    assert!(
-        source_of::<RouteMountError>(&error).is_none(),
-        "{:?}",
-        source_of::<RouteMountError>(&error)
+        "{error:?}"
     );
 
     Ok(())
@@ -551,19 +541,8 @@ async fn fails_startup_when_a_worker_native_collides_with_a_php_function(
             .contains(r#"starting the PHP engine: native function "strlen""#),
         "{error}"
     );
-    assert!(source_of::<RouteMountError>(&error).is_none());
 
     Ok(())
-}
-
-/// Runs `future` and fails with a timeout error naming `what` after `bound`.
-async fn within<T>(bound: Duration, what: &str, future: impl Future<Output = T>) -> io::Result<T> {
-    tokio::time::timeout(bound, future).await.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!("{what} did not finish within {bound:?}"),
-        )
-    })
 }
 
 /// Starts `builder` and returns the error that `start` reports.
@@ -574,12 +553,9 @@ async fn refused(builder: PhpBuildServer) -> Result<ServeError, Box<dyn Error>> 
     }
 }
 
-/// Finds the first error of type `T` among those `error` was made from.
-fn source_of<T: Error + 'static>(error: &ServeError) -> Option<&T> {
-    let made_from: &(dyn Error + 'static) = error.get_ref()?;
-
-    std::iter::successors(Some(made_from), |&error| error.source())
-        .find_map(|error| error.downcast_ref::<T>())
+/// The host's error that `error` was made from.
+fn host_error(error: &ServeError) -> Option<&HostServeError> {
+    error.get_ref()?.downcast_ref()
 }
 
 fn expect_reply(what: &str, reply: &[u8], body: &str) -> Result<(), Box<dyn Error>> {

@@ -255,7 +255,7 @@ impl fmt::Display for TerminalInputError {
 impl std::error::Error for TerminalInputError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Backend(error) => Some(error),
+            Self::Backend(error) => error.source(),
             _ => None,
         }
     }
@@ -636,7 +636,23 @@ fn ensure_supported_config(config: TerminalInputConfig) -> Result<(), TerminalIn
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error;
+
     use super::*;
+
+    #[test]
+    fn a_backend_error_is_the_text_and_not_the_source() {
+        let refused = || io::Error::other("the console refused the mode");
+        let errors: [Box<dyn Error>; 2] = [
+            TerminalControlError::Backend(refused()).into(),
+            TerminalInputError::Backend(refused()).into(),
+        ];
+
+        for error in errors {
+            assert_eq!(error.to_string(), "the console refused the mode");
+            assert!(error.source().is_none(), "{error}");
+        }
+    }
 
     #[test]
     fn only_the_longest_poll_running_out_polls_again() {

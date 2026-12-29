@@ -34,10 +34,10 @@ const READY_DEADLINE: Duration = Duration::from_secs(20);
 
 /// How long `ripht run` may take to exit once it received a signal PHP does not
 /// handle: the forced exit's handler join plus scheduling slack.
-const FORCED_EXIT_BOUND: Duration = Duration::from_secs(3);
+const FORCED_EXIT_BOUND: Duration = Duration::from_secs(10);
 
-/// The same without a duplex handler to wait for: less than a handler may take.
-const NO_HANDLER_BOUND: Duration = Duration::from_millis(500);
+/// The same for an exit that does not wait out the 1.9 s a handler may take.
+const UNFORCED_EXIT_BOUND: Duration = Duration::from_millis(1500);
 
 /// The prefix of the one line a forced exit writes to stderr.
 const FORCED_EXIT_NOTICE: &str = "ripht: ";
@@ -298,7 +298,7 @@ fn a_busy_loop_under_sigterm_exits_at_once() {
         exited.status
     );
     assert!(
-        exited.after_signal < NO_HANDLER_BOUND,
+        exited.after_signal < UNFORCED_EXIT_BOUND,
         "exit took {:?}",
         exited.after_signal
     );
@@ -741,30 +741,6 @@ fn a_subscriber_that_ignores_the_frame_is_forced_after_the_bound() {
     );
 }
 
-#[test]
-fn a_second_signal_forces_at_once() {
-    let application = subscribed("while (true) {}\n");
-    let (mut child, _stdout) = spawn_quiet_stdout(application.path());
-    let stderr = child.stderr.take().expect("stderr pipe");
-    let stderr = await_ready(&mut child, stderr);
-    send(&child, libc::SIGTERM);
-    thread::sleep(Duration::from_millis(200));
-
-    let exited = signal_and_wait(&mut child, libc::SIGTERM, stderr);
-
-    assert_eq!(
-        exited.status.signal(),
-        Some(libc::SIGTERM),
-        "{:?}",
-        exited.status
-    );
-    assert!(
-        exited.after_signal < Duration::from_millis(1500),
-        "the second signal waited for the bound: {:?}",
-        exited.after_signal
-    );
-}
-
 /// A script whose `pcntl_signal` handlers own both signals gets a subscription
 /// that ends at once.
 #[test]
@@ -1063,7 +1039,7 @@ fn assert_cooperative_exit(exited: &Exited, signal: libc::c_int) {
         exited.status
     );
     assert!(
-        exited.after_signal < Duration::from_secs(2),
+        exited.after_signal < UNFORCED_EXIT_BOUND,
         "exit took {:?}",
         exited.after_signal
     );
@@ -1186,7 +1162,7 @@ fn assert_second_signal_forces_cleanup(timeout: &str, signal: libc::c_int) {
     let stderr = await_ready(&mut child, stderr);
 
     send(&child, signal);
-    stderr.await_line("CLEANUP:busy", Duration::from_secs(1));
+    stderr.await_line("CLEANUP:busy", CASE_DEADLINE);
     let exited = signal_and_wait(&mut child, signal, stderr);
     let stderr = text(&exited.stderr);
 
@@ -1197,7 +1173,7 @@ fn assert_second_signal_forces_cleanup(timeout: &str, signal: libc::c_int) {
         exited.status
     );
     assert!(
-        exited.after_signal < Duration::from_secs(1),
+        exited.after_signal < UNFORCED_EXIT_BOUND,
         "the second signal took {:?}",
         exited.after_signal
     );

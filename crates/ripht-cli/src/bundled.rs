@@ -14,6 +14,7 @@ use ripht::advanced::build::{
     BuildLease, BuildPublicationOutcome, BuildPublicationStoreError, BuildStore, BuildStoreError,
     BuildVerification, BuildVerificationMode,
 };
+use ripht::advanced::execution::php_path;
 use ripht::{Config, PhpBuild, PhpBuildError};
 use ripht_runtime_manifest::{BuildId, BuildName};
 use sha2::{Digest, Sha256};
@@ -227,7 +228,7 @@ pub(crate) fn verify(
                 CliProblemCode::BundledPhpFailed,
                 format!(
                     "Ripht couldn't verify the PHP build at '{}'. {reinstall}",
-                    runtime.display()
+                    php_path(runtime).display()
                 ),
             )
             .debug(error),
@@ -242,7 +243,7 @@ pub(crate) fn verify(
             CliProblemCode::BundledPhpMismatch,
             format!(
                 "The PHP build at '{}' belongs to a different executable. {reinstall}",
-                runtime.display()
+                php_path(runtime).display()
             ),
         )));
     }

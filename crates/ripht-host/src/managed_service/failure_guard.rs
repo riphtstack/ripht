@@ -44,7 +44,7 @@ impl fmt::Display for CleanupError {
 impl std::error::Error for CleanupError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Operation(error) => Some(error.as_ref()),
+            Self::Operation(error) => error.source(),
             _ => None,
         }
     }

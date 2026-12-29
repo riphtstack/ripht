@@ -12,6 +12,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use ripht::Config;
+use ripht::advanced::execution::php_path;
 use ripht::config::ConfigOverrides;
 use ripht_runtime_manifest::cargo_selection::BUILD_ENV;
 use ripht_runtime_manifest::{
@@ -28,6 +30,7 @@ use crate::prefix_store::PrefixStore;
 use crate::problem::{CliProblemCode, CommandName, Problem, ProblemPhase, Source};
 use crate::project::{cargo, project_build, project_file, set_project_build};
 use crate::release::{RELEASE_TAG, Release, ReleaseSettings, RequestedPhp};
+use crate::unusable_build::use_here;
 use crate::waiting::announce_store_wait;
 use crate::{emit_json_response, render_problem, write_stdout};
 
@@ -47,12 +50,8 @@ pub(crate) fn select(
             "Remove --build-store when using --global. Set RIPHT_BUILD_STORE or RIPHT_HOME to an absolute directory to change where Ripht keeps its global builds.",
         )));
     }
-    let (project, store_root) = if args.global {
-        let root = global_build_store_path()
-            .and_then(|store| {
-                store.ok_or_else(|| io::Error::other("Cannot find your home directory."))
-            })
-            .map_err(|error| failed(home_problem(&error)))?;
+    let (config, store_root) = if args.global {
+        let root = global_build_store_path().map_err(|error| failed(home_problem(&error)))?;
         (None, root)
     } else {
         let mut overrides = ConfigOverrides::default();
@@ -60,14 +59,19 @@ pub(crate) fn select(
         let config = resolve_php_config(Path::new("."), config_file, overrides)
             .map_err(|error| failed(settings_problem(error.as_ref())))?;
         let root = build_store_path(&config).map_err(|error| failed(home_problem(&error)))?;
-        (project_file(&config), root)
+        (Some(config), root)
     };
+    let project = config.as_ref().and_then(project_file);
+    if project.is_some() {
+        // The lock on the project's settings is in the home directory.
+        ripht_home().map_err(|error| failed(home_problem(&error)))?;
+    }
     let store = PrefixStore::open(&store_root, ensure_linkable).map_err(|error| {
         failed(Problem::io(
             CliProblemCode::BuildStoreUnavailable,
             format!(
                 "Ripht couldn't open its PHP builds in '{}'.",
-                store_root.display()
+                php_path(&store_root).display()
             ),
             &error,
         ))
@@ -76,6 +80,7 @@ pub(crate) fn select(
         json,
         store,
         project,
+        config,
     };
     match args.name {
         Some(requested) => command.choose(&requested, args.global)?,
@@ -93,6 +98,8 @@ struct UseCommand {
     json: bool,
     store: PrefixStore,
     project: Option<PathBuf>,
+    /// The project's settings, without `--global`.
+    config: Option<Config>,
 }
 
 impl UseCommand {
@@ -174,6 +181,19 @@ impl UseCommand {
         )
     }
 
+    /// Reports that the store has no PHP build `name`, which `origin` asked for.
+    fn not_installed(&self, name: &str, origin: &str) -> Problem {
+        let problem = Problem::not_installed(name, origin, self.store.root());
+        let released = RequestedPhp::parse(name).is_some_and(|php| php.is_released());
+
+        match &self.config {
+            Some(config) if released => problem.next(use_here(config, name)),
+            _ => problem.advice(
+                "On Windows, `ripht use` installs PHP from Ripht's release: name a PHP version such as 8.5.",
+            ),
+        }
+    }
+
     /// The store, for a change that waits while another command makes one.
     fn store_to_change(&self) -> &PrefixStore {
         if !self.json {
@@ -186,15 +206,7 @@ impl UseCommand {
     /// by its PHP version.
     fn install(&self, requested: &str) -> Result<(BuildName, BuildId), Box<dyn Error>> {
         let Some(wanted) = RequestedPhp::parse(requested) else {
-            return Err(self.problem(
-                None,
-                Problem::reported(
-                    CliProblemCode::BuildNotFound,
-                    format!(
-                        "No PHP build named {requested} is installed. On Windows, ripht use installs PHP from Ripht's release: name a PHP version such as 8.5."
-                    ),
-                ),
-            ));
+            return Err(self.problem(None, self.not_installed(requested, "")));
         };
         let fail = |error: io::Error| {
             let code = CliProblemCode::PhpDownloadFailed;
@@ -207,10 +219,7 @@ impl UseCommand {
             self.problem(Some(ProblemPhase::Download), problem)
         };
         let home = ripht_home()
-            .and_then(|home| {
-                home.ok_or_else(|| io::Error::other("Set RIPHT_HOME to a writable directory."))
-            })
-            .map_err(fail)?;
+            .map_err(|error| self.problem(Some(ProblemPhase::Config), home_problem(&error)))?;
         let settings = ReleaseSettings::read(&home).map_err(fail)?;
         self.announce(&format!(
             "Looking for PHP {requested} in Ripht {RELEASE_TAG}…"
@@ -357,17 +366,11 @@ impl UseCommand {
                     .ok()
                     .and_then(|name| resolve_build_name(&names, &name));
                 let Some((version, id)) = resolved else {
-                    let from = file
-                        .map_or_else(|| BUILD_ENV.to_owned(), |file| file.display().to_string());
-                    return Err(self.problem(
-                        None,
-                        Problem::reported(
-                            CliProblemCode::BuildNotFound,
-                            format!(
-                                "{from} selects PHP build {chosen}, which isn't installed. Run ripht use {chosen} to install it."
-                            ),
-                        ),
-                    ));
+                    let origin = file.map_or_else(
+                        || format!(" from {BUILD_ENV}"),
+                        |file| format!(" from '{}'", file.display()),
+                    );
+                    return Err(self.problem(None, self.not_installed(chosen, &origin)));
                 };
                 (version.as_str(), Some(id), source)
             }

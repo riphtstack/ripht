@@ -66,9 +66,7 @@ pub(crate) fn lock_project(path: &Path, write: bool) -> io::Result<File> {
 pub(crate) fn lock_project(path: &Path, write: bool) -> io::Result<File> {
     use sha2::{Digest, Sha256};
 
-    let home = crate::locations::ripht_home()?
-        .ok_or_else(|| io::Error::other("Cannot find your home directory. Set RIPHT_HOME."))?;
-    let locks = home.join("locks");
+    let locks = crate::locations::ripht_home()?.join("locks");
     fs::create_dir_all(&locks)?;
     // The directory exists before the settings file does, so every writer names it alike.
     let parent = path

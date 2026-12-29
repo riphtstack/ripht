@@ -8,6 +8,9 @@ mod native {
     use ripht_host::process::capabilities::{CapabilityRuntime, Event};
     use ripht_host::process::events::ProcessEventOptions;
 
+    /// No passing case reaches it.
+    const LIMIT: Duration = Duration::from_secs(30);
+
     fn options() -> ProcessEventOptions {
         ProcessEventOptions::default()
             .observe_interrupt(false)
@@ -40,7 +43,7 @@ mod native {
         }
 
         fn wait_status(&mut self) -> i32 {
-            let deadline = Instant::now() + Duration::from_secs(4);
+            let deadline = Instant::now() + LIMIT;
             loop {
                 assert!(Instant::now() < deadline, "fixture child exceeded deadline");
                 match self.poll_status() {
@@ -122,9 +125,10 @@ mod native {
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork failed");
         if pid == 0 {
-            // SAFETY: Child-local bounded alarm; no asynchronous Rust callback is installed.
+            // SAFETY: Child-local alarm, later than every limit of the parent; no asynchronous
+            // Rust callback is installed.
             unsafe {
-                libc::alarm(5);
+                libc::alarm(60);
             }
             let status = std::panic::catch_unwind(std::panic::AssertUnwindSafe(case)).unwrap_or(99);
             // SAFETY: Exit only this fixture child without unwinding the copied parent stack.
@@ -408,12 +412,8 @@ mod native {
     fn channel() -> (UnixStream, UnixStream) {
         let pair = UnixStream::pair().unwrap();
         for socket in [&pair.0, &pair.1] {
-            socket
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
-            socket
-                .set_write_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
+            socket.set_read_timeout(Some(LIMIT)).unwrap();
+            socket.set_write_timeout(Some(LIMIT)).unwrap();
         }
         pair
     }

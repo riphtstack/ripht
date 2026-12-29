@@ -4,22 +4,36 @@
 
 ### Added
 
-- `ripht run`, `ripht serve`, and `ripht doctor` accept
-  `--child-entry <CLASS::METHOD>` to enable `ripht_process_run` children using
-  the project's `vendor/autoload.php`. Without the flag, no child boot is
-  attached and `ripht_process_run` answers `child_boot_unavailable`. Invalid
-  entry names and missing autoload files are refused before PHP or workers
-  start.
+- `ripht run`, `ripht serve` and `ripht doctor` accept
+  `--child-entry <CLASS::METHOD>`, the static method PHP children run for
+  `ripht_process_run`. They load the project's `vendor/autoload.php`; for a
+  script reached through a link, that is the project of the script it leads to,
+  and `ripht run -S -t DIR` uses the project in `DIR`. `ripht run` takes the
+  option before the script and sets no limit on children. `ripht serve` and
+  `ripht run -S` allow 8 per worker. A name PHP cannot call, a missing
+  `composer.json` and a missing autoload file (`child_autoload_missing`) are
+  refused before PHP starts.
+- `ripht run` runs a script from a pipe, a FIFO or `/dev/stdin`, such as
+  `ripht run <(…)`.
+- `ripht run --help` lists Ripht's own options.
+- `ripht serve` and `ripht doctor` warn about `RIPHT_` variables that Ripht does
+  not read.
+- `ripht clean` removes the downloads of other Ripht versions.
+- `ripht serve` logs `server.log_lines_lost`, with the number of `lines`, when
+  the reader of its standard error falls more than 4 MiB behind. The server
+  never waits for that reader.
+- JSON keys: `builds[].made_by_newer_ripht` in `ripht builds --json`,
+  `downloads` and `leftovers[].detail` in `ripht clean --json`, `build_store` in
+  `ripht use --json`, and `unknown_variables` in `ripht doctor --json`.
 
 ### Changed
 
-- **Breaking:** No PHP child starts without `--child-entry <CLASS::METHOD>`
-  (scripts that relied on `\Ripht\Runtime\ForkChild` now receive
-  `child_boot_unavailable`). Child processes receive their IPC descriptor via
-  `RIPHT_CHILD_HANDLE`; refusal codes are `child_entry_unwired`,
-  `child_boot_unavailable`, `child_ini_unavailable`, `child_ini_too_large`, and
-  `child_preamble_too_large`.
-- **Breaking:** `schema_version` bumped from `2` to `3`.
+- **Breaking:** No PHP child starts without `--child-entry <CLASS::METHOD>`, not
+  even when the script defines `\Ripht\Runtime\ForkChild`. Without it,
+  `ripht_process_run` answers `child_boot_unavailable` with a `message` that
+  names the option. The other refusals are `child_capacity`,
+  `child_ini_unavailable`, `child_ini_too_large` and `child_preamble_too_large`.
+- **Breaking:** The `schema_version` of JSON reports is `3`.
 - **Breaking:** CLI flags renamed:
   - `--runtime-store` -> `--build-store`
   - `--document-root` -> `--public`
@@ -37,8 +51,9 @@
   - `ripht clean --json`: `retired` -> `removed`
   - `ripht doctor --json`: `runtime` -> `profile`
   - error `phase`: `"runtime"` -> `"build"`
-  - `ripht::server` log events: `elapsed_ms` -> `duration_ms`, `slot` -> `slot_id`,
-    and `"cancelling"` / `"cancelled"` -> `"canceling"` / `"canceled"`.
+  - `ripht::server` log events: `elapsed_ms` -> `duration_ms`, `slot` ->
+    `slot_id`, and `"cancelling"` / `"cancelled"` -> `"canceling"` /
+    `"canceled"`.
 - **Breaking:** CLI and library error codes renamed from `runtime_*` to
   `build_*`: `runtime_load_failed` -> `build_load_failed`,
   `runtime_store_unavailable` -> `build_store_unavailable`,
@@ -59,27 +74,79 @@
   `runtime_host_unsupported` -> `build_host_unsupported`,
   `runtime_php_unsupported` -> `build_php_unsupported`, `runtime_worker_failed`
   -> `build_worker_failed`; and `php_build_cancelled` -> `php_build_canceled`.
-- `ripht clean` stdout text says `"would remove"`, `"removed"`, and `"nothing
-  to clean"`.
-- CLI help and diagnostics say `static-php-cli` instead of `StaticPHP`, and the
-  invalid log-filter hint cites `--log-level or RUST_LOG`.
-- `ripht use` and build installs wait for a running install to finish;
-  `ripht clean` fails immediately with `store_busy` (`"Another Ripht command is
-  changing your PHP builds. Try again when it finishes."`).
+- **Breaking:** `ripht run`, `serve`, `doctor`, `use`, `add` and `ext` refuse a
+  PHP build made by an older Ripht and name the command that replaces it, with
+  your settings file and build store. A build made by a newer Ripht is refused
+  with "Update Ripht to use it." `ripht builds` marks both.
+- **Breaking:** `ripht serve` queues up to 64 requests that wait for a worker,
+  and replaces a worker after 500 requests.
+- **Breaking:** The `server.workers_rolled` log event has no `retired` or
+  `stopped_by_policy` field.
+- `ripht serve` closes a connection whose client takes no bytes for 60 seconds,
+  unless `--write-timeout` or `[serve] write_timeout` sets another time.
+- `ripht use` replaces a damaged build that Ripht installed. It keeps a build
+  you made and names `ripht remove NAME`.
+- `ripht use --build-store DIR` says what other commands need to find that
+  store.
+- `ripht use` and build installs wait for a running install to finish and say
+  so; `ripht clean` fails immediately with `store_busy` ("Another Ripht command
+  is changing your PHP builds. Try again when it finishes.").
+- `ripht remove` says when a PHP build is in use.
+- `ripht setup --from` refuses the release of another Ripht with
+  `setup_release_mismatch` and names the one that fits.
+- `ripht clean` prints "would remove", "removed" and "nothing to clean".
 - `ripht clean` reports PHP links it cannot remove (`not_removed` with `detail`
   in JSON, `leftover <name>: not removed: <reason>` in text) and continues
   cleaning remaining entries.
-- `ripht serve` and `ripht run` inherit the HTTP, PHP engine, app configuration,
-  and process fixes from `ripht-host`, `ripht-php-sapi`, and `ripht-app`
-  (including `output_buffering` in `ripht run`, per-request script working
-  directories, `PHP_AUTH_*`, raw header bytes, `/.well-known/` static serving,
-  request-body budgets and timeouts, and status `499` access logging for early
-  disconnects).
+- `ripht doctor --json` and `ripht ext --json` give the exact reason in
+  `error.code`.
+- The Composer check of `ripht serve` and `ripht doctor` names a missing
+  extension or version, and runs without your home directory and Composer
+  plugins.
+- `ripht serve` and `ripht doctor` name the setting, where it was set and the
+  path when the public directory or front controller cannot be served.
+  `ripht serve` also names an address in use and a worker program it cannot
+  start.
+- Errors name the path that failed, and `RIPHT_DEBUG=1` shows their technical
+  cause.
+- CLI help and diagnostics say `static-php-cli` instead of `StaticPHP`, and the
+  invalid log-filter hint cites `--log-level or RUST_LOG`.
+
+### Removed
+
+- **Breaking:** The `serve_address_invalid`, `preflight_failed`,
+  `provider_output_invalid`, `config_scripts_conflict` and
+  `config_path_not_portable` error codes. An invalid `--address` or `[serve]
+  address` reports `config_value_invalid`, and a failed PHP build reports
+  `php_build_failed`.
 
 ### Fixed
 
+- `ripht run -S … -v`, `-i` and `-m` answer and exit, `-t` is accepted without
+  `-S`, and `--trace` with `-S` says that tracing needs a PHP program.
+- `-d html_errors`, `-d max_execution_time` and `-d max_input_time` take effect
+  in `ripht run`, and `output_buffering` from `php.ini` or `-d` does too.
+- `ripht run` keeps php's exit status when nobody reads its output, works from a
+  deleted directory, and ends with status 0 for a directory, as php does.
+- `ripht run --config FILE` reads that file, and a missing one is named.
+- `ripht run` gives the terminal back at every end: a normal exit, Ctrl-C,
+  `SIGTERM`, `SIGHUP` and `SIGQUIT`, also while PHP waits in `sleep()` or
+  `stream_select()` and while a `pcntl_fork` child is alive.
+- The help of `ripht run` leaves out `--repeat`, which Ripht refuses.
+- `ripht serve` answers again once a PHP build that could not start works again.
+- `SIGHUP` makes `ripht serve` serve the release that a link in the
+  application's path names at that moment.
+- A second Ctrl-C ends `ripht serve` while it starts a worker.
+- `ripht serve` prints why it could not start even with logging off, and as JSON
+  with `--log-format json`.
+- `ripht doctor` prints only its report on standard output. What the application
+  prints goes to standard error.
 - `ripht use` waits up to 30 seconds for a new PHP build's first start, since
   macOS checks a new program before it runs.
+- `ripht clean` keeps a build that is being installed.
+- `ripht setup` names a `php` link whose target is gone.
+- `ripht build` checks Cargo before disk space and before it creates
+  directories.
 - Pressing Ctrl-C ends `ripht build` while it waits for another install or
   selects with `--use`.
 - An interrupted build-store transaction names its directory and the `rm -r`
@@ -87,14 +154,10 @@
 - `ripht build` shows Git's error message on an unreadable `static-php-cli`
   checkout and preserves build flags in its suggested recovery command.
 - License ingestion errors name the library that failed.
-
-### Removed
-
-- The `provider_output_invalid`, `config_scripts_conflict`, and
-  `config_path_not_portable` error codes. `ripht build` reports a failed PHP
-  build as `php_build_failed`.
-- **Breaking:** `serve_address_invalid` error code; invalid `--address` /
-  `[serve] address` values now report `config_value_invalid`.
+- On Windows, `ripht doctor --cargo` works, and `PHP_BINARY` is `php.exe`, so
+  Composer's `@php` works.
+- `ripht serve` and `ripht run` include the HTTP, PHP engine, configuration and
+  process fixes of `ripht-host`, `ripht-php-sapi` and `ripht-app`.
 
 ## [0.4.0-beta.13] - 2026-12-28
 

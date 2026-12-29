@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static OPEN_FILE_LIMIT: OnceLock<libc::rlimit> = OnceLock::new();
 
 /// Keeps `limit` for the children. Only the first one counts.
+#[cfg(feature = "http")]
 pub(crate) fn keep_open_file_limit(limit: libc::rlimit) {
     let _ = OPEN_FILE_LIMIT.set(limit);
 }

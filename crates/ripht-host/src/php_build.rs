@@ -434,7 +434,7 @@ impl PhpBuild {
                     target.environment().unwrap_or_default(),
                     &prefix,
                     &link_plan.bytes,
-                    &link_plan_path.display().to_string(),
+                    &dunce::simplified(&link_plan_path).display().to_string(),
                 )
                 .map_err(|detail| PhpBuildError::InvalidLinkPlan {
                     path: link_plan_path.clone(),
@@ -1204,14 +1204,20 @@ impl PhpBuildError {
 impl fmt::Display for PhpBuildError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io { path, source } => write!(formatter, "{}: {source}", path.display()),
+            Self::Io { path, source } => {
+                write!(formatter, "{}: {source}", dunce::simplified(path).display())
+            }
             Self::InvalidUtf8 { path, error } => {
-                write!(formatter, "{} is not valid UTF-8: {error}", path.display())
+                write!(
+                    formatter,
+                    "{} is not valid UTF-8: {error}",
+                    dunce::simplified(path).display()
+                )
             }
             Self::NotDirectory(path) => write!(
                 formatter,
                 "PHP build is not a directory: {}",
-                path.display()
+                dunce::simplified(path).display()
             ),
             Self::Metadata(error) => write!(formatter, "invalid {RUNTIME_METADATA_FILE}: {error}"),
             Self::Recipe(error) => write!(formatter, "invalid {RUNTIME_RECIPE_FILE}: {error}"),
@@ -1246,7 +1252,7 @@ impl fmt::Display for PhpBuildError {
                 formatter,
                 "PHP {php_version} at {} was staged by {} Ripht (link plan schema {found}; this \
                  Ripht reads schema {LINK_PLAN_SCHEMA_VERSION})",
-                path.display(),
+                dunce::simplified(path).display(),
                 if *found < LINK_PLAN_SCHEMA_VERSION {
                     "an older"
                 } else {
@@ -1256,17 +1262,17 @@ impl fmt::Display for PhpBuildError {
             Self::NotFile { label, path } => write!(
                 formatter,
                 "runtime {label} is not a file: {}",
-                path.display()
+                dunce::simplified(path).display()
             ),
             Self::SymlinkArtifact { label, path } => write!(
                 formatter,
                 "runtime {label} must not be a symlink: {}",
-                path.display()
+                dunce::simplified(path).display()
             ),
             Self::UnsafeFileIdentity { label, path } => write!(
                 formatter,
                 "runtime {label} is hard linked or changed while open: {}",
-                path.display()
+                dunce::simplified(path).display()
             ),
             Self::DigestMismatch {
                 label,
@@ -1276,7 +1282,7 @@ impl fmt::Display for PhpBuildError {
             } => write!(
                 formatter,
                 "runtime {label} digest mismatch at {}: expected {expected}, got {actual}",
-                path.display()
+                dunce::simplified(path).display()
             ),
             Self::MissingLinkPlanDigest => {
                 write!(
@@ -1293,29 +1299,29 @@ impl fmt::Display for PhpBuildError {
             Self::IncompletePrefix(path) => write!(
                 formatter,
                 "runtime PHP prefix has no complete include/php or php header layout: {}",
-                path.display()
+                dunce::simplified(path).display()
             ),
             Self::InvalidLinkPlan { path, detail } => write!(
                 formatter,
                 "runtime link plan is invalid at {}: {detail}",
-                path.display()
+                dunce::simplified(path).display()
             ),
             Self::NotExecutable(path) => write!(
                 formatter,
                 "runtime artifact is not executable: {}",
-                path.display()
+                dunce::simplified(path).display()
             ),
             Self::Lease(error) => write!(formatter, "the PHP build isn't available: {error}"),
             Self::BuildChanged(path) => write!(
                 formatter,
                 "PHP build changed after validation: {}",
-                path.display()
+                dunce::simplified(path).display()
             ),
             Self::ArtifactEscapes { path, resolved } => write!(
                 formatter,
                 "runtime artifact escapes its bundle: {} -> {}",
-                path.display(),
-                resolved.display()
+                dunce::simplified(path).display(),
+                dunce::simplified(resolved).display()
             ),
             Self::TargetMismatch { expected, actual } => {
                 write!(formatter, "PHP build targets {actual}, host is {expected}")
@@ -1339,17 +1345,12 @@ impl fmt::Display for PhpBuildError {
 impl Error for PhpBuildError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Io { source, .. } => Some(source),
-            Self::InvalidUtf8 { error, .. } => Some(error),
-            Self::Metadata(error) => Some(error),
-            Self::Recipe(error) => Some(error),
-            Self::BuildLock(error) => Some(error),
-            Self::Licenses(error) => Some(error),
-            Self::BuildIdentity(error) => Some(error),
-            Self::PublicationIdentity(error) => Some(error),
-            Self::LicenseNotices(error) => Some(error),
-            Self::Lease(error) => Some(error),
-            Self::Runtime(error) => Some(error),
+            Self::Io { source, .. } => source.source(),
+            Self::Runtime(error) => error.source(),
+            // Of the wrapped errors, only this one leaves its cause out of its text.
+            Self::LicenseNotices(LicenseNoticesError::UnsafeRoot { source, .. }) => {
+                source.as_ref().map(|error| error as &(dyn Error + 'static))
+            }
             _ => None,
         }
     }

@@ -10,7 +10,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::error::Error;
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -30,7 +30,7 @@ use crate::build_args::{BuildOptions, SetupArgs, UseArgs};
 use crate::bundled::{StoreError, Validator, ensure_php_build, store_failure};
 use crate::locations::{
     build_store_path, global_build_store_path, home_problem, resolve_php_config, ripht_home,
-    settings_problem,
+    ripht_home_if_available, settings_problem,
 };
 use crate::made_by::{MadeBy, php_branch};
 use crate::problem::{
@@ -112,11 +112,6 @@ pub(crate) fn setup(args: SetupArgs) -> Result<(), Box<dyn Error>> {
     let directory = match args.bin {
         Some(path) => path,
         None => ripht_home()
-            .and_then(|home| {
-                home.ok_or_else(|| {
-                    std::io::Error::other("Cannot find your home directory. Set RIPHT_HOME.")
-                })
-            })
             .map_err(|error| {
                 render_problem(
                     args.json,
@@ -242,11 +237,8 @@ impl Session {
     ) -> Result<Self, Box<dyn Error>> {
         let failed = |problem| render_problem(json, label, Some(ProblemPhase::Config), problem);
         let (config, store_path) = if global {
-            let store_path = global_build_store_path()
-                .and_then(|store| {
-                    store.ok_or_else(|| io::Error::other("Cannot find your home directory."))
-                })
-                .map_err(|error| failed(home_problem(&error)))?;
+            let store_path =
+                global_build_store_path().map_err(|error| failed(home_problem(&error)))?;
             (None, store_path)
         } else {
             let mut overrides = ConfigOverrides::default();
@@ -532,7 +524,7 @@ impl Session {
                 BuildCleanMode::Apply
             })
             .map_err(|error| self.fail(&error))?;
-        let downloads = ripht_home()
+        let downloads = ripht_home_if_available()
             .and_then(|home| home.map_or(Ok(Vec::new()), |home| clean_downloads(&home, dry_run)))
             .map_err(|error| {
                 self.problem(

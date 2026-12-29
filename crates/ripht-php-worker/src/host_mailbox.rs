@@ -603,7 +603,7 @@ mod tests {
 
         assert_eq!(outcome, HostOutcome::DeadlineExceeded);
         assert!(started.elapsed() >= Duration::from_millis(50));
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < LONG);
     }
 
     #[test]

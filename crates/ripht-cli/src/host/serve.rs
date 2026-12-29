@@ -1,7 +1,7 @@
 //! Implementation of `ripht serve`.
 
 use std::error::Error;
-use std::io::{self, IsTerminal};
+use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -183,7 +183,37 @@ fn run_serve(
         "checked PHP build {}",
         bundle.metadata().php_version()
     );
-    let composer = composer::check(&app, &bundle, args.composer.as_deref(), args.dev);
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| {
+            Box::new(Problem::io(
+                CliProblemCode::ServeStartFailed,
+                "Ripht couldn't start the web server.",
+                &error,
+            ))
+        })?;
+    let mut signals = runtime
+        .block_on(async { ServerSignals::listen() })
+        .map_err(|error| {
+            Box::new(Problem::io(
+                CliProblemCode::ServeStartFailed,
+                "Ripht couldn't listen for shutdown signals.",
+                &error,
+            ))
+        })?;
+    let mut reload_once_started = false;
+    let composer = match runtime.block_on(composer::check(
+        &app,
+        &bundle,
+        args.composer.as_deref(),
+        args.dev,
+        stop_before_ready(&mut signals, &mut reload_once_started),
+    )) {
+        Ok(composer) => composer,
+        Err(stop) => return Ok(Some(stopped_start(stop))),
+    };
     if !composer.is_satisfied() {
         return Err(Box::new(composer_problem(&composer, &app, false)));
     }
@@ -218,9 +248,6 @@ fn run_serve(
     )
     .bind(config.address())
     .drain_workers_on_signal();
-    if let Some(timeout) = config.write_timeout() {
-        server = server.write_timeout(timeout);
-    }
     if let Some(entry) = args.child_entry.as_deref() {
         ensure_child_autoload(&app, entry)?;
         server = server.child_entry(entry);
@@ -235,26 +262,7 @@ fn run_serve(
         ));
     }
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| {
-            Box::new(Problem::io(
-                CliProblemCode::ServeStartFailed,
-                "Ripht couldn't start the web server.",
-                &error,
-            ))
-        })?;
     runtime.block_on(async move {
-        let signal_error = |error: io::Error| {
-            Box::new(Problem::io(
-                CliProblemCode::ServeStartFailed,
-                "Ripht couldn't listen for shutdown signals.",
-                &error,
-            ))
-        };
-        let mut signals = ServerSignals::listen().map_err(signal_error)?;
-
         // Marks the start of worker startup: on macOS a worker binary new to the
         // machine is assessed on its first run, so the gap to `server.ready` can
         // reach the worker startup timeout.
@@ -270,29 +278,13 @@ fn run_serve(
         let startup = server.start_with_cancellation(canceled);
         tokio::pin!(startup);
         let startup_error = |error: ServeError| Box::new(serve_problem(&error, &config, &bundle));
-        let mut reload_once_started = false;
         let mut server = 'startup: {
-            let stop = loop {
-                tokio::select! {
-                    biased;
-                    signal = signals.next() => match signal {
-                        ServerSignal::Stop(stop) => break stop,
-                        ServerSignal::Reload => reload_once_started = true,
-                    },
-                    result = &mut startup => break 'startup result.map_err(startup_error)?,
-                }
+            let stop = tokio::select! {
+                biased;
+                stop = stop_before_ready(&mut signals, &mut reload_once_started) => stop,
+                result = &mut startup => break 'startup result.map_err(startup_error)?,
             };
-            let signal = match stop {
-                #[cfg(unix)]
-                StopSignal::Terminate | StopSignal::TerminalClosed => ObservedSignal::Terminate,
-                #[cfg(windows)]
-                StopSignal::TerminalClosed => ObservedSignal::Interrupt,
-                StopSignal::Interrupt => ObservedSignal::Interrupt,
-            };
-            let stop = SignalStop {
-                signal,
-                deadline: Instant::now() + Duration::from_secs(10),
-            };
+            let stop = stopped_start(stop);
             cancel_start.send_replace(true);
             match startup.await {
                 Ok(server) => {
@@ -383,6 +375,36 @@ fn run_serve(
         }
         Ok(None)
     })
+}
+
+/// Waits for a signal that ends the start. One that asks for a reload sets
+/// `reload_once_started`.
+async fn stop_before_ready(
+    signals: &mut ServerSignals,
+    reload_once_started: &mut bool,
+) -> StopSignal {
+    loop {
+        match signals.next().await {
+            ServerSignal::Stop(stop) => return stop,
+            ServerSignal::Reload => *reload_once_started = true,
+        }
+    }
+}
+
+/// How `ripht` ends after `stop` ended its start.
+fn stopped_start(stop: StopSignal) -> SignalStop {
+    let signal = match stop {
+        #[cfg(unix)]
+        StopSignal::Terminate | StopSignal::TerminalClosed => ObservedSignal::Terminate,
+        #[cfg(windows)]
+        StopSignal::TerminalClosed => ObservedSignal::Interrupt,
+        StopSignal::Interrupt => ObservedSignal::Interrupt,
+    };
+
+    SignalStop {
+        signal,
+        deadline: Instant::now() + Duration::from_secs(10),
+    }
 }
 
 /// Replaces workers one at a time in a background task so a `SIGINT` or

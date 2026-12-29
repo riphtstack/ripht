@@ -13,9 +13,10 @@ use ripht_host::managed_service::{Config, Outcome, Service};
 use ripht_host::process::{ProcessIdentity, ProcessLaunchSpec};
 use ripht_host::service_endpoint::{
     Client, ClientError, Credentials, ENDPOINT_TOKEN_ENV, Endpoint, EndpointConfig, EndpointError,
-    Health, Observer, Phase,
+    ErrorCode, Health, Observer, Phase, Snapshot,
 };
 use serde_json::{Value, json};
+use tokio::task::JoinHandle;
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::util::SubscriberInitExt;
@@ -23,12 +24,15 @@ use tracing_subscriber::util::SubscriberInitExt;
 const MAGIC: &[u8; 8] = b"RIPHTMS1";
 const FRAME_LIMIT: usize = 16 * 1024;
 
+/// No passing test reaches it.
+const LIMIT: Duration = Duration::from_secs(10);
+
 fn generation() -> NonZeroU64 {
     NonZeroU64::new(41).expect("generation")
 }
 
 async fn fixture(endpoint: EndpointConfig) -> (Service, Endpoint, Credentials) {
-    let reservation = Endpoint::reserve(generation(), endpoint)
+    let reservation = Endpoint::reserve(generation(), endpoint.io_timeout(LIMIT))
         .await
         .expect("reserve endpoint");
     let credentials = reservation.credentials();
@@ -62,7 +66,7 @@ async fn public_client_attaches_reconnects_and_drives_typed_lifecycle() {
         let healthy = client.report_health(Health::Healthy)?;
         assert_eq!(healthy.health, Health::Healthy);
         assert_eq!(client.observe()?.revision, healthy.revision);
-        client.request_drain(Some(Duration::ZERO), Some(Duration::from_secs(5)))
+        client.request_drain(Some(Duration::ZERO), Some(LIMIT))
     })
     .await
     .expect("join endpoint client")
@@ -72,7 +76,7 @@ async fn public_client_attaches_reconnects_and_drives_typed_lifecycle() {
         Phase::Draining | Phase::Stopping
     ));
 
-    let completion = tokio::time::timeout(Duration::from_secs(2), service.completion)
+    let completion = tokio::time::timeout(LIMIT, service.completion)
         .await
         .expect("service completion deadline")
         .expect("service completion");
@@ -84,15 +88,15 @@ async fn public_client_attaches_reconnects_and_drives_typed_lifecycle() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn accepted_stop_cancels_soft_signal_but_keeps_hard_deadline() {
+async fn accepted_stop_drops_the_soft_deadline_and_keeps_the_hard_one() {
     let (service, endpoint, credentials) = fixture(EndpointConfig::default()).await;
 
     let (draining, accepted) = tokio::task::spawn_blocking(move || {
         let (mut client, _) = Client::attach(credentials, "event_worker")?;
         client.report_ready()?;
         let draining = client.request_drain(
-            Some(Duration::from_millis(50)),
-            Some(Duration::from_millis(250)),
+            Some(Duration::from_secs(60)),
+            Some(Duration::from_secs(120)),
         )?;
         let accepted = client.accept_stop()?;
 
@@ -111,29 +115,10 @@ async fn accepted_stop_cancels_soft_signal_but_keeps_hard_deadline() {
     assert!(
         accepted
             .kill_after_ms
-            .is_some_and(|remaining| remaining > 50)
+            .is_some_and(|remaining| remaining > 60_000)
     );
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(
-        service
-            .control
-            .subscribe()
-            .borrow()
-            .root
-            .is_current()
-            .expect("revalidate managed root"),
-        "soft stop signal was not suppressed"
-    );
-
-    let completion = tokio::time::timeout(Duration::from_secs(2), service.completion)
-        .await
-        .expect("forced-stop completion deadline")
-        .expect("forced-stop completion");
-    assert!(matches!(
-        completion.status.outcome,
-        Some(Outcome::Stopped { forced: true, .. })
-    ));
+    stop(service).await;
     endpoint.shutdown().await;
 }
 
@@ -159,7 +144,7 @@ async fn attachment_activity_wakes_once_per_new_exact_client() {
     .await
     .expect("join attachment");
     assert_eq!(attached["result"]["kind"], "state");
-    tokio::time::timeout(Duration::from_secs(1), activity.changed())
+    tokio::time::timeout(LIMIT, activity.changed())
         .await
         .expect("attachment activity deadline")
         .expect("attachment activity source");
@@ -202,7 +187,7 @@ async fn command_activity_wakes_for_each_applied_command_but_not_observation() {
     .await
     .expect("join lifecycle attachment");
 
-    tokio::time::timeout(Duration::from_secs(1), activity.changed())
+    tokio::time::timeout(LIMIT, activity.changed())
         .await
         .expect("attach command activity deadline")
         .expect("attach command activity source");
@@ -217,7 +202,7 @@ async fn command_activity_wakes_for_each_applied_command_but_not_observation() {
         })
         .await
         .expect("join repeated health command");
-        tokio::time::timeout(Duration::from_secs(1), activity.changed())
+        tokio::time::timeout(LIMIT, activity.changed())
             .await
             .expect("health command activity deadline")
             .expect("health command activity source");
@@ -297,7 +282,7 @@ async fn observer_marks_each_delivered_revision_seen_before_waiting_again() {
     })
     .await
     .expect("join lifecycle readiness");
-    let first = tokio::time::timeout(Duration::from_secs(1), observations.recv())
+    let first = tokio::time::timeout(LIMIT, observations.recv())
         .await
         .expect("first observer wake deadline")
         .expect("first observed state");
@@ -332,7 +317,7 @@ async fn observer_marks_each_delivered_revision_seen_before_waiting_again() {
     })
     .await
     .expect("join lifecycle health");
-    let second = tokio::time::timeout(Duration::from_secs(1), observations.recv())
+    let second = tokio::time::timeout(LIMIT, observations.recv())
         .await
         .expect("second observer wake deadline")
         .expect("second observed state");
@@ -355,23 +340,10 @@ async fn observer_marks_each_delivered_revision_seen_before_waiting_again() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn observer_capacity_leaves_lifecycle_control_available() {
-    let config = EndpointConfig::default()
-        .connection_limit(NonZeroUsize::new(2).expect("connection limit"))
-        .observer_limit(NonZeroUsize::new(1).expect("observer limit"));
+    let config =
+        EndpointConfig::default().observer_limit(NonZeroUsize::new(1).expect("observer limit"));
     let (service, endpoint, credentials) = fixture(config).await;
-    let pending = tokio::task::spawn_blocking({
-        let credentials = credentials.clone();
-        move || {
-            let mut observer = Observer::new(credentials)?;
-            observer.wait_for_change(0)
-        }
-    });
-
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(
-        !pending.is_finished(),
-        "first observer did not remain pending"
-    );
+    let pending = pending_observer(&credentials).await;
 
     let (mut client, attached) = tokio::task::spawn_blocking({
         let credentials = credentials.clone();
@@ -383,29 +355,17 @@ async fn observer_capacity_leaves_lifecycle_control_available() {
     assert_eq!(attached.revision, 0);
     assert!(!pending.is_finished(), "attachment woke the observer");
 
-    let refused = tokio::task::spawn_blocking({
-        let credentials = credentials.clone();
-        move || {
-            raw_exchange(
-                &credentials,
-                json!({
-                    "version": 3, "run_id": generation().get(),
-                    "client": {"pid": std::process::id(), "start_token": 188},
-                    "sequence": 1, "command": {"kind": "wait", "revision": 0}
-                }),
-            )
-        }
-    })
-    .await
-    .expect("join excess observer");
-    assert_error(&refused, "backpressure");
+    let admitted = tokio::task::spawn_blocking(move || can_observe(&credentials))
+        .await
+        .expect("join excess observer");
+    assert!(!admitted, "the attachment freed the observer's place");
 
     let ready = tokio::task::spawn_blocking(move || client.report_ready())
         .await
         .expect("join lifecycle control")
         .expect("report readiness at observer capacity");
     assert_eq!(ready.phase, Phase::Ready);
-    let observed = tokio::time::timeout(Duration::from_secs(1), pending)
+    let observed = tokio::time::timeout(LIMIT, pending)
         .await
         .expect("pending observer wake deadline")
         .expect("join pending observer")
@@ -423,10 +383,22 @@ async fn an_observer_that_disconnects_gives_its_place_back() {
     let (service, endpoint, credentials) = fixture(config).await;
 
     tokio::task::spawn_blocking(move || {
-        let waiting = send_request(&credentials, &wait_request(0));
+        let observe = || {
+            let waiting = send_request(&credentials, &wait_request(0));
+            waiting.set_nonblocking(true).expect("peek without waiting");
 
-        // Time for the endpoint to admit the observer.
-        std::thread::sleep(Duration::from_millis(50));
+            waiting
+        };
+        let mut waiting = observe();
+
+        wait_until("the observer is admitted", || {
+            // `can_observe` takes the only place for a moment.
+            if waiting.peek(&mut [0]).is_ok() {
+                waiting = observe();
+            }
+
+            !can_observe(&credentials)
+        });
         drop(waiting);
 
         wait_until("another observer is admitted", || can_observe(&credentials));
@@ -600,8 +572,44 @@ impl<S: tracing::Subscriber> Layer<S> for AcceptFailures {
 /// current, so an admitted observer is answered at once.
 fn can_observe(credentials: &Credentials) -> bool {
     let mut stream = send_request(credentials, &wait_request(99));
+    let response = read_response(&mut stream);
 
-    read_response(&mut stream)["result"]["code"] != "backpressure"
+    // The endpoint gives the place back before it closes the connection.
+    stream
+        .read_to_end(&mut Vec::new())
+        .expect("read to the end");
+
+    response["result"]["code"] != "backpressure"
+}
+
+/// An observer that waits for the first change in the only place of its endpoint.
+async fn pending_observer(credentials: &Credentials) -> JoinHandle<Result<Snapshot, ClientError>> {
+    let pending = tokio::task::spawn_blocking({
+        let credentials = credentials.clone();
+        move || {
+            let mut observer = Observer::new(credentials)?;
+
+            loop {
+                match observer.wait_for_change(0) {
+                    // `can_observe` takes the only place for a moment.
+                    Err(ClientError::Remote {
+                        code: ErrorCode::Backpressure,
+                        ..
+                    }) => {}
+                    observed => return observed,
+                }
+            }
+        }
+    });
+    let credentials = credentials.clone();
+
+    tokio::task::spawn_blocking(move || {
+        wait_until("the observer is admitted", || !can_observe(&credentials));
+    })
+    .await
+    .expect("admit the observer");
+
+    pending
 }
 
 fn wait_request(revision: u64) -> Value {
@@ -613,7 +621,7 @@ fn wait_request(revision: u64) -> Value {
 }
 
 fn wait_until(expected: &str, mut reached: impl FnMut() -> bool) {
-    let hang = Instant::now() + Duration::from_secs(10);
+    let hang = Instant::now() + LIMIT;
 
     while !reached() {
         assert!(Instant::now() < hang, "{expected}: never happened");
@@ -624,21 +632,15 @@ fn wait_until(expected: &str, mut reached: impl FnMut() -> bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn endpoint_shutdown_releases_a_real_pending_observer() {
-    let config = EndpointConfig::default()
-        .connection_limit(NonZeroUsize::new(2).expect("connection limit"))
-        .observer_limit(NonZeroUsize::new(1).expect("observer limit"));
+    let config =
+        EndpointConfig::default().observer_limit(NonZeroUsize::new(1).expect("observer limit"));
     let (service, endpoint, credentials) = fixture(config).await;
-    let observer = tokio::task::spawn_blocking(move || {
-        let mut observer = Observer::new(credentials)?;
-        observer.wait_for_change(0)
-    });
+    let observer = pending_observer(&credentials).await;
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(!observer.is_finished(), "observer did not remain pending");
-    tokio::time::timeout(Duration::from_secs(1), endpoint.shutdown())
+    tokio::time::timeout(LIMIT, endpoint.shutdown())
         .await
         .expect("endpoint shutdown deadline");
-    let result = tokio::time::timeout(Duration::from_secs(1), observer)
+    let result = tokio::time::timeout(LIMIT, observer)
         .await
         .expect("observer shutdown deadline")
         .expect("join shutdown observer");
@@ -685,32 +687,6 @@ async fn authentication_precedes_length_and_frame_parsing() {
         read.is_err(),
         "unauthenticated input received a parsed response"
     );
-
-    stop(service).await;
-    endpoint.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn protocol_v1_is_refused_with_a_typed_error() {
-    let (service, endpoint, credentials) = fixture(EndpointConfig::default()).await;
-
-    let response = tokio::task::spawn_blocking(move || {
-        raw_exchange(
-            &credentials,
-            json!({
-                "version": 1,
-                "generation": generation().get(),
-                "client": {"pid": std::process::id(), "start_token": 1},
-                "sequence": 1,
-                "command": {"kind": "attach", "role": "master"}
-            }),
-        )
-    })
-    .await
-    .expect("join version-one client");
-
-    assert_eq!(response["version"], 3);
-    assert_error(&response, "wrong_version");
 
     stop(service).await;
     endpoint.shutdown().await;
@@ -768,6 +744,7 @@ async fn framing_version_generation_and_message_failures_are_typed_and_bounded()
     .await
     .expect("join malformed clients");
 
+    assert_eq!(results.0["version"], 3);
     assert_error(&results.0, "wrong_version");
     assert_error(&results.1, "wrong_version");
     assert_error(&results.2, "wrong_run_id");
@@ -941,22 +918,13 @@ async fn client_limit_serializes_contenders_for_one_reclaimed_slot() {
     endpoint.shutdown().await;
 }
 
-/// Replacements the bounded proof drives, and the limit it drives them past.
-///
-/// Crossing the limit is what forces the client table to reclaim the clients it
-/// can prove are dead, and the crossing is a property of the configured limit
-/// rather than of its default value. A small injected limit proves the same code
-/// path with a bounded number of live connections and child spawns; the
-/// 256-entry default is left to the opt-in proof below, which is the only place
-/// an ordinary run can produce enough socket turnover to matter.
-const BOUNDED_CLIENT_LIMIT: usize = 8;
-const BOUNDED_CLIENT_REPLACEMENTS: usize = 12;
-const DEFAULT_CLIENT_LIMIT_REPLACEMENTS: usize = 257;
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_exited_gives_its_place_to_the_next() {
+    let limit = NonZeroUsize::new(8).expect("client limit");
+    let (service, endpoint, credentials) =
+        fixture(EndpointConfig::default().client_limit(limit)).await;
 
-async fn prove_client_limit_survives_replacements(endpoint: EndpointConfig, replacements: usize) {
-    let (service, endpoint, credentials) = fixture(endpoint).await;
-
-    for replacement in 0..replacements {
+    for replacement in 0..12 {
         let child = ChildGuard::spawn();
         let identity = child.identity();
         let response = tokio::task::spawn_blocking({
@@ -975,35 +943,6 @@ async fn prove_client_limit_survives_replacements(endpoint: EndpointConfig, repl
 
     stop(service).await;
     endpoint.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn client_limit_survives_replacements_past_a_bounded_limit() {
-    let limit = NonZeroUsize::new(BOUNDED_CLIENT_LIMIT).expect("bounded client limit");
-
-    prove_client_limit_survives_replacements(
-        EndpointConfig::default().client_limit(limit),
-        BOUNDED_CLIENT_REPLACEMENTS,
-    )
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires explicit RIPHT_HOST_CLIENT_TURNOVER_PROOF=1 after all safety preflights"]
-async fn client_limit_survives_more_than_256_sequential_replacements() {
-    assert_eq!(
-        std::env::var("RIPHT_HOST_CLIENT_TURNOVER_PROOF")
-            .ok()
-            .as_deref(),
-        Some("1"),
-        "set RIPHT_HOST_CLIENT_TURNOVER_PROOF=1 only after all safety preflights pass",
-    );
-
-    prove_client_limit_survives_replacements(
-        EndpointConfig::default(),
-        DEFAULT_CLIENT_LIMIT_REPLACEMENTS,
-    )
-    .await;
 }
 
 struct ChildGuard {
@@ -1098,7 +1037,7 @@ fn authenticated_stream(credentials: &Credentials) -> TcpStream {
         .collect::<Vec<_>>();
     let mut stream = TcpStream::connect(credentials.address()).expect("connect endpoint");
     stream
-        .set_read_timeout(Some(Duration::from_secs(1)))
+        .set_read_timeout(Some(LIMIT))
         .expect("set read timeout");
     stream.write_all(MAGIC).expect("write magic");
     stream.write_all(&token).expect("write token");

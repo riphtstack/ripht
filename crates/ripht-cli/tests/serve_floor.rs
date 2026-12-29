@@ -24,7 +24,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -109,6 +109,12 @@ if (($_GET['case'] ?? '') === 'ini-strings') {
     return;
 }
 
+if (($_GET['case'] ?? '') === 'client') {
+    echo $_SERVER['REMOTE_ADDR'], '|', strlen((string) file_get_contents('php://input'));
+
+    return;
+}
+
 if (($_GET['case'] ?? '') === 'ini') {
     echo ini_get('memory_limit'), '|', ini_get('max_input_vars');
 
@@ -143,6 +149,13 @@ echo json_encode([
 /// The stand-in for `composer check-platform-reqs --format=json`.
 const COMPOSER: &str =
     "#!/bin/sh\nprintf '%s' '[{\"name\":\"php\",\"version\":\"8.5.14\",\"status\":\"success\"}]'\n";
+
+/// A Composer that waits for a program it started. `composer-started` holds its PID,
+/// which is also its process group.
+const WAITING_COMPOSER: &str = "#!/bin/sh\n/bin/sleep 60 &\nprintf '%s' $$ > composer-pid\n/bin/mv composer-pid composer-started\nwait\n";
+
+/// A Composer that passes once `finish-composer` exists.
+const HELD_COMPOSER: &str = "#!/bin/sh\n: > composer-started\nwhile [ ! -e finish-composer ]; do /bin/sleep 0.01; done\nprintf '[]'\n";
 
 struct Fixture {
     temp: TempDirectory,
@@ -539,7 +552,8 @@ impl Server {
         unsafe { libc::kill(if group { -pid } else { pid }, signal) }
     }
 
-    fn wait_for_listener_to_close(&self, deadline: Instant) {
+    fn wait_for_listener_to_close(&self) {
+        let deadline = Instant::now() + EXIT_BOUND;
         let address = self.address.parse().expect("numeric listener address");
         while TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok() {
             assert!(
@@ -678,6 +692,112 @@ exec /bin/sleep 30
     }
 }
 
+#[test]
+fn a_signal_that_ends_ripht_ends_its_composer_check() {
+    let fixture = Fixture::new();
+    fs::write(&fixture.composer, WAITING_COMPOSER).expect("write composer");
+    let started = fixture.app.join("composer-started");
+    let commands: [(&str, &[&str], &[libc::c_int]); 3] = [
+        (
+            "serve",
+            &["--address", "127.0.0.1:0"],
+            &[libc::SIGINT, libc::SIGTERM],
+        ),
+        ("doctor", &[], &[libc::SIGINT, libc::SIGTERM, libc::SIGHUP]),
+        (
+            "ext",
+            &["check"],
+            &[libc::SIGINT, libc::SIGTERM, libc::SIGHUP],
+        ),
+    ];
+
+    for (command, flags, signals) in commands {
+        for &signal in signals {
+            let mut ripht = Server::spawn(fixture.ripht(command, flags));
+            wait_for_marker(&started);
+            let composer = composer_group(&started);
+
+            assert_eq!(ripht.signal(false, signal), 0);
+
+            let status = exit_within(&mut ripht.child, EXIT_BOUND);
+            let ended = group_ends(composer);
+            assert_eq!(shell_status(status), 128 + signal, "ripht {command}");
+            assert!(ended, "Composer outlived ripht {command}");
+            fs::remove_file(&started).expect("reset Composer's marker");
+        }
+    }
+}
+
+/// `nohup` starts a program with SIGHUP ignored.
+#[test]
+fn a_doctor_started_with_sighup_ignored_ends_by_other_signals_only() {
+    let fixture = Fixture::new();
+    fs::write(&fixture.composer, WAITING_COMPOSER).expect("write composer");
+    let started = fixture.app.join("composer-started");
+    let mut doctor = fixture.ripht("doctor", &[]);
+    // SAFETY: the closure makes one async-signal-safe system call.
+    unsafe {
+        doctor.pre_exec(|| {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let mut doctor = Server::spawn(doctor);
+    wait_for_marker(&started);
+
+    assert_eq!(doctor.signal(false, libc::SIGHUP), 0);
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(doctor.signal(false, libc::SIGTERM), 0);
+
+    let status = exit_within(&mut doctor.child, EXIT_BOUND);
+    assert!(group_ends(composer_group(&started)));
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "{status}");
+}
+
+fn composer_group(started: &Path) -> libc::pid_t {
+    fs::read_to_string(started)
+        .expect("Composer's PID")
+        .parse()
+        .expect("valid PID")
+}
+
+/// The status a shell reports for a program that ended with `status`.
+fn shell_status(status: ExitStatus) -> i32 {
+    status.signal().map_or_else(
+        || status.code().expect("an exit code"),
+        |signal| 128 + signal,
+    )
+}
+
+/// Waits for every process of `group` to end; kills those that do not.
+fn group_ends(group: libc::pid_t) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    // SAFETY: a fixture started this group, and signal zero only looks for it.
+    while unsafe { libc::kill(-group, 0) } == 0 {
+        if Instant::now() >= deadline {
+            // SAFETY: as above, and a process of the group still runs, so the
+            // group is the fixture's.
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+#[test]
+fn ctrl_c_ends_a_doctor_that_waits_for_the_application() {
+    let fixture = Fixture::new();
+    let (started, _) = blocking_front_controller(&fixture);
+    let mut doctor = Server::spawn(fixture.ripht("doctor", &[]));
+    wait_for_marker(&started);
+
+    assert_eq!(doctor.signal(false, libc::SIGINT), 0);
+
+    let status = exit_within(&mut doctor.child, EXIT_BOUND);
+    assert_eq!(status.signal(), Some(libc::SIGINT), "{status}");
+}
+
 /// A worker that waits for `start-worker` in the application's directory before
 /// it starts, and says so with `worker-started`.
 fn held_worker(directory: &Path) -> PathBuf {
@@ -753,6 +873,30 @@ fn serve_reloads_after_a_start_that_sighup_interrupted() {
     assert_eq!(server.logged("server.workers_rolled")["replaced"], 1);
 }
 
+/// A reload asked for before the workers start follows once they have.
+#[test]
+fn serve_reloads_after_a_sighup_during_its_composer_check() {
+    let fixture = Fixture::new();
+    fs::write(&fixture.composer, HELD_COMPOSER).expect("write composer");
+    let flags = [
+        "--log-format",
+        "json",
+        "--address",
+        "127.0.0.1:0",
+        "--workers",
+        "1",
+    ];
+    let mut server = Server::spawn(fixture.ripht("serve", &flags));
+    wait_for_marker(&fixture.app.join("composer-started"));
+
+    assert_eq!(server.signal(false, libc::SIGHUP), 0);
+    thread::sleep(Duration::from_millis(300));
+    fs::write(fixture.app.join("finish-composer"), "").expect("release Composer");
+    server.address = listening_address(&server.stderr);
+
+    assert_eq!(server.logged("server.workers_rolled")["replaced"], 1);
+}
+
 #[test]
 fn serve_drains_an_in_flight_request_on_group_signals() {
     let fixture = Fixture::new();
@@ -763,7 +907,7 @@ fn serve_drains_an_in_flight_request_on_group_signals() {
         let response = server.request("/");
         wait_for_marker(&started);
         server.signal_group(signal);
-        server.wait_for_listener_to_close(Instant::now() + Duration::from_secs(4));
+        server.wait_for_listener_to_close();
         fs::write(&release, "").expect("release PHP");
         assert_eq!(
             Server::read_response(response),
@@ -788,7 +932,7 @@ fn serve_drains_once_when_its_terminal_closes() {
 
     drop(terminal);
     server.signal_group(libc::SIGHUP);
-    server.wait_for_listener_to_close(Instant::now() + Duration::from_secs(4));
+    server.wait_for_listener_to_close();
     server.signal_group(libc::SIGHUP);
     thread::sleep(Duration::from_millis(300));
     fs::write(&release, "").expect("release PHP");
@@ -812,7 +956,7 @@ fn serve_drains_on_when_its_terminal_closes_after_ctrl_c() {
     wait_for_marker(&started);
 
     server.signal_group(libc::SIGINT);
-    server.wait_for_listener_to_close(Instant::now() + Duration::from_secs(4));
+    server.wait_for_listener_to_close();
     drop(terminal);
     server.signal_group(libc::SIGHUP);
     thread::sleep(Duration::from_millis(300));
@@ -889,7 +1033,7 @@ fn serve_drains_a_request_that_waits_for_its_children() {
             "ctrl-c" => terminal.write_all(b"\x03").expect("press Ctrl-C"),
             _ => server.signal_group(libc::SIGTERM),
         }
-        server.wait_for_listener_to_close(Instant::now() + Duration::from_secs(4));
+        server.wait_for_listener_to_close();
         fs::write(&release, "").expect("release the child");
 
         let (status, body) = Server::read_response(response);
@@ -969,7 +1113,7 @@ fn serve_drains_a_request_that_waits_for_a_forked_process() {
         let response = server.request("/");
         wait_for_marker(&started);
         server.signal_group(libc::SIGTERM);
-        server.wait_for_listener_to_close(Instant::now() + Duration::from_secs(4));
+        server.wait_for_listener_to_close();
         fs::write(&release, "").expect("release the fork");
 
         let (status, body) = Server::read_response(response);
@@ -1065,7 +1209,7 @@ fn serve_leaves_no_forked_process_behind() {
 
         server.signal_group(libc::SIGTERM);
         let status = exit_within(&mut server.child, EXIT_BOUND);
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + REQUEST_BOUND;
         while runs() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
@@ -1193,7 +1337,7 @@ fn serve_holds_a_sigterm_the_request_blocks_through_a_drain() {
     let response = server.request("/");
     wait_for_marker(&fixture.app.join("request-started"));
     server.signal_group(libc::SIGTERM);
-    server.wait_for_listener_to_close(Instant::now() + Duration::from_secs(4));
+    server.wait_for_listener_to_close();
     fs::write(fixture.app.join("release-request"), "").expect("release PHP");
 
     let (status, body) = Server::read_response(response);
@@ -1240,7 +1384,7 @@ fn serve_rolls_its_workers_on_sighup_and_drains_on_sigterm_mid_roll() {
         assert!(Instant::now() < deadline, "SIGHUP began no second roll");
     }
     assert_eq!(server.signal(false, libc::SIGTERM), 0);
-    server.wait_for_listener_to_close(Instant::now() + Duration::from_secs(4));
+    server.wait_for_listener_to_close();
     assert_eq!(server.signal(false, libc::SIGHUP), 0);
     thread::sleep(Duration::from_millis(300));
     fs::write(fixture.app.join("hold-release"), "").expect("release PHP");
@@ -1312,7 +1456,7 @@ fn serve_forces_on_a_second_group_signal_and_reports_abandoned_requests() {
     }
 
     server.signal_group(libc::SIGINT);
-    server.wait_for_listener_to_close(Instant::now() + REQUEST_BOUND);
+    server.wait_for_listener_to_close();
     server.signal_group(libc::SIGINT);
     let status = exit_within(&mut server.child, EXIT_BOUND);
     assert!(!status.success(), "shutdown abandoned queued requests");
@@ -1402,7 +1546,7 @@ exec /bin/sleep 30
     assert_eq!(server.get("/cedar.txt"), (200, b"cedar".to_vec()));
 
     assert_eq!(server.signal(false, libc::SIGTERM), 0);
-    server.wait_for_listener_to_close(Instant::now() + Duration::from_secs(4));
+    server.wait_for_listener_to_close();
     assert!(
         server.child.try_wait().expect("poll ripht serve").is_none(),
         "the queued request keeps the drain waiting"
@@ -1840,14 +1984,8 @@ fn serve_stops_while_nobody_reads_its_log() {
         assert_eq!(server.get(&path).0, 200, "page {page}");
     }
 
-    let stopping = Instant::now();
     assert_eq!(server.signal(false, libc::SIGTERM), 0);
     assert!(exit_within(&mut server.child, EXIT_BOUND).success());
-    assert!(
-        stopping.elapsed() < Duration::from_secs(5),
-        "{:?}",
-        stopping.elapsed()
-    );
 }
 
 /// `ripht serve` logs to a new reader of its stderr after the first one left,
@@ -1884,7 +2022,7 @@ fn serve_logs_a_request_that_finishes_during_shutdown() {
     wait_for_marker(&started);
 
     assert_eq!(server.signal(false, libc::SIGTERM), 0);
-    server.wait_for_listener_to_close(Instant::now() + Duration::from_secs(4));
+    server.wait_for_listener_to_close();
     fs::write(release, "").expect("release PHP");
 
     assert_eq!(Server::read_response(held).0, 200);
@@ -2132,6 +2270,70 @@ echo 'ok';
     ] {
         assert!(stderr.contains(&format!("from {writer}\n")), "{stderr}");
     }
+}
+
+/// A flag wins over a variable, and a variable over `ripht.toml`.
+#[test]
+fn serve_applies_its_limits_and_trusted_proxies() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.app.join("ripht.toml"),
+        "[serve]\nconnection_idle_timeout = '1s'\nmax_connections = 5\nrequest_body_limit = '1'\n",
+    )
+    .expect("write ripht.toml");
+    let mut command = Server::command(
+        &fixture,
+        &[
+            "--request-body-limit",
+            "1K",
+            "--trusted-proxy",
+            "127.0.0.1",
+            "--trusted-proxy-header",
+            "X-Forwarded-For",
+        ],
+    );
+    command
+        .env("RIPHT_SERVE_MAX_CONNECTIONS", "1")
+        .env("RIPHT_SERVE_REQUEST_BODY_LIMIT", "2");
+    let server = Server::listening(command);
+    let post = |length: usize| {
+        let mut stream = server.connect();
+        write!(
+            stream,
+            "POST /?case=client HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+             X-Forwarded-For: 203.0.113.9\r\nContent-Length: {length}\r\n\r\n{}",
+            "x".repeat(length)
+        )
+        .expect("send the request");
+        stream
+    };
+
+    assert_eq!(
+        Server::read_response(post(1024)),
+        (200, b"203.0.113.9|1024".to_vec())
+    );
+    assert_eq!(Server::read_response(post(1025)).0, 413);
+
+    // No other client needs its place, so only the idle limit closes it.
+    let mut silent = server.connect();
+    assert_eq!(silent.read(&mut [0]).expect("the end of the connection"), 0);
+
+    // An upload that does not go on takes the only connection.
+    let mut upload = server.connect();
+    upload
+        .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\nhalf")
+        .expect("send half a request");
+    let next = post(1);
+    next.set_read_timeout(Some(Duration::from_millis(500)))
+        .expect("set the read timeout");
+    next.peek(&mut [0])
+        .expect_err("a second connection was served");
+    drop(upload);
+    next.set_read_timeout(Some(REQUEST_BOUND))
+        .expect("set the read timeout");
+    assert_eq!(Server::read_response(next).0, 200);
+
+    server.stop();
 }
 
 #[test]

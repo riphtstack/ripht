@@ -20,7 +20,7 @@ use clap::Parser;
 use processkit::{Command, JobRunner, Outcome, OutputBufferPolicy, ProcessResult, ProcessRunner};
 use toml_edit::DocumentMut;
 
-use crate::locations::ripht_home;
+use crate::locations::{home_problem, ripht_home_if_available};
 use crate::problem::{CliProblemCode, Problem, Source};
 use crate::{Cli, CommandKind};
 
@@ -61,13 +61,7 @@ pub(crate) fn executable() -> Result<PathBuf, Box<Problem>> {
         });
     }
 
-    let home = ripht_home().map_err(|error| {
-        Box::new(Problem::io(
-            CliProblemCode::SpcHomeUnavailable,
-            "Ripht could not find its home directory.",
-            &error,
-        ))
-    })?;
+    let home = ripht_home_if_available().map_err(|error| Box::new(home_problem(&error)))?;
     if let Some(home) = &home
         && let Some(program) = configured_path(home)?
     {

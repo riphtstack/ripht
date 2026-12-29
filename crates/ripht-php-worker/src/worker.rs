@@ -41,6 +41,7 @@
 
 use std::any::Any;
 use std::error::Error as StdError;
+use std::fmt;
 use std::io::{self, Write};
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
@@ -50,9 +51,9 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use ripht_php_sapi::{Engine, ResponseHeader, ResponseSink, SinkResult, TraceError};
 use serde::de::DeserializeOwned;
-use thiserror::Error;
 
-use crate::worker_response::DEFAULT_RESPONSE_BUFFER_LIMIT;
+use crate::worker_input::WorkerInputError;
+use crate::worker_response::{DEFAULT_RESPONSE_BUFFER_LIMIT, WorkerResponseError};
 use crate::{
     RequestMapErrorClass, TraceUpdate, WorkerInput, WorkerResponseSession, WorkerResponseSink,
     execution_context,
@@ -131,23 +132,22 @@ impl WorkerEngine {
 ///
 /// Malformed HTTP requests do not produce a `WorkerError`: the worker answers
 /// them with an HTTP `400` or `500` response and keeps serving.
+///
+/// Its text holds the underlying error, so
+/// [`source`](std::error::Error::source) returns only what the text of an
+/// application's own error leaves out.
 #[non_exhaustive]
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum WorkerError {
     /// Installing shutdown signal or console handlers failed.
-    #[error("installing worker shutdown signal handlers: {0}")]
-    ShutdownSignals(#[source] io::Error),
+    ShutdownSignals(io::Error),
     /// Reading the init frame failed, or it carried something unreadable.
-    #[error("reading the worker init frame: {0}")]
-    Init(#[source] ProtocolError),
+    Init(ProtocolError),
     /// Announcing readiness failed.
-    #[error("announcing worker readiness: {0}")]
-    Ready(#[source] ProtocolError),
+    Ready(ProtocolError),
     /// The stream ended before the init frame.
-    #[error("worker input ended before the init frame")]
     MissingInit,
     /// The parent speaks a different protocol version.
-    #[error("worker speaks protocol {expected}, parent sent {actual}")]
     ProtocolVersion {
         /// What this worker was built against.
         expected: u32,
@@ -155,41 +155,28 @@ pub enum WorkerError {
         actual: u32,
     },
     /// The process reported an unusable id.
-    #[error("process id must be nonzero")]
     ProcessIdentity,
     /// The frame channel could not be separated from diagnostic output.
-    #[error("reserving stdout for protocol frames: {0}")]
-    ProtocolStream(#[source] io::Error),
+    ProtocolStream(io::Error),
     /// The request channel could not be taken off descriptor 0.
-    #[error("reserving stdin for request frames: {0}")]
-    RequestStream(#[source] io::Error),
+    RequestStream(io::Error),
     /// The worker template could not read its host's commands or report to it.
     #[cfg(unix)]
-    #[error("running the worker template: {0}")]
-    Template(#[source] ProtocolError),
+    Template(ProtocolError),
     /// The consumer's bootstrap failed.
-    #[error("worker bootstrap failed: {0}")]
-    Bootstrap(#[source] Box<dyn std::error::Error + Send + Sync>),
+    Bootstrap(Box<dyn StdError + Send + Sync>),
     /// Reading a request, or releasing it after execution, failed.
-    #[error("reading or completing a request: {0}")]
-    Input(#[source] crate::worker_input::WorkerInputError),
+    Input(WorkerInputError),
     /// The input reader did not shut down cleanly.
-    #[error("shutting down the request reader: {0}")]
-    ReaderShutdown(#[source] crate::worker_input::WorkerInputError),
+    ReaderShutdown(WorkerInputError),
     /// Emitting or completing a response failed.
-    #[error("emitting or completing a response: {0}")]
-    Response(#[from] crate::worker_response::WorkerResponseError),
+    Response(WorkerResponseError),
     /// PHP execution failed outright, as distinct from returning an error page.
-    #[error("PHP execution failed: {0}")]
-    Execution(#[source] ripht_php_sapi::ExecutionError),
+    Execution(ripht_php_sapi::ExecutionError),
     /// The response to an unmappable request could not be sent.
     ///
     /// Names the limit because that is almost always the cause: a response
     /// buffer smaller than a short plain-text body.
-    #[error(
-        "could not send the {status} response for an unmappable request; the \
-         response buffer limit is {limit} bytes"
-    )]
     MappingResponse {
         /// The status the response would have carried.
         status: u16,
@@ -202,14 +189,95 @@ pub enum WorkerError {
     /// not finish leaves that state unknown. The worker stops rather than run
     /// another request on it; the host answers the request that was in flight
     /// as a worker failure and starts a replacement.
-    #[error("the after-request hook panicked: {0}")]
     AfterRequestPanic(String),
     /// Opening the consumer's execution scope failed before PHP entered.
-    #[error("opening the request execution scope: {0}")]
-    RequestScope(#[source] Box<dyn StdError + Send + Sync>),
+    RequestScope(Box<dyn StdError + Send + Sync>),
     /// The consumer's execution-scope factory panicked before PHP entered.
-    #[error("the request execution-scope factory panicked: {0}")]
     RequestScopePanic(String),
+}
+
+impl fmt::Display for WorkerError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ShutdownSignals(error) => {
+                write!(
+                    formatter,
+                    "installing worker shutdown signal handlers: {error}"
+                )
+            }
+            Self::Init(error) => write!(formatter, "reading the worker init frame: {error}"),
+            Self::Ready(error) => write!(formatter, "announcing worker readiness: {error}"),
+            Self::MissingInit => formatter.write_str("worker input ended before the init frame"),
+            Self::ProtocolVersion { expected, actual } => write!(
+                formatter,
+                "worker speaks protocol {expected}, parent sent {actual}"
+            ),
+            Self::ProcessIdentity => formatter.write_str("process id must be nonzero"),
+            Self::ProtocolStream(error) => {
+                write!(formatter, "reserving stdout for protocol frames: {error}")
+            }
+            Self::RequestStream(error) => {
+                write!(formatter, "reserving stdin for request frames: {error}")
+            }
+            #[cfg(unix)]
+            Self::Template(error) => write!(formatter, "running the worker template: {error}"),
+            Self::Bootstrap(error) => write!(formatter, "worker bootstrap failed: {error}"),
+            Self::Input(error) => {
+                write!(formatter, "reading or completing a request: {error}")
+            }
+            Self::ReaderShutdown(error) => {
+                write!(formatter, "shutting down the request reader: {error}")
+            }
+            Self::Response(error) => {
+                write!(formatter, "emitting or completing a response: {error}")
+            }
+            Self::Execution(error) => write!(formatter, "PHP execution failed: {error}"),
+            Self::MappingResponse { status, limit } => write!(
+                formatter,
+                "could not send the {status} response for an unmappable request; the response \
+                 buffer limit is {limit} bytes"
+            ),
+            Self::AfterRequestPanic(message) => {
+                write!(formatter, "the after-request hook panicked: {message}")
+            }
+            Self::RequestScope(error) => {
+                write!(formatter, "opening the request execution scope: {error}")
+            }
+            Self::RequestScopePanic(message) => write!(
+                formatter,
+                "the request execution-scope factory panicked: {message}"
+            ),
+        }
+    }
+}
+
+impl StdError for WorkerError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        match self {
+            Self::ShutdownSignals(error)
+            | Self::ProtocolStream(error)
+            | Self::RequestStream(error) => error.source(),
+            Self::Init(error) | Self::Ready(error) => error.source(),
+            #[cfg(unix)]
+            Self::Template(error) => error.source(),
+            Self::Bootstrap(error) | Self::RequestScope(error) => error.source(),
+            Self::Input(error) | Self::ReaderShutdown(error) => error.source(),
+            Self::Response(error) => error.source(),
+            Self::Execution(error) => error.source(),
+            Self::MissingInit
+            | Self::ProtocolVersion { .. }
+            | Self::ProcessIdentity
+            | Self::MappingResponse { .. }
+            | Self::AfterRequestPanic(_)
+            | Self::RequestScopePanic(_) => None,
+        }
+    }
+}
+
+impl From<WorkerResponseError> for WorkerError {
+    fn from(error: WorkerResponseError) -> Self {
+        Self::Response(error)
+    }
 }
 
 /// Runs a single PHP worker process from startup handshake to clean EOF.
@@ -1311,32 +1379,67 @@ mod tests {
     /// A worker that ends logs its error alone, so the error has to name what
     /// caused it.
     #[test]
-    fn a_worker_error_names_its_cause() {
+    fn a_worker_error_prints_its_cause_once() {
         let too_large = || ProtocolError::FrameTooLarge {
             length: 9,
             limit: 8,
         };
         let refused = || io::Error::other("refused");
-
-        for error in [
+        let refusals = [
             WorkerError::ShutdownSignals(refused()),
-            WorkerError::Init(too_large()),
-            WorkerError::Ready(too_large()),
+            WorkerError::Init(refused().into()),
+            WorkerError::Ready(refused().into()),
             WorkerError::ProtocolStream(refused()),
             WorkerError::RequestStream(refused()),
+            #[cfg(unix)]
+            WorkerError::Template(refused().into()),
             WorkerError::Bootstrap(refused().into()),
-            WorkerError::Input(too_large().into()),
-            WorkerError::ReaderShutdown(too_large().into()),
-            WorkerError::Response(too_large().into()),
-            WorkerError::Execution(ripht_php_sapi::ExecutionError::StartupFailed),
+            WorkerError::Input(WorkerInputError::ReaderStart(refused())),
+            WorkerError::ReaderShutdown(ProtocolError::Io(refused()).into()),
+            WorkerError::Response(WorkerResponseError::Io(refused())),
             WorkerError::RequestScope(refused().into()),
-        ] {
-            let cause = error.source().expect("a cause").to_string();
+        ];
+        let failed = ripht_php_sapi::ExecutionError::StartupFailed;
+        let others = [
+            (failed.to_string(), WorkerError::Execution(failed)),
+            (too_large().to_string(), WorkerError::Init(too_large())),
+            (
+                too_large().to_string(),
+                WorkerError::Response(too_large().into()),
+            ),
+        ];
 
+        for (cause, error) in refusals
+            .into_iter()
+            .map(|error| ("refused".to_owned(), error))
+            .chain(others)
+        {
             assert!(
                 error.to_string().ends_with(&format!(": {cause}")),
                 "{error}"
             );
+            assert!(error.source().is_none(), "{error}");
+        }
+    }
+
+    /// The application's error need not hold its cause in its text.
+    #[test]
+    fn the_cause_an_application_error_leaves_out_is_the_source() {
+        #[derive(Debug, thiserror::Error)]
+        #[error("the settings are unreadable")]
+        struct Unreadable(#[source] io::Error);
+
+        let unreadable = || Box::new(Unreadable(io::Error::other("refused")));
+
+        for error in [
+            WorkerError::Bootstrap(unreadable()),
+            WorkerError::RequestScope(unreadable()),
+        ] {
+            assert!(
+                error.to_string().ends_with(": the settings are unreadable"),
+                "{error}"
+            );
+            assert_eq!(error.source().expect("the cause").to_string(), "refused");
         }
     }
 

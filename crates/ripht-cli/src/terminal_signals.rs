@@ -20,6 +20,7 @@ use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, raise, sigaction, signal};
 use nix::unistd::{Pid, getpid, write};
+use ripht::advanced::execution::signal_action;
 use ripht_console::session;
 
 /// How long the open consoles may take to give the terminal back.
@@ -117,20 +118,11 @@ fn watch_signals() {
         SigSet::empty(),
     );
     for signal in [Signal::SIGHUP, Signal::SIGQUIT] {
-        if has_default_action(signal) {
+        if signal_action(signal as c_int).is_ok_and(|current| current.sa_sigaction == libc::SIG_DFL)
+        {
             // SAFETY: `on_signal` makes only async-signal-safe calls.
             let _ = unsafe { sigaction(signal, &action) };
         }
-    }
-}
-
-fn has_default_action(signal: Signal) -> bool {
-    // SAFETY: an all-zero `sigaction` is a valid value for the kernel to fill, and
-    // a null new action only reads the current one.
-    unsafe {
-        let mut current: libc::sigaction = std::mem::zeroed();
-        libc::sigaction(signal as c_int, std::ptr::null(), &raw mut current) == 0
-            && current.sa_sigaction == libc::SIG_DFL
     }
 }
 
