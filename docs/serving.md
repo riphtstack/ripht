@@ -284,7 +284,7 @@ A roll picks up what PHP reads when it starts:
 | the realpath cache | `ripht.toml`, `.env` and `composer.json` |
 | the release that a link in the app's path names. Give the server the link's path (`ripht serve /srv/app/current`): started from inside the directory with `.`, it can't see the link | |
 
-On macOS, restart an `App::serve` program after you replace its executable: until then a roll fails, and PHP children are refused.
+On macOS and Windows, restart an `App::serve` program after you replace its executable. Until then, on macOS a roll fails and PHP children are refused, and on Windows every new worker runs the new file.
 
 With PHP's default `opcache.validate_timestamps=1`, an edited `.php` file shows up within about 2 seconds without a roll; set it to `0` in production and roll on deploy. Under `ProcessModel::Fork`, the roll first starts a new process to fork from and waits until it's ready; if that fails, no worker stops and the roll returns the error. A roll also ends with an error when a new worker exits before its first request. After a failed roll the server keeps serving the current release until the next one, unless a new worker was already ready. A roll also starts missing workers without waiting for the next try.
 

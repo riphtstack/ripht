@@ -246,9 +246,9 @@ What `ripht_process_run` returns and what a PHP child finds in its environment:
   with status 0.
 - All output of a PHP child arrives, and programs a child starts do not inherit
   its socket.
-- On Linux, PHP children start after an update replaced the program's file. On
-  macOS, `ripht_process_run` refuses them until the program restarts instead of
-  starting the new file.
+- On Linux and Windows, PHP children start from the running program after an
+  update replaced its file. On macOS, `ripht_process_run` refuses them until the
+  program restarts.
 - The first `ripht_fd_poll` waits as long as it is asked to, and `ripht_fd_read`
   returns at once when asked for 0 bytes.
 - On Linux, `ripht_fd_poll` no longer returns early without an event after a
