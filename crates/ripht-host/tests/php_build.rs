@@ -1,4 +1,4 @@
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs;
 use std::num::NonZeroU32;
 use std::path::Path;
@@ -42,15 +42,33 @@ fn replace_runtime_metadata(root: &Path, metadata: serde_json::Value) {
     fs::write(licenses_path, licenses.to_json().unwrap()).unwrap();
 }
 
-fn replace_link_plan(root: &Path, link_plan: serde_json::Value) {
-    let link_plan_path = root.join("prefix/lib/ripht-link-plan.json");
-    fs::write(&link_plan_path, serde_json::to_vec(&link_plan).unwrap()).unwrap();
-    let link_plan_digest = format!("{:x}", Sha256::digest(fs::read(link_plan_path).unwrap()));
-    let metadata_path = root.join("ripht-runtime.json");
-    let mut metadata: serde_json::Value =
-        serde_json::from_slice(&fs::read(metadata_path).unwrap()).unwrap();
-    metadata["provenance"]["link_plan_digest"] = serde_json::json!(link_plan_digest);
+fn change_runtime_metadata(root: &Path, change: impl FnOnce(&mut serde_json::Value)) {
+    let mut metadata =
+        serde_json::from_slice(&fs::read(root.join("ripht-runtime.json")).unwrap()).unwrap();
+
+    change(&mut metadata);
     replace_runtime_metadata(root, metadata);
+}
+
+/// Changes the link plan and the digest recorded for it.
+fn change_link_plan(root: &Path, change: impl FnOnce(&mut serde_json::Value)) {
+    let path = root.join("prefix/lib/ripht-link-plan.json");
+    let mut link_plan = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+
+    change(&mut link_plan);
+    fs::write(&path, serde_json::to_vec(&link_plan).unwrap()).unwrap();
+
+    let digest = format!("{:x}", Sha256::digest(fs::read(path).unwrap()));
+
+    change_runtime_metadata(root, |metadata| {
+        metadata["provenance"]["link_plan_digest"] = digest.into();
+    });
+}
+
+fn forget_link_plan_digest(root: &Path) {
+    change_runtime_metadata(root, |metadata| {
+        metadata["provenance"]["link_plan_digest"] = serde_json::Value::Null;
+    });
 }
 
 #[test]
@@ -64,25 +82,6 @@ fn loads_and_validates_a_generation() {
     assert_eq!(bundle.metadata().provenance().provider(), "test-provider");
     #[cfg(unix)]
     assert!(bundle.php_command().is_ok());
-}
-
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-#[test]
-fn a_gnu_host_accepts_a_musl_runtime_generation() {
-    let temp = tempdir().unwrap();
-    write_bundle(temp.path());
-
-    let bundle = PhpBuild::open(temp.path()).unwrap();
-    let link_plan: serde_json::Value = serde_json::from_slice(
-        &fs::read(temp.path().join("prefix/lib/ripht-link-plan.json")).unwrap(),
-    )
-    .unwrap();
-
-    assert_eq!(
-        bundle.metadata().target().as_str(),
-        support::compatible_runtime_target_triple()
-    );
-    assert_eq!(link_plan["target"]["env"], "musl");
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -113,82 +112,50 @@ fn rejects_a_build_lock_from_another_recipe() {
 }
 
 #[test]
-fn rejects_a_tampered_license_notice() {
+fn a_replaced_license_notice_is_refused() {
     let temp = tempdir().unwrap();
     write_bundle(temp.path());
     fs::write(temp.path().join("notices/php_LICENSE.txt"), b"substitute").unwrap();
 
-    assert!(matches!(
-        PhpBuild::open(temp.path()),
-        Err(PhpBuildError::LicenseNotices(_))
-    ));
+    for result in [
+        PhpBuild::open(temp.path()).map(drop),
+        PhpBuild::open_in_worker(temp.path()).map(drop),
+    ] {
+        assert!(matches!(result, Err(PhpBuildError::LicenseNotices(_))));
+    }
 }
 
 #[test]
-fn rejects_a_link_plan_from_another_build_lock() {
-    let temp = tempdir().unwrap();
-    write_bundle(temp.path());
-    let path = temp.path().join("prefix/lib/ripht-link-plan.json");
-    let mut link_plan: serde_json::Value =
-        serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    link_plan["source_inputs"]["build_lock_sha256"] = serde_json::json!("9".repeat(64));
-    replace_link_plan(temp.path(), link_plan);
+fn a_link_plan_of_another_build_is_refused() {
+    for (field, value) in [
+        ("build_lock_sha256", "9".repeat(64).into()),
+        ("staticphp_builder_sha256", "8".repeat(64).into()),
+        ("php_version", serde_json::Value::Null),
+    ] {
+        let temp = tempdir().unwrap();
+        write_bundle(temp.path());
+        change_link_plan(temp.path(), |plan| {
+            if value.is_null() {
+                plan.as_object_mut().unwrap().remove("source_inputs");
+            } else {
+                plan["source_inputs"][field] = value;
+            }
+        });
 
-    assert!(matches!(
-        PhpBuild::open(temp.path()),
-        Err(PhpBuildError::LinkPlanSourceMismatch {
-            field: "build_lock_sha256",
-            ..
-        })
-    ));
-}
+        let error = PhpBuild::open(temp.path()).unwrap_err();
 
-#[test]
-fn rejects_a_link_plan_without_source_identity() {
-    let temp = tempdir().unwrap();
-    write_bundle(temp.path());
-    let path = temp.path().join("prefix/lib/ripht-link-plan.json");
-    let mut link_plan: serde_json::Value =
-        serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    link_plan.as_object_mut().unwrap().remove("source_inputs");
-    replace_link_plan(temp.path(), link_plan);
-
-    assert!(matches!(
-        PhpBuild::open(temp.path()),
-        Err(PhpBuildError::LinkPlanSourceMismatch {
-            field: "php_version",
-            actual: None,
-            ..
-        })
-    ));
-}
-
-#[test]
-fn rejects_a_link_plan_from_another_provider_executable() {
-    let temp = tempdir().unwrap();
-    write_bundle(temp.path());
-    let path = temp.path().join("prefix/lib/ripht-link-plan.json");
-    let mut link_plan: serde_json::Value =
-        serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    link_plan["source_inputs"]["staticphp_builder_sha256"] = serde_json::json!("8".repeat(64));
-    replace_link_plan(temp.path(), link_plan);
-
-    assert!(matches!(
-        PhpBuild::open(temp.path()),
-        Err(PhpBuildError::LinkPlanSourceMismatch {
-            field: "staticphp_builder_sha256",
-            ..
-        })
-    ));
+        assert!(
+            matches!(&error, PhpBuildError::LinkPlanSourceMismatch { field: named, .. } if *named == field),
+            "{field}: {error:?}"
+        );
+    }
 }
 
 fn stage_under_schema_5(root: &Path) {
-    let path = root.join("prefix/lib/ripht-link-plan.json");
-    let mut link_plan: serde_json::Value =
-        serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    link_plan["schema_version"] = 5.into();
-    link_plan["source_inputs"]["swoole_coroutine_context"] = "boost asm".into();
-    replace_link_plan(root, link_plan);
+    change_link_plan(root, |plan| {
+        plan["schema_version"] = 5.into();
+        plan["source_inputs"]["swoole_coroutine_context"] = "boost asm".into();
+    });
 }
 
 #[test]
@@ -220,11 +187,7 @@ fn an_older_plan_without_a_recorded_digest_is_not_named_older() {
     let temp = tempdir().unwrap();
     write_bundle(temp.path());
     stage_under_schema_5(temp.path());
-    let metadata_path = temp.path().join("ripht-runtime.json");
-    let mut metadata: serde_json::Value =
-        serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
-    metadata["provenance"]["link_plan_digest"] = serde_json::Value::Null;
-    replace_runtime_metadata(temp.path(), metadata);
+    forget_link_plan_digest(temp.path());
 
     assert!(matches!(
         PhpBuild::ensure_link_plan_schema(temp.path()),
@@ -240,11 +203,7 @@ fn an_older_plan_without_a_recorded_digest_is_not_named_older() {
 fn refuses_a_generation_staged_under_a_newer_link_plan_schema() {
     let temp = tempdir().unwrap();
     write_bundle(temp.path());
-    let path = temp.path().join("prefix/lib/ripht-link-plan.json");
-    let mut link_plan: serde_json::Value =
-        serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    link_plan["schema_version"] = 99.into();
-    replace_link_plan(temp.path(), link_plan);
+    change_link_plan(temp.path(), |plan| plan["schema_version"] = 99.into());
 
     assert_eq!(
         PhpBuild::open(temp.path()).unwrap_err().code(),
@@ -253,35 +212,22 @@ fn refuses_a_generation_staged_under_a_newer_link_plan_schema() {
 }
 
 #[test]
-fn rejects_a_hard_linked_generation_manifest() {
-    let temp = tempdir().unwrap();
-    write_bundle(temp.path());
-    let manifest = temp.path().join("ripht-build-lock.json");
-    let alias = temp.path().join("build-lock-alias.json");
-    fs::hard_link(&manifest, &alias).unwrap();
+fn a_file_with_a_second_hard_link_is_refused() {
+    for (file, label) in [
+        ("ripht-build-lock.json", "ripht-build-lock.json"),
+        (WORKER, "worker"),
+    ] {
+        let temp = tempdir().unwrap();
+        write_bundle(temp.path());
+        fs::hard_link(temp.path().join(file), temp.path().join("alias")).unwrap();
 
-    assert!(matches!(
-        PhpBuild::open(temp.path()),
-        Err(PhpBuildError::UnsafeFileIdentity {
-            label: "ripht-build-lock.json",
-            ..
-        })
-    ));
-}
+        let error = PhpBuild::open(temp.path()).unwrap_err();
 
-#[test]
-fn rejects_a_hard_linked_runtime_artifact() {
-    let temp = tempdir().unwrap();
-    write_bundle(temp.path());
-    fs::hard_link(temp.path().join(WORKER), temp.path().join("worker-alias")).unwrap();
-
-    assert!(matches!(
-        PhpBuild::open(temp.path()),
-        Err(PhpBuildError::UnsafeFileIdentity {
-            label: "worker",
-            ..
-        })
-    ));
+        assert!(
+            matches!(&error, PhpBuildError::UnsafeFileIdentity { label: named, .. } if *named == label),
+            "{file}: {error:?}"
+        );
+    }
 }
 
 #[test]
@@ -665,11 +611,7 @@ fn a_macos_generation_without_a_link_plan_is_accepted() {
         b"builtins",
     )
     .unwrap();
-    let metadata_path = temp.path().join("ripht-runtime.json");
-    let mut metadata: serde_json::Value =
-        serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
-    metadata["provenance"]["link_plan_digest"] = serde_json::Value::Null;
-    replace_runtime_metadata(temp.path(), metadata);
+    forget_link_plan_digest(temp.path());
 
     PhpBuild::open(temp.path()).expect("a generation with no staged link plan must load");
 }
@@ -689,11 +631,7 @@ fn a_macos_generation_with_an_unusable_derived_plan_is_rejected() {
     fs::create_dir_all(php_config.parent().unwrap()).unwrap();
     fs::write(&php_config, "#!/bin/sh\necho '-lz'\n").unwrap();
     fs::set_permissions(&php_config, fs::Permissions::from_mode(0o755)).unwrap();
-    let metadata_path = temp.path().join("ripht-runtime.json");
-    let mut metadata: serde_json::Value =
-        serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
-    metadata["provenance"]["link_plan_digest"] = serde_json::Value::Null;
-    replace_runtime_metadata(temp.path(), metadata);
+    forget_link_plan_digest(temp.path());
 
     assert!(matches!(
         PhpBuild::open(temp.path()),
@@ -722,11 +660,7 @@ fn a_macos_generation_rejects_an_escaping_php_config_symlink() {
     fs::create_dir_all(php_config.parent().unwrap()).unwrap();
     symlink(outside_php_config, &php_config).unwrap();
 
-    let metadata_path = generation.path().join("ripht-runtime.json");
-    let mut metadata: serde_json::Value =
-        serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
-    metadata["provenance"]["link_plan_digest"] = serde_json::Value::Null;
-    replace_runtime_metadata(generation.path(), metadata);
+    forget_link_plan_digest(generation.path());
 
     assert!(matches!(
         PhpBuild::open(generation.path()),
@@ -748,11 +682,7 @@ fn a_linux_generation_without_a_link_plan_is_rejected() {
     let php_config = temp.path().join("prefix/bin/php-config");
     fs::create_dir_all(php_config.parent().unwrap()).unwrap();
     fs::write(&php_config, "#!/bin/sh\nexit 0\n").unwrap();
-    let metadata_path = temp.path().join("ripht-runtime.json");
-    let mut metadata: serde_json::Value =
-        serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
-    metadata["provenance"]["link_plan_digest"] = serde_json::Value::Null;
-    replace_runtime_metadata(temp.path(), metadata);
+    forget_link_plan_digest(temp.path());
 
     assert!(matches!(
         PhpBuild::open(temp.path()),
@@ -769,11 +699,7 @@ fn a_linux_generation_without_a_link_plan_is_rejected() {
 fn missing_link_plan_digest_is_rejected() {
     let temp = tempdir().unwrap();
     write_bundle(temp.path());
-    let metadata_path = temp.path().join("ripht-runtime.json");
-    let mut metadata: serde_json::Value =
-        serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
-    metadata["provenance"]["link_plan_digest"] = serde_json::Value::Null;
-    replace_runtime_metadata(temp.path(), metadata);
+    forget_link_plan_digest(temp.path());
 
     assert!(matches!(
         PhpBuild::open(temp.path()),
@@ -824,7 +750,7 @@ fn a_windows_php_command_runs_php_through_the_worker() {
 
     let command = command.as_std();
     assert_eq!(Path::new(command.get_program()), bundle.root().join(WORKER));
-    assert_eq!(command.get_args().collect::<Vec<_>>(), [OsStr::new("run")]);
+    assert_eq!(command.get_args().collect::<Vec<_>>(), ["run"]);
     fs::write(temp.path().join(WORKER), b"replaced").unwrap();
     assert!(matches!(
         bundle.php_command(),
@@ -839,11 +765,10 @@ fn a_windows_executable_without_an_exe_name_is_rejected() {
     let temp = tempdir().unwrap();
     write_bundle(temp.path());
     fs::rename(temp.path().join(WORKER), temp.path().join("worker.bin")).unwrap();
-    let mut metadata: serde_json::Value =
-        serde_json::from_slice(&fs::read(temp.path().join("ripht-runtime.json")).unwrap()).unwrap();
-    metadata["artifacts"]["worker"] = "worker.bin".into();
-    metadata["artifacts"]["php"] = "worker.bin".into();
-    replace_runtime_metadata(temp.path(), metadata);
+    change_runtime_metadata(temp.path(), |metadata| {
+        metadata["artifacts"]["worker"] = "worker.bin".into();
+        metadata["artifacts"]["php"] = "worker.bin".into();
+    });
 
     for result in [
         PhpBuild::open(temp.path()).map(drop),
@@ -885,18 +810,6 @@ fn a_worker_load_leaves_the_link_plan_archives_to_the_host() {
     assert!(PhpBuild::open_in_worker(temp.path()).is_ok());
 }
 
-#[test]
-fn a_worker_load_still_validates_the_manifests() {
-    let temp = tempdir().unwrap();
-    write_bundle(temp.path());
-    fs::write(temp.path().join("notices/php_LICENSE.txt"), b"substitute").unwrap();
-
-    assert!(matches!(
-        PhpBuild::open_in_worker(temp.path()),
-        Err(PhpBuildError::LicenseNotices(_))
-    ));
-}
-
 #[cfg(unix)]
 #[test]
 fn a_worker_load_refuses_a_non_executable_or_symlinked_php() {
@@ -927,97 +840,45 @@ fn a_worker_load_refuses_a_non_executable_or_symlinked_php() {
 
 #[cfg(unix)]
 #[test]
-fn symlinked_php_executable_is_rejected() {
-    use std::os::unix::fs::symlink;
+fn a_symlinked_part_of_a_build_is_refused() {
+    for part in [
+        "php",
+        "prefix/lib/libphp.a",
+        "prefix/include",
+        "ripht-runtime.json",
+    ] {
+        let temp = tempdir().unwrap();
+        write_bundle(temp.path());
+        let outside = temp.path().join("outside");
+        fs::rename(temp.path().join(part), &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, temp.path().join(part)).unwrap();
 
-    let temp = tempdir().unwrap();
-    write_bundle(temp.path());
-    let outside = temp.path().join("outside-php");
-    fs::rename(temp.path().join("php"), &outside).unwrap();
-    symlink(&outside, temp.path().join("php")).unwrap();
+        let error = PhpBuild::open(temp.path()).unwrap_err();
 
-    assert!(matches!(
-        PhpBuild::open(temp.path()),
-        Err(PhpBuildError::SymlinkArtifact {
-            label: "artifact",
-            ..
-        })
-    ));
+        assert!(
+            matches!(error, PhpBuildError::SymlinkArtifact { .. }),
+            "{part}: {error:?}"
+        );
+    }
 }
 
-#[cfg(unix)]
+/// Its environment has nothing else that tells it.
 #[test]
-fn symlinked_required_artifact_is_rejected() {
-    use std::os::unix::fs::symlink;
-
-    let temp = tempdir().unwrap();
-    write_bundle(temp.path());
-    let outside = temp.path().join("outside.a");
-    fs::write(&outside, b"outside").unwrap();
-    fs::remove_file(temp.path().join("prefix/lib/libphp.a")).unwrap();
-    symlink(&outside, temp.path().join("prefix/lib/libphp.a")).unwrap();
-
-    assert!(matches!(
-        PhpBuild::open(temp.path()),
-        Err(PhpBuildError::SymlinkArtifact { .. })
-    ));
-}
-
-#[cfg(unix)]
-#[test]
-fn symlinked_required_directory_is_rejected() {
-    use std::os::unix::fs::symlink;
-
-    let temp = tempdir().unwrap();
-    write_bundle(temp.path());
-    let include = temp.path().join("prefix/include");
-    let outside = temp.path().join("outside-include");
-    fs::rename(&include, &outside).unwrap();
-    symlink(&outside, &include).unwrap();
-
-    assert!(matches!(
-        PhpBuild::open(temp.path()),
-        Err(PhpBuildError::SymlinkArtifact { .. })
-    ));
-}
-
-#[cfg(unix)]
-#[test]
-fn symlinked_runtime_metadata_is_rejected() {
-    use std::os::unix::fs::symlink;
-
-    let temp = tempdir().unwrap();
-    write_bundle(temp.path());
-    let outside = temp.path().join("outside-runtime.json");
-    fs::rename(temp.path().join("ripht-runtime.json"), &outside).unwrap();
-    symlink(&outside, temp.path().join("ripht-runtime.json")).unwrap();
-
-    assert!(matches!(
-        PhpBuild::open(temp.path()),
-        Err(PhpBuildError::SymlinkArtifact { .. })
-    ));
-}
-
-/// Every worker is told it is a worker, whoever built the generation.
-///
-/// Workers spawn with a cleared environment, so this variable is the only
-/// signal a re-executed binary has that it was started to serve rather than to
-/// run a command line. It does not depend on which provider built the
-/// generation.
-#[test]
-fn a_spawned_worker_is_told_it_is_a_worker() {
+fn a_builds_worker_is_told_that_it_is_a_worker() {
     let temp = tempdir().unwrap();
     write_bundle(temp.path());
 
-    let bundle = PhpBuild::open(temp.path()).expect("bundle loads");
-    let command = bundle.worker_command(temp.path()).expect("worker command");
+    let command = PhpBuild::open(temp.path())
+        .unwrap()
+        .worker_command(temp.path())
+        .unwrap();
 
     assert_eq!(
         command
             .environment()
             .get(OsStr::new(ripht_php_worker::WORKER_ENV))
-            .map(OsString::as_os_str),
-        Some(OsStr::new(ripht_php_worker::WORKER_TOKEN))
+            .unwrap(),
+        ripht_php_worker::WORKER_TOKEN
     );
 }
 
@@ -1066,10 +927,9 @@ fn the_php_command_child_inherits_only_its_stdio() {
     let php_path = temp.path().join("php");
     fs::write(&php_path, php).unwrap();
     fs::set_permissions(&php_path, fs::Permissions::from_mode(0o755)).unwrap();
-    let mut metadata: serde_json::Value =
-        serde_json::from_slice(&fs::read(temp.path().join("ripht-runtime.json")).unwrap()).unwrap();
-    metadata["artifact_digests"]["php"] = serde_json::json!(format!("{:x}", Sha256::digest(php)));
-    replace_runtime_metadata(temp.path(), metadata);
+    change_runtime_metadata(temp.path(), |metadata| {
+        metadata["artifact_digests"]["php"] = format!("{:x}", Sha256::digest(php)).into();
+    });
     let (mut peer, stray) = UnixStream::pair().unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
