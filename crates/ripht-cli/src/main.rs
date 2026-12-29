@@ -46,8 +46,8 @@ use std::time::Duration;
 use clap::builder::{OsStringValueParser, PossibleValuesParser, TypedValueParser};
 use clap::error::ErrorKind;
 use clap::{Arg, Args, Parser, Subcommand, ValueEnum};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 use ripht::ForwardedHeader;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use ripht::advanced::extension::exit_by_signal;
 use ripht::advanced::extension::{ChildBoot, EngineProcess, FingerprintSecret};
 use serde::Serialize;
