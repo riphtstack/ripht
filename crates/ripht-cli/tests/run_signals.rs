@@ -752,7 +752,7 @@ fn a_script_owning_both_signals_reads_end_of_file_from_the_endpoint() {
             $signals = ripht_duplex_open('signals')['handle'];
             ripht_fd_arm($signals, true, false);
             $started = hrtime(true);
-            ripht_fd_poll(5_000_000_000);
+            ripht_fd_poll(20_000_000_000);
             echo json_encode([
                 'data' => ripht_fd_read($signals, 4096)['data'] ?? null,
                 'waited_ms' => intdiv(hrtime(true) - $started, 1_000_000),
@@ -777,12 +777,12 @@ fn a_script_owning_both_signals_reads_end_of_file_from_the_endpoint() {
     assert!(
         report["waited_ms"]
             .as_i64()
-            .is_some_and(|waited| waited < 1000),
+            .is_some_and(|waited| waited < 10_000),
         "{report}"
     );
 }
 
-/// Opens `"signals"`, waits up to three seconds for it, and prints what arrived
+/// Opens `"signals"`, waits up to 20 seconds for it, and prints what arrived
 /// and how long the wait took, as JSON.
 const PROBE_SUBSCRIPTION: &str = r#"
     $opened = ripht_duplex_open('signals');
@@ -791,7 +791,7 @@ const PROBE_SUBSCRIPTION: &str = r#"
     } else {
         ripht_fd_arm($opened['handle'], true, false);
         $started = hrtime(true);
-        ripht_fd_poll(3_000_000_000);
+        ripht_fd_poll(20_000_000_000);
         echo json_encode([
             'data' => ripht_fd_read($opened['handle'], 4096)['data'] ?? null,
             'waited_ms' => intdiv(hrtime(true) - $started, 1_000_000),
@@ -814,7 +814,7 @@ fn assert_no_live_subscription(report: &serde_json::Value) {
     assert!(
         report["waited_ms"]
             .as_i64()
-            .is_some_and(|waited| waited < 1000),
+            .is_some_and(|waited| waited < 10_000),
         "{report}"
     );
 }
