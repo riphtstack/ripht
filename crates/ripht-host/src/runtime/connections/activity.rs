@@ -645,11 +645,11 @@ mod tests {
             () = async {
                 tokio::time::sleep(seconds(20.0)).await;
                 drop(answer);
-                loop {
+                for _ in 0..100 {
                     events.polled(true);
                     tokio::time::sleep(seconds(0.3)).await;
                 }
-            } => unreachable!("events go on"),
+            } => panic!("the close waited for the events"),
         };
 
         assert_eq!(ends, 20.0 + 1.0);
