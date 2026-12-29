@@ -7,6 +7,12 @@ use Tally\ReceiptPrinter;
 
 require __DIR__ . '/../vendor/autoload.php';
 
+register_shutdown_function(static function (): void {
+    if (http_response_code() === 500) {
+        echo "This page failed. Please try again later.\n";
+    }
+});
+
 header('X-Tally-Worker: ' . getmypid());
 header('Content-Type: text/plain');
 

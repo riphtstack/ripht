@@ -185,9 +185,24 @@ impl From<PhpBuild> for WorkerSource {
 ///
 /// # Logging
 ///
-/// Ripht logs with [`tracing`]. Some events come from the thread that manages
-/// the workers, so your subscriber must not block: while it waits, no page is
-/// answered.
+/// PHP errors, `error_log()` lines, and worker failures arrive as [`tracing`]
+/// events. A program without a subscriber shows none of them:
+///
+/// ```no_run
+/// tracing_subscriber::fmt()
+///     .with_writer(std::io::stderr)
+///     // By default, a failed write ends the program once its terminal closes.
+///     .log_internal_errors(false)
+///     .init();
+/// ```
+///
+/// - **PHP's messages** have the target `ripht::php` and arrive when their
+///   request ends. Those of a worker that crashes, is killed, or reaches
+///   [`request_timeout`](Self::request_timeout) are lost. Of one request, the
+///   first 500 and the last 500 are logged, up to 16 KiB of each. When
+///   `error_log` names a file, PHP writes them there instead.
+/// - **Your subscriber must not block.** Some events come from the thread that
+///   manages the workers: while it waits, no page is served.
 ///
 /// # Migrating from nginx / Apache and PHP-FPM
 ///

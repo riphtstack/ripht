@@ -61,8 +61,11 @@ pub struct ExecutionReport {
     /// `true`.
     pub abort_reason: Option<AbortReason>,
     /// PHP diagnostics (fatal errors, warnings, notices, and `error_log()`
-    /// output) captured during the request.
+    /// output) captured during the request: the first 500 and the last 500, and
+    /// up to 16 KiB of each.
     pub messages: Vec<ExecutionMessage>,
+    /// How many messages between those are missing.
+    pub messages_left_out: u64,
     /// Per-function call tree collected during the request when the engine was
     /// started with [`SapiConfig::function_tracing`](crate::SapiConfig::function_tracing).
     ///

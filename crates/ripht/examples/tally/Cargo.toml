@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 ripht = { path = "../..", features = ["native", "serve"] }
+tracing-subscriber.workspace = true
 
 [target.'cfg(unix)'.build-dependencies]
 ripht = { path = "../..", default-features = false, features = ["build"] }

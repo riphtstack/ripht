@@ -103,6 +103,24 @@ pub struct ExecutionMessage {
 }
 
 impl ExecutionMessage {
+    /// How many messages of a streamed request are kept: the first half and the
+    /// last half.
+    pub(crate) const STREAMED_LIMIT: usize = 1_000;
+    /// The bytes kept of a streamed request's message.
+    const STREAMED_BYTES: usize = 16 * 1024;
+
+    /// Ends a longer message than a streamed request keeps with `…`.
+    pub(crate) fn shorten(&mut self) {
+        if self.message.len() > Self::STREAMED_BYTES {
+            let end = self
+                .message
+                .floor_char_boundary(Self::STREAMED_BYTES - '…'.len_utf8());
+            self.message.truncate(end);
+            self.message.push('…');
+            self.message.shrink_to_fit();
+        }
+    }
+
     /// Creates a diagnostic message with the given severity `level`.
     pub fn new(level: SyslogLevel, message: impl Into<String>) -> Self {
         Self {

@@ -643,6 +643,7 @@ fn worker_report(report: ExecutionReport) -> WorkerExecutionReport {
         post_finish_duration_ns: report.post_finish_duration.map(duration_ns),
         abort_reason: report.abort_reason.map(worker_abort_reason),
         messages: report.messages.into_iter().map(worker_message).collect(),
+        messages_left_out: report.messages_left_out,
     }
 }
 
