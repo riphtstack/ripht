@@ -109,16 +109,19 @@ pub(crate) fn install_named(
     store: &BuildStore<Validator>,
     source: &Path,
     name: &BuildName,
-) -> Result<BuildPublicationOutcome, StoreError> {
+) -> Result<BuildPublicationOutcome, Box<StoreError>> {
     // A build without a name is one `ripht clean` removes, so both go in together.
-    match repairing(store, || store.install_named(source, name)) {
-        Err(BuildStoreError::BuildNameTaken { .. }) => {}
-        outcome => return outcome,
+    let installed = repairing(store, || {
+        store.install_named(source, name).map_err(Box::new)
+    });
+    match installed {
+        Err(error) if matches!(*error, BuildStoreError::BuildNameTaken { .. }) => {}
+        installed => return installed,
     }
-    let outcome = repairing(store, || store.install(source))?;
+    let outcome = repairing(store, || store.install(source).map_err(Box::new))?;
     match store.name_build(name, &outcome.build_id) {
         Err(BuildStoreError::BuildNameTaken { .. }) => {}
-        named => return named.map(|()| outcome),
+        named => return named.map(|()| outcome).map_err(Box::new),
     }
     let older = store
         .named_builds()?
@@ -136,8 +139,8 @@ pub(crate) fn install_named(
 /// out of its way.
 pub(crate) fn repairing<T>(
     store: &BuildStore<Validator>,
-    install: impl Fn() -> Result<T, StoreError>,
-) -> Result<T, StoreError> {
+    install: impl Fn() -> Result<T, Box<StoreError>>,
+) -> Result<T, Box<StoreError>> {
     let outcome = install();
     let Some(damaged) = outcome
         .as_ref()
@@ -168,13 +171,13 @@ fn damaged_build(store: &BuildStore<Validator>, error: &StoreError) -> Option<Bu
 
 /// Renames the damaged build `id` to the name of a build that `ripht clean`
 /// has retired, so that command deletes it once no program uses it.
-fn set_aside(store: &BuildStore<Validator>, id: &BuildId) -> Result<(), StoreError> {
+fn set_aside(store: &BuildStore<Validator>, id: &BuildId) -> Result<(), Box<StoreError>> {
     let failed = |operation, path: &Path, source| {
-        StoreError::Storage(BuildPublicationStoreError::Io {
+        Box::new(StoreError::Storage(BuildPublicationStoreError::Io {
             operation,
             path: path.to_path_buf(),
             source,
-        })
+        }))
     };
     let lock_path = store.root().join(STORE_LOCK);
     let lock = File::options()

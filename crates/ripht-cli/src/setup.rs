@@ -230,7 +230,8 @@ impl Release<'_> {
         named: &BuildId,
     ) -> Result<Published, Box<dyn Error>> {
         let store_error = |error: StoreError| store_failure(self.json, CommandName::Setup, &error);
-        let outcome = repairing(store, || store.install(self.runtime)).map_err(store_error)?;
+        let outcome = repairing(store, || store.install(self.runtime).map_err(Box::new))
+            .map_err(|error| store_error(*error))?;
         store
             .replace_name(name, named, &outcome.build_id)
             .map_err(store_error)?;
