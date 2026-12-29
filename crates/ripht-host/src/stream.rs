@@ -116,6 +116,10 @@ impl HeldStreams {
         self
     }
 
+    pub(crate) fn limit(self) -> usize {
+        self.max_streams
+    }
+
     /// Sets how many published messages one stream may fall behind: a stream
     /// is cut off once it falls more than `queue` messages behind its channel.
     /// A burst published faster than the host reads it may run up to the next

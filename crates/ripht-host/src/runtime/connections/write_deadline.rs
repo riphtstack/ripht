@@ -9,6 +9,7 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::{Instant, Sleep};
 
 use super::Activity;
@@ -29,6 +30,9 @@ pub(super) fn log_write_timeout(peer: SocketAddr) {
 /// Once timed out it stays timed out, so the close is logged once.
 pub(super) struct WriteDeadline<S> {
     inner: S,
+    /// Its place among the server's connections, given back once `inner` is
+    /// closed.
+    _place: OwnedSemaphorePermit,
     timeout: Duration,
     peer: SocketAddr,
     activity: Arc<Activity>,
@@ -47,10 +51,12 @@ impl<S> WriteDeadline<S> {
         inner: S,
         timeout: Duration,
         peer: SocketAddr,
+        place: OwnedSemaphorePermit,
         activity: Arc<Activity>,
     ) -> Self {
         Self {
             inner,
+            _place: place,
             timeout,
             peer,
             activity,
@@ -163,6 +169,7 @@ mod tests {
     use std::sync::Mutex;
     use std::task::Waker;
 
+    use tokio::sync::Semaphore;
     use tracing::field::{Field, Visit};
     use tracing_subscriber::layer::{Context as LayerContext, Layer};
     use tracing_subscriber::prelude::*;
@@ -212,6 +219,9 @@ mod tests {
             Wire { open },
             TIMEOUT,
             SocketAddr::from(([127, 0, 0, 1], 4100)),
+            Arc::new(Semaphore::new(1))
+                .try_acquire_owned()
+                .expect("a place"),
             Arc::new(Activity::new()),
         )
     }

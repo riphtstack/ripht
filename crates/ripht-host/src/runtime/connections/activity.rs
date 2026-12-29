@@ -115,6 +115,13 @@ impl Activity {
         }
     }
 
+    /// Since when nothing goes on, unless the connection ends already.
+    pub(super) fn idle_since(&self) -> Option<Instant> {
+        let state = self.lock();
+
+        (state.open == 0 && !state.writing && state.closing_at.is_none()).then_some(state.active_at)
+    }
+
     pub(super) fn wrote(&self, bytes: usize) {
         if bytes > CONTROL_WRITE {
             self.lock().active_at = Instant::now();

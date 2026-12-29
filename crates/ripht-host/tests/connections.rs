@@ -2,13 +2,17 @@
 
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
-use std::sync::Once;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::Bytes;
-use axum::http::Request;
+use axum::body::{Body, Bytes};
+use axum::http::header::{CONNECTION, UPGRADE};
+use axum::http::{Request, StatusCode};
+use axum::response::IntoResponse;
 use axum::routing::get;
+use hyper_util::rt::TokioIo;
 use ripht_host::{
     Acceptor, DynamicRequest, HeldStreams, HostRouterConfig, PhpResponseEvent, PoolConfig,
     ProcessModel, ResolverConfig, RunningServer, RuntimeAdapter, RuntimeError, ServeError,
@@ -19,9 +23,13 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
+use tracing::field::{Field, Visit};
+use tracing_subscriber::layer::{Context as LayerContext, Layer, SubscriberExt};
 
 const IDLE: Duration = Duration::from_millis(400);
 const WRITE_TIMEOUT: Duration = Duration::from_millis(400);
+
+const SLOW: &[u8] = b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n";
 
 /// The size of `/large.bin`, past what the buffers of a connection hold.
 const LARGE: u64 = 8 * 1024 * 1024;
@@ -78,8 +86,66 @@ fn command(marker: &Path) -> WorkerCommand {
         .arg(marker.as_os_str())
 }
 
-/// A server with one worker on a free loopback port. `/slow` is a Rust route
-/// that answers after three idle limits.
+/// The events a test's own thread logs, each as its level, target, fields and
+/// message.
+#[derive(Clone, Default)]
+struct Events(Arc<Mutex<Vec<(String, String)>>>);
+
+impl Events {
+    fn capture(&self) -> tracing::subscriber::DefaultGuard {
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()))
+    }
+
+    fn logged(&self, name: &str) -> Vec<String> {
+        self.0
+            .lock()
+            .expect("events")
+            .iter()
+            .filter(|(event, _)| event == name)
+            .map(|(_, line)| line.clone())
+            .collect()
+    }
+}
+
+impl<S: tracing::Subscriber> Layer<S> for Events {
+    fn on_event(&self, event: &tracing::Event<'_>, _: LayerContext<'_, S>) {
+        #[derive(Default)]
+        struct Fields {
+            event: String,
+            message: String,
+            others: String,
+        }
+
+        impl Visit for Fields {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                match field.name() {
+                    "event" => self.event = format!("{value:?}").replace('"', ""),
+                    "message" => self.message = format!("{value:?}"),
+                    name => self.others += &format!("{name}={value:?} "),
+                }
+            }
+        }
+
+        let mut fields = Fields::default();
+        let metadata = event.metadata();
+
+        event.record(&mut fields);
+
+        let line = format!(
+            "{} {} {}{}",
+            metadata.level(),
+            metadata.target(),
+            fields.others,
+            fields.message
+        );
+
+        self.0.lock().expect("events").push((fields.event, line));
+    }
+}
+
+/// A server with one worker on a free loopback port. Its Rust routes are
+/// `/slow`, which answers after three idle limits, and `/upgrade`, whose
+/// connection echoes one byte and ends.
 fn server(temp: &TempDir) -> Builder {
     let public = temp.path().join("public");
 
@@ -113,15 +179,33 @@ fn server(temp: &TempDir) -> Builder {
         router,
     )
     .router_transform(|router: Router| {
-        router.route(
-            "/slow",
-            get(|| async {
-                tokio::time::sleep(IDLE * 3).await;
+        router
+            .route(
+                "/slow",
+                get(|| async {
+                    tokio::time::sleep(IDLE * 3).await;
 
-                "slow"
-            }),
-        )
+                    "slow"
+                }),
+            )
+            .route("/upgrade", get(echo_one_byte))
     })
+}
+
+async fn echo_one_byte(request: Request<Body>) -> impl IntoResponse {
+    let upgrade = hyper::upgrade::on(request);
+
+    tokio::spawn(async move {
+        let mut client = TokioIo::new(upgrade.await.expect("upgraded connection"));
+        let byte = client.read_u8().await.expect("a byte");
+
+        client.write_u8(byte).await.expect("echo");
+    });
+
+    (
+        StatusCode::SWITCHING_PROTOCOLS,
+        [(CONNECTION, "upgrade"), (UPGRADE, "echo")],
+    )
 }
 
 async fn stop(server: RunningServer) {
@@ -410,6 +494,331 @@ async fn an_http2_client_that_reads_slowly_gets_everything() {
 
     assert_eq!(received, LARGE);
     assert!(started.elapsed() > WRITE_TIMEOUT * 3);
+
+    stop(server).await;
+}
+
+/// Whether the server has closed the connection, which sent nothing more.
+fn is_closed(client: &TcpStream) -> bool {
+    !matches!(
+        client.try_read(&mut [0; 1]),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+    )
+}
+
+fn places(count: usize) -> NonZeroUsize {
+    NonZeroUsize::new(count).expect("a place")
+}
+
+#[tokio::test]
+async fn the_connection_idle_longest_makes_room() {
+    let events = Events::default();
+    let _logging = events.capture();
+    let temp = TempDir::new().expect("tempdir");
+    let server = server(&temp)
+        .max_connections(places(3))
+        .start()
+        .await
+        .expect("server");
+    let mut clients = Vec::new();
+
+    for _ in 0..3 {
+        let mut client = connect(&server).await;
+
+        exchange(&mut client, "/asset.txt").await;
+        clients.push(client);
+    }
+
+    // The second one is idle longest now.
+    exchange(&mut clients[0], "/asset.txt").await;
+
+    let mut newcomer = connect(&server).await;
+
+    assert!(
+        exchange(&mut newcomer, "/asset.txt")
+            .await
+            .ends_with("static")
+    );
+    assert_eq!(
+        clients.iter().map(is_closed).collect::<Vec<_>>(),
+        [false, true, false]
+    );
+
+    let mut another = connect(&server).await;
+
+    exchange(&mut another, "/asset.txt").await;
+    assert_eq!(
+        clients.iter().map(is_closed).collect::<Vec<_>>(),
+        [false, true, true]
+    );
+    assert_eq!(
+        events.logged("connection.limit_reached"),
+        ["WARN ripht::server limit=3 \
+             connection limit reached; closing idle connections to make room"],
+        "one warning for both"
+    );
+
+    stop(server).await;
+}
+
+#[tokio::test]
+async fn a_new_connection_waits_while_none_is_idle() {
+    let temp = TempDir::new().expect("tempdir");
+    let server = server(&temp)
+        .max_connections(places(1))
+        .start()
+        .await
+        .expect("server");
+    let mut busy = connect(&server).await;
+
+    busy.write_all(SLOW).await.expect("request");
+
+    let mut waiting = connect(&server).await;
+    let started = Instant::now();
+    let (first, (second, waited)) = tokio::join!(answer(&mut busy), async {
+        let answer = exchange(&mut waiting, "/asset.txt").await;
+
+        (answer, started.elapsed())
+    });
+
+    assert!(first.ends_with("slow"), "{first}");
+    assert!(second.ends_with("static"), "{second}");
+    assert!(waited > IDLE * 2, "answered after {waited:?}");
+
+    stop(server).await;
+}
+
+#[tokio::test]
+async fn an_upgraded_connection_keeps_its_place() {
+    let temp = TempDir::new().expect("tempdir");
+    let server = server(&temp)
+        .max_connections(places(1))
+        .start()
+        .await
+        .expect("server");
+    let mut upgraded = connect(&server).await;
+
+    upgraded
+        .write_all(b"GET /upgrade HTTP/1.1\r\nHost: localhost\r\nConnection: upgrade\r\nUpgrade: echo\r\n\r\n")
+        .await
+        .expect("request");
+
+    let head = read_until(&mut upgraded, "\r\n\r\n").await;
+
+    assert!(head.starts_with(b"HTTP/1.1 101"));
+
+    let mut waiting = connect(&server).await;
+
+    waiting
+        .write_all(b"GET /asset.txt HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .expect("request");
+    tokio::time::sleep(IDLE * 3).await;
+    assert_eq!(
+        waiting.try_read(&mut [0; 1]).map_err(|error| error.kind()),
+        Err(std::io::ErrorKind::WouldBlock),
+        "answered without a place"
+    );
+
+    upgraded.write_all(b"x").await.expect("a byte to echo");
+    assert_eq!(read_until(&mut upgraded, "x").await, b"x");
+    assert!(answer(&mut waiting).await.ends_with("static"));
+
+    stop(server).await;
+}
+
+/// Lowers this process's limit of open files, so it runs in a process of its
+/// own.
+#[cfg(unix)]
+#[test]
+fn a_server_without_open_files_keeps_answering() {
+    let output = std::process::Command::new(std::env::current_exe().expect("test program"))
+        .args([
+            "--exact",
+            "exhausted_open_files",
+            "--ignored",
+            "--nocapture",
+        ])
+        .output()
+        .expect("run the fixture");
+
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "run by a_server_without_open_files_keeps_answering"]
+async fn exhausted_open_files() {
+    set_open_file_limit(256);
+
+    let events = Events::default();
+    let _logging = events.capture();
+    let temp = TempDir::new().expect("tempdir");
+    let server = server(&temp).start().await.expect("server");
+    let mut idle_longest = connect(&server).await;
+    let mut other = connect(&server).await;
+
+    exchange(&mut idle_longest, "/asset.txt").await;
+    exchange(&mut other, "/asset.txt").await;
+
+    let mut files = Vec::new();
+
+    take_all_files_but_one(&mut files);
+    assert!(ask_until_answered(&server).await.ends_with("slow"));
+    assert!(is_closed(&idle_longest));
+    assert!(!is_closed(&other));
+
+    // No connection is idle until this one has its answer.
+    other.write_all(SLOW).await.expect("request");
+    take_all_files_but_one(&mut files);
+
+    let before = processor_time();
+
+    assert!(ask_until_answered(&server).await.ends_with("slow"));
+
+    let spent = processor_time() - before;
+
+    assert!(spent < IDLE / 4, "waiting took {spent:?} of processor time");
+    assert!(answer(&mut other).await.ends_with("slow"));
+    assert_eq!(
+        events.logged("connection.accept_failed"),
+        [
+            "WARN ripht::server error=Too many open files (os error 24) \
+          could not accept a connection"
+        ],
+        "one warning for both"
+    );
+
+    drop(files);
+    stop(server).await;
+}
+
+/// Leaves this process one more file, which the next client takes.
+#[cfg(unix)]
+fn take_all_files_but_one(files: &mut Vec<std::fs::File>) {
+    while let Ok(file) = std::fs::File::open("/dev/null") {
+        files.push(file);
+    }
+
+    files.pop();
+}
+
+/// The answer to `/slow` on a new connection. macOS closes a connection it has
+/// no file for, and its client tries again.
+#[cfg(unix)]
+async fn ask_until_answered(server: &RunningServer) -> String {
+    loop {
+        let mut client = connect(server).await;
+        let _ = client.write_all(SLOW).await;
+
+        if matches!(client.peek(&mut [0; 1]).await, Ok(1)) {
+            return answer(&mut client).await;
+        }
+
+        drop(client);
+        tokio::time::sleep(IDLE / 8).await;
+    }
+}
+
+#[cfg(unix)]
+fn set_open_file_limit(files: libc::rlim_t) {
+    let limit = libc::rlimit {
+        rlim_cur: files,
+        rlim_max: files,
+    };
+
+    // SAFETY: `limit` is a live `rlimit`.
+    assert_eq!(
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) },
+        0
+    );
+}
+
+/// The processor time this program has used.
+#[cfg(unix)]
+fn processor_time() -> Duration {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+
+    // SAFETY: `usage` is a live, writable `rusage`.
+    assert_eq!(
+        unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) },
+        0
+    );
+
+    // SAFETY: the call filled it.
+    let usage = unsafe { usage.assume_init() };
+
+    [usage.ru_utime, usage.ru_stime]
+        .into_iter()
+        .map(|time| {
+            Duration::from_secs(time.tv_sec as u64) + Duration::from_micros(time.tv_usec as u64)
+        })
+        .sum()
+}
+
+/// A transport handshake that waits for the client's first byte, and counts
+/// how many wait at once.
+#[derive(Clone, Default)]
+struct FirstByte {
+    waiting: Arc<AtomicUsize>,
+    most: Arc<AtomicUsize>,
+}
+
+impl Acceptor for FirstByte {
+    type Io = TcpStream;
+
+    async fn accept(&self, stream: TcpStream) -> std::io::Result<Self::Io> {
+        struct Waiting<'a>(&'a AtomicUsize);
+
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        let waiting = self.waiting.fetch_add(1, Ordering::SeqCst) + 1;
+        let _waiting = Waiting(&self.waiting);
+
+        self.most.fetch_max(waiting, Ordering::SeqCst);
+        stream.peek(&mut [0; 1]).await?;
+
+        Ok(stream)
+    }
+
+    fn terminates_tls(&self) -> bool {
+        false
+    }
+}
+
+#[tokio::test]
+async fn a_handshake_takes_a_place() {
+    let temp = TempDir::new().expect("tempdir");
+    let handshakes = FirstByte::default();
+    let server = server(&temp)
+        .max_connections(places(2))
+        .acceptor(handshakes.clone())
+        .start()
+        .await
+        .expect("server");
+    let mut silent = Vec::new();
+
+    for _ in 0..4 {
+        silent.push(connect(&server).await);
+    }
+
+    let mut client = connect(&server).await;
+
+    assert!(
+        exchange(&mut client, "/asset.txt")
+            .await
+            .ends_with("static")
+    );
+    assert_eq!(handshakes.most.load(Ordering::SeqCst), 2);
 
     stop(server).await;
 }

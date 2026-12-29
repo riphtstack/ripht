@@ -19,7 +19,8 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::task::{Id, JoinSet};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::{Id, JoinError, JoinSet};
 use tokio::time::Instant;
 use tower::Service;
 
@@ -33,11 +34,19 @@ use write_deadline::{WriteDeadline, log_write_timeout};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long to wait for a place or a file before looking again for a
+/// connection to close.
+const RETRY: Duration = Duration::from_millis(100);
+
+/// How long a shortage stays away before the next one is logged again.
+const EPISODE: Duration = Duration::from_secs(60);
+
 /// What a server allows its client connections.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ConnectionLimits {
     pub(crate) idle_timeout: Duration,
     pub(crate) write_timeout: Duration,
+    pub(crate) max_connections: usize,
 }
 
 impl Default for ConnectionLimits {
@@ -45,6 +54,7 @@ impl Default for ConnectionLimits {
         Self {
             idle_timeout: Duration::from_secs(75),
             write_timeout: Duration::from_secs(60),
+            max_connections: 1024,
         }
     }
 }
@@ -81,8 +91,12 @@ pub(crate) async fn serve_connections(
             acceptor,
             limits,
         }),
+        limit: limits.max_connections,
+        places: Arc::new(Semaphore::new(limits.max_connections)),
         tasks: JoinSet::new(),
         open: HashMap::new(),
+        full: Episode::default(),
+        failing: Episode::default(),
     };
     let mut stop = pin!(stop);
 
@@ -98,48 +112,128 @@ pub(crate) async fn serve_connections(
     connections.finish().await;
 }
 
-/// A connection its client gave up before it was accepted is no failure of
-/// the listener.
-async fn accept_failed(error: io::Error) {
-    if !matches!(
-        error.kind(),
-        io::ErrorKind::ConnectionRefused
-            | io::ErrorKind::ConnectionAborted
-            | io::ErrorKind::ConnectionReset
-    ) {
-        tracing::error!(%error, "accept failed");
-        tokio::time::sleep(Duration::from_secs(1)).await;
+/// A shortage that is logged when it begins.
+#[derive(Default)]
+struct Episode {
+    seen: Option<Instant>,
+}
+
+impl Episode {
+    fn begins(&mut self) -> bool {
+        let last = self.seen.replace(Instant::now());
+
+        last.is_none_or(|last| last.elapsed() > EPISODE)
     }
 }
 
 struct Connections {
     service: Arc<ConnectionService>,
+    limit: usize,
+    /// Each open socket holds one, also after an upgrade.
+    places: Arc<Semaphore>,
     tasks: JoinSet<()>,
     open: HashMap<Id, Arc<Activity>>,
+    full: Episode,
+    failing: Episode,
 }
 
 impl Connections {
     async fn accept(&mut self, listener: &TcpListener) {
         tokio::select! {
             biased;
-            Some(ended) = self.tasks.join_next_with_id() => {
-                let id = ended.map_or_else(|error| error.id(), |(id, ())| id);
-
-                self.open.remove(&id);
-            }
+            Some(ended) = self.tasks.join_next_with_id() => self.forget(ended),
             accepted = listener.accept() => match accepted {
-                Ok((stream, remote)) => self.start(stream, remote),
-                Err(error) => accept_failed(error).await,
+                Ok((stream, remote)) => {
+                    let place = self.place().await;
+
+                    self.start(stream, remote, place);
+                }
+                Err(error) => self.accept_failed(error).await,
             }
         }
     }
 
-    fn start(&mut self, stream: TcpStream, remote: SocketAddr) {
+    fn forget(&mut self, ended: Result<(Id, ()), JoinError>) {
+        let id = ended.map_or_else(|error| error.id(), |(id, ())| id);
+
+        self.open.remove(&id);
+    }
+
+    /// Waits for a place, and closes idle connections to get one.
+    async fn place(&mut self) -> OwnedSemaphorePermit {
+        if let Ok(place) = Arc::clone(&self.places).try_acquire_owned() {
+            return place;
+        }
+        if self.full.begins() {
+            tracing::warn!(
+                target: "ripht::server",
+                event = "connection.limit_reached",
+                limit = self.limit,
+                "connection limit reached; closing idle connections to make room"
+            );
+        }
+
+        loop {
+            self.close_longest_idle();
+
+            let place = Arc::clone(&self.places).acquire_owned();
+
+            if let Ok(place) = tokio::time::timeout(RETRY, place).await {
+                return place.expect("the places are never closed");
+            }
+        }
+    }
+
+    async fn accept_failed(&mut self, error: io::Error) {
+        // Its client gave the connection up before it was accepted.
+        if matches!(
+            error.kind(),
+            io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::ConnectionReset
+        ) {
+            return;
+        }
+        if self.failing.begins() {
+            tracing::warn!(
+                target: "ripht::server",
+                event = "connection.accept_failed",
+                %error,
+                "could not accept a connection"
+            );
+        }
+
+        // Most often the process has no file left for it.
+        self.close_longest_idle();
+
+        tokio::select! {
+            Some(ended) = self.tasks.join_next_with_id() => self.forget(ended),
+            () = tokio::time::sleep(RETRY) => {}
+        }
+    }
+
+    fn close_longest_idle(&mut self) {
+        while let Some(ended) = self.tasks.try_join_next_with_id() {
+            self.forget(ended);
+        }
+
+        let longest = self
+            .open
+            .values()
+            .filter_map(|activity| Some((activity.idle_since()?, activity)))
+            .min_by_key(|(since, _)| *since);
+
+        if let Some((_, activity)) = longest {
+            activity.close();
+        }
+    }
+
+    fn start(&mut self, stream: TcpStream, remote: SocketAddr, place: OwnedSemaphorePermit) {
         let activity = Arc::new(Activity::new());
         let service = Arc::clone(&self.service);
         let task = self
             .tasks
-            .spawn(service.serve(stream, remote, Arc::clone(&activity)));
+            .spawn(service.serve(stream, remote, place, Arc::clone(&activity)));
 
         self.open.insert(task.id(), activity);
     }
@@ -165,6 +259,7 @@ impl ConnectionService {
         self: Arc<Self>,
         stream: TcpStream,
         remote: SocketAddr,
+        place: OwnedSemaphorePermit,
         activity: Arc<Activity>,
     ) {
         if stream.set_nodelay(true).is_err() {
@@ -175,7 +270,7 @@ impl ConnectionService {
         let Some(acceptor) = &self.acceptor else {
             let connection = Connection::from_socket(remote, local, false);
 
-            return self.serve_http(stream, connection, activity).await;
+            return self.serve_http(stream, connection, place, activity).await;
         };
         let connection = Connection::from_socket(remote, local, acceptor.terminates_tls());
         let limit = HANDSHAKE_TIMEOUT.min(self.limits.idle_timeout);
@@ -185,14 +280,19 @@ impl ConnectionService {
         };
 
         match accepted {
-            Ok(Ok(stream)) => self.serve_http(stream, connection, activity).await,
+            Ok(Ok(stream)) => self.serve_http(stream, connection, place, activity).await,
             Ok(Err(error)) => tracing::debug!(%remote, %error, "connection handshake failed"),
             Err(_) => tracing::debug!(%remote, "connection handshake timed out"),
         }
     }
 
-    async fn serve_http<S>(&self, stream: S, connection: Connection, activity: Arc<Activity>)
-    where
+    async fn serve_http<S>(
+        &self,
+        stream: S,
+        connection: Connection,
+        place: OwnedSemaphorePermit,
+        activity: Arc<Activity>,
+    ) where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let peer = connection.remote_addr();
@@ -200,6 +300,7 @@ impl ConnectionService {
             stream,
             self.limits.write_timeout,
             peer,
+            place,
             Arc::clone(&activity),
         );
         let service = service_fn(|request: Request<Incoming>| {

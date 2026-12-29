@@ -23,6 +23,7 @@ use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
@@ -36,7 +37,7 @@ use axum::{
     routing::get_service,
 };
 use serde::Serialize;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinError, JoinHandle};
 use tower::Service;
 
@@ -155,6 +156,7 @@ pub struct ServerBuilder<I, F, A> {
     host_calls: HostCalls,
     router_transform: Option<RouterTransform>,
     connections: ConnectionLimits,
+    max_connections: Option<NonZeroUsize>,
     _adapter: PhantomData<fn() -> A>,
 }
 
@@ -209,6 +211,7 @@ where
             host_calls: HostCalls::default(),
             router_transform: None,
             connections: ConnectionLimits::default(),
+            max_connections: None,
             _adapter: PhantomData,
         }
     }
@@ -268,6 +271,22 @@ where
     /// [`ServeError::ConnectionIdleTimeout`] before binding the listener.
     pub fn connection_idle_timeout(mut self, timeout: Duration) -> Self {
         self.connections.idle_timeout = timeout;
+        self
+    }
+
+    /// Limits how many client connections are open at once (default: 1,024,
+    /// plus [`HeldStreams::max_streams`](crate::HeldStreams::max_streams) when
+    /// the router holds streams).
+    ///
+    /// Counts connections still in their TLS handshake and ones upgraded to
+    /// another protocol. When all places are taken, the connection idle longest
+    /// is closed for the next client; while none is idle, new clients wait in
+    /// the operating system's queue.
+    ///
+    /// Logs once at `warn` with `event = "connection.limit_reached"` when the
+    /// places run out.
+    pub fn max_connections(mut self, connections: NonZeroUsize) -> Self {
+        self.max_connections = Some(connections);
         self
     }
 
@@ -376,9 +395,16 @@ where
     ) -> Result<RunningServer, ServeError> {
         let prepared = self.prepare_router()?;
         let listener_source = self.listener.take().ok_or(ServeError::ListenerRequired)?;
-        let connections = self.connections;
+        let mut connections = self.connections;
 
         connections.ensure_valid()?;
+        connections.max_connections = self
+            .max_connections
+            .map_or_else(
+                || connections.max_connections + self.router.stream_limit(),
+                NonZeroUsize::get,
+            )
+            .min(Semaphore::MAX_PERMITS);
 
         let (listener, local_address) = listener_source.open().await?;
         let acceptor = self.acceptor.take();
