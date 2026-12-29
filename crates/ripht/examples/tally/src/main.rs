@@ -17,6 +17,7 @@
 use std::env;
 use std::error::Error;
 use std::ffi::OsString;
+use std::io::{self, IsTerminal};
 use std::process::ExitCode;
 
 use ripht::advanced::execution::php_path;
@@ -36,6 +37,7 @@ fn main() -> ExitCode {
 
 fn tally() -> Result<ExitCode, Box<dyn Error>> {
     let app = load_app()?
+        .php_ini("display_errors", "Off")
         .extensions(|| ExtensionSet::default().add(RuntimeFloorExtension).build())
         .children(ChildBoot::new(
             "vendor/autoload.php",
@@ -69,6 +71,13 @@ fn load_app() -> Result<App, Box<dyn Error>> {
 }
 
 fn serve(app: App, address: &str) -> Result<ExitCode, Box<dyn Error>> {
+    tracing_subscriber::fmt()
+        .with_writer(io::stderr)
+        .with_ansi(io::stderr().is_terminal())
+        // By default, a failed write ends the program once its terminal closes.
+        .log_internal_errors(false)
+        .init();
+
     eprintln!("tally: starting on http://{address}");
     app.serve(address).workers(4).run()?;
     Ok(ExitCode::SUCCESS)
