@@ -1,9 +1,10 @@
 name: CI
 
-# The battery on the static PHP prefixes the PHP prefix workflow built: the full
-# gate set on one PHP version, the PHP-linked suites on the others, the test
-# suites and examples on arm64 Linux, and a binary outside the workspace linked
-# with both GNU ld and lld.
+# The battery on the static PHP prefixes the PHP prefix workflow built. One PHP
+# version gets every gate on Linux and every lint, suite and example on macOS;
+# the others get the PHP-linked suites. Linux repeats the suites and examples on
+# arm64, and links a binary outside the workspace with both GNU ld and lld.
+# Windows tests every crate.
 
 on:
   push:
@@ -345,7 +346,7 @@ jobs:
           fetch-depth: 0
 
       - name: Install Rust 1.96
-        run: rustup toolchain install 1.96.0 --profile minimal && rustup default 1.96.0
+        run: rustup toolchain install 1.96.0 --profile minimal --component clippy && rustup default 1.96.0
 
       - name: Fetch the PHP prefix
         env:
@@ -359,7 +360,16 @@ jobs:
       - name: Install Composer and PHPUnit
         run: .github/scripts/php-test-tools.sh
 
+      - name: Clippy
+        if: matrix.battery == 'full'
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+      - name: Test the workspace
+        if: matrix.battery == 'full'
+        run: cargo test --locked --workspace --features ripht-host/watch --no-fail-fast -- --test-threads=1
+
       - name: Test the PHP-linked crates
+        if: matrix.battery == 'branch'
         run: cargo test --locked -p ripht-php-sapi -p ripht -p ripht-cli -p ripht-runtime-manifest --no-fail-fast -- --test-threads=1
 
       - name: Test behind test features
