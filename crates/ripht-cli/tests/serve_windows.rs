@@ -276,6 +276,57 @@ fn ripht_use_opens_its_store_after_setup() {
     assert!(!cargo_builds.join(generation.as_str().unwrap()).exists());
 }
 
+/// The installer makes `php.exe` a hard link of `ripht.exe`. Composer runs an
+/// `@php` script with `PHP_BINARY`.
+#[test]
+fn php_binary_is_the_php_beside_ripht() {
+    let release = Release::new();
+    let bin = release.release().join("bin");
+    let php = bin.join("php.exe");
+    fs::hard_link(bin.join("ripht.exe"), &php).unwrap();
+    let rerun = r#"passthru(escapeshellarg(PHP_BINARY) . " -r " . escapeshellarg("echo 6 * 7;"));"#;
+
+    for (code, expected) in [("echo PHP_BINARY;", php.to_str().unwrap()), (rerun, "42")] {
+        let output = release
+            .command(&bin.join("ripht.exe"))
+            .args(["run", "-r", code])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            expected,
+            "{output:?}"
+        );
+    }
+}
+
+#[test]
+fn doctor_checks_the_php_that_cargo_links() {
+    let release = Release::new();
+    let app = release.app();
+    let target = format!("{}-pc-windows-msvc", std::env::consts::ARCH);
+    fs::write(
+        app.join("Cargo.toml"),
+        "[package]\nname = \"cedar-web\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::create_dir(app.join(".cargo")).unwrap();
+
+    for settings in [String::new(), format!("[build]\ntarget = \"{target}\"\n")] {
+        fs::write(app.join(".cargo").join("config.toml"), &settings).unwrap();
+        let output = release
+            .command(Path::new(env!("CARGO_BIN_EXE_ripht")))
+            .env("RIPHT_PHP_SAPI_PREFIX", support::build_prefix())
+            .args(["doctor", "--cargo", "--json"])
+            .output()
+            .unwrap();
+
+        let report = json_report(&output, "doctor", true);
+        assert_eq!(report["data"]["target"], target);
+        assert_eq!(report["data"]["cargo"]["php_version"], PHP_VERSION);
+    }
+}
+
 #[test]
 fn doctor_runs_the_build_ripht_php_build_names() {
     let release = Release::new();
@@ -426,6 +477,57 @@ fn the_app_s_paths_take_backslashes() {
             r".\public\index.php",
         ],
         CREATE_NEW_PROCESS_GROUP,
+    );
+}
+
+#[test]
+fn a_request_starts_a_child_with_the_entry_serve_names() {
+    let release = Release::new();
+    release.setup();
+    let app = release.app();
+    fs::create_dir(app.join("vendor")).unwrap();
+    fs::write(app.join("composer.json"), "{}").unwrap();
+    fs::write(
+        app.join("composer.lock"),
+        r#"{"packages":[],"packages-dev":[],"platform":[]}"#,
+    )
+    .unwrap();
+    fs::write(
+        app.join("vendor").join("autoload.php"),
+        r#"<?php
+final class Task
+{
+    public static function run(): int
+    {
+        ripht_fd_write((int) getenv('RIPHT_CHILD_HANDLE'), 'from the child');
+
+        return 0;
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        app.join("public").join("child.php"),
+        r#"<?php
+$child = ripht_process_run();
+echo isset($child['handle']) ? ripht_fd_read($child['handle'], 64)['data'] : json_encode($child);
+"#,
+    )
+    .unwrap();
+
+    let server = Server::start_in(
+        &release,
+        &app,
+        &["--child-entry", "Task::run"],
+        CREATE_NEW_PROCESS_GROUP,
+    );
+
+    assert_eq!(
+        get(server.address, "/child.php").as_deref(),
+        Ok("from the child"),
+        "{}",
+        server.log()
     );
 }
 
@@ -638,17 +740,18 @@ impl Server {
 
     fn wait_until_ready(&mut self) {
         let deadline = Instant::now() + DEADLINE;
-        loop {
-            let answer = get(self.address, "/");
-            if answer.as_deref() == Ok("ready") {
-                return;
+        let mut answer = Err("no request sent".to_owned());
+        while answer.as_deref() != Ok("ready") {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                panic!("the server ended with {status}\n{}", self.log());
             }
             assert!(
-                matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline,
+                Instant::now() < deadline,
                 "the server never served: {answer:?}\n{}",
                 self.log()
             );
             thread::sleep(Duration::from_millis(50));
+            answer = get_within(self.address, "/", Duration::from_secs(2));
         }
     }
 
@@ -693,9 +796,8 @@ impl Server {
         assert_ne!(sent, 0, "Ctrl-Break: {}", std::io::Error::last_os_error());
     }
 
-    /// Runs [`close_console_helper`] against this server.
     /// Sends `event` to the server's console; `false` when the console has no
-    /// window to close.
+    /// window to close. [`close_console_helper`] does it from its own process.
     fn send(&self, event: &str) -> bool {
         let output = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "close_console_helper", "--nocapture"])
@@ -766,9 +868,14 @@ impl Drop for Server {
 
 /// The body of a `200` response to `target`; anything else is an error.
 fn get(address: SocketAddr, target: &str) -> Result<String, String> {
+    get_within(address, target, DEADLINE)
+}
+
+/// As [`get`], giving up when the server is silent for `silence`.
+fn get_within(address: SocketAddr, target: &str, silence: Duration) -> Result<String, String> {
     let request = || -> std::io::Result<String> {
         let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(1))?;
-        stream.set_read_timeout(Some(DEADLINE))?;
+        stream.set_read_timeout(Some(silence))?;
         write!(
             stream,
             "GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"

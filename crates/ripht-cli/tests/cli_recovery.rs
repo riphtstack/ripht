@@ -3,8 +3,11 @@
     any(target_os = "macos", target_os = "linux")
 ))]
 
-use std::{fs, io::pipe, path::Path};
+use std::fs;
+use std::io::{Write, pipe};
+use std::path::Path;
 
+use ripht::advanced::build::PhpRelease;
 use ripht::build::BuildName;
 use ripht::execution::PHP_VERSION;
 use serde_json::json;
@@ -96,7 +99,8 @@ fn global_selection_uses_home_or_the_environment_store() {
         fs::canonicalize(store).unwrap(),
         fs::canonicalize(&project_store).unwrap()
     );
-    assert_eq!(&next[2..], &["ripht", "use", "<name>", "--global"]);
+    let branch = PhpRelease::parse(PHP_VERSION).unwrap().branch();
+    assert_eq!(&next[2..], &["ripht", "use", &branch, "--global"]);
 
     let relative = ripht_command(&project)
         .env("RIPHT_BUILD_STORE", "php-builds")
@@ -214,7 +218,7 @@ fn cargo_doctor_uses_the_invocation_directory_without_loading_an_app() {
         "[env]\nRIPHT_PHP_SAPI_PREFIX = { value = \"missing-php\", relative = true, force = true }\n",
     )
     .unwrap();
-    let prefix = std::env::var("RIPHT_PHP_SAPI_PREFIX").unwrap();
+    let prefix = support::build_prefix();
     let projection = format!(
         "[env]\nRIPHT_PHP_SAPI_PREFIX = {{ value = {}, force = true }}\n",
         json!(prefix)
@@ -270,7 +274,7 @@ fn cargo_doctor_names_the_settings_that_ask_for_different_php_versions() {
         "[package]\nname = \"cedar-web\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
     )
     .unwrap();
-    let prefix = std::env::var("RIPHT_PHP_SAPI_PREFIX").unwrap();
+    let prefix = support::build_prefix();
     let store = root.path().join("builds");
     let id = "a".repeat(64);
     let build = store.join("generations").join(&id);
@@ -294,7 +298,7 @@ fn cargo_doctor_names_the_settings_that_ask_for_different_php_versions() {
         report["error"]["message"].as_str().unwrap().to_owned()
     };
 
-    let explicit = doctor(&[("RIPHT_PHP_SAPI_PREFIX", &prefix)]);
+    let explicit = doctor(&[("RIPHT_PHP_SAPI_PREFIX", prefix.to_str().unwrap())]);
     assert!(
         explicit.contains(&format!(
             "RIPHT_PHP_SAPI_PREFIX selects this prefix. Unset RIPHT_PHP_VERSION to link PHP {PHP_VERSION}, or set RIPHT_PHP_SAPI_PREFIX to a PHP {requested} prefix."
@@ -320,7 +324,7 @@ fn a_same_schema_release_upgrade_refreshes_the_installed_worker() {
     let installed = home.join("bin");
     fs::create_dir_all(&installed).unwrap();
     let old_launcher = installed.join("ripht");
-    fs::copy(env!("CARGO_BIN_EXE_ripht-cli-test-worker"), &old_launcher).unwrap();
+    write_other_ripht(&old_launcher);
     let store = home.join("builds");
     let old = install_unselected_build(&store, |bundle| {
         write_bundle_with_worker_binary(bundle, &old_launcher, PHP_VERSION);
@@ -357,12 +361,10 @@ fn setup_keeps_a_custom_build_until_replacement_is_requested() {
     let root = tempdir().unwrap();
     let home = root.path().join("home");
     let store = home.join("builds");
+    let custom = root.path().join("custom-ripht");
+    write_other_ripht(&custom);
     let old = install_unselected_build(&store, |bundle| {
-        write_bundle_with_worker_binary(
-            bundle,
-            Path::new(env!("CARGO_BIN_EXE_ripht-cli-test-worker")),
-            PHP_VERSION,
-        );
+        write_bundle_with_worker_binary(bundle, &custom, PHP_VERSION);
     });
     let builds = open_store(&store).unwrap();
     let name = BuildName::parse(PHP_VERSION).unwrap();
@@ -400,4 +402,11 @@ fn setup_keeps_a_custom_build_until_replacement_is_requested() {
     let retried = json_report(&setup(&["--replace-existing"]), "setup", true);
     assert_eq!(retried["data"]["replaced"], false, "{retried}");
     assert_eq!(retried["data"]["kept_existing"], false, "{retried}");
+}
+
+/// A different executable of this Ripht version. Nothing starts it.
+fn write_other_ripht(path: &Path) {
+    fs::copy(LAUNCHER, path).unwrap();
+    let mut file = fs::File::options().append(true).open(path).unwrap();
+    file.write_all(&[0]).unwrap();
 }

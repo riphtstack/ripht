@@ -839,11 +839,11 @@ pub mod advanced {
         #[cfg(any(feature = "build", feature = "php-build"))]
         pub use ripht_build::{
             BuildLease, BuildPublicationOutcome, BuildPublicationStoreError, BuildStore,
-            BuildStoreError,
+            BuildStoreError, BuildVerification, BuildVerificationMode,
         };
 
         #[cfg(feature = "build")]
-        pub use ripht_build::{BuildCleanMode, BuildVerificationMode};
+        pub use ripht_build::BuildCleanMode;
 
         #[cfg(all(feature = "build", unix))]
         pub use ripht_build::BuildTreeError;
@@ -900,7 +900,8 @@ pub mod advanced {
         pub use crate::serve::{
             ApplicationWorkerInit, ConfiguredPhpBuildServer, DevelopmentServer,
             DevelopmentWorkerInit, PhpBuildServer, is_development_worker, run_application_worker,
-            run_application_worker_with, serve, serve_directory, take_worker_child_entry,
+            run_application_worker_with, serve, serve_directory, take_worker_child_autoload,
+            take_worker_child_entry,
         };
         #[doc(hidden)]
         pub use crate::serve::{ServerSignal, ServerSignals, StopSignal};

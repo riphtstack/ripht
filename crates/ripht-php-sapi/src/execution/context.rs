@@ -1,5 +1,9 @@
 use std::ffi::CString;
+#[cfg(unix)]
+use std::ffi::OsStr;
 use std::fmt;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::ExecutionError;
@@ -46,7 +50,8 @@ pub struct ExecutionContext {
     pub script_path: PathBuf,
     /// CGI-style server variables backing `$_SERVER`.
     pub(crate) server_vars: ServerVars,
-    /// Environment variables exposed to PHP via `getenv()` and `$_ENV`.
+    /// Environment variables that PHP reads with `getenv('NAME')`. `$_ENV` and
+    /// `getenv()` without a name do not list them.
     ///
     /// A NUL byte in a name or value rejects the request with
     /// [`ExecutionError::InvalidEnvironmentVariable`].
@@ -182,8 +187,7 @@ impl ExecutionContext {
         self
     }
 
-    /// Adds one environment variable exposed to PHP via `getenv()` and `$_ENV`.
-    /// See [`env_vars`](Self::env_vars).
+    /// Adds one environment variable. See [`env_vars`](Self::env_vars).
     #[must_use]
     pub fn env(
         mut self,
@@ -302,6 +306,25 @@ pub(crate) struct PrimaryScript {
     pub(crate) path: CString,
     /// The directory a web request runs it in; `None` for the process's own.
     pub(crate) directory: Option<PathBuf>,
+}
+
+#[cfg(unix)]
+impl PrimaryScript {
+    /// Opens a command's script that is no regular file, such as a pipe or
+    /// `/dev/stdin`: PHP opens only regular files by their path, and php-cli
+    /// opens every script itself. Null for any other script, and for one that
+    /// does not open.
+    pub(crate) fn open_special_file(&self) -> *mut libc::FILE {
+        let path = Path::new(OsStr::from_bytes(self.path.to_bytes()));
+        if self.directory.is_some()
+            || std::fs::metadata(path).is_ok_and(|file| file.is_file())
+        {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: Both strings are NUL-terminated and outlive the call. The
+        // caller hands the stream to PHP, which closes it.
+        unsafe { libc::fopen(self.path.as_ptr(), c"rb".as_ptr()) }
+    }
 }
 
 /// Each name and value as a C string; `refused` names the first pair holding

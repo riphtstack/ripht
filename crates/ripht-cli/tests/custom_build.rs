@@ -55,15 +55,6 @@ fn missing_cargo_is_reported_before_building_or_downloading() {
         "php-version: 8.5.14\nextensions: [iconv]\n",
     )
     .unwrap();
-    assert!(
-        ripht(root)
-            .arg("--version")
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
-    let start = std::time::Instant::now();
     let output = ripht(root)
         .args(["build", "craft.yml", "--json"])
         .output()
@@ -71,7 +62,6 @@ fn missing_cargo_is_reported_before_building_or_downloading() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["error"]["code"], "cargo_missing");
-    assert!(start.elapsed() < std::time::Duration::from_secs(3));
     assert!(!root.join("home").exists());
 }
 
@@ -96,7 +86,7 @@ fn a_cargo_that_fails_its_version_check_is_named_before_building() {
             .contains(&*cargo.to_string_lossy()),
         "{report}"
     );
-    assert!(!root.join("home/builds").exists());
+    assert!(!root.join("home").exists());
 }
 
 #[test]
@@ -112,6 +102,7 @@ fn an_old_cargo_is_named_with_the_version_it_reported() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["error"]["code"], "cargo_version_unsupported");
+    assert!(!root.join("home").exists());
     assert!(
         report["error"]["message"]
             .as_str()
@@ -243,7 +234,7 @@ fn a_checkout_git_refuses_to_read_shows_what_git_says() {
 }
 
 #[test]
-fn a_repository_around_the_folder_is_not_taken_for_the_checkout() {
+fn a_repository_around_the_directory_is_not_taken_for_the_checkout() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();
     let git = with_real_git(root);

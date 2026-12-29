@@ -12,23 +12,17 @@ mod support;
 use std::fs;
 use std::io::{Read, pipe};
 use std::path::Path;
-use std::process::{Child, ExitStatus, Stdio};
+use std::process::{Output, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use support::isolated_command;
+use support::{finish_within, isolated_command};
 use tempfile::TempDir;
 
 const CASE_DEADLINE: Duration = Duration::from_secs(60);
 
 /// Payload size for the backpressure case: many times any pipe's capacity.
 const LARGE_PAYLOAD: usize = 4 << 20;
-
-struct Output {
-    status: ExitStatus,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-}
 
 fn application(script: &str) -> TempDir {
     let root = tempfile::tempdir().expect("temporary application directory");
@@ -41,7 +35,7 @@ fn application(script: &str) -> TempDir {
 /// Runs `main.php` with stdout on a pipe drained by `read_stdout`.
 fn run(application: &Path, read_stdout: fn(&mut dyn Read) -> Vec<u8>) -> Output {
     let (mut reader, writer) = pipe().expect("stdout pipe");
-    let mut child = isolated_command(
+    let child = isolated_command(
         env!("CARGO_BIN_EXE_ripht"),
         &application.join(".ripht-test-home"),
     )
@@ -52,39 +46,11 @@ fn run(application: &Path, read_stdout: fn(&mut dyn Read) -> Vec<u8>) -> Output 
     .stderr(Stdio::piped())
     .spawn()
     .expect("ripht run starts");
-    let mut stderr_pipe = child.stderr.take().expect("stderr pipe");
     let stdout = thread::spawn(move || read_stdout(&mut reader));
-    let stderr = thread::spawn(move || {
-        let mut bytes = Vec::new();
-
-        stderr_pipe.read_to_end(&mut bytes).expect("read stderr");
-
-        bytes
-    });
-    let status = wait_bounded(&mut child);
 
     Output {
-        status,
         stdout: stdout.join().expect("stdout reader"),
-        stderr: stderr.join().expect("stderr reader"),
-    }
-}
-
-fn wait_bounded(child: &mut Child) -> ExitStatus {
-    let deadline = Instant::now() + CASE_DEADLINE;
-
-    loop {
-        if let Some(status) = child.try_wait().expect("wait for ripht run") {
-            return status;
-        }
-
-        if Instant::now() >= deadline {
-            child.kill().expect("stop the timed-out ripht run");
-            child.wait().expect("reap the timed-out ripht run");
-            panic!("ripht run exceeded {CASE_DEADLINE:?}");
-        }
-
-        thread::sleep(Duration::from_millis(10));
+        ..finish_within(child, CASE_DEADLINE)
     }
 }
 

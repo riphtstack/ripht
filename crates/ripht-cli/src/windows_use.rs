@@ -28,6 +28,7 @@ use crate::prefix_store::PrefixStore;
 use crate::problem::{CliProblemCode, CommandName, Problem, ProblemPhase, Source};
 use crate::project::{cargo, project_build, project_file, set_project_build};
 use crate::release::{RELEASE_TAG, Release, ReleaseSettings, RequestedPhp};
+use crate::waiting::announce_store_wait;
 use crate::{emit_json_response, render_problem, write_stdout};
 
 const LABEL: CommandName = CommandName::Use;
@@ -131,7 +132,7 @@ impl UseCommand {
                 name: version.clone(),
                 build_id: id.clone(),
             };
-            self.store
+            self.store_to_change()
                 .select(&selection)
                 .map_err(|error| self.store_failed(&error))?;
             self.render(
@@ -171,6 +172,14 @@ impl UseCommand {
             SelectionSource::Project,
             default.as_ref().map(|selection| &selection.name),
         )
+    }
+
+    /// The store, for a change that waits while another command makes one.
+    fn store_to_change(&self) -> &PrefixStore {
+        if !self.json {
+            announce_store_wait(self.store.root());
+        }
+        &self.store
     }
 
     /// Downloads the release's PHP prefix for `requested`, installs it, and names it
@@ -229,13 +238,15 @@ impl UseCommand {
             )
             .map_err(fail)?;
         let install_failed = |problem| self.problem(None, problem);
-        self.store.install(archive, &id, file).map_err(|error| {
-            install_failed(Problem::io(
-                CliProblemCode::PhpInstallFailed,
-                format!("Ripht couldn't install PHP {version}."),
-                &error,
-            ))
-        })?;
+        self.store_to_change()
+            .install(archive, &id, file)
+            .map_err(|error| {
+                install_failed(Problem::io(
+                    CliProblemCode::PhpInstallFailed,
+                    format!("Ripht could not install PHP {version}."),
+                    &error,
+                ))
+            })?;
         let declared = php_version(&self.store.prefix(&id));
         if declared.as_deref() != Some(version) {
             return Err(install_failed(Problem::reported(
@@ -247,7 +258,7 @@ impl UseCommand {
             )));
         }
         let name = BuildName::parse(version).expect("a PHP release is a valid build name");
-        self.store
+        self.store_to_change()
             .name(&name, &id)
             .map_err(|error| self.store_failed(&error))?;
         Ok((name, id))
@@ -397,6 +408,7 @@ impl UseCommand {
                     build_id: id.map(BuildId::as_str),
                     file,
                     default,
+                    build_store: None,
                 }),
                 None,
             )?;
@@ -411,8 +423,10 @@ impl UseCommand {
                 format!("PHP {version} for Cargo (from {BUILD_ENV})")
             }
             (SelectionSource::Global, _) => format!("PHP {version} for Cargo (from your default)"),
-            _ => "No PHP build is selected for Cargo. Run ripht use <version> in your project."
-                .to_owned(),
+            (SelectionSource::Builtin, _) | (SelectionSource::Project, None) => {
+                "No PHP build is selected for Cargo. Run ripht use <version> in your project."
+                    .to_owned()
+            }
         };
         write_stdout(|stdout| {
             writeln!(

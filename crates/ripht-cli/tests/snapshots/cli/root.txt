@@ -22,3 +22,5 @@ Options:
       --config <PATH>  Configuration file; otherwise discover ripht.toml for this command
   -h, --help           Print help
   -V, --version        Print version
+
+Set RIPHT_DEBUG=1 to see the technical cause of an error.

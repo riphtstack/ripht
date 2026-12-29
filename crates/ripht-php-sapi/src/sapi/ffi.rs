@@ -1161,6 +1161,12 @@ unsafe extern "C" {
         key_len: usize,
         value: *mut zval,
     ) -> c_int;
+    #[cfg(unix)]
+    pub fn zend_stream_init_fp(
+        handle: *mut zend_file_handle,
+        file: *mut libc::FILE,
+        filename: *const c_char,
+    );
     pub fn zend_stream_init_filename(
         handle: *mut zend_file_handle,
         filename: *const c_char,

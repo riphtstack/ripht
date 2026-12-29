@@ -18,9 +18,9 @@ use ripht_runtime_manifest::{
 use tempfile::NamedTempFile;
 use toml_edit::DocumentMut;
 
+use crate::waiting::STORE_LOCK;
+
 const GENERATIONS: &str = "generations";
-/// The store lock; the same name as the macOS and Linux store's.
-const LOCK: &str = ".publication.lock";
 /// Names the zip a generation was unpacked from, with its SHA-256.
 const ORIGIN: &str = "ripht-prefix.sha256";
 const STAGE_PREFIX: &str = ".stage-";
@@ -58,6 +58,10 @@ impl PrefixStore {
             root: root.to_path_buf(),
             validate,
         })
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
     }
 
     /// The unpacked PHP prefix of the build `id`.
@@ -150,7 +154,7 @@ impl PrefixStore {
             .truncate(false)
             .read(true)
             .write(true)
-            .open(self.root.join(LOCK))?;
+            .open(self.root.join(STORE_LOCK))?;
         lock.lock()?;
         Ok(lock)
     }

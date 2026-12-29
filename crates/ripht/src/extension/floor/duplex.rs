@@ -49,6 +49,8 @@ pub(crate) struct DuplexEndpoints {
 struct Handlers {
     running: Vec<(u64, JoinHandle<()>)>,
     next: u64,
+    /// The process that has these threads. A `pcntl_fork` child has none of them.
+    process: u32,
 }
 
 /// The ids of handler threads whose body has ended and that are not joined yet,
@@ -84,12 +86,27 @@ impl DuplexEndpoints {
             handlers: Mutex::new(Handlers {
                 running: Vec::new(),
                 next: 0,
+                process: std::process::id(),
             }),
             exits: Arc::new(Exits {
                 ended: Mutex::new(Vec::new()),
                 changed: Condvar::new(),
             }),
         }
+    }
+
+    /// The handler threads of this process.
+    fn handlers(&self) -> MutexGuard<'_, Handlers> {
+        let mut handlers = lock(&self.handlers);
+        let process = std::process::id();
+
+        if handlers.process != process {
+            // Nothing can join or detach a thread the fork left behind.
+            handlers.running.drain(..).for_each(std::mem::forget);
+            handlers.process = process;
+        }
+
+        handlers
     }
 
     /// Sets the endpoint table, once. Returns whether this call set it.
@@ -135,7 +152,7 @@ impl DuplexEndpoints {
     /// Runs `body` on its own tracked thread, whose end the join is told of, and
     /// joins the tracked threads that already ended.
     fn spawn_tracked(&self, body: impl FnOnce() + Send + 'static) -> io::Result<()> {
-        let mut handlers = lock(&self.handlers);
+        let mut handlers = self.handlers();
         let id = handlers.next;
         let signal = ExitSignal {
             exits: Arc::clone(&self.exits),
@@ -194,7 +211,7 @@ impl DuplexEndpoints {
     /// blocks past it. Returns how many are still running.
     pub(crate) fn join_handlers_until(&self, deadline: Instant) -> usize {
         loop {
-            let still_running = self.join_ended(&mut lock(&self.handlers));
+            let still_running = self.join_ended(&mut self.handlers());
 
             if still_running == 0 {
                 return 0;

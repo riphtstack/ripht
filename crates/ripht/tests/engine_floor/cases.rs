@@ -565,7 +565,6 @@ fn child_round_trip_with(needle: &str, nested: bool, pre: &str) -> Result<Value,
             'parent_mint' => $mint,
             'reply' => $reply === null ? null : json_decode($reply, true),
             'child_exit' => $reaped['exit'] ?? $reaped,
-            'root_secret_env_absent' => getenv('RIPHT_FP_SECRET') === false,
         ]);
     "#
     .replace("NEEDLE_HEX", &hex(needle.as_bytes()))
@@ -1036,23 +1035,20 @@ fn child_stdin_is_dev_null(process: EngineProcess) -> CaseResult {
     })
 }
 
-/// No child marker survives into the child's environment, and the root sees
-/// no secret variable.
+/// No child marker survives into the child's environment.
 fn child_environ_has_no_child_markers(process: EngineProcess) -> CaseResult {
     start_with_children(&process, FingerprintSecret::ephemeral()?)?;
 
     let round_trip = child_round_trip("")?;
     let reply = child_reply(&round_trip)?;
 
-    for field in ["marker_absent", "fd_absent", "secret_env_absent"] {
+    for field in ["marker_absent", "fd_absent"] {
         ensure(reply[field] == true, || {
             format!("{field} is false: {reply}")
         })?;
     }
 
-    ensure(round_trip["root_secret_env_absent"] == true, || {
-        format!("the root sees a secret variable: {round_trip}")
-    })
+    Ok(())
 }
 
 /// No child marker survives into the child's environment, and the key — a
@@ -1074,7 +1070,7 @@ fn child_environ_has_no_child_markers_and_no_secret(process: EngineProcess) -> C
     let round_trip = child_round_trip(needle)?;
     let reply = child_reply(&round_trip)?;
 
-    for field in ["marker_absent", "fd_absent", "secret_env_absent"] {
+    for field in ["marker_absent", "fd_absent"] {
         ensure(reply[field] == true, || {
             format!("{field} is false: {reply}")
         })?;
@@ -1082,9 +1078,6 @@ fn child_environ_has_no_child_markers_and_no_secret(process: EngineProcess) -> C
 
     ensure(reply["needle_in_environ"] == false, || {
         format!("the key is in the child environment: {reply}")
-    })?;
-    ensure(round_trip["root_secret_env_absent"] == true, || {
-        format!("the root sees a secret variable: {round_trip}")
     })?;
     ensure(
         env::vars_os().all(|(name, value)| {

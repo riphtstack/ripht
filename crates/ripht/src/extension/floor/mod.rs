@@ -75,7 +75,7 @@ use reactor::Reactor;
 
 /// Whether `config`'s INI entries and identity strings fit what a PHP child
 /// is handed.
-#[cfg(all(feature = "serve", any(target_os = "linux", target_os = "macos")))]
+#[cfg(feature = "serve")]
 pub(crate) fn child_ini_fits(config: &ripht_php_sapi::SapiConfig) -> bool {
     children::InheritedIni::of(config).fits()
 }

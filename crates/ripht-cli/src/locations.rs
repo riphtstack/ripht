@@ -19,20 +19,22 @@ pub(crate) fn resolve_php_config(
     config_file: Option<&Path>,
     overrides: ConfigOverrides,
 ) -> Result<Config, Box<dyn Error>> {
-    Ok(config_builder(app_root, config_file)?
-        .cli(overrides)
-        .build_php_selection()?)
+    Ok(
+        config_builder(app_root, std::env::current_dir()?, config_file)
+            .cli(overrides)
+            .build_php_selection()?,
+    )
 }
 
 pub(crate) fn config_builder(
     app_root: &Path,
+    invocation_dir: PathBuf,
     config_file: Option<&Path>,
-) -> io::Result<ConfigBuilder> {
-    let invocation_dir = std::env::current_dir()?;
-    Ok(ConfigBuilder::new(app_root, invocation_dir)
+) -> ConfigBuilder {
+    ConfigBuilder::new(app_root, invocation_dir)
         .discover_ancestor_config(std::env::home_dir())
         .config_file(config_file.map(Path::to_path_buf))
-        .environment(std::env::vars_os()))
+        .environment(std::env::vars_os())
 }
 
 pub(crate) fn build_store_path(config: &Config) -> io::Result<PathBuf> {
@@ -65,13 +67,24 @@ pub(crate) fn served_store_path(config: &Config) -> io::Result<PathBuf> {
 /// is available.
 ///
 /// On Windows only `RIPHT_HOME` relocates this directory; on macOS and Linux
-/// it follows the configured runtime store.
+/// it follows the configured build store.
 pub(crate) fn served_store_path_if_available(config: &Config) -> io::Result<Option<PathBuf>> {
     if cfg!(windows) {
         Ok(ripht_home()?.map(|home| home.join(SERVED_STORE_DIR)))
     } else {
         build_store_path_if_available(config)
     }
+}
+
+/// Where a command without `--build-store` looks for the builds of `config`,
+/// when that is not the store of `config`.
+pub(crate) fn store_without_option(config: &Config) -> Option<PathBuf> {
+    let config_file = config.config_file();
+    let default = ConfigOverrides::default();
+    let elsewhere = resolve_php_config(config.app_root(), config_file, default).ok()?;
+    let elsewhere = build_store_path_if_available(&elsewhere).ok()??;
+
+    (Some(elsewhere.as_path()) != config.build_store()).then_some(elsewhere)
 }
 
 pub(crate) fn uses_global_build_store(config: &Config) -> bool {
@@ -99,6 +112,7 @@ pub(crate) fn ripht_home() -> io::Result<Option<PathBuf>> {
     }
 }
 
+/// Whether `path` is a file somebody may run. On Windows, every file is.
 pub(crate) fn is_executable(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
@@ -115,13 +129,14 @@ pub(crate) fn is_executable(path: &Path) -> bool {
 }
 
 pub(crate) fn home_problem(error: &io::Error) -> Problem {
-    let message = if error.kind() == io::ErrorKind::InvalidInput {
-        error.to_string()
-    } else {
-        "Ripht couldn't find your PHP builds. Set RIPHT_HOME to an absolute directory you can use."
-            .to_owned()
-    };
-    Problem::reported(CliProblemCode::PhpHomeUnavailable, message).debug(error)
+    if error.kind() == io::ErrorKind::InvalidInput {
+        return Problem::reported(CliProblemCode::PhpHomeUnavailable, error.to_string());
+    }
+    Problem::reported(
+        CliProblemCode::PhpHomeUnavailable,
+        "Ripht could not find your PHP builds. Set RIPHT_HOME to an absolute directory you can use.",
+    )
+    .debug(error)
 }
 
 pub(crate) fn settings_problem(error: &(dyn Error + 'static)) -> Problem {
@@ -131,7 +146,7 @@ pub(crate) fn settings_problem(error: &(dyn Error + 'static)) -> Problem {
     if let Some(error) = error.downcast_ref::<io::Error>() {
         return Problem::io(
             CliProblemCode::ConfigDirectoryUnavailable,
-            "Ripht couldn't open the working directory.",
+            "Ripht could not open the working directory.",
             error,
         );
     }

@@ -40,10 +40,20 @@ fn help_surfaces_are_stable() {
         include_str!("snapshots/cli/ext-check.txt"),
     );
     assert_help(&["doctor", "-h"], include_str!("snapshots/cli/doctor.txt"));
+    assert_help(&["build", "-h"], include_str!("snapshots/cli/build.txt"));
+    assert_help(&["app", "-h"], include_str!("snapshots/cli/app.txt"));
+    assert_help(
+        &["app", "pack", "-h"],
+        include_str!("snapshots/cli/app-pack.txt"),
+    );
+    assert_help(
+        &["app", "unpack", "-h"],
+        include_str!("snapshots/cli/app-unpack.txt"),
+    );
 }
 
 #[test]
-fn runtime_store_flag_is_in_long_help_only() {
+fn build_store_flag_is_in_long_help_only() {
     for command in [
         &["serve"][..],
         &["doctor"][..],
@@ -107,6 +117,18 @@ fn usage_explains_typos_and_bad_values_without_debug() {
         (
             &["serve", "--log-format", "xml"][..],
             &["'xml'", "expected one of: auto, compact, json"][..],
+        ),
+        (
+            &["serve", "--write-timeout", "0s"][..],
+            &["'0s'", "a whole number of ms, s, m or h above zero"][..],
+        ),
+        (
+            &["serve", "--write-timeout", "30"][..],
+            &["'30'", "a whole number of ms, s, m or h above zero"][..],
+        ),
+        (
+            &["serve", "--define", "=1G"][..],
+            &["'=1G'", "name the INI directive: -d NAME=VALUE"][..],
         ),
     ] {
         let home = tempfile::tempdir().unwrap();

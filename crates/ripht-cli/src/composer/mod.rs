@@ -79,6 +79,17 @@ impl ComposerFailureCode {
             Self::InvalidJson => "composer_invalid_json",
         }
     }
+
+    const fn status(self) -> ComposerStatus {
+        match self {
+            Self::LockMissing | Self::ExitNonzero => ComposerStatus::Failed,
+            Self::NotFound
+            | Self::PathInvalid
+            | Self::SpawnFailed
+            | Self::Timeout
+            | Self::InvalidJson => ComposerStatus::Error,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -97,10 +108,10 @@ pub(crate) struct ComposerReport {
 }
 
 impl ComposerReport {
-    pub(crate) fn not_applicable(dev: bool) -> Self {
+    fn new(dev: bool, status: ComposerStatus, lock: ComposerLockStatus) -> Self {
         Self {
-            status: ComposerStatus::NotApplicable,
-            lock: ComposerLockStatus::NotApplicable,
+            status,
+            lock,
             dev,
             details: None,
             error: None,
@@ -112,119 +123,17 @@ impl ComposerReport {
         }
     }
 
-    pub(crate) fn missing_lock(dev: bool) -> Self {
-        Self {
-            status: ComposerStatus::Failed,
-            lock: ComposerLockStatus::Missing,
-            dev,
-            details: None,
-            error: Some("composer.lock is required when composer.json exists".to_string()),
-            exit_code: None,
-            timed_out: false,
-            stdout_truncated: false,
-            stderr_truncated: false,
-            failure_code: Some(ComposerFailureCode::LockMissing),
-        }
+    fn passed(dev: bool) -> Self {
+        Self::new(dev, ComposerStatus::Passed, ComposerLockStatus::Used)
     }
 
-    pub(crate) fn error(dev: bool, failure_code: ComposerFailureCode, message: String) -> Self {
+    fn failed(self, code: ComposerFailureCode, error: impl Into<String>) -> Self {
         Self {
-            status: ComposerStatus::Error,
-            lock: ComposerLockStatus::Used,
-            dev,
-            details: None,
-            error: Some(message),
-            exit_code: None,
-            timed_out: false,
-            stdout_truncated: false,
-            stderr_truncated: false,
-            failure_code: Some(failure_code),
-        }
-    }
-
-    pub(crate) fn timed_out(
-        dev: bool,
-        timeout: Duration,
-        stdout_truncated: bool,
-        stderr_truncated: bool,
-    ) -> Self {
-        Self {
-            status: ComposerStatus::Error,
-            lock: ComposerLockStatus::Used,
-            dev,
-            details: None,
-            error: Some(format!(
-                "Composer timed out after {} seconds",
-                timeout.as_secs()
-            )),
-            exit_code: None,
-            timed_out: true,
-            stdout_truncated,
-            stderr_truncated,
-            failure_code: Some(ComposerFailureCode::Timeout),
-        }
-    }
-
-    pub(crate) fn failed(
-        dev: bool,
-        details: Option<Value>,
-        error: String,
-        exit_code: Option<i32>,
-        stdout_truncated: bool,
-        stderr_truncated: bool,
-    ) -> Self {
-        Self {
-            status: ComposerStatus::Failed,
-            lock: ComposerLockStatus::Used,
-            dev,
-            details,
-            error: Some(error),
-            exit_code,
-            timed_out: false,
-            stdout_truncated,
-            stderr_truncated,
-            failure_code: Some(ComposerFailureCode::ExitNonzero),
-        }
-    }
-
-    pub(crate) fn invalid_json(
-        dev: bool,
-        exit_code: Option<i32>,
-        stdout_truncated: bool,
-        stderr_truncated: bool,
-    ) -> Self {
-        Self {
-            status: ComposerStatus::Error,
-            lock: ComposerLockStatus::Used,
-            dev,
-            details: None,
-            error: Some("Composer returned invalid JSON for --format=json".to_string()),
-            exit_code,
-            timed_out: false,
-            stdout_truncated,
-            stderr_truncated,
-            failure_code: Some(ComposerFailureCode::InvalidJson),
-        }
-    }
-
-    pub(crate) fn passed(
-        dev: bool,
-        details: Option<Value>,
-        exit_code: Option<i32>,
-        stdout_truncated: bool,
-        stderr_truncated: bool,
-    ) -> Self {
-        Self {
-            status: ComposerStatus::Passed,
-            lock: ComposerLockStatus::Used,
-            dev,
-            details,
-            error: None,
-            exit_code,
-            timed_out: false,
-            stdout_truncated,
-            stderr_truncated,
-            failure_code: None,
+            status: code.status(),
+            error: Some(error.into()),
+            timed_out: code == ComposerFailureCode::Timeout,
+            failure_code: Some(code),
+            ..self
         }
     }
 
@@ -233,6 +142,32 @@ impl ComposerReport {
             self.status,
             ComposerStatus::Passed | ComposerStatus::NotApplicable
         )
+    }
+
+    /// What the packages need and this PHP build does not have.
+    pub(crate) fn unmet_requirements(&self) -> Vec<String> {
+        let entries = self.details.as_ref().and_then(Value::as_array);
+        entries
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry["name"].as_str()?;
+                let needed = &entry["failed_requirement"];
+                let package = match needed["source"].as_str() {
+                    None | Some("__root__") => "the application",
+                    Some(package) => package,
+                };
+                match entry["status"].as_str()? {
+                    "missing" => Some(format!("{package} needs {name}, which is missing")),
+                    "failed" => Some(format!(
+                        "{package} needs {name} {}, and this build has {}",
+                        needed["constraint"].as_str()?,
+                        entry["version"].as_str()?
+                    )),
+                    _ => None,
+                }
+            })
+            .collect()
     }
 
     pub(crate) fn summary(&self) -> &'static str {
@@ -269,17 +204,25 @@ pub(crate) fn check(
     let app = &*php_path(app);
     let composer_json = app.join("composer.json");
     if !composer_json.is_file() {
-        return ComposerReport::not_applicable(dev);
+        return ComposerReport::new(
+            dev,
+            ComposerStatus::NotApplicable,
+            ComposerLockStatus::NotApplicable,
+        );
     }
 
     let lock = app.join("composer.lock");
     if !lock.is_file() {
-        return ComposerReport::missing_lock(dev);
+        return ComposerReport::new(dev, ComposerStatus::Failed, ComposerLockStatus::Missing)
+            .failed(
+                ComposerFailureCode::LockMissing,
+                "composer.lock is required when composer.json exists",
+            );
     }
 
     let mut invocation = match resolve_composer(app, bundle, composer_bin) {
         Ok(invocation) => invocation,
-        Err((failure_code, error)) => return ComposerReport::error(dev, failure_code, error),
+        Err((code, error)) => return ComposerReport::passed(dev).failed(code, error),
     };
     if cfg!(windows) {
         // `cmd.exe` runs `composer.bat` in the Windows directory when the app is on a share.
@@ -287,28 +230,30 @@ pub(crate) fn check(
             .args
             .push(format!("--working-dir={}", app.display()));
     }
-    invocation
-        .args
-        .extend(["check-platform-reqs", "--lock", "--format=json"].map(str::to_owned));
+    invocation.args.extend(
+        [
+            "check-platform-reqs",
+            "--no-plugins",
+            "--lock",
+            "--format=json",
+        ]
+        .map(str::to_owned),
+    );
     if !dev {
         invocation.args.push("--no-dev".to_string());
     }
 
-    let result = tokio::runtime::Builder::new_current_thread()
+    tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
         .build()
         .and_then(|runtime| runtime.block_on(run_composer(invocation, bundle, app, dev)))
-        .map_err(|error| error.to_string());
-
-    match result {
-        Ok(result) => result,
-        Err(error) => ComposerReport::error(
-            dev,
-            ComposerFailureCode::SpawnFailed,
-            format!("failed to execute Composer through the runtime: {error}"),
-        ),
-    }
+        .unwrap_or_else(|error| {
+            ComposerReport::passed(dev).failed(
+                ComposerFailureCode::SpawnFailed,
+                format!("Composer did not run: {error}"),
+            )
+        })
 }
 
 async fn run_composer(
@@ -332,9 +277,12 @@ async fn run_composer_with_timeout(
     dev: bool,
     timeout: Duration,
 ) -> Result<ComposerReport, std::io::Error> {
+    // Composer refuses to start without a home. An empty one holds no plugins or settings.
+    let home = tempfile::tempdir()?;
     command
         .args(args)
         .current_dir(app)
+        .env("COMPOSER_HOME", home.path())
         // Unset, Composer runs git, hg, fossil and svn to guess a version this check never reads.
         .env("COMPOSER_ROOT_VERSION", "1.0.0")
         .stdin(Stdio::null())
@@ -356,7 +304,7 @@ async fn run_composer_with_timeout(
     let stderr_task = tokio::spawn(capture_bounded(stderr, COMPOSER_STDERR_LIMIT));
 
     let status = match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(Ok(status)) => status,
+        Ok(Ok(status)) => Some(status),
         Ok(Err(error)) => {
             let _ = child.kill().await;
             let _ = join_capture_tasks(stdout_task, stderr_task).await;
@@ -364,51 +312,46 @@ async fn run_composer_with_timeout(
         }
         Err(_) => {
             child.kill().await?;
-            let captured = join_capture_tasks(stdout_task, stderr_task).await?;
-            return Ok(ComposerReport::timed_out(
-                dev,
-                timeout,
-                captured.0.truncated,
-                captured.1.truncated,
-            ));
+            None
         }
     };
     let (stdout, stderr) = join_capture_tasks(stdout_task, stderr_task).await?;
-    let details = serde_json::from_slice(&stdout.bytes).ok();
-    let stderr_text = String::from_utf8_lossy(&stderr.bytes);
-    let exit_code = status.code();
+    let report = ComposerReport {
+        stdout_truncated: stdout.truncated,
+        stderr_truncated: stderr.truncated,
+        ..ComposerReport::passed(dev)
+    };
+    let Some(status) = status else {
+        return Ok(report.failed(
+            ComposerFailureCode::Timeout,
+            format!("Composer timed out after {} seconds", timeout.as_secs()),
+        ));
+    };
 
+    let report = ComposerReport {
+        details: serde_json::from_slice(&stdout.bytes).ok(),
+        exit_code: status.code(),
+        ..report
+    };
     if !status.success() {
-        return Ok(ComposerReport::failed(
-            dev,
-            details,
-            if stderr_text.is_empty() {
+        let written = String::from_utf8_lossy(&stderr.bytes);
+        return Ok(report.failed(
+            ComposerFailureCode::ExitNonzero,
+            if written.is_empty() {
                 format!("Composer exited with {status}")
             } else {
-                stderr_text.into_owned()
+                written.into_owned()
             },
-            exit_code,
-            stdout.truncated,
-            stderr.truncated,
+        ));
+    }
+    if report.details.is_none() {
+        return Ok(report.failed(
+            ComposerFailureCode::InvalidJson,
+            "Composer returned invalid JSON for --format=json",
         ));
     }
 
-    if details.is_none() {
-        return Ok(ComposerReport::invalid_json(
-            dev,
-            exit_code,
-            stdout.truncated,
-            stderr.truncated,
-        ));
-    }
-
-    Ok(ComposerReport::passed(
-        dev,
-        details,
-        exit_code,
-        stdout.truncated,
-        stderr.truncated,
-    ))
+    Ok(report)
 }
 
 async fn join_capture_tasks(
@@ -451,14 +394,7 @@ fn resolve_composer(
     explicit: Option<&Path>,
 ) -> Result<ComposerInvocation, (ComposerFailureCode, String)> {
     if let Some(path) = explicit {
-        let cwd = env::current_dir().map_err(|error| {
-            (
-                ComposerFailureCode::PathInvalid,
-                format!("failed to resolve Composer path: {error}"),
-            )
-        })?;
-        return invocation_for_path(absolute_path(&cwd, path), bundle)
-            .map_err(|error| (ComposerFailureCode::PathInvalid, error));
+        return invocation_for_path(path, bundle);
     }
 
     let local = app.join("composer.phar");
@@ -487,22 +423,24 @@ fn resolve_composer(
                     .to_string(),
             )
         })?;
-    invocation_for_path(path, bundle).map_err(|error| (ComposerFailureCode::PathInvalid, error))
+    invocation_for_path(&path, bundle)
 }
 
-fn invocation_for_path(path: PathBuf, bundle: &PhpBuild) -> Result<ComposerInvocation, String> {
-    if !path.is_file() {
-        return Err(format!(
-            "Composer executable is not a file: {}",
-            path.display()
-        ));
-    }
-    let path = dunce::canonicalize(&path).map_err(|error| {
-        format!(
-            "failed to resolve Composer executable {}: {error}",
-            path.display()
+fn invocation_for_path(
+    path: &Path,
+    bundle: &PhpBuild,
+) -> Result<ComposerInvocation, (ComposerFailureCode, String)> {
+    let invalid = |reason: String| {
+        (
+            ComposerFailureCode::PathInvalid,
+            format!("'{}' {reason}", path.display()),
         )
-    })?;
+    };
+    if !path.is_file() {
+        return Err(invalid("is not a file".to_owned()));
+    }
+    let path =
+        dunce::canonicalize(path).map_err(|error| invalid(format!("did not open: {error}")))?;
     // The check compares the app with the PHP running Composer.
     let selected_php_runs_it = is_php_script(&path) && has_phar(bundle);
     if is_executable_program(&path) && !selected_php_runs_it {
@@ -519,24 +457,13 @@ fn invocation_for_path(path: PathBuf, bundle: &PhpBuild) -> Result<ComposerInvoc
 }
 
 fn is_executable_program(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        path.metadata()
-            .map(|metadata| metadata.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        path.extension().is_some_and(|extension| {
-            ["exe", "bat", "cmd"]
-                .iter()
-                .any(|program| extension.eq_ignore_ascii_case(program))
-        })
-    }
+    crate::locations::is_executable(path)
+        && (cfg!(unix)
+            || path.extension().is_some_and(|extension| {
+                ["exe", "bat", "cmd"]
+                    .iter()
+                    .any(|program| extension.eq_ignore_ascii_case(program))
+            }))
 }
 
 /// Whether the file's first line names a `php` to run it.
@@ -560,14 +487,6 @@ fn has_phar(bundle: &PhpBuild) -> bool {
         .extensions()
         .iter()
         .any(|extension| extension.name().as_str() == "phar")
-}
-
-fn absolute_path(cwd: &Path, path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        cwd.join(path)
-    }
 }
 
 #[cfg(test)]

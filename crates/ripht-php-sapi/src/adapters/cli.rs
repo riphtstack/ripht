@@ -214,7 +214,8 @@ impl CliRequest {
         self
     }
 
-    /// Adds an environment variable visible to PHP via `getenv()` and `$_ENV`.
+    /// Adds an environment variable that PHP reads with `getenv('NAME')`.
+    /// `$_ENV` and `getenv()` without a name do not list it.
     #[must_use]
     pub fn env(
         mut self,
@@ -267,6 +268,14 @@ impl CliRequest {
             iter.into_iter()
                 .map(|(k, v)| (k.into(), v.into())),
         );
+        self
+    }
+
+    /// Drops the PHP CLI defaults and every override added so far, leaving the
+    /// run with the engine's own settings.
+    #[must_use]
+    pub fn without_ini_overrides(mut self) -> Self {
+        self.ini_overrides.clear();
         self
     }
 
