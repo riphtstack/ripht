@@ -562,6 +562,19 @@ mod tests {
     }
 
     #[test]
+    fn php_is_told_the_http_version_of_the_request() {
+        for (version, name) in [
+            (Version::HTTP_09, "HTTP/0.9"),
+            (Version::HTTP_10, "HTTP/1.0"),
+            (Version::HTTP_11, "HTTP/1.1"),
+            (Version::HTTP_2, "HTTP/2.0"),
+            (Version::HTTP_3, "HTTP/3.0"),
+        ] {
+            assert_eq!(protocol_name(version), Ok(name));
+        }
+    }
+
+    #[test]
     fn headers_are_name_sorted_with_repeated_values_in_insertion_order() {
         let mut headers = HeaderMap::new();
         headers.append("x-zeta", HeaderValue::from_static("last-name"));

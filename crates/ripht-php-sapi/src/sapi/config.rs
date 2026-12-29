@@ -1067,6 +1067,26 @@ mod tests {
     }
 
     #[test]
+    fn resolve_carries_the_switches_a_host_flips() {
+        let resolved = SapiConfig::new()
+            .ignore_php_ini(true)
+            .ignore_cwd_ini(false)
+            .ignore_ini_errors(true)
+            .phpinfo_as_text(true)
+            .function_tracing(true)
+            .automatic_trace_sessions(false)
+            .resolve()
+            .unwrap();
+
+        assert!(resolved.ignore_php_ini);
+        assert!(!resolved.ignore_cwd_ini);
+        assert!(resolved.ignore_ini_errors);
+        assert!(resolved.phpinfo_as_text);
+        assert!(resolved.function_tracing);
+        assert!(!resolved.automatic_trace_sessions);
+    }
+
+    #[test]
     fn resolve_rejects_automatic_trace_limit_above_native_maximum() {
         let requested = NonZeroU32::new(crate::MAX_TRACE_NODES + 1)
             .expect("the native ceiling has test headroom");

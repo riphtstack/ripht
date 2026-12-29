@@ -848,6 +848,12 @@ mod tests {
     }
 
     #[test]
+    fn php_has_two_seconds_to_stop_and_one_to_clean_up_by_default() {
+        assert_eq!(EngineProcess::DEFAULT_STOP_BOUND, Duration::from_secs(2));
+        assert_eq!(EngineProcess::DEFAULT_CLEANUP_BOUND, Duration::from_secs(1));
+    }
+
+    #[test]
     fn a_positive_stop_bound_up_to_the_maximum_is_accepted() {
         for bound in [
             Duration::from_nanos(1),

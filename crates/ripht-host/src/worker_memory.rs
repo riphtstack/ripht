@@ -537,14 +537,18 @@ mod tests {
     }
 
     #[test]
-    fn a_sample_forgets_workers_it_does_not_name() {
-        let live = identity(7, 1, 100);
-        let start_tokens = ScriptedStartTokens::new(std::iter::repeat_n(Ok(Some(1)), 4));
+    fn a_sample_measures_the_newest_worker_and_forgets_those_it_does_not_name() {
+        let live = identity(7, 2, 100);
+        let start_tokens = ScriptedStartTokens::new(std::iter::repeat_n(Ok(Some(1)), 5));
         let mut probe = scripted_probe(start_tokens, ScriptedMemoryReader { result: Ok(1) });
-        probe.register(&[live, identity(8, 1, 101)]);
+        probe.register(&[identity(7, 1, 99), live, identity(8, 1, 101)]);
 
-        probe.observe(&[live]);
+        let sample = probe.observe(&[live]);
 
+        assert!(matches!(
+            sample[..],
+            [WorkerMemoryObservation::Measured { .. }]
+        ));
         assert!(probe.registrations.keys().eq([&7]));
     }
 

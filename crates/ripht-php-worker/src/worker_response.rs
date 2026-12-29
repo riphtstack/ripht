@@ -1173,6 +1173,27 @@ mod tests {
     }
 
     #[test]
+    fn a_message_keeps_its_level_and_a_duration_its_nanoseconds() {
+        for level in [
+            SyslogLevel::Emergency,
+            SyslogLevel::Alert,
+            SyslogLevel::Critical,
+            SyslogLevel::Error,
+            SyslogLevel::Warning,
+            SyslogLevel::Notice,
+            SyslogLevel::Info,
+            SyslogLevel::Debug,
+        ] {
+            let mapped = worker_message(ExecutionMessage::new(level, "note"));
+
+            assert_eq!(format!("{:?}", mapped.level), format!("{level:?}"));
+            assert_eq!(mapped.message, "note");
+        }
+
+        assert_eq!(duration_ns(std::time::Duration::from_nanos(17)), 17);
+    }
+
+    #[test]
     fn event_stream_is_not_capped_by_the_ordinary_buffer_limit() {
         let writer = SharedWriter::default();
         let mut session =

@@ -626,10 +626,8 @@ mod tests {
                 ripht_sapi_get_request_time(std::ptr::null_mut()),
                 ffi::FAILURE
             );
-            assert_eq!(
-                ripht_sapi_send_headers(std::ptr::null_mut()),
-                ffi::SAPI_HEADER_SEND_FAILED
-            );
+            // PHP's `SAPI_HEADER_SEND_FAILED`.
+            assert_eq!(ripht_sapi_send_headers(std::ptr::null_mut()), 3);
         }
         assert!(!finish_current_request());
     }

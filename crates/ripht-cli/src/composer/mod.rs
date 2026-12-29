@@ -713,6 +713,23 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_check_has_a_code_that_scripts_can_match() {
+        use ComposerFailureCode as Code;
+
+        for (failure, code) in [
+            (Code::LockMissing, "composer_lock_missing"),
+            (Code::NotFound, "composer_not_found"),
+            (Code::PathInvalid, "composer_path_invalid"),
+            (Code::SpawnFailed, "composer_spawn_failed"),
+            (Code::ExitNonzero, "composer_exit_nonzero"),
+            (Code::Timeout, "composer_timeout"),
+            (Code::InvalidJson, "composer_invalid_json"),
+        ] {
+            assert_eq!(failure.as_str(), code);
+        }
+    }
+
+    #[test]
     fn composer_is_told_a_root_version() {
         let report = run_script(r#"echo "\"$COMPOSER_ROOT_VERSION\"""#, COMPOSER_TIMEOUT);
 
