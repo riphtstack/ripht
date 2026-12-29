@@ -201,18 +201,6 @@ impl ProcessTopology {
         Ok(topology)
     }
 
-    /// Captures `root_pid` together with all currently running descendant
-    /// processes.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProcessTopologyError::RootMissing`] if `root_pid` is not
-    /// running, or [`ProcessTopologyError::Identity`] if an identity cannot be
-    /// read.
-    pub fn capture_descendants(root_pid: u32) -> Result<Self, ProcessTopologyError> {
-        Self::capture(root_pid, &BTreeSet::new())
-    }
-
     /// Returns the exact [`ProcessIdentity`] of the tree's root process.
     pub fn root(&self) -> ProcessIdentity {
         self.root
@@ -537,7 +525,7 @@ mod tests {
 
     #[test]
     fn current_process_is_a_one_member_topology() {
-        let topology = ProcessTopology::capture_descendants(std::process::id())
+        let topology = ProcessTopology::capture(std::process::id(), &BTreeSet::new())
             .expect("capture current topology");
 
         assert_eq!(topology.root().pid().get(), std::process::id());
@@ -564,7 +552,7 @@ mod tests {
     #[test]
     fn a_missing_root_is_rejected() {
         assert!(matches!(
-            ProcessTopology::capture_descendants(u32::MAX),
+            ProcessTopology::capture(u32::MAX, &BTreeSet::new()),
             Err(ProcessTopologyError::RootMissing(u32::MAX))
         ));
     }
@@ -712,7 +700,7 @@ mod tests {
 
     #[test]
     fn topology_samples_the_current_tree() {
-        let topology = ProcessTopology::capture_descendants(std::process::id())
+        let topology = ProcessTopology::capture(std::process::id(), &BTreeSet::new())
             .expect("capture current topology");
         let sample = topology
             .sample(&mut ProcessSampler::default())
@@ -750,7 +738,7 @@ mod tests {
             .spawn()
             .expect("spawn captured child");
         let (captured_tid, release_captured, captured_thread) = held_thread();
-        let capture = ProcessTopology::capture_descendants(std::process::id());
+        let capture = ProcessTopology::capture(std::process::id(), &BTreeSet::new());
         release_captured.send(()).expect("release captured thread");
         captured_thread.join().expect("join captured thread");
         captured_child.kill().expect("stop captured child");
