@@ -74,6 +74,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     for (name, needles) in [
         ("unknown", &["memory_limt", "App::php_ini"][..]),
+        ("traced-unknown", &["memory_limt", "App::php_ini"]),
         ("php-already-started", &["error: PHP initialization"]),
         (
             "php-already-started-function",
@@ -166,10 +167,14 @@ fn scenario(name: &str) -> Result<String, Box<dyn Error>> {
             )?;
             body(&App::discover("errors-hidden")?.php_ini("display_errors", "0"))
         }
-        "unknown" => body(&app.php_ini("memory_limt", "1G")),
-        "unreadable" => body(&app.php_ini("error_log", "/logs/a(1)")),
-        "unreadable-config" => body(&unreadable.load_config()?),
-        "traced-unreadable" => body(
+        "unknown" => refused(&app.php_ini("memory_limt", "1G")),
+        "traced-unknown" => refused(
+            &app.php_ini("memory_limt", "1G")
+                .trace(ripht::execution::TracePatterns::new().include("strlen")),
+        ),
+        "unreadable" => refused(&app.php_ini("error_log", "/logs/a(1)")),
+        "unreadable-config" => refused(&unreadable.load_config()?),
+        "traced-unreadable" => refused(
             &unreadable
                 .load_config()?
                 .trace(ripht::execution::TracePatterns::new().include("strlen")),
@@ -182,10 +187,7 @@ fn scenario(name: &str) -> Result<String, Box<dyn Error>> {
             if name == "php-already-started-function" {
                 app = app.function(PhpFunction::new("answer", [], || 42_i64)?)?;
             }
-            let first = body(&app).unwrap_err().to_string();
-            let second = body(&app).unwrap_err().to_string();
-            assert_eq!(first, second);
-            Err(first.into())
+            refused(&app)
         }
         "conflict" => {
             let first = app.load_config()?;
@@ -263,6 +265,14 @@ fn scenario(name: &str) -> Result<String, Box<dyn Error>> {
 
 fn body(app: &App) -> Result<String, Box<dyn Error>> {
     Ok(String::from_utf8(app.get("/").send()?.body().to_vec())?)
+}
+
+/// The error of a request, which every later one gets too.
+fn refused(app: &App) -> Result<String, Box<dyn Error>> {
+    let first = body(app).expect_err("the first request is refused");
+    let second = body(app).expect_err("so is the second");
+    assert_eq!(second.to_string(), first.to_string());
+    Err(first)
 }
 
 fn serve(app: App) -> Result<String, Box<dyn Error>> {

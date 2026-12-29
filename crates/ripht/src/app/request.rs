@@ -268,7 +268,7 @@ impl App {
             }
         };
         let configure = |config| match &self.trace {
-            Some(_) => self.start_tracing(applied.is_none(), config),
+            Some(_) => self.configure_tracing(applied.is_none(), config),
             None => configure_php(Some(self), config),
         };
         match configure(config) {
@@ -279,13 +279,16 @@ impl App {
             configured => configured,
         }
         .map_err(|error| setup.unapplied(error))?;
-        let ini = &applied.insert(setup).ini;
-        if !ini.is_empty() {
-            let started = Engine::start();
-            php_ini::check(ini, &started)?;
-            started?;
+        let started = if self.trace.is_some() || !setup.ini.is_empty() {
+            Engine::start()
+        } else {
+            Ok(())
+        };
+        if self.trace.is_some() && started.is_ok() && !Engine::can_trace_functions() {
+            return Err(TraceError::NotRegistered.into());
         }
-        Ok(())
+        php_ini::check(&applied.insert(setup).ini, &started)?;
+        Ok(started?)
     }
 
     /// The configuration a linked worker serves with, or PHP's with `ini` and
@@ -316,10 +319,10 @@ impl App {
         config
     }
 
-    /// Starts PHP with the tracer registered, together with `config` and this
-    /// application's Rust functions and classes when it has any. After the
+    /// Configures PHP with the tracer registered, together with `config` and
+    /// this application's Rust functions and classes when it has any. After the
     /// process's first app request PHP has its functions and classes already.
-    fn start_tracing(
+    fn configure_tracing(
         &self,
         #[cfg_attr(not(feature = "native"), allow(unused_variables))] first_request: bool,
         config: Option<SapiConfig>,
@@ -337,20 +340,15 @@ impl App {
         #[cfg(not(feature = "native"))]
         let tracing = Some(tracing);
         if let Some(tracing) = tracing {
-            // An engine configured or started earlier keeps its configuration;
-            // the capability check below decides whether it can trace. The
-            // app's INI entries and transforms cannot apply to it.
+            // An engine configured or started earlier keeps its configuration
+            // and may still trace. The app's INI entries and transforms cannot
+            // apply to it.
             match Engine::configure(tracing) {
                 Err(error) if required => return Err(error.into()),
                 _ => {}
             }
         }
-        Engine::start()?;
-        if Engine::can_trace_functions() {
-            Ok(())
-        } else {
-            Err(TraceError::NotRegistered.into())
-        }
+        Ok(())
     }
 
     fn resolve_entrypoint(
