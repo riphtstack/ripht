@@ -1864,6 +1864,11 @@ mod tests {
         let tool = CapturedBuildTool::capture("compiler", &source).unwrap();
         let staged_directory = tool.inner.directory.path().to_path_buf();
         let displaced_directory = staged_directory.with_extension("displaced");
+        // macOS 15 renames no directory that its owner cannot write to.
+        tool.inner
+            .directory_file
+            .set_permissions(fs::Permissions::from_mode(0o700))
+            .unwrap();
         fs::rename(&staged_directory, &displaced_directory).unwrap();
         fs::create_dir(&staged_directory).unwrap();
         let marker = staged_directory.join("marker");
