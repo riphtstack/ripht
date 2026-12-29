@@ -194,7 +194,7 @@ jobs:
         shell: pwsh
         run: cargo clippy --locked -p ripht --no-default-features --features terminal --all-targets -- -D warnings
 
-  # ripht-php-sapi's tests on Windows, against the pinned Windows prefixes.
+  # The suites that link or start PHP, against the pinned Windows prefixes.
   # RIPHT_REQUIRE_BINDGEN makes bindgen's layout check of ffi.rs a hard gate.
   windows-test:
     name: windows-x86_64 PHP ${{ matrix.php }} tests
@@ -249,25 +249,45 @@ jobs:
         shell: pwsh
         run: cargo clippy --locked -p ripht-build --features cli --all-targets -- -D warnings
 
-      - name: Test the build crates
+      - name: Test the build crate
         shell: pwsh
-        run: .github/scripts/windows-test.ps1 '-p ripht-build --features cli --no-fail-fast' '-p ripht-runtime-manifest --no-fail-fast'
+        run: .github/scripts/windows-test.ps1 '-p ripht-build --features cli --no-fail-fast'
+
+      - name: Test the runtime manifest
+        shell: pwsh
+        run: .github/scripts/windows-test.ps1 '-p ripht-runtime-manifest --no-fail-fast'
 
       - name: Lint the host and worker
         shell: pwsh
         run: cargo clippy --locked -p ripht-host -p ripht-php-worker -p ripht-php-protocol --all-targets -- -D warnings; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo clippy --locked -p ripht-host --all-targets --features php-build -- -D warnings
 
-      - name: Test the host and worker
+      - name: Test the host
         shell: pwsh
-        run: .github/scripts/windows-test.ps1 '-p ripht-host --tests' '-p ripht-host --features php-build --test *' '-p ripht-php-worker -p ripht-php-protocol'
+        run: .github/scripts/windows-test.ps1 '-p ripht-host --tests'
+
+      - name: Test the host with a PHP build
+        shell: pwsh
+        run: .github/scripts/windows-test.ps1 '-p ripht-host --features php-build --test *'
+
+      - name: Test the worker and its protocol
+        shell: pwsh
+        run: .github/scripts/windows-test.ps1 '-p ripht-php-worker -p ripht-php-protocol'
 
       - name: Lint the server
         shell: pwsh
         run: cargo clippy --locked -p ripht-app -p ripht --features ripht/serve --all-targets -- -D warnings; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo clippy --locked -p ripht --features serve,transform,native --all-targets -- -D warnings
 
+      - name: Test app discovery
+        shell: pwsh
+        run: .github/scripts/windows-test.ps1 '-p ripht-app --no-fail-fast'
+
       - name: Test the server
         shell: pwsh
-        run: .github/scripts/windows-test.ps1 '-p ripht-app --no-fail-fast' '-p ripht --features serve,transform,native --no-fail-fast' '-p ripht --features serve,watch --test app_worker_roll'
+        run: .github/scripts/windows-test.ps1 '-p ripht --features serve,transform,native --no-fail-fast'
+
+      - name: Test the worker roll
+        shell: pwsh
+        run: .github/scripts/windows-test.ps1 '-p ripht --features serve,watch --test app_worker_roll'
 
       - name: Lint the CLI
         shell: pwsh
@@ -275,7 +295,11 @@ jobs:
 
       - name: Test the CLI
         shell: pwsh
-        run: .github/scripts/windows-test.ps1 '-p ripht-cli --no-fail-fast' '-p ripht-cli --features test-support --no-fail-fast'
+        run: .github/scripts/windows-test.ps1 '-p ripht-cli --no-fail-fast'
+
+      - name: Test the CLI behind test features
+        shell: pwsh
+        run: .github/scripts/windows-test.ps1 '-p ripht-cli --features test-support --no-fail-fast'
 
   macos:
     # macOS prefixes come from the PHP prefix workflow only on a public repository.

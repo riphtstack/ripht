@@ -17,6 +17,7 @@ mod prefix_check;
 #[cfg(unix)]
 mod release_check;
 mod release_package;
+mod test_suite;
 
 const MINIMAL_CONSUMER_MANIFEST: &str = "tests/minimal-consumer/Cargo.toml";
 const DOCS_CHECK_TARGET_DIR: &str = "target/xtask-docs-check";
@@ -66,6 +67,8 @@ enum Task {
     /// Run the examples of the crates that link PHP, and stop at the first that fails.
     #[cfg(unix)]
     RunExamples,
+    /// Run `cargo test` on one test thread, and report whether Windows started what failed.
+    TestSuite(test_suite::TestSuite),
 }
 
 fn main() {
@@ -87,6 +90,7 @@ fn run(cli: Cli) -> DynResult<()> {
         Task::PackageWindowsRelease(args) => release_package::run_windows(args),
         #[cfg(unix)]
         Task::RunExamples => examples::run(),
+        Task::TestSuite(args) => test_suite::run(args),
     }
 }
 

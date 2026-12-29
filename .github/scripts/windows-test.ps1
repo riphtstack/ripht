@@ -1,9 +1,10 @@
-# Usage: windows-test.ps1 '<cargo test arguments>' ...
+# Usage: windows-test.ps1 '<cargo test arguments>'
 #
-# Runs `cargo test --locked` once per argument list, on one test thread, and
-# stops at the first that fails. It then prints what can keep Windows from
-# starting a process. The printing starts none of its own until the last line.
-param([Parameter(Mandatory, ValueFromRemainingArguments)][string[]] $Suites)
+# Runs one test suite. When it fails, prints what can keep Windows from starting
+# a process; the printing starts none of its own until the last line. The suite
+# runs once more only when Windows started none of the programs that failed
+# (0xc0000142); a failed test is never run again.
+param([Parameter(Mandatory)][string] $Suite)
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -31,13 +32,16 @@ function Show-ProcessLimits {
     Write-Output "A new process exits with 0x$('{0:x8}' -f $LASTEXITCODE)"
 }
 
-foreach ($suite in $Suites) {
-    $arguments = -split $suite
-    cargo test --locked @arguments -- --test-threads=1
-    if ($LASTEXITCODE -ne 0) {
-        $failed = $LASTEXITCODE
-        Write-Output "cargo test $suite exited with 0x$('{0:x8}' -f $failed)"
-        try { Show-ProcessLimits } catch { Write-Output "Reading the process limits failed: $_" }
-        exit $failed
-    }
+$arguments = -split $Suite
+foreach ($attempt in 1, 2) {
+    cargo xtask test-suite @arguments
+    if ($LASTEXITCODE -eq 0) { exit 0 }
+
+    $failed = $LASTEXITCODE
+    $status = '{0:x8}' -f $failed
+    Write-Output "cargo test $Suite exited with 0x$status"
+    try { Show-ProcessLimits } catch { Write-Output "Reading the process limits failed: $_" }
+    if ($status -ne 'c0000142') { break }
+    if ($attempt -eq 1) { Write-Output "::warning::Windows did not start the programs that failed in cargo test $Suite. Running it once more." }
 }
+exit $failed
