@@ -190,7 +190,7 @@ impl Owner {
         Ok((Self::with(Worker::start(Some(gate), None)?), release))
     }
 
-    /// Starts the worker if it hasn't, and returns its thread.
+    /// Starts the worker if it has not started, and returns its thread.
     #[cfg(test)]
     pub(super) fn completion(&self) -> Arc<thread::JoinHandle<()>> {
         self.worker().unwrap()._thread.clone()

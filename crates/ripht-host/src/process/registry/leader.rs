@@ -27,7 +27,7 @@ use crate::process::{
 const EXIT_LIMIT: Duration = Duration::from_secs(1);
 
 /// The groups `exit` kills; mirrors the process's one table of children. `exit`
-/// ends every thread without running a destructor, so a [`Leader`] alone can't.
+/// ends every thread without running a destructor, so a [`Leader`] alone cannot.
 static GROUPS: AtomicPtr<OwnedGroups> = AtomicPtr::new(std::ptr::null_mut());
 
 /// The groups one process launched. A forked copy inherits its parent's, perhaps
@@ -40,7 +40,7 @@ struct OwnedGroups {
 #[derive(Default)]
 struct Groups {
     leaders: HashSet<ProcessIdentity>,
-    /// Launches whose child isn't in `leaders` yet.
+    /// Launches whose child is not in `leaders` yet.
     launching: usize,
     exiting: bool,
 }
@@ -335,7 +335,7 @@ fn prepare_child(command: &mut Command) {
     let mut descriptors = ChildDescriptors::prepare();
 
     // SAFETY: this runs after fork and before exec, and makes only
-    // async-signal-safe libc calls that don't allocate.
+    // async-signal-safe libc calls that do not allocate.
     unsafe {
         command.pre_exec(move || {
             #[cfg(target_os = "linux")]
@@ -444,7 +444,7 @@ pub(super) fn unreaped_identity(pid: u32) -> Result<ProcessIdentity, ProcessIden
 }
 
 /// Reads `pid` as [`ProcessIdentity::read`] does, with the start time in
-/// microseconds, and also answers for a child that has exited and isn't reaped.
+/// microseconds, and also answers for a child that has exited and is not reaped.
 #[cfg(target_os = "macos")]
 pub(super) fn unreaped_identity(pid: u32) -> Result<ProcessIdentity, ProcessIdentityError> {
     /// The `arg` of `PROC_PIDTBSDINFO` that also finds exited processes.

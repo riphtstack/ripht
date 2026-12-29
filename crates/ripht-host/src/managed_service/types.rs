@@ -343,7 +343,7 @@ impl fmt::Display for LaunchError {
             Self::ChildEvents(error) => write!(formatter, "could not observe child exits: {error}"),
             Self::Process(error) => error.fmt(formatter),
             Self::RuntimeStopped => {
-                formatter.write_str("the Tokio runtime has shut down and can't supervise a child")
+                formatter.write_str("the Tokio runtime has shut down and cannot supervise a child")
             }
         }
     }

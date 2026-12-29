@@ -135,7 +135,7 @@ impl From<ProcessIdentityError> for ProcessTopologyError {
 /// surviving member during teardown. Every lookup and signal checks each
 /// member's start token first, so a PID that names another process by then is
 /// left alone. Linux and Windows hold on to the checked process while they
-/// signal it. macOS can't: a PID recycled between the check and the signal
+/// signal it. macOS cannot: a PID recycled between the check and the signal
 /// would still be signaled.
 #[derive(Clone, Debug)]
 pub struct ProcessTopology {
@@ -236,7 +236,7 @@ impl ProcessTopology {
     /// under [`Self::root`] since the previous capture.
     ///
     /// Adds nothing once the root has exited: its PID may name another process,
-    /// whose children don't belong to this tree.
+    /// whose children do not belong to this tree.
     ///
     /// # Errors
     ///
@@ -382,7 +382,7 @@ pub(super) fn signal_exact(
 }
 
 /// The process a PID named when it was opened. The descriptor never names
-/// another one, so a signal sent through it can't reach a process that took the
+/// another one, so a signal sent through it cannot reach a process that took the
 /// PID.
 #[cfg(target_os = "linux")]
 struct HeldProcess {
