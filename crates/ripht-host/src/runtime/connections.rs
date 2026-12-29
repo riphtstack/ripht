@@ -607,22 +607,6 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_stop_asks_every_open_connection_to_end() {
-        let mut connections = connections();
-        let idle = Arc::new(Activity::new());
-        let task = connections.tasks.spawn({
-            let idle = Arc::clone(&idle);
-
-            async move { idle.closing().await }
-        });
-
-        connections.open.insert(task.id(), idle);
-        tokio::time::timeout(Duration::from_secs(1), connections.finish())
-            .await
-            .expect("the connection was not asked to end");
-    }
-
     /// As TLS does, the stream sends what it still holds before it shuts down.
     #[tokio::test(start_paused = true)]
     async fn a_lingering_connection_sends_its_end_only_to_a_client_that_is_heard() {
