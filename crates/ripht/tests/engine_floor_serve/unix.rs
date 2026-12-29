@@ -664,7 +664,7 @@ switch ($_GET['case'] ?? '') {
         echo json_encode(ripht_fd_write((int) $_GET['handle'], 'x'));
         break;
     case 'reactor_scope':
-        echo json_encode(ripht_reactor_close('bad'));
+        echo json_encode(ripht_reactor_consume_work('bad', 'bad'));
         break;
     case 'sigpipe':
         echo json_encode(['sigpipe_ignored' => ripht_test_sigpipe_ignored()]);
