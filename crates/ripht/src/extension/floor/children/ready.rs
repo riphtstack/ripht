@@ -9,7 +9,7 @@ use std::io::{self, Read, Write};
 use std::net::TcpStream as Stream;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream as Stream;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -31,6 +31,8 @@ const ENDING_BOUND: Duration = Duration::from_secs(1);
 #[derive(Debug)]
 pub(super) struct Pool {
     target: usize,
+    /// The process that starts the children, set when it first does.
+    process: OnceLock<u32>,
     shared: Arc<Shared>,
 }
 
@@ -71,6 +73,7 @@ impl Pool {
     pub(super) fn new(target: usize) -> Self {
         Self {
             target,
+            process: OnceLock::new(),
             shared: Arc::default(),
         }
     }
@@ -83,8 +86,17 @@ impl Pool {
     /// Takes a ready child. With none ready but one booting, waits for that one for
     /// up to `time_left`: it started first, so it is ready no later than a child
     /// launched now. `None` asks the caller to launch its own, also while ready
-    /// children fail to start.
+    /// children fail to start, and in a copy of the process that `pcntl_fork` made.
     pub(super) fn take(&self, time_left: Option<Duration>) -> Option<Child> {
+        // Before the lock, which a thread the copy does not have can hold.
+        if self
+            .process
+            .get()
+            .is_some_and(|process| *process != std::process::id())
+        {
+            return None;
+        }
+
         let longest = time_left.map_or(PREAMBLE_TIMEOUT, |left| left.min(PREAMBLE_TIMEOUT));
         let (mut state, _) = self
             .shared
@@ -116,6 +128,7 @@ impl Pool {
 
     /// Starts children with `launch` on a thread of its own until enough are ready.
     pub(super) fn refill(&self, launch: impl Fn() -> Result<Child, String> + Send + 'static) {
+        let _ = self.process.set(std::process::id());
         let mut state = self.shared.lock();
         if state.refilling || state.stopped || state.ready.len() >= self.target {
             return;
@@ -319,7 +332,7 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
-    use crate::extension::floor::test_globals;
+    use crate::extension::floor::{holds_in_a_forked_copy, test_globals};
 
     /// A child that boots, and the end its PHP would hold.
     fn booting_child() -> (Child, Stream) {
@@ -414,6 +427,25 @@ mod tests {
         booting.write_all(b"R").expect("ready byte");
         let child = pool.take(None).expect("the child that got ready");
         pool.shutdown();
+        discard(child.pid);
+    }
+
+    /// The thread that starts the children can hold the lock while PHP forks.
+    #[test]
+    fn a_forked_copy_takes_no_child_of_its_parent() {
+        let _globals = test_globals();
+        let pool = Pool::new(1);
+        let mut booting = refill_with_a_booting_child(&pool, 0);
+        booting.write_all(b"R").expect("ready byte");
+        while pool.shared.lock().refilling {
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        let locked = pool.shared.lock();
+        assert!(holds_in_a_forked_copy(|| pool.take(None).is_none()));
+        drop(locked);
+
+        let child = pool.take(None).expect("the child is still ready");
         discard(child.pid);
     }
 

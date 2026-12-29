@@ -37,8 +37,8 @@ use super::sys::{self, Owned};
 /// The floor's fd reactor: one per [`Floor`](super::Floor), shared by the natives
 /// that reach it and by the reset paths.
 ///
-/// A process PHP code forks itself (`pcntl_fork`) shares every connection here with
-/// its parent, so it must not use this reactor, and must end without unwinding.
+/// A copy of the process that `pcntl_fork` made shares every connection here with its
+/// parent, and waits on them with a poller of its own ([`Handles::leave_parent`]).
 /// `ripht_process_run` starts a new program, which inherits none of these handles.
 pub(crate) struct Reactor {
     handles: Mutex<Option<Handles>>,
@@ -48,6 +48,8 @@ pub(crate) struct Reactor {
 struct Handles {
     /// Shared so [`Reactor::poll`] can wait on it without holding the reactor lock.
     poller: Arc<Poller>,
+    /// The process that opened the poller.
+    process: u32,
     fds: HashMap<u64, Owned>,
     /// What each armed handle is watched for.
     armed: HashMap<u64, Event>,
@@ -97,7 +99,32 @@ fn connect_failed(failures: &[String]) -> String {
     format!("connect_failed: {}", failures.join("; "))
 }
 
+fn new_poller() -> Result<Arc<Poller>, String> {
+    Poller::new()
+        .map(Arc::new)
+        .map_err(|error| format!("poller_new: {error}"))
+}
+
 impl Handles {
+    /// Gives a copy of the process that `pcntl_fork` made a poller of its own, which
+    /// watches what its parent's does. The copy has its parent's epoll on Linux, and
+    /// none of its kqueue on macOS.
+    fn leave_parent(&mut self) -> Result<(), String> {
+        let process = std::process::id();
+        if self.process == process {
+            return Ok(());
+        }
+
+        // Dropping the parent's poller would end the parent's waits.
+        std::mem::forget(std::mem::replace(&mut self.poller, new_poller()?));
+        self.process = process;
+        for (id, interest) in std::mem::take(&mut self.armed) {
+            self.watch(id, interest)?;
+        }
+
+        Ok(())
+    }
+
     /// Watches a handle for `interest`, in place of what it was watched for.
     fn watch(&mut self, id: u64, interest: Event) -> Result<(), String> {
         let fd = self
@@ -200,6 +227,10 @@ pub const READ_CAP: usize = 1 << 20;
 /// Wakes any parked [`Reactor::poll`] and closes every handle; see
 /// [`Reactor::reset`].
 fn wake_and_close(slot: &mut Option<Handles>) {
+    if let Some(inherited) = slot.take_if(|reactor| reactor.process != std::process::id()) {
+        // Closes this process's descriptors and leaves the parent's poller as it is.
+        std::mem::forget(inherited.poller);
+    }
     if let Some(reactor) = slot.as_ref() {
         let _ = reactor.poller.notify();
     }
@@ -239,9 +270,9 @@ impl Reactor {
         let mut slot = self.handles();
 
         if slot.is_none() {
-            let poller = Poller::new().map_err(|error| format!("poller_new: {error}"))?;
             *slot = Some(Handles {
-                poller: Arc::new(poller),
+                poller: new_poller()?,
+                process: std::process::id(),
                 fds: HashMap::new(),
                 armed: HashMap::new(),
                 connecting: HashMap::new(),
@@ -262,6 +293,7 @@ impl Reactor {
         let reactor = slot
             .as_mut()
             .ok_or_else(|| "reactor_not_open".to_string())?;
+        reactor.leave_parent()?;
 
         body(reactor)
     }
@@ -755,6 +787,8 @@ mod tests {
 
     use super::*;
     #[cfg(unix)]
+    use crate::extension::floor::holds_in_a_forked_copy;
+    #[cfg(unix)]
     use crate::extension::floor::sys::unix::restore_std_flags;
     use crate::extension::floor::test_globals;
 
@@ -1123,6 +1157,28 @@ mod tests {
         // SAFETY: `source` came from `into_raw_fd` above and is closed exactly once.
         drop(unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(source) });
         drop(read_end);
+    }
+
+    /// The flags are the stream's, which a forked copy shares with its parent.
+    #[cfg(unix)]
+    #[test]
+    fn a_reset_in_a_forked_copy_keeps_the_flags_its_parent_set() {
+        let _globals = test_globals();
+        let reactor = Reactor::new();
+        let (_read_end, write_end) = std::io::pipe().expect("pipe");
+        let source = OwnedFd::from(write_end);
+        reactor
+            .adopt_descriptor(source.as_raw_fd(), None)
+            .expect("adopt");
+        let adopted = raw_open_file_flags(source.as_raw_fd());
+
+        assert!(holds_in_a_forked_copy(|| {
+            reactor.reset();
+            true
+        }));
+
+        assert_eq!(raw_open_file_flags(source.as_raw_fd()), adopted);
+        reactor.reset();
     }
 
     /// After a write half-close on end A, end B reads EOF, yet B can still write

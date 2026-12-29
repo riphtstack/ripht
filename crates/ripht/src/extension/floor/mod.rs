@@ -288,6 +288,28 @@ pub(crate) fn test_globals() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Whether `check` holds in a copy of this process, as `pcntl_fork` makes one.
+#[cfg(all(test, unix))]
+pub(crate) fn holds_in_a_forked_copy(check: impl FnOnce() -> bool) -> bool {
+    // SAFETY: the copy runs only this thread's code and leaves by `_exit`, never
+    // unwinding into the harness or running its parent's destructors.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork failed");
+    if pid == 0 {
+        // SAFETY: `alarm` takes no pointer. It ends a copy that hangs.
+        unsafe { libc::alarm(30) };
+        let held = std::panic::catch_unwind(std::panic::AssertUnwindSafe(check));
+        // SAFETY: `_exit` runs none of the parent's exit handlers.
+        unsafe { libc::_exit(i32::from(!held.unwrap_or(false))) };
+    }
+
+    let mut status = 0;
+    // SAFETY: `pid` is this thread's own child, reaped once.
+    assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid);
+
+    status == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Floor, RuntimeFloorExtension, test_globals};

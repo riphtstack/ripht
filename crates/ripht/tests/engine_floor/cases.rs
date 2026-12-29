@@ -255,6 +255,16 @@ const CASES: &[Case] = &[
         "a_poll_ends_at_the_hosts_deadline",
         a_poll_ends_at_the_hosts_deadline,
     ),
+    #[cfg(unix)]
+    (
+        "a_forked_copy_leaves_the_children_of_its_parent_running",
+        a_forked_copy_leaves_the_children_of_its_parent_running,
+    ),
+    #[cfg(unix)]
+    (
+        "a_forked_copy_leaves_the_waits_of_its_parent_alone",
+        a_forked_copy_leaves_the_waits_of_its_parent_alone,
+    ),
 ];
 
 /// Writes the marker file once its peer closes the channel.
@@ -2109,4 +2119,91 @@ fn a_poll_ends_at_the_hosts_deadline(process: EngineProcess) -> CaseResult {
     ensure(started.elapsed() < CASE_BOUND / 2, || {
         format!("the poll returned after {:?}", started.elapsed())
     })
+}
+
+/// Declares `fork()`, which runs `$copy` and `exit()` in a copy of this process and
+/// waits for the copy to end.
+///
+/// The copy returns from the engine as its parent does, finds no JSON, and ends with
+/// the case.
+#[cfg(unix)]
+const FORK_PHP: &str = r#"
+    function fork(callable $copy): void {
+        if (($pid = pcntl_fork()) === 0) {
+            $copy();
+            exit(0);
+        }
+        pcntl_waitpid($pid, $status);
+    }
+"#;
+
+#[cfg(unix)]
+fn a_forked_copy_leaves_the_children_of_its_parent_running(process: EngineProcess) -> CaseResult {
+    process.child_boot(tasks_boot())?;
+    process.start(cli_config())?;
+
+    let value = run_json(&format!(
+        r#"{TASKS_PHP} {FORK_PHP}
+        $ends = [
+            'exits' => fn (array $run) => null,
+            'kills' => fn (array $run) => ripht_process_kill($run['pid']),
+            'starts its own' => fn (array $run) => reply(start('directory')),
+        ];
+        echo json_encode(array_map(function (callable $end) {{
+            $run = ripht_process_run();
+            fork(fn () => $end($run));
+            ripht_fd_write($run['handle'], 'directory');
+            return [reply($run) === getcwd(), ripht_process_reap($run['pid'])['exit'] ?? null];
+        }}, $ends));
+        "#
+    ))?;
+
+    ensure(
+        value
+            == serde_json::json!({
+                "exits": [true, 0],
+                "kills": [true, 0],
+                "starts its own": [true, 0],
+            }),
+        || format!("the children responded and ended with {value}"),
+    )
+}
+
+#[cfg(unix)]
+fn a_forked_copy_leaves_the_waits_of_its_parent_alone(process: EngineProcess) -> CaseResult {
+    process.start(cli_config())?;
+
+    let value = run_json(&format!(
+        r#"{FORK_PHP}
+        ripht_fd_open();
+        ['read' => $read, 'write' => $write] = ripht_fd_socketpair();
+        ripht_fd_arm($read, true, false);
+        $ends = [
+            'exits' => fn () => null,
+            'closes' => fn () => ripht_fd_close($read),
+            'waits' => fn () => ripht_fd_poll(10_000_000),
+        ];
+        echo json_encode(array_map(function (callable $end) use ($read, $write) {{
+            fork($end);
+            $started = hrtime(true);
+            $early = ripht_fd_poll(200_000_000)['events'];
+            $waited = hrtime(true) - $started >= 200_000_000;
+            ripht_fd_write($write, 'x');
+            $ready = array_column(ripht_fd_poll(5_000_000_000)['events'], 'handle');
+            ripht_fd_read($read, 1);
+            return [$early, $waited, $ready === [$read]];
+        }}, $ends));
+        "#
+    ))?;
+
+    let undisturbed = serde_json::json!([[], true, true]);
+    ensure(
+        value
+            == serde_json::json!({
+                "exits": undisturbed,
+                "closes": undisturbed,
+                "waits": undisturbed,
+            }),
+        || format!("the waits returned {value}"),
+    )
 }
