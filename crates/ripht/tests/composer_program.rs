@@ -95,6 +95,8 @@ fn check() -> Outcome {
     self_update_is_refused(&composer)?;
     php_runs_a_script(&composer)?;
     changed_files_are_written_again(&composer)?;
+    #[cfg(unix)]
+    a_right_link_stays_when_a_script_changed(&composer)?;
     many_threads_can_prepare_one_directory()?;
     a_program_that_does_not_run_as_php_stops_at_the_first_child()?;
     a_directory_that_path_cannot_hold_is_refused()?;
@@ -302,6 +304,23 @@ fn changed_files_are_written_again(composer: &Composer) -> Outcome {
     let output = in_project(composer.command().arg("--version"))?;
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(names(program_dir)?.len(), if cfg!(windows) { 3 } else { 2 });
+    Ok(())
+}
+
+/// macOS can refuse to start a program while its link is replaced.
+#[cfg(unix)]
+fn a_right_link_stays_when_a_script_changed(composer: &Composer) -> Outcome {
+    use std::os::unix::fs::MetadataExt;
+
+    let php = php(composer);
+    let link = fs::symlink_metadata(&php)?.ino();
+    fs::write(php.with_file_name("composer"), "<?php exit(9);")?;
+
+    let composer = Composer::in_dir(CEDAR)?;
+
+    let output = in_project(composer.command().arg("--version"))?;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(fs::symlink_metadata(&php)?.ino(), link, "the same link");
     Ok(())
 }
 

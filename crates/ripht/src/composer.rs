@@ -45,9 +45,13 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs;
+#[cfg(windows)]
+use std::fs::hard_link as link;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::iter;
+#[cfg(unix)]
+use std::os::unix::fs::symlink as link;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -171,12 +175,18 @@ fn ensure_program_dir(dir: &Path, program: &Path, scripts: &[(&str, &str)]) -> i
     }
 
     fs::create_dir_all(dir)?;
+    let php = dir.join(PHP);
+    // macOS can refuse to start a program while its link is replaced, so a right link stays.
+    let is_linked = link(program, &php).is_ok() || links_to(&php, program);
     let staging = TempDir::new_in(dir)?;
     for (name, text) in scripts {
         write_script(&staging.path().join(name), text)?;
     }
-    link(program, &staging.path().join(PHP))?;
-    for name in scripts.iter().map(|(name, _)| *name).chain([PHP]) {
+    if !is_linked {
+        link_or_copy(program, &staging.path().join(PHP))?;
+    }
+    let names = scripts.iter().map(|(name, _)| *name);
+    for name in names.chain((!is_linked).then_some(PHP)) {
         // Windows does not replace a file while it is open, as when another process just wrote it.
         if let Err(error) = fs::rename(staging.path().join(name), dir.join(name))
             && !is_ready(dir, program, scripts)
@@ -209,15 +219,14 @@ fn links_to(php: &Path, program: &Path) -> bool {
     }
 }
 
-#[cfg(unix)]
-fn link(program: &Path, php: &Path) -> io::Result<()> {
-    std::os::unix::fs::symlink(program, php)
-}
-
-/// A hard link needs no special rights, but stays on one drive.
-#[cfg(windows)]
-fn link(program: &Path, php: &Path) -> io::Result<()> {
-    fs::hard_link(program, php).or_else(|_| fs::copy(program, php).map(drop))
+/// A hard link needs no special rights on Windows, but stays on one drive.
+fn link_or_copy(program: &Path, php: &Path) -> io::Result<()> {
+    let linked = link(program, php);
+    if cfg!(windows) {
+        linked.or_else(|_| fs::copy(program, php).map(drop))
+    } else {
+        linked
+    }
 }
 
 #[cfg(unix)]
