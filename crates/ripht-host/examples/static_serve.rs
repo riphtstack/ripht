@@ -6,7 +6,8 @@
 //! chosen representation with `static_response` — including the
 //! negotiated gzip pick and the fallthrough to the PHP front controller.
 //!
-//! Run: `cargo run --example static_serve`
+//! Run from the workspace root with `RIPHT_PHP_SAPI_PREFIX` set:
+//! `cargo run -p ripht-host --example static_serve`
 
 use axum::http::{HeaderMap, Method};
 use ripht_host::{ResolverConfig, ServePlan, ServeRequest, ServeResolver, static_response};

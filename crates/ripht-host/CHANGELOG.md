@@ -161,6 +161,8 @@
   instead of failing group cleanup.
 - The managed-service endpoint keeps accepting connections after descriptor
   exhaustion and frees waiting slots when clients disconnect.
+- The examples' run instructions name `RIPHT_PHP_SAPI_PREFIX`: every example
+  links a PHP build, `echo_host` included.
 
 ### Removed
 

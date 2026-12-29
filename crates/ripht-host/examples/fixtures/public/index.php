@@ -5,11 +5,11 @@ declare(strict_types=1);
 /**
  * Front controller and router.
  *
- * Auto-routing, the way segment-based auto-routing does it: the URL picks a controller file,
- * the next segment names a method on the class that file declares, and
- * whatever follows becomes that method's arguments. Finding the file, loading
- * the class and calling the method is this file's job -- the controllers are
- * plain classes that contain no dispatch code and know nothing about HTTP.
+ * Auto-routing: the URL picks a controller file, the next segment names a
+ * method on the class that file declares, and whatever follows becomes that
+ * method's arguments. Finding the file, loading the class and calling the
+ * method is this file's job -- the controllers are plain classes that contain
+ * no dispatch code and know nothing about HTTP.
  *
  *   /                          Home::index()
  *   /about                     Home::about()          no About controller, so the default one answers

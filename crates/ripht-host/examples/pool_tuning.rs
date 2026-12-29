@@ -5,7 +5,8 @@
 //! resulting policy for a few realistic profiles and shows a validation
 //! failure surfacing as `PoolConfigError`.
 //!
-//! Run: `cargo run --example pool_tuning`
+//! Run from the workspace root with `RIPHT_PHP_SAPI_PREFIX` set:
+//! `cargo run -p ripht-host --example pool_tuning`
 
 use std::num::{NonZeroU32, NonZeroU64};
 use std::time::Duration;
