@@ -929,6 +929,54 @@ async fn a_request_whose_client_left_already_is_not_sent_to_the_worker() {
         .expect("nothing to run");
 }
 
+/// The client leaves once its request was sent, before the host has the control
+/// of the request.
+#[tokio::test]
+async fn a_worker_finishes_the_request_of_a_client_that_left_before_its_control() {
+    let (mut worker, mut output) = scripted_worker();
+    let (request_id, identity) = (7, worker.identity());
+    for frame in [
+        WorkerResponseFrame::Head {
+            request_id,
+            identity,
+            status: 200,
+            headers: Vec::new(),
+        },
+        WorkerResponseFrame::ResponseEnd {
+            request_id,
+            identity,
+        },
+        WorkerResponseFrame::RequestDone {
+            request_id,
+            identity,
+            report: ripht_php_protocol::WorkerExecutionReport::success(200),
+        },
+    ] {
+        output.write_all(&framed(&frame)).await.expect("frame");
+    }
+    let (frames, _forwarded) = mpsc::channel(8);
+    let (control, client) = oneshot::channel();
+    let (_cancel, canceled) = watch::channel(None);
+    drop(client);
+
+    worker
+        .execute(
+            request_id,
+            (),
+            true,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            canceled,
+            RequestSinks {
+                frames,
+                control: Some(control),
+                host_port: None,
+                children_ready: |_| std::future::ready(()),
+            },
+        )
+        .await
+        .expect("the request completes");
+}
+
 /// The call ends only once the report was delivered.
 #[tokio::test]
 async fn a_report_during_a_host_call_is_delivered_at_once() {
