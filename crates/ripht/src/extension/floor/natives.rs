@@ -830,7 +830,9 @@ fn fd_poll(reactor: &Reactor, call: &Call<'_>) -> PhpResult<PhpValue> {
 ///
 /// A child's handle blocks until its data arrives, and only on macOS does the run's
 /// time limit end that wait, so PHP reads after `ripht_fd_poll` reported the handle
-/// readable.
+/// readable. A signal handler that `pcntl_signal` installed with
+/// `restart_syscalls: false` ends the wait with a refusal on Linux; on macOS the read
+/// waits on.
 fn fd_read(reactor: &Reactor, call: &Call<'_>) -> PhpResult<PhpValue> {
     let handle = handle_arg(call, 1)?;
     let max = call.arg_value(2)?.int()?;
