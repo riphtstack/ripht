@@ -177,6 +177,10 @@ fn nonblocking_stdout_survives_backpressure() {
 
 /// php waits for a reader without a limit.
 #[test]
+#[cfg_attr(
+    not(feature = "test-support"),
+    ignore = "takes 31 seconds, and runs with `test-support`"
+)]
 fn nonblocking_stdout_waits_for_a_reader_that_pauses() {
     let application = application(&format!(
         "<?php ripht_std_stream(1); echo str_repeat('x', {LARGE_PAYLOAD});"

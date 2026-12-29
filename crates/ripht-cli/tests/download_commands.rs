@@ -121,6 +121,7 @@ fn a_server_that_stays_busy_is_reported_once() {
     let project = Project::new();
     let server = Server::start(BTreeMap::new(), usize::MAX);
     project.registry(&server);
+    server.retry_after.store(1, Ordering::Relaxed);
 
     let failed = project.command(&["use", DOWNLOAD, "--global"], false);
 
