@@ -1598,10 +1598,9 @@ async fn a_reused_pid_never_costs_another_program_its_children() {
         .matching()
         .expect("revalidate the members");
     drop(worker);
-    ProcessTopology::rooted_at(child)
-        .signal_all(ProcessSignal::Kill)
-        .expect("stop the child");
+    let refused = ProcessTopology::rooted_at(child).signal_all(ProcessSignal::Kill);
 
+    assert!(refused.is_empty(), "{refused:?}");
     assert_eq!(running_members, [], "the host would end these");
 }
 

@@ -296,7 +296,7 @@ impl From<String> for EnvVarSource {
 /// validation or file I/O.
 #[derive(Debug, thiserror::Error)]
 pub struct EnvVarsBuildError {
-    site: EnvVarSource,
+    site: Box<EnvVarSource>,
     #[source]
     error: EnvVarInputError,
 }
@@ -458,7 +458,10 @@ impl EnvVarsBuilder {
         if self.error.is_none() {
             let site = source.into();
             if let Err(error) = self.insert_values(&site, values) {
-                self.error = Some(EnvVarsBuildError { site, error });
+                self.error = Some(EnvVarsBuildError {
+                    site: Box::new(site),
+                    error,
+                });
             }
         }
         self
@@ -535,7 +538,7 @@ impl EnvVarsBuilder {
             && let Err(error) = self.insert_dotenv(&file)
         {
             self.error = Some(EnvVarsBuildError {
-                site: EnvVarSource::file(file.name, file.path),
+                site: Box::new(EnvVarSource::file(file.name, file.path)),
                 error,
             });
         }

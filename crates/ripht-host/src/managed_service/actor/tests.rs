@@ -134,10 +134,9 @@ async fn other_tasks_run_while_cleanup_waits() {
         .await
         .is_ok();
 
-    ProcessTopology::rooted_at(descendant)
-        .signal_all(ProcessSignal::Kill)
-        .unwrap();
+    let refused = ProcessTopology::rooted_at(descendant).signal_all(ProcessSignal::Kill);
 
+    assert!(refused.is_empty(), "{refused:?}");
     assert!(!finished, "cleanup finished before another task could run");
 
     service.completion.await.unwrap().output.unwrap();
