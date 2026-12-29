@@ -104,7 +104,7 @@ struct WorkerSlot {
 
 impl WorkerSlot {
     /// Whether an admitted request can expect this slot to run it. A start
-    /// that follows a failed one doesn't count: requests would wait for as
+    /// that follows a failed one does not count: requests would wait for as
     /// long as the failure takes and still be refused.
     fn is_serviceable(&self) -> bool {
         match self.status.state {

@@ -111,7 +111,7 @@ impl RollOutcome {
 pub enum RollError {
     /// The host is already draining or stopped, so no workers were rolled.
     NotRunning,
-    /// The configured public root can't be served as it is now.
+    /// The configured public root cannot be served as it is now.
     ///
     /// No worker is stopped, and requests still go to the earlier root.
     PublicRoot(Arc<ResolverBuildError>),

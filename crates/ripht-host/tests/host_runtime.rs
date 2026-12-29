@@ -742,7 +742,7 @@ async fn a_forced_stop_ends_a_request_whose_client_left() {
     leave(&runtime, "/hang", Duration::ZERO).await;
     tokio::time::timeout(Duration::from_secs(10), stop(&runtime))
         .await
-        .expect("a stop that doesn't wait for the request");
+        .expect("a stop that does not wait for the request");
     assert_all_reaped(&marker);
 }
 

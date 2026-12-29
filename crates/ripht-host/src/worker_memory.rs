@@ -150,7 +150,7 @@ impl SystemWorkerMemoryProbe {
     }
 
     /// Registers a worker, or leaves it unregistered when its start token
-    /// can't be read, so the next sample registers it again.
+    /// cannot be read, so the next sample registers it again.
     fn register_one(&mut self, identity: WorkerIdentity) {
         let slot_id = identity.slot_id();
         let Ok(Some(start_token)) = self.start_tokens.read(identity.pid().get()) else {

@@ -302,7 +302,7 @@ fn worker_problem(error: &RuntimeError) -> Option<String> {
                 .unwrap_or_default();
 
             Some(format!(
-                "Ripht couldn't start PHP worker {}{place}: {source}.",
+                "Ripht could not start PHP worker {}{place}: {source}.",
                 program.display()
             ))
         }
@@ -486,7 +486,7 @@ mod tests {
 
         assert_eq!(
             worker_problem(&error).as_deref(),
-            Some("Ripht couldn't start PHP worker /build/worker in /app: entity not found.")
+            Some("Ripht could not start PHP worker /build/worker in /app: entity not found.")
         );
     }
 }

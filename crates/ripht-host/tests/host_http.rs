@@ -4162,7 +4162,7 @@ async fn a_client_that_leaves_frees_its_bytes_while_its_script_runs_on() {
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("the script didn't end: {:?}", states()));
+    .unwrap_or_else(|_| panic!("the script did not end: {:?}", states()));
 
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task").expect("server");

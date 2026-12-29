@@ -1127,7 +1127,7 @@ impl ChildWorker {
                     actual: frame.kind(),
                 },
             )),
-            // A child that closed its output is exiting; one that doesn't is stopped.
+            // A child that closed its output is exiting; one that does not exit is stopped.
             Err(RuntimeError::UnexpectedEof | RuntimeError::Io(_)) => {
                 match tokio::time::timeout(EXIT_STATUS_WAIT, self.wait()).await {
                     Ok(status) => status,

@@ -77,7 +77,7 @@ pub enum RuntimeError {
     WorkerStartupFailed(String),
     /// Request exchange exceeded its deadline.
     RequestTimeout,
-    /// The host canceled the request: it is stopping, or it can't use the
+    /// The host canceled the request: it is stopping, or it cannot use the
     /// response.
     RequestCanceled,
     /// A lifecycle deadline cannot be represented by Tokio's monotonic clock.
