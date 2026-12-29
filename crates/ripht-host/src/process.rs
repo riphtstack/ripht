@@ -425,7 +425,9 @@ fn descendant_pids(parents: &Parents, root: ProcessIdentity) -> BTreeSet<u32> {
 }
 
 /// `root` and every process below it that can be read. The processes below one
-/// that cannot be read, or that has ended, still belong to `root`.
+/// that ended or became unreadable after it was listed still belong to `root`.
+/// macOS lists a running setuid program without a parent, so what it started is
+/// not found.
 ///
 /// A process with another parent than the listed one took the PID of a member
 /// that ended. If the listed parent ended, it is the member itself, which got a
