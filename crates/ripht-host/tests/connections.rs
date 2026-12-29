@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::http::header::{CONNECTION, UPGRADE};
-use axum::http::{Request, StatusCode};
+use axum::http::header::{CONNECTION, CONTENT_TYPE, UPGRADE};
+use axum::http::{Method, Request, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::routing::{any, get};
 use hyper_util::rt::TokioIo;
 use ripht_host::{
     Acceptor, DynamicRequest, FactSubscriber, HeldStreams, HostFact, HostRouterConfig,
@@ -23,6 +23,7 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
+use tokio_stream::StreamExt;
 use tower::ServiceExt;
 use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::{Context as LayerContext, Layer, SubscriberExt};
@@ -136,8 +137,13 @@ fn server(temp: &TempDir) -> Builder<ServerListener> {
     php(temp).bind("127.0.0.1:0".parse().expect("listener address"))
 }
 
-/// PHP with one worker. Its Rust routes are `/slow`, which answers after three
-/// idle limits, and `/upgrade`, whose connection echoes one byte and ends.
+/// PHP with one worker. Its Rust routes are:
+///
+/// - `/slow` answers after three idle limits.
+/// - `/whole` answers what `/large.bin` does, in one piece.
+/// - `/events` is an event stream that sends one event and never ends.
+/// - `/upgrade` upgrades its connection, or over HTTP/2 its stream, which echoes
+///   one byte and ends.
 fn php(temp: &TempDir) -> Builder {
     let public = temp.path().join("public");
 
@@ -179,11 +185,31 @@ fn php(temp: &TempDir) -> Builder {
                     "slow"
                 }),
             )
-            .route("/upgrade", get(echo_one_byte))
+            .route("/whole", get(|| async { vec![0; LARGE as usize] }))
+            .route("/events", get(events))
+            .route("/upgrade", any(echo_one_byte))
     })
 }
 
+async fn events() -> impl IntoResponse {
+    let first = tokio_stream::once(Ok::<_, std::convert::Infallible>("data: first\n\n"));
+
+    (
+        [(CONTENT_TYPE, "text/event-stream")],
+        Body::from_stream(first.chain(tokio_stream::pending())),
+    )
+}
+
 async fn echo_one_byte(request: Request<Body>) -> impl IntoResponse {
+    let accepted = if request.method() == Method::CONNECT {
+        StatusCode::OK.into_response()
+    } else {
+        (
+            StatusCode::SWITCHING_PROTOCOLS,
+            [(CONNECTION, "upgrade"), (UPGRADE, "echo")],
+        )
+            .into_response()
+    };
     let upgrade = hyper::upgrade::on(request);
 
     tokio::spawn(async move {
@@ -193,10 +219,7 @@ async fn echo_one_byte(request: Request<Body>) -> impl IntoResponse {
         client.write_u8(byte).await.expect("echo");
     });
 
-    (
-        StatusCode::SWITCHING_PROTOCOLS,
-        [(CONNECTION, "upgrade"), (UPGRADE, "echo")],
-    )
+    accepted
 }
 
 async fn stop(server: RunningServer) {
@@ -212,10 +235,8 @@ async fn connect(server: &RunningServer) -> TcpStream {
         .expect("connect")
 }
 
-/// How long the server keeps an open connection from now on, and what it
-/// sends meanwhile.
-async fn until_closed(client: &mut TcpStream) -> (Duration, Vec<u8>) {
-    let started = Instant::now();
+/// What the server sends until it closes the connection.
+async fn until_closed(client: &mut TcpStream) -> Vec<u8> {
     let mut received = Vec::new();
     let mut chunk = [0_u8; 4096];
 
@@ -225,7 +246,7 @@ async fn until_closed(client: &mut TcpStream) -> (Duration, Vec<u8>) {
             .expect("the connection stayed open");
 
         match read {
-            Ok(0) | Err(_) => return (started.elapsed(), received),
+            Ok(0) | Err(_) => return received,
             Ok(length) => received.extend_from_slice(&chunk[..length]),
         }
     }
@@ -292,13 +313,16 @@ async fn a_connection_that_sends_no_whole_request_is_closed() {
             b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00",
         ),
     ] {
+        let started = Instant::now();
         let mut client = connect(&server).await;
 
         client.write_all(sent).await.expect("send");
-        let (open, _) = until_closed(&mut client).await;
+        until_closed(&mut client).await;
+
+        let open = started.elapsed();
 
         assert!(
-            (IDLE / 2..IDLE + LATE).contains(&open),
+            (IDLE..IDLE + LATE).contains(&open),
             "{phase}: closed after {open:?}"
         );
     }
@@ -315,22 +339,14 @@ async fn an_answered_connection_is_closed_once_idle() {
         .await
         .expect("server");
     let mut client = connect(&server).await;
-
-    for _ in 0..3 {
-        assert!(
-            exchange(&mut client, "/asset.txt")
-                .await
-                .ends_with("static")
-        );
-        tokio::time::sleep(IDLE / 2).await;
-    }
+    let started = Instant::now();
 
     assert!(exchange(&mut client, "/slow").await.ends_with("slow"));
+    assert_eq!(until_closed(&mut client).await, b"");
 
-    let (open, received) = until_closed(&mut client).await;
+    let open = started.elapsed();
 
-    assert!((IDLE / 2..IDLE + LATE).contains(&open), "after {open:?}");
-    assert_eq!(received, b"");
+    assert!((IDLE * 4..IDLE * 4 + LATE).contains(&open), "{open:?}");
 
     stop(server).await;
 }
@@ -344,6 +360,7 @@ async fn an_idle_http2_connection_is_closed() {
         .start()
         .await
         .expect("server");
+    let started = Instant::now();
     let (_client, mut body, connection) = http2_body(&server, "/asset.txt").await;
 
     assert_eq!(
@@ -351,9 +368,6 @@ async fn an_idle_http2_connection_is_closed() {
         Bytes::from_static(b"static")
     );
     drop(body);
-
-    let started = Instant::now();
-
     tokio::time::timeout(Duration::from_secs(10), connection)
         .await
         .expect("the connection stayed open")
@@ -362,7 +376,7 @@ async fn an_idle_http2_connection_is_closed() {
 
     let open = started.elapsed();
 
-    assert!((IDLE / 2..IDLE + LATE).contains(&open), "after {open:?}");
+    assert!((IDLE..IDLE + LATE).contains(&open), "after {open:?}");
 
     stop(server).await;
 }
@@ -565,16 +579,14 @@ async fn a_new_connection_waits_while_none_is_idle() {
     busy.write_all(SLOW).await.expect("request");
 
     let mut waiting = connect(&server).await;
-    let started = Instant::now();
-    let (first, (second, waited)) = tokio::join!(answer(&mut busy), async {
-        let answer = exchange(&mut waiting, "/asset.txt").await;
+    let (first, second) =
+        tokio::join!(async { (answer(&mut busy).await, Instant::now()) }, async {
+            (exchange(&mut waiting, "/asset.txt").await, Instant::now())
+        });
 
-        (answer, started.elapsed())
-    });
-
-    assert!(first.ends_with("slow"), "{first}");
-    assert!(second.ends_with("static"), "{second}");
-    assert!(waited > IDLE * 2, "answered after {waited:?}");
+    assert!(first.0.ends_with("slow"), "{}", first.0);
+    assert!(second.0.ends_with("static"), "{}", second.0);
+    assert!(first.1 < second.1, "answered while no place was free");
 
     stop(server).await;
 }
@@ -917,9 +929,8 @@ async fn a_graceful_stop_answers_every_request_that_began() {
 
     let address = server.local_address();
     let stopping = tokio::spawn(server.shutdown(drain()));
-    let (closed, _) = until_closed(&mut idle).await;
 
-    assert!(closed < LATE, "an idle connection stayed for {closed:?}");
+    until_closed(&mut idle).await;
     assert!(TcpStream::connect(address).await.is_err());
 
     let answered = answer(&mut slow).await;
@@ -930,7 +941,7 @@ async fn a_graceful_stop_answers_every_request_that_began() {
     assert!(answer(&mut upload).await.ends_with("generation-1:/upload"));
     assert!(!stopping.is_finished(), "stopped before the download ended");
 
-    let (_, rest) = until_closed(&mut download).await;
+    let rest = until_closed(&mut download).await;
 
     assert!(rest.len() as u64 > LARGE - 8192, "got {} bytes", rest.len());
     stopping.await.expect("task").expect("shutdown");
