@@ -45,7 +45,7 @@ use std::io::{self, Write};
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
 #[cfg(unix)]
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use ripht_php_sapi::{Engine, ResponseHeader, ResponseSink, SinkResult, TraceError};
@@ -365,11 +365,9 @@ where
         if crate::template::requested()? {
             return match crate::template::serve(self.bootstrap)? {
                 Some(forked) => {
-                    // The handler knows a process's own forks only where that
-                    // process installed it, and the template installed this one.
-                    if self.drain_on_signal {
-                        handle_shutdown_signals().map_err(WorkerError::ShutdownSignals)?;
-                    }
+                    // This worker inherited the handler, which still names the
+                    // template.
+                    DEFERRING_PROCESS.store(std::process::id(), Ordering::Relaxed);
                     self.requests.run(
                         forked.requests,
                         Arc::new(Mutex::new(forked.responses)),
@@ -952,28 +950,30 @@ pub fn defer_shutdown_to(host: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// The process that leaves shutdown signals to the host. A signal handler gets no
+/// argument of its own, and every fork inherits this value with the handler.
+#[cfg(unix)]
+static DEFERRING_PROCESS: AtomicU32 = AtomicU32::new(0);
+
 #[cfg(unix)]
 fn handle_shutdown_signals() -> io::Result<()> {
-    static OWNER: AtomicI32 = AtomicI32::new(0);
-
-    /// Leaves the signal to the host, in this process and in one it forked, for as
-    /// long as this process runs. The host does not know any other fork, such as a
-    /// fork of a fork, so the signal ends that one.
+    /// Leaves the signal to the host, in [`DEFERRING_PROCESS`] and in a process it
+    /// forked, for as long as it runs. The host does not know any other fork, such
+    /// as a fork of a fork, so the signal ends that one.
     extern "C" fn defer(signal: libc::c_int) {
-        let owner = OWNER.load(Ordering::Relaxed);
+        let deferring = DEFERRING_PROCESS.load(Ordering::Relaxed);
 
-        // SAFETY: every call is async-signal-safe. The signal is blocked while this
-        // handler runs, so the raised one arrives when it returns.
-        unsafe {
-            if libc::getpid() != owner && libc::getppid() != owner {
+        if std::process::id() != deferring && std::os::unix::process::parent_id() != deferring {
+            // SAFETY: both calls are async-signal-safe. The signal is blocked while
+            // this handler runs, so the raised one arrives when it returns.
+            unsafe {
                 libc::signal(signal, libc::SIG_DFL);
                 libc::raise(signal);
             }
         }
     }
 
-    // SAFETY: getpid has no arguments and returns the current process.
-    OWNER.store(unsafe { libc::getpid() }, Ordering::Relaxed);
+    DEFERRING_PROCESS.store(std::process::id(), Ordering::Relaxed);
 
     // Caught dispositions let exec'd application programs use their own handlers.
     // SAFETY: sigaction reads an initialized action and writes no previous action.
