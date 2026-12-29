@@ -137,7 +137,7 @@ jobs:
 
       - name: Test the PHP-linked crates
         if: matrix.battery == 'branch'
-        run: cargo test --locked -p ripht-php-sapi -p ripht -p ripht-cli -p ripht-runtime-manifest --no-fail-fast -- --test-threads=1
+        run: cargo test --locked -p ripht-php-sapi -p ripht -p ripht-cli -p ripht-runtime-manifest --features ripht-cli/test-support --no-fail-fast -- --test-threads=1
 
       - name: Check the per-request floor
         if: matrix.battery == 'full'
@@ -374,7 +374,7 @@ jobs:
 
       - name: Test the PHP-linked crates
         if: matrix.battery == 'branch'
-        run: cargo test --locked -p ripht-php-sapi -p ripht -p ripht-cli -p ripht-runtime-manifest --no-fail-fast -- --test-threads=1
+        run: cargo test --locked -p ripht-php-sapi -p ripht -p ripht-cli -p ripht-runtime-manifest --features ripht-cli/test-support --no-fail-fast -- --test-threads=1
 
       - name: Test behind test features
         if: matrix.battery == 'full'
