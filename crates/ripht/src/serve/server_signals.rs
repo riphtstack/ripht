@@ -6,6 +6,8 @@ use std::io;
 #[cfg(unix)]
 use std::io::Write;
 #[cfg(unix)]
+use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::time::Duration;
 
@@ -69,6 +71,7 @@ pub enum ServerSignal {
 /// sends. A closed terminal stops the server once, however many `SIGHUP`s it
 /// causes, and never ends a drain early. A server that started without a
 /// terminal, or with `SIGHUP` ignored as `nohup` leaves it, always reloads.
+/// What the program writes to a closed terminal goes to `/dev/null`.
 pub struct ServerSignals {
     #[cfg(unix)]
     interrupt: tokio::signal::unix::Signal,
@@ -160,11 +163,12 @@ impl ServerSignals {
                 _ = self.interrupt.recv() => return ServerSignal::Stop(StopSignal::Interrupt),
                 _ = self.terminate.recv() => return ServerSignal::Stop(StopSignal::Terminate),
                 _ = self.hangup.recv(), if self.hangup_settles.is_none() && !self.terminal_closed => {
+                    leave_closed_terminal();
                     self.hangup_settles = Some(Instant::now() + HANGUP_SETTLES);
                 }
                 () = sleep_until(self.hangup_settles), if self.hangup_settles.is_some() => {
                     self.hangup_settles = None;
-                    if !self.hangup_may_stop || !terminal_is_closed() {
+                    if !leave_closed_terminal() || !self.hangup_may_stop {
                         return ServerSignal::Reload;
                     }
                     self.terminal_closed = true;
@@ -226,6 +230,29 @@ fn terminal_is_closed() -> bool {
         .and_then(|mut terminal| without_background_stop(|| terminal.write(&[])));
 
     answer.is_err_and(|error| matches!(error.raw_os_error(), Some(libc::ENXIO | libc::EIO)))
+}
+
+/// Whether the terminal is closed. Standard output and error that lead to a
+/// closed one lead to `/dev/null` from then on, because `println!` and most
+/// loggers panic when a write fails.
+#[cfg(unix)]
+fn leave_closed_terminal() -> bool {
+    if !terminal_is_closed() {
+        return false;
+    }
+    for output in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+        // SAFETY: a write of no bytes reads no memory.
+        let written =
+            without_background_stop(|| unsafe { libc::write(output, std::ptr::null(), 0) });
+        if written == -1
+            && io::Error::last_os_error().raw_os_error() == Some(libc::EIO)
+            && let Ok(null) = File::options().write(true).open("/dev/null")
+        {
+            // SAFETY: both descriptors are open, and dup2 swaps one in one step.
+            unsafe { libc::dup2(null.as_raw_fd(), output) };
+        }
+    }
+    true
 }
 
 /// Runs `write` with `SIGTTOU` blocked, which stops a background process that
