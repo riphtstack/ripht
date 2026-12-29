@@ -19,6 +19,8 @@ function waitFor(string $path): void
     while (!file_exists($path) && microtime(true) < $until) {
         usleep(1_000);
         clearstatcache();
+        // A cancel stops the response at the next flush.
+        flush();
     }
 }
 

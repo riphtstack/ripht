@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io::Write;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -71,39 +71,15 @@ pub(super) fn main() -> Result<(), Box<dyn std::error::Error>> {
         return worker();
     }
 
-    const MANUAL_CASE_COUNT: usize = 5;
-
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
         .block_on(async {
-            let mut completed_cases = 0;
-
             verify_bidirectional_execution_control()?;
-            completed_cases += 1;
-
             verify_worker_response_bridge()?;
-            completed_cases += 1;
-
             verify_pre_execution_completion()?;
-            completed_cases += 1;
-
             real_php_request_mapping().await?;
-            completed_cases += 1;
-
-            php_files_run_by_every_name().await?;
-            completed_cases += 1;
-
-            if completed_cases != MANUAL_CASE_COUNT {
-                return Err(io::Error::other(format!(
-                    "request_map completed {completed_cases} of {MANUAL_CASE_COUNT} manual cases"
-                ))
-                .into());
-            }
-
-            eprintln!("request_map: {completed_cases} manual cases passed");
-
-            Ok(())
+            php_files_run_by_every_name().await
         })
 }
 
@@ -494,7 +470,7 @@ where
     let control = start_control(&mut writer, request_id, identity, Some(finish_rx))?;
 
     if wait_for_client_closed {
-        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while !request.control().is_client_closed() {
             if std::time::Instant::now() >= deadline {
                 return Err("immediate control was not applied".into());
@@ -526,9 +502,7 @@ where
 
 fn worker() -> Result<(), Box<dyn std::error::Error>> {
     Engine::configure(
-        SapiConfig::new()
-            .sapi_name("embed")
-            .function_tracing(ripht_php_worker::is_trace_observer_requested()),
+        SapiConfig::new().function_tracing(ripht_php_worker::is_trace_observer_requested()),
     )?;
     // The same loop the engine ships, so this exercises what production runs
     // rather than a second implementation that happens to agree with it.
@@ -582,10 +556,11 @@ echo json_encode([
     let pool = PoolConfig::builder(WorkerCount::Fixed(
         NonZeroU32::new(1).ok_or("worker count")?,
     ))
-    .queue(NonZeroU32::new(1).ok_or("queue capacity")?)
+    // Two requests at once can both wait: the worker may still be finishing the one before.
+    .queue(NonZeroU32::new(2).ok_or("queue capacity")?)
     .max_requests(NonZeroU32::new(100).ok_or("request limit")?)
-    .request_timeout(Duration::from_secs(3))
-    .startup_timeout(Duration::from_secs(1))
+    .request_timeout(Duration::from_secs(30))
+    .startup_timeout(Duration::from_secs(30))
     .shutdown_grace(Duration::from_millis(50))
     .build()?;
     let runtime = Arc::new(

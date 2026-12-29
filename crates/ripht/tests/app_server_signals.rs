@@ -127,8 +127,8 @@ echo getmypid();
         release(root, held)?;
         server.assert_stopped_cleanly()?;
 
-        assert!(server.is_gone(), "a process outlived the server");
-        Ok(())
+        // The process that forked the workers ends right after the server.
+        wait_until("its processes end", || Ok(server.is_gone()))
     }
 
     /// People press Ctrl-C and close the window right away.

@@ -9,6 +9,8 @@
   `RawMode::reenter` to `RawMode::resume`.
 - **Breaking:** Moved `DRAIN_BOUND` to `TerminalOutput::DRAIN_TIMEOUT` (Unix).
 - **Breaking:** Renamed `ReceiveError::Timeout` to `ReceiveError::TimedOut`.
+- **Breaking:** `TerminalInputError::source` and `TerminalControlError::source`
+  do not repeat the I/O error that the text already holds.
 - `TerminalInputError::InvalidState` formats its state in plain words instead
   of `Debug` output.
 - On macOS, `TerminalInput::open` reads the controlling terminal even when

@@ -25,8 +25,13 @@
   `WorkerError::AfterRequest` -> `AfterRequestPanic`.
 - **Breaking:** `TraceSelection` -> `TraceUpdate { revision, patterns:
   TracePatterns }`; `WorkerInput::take_trace_selection` -> `take_trace_update`.
+- **Breaking:** The text of an error holds its cause, and `source()` returns
+  only a cause the text leaves out.
+- **Breaking:** `WorkerInputError` does not convert from `io::Error`. Use
+  `WorkerInputError::ReaderStart`.
+- With `PhpWorker::drain_on_signal`, a worker leaves `SIGHUP` to its host too,
+  unless it starts with `SIGHUP` ignored, as under `nohup`.
 - A worker sends a response body in frames of up to 64 KiB.
-- Worker errors name their cause.
 - `examples/request-map.rs` -> `examples/request_map.rs`.
 
 ### Removed

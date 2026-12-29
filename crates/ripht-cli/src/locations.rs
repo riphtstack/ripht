@@ -39,13 +39,12 @@ pub(crate) fn config_builder(
 }
 
 pub(crate) fn build_store_path(config: &Config) -> io::Result<PathBuf> {
-    build_store_path_if_available(config)?
-        .ok_or_else(|| io::Error::other("Cannot find your home directory. Set RIPHT_HOME."))
+    build_store_path_if_available(config)?.ok_or_else(missing_home)
 }
 
 pub(crate) fn build_store_path_if_available(config: &Config) -> io::Result<Option<PathBuf>> {
     if uses_global_build_store(config) {
-        global_build_store_path()
+        global_build_store_path_if_available()
     } else {
         Ok(config.build_store().map(Path::to_path_buf))
     }
@@ -60,8 +59,7 @@ pub(crate) const SERVED_STORE_DIR: &str = if cfg!(windows) { "runtimes" } else {
 /// Returns the build store directory used by `ripht serve`, `ripht doctor`,
 /// and `ripht ext`, failing if no home directory can be resolved.
 pub(crate) fn served_store_path(config: &Config) -> io::Result<PathBuf> {
-    served_store_path_if_available(config)?
-        .ok_or_else(|| io::Error::other("Cannot find your home directory. Set RIPHT_HOME."))
+    served_store_path_if_available(config)?.ok_or_else(missing_home)
 }
 
 /// Same as [`served_store_path`], returning `Ok(None)` when no home directory
@@ -71,7 +69,7 @@ pub(crate) fn served_store_path(config: &Config) -> io::Result<PathBuf> {
 /// it follows the configured build store.
 pub(crate) fn served_store_path_if_available(config: &Config) -> io::Result<Option<PathBuf>> {
     if cfg!(windows) {
-        Ok(ripht_home()?.map(|home| home.join(SERVED_STORE_DIR)))
+        Ok(ripht_home_if_available()?.map(|home| home.join(SERVED_STORE_DIR)))
     } else {
         build_store_path_if_available(config)
     }
@@ -95,16 +93,24 @@ pub(crate) fn uses_global_build_store(config: &Config) -> bool {
     )
 }
 
-pub(crate) fn global_build_store_path() -> io::Result<Option<PathBuf>> {
+pub(crate) fn global_build_store_path() -> io::Result<PathBuf> {
+    global_build_store_path_if_available()?.ok_or_else(missing_home)
+}
+
+fn global_build_store_path_if_available() -> io::Result<Option<PathBuf>> {
     use ripht_runtime_manifest::cargo_selection::{STORE_ENV, absolute_path};
 
     if let Some(value) = std::env::var_os(STORE_ENV) {
         return absolute_path(STORE_ENV, value.into()).map(Some);
     }
-    Ok(ripht_home()?.map(|home| home.join("builds")))
+    Ok(ripht_home_if_available()?.map(|home| home.join("builds")))
 }
 
-pub(crate) fn ripht_home() -> io::Result<Option<PathBuf>> {
+pub(crate) fn ripht_home() -> io::Result<PathBuf> {
+    ripht_home_if_available()?.ok_or_else(missing_home)
+}
+
+pub(crate) fn ripht_home_if_available() -> io::Result<Option<PathBuf>> {
     use ripht_runtime_manifest::cargo_selection::{HOME_ENV, absolute_path};
 
     match std::env::var_os(HOME_ENV).filter(|value| !value.is_empty()) {
@@ -113,15 +119,16 @@ pub(crate) fn ripht_home() -> io::Result<Option<PathBuf>> {
     }
 }
 
-pub(crate) fn home_problem(error: &io::Error) -> Problem {
-    if error.kind() == io::ErrorKind::InvalidInput {
-        return Problem::reported(CliProblemCode::PhpHomeUnavailable, error.to_string());
-    }
-    Problem::reported(
-        CliProblemCode::PhpHomeUnavailable,
-        "Ripht could not find your PHP builds. Set RIPHT_HOME to an absolute directory you can use.",
+/// The error of a command that needs the home directory when there is none.
+pub(crate) fn missing_home() -> io::Error {
+    io::Error::other(
+        "Ripht cannot find your home directory. Set RIPHT_HOME to an absolute directory.",
     )
-    .debug(error)
+}
+
+/// Reports why the home directory or a store in it has no path.
+pub(crate) fn home_problem(error: &io::Error) -> Problem {
+    Problem::reported(CliProblemCode::PhpHomeUnavailable, error.to_string())
 }
 
 pub(crate) fn settings_problem(error: &(dyn Error + 'static)) -> Problem {
@@ -140,4 +147,20 @@ pub(crate) fn settings_problem(error: &(dyn Error + 'static)) -> Problem {
         "Ripht couldn't read the project settings.",
     )
     .debug(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_home_names_the_variable_that_sets_it() {
+        let problem = home_problem(&missing_home());
+
+        assert_eq!(problem.code(), "php_home_unavailable");
+        assert_eq!(
+            problem.log_message(),
+            "Ripht cannot find your home directory. Set RIPHT_HOME to an absolute directory."
+        );
+    }
 }

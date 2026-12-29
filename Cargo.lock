@@ -2015,16 +2015,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ripht-embedded-app"
-version = "0.0.0"
-dependencies = [
- "libc",
- "ripht",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
 name = "ripht-host"
 version = "0.4.0-beta.13"
 dependencies = [
@@ -2609,6 +2599,16 @@ dependencies = [
  "arrayvec",
  "serde",
  "slotmap",
+]
+
+[[package]]
+name = "tally"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "ripht",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

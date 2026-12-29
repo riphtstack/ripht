@@ -21,14 +21,14 @@ use ripht::advanced::execution::php_path;
 use ripht::composer::Composer;
 
 use super::ComposerFailureCode;
-use crate::locations::ripht_home;
+use crate::locations::{home_problem, ripht_home};
 use crate::problem::{Problem, ProblemCode};
 
 /// Composer's directory in the Ripht home.
 const DIR: &str = "composer";
 
 pub(super) fn phar() -> Result<PathBuf, String> {
-    ensure_phar(&home()?)
+    ensure_phar(&ripht_home().map_err(|error| error.to_string())?)
 }
 
 /// Returns `composer.phar` in the Ripht home `home`, written first when it is missing or differs.
@@ -43,12 +43,6 @@ pub(crate) fn ensure_phar(home: &Path) -> Result<PathBuf, String> {
     })
 }
 
-fn home() -> Result<PathBuf, String> {
-    ripht_home()
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "Ripht could not find your home directory. Set RIPHT_HOME.".to_owned())
-}
-
 pub(crate) fn unavailable(message: String) -> Problem {
     Problem::reported(
         ProblemCode::Library(ComposerFailureCode::Unavailable.as_str()),
@@ -58,9 +52,9 @@ pub(crate) fn unavailable(message: String) -> Problem {
 
 /// Runs Composer with `arguments` as they are, and ends with its exit code.
 pub(crate) fn execute(arguments: &[OsString]) -> Result<ExitCode, Box<Problem>> {
-    let composer = home()
-        .and_then(|home| Composer::in_dir(home.join(DIR)).map_err(|error| format!("Ripht {error}")))
-        .map_err(unavailable)?;
+    let home = ripht_home().map_err(|error| home_problem(&error))?;
+    let composer =
+        Composer::in_dir(home.join(DIR)).map_err(|error| unavailable(format!("Ripht {error}")))?;
     let mut command = composer.command();
     command.args(arguments);
 

@@ -1003,10 +1003,16 @@ fn close_console_helper() {
     assert_ne!(sent, 0, "{}", std::io::Error::last_os_error());
 }
 
+/// Whether this process has a console, without which it cannot send Ctrl-Break.
 fn has_console() -> bool {
     let mut processes = [0_u32; 1];
     // SAFETY: the buffer holds the one entry the call is told it may write.
-    unsafe { GetConsoleProcessList(processes.as_mut_ptr(), 1) != 0 }
+    let attached = unsafe { GetConsoleProcessList(processes.as_mut_ptr(), 1) != 0 };
+    assert!(
+        attached || std::env::var_os("CI").is_none(),
+        "CI runs this test on a console"
+    );
+    attached
 }
 
 /// `path` through `\\localhost\C$`, which is drive C as a share, open to
@@ -1023,6 +1029,11 @@ fn on_a_share(path: &Path) -> Option<PathBuf> {
         return Some(share);
     }
 
+    assert!(
+        std::env::var_os("CI").is_none(),
+        "CI runs this test as an administrator: {}",
+        share.display()
+    );
     eprintln!("skipped: {} needs an administrator", share.display());
     None
 }
@@ -1101,7 +1112,7 @@ fn send_console_event(process: u32, event: &str) -> bool {
             std::env::var_os("CI").is_none(),
             "CI opens closable consoles"
         );
-        eprintln!("serve_windows: skipped closing: the console has no window to close");
+        eprintln!("skipped: this console has no window to close; one of Windows Console Host does");
         return false;
     }
     assert!(

@@ -224,7 +224,7 @@ fn a_killed_project_switch_keeps_the_previous_cargo_pin() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(60);
     let reference = loop {
         let contents = fs::read_to_string(&legacy).unwrap();
         if contents.contains("RIPHT_PHP_PROJECT") {

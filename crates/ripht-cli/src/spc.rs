@@ -19,7 +19,7 @@ use std::time::Duration;
 use processkit::{Command, JobRunner, Outcome, OutputBufferPolicy, ProcessResult, ProcessRunner};
 use toml_edit::DocumentMut;
 
-use crate::locations::ripht_home;
+use crate::locations::{home_problem, ripht_home_if_available};
 use crate::problem::{CliProblemCode, Problem, Source};
 
 const INSTALL: &str = "Install static-php-cli 3.x, which builds PHP, and put spc on PATH or set RIPHT_SPC to its executable.";
@@ -41,13 +41,7 @@ pub(crate) fn executable() -> Result<PathBuf, Box<Problem>> {
         });
     }
 
-    let home = ripht_home().map_err(|error| {
-        Box::new(Problem::io(
-            CliProblemCode::SpcHomeUnavailable,
-            "Ripht could not find its home directory.",
-            &error,
-        ))
-    })?;
+    let home = ripht_home_if_available().map_err(|error| Box::new(home_problem(&error)))?;
     if let Some(home) = &home
         && let Some(program) = configured_path(home)?
     {

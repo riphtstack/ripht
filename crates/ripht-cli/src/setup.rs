@@ -68,16 +68,14 @@ pub(crate) fn install(
             *problem,
         )
     })?;
-    let home = ripht_home()
-        .and_then(|home| home.ok_or_else(|| io::Error::other("Set RIPHT_HOME.")))
-        .map_err(|error| {
-            render_problem(
-                json,
-                CommandName::Setup,
-                Some(ProblemPhase::Config),
-                home_problem(&error),
-            )
-        })?;
+    let home = ripht_home().map_err(|error| {
+        render_problem(
+            json,
+            CommandName::Setup,
+            Some(ProblemPhase::Config),
+            home_problem(&error),
+        )
+    })?;
     #[cfg(feature = "composer")]
     crate::composer::bundled::ensure_phar(&home).map_err(|error| {
         render_problem(

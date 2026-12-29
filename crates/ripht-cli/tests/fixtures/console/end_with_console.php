@@ -22,6 +22,9 @@ readFrame($console);
 
 $startChild = static function (): int {
     $childId = pcntl_fork();
+    if ($childId === -1) {
+        exit(7);
+    }
     if ($childId === 0) {
         $deadline = microtime(true) + 30;
         while (!file_exists('stop') && microtime(true) < $deadline) {

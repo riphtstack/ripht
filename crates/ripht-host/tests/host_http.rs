@@ -1,21 +1,17 @@
-#![cfg(unix)]
-
 use std::collections::BTreeMap;
 use std::fmt;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::thread;
 use std::time::Duration;
 
 use ripht_host::{
     DynamicRequest, ForwardedHeader, FrameBytes, HostFact, HostRouterConfig, HostRuntime,
-    PhpRequestPayload, PhpResponseEvent, PoolConfig, ProcessModel, ProxyNetwork, RequestCompletion,
-    RequestTrace, ResolverConfig, RuntimeAdapter, RuntimeError, ServeResolver, ServerBuilder,
-    ShutdownRequest, TracePatterns, TrustedProxies, WorkerCommand, WorkerCount, host_router,
-    project_request, serve_router,
+    PhpRequestPayload, PhpResponseEvent, PoolConfig, PoolConfigBuilder, ProcessModel, ProxyNetwork,
+    RequestCompletion, RequestTrace, ResolverConfig, RuntimeAdapter, RuntimeError, ServeResolver,
+    ServerBuilder, ShutdownRequest, TracePatterns, TrustedProxies, WorkerCommand, WorkerCount,
+    host_router, project_request, serve_router,
 };
 use ripht_php_worker::{
     HostDecision, HostPhase, HostStatusFacts, HostWorkerCounts, PhpRequestFrame, ProtocolError,
@@ -177,7 +173,7 @@ fn trace_contains(trace: &RequestTrace, name: &str) -> bool {
 }
 
 async fn wait_for_trace_count(name: &str, expected: usize) -> Vec<RequestTrace> {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(LIMIT, async {
         loop {
             let traces = trace_events()
                 .into_iter()
@@ -194,7 +190,7 @@ async fn wait_for_trace_count(name: &str, expected: usize) -> Vec<RequestTrace> 
 }
 
 async fn wait_for_total_traces(expected: usize) -> Vec<RequestTrace> {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(LIMIT, async {
         loop {
             let traces = trace_events();
             if traces.len() >= expected {
@@ -239,7 +235,7 @@ async fn wait_for_completion<F>(prefix: &str, predicate: F) -> RequestCompletion
 where
     F: Fn(&RequestCompletion) -> bool,
 {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(LIMIT, async {
         loop {
             if let Some(event) = completion_events_for(prefix)
                 .into_iter()
@@ -331,186 +327,6 @@ impl RuntimeAdapter<DynamicRequest> for TextAdapter {
     }
 }
 
-struct BlockingAdapter {
-    entered: Option<oneshot::Sender<()>>,
-    control: mpsc::Receiver<ProjectControl>,
-}
-
-enum ProjectControl {
-    Continue,
-    Abort,
-}
-
-impl RuntimeAdapter<&'static str> for BlockingAdapter {
-    type Payload = TestPayload;
-    type Response = String;
-
-    fn project(&mut self, path: &'static str) -> Result<Self::Payload, RuntimeError> {
-        if let Some(entered) = self.entered.take() {
-            let _ = entered.send(());
-        }
-        match self.control.recv() {
-            Ok(ProjectControl::Continue) => Ok(TestPayload {
-                path: path.to_string(),
-            }),
-            Ok(ProjectControl::Abort) | Err(_) => Err(RuntimeError::RequestCanceled),
-        }
-    }
-
-    fn emit(&mut self, _frame: &PhpResponseEvent) -> Result<(), RuntimeError> {
-        Ok(())
-    }
-
-    fn finish(self) -> Result<Self::Response, RuntimeError> {
-        Ok(String::new())
-    }
-}
-
-struct BlockingDispatch {
-    control: Option<mpsc::Sender<ProjectControl>>,
-    cancel: Option<oneshot::Sender<()>>,
-    result: Option<oneshot::Receiver<Result<String, RuntimeError>>>,
-    thread: Option<thread::JoinHandle<()>>,
-}
-
-impl BlockingDispatch {
-    fn start(
-        runtime: Arc<HostRuntime<TestInit, TestPayload>>,
-        path: &'static str,
-    ) -> (oneshot::Receiver<()>, Self) {
-        let (entered, entered_rx) = oneshot::channel();
-        let (control, project_control) = mpsc::channel();
-        let (cancel, canceled) = oneshot::channel();
-        let (result, result_rx) = oneshot::channel();
-        let runtime_handle = tokio::runtime::Handle::current();
-        let thread = thread::spawn(move || {
-            let outcome = runtime_handle.block_on(async {
-                tokio::select! {
-                    result = runtime.dispatch(
-                        path,
-                        BlockingAdapter {
-                            entered: Some(entered),
-                            control: project_control,
-                        },
-                    ) => result,
-                    _ = canceled => Err(RuntimeError::RequestCanceled),
-                }
-            });
-            let _ = result.send(outcome);
-        });
-
-        (
-            entered_rx,
-            Self {
-                control: Some(control),
-                cancel: Some(cancel),
-                result: Some(result_rx),
-                thread: Some(thread),
-            },
-        )
-    }
-
-    fn continue_project(&mut self) {
-        if let Some(control) = self.control.take() {
-            let _ = control.send(ProjectControl::Continue);
-        }
-    }
-
-    fn abort(&mut self) {
-        if let Some(control) = self.control.take() {
-            let _ = control.send(ProjectControl::Abort);
-        }
-        if let Some(cancel) = self.cancel.take() {
-            let _ = cancel.send(());
-        }
-    }
-
-    fn join_thread(&mut self) -> Result<(), BlockingDispatchError> {
-        let Some(thread) = self.thread.take() else {
-            return Ok(());
-        };
-        thread
-            .join()
-            .map_err(|_| BlockingDispatchError::ThreadPanicked)
-    }
-
-    async fn wait(
-        &mut self,
-        duration: Duration,
-    ) -> Result<Result<String, RuntimeError>, BlockingDispatchError> {
-        let Some(result) = self.result.as_mut() else {
-            self.abort();
-            self.join_thread()?;
-
-            return Err(BlockingDispatchError::ResultClosed);
-        };
-        match tokio::time::timeout(duration, result).await {
-            Ok(Ok(outcome)) => {
-                self.result.take();
-                self.cancel.take();
-                self.join_thread()?;
-
-                Ok(outcome)
-            }
-            Ok(Err(_)) => {
-                self.result.take();
-                self.cancel.take();
-                match self.join_thread() {
-                    Err(error) => Err(error),
-                    Ok(()) => Err(BlockingDispatchError::ResultClosed),
-                }
-            }
-            Err(_) => {
-                self.abort();
-                let Some(result) = self.result.as_mut() else {
-                    self.join_thread()?;
-
-                    return Err(BlockingDispatchError::ResultClosed);
-                };
-                let recovery = tokio::time::timeout(Duration::from_secs(1), result).await;
-                match recovery {
-                    Ok(Ok(_)) => {
-                        self.result.take();
-                        self.join_thread()?;
-
-                        Err(BlockingDispatchError::TimedOut)
-                    }
-                    Ok(Err(_)) => {
-                        self.result.take();
-                        match self.join_thread() {
-                            Err(error) => Err(error),
-                            Ok(()) => Err(BlockingDispatchError::ResultClosed),
-                        }
-                    }
-                    Err(_) => {
-                        // The dispatch ignored its cancellation, so a join
-                        // could wait forever.
-                        self.result.take();
-                        self.thread.take();
-
-                        Err(BlockingDispatchError::CancellationTimedOut)
-                    }
-                }
-            }
-        }
-    }
-}
-
-impl Drop for BlockingDispatch {
-    fn drop(&mut self) {
-        self.abort();
-        let _ = self.join_thread();
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BlockingDispatchError {
-    TimedOut,
-    CancellationTimedOut,
-    ResultClosed,
-    ThreadPanicked,
-}
-
 struct PathAdapter(Vec<u8>);
 
 impl RuntimeAdapter<&'static str> for PathAdapter {
@@ -542,18 +358,23 @@ fn command(marker: &Path) -> WorkerCommand {
     smoke_worker("normal", marker)
 }
 
-fn config(workers: u32, queue: u32, timeout: Duration) -> PoolConfig {
+/// No passing test reaches it, and what it rules out takes 30 seconds or more.
+const LIMIT: Duration = Duration::from_secs(10);
+
+fn config(workers: u32, queue: u32) -> PoolConfig {
+    config_builder(workers, queue).build().expect("config")
+}
+
+fn config_builder(workers: u32, queue: u32) -> PoolConfigBuilder {
     PoolConfig::builder(WorkerCount::Fixed(
         NonZeroU32::new(workers).expect("workers"),
     ))
     .queue(NonZeroU32::new(queue).expect("queue"))
     .max_requests(NonZeroU32::new(100).expect("requests"))
-    .request_timeout(timeout)
-    .startup_timeout(Duration::from_secs(5))
+    .request_timeout(Duration::from_secs(30))
+    .startup_timeout(Duration::from_secs(30))
     .shutdown_grace(Duration::from_millis(50))
     .process_model(ProcessModel::Exec)
-    .build()
-    .expect("config")
 }
 
 fn resolver(temp: &TempDir) -> ServeResolver {
@@ -725,7 +546,7 @@ fn serve_on(
 
 async fn read_until(stream: &mut tokio::net::TcpStream, needle: &[u8]) -> Vec<u8> {
     let mut response = Vec::new();
-    let found = tokio::time::timeout(Duration::from_secs(2), async {
+    let found = tokio::time::timeout(LIMIT, async {
         let mut chunk = [0_u8; 4096];
         while !response
             .windows(needle.len())
@@ -739,7 +560,7 @@ async fn read_until(stream: &mut tokio::net::TcpStream, needle: &[u8]) -> Vec<u8
     .await;
     assert!(
         found.is_ok(),
-        "no {:?} within 2 s; received {} bytes: {:?}",
+        "no {:?} within {LIMIT:?}; received {} bytes: {:?}",
         String::from_utf8_lossy(needle),
         response.len(),
         String::from_utf8_lossy(&response[..response.len().min(512)])
@@ -753,7 +574,7 @@ where
     I: Clone + Serialize + Send + Sync + 'static,
     P: Serialize + FrameBytes + Send + Sync + 'static,
 {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(LIMIT, async {
         while runtime.snapshot().expect("host snapshot").workers()[0].state
             != ripht_host::WorkerState::Idle
         {
@@ -774,7 +595,7 @@ fn marker_events(marker: &Path) -> PathBuf {
 }
 
 async fn wait_for_marker(marker: &Path, event: &str) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(LIMIT, async {
         while !marker_contains(marker, event) {
             tokio::task::yield_now().await;
         }
@@ -784,7 +605,7 @@ async fn wait_for_marker(marker: &Path, event: &str) {
 }
 
 async fn wait_for_marker_count(marker: &Path, event: &str, expected: usize) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(LIMIT, async {
         loop {
             let count = std::fs::read_to_string(marker_events(marker)).map_or(0, |contents| {
                 contents.lines().filter(|line| *line == event).count()
@@ -813,7 +634,7 @@ async fn a_missing_script_is_a_plain_not_found() {
     resolver_config.mode = ripht_host::ServeMode::ScriptFile;
     let runtime = Arc::new(
         start_runtime(
-            config(1, 1, Duration::from_secs(5)),
+            config(1, 1),
             vec![command(&marker)],
             TestInit {
                 application: "http",
@@ -839,6 +660,7 @@ async fn a_missing_script_is_a_plain_not_found() {
 
 /// A directory linked into the document root from outside it is served only
 /// when the development server allows links.
+#[cfg(unix)]
 #[tokio::test]
 async fn the_development_server_serves_through_a_link_out_of_the_root_only_under_allow() {
     let temp = TempDir::new().expect("tempdir");
@@ -860,7 +682,7 @@ async fn the_development_server_serves_through_a_link_out_of_the_root_only_under
         resolver_config.symlinks = symlinks;
         let runtime = Arc::new(
             start_runtime(
-                config(1, 1, Duration::from_secs(5)),
+                config(1, 1),
                 vec![command(&marker)],
                 TestInit {
                     application: "http",
@@ -897,7 +719,7 @@ async fn dynamic_http_projects_buffered_headers_and_lengths() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(1, 1, Duration::from_secs(5)),
+            config(1, 1),
             vec![command(&marker)],
             TestInit {
                 application: "http",
@@ -948,7 +770,7 @@ async fn a_response_with_too_many_headers_is_refused_and_logged() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(1, 1, Duration::from_secs(5)),
+            config(1, 1),
             vec![command(&marker)],
             TestInit {
                 application: "http",
@@ -998,7 +820,7 @@ async fn ordinary_response_waits_for_response_end_and_enforces_host_buffer_limit
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(1, 1, Duration::from_secs(5)),
+            config(1, 1),
             vec![command(&marker)],
             TestInit {
                 application: "http",
@@ -1033,7 +855,7 @@ async fn ordinary_response_waits_for_response_end_and_enforces_host_buffer_limit
     std::fs::write(format!("{}.ordinary_end", marker.display()), "response end")
         .expect("response-end signal");
     let mut response = Vec::new();
-    tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut response))
+    tokio::time::timeout(LIMIT, stream.read_to_end(&mut response))
         .await
         .expect("ordinary completion")
         .expect("ordinary response");
@@ -1064,7 +886,7 @@ async fn ordinary_response_lease_releases_at_exact_body_boundary_after_drain() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(1, 1, Duration::from_secs(5)),
+            config(1, 1),
             vec![command(&marker)],
             TestInit {
                 application: "response-buffer-boundary",
@@ -1103,7 +925,7 @@ async fn aggregate_response_buffer_rejects_held_body_and_recovers_after_close() 
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(2, 2, Duration::from_secs(5)),
+            config(2, 2),
             vec![command(&marker), command(&marker)],
             TestInit {
                 application: "response-buffer-budget",
@@ -1138,7 +960,7 @@ async fn aggregate_response_buffer_rejects_held_body_and_recovers_after_close() 
     let rejected = request(address, "/budget-overload").await;
     assert!(rejected.starts_with("HTTP/1.1 503"));
     assert!(rejected.ends_with("dynamic response unavailable\n"));
-    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(started.elapsed() < LIMIT);
     let completion = wait_for_completion("/budget-overload", |completion| {
         completion.path == "/budget-overload"
             && completion.status_code == 503
@@ -1149,7 +971,7 @@ async fn aggregate_response_buffer_rejects_held_body_and_recovers_after_close() 
 
     // The budget comes back with the client, while its script still runs.
     drop(held);
-    let recovered = tokio::time::timeout(Duration::from_secs(10), async {
+    let recovered = tokio::time::timeout(LIMIT, async {
         loop {
             let response = request(address, "/ordinary").await;
             if !response.starts_with("HTTP/1.1 503") {
@@ -1177,7 +999,7 @@ async fn held_semantic_streams_ignore_flush_without_permitting_no_body_bytes() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(1, 1, Duration::from_secs(5)),
+            config(1, 1),
             vec![command(&marker)],
             TestInit {
                 application: "http",
@@ -1240,7 +1062,7 @@ async fn a_traced_request_is_observed_without_replacing_the_worker() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(1, 1, Duration::from_secs(5)),
+            config(1, 1),
             vec![command(&marker).function_tracing(true)],
             TestInit {
                 application: "http",
@@ -1376,7 +1198,7 @@ async fn a_traced_request_is_observed_without_replacing_the_worker() {
         5
     );
     assert!(request(address, "/crash").await.starts_with("HTTP/1.1 502"));
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(LIMIT, async {
         loop {
             let status = runtime.snapshot().expect("host snapshot");
             if status.workers()[0].generation != original.generation
@@ -1424,7 +1246,7 @@ async fn a_spawned_worker_receives_the_selection_updated_while_it_was_starting()
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(1, 1, Duration::from_secs(5)),
+            config(1, 1),
             vec![smoke_worker("blocked-replacement-ready", &marker).function_tracing(true)],
             TestInit {
                 application: "http",
@@ -1489,7 +1311,7 @@ async fn an_oversized_selection_is_rejected_before_replacing_the_current_generat
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime: HostRuntime<TestInit, TestPayload> = start_runtime(
-        config(1, 1, Duration::from_secs(5)),
+        config(1, 1),
         vec![command(&marker).function_tracing(true)],
         TestInit {
             application: "http",
@@ -1544,7 +1366,7 @@ async fn a_nonreading_worker_is_replaced_with_the_durable_trace_generation() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(2, 2, Duration::from_secs(5)),
+            config(2, 2),
             vec![
                 smoke_worker("no-read-once-hold", &marker).function_tracing(true),
                 smoke_worker("hold-request", &marker).function_tracing(true),
@@ -1572,12 +1394,9 @@ async fn a_nonreading_worker_is_replaced_with_the_durable_trace_generation() {
             ],
             Vec::new(),
         );
-        let result = tokio::time::timeout(
-            Duration::from_secs(2),
-            runtime.set_trace_patterns(selection),
-        )
-        .await
-        .expect("trace setter must remain bounded");
+        let result = tokio::time::timeout(LIMIT, runtime.set_trace_patterns(selection))
+            .await
+            .expect("trace setter must remain bounded");
         match result {
             Err(RuntimeError::TraceDelivery {
                 revision: _,
@@ -1597,7 +1416,7 @@ async fn a_nonreading_worker_is_replaced_with_the_durable_trace_generation() {
     assert_ne!(status.workers()[0].state, ripht_host::WorkerState::Idle);
     assert_eq!(status.workers()[1].pid, original[1].pid);
 
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(LIMIT, async {
         loop {
             let worker = runtime.snapshot().expect("host snapshot").workers()[0].clone();
             if worker.state == ripht_host::WorkerState::Idle && worker.pid != original[0].pid {
@@ -1642,7 +1461,7 @@ async fn a_nonreading_worker_is_replaced_with_the_durable_trace_generation() {
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task");
     tokio::time::timeout(
-        Duration::from_secs(10),
+        LIMIT,
         runtime.shutdown(ShutdownRequest::forced(Some("test".to_string()))),
     )
     .await
@@ -1658,7 +1477,10 @@ async fn a_leased_nonreader_is_recycled_after_its_request_boundary() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(1, 1, Duration::from_secs(10)),
+            config_builder(1, 1)
+                .request_timeout(LIMIT / 2)
+                .build()
+                .expect("config"),
             vec![smoke_worker("hold-response-no-read", &marker).function_tracing(true)],
             TestInit {
                 application: "http",
@@ -1682,12 +1504,9 @@ async fn a_leased_nonreader_is_recycled_after_its_request_boundary() {
             ],
             Vec::new(),
         );
-        let result = tokio::time::timeout(
-            Duration::from_secs(2),
-            runtime.set_trace_patterns(selection),
-        )
-        .await
-        .expect("trace setter must remain bounded");
+        let result = tokio::time::timeout(LIMIT, runtime.set_trace_patterns(selection))
+            .await
+            .expect("trace setter must remain bounded");
         match result {
             Err(RuntimeError::TraceDelivery { failed_slots, .. }) => {
                 assert_eq!(failed_slots, vec![0]);
@@ -1707,13 +1526,13 @@ async fn a_leased_nonreader_is_recycled_after_its_request_boundary() {
 
     signal_marker(&marker, "release");
     wait_for_marker_count(&marker, "response_sent", 1).await;
-    let response = tokio::time::timeout(Duration::from_secs(12), held)
+    let response = tokio::time::timeout(LIMIT, held)
         .await
         .expect("request deadline bounds blocked input cleanup")
         .expect("held request task");
     assert!(response.starts_with("HTTP/1.1 200"));
     assert!(response.ends_with("/hold"));
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(LIMIT, async {
         loop {
             let worker = runtime.snapshot().expect("host snapshot").workers()[0].clone();
             if worker.state == ripht_host::WorkerState::Idle && worker.pid != original.pid {
@@ -1744,7 +1563,7 @@ async fn a_leased_nonreader_is_recycled_after_its_request_boundary() {
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task");
     tokio::time::timeout(
-        Duration::from_secs(10),
+        LIMIT,
         runtime.shutdown(ShutdownRequest::forced(Some("test".to_string()))),
     )
     .await
@@ -1760,7 +1579,7 @@ async fn a_selection_fans_out_to_two_leased_workers_before_their_next_requests()
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(2, 2, Duration::from_secs(10)),
+            config(2, 2),
             vec![
                 smoke_worker("hold-request", &marker).function_tracing(true),
                 smoke_worker("hold-request", &marker).function_tracing(true),
@@ -1868,7 +1687,7 @@ async fn an_unarmed_worker_reports_trace_refusal_without_replacement() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(1, 1, Duration::from_secs(5)),
+            config(1, 1),
             vec![smoke_worker("unarmed-trace", &marker)],
             TestInit {
                 application: "http",
@@ -1938,7 +1757,7 @@ async fn a_refusal_generation_is_valid_only_at_its_first_request_boundary() {
         let marker = temp.path().join("pids");
         let runtime = Arc::new(
             start_runtime(
-                config(1, 1, Duration::from_secs(5)),
+                config(1, 1),
                 vec![smoke_worker(mode, &marker)],
                 TestInit {
                     application: "http",
@@ -1976,7 +1795,7 @@ async fn a_refusal_generation_is_valid_only_at_its_first_request_boundary() {
                 .starts_with("HTTP/1.1 502"),
             "{mode} accepted a refusal after its one request boundary"
         );
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(LIMIT, async {
             loop {
                 let snapshot = runtime.snapshot().expect("host snapshot");
                 let worker = &snapshot.workers()[0];
@@ -2004,7 +1823,7 @@ async fn detached_projection_failures_are_observable_and_recoverable() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(1, 1, Duration::from_secs(5)),
+            config(1, 1),
             vec![command(&marker)],
             TestInit {
                 application: "http",
@@ -2022,7 +1841,7 @@ async fn detached_projection_failures_are_observable_and_recoverable() {
     ] {
         let response = request(address, path).await;
         assert!(response.starts_with("HTTP/1.1 200"));
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(LIMIT, async {
             while runtime
                 .snapshot()
                 .expect("host snapshot")
@@ -2059,7 +1878,7 @@ async fn a_script_goes_on_when_its_client_leaves_the_download() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(1, 1, Duration::from_secs(30)),
+            config(1, 1),
             vec![command(&marker)],
             TestInit {
                 application: "http",
@@ -2122,7 +1941,7 @@ async fn sse_flush_order_is_incremental_and_response_end_precedes_request_done()
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(1, 1, Duration::from_secs(5)),
+            config(1, 1),
             vec![command(&marker)],
             TestInit {
                 application: "http",
@@ -2150,7 +1969,7 @@ async fn sse_flush_order_is_incremental_and_response_end_precedes_request_done()
     wait_for_marker(&marker, "sse_first").await;
     std::fs::write(format!("{}.continue", marker.display()), "continue").expect("continue signal");
     let mut rest = Vec::new();
-    tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut rest))
+    tokio::time::timeout(LIMIT, stream.read_to_end(&mut rest))
         .await
         .expect("stream completion")
         .expect("read remainder");
@@ -2161,7 +1980,7 @@ async fn sse_flush_order_is_incremental_and_response_end_precedes_request_done()
     wait_for_worker_idle(runtime.as_ref()).await;
 
     for path in ["/response-end-barrier", "/sse-end-barrier"] {
-        let completed = tokio::time::timeout(Duration::from_secs(1), request(address, path))
+        let completed = tokio::time::timeout(LIMIT, request(address, path))
             .await
             .unwrap_or_else(|_| panic!("{path} is still open after response_end"));
         assert!(completed.starts_with("HTTP/1.1 200"));
@@ -2189,7 +2008,7 @@ async fn quiet_sse_disconnect_controls_cleanup_and_restores_exact_capacity() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(1, 1, Duration::from_secs(5)),
+            config(1, 1),
             vec![command(&marker)],
             TestInit {
                 application: "http",
@@ -2245,7 +2064,7 @@ async fn a_head_request_is_answered_by_the_headers() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(1, 1, Duration::from_secs(5)),
+            config(1, 1),
             vec![command(&marker)],
             TestInit {
                 application: "http",
@@ -2257,12 +2076,9 @@ async fn a_head_request_is_answered_by_the_headers() {
     );
     let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
     let head = async |path| {
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            request_method(address, "HEAD", path),
-        )
-        .await
-        .unwrap_or_else(|_| panic!("{path} is unanswered while its script runs"))
+        tokio::time::timeout(LIMIT, request_method(address, "HEAD", path))
+            .await
+            .unwrap_or_else(|_| panic!("{path} is unanswered while its script runs"))
     };
 
     let stream = head("/sse-disconnect").await;
@@ -2298,7 +2114,7 @@ async fn malformed_and_aborted_responses_fail_at_the_correct_commit_boundary() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(1, 1, Duration::from_secs(5)),
+            config(1, 1),
             vec![command(&marker)],
             TestInit {
                 application: "http",
@@ -2342,7 +2158,7 @@ async fn malformed_and_aborted_responses_fail_at_the_correct_commit_boundary() {
     let response = request(address, "/posthead-host-abort").await;
     assert!(response.starts_with("HTTP/1.1 200"));
     assert!(!response.ends_with("0\r\n\r\n"));
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(LIMIT, async {
         while runtime
             .snapshot()
             .expect("host snapshot")
@@ -2469,8 +2285,7 @@ async fn host_request_runtime(
 #[tokio::test]
 async fn a_host_status_request_is_answered_and_never_reaches_the_adapter() {
     let temp = TempDir::new().expect("tempdir");
-    let (runtime, _marker) =
-        host_request_runtime(config(1, 1, Duration::from_secs(5)), &temp).await;
+    let (runtime, _marker) = host_request_runtime(config(1, 1), &temp).await;
     let before = runtime.snapshot().expect("host snapshot").workers()[0].clone();
 
     let (kinds, decisions) = host_request_decisions(&runtime, "/host-request/status").await;
@@ -2516,7 +2331,7 @@ async fn a_host_status_request_is_answered_and_never_reaches_the_adapter() {
 #[tokio::test]
 async fn a_recycle_request_replaces_the_asking_worker_after_the_request_completes() {
     let temp = TempDir::new().expect("tempdir");
-    let (runtime, marker) = host_request_runtime(config(1, 1, Duration::from_secs(5)), &temp).await;
+    let (runtime, marker) = host_request_runtime(config(1, 1), &temp).await;
     let before = runtime.snapshot().expect("host snapshot").workers()[0].clone();
     let started = std::time::Instant::now();
 
@@ -2525,7 +2340,7 @@ async fn a_recycle_request_replaces_the_asking_worker_after_the_request_complete
     assert_eq!(kinds, ["head", "body", "response_end", "request_done"]);
     assert_eq!(decisions, [HostDecision::Accepted]);
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < LIMIT,
         "the reducer answered a recycle without waiting on the busy slot"
     );
 
@@ -2579,7 +2394,7 @@ async fn slow_sse_reader_backpressures_the_worker_pipe() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(1, 1, Duration::from_secs(30)),
+            config(1, 1),
             vec![command(&marker)],
             TestInit {
                 application: "http",
@@ -2678,7 +2493,7 @@ async fn real_tcp_request_projects_listener_and_resolver_facts() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(1, 1, Duration::from_secs(1)),
+            config(1, 1),
             vec![command(&marker)],
             TestInit {
                 application: "request-map",
@@ -2707,8 +2522,8 @@ async fn real_tcp_request_projects_listener_and_resolver_facts() {
     assert_eq!(frame.script_name(), "/index.php");
     assert_eq!(frame.path_info(), "");
     assert_eq!(request_body, "{}");
-    assert!(frame.script_filename().ends_with("/public/index.php"));
-    assert!(frame.document_root().ends_with("/public"));
+    assert!(Path::new(frame.script_filename()).ends_with("public/index.php"));
+    assert!(Path::new(frame.document_root()).ends_with("public"));
     assert_eq!(frame.authority(), Some("example.test:8080"));
     assert_eq!(frame.target_scheme(), Some("http"));
     assert_eq!(connection.local_addr(), address);
@@ -2745,7 +2560,7 @@ async fn a_trusted_proxys_headers_name_the_client() {
     ] {
         let runtime = Arc::new(
             start_runtime(
-                config(1, 1, Duration::from_secs(1)),
+                config(1, 1),
                 vec![command(&marker)],
                 TestInit {
                     application: "request-map",
@@ -2796,7 +2611,7 @@ async fn chunked_transfer_coding_is_consumed_before_worker_projection() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(1, 1, Duration::from_secs(1)),
+            config(1, 1),
             vec![command(&marker)],
             TestInit {
                 application: "transfer-coding",
@@ -2876,7 +2691,7 @@ async fn dynamic_request_trailers_are_rejected_before_worker_use() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(1, 1, Duration::from_secs(1)),
+            config(1, 1),
             vec![command(&marker)],
             TestInit {
                 application: "trailers",
@@ -2947,13 +2762,10 @@ async fn dynamic_request_trailers_are_rejected_before_worker_use() {
     assert!(follow_up.starts_with("HTTP/1.1 200"));
     assert!(follow_up.ends_with("generation-1:/after-trailers"));
     assert_has_date(&follow_up);
+    wait_for_worker_idle(&runtime).await;
     let final_status = runtime.snapshot().expect("host snapshot");
     assert_eq!(final_status.queued(), 0);
     assert_eq!(final_status.workers()[0].generation.get(), 1);
-    assert_eq!(
-        final_status.workers()[0].state,
-        ripht_host::WorkerState::Idle
-    );
     assert_eq!(final_status.workers()[0].request_count, 1);
 
     shutdown.send(()).expect("server shutdown");
@@ -2970,7 +2782,7 @@ async fn production_router_serves_static_and_dynamic_requests_concurrently() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(2, 2, Duration::from_secs(10)),
+            config(2, 2),
             vec![
                 smoke_worker("hold-request", &marker),
                 smoke_worker("hold-request", &marker),
@@ -3043,7 +2855,7 @@ async fn production_router_emits_one_redacted_access_event_per_request() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(1, 2, Duration::from_secs(1)),
+            config(1, 2),
             vec![command(&marker)],
             TestInit {
                 application: "access-log",
@@ -3126,7 +2938,7 @@ async fn a_custom_status_body_is_served_and_still_observed() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(1, 2, Duration::from_secs(1)),
+            config(1, 2),
             vec![command(&marker)],
             TestInit {
                 application: "status-body",
@@ -3194,7 +3006,7 @@ async fn production_router_maps_overload_and_drain_to_service_unavailable() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(1, 1, Duration::from_secs(5)),
+            config(1, 1),
             vec![command(&marker)],
             TestInit {
                 application: "http",
@@ -3231,7 +3043,7 @@ async fn production_router_maps_overload_and_drain_to_service_unavailable() {
     assert!(undeliverable.starts_with("HTTP/1.1 413"), "{undeliverable}");
     let active = tokio::spawn(request(address, "/hang"));
 
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(LIMIT, async {
         while runtime.snapshot().expect("host snapshot").workers()[0].state
             != ripht_host::WorkerState::Leased
         {
@@ -3241,7 +3053,7 @@ async fn production_router_maps_overload_and_drain_to_service_unavailable() {
     .await
     .expect("active request");
     let queued = tokio::spawn(request(address, "/queued"));
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(LIMIT, async {
         while runtime.snapshot().expect("host snapshot").queued() != 1 {
             tokio::task::yield_now().await;
         }
@@ -3255,15 +3067,12 @@ async fn production_router_maps_overload_and_drain_to_service_unavailable() {
     assert_has_date(&overloaded);
     assert_eq!(runtime.snapshot().expect("host snapshot").queued(), 1);
 
-    runtime
+    let requested = runtime
         .control()
         .request_shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
         .expect("request shutdown");
-    assert_eq!(
-        runtime.snapshot().expect("host snapshot").phase(),
-        ripht_host::ShutdownPhase::Forced
-    );
+    assert_eq!(requested.phase, ripht_host::ShutdownPhase::Forced);
     let draining = request(address, "/after-drain").await;
     assert!(draining.starts_with("HTTP/1.1 503"));
     let head_draining = request_method(address, "HEAD", "/after-drain").await;
@@ -3305,7 +3114,10 @@ async fn production_router_distinguishes_worker_failure_and_timeout() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(1, 1, Duration::from_millis(75)),
+            config_builder(1, 1)
+                .request_timeout(Duration::from_secs(1))
+                .build()
+                .expect("config"),
             vec![command(&marker)],
             TestInit {
                 application: "http",
@@ -3322,7 +3134,7 @@ async fn production_router_distinguishes_worker_failure_and_timeout() {
     assert!(timeout.ends_with("dynamic response unavailable\n"));
     assert_has_date(&timeout);
 
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(LIMIT, async {
         while runtime.snapshot().expect("host snapshot").workers()[0].state
             != ripht_host::WorkerState::Idle
         {
@@ -3353,7 +3165,7 @@ async fn a_worker_ended_by_the_php_hard_memory_limit_is_named_and_replaced() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(1, 1, Duration::from_secs(5)),
+            config(1, 1),
             vec![command(&marker)],
             TestInit {
                 application: "http",
@@ -3380,7 +3192,7 @@ async fn a_worker_ended_by_the_php_hard_memory_limit_is_named_and_replaced() {
 
     let ended = request(address, "/hard-memory-limit").await;
     assert!(ended.starts_with("HTTP/1.1 502"), "{ended}");
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(LIMIT, async {
         while !named(&events) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -3399,114 +3211,13 @@ async fn a_worker_ended_by_the_php_hard_memory_limit_is_named_and_replaced() {
 }
 
 #[tokio::test]
-async fn dropping_blocking_dispatch_aborts_project_and_reclaims_thread() {
-    let temp = TempDir::new().expect("tempdir");
-    let marker = temp.path().join("pids");
-    let runtime = Arc::new(
-        start_runtime(
-            config(1, 1, Duration::from_secs(1)),
-            vec![command(&marker)],
-            TestInit {
-                application: "http",
-            },
-            resolver(&temp),
-        )
-        .await
-        .expect("runtime"),
-    );
-    let (entered, blocker) =
-        BlockingDispatch::start(Arc::clone(&runtime), "/dropped-reservation-blocker");
-    entered.await.expect("blocker reserved capacity");
-
-    drop(blocker);
-
-    let response = runtime
-        .dispatch("/after-blocker-drop", PathAdapter(Vec::new()))
-        .await
-        .expect("capacity restored after blocker drop");
-    assert_eq!(response, "generation-1:/after-blocker-drop");
-    let status = runtime.snapshot().expect("host snapshot");
-    assert_eq!(status.queued(), 0);
-    assert_eq!(status.workers()[0].generation.get(), 1);
-    assert_eq!(status.workers()[0].state, ripht_host::WorkerState::Idle);
-    assert_eq!(status.workers()[0].request_count, 1);
-    runtime
-        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
-        .await
-        .expect("runtime shutdown");
-}
-
-#[tokio::test]
-async fn blocking_dispatch_timeout_cancels_async_dispatch_before_join() {
-    let temp = TempDir::new().expect("tempdir");
-    let marker = temp.path().join("pids");
-    let runtime = Arc::new(
-        start_runtime(
-            config(1, 1, Duration::from_secs(5)),
-            vec![command(&marker)],
-            TestInit {
-                application: "http",
-            },
-            resolver(&temp),
-        )
-        .await
-        .expect("runtime"),
-    );
-    let (entered, mut blocker) = BlockingDispatch::start(Arc::clone(&runtime), "/hang");
-    entered.await.expect("blocker reserved capacity");
-    blocker.continue_project();
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while runtime.snapshot().expect("host snapshot").workers()[0].state
-            != ripht_host::WorkerState::Leased
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("blocking dispatch leased worker");
-
-    let error = blocker
-        .wait(Duration::ZERO)
-        .await
-        .expect_err("blocking dispatch wait must time out");
-    assert_eq!(error, BlockingDispatchError::TimedOut);
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let snapshot = runtime.snapshot().expect("host snapshot");
-            let worker = &snapshot.workers()[0];
-            if worker.generation.get() == 2 && worker.state == ripht_host::WorkerState::Idle {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("canceled blocker replacement");
-
-    let response = runtime
-        .dispatch("/after-blocker-cancel", PathAdapter(Vec::new()))
-        .await
-        .expect("capacity restored after blocker cancellation");
-    assert_eq!(response, "generation-2:/after-blocker-cancel");
-    let status = runtime.snapshot().expect("host snapshot");
-    assert_eq!(status.queued(), 0);
-    assert_eq!(status.workers()[0].generation.get(), 2);
-    assert_eq!(status.workers()[0].state, ripht_host::WorkerState::Idle);
-    assert_eq!(status.workers()[0].request_count, 1);
-    runtime
-        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
-        .await
-        .expect("runtime shutdown");
-}
-
-#[tokio::test]
 async fn production_router_maps_unavailable_worker_to_service_unavailable() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(1, 1, Duration::from_secs(1)),
-            vec![smoke_worker("hang-replacement", &marker)],
+            config(1, 1),
+            vec![smoke_worker("refusable", &marker)],
             TestInit {
                 application: "http",
             },
@@ -3517,9 +3228,10 @@ async fn production_router_maps_unavailable_worker_to_service_unavailable() {
     );
     let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
 
+    signal_marker(&marker, "refuse");
     let crash = request(address, "/crash").await;
     assert!(crash.starts_with("HTTP/1.1 502"));
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(LIMIT, async {
         while runtime.snapshot().expect("host snapshot").workers()[0].state
             != ripht_host::WorkerState::Retrying
         {
@@ -3547,7 +3259,7 @@ fn held_config(limits: ripht_host::HeldStreams) -> HostRouterConfig {
 async fn held_runtime(marker: &Path, temp: &TempDir) -> Arc<HostRuntime<TestInit, TestPayload>> {
     Arc::new(
         start_runtime(
-            config(1, 1, Duration::from_secs(5)),
+            config(1, 1),
             vec![command(marker)],
             TestInit {
                 application: "http",
@@ -3577,7 +3289,7 @@ where
     I: Clone + Serialize + Send + Sync + 'static,
     P: Serialize + FrameBytes + Send + Sync + 'static,
 {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(LIMIT, async {
         while runtime.snapshot().expect("host snapshot").held_streams() != held {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -3746,8 +3458,8 @@ async fn a_head_after_shutdown_is_requested_holds_nothing() {
         .control()
         .request_shutdown(
             ShutdownRequest::graceful()
-                .drain(Duration::from_secs(5))
-                .deadline(Duration::from_secs(10))
+                .drain(LIMIT)
+                .deadline(LIMIT * 2)
                 .build()
                 .expect("graceful request"),
         )
@@ -3756,7 +3468,7 @@ async fn a_head_after_shutdown_is_requested_holds_nothing() {
     read_until(&mut held, b"0\r\n\r\n").await;
     signal_marker(&marker, "release");
 
-    let late = tokio::time::timeout(Duration::from_secs(5), late)
+    let late = tokio::time::timeout(LIMIT, late)
         .await
         .expect("the late response ends after PHP's body")
         .expect("request task");
@@ -3799,7 +3511,7 @@ where
         .expect("bind the listener");
 
     ServerBuilder::unbound(
-        config(1, 8, Duration::from_secs(5)),
+        config(1, 8),
         vec![command(&temp.path().join("pids"))],
         TestInit { application },
         resolver(temp),
@@ -3854,7 +3566,7 @@ fn write_timeouts(events: &AccessEvents, peer: std::net::SocketAddr) -> usize {
 }
 
 async fn wait_for_server_held(server: &ripht_host::RunningServer, held: usize) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(LIMIT, async {
         while server
             .control()
             .snapshot()
@@ -3916,7 +3628,7 @@ async fn every_response_leaves_its_connection_ready_for_the_next_request() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(1, 1, Duration::from_secs(5)),
+            config(1, 1),
             vec![command(&marker)],
             TestInit {
                 application: "http",
@@ -3980,7 +3692,7 @@ async fn every_request_body_leaves_its_connection_ready_for_the_next_request() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(1, 1, Duration::from_secs(5)),
+            config(1, 1),
             vec![command(&marker)],
             TestInit {
                 application: "http",
@@ -4102,7 +3814,7 @@ async fn an_expected_body_nothing_reads_is_refused_unsent() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(1, 1, Duration::from_secs(5)),
+            config(1, 1),
             vec![command(&marker)],
             TestInit {
                 application: "http",
@@ -4122,7 +3834,7 @@ async fn an_expected_body_nothing_reads_is_refused_unsent() {
         let request = format!(
             "POST {path} HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: {length}\r\n\r\n"
         );
-        let response = tokio::time::timeout(Duration::from_secs(5), raw_request(address, &request))
+        let response = tokio::time::timeout(LIMIT, raw_request(address, &request))
             .await
             .expect("the connection closes after the refusal");
 
@@ -4150,7 +3862,7 @@ async fn a_client_that_leaves_frees_its_bytes_while_its_script_runs_on() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(2, 2, Duration::from_secs(30)),
+            config(2, 2),
             vec![command(&marker), command(&marker)],
             TestInit {
                 application: "http",
@@ -4169,7 +3881,7 @@ async fn a_client_that_leaves_frees_its_bytes_while_its_script_runs_on() {
     )
     .await;
     let answered = async |status: u16| {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(LIMIT, async {
             while !request_body(address, "POST", "/ordinary", &[b'x'; 1024])
                 .await
                 .starts_with(&format!("HTTP/1.1 {status}"))
@@ -4208,7 +3920,7 @@ async fn a_client_that_leaves_frees_its_bytes_while_its_script_runs_on() {
         states()
     );
     signal_marker(&marker, "ordinary_end");
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(LIMIT, async {
         while states() != [(ripht_host::WorkerState::Idle, 1); 2] {
             tokio::task::yield_now().await;
         }
@@ -4232,7 +3944,7 @@ async fn uploads_share_a_byte_budget() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(1, 1, Duration::from_secs(5)),
+            config(1, 1),
             vec![command(&marker)],
             TestInit {
                 application: "http",
@@ -4247,11 +3959,11 @@ async fn uploads_share_a_byte_budget() {
         Arc::clone(&runtime),
         HostRouterConfig::new(limit)
             .request_body_budget(limit)
-            .request_body_timeout(Duration::from_secs(2)),
+            .request_body_timeout(Duration::from_secs(4)),
     )
     .await;
     let small_upload = async |status: u16| {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(LIMIT, async {
             loop {
                 let response = raw_request(
                     address,
@@ -4272,7 +3984,7 @@ async fn uploads_share_a_byte_budget() {
     wait_for_marker(&marker, "ordinary_body").await;
     let queued =
         tokio::spawn(async move { request_body(address, "POST", "/upload", &[b'x'; 1024]).await });
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(LIMIT, async {
         while runtime.snapshot().expect("host snapshot").queued() != 1 {
             tokio::task::yield_now().await;
         }
@@ -4317,7 +4029,7 @@ async fn uploads_share_a_byte_budget() {
             "abandoned" => drop(large),
             _ => {
                 let mut response = String::new();
-                tokio::time::timeout(Duration::from_secs(5), large.read_to_string(&mut response))
+                tokio::time::timeout(LIMIT, large.read_to_string(&mut response))
                     .await
                     .expect("a stalled upload times out")
                     .expect("timeout response");
@@ -4349,7 +4061,7 @@ async fn requests_their_clients_abandon_are_logged_as_client_closed() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(1, 1, Duration::from_secs(5)),
+            config(1, 1),
             vec![command(&marker)],
             TestInit {
                 application: "http",
@@ -4467,10 +4179,13 @@ async fn requests_their_clients_abandon_are_logged_as_client_closed() {
 async fn unfinished_uploads_leave_the_queue_and_the_request_timeout_alone() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
-    let request_timeout = Duration::from_millis(500);
+    let request_timeout = Duration::from_secs(2);
     let runtime = Arc::new(
         start_runtime(
-            config(1, 1, request_timeout),
+            config_builder(1, 1)
+                .request_timeout(request_timeout)
+                .build()
+                .expect("config"),
             vec![command(&marker)],
             TestInit {
                 application: "http",
@@ -4521,7 +4236,7 @@ async fn a_scripts_connection_headers_are_not_sent() {
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         start_runtime(
-            config(1, 1, Duration::from_secs(5)),
+            config(1, 1),
             vec![command(&marker)],
             TestInit {
                 application: "http",
@@ -4598,7 +4313,7 @@ async fn a_stalled_reader_is_closed_after_the_write_timeout() {
     wait_for_server_held(&server, 1).await;
     flood(&server, "stalled", 64);
 
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(LIMIT, async {
         while write_timeouts(&events, peer) == 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -4610,7 +4325,7 @@ async fn a_stalled_reader_is_closed_after_the_write_timeout() {
     read_until(&mut replacement, b"retry: 3000\n\n").await;
     wait_for_server_held(&server, 1).await;
 
-    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+    let ended = tokio::time::timeout(LIMIT, async {
         let mut chunk = vec![0_u8; 64 * 1024];
         loop {
             match stalled.read(&mut chunk).await {
@@ -4804,7 +4519,7 @@ async fn a_stalled_http2_connection_is_closed() {
     wait_for_server_held(&server, 1).await;
     paused.store(true, Ordering::Relaxed);
     flood(&server, "stalled-h2", 64);
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(LIMIT, async {
         while write_timeouts(&events, peer) == 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

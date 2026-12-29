@@ -3,6 +3,7 @@
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -77,33 +78,14 @@ fn cancellation_descriptors_are_close_on_exec() {
 
 #[test]
 fn thread_wait_reports_completion_and_deadline_separately() {
-    let finished = thread::spawn(|| {});
-    assert_eq!(
-        wait_for_threads(
-            std::slice::from_ref(&finished),
-            Instant::now() + Duration::from_secs(1)
-        ),
-        ThreadWait::Finished
-    );
-    finished.join().unwrap();
+    let (finish, finished) = mpsc::channel::<()>();
+    let reader = thread::spawn(move || finished.recv());
+    let wait = |limit| wait_for_threads(std::slice::from_ref(&reader), Instant::now() + limit);
 
-    let active = thread::spawn(|| thread::sleep(Duration::from_millis(100)));
-    assert_eq!(
-        wait_for_threads(std::slice::from_ref(&active), Instant::now()),
-        ThreadWait::DeadlineExceeded
-    );
-    active.join().unwrap();
+    assert_eq!(wait(Duration::ZERO), ThreadWait::DeadlineExceeded);
+    assert_eq!(wait(Duration::from_millis(1)), ThreadWait::DeadlineExceeded);
 
-    let bounded = thread::spawn(thread::park);
+    drop(finish);
 
-    assert_eq!(
-        wait_for_threads(
-            std::slice::from_ref(&bounded),
-            Instant::now() + Duration::from_millis(1)
-        ),
-        ThreadWait::DeadlineExceeded
-    );
-
-    bounded.thread().unpark();
-    bounded.join().unwrap();
+    assert_eq!(wait(Duration::from_secs(10)), ThreadWait::Finished);
 }

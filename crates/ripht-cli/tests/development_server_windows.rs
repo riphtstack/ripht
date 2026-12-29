@@ -75,6 +75,10 @@ fn the_development_server_serves_and_ctrl_break_drains_it() {
     let mut processes = [0_u32; 1];
     // SAFETY: the buffer holds the one entry the call is told it may write.
     if unsafe { GetConsoleProcessList(processes.as_mut_ptr(), 1) } == 0 {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI runs this test on a console"
+        );
         return;
     }
     let directory = application();

@@ -1,5 +1,5 @@
-/* A shared extension for dl(): it calls an engine function nothing in ripht
- * calls, so it loads only when the binary exports the whole PHP API. */
+/* A shared extension that calls an engine function nothing in ripht calls, so
+ * it loads only when the binary exports the whole PHP API. */
 #include "php.h"
 #include "ext/random/php_random.h"
 

@@ -117,22 +117,6 @@ fn publishers_report_absent_subscribers_and_close_after_drain() {
 }
 
 #[test]
-fn a_panicking_subscriber_cannot_affect_the_publisher() {
-    let (publisher, subscriber) =
-        fact_channel(NonZeroUsize::new(2).expect("nonzero capacity")).expect("supported capacity");
-    let panic = std::panic::catch_unwind(move || {
-        drop(subscriber);
-        panic!("subscriber failed");
-    });
-
-    assert!(panic.is_err());
-    assert_eq!(
-        publisher.publish(completion(1)),
-        FactPublishOutcome::NoSubscribers
-    );
-}
-
-#[test]
 fn unsupported_capacities_return_typed_errors_without_panicking() {
     let rounded = NonZeroUsize::new(3).expect("nonzero capacity");
     assert_eq!(

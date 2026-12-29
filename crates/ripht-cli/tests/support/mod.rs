@@ -312,6 +312,41 @@ pub fn build_prefix() -> PathBuf {
     .to_path_buf()
 }
 
+/// Compiles `fixtures/extensions/<name>.c` against the headers of the PHP this
+/// build links, and returns the shared object it puts in `directory`.
+#[cfg(unix)]
+pub fn compile_extension(name: &str, directory: &Path) -> PathBuf {
+    let include = build_prefix().join("include/php");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/extensions")
+        .join(name)
+        .with_extension("c");
+    let object = directory.join(name).with_extension("so");
+    let mut compiler = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()));
+    compiler.args(["-O1", "-fPIC"]);
+    for subdirectory in ["", "main", "Zend", "TSRM", "ext"] {
+        compiler.arg(format!("-I{}", include.join(subdirectory).display()));
+    }
+    if cfg!(target_os = "macos") {
+        compiler.args(["-bundle", "-undefined", "dynamic_lookup"]);
+    } else {
+        compiler.arg("-shared");
+    }
+    let output = compiler
+        .arg(source)
+        .arg("-o")
+        .arg(&object)
+        .output()
+        .expect("run the C compiler");
+    assert!(
+        output.status.success(),
+        "compiling {name} failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    object
+}
+
 /// The external tool `variable` names, else an executable `name` on `PATH`.
 ///
 /// # Panics
@@ -327,20 +362,6 @@ pub fn external_tool(variable: &str, name: &str) -> Option<PathBuf> {
         &std::env::var("RIPHT_REQUIRE_TOOLS").unwrap_or_default(),
         name,
         &format!("set {variable} or put {name} on PATH"),
-    )
-}
-
-/// The file `variable` names: a tool never on `PATH`, such as a PHP extension.
-///
-/// # Panics
-///
-/// As [`external_tool`].
-pub fn external_file(variable: &str, name: &str) -> Option<PathBuf> {
-    found_or_required(
-        std::env::var_os(variable).map(PathBuf::from),
-        &std::env::var("RIPHT_REQUIRE_TOOLS").unwrap_or_default(),
-        name,
-        &format!("set {variable}"),
     )
 }
 
@@ -985,7 +1006,6 @@ mod tests {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         assert!(home.is_some());
         assert_eq!(external_tool("HOME", "sh"), home);
-        assert_eq!(external_file("HOME", "home"), home);
     }
 
     #[cfg(unix)]

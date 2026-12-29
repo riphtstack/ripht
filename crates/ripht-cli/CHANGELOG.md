@@ -13,6 +13,15 @@
   `ripht run -S` allow 8 per worker. A name PHP cannot call, a missing
   `composer.json` and a missing autoload file (`child_autoload_missing`) are
   refused before PHP starts.
+- `ripht serve` takes `--connection-idle-timeout`, `--write-timeout`,
+  `--max-connections`, `--request-body-limit`, `--request-body-budget`,
+  `--request-body-timeout`, `--response-buffer-limit` and
+  `--response-buffer-budget`. `[serve]` in `ripht.toml` has a key for each, such
+  as `max_connections`, and each key a variable, such as
+  `RIPHT_SERVE_MAX_CONNECTIONS`.
+- Behind a reverse proxy, `ripht serve --trusted-proxy <NETWORK>
+  --trusted-proxy-header <NAME>` shows PHP the client that the proxy names.
+  `[serve.trusted_proxies]` in `ripht.toml` sets the same.
 - `ripht run` runs a script from a pipe, a FIFO or `/dev/stdin`, such as
   `ripht run <(…)`.
 - `ripht run --help` lists Ripht's own options.
@@ -82,8 +91,13 @@
   and replaces a worker after 500 requests.
 - **Breaking:** The `server.workers_rolled` log event has no `retired` or
   `stopped_by_policy` field.
-- `ripht serve` closes a connection whose client takes no bytes for 60 seconds,
-  unless `--write-timeout` or `[serve] write_timeout` sets another time.
+- `ripht serve` closes a connection whose client reads no response bytes for 60
+  seconds, unless `--write-timeout` or `[serve] write_timeout` sets another
+  time.
+- On macOS and Linux, closing the terminal of `ripht serve` stops the server as
+  Ctrl-C does. Under `nohup` it keeps running, and `SIGHUP` always reloads it.
+- `ripht run -S` finishes the open requests on `SIGHUP` and exits with status
+  129, unless it runs under `nohup`.
 - `ripht use` replaces a damaged build that Ripht installed. It keeps a build
   you made and names `ripht remove NAME`.
 - `ripht use --build-store DIR` says what other commands need to find that
@@ -109,19 +123,26 @@
   start.
 - Errors name the path that failed, and `RIPHT_DEBUG=1` shows their technical
   cause.
+- Every command that needs your home directory reports a missing or relative one
+  as `php_home_unavailable` and names `RIPHT_HOME`.
 - CLI help and diagnostics say `static-php-cli` instead of `StaticPHP`, and the
   invalid log-filter hint cites `--log-level or RUST_LOG`.
 
 ### Removed
 
 - **Breaking:** The `serve_address_invalid`, `preflight_failed`,
-  `provider_output_invalid`, `config_scripts_conflict` and
-  `config_path_not_portable` error codes. An invalid `--address` or `[serve]
-  address` reports `config_value_invalid`, and a failed PHP build reports
-  `php_build_failed`.
+  `provider_output_invalid`, `config_scripts_conflict`,
+  `config_path_not_portable` and `spc_home_unavailable` error codes. An invalid
+  `--address` or `[serve] address` reports `config_value_invalid`, a failed PHP
+  build `php_build_failed`, and a missing home directory `php_home_unavailable`.
 
 ### Fixed
 
+- **On Windows, `ripht serve` could end programs that Ripht did not start** when
+  it stopped or replaced a worker. Windows gives the process ID of a program
+  that has ended to a new one, and Ripht took such a program for one of its own.
+  Now it ends only what its workers started. If you run Ripht on Windows,
+  upgrade.
 - `ripht run -S … -v`, `-i` and `-m` answer and exit, `-t` is accepted without
   `-S`, and `--trace` with `-S` says that tracing needs a PHP program.
 - `-d html_errors`, `-d max_execution_time` and `-d max_input_time` take effect
@@ -137,6 +158,11 @@
 - `SIGHUP` makes `ripht serve` serve the release that a link in the
   application's path names at that moment.
 - A second Ctrl-C ends `ripht serve` while it starts a worker.
+- A `SIGHUP` while `ripht serve` starts, also during its Composer check, reloads
+  the workers once the server listens.
+- Ctrl-C and `SIGTERM` during the Composer check of `ripht serve`, `ripht
+  doctor` and `ripht ext check` also end Composer and what it started. On
+  Windows, Composer also ends when `ripht` is killed.
 - `ripht serve` prints why it could not start even with logging off, and as JSON
   with `--log-format json`.
 - `ripht doctor` prints only its report on standard output. What the application
@@ -156,8 +182,13 @@
 - License ingestion errors name the library that failed.
 - On Windows, `ripht doctor --cargo` works, and `PHP_BINARY` is `php.exe`, so
   Composer's `@php` works.
+- On Windows, closing the console after Ctrl-C lets `ripht serve` finish the
+  open requests, and a PHP child ends with the process that started it.
+- On Windows, `ripht use` names the PHP build store and the next command when a
+  selected PHP build is not installed, and messages show a path as `C:\app`
+  instead of `\\?\C:\app`.
 - `ripht serve` and `ripht run` include the HTTP, PHP engine, configuration and
-  process fixes of `ripht-host`, `ripht-php-sapi` and `ripht-app`.
+  process fixes of `ripht`, `ripht-host`, `ripht-php-sapi` and `ripht-app`.
 
 ## [0.4.0-beta.13] - 2026-12-28
 
