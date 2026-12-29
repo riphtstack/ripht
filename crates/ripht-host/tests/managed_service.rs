@@ -54,12 +54,17 @@ async fn captured_output_has_a_changed_only_wake() {
 
 #[tokio::test]
 async fn ready_health_drain_and_reap_are_one_owned_lifecycle() {
-    let service = Service::launch(
-        configuration("printf 'started\\n'; exec sleep 30")
-            .drain_signal(Some(ProcessSignal::Terminate)),
-    )
-    .await
-    .expect("launch managed service");
+    // The child drains for as long as this file exists.
+    let draining_work = tempfile::NamedTempFile::new().expect("draining work");
+    let script = format!(
+        "trap 'while [ -e \"{}\" ]; do sleep 0.01; done; exit' TERM; \
+         printf 'started\\n'; while :; do sleep 0.01; done",
+        draining_work.path().display()
+    );
+    let service =
+        Service::launch(configuration(&script).drain_signal(Some(ProcessSignal::Terminate)))
+            .await
+            .expect("launch managed service");
     let controller = service.control;
 
     let started = tokio::time::timeout(Duration::from_secs(2), async {
@@ -99,6 +104,8 @@ async fn ready_health_drain_and_reap_are_one_owned_lifecycle() {
     assert_eq!(draining.phase, Phase::Draining);
     assert!(draining.stop_deadline.is_none());
     assert!(draining.kill_deadline.is_none());
+
+    drop(draining_work);
 
     let completion = tokio::time::timeout(Duration::from_secs(2), service.completion)
         .await
