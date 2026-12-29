@@ -1133,11 +1133,11 @@ fn a_child_binds_its_own_closure_native(process: EngineProcess) -> CaseResult {
     let child_pid = &reply["pid"];
 
     ensure(parent == format!("owned-{}", std::process::id()), || {
-        format!("the parent's closure answered {parent}")
+        format!("the parent's closure returned {parent}")
     })?;
     ensure(
         child_pid.is_u64() && reply["owned"] == format!("owned-{child_pid}"),
-        || format!("the child's closure answered {reply}"),
+        || format!("the child's closure returned {reply}"),
     )
 }
 
@@ -1233,7 +1233,7 @@ fn a_second_enter_is_refused_and_the_natives_keep_the_first_floor(
         format!("the first set's endpoint was refused: {opened}")
     })?;
     ensure(opened["second"]["reason"] == "unknown_endpoint", || {
-        format!("the second set's endpoint answered: {opened}")
+        format!("the second set's endpoint responded: {opened}")
     })?;
 
     process.shutdown(SHUTDOWN_GRACE);
@@ -1934,7 +1934,7 @@ fn oversized_ini_refuses_a_later_child_boot(process: EngineProcess) -> CaseResul
 }
 
 /// Declares `start()`, which starts a child on one of the tasks of
-/// `TestChild\Tasks`, and `reply()`, which reads a child's answer to its end.
+/// `TestChild\Tasks`, and `reply()`, which reads a child's reply to its end.
 const TASKS_PHP: &str = r#"
     function start(string $task): array {
         $run = ripht_process_run();
@@ -1982,7 +1982,7 @@ fn a_child_that_ended_frees_its_place_before_it_is_reaped(process: EngineProcess
 
     ensure(
         value == serde_json::json!({"refused": "child_capacity", "second": true}),
-        || format!("unexpected answers: {value}"),
+        || format!("unexpected responses: {value}"),
     )
 }
 

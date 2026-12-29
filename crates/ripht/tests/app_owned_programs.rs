@@ -147,7 +147,7 @@ echo implode(' ', [
         Ok(())
     }
 
-    /// The worker that answered, and the program it left running.
+    /// The worker that responded, and the program it left running.
     async fn serve_one(address: SocketAddr) -> Outcome<(u32, u32)> {
         let body = String::from_utf8(response_body(&request(address, "/").await?)?)?;
         let [

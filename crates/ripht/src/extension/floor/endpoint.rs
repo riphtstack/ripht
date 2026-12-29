@@ -427,7 +427,7 @@ mod tests {
         assert!(waited < READ_TIMEOUT * 50, "the read took {waited:?}");
     }
 
-    /// A stream set to non-blocking answers at once, whatever its read timeout.
+    /// A stream set to non-blocking returns at once, whatever its read timeout.
     #[test]
     fn a_non_blocking_stream_does_not_wait_for_data() {
         let (near, _far) = DuplexSocket::pair().expect("pair");

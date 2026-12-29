@@ -43,8 +43,8 @@ if (isset($_GET['bytes'])) {
 echo implode(' ', [$_SERVER['REMOTE_ADDR'], $_SERVER['HTTPS'] ?? 'off', strlen(file_get_contents('php://input'))]);
 ";
 
-/// How long a client waits to see that it is not answered.
-const UNANSWERED: Duration = Duration::from_millis(500);
+/// How long a client waits to see that it receives no response.
+const NO_RESPONSE: Duration = Duration::from_millis(500);
 
 fn main() -> TestResult {
     if ripht::worker::dispatch()? {
@@ -92,16 +92,16 @@ fn server(root: &Path, separate_build: bool) -> TestResult<AppServer> {
 async fn these_settings_apply(server: RunningServer) -> TestResult {
     let address = server.local_address();
 
-    let answer = post(address, 1024).await?;
-    assert!(answer.ends_with("203.0.113.9 on 1024"), "{answer}");
-    let answer = post(address, 1025).await?;
-    assert!(answer.starts_with("HTTP/1.1 413"), "{answer}");
+    let response = post(address, 1024).await?;
+    assert!(response.ends_with("203.0.113.9 on 1024"), "{response}");
+    let response = post(address, 1025).await?;
+    assert!(response.starts_with("HTTP/1.1 413"), "{response}");
     for (bytes, status) in [(65_536, "200"), (65_537, "502")] {
-        let answer = exchange(address, &format!("GET /?bytes={bytes}"), "").await?;
+        let response = exchange(address, &format!("GET /?bytes={bytes}"), "").await?;
         assert!(
-            answer.starts_with(&format!("HTTP/1.1 {status}")),
+            response.starts_with(&format!("HTTP/1.1 {status}")),
             "{bytes} bytes: {:?}",
-            answer.lines().next()
+            response.lines().next()
         );
     }
 
@@ -146,8 +146,8 @@ async fn a_method_overrides_the_configuration(server: AppServer) -> TestResult {
         .await?;
     let address = server.local_address();
 
-    let answer = post(address, 1025).await?;
-    assert!(answer.ends_with("127.0.0.1 off 1025"), "{answer}");
+    let response = post(address, 1025).await?;
+    assert!(response.ends_with("127.0.0.1 off 1025"), "{response}");
     the_next_client_waits_for([upload(address).await?], address).await?;
 
     let control = server.control();
@@ -190,13 +190,13 @@ async fn the_next_client_waits_for<const COUNT: usize>(
     let mut next = std::pin::pin!(post(address, 1));
 
     assert!(
-        tokio::time::timeout(UNANSWERED, &mut next).await.is_err(),
+        tokio::time::timeout(NO_RESPONSE, &mut next).await.is_err(),
         "{COUNT} open connections left room for another"
     );
     drop(uploads);
 
-    let answer = tokio::time::timeout(Duration::from_secs(20), next).await??;
-    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let response = tokio::time::timeout(Duration::from_secs(20), next).await??;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
 
     Ok(())
 }
@@ -219,7 +219,7 @@ async fn post(address: SocketAddr, length: usize) -> TestResult<String> {
 
 async fn exchange(address: SocketAddr, request: &str, body: &str) -> TestResult<String> {
     let mut client = TcpStream::connect(address).await?;
-    let mut answer = String::new();
+    let mut response = String::new();
 
     client
         .write_all(
@@ -232,7 +232,7 @@ async fn exchange(address: SocketAddr, request: &str, body: &str) -> TestResult<
             .as_bytes(),
         )
         .await?;
-    client.read_to_string(&mut answer).await?;
+    client.read_to_string(&mut response).await?;
 
-    Ok(answer)
+    Ok(response)
 }

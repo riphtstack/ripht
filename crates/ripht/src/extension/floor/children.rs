@@ -1131,7 +1131,7 @@ fn boot_child(
 
 /// Runs the boot PHP and returns the process exit status. Each piece of PHP output
 /// reaches the inherited stdout before PHP goes on, because the child entry may end
-/// the process without returning. The task answers over its socket, so it goes on
+/// the process without returning. The task responds over its socket, so it goes on
 /// when nobody reads its stdout any more.
 fn run_boot_php(program: &Program, handle: u64, prespawned: bool) -> i32 {
     let command = CliRequest::new()

@@ -258,7 +258,7 @@ impl Extension for RuntimeFloorExtension {
 
 /// Ends the live spawned child `pid` behind `ripht_process_kill`: `SIGKILL` on
 /// Unix, `TerminateProcess` through its handle on Windows. A pid already reaped
-/// here is answered without a signal; any other pid is refused `unknown_process`.
+/// here returns without a signal; any other pid is refused `unknown_process`.
 pub(crate) fn process_kill(pid: i64) -> Result<(), String> {
     children::running::kill(pid).map(drop)
 }

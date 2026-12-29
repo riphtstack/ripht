@@ -40,7 +40,7 @@ fn name(text: &str) -> ExtensionName {
     ExtensionName::new(text).expect("a valid extension name")
 }
 
-/// Mounts `/healthz`, answered by Rust.
+/// Mounts `/healthz`, served by Rust.
 struct Health;
 
 impl Extension for Health {
@@ -119,7 +119,7 @@ mod worker_extensions {
         }
     }
 
-    /// Registers the duplex endpoint `echo`, which answers `echo:` plus what it
+    /// Registers the duplex endpoint `echo`, which responds with `echo:` plus what it
     /// read once PHP shuts its write side.
     pub struct Echo;
 

@@ -408,7 +408,7 @@ async fn hold(
     })
 }
 
-/// Probes every shard at once, so several workers answer.
+/// Probes every shard at once, so several workers respond.
 async fn probe(address: SocketAddr, dir: &Path) -> Result<Vec<Value>, Failure> {
     let mut probes = JoinSet::new();
     for shard in 0..CLIENTS {

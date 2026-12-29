@@ -1,4 +1,4 @@
-//! An engine that started without the tracer can't trace later.
+//! An engine that started without the tracer cannot trace later.
 
 use std::error::Error;
 use std::fs;

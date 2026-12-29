@@ -757,7 +757,7 @@ pub mod advanced {
         pub use crate::extension::host::{HostRegistry, route_mounts};
 
         /// The host call registry handle, the call a handler receives, the
-        /// handlers it collects, and the bytes a handler answers with.
+        /// handlers it collects, and the bytes a handler responds with.
         #[cfg(feature = "serve")]
         pub use crate::extension::host_call::{HostCallRegistry, host_calls};
         #[cfg(feature = "serve")]

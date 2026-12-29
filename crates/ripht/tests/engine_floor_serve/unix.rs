@@ -298,7 +298,7 @@ async fn drive() -> Result<bool, Box<dyn Error>> {
 
 /// A request's `ripht_process_run` spawns this executable, which inherits the
 /// worker token; `enter` boots it as a PHP child before `main` reaches the
-/// worker branch, so it answers the init frame instead of waiting for a host.
+/// worker branch, so it responds to the init frame instead of waiting for a host.
 async fn worker_process_run_child_dispatches_before_the_worker_branch(
     address: SocketAddr,
 ) -> CaseResult {
@@ -311,7 +311,7 @@ async fn worker_process_run_child_dispatches_before_the_worker_branch(
         format!("the child did not exit 0: {round_trip}")
     })?;
     ensure(round_trip["reply"]["init"] == round_trip["init"], || {
-        format!("the child did not answer the init frame: {round_trip}")
+        format!("the child did not respond to the init frame: {round_trip}")
     })
 }
 
@@ -323,7 +323,7 @@ async fn child_echo_leaves_the_transport_intact(address: SocketAddr) -> CaseResu
     let text = String::from_utf8_lossy(&body);
 
     ensure(status == 200, || {
-        format!("child request answered {status}: {text}")
+        format!("child request returned {status}: {text}")
     })?;
     ensure(!text.contains(CHILD_ECHO), || {
         format!("the child's echo reached the response body: {text}")
@@ -343,7 +343,7 @@ async fn child_echo_leaves_the_transport_intact(address: SocketAddr) -> CaseResu
 
     ensure(status == 200 && body == b"pong", || {
         format!(
-            "the request after the echo answered {status}: {}",
+            "the request after the echo returned {status}: {}",
             String::from_utf8_lossy(&body)
         )
     })
@@ -440,7 +440,7 @@ async fn request_body_arrives_intact_through_php_input(address: SocketAddr) -> C
     let text = String::from_utf8_lossy(&reply);
 
     ensure(status == 200, || {
-        format!("the input request answered {status}: {text}")
+        format!("the input request returned {status}: {text}")
     })?;
 
     let reported: Value = serde_json::from_slice(&reply)
@@ -475,7 +475,7 @@ async fn stdin_in_a_serve_worker_reads_eof(address: SocketAddr) -> CaseResult {
 
     ensure(status == 200 && body == b"pong", || {
         format!(
-            "the request after the STDIN read answered {status}: {}",
+            "the request after the STDIN read returned {status}: {}",
             String::from_utf8_lossy(&body)
         )
     })
@@ -737,13 +737,13 @@ fn hex_sha256(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Sends one `GET` that must answer 200 with a JSON body, and parses it.
+/// Sends one `GET` that must return 200 with a JSON body, and parses it.
 async fn get_json(address: SocketAddr, path: &str) -> Result<Value, Box<dyn Error>> {
     let (status, body) = get(address, path).await?;
 
     if status != 200 {
         return Err(format!(
-            "{path} answered {status}: {}",
+            "{path} returned {status}: {}",
             String::from_utf8_lossy(&body)
         )
         .into());

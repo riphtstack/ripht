@@ -42,7 +42,7 @@ pub(super) fn read() -> Result<Resident, String> {
     })
 }
 
-/// The value `ripht_process_memory` answers with: `{ok, rss, peak_rss}` or the
+/// The value `ripht_process_memory` returns: `{ok, rss, peak_rss}` or the
 /// refusal. When the host binary installs [`CountingAllocator`], `rust` is its reading
 /// ([`crate::alloc::counters`]) and the ok shape also carries `rust_used`,
 /// `rust_allocations`, and `rust_allocated_total`; without it those keys are absent.
@@ -248,7 +248,7 @@ mod tests {
     }
 
     #[test]
-    fn the_answer_is_the_ok_shape_or_the_refusal() {
+    fn the_response_is_the_ok_shape_or_the_refusal() {
         let resident = Resident {
             rss: 4096,
             peak_rss: 8192,
@@ -296,7 +296,7 @@ mod tests {
     }
 
     #[test]
-    fn a_process_without_the_counting_allocator_answers_without_the_rust_keys() {
+    fn a_process_without_the_counting_allocator_returns_without_the_rust_keys() {
         let resident = Resident {
             rss: 4096,
             peak_rss: 8192,

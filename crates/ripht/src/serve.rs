@@ -900,7 +900,7 @@ impl DevelopmentServer {
 
     /// Requires workers to link the worker-side extensions in `registered`.
     ///
-    /// The development server runs no routes and answers no host calls, so an
+    /// The development server runs no routes and responds to no host calls, so an
     /// extension that declares [`Capability::Host`] or [`Capability::HostCall`]
     /// fails [`start`](Self::start).
     #[must_use]
@@ -1076,7 +1076,7 @@ impl RuntimeAdapter<DynamicRequest> for DevelopmentPhpAdapter {
                 let _ = std::io::Write::write_fmt(
                     &mut stderr,
                     format_args!(
-                        "[{time}] {} messages between the first and the last ones are left out\n",
+                        "[{time}] {} messages between the first and last were left out\n",
                         report.messages_left_out
                     ),
                 );
@@ -2048,10 +2048,22 @@ impl ServeError {
     }
 
     fn runtime_identity_mismatch(field: &'static str, expected: &str, actual: &str) -> Self {
-        Self::without_source(
-            ServeErrorKind::RuntimeIdentityMismatch,
-            format!("application {field} {expected} does not match the PHP build's {actual}"),
-        )
+        let message = match field {
+            "PHP version" => {
+                format!(
+                    "application PHP version {expected} does not match PHP build version {actual}"
+                )
+            }
+            "runtime fingerprint" => {
+                format!(
+                    "application runtime fingerprint {expected} does not match PHP build fingerprint {actual}"
+                )
+            }
+            _ => {
+                format!("application {field} {expected} does not match PHP build {field} {actual}")
+            }
+        };
+        Self::without_source(ServeErrorKind::RuntimeIdentityMismatch, message)
     }
 
     fn php_version_mismatch(error: PhpVersionMismatch) -> Self {
@@ -2424,7 +2436,7 @@ impl fmt::Display for ApplicationWorkerBootstrapError {
             Self::EngineProcess(error) => write!(formatter, "starting the engine process: {error}"),
             Self::ExecutableMismatch { expected, actual } => write!(
                 formatter,
-                "worker executable {} does not match runtime artifact {}",
+                "worker executable {} does not match PHP build file {}",
                 ripht_php_sapi::php_path(actual).display(),
                 ripht_php_sapi::php_path(expected).display()
             ),
@@ -2613,7 +2625,7 @@ mod tests {
                 console.to_string()
             ],
             [
-                r"worker executable C:\app\other.exe does not match runtime artifact C:\app\worker.exe",
+                r"worker executable C:\app\other.exe does not match PHP build file C:\app\worker.exe",
                 r"C:\app\index.php: the disk is full",
                 r"no PHP console script found in C:\app\shop",
             ]
@@ -2818,7 +2830,7 @@ mod tests {
         assert_eq!(mismatch.kind(), ServeErrorKind::RuntimeIdentityMismatch);
         assert_eq!(
             mismatch.to_string(),
-            "application PHP version 8.5.0 does not match the PHP build's 8.6.0"
+            "application PHP version 8.5.0 does not match PHP build version 8.6.0"
         );
 
         let mismatch = ensure_runtime_identity_values("8.5.0", "sha256:one", "8.5.0", "sha256:two")
@@ -2826,7 +2838,7 @@ mod tests {
         assert_eq!(mismatch.kind(), ServeErrorKind::RuntimeIdentityMismatch);
         assert_eq!(
             mismatch.to_string(),
-            "application runtime fingerprint sha256:one does not match the PHP build's sha256:two"
+            "application runtime fingerprint sha256:one does not match PHP build fingerprint sha256:two"
         );
     }
 

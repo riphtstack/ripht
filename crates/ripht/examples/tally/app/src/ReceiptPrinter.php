@@ -42,7 +42,7 @@ final class ReceiptPrinter
     }
 
     /**
-     * Runs in the child: reads an invoice's number and answers with its receipt.
+     * Runs in the child: reads an invoice's number and responds with its receipt.
      */
     public static function run(): void
     {
